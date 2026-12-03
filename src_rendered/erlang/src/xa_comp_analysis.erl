@@ -974,7 +974,19 @@ xa_builtin_info_p(Name) ->
                                     true -> [4, "rt_b_pfold", "rt_clo_pfold"];
                                     false -> case (Name =:= "parse-lisp") of
                                         true -> [1, "rt_b_parse_lisp", "rt_clo_parse_lisp"];
-                                        false -> nil
+                                        false -> case (Name =:= "proc-spawn") of
+                                            true -> [1, "rt_b_proc_spawn", "rt_clo_proc_spawn"];
+                                            false -> case (Name =:= "proc-write") of
+                                                true -> [2, "rt_b_proc_write", "rt_clo_proc_write"];
+                                                false -> case (Name =:= "proc-read-line") of
+                                                    true -> [1, "rt_b_proc_read_line", "rt_clo_proc_read_line"];
+                                                    false -> case (Name =:= "proc-wait") of
+                                                        true -> [1, "rt_b_proc_wait", "rt_clo_proc_wait"];
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -12849,7 +12861,10 @@ xa_op_required_cap(Hname0) ->
                     true -> "io";
                     false -> case (Nm =:= "pmap") of
                         true -> "actors";
-                        false -> nil
+                        false -> case ((Nm =:= "proc-spawn") orelse (Nm =:= "proc-write") orelse (Nm =:= "proc-read-line") orelse (Nm =:= "proc-wait")) of
+                            true -> "exec";
+                            false -> nil
+                        end
                     end
                 end;
                 114 -> case (Nm =:= "read-line") of

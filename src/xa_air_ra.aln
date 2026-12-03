@@ -611,21 +611,32 @@
 (def xa-air-ra-mfn-attrs (f) (nth 6 f))
 
 ;; Canonicalizes AIR value types (including narrow ints, f32/f64, and vector forms) to allocator rep strings.
+;; Already-canonical lowercase spellings (the common case) return without allocating a downcased copy.
 (def xa-air-ra-norm-rep (ty)
   (cond
-    ((symbolp ty) (xa-air-ra-norm-rep (string-downcase (symbol-to-string ty))))
     ((stringp ty)
-     (let ((s (string-downcase ty)))
-       (cond
-         ((equal s "val") "val")
-         ((or (equal s "i64") (equal s "i32") (equal s "i16") (equal s "i8")) "i64")
-         ((or (equal s "f64") (equal s "f32")) "f64")
-         ((equal s "ptr") "ptr")
-         ((equal s "b1") "b1")
-         ((equal s "simd") "simd")
-         (t "val"))))
+     (cond
+       ((equal ty "val") "val")
+       ((equal ty "i64") "i64")
+       ((equal ty "ptr") "ptr")
+       ((equal ty "f64") "f64")
+       ((equal ty "b1") "b1")
+       (t (xa-air-ra-norm-rep-slow ty))))
+    ((symbolp ty) (xa-air-ra-norm-rep (string-downcase (symbol-to-string ty))))
     ((and (pairp ty) (or (equal (car ty) 'vec) (equal (car ty) 'v))) "simd")
     (t "val")))
+
+;; Case-insensitive fallback of `xa-air-ra-norm-rep` for string types outside the canonical fast path.
+(def xa-air-ra-norm-rep-slow (ty)
+  (let ((s (string-downcase ty)))
+    (cond
+      ((equal s "val") "val")
+      ((or (equal s "i64") (equal s "i32") (equal s "i16") (equal s "i8")) "i64")
+      ((or (equal s "f64") (equal s "f32")) "f64")
+      ((equal s "ptr") "ptr")
+      ((equal s "b1") "b1")
+      ((equal s "simd") "simd")
+      (t "val"))))
 
 ;; Maps a normalized rep string into the allocator's four register/spill classes: `val`, `fp`, `simd`, or `raw-int`.
 (def xa-air-ra-rep-kind (rep)
@@ -1096,20 +1107,9 @@
 ;;; 3. RPO Block Linearization (entry 0 first, cold last, unreachable appended)
 ;;; ============================================================================
 
-;; Sliding-window substring search helper used to match cold block naming heuristics.
-(def xa-air-ra-str-has-loop (hay needle i lim nl)
-  (cond
-    ((fx> i lim) nil)
-    ((equal (sub hay i (fx+ i nl)) needle) t)
-    (t (xa-air-ra-str-has-loop hay needle (fx+ i 1) lim nl))))
-
-;; Returns true if `needle` occurs anywhere inside `hay`.
+;; Returns true if `needle` occurs anywhere inside `hay` (non-allocating native substring search).
 (def xa-air-ra-str-has-p (hay needle)
-  (let ((lh (len hay))
-        (ln (len needle)))
-    (if (fx< lh ln)
-      nil
-      (xa-air-ra-str-has-loop hay needle 0 (fx- lh ln) ln))))
+  (fx>= (string-find hay needle 0) 0))
 
 ;; Heuristically identifies cold blocks (cold/handler attr, trap/tailcall terminator, or slow/err/oob label) to defer in layout.
 (def xa-air-ra-rpo-cold-blk-p (blk)
@@ -1127,19 +1127,25 @@
                   (xa-air-ra-str-has-p low "oob")
                   (xa-air-ra-str-has-p low "fail")))))))
 
-;; Orders DFS successors with cold blocks pushed first so reverse postorder places hot paths before cold paths.
-(def xa-air-ra-rpo-split-succs (succs blks hot-acc cold-acc)
+;; Evaluates `xa-air-ra-rpo-cold-blk-p` once per block into a vector so successor ordering never re-derives it per edge.
+(def xa-air-ra-rpo-cold-vec-loop (blks i n acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-ra-rpo-cold-vec-loop blks (fx+ i 1) n (cons (xa-air-ra-rpo-cold-blk-p (vec-ref blks i)) acc))))
+
+;; Orders DFS successors with cold blocks pushed first so reverse postorder places hot paths before cold paths
+;; (`cold-v` holds the precomputed per-block cold predicate).
+(def xa-air-ra-rpo-split-succs (succs cold-v hot-acc cold-acc)
   (if (null succs)
     (xa-append-fast (reverse cold-acc) (reverse hot-acc))
     (let* ((s (car succs))
-           (cold-p (and (fx>= s 0) (fx< s (vec-len blks))
-                        (xa-air-ra-rpo-cold-blk-p (vec-ref blks s)))))
+           (cold-p (and (fx>= s 0) (fx< s (vec-len cold-v)) (vec-ref cold-v s))))
       (if cold-p
-        (xa-air-ra-rpo-split-succs (cdr succs) blks hot-acc (cons s cold-acc))
-        (xa-air-ra-rpo-split-succs (cdr succs) blks (cons s hot-acc) cold-acc)))))
+        (xa-air-ra-rpo-split-succs (cdr succs) cold-v hot-acc (cons s cold-acc))
+        (xa-air-ra-rpo-split-succs (cdr succs) cold-v (cons s hot-acc) cold-acc)))))
 
 ;; Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
-(def xa-air-ra-rpo-dfs-loop (stk blks nblks vis rpo)
+(def xa-air-ra-rpo-dfs-loop (stk blks cold-v nblks vis rpo)
   (if (null stk)
     (cons vis rpo)
     (let* ((top (car stk))
@@ -1147,23 +1153,23 @@
            (bid (car top))
            (rem-succs (cdr top)))
       (if (null rem-succs)
-        (xa-air-ra-rpo-dfs-loop rem-stk blks nblks vis (cons bid rpo))
+        (xa-air-ra-rpo-dfs-loop rem-stk blks cold-v nblks vis (cons bid rpo))
         (let* ((s (car rem-succs))
                (nstk (cons (cons bid (cdr rem-succs)) rem-stk)))
           (if (and (fx>= s 0) (fx< s nblks) (not (xa-sb-has-p s vis)))
-            (let ((ssuccs (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks s)) blks nil nil)))
-              (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks nblks (xa-sb-put s t vis) rpo))
-            (xa-air-ra-rpo-dfs-loop nstk blks nblks vis rpo)))))))
+            (let ((ssuccs (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks s)) cold-v nil nil)))
+              (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks cold-v nblks (xa-sb-put s t vis) rpo))
+            (xa-air-ra-rpo-dfs-loop nstk blks cold-v nblks vis rpo)))))))
 
 ;; Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-(def xa-air-ra-rpo-unreached-loop (i nblks blks vis acc)
+(def xa-air-ra-rpo-unreached-loop (i nblks blks cold-v vis acc)
   (cond
     ((fx>= i nblks) acc)
     ((not (xa-sb-has-p i vis))
-     (let* ((ssuccs (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks i)) blks nil nil))
-            (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks nblks (xa-sb-put i t vis) nil)))
-       (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks (car res) (xa-append-fast acc (cdr res)))))
-    (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks vis acc))))
+     (let* ((ssuccs (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks i)) cold-v nil nil))
+            (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks cold-v nblks (xa-sb-put i t vis) nil)))
+       (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v (car res) (xa-append-fast acc (cdr res)))))
+    (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v vis acc))))
 
 ;; Stable partition separating non-cold blocks ahead of explicitly `cold`-marked blocks.
 (def xa-air-ra-rpo-partition-cold (order blks hot-acc cold-acc)
@@ -1181,10 +1187,11 @@
          (nblks (vec-len blks)))
     (if (fx= nblks 0)
       nil
-      (let* ((s0 (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks 0)) blks nil nil))
-             (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks nblks (xa-sb-put 0 t (map)) nil))
+      (let* ((cold-v (xa-air-ra-rpo-cold-vec-loop blks 0 nblks nil))
+             (s0 (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks 0)) cold-v nil nil))
+             (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v nblks (xa-sb-put 0 t (map)) nil))
              (reach-rpo (cdr res0))
-             (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks (car res0) reach-rpo)))
+             (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v (car res0) reach-rpo)))
         all-rpo))))
 
 ;;; ============================================================================
@@ -1741,26 +1748,37 @@
     (xa-air-ra-iv-extend-vids-range (cdr vids) lo hi
       (xa-air-ra-iv-extend-range (car vids) lo hi spans))))
 
-;; Extends linear spans at `pos` for every vreg ID in a list (such as block live-in or live-out sets).
-(def xa-air-ra-iv-extend-vids-list ((vids xa-air-ra-iset) (pos i64) (spans xa-air-ra-span-map)) -> xa-air-ra-span-map
-  (if (null vids)
-    spans
-    (xa-air-ra-iv-extend-vids-list (cdr vids) pos (xa-air-ra-iv-extend-span (car vids) pos spans))))
+;; Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
+;; order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
+(def xa-air-ra-iv-note-start ((vid i64) (pos i64) (starts xa-air-ra-int-map)) -> xa-air-ra-int-map
+  (if (has starts vid) starts (put starts vid pos)))
 
-;; Extends spans for an instruction's use operands at `ipos` and records first fixed-register preferences.
+;; Start update for an early-clobber def at `ipos`: the only event that can sit below an already-recorded start,
+;; namely a normal def (`ipos+1`) of the same vreg listed earlier in the same instruction; keeps the minimum.
+(def xa-air-ra-iv-note-start-min (vid pos starts)
+  (let ((cur (xa-sb-get-val vid starts)))
+    (if (or (null cur) (fx< pos cur)) (xa-sb-put vid pos starts) starts)))
+
+;; Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`.
+(def xa-air-ra-iv-note-start-vids ((vids xa-air-ra-iset) (pos i64) (starts xa-air-ra-int-map)) -> xa-air-ra-int-map
+  (if (null vids)
+    starts
+    (xa-air-ra-iv-note-start-vids (cdr vids) pos (xa-air-ra-iv-note-start (car vids) pos starts))))
+
+;; Records span starts for an instruction's use operands at `ipos` and first fixed-register preferences.
 (def xa-air-ra-iv-extend-uses (uses ipos spans fixed-m)
   (if (null uses)
     (cons spans fixed-m)
     (let* ((u (car uses))
            (vid (xa-air-ra-opnd-vid u))
            (con (xa-air-ra-opnd-con u))
-           (sp1 (xa-air-ra-iv-extend-span vid ipos spans))
+           (sp1 (xa-air-ra-iv-note-start vid ipos spans))
            (fm1 (if (and (pairp con) (eq (car con) 'fixed) (not (xa-sb-has-p vid fixed-m)))
                   (xa-sb-put vid (nth 1 con) fixed-m)
                   fixed-m)))
       (xa-air-ra-iv-extend-uses (cdr uses) ipos sp1 fm1))))
 
-;; Extends spans for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) and records fixed, tied, and arena metadata.
+;; Records span starts for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) plus fixed, tied, and arena metadata.
 (def xa-air-ra-iv-extend-defs (defs uses ipos cur-rid spans fixed-m tied-m arena-m)
   (if (null defs)
     (list spans fixed-m tied-m arena-m)
@@ -1768,7 +1786,7 @@
            (vid (xa-air-ra-opnd-vid d))
            (con (xa-air-ra-opnd-con d))
            (dpos (if (eq con 'early) ipos (fx+ ipos 1)))
-           (sp1 (xa-air-ra-iv-extend-span vid dpos spans))
+           (sp1 (if (eq con 'early) (xa-air-ra-iv-note-start-min vid dpos spans) (xa-air-ra-iv-note-start vid dpos spans)))
            (fm1 (if (and (pairp con) (eq (car con) 'fixed) (not (xa-sb-has-p vid fixed-m)))
                   (xa-sb-put vid (nth 1 con) fixed-m)
                   fixed-m))
@@ -1830,7 +1848,7 @@
            (dr (xa-air-ra-iv-extend-defs defs uses ipos def-rid sp1 fm1 tied-m arena-m))
            (sp2 (nth 0 dr))
            (fm2 (nth 1 dr))
-           (tm2 (nth 2 dr))
+           (tm2 (xa-air-ra-iv-copy-hint (xa-air-ra-minst-op mi) uses defs (nth 2 dr)))
            (am2 (nth 3 dr))
            (astk-next (if aenter-p
                         (let* ((rid0 (xa-sb-get-val (xa-air-ra-arena-id-key bid i) id-map))
@@ -1847,14 +1865,22 @@
         minsts (fx+ i 1) n blk-start bid id-map astk-next
         sp2 fm2 tm2 am2 flag-open1 fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1))))
 
-;; Extends each block parameter's span across `[blk-start, blk-start+1]` so parameters cover block entry.
-(def xa-air-ra-iv-extend-params (params blk-start spans)
-  (if (null params)
-    spans
-    (xa-air-ra-iv-extend-params (cdr params) blk-start
-      (xa-air-ra-iv-extend-range (car params) blk-start (fx+ blk-start 1) spans))))
+;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
+(def xa-air-ra-copy-op-p (op)
+  (or (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits") (equal op "l.val.from.i64")))
 
-;; Walks blocks in RPO order to assign linear positions and accumulate interval spans and instruction metadata.
+;; Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
+;; register, which linear scan can reuse when the source's interval ends at this instruction (no move).
+(def xa-air-ra-iv-copy-hint (op uses defs tied-m)
+  (if (and (pairp defs) (null (cdr defs)) (pairp uses) (null (cdr uses)) (xa-air-ra-copy-op-p op))
+    (let ((dv (xa-air-ra-opnd-vid (car defs)))
+          (uv (xa-air-ra-opnd-vid (car uses))))
+      (if (and (numberp dv) (numberp uv) (fx>= uv 0) (not (xa-sb-has-p dv tied-m)))
+        (xa-sb-put dv uv tied-m)
+        tied-m))
+    tied-m))
+
+;; Walks blocks in RPO order to assign linear positions and accumulate span starts and instruction metadata.
 (def xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos spans fixed-m tied-m arena-m
                              fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
   (if (null ord)
@@ -1870,19 +1896,81 @@
            (minsts (xa-air-ra-mblk-minsts blk))
            (astk (xa-sb-get-val bid arena-in))
            (in-rid (if (pairp astk) (car astk) nil))
-           (sp0 (xa-air-ra-iv-extend-vids-list in-vids blk-start spans))
-           (sp1 (xa-air-ra-iv-extend-params params blk-start sp0))
+           (sp0 (xa-air-ra-iv-note-start-vids in-vids blk-start spans))
+           (sp1 (xa-air-ra-iv-note-start-vids params blk-start sp0))
            (am0 (xa-air-ra-iv-mark-vids-arena params in-rid arena-m))
            (wres (xa-air-ra-iv-walk-insts
                    minsts 0 (vec-len minsts) blk-start bid id-map astk
                    sp1 fixed-m tied-m am0 nil fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc))
            (blk-end (nth 0 wres))
-           (sp2 (xa-air-ra-iv-extend-vids-list out-vids blk-end (nth 1 wres)))
+           (sp2 (xa-air-ra-iv-note-start-vids out-vids blk-end (nth 1 wres)))
            (bs1 (xa-sb-put bid (cons blk-start blk-end) blk-spans)))
       (xa-air-ra-iv-walk-blks
         (cdr ord) blks live-in live-out id-map arena-in blk-end
         sp2 (nth 2 wres) (nth 3 wres) (nth 4 wres)
         (nth 5 wres) (nth 6 wres) (nth 7 wres) (nth 8 wres) (nth 9 wres) (nth 10 wres) bs1))))
+
+;; Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
+(def xa-air-ra-iv-note-end (vid pos starts spans)
+  (if (xa-sb-has-p vid spans) spans (xa-sb-put vid (cons (xa-sb-get-val vid starts) pos) spans)))
+
+;; Reverse-walk span ends for every vreg ID in a list at `pos`.
+(def xa-air-ra-iv-note-end-vids (vids pos starts spans)
+  (if (null vids)
+    spans
+    (xa-air-ra-iv-note-end-vids (cdr vids) pos starts (xa-air-ra-iv-note-end (car vids) pos starts spans))))
+
+;; Reverse-walk span ends for MIR operands sitting at `pos` (instruction uses).
+(def xa-air-ra-iv-note-end-uses (uses pos starts spans)
+  (if (null uses)
+    spans
+    (xa-air-ra-iv-note-end-uses (cdr uses) pos starts
+      (xa-air-ra-iv-note-end (xa-air-ra-opnd-vid (car uses)) pos starts spans))))
+
+;; Reverse-walk end update for a normal def at `ipos+1`: the only event that can sit above an already-recorded end,
+;; namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
+(def xa-air-ra-iv-note-end-max (vid pos starts spans)
+  (let ((cur (xa-sb-get-val vid spans)))
+    (cond
+      ((null cur) (xa-sb-put vid (cons (xa-sb-get-val vid starts) pos) spans))
+      ((fx< (cdr cur) pos) (xa-sb-put vid (cons (car cur) pos) spans))
+      (t spans))))
+
+;; Reverse-walk span ends for def operands (`ipos` for early-clobber, `ipos+1` otherwise).
+(def xa-air-ra-iv-note-end-defs (defs ipos starts spans)
+  (if (null defs)
+    spans
+    (let ((d (car defs)))
+      (xa-air-ra-iv-note-end-defs (cdr defs) ipos starts
+        (if (eq (xa-air-ra-opnd-con d) 'early)
+          (xa-air-ra-iv-note-end (xa-air-ra-opnd-vid d) ipos starts spans)
+          (xa-air-ra-iv-note-end-max (xa-air-ra-opnd-vid d) (fx+ ipos 1) starts spans))))))
+
+;; Visits one block's instructions last-to-first (defs before uses) recording span ends.
+(def xa-air-ra-iv-rev-insts (minsts i blk-start starts spans)
+  (if (fx< i 0)
+    spans
+    (let* ((ipos (fx+ blk-start (fx* 2 (fx+ i 1))))
+           (mi (vec-ref minsts i))
+           (s1 (xa-air-ra-iv-note-end-defs (xa-air-ra-minst-defs mi) ipos starts spans)))
+      (xa-air-ra-iv-rev-insts minsts (fx- i 1) blk-start starts
+        (xa-air-ra-iv-note-end-uses (xa-air-ra-minst-uses mi) ipos starts s1)))))
+
+;; Reverse of the forward interval walk over `rord` (reversed block order): live-out, instructions, params
+;; (`blk-start+1`), live-in; yields each vreg's `(min . max)` position span with one map insert per vreg.
+(def xa-air-ra-iv-rev-blks (rord blks live-in live-out blk-spans starts spans)
+  (if (null rord)
+    spans
+    (let* ((bid (car rord))
+           (blk (vec-ref blks bid))
+           (bs (xa-sb-get-val bid blk-spans))
+           (blk-start (car bs))
+           (minsts (xa-air-ra-mblk-minsts blk))
+           (s1 (xa-air-ra-iv-note-end-vids (vec-ref live-out bid) (cdr bs) starts spans))
+           (s2 (xa-air-ra-iv-rev-insts minsts (fx- (vec-len minsts) 1) blk-start starts s1))
+           (s3 (xa-air-ra-iv-note-end-vids (xa-air-ra-mblk-params blk) (fx+ blk-start 1) starts s2)))
+      (xa-air-ra-iv-rev-blks (cdr rord) blks live-in live-out blk-spans starts
+        (xa-air-ra-iv-note-end-vids (vec-ref live-in bid) blk-start starts s3)))))
 
 ;; Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
 (def xa-air-ra-iv-extend-ec-dsts (pairs end-pos spans)
@@ -1978,7 +2066,6 @@
          (wres (xa-air-ra-iv-walk-blks
                  order blks live-in live-out id-map arena-in 0
                  (map) (map) (map) (map) nil nil nil nil nil nil (map)))
-         (spans0 (nth 0 wres))
          (fixed-m (nth 1 wres))
          (tied-m (nth 2 wres))
          (arena-m (nth 3 wres))
@@ -1989,6 +2076,7 @@
          (ae-list (nth 8 wres))
          (fclob-list (nth 9 wres))
          (blk-spans (nth 10 wres))
+         (spans0 (xa-air-ra-iv-rev-blks (reverse order) blks live-in live-out blk-spans (nth 0 wres) (map)))
          (spans1 (if single-blk-p
                    spans0
                    (xa-air-ra-iv-backedge-loop order blks blk-spans live-in spans0)))
@@ -2018,11 +2106,9 @@
            (eq (car loc) 'simd-slot)
            (eq (car loc) 'scratch-slot))))
 
-;; Prefix-matching helper used to classify FP and SIMD register names.
+;; Prefix-matching helper used to classify FP and SIMD register names (non-allocating).
 (def xa-air-ra-parcopy-starts-with-p (s pfx)
-  (let ((ls (len s))
-        (lp (len pfx)))
-    (and (fx>= ls lp) (equal (sub s 0 lp) pfx))))
+  (string-eq-at s 0 pfx))
 
 ;; Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
 (def xa-air-ra-parcopy-digit-p (cc)
@@ -2746,7 +2832,57 @@
             (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m best-preg best-w best-end)))
         (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m best-preg best-w best-end)))))
 
-;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+;; Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
+;; (`nth` past the end of a 10-field interval yields nil).
+(def xa-air-ra-iv-pref (iv) (nth 10 iv))
+
+;; Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
+(def xa-air-ra-vid-rep (vregs vid)
+  (if (and (numberp vid) (fx>= vid 0) (fx< vid (vec-len vregs)))
+    (let ((vr (vec-ref vregs vid)))
+      (if (fx= (xa-air-ra-vreg-id vr) vid) (xa-air-ra-vreg-rep vr) nil))
+    nil))
+
+;; Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
+;; argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
+;; A parameter whose representation is unknown stops the mapping (no guesses past it).
+(def xa-air-ra-param-prefs (params vregs target gidx fidx m)
+  (if (null params)
+    m
+    (let* ((vid (car params))
+           (rep (xa-air-ra-vid-rep vregs vid)))
+      (if (null rep)
+        m
+        (let* ((rk (xa-air-ra-rep-kind rep))
+               (fp-p (or (eq rk 'fp) (eq rk 'simd)))
+               (args (xa-air-ra-tgt-args target))
+               (reg (cond
+                      (fp-p (if (fx< fidx 8) (nth fidx (xa-air-ra-tgt-fp target)) nil))
+                      ((fx< gidx (xa-list-len args)) (nth gidx args))
+                      (t nil))))
+          (xa-air-ra-param-prefs (cdr params) vregs target (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
+            (if (null reg) m (xa-sb-put vid reg m))))))))
+
+;; Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+;; up to the last annotated interval (left counts the preferences still to place).
+(def xa-air-ra-add-prefs (ivs pref-m left acc)
+  (if (or (null ivs) (fx<= left 0))
+    (xa-rev-prepend acc ivs)
+    (let ((p (xa-sb-get-val (xa-air-ra-iv-vid (car ivs)) pref-m)))
+      (if (null p)
+        (xa-air-ra-add-prefs (cdr ivs) pref-m left (cons (car ivs) acc))
+        (xa-air-ra-add-prefs (cdr ivs) pref-m (fx- left 1) (cons (xa-append-fast (car ivs) (list p)) acc))))))
+
+;; Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+(def xa-air-ra-prefer-entry-params (ivs mfn target)
+  (let* ((blks (xa-air-ra-mfn-blks mfn))
+         (params (if (fx> (vec-len blks) 0) (xa-air-ra-mblk-params (vec-ref blks 0)) nil))
+         (pref-m (if (null params) nil
+                   (xa-air-ra-param-prefs params (xa-air-ra-mfn-vregs mfn) target 0 0 (map)))))
+    (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
+
+;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
+;; free regs, and density eviction.
 (def xa-air-ra-ls-step (iv target clob-map allow-gc-p allow-raw-root-p weight-m st)
   (let* ((s (xa-air-ra-iv-start iv))
          (e (xa-air-ra-iv-end iv))
@@ -2798,7 +2934,14 @@
                    (xa-air-ra-reg-free-at-p tloc s active-regs)
                    (not (xa-air-ra-reg-clobbered-p tloc s e clob-map)))))
        (xa-air-ra-ls-assign-reg iv (xa-sb-get-val tied loc-map) st))
-      ;; 3. Normal free reg from cands
+      ;; 3. Entry-parameter preference (its incoming register) if legal and free
+      ((let ((p (xa-air-ra-iv-pref iv)))
+         (and (not (null p))
+              (xa-air-ra-in-list-p p cands)
+              (xa-air-ra-reg-free-at-p p s active-regs)
+              (not (xa-air-ra-reg-clobbered-p p s e clob-map))))
+       (xa-air-ra-ls-assign-reg iv (xa-air-ra-iv-pref iv) st))
+      ;; 4. Normal free reg from cands
       (t
        (let ((reg (xa-air-ra-pick-free-reg cands s e active-regs clob-map)))
          (if (not (null reg))
@@ -3279,7 +3422,7 @@
     (let* ((order (list 0))
            (empty-v (xa-air-list-to-vec (list nil)))
            (ivinfo (xa-air-ra-build-intervals-core mfn order empty-v empty-v t))
-           (ivs (xa-air-ra-ivinfo-ivs ivinfo))
+           (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
            (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
            (clob-map (xa-air-ra-build-clob-map
                        target
@@ -3302,7 +3445,7 @@
         (let* ((live-in (nth 0 liv))
                (live-out (nth 1 liv))
                (ivinfo (xa-air-ra-build-intervals-core mfn order live-in live-out nil))
-               (ivs (xa-air-ra-ivinfo-ivs ivinfo))
+               (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
                (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
                (clob-map (xa-air-ra-build-clob-map
                            target

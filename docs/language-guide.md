@@ -24,7 +24,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Explicit Function-Level Type Parameters](#explicit-function-level-type-parameters)
    - [Statically Checked Function Types](#statically-checked-function-types)
    - [Type Aliases (`type`)](#type-aliases-type)
-   - [Immutable Records (`struct` / `defstruct`)](#immutable-records-struct--defstruct)
+   - [Immutable Records (`struct`)](#immutable-records-struct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
    - [Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields](#non-generic-structdata-with-generic-parameterized-or-fn-fields)
    - [Nominal `newtype` & Generic `do-with` Macros](#nominal-newtype--generic-do-with-macros)
@@ -50,6 +50,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
     - [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks)
     - [Erlang-Style OS-Thread Actors (`!actors`)](#erlang-style-os-thread-actors-actors)
     - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
+    - [Future BEAM-Style Runtime Extension](#future-beam-style-runtime-extension)
 11. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
     - [Embedded Stdlib Everywhere](#embedded-stdlib-everywhere)
     - [Numeric & Vector Semantics](#numeric--vector-semantics)
@@ -63,8 +64,8 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 
 Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux x86-64 ELF64 executables, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs.
 
-- **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with 12 type-directed polymorphic defaults (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`). Common-Lisp aliases (`defun`, `defun-local`, `defstruct`, `mv-let`, `string-append`, `substring`, `vec-ref`, `map-get`, etc.) remain 100% supported.
-- **Strictly immutable (zero legacy mutation)**: Legacy `defvar`, `setq`, `while`, `TAG_CELL` mutable closure boxes, `!pure`, and `--pure` are permanently removed from the language. There are no mutable globals and no heap write barriers across any Alien program; persistent collections (32-way HAMT maps, 32-way `pvec` vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable `bytes-*`) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
+- **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with 12 type-directed polymorphic defaults (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
+- **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way `pvec` vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable `bytes-*`) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
 - **Pure by default**: Every `def` and `def-` with no capability annotations is statically pure. Side effects must be declared explicitly and transitively (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`).
 - **Boolean truthiness**: Only `nil` is false; every other value (`t`, `0`, `""`, empty vectors, maps, etc.) is truthy.
 
@@ -139,7 +140,7 @@ Key rules for `f64` literals:
   - Positional with at least one fractional digit (`123.5`, `100.0`, `0.0001`) when `1e-4 <= |x| < 1e15`.
   - Scientific `d.ddde+X` / `d.ddde-X` (`1.0e+22`, `1.234e-5`) outside that range.
   - Special values: `-0.0` prints `-0.0`, NaN prints `nan`, infinities print `inf` and `-inf`.
-  - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` — they print as those names and read back as symbols; construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
+  - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
 - **Printer implementation (`rt_ryu`)**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
   1. Inline fast path for `<= 15` significant digits and `|exponent| <= 22` (one exact rounding).
@@ -160,7 +161,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` and `(symbol-to-string 'sym)` on a bare symbol still return its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: `aPrint` / `aSymRepr`).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: `aPrint` / `aSymRepr`).
 
 ### One-Reader Parity Across the Toolchain
 
@@ -179,18 +180,18 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 
 ### Functions, Local Bindings & Pipelines
 
-| Form | Alias | Description |
-|---|---|---|
-| `(def name (params...) [-> ret] [!caps...] [contracts...] body...)` | `defun` | Top-level public function (pure by default). |
-| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | `defun-local` | Module-private / internal helper function; enables unboxed `$f64` ABI and inter-procedural BCE in `-O2`. |
-| `(let ((x e1) (y e2)) body...)` | — | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
-| `(let* ((x e1) (y e2)) body...)` | — | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
-| `(bind (a b ...) producer body...)` | `mv-let` | Destructure multiple return values produced by `(values v1 v2 ...)`. |
-| `(values v1 v2 ...)` | — | Return multiple values (zero-TLS exact passing in `-O2`). |
-| `(lambda (params...) body...)` | — | First-class lexical closure. |
-| `(progn e1 e2 ...)` | — | Evaluate expressions in sequence and return the last value. |
-| `(->> x form1 form2 ...)` | — | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
-| `(map k1 v1 ...)` | — | Construct an immutable 32-way HAMT map (`(map)` for empty). |
+| Form | Description |
+|---|---|
+| `(def name (params...) [-> ret] [!caps...] [contracts...] body...)` | Top-level public function (pure by default). |
+| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | Module-private / internal helper function; enables unboxed `$f64` ABI and inter-procedural BCE in `-O2`. |
+| `(let ((x e1) (y e2)) body...)` | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
+| `(let* ((x e1) (y e2)) body...)` | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
+| `(bind (a b ...) producer body...)` | Destructure multiple return values produced by `(values v1 v2 ...)`. |
+| `(values v1 v2 ...)` | Return multiple values (zero-TLS exact passing in `-O2`). |
+| `(lambda (params...) body...)` | First-class lexical closure. |
+| `(progn e1 e2 ...)` | Evaluate expressions in sequence and return the last value. |
+| `(->> x form1 form2 ...)` | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
+| `(map k1 v1 ...)` | Construct an immutable 32-way HAMT map (`(map)` for empty). |
 
 ```lisp
 (def- stats ((m map) (key str))
@@ -218,13 +219,13 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 The compiler enforces the following checks statically across every compilation mode (AOT, `--jit-aln`, `xa-jit-sandbox` returning `#(err ...)`, and `--eval-fast`), matching the diagnostics of `alien-eval`:
 
 - **Duplicate parameters**: Duplicate parameter names in `def`, `def-`, or `lambda` (typed or untyped) are compile errors (`Duplicate parameter x in f`).
-- **Duplicate bindings**: Duplicate variables in `bind`/`mv-let` or within a single `let` are compile errors (`Duplicate binding a in let`). Sequential rebinding in `let*` remains valid.
+- **Duplicate bindings**: Duplicate variables in `bind` or within a single `let` are compile errors (`Duplicate binding a in let`). Sequential rebinding in `let*` remains valid.
 - **Duplicate `case` keys**: Duplicate keys across clauses or inside key lists (numbers, symbols, strings) are compile errors (`Duplicate case key 1`).
 - **Reserved prefixes**:
   - User programs may **not** define `xa-std-*` names (reserved for the embedded stdlib) unless compiling the compiler itself with the complete stdlib.
   - User `def` names starting with `__xam_*` are rejected (reserved for macro expansion).
   - Macro-generated `__mg_<id>_<name>` symbols are reserved (see [Hygiene & `var#` Auto-Gensym Rules](#hygiene--var-auto-gensym-rules)).
-- **Malformed special forms**: Malformed shapes such as `(if)`, `(if a)`, `(let)`, `(let ((x 1)))`, `(let ((x 1 2)) x)`, `(quote 1 2)`, `(setq 1 2)`, `(lambda (x))`, `(while)`, `(cond ())`, `(case ...)` with two `else` clauses, `(bind (a b) e)` without a body, `(defvar x)`, `(match)`, and improper argument lists are compile errors on every path.
+- **Malformed special forms**: Malformed shapes such as `(if)`, `(if a)`, `(let)`, `(let ((x 1)))`, `(let ((x 1 2)) x)`, `(quote 1 2)`, `(lambda (x))`, `(cond ())`, `(case ...)` with two `else` clauses, `(bind (a b) e)` without a body, `(match)`, and improper argument lists are compile errors on every path.
 
 ---
 
@@ -243,9 +244,9 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Function types | `fn` (gradual), `(fn () R)`, `(fn (A B ...) R)` |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
 
-Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Contracts have zero runtime overhead unless `--check-contracts` is enabled and are discharged in Lean 4 via `alien --verify`. See [Verification & Security](verification-and-security.md#1-contracts--inline-refinements) for details.
+Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Unlike unit tests that check individual example inputs, verified contracts mathematically guarantee an invariant holds for **all valid inputs** (verified in Lean 4 via `alien --verify` or natively via `alien --verify-native`) with zero runtime overhead unless `--check-contracts` is enabled. See [Verification & Security](verification-and-security.md#why-formal-verification-and-why-lean-4) for why this matters and how it works.
 
-**Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default, while `--no-typecheck` lets fast-iteration scripts opt out when needed (keeping runtime type guards intact); see [CLI & Tooling](cli-and-tooling.md#3-the-alien-cli-buildalien) for execution modes (`--eval`, `--jit-aln`, `--fast`, `-O1`/`-O2`, `--no-typecheck`, `--check-contracts`, and `--verify`).
+**Execution & checking tradeoff continuum**: Static type checking runs on every compilation by default, while `--no-typecheck` lets fast-iteration scripts opt out when needed (keeping runtime type guards intact); see [CLI & Tooling](cli-and-tooling.md#execution--checking-tradeoff-continuum) for execution modes (`alien-run`, `--eval-fast`, `--jit-aln`, `--fast`, `-O1`/`-O2`, `--no-typecheck`, `--check-contracts`, and `--verify`).
 
 ### Parameterized Built-In Containers
 
@@ -257,7 +258,7 @@ Built-in containers support static type parameters:
 
 - **Zero-cost erased runtime representation**: Container element, key, and value types are checked and unified purely statically at compile time with **zero O(N) runtime element scans**. Packed SIMD types (`i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`) remain the unboxed representation for numeric arrays.
 - **Gradual interop & heterogeneous literals**: Every parameterized container interoperates gradually with its bare counterpart (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`, whose type arguments default to `any`) and with `any`. Statically known heterogeneous literals such as `#(1 "a")` or `'(1 "a")` are accepted at `vec`, `list`, or `any` positions and statically rejected against concrete homogeneous types such as `(vec i64)` or `(list i64)`.
-- **First-class `pvec` type**: `pvec` and `(pvec T)` are distinct from `vec` and `(vec T)`. Runtime parameter/return guards check for the 5-element `'__pvec` tag, and flat-vector operations (`vec-ref`, `at`, `vec-set`, `put`) are statically rejected on `(pvec T)` — use `pvec-ref`, `pvec-set`, `pvec-push`, `pvec-len`, and `pvec-get-or` instead.
+- **First-class `pvec` type**: `pvec` and `(pvec T)` are distinct from `vec` and `(vec T)`. Runtime parameter/return guards check for the 5-element `'__pvec` tag, and flat-vector operations (`vec-ref`, `at`, `vec-set`, `put`) are statically rejected on `(pvec T)`; use `pvec-ref`, `pvec-set`, `pvec-push`, `pvec-len`, and `pvec-get-or` instead.
 - **Top-level-only uniqueness `!`**: Uniqueness annotations are permitted only on the outermost container type (`(!vec T)`, `(!map K V)`). Nested `!` types such as `(!vec (!map str i64))` or `(vec !vec)` are a compile error (`Type error: uniqueness annotation ! is only allowed at top level`).
 
 ```lisp
@@ -318,9 +319,9 @@ Function values can be annotated with explicit parameter and return types using 
 - **Static validation**: Expansion is capture-avoiding and statically rejects cyclic aliases, arity mismatches, and collisions with existing types or builtins.
 - **Modules & interfaces**: Type aliases can be defined in `(module ...)` blocks, listed in `(export ...)`, imported qualified or unqualified (e.g., `(mt/MTable mt/MScore)`), and serialized through `XIF1` interfaces.
 
-### Immutable Records (`struct` / `defstruct`)
+### Immutable Records (`struct`)
 
-`(struct Name (field1 Type1) ...)` (alias `defstruct`) defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))`.
+`(struct Name (field1 Type1) ...)` defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))`.
 
 Defining `(struct Point (x f64) (y f64))` generates:
 
@@ -527,7 +528,7 @@ Six embedded public stdlib helpers are available everywhere (AOT, `--jit-aln`, a
 
 | Function | Signature | Semantics |
 |---|---|---|
-| `map-get-or` / `get-or` | `(map-get-or m k default)` | Returns the bound value when `(map-has m k)` is true — **preserving present `nil` values** — else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed). |
+| `map-get-or` / `get-or` | `(map-get-or m k default)` | Returns the bound value when `(map-has m k)` is true (preserving present `nil` values), else `default`. Borrows `!map` arg 0 (arg 2 `default` is consumed). |
 | `vec-get-or` | `(vec-get-or v i default)` | Safe flat-vector lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. Borrows `!vec` arg 0 (arg 2 `default` is consumed). |
 | `pvec-get-or` | `(pvec-get-or pv i default)` | Safe `pvec` lookup accepting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds. |
 | `list-head-or` | `(list-head-or xs default)` | Returns `(car xs)` on pairs (preserving `nil` cars), `default` on `nil`, and errors on non-lists. |
@@ -563,7 +564,7 @@ For typed, composable error handling, import the standard modules with `--lib-di
     (Some (+ a b))))
 ```
 
-See [API Reference — Standard Option & Result Libraries](api-reference.md#12-standard-option--result-libraries-libresultaln-libresult_ioaln) for every function signature.
+See [API Reference: Standard Option & Result Libraries](api-reference.md#12-standard-option--result-libraries-libresultaln-libresult_ioaln) for every function signature.
 
 ### Layer 3: Nestable `!try` Fault Boundaries (`xa-try`) & Actor Supervision
 
@@ -592,9 +593,9 @@ For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted
        nil)))
 ```
 
-- **100% native execution**: Macro bodies compile and run natively inside `xa-jit-sandbox` with `--caps none` — no VM or interpreter is involved during native compilation.
+- **100% native execution**: Macro bodies compile and run natively inside `xa-jit-sandbox` with `--caps none`, with no VM or interpreter involved during native compilation.
 - **Inspection**: View expanded code with `alien --expand-macros --file <path>` (or its alias `--macroexpand`).
-- **Standard library**: Import the 16 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference — Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln--16-macros)).
+- **Standard library**: Import the 16 pure hygienic macros in [`lib/macros.aln`](../lib/macros.aln) via `(import macros)` with `--lib-dir lib` (demonstrated in [`examples/macros_demo.aln`](../examples/macros_demo.aln) and documented in [API Reference: Standard Pure Macro Library](api-reference.md#11-standard-pure-macro-library-libmacrosaln-16-macros)).
 
 ### Hygiene & `var#` Auto-Gensym Rules
 
@@ -606,12 +607,12 @@ A macro expansion is permitted to emit a `__mg_<id>_<name>` symbol **only** if i
 3. It is one of those permitted names followed by a suffix whose **first character is not alphanumeric** (for example, receiving `v#` and deriving `..._v-len`).
    > **Residual caveat**: If a caller simultaneously introduces both `v#` and `v-len#` in the same expansion id, a derived `..._v-len` name can collide with `v-len#`.
 
-Emitting any other `__mg_*` symbol — such as synthesizing a sibling binding name from a received gensym — is a **compile error**.
+Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name from a received gensym) is a **compile error**.
 
 ### Free Names & Module Template-Time Qualification
 
 - **Non-module free names**: Free names in a template other than module-level bindings (builtins, special forms, and other call-site names) resolve at the **expansion site**. A call-site local variable such as `car` will shadow the template's `car`, so templates must not rely on names that call sites may locally rebind.
-- **Module template-time qualification**: Templates of macros defined inside a `(module ...)` additionally resolve that module's own functions/macros — and its `:as` and unqualified imports — to the defining module's bindings.
+- **Module template-time qualification**: Templates of macros defined inside a `(module ...)` additionally resolve that module's own functions and macros (along with its `:as` and unqualified imports) to the defining module's bindings.
   - **Flow analysis**: A quasiquote in a module macro body is walked as code with per-scope binders and qualified **unless** it is provably consumed only as data (comparisons, predicates, arithmetic, string builders, conditions, or lookup tables probed with quoted keys).
   - **What gets qualified**: Quasiquotes returned directly or flowing through `let`/`let*`/`car`/`nth`/`list`/helper arguments are qualified, as are quoted symbol literals in such code positions (`(list 'f1 a)`, `,(quote f1)`).
   - **What stays data**: A hole directly under a quote in a template (`',x`) is data and never qualified. A lookup table computed by a call and probed with a quoted key (`(assoc 'f1 (tbl))`) is data, so neither the table's keys nor its helper are rewritten.
@@ -638,7 +639,7 @@ Emitting any other `__mg_*` symbol — such as synthesizing a sibling binding na
 
 ### Post-Expansion Pruning & Cross-Unit `.xao` Macros
 
-- **Macro-only helper pruning**: After macro expansion finishes, compile-time-only private helpers (`def-` / `defun-local`) pulled into a macro program and unreferenced by surviving runtime code are automatically pruned from the output.
+- **Macro-only helper pruning**: After macro expansion finishes, compile-time-only private helpers (`def-`) pulled into a macro program and unreferenced by surviving runtime code are automatically pruned from the output.
   - Helpers carrying contracts (`requires`/`ensures`/`decreases`) or inline refinements are **never** pruned.
   - A helper whose only remaining reference is through its macro-time copy (`__xa_mh_<name>`, which is always stripped) is pruned like any other macro-only helper.
 - **`.xao` multi-unit builds**:
@@ -654,7 +655,7 @@ Alien separates **zero-capability deterministic data parallelism** from **explic
 
 ### Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `future`)
 
-These constructs require **no capability tags** — the compiler statically verifies that their worker expressions/functions are pure:
+These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure:
 
 - **`(par-let ((x e1) (y e2) ...) body...)`**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
 - **`(pmap-vec f v)`**: Chunked pure parallel map over a vector `v`, returning a new vector.
@@ -701,12 +702,16 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
   ```
 - **Monitoring**: `(monitor pid)` notifies the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across OS threads with zero copies (`eq` preserves pointer identity across fan-out).
-- **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol and [Compiler Internals](internals.md) for the future opt-in green-actor server runtime note.
+- **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
 
 ### Futures & Closures in Actor Messages
 
 - **Futures**: Sending a `future` via `send` or as a `spawn` argument (bare or nested inside a list, vector, or map) is supported **only** on the portable runtime (`--backend air-m4b` and `--target aarch64-linux`). On the default backend and `--backend air` (legacy runtime), it raises `Unserializable message value`. Sending a future to a remote (TCP) PID is rejected on **every** backend.
 - **Closures**: Closures are rejected in both local and remote actor messages on every backend.
+
+### Future BEAM-Style Runtime Extension
+
+Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and compute-heavy workloads avoid scheduler and preemption overhead. An opt-in BEAM-style preemptive green-actor runtime for massively concurrent server workloads is a planned/possible future extension. Because Alien programs already communicate strictly through immutable message-passing primitives (`spawn`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `self`), existing actor code is designed to run on such a runtime with **no porting required** (see [Compiler Internals: Future Massive-Concurrency Server Runtime](internals.md#future-massive-concurrency-server-runtime)).
 
 ---
 
@@ -716,7 +721,7 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library — including the 12 public stdlib functions (6 persistent 32-way vector ops `pvec-empty`, `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers `map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`) alongside `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse` — is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library (including the 12 public stdlib functions: 6 persistent 32-way vector ops `pvec-empty`, `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers `map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside `parse-lisp`, `format-sexp`, `format-program`, `xa-std-sort-keys`, and `xa-std-f64-parse`) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
@@ -725,7 +730,7 @@ The embedded standard library — including the 12 public stdlib functions (6 pe
 
 - **Dynamic `f64` arithmetic**:
   - `+`, `-`, `*` (two or more operands), binary `/`, and `<`, `>`, `=` accept boxed `f64` operands dynamically even when the compiler cannot infer `f64` statically, with the exact same semantics as `f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=` (every comparison with `NaN` is `nil`, signed zero `-0.0`, infinities).
-  - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code — convert explicitly with `(f64 n)` or `(f64->int x)`.
+  - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`.
   - `<=`, `>=`, and unary `-` are **not** defined on `f64` and raise `Expected integer` in both modes. Negate a float with `(* a -1.0)` or `(* a (f64 "-1.0"))`.
 - **`f32-vec` reductions accumulate in `f64`**:
   - `f32-vec-dot` and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus 40 elements of `1e30` produce `4.0e+61`, matching 3 elements giving `3.0e+60`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
@@ -748,9 +753,9 @@ The embedded standard library — including the 12 public stdlib functions (6 pe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space, including `funcall` and `apply` in tail position — so loops written with `(apply f (list ...))` can run for millions of iterations without growing the stack.
+Tail calls execute in constant stack space, including `funcall` and `apply` in tail position, so loops written with `(apply f (list ...))` can run for millions of iterations without growing the stack.
 
-> **Caveat — Declared Return Types (`-> T`, including `-> any`)**:
+> **Caveat (Declared Return Types `-> T`, including `-> any`)**:
 > Inside a function that declares a return type (`-> T`, including `-> any`), `funcall`, `apply`, and calls to callees that may return multiple values are **not** tail calls on either the default backend or AIR. The caller must keep its stack frame to check the returned value against `T` (or truncate to a single value for `-> any`) after the call returns, so millions of tail `funcall`s inside a `-> any` function (e.g., 3,000,000 iterations) will end in `LispError: Stack overflow`.
 > - A **direct** tail call to a known function with the same declared return guard (for instance, a `-> i64` function calling itself or another `-> i64` function) or to a callee that provably returns a single value remains a proper tail call.
 > - Functions with **no** declared return type are unaffected.
@@ -758,7 +763,7 @@ Tail calls execute in constant stack space, including `funcall` and `apply` in t
 
 Additional `apply` and profiling rules:
 - **`apply` fast path**: Uses a fast path when the target is a fixed-arity closure called with `<= 6` arguments; all other cases (variadic builtins, `> 6` arguments, arity mismatch, improper list) fall back to the ordinary call path with exact diagnostics.
-- **`apply` argument-count cap**: `(apply f xs)` accepts **arbitrarily long lists** for the six variadic builtins `+`, `*`, `list`, `vec`, `append`, and `string-append`. All other callees are capped at **1,030 arguments** with named arity diagnostics.
+- **`apply` argument-count cap**: `(apply f xs)` accepts **arbitrarily long lists** for the six variadic builtins `+`, `*`, `list`, `vec`, `append`, and `cat`. All other callees are capped at **1,030 arguments** with named arity diagnostics.
 - **`--profile`**: When profiling is active, the ordinary call path is used so call frames are recorded accurately.
 
 ### Canonical `map-keys` Order
@@ -783,10 +788,10 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 | `11` | `f64-vec` | By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality) |
 | `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in `xa-std-kr` and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
 
-> **Determinism tie exception**: Handles with identical printed forms — specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`) — have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind — including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec` — has a strict total order.
+> **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind (including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`) has a strict total order.
 
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as `xa-std-sort-keys` (reached via runtime hook `xfn___xa_sort_keys`) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
-- **Order-independence of all other map operations**: `map-get`, `map-has`, `map-len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.
+- **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

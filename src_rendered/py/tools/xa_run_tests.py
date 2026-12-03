@@ -1,0 +1,1790 @@
+# [Alien pure view (python) | 132 fns, 0 structs | 74 effectful]
+# effects: spawn=1
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+import exp.str as s
+
+import exp.cli as cli
+
+import exp.sh as sh
+
+import exp.testkit as tk
+
+# Write non-empty text to stdout without adding a duplicate trailing newline.
+# !caps: !io
+def xrt_write_stdout(text):
+    n = al_len(text)
+    if al_num_eq(n, 0):
+        return None
+    elif al_num_eq(al_at(text, al_wrap((n - 1))), 10):
+        return print(al_sub(text, 0, al_wrap((n - 1))))
+    else:
+        return print(text)
+
+# Write non-empty text to stderr via print-err without adding a duplicate trailing newline.
+# !caps: !io
+def xrt_write_stderr(text):
+    n = al_len(text)
+    if al_num_eq(n, 0):
+        return None
+    elif al_num_eq(al_at(text, al_wrap((n - 1))), 10):
+        return print_err(al_sub(text, 0, al_wrap((n - 1))))
+    else:
+        return print_err(text)
+
+# Combine captured stdout and stderr strings without gluing adjacent lines when stdout lacks a trailing LF.
+def xrt_combine_output(out, err):
+    if al_num_eq(al_len(err), 0):
+        return out
+    elif al_num_eq(al_len(out), 0):
+        return err
+    elif al_num_eq(al_at(out, al_wrap((al_len(out) - 1))), 10):
+        return (out + err)
+    else:
+        return (out + "\n" + err)
+
+# Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments.
+def xrt_safe_home_p(home):
+    return (stringp(home) and (al_bool((al_len(home) > 0)) and (al_bool(al_num_eq(al_at(home, 0), 47)) and (al_bool((bytes_find_byte(home, 0, 0) < 0)) and (al_bool((bytes_find_byte(home, 0, 10) < 0)) and (al_bool((bytes_find_byte(home, 0, 13) < 0)) and (al_bool((not al_truthy(s.ends_with(home, "/..")))) and al_bool((not al_truthy(s.contains(home, "/../")))))))))))
+
+# Build the augmented PATH including rootless user tool directories.
+def xrt_augment_path(home, base_path):
+    base = (base_path if stringp(base_path) else "/usr/bin:/bin")
+    if (not al_truthy(xrt_safe_home_p(home))):
+        return base
+    else:
+        return s.join_nonempty([(home + "/.local/bin"), (home + "/.local/lean4/bin"), (home + "/.elan/bin"), (home + "/.cargo/bin"), base], ":")
+
+# Test whether dir looks like an Alien repository root containing compiler sources and CLI tool.
+# !caps: !fs-ro
+def xrt_repo_root_p(dir):
+    return (((sh.file_p(sh.path_join(dir, "tools/xa_cli.aln")) if al_truthy(sh.file_p(sh.path_join(dir, "src/xa_ir_asm.aln"))) else None) if (al_len(dir) > 0) else None) if stringp(dir) else None)
+
+# Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
+# !caps: !fs-ro
+def xrt_walk_up_repo(dir, depth):
+    if ((dir is None) or (depth <= 0)):
+        return None
+    elif al_truthy(xrt_repo_root_p(dir)):
+        return dir
+    else:
+        parent = sh.dirname(dir)
+        if al_equal(parent, dir):
+            return None
+        else:
+            return xrt_walk_up_repo(parent, al_wrap((depth - 1)))
+
+# Scan colon-separated absolute PATH directories in order for an executable regular file matching name.
+# !caps: !fs-ro
+def xrt_which_in_dirs(name, dirs):
+    if (dirs is None):
+        return None
+    else:
+        d = head(dirs)
+        if (al_num_eq(al_len(d), 0) or (not al_num_eq(al_at(d, 0), 47))):
+            return xrt_which_in_dirs(name, tail(dirs))
+        else:
+            p = sh.path_join(d, name)
+            if (al_truthy(sh.file_p(p)) and al_truthy(sh.exec_p(p))):
+                return p
+            else:
+                return xrt_which_in_dirs(name, tail(dirs))
+
+# Locate a bare executable strictly along search-path in PATH precedence order with zero forks.
+# !caps: !fs-ro
+def xrt_which_in_path(name, search_path):
+    if ((not stringp(name)) or al_num_eq(al_len(name), 0) or al_equal(name, ".") or al_equal(name, "..") or al_truthy(s.contains(name, "/"))):
+        return None
+    elif ((not stringp(search_path)) or al_num_eq(al_len(search_path), 0)):
+        return None
+    else:
+        return xrt_which_in_dirs(name, s.split_char(search_path, ":"))
+
+# Resolve the canonical path of the running executable via /proc/self/exe with PATH/slash-safe argv0 fallback.
+# !caps: (!fs-ro !exec)
+def xrt_self_exe(argv0, base_path):
+    lnk = sys_readlink("/proc/self/exe")
+    if (stringp(lnk) and (al_len(lnk) > 1) and al_num_eq(al_at(lnk, 0), 47) and al_truthy(sh.file_p(lnk))):
+        return lnk
+    elif (stringp(argv0) and (al_len(argv0) > 0) and al_truthy(s.contains(argv0, "/"))):
+        rp = sh.realpath(argv0)
+        if (stringp(rp) and al_truthy(sh.file_p(rp))):
+            return rp
+        else:
+            return ""
+    elif (stringp(argv0) and (al_len(argv0) > 0)):
+        hit = xrt_which_in_path(argv0, base_path)
+        if stringp(hit):
+            return hit
+        else:
+            return ""
+    else:
+        return ""
+
+# Detect the Alien repository root from ALIEN_REPO_ROOT, CWD, ALIEN_SCRIPT_PATH ancestors, executable ancestors, or CWD ancestors.
+# !caps: !fs-ro
+def xrt_detect_repo_root(env_repo, cur_dir, self_exe, env_script):
+    d_sp = (sh.dirname(env_script) if (stringp(env_script) and (al_len(env_script) > 0)) else "")
+    d1 = (sh.dirname(self_exe) if (stringp(self_exe) and (al_len(self_exe) > 0)) else "")
+    if (stringp(env_repo) and (al_len(env_repo) > 0) and al_truthy(xrt_repo_root_p(env_repo))):
+        return env_repo
+    elif al_truthy(xrt_repo_root_p(cur_dir)):
+        return cur_dir
+    else:
+        from_sp = (xrt_walk_up_repo(d_sp, 16) if (al_len(d_sp) > 0) else None)
+        if stringp(from_sp):
+            return from_sp
+        else:
+            from_exe = (xrt_walk_up_repo(d1, 16) if (al_len(d1) > 0) else None)
+            if stringp(from_exe):
+                return from_exe
+            else:
+                up = xrt_walk_up_repo(cur_dir, 16)
+                if stringp(up):
+                    return up
+                else:
+                    return cur_dir
+
+# Test whether path is a non-symlink regular file with at least one read permission bit via sys-lstat.
+# !caps: !fs-ro
+def xrt_plain_reg_file_p(path):
+    if ((not stringp(path)) or al_num_eq(al_len(path), 0)):
+        return None
+    else:
+        st = sys_lstat(path)
+        return (al_bool((not (st is None))) and (al_bool((not al_truthy(nth(3, st)))) and (al_bool(al_num_eq((nth(2, st) & 61440), 32768)) and al_bool((not al_num_eq((nth(2, st) & 292), 0))))))
+
+# Filter sys-readdir entries (excluding hidden dotfiles) by prefix, suffix, exclusion, and regular-file status.
+# !caps: !fs-ro
+def xrt_filter_dir_files(abs_dir, rel_dir, entries, pfx, sfx, excl, acc):
+    if (entries is None):
+        return s.sort_strings(acc)
+    else:
+        nm = head(entries)
+        if ((al_len(nm) > 0) and (not al_num_eq(al_at(nm, 0), 46)) and (al_num_eq(al_len(pfx), 0) or al_truthy(s.starts_with(nm, pfx))) and (al_num_eq(al_len(sfx), 0) or al_truthy(s.ends_with(nm, sfx))) and ((excl is None) or (not al_equal(nm, excl))) and al_truthy(sh.file_p(sh.path_join(abs_dir, nm)))):
+            return xrt_filter_dir_files(abs_dir, rel_dir, tail(entries), pfx, sfx, excl, cons(sh.path_join(rel_dir, nm), acc))
+        else:
+            return xrt_filter_dir_files(abs_dir, rel_dir, tail(entries), pfx, sfx, excl, acc)
+
+# List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion.
+# !caps: !fs-ro
+def xrt_list_matching_files(repo_root, rel_dir, pfx, sfx, excl):
+    abs_dir = sh.path_join(repo_root, rel_dir)
+    if (not al_truthy(sh.dir_p(abs_dir))):
+        return None
+    else:
+        return xrt_filter_dir_files(abs_dir, rel_dir, sys_readdir(abs_dir), pfx, sfx, excl, None)
+
+# Load runner environment variables in a single subprocess call and construct the immutable config map.
+# !caps: (!fs-ro !exec)
+def xrt_build_config(argv0):
+    envm = sh.getenv_many(["HOME", "PATH", "ALIEN_TEST_JOBS", "ALIEN_DEPS_DONE", "CC", "MAKE", "FULL_A64_COMPILER", "ALIEN_REPO_ROOT", "ALIEN_SCRIPT_PATH"])
+    cur = sys_getcwd()
+    home = (envm.get("HOME") if ("HOME" in envm) else "")
+    base_path = (envm.get("PATH") if ("PATH" in envm) else "/usr/bin:/bin")
+    aug_path = xrt_augment_path(home, base_path)
+    self_exe = xrt_self_exe(argv0, aug_path)
+    env_repo = (envm.get("ALIEN_REPO_ROOT") if ("ALIEN_REPO_ROOT" in envm) else None)
+    env_script = (envm.get("ALIEN_SCRIPT_PATH") if ("ALIEN_SCRIPT_PATH" in envm) else None)
+    repo = xrt_detect_repo_root(env_repo, cur, self_exe, env_script)
+    script_path = s.join_nonempty([sh.path_join(repo, "build"), aug_path], ":")
+    cc_val = (envm.get("CC") if ("CC" in envm) else "cc")
+    make_val = (envm.get("MAKE") if ("MAKE" in envm) else "make")
+    full_a64 = (envm.get("FULL_A64_COMPILER") if (("FULL_A64_COMPILER" in envm) and (al_len(envm.get("FULL_A64_COMPILER")) > 0)) else "1")
+    deps_done = (al_bool(("ALIEN_DEPS_DONE" in envm)) and al_bool((al_len(envm.get("ALIEN_DEPS_DONE")) > 0)))
+    has_env_jobs = al_bool(("ALIEN_TEST_JOBS" in envm))
+    env_jobs = (envm.get("ALIEN_TEST_JOBS") if al_truthy(has_env_jobs) else None)
+    need_cd = al_bool((not al_equal(cur, repo)))
+    return {"repo": repo, "cwd": cur, "need-cd": need_cd, "self-exe": self_exe, "home": home, "aug-path": aug_path, "script-path": script_path, "cc": cc_val, "make": make_val, "full-a64": full_a64, "deps-done": deps_done, "has-env-jobs": has_env_jobs, "env-jobs": env_jobs}
+
+# Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+def xrt_cli_specs():
+    return [["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"], ["gc-size", sym("str"), None, None, "Runtime GC nursery size in bytes (ELF _start flag)"], ["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"]]
+
+# Format the concise usage string plus exp.cli option details.
+def xrt_usage_text(prog):
+    p = (prog if (stringp(prog) and (al_len(prog) > 0)) else "alien-runner")
+    return ("usage: " + p + " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.format_usage(p, "Native Alien test, examples, and verification runner.", xrt_cli_specs()))
+
+# Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
+def xrt_skip_zeros(raw, i, n):
+    if (i >= n):
+        return n
+    elif al_num_eq(al_at(raw, i), 48):
+        return xrt_skip_zeros(raw, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Strictly validate a jobs string (digits only, 1..9999 after stripping leading zeros) without huge-int noise.
+def xrt_validate_jobs(raw):
+    if ((not stringp(raw)) or (not al_truthy(s.digits_p(raw)))):
+        return cli.err(("ERROR: invalid jobs value '" + (raw if stringp(raw) else "") + "' (expected positive integer >= 1)"))
+    else:
+        n = al_len(raw)
+        nz = xrt_skip_zeros(raw, 0, n)
+        norm = al_sub(raw, nz, n)
+        nl = al_len(norm)
+        if (nl > 4):
+            return cli.err(("ERROR: invalid jobs value '" + raw + "' (expected positive integer 1..9999)"))
+        elif al_num_eq(nl, 0):
+            return cli.err(("ERROR: invalid jobs value '" + raw + "' (expected positive integer >= 1)"))
+        else:
+            v = string_to_number(norm)
+            if (v < 1):
+                return cli.err(("ERROR: invalid jobs value '" + raw + "' (expected positive integer >= 1)"))
+            else:
+                return cli.ok(v)
+
+# Strictly validate a --gc-size or --gc-thresh value (unsigned decimal integer 0..4294967296).
+def xrt_validate_gc_opt(flag, raw):
+    if (raw is None):
+        return cli.ok(None)
+    elif ((not stringp(raw)) or (not al_truthy(s.digits_p(raw)))):
+        return cli.err(("ERROR: invalid value '" + (raw if stringp(raw) else "") + "' for '" + flag + "' (expected integer 0..4294967296)"))
+    else:
+        n = al_len(raw)
+        nz = xrt_skip_zeros(raw, 0, n)
+        norm = al_sub(raw, nz, n)
+        if al_num_eq(al_len(norm), 0):
+            return cli.ok(0)
+        elif (al_len(norm) > 10):
+            return cli.err(("ERROR: invalid value '" + raw + "' for '" + flag + "' (expected integer 0..4294967296)"))
+        else:
+            v = string_to_number(norm)
+            if (v > 4294967296):
+                return cli.err(("ERROR: invalid value '" + raw + "' for '" + flag + "' (expected integer 0..4294967296)"))
+            else:
+                return cli.ok(v)
+
+# Reject `--gc-size=...` or `--gc-thresh=...` forms before `--` because ELF `_start` only accepts space-separated values.
+def xrt_check_raw_gc_eq(args):
+    if (args is None):
+        return cli.ok(True)
+    elif al_equal(head(args), "--"):
+        return cli.ok(True)
+    elif (al_truthy(s.starts_with(head(args), "--gc-size=")) or al_truthy(s.starts_with(head(args), "--gc-thresh="))):
+        return cli.err(("ERROR: unsupported syntax '" + head(args) + "' (use space-separated --gc-size N / --gc-thresh N)"))
+    else:
+        return xrt_check_raw_gc_eq(tail(args))
+
+# Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8.
+# !caps: (!fs-ro !exec)
+def xrt_detect_jobs():
+    n = sh.nproc()
+    if (n < 1):
+        return 4
+    elif (n > 8):
+        return 8
+    else:
+        return n
+
+# Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
+def xrt_cap16(n):
+    if (n > 16):
+        return 16
+    elif (n < 1):
+        return 1
+    else:
+        return n
+
+# Test whether cmd is one of the seven supported subcommands.
+def xrt_valid_cmd_p(cmd):
+    return (al_equal(cmd, "deps") or (al_equal(cmd, "test") or (al_equal(cmd, "examples") or (al_equal(cmd, "verify") or (al_equal(cmd, "all") or (al_equal(cmd, "fuzz") or al_equal(cmd, "summary-selftest")))))))
+
+# System-path optional tools probed strictly via exp.sh/sys-which.
+def xrt_sys_tools():
+    return ["as", "ld", "objdump", "ldd", "python3", "node", "gcc"]
+
+# PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+def xrt_path_tools():
+    return ["rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"]
+
+# Required native binaries under build/ that must exist and be executable for any gate to run.
+def xrt_required_bins():
+    return ["alien-compiler", "alien", "alien-link", "alien-eval", "alien-air-eval", "alien-opt", "alien-test", "alien-lean", "alien-verify", "alien-render", "alien-fuzz", "alien-ir-verify", "alien-fmt", "alien-run", "alien-runner"]
+
+# Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64).
+# !caps: !fs-ro
+def xrt_probe_path_tool(name, aug_path):
+    hit = xrt_which_in_path(name, aug_path)
+    if stringp(hit):
+        return hit
+    elif al_equal(name, "qemu-aarch64"):
+        return xrt_which_in_path("qemu-aarch64-static", aug_path)
+    else:
+        return None
+
+# Probe and print status lines for system-path optional host tools.
+# !caps: (!io !fs-ro !exec)
+def xrt_deps_sys_loop(tools):
+    if (tools is None):
+        return None
+    else:
+        tname = head(tools)
+        hit = sh.sys_which(tname)
+        if stringp(hit):
+            print(("  found    " + tname + ": " + hit))
+        else:
+            print(("  MISSING  " + tname + " (dependent checks will [SKIP]; checked /usr/bin, /bin, /usr/local/bin, ~/.local/bin)"))
+        return xrt_deps_sys_loop(tail(tools))
+
+# Probe and print status lines for PATH/user-dir optional host tools in PATH precedence order.
+# !caps: (!io !fs-ro)
+def xrt_deps_path_loop(tools, aug_path):
+    if (tools is None):
+        return None
+    else:
+        tname = head(tools)
+        hit = xrt_probe_path_tool(tname, aug_path)
+        if stringp(hit):
+            print(("  found    " + tname + ": " + hit))
+        else:
+            print(("  MISSING  " + tname + " (dependent checks will [SKIP])"))
+        return xrt_deps_path_loop(tail(tools), aug_path)
+
+# Check that every required build/<bin> artifact exists and is executable, returning missing names.
+# !caps: (!io !fs-ro)
+def xrt_deps_bins_loop(repo_root, bins, missing_rev):
+    if (bins is None):
+        return reverse(missing_rev)
+    else:
+        b = head(bins)
+        p = sh.path_join(repo_root, ("build/" + b))
+        if (al_truthy(sh.file_p(p)) and al_truthy(sh.exec_p(p))):
+            return xrt_deps_bins_loop(repo_root, tail(bins), missing_rev)
+        else:
+            print(("  MISSING  build/" + b + " (REQUIRED: build it first, see Makefile)"))
+            return xrt_deps_bins_loop(repo_root, tail(bins), cons(b, missing_rev))
+
+# Run the full dependency preflight; fail closed (exit 1) if any required build/ binary is missing.
+# !caps: (!io !fs-ro !exec)
+def xrt_run_deps(repo_root, aug_path):
+    print("--- dependency preflight (kernel-only core; everything below is OPTIONAL) ---")
+    xrt_deps_sys_loop(xrt_sys_tools())
+    xrt_deps_path_loop(xrt_path_tools(), aug_path)
+    missing = xrt_deps_bins_loop(repo_root, xrt_required_bins(), None)
+    print("--- end preflight ---")
+    if (missing is None):
+        return 0
+    else:
+        print_err(("FATAL: required build artifacts missing: " + string_join(missing, " ") + " (not optional tools; nothing was verified)"))
+        return 1
+
+# Construct a fresh immutable runner state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
+def xrt_new_state(capture_p):
+    return [None, None, None, capture_p, None]
+
+# Emit one line either directly to stdout (normal mode) or into the state capture buffer (selftest mode).
+# !caps: !io
+def xrt_emit_line(st, line):
+    if al_truthy(al_at(st, 3)):
+        return [al_at(st, 0), al_at(st, 1), al_at(st, 2), True, cons(line, al_at(st, 4))]
+    else:
+        print(line)
+        return st
+
+# Emit captured multi-line step output directly to stdout or append its lines to the state capture buffer.
+def xrt_emit_output_lines(lines, cap_rev):
+    if (lines is None):
+        return cap_rev
+    else:
+        return xrt_emit_output_lines(tail(lines), cons(head(lines), cap_rev))
+
+# Emit a step's combined output string to stdout or into the selftest capture buffer without extra blank lines.
+# !caps: !io
+def xrt_emit_output(st, text):
+    if al_num_eq(al_len(text), 0):
+        return st
+    elif al_truthy(al_at(st, 3)):
+        return [al_at(st, 0), al_at(st, 1), al_at(st, 2), True, xrt_emit_output_lines(s.split_lines(text), al_at(st, 4))]
+    else:
+        xrt_write_stdout(text)
+        return st
+
+# Return the full newline-joined text captured in a selftest state.
+def xrt_captured_text(st):
+    return string_join(reverse(al_at(st, 4)), "\n")
+
+# Prepend formatted "  (<label>) <skip-line>" entries onto skiplines-rev in submission order.
+def xrt_append_skiplines(label, skips, skiplines_rev):
+    if (skips is None):
+        return skiplines_rev
+    else:
+        return xrt_append_skiplines(label, tail(skips), cons(("  (" + label + ") " + head(skips)), skiplines_rev))
+
+# Test whether path is a symbolic link without following it via sys-lstat (zero forks).
+# !caps: !fs-ro
+def xrt_symlink_p(path):
+    if ((not stringp(path)) or al_num_eq(al_len(path), 0)):
+        return None
+    else:
+        st = sys_lstat(path)
+        return (al_bool((not (st is None))) and al_bool(al_num_eq((nth(2, st) & 61440), 40960)))
+
+# Save step output and exit code sidecar (<path> and <path>.rc) safely, refusing symlinks and catching I/O errors.
+# !caps: (!io !fs !try)
+def xrt_save_log(log_save, text, rc):
+    if (stringp(log_save) and (al_len(log_save) > 0)):
+        rc_path = (log_save + ".rc")
+        if (al_truthy(xrt_symlink_p(log_save)) or al_truthy(xrt_symlink_p(rc_path))):
+            print_err(("WARNING: refusing to write log through symlink: " + log_save))
+            return None
+        else:
+            tr = xa_try((lambda : (write_file(log_save, text), write_file(rc_path, (str(rc) + "\n")), True)[-1]))
+            if al_eq(al_at(tr, 0), sym("ok")):
+                return None
+            else:
+                print_err(("WARNING: failed to save log " + log_save + ": " + str(al_at(tr, 1))))
+                return None
+    else:
+        return None
+
+# Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[FAIL] verdict, updating runner state.
+# !caps: (!io !fs !try)
+def xrt_record_step(st, label, combined, rc, dur_str, log_save):
+    _sv = xrt_save_log(log_save, combined, rc)
+    st1 = xrt_emit_line(st, (">>> " + label))
+    st2 = xrt_emit_output(st1, combined)
+    skips = tk.skip_scan(combined)
+    nsk = al_len(skips)
+    dur_sfx = ((" (" + dur_str + ")") if (stringp(dur_str) and (al_len(dur_str) > 0)) else "")
+    if (not al_num_eq(rc, 0)):
+        st3 = xrt_emit_line(st2, ("[FAIL] " + label + " (rc=" + str(rc) + ")"))
+        return [cons(label, al_at(st3, 0)), al_at(st3, 1), al_at(st3, 2), al_at(st3, 3), al_at(st3, 4)]
+    elif (nsk > 0):
+        tools = tk.skip_tools(skips)
+        tools_disp = (tools if (al_len(tools) > 0) else "see [SKIP] lines")
+        tools_sum = (tools if (al_len(tools) > 0) else "unspecified")
+        verdict = ("[PASS-WITH-SKIPS] " + label + " (" + str(nsk) + " skipped: " + tools_disp + "; skipped checks are NOT verified)" + dur_sfx)
+        step_rec = ("  " + label + ": " + str(nsk) + " skipped (" + tools_sum + ")")
+        st3 = xrt_emit_line(st2, verdict)
+        return [al_at(st3, 0), cons(step_rec, al_at(st3, 1)), xrt_append_skiplines(label, skips, al_at(st3, 2)), al_at(st3, 3), al_at(st3, 4)]
+    else:
+        return xrt_emit_line(st2, ("[PASS] " + label + dur_sfx))
+
+# Emit every string in xs sequentially through xrt-emit-line.
+# !caps: !io
+def xrt_emit_list(st, xs):
+    if (xs is None):
+        return st
+    else:
+        return xrt_emit_list(xrt_emit_line(st, head(xs)), tail(xs))
+
+# Emit failure labels prefixed with two spaces through xrt-emit-line.
+# !caps: !io
+def xrt_emit_fails(st, xs):
+    if (xs is None):
+        return st
+    else:
+        return xrt_emit_fails(xrt_emit_line(st, ("  " + head(xs))), tail(xs))
+
+# Print the honest final runner summary and return (cons rc final-state); skips never yield plain all-passed.
+# !caps: !io
+def xrt_summary(st):
+    fails = reverse(al_at(st, 0))
+    skipped = reverse(al_at(st, 1))
+    skiplines = reverse(al_at(st, 2))
+    nsteps = al_len(skipped)
+    nskips = al_len(skiplines)
+    st1 = xrt_emit_line(st, "=== alien-runner summary ===")
+    st2 = ((lambda sa: (lambda sb: xrt_emit_list(sb, skiplines))(xrt_emit_list(sa, skipped)))(xrt_emit_line(st1, ("SKIPPED: " + str(nskips) + " skipped check(s) in " + str(nsteps) + " step(s) (optional tools missing; NOT verified):"))) if (nsteps > 0) else st1)
+    if (not (fails is None)):
+        st3 = xrt_emit_line(st2, "FAILED steps:")
+        st4 = xrt_emit_fails(st3, fails)
+        return cons(1, st4)
+    elif (nsteps > 0):
+        st3 = xrt_emit_line(st2, ("PASSED-WITH-SKIPS: all executed steps passed, but " + str(nskips) + " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"))
+        return cons(0, st3)
+    else:
+        st3 = xrt_emit_line(st2, "all steps passed (0 checks skipped)")
+        return cons(0, st3)
+
+# Whitelist of intentionally allowed duplicate top-level definitions (currently empty).
+def xrt_dup_defs_allow():
+    return None
+
+# Test whether byte c is ASCII horizontal/vertical whitespace (space, tab, VT, FF, CR).
+def xrt_hws_byte_p(c):
+    return (al_bool(al_num_eq(c, 32)) or (al_bool(al_num_eq(c, 9)) or (al_bool(al_num_eq(c, 11)) or (al_bool(al_num_eq(c, 12)) or al_bool(al_num_eq(c, 13))))))
+
+# Test whether byte c belongs to [a-z0-9-] for matching def-* definition form keywords.
+def xrt_def_dash_byte_p(c):
+    return ((al_bool((c >= 97)) and al_bool((c <= 122))) or ((al_bool((c >= 48)) and al_bool((c <= 57))) or al_bool(al_num_eq(c, 45))))
+
+# Verify every byte in kw[i..n) is in [a-z0-9-].
+def xrt_all_def_dash_p(kw, i, n):
+    if (i >= n):
+        return True
+    elif al_truthy(xrt_def_dash_byte_p(al_at(kw, i))):
+        return xrt_all_def_dash_p(kw, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
+def xrt_def_keyword_p(kw):
+    return (True if al_equal(kw, "def") else (True if al_equal(kw, "defun") else (True if al_equal(kw, "defmacro") else (True if al_equal(kw, "defvar") else (True if al_equal(kw, "defconst") else (True if al_equal(kw, "defstruct") else (True if al_equal(kw, "defn") else ((xrt_all_def_dash_p(kw, 4, al_len(kw)) if al_truthy(s.starts_with(kw, "def-")) else None) if (al_len(kw) >= 4) else None))))))))
+
+# Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
+def xrt_name_delim_p(c):
+    return al_or(xrt_hws_byte_p(c), lambda: (al_bool(al_num_eq(c, 10)) or (al_bool(al_num_eq(c, 40)) or (al_bool(al_num_eq(c, 41)) or (al_bool(al_num_eq(c, 91)) or al_bool(al_num_eq(c, 93)))))))
+
+# Scan forward over non-whitespace bytes to find the end of a column-0 form keyword.
+def xrt_scan_kw_end(ln, i, n):
+    if ((i < n) and (not al_truthy(xrt_hws_byte_p(al_at(ln, i)))) and (not al_num_eq(al_at(ln, i), 40)) and (not al_num_eq(al_at(ln, i), 41)) and (not al_num_eq(al_at(ln, i), 91)) and (not al_num_eq(al_at(ln, i), 93))):
+        return xrt_scan_kw_end(ln, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Scan forward past horizontal whitespace bytes.
+def xrt_skip_hws(ln, i, n):
+    if ((i < n) and al_truthy(xrt_hws_byte_p(al_at(ln, i)))):
+        return xrt_skip_hws(ln, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Scan forward over name token bytes (anything except whitespace, '[', ']', '(', ')').
+def xrt_scan_name_end(ln, i, n):
+    if ((i < n) and (not al_truthy(xrt_name_delim_p(al_at(ln, i))))):
+        return xrt_scan_name_end(ln, al_wrap((i + 1)), n)
+    else:
+        return i
+
+# Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition.
+def xrt_extract_def_name(ln):
+    n = al_len(ln)
+    if ((n < 5) or (not al_num_eq(al_at(ln, 0), 40))):
+        return None
+    else:
+        kw_end = xrt_scan_kw_end(ln, 1, n)
+        kw = al_sub(ln, 1, kw_end)
+        if ((not al_truthy(xrt_def_keyword_p(kw))) or (kw_end >= n) or (not al_truthy(xrt_hws_byte_p(al_at(ln, kw_end))))):
+            return None
+        else:
+            nm_start = xrt_skip_hws(ln, kw_end, n)
+            nm_end = xrt_scan_name_end(ln, nm_start, n)
+            if (nm_end > nm_start):
+                return al_sub(ln, nm_start, nm_end)
+            else:
+                return None
+
+# Collect all column-0 top-level definition names from a list of source lines into acc.
+def xrt_collect_def_names_lines(lines, acc):
+    if (lines is None):
+        return acc
+    else:
+        nm = xrt_extract_def_name(head(lines))
+        return xrt_collect_def_names_lines(tail(lines), (acc if (nm is None) else cons(nm, acc)))
+
+# Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
+# !caps: !fs-ro
+def xrt_collect_def_names_files(root_dir, rel_files, acc):
+    if (rel_files is None):
+        return acc
+    else:
+        full = sh.path_join(root_dir, head(rel_files))
+        src = (read_file(full) if al_truthy(sh.file_p(full)) else "")
+        acc2 = xrt_collect_def_names_lines(s.split_lines(src), acc)
+        return xrt_collect_def_names_files(root_dir, tail(rel_files), acc2)
+
+# Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
+def xrt_find_sorted_dups(xs, prev, prev_dup, allow, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        cur = head(xs)
+        if (stringp(prev) and al_equal(cur, prev)):
+            if (al_truthy(prev_dup) or (not (member(cur, allow) is None))):
+                return xrt_find_sorted_dups(tail(xs), cur, True, allow, acc)
+            else:
+                return xrt_find_sorted_dups(tail(xs), cur, True, allow, cons(cur, acc))
+        else:
+            return xrt_find_sorted_dups(tail(xs), cur, None, allow, acc)
+
+# Compute sorted unique duplicate definition names from an unsorted list of extracted names.
+def xrt_dup_names_only(names):
+    return xrt_find_sorted_dups(s.sort_strings(names), None, None, xrt_dup_defs_allow(), None)
+
+# Check each tools/*.aln file individually for duplicate top-level definitions.
+# !caps: !fs-ro
+def xrt_dup_defs_tools_loop(root_dir, files, out_rev, fail_p):
+    if (files is None):
+        return cons(fail_p, out_rev)
+    else:
+        rel = head(files)
+        names = xrt_collect_def_names_files(root_dir, [rel], None)
+        dups = xrt_dup_names_only(names)
+        if (dups is None):
+            return xrt_dup_defs_tools_loop(root_dir, tail(files), out_rev, fail_p)
+        else:
+            msg = ("duplicate top-level definition in " + rel + ":\n" + string_join(dups, "\n") + "\n")
+            return xrt_dup_defs_tools_loop(root_dir, tail(files), cons(msg, out_rev), True)
+
+# Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
+# !caps: !fs-ro
+def xrt_dup_defs_check(root_dir):
+    tool_files = xrt_list_matching_files(root_dir, "tools", "", ".aln", None)
+    src_files = xrt_list_matching_files(root_dir, "src", "xa_", ".aln", "xa_compiler_all.aln")
+    t_res = xrt_dup_defs_tools_loop(root_dir, tool_files, None, None)
+    fail1 = head(t_res)
+    out1 = tail(t_res)
+    src_names = xrt_collect_def_names_files(root_dir, src_files, None)
+    src_dups = xrt_dup_names_only(src_names)
+    fail2 = (fail1 if al_truthy(fail1) else al_bool((not (src_dups is None))))
+    out2 = (out1 if (src_dups is None) else cons(("duplicate top-level definition across src/xa_*.aln:\n" + string_join(src_dups, "\n") + "\n"), out1))
+    return [(1 if al_truthy(fail2) else 0), bytes_concat(reverse(out2)), ""]
+
+# Scan one line of bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
+def xrt_scan_vm_builtins_line(ln, pos, n, have):
+    hit = string_find(ln, "reg_builtin(vm,", pos)
+    if (hit < 0):
+        return have
+    else:
+        p1 = xrt_skip_hws(ln, al_wrap((hit + 15)), n)
+        if ((p1 < n) and al_num_eq(al_at(ln, p1), 34)):
+            q2 = bytes_find_byte(ln, al_wrap((p1 + 1)), 34)
+            if (q2 < 0):
+                return have
+            elif (q2 > al_wrap((p1 + 1))):
+                nm = al_sub(ln, al_wrap((p1 + 1)), q2)
+                return xrt_scan_vm_builtins_line(ln, al_wrap((q2 + 1)), n, map_put(have, nm, True))
+            else:
+                return xrt_scan_vm_builtins_line(ln, al_wrap((q2 + 1)), n, have)
+        else:
+            return xrt_scan_vm_builtins_line(ln, al_wrap((hit + 15)), n, have)
+
+# Scan bootstrap/stage0_vm.c line-by-line for every `reg_builtin(vm, "<name>"` registration and return a HAMT set.
+def xrt_scan_vm_builtins_lines(lines, have):
+    if (lines is None):
+        return have
+    else:
+        ln = head(lines)
+        return xrt_scan_vm_builtins_lines(tail(lines), xrt_scan_vm_builtins_line(ln, 0, al_len(ln), have))
+
+# Find the byte offset of the first unquoted ';' comment character on a Lisp line, or n if absent.
+def xrt_lisp_comment_cut(ln, i, n, in_str, esc):
+    if (i >= n):
+        return n
+    else:
+        c = al_at(ln, i)
+        if al_truthy(in_str):
+            if al_truthy(esc):
+                return xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, True, None)
+            elif al_num_eq(c, 92):
+                return xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, True, True)
+            elif al_num_eq(c, 34):
+                return xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, None, None)
+            else:
+                return xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, True, None)
+        elif al_num_eq(c, 34):
+            return xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, True, None)
+        elif al_num_eq(c, 59):
+            return i
+        else:
+            return xrt_lisp_comment_cut(ln, al_wrap((i + 1)), n, None, None)
+
+# Extract every double-quoted string literal on a comment-stripped line, deduplicating via seen map.
+def xrt_extract_quoted_loop(ln, pos, n, seen, acc_rev):
+    q1 = bytes_find_byte(ln, pos, 34)
+    if ((q1 < 0) or (al_wrap((q1 + 1)) >= n)):
+        return cons(seen, acc_rev)
+    else:
+        q2 = bytes_find_byte(ln, al_wrap((q1 + 1)), 34)
+        if (q2 < 0):
+            return cons(seen, acc_rev)
+        else:
+            nm = al_sub(ln, al_wrap((q1 + 1)), q2)
+            if ((al_len(nm) > 0) and (not (nm in seen))):
+                return xrt_extract_quoted_loop(ln, al_wrap((q2 + 1)), n, map_put(seen, nm, True), cons(nm, acc_rev))
+            else:
+                return xrt_extract_quoted_loop(ln, al_wrap((q2 + 1)), n, seen, acc_rev)
+
+# Parse xat-stage0-vm-names and xat-stage0-native-only-names from tools/xa_self_test.aln lines.
+def xrt_parse_stage0_lists(lines, sec, seen_v, vmn_rev, seen_n, nat_rev):
+    if (lines is None):
+        return cons(reverse(vmn_rev), reverse(nat_rev))
+    else:
+        ln = head(lines)
+        sec2 = (1 if al_truthy(s.contains(ln, "(def xat-stage0-vm-names")) else (2 if al_truthy(s.contains(ln, "(def xat-stage0-native-only-names")) else (0 if al_truthy(s.contains(ln, "(def xat-stage0-builtins-map")) else sec)))
+        if (al_num_eq(sec2, 1) or al_num_eq(sec2, 2)):
+            n = al_len(ln)
+            cut = xrt_lisp_comment_cut(ln, 0, n, None, None)
+            clean = (al_sub(ln, 0, cut) if (cut < n) else ln)
+            if al_num_eq(sec2, 1):
+                r = xrt_extract_quoted_loop(clean, 0, al_len(clean), seen_v, vmn_rev)
+                return xrt_parse_stage0_lists(tail(lines), sec2, head(r), tail(r), seen_n, nat_rev)
+            else:
+                r = xrt_extract_quoted_loop(clean, 0, al_len(clean), seen_n, nat_rev)
+                return xrt_parse_stage0_lists(tail(lines), sec2, seen_v, vmn_rev, head(r), tail(r))
+        else:
+            return xrt_parse_stage0_lists(tail(lines), sec2, seen_v, vmn_rev, seen_n, nat_rev)
+
+# Partition names into those missing from have (want-present = nil) or unexpectedly present (want-present = t).
+def xrt_filter_have(names, have, want_present, acc):
+    if (names is None):
+        return reverse(acc)
+    else:
+        nm = head(names)
+        in_h = al_bool((nm in have))
+        if al_truthy((in_h if al_truthy(want_present) else al_bool((not al_truthy(in_h))))):
+            return xrt_filter_have(tail(names), have, want_present, cons(nm, acc))
+        else:
+            return xrt_filter_have(tail(names), have, want_present, acc)
+
+# Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs bootstrap/stage0_vm.c builtins.
+# !caps: !fs-ro
+def xrt_stage0_map_check(repo_root):
+    vm_path = sh.path_join(repo_root, "bootstrap/stage0_vm.c")
+    st_path = sh.path_join(repo_root, "tools/xa_self_test.aln")
+    if (not al_truthy(sh.file_p(vm_path))):
+        return [1, "", ("missing " + vm_path + "\n")]
+    elif (not al_truthy(sh.file_p(st_path))):
+        return [1, "", ("missing " + st_path + "\n")]
+    else:
+        vm_src = read_file(vm_path)
+        have = xrt_scan_vm_builtins_lines(s.split_lines(vm_src), {})
+        st_src = read_file(st_path)
+        parsed = xrt_parse_stage0_lists(s.split_lines(st_src), 0, {}, None, {}, None)
+        vmn = head(parsed)
+        nat = tail(parsed)
+        miss = xrt_filter_have(vmn, have, None, None)
+        both = xrt_filter_have(nat, have, True, None)
+        m1 = (None if (miss is None) else [("names in xat-stage0-vm-names missing from stage0_vm.c: " + string_join(miss, " "))])
+        m2 = (m1 if (both is None) else append(m1, [("names in xat-stage0-native-only-names that stage0_vm.c provides (move them): " + string_join(both, " "))]))
+        m3 = (append(m2, ["could not parse the stage0 name lists"]) if ((vmn is None) or (nat is None)) else m2)
+        if (m3 is None):
+            return [0, "", ""]
+        else:
+            return [1, (string_join(m3, "\n") + "\n"), ""]
+
+# Resolve an executable command token (slash path or strict PATH-order lookup along search-path).
+# !caps: !fs-ro
+def xrt_resolve_bin_in_path(bin, search_path):
+    if ((not stringp(bin)) or al_num_eq(al_len(bin), 0)):
+        return None
+    elif al_truthy(s.contains(bin, "/")):
+        if (al_truthy(sh.file_p(bin)) and al_truthy(sh.exec_p(bin))):
+            return bin
+        else:
+            return None
+    else:
+        return xrt_which_in_path(bin, search_path)
+
+# Compile bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
+# !caps: (!fs !exec)
+def xrt_stage0_vm_selftest(repo_root, cc_cmd, aug_path):
+    parts0 = s.split_ws((cc_cmd if stringp(cc_cmd) else ""))
+    parts = (["cc"] if (parts0 is None) else parts0)
+    cc_bin = head(parts)
+    resolved = xrt_resolve_bin_in_path(cc_bin, aug_path)
+    if (resolved is None):
+        return [0, ("[SKIP] stage0_vm --self-test: " + cc_bin + " not found\n"), ""]
+    else:
+        s0d = sh.mktemp_dir("alien-s0vm")
+        if (s0d is None):
+            return [1, "", "stage0_vm_selftest: failed to create temp dir\n"]
+        else:
+            out_bin = sh.path_join(s0d, "stage0_vm")
+            src_c = sh.path_join(repo_root, "bootstrap/stage0_vm.c")
+            envp = [cons("PATH", aug_path)]
+            compile_argv = append(cons(resolved, tail(parts)), ["-O2", "-std=c11", "-Wall", "-Wextra", "-o", out_bin, src_c, "-lm"])
+            cr = sh.exec_env(envp, compile_argv, "")
+            if (not al_num_eq(al_at(cr, 0), 0)):
+                sh.rm_rf(s0d)
+                return cr
+            else:
+                rr = sh.exec_env(envp, [out_bin, "--self-test"], "")
+                sh.rm_rf(s0d)
+                return [al_at(rr, 0), xrt_combine_output(xrt_combine_output(al_at(cr, 1), al_at(cr, 2)), al_at(rr, 1)), al_at(rr, 2)]
+
+# Canonical ordered list of the 22 compiler modules matching Makefile COMPILER_MODULES.
+def xrt_compiler_modules():
+    return ["src/xa_ir_asm.aln", "src/xa_rt_gc_io.aln", "src/xa_rt_num.aln", "src/xa_rt_prims.aln", "src/xa_rt_actors.aln", "src/xa_stdlib.aln", "src/xa_stdlib_embed.aln", "src/xa_air.aln", "src/xa_air_lower.aln", "src/xa_air_rt.aln", "src/xa_air_rt_w1_num.aln", "src/xa_air_rt_w1_data.aln", "src/xa_air_rt_w1_sys.aln", "src/xa_air_rt_w2_sb.aln", "src/xa_air_rt_w2_par.aln", "src/xa_air_opt.aln", "src/xa_air_ra.aln", "src/xa_be_x64.aln", "src/xa_be_a64.aln", "src/xa_comp_analysis.aln", "src/xa_comp_expr.aln", "src/xa_comp_mod.aln"]
+
+# Populate stub compiler module files under temp-dir/src for assemble atomicity verification.
+# !caps: !fs
+def xrt_write_stub_modules(dir, mods):
+    if (mods is None):
+        return None
+    else:
+        m = head(mods)
+        write_file(sh.path_join(dir, m), (";; " + m + "\n"))
+        return xrt_write_stub_modules(dir, tail(mods))
+
+# Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary).
+# !caps: !fs-ro
+def xrt_files_eq_raw(p1, p2):
+    return ((al_equal(read_file(p1), read_file(p2)) if al_truthy(sh.file_p(p2)) else None) if al_truthy(sh.file_p(p1)) else None)
+
+# Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks.
+# !caps: (!fs !exec)
+def xrt_assemble_make_checks(repo_root, d, out, expected, last, make_parts, make_resolved, to_resolved, aug_path):
+    envp = [cons("PATH", aug_path), cons("MAKEFLAGS", None), cons("MFLAGS", None), cons("MAKELEVEL", None)]
+    mk_argv = append(cons(make_resolved, tail(make_parts)), ["--no-print-directory", "-s", "-C", d, "assemble"])
+    cp_ok = sh.cp_file(sh.path_join(repo_root, "Makefile"), sh.path_join(d, "Makefile"))
+    if (not al_truthy(cp_ok)):
+        return [1, "", "assemble-atomicity: failed to copy Makefile\n"]
+    else:
+        r1 = sh.exec_env(envp, mk_argv, "")
+        if (not al_num_eq(al_at(r1, 0), 0)):
+            return r1
+        elif (not al_truthy(xrt_files_eq_raw(out, expected))):
+            return [1, "", "assemble-atomicity: make assemble output mismatch\n"]
+        else:
+            write_file(out, "stale\n")
+            r2 = sh.exec_env(envp, mk_argv, "")
+            if (not al_num_eq(al_at(r2, 0), 0)):
+                return r2
+            elif (not al_truthy(xrt_files_eq_raw(out, expected))):
+                return [1, "", "assemble-atomicity: make assemble failed to rebuild stale output\n"]
+            else:
+                last_bak = sh.path_join(d, "last-module")
+                if (not (al_truthy(sys_rename(last, last_bak)) and al_truthy(sys_mkdir(last)))):
+                    return [1, "", "assemble-atomicity: failed to replace last module with directory\n"]
+                else:
+                    r3 = sh.exec_env(envp, mk_argv, "")
+                    if al_num_eq(al_at(r3, 0), 0):
+                        return [1, "", "make assemble unexpectedly succeeded on directory module\n"]
+                    elif (not al_truthy(xrt_files_eq_raw(out, expected))):
+                        return [1, "", "assemble-atomicity: make assemble clobbered output on error\n"]
+                    else:
+                        sh.rm_rf(last)
+                        sig_sh = ("set -eu; d=\"$1\"; last=\"$2\"; out=\"$3\"; exp=\"$4\"; to_bin=\"$5\"; shift 5; " + "writer=\"\"; cleanup_sig() { [ -z \"$writer\" ] || { kill -TERM \"$writer\" 2>/dev/null || true; wait \"$writer\" 2>/dev/null || true; }; rm -f -- \"$last\"; }; " + "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; " + "mkfifo \"$last\"; " + "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; " + "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; " + "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; " + "sleep 0.05 2>/dev/null || sleep 1; done; " + "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; " + "rm -f -- \"$last\"; cmp \"$out\" \"$exp\"")
+                        sig_argv = append(["/bin/sh", "-c", sig_sh, "_", d, last, out, expected, to_resolved], mk_argv)
+                        r4 = sh.exec_env(envp, sig_argv, "")
+                        sys_rename(last_bak, last)
+                        return r4
+
+# Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
+# !caps: (!fs !exec)
+def xrt_assemble_atomicity_check(repo_root, make_cmd, aug_path):
+    d = sh.mktemp_dir("alien-asm")
+    if (d is None):
+        return [1, "", "assemble-atomicity: failed to create temp dir\n"]
+    else:
+        src_dir = sh.path_join(d, "src")
+        alien_bin = sh.path_join(repo_root, "build/alien")
+        out = sh.path_join(d, "src/xa_compiler_all.aln")
+        expected = sh.path_join(d, "expected")
+        last = sh.path_join(d, "src/xa_comp_mod.aln")
+        last_bak = sh.path_join(d, "last-module")
+        old_link = sh.path_join(d, "old")
+        if (not al_truthy(sys_mkdir(src_dir))):
+            sh.rm_rf(d)
+            return [1, "", "assemble-atomicity: failed to create src dir\n"]
+        else:
+            xrt_write_stub_modules(d, xrt_compiler_modules())
+            r0 = sh.exec_cmd([alien_bin, "--assemble", src_dir], "")
+            if (not al_num_eq(al_at(r0, 0), 0)):
+                sh.rm_rf(d)
+                return r0
+            elif (not al_truthy(sh.file_p(out))):
+                sh.rm_rf(d)
+                return [1, "", "assemble-atomicity: build/alien --assemble produced no output\n"]
+            else:
+                write_file(expected, read_file(out))
+                if (not (al_truthy(sys_rename(last, last_bak)) and al_truthy(sys_mkdir(last)))):
+                    sh.rm_rf(d)
+                    return [1, "", "assemble-atomicity: failed to stage directory module\n"]
+                else:
+                    r1 = sh.exec_cmd([alien_bin, "--assemble", src_dir], "")
+                    if al_num_eq(al_at(r1, 0), 0):
+                        sh.rm_rf(d)
+                        return [1, "", "build/alien --assemble unexpectedly succeeded on directory module\n"]
+                    elif (not al_truthy(xrt_files_eq_raw(out, expected))):
+                        sh.rm_rf(d)
+                        return [1, "", "assemble-atomicity: build/alien --assemble clobbered output on error\n"]
+                    else:
+                        sh.rm_rf(last)
+                        if (not al_truthy(sys_rename(last_bak, last))):
+                            sh.rm_rf(d)
+                            return [1, "", "assemble-atomicity: failed to restore last module\n"]
+                        else:
+                            write_file(out, "previous\n")
+                            hl_ok = sh.hardlink(out, old_link)
+                            r2 = (sh.exec_cmd([alien_bin, "--assemble", src_dir], "") if al_truthy(hl_ok) else [1, "", "assemble-atomicity: hardlink failed\n"])
+                            if (not al_num_eq(al_at(r2, 0), 0)):
+                                sh.rm_rf(d)
+                                return r2
+                            elif ((not al_truthy(sh.file_p(old_link))) or (not al_equal(read_file(old_link), "previous\n"))):
+                                sh.rm_rf(d)
+                                return [1, "", "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n"]
+                            elif (not al_truthy(xrt_files_eq_raw(out, expected))):
+                                sh.rm_rf(d)
+                                return [1, "", "assemble-atomicity: hardlink replacement output mismatch\n"]
+                            else:
+                                mp0 = s.split_ws((make_cmd if stringp(make_cmd) else ""))
+                                mp = (["make"] if (mp0 is None) else mp0)
+                                mbin = head(mp)
+                                mres = xrt_resolve_bin_in_path(mbin, aug_path)
+                                tres = xrt_which_in_path("timeout", aug_path)
+                                if (stringp(mres) and stringp(tres)):
+                                    rm = xrt_assemble_make_checks(repo_root, d, out, expected, last, mp, mres, tres, aug_path)
+                                    sh.rm_rf(d)
+                                    return rm
+                                else:
+                                    sk = ((("[SKIP] assemble-atomicity (make assemble checks): " + mbin + " not found\n") if (mres is None) else "") + ("[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" if (tres is None) else ""))
+                                    sh.rm_rf(d)
+                                    return [0, sk, ""]
+
+# Build argv invoking a ported executable Alien script through build/alien-run.
+def xrt_aln_script(repo_root, aln_rel, extra_args):
+    return cons(sh.path_join(repo_root, "build/alien-run"), cons(aln_rel, extra_args))
+
+# Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
+def xrt_sh_script(sh_rel, extra_args):
+    return cons("/bin/sh", cons(sh_rel, extra_args))
+
+# Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
+# !caps: !exec
+def xrt_exec_in_repo(repo_root, need_cd, env_pairs, argv):
+    if al_truthy(need_cd):
+        return sh.exec_in_dir(repo_root, env_pairs, argv, "")
+    else:
+        return sh.exec_env(env_pairs, argv, "")
+
+# Run bench/verify/run_verify.aln --summary-selftest directly via build/alien-run (zero bash dependency).
+# !caps: (!fs-ro !exec)
+def xrt_verify_summary_selftest(repo_root, need_cd, script_path):
+    aln_abs = sh.path_join(repo_root, "bench/verify/run_verify.aln")
+    envp = [cons("PATH", script_path)]
+    if (not al_truthy(sh.file_p(aln_abs))):
+        return [1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]
+    else:
+        return xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", ["--summary-selftest"]))
+
+# Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
+# !caps: (!fs-ro !exec)
+def xrt_run_verify_cmd(repo_root, need_cd, script_path, extra_args):
+    aln_abs = sh.path_join(repo_root, "bench/verify/run_verify.aln")
+    envp = [cons("PATH", script_path)]
+    if (not al_truthy(sh.file_p(aln_abs))):
+        return [1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]
+    else:
+        return xrt_exec_in_repo(repo_root, need_cd, envp, xrt_aln_script(repo_root, "bench/verify/run_verify.aln", extra_args))
+
+# Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing).
+# !caps: (!fs-ro !exec)
+def xrt_tcp_check(repo_root, need_cd, script_path, kind, be):
+    is_wire = al_equal(kind, "wire")
+    label_base = ("tcp-wire-and-mailbox-cap" if al_truthy(is_wire) else "tcp-handshake-negative-auth")
+    sh_rel = ("tests/act_tcp_check.sh" if al_truthy(is_wire) else "tests/act_auth_check.sh")
+    pfx = ("acttcp" if al_truthy(is_wire) else "actauth")
+    if ((not al_equal(be, "aarch64")) and (xrt_which_in_path("python3", script_path) is None)):
+        return [0, ("[SKIP] " + label_base + " (" + be + "): python3 not found\n"), ""]
+    else:
+        td = sh.mktemp_dir(pfx)
+        if (td is None):
+            return [1, "", (label_base + ": failed to create temp dir\n")]
+        else:
+            res = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("BACKEND", be)], xrt_sh_script(sh_rel, [td]))
+            sh.rm_rf(td)
+            return res
+
+# Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
+# !caps: (!fs-ro !exec)
+def xrt_temp_cmd(repo_root, need_cd, pfx, argv_prefix, env_pairs):
+    td = sh.mktemp_dir(pfx)
+    if (td is None):
+        return [1, "", (pfx + ": failed to create temp dir\n")]
+    else:
+        res = xrt_exec_in_repo(repo_root, need_cd, env_pairs, append(argv_prefix, [td]))
+        sh.rm_rf(td)
+        return res
+
+# Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
+# !caps: (!fs-ro !exec)
+def xrt_ex_remote_jit(repo_root, need_cd, script_path):
+    env0 = [cons("PATH", script_path)]
+    r1 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit"])
+    if (not al_num_eq(al_at(r1, 0), 0)):
+        return r1
+    else:
+        ck = sh.rand_hex(24)
+        r2 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)], ["build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"])
+        return [al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), xrt_combine_output(al_at(r1, 2), al_at(r2, 2))]
+
+# Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
+# !caps: (!fs-ro !exec)
+def xrt_ex_remote_jit_m4b(repo_root, need_cd, script_path):
+    want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
+    env0 = [cons("PATH", script_path)]
+    r1 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--backend", "air-m4b", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit_m4b"])
+    if (not al_num_eq(al_at(r1, 0), 0)):
+        return r1
+    else:
+        r2 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))], ["build/ex_remote_jit_m4b", "--call", "demo", "--args", "(\"build/alien-compiler\")"])
+        out2 = s.rstrip_nl(al_at(r2, 1))
+        base_out = xrt_combine_output(al_at(r1, 1), (out2 + "\n"))
+        base_err = xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+        if (not al_num_eq(al_at(r2, 0), 0)):
+            return [al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), base_err]
+        elif (not al_equal(out2, want)):
+            return [1, (base_out + "FAIL: remote_jit_tcp air-m4b unexpected output: " + out2 + "\n"), base_err]
+        else:
+            cm_path = sh.path_join(repo_root, "src/xa_comp_mod.aln")
+            has_jit = (s.contains(read_file(cm_path), "(def xa-compile-air-x64-to-jit ") if al_truthy(sh.file_p(cm_path)) else None)
+            if (not al_truthy(has_jit)):
+                return [0, (base_out + "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n"), base_err]
+            else:
+                rjd = sh.mktemp_dir("rjitm4b")
+                if (rjd is None):
+                    return [1, base_out, xrt_combine_output(base_err, "remote_jit_tcp air-m4b: failed to create temp dir\n")]
+                else:
+                    m4b_comp = sh.path_join(rjd, "air_comp_m4b")
+                    r3 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--backend", "air-m4b", "--file", "src/xa_compiler_all.aln", "--out-elf", m4b_comp])
+                    if (not al_num_eq(al_at(r3, 0), 0)):
+                        sh.rm_rf(rjd)
+                        return [al_at(r3, 0), xrt_combine_output(base_out, al_at(r3, 1)), xrt_combine_output(base_err, al_at(r3, 2))]
+                    else:
+                        r4 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))], ["build/ex_remote_jit_m4b", "--call", "demo", "--args", ("(\"" + m4b_comp + "\")")])
+                        out4 = s.rstrip_nl(al_at(r4, 1))
+                        err4 = xrt_combine_output(xrt_combine_output(base_err, al_at(r3, 2)), al_at(r4, 2))
+                        sh.rm_rf(rjd)
+                        if (not al_num_eq(al_at(r4, 0), 0)):
+                            return [al_at(r4, 0), xrt_combine_output(base_out, al_at(r4, 1)), err4]
+                        elif (not al_equal(out4, want)):
+                            return [1, (base_out + "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: " + out4 + "\n"), err4]
+                        else:
+                            return [0, base_out, err4]
+
+# Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+# !caps: (!fs-ro !exec)
+def xrt_ex_tcp_actors(repo_root, need_cd, script_path):
+    env0 = [cons("PATH", script_path)]
+    r1 = xrt_exec_in_repo(repo_root, need_cd, env0, ["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", "build/ex_tcp_actors"])
+    if (not al_num_eq(al_at(r1, 0), 0)):
+        return r1
+    else:
+        r2 = xrt_exec_in_repo(repo_root, need_cd, [cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))], ["build/ex_tcp_actors", "--call", "demo"])
+        return [al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), xrt_combine_output(al_at(r1, 2), al_at(r2, 2))]
+
+# Construct a tagged job spec vector #(kind label log-save payload).
+def xrt_mk_job(kind, label, log_save, payload):
+    return [kind, label, log_save, payload]
+
+# Construct a plain external command job spec #(cmd label log-save #(argv env-pairs cwd timeout-secs)).
+def xrt_cmd_job(label, log_save, argv, env_pairs, cwd, timeout_secs):
+    return xrt_mk_job(sym("cmd"), label, log_save, [argv, env_pairs, cwd, timeout_secs])
+
+# Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
+# !caps: (!io !fs !exec)
+def xrt_exec_job(job):
+    kind = al_at(job, 0)
+    pay = al_at(job, 3)
+    t0 = sys_time_ns()
+    res = ((lambda argv, envp, dir, tsecs: (sh.exec_env(envp, argv, "") if ((dir is None) and (tsecs is None)) else (sh.exec_timeout(tsecs, envp, argv, "") if (dir is None) else (sh.exec_in_dir(dir, envp, argv, "") if (tsecs is None) else (lambda sh_argv: sh.exec_timeout(tsecs, envp, sh_argv, ""))(cons("/bin/sh", cons("-c", cons("CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"", cons("_", cons(dir, argv))))))))))(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("cmd")) else (xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("temp-cmd")) else (xrt_dup_defs_check(pay) if al_eq(kind, sym("dup-defs")) else (xrt_stage0_map_check(pay) if al_eq(kind, sym("stage0-map")) else (xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("stage0-vm")) else (xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("assemble-atomicity")) else (xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("verify-selftest")) else (xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) if al_eq(kind, sym("verify-cmd")) else (xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) if al_eq(kind, sym("tcp-check")) else (xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("ex-remote-jit")) else (xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("ex-remote-jit-m4b")) else (xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) if al_eq(kind, sym("ex-tcp-actors")) else [1, "", ("alien-runner: unknown job kind: " + str(kind))]))))))))))))
+    t1 = sys_time_ns()
+    ms = (al_div((t1 - t0), 1000000) if (t1 > t0) else 0)
+    return [al_at(res, 0), al_at(res, 1), al_at(res, 2), ms]
+
+# Execute one job spec guarded by a single-depth xa-try boundary, returning #(rc out err elapsed-ms).
+# !caps: (!io !fs !exec !try)
+def xrt_exec_job_safe(job):
+    t0 = sys_time_ns()
+    tr = xa_try((lambda : xrt_exec_job(job)))
+    if al_eq(al_at(tr, 0), sym("ok")):
+        return al_at(tr, 1)
+    else:
+        t1 = sys_time_ns()
+        ms = (al_div((t1 - t0), 1000000) if (t1 > t0) else 0)
+        return [1, "", ("alien-runner: unhandled step error: " + str(al_at(tr, 1)) + "\n"), ms]
+
+# Run one job serially and record its output and verdict in runner state (no duration suffix on serial runs).
+# !caps: (!io !fs !exec !try)
+def xrt_run_serial_step(st, job):
+    res = xrt_exec_job_safe(job)
+    comb = xrt_combine_output(al_at(res, 1), al_at(res, 2))
+    return xrt_record_step(st, al_at(job, 1), comb, al_at(res, 0), "", al_at(job, 2))
+
+# Run a list of jobs serially in order, threading runner state.
+# !caps: (!io !fs !exec !try)
+def xrt_run_serial_list(st, jobs):
+    if (jobs is None):
+        return st
+    else:
+        return xrt_run_serial_list(xrt_run_serial_step(st, head(jobs)), tail(jobs))
+
+# Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+def xrt_all_cmd_jobs_p(jobs):
+    if (jobs is None):
+        return True
+    elif al_eq(al_at(head(jobs), 0), sym("cmd")):
+        return xrt_all_cmd_jobs_p(tail(jobs))
+    else:
+        return None
+
+# Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+def xrt_jobs_to_sh_specs(jobs, acc):
+    if (jobs is None):
+        return reverse(acc)
+    else:
+        j = head(jobs)
+        pay = al_at(j, 3)
+        return xrt_jobs_to_sh_specs(tail(jobs), cons([al_at(j, 1), al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)], acc))
+
+# Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
+# !caps: (!io !fs !try)
+def xrt_record_sh_results(st, jobs, results):
+    if ((jobs is None) or (results is None)):
+        return st
+    else:
+        j = head(jobs)
+        r = head(results)
+        comb = xrt_combine_output(al_at(r, 2), al_at(r, 3))
+        sec_str = (str(al_div(al_at(r, 4), 1000)) + "s")
+        st2 = xrt_record_step(st, al_at(j, 1), comb, al_at(r, 1), sec_str, al_at(j, 2))
+        return xrt_record_sh_results(st2, tail(jobs), tail(results))
+
+# OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_wave_worker_loop(parent):
+    msg = recv()
+    if (msg is None):
+        return None
+    else:
+        idx = al_at(msg, 0)
+        job = al_at(msg, 1)
+        res = xrt_exec_job_safe(job)
+        send(parent, [sym("xrt-done"), self(), idx, res])
+        return xrt_wave_worker_loop(parent)
+
+# Tag each job with its 0-based submission index, returning (cons total indexed-items).
+def xrt_index_jobs(jobs, idx, acc):
+    if (jobs is None):
+        return cons(idx, reverse(acc))
+    else:
+        return xrt_index_jobs(tail(jobs), al_wrap((idx + 1)), cons([idx, head(jobs)], acc))
+
+# Spawn and monitor nw bounded OS-thread worker actors reporting back to parent.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_spawn_workers(parent, nw, acc):
+    if (nw <= 0):
+        return acc
+    else:
+        pid = spawn(xrt_wave_worker_loop, [parent])
+        monitor(pid)
+        return xrt_spawn_workers(parent, al_wrap((nw - 1)), cons(pid, acc))
+
+# Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained.
+def xrt_init_live(pids, acc):
+    if (pids is None):
+        return acc
+    else:
+        return xrt_init_live(tail(pids), map_put(acc, head(pids), True))
+
+# Dispatch one initial job to each worker actor and return #(rem-jobs pending active-map).
+# !caps: !actors
+def xrt_dispatch_init(pids, items, pending, active):
+    if ((pids is None) or (items is None)):
+        return [items, pending, active]
+    else:
+        wpid = head(pids)
+        item = head(items)
+        send(wpid, item)
+        return xrt_dispatch_init(tail(pids), tail(items), al_wrap((pending + 1)), map_put(active, wpid, item))
+
+# Synthesize failure results for queued items if every monitored worker crashes unexpectedly.
+def xrt_fail_remaining(rem_items, reason, results):
+    if (rem_items is None):
+        return results
+    else:
+        item = head(rem_items)
+        idx = al_at(item, 0)
+        err_res = [1, "", ("[FAIL] wave job wrapper died without reporting a result: " + str(reason) + "\n"), 0]
+        return xrt_fail_remaining(tail(rem_items), reason, map_put(results, idx, err_res))
+
+# Coordinator loop collecting OS-thread worker results and monitor DOWN notices while feeding queued jobs.
+# !caps: !actors
+def xrt_wave_coord_loop(rem_items, pending, results, active, live):
+    if (pending <= 0):
+        return cons(results, live)
+    else:
+        ev = (lambda __xar_m: ((lambda wpid, idx, res: [sym("done"), wpid, idx, res])(__xar_m[1], __xar_m[2], __xar_m[3]) if ((isinstance(__xar_m, list) and len(__xar_m) == 4 and al_equal(__xar_m[0], sym("xrt-done")) and True and True and True) and (lambda wpid, idx, res: (wpid in live))(__xar_m[1], __xar_m[2], __xar_m[3])) else ((lambda wpid, reason: [sym("down"), wpid, reason])(head(tail(__xar_m)), head(tail(tail(__xar_m)))) if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda wpid, reason: (wpid in live))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) else None)))(recv())
+        if al_eq(al_at(ev, 0), sym("done")):
+            wpid = al_at(ev, 1)
+            idx = al_at(ev, 2)
+            res = al_at(ev, 3)
+            results1 = map_put(results, idx, res)
+            active1 = (map_del(active, wpid) if (wpid in active) else active)
+            if (rem_items is None):
+                send(wpid, None)
+                return xrt_wave_coord_loop(None, al_wrap((pending - 1)), results1, active1, live)
+            else:
+                nxt = head(rem_items)
+                send(wpid, nxt)
+                return xrt_wave_coord_loop(tail(rem_items), pending, results1, map_put(active1, wpid, nxt), live)
+        else:
+            wpid = al_at(ev, 1)
+            reason = al_at(ev, 2)
+            live1 = map_del(live, wpid)
+            if (not (wpid in active)):
+                return xrt_wave_coord_loop(rem_items, pending, results, active, live1)
+            else:
+                item = active.get(wpid)
+                idx = al_at(item, 0)
+                err_res = [1, "", ("[FAIL] wave job wrapper died without reporting a result: " + str(reason) + "\n"), 0]
+                results1 = map_put(results, idx, err_res)
+                active1 = map_del(active, wpid)
+                pending1 = al_wrap((pending - 1))
+                if ((pending1 <= 0) and pairp(rem_items)):
+                    return cons(xrt_fail_remaining(rem_items, reason, results1), live1)
+                else:
+                    return xrt_wave_coord_loop(rem_items, pending1, results1, active1, live1)
+
+# Drain remaining worker monitor DOWN notices so none leak into subsequent wave calls.
+# !caps: !actors
+def xrt_drain_downs(live):
+    if (al_len(live) <= 0):
+        return None
+    else:
+        wpid = (lambda __xar_m: ((lambda p: p)(head(tail(__xar_m))) if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: (p in live))(head(tail(__xar_m)))) else None))(recv())
+        return xrt_drain_downs(map_del(live, wpid))
+
+# Replay indexed actor-pool results 0..total-1 in deterministic submission order into runner state.
+# !caps: (!io !fs !try)
+def xrt_record_actor_results(st, jobs, idx, results):
+    if (jobs is None):
+        return st
+    else:
+        j = head(jobs)
+        raw = (results.get(idx) if (idx in results) else None)
+        r = (raw if (vecp(raw) and (al_len(raw) >= 4)) else [1, "", "[FAIL] wave job produced no result\n", 0])
+        comb = xrt_combine_output(al_at(r, 1), al_at(r, 2))
+        sec_str = (str(al_div(al_at(r, 3), 1000)) + "s")
+        st2 = xrt_record_step(st, al_at(j, 1), comb, al_at(r, 0), sec_str, al_at(j, 2))
+        return xrt_record_actor_results(st2, tail(jobs), al_wrap((idx + 1)), results)
+
+# Clamp a wave worker count to 1..64 so high -j values are not artificially capped to 16 on Wave 1.
+def xrt_clamp_wave_jobs(n):
+    if (not numberp(n)):
+        return 1
+    elif (n < 1):
+        return 1
+    elif (n > 64):
+        return 64
+    else:
+        return n
+
+# Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_run_wave_actors(st, max_jobs, jobs):
+    if (jobs is None):
+        return st
+    else:
+        mj = xrt_clamp_wave_jobs(max_jobs)
+        indexed = xrt_index_jobs(jobs, 0, None)
+        total = head(indexed)
+        items = tail(indexed)
+        nw = (mj if (mj < total) else total)
+        pids = xrt_spawn_workers(self(), nw, None)
+        live0 = xrt_init_live(pids, {})
+        init = xrt_dispatch_init(pids, items, 0, {})
+        done = xrt_wave_coord_loop(al_at(init, 0), al_at(init, 1), {}, al_at(init, 2), live0)
+        _drain = xrt_drain_downs(tail(done))
+        return xrt_record_actor_results(st, jobs, 0, head(done))
+
+# Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+# !caps: (!io !fs !exec !actors !try)
+def xrt_run_wave(st, max_jobs, jobs):
+    if (jobs is None):
+        return st
+    elif al_truthy(xrt_all_cmd_jobs_p(jobs)):
+        mj = xrt_cap16((max_jobs if numberp(max_jobs) else 1))
+        specs = xrt_jobs_to_sh_specs(jobs, None)
+        results = sh.run_parallel(mj, specs)
+        return xrt_record_sh_results(st, jobs, results)
+    else:
+        return xrt_run_wave_actors(st, max_jobs, jobs)
+
+# Collect all source files checked by alien-fmt --check (excluding generated src/xa_compiler_all.aln and unrelated unformatted exp modules).
+# !caps: !fs-ro
+def xrt_fmt_check_files(repo_root):
+    src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln")
+    tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None)
+    lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None)
+    exp_fs = ["lib/exp/str.aln", "lib/exp/sjson.aln", "lib/exp/cli.aln", "lib/exp/sh.aln", "lib/exp/bench.aln", "lib/exp/testkit.aln", "lib/exp/json.aln", "lib/exp/jsonl.aln", "lib/exp/sse.aln", "lib/exp/jsonrpc.aln"]
+    ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
+    bench_fs = ["bench/mini_alien.aln", "bench/workload_eval.aln", "bench/f64_bench_run.aln", "bench/hmac_bench_run.aln", "bench/air_perf_gate.aln", "bench/run_bench.aln", "bench/verify/verif_targets.aln", "bench/verify/opt_law_obligations.aln", "bench/verify/audit_verif.aln", "bench/verify/run_verify.aln"]
+    script_fs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"]
+    test_fs = ["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln"]
+    return append(src_fs, append(tool_fs, append(lib_fs, append(exp_fs, append(ex_fs, append(bench_fs, append(script_fs, test_fs)))))))
+
+# Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
+# !caps: !fs-ro
+def xrt_wave1_jobs(cfg, irv_log):
+    repo = cfg.get("repo")
+    need_cd = cfg.get("need-cd")
+    wd = (repo if al_truthy(need_cd) else None)
+    self_exe = cfg.get("self-exe")
+    aug_path = cfg.get("aug-path")
+    script_path = cfg.get("script-path")
+    env_s = [cons("PATH", script_path)]
+    env_m5b = [cons("PATH", script_path), cons("FULL_A64_COMPILER", cfg.get("full-a64"))]
+    fmt_files = xrt_fmt_check_files(repo)
+    return [xrt_cmd_job("alien-runner summary-selftest", "", [self_exe, "summary-selftest"], [cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None), xrt_mk_job(sym("verify-selftest"), "run_verify --summary-selftest", "", [repo, need_cd, script_path]), xrt_mk_job(sym("dup-defs"), "no-duplicate-toplevel-defs", "", repo), xrt_cmd_job("cli-flag-handling", "", xrt_aln_script(repo, "tests/t2_cli_flags.aln", None), env_s, wd, None), xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap", "", [repo, need_cd, script_path, "wire", "elf"]), xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (air-m4b)", "", [repo, need_cd, script_path, "wire", "air-m4b"]), xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (aarch64)", "", [repo, need_cd, script_path, "wire", "aarch64"]), xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth", "", [repo, need_cd, script_path, "auth", "elf"]), xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (air-m4b)", "", [repo, need_cd, script_path, "auth", "air-m4b"]), xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (aarch64)", "", [repo, need_cd, script_path, "auth", "aarch64"]), xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation", "", [repo, need_cd, "actoom", xrt_aln_script(repo, "tests/act2_oom_check.aln", None), [cons("PATH", script_path), cons("BACKEND", "elf")]]), xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (air-m4b)", "", [repo, need_cd, "actoom", xrt_aln_script(repo, "tests/act2_oom_check.aln", None), [cons("PATH", script_path), cons("BACKEND", "air-m4b")]]), xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (aarch64)", "", [repo, need_cd, "actoom", xrt_aln_script(repo, "tests/act2_oom_check.aln", None), [cons("PATH", script_path), cons("BACKEND", "aarch64")]]), xrt_mk_job(sym("temp-cmd"), "tls-layout-sandbox", "", [repo, need_cd, "tlschk", xrt_aln_script(repo, "tests/rt3_tls_check.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", [repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]), xrt_cmd_job("alien-s-num-selftest", "", xrt_aln_script(repo, "tests/run_alien_s_num_selftest.aln", ["--use-compiler", "build/alien-compiler"]), env_s, wd, None), xrt_mk_job(sym("temp-cmd"), "air-selftest", "", [repo, need_cd, "air-st", xrt_aln_script(repo, "tests/run_air_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", [repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m2-selftest", "", [repo, need_cd, "air-m2", xrt_aln_script(repo, "tests/run_air_m2_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m3-selftest", "", [repo, need_cd, "air-m3", xrt_aln_script(repo, "tests/run_air_m3_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m4a-selftest", "", [repo, need_cd, "air-m4a", xrt_aln_script(repo, "tests/run_air_m4a_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m4b-selftest", "", [repo, need_cd, "air-m4b", xrt_aln_script(repo, "tests/run_air_m4b_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m5a-selftest", "", [repo, need_cd, "air-m5a", xrt_aln_script(repo, "tests/run_air_m5a_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m5b-selftest", "", [repo, need_cd, "air-m5b", xrt_aln_script(repo, "tests/run_air_m5b_selftest.aln", None), env_m5b]), xrt_cmd_job("exp-pkg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", None), env_s, wd, None), xrt_cmd_job("exp-fs-safe-test", "", xrt_aln_script(repo, "tests/run_exp_fs_safe_test.aln", None), env_s, wd, None), xrt_cmd_job("exp-script-pure-test", "", ["build/alien", "--lib-dir", "lib", "--caps", "none", "--file", "tests/exp_script_pure_test.aln", "--run", "main"], env_s, wd, None), xrt_cmd_job("exp-script-os-test", "", ["build/alien", "--lib-dir", "lib", "--file", "tests/exp_script_os_test.aln", "--run", "main"], env_s, wd, None), xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-s-lowered-native-vs-vm", "", xrt_sh_script("tests/alien_s_gen_lowered.sh", ["--check"]), env_s, wd, None), xrt_cmd_job("alien-s-gen-fresh-after-one-run", "", xrt_aln_script(repo, "tests/alien_s_gen_fresh.aln", None), env_s, wd, None), xrt_mk_job(sym("temp-cmd"), "node-auth-negative", "", [repo, need_cd, "nodeauth", xrt_sh_script("tests/node_auth_check.sh", None), [cons("PATH", script_path), cons("BACKEND", "elf")]]), xrt_mk_job(sym("temp-cmd"), "node-auth-negative (air-m4b)", "", [repo, need_cd, "nodeauth", xrt_sh_script("tests/node_auth_check.sh", None), [cons("PATH", script_path), cons("BACKEND", "air-m4b")]]), xrt_mk_job(sym("temp-cmd"), "node-auth-negative (aarch64)", "", [repo, need_cd, "nodeauth", xrt_sh_script("tests/node_auth_check.sh", None), [cons("PATH", script_path), cons("BACKEND", "aarch64")]]), xrt_mk_job(sym("assemble-atomicity"), "assemble-atomicity", "", [repo, cfg.get("make"), aug_path]), xrt_mk_job(sym("stage0-map"), "stage0-map-vs-vm", "", repo), xrt_mk_job(sym("stage0-vm"), "stage0_vm --self-test", "", [repo, cfg.get("cc"), aug_path]), xrt_cmd_job("alien-opt --self-test", "", ["build/alien-opt", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-render --self-test", "", ["build/alien-render", "--self-test"], env_s, wd, None), xrt_cmd_job("alien --reader-self-test", "", ["build/alien", "--reader-self-test"], env_s, wd, None), xrt_cmd_job("alien-ir-verify --self-test", irv_log, ["build/alien-ir-verify", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None)]
+
+# Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
+# !caps: !fs-ro
+def xrt_wave2_jobs(cfg, test_config, sub_jobs, lean_log):
+    repo = cfg.get("repo")
+    wd = (repo if al_truthy(cfg.get("need-cd")) else None)
+    script_path = cfg.get("script-path")
+    sj_str = str(xrt_cap16(sub_jobs))
+    env_s = [cons("PATH", script_path)]
+    env_test = [cons("PATH", script_path), cons("XDG_CONFIG_HOME", test_config), cons("ALIEN_XAO_KEY_FILE", ""), cons("ALIEN_NODE_COOKIE", sh.rand_hex(24))]
+    return [xrt_cmd_job("alien-test", "", ["build/alien-test", "--jobs", sj_str, "--dir", "src", "--compiler", "build/alien-compiler", "--eval", "build/alien-eval", "--linker", "build/alien-link", "--cli", "build/alien"], env_test, wd, None), xrt_cmd_job("alien-lean --self-test", lean_log, ["build/alien-lean", "--self-test", "--jobs", sj_str], env_s, wd, None), xrt_cmd_job("alien-fuzz --self-test --ir-verify", "", ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sj_str], env_s, wd, None)]
+
+# Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_do_test_body(st, cfg, jobs, lean_log, irv_log):
+    test_config = sh.mktemp_dir("alien-tcfg")
+    if (test_config is None):
+        return xrt_record_step(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1, "", "")
+    else:
+        w1 = xrt_wave1_jobs(cfg, irv_log)
+        st1 = (xrt_run_wave(st, jobs, w1) if (jobs > 1) else xrt_run_serial_list(st, w1))
+        st2 = (xrt_run_wave(st1, 2, xrt_wave2_jobs(cfg, test_config, al_div(jobs, 2), lean_log)) if (jobs >= 4) else (xrt_run_wave(st1, 1, xrt_wave2_jobs(cfg, test_config, jobs, lean_log)) if (jobs >= 2) else xrt_run_serial_list(st1, xrt_wave2_jobs(cfg, test_config, 1, lean_log))))
+        sh.rm_rf(test_config)
+        return st2
+
+# Run all six showcase examples serially, returning updated runner state.
+# !caps: (!io !fs !exec !try)
+def xrt_do_examples_body(st, cfg):
+    repo = cfg.get("repo")
+    need_cd = cfg.get("need-cd")
+    wd = (repo if al_truthy(need_cd) else None)
+    script_path = cfg.get("script-path")
+    env_s = [cons("PATH", script_path)]
+    jobs = [xrt_cmd_job("example: hello_pure.aln", "", ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None), xrt_cmd_job("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None), xrt_cmd_job("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None), xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, need_cd, script_path]), xrt_mk_job(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", [repo, need_cd, script_path]), xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, need_cd, script_path])]
+    return xrt_run_serial_list(st, jobs)
+
+# Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.
+def xrt_dec_num_str_p(txt):
+    dot = s.index_of(txt, ".")
+    if (dot < 0):
+        return s.digits_p(txt)
+    else:
+        return (s.digits_p(al_sub(txt, al_wrap((dot + 1)), al_len(txt))) if al_truthy(s.digits_p(al_sub(txt, 0, dot))) else None)
+
+# Match anchored `^SELF-TEST ALL PASSED in [0-9]+(\.[0-9]+)? ms$` in an alien-lean log.
+def xrt_lean_all_passed_line_p(ln):
+    pfx = "SELF-TEST ALL PASSED in "
+    sfx = " ms"
+    return (((lambda start: (lambda end: (xrt_dec_num_str_p(al_sub(ln, start, end)) if (end > start) else None))(al_wrap((al_len(ln) - al_len(sfx)))))(al_len(pfx)) if al_truthy(s.ends_with(ln, sfx)) else None) if al_truthy(s.starts_with(ln, pfx)) else None)
+
+# Scan lines to check whether any line satisfies xrt-lean-all-passed-line-p.
+def xrt_any_lean_all_passed_p(lines):
+    if (lines is None):
+        return None
+    elif al_truthy(xrt_lean_all_passed_line_p(head(lines))):
+        return True
+    else:
+        return xrt_any_lean_all_passed_p(tail(lines))
+
+# Verify that a saved alien-lean log represents a complete, skip-free, passing run eligible for reuse in `all`.
+# !caps: (!fs-ro !try)
+def xrt_lean_log_reusable_p(log_path):
+    rc_path = (log_path + ".rc")
+    if (not (al_truthy(xrt_plain_reg_file_p(log_path)) and al_truthy(xrt_plain_reg_file_p(rc_path)))):
+        return None
+    else:
+        rc_raw = sh.read_file_or(rc_path, None)
+        if ((rc_raw is None) or (not al_equal(s.trim(rc_raw), "0"))):
+            return None
+        else:
+            body = sh.read_file_or(log_path, None)
+            return (((al_bool((not al_truthy(s.contains(body, "[SKIP]")))) and (al_bool((not al_truthy(s.contains(body, "[FAIL]")))) and (al_bool((not al_truthy(s.contains(body, "SELF-TEST FAILED")))) and al_bool((not al_truthy(s.contains(body, "SKIPPED CHECKS"))))))) if al_truthy(xrt_any_lean_all_passed_p(s.split_lines(body))) else None) if stringp(body) else None)
+
+# Verify that a saved alien-ir-verify log represents a clean passing run eligible for reuse in `all`.
+# !caps: (!fs-ro !try)
+def xrt_irv_log_reusable_p(log_path):
+    rc_path = (log_path + ".rc")
+    if (not (al_truthy(xrt_plain_reg_file_p(log_path)) and al_truthy(xrt_plain_reg_file_p(rc_path)))):
+        return None
+    else:
+        rc_raw = sh.read_file_or(rc_path, None)
+        if ((rc_raw is None) or (not al_equal(s.trim(rc_raw), "0"))):
+            return None
+        else:
+            body = sh.read_file_or(log_path, None)
+            return (stringp(body) and (al_bool((not al_truthy(s.contains(body, "IR-VERIFY FAIL")))) and al_bool((not al_truthy(s.contains(body, "[FAIL]"))))))
+
+# Run deps preflight unless ALIEN_DEPS_DONE is set, returning 0 on success or 1 on fatal missing binaries.
+# !caps: (!io !fs-ro !exec)
+def xrt_ensure_deps(cfg):
+    if al_truthy(cfg.get("deps-done")):
+        return 0
+    else:
+        return xrt_run_deps(cfg.get("repo"), cfg.get("aug-path"))
+
+# Run the `test` command: deps preflight, Wave 1 + Wave 2 test suites, and summary.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_cmd_test(cfg, jobs):
+    drc = xrt_ensure_deps(cfg)
+    if (not al_num_eq(drc, 0)):
+        return drc
+    else:
+        st = xrt_do_test_body(xrt_new_state(None), cfg, jobs, "", "")
+        return head(xrt_summary(st))
+
+# Run the `examples` command: deps preflight, all 6 examples, and summary.
+# !caps: (!io !fs !exec !try)
+def xrt_cmd_examples(cfg):
+    drc = xrt_ensure_deps(cfg)
+    if (not al_num_eq(drc, 0)):
+        return drc
+    else:
+        st = xrt_do_examples_body(xrt_new_state(None), cfg)
+        return head(xrt_summary(st))
+
+# Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+# !caps: (!io !fs !exec !try)
+def xrt_cmd_verify(cfg):
+    drc = xrt_ensure_deps(cfg)
+    if (not al_num_eq(drc, 0)):
+        return drc
+    else:
+        job = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), None])
+        st = xrt_run_serial_step(xrt_new_state(None), job)
+        return head(xrt_summary(st))
+
+# Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_cmd_all(cfg, jobs):
+    drc = xrt_ensure_deps(cfg)
+    if (not al_num_eq(drc, 0)):
+        return drc
+    else:
+        vdir = sh.mktemp_dir("alien-vlogs")
+        if (vdir is None):
+            print_err("FATAL: failed to create verify logs temp dir")
+            return 1
+        else:
+            lean_log = sh.path_join(vdir, "alien_lean_selftest.log")
+            irv_log = sh.path_join(vdir, "alien_ir_verify_selftest.log")
+            st1 = xrt_do_test_body(xrt_new_state(None), cfg, jobs, lean_log, irv_log)
+            st2 = xrt_do_examples_body(st1, cfg)
+            vargs1 = (["--lean-selftest-log", lean_log] if al_truthy(xrt_lean_log_reusable_p(lean_log)) else None)
+            vargs2 = (append(vargs1, ["--ir-verify-log", irv_log]) if al_truthy(xrt_irv_log_reusable_p(irv_log)) else vargs1)
+            vjob = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vargs2])
+            st3 = xrt_run_serial_step(st2, vjob)
+            sh.rm_rf(vdir)
+            return head(xrt_summary(st3))
+
+# Run the `fuzz` command: deps preflight, alien-fuzz --self-test --lean-oracle --ir-verify, and summary.
+# !caps: (!io !fs !exec !try)
+def xrt_cmd_fuzz(cfg, jobs):
+    drc = xrt_ensure_deps(cfg)
+    if (not al_num_eq(drc, 0)):
+        return drc
+    else:
+        wd = (cfg.get("repo") if al_truthy(cfg.get("need-cd")) else None)
+        env_s = [cons("PATH", cfg.get("script-path"))]
+        job = xrt_cmd_job("alien-fuzz --self-test --lean-oracle --ir-verify", "", ["build/alien-fuzz", "--self-test", "--lean-oracle", "--ir-verify", "--jobs", str(xrt_cap16(jobs))], env_s, wd, None)
+        st = xrt_run_serial_step(xrt_new_state(None), job)
+        return head(xrt_summary(st))
+
+# Scan lines to test whether any line equals exact-str.
+def xrt_has_exact_line_p(lines, exact_str):
+    if (lines is None):
+        return None
+    elif al_equal(head(lines), exact_str):
+        return True
+    else:
+        return xrt_has_exact_line_p(tail(lines), exact_str)
+
+# Scan lines to test whether any line starts with pfx.
+def xrt_has_prefix_line_p(lines, pfx):
+    if (lines is None):
+        return None
+    elif al_truthy(s.starts_with(head(lines), pfx)):
+        return True
+    else:
+        return xrt_has_prefix_line_p(tail(lines), pfx)
+
+# Test whether line matches `[PASS] <label> (<digits>s)`.
+def xrt_pass_dur_line_p(ln, label):
+    pfx = ("[PASS] " + label + " (")
+    return (((lambda mid: s.digits_p(mid))(al_sub(ln, al_len(pfx), al_wrap((al_len(ln) - 2)))) if al_truthy(s.ends_with(ln, "s)")) else None) if al_truthy(s.starts_with(ln, pfx)) else None)
+
+# Scan lines to test whether any line matches `[PASS] <label> (<digits>s)`.
+def xrt_has_pass_dur_line_p(lines, label):
+    if (lines is None):
+        return None
+    elif al_truthy(xrt_pass_dur_line_p(head(lines), label)):
+        return True
+    else:
+        return xrt_has_pass_dur_line_p(tail(lines), label)
+
+# Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
+def xrt_fail_pos_rc_line_p(ln, label):
+    pfx = ("[FAIL] " + label + " (rc=")
+    return (((lambda mid: (lambda v: al_bool((not (v is None))))(s.parse_pos_int(mid)))(al_sub(ln, al_len(pfx), al_wrap((al_len(ln) - 1)))) if al_truthy(s.ends_with(ln, ")")) else None) if al_truthy(s.starts_with(ln, pfx)) else None)
+
+# Scan lines to test whether any line matches `[FAIL] <label> (rc=<positive-int>)`.
+def xrt_has_fail_pos_rc_line_p(lines, label):
+    if (lines is None):
+        return None
+    elif al_truthy(xrt_fail_pos_rc_line_p(head(lines), label)):
+        return True
+    else:
+        return xrt_has_fail_pos_rc_line_p(tail(lines), label)
+
+# Return the 0-based line index of exact-str in lines, or -1 if not found.
+def xrt_line_index(lines, exact_str, idx):
+    if (lines is None):
+        return -1
+    elif al_equal(head(lines), exact_str):
+        return idx
+    else:
+        return xrt_line_index(tail(lines), exact_str, al_wrap((idx + 1)))
+
+# Assert condition ok in summary-selftest, printing a [FAIL] line on mismatch and returning updated fail count.
+# !caps: !io
+def xrt_st_check(ok, desc, fail):
+    if al_truthy(ok):
+        return fail
+    else:
+        print(("[FAIL] summary-selftest: " + desc))
+        return al_wrap((fail + 1))
+
+# Run all invalid CLI flag tests against self-exe, verifying exit code 2 and zero arithmetic noise.
+# !caps: (!io !exec)
+def xrt_st_bad_cli_loop(self_exe, cases, fail):
+    if (cases is None):
+        return fail
+    else:
+        c = head(cases)
+        desc = head(c)
+        argv = cons(self_exe, tail(c))
+        res = sh.exec_cmd(argv, "")
+        rc = al_at(res, 0)
+        comb = xrt_combine_output(al_at(res, 1), al_at(res, 2))
+        __th_1 = fail
+        __th_2 = xrt_st_check(al_bool(al_num_eq(rc, 2)), ("'" + desc + "' must exit 2 (got " + str(rc) + ")"), __th_1)
+        __th_3 = xrt_st_check((al_bool((not al_truthy(s.contains(comb, "Illegal number")))) and al_bool((not al_truthy(s.contains(comb, "integer expression"))))), ("no arithmetic noise for '" + desc + "'"), __th_2)
+        return xrt_st_bad_cli_loop(self_exe, tail(cases), __th_3)
+
+# Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
+# !caps: (!io !fs !exec !actors !try)
+def xrt_cmd_summary_selftest(cfg):
+    tdir = sh.mktemp_dir("alien-sst")
+    if (tdir is None):
+        print("[FAIL] summary-selftest: failed to create temp dir")
+        return 1
+    else:
+        self_exe = cfg.get("self-exe")
+        s1a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-clean", "", ["/bin/sh", "-c", "echo ok"], None, None, None))
+        r1 = xrt_summary(s1a)
+        l1 = s.split_lines(xrt_captured_text(tail(r1)))
+        f0 = xrt_st_check(xrt_has_exact_line_p(l1, "[PASS] fake-clean"), "case1 clean PASS", 0)
+        f1 = xrt_st_check(xrt_has_exact_line_p(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0)
+        f2 = xrt_st_check(al_bool(al_num_eq(head(r1), 0)), "case1 clean rc", f1)
+        s2a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None))
+        s2b = xrt_run_serial_step(s2a, xrt_cmd_job("fake-skip", "", ["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], None, None, None))
+        r2 = xrt_summary(s2b)
+        l2 = s.split_lines(xrt_captured_text(tail(r2)))
+        f3 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2)
+        f4 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l2, "[PASS] fake-ir")))), "case2 ir plain PASS absent", f3)
+        f5 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4)
+        f6 = xrt_st_check(xrt_has_prefix_line_p(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5)
+        f7 = xrt_st_check(xrt_has_prefix_line_p(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6)
+        f8 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l2, "all steps passed")))), "case2 no plain all-passed", f7)
+        f9 = xrt_st_check(al_bool(al_num_eq(head(r2), 0)), "case2 skip rc must stay 0", f8)
+        s3a = xrt_run_serial_step(xrt_new_state(True), xrt_cmd_job("fake-bad", "", ["/bin/sh", "-c", "exit 3"], None, None, None))
+        r3 = xrt_summary(s3a)
+        l3 = s.split_lines(xrt_captured_text(tail(r3)))
+        f10 = xrt_st_check(xrt_has_exact_line_p(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9)
+        f11 = xrt_st_check(al_bool(al_num_eq(head(r3), 1)), "case3 fail rc", f10)
+        dd_root = sh.path_join(tdir, "dd")
+        dd_tools = sh.path_join(dd_root, "tools")
+        dd_src = sh.path_join(dd_root, "src")
+        _m1 = sh.mkdir_p(dd_tools)
+        _m2 = sh.mkdir_p(dd_src)
+        _w1 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n")
+        _w2 = write_file(sh.path_join(dd_src, "xa_a.aln"), "(def q () 1)\n")
+        _w3 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
+        _w4 = write_file(sh.path_join(dd_src, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n")
+        dd1 = xrt_dup_defs_check(dd_root)
+        f12 = xrt_st_check(al_bool(al_num_eq(al_at(dd1, 0), 0)), "case3b dup_defs_check rejected a clean tree", f11)
+        _w5 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
+        dd2 = xrt_dup_defs_check(dd_root)
+        f13 = xrt_st_check(al_bool((not al_num_eq(al_at(dd2, 0), 0))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12)
+        _w6 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n")
+        _w7 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
+        dd3 = xrt_dup_defs_check(dd_root)
+        f14 = xrt_st_check(al_bool((not al_num_eq(al_at(dd3, 0), 0))), "case3b dup_defs_check missed a cross-module repeat in src/", f13)
+        p4_log = sh.path_join(tdir, "p4.log")
+        s4a = xrt_run_wave(xrt_new_state(True), 2, [xrt_cmd_job("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None), xrt_cmd_job("fake-p2", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None), xrt_cmd_job("fake-p3", "", ["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], None, None, None), xrt_cmd_job("fake-p4", p4_log, ["/bin/sh", "-c", "echo saved-line; exit 0"], None, None, None)])
+        r4 = xrt_summary(s4a)
+        l4 = s.split_lines(xrt_captured_text(tail(r4)))
+        i4a = xrt_line_index(l4, ">>> fake-p1", 0)
+        i4b = xrt_line_index(l4, ">>> fake-p2", 0)
+        i4c = xrt_line_index(l4, ">>> fake-p3", 0)
+        i4d = xrt_line_index(l4, ">>> fake-p4", 0)
+        f15 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p1"), "case4 wave clean PASS", f14)
+        f16 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15)
+        f17 = xrt_st_check(xrt_has_prefix_line_p(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16)
+        f18 = xrt_st_check(xrt_has_pass_dur_line_p(l4, "fake-p4"), "case4 wave throttled 4th job", f17)
+        f19 = xrt_st_check(xrt_has_prefix_line_p(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18)
+        f20 = xrt_st_check(xrt_has_prefix_line_p(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19)
+        f21 = xrt_st_check(al_bool((not al_truthy(xrt_has_prefix_line_p(l4, "all steps passed")))), "case4 wave no plain all-passed", f20)
+        f22 = xrt_st_check(al_bool(al_num_eq(head(r4), 0)), "case4 wave skip rc must stay 0", f21)
+        f23 = xrt_st_check((al_bool((i4a >= 0)) and (al_bool((i4b > i4a)) and (al_bool((i4c > i4b)) and al_bool((i4d > i4c))))), "case4 wave ordering broken", f22)
+        p4_body = sh.read_file_or(p4_log, None)
+        p4_rc = sh.read_file_or((p4_log + ".rc"), None)
+        p4_ok = (((al_equal(s.trim(p4_rc), "0") if al_truthy(xrt_has_exact_line_p(s.split_lines(p4_body), "saved-line")) else None) if stringp(p4_rc) else None) if stringp(p4_body) else None)
+        f24 = xrt_st_check(p4_ok, "case4 wave LOG_SAVE_PATH not captured", f23)
+        s5a = xrt_run_wave(xrt_new_state(True), 3, [xrt_cmd_job("fake-ok1", "", ["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], None, None, None), xrt_cmd_job("fake-bad2", "", ["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], None, None, None), xrt_cmd_job("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], None, None, None)])
+        r5 = xrt_summary(s5a)
+        l5 = s.split_lines(xrt_captured_text(tail(r5)))
+        i5a = xrt_line_index(l5, ">>> fake-ok1", 0)
+        i5b = xrt_line_index(l5, ">>> fake-bad2", 0)
+        i5c = xrt_line_index(l5, ">>> fake-ok3", 0)
+        f25 = xrt_st_check(xrt_has_pass_dur_line_p(l5, "fake-ok1"), "case5 ok1", f24)
+        f26 = xrt_st_check(xrt_has_exact_line_p(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25)
+        f27 = xrt_st_check(xrt_has_pass_dur_line_p(l5, "fake-ok3"), "case5 ok3", f26)
+        f28 = xrt_st_check(xrt_has_exact_line_p(l5, "FAILED steps:"), "case5 failed headline", f27)
+        f29 = xrt_st_check(al_bool(al_num_eq(head(r5), 1)), "case5 wave fail rc must be 1", f28)
+        f30 = xrt_st_check((al_bool((i5a >= 0)) and (al_bool((i5b > i5a)) and al_bool((i5c > i5b)))), "case5 wave ordering broken", f29)
+        s6a = xrt_run_wave(xrt_new_state(True), 0, [xrt_cmd_job("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], None, None, None), xrt_cmd_job("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], None, None, None)])
+        r6 = xrt_summary(s6a)
+        l6 = s.split_lines(xrt_captured_text(tail(r6)))
+        f31 = xrt_st_check(xrt_has_fail_pos_rc_line_p(l6, "fake-killed"), "case6 killed FAIL", f30)
+        f32 = xrt_st_check(xrt_has_pass_dur_line_p(l6, "fake-ok6"), "case6 ok PASS", f31)
+        f33 = xrt_st_check(al_bool(al_num_eq(head(r6), 1)), "case6 SIGKILLed job rc must be 1", f32)
+        _w8 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n")
+        s6b = xrt_run_wave(xrt_new_state(True), 2, [xrt_cmd_job("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], None, None, None), xrt_mk_job(sym("dup-defs"), "actor-dup-clean", "", dd_root), xrt_cmd_job("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], None, None, None)])
+        r6b = xrt_summary(s6b)
+        l6b = s.split_lines(xrt_captured_text(tail(r6b)))
+        i6a = xrt_line_index(l6b, ">>> actor-cmd1", 0)
+        i6b = xrt_line_index(l6b, ">>> actor-dup-clean", 0)
+        i6c = xrt_line_index(l6b, ">>> actor-cmd2", 0)
+        f34 = xrt_st_check((((al_bool((i6a >= 0)) and (al_bool((i6b > i6a)) and al_bool((i6c > i6b)))) if al_truthy(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean")) else None) if al_num_eq(head(r6b), 0) else None), "case6b heterogeneous actor wave", f33)
+        bad_cases = [cons("-j ''", ["-j", "", "deps"]), cons("--jobs ''", ["--jobs", "", "deps"]), cons("-j 0", ["-j", "0", "deps"]), cons("-j0", ["-j0", "deps"]), cons("-j abc", ["-j", "abc", "deps"]), cons("-j huge", ["-j", "100000000000000000000", "deps"]), cons("--jobs=", ["--jobs=", "deps"]), cons("--jobs 10000", ["--jobs", "10000", "deps"]), cons("-j missing", ["-j"]), cons("--jobs missing", ["--jobs"]), cons("--gc-size abc", ["--gc-size", "abc", "deps"]), cons("--gc-thresh -1", ["--gc-thresh", "-1", "deps"]), cons("--gc-size=65536", ["--gc-size=65536", "deps"])]
+        f35 = xrt_st_bad_cli_loop(self_exe, bad_cases, f34)
+        r7_env = sh.exec_env([cons("ALIEN_TEST_JOBS", "")], [self_exe, "deps"], "")
+        f36 = xrt_st_check(al_bool(al_num_eq(al_at(r7_env, 0), 2)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + str(al_at(r7_env, 0)) + ")"), f35)
+        f37 = xrt_st_check((al_bool(al_num_eq(xrt_cap16(34), 16)) and (al_bool(al_num_eq(xrt_cap16(3), 3)) and (al_bool(al_num_eq(xrt_cap16(0), 1)) and al_bool(al_num_eq(xrt_cap16(-5), 1))))), "case7 cap16 broken", f36)
+        sh.rm_rf(tdir)
+        if al_num_eq(f37, 0):
+            print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
+            return 0
+        else:
+            return 1
+
+# Standalone entrypoint supporting both build/alien-run invocation and native ELF64 compilation.
+# !caps: (!io !fs !exec !actors !try)
+def xa_cli_main():
+    argv = sys_argv()
+    prog = ("alien-runner" if (argv is None) else head(argv))
+    args = (None if (argv is None) else tail(argv))
+    gc_eq_res = xrt_check_raw_gc_eq(args)
+    if (not al_truthy(cli.ok_p(gc_eq_res))):
+        print_err(tail(gc_eq_res))
+        print_err(xrt_usage_text(prog))
+        return 2
+    else:
+        parsed = cli.parse_args(args, xrt_cli_specs())
+        if (not al_truthy(cli.ok_p(parsed))):
+            print_err(("ERROR: " + tail(parsed)))
+            print_err(xrt_usage_text(prog))
+            return 2
+        else:
+            opts = tail(parsed)
+            if al_truthy(opts.get("help")):
+                print(xrt_usage_text(prog))
+                return 0
+            else:
+                gc_sz_res = xrt_validate_gc_opt("--gc-size", opts.get("gc-size"))
+                gc_th_res = xrt_validate_gc_opt("--gc-thresh", opts.get("gc-thresh"))
+                if (not al_truthy(cli.ok_p(gc_sz_res))):
+                    print_err(tail(gc_sz_res))
+                    return 2
+                elif (not al_truthy(cli.ok_p(gc_th_res))):
+                    print_err(tail(gc_th_res))
+                    return 2
+                else:
+                    pos = opts.get("_pos")
+                    if (pairp(pos) and (not (tail(pos) is None))):
+                        print_err(("ERROR: unexpected extra argument '" + head(tail(pos)) + "'"))
+                        print_err(xrt_usage_text(prog))
+                        return 2
+                    else:
+                        cmd = ("test" if (pos is None) else head(pos))
+                        if (not al_truthy(xrt_valid_cmd_p(cmd))):
+                            print_err(("ERROR: unknown command '" + cmd + "'"))
+                            print_err(xrt_usage_text(prog))
+                            return 2
+                        else:
+                            cfg = xrt_build_config(prog)
+                            cli_jobs = opts.get("jobs")
+                            jobs_res = (xrt_validate_jobs(cli_jobs) if (not (cli_jobs is None)) else (xrt_validate_jobs(cfg.get("env-jobs")) if al_truthy(cfg.get("has-env-jobs")) else cli.ok(xrt_detect_jobs())))
+                            if (not al_truthy(cli.ok_p(jobs_res))):
+                                print_err(tail(jobs_res))
+                                return 2
+                            else:
+                                jobs = tail(jobs_res)
+                                if al_equal(cmd, "deps"):
+                                    return xrt_run_deps(cfg.get("repo"), cfg.get("aug-path"))
+                                elif al_equal(cmd, "summary-selftest"):
+                                    return xrt_cmd_summary_selftest(cfg)
+                                elif al_equal(cmd, "test"):
+                                    return xrt_cmd_test(cfg, jobs)
+                                elif al_equal(cmd, "examples"):
+                                    return xrt_cmd_examples(cfg)
+                                elif al_equal(cmd, "verify"):
+                                    return xrt_cmd_verify(cfg)
+                                elif al_equal(cmd, "all"):
+                                    return xrt_cmd_all(cfg, jobs)
+                                elif al_equal(cmd, "fuzz"):
+                                    return xrt_cmd_fuzz(cfg, jobs)
+                                else:
+                                    print_err(xrt_usage_text(prog))
+                                    return 2
+

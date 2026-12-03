@@ -738,6 +738,11 @@
     ((equal name "pmap-vec") (list 2 "rt_b_pmap_vec" "rt_clo_pmap_vec"))
     ((equal name "pfold") (list 4 "rt_b_pfold" "rt_clo_pfold"))
     ((equal name "parse-lisp") (list 1 "rt_b_parse_lisp" "rt_clo_parse_lisp"))
+    ((equal name "proc-spawn") (list 1 "rt_b_proc_spawn" "rt_clo_proc_spawn"))
+    ((equal name "proc-write") (list 2 "rt_b_proc_write" "rt_clo_proc_write"))
+    ((equal name "proc-read-line")
+     (list 1 "rt_b_proc_read_line" "rt_clo_proc_read_line"))
+    ((equal name "proc-wait") (list 1 "rt_b_proc_wait" "rt_clo_proc_wait"))
     (t nil)))
 
 ;; Builtin table partition (`r*`): list reverse, file/stdin reads, and actor mailbox recv.
@@ -10844,6 +10849,9 @@
          (cond
            ((or (equal nm "print") (equal nm "print-err")) "io")
            ((equal nm "pmap") "actors")
+           ((or (equal nm "proc-spawn") (equal nm "proc-write")
+                (equal nm "proc-read-line") (equal nm "proc-wait"))
+            "exec")
            (t nil)))
         (114
          (cond

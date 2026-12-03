@@ -1,5 +1,5 @@
 ;;; xa_run.aln -- Standalone Zero-Libc Native Alien Script Runner (build/alien-run)
-;;; Compiles and executes Alien scripts with transitive SHA-256 caching and verbatim arg forwarding.
+;;; Compiles and executes Alien scripts with zero-fork warm SHA-256 caching and verbatim arg forwarding.
 ;;; Self-contained (no imports), pure-by-default v2 compliant, 100% tail-recursive.
 ;;; Disjoint xar-* helper prefix + exported (def xa-cli-main () ...) standalone entrypoint.
 
@@ -122,6 +122,13 @@
   (if (fx< v 10)
     (bytes-byte (fx+ 48 v))
     (bytes-byte (fx+ 87 v))))
+
+;; Decode a lowercase hexadecimal ASCII byte into 0..15, or -1 if invalid.
+(def xar-hex-val (c)
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t -1)))
 
 ;; Tail-recursively convert a raw byte string into a lowercase hexadecimal string.
 (def xar-bytes-to-hex-loop ((b str) (i i64) (n i64) (acc xar-StrList)) -> str
@@ -323,22 +330,276 @@
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
 
+;; Tail-recursively split a path string on '/' into non-empty path segments.
+(def xar-split-slashes-loop (s i n start acc)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((fx= (at s i) 47)
+     (xar-split-slashes-loop s (fx+ i 1) n (fx+ i 1)
+       (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (xar-split-slashes-loop s (fx+ i 1) n start acc))))
+
+;; Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments.
+(def xar-split-slashes (s)
+  (if (or (null s) (fx= (len s) 0))
+    nil
+    (xar-split-slashes-loop s 0 (len s) 0 nil)))
+
+;; Collapse "." and ".." segments lexically on a split segment list of an absolute path.
+(def xar-norm-abs-segs-loop (segs stk)
+  (if (null segs)
+    (reverse stk)
+    (let ((s (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal s "") (equal s ".")) (xar-norm-abs-segs-loop rem stk))
+        ((equal s "..") (xar-norm-abs-segs-loop rem (if (null stk) nil (cdr stk))))
+        (t (xar-norm-abs-segs-loop rem (cons s stk)))))))
+
+;; Check whether a segment list contains "." or ".." dot-traversal segments.
+(def xar-has-dot-seg-p (segs)
+  (cond
+    ((null segs) nil)
+    ((or (equal (car segs) ".") (equal (car segs) "..")) t)
+    (t (xar-has-dot-seg-p (cdr segs)))))
+
 ;; ---------------------------------------------------------------------------
-;; Filesystem, Security & Tool Discovery Helpers
+;; Zero-Fork /proc/self Environment & Identity Readers
 ;; ---------------------------------------------------------------------------
+
+;; Safely read a file under xa-try, converting runtime I/O errors into (nil . msg).
+(def xar-try-read-file ((path str)) -> xar-Result (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (cons t (vec-get-or r 1 ""))
+      (let ((ev (vec-get-or r 1 "read error")))
+        (cons nil (cat "cannot read " path ": " (if (stringp ev) ev (format-sexp ev))))))))
+
+;; Safely read a regular file via non-blocking mmap-file under xa-try, returning (t . bytes) or (nil . msg).
+(def xar-try-mmap-file ((path str)) -> xar-Result (!fs-ro !try)
+  (let ((r (xa-try (lambda () (mmap-file path)))))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (cons t (vec-get-or r 1 ""))
+      (let ((ev (vec-get-or r 1 "read error")))
+        (cons nil (cat "cannot read " path ": " (if (stringp ev) ev (format-sexp ev))))))))
+
+;; Read /proc/self/environ once for zero-fork environment lookups, returning (t . buf) or nil.
+(def xar-load-proc-env () (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/environ")))
+    (if (car r) r nil)))
+
+;; Scan NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match.
+(def xar-proc-env-find-loop (buf pos n name nlen)
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen nlen)
+               (fx= (at buf (fx+ pos nlen)) 61)
+               (xar-match-at-loop buf pos name 0 nlen))
+        (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
+        (xar-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
+
+;; Look up an environment variable from cached /proc/self/environ bytes, falling back to /bin/sh if procfs is absent.
+(def xar-getenv (proc-env name) !exec
+  (if (not (null proc-env))
+    (let* ((buf (cdr proc-env))
+           (hit (xar-proc-env-find-loop buf 0 (len buf) name (len name))))
+      (if (null hit) nil (cdr hit)))
+    (let* ((sh-cmd "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
+           (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
+      (if (fx= (nth 0 ex) 0) (nth 1 ex) nil))))
+
+;; Split a single line on ASCII space/tab into non-empty tokens for /proc/self/status parsing.
+(def xar-split-ws-loop (s i n start acc)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((or (fx= (at s i) 32) (fx= (at s i) 9))
+     (xar-split-ws-loop s (fx+ i 1) n (fx+ i 1)
+       (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (xar-split-ws-loop s (fx+ i 1) n start acc))))
+
+;; Parse Uid: and CapEff: lines from /proc/self/status to identify euid and DAC-bypass capabilities.
+(def xar-parse-proc-status-loop (buf pos n uid-line cap-line)
+  (if (or (fx>= pos n) (and (not (null uid-line)) (not (null cap-line))))
+    (cons uid-line cap-line)
+    (let* ((nl (bytes-find-byte buf pos 10))
+           (end (if (fx< nl 0) n nl))
+           (llen (fx- end pos))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (cond
+        ((and (null uid-line) (fx>= llen 4) (xar-match-at-loop buf pos "Uid:" 0 4))
+         (xar-parse-proc-status-loop buf nxt n (sub buf (fx+ pos 4) end) cap-line))
+        ((and (null cap-line) (fx>= llen 7) (xar-match-at-loop buf pos "CapEff:" 0 7))
+         (xar-parse-proc-status-loop buf nxt n uid-line (sub buf (fx+ pos 7) end)))
+        (t (xar-parse-proc-status-loop buf nxt n uid-line cap-line))))))
+
+;; Read /proc/self/status once and return #(ok uid-str unpriv-p), where unpriv-p guarantees kernel DAC enforces 0700/0600 ownership.
+(def xar-load-proc-status () (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/status")))
+    (if (null (car r))
+      (vec nil nil nil)
+      (let* ((buf (cdr r))
+             (parsed (xar-parse-proc-status-loop buf 0 (len buf) nil nil))
+             (uid-raw (car parsed))
+             (cap-raw (cdr parsed)))
+        (if (or (null uid-raw) (null cap-raw))
+          (vec nil nil nil)
+          (let* ((utoks (xar-split-ws-loop uid-raw 0 (len uid-raw) 0 nil))
+                 (cap-s (xar-trim cap-raw)))
+            (if (or (fx< (length utoks) 4)
+                    (not (xar-uint-str-p (nth 0 utoks)))
+                    (not (xar-uint-str-p (nth 1 utoks)))
+                    (not (xar-uint-str-p (nth 3 utoks)))
+                    (not (fx= (len cap-s) 16))
+                    (not (xar-str-all-bytes-loop cap-s 0 16 xar-hex-char-p)))
+              (vec nil nil nil)
+              (let* ((ruid (nth 0 utoks))
+                     (euid (nth 1 utoks))
+                     (fsuid (nth 3 utoks))
+                     (last-nib (xar-hex-val (at cap-s 15)))
+                     ;; Non-root with matching real/effective/fs UIDs and neither CAP_DAC_OVERRIDE (bit 1) nor CAP_DAC_READ_SEARCH (bit 2).
+                     (unpriv (and (equal ruid euid)
+                                  (equal euid fsuid)
+                                  (not (equal euid "0"))
+                                  (fx>= last-nib 0)
+                                  (fx= (fxand last-nib 6) 0))))
+                (vec t euid unpriv)))))))))
+
+;; Skip k single-space-delimited fields starting at pos within [pos, end), returning the start index of the next field or -1.
+(def xar-skip-spaces-loop (buf pos end k)
+  (cond
+    ((fx<= k 0) pos)
+    ((fx>= pos end) -1)
+    (t
+     (let ((sp (bytes-find-byte buf pos 32)))
+       (if (or (fx< sp 0) (fx>= sp end))
+         -1
+         (xar-skip-spaces-loop buf (fx+ sp 1) end (fx- k 1)))))))
+
+;; Test in-place (zero allocations) whether buf[mp-s..mp-e) is a path-boundary prefix of canonical path p.
+(def xar-mount-prefix-at-p (buf mp-s mp-e p plen)
+  (let ((mlen (fx- mp-e mp-s)))
+    (cond
+      ((fx<= mlen 0) nil)
+      ((and (fx= mlen 1) (fx= (at buf mp-s) 47)) (xar-abs-path-p p))
+      ((fx> mlen plen) nil)
+      ((fx= mlen plen) (xar-match-at-loop buf mp-s p 0 mlen))
+      (t (and (fx= (at p mlen) 47) (xar-match-at-loop buf mp-s p 0 mlen))))))
+
+;; Find the filesystem type token immediately following " - " within a single /proc/self/mountinfo line slice.
+(def xar-mountinfo-fstype-in-line (buf pos end)
+  (let ((dash (xar-str-find-loop buf pos (fx- end 3) " - " 3)))
+    (if (fx< dash 0)
+      nil
+      (let* ((ft-s (fx+ dash 3))
+             (sp (bytes-find-byte buf ft-s 32))
+             (ft-e (if (or (fx< sp 0) (fx> sp end)) end sp)))
+        (if (fx> ft-e ft-s) (sub buf ft-s ft-e) nil)))))
+
+;; Scan raw /proc/self/mountinfo bytes line-by-line with zero allocations for non-matching lines to find the longest mount for p.
+(def xar-mount-scan-loop (buf pos n p plen best best-len)
+  (if (fx>= pos n)
+    best
+    (let* ((nl (bytes-find-byte buf pos 10))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (mp-s (xar-skip-spaces-loop buf pos end 4)))
+      (if (fx< mp-s 0)
+        (xar-mount-scan-loop buf nxt n p plen best best-len)
+        (let ((mp-e (bytes-find-byte buf mp-s 32)))
+          (if (or (fx< mp-e 0) (fx>= mp-e end))
+            (xar-mount-scan-loop buf nxt n p plen best best-len)
+            (let ((mlen (fx- mp-e mp-s)))
+              (if (and (fx>= mlen best-len)
+                       (xar-mount-prefix-at-p buf mp-s mp-e p plen))
+                (let* ((opt-s (fx+ mp-e 1))
+                       (opt-e0 (bytes-find-byte buf opt-s 32))
+                       (opt-e (if (or (fx< opt-e0 0) (fx> opt-e0 end)) end opt-e0))
+                       (ft (xar-mountinfo-fstype-in-line buf opt-e end)))
+                  (if (or (null ft) (fx>= (bytes-find-byte buf mp-s 92) 0))
+                    (if (and (not (null ft)) (fx>= (bytes-find-byte buf mp-s 92) mp-e))
+                      (xar-mount-scan-loop buf nxt n p plen (vec (sub buf opt-s opt-e) ft) mlen)
+                      (xar-mount-scan-loop buf nxt n p plen best best-len))
+                    (xar-mount-scan-loop buf nxt n p plen (vec (sub buf opt-s opt-e) ft) mlen)))
+                (xar-mount-scan-loop buf nxt n p plen best best-len)))))))))
+
+;; Read /proc/self/mountinfo raw bytes once with zero forks for fast on-demand mount lookups.
+(def xar-load-mountinfo () (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/mountinfo")))
+    (if (car r) (cdr r) nil)))
+
+;; Check whether a comma-separated mount option string contains an exact option token (e.g. "noexec").
+(def xar-mount-has-opt-loop (opts pos n target tlen)
+  (if (fx>= pos n)
+    nil
+    (let* ((comma (bytes-find-byte opts pos 44))
+           (end (if (fx< comma 0) n comma))
+           (olen (fx- end pos))
+           (nxt (if (fx< comma 0) n (fx+ comma 1))))
+      (if (and (fx= olen tlen) (xar-match-at-loop opts pos target 0 tlen))
+        t
+        (xar-mount-has-opt-loop opts nxt n target tlen)))))
+
+;; Identify standard local Linux filesystems where kernel POSIX DAC strictly enforces mode 0700/0600 ownership.
+(def xar-posix-dac-fstype-p (ft)
+  (or (equal ft "ext4") (equal ft "btrfs") (equal ft "xfs") (equal ft "tmpfs")
+      (equal ft "ext3") (equal ft "ext2") (equal ft "ramfs") (equal ft "zfs")
+      (equal ft "f2fs") (equal ft "jfs") (equal ft "bcachefs") (equal ft "reiserfs")
+      (equal ft "overlay")))
+
+;; Return true only when mountinfo confirms path resides on a strict POSIX-DAC local filesystem.
+(def xar-posix-dac-mount-p (mnt-buf canon-path)
+  (if (or (null mnt-buf) (not (xar-abs-path-p canon-path))
+          (xar-str-contains-p canon-path " ") (xar-str-contains-p canon-path "\\"))
+    nil
+    (let ((hit (xar-mount-scan-loop mnt-buf 0 (len mnt-buf) canon-path (len canon-path) nil -1)))
+      (if (null hit)
+        nil
+        (xar-posix-dac-fstype-p (at hit 1))))))
+
+;; Return true only when mountinfo confirms path's mount does not carry the noexec option.
+(def xar-mount-exec-ok-p (mnt-buf canon-path)
+  (if (or (null mnt-buf) (not (xar-abs-path-p canon-path))
+          (xar-str-contains-p canon-path " ") (xar-str-contains-p canon-path "\\"))
+    nil
+    (let ((hit (xar-mount-scan-loop mnt-buf 0 (len mnt-buf) canon-path (len canon-path) nil -1)))
+      (if (null hit)
+        nil
+        (let ((opts (at hit 0)))
+          (not (xar-mount-has-opt-loop opts 0 (len opts) "noexec" 6)))))))
+
+;; ---------------------------------------------------------------------------
+;; Zero-Fork Filesystem, Symlink Security & Tool Discovery Helpers
+;; ---------------------------------------------------------------------------
+
+;; Check whether a sys-stat or sys-lstat tuple represents a regular file (S_IFREG).
+(def xar-reg-stat-p (st)
+  (and (not (null st))
+       (not (nth 3 st))
+       (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; Check whether a sys-stat or sys-lstat tuple represents a directory (S_IFDIR).
+(def xar-dir-stat-p (st)
+  (and (not (null st))
+       (not (null (nth 3 st)))
+       (fx= (fxand (nth 2 st) 61440) 16384)))
+
+;; Check whether a sys-lstat tuple represents a symbolic link (S_IFLNK).
+(def xar-symlink-stat-p (st)
+  (and (not (null st))
+       (fx= (fxand (nth 2 st) 61440) 40960)))
 
 ;; Check via sys-stat that a path exists and is a regular file (S_IFREG).
 (def xar-regular-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st))
-         (not (nth 3 st))
-         (fx= (fxand (nth 2 st) 61440) 32768))))
+  (xar-reg-stat-p (sys-stat path)))
 
 ;; Check via sys-stat that a path exists and is a directory.
 (def xar-dir-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st))
-         (not (null (nth 3 st))))))
+  (xar-dir-stat-p (sys-stat path)))
 
 ;; Check via sys-stat that a non-directory path has at least one execute permission bit.
 (def xar-executable-p ((path str)) -> bool !fs-ro
@@ -348,52 +609,175 @@
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Verify via shell test -x that the current user actually has execute permission on path.
-(def xar-exec-ok-p ((path str)) -> bool !exec
+(def xar-exec-ok-slow-p ((path str)) -> bool !exec
   (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))
 
-;; Walk every prefix component of a path (expanding logical $PWD for relative paths) and return the first symlink found.
-(def xar-path-symlink-hit ((path any)) -> any !exec
+;; Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
+(def xar-exec-ok-p ((path str) (mnts any)) -> bool (!fs-ro !exec !try)
+  (let ((st (sys-stat path)))
+    (cond
+      ((not (xar-reg-stat-p st)) nil)
+      ((fx= (fxand (nth 2 st) 73) 0) nil)
+      ((fx= (fxand (nth 2 st) 73) 73)
+       (let ((rp (xar-realpath path)))
+         (if (and (not (null rp)) (xar-mount-exec-ok-p mnts rp))
+           t
+           (xar-exec-ok-slow-p path))))
+      (t (xar-exec-ok-slow-p path)))))
+
+;; Read physical current working directory via sys-getcwd under xa-try, returning nil on error.
+(def xar-try-getcwd () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (eq (vec-get-or r 0 'err) 'ok) (xar-abs-path-p (vec-get-or r 1 nil)))
+      (vec-get-or r 1 nil)
+      nil)))
+
+;; Iteratively resolve path segments from root '/', enforcing intermediate directory existence and following symlinks up to 40 hops.
+(def xar-realpath-loop ((cur str) (segs xar-StrList) (hops i64)) -> any !fs-ro
+  (cond
+    ((fx> hops 40) nil)
+    ((null segs) cur)
+    (t
+     (let ((seg (car segs))
+           (rem (cdr segs)))
+       (cond
+         ((or (equal seg "") (equal seg "."))
+          (xar-realpath-loop cur rem hops))
+         ((equal seg "..")
+          (if (not (xar-dir-stat-p (sys-lstat cur)))
+            nil
+            (xar-realpath-loop (xar-dirname cur) rem hops)))
+         (t
+          (let* ((next (xar-path-join cur seg))
+                 (st (sys-lstat next)))
+            (cond
+              ((xar-symlink-stat-p st)
+               (let ((tgt (sys-readlink next)))
+                 (if (or (null tgt) (fx= (len tgt) 0) (xar-has-bad-ctrl-p tgt))
+                   nil
+                   (let ((tsegs (xar-split-slashes tgt)))
+                     (if (xar-abs-path-p tgt)
+                       (xar-realpath-loop "/" (append tsegs rem) (fx+ hops 1))
+                       (xar-realpath-loop cur (append tsegs rem) (fx+ hops 1)))))))
+              ((null rem) next)
+              ((xar-dir-stat-p st)
+               (xar-realpath-loop next rem hops))
+              (t nil)))))))))
+
+;; Resolve canonical absolute path with zero subprocess forks using sys-getcwd, sys-lstat, and sys-readlink.
+(def xar-realpath ((path any)) -> any (!fs-ro !try)
+  (if (or (null path) (fx= (len path) 0) (xar-has-bad-ctrl-p path))
+    nil
+    (let* ((want-dir (and (fx> (len path) 1) (fx= (at path (fx- (len path) 1)) 47)))
+           (res (if (xar-abs-path-p path)
+                  (xar-realpath-loop "/" (xar-split-slashes path) 0)
+                  (let ((cwd (xar-try-getcwd)))
+                    (if (null cwd)
+                      nil
+                      (xar-realpath-loop "/" (xar-split-slashes (xar-path-join cwd path)) 0))))))
+      (cond
+        ((null res) nil)
+        ((and want-dir (not (xar-dir-p res))) nil)
+        (t res)))))
+
+;; Return POSIX logical CWD ($PWD when valid existing directory resolving to physical CWD, else sys-getcwd) with zero forks.
+(def xar-logical-cwd ((proc-env any)) -> any (!fs-ro !exec !try)
+  (let ((phys (xar-try-getcwd)))
+    (if (null phys)
+      nil
+      (let ((pwd-raw (xar-getenv proc-env "PWD")))
+        (if (and (not (null pwd-raw))
+                 (xar-abs-path-p pwd-raw)
+                 (not (xar-has-bad-ctrl-p pwd-raw)))
+          (let ((pwd-clean (xar-strip-trailing-slashes pwd-raw (len pwd-raw))))
+            (if (and (not (xar-has-dot-seg-p (xar-split-slashes pwd-clean)))
+                     (xar-dir-p pwd-clean)
+                     (equal (xar-realpath pwd-clean) phys))
+              pwd-clean
+              phys))
+          phys)))))
+
+;; Walk every prefix component of an absolute path via sys-lstat and return the first symlink component found.
+(def xar-walk-symlink-segs ((cur str) (segs xar-StrList)) -> any !fs-ro
+  (if (null segs)
+    nil
+    (let* ((next (xar-path-join cur (car segs)))
+           (st (sys-lstat next)))
+      (if (xar-symlink-stat-p st)
+        next
+        (xar-walk-symlink-segs next (cdr segs))))))
+
+;; Check both raw and lexically-collapsed prefixes of an absolute path so ghost/../sym traversal cannot evade symlink guards.
+(def xar-check-abs-symlink-hit ((abs-path str)) -> any !fs-ro
+  (let* ((raw-segs (xar-split-slashes abs-path))
+         (raw-hit (xar-walk-symlink-segs "/" raw-segs)))
+    (cond
+      ((not (null raw-hit)) raw-hit)
+      ((xar-has-dot-seg-p raw-segs)
+       (xar-walk-symlink-segs "/" (xar-norm-abs-segs-loop raw-segs nil)))
+      (t nil))))
+
+;; Collapse "." and ".." segments lexically on a relative path segment list while preserving leading ".." traversals.
+(def xar-norm-rel-segs-loop ((segs xar-StrList) (stk xar-StrList)) -> xar-StrList
+  (if (null segs)
+    (reverse stk)
+    (let ((s (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal s "") (equal s ".")) (xar-norm-rel-segs-loop rem stk))
+        ((equal s "..")
+         (if (and (not (null stk)) (not (equal (car stk) "..")))
+           (xar-norm-rel-segs-loop rem (cdr stk))
+           (xar-norm-rel-segs-loop rem (cons ".." stk))))
+        (t (xar-norm-rel-segs-loop rem (cons s stk)))))))
+
+;; Check both raw and lexically-collapsed prefixes of a relative path without prepending $PWD.
+(def xar-check-rel-symlink-hit ((rel-path str)) -> any !fs-ro
+  (let* ((raw-segs (xar-split-slashes rel-path))
+         (raw-hit (xar-walk-symlink-segs "" raw-segs)))
+    (cond
+      ((not (null raw-hit)) raw-hit)
+      ((xar-has-dot-seg-p raw-segs)
+       (xar-walk-symlink-segs "" (xar-norm-rel-segs-loop raw-segs nil)))
+      (t nil))))
+
+;; Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
+(def xar-mod-path-symlink-hit ((path any)) -> any !fs-ro
   (cond
     ((or (null path) (fx= (len path) 0)) nil)
     ((xar-has-bad-ctrl-p path) path)
     (t
-     (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; p=\"$1\"; "
-                         "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
-                         "[ -n \"$p\" ] || exit 0; "
-                         "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || exit 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
-                         "cur=\"/\"; p=\"${p#/}\"; "
-                         "while [ -n \"$p\" ]; do "
-                         "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
-                         "[ -n \"$seg\" ] || continue; "
-                         "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
-                         "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; "
-                         "done; exit 0"))
-            (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" path) "")))
-       (if (fx= (nth 0 ex) 2)
-         (nth 1 ex)
-         nil)))))
+     (let ((clean (xar-strip-trailing-slashes path (len path))))
+       (if (xar-abs-path-p clean)
+         (xar-check-abs-symlink-hit clean)
+         (xar-check-rel-symlink-hit clean))))))
 
-;; Resolve canonical absolute path via readlink -f, stripping only the single trailing newline.
-(def xar-realpath ((path any)) -> any !exec
-  (if (or (null path) (fx= (len path) 0) (xar-has-bad-ctrl-p path))
-    nil
-    (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; readlink -f -- \"$1\" 2>/dev/null" "_" path) ""))
-           (out (xar-strip-one-nl (nth 1 ex))))
-      (if (and (fx= (nth 0 ex) 0) (xar-abs-path-p out))
-        out
-        nil))))
+;; Walk every prefix component of a writable cache path (expanding logical $PWD for relative paths) via sys-lstat and return the first symlink found.
+(def xar-path-symlink-hit ((path any) (proc-env any)) -> any (!fs-ro !exec !try)
+  (cond
+    ((or (null path) (fx= (len path) 0)) nil)
+    ((xar-has-bad-ctrl-p path) path)
+    (t
+     (let ((clean (xar-strip-trailing-slashes path (len path))))
+       (if (xar-abs-path-p clean)
+         (xar-check-abs-symlink-hit clean)
+         (let ((lcwd (xar-logical-cwd proc-env)))
+           (if (null lcwd)
+             path
+             (xar-check-abs-symlink-hit (xar-path-join lcwd clean)))))))))
 
-;; Return the canonical absolute path of the running executable via /proc/$PPID/exe, falling back to argv0.
-(def xar-real-self-exe ((argv0 str)) -> str !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
-         (out (xar-strip-one-nl (nth 1 ex))))
+;; Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe, falling back to argv0.
+(def xar-real-self-exe ((argv0 str)) -> str (!fs-ro !try)
+  (let ((lnk (sys-readlink "/proc/self/exe")))
     (cond
-      ((and (fx= (nth 0 ex) 0) (fx> (len out) 1) (xar-abs-path-p out)) out)
-      ((xar-abs-path-p argv0) argv0)
+      ((and (not (null lnk)) (fx> (len lnk) 1) (xar-abs-path-p lnk)) lnk)
+      ((xar-abs-path-p argv0)
+       (let ((rp (xar-realpath argv0)))
+         (if (not (null rp)) rp argv0)))
       (t ""))))
 
 ;; Return the canonical directory containing the running executable, or "" when unknown.
-(def xar-real-self-dir ((argv0 str)) -> str !exec
+(def xar-real-self-dir ((argv0 str)) -> str (!fs-ro !try)
   (let ((exe (xar-real-self-exe argv0)))
     (if (xar-abs-path-p exe)
       (xar-dirname exe)
@@ -419,19 +803,17 @@
     (let ((p (if (xar-abs-path-p dir) (xar-path-join dir (car names)) "")))
       (xar-join-abs-all dir (cdr names) (cons p acc)))))
 
-;; Return the first regular, executable path from a candidate list, canonicalizing relative hits.
-(def xar-probe-exec ((paths xar-StrList)) -> any (!fs-ro !exec)
+;; Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
+(def xar-probe-exec ((paths xar-StrList) (mnts any)) -> any (!fs-ro !exec !try)
   (if (null paths)
     nil
     (let ((p (car paths)))
       (if (and (not (null p))
                (fx> (len p) 0)
-               (xar-regular-file-p p)
-               (xar-executable-p p)
-               (xar-exec-ok-p p))
+               (xar-exec-ok-p p mnts))
         (let ((rp (xar-realpath p)))
           (if (not (null rp)) rp p))
-        (xar-probe-exec (cdr paths))))))
+        (xar-probe-exec (cdr paths) mnts)))))
 
 ;; Search candidate binary names on trusted PATH and return the first hit.
 (def xar-which-first ((names xar-StrList)) -> any (!fs-ro !exec)
@@ -442,8 +824,8 @@
         hit
         (xar-which-first (cdr names))))))
 
-;; Resolve an explicit or auto-discovered helper binary (sibling of self, build/ fallback, or trusted PATH).
-(def xar-resolve-tool ((explicit any) (self-dir str) (names xar-StrList) (rel-fallbacks xar-StrList) (label str) (flag str)) -> xar-Result (!fs-ro !exec)
+;; Resolve an explicit or auto-discovered helper binary (sibling of self, build/ fallback, or trusted PATH), canonicalizing relative hits.
+(def xar-resolve-tool ((explicit any) (self-dir str) (names xar-StrList) (rel-fallbacks xar-StrList) (label str) (flag str) (mnts any)) -> xar-Result (!fs-ro !exec !try)
   (if (not (null explicit))
     (cond
       ((or (fx= (len explicit) 0) (xar-has-bad-ctrl-p explicit))
@@ -453,13 +835,15 @@
          (cond
            ((not (xar-regular-file-p ep))
             (cons nil (cat label " binary not found: " explicit)))
-           ((not (and (xar-executable-p ep) (xar-exec-ok-p ep)))
+           ((not (xar-exec-ok-p ep mnts))
             (cons nil (cat label " binary is not executable: " explicit)))
-           (t (cons t ep))))))
-    (let ((sib (xar-probe-exec (xar-join-abs-all self-dir names nil))))
+           (t
+            (let ((rp (xar-realpath ep)))
+              (cons t (if (not (null rp)) rp ep))))))))
+    (let ((sib (xar-probe-exec (xar-join-abs-all self-dir names nil) mnts)))
       (if (not (null sib))
         (cons t sib)
-        (let ((rel (xar-probe-exec rel-fallbacks)))
+        (let ((rel (xar-probe-exec rel-fallbacks mnts)))
           (if (not (null rel))
             (cons t rel)
             (let ((wh (xar-which-first names)))
@@ -468,7 +852,7 @@
                 (cons nil (cat "no native " (list-head-or names label) " found (pass " flag " <path> or run 'make all')"))))))))))
 
 ;; Detect the Alien repository root from the runner's build/ parent, CLI's build/ parent, or CWD with Alien markers.
-(def xar-detect-repo-root ((self-dir str) (cli-path str)) -> any (!fs-ro !exec)
+(def xar-detect-repo-root ((self-dir str) (cli-path str)) -> any (!fs-ro !try)
   (let* ((self-parent (if (and (xar-abs-path-p self-dir) (equal (xar-basename self-dir) "build"))
                         (xar-dirname self-dir)
                         nil))
@@ -480,7 +864,7 @@
       ((and (not (null self-parent)) (xar-dir-p self-parent)) self-parent)
       ((and (not (null cli-parent)) (xar-dir-p cli-parent)) cli-parent)
       (t
-       (let ((cwd (xar-realpath ".")))
+       (let ((cwd (xar-try-getcwd)))
          (if (and (not (null cwd))
                   (or (xar-regular-file-p (xar-path-join cwd "src/xa_compiler_all.aln"))
                       (xar-regular-file-p (xar-path-join cwd "lib/macros.aln"))))
@@ -488,14 +872,14 @@
            nil))))))
 
 ;; Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
-(def xar-resolve-lib-dir ((explicit any) (repo-root any)) -> xar-Result (!fs-ro !exec)
+(def xar-resolve-lib-dir ((explicit any) (repo-root any)) -> xar-Result !fs-ro
   (cond
     ((not (null explicit))
      (cond
        ((or (fx= (len explicit) 0) (xar-has-bad-ctrl-p explicit))
         (cons nil (cat "--lib-dir is invalid: " explicit)))
        (t
-        (let ((shit (xar-path-symlink-hit explicit)))
+        (let ((shit (xar-mod-path-symlink-hit explicit)))
           (cond
             ((not (null shit))
              (cons nil (cat "Security error: refusing symlinked --lib-dir path: " shit)))
@@ -505,7 +889,7 @@
     ((null repo-root) (cons t nil))
     (t
      (let ((cand (xar-path-join repo-root "lib")))
-       (if (and (xar-dir-p cand) (null (xar-path-symlink-hit cand)))
+       (if (and (xar-dir-p cand) (null (xar-mod-path-symlink-hit cand)))
          (cons t cand)
          (cons t nil))))))
 
@@ -542,18 +926,18 @@
       nil)
     nil))
 
-;; Compute stable stat fingerprints (dev:ino:size:mtime:ctime) for compiler and CLI binaries.
-(def xar-stat-fingerprint ((compiler str) (cli str)) -> xar-Result !exec
-  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; "
-                      "a=$(stat -Lc '%d:%i:%s:%Y:%Z' -- \"$1\" 2>/dev/null) || exit 1; "
-                      "b=$(stat -Lc '%d:%i:%s:%Y:%Z' -- \"$2\" 2>/dev/null) || exit 1; "
-                      "printf '%s\\n%s' \"$a\" \"$b\""))
-         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" compiler cli) ""))
-         (rc (nth 0 ex))
-         (out (nth 1 ex)))
-    (if (and (fx= rc 0) (fx> (len out) 0))
-      (cons t out)
-      (cons nil "failed to stat compiler/CLI binaries for cache fingerprint"))))
+;; Compute stable zero-fork stat fingerprints (canonical-path:size:mtime:mode) for compiler and CLI binaries via sys-stat.
+(def xar-stat-fingerprint ((compiler str) (cli str)) -> xar-Result (!fs-ro !try)
+  (let ((st1 (sys-stat compiler))
+        (st2 (sys-stat cli)))
+    (if (or (null st1) (null st2))
+      (cons nil "failed to stat compiler/CLI binaries for cache fingerprint")
+      (let* ((rp1 (xar-realpath compiler))
+             (rp2 (xar-realpath cli))
+             (p1 (if (not (null rp1)) rp1 compiler))
+             (p2 (if (not (null rp2)) rp2 cli)))
+        (cons t (cat p1 ":" (str (nth 0 st1)) ":" (str (nth 1 st1)) ":" (str (nth 2 st1)) "\n"
+                     p2 ":" (str (nth 0 st2)) ":" (str (nth 1 st2)) ":" (str (nth 2 st2))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Transitive (import ...) Scanner & Deterministic Cache Key Builder
@@ -640,64 +1024,56 @@
 (def xar-split-mod-segs ((name str)) -> xar-StrList
   (xar-split-mod-segs-loop name 0 (len name) 0 nil))
 
-;; Convert module path segments into shell arguments, appending '.aln' to the leaf filename.
-(def xar-mod-probe-args-loop ((segs xar-StrList) (acc xar-StrList)) -> xar-StrList
-  (cond
-    ((null segs) (reverse acc))
-    ((null (cdr segs)) (reverse (cons (cat (car segs) ".aln") acc)))
-    (t (xar-mod-probe-args-loop (cdr segs) (cons (car segs) acc)))))
+;; Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
+(def xar-probe-mod-segs-loop ((cur str) (segs xar-StrList)) -> xar-TagResult !fs-ro
+  (if (null (cdr segs))
+    (let* ((leaf (xar-path-join cur (cat (car segs) ".aln")))
+           (st (sys-lstat leaf)))
+      (cond
+        ((null st) (cons 'missing nil))
+        ((xar-symlink-stat-p st)
+         (cons 'sec (cat "Security error: refusing symlinked module path: " leaf)))
+        ((not (xar-reg-stat-p st))
+         (cons 'sec (cat "Security error: module path is not a regular file: " leaf)))
+        (t (cons 'ok leaf))))
+    (let* ((next (xar-path-join cur (car segs)))
+           (st (sys-lstat next)))
+      (cond
+        ((null st) (cons 'missing nil))
+        ((xar-symlink-stat-p st)
+         (cons 'sec (cat "Security error: refusing symlinked module path: " next)))
+        ((not (xar-dir-stat-p st)) (cons 'missing nil))
+        (t (xar-probe-mod-segs-loop next (cdr segs)))))))
 
-;; Safely probe a module under entry-dir first and optional lib-dir second in one symlink-safe shell check.
-(def xar-probe-mod-roots ((entry-dir str) (lib-dir any) (segs xar-StrList)) -> xar-TagResult !exec
+;; Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
+(def xar-probe-one-mod-root ((root any) (segs xar-StrList)) -> xar-TagResult !fs-ro
+  (if (or (null root) (fx= (len root) 0))
+    (cons 'missing nil)
+    (let* ((clean (xar-strip-trailing-slashes root (len root)))
+           (shit (xar-mod-path-symlink-hit clean)))
+      (if (not (null shit))
+        (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
+        (let ((st (sys-lstat clean)))
+          (if (not (xar-dir-stat-p st))
+            (cons 'missing nil)
+            (xar-probe-mod-segs-loop clean segs)))))))
+
+;; Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
+(def xar-probe-mod-roots ((entry-dir str) (lib-dir any) (segs xar-StrList)) -> xar-TagResult !fs-ro
   (cond
     ((xar-has-bad-ctrl-p entry-dir)
      (cons 'sec (cat "Security error: invalid search root: " entry-dir)))
     ((and (not (null lib-dir)) (xar-has-bad-ctrl-p lib-dir))
      (cons 'sec (cat "Security error: invalid search root: " lib-dir)))
     (t
-     (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; r1=\"$1\"; r2=\"$2\"; shift 2; "
-                         "probe_one() { "
-                         "r=\"$1\"; shift; "
-                         "while [ \"${#r}\" -gt 1 ]; do case \"$r\" in */) r=\"${r%/}\";; *) break;; esac; done; "
-                         "[ -n \"$r\" ] || return 1; "
-                         "p=\"$r\"; case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
-                         "cur=\"/\"; p=\"${p#/}\"; "
-                         "while [ -n \"$p\" ]; do "
-                         "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
-                         "[ -n \"$seg\" ] || continue; "
-                         "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
-                         "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; "
-                         "done; "
-                         "cur=\"$r\"; if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then return 1; fi; "
-                         "while [ \"$#\" -gt 1 ]; do "
-                         "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; "
-                         "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; "
-                         "if [ ! -e \"$cur\" ] || [ ! -d \"$cur\" ]; then return 1; fi; "
-                         "shift; done; "
-                         "case \"$cur\" in */) cur=\"${cur}$1\";; *) cur=\"${cur}/$1\";; esac; "
-                         "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; "
-                         "if [ ! -e \"$cur\" ]; then return 1; fi; "
-                         "if [ ! -f \"$cur\" ]; then printf '%s' \"$cur\"; return 3; fi; "
-                         "printf '%s' \"$cur\"; return 0; }; "
-                         "probe_one \"$r1\" \"$@\"; rc=$?; "
-                         "if [ \"$rc\" -ne 1 ]; then exit \"$rc\"; fi; "
-                         "if [ -n \"$r2\" ]; then probe_one \"$r2\" \"$@\"; exit $?; fi; "
-                         "exit 1"))
-            (args (xar-mod-probe-args-loop segs nil))
-            (cmd (append (list "/bin/sh" "-c" sh-cmd "_" entry-dir (if (null lib-dir) "" lib-dir)) args))
-            (ex (sys-exec cmd ""))
-            (rc (nth 0 ex))
-            (out (nth 1 ex)))
+     (let ((r1 (xar-probe-one-mod-root entry-dir segs)))
        (cond
-         ((fx= rc 0) (cons 'ok out))
-         ((fx= rc 2)
-          (cons 'sec (cat "Security error: refusing symlinked module path: " out)))
-         ((fx= rc 3)
-          (cons 'sec (cat "Security error: module path is not a regular file: " out)))
+         ((not (eq (car r1) 'missing)) r1)
+         ((not (null lib-dir)) (xar-probe-one-mod-root lib-dir segs))
          (t (cons 'missing nil)))))))
 
 ;; Locate an imported module file by probing the script's directory first and --lib-dir second.
-(def xar-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> xar-TagResult !exec
+(def xar-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> xar-TagResult !fs-ro
   (if (not (xar-valid-mod-name-p mod-name))
     (cons 'err (cat "Security error: invalid module name: " mod-name))
     (let* ((segs (xar-split-mod-segs mod-name))
@@ -797,16 +1173,8 @@
     ((forms (xar-parse-lisp txt)))
     (xar-scan-ast-mods-imports forms)))
 
-;; Safely read a file under xa-try, converting runtime I/O errors into (nil . msg).
-(def xar-try-read-file ((path str)) -> xar-Result (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file path)))))
-    (if (eq (vec-get-or r 0 'err) 'ok)
-      (cons t (vec-get-or r 1 ""))
-      (let ((ev (vec-get-or r 1 "read error")))
-        (cons nil (cat "cannot read " path ": " (if (stringp ev) ev (format-sexp ev))))))))
-
 ;; Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
-(def xar-resolve-dfs-loop ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any)) -> xar-Result (!fs-ro !exec !try)
+(def xar-resolve-dfs-loop ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any)) -> xar-Result (!fs-ro !try)
   (if (null stack)
     (cons t (reverse ordered-rev))
     (let* ((fr (car stack))
@@ -851,7 +1219,7 @@
                           visited (fx+ cnt 1) ordered-rev entry-dir lib-dir))))))))))))))
 
 ;; Read the script source and resolve all transitive imported modules into (t . #(src mods)).
-(def xar-collect-script-deps ((script-path str) (lib-dir any)) -> xar-Result (!fs-ro !exec !try)
+(def xar-collect-script-deps ((script-path str) (lib-dir any)) -> xar-Result (!fs-ro !try)
   (xar-let-ok ((src (xar-try-read-file script-path)))
     (if (not (xar-may-have-import-p src))
       (cons t (vec src nil))
@@ -876,138 +1244,216 @@
            (entry (bytes-concat (list "mod:" (str (len mname)) ":" mname ":" (str (len mtxt)) ":" mtxt "\n"))))
       (xar-key-append-mods (cdr mods) (cons entry acc)))))
 
-;; Compute the single SHA-256 hex cache key covering version tag, optimization tier, typecheck mode, tool fingerprint, script, and transitive modules.
-(def xar-compute-cache-key ((o2 bool) (no-typecheck bool) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
-  (let* ((tier (if o2 "O2" "O1"))
-         (tc (if no-typecheck "no-tc" "tc"))
+;; Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+(def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
+  (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
+         (tc (if (get-or opts "no-typecheck" nil) "no-tc" "tc"))
+         (caps (get-or opts "caps" nil))
+         (caps-k (if (null caps) "-" (cat "=" caps)))
+         (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
+         (fast-k (if (get-or opts "fast" nil) "1" "0"))
+         (shake-k (if (get-or opts "shake" nil) "1" "0"))
          (hdr (list
-                "alien-run-v1\n"
+                "alien-run-v2\n"
                 "tier:" (str (len tier)) ":" tier "\n"
                 "tc:" (str (len tc)) ":" tc "\n"
+                "caps:" (str (len caps-k)) ":" caps-k "\n"
+                "contracts:" (str (len cc-k)) ":" cc-k "\n"
+                "fast:" (str (len fast-k)) ":" fast-k "\n"
+                "shake:" (str (len shake-k)) ":" shake-k "\n"
                 "tools:" (str (len tool-fp)) ":" tool-fp "\n"
                 "script:" (str (len src)) ":" src "\n"))
          (parts (append hdr (xar-key-append-mods mods nil))))
     (xar-sha256-hex (bytes-concat parts))))
 
 ;; ---------------------------------------------------------------------------
-;; Mode-0700 Atomic Binary Cache
+;; Mode-0700 Atomic Binary Cache (Zero-Fork Warm Hit Path)
 ;; ---------------------------------------------------------------------------
 
-;; Validate or create a mode-0700 user-owned non-symlink cache directory and return its canonical path.
-(def xar-ensure-cache-dir ((dir any)) -> xar-Result !exec
+;; Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
+(def xar-ensure-cache-dir-slow ((dir str)) -> xar-Result !exec
+  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; d=\"$1\"; "
+                      "chk_pfx() { "
+                      "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
+                      "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
+                      "cur=\"/\"; p=\"${p#/}\"; "
+                      "while [ -n \"$p\" ]; do "
+                      "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
+                      "[ -n \"$seg\" ] || continue; "
+                      "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
+                      "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; "
+                      "done; return 0; }; "
+                      "chk_pfx \"$d\" || exit 2; "
+                      "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; "
+                      "need_purge=0; me=$(id -u) || exit 1; "
+                      "if [ -e \"$d\" ]; then "
+                      "[ -d \"$d\" ] || exit 3; "
+                      "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; "
+                      "[ \"$ow\" = \"$me\" ] || exit 4; "
+                      "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; "
+                      "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; "
+                      "else "
+                      "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; "
+                      "chk_pfx \"$d\" || exit 2; "
+                      "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; "
+                      "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; "
+                      "need_purge=1; "
+                      "fi; "
+                      "chk_pfx \"$d\" || exit 2; "
+                      "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; "
+                      "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; "
+                      "sent=\"$d/.alien-run-v2-owner\"; "
+                      "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; "
+                      "if [ \"$need_purge\" = 1 ]; then "
+                      "for f in \"$d\"/script-*; do "
+                      "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; "
+                      "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; "
+                      "done; "
+                      "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; "
+                      "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; "
+                      "fi; "
+                      "readlink -f -- \"$d\""))
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" dir) ""))
+         (rc (nth 0 ex))
+         (out (xar-strip-one-nl (nth 1 ex))))
+    (cond
+      ((and (fx= rc 0) (xar-abs-path-p out)) (cons t out))
+      ((fx= rc 2)
+       (cons nil (cat "Security error: refusing symlinked cache directory: "
+                      (if (fx> (len out) 0) out dir))))
+      ((fx= rc 3) (cons nil (cat "cache directory path is not a directory: " dir)))
+      ((fx= rc 4) (cons nil (cat "Security error: cache directory not owned by current user: " dir)))
+      ((fx= rc 5) (cons nil (cat "Security error: failed to enforce mode 0700 on cache directory: " dir)))
+      ((fx= rc 6) (cons nil (cat "failed to create cache directory: " dir)))
+      (t (cons nil (cat "failed to validate cache directory: " dir))))))
+
+;; Check whether a mode-0600 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
+(def xar-cache-sentinel-ok-p ((canon-dir str) (proc-st xar-VecRes) (mnts any)) -> bool (!fs-ro !try)
+  (if (not (and (vec-get-or proc-st 2 nil) (xar-posix-dac-mount-p mnts canon-dir)))
+    nil
+    (let* ((sent (xar-path-join canon-dir ".alien-run-v2-owner"))
+           (st1 (sys-lstat sent)))
+      (if (not (and (xar-reg-stat-p st1) (fx= (fxand (nth 2 st1) 4095) 384)))
+        nil
+        (let ((sr (xar-try-mmap-file sent)))
+          (if (null (car sr))
+            nil
+            (let ((st2 (sys-lstat sent)))
+              (and (equal st1 st2)
+                   (equal (xar-trim (cdr sr)) (vec-get-or proc-st 1 ""))))))))))
+
+;; Validate or create a mode-0700 user-owned non-symlink cache directory; warm hits run with zero forks via sys-lstat + sentinel.
+(def xar-ensure-cache-dir ((dir any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> xar-Result (!fs-ro !exec !try)
   (if (or (null dir) (fx= (len dir) 0) (xar-has-bad-ctrl-p dir))
     (cons nil "invalid cache directory path")
-    (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; d=\"$1\"; "
-                        "p=\"$d\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
-                        "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || exit 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
-                        "cur=\"/\"; p=\"${p#/}\"; "
-                        "while [ -n \"$p\" ]; do "
-                        "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
-                        "[ -n \"$seg\" ] || continue; "
-                        "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
-                        "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; exit 2; fi; "
-                        "done; "
-                        "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; "
-                        "if [ -e \"$d\" ]; then "
-                        "[ -d \"$d\" ] || exit 3; "
-                        "me=$(id -u) || exit 1; "
-                        "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; "
-                        "[ \"$ow\" = \"$me\" ] || exit 4; "
-                        "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; "
-                        "else "
-                        "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; "
-                        "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; "
-                        "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; "
-                        "fi; "
-                        "me=$(id -u) || exit 1; "
-                        "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; "
-                        "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; "
-                        "readlink -f -- \"$d\""))
-           (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" dir) ""))
-           (rc (nth 0 ex))
-           (out (xar-strip-one-nl (nth 1 ex))))
-      (cond
-        ((and (fx= rc 0) (xar-abs-path-p out)) (cons t out))
-        ((fx= rc 2)
-         (cons nil (cat "Security error: refusing symlinked cache directory: "
-                        (if (fx> (len out) 0) out dir))))
-        ((fx= rc 3) (cons nil (cat "cache directory path is not a directory: " dir)))
-        ((fx= rc 4) (cons nil (cat "Security error: cache directory not owned by current user: " dir)))
-        ((fx= rc 5) (cons nil (cat "Security error: failed to enforce mode 0700 on cache directory: " dir)))
-        ((fx= rc 6) (cons nil (cat "failed to create cache directory: " dir)))
-        (t (cons nil (cat "failed to validate cache directory: " dir)))))))
+    (let ((shit (xar-path-symlink-hit dir proc-env)))
+      (if (not (null shit))
+        (cons nil (cat "Security error: refusing symlinked cache directory: " shit))
+        (let* ((clean (xar-strip-trailing-slashes dir (len dir)))
+               (st (sys-lstat clean)))
+          (if (and (xar-dir-stat-p st)
+                   (fx= (fxand (nth 2 st) 4095) 448)
+                   (vec-get-or proc-st 2 nil))
+            (let ((rp (xar-realpath clean)))
+              (if (and (not (null rp))
+                       (xar-cache-sentinel-ok-p rp proc-st mnts))
+                (cons t rp)
+                (xar-ensure-cache-dir-slow dir)))
+            (xar-ensure-cache-dir-slow dir)))))))
 
-;; Read $ALIEN_SCRIPT_CACHE from the process environment, returning "" when unset.
-(def xar-get-env-cache () -> str !exec
-  (let ((ex (sys-exec (list "/bin/sh" "-c" "printf %s \"${ALIEN_SCRIPT_CACHE:-}\"") "")))
-    (if (fx= (nth 0 ex) 0) (nth 1 ex) "")))
-
-;; Compute the per-user fallback cache path ${TMPDIR:-/tmp}/alien-script-cache-<uid>.
-(def xar-default-tmp-cache () -> xar-Result !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"") ""))
-         (out (nth 1 ex)))
-    (if (and (fx= (nth 0 ex) 0) (fx> (len out) 0))
-      (cons t out)
-      (cons nil "failed to determine default temporary cache directory"))))
+;; Compute the per-user fallback cache path ${TMPDIR:-/tmp}/alien-script-cache-<uid> using /proc/self data (zero forks).
+(def xar-default-tmp-cache ((proc-env any) (proc-st xar-VecRes)) -> xar-Result !exec
+  (if (and (vec-get-or proc-st 0 nil) (not (null (vec-get-or proc-st 1 nil))))
+    (let* ((td-raw (xar-getenv proc-env "TMPDIR"))
+           (td (if (and (not (null td-raw)) (fx> (len td-raw) 0)) td-raw "/tmp")))
+      (cons t (cat td "/alien-script-cache-" (vec-get-or proc-st 1 ""))))
+    (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"") ""))
+           (out (nth 1 ex)))
+      (if (and (fx= (nth 0 ex) 0) (fx> (len out) 0))
+        (cons t out)
+        (cons nil "failed to determine default temporary cache directory")))))
 
 ;; Resolve and validate the binary cache directory from --cache-dir, $ALIEN_SCRIPT_CACHE, <repo>/.build_cache/scripts, or $TMPDIR.
-(def xar-resolve-cache-dir ((explicit any) (repo-root any)) -> xar-Result !exec
+(def xar-resolve-cache-dir ((explicit any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> xar-Result (!fs-ro !exec !try)
   (if (not (null explicit))
-    (xar-ensure-cache-dir explicit)
-    (let ((env-c (xar-get-env-cache)))
+    (xar-ensure-cache-dir explicit proc-env proc-st mnts)
+    (let ((env-c (xar-getenv proc-env "ALIEN_SCRIPT_CACHE")))
       (cond
-        ((fx> (len env-c) 0) (xar-ensure-cache-dir env-c))
+        ((and (not (null env-c)) (fx> (len env-c) 0))
+         (xar-ensure-cache-dir env-c proc-env proc-st mnts))
         ((not (null repo-root))
          (let* ((repo-c (xar-path-join (xar-path-join repo-root ".build_cache") "scripts"))
-                (r (xar-ensure-cache-dir repo-c)))
+                (r (xar-ensure-cache-dir repo-c proc-env proc-st mnts)))
            (cond
              ((car r) r)
              ((xar-str-contains-p (cdr r) "Security error") r)
              (t
-              (xar-let-ok ((tmp-c (xar-default-tmp-cache)))
-                (xar-ensure-cache-dir tmp-c))))))
+              (xar-let-ok ((tmp-c (xar-default-tmp-cache proc-env proc-st)))
+                (xar-ensure-cache-dir tmp-c proc-env proc-st mnts))))))
         (t
-         (xar-let-ok ((tmp-c (xar-default-tmp-cache)))
-           (xar-ensure-cache-dir tmp-c)))))))
+         (xar-let-ok ((tmp-c (xar-default-tmp-cache proc-env proc-st)))
+           (xar-ensure-cache-dir tmp-c proc-env proc-st mnts)))))))
 
-;; Verify an existing cached binary and its .sha256 sidecar (ownership, non-symlink, executable, exact SHA-256 match).
-(def xar-cache-check ((cache-dir str) (key str)) -> any (!fs-ro !exec !try)
+;; Privileged/non-POSIX-mount ownership check verifying cache-dir, entry, and sidecar are owned by current uid with nlink=1.
+(def xar-cache-check-owners-slow ((cache-dir str) (entry str) (sidecar str)) -> bool !exec
+  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; me=$(id -u) || exit 1; "
+                      "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; "
+                      "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; "
+                      "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"))
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" cache-dir entry sidecar) "")))
+    (fx= (nth 0 ex) 0)))
+
+;; Verify an existing cached binary and its .sha256 sidecar with zero forks on POSIX-DAC mounts via double-lstat + mmap-file + sha256.
+(def xar-cache-check ((cache-dir str) (key str) (proc-st xar-VecRes) (mnts any)) -> any (!fs-ro !exec !try)
   (let* ((entry (xar-path-join cache-dir (cat "script-" key)))
          (sidecar (cat entry ".sha256"))
-         (sh-cmd (cat "PATH=/usr/bin:/bin; me=$(id -u) || exit 1; "
-                      "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; "
-                      "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u' -- \"$2\" 2>/dev/null)\" = \"$me\" ] || exit 1; "
-                      "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u' -- \"$3\" 2>/dev/null)\" = \"$me\" ] || exit 1; exit 0"))
-         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" cache-dir entry sidecar) "")))
-    (if (not (fx= (nth 0 ex) 0))
+         (st-dir (sys-lstat cache-dir))
+         (st-bin (sys-lstat entry))
+         (st-sha (sys-lstat sidecar)))
+    (if (not (and (xar-dir-stat-p st-dir)
+                  (fx= (fxand (nth 2 st-dir) 4095) 448)
+                  (xar-reg-stat-p st-bin)
+                  (fx= (fxand (nth 2 st-bin) 4095) 448)
+                  (xar-reg-stat-p st-sha)
+                  (fx= (fxand (nth 2 st-sha) 4095) 384)))
       nil
-      (let ((sr (xar-try-read-file sidecar)))
-        (if (null (car sr))
+      (let ((own-ok (if (and (vec-get-or proc-st 2 nil) (xar-posix-dac-mount-p mnts cache-dir))
+                      t
+                      (xar-cache-check-owners-slow cache-dir entry sidecar))))
+        (if (not own-ok)
           nil
-          (let ((want (xar-trim (cdr sr))))
-            (if (not (xar-hex64-p want))
+          (let ((sr (xar-try-mmap-file sidecar)))
+            (if (or (null (car sr)) (not (equal st-sha (sys-lstat sidecar))))
               nil
-              (let ((br (xar-try-read-file entry)))
-                (cond
-                  ((null (car br)) nil)
-                  ((equal want (xar-sha256-hex (cdr br))) (cons t entry))
-                  (t nil))))))))))
+              (let ((want (xar-trim (cdr sr))))
+                (if (not (xar-hex64-p want))
+                  nil
+                  (let ((br (xar-try-mmap-file entry)))
+                    (cond
+                      ((or (null (car br)) (not (equal st-bin (sys-lstat entry)))) nil)
+                      ((equal want (xar-sha256-hex (cdr br))) (cons t entry))
+                      (t nil))))))))))))
 
-;; Build the argv list for invoking the alien CLI to compile a script to an ELF binary.
-(def xar-build-alien-cmd ((cli str) (compiler str) (lib-dir any) (o2 bool) (no-typecheck bool) (script-path str) (out-bin str)) -> xar-StrList
+;; Build the argv list for invoking the alien CLI to compile a script with all safety, typecheck, and optimization flags.
+(def xar-build-alien-cmd ((cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-StrList
   (let* ((p0 (list cli "--compiler" compiler))
          (p1 (if (not (null lib-dir)) (append p0 (list "--lib-dir" lib-dir)) p0))
-         (p2 (if o2 (append p1 (list "-O2")) p1))
-         (p3 (if no-typecheck (append p2 (list "--no-typecheck")) p2))
+         (p2 (if (get-or opts "o2" nil) (append p1 (list "-O2")) p1))
+         (p3 (if (get-or opts "no-typecheck" nil) (append p2 (list "--no-typecheck")) p2))
+         (caps (get-or opts "caps" nil))
+         (p4 (if (not (null caps)) (append p3 (list "--caps" caps)) p3))
+         (p5 (if (get-or opts "check-contracts" nil) (append p4 (list "--check-contracts")) p4))
+         (p6 (if (get-or opts "fast" nil) (append p5 (list "--fast")) p5))
+         (p7 (if (get-or opts "shake" nil) (append p6 (list "--shake")) p6))
          (safe-script (if (and (xar-starts-with-dash-p script-path)
                                (fx< (xar-last-slash script-path (fx- (len script-path) 1)) 0))
                         (cat "./" script-path)
                         script-path)))
-    (append p3 (list "--file" safe-script "--bin" out-bin))))
+    (append p7 (list "--file" safe-script "--bin" out-bin))))
 
 ;; Invoke the alien CLI to compile script-path into out-bin, returning #(ok nil) or #(err rc out err).
-(def xar-compile-to-bin ((cli str) (compiler str) (lib-dir any) (o2 bool) (no-typecheck bool) (script-path str) (out-bin str)) -> xar-VecRes !exec
-  (let* ((cmd (xar-build-alien-cmd cli compiler lib-dir o2 no-typecheck script-path out-bin))
+(def xar-compile-to-bin ((cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-VecRes !exec
+  (let* ((cmd (xar-build-alien-cmd cli compiler lib-dir opts script-path out-bin))
          (ex (sys-exec cmd ""))
          (rc (nth 0 ex))
          (out (nth 1 ex))
@@ -1016,15 +1462,26 @@
       (vec 'ok nil)
       (vec 'err (xar-norm-rc rc) out err))))
 
+;; Enforce an exact permission mode on a staged regular file and re-verify via sys-lstat after chmod.
+(def xar-ensure-file-mode ((path str) (want-mode i64) (oct-str str)) -> bool (!fs-ro !exec)
+  (let ((st (sys-lstat path)))
+    (cond
+      ((not (xar-reg-stat-p st)) nil)
+      ((fx= (fxand (nth 2 st) 4095) want-mode) t)
+      ((not (fx= (nth 0 (sys-exec (list "chmod" oct-str "--" path) "")) 0)) nil)
+      (t
+       (let ((st2 (sys-lstat path)))
+         (and (xar-reg-stat-p st2) (fx= (fxand (nth 2 st2) 4095) want-mode)))))))
+
 ;; Compile script into a private staging directory inside cache-dir and atomically publish sidecar before binary.
-(def xar-cache-compile-store ((cache-dir str) (key str) (cli str) (compiler str) (lib-dir any) (o2 bool) (no-typecheck bool) (script-path str)) -> xar-VecRes (!fs !exec !try)
+(def xar-cache-compile-store ((cache-dir str) (key str) (cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str)) -> xar-VecRes (!fs !exec !try)
   (xar-let-ok-with (e (vec 'sys-err e))
     ((stage-dir (xar-mktemp-dir-in cache-dir ".tmp.stage")))
     (let* ((staged-bin (xar-path-join stage-dir "script"))
            (staged-sha (xar-path-join stage-dir "script.sha256"))
            (entry (xar-path-join cache-dir (cat "script-" key)))
            (sidecar (cat entry ".sha256"))
-           (cres (xar-compile-to-bin cli compiler lib-dir o2 no-typecheck script-path staged-bin)))
+           (cres (xar-compile-to-bin cli compiler lib-dir opts script-path staged-bin)))
       (if (not (eq (vec-get-or cres 0 'err) 'ok))
         (progn
           (xar-rm-temp-dir stage-dir)
@@ -1033,22 +1490,25 @@
           (progn
             (xar-rm-temp-dir stage-dir)
             (vec 'sys-err "compiler succeeded but produced no binary"))
-          (let ((chm (sys-exec (list "chmod" "00755" "--" staged-bin) "")))
-            (if (not (fx= (nth 0 chm) 0))
-              (progn
-                (xar-rm-temp-dir stage-dir)
-                (vec 'sys-err "failed to chmod 755 staged script binary"))
-              (let ((br (xar-try-read-file staged-bin)))
-                (if (null (car br))
-                  (progn
-                    (xar-rm-temp-dir stage-dir)
-                    (vec 'sys-err (cdr br)))
-                  (let* ((bsha (xar-sha256-hex (cdr br)))
-                         (wr (xa-try (lambda () (bytes-write-file (cat bsha "\n") staged-sha 384)))))
-                    (if (not (eq (vec-get-or wr 0 'err) 'ok))
+          (if (not (xar-ensure-file-mode staged-bin 448 "00700"))
+            (progn
+              (xar-rm-temp-dir stage-dir)
+              (vec 'sys-err "failed to chmod 0700 staged script binary"))
+            (let ((br (xar-try-mmap-file staged-bin)))
+              (if (null (car br))
+                (progn
+                  (xar-rm-temp-dir stage-dir)
+                  (vec 'sys-err (cdr br)))
+                (let* ((bsha (xar-sha256-hex (cdr br)))
+                       (wr (xa-try (lambda () (bytes-write-file (cat bsha "\n") staged-sha 384)))))
+                  (if (not (eq (vec-get-or wr 0 'err) 'ok))
+                    (progn
+                      (xar-rm-temp-dir stage-dir)
+                      (vec 'sys-err "failed to write cache sha256 sidecar"))
+                    (if (not (xar-ensure-file-mode staged-sha 384 "00600"))
                       (progn
                         (xar-rm-temp-dir stage-dir)
-                        (vec 'sys-err "failed to write cache sha256 sidecar"))
+                        (vec 'sys-err "failed to chmod 0600 cache sha256 sidecar"))
                       (if (not (sys-rename staged-sha sidecar))
                         (progn
                           (xar-rm-temp-dir stage-dir)
@@ -1065,9 +1525,28 @@
 ;; Execution Modes (Cached, --build-only, --no-cache)
 ;; ---------------------------------------------------------------------------
 
-;; Execute a compiled script binary with verbatim forwarded arguments and relay stdout/stderr and exit code.
-(def xar-run-compiled ((bin-path str) (script-args xar-StrList)) -> i64 (!io !fs-ro !exec)
-  (let* ((ex (sys-exec (cons bin-path script-args) ""))
+;; Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via /usr/bin/env without an extra fork.
+(def xar-build-exec-argv ((bin-path str) (script-path str) (script-args xar-StrList)) -> xar-StrList (!fs-ro !try)
+  (let ((abs-script (xar-realpath script-path)))
+    (if (and (not (null abs-script))
+             (not (xar-has-bad-ctrl-p abs-script))
+             (xar-regular-file-p "/usr/bin/env"))
+      (let ((env-assign (cat "ALIEN_SCRIPT_PATH=" abs-script)))
+        (if (xar-str-contains-p bin-path "=")
+          (cons "/usr/bin/env"
+                (cons "--"
+                      (cons env-assign
+                            (cons "/bin/sh"
+                                  (cons "-c"
+                                        (cons "exec -- \"$@\""
+                                              (cons "_" (cons bin-path script-args))))))))
+          (cons "/usr/bin/env" (cons "--" (cons env-assign (cons bin-path script-args))))))
+      (cons bin-path script-args))))
+
+;; Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
+(def xar-run-compiled ((bin-path str) (script-path str) (script-args xar-StrList)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((cmd (xar-build-exec-argv bin-path script-path script-args))
+         (ex (sys-exec cmd ""))
          (rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex)))
@@ -1087,56 +1566,73 @@
 ;; Execute a script in --no-cache mode inside a private temp directory that is always removed after execution.
 (def xar-run-no-cache ((opts xar-Opts) (cli str) (compiler str) (lib-dir any)) -> i64 (!io !fs !exec !try)
   (let ((script-path (get-or opts "script" ""))
-        (script-args (get-or opts "script-args" nil))
-        (o2 (get-or opts "o2" nil))
-        (no-typecheck (get-or opts "no-typecheck" nil)))
+        (script-args (get-or opts "script-args" nil)))
     (xar-let-ok-with (e (xar-err e 1))
       ((tmp-dir (xar-mktemp-dir "alien-run")))
       (let* ((tmp-bin (xar-path-join tmp-dir "script"))
-             (cres (xar-compile-to-bin cli compiler lib-dir o2 no-typecheck script-path tmp-bin)))
+             (cres (xar-compile-to-bin cli compiler lib-dir opts script-path tmp-bin)))
         (if (not (eq (vec-get-or cres 0 'err) 'ok))
           (progn
             (xar-rm-temp-dir tmp-dir)
             (xar-report-compile-fail cres))
-          (let ((rc (xar-run-compiled tmp-bin script-args)))
+          (let ((rc (xar-run-compiled tmp-bin script-path script-args)))
             (progn
               (xar-rm-temp-dir tmp-dir)
               rc)))))))
 
 ;; Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
-(def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any)) -> i64 (!io !fs !exec !try)
+(def xar-run-cached ((opts xar-Opts) (cli str) (compiler str) (lib-dir any) (repo-root any) (proc-env any) (proc-st xar-VecRes) (mnts any)) -> i64 (!io !fs !exec !try)
   (let ((script-path (get-or opts "script" ""))
         (script-args (get-or opts "script-args" nil))
-        (o2 (get-or opts "o2" nil))
-        (no-typecheck (get-or opts "no-typecheck" nil))
         (build-only (get-or opts "build-only" nil)))
     (xar-let-ok-with (e (xar-err e 1))
-      ((cache-dir (xar-resolve-cache-dir (get-or opts "cache-dir" nil) repo-root))
+      ((cache-dir (xar-resolve-cache-dir (get-or opts "cache-dir" nil) repo-root proc-env proc-st mnts))
        (deps (xar-collect-script-deps script-path lib-dir))
        (tool-fp (xar-stat-fingerprint compiler cli)))
       (let* ((src (vec-get-or deps 0 ""))
              (mods (vec-get-or deps 1 nil))
-             (key (xar-compute-cache-key o2 no-typecheck tool-fp src mods))
-             (hit (xar-cache-check cache-dir key)))
+             (key (xar-compute-cache-key opts tool-fp src mods))
+             (hit (xar-cache-check cache-dir key proc-st mnts)))
         (if (not (null hit))
           (let ((bin-path (cdr hit)))
             (if build-only
               (progn (print bin-path) 0)
-              (xar-run-compiled bin-path script-args)))
-          (let ((sres (xar-cache-compile-store cache-dir key cli compiler lib-dir o2 no-typecheck script-path)))
+              (xar-run-compiled bin-path script-path script-args)))
+          (let ((sres (xar-cache-compile-store cache-dir key cli compiler lib-dir opts script-path)))
             (cond
               ((eq (vec-get-or sres 0 'sys-err) 'ok)
                (let ((bin-path (vec-get-or sres 1 "")))
                  (if build-only
                    (progn (print bin-path) 0)
-                   (xar-run-compiled bin-path script-args))))
+                   (xar-run-compiled bin-path script-path script-args))))
               ((eq (vec-get-or sres 0 'sys-err) 'err)
                (xar-report-compile-fail sres))
               (t (xar-err (vec-get-or sres 1 "cache compile error") 1)))))))))
 
 ;; ---------------------------------------------------------------------------
-;; CLI Option Parsing & Help Text
+;; CLI Option Parsing, Capability Validation & Help Text
 ;; ---------------------------------------------------------------------------
+
+;; Check whether a single capability token is one of the 9 supported static capability names.
+(def xar-caps-name-ok-p (s)
+  (or (equal s "io") (equal s "fs-ro") (equal s "fs-rw") (equal s "fs")
+      (equal s "net") (equal s "exec") (equal s "actors") (equal s "jit")
+      (equal s "try")))
+
+;; Validate each comma-separated capability token inside a --caps specification.
+(def xar-caps-parts-valid-loop (s n start i)
+  (cond
+    ((fx>= i n)
+     (xar-caps-name-ok-p (sub s start n)))
+    ((fx= (at s i) 44)
+     (and (xar-caps-name-ok-p (sub s start i))
+          (xar-caps-parts-valid-loop s n (fx+ i 1) (fx+ i 1))))
+    (t (xar-caps-parts-valid-loop s n start (fx+ i 1)))))
+
+;; Accept none, all, *, empty string, or a comma-separated list of known capability names.
+(def xar-caps-valid-p (s)
+  (or (equal s "") (equal s "none") (equal s "all") (equal s "*")
+      (xar-caps-parts-valid-loop s (len s) 0 0)))
 
 ;; Print alien-run usage and option reference to stdout.
 (def xar-print-help () -> i64 !io
@@ -1147,11 +1643,16 @@
     (print "  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or build/alien-compiler)")
     (print "  --cli <path>          Path to alien CLI (default: sibling of alien-run or build/alien)")
     (print "  --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)")
+    (print "  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma list)")
+    (print "  --check-contracts     Enable runtime requires/ensures contract checks")
+    (print "  --fast                Use warm compile daemon when running (falls back to cold)")
+    (print "  --shake               Enable dead-code elimination for smaller cached binaries")
     (print "  --build-only          Compile/fetch cached ELF binary and print its path (do not execute)")
-    (print "  --no-cache            Bypass binary cache and compile into a private temp dir (cleaned up after run)")
+    (print "  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)")
     (print "  --no-typecheck        Skip offline static type checking for faster script launch")
-    (print "  -O2, --o2             Compile script with -O2 optimization")
-    (print "  --self-test           Run built-in self-test suite")
+    (print "  -O2, --O2, --o2       Compile script with -O2 optimization")
+    (print "  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
+    (print "  --self-test           Run built-in 14-check self-test suite")
     (print "  -h, --help            Print usage and exit 0")
     0))
 
@@ -1164,6 +1665,16 @@
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xar-parse-args-loop (cdr rest) (put opts key (car rest)))))
+
+;; Consume, lowercase, and validate a --caps argument before continuing option parsing.
+(def xar-take-caps (rest opts)
+  (if (null rest)
+    (cons nil "missing value for --caps")
+    (let ((v (string-downcase (car rest))))
+      (if (xar-caps-valid-p v)
+        (xar-parse-args-loop (cdr rest) (put opts "caps" v))
+        (cons nil (cat "invalid --caps value: " (car rest)
+                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)"))))))
 
 ;; Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 (def xar-parse-args-loop ((args xar-StrList) (opts xar-Opts)) -> xar-Result
@@ -1188,6 +1699,14 @@
          (xar-parse-args-loop rest (put opts "no-typecheck" t)))
         ((or (equal a "-O2") (equal a "--o2") (equal a "--O2"))
          (xar-parse-args-loop rest (put opts "o2" t)))
+        ((equal a "--check-contracts")
+         (xar-parse-args-loop rest (put opts "check-contracts" t)))
+        ((equal a "--fast")
+         (xar-parse-args-loop rest (put opts "fast" t)))
+        ((equal a "--shake")
+         (xar-parse-args-loop rest (put opts "shake" t)))
+        ((equal a "--caps")
+         (xar-take-caps rest opts))
         ((equal a "--lib-dir")
          (xar-take-opt a rest opts "lib-dir"))
         ((equal a "--compiler")
@@ -1244,6 +1763,13 @@
         (xar-st-count-real-entries (cdr xs) acc)
         (xar-st-count-real-entries (cdr xs) (fx+ acc 1))))))
 
+;; Verify that every element of a string list is pairwise distinct (for cache key separation checks).
+(def xar-st-all-distinct-p (xs)
+  (cond
+    ((null xs) t)
+    ((xar-str-list-contains-p (cdr xs) (car xs)) nil)
+    (t (xar-st-all-distinct-p (cdr xs)))))
+
 ;; Build base invocation prefix for child self-test runs, forwarding resolved --cli, --compiler, and optional --gc-size.
 (def xar-st-base-cmd ((self-exe str) (cli str) (compiler str) (gc-size any)) -> xar-StrList
   (if (not (null gc-size))
@@ -1265,24 +1791,139 @@
          (t1 (sys-time-ns)))
     (vec (xar-norm-rc (nth 0 ex)) (nth 1 ex) (nth 2 ex) (- t1 t0))))
 
-;; Execute the 10-check built-in self-test suite in an isolated temporary workspace.
-(def xar-run-self-test ((opts xar-Opts) (self-exe str) (self-dir str)) -> i64 (!io !fs !exec !try)
+;; Run a child alien-run invocation with custom TMPDIR and ALIEN_SCRIPT_NO_CACHE=1 for env bypass tests.
+(def xar-st-exec-env-nocache ((tmpdir str) (cmd xar-StrList)) -> xar-VecRes (!io !exec)
+  (let* ((sh-cmd (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; ALIEN_SCRIPT_NO_CACHE=1; export TMPDIR ALIEN_SCRIPT_NO_CACHE; shift; exec -- \"$@\"" "_" tmpdir) cmd))
+         (t0 (sys-time-ns))
+         (ex (sys-exec sh-cmd ""))
+         (t1 (sys-time-ns)))
+    (vec (xar-norm-rc (nth 0 ex)) (nth 1 ex) (nth 2 ex) (- t1 t0))))
+
+;; Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
+(def xar-st-run-safety-and-speed ((base xar-StrList) (work str) (cache-dir str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
+  (let ((pure-script (xar-path-join work "pure_ok.aln"))
+        (io-script (xar-path-join work "io_need.aln"))
+        (cc-script (xar-path-join work "contracts.aln"))
+        (fast-script (xar-path-join work "fast_hello.aln")))
+    (progn
+      (write-file pure-script "(def xa-cli-main ()\n  0)\n")
+      (write-file io-script "(def xa-cli-main () !io\n  (print \"io-ok\")\n  0)\n")
+      (write-file cc-script
+        (cat "(def pos-inc (x)\n"
+             "  (requires (> x 0))\n"
+             "  (ensures (> result 0))\n"
+             "  (+ x 1))\n"
+             "(def bad-ens (x)\n"
+             "  (requires (> x 0))\n"
+             "  (ensures (> result 100))\n"
+             "  (+ x 1))\n"
+             "(def xa-cli-main () !io\n"
+             "  (let ((a (cdr (sys-argv))))\n"
+             "    (cond\n"
+             "      ((and (not (null a)) (equal (car a) \"ens\")) (print (bad-ens 5)) 0)\n"
+             "      ((and (not (null a)) (equal (car a) \"req\")) (print (pos-inc -2)) 0)\n"
+             "      (t (print (pos-inc 5)) 0))))\n"))
+      (write-file fast-script "(def xa-cli-main () !io\n  (print \"fast-ok\")\n  0)\n")
+      ;; Test 10: --caps none allows pure script and rejects !io script
+      (let* ((r10-pure (xar-st-exec (append base (list "--cache-dir" cache-dir "--caps" "none" pure-script))))
+             (r10-io (xar-st-exec (append base (list "--cache-dir" cache-dir "--caps" "none" io-script))))
+             (r10-io-ok (xar-st-exec (append base (list "--cache-dir" cache-dir "--caps" "io" io-script))))
+             (ok10 (and (fx= (vec-get-or r10-pure 0 1) 0)
+                        (not (fx= (vec-get-or r10-io 0 0) 0))
+                        (xar-str-contains-p (vec-get-or r10-io 2 "") "Capability error")
+                        (fx= (vec-get-or r10-io-ok 0 1) 0)
+                        (equal (vec-get-or r10-io-ok 1 "") "io-ok\n")))
+             (st10 (xar-st-record ok10 "10. --caps static isolation (pure ok, !io rejected under none)"
+                                  (cat "pure=" (str (vec-get-or r10-pure 0 -1)) ", io/none=" (str (vec-get-or r10-io 0 -1)) ", io/io=" (str (vec-get-or r10-io-ok 0 -1)))
+                                  st0))
+             ;; Test 11: --check-contracts enforces both requires and ensures contracts
+             (r11-ok (xar-st-exec (append base (list "--cache-dir" cache-dir "--check-contracts" cc-script))))
+             (r11-req (xar-st-exec (append base (list "--cache-dir" cache-dir "--check-contracts" cc-script "req"))))
+             (r11-ens (xar-st-exec (append base (list "--cache-dir" cache-dir "--check-contracts" cc-script "ens"))))
+             (ok11 (and (fx= (vec-get-or r11-ok 0 1) 0)
+                        (equal (vec-get-or r11-ok 1 "") "6\n")
+                        (not (fx= (vec-get-or r11-req 0 0) 0))
+                        (xar-str-contains-p (vec-get-or r11-req 2 "") "Contract violation")
+                        (not (fx= (vec-get-or r11-ens 0 0) 0))
+                        (xar-str-contains-p (vec-get-or r11-ens 2 "") "Contract violation")))
+             (st11 (xar-st-record ok11 "11. --check-contracts catches requires & ensures violations"
+                                  (cat "ok=" (str (vec-get-or r11-ok 0 -1)) ", req=" (str (vec-get-or r11-req 0 -1)) ", ens=" (str (vec-get-or r11-ens 0 -1)))
+                                  st10))
+             ;; Test 12: Separate cache entries for different flags (--caps, --check-contracts, -O2, --shake, --fast)
+             (b-base (xar-st-exec (append base (list "--cache-dir" cache-dir "--build-only" io-script))))
+             (b-o2 (xar-st-exec (append base (list "--cache-dir" cache-dir "-O2" "--build-only" io-script))))
+             (b-caps (xar-st-exec (append base (list "--cache-dir" cache-dir "--caps" "io" "--build-only" io-script))))
+             (b-cc (xar-st-exec (append base (list "--cache-dir" cache-dir "--check-contracts" "--build-only" io-script))))
+             (b-shk (xar-st-exec (append base (list "--cache-dir" cache-dir "--shake" "--build-only" io-script))))
+             (b-fst (xar-st-exec (append base (list "--cache-dir" cache-dir "--fast" "--build-only" io-script))))
+             (paths12 (list (xar-strip-one-nl (vec-get-or b-base 1 ""))
+                            (xar-strip-one-nl (vec-get-or b-o2 1 ""))
+                            (xar-strip-one-nl (vec-get-or b-caps 1 ""))
+                            (xar-strip-one-nl (vec-get-or b-cc 1 ""))
+                            (xar-strip-one-nl (vec-get-or b-shk 1 ""))
+                            (xar-strip-one-nl (vec-get-or b-fst 1 ""))))
+             (st-b0 (sys-lstat (car paths12)))
+             (st-s0 (sys-lstat (cat (car paths12) ".sha256")))
+             (ok12 (and (fx= (vec-get-or b-base 0 1) 0)
+                        (fx= (vec-get-or b-o2 0 1) 0)
+                        (fx= (vec-get-or b-caps 0 1) 0)
+                        (fx= (vec-get-or b-cc 0 1) 0)
+                        (fx= (vec-get-or b-shk 0 1) 0)
+                        (fx= (vec-get-or b-fst 0 1) 0)
+                        (xar-st-all-distinct-p paths12)
+                        (xar-reg-stat-p st-b0)
+                        (fx= (fxand (nth 2 st-b0) 4095) 448)
+                        (xar-reg-stat-p st-s0)
+                        (fx= (fxand (nth 2 st-s0) 4095) 384)))
+             (st12 (xar-st-record ok12 "12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast"
+                                  (if ok12 "6 distinct 0700/0600 entries" "cache key collision or build error")
+                                  st11))
+             ;; Test 13: Zero-fork warm cache hit latency benchmark + ALIEN_SCRIPT_PATH injection
+             (sp-script (xar-path-join work "script_path_check.aln"))
+             (_wsp (write-file sp-script "(def xa-cli-main () (!io !exec)\n  (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf '%s' \\\"$ALIEN_SCRIPT_PATH\\\"\") \"\")))\n    (print (nth 1 ex))\n    0))\n"))
+             (r13-sp (xar-st-exec (append base (list "--cache-dir" cache-dir sp-script))))
+             (want-sp (xar-realpath sp-script))
+             (r13-cold (xar-st-exec (append base (list "--cache-dir" cache-dir fast-script))))
+             (r13-warm (xar-st-exec (append base (list "--cache-dir" cache-dir fast-script))))
+             (ok13 (and (fx= (vec-get-or r13-sp 0 1) 0)
+                        (not (null want-sp))
+                        (equal (xar-strip-one-nl (vec-get-or r13-sp 1 "")) want-sp)
+                        (fx= (vec-get-or r13-cold 0 1) 0)
+                        (equal (vec-get-or r13-cold 1 "") "fast-ok\n")
+                        (fx= (vec-get-or r13-warm 0 1) 0)
+                        (equal (vec-get-or r13-warm 1 "") "fast-ok\n")
+                        (< (vec-get-or r13-warm 3 0) (vec-get-or r13-cold 3 0))
+                        (< (vec-get-or r13-warm 3 0) 50000000)))
+             (st13 (xar-st-record ok13 "13. zero-fork warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH"
+                                  (cat "cold=" (xar-format-ms (vec-get-or r13-cold 3 0)) "ms, warm=" (xar-format-ms (vec-get-or r13-warm 3 0)) "ms")
+                                  st12)))
+        st13))))
+
+;; Execute the 14-check built-in self-test suite in an isolated temporary workspace.
+(def xar-run-self-test ((opts xar-Opts) (self-exe str) (self-dir str) (mnts any)) -> i64 (!io !fs !exec !try)
   (xar-let-ok-with (e (xar-err e 1))
-    ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") (list "build/alien") "alien CLI" "--cli"))
-     (compiler (xar-resolve-tool (get-or opts "compiler" nil) self-dir (list "alien-compiler" "xa_stage2") (list "build/alien-compiler") "compiler" "--compiler"))
+    ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") (list "build/alien") "alien CLI" "--cli" mnts))
+     (compiler (xar-resolve-tool (get-or opts "compiler" nil) self-dir (list "alien-compiler" "xa_stage2") (list "build/alien-compiler") "compiler" "--compiler" mnts))
      (work (xar-mktemp-dir "alien-run-selftest")))
-    (let* ((gc-size (get-or opts "gc-size" nil))
+    (let* ((proc-env (xar-load-proc-env))
+           (gc-size (get-or opts "gc-size" nil))
            (cli-rp (xar-realpath cli))
            (comp-rp (xar-realpath compiler))
            (cli-abs (if (not (null cli-rp)) cli-rp cli))
            (comp-abs (if (not (null comp-rp)) comp-rp compiler))
-           (base (xar-st-base-cmd self-exe cli-abs comp-abs gc-size))
+           (raw-base (xar-st-base-cmd self-exe cli-abs comp-abs gc-size))
+           (base (if (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1")
+                   (append (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_NO_CACHE") raw-base)
+                   raw-base))
            (lib-dir (xar-path-join work "lib"))
            (sub-dir (xar-path-join lib-dir "sub"))
            (cache-dir (xar-path-join work "cache"))
            (tmp-root (xar-path-join work "tmproot"))
            (real-sym-tgt (xar-path-join work "real_cache"))
            (sym-cache (xar-path-join work "sym_cache"))
+           (sym-work (xar-path-join work "sym_work"))
+           (sym-lib (xar-path-join work "sym_lib"))
+           (unused-cache (xar-path-join work "unused_nocache_dir"))
            (mod-leaf (xar-path-join sub-dir "leaf.aln"))
            (mod-wrap (xar-path-join lib-dir "wrap.aln"))
            (app-script (xar-path-join work "app.aln"))
@@ -1295,6 +1936,8 @@
         (sys-mkdir tmp-root)
         (sys-mkdir real-sym-tgt)
         (sys-exec (list "ln" "-s" real-sym-tgt sym-cache) "")
+        (sys-exec (list "ln" "-s" work sym-work) "")
+        (sys-exec (list "ln" "-s" lib-dir sym-lib) "")
         (write-file mod-leaf "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 10))\n")
         (write-file mod-wrap "(module wrap\n  (export wrap-val)\n  (import sub.leaf)\n  (def wrap-val () (+ (leaf-val) 5)))\n")
         (write-file app-script "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n")
@@ -1384,28 +2027,50 @@
                    (st7 (xar-st-record ok7 "7. --build-only direct exec + --no-cache conflict (rc=2)"
                                        (if ok7 "verified" (cat "rc=" (str (vec-get-or b7 0 -1)) "/" (str (vec-get-or d7 0 -1)) "/" (str (vec-get-or bad7 0 -1))))
                                        st6))
-                   ;; Test 8: --no-cache cleans up its private temp dir on both rc=0 and rc=42
+                   ;; Test 8: --no-cache & ALIEN_SCRIPT_NO_CACHE=1 clean up temp dirs without populating cache
                    (r8a (xar-st-exec-tmpdir tmp-root (append base (list "--no-cache" args-script "nocache"))))
                    (left8a (xar-st-dir-entry-count tmp-root))
                    (r8b (xar-st-exec-tmpdir tmp-root (append base (list "--no-cache" exit-script "42"))))
                    (left8b (xar-st-dir-entry-count tmp-root))
+                   (r8c (xar-st-exec-env-nocache tmp-root (append raw-base (list "--cache-dir" unused-cache args-script "env-nocache"))))
+                   (left8c (xar-st-dir-entry-count tmp-root))
+                   (r8d (xar-st-exec-env-nocache tmp-root (append raw-base (list "--cache-dir" cache-dir "--build-only" args-script))))
                    (ok8 (and (fx= (vec-get-or r8a 0 1) 0)
                              (equal (vec-get-or r8a 1 "") "(\"nocache\")\n")
                              (fx= left8a 0)
                              (fx= (vec-get-or r8b 0 0) 42)
-                             (fx= left8b 0)))
-                   (st8 (xar-st-record ok8 "8. --no-cache temp directory cleanup"
-                                       (cat "leftover=" (str left8a) "," (str left8b))
+                             (fx= left8b 0)
+                             (fx= (vec-get-or r8c 0 1) 0)
+                             (equal (vec-get-or r8c 1 "") "(\"env-nocache\")\n")
+                             (fx= left8c 0)
+                             (not (xar-dir-p unused-cache))
+                             (fx= (vec-get-or r8d 0 1) 0)
+                             (xar-regular-file-p (xar-strip-one-nl (vec-get-or r8d 1 "")))))
+                   (st8 (xar-st-record ok8 "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup"
+                                       (cat "leftover=" (str left8a) "," (str left8b) "," (str left8c))
                                        st7))
-                   ;; Test 9: Symlinked --cache-dir (direct, trailing-space evade, symlinked CWD) refused + setgid parent handled
+                   ;; Test 9: Cache & module symlink guards (cache rejects symlinked CWD; module-importing script in symlinked CWD succeeds)
                    (r9a (xar-st-exec (append base (list "--cache-dir" sym-cache args-script))))
                    (r9b (xar-st-exec (append base (list "--cache-dir" (cat sym-cache " ") args-script))))
                    (r9c (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" sym-cache)
                                              base (list "--cache-dir" "relcache" args-script))))
+                   (r9e (xar-st-exec (append base (list "--cache-dir" (xar-path-join work "ghost/../sym_cache/sub") args-script))))
                    (sgid-parent (xar-path-join work "sgid_parent"))
                    (_sg1 (sys-mkdir sgid-parent))
                    (_sg2 (sys-exec (list "chmod" "2755" "--" sgid-parent) ""))
                    (r9d (xar-st-exec (append base (list "--cache-dir" (xar-path-join sgid-parent "subcache") args-script "sgid-ok"))))
+                   (real-cwd9 (xar-path-join work "real_cwd9"))
+                   (dang-pwd9 (xar-path-join work "dangling_pwd9"))
+                   (_rc9 (sys-mkdir real-cwd9))
+                   (_dp9 (sys-exec (list "ln" "-s" (xar-path-join work "no_such_dir/../real_cwd9") dang-pwd9) ""))
+                   (r9f (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && exec -- \"$@\"" "_" real-cwd9 dang-pwd9)
+                                             base (list "--cache-dir" "okcache" args-script "dpwd-ok"))))
+                   (r9g (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" sym-work)
+                                             base (list "--lib-dir" "lib" "--cache-dir" cache-dir "./app.aln"))))
+                   (r9h (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" work)
+                                             base (list "--lib-dir" "sym_lib" "--cache-dir" cache-dir "./app.aln"))))
+                   (r9i (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" work)
+                                             base (list "--lib-dir" "ghost/../sym_lib" "--cache-dir" cache-dir "./app.aln"))))
                    (tgt-cnt (xar-st-dir-entry-count real-sym-tgt))
                    (ok9 (and (not (fx= (vec-get-or r9a 0 0) 0))
                              (xar-str-contains-p (vec-get-or r9a 2 "") "symlink")
@@ -1413,39 +2078,50 @@
                              (fx= tgt-cnt 0)
                              (not (fx= (vec-get-or r9c 0 0) 0))
                              (xar-str-contains-p (vec-get-or r9c 2 "") "symlink")
+                             (not (fx= (vec-get-or r9e 0 0) 0))
+                             (xar-str-contains-p (vec-get-or r9e 2 "") "symlink")
                              (fx= (vec-get-or r9d 0 1) 0)
-                             (equal (vec-get-or r9d 1 "") "(\"sgid-ok\")\n")))
-                   (st9 (xar-st-record ok9 "9. cache security guards (symlink/trailing-space/symlink-cwd/setgid)"
-                                       (cat "rc=" (str (vec-get-or r9a 0 -1)) "/" (str (vec-get-or r9c 0 -1)) ", target-entries=" (str tgt-cnt))
+                             (equal (vec-get-or r9d 1 "") "(\"sgid-ok\")\n")
+                             (fx= (vec-get-or r9f 0 1) 0)
+                             (equal (vec-get-or r9f 1 "") "(\"dpwd-ok\")\n")
+                             (fx= (vec-get-or r9g 0 1) 0)
+                             (equal (vec-get-or r9g 1 "") "val2=42\n")
+                             (not (fx= (vec-get-or r9h 0 0) 0))
+                             (xar-str-contains-p (vec-get-or r9h 2 "") "symlink")
+                             (not (fx= (vec-get-or r9i 0 0) 0))
+                             (xar-str-contains-p (vec-get-or r9i 2 "") "symlink")))
+                   (st9 (xar-st-record ok9 "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)"
+                                       (cat "rc=" (str (vec-get-or r9a 0 -1)) "/" (str (vec-get-or r9c 0 -1)) "/" (str (vec-get-or r9e 0 -1)) "/" (str (vec-get-or r9g 0 -1)) "/" (str (vec-get-or r9h 0 -1)) "/" (str (vec-get-or r9i 0 -1)) ", target-entries=" (str tgt-cnt))
                                        st8))
-                   ;; Test 10: --no-typecheck skips static container-element check and separates cache keys
-                   (r10a (xar-st-exec (append base (list "--cache-dir" cache-dir notc-script))))
-                   (r10b (xar-st-exec (append base (list "--cache-dir" cache-dir "--no-typecheck" notc-script))))
-                   (r10c (xar-st-exec-tmpdir tmp-root (append base (list "--no-cache" "--no-typecheck" notc-script))))
-                   (b10a (xar-st-exec (append base (list "--cache-dir" cache-dir "--build-only" args-script))))
-                   (b10b (xar-st-exec (append base (list "--cache-dir" cache-dir "--no-typecheck" "--build-only" args-script))))
-                   (bin10a (xar-strip-one-nl (vec-get-or b10a 1 "")))
-                   (bin10b (xar-strip-one-nl (vec-get-or b10b 1 "")))
-                   (ok10 (and (not (fx= (vec-get-or r10a 0 0) 0))
-                              (or (xar-str-contains-p (vec-get-or r10a 2 "") "Type error")
-                                  (xar-str-contains-p (vec-get-or r10a 1 "") "Type error"))
-                              (fx= (vec-get-or r10b 0 1) 0)
-                              (equal (vec-get-or r10b 1 "") "2\n")
-                              (fx= (vec-get-or r10c 0 1) 0)
-                              (equal (vec-get-or r10c 1 "") "2\n")
-                              (fx= (vec-get-or b10a 0 1) 0)
-                              (fx= (vec-get-or b10b 0 1) 0)
-                              (xar-regular-file-p bin10a)
-                              (xar-regular-file-p bin10b)
-                              (not (equal bin10a bin10b))))
-                   (st10 (xar-st-record ok10 "10. --no-typecheck bypass + cache key separation"
-                                        (if ok10
-                                          "distinct cache keys"
-                                          (cat "rc=" (str (vec-get-or r10a 0 -1)) "/" (str (vec-get-or r10b 0 -1)) "/" (str (vec-get-or r10c 0 -1))))
-                                        st9)))
+                   (st13 (xar-st-run-safety-and-speed base work cache-dir st9))
+                   ;; Test 14: --no-typecheck skips static container-element check and separates cache keys
+                   (r14a (xar-st-exec (append base (list "--cache-dir" cache-dir notc-script))))
+                   (r14b (xar-st-exec (append base (list "--cache-dir" cache-dir "--no-typecheck" notc-script))))
+                   (r14c (xar-st-exec-tmpdir tmp-root (append base (list "--no-cache" "--no-typecheck" notc-script))))
+                   (b14a (xar-st-exec (append base (list "--cache-dir" cache-dir "--build-only" args-script))))
+                   (b14b (xar-st-exec (append base (list "--cache-dir" cache-dir "--no-typecheck" "--build-only" args-script))))
+                   (bin14a (xar-strip-one-nl (vec-get-or b14a 1 "")))
+                   (bin14b (xar-strip-one-nl (vec-get-or b14b 1 "")))
+                   (ok14 (and (not (fx= (vec-get-or r14a 0 0) 0))
+                              (or (xar-str-contains-p (vec-get-or r14a 2 "") "Type error")
+                                  (xar-str-contains-p (vec-get-or r14a 1 "") "Type error"))
+                              (fx= (vec-get-or r14b 0 1) 0)
+                              (equal (vec-get-or r14b 1 "") "2\n")
+                              (fx= (vec-get-or r14c 0 1) 0)
+                              (equal (vec-get-or r14c 1 "") "2\n")
+                              (fx= (vec-get-or b14a 0 1) 0)
+                              (fx= (vec-get-or b14b 0 1) 0)
+                              (xar-regular-file-p bin14a)
+                              (xar-regular-file-p bin14b)
+                              (not (equal bin14a bin14b))))
+                   (st-final (xar-st-record ok14 "14. --no-typecheck bypass + cache key separation"
+                                            (if ok14
+                                              "distinct cache keys"
+                                              (cat "rc=" (str (vec-get-or r14a 0 -1)) "/" (str (vec-get-or r14b 0 -1)) "/" (str (vec-get-or r14c 0 -1))))
+                                            st13)))
               (xar-rm-temp-dir work)
-              (print (cat "alien-run self-test: " (str (vec-get-or st10 0 0)) " passed, " (str (vec-get-or st10 1 1)) " failed"))
-              (if (fx= (vec-get-or st10 1 1) 0) 0 1))))))))
+              (print (cat "alien-run self-test: " (str (vec-get-or st-final 0 0)) " passed, " (str (vec-get-or st-final 1 1)) " failed"))
+              (if (fx= (vec-get-or st-final 1 1) 0) 0 1))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Exported Standalone Entrypoint (xa-cli-main)
@@ -1464,8 +2140,9 @@
           ((get-or opts "help" nil) (xar-print-help))
           ((get-or opts "self-test" nil)
            (let* ((self-exe (xar-real-self-exe argv0))
-                  (self-dir (if (xar-abs-path-p self-exe) (xar-dirname self-exe) "")))
-             (xar-run-self-test opts self-exe self-dir)))
+                  (self-dir (if (xar-abs-path-p self-exe) (xar-dirname self-exe) ""))
+                  (mnts (xar-load-mountinfo)))
+             (xar-run-self-test opts self-exe self-dir mnts)))
           ((and (get-or opts "build-only" nil) (get-or opts "no-cache" nil))
            (xar-err "--build-only cannot be combined with --no-cache" 2))
           ((null (get-or opts "script" nil))
@@ -1478,13 +2155,19 @@
                ((not (xar-regular-file-p script-path))
                 (xar-err (cat "script file not found or not a regular file: " script-path) 1))
                (t
-                (let ((self-dir (xar-real-self-dir argv0)))
+                (let ((self-dir (xar-real-self-dir argv0))
+                      (proc-env (xar-load-proc-env))
+                      (proc-st (xar-load-proc-status))
+                      (mnts (xar-load-mountinfo)))
                   (xar-let-ok-with (e (xar-err e 1))
-                    ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") (list "build/alien") "alien CLI" "--cli"))
-                     (compiler (xar-resolve-tool (get-or opts "compiler" nil) self-dir (list "alien-compiler" "xa_stage2") (list "build/alien-compiler") "compiler" "--compiler")))
+                    ((cli (xar-resolve-tool (get-or opts "cli" nil) self-dir (list "alien") (list "build/alien") "alien CLI" "--cli" mnts))
+                     (compiler (xar-resolve-tool (get-or opts "compiler" nil) self-dir (list "alien-compiler" "xa_stage2") (list "build/alien-compiler") "compiler" "--compiler" mnts)))
                     (let ((repo-root (xar-detect-repo-root self-dir cli)))
                       (xar-let-ok-with (e (xar-err e 1))
                         ((lib-dir (xar-resolve-lib-dir (get-or opts "lib-dir" nil) repo-root)))
-                        (if (get-or opts "no-cache" nil)
-                          (xar-run-no-cache opts cli compiler lib-dir)
-                          (xar-run-cached opts cli compiler lib-dir repo-root)))))))))))))))
+                        (let* ((env-no-cache (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1"))
+                               (no-cache (or (get-or opts "no-cache" nil)
+                                             (and env-no-cache (not (get-or opts "build-only" nil))))))
+                          (if no-cache
+                            (xar-run-no-cache opts cli compiler lib-dir)
+                            (xar-run-cached opts cli compiler lib-dir repo-root proc-env proc-st mnts))))))))))))))))

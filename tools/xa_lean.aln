@@ -463,6 +463,7 @@
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall")
           (xal-str-starts-with-p s "sys-")
+          (xal-str-starts-with-p s "proc-")
           (xal-str-starts-with-p s "unix-")
           (xal-str-starts-with-p s "node-")
           (xal-str-starts-with-p s "xa-jit-")

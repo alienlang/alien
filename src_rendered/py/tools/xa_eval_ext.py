@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 671 fns, 0 structs | 116 effectful]
-# effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
+# [Alien pure view (python) | 675 fns, 0 structs | 120 effectful]
+# effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7582,6 +7582,39 @@ def xae_b_sys_exec(args, genv):
         xae_check_str_list(argv, "sys-exec")
         return sys_exec(argv, stdin_s)
 
+# Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+# !caps: !exec
+def xae_b_proc_spawn(args, genv):
+    argv = xae_arity1(args, "proc-spawn")
+    if (not pairp(argv)):
+        return xae_raise("proc-spawn expects non-empty argv list")
+    else:
+        xae_check_str_list(argv, "proc-spawn")
+        return proc_spawn(argv)
+
+# Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+# !caps: !exec
+def xae_b_proc_write(args, genv):
+    xae_arity2(args, "proc-write")
+    h = head(args)
+    data = head(tail(args))
+    if (not ((data is None) or stringp(data))):
+        return xae_raise("Expected string")
+    else:
+        return proc_write(h, data)
+
+# Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
+# !caps: !exec
+def xae_b_proc_read_line(args, genv):
+    h = xae_arity1(args, "proc-read-line")
+    return proc_read_line(h)
+
+# Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+# !caps: !exec
+def xae_b_proc_wait(args, genv):
+    h = xae_arity1(args, "proc-wait")
+    return proc_wait(h)
+
 # Sequentially evaluates pmap over a proper list under the non-tail task barrier, preserving compiled error parity.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_pmap_loop(fn, xs, genv, acc):
@@ -8773,6 +8806,14 @@ def xae_dispatch_builtin(bname, arg_vals, genv):
         return (xae_b_sys_readdir(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("sys-exec")):
         return (xae_b_sys_exec(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("proc-spawn")):
+        return (xae_b_proc_spawn(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("proc-write")):
+        return (xae_b_proc_write(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("proc-read-line")):
+        return (xae_b_proc_read_line(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("proc-wait")):
+        return (xae_b_proc_wait(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("pmap")):
         return xae_b_pmap(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("xa-try")):
@@ -8798,7 +8839,7 @@ def xae_reg_builtins(m, specs):
 def xae_make_env_ex(is_child):
     m0 = {}
     m1 = xae_reg_builtins(m0, [sym("cons"), sym("car"), sym("cdr"), sym("cadr"), sym("cddr"), sym("caar"), sym("cdar"), sym("list"), sym("null"), sym("not"), sym("pairp"), sym("symbolp"), sym("stringp"), sym("numberp"), sym("functionp"), sym("eq"), sym("equal"), sym("append"), sym("reverse"), sym("length"), sym("nth"), sym("elt"), sym("assoc"), sym("member"), sym("+"), sym("-"), sym("*"), sym("/"), sym("mod"), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("string-length"), sym("string-ref"), sym("substring"), sym("string-append"), sym("string-downcase"), sym("sha256"), sym("hmac-sha256"), sym("char-code"), sym("string-to-symbol"), sym("symbol-to-string"), sym("string-to-number"), sym("number-to-string"), sym("funcall"), sym("apply"), sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("format-sexp"), sym("format-program"), sym("parse-lisp"), sym("print"), sym("print-err"), sym("error")])
-    m2 = xae_reg_builtins(m1, [sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del")])
+    m2 = xae_reg_builtins(m1, [sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("proc-spawn"), sym("proc-write"), sym("proc-read-line"), sym("proc-wait"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del")])
     return [m2, 0, {}, {}, is_child, {}, None, cons(sym("env-id"), is_child), 0, None, None, cons(0, {}), None]
 
 # Removes a list of symbol keys from a binding map (used to strip impure builtins from macro environments).
@@ -8811,7 +8852,7 @@ def xae_del_syms(m, syms):
 # Constructs a sandboxed pure evaluator environment for macro expansion by stripping all IO/FS/net/actor/JIT builtins.
 def xae_make_pure_env():
     env = xae_make_env_ex(None)
-    bm = xae_del_syms(xae_genv_bindings(env), [sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("print"), sym("print-err"), sym("bytes-write-file"), sym("spawn"), sym("self"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("xa-try")])
+    bm = xae_del_syms(xae_genv_bindings(env), [sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("print"), sym("print-err"), sym("bytes-write-file"), sym("spawn"), sym("self"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("proc-spawn"), sym("proc-write"), sym("proc-read-line"), sym("proc-wait"), sym("xa-try")])
     return xae_genv_with_bindings(env, bm)
 
 # Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.

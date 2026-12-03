@@ -2461,11 +2461,11 @@ function xarPushListRev(xs, stk) {
 }
 
 /**
- * Test whether a callee name is an mmap or Unix-socket I/O primitive counted in the render summary
- * banner.
+ * Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
+ * counted in the render summary banner.
  */
 function xarIsIoBuiltinP(hn) {
-  return (al_equal(hn, "mmap-file") || (al_equal(hn, "unix-listen") || (al_equal(hn, "unix-accept") || (al_equal(hn, "unix-connect") || (al_equal(hn, "unix-read-line") || (al_equal(hn, "unix-write") || al_equal(hn, "unix-close")))))));
+  return (al_equal(hn, "mmap-file") || (al_equal(hn, "unix-listen") || (al_equal(hn, "unix-accept") || (al_equal(hn, "unix-connect") || (al_equal(hn, "unix-read-line") || (al_equal(hn, "unix-write") || (al_equal(hn, "unix-close") || (al_equal(hn, "proc-spawn") || (al_equal(hn, "proc-write") || (al_equal(hn, "proc-read-line") || al_equal(hn, "proc-wait")))))))))));
 }
 
 /**

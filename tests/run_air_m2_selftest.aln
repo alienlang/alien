@@ -1,0 +1,736 @@
+#!/usr/bin/env alien-run
+;;; tests/run_air_m2_selftest.aln -- End-to-end AIR Milestone 2 gate:
+;;;   1. Backend x86-64 codegen unit self-test (xa-be-x64-selftest).
+;;;   2. CLI --emit-air & --emit-air-l: emit, parse, verify (xa-air-verify-str),
+;;;      and evaluate identically in alien-air-eval vs native ELF.
+;;;   3. 26-case Differential Suite (--backend elf vs --backend air):
+;;;      exact stdout + exit-code parity across fixnum/BigInt, GC stress (--gc-size 65536),
+;;;      vecs/strs/maps, deep self/mutual/closure TCO, 10-arg calls/tailcalls,
+;;;      2/4/6-value MV, with-arena + GC, local/cross-fn/arena/indirect catch-return,
+;;;      cond/case/and/or/->>/Lisp-1 shadow, floats/quotes, typed guards + xa-try,
+;;;      --call/--args + embedded stdlib, top-level init + --shake, --caps enforcement,
+;;;      -O2 slice deforestation, --check-contracts, --trace + trace-MV matrix,
+;;;      negative CLI flag conflicts, and AIR-L eval edge predicates.
+;;; Usage: ./tests/run_air_m2_selftest.aln [work-dir]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.testkit :as tk)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty-or (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Execute body-fn inside an explicit work-dir (created if needed) or a private auto-cleaned temp dir.
+(def run-with-work-dir (args prefix body-fn) (!io !fs !exec !try !dyn)
+  (let ((w-arg (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0))
+                 (car args)
+                 nil)))
+    (if (not (null w-arg))
+      (if (not (sh/mkdir-p w-arg))
+        (progn
+          (print (cat "FAIL: cannot create work-dir: " w-arg))
+          1)
+        (funcall body-fn w-arg))
+      (sh/with-temp-dir prefix body-fn))))
+
+;; Check whether a selftest output string represents truthy `t` or `(t ...)`.
+(def selftest-ok-out-p (out)
+  (or (equal out "t") (s/starts-with out "(t ")))
+
+;; Build an alien CLI compile argv list for backend, optional extra flags, input file, and output binary.
+(def alien-compile-argv (alien comp backend comp-flags src-path out-elf)
+  (append (list alien "--compiler" comp "--backend" backend)
+          (append comp-flags (list "--file" src-path "--out-elf" out-elf))))
+
+;; Build a compiled-binary invocation argv list with --call and optional --args / --gc-size flags.
+(def bin-run-argv (bin call-fn args-sexp run-gc)
+  (let* ((a0 (list bin "--call" call-fn))
+         (a1 (if (and (stringp args-sexp) (fx> (len args-sexp) 0))
+               (append a0 (list "--args" args-sexp))
+               a0)))
+    (if (and (stringp run-gc) (fx> (len run-gc) 0))
+      (append a1 (list "--gc-size" run-gc))
+      a1)))
+
+;; Compile src with both --backend elf and --backend air, asserting identical exit codes and exact stdout bytes.
+(def diff-air (w comp alien name src call-fn args-sexp run-gc comp-flags) (!io !fs !exec)
+  (let* ((aln (sh/path-join w (cat name ".aln")))
+         (elf-bin (sh/path-join w (cat name ".elf")))
+         (air-bin (sh/path-join w (cat name ".air.elf")))
+         (_w (write-file aln (cat src "\n")))
+         (c-elf (sh/exec-cmd (alien-compile-argv alien comp "elf" comp-flags aln elf-bin) "")))
+    (if (not (fx= (at c-elf 0) 0))
+      (progn
+        (print (cat "FAIL: " name " elf compile (rc=" (str (at c-elf 0)) "): "
+                    (s/rstrip-nl (cat (at c-elf 1) (at c-elf 2)))))
+        nil)
+      (let ((c-air (sh/exec-cmd (alien-compile-argv alien comp "air" comp-flags aln air-bin) "")))
+        (if (not (fx= (at c-air 0) 0))
+          (progn
+            (print (cat "FAIL: " name " air compile (rc=" (str (at c-air 0)) "): "
+                        (s/rstrip-nl (cat (at c-air 1) (at c-air 2)))))
+            nil)
+          (let* ((r-elf (sh/exec-cmd (bin-run-argv elf-bin call-fn args-sexp run-gc) ""))
+                 (r-air (sh/exec-cmd (bin-run-argv air-bin call-fn args-sexp run-gc) ""))
+                 (elf-rc (at r-elf 0))
+                 (air-rc (at r-air 0))
+                 (elf-out (at r-elf 1))
+                 (air-out (at r-air 1)))
+            (cond
+              ((not (fx= elf-rc air-rc))
+               (print (cat "FAIL: " name " exit code mismatch (elf=" (str elf-rc) " air=" (str air-rc) ")"))
+               (print (cat "  elf err: " (s/rstrip-nl (at r-elf 2))))
+               (print (cat "  air err: " (s/rstrip-nl (at r-air 2))))
+               nil)
+              ((not (equal elf-out air-out))
+               (print (cat "FAIL: " name " stdout mismatch:"))
+               (print (cat "  elf: " (s/rstrip-nl elf-out)))
+               (print (cat "  air: " (s/rstrip-nl air-out)))
+               nil)
+              (t t))))))))
+
+;; Run a list of (name src call-fn args-sexp run-gc comp-flags) diff-air specs, returning updated pass count or -1.
+(def run-diff-specs (w comp alien specs pass-cnt) (!io !fs !exec)
+  (if (null specs)
+    pass-cnt
+    (let* ((sp (car specs))
+           (ok (diff-air w comp alien
+                 (nth 0 sp) (nth 1 sp) (nth 2 sp) (nth 3 sp) (nth 4 sp) (nth 5 sp))))
+      (if ok
+        (run-diff-specs w comp alien (cdr specs) (fx+ pass-cnt 1))
+        -1))))
+
+;; Verify --emit-air and --emit-air-l file/stdout parity, AIR verifier acceptance, and 4-way evaluation equality.
+(def check-emit-air (w comp alien eval-bin) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "emit_test.aln"))
+         (h-path (sh/path-join w "emit_h.air"))
+         (l-path (sh/path-join w "emit_l.air"))
+         (nat-bin (sh/path-join w "emit_nat.elf"))
+         (air-bin (sh/path-join w "emit_air.elf"))
+         (src (string-join
+                (list "(def add2 ((x i64) (y i64)) -> i64 (fx+ x y))"
+                      "(def fact (n acc) (if (<= n 1) acc (fact (- n 1) (* acc n))))"
+                      "(def run ()"
+                      "  (let ((xs (list (add2 20 22) (fact 12 1))))"
+                      "    (fx+ (car xs) (car (cdr xs)))))"
+                      "(fx+ 1 2)")
+                "\n"))
+         (_w (write-file src-path (cat src "\n")))
+         (eh (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--shake"
+                                "--file" src-path "--out" h-path) ""))
+         (el (sh/exec-cmd (list alien "--compiler" comp "--emit-air-l" "--shake"
+                                "--file" src-path "--out" l-path) ""))
+         (ehs (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--shake"
+                                 "--file" src-path) "")))
+    (cond
+      ((or (not (fx= (at eh 0) 0)) (not (fx= (at el 0) 0)) (not (fx= (at ehs 0) 0)))
+       (print "FAIL: --emit-air / --emit-air-l command failed")
+       nil)
+      ((not (equal (read-file h-path) (at ehs 1)))
+       (print "FAIL: --emit-air stdout vs --out mismatch")
+       nil)
+      (t
+       (let* ((vh (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--file-arg" h-path) ""))
+              (vl (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--file-arg" l-path) ""))
+              (vh-out (s/rstrip-nl (at vh 1)))
+              (vl-out (s/rstrip-nl (at vl 1))))
+         (cond
+           ((or (not (fx= (at vh 0) 0)) (not (equal vh-out "(t nil)")))
+            (print (cat "FAIL: --emit-air verification failed: " vh-out))
+            nil)
+           ((or (not (fx= (at vl 0) 0)) (not (equal vl-out "(t nil)")))
+            (print (cat "FAIL: --emit-air-l verification failed: " vl-out))
+            nil)
+           (t
+            (let ((cn (sh/exec-cmd (alien-compile-argv alien comp "elf" nil src-path nat-bin) ""))
+                  (ca (sh/exec-cmd (alien-compile-argv alien comp "air" nil src-path air-bin) "")))
+              (if (or (not (fx= (at cn 0) 0)) (not (fx= (at ca 0) 0)))
+                (progn
+                  (print "FAIL: emit_test compile failed")
+                  nil)
+                (let* ((rn (sh/exec-cmd (list nat-bin "--call" "run") ""))
+                       (ra (sh/exec-cmd (list air-bin "--call" "run") ""))
+                       (rh (sh/exec-cmd (list eval-bin "--check-facts" "--file" h-path "--call" "run") ""))
+                       (rl (sh/exec-cmd (list eval-bin "--check-facts" "--file" l-path "--call" "run") ""))
+                       (nat-emit (s/rstrip-nl (at rn 1)))
+                       (air-emit (s/rstrip-nl (at ra 1)))
+                       (ev-h (s/rstrip-nl (at rh 1)))
+                       (ev-l (s/rstrip-nl (at rl 1))))
+                  (if (or (not (fx= (at rn 0) 0)) (not (fx= (at ra 0) 0))
+                          (not (fx= (at rh 0) 0)) (not (fx= (at rl 0) 0))
+                          (not (equal nat-emit air-emit))
+                          (not (equal nat-emit ev-h))
+                          (not (equal nat-emit ev-l)))
+                    (progn
+                      (print (cat "FAIL: emit-air 4-way mismatch: nat=" nat-emit
+                                  " air=" air-emit " air-h=" ev-h " air-l=" ev-l))
+                      nil)
+                    t)))))))))))
+
+;; Return the first 16 differential programs (Tests 1-15 including catch_return_indirect_values).
+(def m2-diff-specs-main ()
+  (list
+    ;; Test 1: arith_fx_bigint
+    (list "arith_fx_bigint"
+      (string-join
+        (list "(def fact (n acc)"
+              "  (if (<= n 1) acc (fact (- n 1) (* acc n))))"
+              "(def run ()"
+              "  (let* ((big1 (* 1000000000000 1000000000000))"
+              "         (big2 (+ big1 12345))"
+              "         (big3 (* 1000000000000 1000000000001)))"
+              "    (list"
+              "      (fx+ 1152921504606846975 1)"
+              "      (fx- -1152921504606846976 1)"
+              "      (fx/ -7 2)"
+              "      (fxmod -7 2)"
+              "      (fx/ 7 -2)"
+              "      (fxmod 7 -2)"
+              "      (fxshl 3 4)"
+              "      (fxshr -16 2)"
+              "      (fxshr -7 1)"
+              "      (fact 25 1)"
+              "      big2"
+              "      (/ big2 1000000000000)"
+              "      (mod big2 1000000000000)"
+              "      (< big1 big3)"
+              "      (= big1 (* 1000000000000 1000000000000)))))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 2: lists_gc_stress (--gc-size 65536)
+    (list "lists_gc_stress"
+      (string-join
+        (list "(def build-list (n acc)"
+              "  (if (fx<= n 0) acc (build-list (fx- n 1) (cons n acc))))"
+              "(def sum-list (xs acc)"
+              "  (if (pairp xs) (sum-list (cdr xs) (+ acc (car xs))) acc))"
+              "(def run ()"
+              "  (let ((xs (build-list 10000 nil)))"
+              "    (sum-list xs 0)))")
+        "\n")
+      "run" "" "65536" nil)
+    ;; Test 3: vecs_strs_maps
+    (list "vecs_strs_maps"
+      (string-join
+        (list "(def run ()"
+              "  (let* ((v0 (vec 10 20 30))"
+              "         (v1 (vec-set v0 1 99))"
+              "         (v2 (put v1 2 77))"
+              "         (s (cat \"al\" \"ien\"))"
+              "         (m0 (make-map))"
+              "         (m1 (map-put (map-put m0 (quote a) 1) (quote b) 2))"
+              "         (m2 (put m1 (quote c) 3)))"
+              "    (list"
+              "      (vec-len v2) (len v2)"
+              "      (vec-ref v0 1) (vec-ref v1 1) (at v2 2)"
+              "      (string-length s) (len s) (char-code-at s 0) (at s 4)"
+              "      (map-get m2 (quote a)) (map-get m2 (quote b)) (get m2 (quote c))"
+              "      (len m2))))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 4: self_tco_deep (200,000 iterations)
+    (list "self_tco_deep"
+      (string-join
+        (list "(def sum-to (n acc)"
+              "  (if (fx<= n 0) acc (sum-to (fx- n 1) (+ acc n))))"
+              "(def run () (sum-to 200000 0))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 5: mutual_tco_deep (100,000 iterations)
+    (list "mutual_tco_deep"
+      (string-join
+        (list "(def my-even (n) (if (fx= n 0) t (my-odd (fx- n 1))))"
+              "(def my-odd (n) (if (fx= n 0) nil (my-even (fx- n 1))))"
+              "(def run () (list (my-even 100000) (my-odd 100000) (my-odd 99999)))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 6: closures_hof
+    (list "closures_hof"
+      (string-join
+        (list "(def inc (x) (fx+ x 1))"
+              "(def add2 (x y) (fx+ x y))"
+              "(def my-map (f xs acc) !dyn"
+              "  (if (null xs) (reverse acc) (my-map f (cdr xs) (cons (funcall f (car xs)) acc))))"
+              "(def my-fold (f acc xs) !dyn"
+              "  (if (null xs) acc (my-fold f (funcall f acc (car xs)) (cdr xs))))"
+              "(def clo-step (self n acc) !dyn"
+              "  (if (fx<= n 0) acc (funcall self self (fx- n 1) (+ acc n))))"
+              "(def run () !dyn"
+              "  (let* ((f inc)"
+              "         (xs (list 1 2 3 4 5))"
+              "         (ys (my-map f xs nil))"
+              "         (s1 (my-fold add2 0 ys))"
+              "         (s2 (apply add2 (list 100 23)))"
+              "         (s3 (clo-step clo-step 50000 0)))"
+              "    (list ys s1 s2 s3)))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 7: extra_args_10
+    (list "extra_args_10"
+      (string-join
+        (list "(def sum10 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9)"
+              "  (+ a0 a1 a2 a3 a4 a5 a6 a7 a8 a9))"
+              "(def tc10-a (n a1 a2 a3 a4 a5 a6 a7 a8 acc)"
+              "  (if (fx<= n 0)"
+              "    (list acc a1 a5 a8)"
+              "    (tc10-b (fx- n 1) a2 a3 a4 a5 a6 a7 a8 a1 (+ acc a1 a8))))"
+              "(def tc10-b (n a1 a2 a3 a4 a5 a6 a7 a8 acc)"
+              "  (if (fx<= n 0)"
+              "    (list acc a1 a5 a8)"
+              "    (tc10-a (fx- n 1) a2 a3 a4 a5 a6 a7 a8 a1 (+ acc a2 a8))))"
+              "(def run ()"
+              "  (list"
+              "    (sum10 1 2 3 4 5 6 7 8 9 10)"
+              "    (tc10-a 5000 1 2 3 4 5 6 7 8 0)))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 8: mv_values_2_4_6
+    (list "mv_values_2_4_6"
+      (string-join
+        (list "(def mv2 (x) (values x (fx+ x 1)))"
+              "(def mv4 (x) (values x (fx+ x 1) (fx+ x 2) (fx+ x 3)))"
+              "(def mv6 (x) (values x (fx+ x 1) (fx+ x 2) (fx+ x 3) (fx+ x 4) (fx+ x 5)))"
+              "(def one-val (x) (fx* x 2))"
+              "(def run ()"
+              "  (mv-let (a b) (mv2 10)"
+              "    (bind (c d e f) (mv4 20)"
+              "      (mv-let (g h i j k l) (mv6 30)"
+              "        (mv-let (p q r) (one-val 21)"
+              "          (list a b c d e f g h i j k l p q r))))))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 9: with_arena_gc (--gc-size 65536)
+    (list "with_arena_gc"
+      (string-join
+        (list "(def build-pairs (n acc)"
+              "  (if (fx<= n 0) acc (build-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))"
+              "(def sum-pairs (xs acc)"
+              "  (if (pairp xs) (sum-pairs (cdr xs) (+ acc (car (car xs)))) acc))"
+              "(def run ()"
+              "  (let* ((evac"
+              "           (with-arena"
+              "             (let ((xs (build-pairs 400 nil)))"
+              "               (list (car xs) (car (cdr xs)) (car (cdr (cdr xs)))))))"
+              "         (junk (build-pairs 4000 nil)))"
+              "    (list evac (sum-pairs junk 0))))")
+        "\n")
+      "run" "" "65536" nil)
+    ;; Test 10: catch_return_local_and_xfunc
+    (list "catch_return_local_and_xfunc"
+      (string-join
+        (list "(def lvl3 (x) (if (fx= x 7) (return-val (fx+ x 100)) (fx+ x 1)))"
+              "(def lvl2 (x) (fx+ 1000 (lvl3 x)))"
+              "(def lvl1 (x) (fx+ 2000 (lvl2 x)))"
+              "(def throw-mv3 () (return-val (values 11 22 33)))"
+              "(def catch-mv3 ()"
+              "  (mv-let (a b c) (catch-return (throw-mv3) (values 0 0 0))"
+              "    (list a b c)))"
+              "(def catch-arena ()"
+              "  (catch-return"
+              "    (with-arena"
+              "      (let ((p (cons 88 99)))"
+              "        (return-val (cons (car p) (cdr p)))))))"
+              "(def run ()"
+              "  (list"
+              "    (catch-return (let ((x 5)) (if (fx= x 5) (return-val 55) 0)))"
+              "    (catch-return (lvl1 7))"
+              "    (catch-return (lvl1 3))"
+              "    (catch-mv3)"
+              "    (catch-arena)))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 10b: catch_return_indirect_values (--gc-size 65536)
+    (list "catch_return_indirect_values"
+      (string-join
+        (list "(def wide (x) (values x 2 3 4 5 6 7 8))"
+              "(def scalar (x) x)"
+              "(def escape (f x) !dyn (return-val (funcall f x)))"
+              "(def wrapped-catch (f x) !dyn (catch-return (escape f x) 0))"
+              "(def run () !dyn"
+              "  (list (bind (a b c d e f g h) (wrapped-catch wide 1) (list a b c d e f g h))"
+              "        (bind (a b) (wrapped-catch scalar 9) (list a b))))")
+        "\n")
+      "run" "" "65536" nil)
+    ;; Test 11: cond_case_and_or_shadow
+    (list "cond_case_and_or_shadow"
+      (string-join
+        (list "(def inc (x) (fx+ x 1))"
+              "(def dbl (x) (fx* x 2))"
+              "(def f10 (x) (fx+ x 10))"
+              "(def alt (x) (fx+ x 1))"
+              "(def myloop (x) !dyn (let ((myloop alt)) (myloop x)))"
+              "(def car (x) (fx+ x 3))"
+              "(def classify (k)"
+              "  (case k"
+              "    ((0 1) (quote small))"
+              "    ((2 3) (quote mid))"
+              "    ((quote hi) (quote sym-hi))"
+              "    (100000000000000000000 (quote big))"
+              "    (else (quote other))))"
+              "(def run () !dyn"
+              "  (list"
+              "    (cond ((fx< 5 2) (quote no)) ((and 7 9)) (else (quote bad)))"
+              "    (or nil nil 42 99)"
+              "    (and 1 2 nil 4)"
+              "    (->> 5 inc dbl inc)"
+              "    (classify 0) (classify 3) (classify (quote hi))"
+              "    (classify (+ 99999999999999999999 1)) (classify 9)"
+              "    (let ((+ f10)) (+ 5))"
+              "    (myloop 5)"
+              "    (car 5)))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 12: floats_and_quotes
+    (list "floats_and_quotes"
+      (string-join
+        (list "(def qlist () (quote (1 2 (3 4))))"
+              "(def qvec () (quote #(10 20 30)))"
+              "(def qsym () (quote alpha))"
+              "(def run ()"
+              "  (let* ((a 1.5)"
+              "         (b 2.25)"
+              "         (c (f64* (f64+ a b) 2.0))"
+              "         (s (f64sqrt 9.0)))"
+              "    (list"
+              "      (f64->str c)"
+              "      (f64->str s)"
+              "      (f64->str -0.0)"
+              "      (eq (qlist) (qlist))"
+              "      (equal (qlist) (quote (1 2 (3 4))))"
+              "      (equal (qvec) (quote #(10 20 30)))"
+              "      (eq (qsym) (quote alpha))"
+              "      (equal 1.5 1.5))))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 13: typed_guards_and_try
+    (list "typed_guards_and_try"
+      (string-join
+        (list "(defstruct mbox (v any))"
+              "(data boxadt (bval (v i64)) (bempty))"
+              "(def add-i64 ((x i64) (y i64)) -> i64 (fx+ x y))"
+              "(def need-pair ((p (pair i64 i64))) -> i64 42)"
+              "(def bad-ret (x) -> pair x)"
+              "(def need-list ((xs list)) -> list xs)"
+              "(def need-box ((b mbox)) -> mbox b)"
+              "(def bad-box-ret (x) -> mbox x)"
+              "(def need-adt ((a boxadt)) -> boxadt a)"
+              "(def dyn-val (n)"
+              "  (cond ((fx= n 0) (cons 10 32))"
+              "        ((fx= n 1) 99)"
+              "        ((fx= n 2) (vec 1 2))"
+              "        ((fx= n 3) 42)"
+              "        ((fx= n 4) (vec 999 7))"
+              "        (t nil)))"
+              "(def ok-typed () (add-i64 20 (need-pair (dyn-val 0))))"
+              "(def ok-list-nil () (need-list (dyn-val 9)))"
+              "(def ok-list-pair () (need-list (list 1 2)))"
+              "(def ok-box () (mbox-v (need-box (make-mbox 7))))"
+              "(def ok-adt () (list (need-adt (bval 7)) (need-adt (bempty))))"
+              "(def bad-div0 () (fx/ 10 0))"
+              "(def bad-type () (need-pair (dyn-val 1)))"
+              "(def bad-ret-pair () (bad-ret (dyn-val 3)))"
+              "(def bad-list () (need-list (dyn-val 3)))"
+              "(def bad-box-vec () (need-box (dyn-val 2)))"
+              "(def bad-box-int () (need-box (dyn-val 3)))"
+              "(def bad-box-r () (bad-box-ret (dyn-val 2)))"
+              "(def bad-adt-vec () (need-adt (dyn-val 4)))"
+              "(def bad-adt-int () (need-adt (dyn-val 3)))"
+              "(def bad-bounds () (vec-ref (dyn-val 2) 5))"
+              "(def bad-err () (error \"boom\"))"
+              "(def try-norm (fn) !try"
+              "  (let ((r (xa-try fn)))"
+              "    (cons (eq (at r 0) (quote ok)) (at r 1))))"
+              "(def run () !try"
+              "  (list"
+              "    (try-norm ok-typed)"
+              "    (try-norm ok-list-nil)"
+              "    (try-norm ok-list-pair)"
+              "    (try-norm ok-box)"
+              "    (try-norm ok-adt)"
+              "    (try-norm bad-div0)"
+              "    (try-norm bad-type)"
+              "    (try-norm bad-ret-pair)"
+              "    (try-norm bad-list)"
+              "    (try-norm bad-box-vec)"
+              "    (try-norm bad-box-int)"
+              "    (try-norm bad-box-r)"
+              "    (try-norm bad-adt-vec)"
+              "    (try-norm bad-adt-int)"
+              "    (try-norm bad-bounds)"
+              "    (try-norm bad-err)))")
+        "\n")
+      "run" "" "" nil)
+    ;; Test 14: cli_call_and_stdlib
+    (list "cli_call_and_stdlib"
+      (string-join
+        (list "(def entry (n xs s)"
+              "  (let* ((fmt (format-sexp (list n xs s)))"
+              "         (parsed (parse-lisp \"(foo (bar 42))\")))"
+              "    (list fmt parsed (car (cdr (car (cdr (car parsed))))))))")
+        "\n")
+      "entry" "(10 (20 30) \"hi\")" "" nil)
+    ;; Test 15: top_level_init_and_shake
+    (list "top_level_init_and_shake"
+      (string-join
+        (list "(def unused-fn (x) (fx+ x 999))"
+              "(def __air_top_init () 77)"
+              "(def used-fn (x) (fx* x 3))"
+              "(def run () (fx+ (used-fn 14) (__air_top_init)))"
+              "(print \"TOP_INIT_OK\")")
+        "\n")
+      "run" "" "" (list "--shake" "--caps" "io"))))
+
+;; Return differential specs for -O2 slice deforestation (Test 17) and --check-contracts (Test 18).
+(def m2-diff-specs-opt ()
+  (list
+    ;; Test 17: o2_slice_deforest
+    (list "o2_slice_deforest"
+      (string-join
+        (list "(def slice-head3 ((s str)) -> str"
+              "  (let ((sl (slice s 0 3)))"
+              "    (slice-to-string sl)))"
+              "(def run ()"
+              "  (let ((m (map \"abc\" 123)))"
+              "    (list"
+              "      (slice-head3 \"abcdef\")"
+              "      (map-get m (slice \"abcdef\" 0 3))"
+              "      (equal (slice \"abcdef\" 0 3) \"abc\"))))")
+        "\n")
+      "run" "" "" (list "-O2"))
+    ;; Test 18: check_contracts
+    (list "check_contracts"
+      (string-join
+        (list "(def dec-sum (n acc)"
+              "  (requires (>= n 0))"
+              "  (decreases n)"
+              "  (ensures (>= result acc))"
+              "  (if (fx<= n 0) acc (dec-sum (fx- n 1) (+ acc n))))"
+              "(def bad-ens (x)"
+              "  (ensures (> result 0))"
+              "  (fx- x 10))"
+              "(def try-norm (fn) !try"
+              "  (let ((r (xa-try fn)))"
+              "    (cons (eq (at r 0) (quote ok)) (at r 1))))"
+              "(def ok-c () (dec-sum 5 0))"
+              "(def bad-req () (dec-sum -1 0))"
+              "(def bad-ens-c () (bad-ens 5))"
+              "(def run () !try"
+              "  (list (try-norm ok-c) (try-norm bad-req) (try-norm bad-ens-c)))")
+        "\n")
+      "run" "" "" (list "--check-contracts"))))
+
+;; Verify Test 16: --caps "" rejects !io print at compile time on both elf and air backends.
+(def check-caps-enforcement (w comp alien) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "caps_fail.aln"))
+         (_w (write-file src-path "(def run () !io (progn (print \"nope\") 1))\n"))
+         (r-elf (sh/exec-cmd
+                  (list alien "--compiler" comp "--backend" "elf" "--caps" ""
+                        "--file" src-path "--out-elf" (sh/path-join w "cap_elf.bin"))
+                  ""))
+         (r-air (sh/exec-cmd
+                  (list alien "--compiler" comp "--backend" "air" "--caps" ""
+                        "--file" src-path "--out-elf" (sh/path-join w "cap_air.bin"))
+                  ""))
+         (elf-rc (at r-elf 0))
+         (air-rc (at r-air 0))
+         (elf-all (cat (at r-elf 1) (at r-elf 2)))
+         (air-all (cat (at r-air 1) (at r-air 2))))
+    (cond
+      ((or (fx= elf-rc 0) (fx= air-rc 0))
+       (print (cat "FAIL: caps_enforcement unexpectedly succeeded (elf_rc="
+                   (str elf-rc) " air_rc=" (str air-rc) ")"))
+       nil)
+      ((or (not (s/contains elf-all "Capability error"))
+           (not (s/contains air-all "Capability error")))
+       (print "FAIL: caps_enforcement missing Capability error diagnostic")
+       (print (cat "  elf: " (s/rstrip-nl elf-all)))
+       (print (cat "  air: " (s/rstrip-nl air-all)))
+       nil)
+      (t t))))
+
+;; Verify Test 19: --trace add2 emits identical stdout and matching TRACE records on elf and air.
+(def check-trace-parity (w comp alien) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "trace_test.aln"))
+         (elf-bin (sh/path-join w "trace_elf.elf"))
+         (air-bin (sh/path-join w "trace_air.elf"))
+         (_w (write-file src-path
+               "(def add2 ((x i64) (y i64)) -> i64 (fx+ x y))\n(def run () (add2 20 22))\n"))
+         (ce (sh/exec-cmd (alien-compile-argv alien comp "elf" (list "--trace" "add2") src-path elf-bin) ""))
+         (ca (sh/exec-cmd (alien-compile-argv alien comp "air" (list "--trace" "add2") src-path air-bin) "")))
+    (if (or (not (fx= (at ce 0) 0)) (not (fx= (at ca 0) 0)))
+      (progn
+        (print "FAIL: trace_parity compile failed")
+        nil)
+      (let* ((re (sh/exec-cmd (list elf-bin "--call" "run") ""))
+             (ra (sh/exec-cmd (list air-bin "--call" "run") ""))
+             (needle "TRACE {\"fn\":\"add2\",\"args\":\"(20 22)\",\"ret\":\"42\""))
+        (cond
+          ((or (not (fx= (at re 0) 0)) (not (fx= (at ra 0) 0)))
+           (print "FAIL: trace_parity execution failed")
+           nil)
+          ((not (equal (at re 1) (at ra 1)))
+           (print "FAIL: trace_parity stdout mismatch")
+           nil)
+          ((or (not (s/contains (at re 2) needle)) (not (s/contains (at ra 2) needle)))
+           (print "FAIL: trace_parity missing expected TRACE line")
+           (print (cat "  elf err: " (s/rstrip-nl (at re 2))))
+           (print (cat "  air err: " (s/rstrip-nl (at ra 2))))
+           nil)
+          (t t))))))
+
+;; Verify one (backend, opt) cell of the trace_mv multiple-value preservation matrix under GC64K.
+(def check-trace-mv-one (w comp alien src-path backend opt) (!io !fs !exec)
+  (let* ((tr-bin (sh/path-join w (cat "trace_mv." backend)))
+         (un-bin (sh/path-join w (cat "untraced_mv." backend)))
+         (c-tr (sh/exec-cmd (alien-compile-argv alien comp backend (list opt "--trace" "*") src-path tr-bin) ""))
+         (c-un (sh/exec-cmd (alien-compile-argv alien comp backend (list opt) src-path un-bin) "")))
+    (if (or (not (fx= (at c-tr 0) 0)) (not (fx= (at c-un 0) 0)))
+      (progn
+        (print (cat "FAIL: " backend " " opt " trace_mv compile failed"))
+        nil)
+      (let* ((r-tr (sh/exec-cmd (list tr-bin "--call" "run" "--gc-size" "65536") ""))
+             (r-un (sh/exec-cmd (list un-bin "--call" "run" "--gc-size" "65536") ""))
+             (exp-out "((1 2 3 4 5 6 7 8) (9 nil) (10 nil) (nil nil) (3 nil) (4 nil) (5 nil) (6 nil) (4 7 8) (10 11 nil) (6 7 8))")
+             (needle "TRACE {\"fn\":\"eight\",\"args\":\"(1)\",\"ret\":\"1\""))
+        (if (or (not (fx= (at r-tr 0) 0))
+                (not (fx= (at r-un 0) 0))
+                (not (equal (at r-tr 1) (at r-un 1)))
+                (not (equal (s/rstrip-nl (at r-tr 1)) exp-out))
+                (not (s/contains (at r-tr 2) needle)))
+          (progn
+            (print (cat "FAIL: " backend " " opt " trace changed multiple-value returns"))
+            nil)
+          t)))))
+
+;; Run all 4 (elf/air x -O1/-O2) trace_mv checks, returning updated pass-cnt or -1 on failure.
+(def run-trace-mv-matrix (w comp alien pass-cnt) (!io !fs !exec)
+  (let* ((src-path (sh/path-join w "trace_mv.aln"))
+         (src (string-join
+                (list "(def eight (x) (values x 2 3 4 5 6 7 8))"
+                      "(def one (x) x)"
+                      "(def empty () (values))"
+                      "(def dispatch (f x) !dyn (if f (f x) x))"
+                      "(def typed-dispatch ((f any) (x i64)) -> i64 !dyn (funcall f x))"
+                      "(def typed-values () -> i64 (values 4 5))"
+                      "(def any-dispatch (f x) -> any !dyn (f x))"
+                      "(def any-values () -> any (values 6 7))"
+                      "(def tuple-over (x) -> (values any any) (values x 7 8))"
+                      "(def tuple-under (x) -> (values any any any) (values x 11))"
+                      "(def tuple-forward (x) (tuple-over x))"
+                      "(def run () !dyn"
+                      "  (list (bind (a b c d e f g h) (dispatch eight 1) (list a b c d e f g h))"
+                      "        (bind (a b) (dispatch one 9) (list a b))"
+                      "        (bind (a b) (dispatch nil 10) (list a b))"
+                      "        (bind (a b) (empty) (list a b))"
+                      "        (bind (a b) (typed-dispatch eight 3) (list a b))"
+                      "        (bind (a b) (typed-values) (list a b))"
+                      "        (bind (a b) (funcall any-dispatch eight 5) (list a b))"
+                      "        (bind (a b) (any-values) (list a b))"
+                      "        (bind (a b c) (tuple-over 4) (list a b c))"
+                      "        (bind (a b c) (tuple-under 10) (list a b c))"
+                      "        (bind (a b c) (tuple-forward 6) (list a b c))))")
+                "\n"))
+         (_w (write-file src-path (cat src "\n"))))
+    (cond
+      ((not (check-trace-mv-one w comp alien src-path "elf" "-O1")) -1)
+      ((not (check-trace-mv-one w comp alien src-path "elf" "-O2")) -1)
+      ((not (check-trace-mv-one w comp alien src-path "air" "-O1")) -1)
+      ((not (check-trace-mv-one w comp alien src-path "air" "-O2")) -1)
+      (t (fx+ pass-cnt 4)))))
+
+;; Verify Test 20 (negative CLI flag conflicts) and Test 21 (AIR-L eval edge predicates), returning final count or -1.
+(def check-neg-flags-and-eval-edge (w comp alien eval-bin pass-cnt) (!io !fs !exec)
+  (let* ((trace-src (sh/path-join w "trace_test.aln"))
+         (r-be (sh/exec-cmd
+                 (list alien "--compiler" comp "--emit-air" "--backend" "elf" "--file" trace-src) ""))
+         (r-both (sh/exec-cmd
+                   (list alien "--compiler" comp "--emit-air" "--emit-air-l" "--file" trace-src) "")))
+    (cond
+      ((fx= (at r-be 0) 0)
+       (print "FAIL: --emit-air --backend elf unexpectedly succeeded")
+       -1)
+      ((fx= (at r-both 0) 0)
+       (print "FAIL: --emit-air --emit-air-l unexpectedly succeeded")
+       -1)
+      (t
+       (let* ((p1 (fx+ pass-cnt 1))
+              (edge-aln (sh/path-join w "eval_edge.aln"))
+              (edge-air (sh/path-join w "eval_edge.air"))
+              (_w (write-file edge-aln
+                    "(def run ()\n  (vec (numberp 1.5) (car nil) (eq (quote a) (quote b)) (eq (quote a) (quote a))))\n"))
+              (em (sh/exec-cmd (list alien "--compiler" comp "--emit-air-l"
+                                     "--file" edge-aln "--out" edge-air) "")))
+         (if (not (fx= (at em 0) 0))
+           (progn
+             (print "FAIL: eval_edge --emit-air-l failed")
+             -1)
+           (let* ((ev (sh/exec-cmd (list eval-bin "--check-facts" "--file" edge-air "--call" "run") ""))
+                  (ev-out (s/rstrip-nl (at ev 1))))
+             (if (or (not (fx= (at ev 0) 0)) (not (equal ev-out "#(nil nil nil t)")))
+               (progn
+                 (print (cat "FAIL: eval_edge expected #(nil nil nil t), got: " ev-out))
+                 -1)
+               (fx+ p1 1)))))))))
+
+;; Run the complete AIR M2 selftest suite inside work-dir w, returning exit code 0 or 1.
+(def run-m2-in-dir (w comp alien eval-bin) (!io !fs !exec)
+  (if (or (s/contains w "\"") (s/contains w "\\"))
+    (progn
+      (print-err (cat "FAIL: temp dir '" w "' contains quote or backslash"))
+      1)
+    (let* ((be-res (sh/exec-cmd (list comp "--call" "xa-be-x64-selftest") ""))
+           (be-rc (at be-res 0))
+           (be-out (s/rstrip-nl (cat (at be-res 1) (at be-res 2)))))
+      (cond
+        ((or (not (fx= be-rc 0)) (not (selftest-ok-out-p be-out)))
+         (progn
+           (print (cat "FAIL: xa-be-x64-selftest (rc=" (str be-rc) "): " be-out))
+           1))
+        ((not (check-emit-air w comp alien eval-bin)) 1)
+        (t
+         (let ((p1 (run-diff-specs w comp alien (m2-diff-specs-main) 0)))
+           (cond
+             ((fx< p1 0) 1)
+             ((not (check-caps-enforcement w comp alien)) 1)
+             (t
+              (let ((p2 (run-diff-specs w comp alien (m2-diff-specs-opt) (fx+ p1 1))))
+                (cond
+                  ((fx< p2 0) 1)
+                  ((not (check-trace-parity w comp alien)) 1)
+                  (t
+                   (let ((p3 (run-trace-mv-matrix w comp alien (fx+ p2 1))))
+                     (if (fx< p3 0)
+                       1
+                       (let ((p4 (check-neg-flags-and-eval-edge w comp alien eval-bin p3)))
+                         (if (fx< p4 0)
+                           1
+                           (progn
+                             (print (cat "air m2 selftest ok (be-x64 selftest + emit-air/l + "
+                                         (str p4) " differential tests)"))
+                             0))))))))))))))))
+
+;; Entrypoint: verify assembled compiler and tools, then execute the AIR M2 selftest suite.
+(def xa-cli-main () (!io !fs !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (comp (env-nonempty-or "COMPILER" "build/alien-compiler"))
+         (alien (env-nonempty-or "ALIEN" "build/alien"))
+         (eval-bin (env-nonempty-or "AIR_EVAL" "build/alien-air-eval"))
+         (asm-chk (tk/check-assembled ".")))
+    (cond
+      ((not (car asm-chk))
+       (print "FAIL: src/xa_compiler_all.aln is stale (run make assemble)")
+       1)
+      ((not (sh/exec-p comp))
+       (print (cat "FAIL: missing " comp " (run make compiler)"))
+       1)
+      ((not (sh/exec-p alien))
+       (print (cat "FAIL: missing " alien " (run make tools)"))
+       1)
+      ((not (sh/exec-p eval-bin))
+       (print (cat "FAIL: missing " eval-bin " (run make tools)"))
+       1)
+      (t
+       (run-with-work-dir args "air-m2-selftest"
+         (lambda (w) (run-m2-in-dir w comp alien eval-bin)))))))

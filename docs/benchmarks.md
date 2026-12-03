@@ -1,6 +1,6 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **6 languages** — **Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)** — across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**, plus extended Linux x86-64 microbenchmarks.
+Head-to-head benchmark charts and auto-updated tables comparing **6 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**, plus extended Linux x86-64 microbenchmarks.
 
 > **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
@@ -8,7 +8,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 
 1. [Overview & Methodology](#1-overview--methodology)
 2. [Pure Compile Time (Cold Build Only)](#2-pure-compile-time-cold-build-only)
-3. [Pure Runtime — Steady-State Execution Only](#3-pure-runtime--steady-state-execution-only)
+3. [Pure Runtime: Steady-State Execution Only](#3-pure-runtime-steady-state-execution-only)
 4. [Workload 5: Lean 4 Formal Verifiability](#4-workload-5-lean-4-formal-verifiability)
 5. [Token Efficiency, Code & Binary Footprint](#5-token-efficiency-code--binary-footprint)
    - [5.1 Agent Token Efficiency & Code Compactness](#51-agent-token-efficiency--code-compactness)
@@ -20,7 +20,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 
 ## 1. Overview & Methodology
 
-All 5 charts and all tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.py`](../scripts/update-bench-docs.py).
+All 5 charts and all tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero Python).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, `pmap`, scoped `with-arena`, and static zero-libc ELF64 emission.
@@ -32,15 +32,15 @@ All 5 charts and all tables in Sections 2–5 are generated automatically from [
 
 Cold build latency across all 8 compiled arms for the full Mini-Alien core (`1,313–3,178 LOC`), excluding execution time. Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
 
-![Pure Compile Time — Cold Build Only](assets/bench-compile-time.svg)
+![Pure Compile Time: Cold Build Only](assets/bench-compile-time.svg)
 
 ---
 
-## 3. Pure Runtime — Steady-State Execution Only
+## 3. Pure Runtime: Steady-State Execution Only
 
 Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on `eval-symbolic` while matching Go on `parallel-batch`, and beats Erlang/BEAM and Python across every workload (Erlang and Python off-scale medians are listed in the chart footer and full table below so native bars remain uncompressed).
 
-![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
+![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
 
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
@@ -67,12 +67,14 @@ In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus,
 
 ## 4. Workload 5: Lean 4 Formal Verifiability
 
-Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let `build/alien-lean` mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`), eliminating the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11 code and avoiding the static mutation/pointer/unsafe/FFI hazards found in Erlang, Python, Rust, Go, and C11.
+**Why measure formal verifiability?** Unit tests only verify sampled inputs; formal verification in a proof assistant like **Lean 4** mathematically proves that invariants (bounds safety, algebraic laws, security rules, termination) hold across **every possible input**, catching subtle corner cases that tests miss and giving AI-generated code an unforgeable correctness gate. This benchmark measures how much friction each language adds when trying to prove real code correct.
+
+Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let `build/alien-lean` mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`), eliminating the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11 code and avoiding the static mutation/pointer/unsafe/FFI hazards found in Erlang, Python, Rust, Go, and C11. Browse concrete extracted proofs in [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) (13 auto-proved "freebie" theorems with zero handwritten Lean) and [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) (8 universal theorems over [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean)), or see [Why Formal Verification & Example Workflows](verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 ![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](assets/bench-verification.svg)
 
 <!-- BENCH:VERIF_TABLE:START -->
-#### Static Verification-Surface Audit (`bench/mini_alien.*` — All 6 Languages)
+#### Static Verification-Surface Audit (`bench/mini_alien.*`, All 6 Languages)
 
 | Verification-Surface Metric | **Alien `--pure`** | Erlang/OTP | Python | Rust | Go | C11 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -150,7 +152,7 @@ Total source size and compiled binary/bytecode footprint across all 6 languages.
 
 ## 6. Additional Measured Performance (Linux x86-64)
 
-Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals — Additional Measured Performance](internals.md#additional-measured-performance)):
+Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals: Additional Measured Performance](internals.md#additional-measured-performance)):
 
 | Benchmark | Baseline | Alien Native ELF64 | Speedup |
 |---|---:|---:|---:|
@@ -182,16 +184,16 @@ Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, per
 Running `make bench` or `make verify` automatically refreshes the SVG charts and delimited Markdown tables whenever full results are written:
 
 ```bash
-make all                  # Build self-hosted compiler + all 12 native tools
+make all                  # Build self-hosted compiler + all 14 native tools
 make bench                # Workloads 1-4 (writes bench/results.json + updates charts/docs)
 make verify               # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
 make update-bench-docs    # Regenerate docs/assets/bench-*.svg + README.md + docs/benchmarks.md
 ```
 
-Check whether committed charts and tables match the latest JSON data (zero external dependencies; stdlib-only Python 3):
+Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
 
 ```bash
-python3 scripts/update-bench-docs.py --check
+./scripts/update-bench-docs.aln --check
 ```
 
-To run `bench/run_bench.sh` or `bench/verify/run_verify.sh` without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.
+To run `./bench/run_bench.aln` or `./bench/verify/run_verify.aln` without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.

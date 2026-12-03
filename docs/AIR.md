@@ -1031,7 +1031,7 @@ AIR-L:
   already ported prims, nsec/SHA/HMAC, cold syscall
   wrappers, Ryu (`rt_ryu`) and Eisel-Lemire (`rt_el_scan`)
   to legacy x86 Alien-S and ships pre-lowered tables (`make lowered`,
-  verified against live lowering by `alien_s_selftest.sh`).
+  verified against live lowering by `tests/run_alien_s_selftest.aln`).
   On the portable AIR runtime today, routines (including [Typed Alien-S](ALIEN-S.md) leaves)
   lower at compile time (§2); per-target (`x64`, `a64`) pre-lowered tables remain
   a future optimization so normal compiles and cold C-VM bootstrap never re-run

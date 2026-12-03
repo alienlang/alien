@@ -477,6 +477,7 @@
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall")
           (xan-str-starts-with-p s "sys-")
+          (xan-str-starts-with-p s "proc-")
           (xan-str-starts-with-p s "unix-")
           (xan-str-starts-with-p s "node-")
           (xan-str-starts-with-p s "xa-jit-")

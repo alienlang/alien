@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k
 ;; Mutual-handshake smoke test for the pre-auth slot table (fd+1 encoding, CAS release before the server MAC, authenticated-budget
-;; reservation).  Needs ALIEN_NODE_COOKIE (alien-test / tools/run_tests.sh set it).  node-connect raises on any handshake failure,
+;; reservation).  Needs ALIEN_NODE_COOKIE (alien-test / build/alien-runner set it).  node-connect raises on any handshake failure,
 ;; so reaching the final value proves 8 sequential handshakes each registered, released and reserved a slot on the listener thread.
 (def drain ((n i64) (acc i64)) (!actors)
   (if (equal n 0)

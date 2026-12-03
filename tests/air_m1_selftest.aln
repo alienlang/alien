@@ -2,7 +2,7 @@
 ;;; Tests: AST -> AIR-H lowering, AIR verifier, print/parse round-trips,
 ;;;        AIR -> MIR -> Linear Scan + Fast RA + Post-RA checker on x64 & a64,
 ;;;        and 100-block/1000-vreg RA benchmark suite.
-;;; Appended to src/xa_compiler_all.aln by tests/air_m1_selftest.sh (NOT shipped).
+;;; Appended to src/xa_compiler_all.aln by tests/run_air_m1_selftest.aln (NOT shipped).
 
 (def xa-air-m1-ra-check-fns-loop (fns tgt-x64 tgt-a64)
   (if (null fns)
