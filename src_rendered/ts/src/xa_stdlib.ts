@@ -1,10 +1,11 @@
-// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -73,12 +74,12 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /** Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings. */
 export function xaStdLparen(): unknown {
-  return stringRef(formatSexp([1n]), 0n);
+  return stringRef("()", 0n);
 }
 
 /** Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings. */
 export function xaStdRparen(): unknown {
-  return stringRef(formatSexp([1n]), 2n);
+  return stringRef("()", 1n);
 }
 
 /** Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation. */
@@ -214,19 +215,17 @@ export function xaStdCollectList(cur: unknown, acc: unknown): unknown {
   }
 }
 
-/** Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order. */
+/** Pushes formatter jobs in print order; tag 2 emits a leading space before its datum. */
 export function xaStdPushRevElems(relems: unknown, stk: unknown): unknown {
   if ((relems === null)) {
     return stk;
   } else {
     const itm = head(relems);
     const nxt = tail(relems);
-    const s1 = cons(cons(1n, itm), stk);
     if ((nxt === null)) {
-      return s1;
+      return cons(cons(1n, itm), stk);
     } else {
-      const s2 = cons(cons(0n, " "), s1);
-      return xaStdPushRevElems(nxt, s2);
+      return xaStdPushRevElems(nxt, cons(cons(2n, itm), stk));
     }
   }
 }
@@ -257,8 +256,8 @@ export function xaStdFmtPairTail(tail_2: unknown, stk: unknown): unknown {
 }
 
 /**
- * Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
- * without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+ * Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
+ * Unknown runtime handles use builtin format-sexp.
  */
 export function xaStdFmtLoop(stk: unknown, out: unknown, lp: unknown, rp: unknown): unknown {
   if ((stk === null)) {
@@ -268,20 +267,21 @@ export function xaStdFmtLoop(stk: unknown, out: unknown, lp: unknown, rp: unknow
     const rem = tail(stk);
     const tag = head(top);
     const item = tail(top);
-    if (al_equal(tag, 0n)) {
-      return xaStdFmtLoop(rem, cons(item, out), lp, rp);
+    const out1 = ((tag === 2n) ? cons(" ", out) : out);
+    if ((tag === 0n)) {
+      return xaStdFmtLoop(rem, cons(item, out1), lp, rp);
     } else if ((item === null)) {
-      return xaStdFmtLoop(rem, cons("nil", out), lp, rp);
+      return xaStdFmtLoop(rem, cons("nil", out1), lp, rp);
     } else if (symbolp(item)) {
-      return xaStdFmtLoop(rem, cons(xaStdSymRepr(String(item)), out), lp, rp);
+      return xaStdFmtLoop(rem, cons(xaStdSymRepr(String(item)), out1), lp, rp);
     } else if (numberp(item)) {
-      return xaStdFmtLoop(rem, cons(String(item), out), lp, rp);
+      return xaStdFmtLoop(rem, cons(String(item), out1), lp, rp);
     } else if (stringp(item)) {
-      return xaStdFmtLoop(rem, cons(xaStdEscapeStr(item), out), lp, rp);
+      return xaStdFmtLoop(rem, cons(xaStdEscapeStr(item), out1), lp, rp);
     } else if (pairp(item)) {
-      return xaStdFmtPair(item, rem, out, lp, rp);
+      return xaStdFmtPair(item, rem, out1, lp, rp);
     } else {
-      return xaStdFmtLoop(rem, cons(formatSexp(item), out), lp, rp);
+      return xaStdFmtLoop(rem, cons(formatSexp(item), out1), lp, rp);
     }
   }
 }
@@ -506,40 +506,30 @@ export function xaStdIsWs(cc: unknown): unknown {
   return (al_equal(cc, 32n) || (al_equal(cc, 9n) || (al_equal(cc, 10n) || al_equal(cc, 13n))));
 }
 
-/** Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`'). */
+/**
+ * Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
+ * 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
+ */
 export function xaStdIsDelim(cc: unknown): unknown {
-  if (al_truthy(xaStdIsWs(cc))) {
-    return true;
-  } else {
-    return (al_equal(cc, 40n) || (al_equal(cc, 41n) || (al_equal(cc, 59n) || (al_equal(cc, 34n) || (al_equal(cc, 39n) || (al_equal(cc, 44n) || al_equal(cc, 96n)))))));
-  }
+  return ((al_bool((cc < 60n)) && al_bool((!(((576482214255011328n >> (cc & 63n)) & 1n) === 0n)))) || al_bool((cc === 96n)));
 }
 
 /** Advances past a ';' line comment up to (without consuming) the terminating LF or EOF. */
 export function xaStdSkipComment(s: unknown, idx: unknown, n: unknown): unknown {
-  if ((idx >= n)) {
-    return idx;
+  const end = stringFind(s, "\n", idx);
+  if ((end < 0n)) {
+    return n;
   } else {
-    const cc = charCode(stringRef(s, idx));
-    if (al_equal(cc, 10n)) {
-      return idx;
-    } else {
-      return xaStdSkipComment(s, (idx + 1n), n);
-    }
+    return end;
   }
 }
 
-/** Scans forward to the next delimiter or EOF to bound an unquoted atom token. */
+/** Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings. */
 export function xaStdScanAtom(s: unknown, idx: unknown, n: unknown): unknown {
-  if ((idx >= n)) {
+  if (((idx >= n) || al_truthy(xaStdIsDelim(al_at(s, idx))))) {
     return idx;
   } else {
-    const cc = charCode(stringRef(s, idx));
-    if (al_truthy(xaStdIsDelim(cc))) {
-      return idx;
-    } else {
-      return xaStdScanAtom(s, (idx + 1n), n);
-    }
+    return xaStdScanAtom(s, al_wrap((idx + 1n)), n);
   }
 }
 
@@ -598,71 +588,71 @@ export function xaStdScanStrEsc(s: unknown, idx: unknown, n: unknown, acc: unkno
   return xaStdScanStr(s, (idx + 2n), n, cons(rep, acc), term);
 }
 
-/** Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|. */
-export function xaStdTokLoop(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
+/** Slices one delimited token with no temporary chunk list on the common unescaped path. */
+export function xaStdReadDelimited(s: unknown, idx: unknown, n: unknown, term: unknown): unknown {
+  const end = xaStdScanRun(s, idx, n, term);
+  if ((end >= n)) {
+    return xaStdUnclosedToken(term);
+  } else if ((al_at(s, end) === term)) {
+    return cons(al_wrap((end + 1n)), al_sub(s, idx, end));
+  } else if ((al_wrap((end + 1n)) >= n)) {
+    return xaStdUnclosedToken(term);
+  } else {
+    return xaStdScanStrEsc(s, end, n, ((end > idx) ? [al_sub(s, idx, end)] : null), term);
+  }
+}
+
+/** Reads one string token, preserving its case and bytes. */
+export function xaStdTokStr(s: unknown, idx: unknown, n: unknown): unknown {
+  return xaStdReadDelimited(s, idx, n, 34n);
+}
+
+/** Reads one bar symbol token; the caller interns the text after a successful read. */
+export function xaStdTokBar(s: unknown, idx: unknown, n: unknown): unknown {
+  return xaStdReadDelimited(s, idx, n, 124n);
+}
+
+/** Advances from the start of a comment's body to EOF or the next line. */
+export function xaStdTokComment(s: unknown, idx: unknown, n: unknown): unknown {
+  const end = xaStdSkipComment(s, idx, n);
+  if ((end < n)) {
+    return al_wrap((end + 1n));
+  } else {
+    return n;
+  }
+}
+
+/** Selects the same diagnostic at EOF whether or not the token contained escapes. */
+export function xaStdUnclosedToken(term: unknown): unknown {
+  return cons(null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|"));
+}
+
+/**
+ * Checks the suffix for lexical errors, which take precedence over an earlier structural error.
+ * Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+ */
+export function xaStdTokLoop(s: unknown, idx: unknown, n: unknown, msg: unknown): unknown {
   if ((idx >= n)) {
-    return cons(true, reverse(acc));
+    return [sym("err"), msg];
   } else {
-    const cc = charCode(stringRef(s, idx));
-    if (al_truthy(xaStdIsWs(cc))) {
-      return xaStdTokLoop(s, (idx + 1n), n, acc);
-    } else if (al_equal(cc, 59n)) {
-      return xaStdTokComment(s, (idx + 1n), n, acc);
-    } else if ((al_equal(cc, 35n) && ((idx + 1n) < n) && al_equal(charCode(stringRef(s, (idx + 1n))), 40n))) {
-      return xaStdTokLoop(s, (idx + 2n), n, cons(cons(6n, null), acc));
-    } else if (al_equal(cc, 40n)) {
-      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(1n, null), acc));
-    } else if (al_equal(cc, 41n)) {
-      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(2n, null), acc));
-    } else if (al_equal(cc, 39n)) {
-      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(3n, sym("quote")), acc));
-    } else if (al_equal(cc, 96n)) {
-      return xaStdTokLoop(s, (idx + 1n), n, cons(cons(3n, sym("quasiquote")), acc));
-    } else if (al_equal(cc, 44n)) {
-      if ((((idx + 1n) < n) && al_equal(charCode(stringRef(s, (idx + 1n))), 64n))) {
-        return xaStdTokLoop(s, (idx + 2n), n, cons(cons(3n, sym("unquote-splicing")), acc));
+    const cc = al_at(s, idx);
+    const next = al_wrap((idx + 1n));
+    if ((cc === 59n)) {
+      return xaStdTokLoop(s, xaStdSkipComment(s, next, n), n, msg);
+    } else if (((cc === 34n) || (cc === 124n))) {
+      const tok = xaStdReadDelimited(s, next, n, cc);
+      if ((head(tok) === null)) {
+        return [sym("err"), tail(tok)];
       } else {
-        return xaStdTokLoop(s, (idx + 1n), n, cons(cons(3n, sym("unquote")), acc));
+        return xaStdTokLoop(s, head(tok), n, msg);
       }
-    } else if (al_equal(cc, 34n)) {
-      return xaStdTokStr(s, (idx + 1n), n, acc);
-    } else if (al_equal(cc, 124n)) {
-      return xaStdTokBar(s, (idx + 1n), n, acc);
+    } else if (((cc === 44n) && (next < n) && (al_at(s, next) === 64n))) {
+      return xaStdTokLoop(s, al_wrap((next + 1n)), n, msg);
+    } else if (al_truthy(xaStdIsDelim(cc))) {
+      return xaStdTokLoop(s, next, n, msg);
     } else {
-      const end = xaStdScanAtom(s, idx, n);
-      const atm = al_sub(s, idx, end);
-      return xaStdTokLoop(s, end, n, cons(cons(5n, atm), acc));
+      return xaStdTokLoop(s, xaStdScanAtom(s, next, n), n, msg);
     }
-  }
-}
-
-/** Skips a ';' comment line and tail-calls back into the tokenizer loop. */
-export function xaStdTokComment(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
-  const endc = xaStdSkipComment(s, idx, n);
-  return xaStdTokLoop(s, endc, n, acc);
-}
-
-/** Reads a double-quoted string literal into a kind-4 token and resumes tokenization. */
-export function xaStdTokStr(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
-  const res = xaStdScanStr(s, idx, n, null, 34n);
-  const nidx = head(res);
-  const sv = tail(res);
-  if ((nidx === null)) {
-    return cons(null, sv);
-  } else {
-    return xaStdTokLoop(s, nidx, n, cons(cons(4n, sv), acc));
-  }
-}
-
-/** |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar. */
-export function xaStdTokBar(s: unknown, idx: unknown, n: unknown, acc: unknown): unknown {
-  const res = xaStdScanStr(s, idx, n, null, 124n);
-  const nidx = head(res);
-  const sv = tail(res);
-  if ((nidx === null)) {
-    return cons(null, sv);
-  } else {
-    return xaStdTokLoop(s, nidx, n, cons(cons(7n, sv), acc));
   }
 }
 
@@ -736,21 +726,28 @@ export function xaStdFlLitP(s: unknown): unknown {
   }
 }
 
-/** Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol. */
-export function xaStdParseAtom(s: unknown): unknown {
-  const low = stringDowncase(s);
-  if (al_equal(low, "nil")) {
-    return null;
-  } else if (al_equal(low, "t")) {
-    return true;
-  } else if (al_truthy(xaStdIsIntStr(s))) {
-    return al_int(s);
-  } else if (al_truthy(xaStdFlLitP(s))) {
-    return xaStdF64Parse(s);
-  } else if (al_equal(s, ".")) {
+/** Converts an atom span without allocating lowercase copies or testing number syntax on symbols. */
+export function xaStdParseAtom(s: unknown, idx: unknown, end: unknown, cc: unknown): unknown {
+  const n = al_wrap((end - idx));
+  if (((n === 1n) && (cc === 46n))) {
     return xaStdDotMarker();
+  } else if (((n === 1n) && ((cc === 116n) || (cc === 84n)))) {
+    return true;
   } else {
-    return stringToSymbol(s);
+    const text = al_sub(s, idx, end);
+    if ((al_bool((cc === 45n)) || (al_bool((cc === 43n)) || (al_bool((cc >= 48n)) && al_bool((cc <= 57n)))))) {
+      if (al_truthy(xaStdIsIntStr(text))) {
+        return al_int(text);
+      } else if (al_truthy(xaStdFlLitP(text))) {
+        return xaStdF64Parse(text);
+      } else {
+        return stringToSymbol(text);
+      }
+    } else if (((n === 3n) && ((cc === 110n) || (cc === 78n)) && al_equal(stringDowncase(text), "nil"))) {
+      return null;
+    } else {
+      return stringToSymbol(text);
+    }
   }
 }
 
@@ -822,106 +819,107 @@ export function xaStdCloseList(ritems: unknown): unknown {
   }
 }
 
-/** Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals. */
-export function xaStdCloseVec(ritems: unknown): unknown {
-  if (al_truthy(xaStdDotPenultP(ritems))) {
-    return cons(null, "Dotted pair syntax not allowed inside vector literal");
+/** Closes a vector after the caller has rejected dotted-pair syntax. */
+export function xaStdCloseVec(items: unknown): unknown {
+  return vec(...(xaStdFixDots(items, null)));
+}
+
+/** Constructs the active frame's value after its delimiter and prefixes have been checked. */
+export function xaStdCloseFrame(kind: unknown, items: unknown): unknown {
+  if ((kind === 2n)) {
+    return xaStdCloseVec(items);
   } else {
-    return cons(true, vec(...(xaStdFixDots(ritems, null))));
+    return xaStdCloseList(items);
   }
 }
 
-/** Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg). */
-export function xaStdCloseFrame(fkind: unknown, ritems: unknown): unknown {
-  if (al_equal(fkind, 2n)) {
-    return xaStdCloseVec(ritems);
-  } else {
-    return cons(true, xaStdCloseList(ritems));
-  }
-}
-
-/** Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes. */
-export function xaStdAttach(val: unknown, stk: unknown, kstk: unknown, qstk: unknown, toks: unknown): unknown {
-  const qc = head(qstk);
-  const w = xaStdWrapQuotes(((qc === null) ? val : xaStdUndot(val)), qc);
-  const nstk = cons(cons(w, head(stk)), tail(stk));
-  const nqstk = cons(null, tail(qstk));
-  return xaStdParseLoop(toks, nstk, kstk, nqstk);
-}
-
-/** Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms). */
-export function xaStdParseEnd(stk: unknown, qstk: unknown): unknown {
-  if ((pairp(tail(stk)) || (!(head(qstk) === null)))) {
+/** Finalizes the top-level frame or reports an unmatched opening delimiter or prefix. */
+export function xaStdParseEnd(items: unknown, pfx: unknown, parents: unknown): unknown {
+  if (((!(parents === null)) || (!(pfx === null)))) {
     return [sym("err"), "Unclosed '(' or '#(' or dangling quote"];
   } else {
-    return [sym("ok"), xaStdFixDots(head(stk), null)];
+    return [sym("ok"), xaStdFixDots(items, null)];
   }
 }
 
-/** Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk). */
-export function xaStdParseLoop(toks: unknown, stk: unknown, kstk: unknown, qstk: unknown): unknown {
-  if ((toks === null)) {
-    return xaStdParseEnd(stk, qstk);
+/** Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame. */
+export function xaStdAttach(val: unknown, s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown): unknown {
+  const v = ((pfx === null) ? val : xaStdWrapQuotes(xaStdUndot(val), pfx));
+  return xaStdParseLoop(s, idx, n, cons(v, items), null, kind, parents);
+}
+
+/** Closes the active frame, restoring the suspended list, prefixes, and delimiter kind. */
+export function xaStdParseRparen(s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown): unknown {
+  if ((parents === null)) {
+    return xaStdTokLoop(s, idx, n, "Unexpected ')'");
+  } else if ((!(pfx === null))) {
+    return xaStdTokLoop(s, idx, n, "Dangling quote before ')'");
+  } else if (((kind === 2n) && al_truthy(xaStdDotPenultP(items)))) {
+    return xaStdTokLoop(s, idx, n, "Dotted pair syntax not allowed inside vector literal");
   } else {
-    const tok = head(toks);
-    const rem = tail(toks);
-    const kind = head(tok);
-    const val = tail(tok);
-    if (al_equal(kind, 3n)) {
-      return xaStdParseLoop(rem, stk, kstk, cons(cons(val, head(qstk)), tail(qstk)));
-    } else if (al_equal(kind, 1n)) {
-      return xaStdParseLoop(rem, cons(null, stk), cons(1n, kstk), cons(null, qstk));
-    } else if (al_equal(kind, 6n)) {
-      return xaStdParseLoop(rem, cons(null, stk), cons(2n, kstk), cons(null, qstk));
-    } else if (al_equal(kind, 2n)) {
-      return xaStdParseRparen(rem, stk, kstk, qstk);
-    } else if (al_equal(kind, 4n)) {
-      return xaStdAttach(val, stk, kstk, qstk, rem);
-    } else if (al_equal(kind, 7n)) {
-      return xaStdAttach(stringToSymbol(val), stk, kstk, qstk, rem);
+    const val = xaStdCloseFrame(kind, items);
+    const parent = head(parents);
+    const head_2 = head(parent);
+    return xaStdAttach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents));
+  }
+}
+
+/** Reads an escaped string or symbol, interning only the latter, and resumes at the next byte. */
+export function xaStdParseDelimited(s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown, cc: unknown): unknown {
+  const tok = ((cc === 124n) ? xaStdTokBar(s, idx, n) : xaStdTokStr(s, idx, n));
+  if ((head(tok) === null)) {
+    return [sym("err"), tail(tok)];
+  } else {
+    return xaStdAttach(((cc === 124n) ? stringToSymbol(tail(tok)) : tail(tok)), s, head(tok), n, items, pfx, kind, parents);
+  }
+}
+
+/** Reads directly into reversed frame elements instead of building and then walking a token list. */
+export function xaStdParseLoop(s: unknown, idx: unknown, n: unknown, items: unknown, pfx: unknown, kind: unknown, parents: unknown): unknown {
+  if ((idx >= n)) {
+    return xaStdParseEnd(items, pfx, parents);
+  } else {
+    const cc = al_at(s, idx);
+    const next = al_wrap((idx + 1n));
+    if (al_truthy(xaStdIsWs(cc))) {
+      return xaStdParseLoop(s, next, n, items, pfx, kind, parents);
+    } else if ((cc === 40n)) {
+      return xaStdParseLoop(s, next, n, null, null, 1n, cons(cons(cons(kind, items), pfx), parents));
+    } else if ((cc === 41n)) {
+      return xaStdParseRparen(s, next, n, items, pfx, kind, parents);
+    } else if ((cc === 59n)) {
+      return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents);
+    } else if (((cc === 35n) && (next < n) && (al_at(s, next) === 40n))) {
+      return xaStdParseLoop(s, al_wrap((next + 1n)), n, null, null, 2n, cons(cons(cons(kind, items), pfx), parents));
+    } else if ((cc === 39n)) {
+      return xaStdParseLoop(s, next, n, items, cons(sym("quote"), pfx), kind, parents);
+    } else if ((cc === 96n)) {
+      return xaStdParseLoop(s, next, n, items, cons(sym("quasiquote"), pfx), kind, parents);
+    } else if ((cc === 44n)) {
+      if (((next < n) && (al_at(s, next) === 64n))) {
+        return xaStdParseLoop(s, al_wrap((next + 1n)), n, items, cons(sym("unquote-splicing"), pfx), kind, parents);
+      } else {
+        return xaStdParseLoop(s, next, n, items, cons(sym("unquote"), pfx), kind, parents);
+      }
+    } else if (((cc === 34n) || (cc === 124n))) {
+      return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc);
     } else {
-      const atom = xaStdParseAtom(val);
-      return xaStdAttach(atom, stk, kstk, qstk, rem);
+      const end = xaStdScanAtom(s, next, n);
+      const val = xaStdParseAtom(s, idx, end, cc);
+      const v = ((pfx === null) ? val : xaStdWrapQuotes(xaStdUndot(val), pfx));
+      return xaStdParseLoop(s, end, n, cons(v, items), null, kind, parents);
     }
   }
 }
 
-/** Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors. */
-export function xaStdParseRparen(rem: unknown, stk: unknown, kstk: unknown, qstk: unknown): unknown {
-  if ((tail(stk) === null)) {
-    return [sym("err"), "Unexpected ')'"];
-  } else if ((!(head(qstk) === null))) {
-    return [sym("err"), "Dangling quote before ')'"];
-  } else {
-    const closed = xaStdCloseFrame(head(kstk), head(stk));
-    if ((head(closed) === null)) {
-      return [sym("err"), tail(closed)];
-    } else {
-      return xaStdAttach(tail(closed), tail(stk), tail(kstk), tail(qstk), rem);
-    }
-  }
-}
-
-/** Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults. */
+/** Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg). */
 export function xaStdParseLispTry(src: unknown): unknown {
   const n = al_len(src);
-  const start = (((n >= 2n) && al_equal(charCode(stringRef(src, 0n)), 35n) && al_equal(charCode(stringRef(src, 1n)), 33n)) ? (() => {
-  const nl = xaStdSkipComment(src, 2n, n);
-  if ((nl < n)) {
-    return (nl + 1n);
-  } else {
-    return n;
-  }
-})() : 0n);
-  const tres = xaStdTokLoop(src, start, n, null);
-  if ((head(tres) === null)) {
-    return [sym("err"), tail(tres)];
-  } else {
-    return xaStdParseLoop(tail(tres), [null], [0n], [null]);
-  }
+  const start = (((n >= 2n) && al_truthy(stringEqAt(src, 0n, "#!"))) ? xaStdTokComment(src, 2n, n) : 0n);
+  return xaStdParseLoop(src, start, n, null, null, 0n, null);
 }
 
-/** Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions. */
+/** Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic. */
 export function xaStdParseLisp(src: unknown): unknown {
   const r = xaStdParseLispTry(src);
   if (al_eq(al_vec_ref(r, 0n), sym("ok"))) {
@@ -936,10 +934,10 @@ export function xaStdParseLisp(src: unknown): unknown {
  * A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
  * starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
  * as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
- * Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+ * Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
  */
 export function xaStdSymBadChar(cc: unknown): unknown {
-  return (al_equal(cc, 32n) || (al_equal(cc, 9n) || (al_equal(cc, 10n) || (al_equal(cc, 13n) || (al_equal(cc, 40n) || (al_equal(cc, 41n) || (al_equal(cc, 59n) || (al_equal(cc, 39n) || (al_equal(cc, 34n) || (al_equal(cc, 96n) || (al_equal(cc, 44n) || (al_equal(cc, 124n) || al_equal(cc, 92n)))))))))))));
+  return al_or(xaStdIsDelim(cc), () => (al_bool((cc === 124n)) || al_bool((cc === 92n))));
 }
 
 /** Scans a symbol's bytes to detect any character that forces |...| bar-quoting. */
@@ -953,24 +951,11 @@ export function xaStdSymScan(s: unknown, i: unknown, n: unknown): unknown {
   }
 }
 
-/** Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol. */
+/** Decides whether a symbol must print with bars to round-trip as a symbol. */
 export function xaStdSymNeedsBar(s: unknown): unknown {
   const n = al_len(s);
-  if (al_equal(n, 0n)) {
-    return true;
-  } else if (al_equal(s, "nil")) {
-    return true;
-  } else if (al_equal(s, ".")) {
-    return true;
-  } else if (al_equal(al_at(s, 0n), 35n)) {
-    return true;
-  } else if (al_truthy(xaStdIsIntStr(s))) {
-    return true;
-  } else if (al_truthy(xaStdFlLitP(s))) {
-    return true;
-  } else {
-    return xaStdSymScan(s, 0n, n);
-  }
+  const cc = ((n === 0n) ? 0n : al_at(s, 0n));
+  return ((n === 0n) ? true : ((cc === 35n) ? true : (((cc === 46n) && (n === 1n)) ? true : (al_equal(s, "nil") ? true : al_or((((cc === 45n) || (cc === 43n) || ((cc >= 48n) && (cc <= 57n))) ? al_or(xaStdIsIntStr(s), () => xaStdFlLitP(s)) : null), () => xaStdSymScan(s, 0n, n))))));
 }
 
 /** Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape. */

@@ -49,8 +49,8 @@
     (assert-true "null val" (json/json-null-p (cdr p-null)))
     (assert-equal "null roundtrip" "null" (json/stringify (cdr p-null))))
 
-  ;; Booleans
-  (let ((p-true (json/parse "true"))
+  ;; Booleans and the four permitted whitespace bytes around a document.
+  (let ((p-true (json/parse " \t\r\ntrue\n\r\t "))
         (p-false (json/parse "false")))
     (assert-true "true ok" (car p-true))
     (assert-true "true is-true" (json/json-true-p (cdr p-true)))
@@ -472,7 +472,13 @@
   (let* ((input "{\"id\": 1}\n\n{\"id\": 2}\n[bad json\n")
          (r (jsonl/parse-lines input)))
     (assert-false "line 4 fail" (car r))
-    (assert-true "mentions line 4" (>= (string-find (cdr r) "line 4" 0) 0))))
+    (assert-true "mentions line 4" (>= (string-find (cdr r) "line 4" 0) 0)))
+
+  ;; Leading and trailing line whitespace do not shift diagnostic offsets.
+  (let ((r (jsonl/parse-lines "\r\n\t  true x \r\n")))
+    (assert-equal "trimmed line offset" "JSONL parse error at line 2: trailing characters at offset 5" (cdr r)))
+  (assert-equal "no records encode as empty text" "" (jsonl/encode-lines nil))
+  (assert-equal "last record is terminated" "1\n2\n" (jsonl/encode-lines '(1 2))))
 
 ;; Tests recovery of valid preceding records when trailing line is abruptly truncated.
 (def test-jsonl-truncated-tail-recovery ()
@@ -526,9 +532,28 @@
 ;; Runner Entry Point
 ;; ---------------------------------------------------------------------------
 
+;; Checks that the fast ASCII scanner handles every byte at each offset in a packed step.
+(def test-json-packed-scan ((offset i64) (b i64))
+  (cond
+    ((fx>= offset 4) t)
+    ((fx>= b 256) (test-json-packed-scan (fx+ offset 1) 0))
+    (t
+     (let* ((front (sub "abcd" 0 offset))
+            (raw (cat front (bytes-byte b) "abcdefgh"))
+            (literal (cat "\"" raw "\""))
+            (parsed (json/parse literal))
+            (valid-ascii (and (fx>= b 32) (fx< b 128) (not (or (fx= b 34) (fx= b 92)))))
+            (decoded (json/parse (json/quote-str raw))))
+       (assert-equal "packed raw byte acceptance" valid-ascii (car parsed))
+       (if valid-ascii (assert-equal "packed plain bytes preserved" raw (cdr parsed)) nil)
+       (assert-true "packed output always valid JSON" (car decoded))
+       (if (fx< b 128) (assert-equal "packed ASCII roundtrip" raw (cdr decoded)) nil)
+       (test-json-packed-scan offset (fx+ b 1))))))
+
 ;; Executes all test suites for exp.json, exp.path, and exp.jsonl, returning success marker.
 (def run-all-tests ()
   (progn
+    (test-json-packed-scan 0 0)
     (test-json-primitives)
     (test-json-compounds)
     (test-json-adversarial-rejects)

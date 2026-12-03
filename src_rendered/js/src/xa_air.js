@@ -3752,22 +3752,14 @@ function xaAirVOpTag(op) {
   }
 }
 
-/** Safely extracts the first payload field of a parsed operand. */
+/** Reads the first payload field, returning nil on a short or malformed operand. */
 function xaAirVOpArg1(op) {
-  if ((pairp(op) && pairp(tail(op)))) {
-    return nth(1n, op);
-  } else {
-    return null;
-  }
+  return nth(1n, op);
 }
 
-/** Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target). */
+/** Reads the second payload field, returning nil on a short or malformed operand. */
 function xaAirVOpArg2(op) {
-  if ((pairp(op) && pairp(tail(op)) && pairp(tail(tail(op))))) {
-    return nth(2n, op);
-  } else {
-    return null;
-  }
+  return nth(2n, op);
 }
 
 /** Linearly tests whether a value is equal to any element of a list. */
@@ -6294,16 +6286,14 @@ function xaAirVInstHandlerEdgesArgs(args, blkidx, acc) {
   }
 }
 
-/** Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs. */
+/** Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs. */
 function xaAirVCatchEdgesInsts(insts, i, n, blkidx, acc, targetsM) {
   if ((i >= n)) {
     return cons(reverse(acc), targetsM);
   } else {
     const inst = xaAirVInstAt(insts, i);
     const op = xaAirInstOp(inst);
-    const opstr = String(op);
-    const flags = xaAirVOpFlags(xaAirOpInfo(op));
-    if (((!((flags & 128n) === 0n)) || al_equal(opstr, "h.catch.enter"))) {
+    if (al_equal((stringp(op) ? op : String(op)), "h.catch.enter")) {
       const hes = xaAirVInstHandlerEdgesArgs(xaAirInstArgs(inst), blkidx, null);
       const ntm = (pairp(hes) ? xaSbPut(head(head(hes)), true, targetsM) : targetsM);
       return xaAirVCatchEdgesInsts(insts, al_wrap((i + 1n)), n, blkidx, xaRevPrepend(hes, acc), ntm);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 628 fns, 0 structs | 166 effectful]
+// [Alien pure view (rust) | 627 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -54,8 +54,6 @@ pub type XalIdxObjPair = (i64, Vec<Val>);
 pub type XalStrAnyPair = (String, Val);
 
 pub type XalStrV256 = Vec<Vec<String>>;
-
-pub type XalIntV256 = Vec<Vec<i64>>;
 
 /// Return the smaller of two fixnum integers.
 pub fn xal_min2(a: i64, b: i64) -> i64 {
@@ -288,42 +286,30 @@ pub fn xal_v256_ref<A>(v: Vec<Vec<A>>, idx: i64) -> A {
     }
 }
 
-/// Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
-pub fn xal_u64bin_to_v256_loop(bin: String, pos: i64, n: i64, acc: XalIntList) -> XalIntV256 {
-    if (pos >= n) {
-        xal_list_to_v256(reverse(acc))
-    } else {
-        xal_u64bin_to_v256_loop(bin, al_wrap((pos + 8)), n, cons(xal_read_u64_at(bin, pos), acc))
-    }
-}
-
-/// Unpack a packed u64 address table binary into an O(1) 256-way vector.
-pub fn xal_u64bin_to_v256(bin: String) -> XalIntV256 {
-    let n = bin.len();
-    if (!((n & 7) == 0)) {
-        panic!("{}", "Truncated u64 table");
-    } else if (n == 0) {
-        vec![]
-    } else {
-        xal_u64bin_to_v256_loop(bin, 0, n, None)
-    }
-}
-
 /// String comparison & 100% tail-recursive natural bottom-up merge sort
-/// Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
-pub fn xal_str_cmp_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
+/// Compare bytes from the first nonmatching word or the remaining short suffix.
+pub fn xal_str_cmp_byte_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
     if (i >= lim) {
         0
     } else {
         let ca = al_at(a, i);
         let cb = al_at(b, i);
         if (ca == cb) {
-            xal_str_cmp_loop(a, b, al_wrap((i + 1)), lim)
+            xal_str_cmp_byte_loop(a, b, al_wrap((i + 1)), lim)
         } else if (ca < cb) {
             -1
         } else {
             1
         }
+    }
+}
+
+/// Skip equal four-byte chunks of shared prefixes without changing byte order on a mismatch.
+pub fn xal_str_cmp_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
+    if ((al_wrap((i + 4)) <= lim) && (bytes_u32_at(a, i) == bytes_u32_at(b, i))) {
+        xal_str_cmp_loop(a, b, al_wrap((i + 4)), lim)
+    } else {
+        xal_str_cmp_byte_loop(a, b, i, lim)
     }
 }
 
@@ -740,17 +726,6 @@ pub fn xal_read_regular(path: String) -> Val {
     }
 }
 
-/// Read a non-directory file directly without !try for !actors worker contexts.
-// !caps: !fs-ro
-pub fn xal_read_regular_notry(path: String) -> Val {
-    let st = sys_stat(path);
-    if (st.is_none() || al_truthy(nth(3, st))) {
-        None
-    } else {
-        xal_read_input_notry(path)
-    }
-}
-
 /// Returns the file bytes only if a valid tag for exactly these bytes exists; else nil.
 // !caps: (!fs-ro !try)
 pub fn xal_read_authentic(key: String, path: String) -> Val {
@@ -766,8 +741,8 @@ pub fn xal_read_authentic(key: String, path: String) -> Val {
 /// Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
 // !caps: !fs-ro
 pub fn xal_read_authentic_notry(key: String, path: String) -> Val {
-    let data = xal_read_regular_notry(path);
-    let mac = xal_read_regular_notry(xal_mac_path(path));
+    let data = xal_read_input_notry(path);
+    let mac = xal_read_input_notry(xal_mac_path(path));
     if ((!data.is_none()) && (!mac.is_none()) && (mac.len() == 32) && (mac == hmac_sha256(key, xal_mac_msg(path, data)))) {
         data
     } else {
@@ -1711,44 +1686,44 @@ pub fn xal_encode_xao2(obj: Vec<Val>) -> String {
     bytes_concat(vec!["XAO7", bytes_u32(flags), bytes_u32(obj_id.len()), bytes_u32(init_s.len()), bytes_u32(tb.len()), bytes_u32(gb.len()), bytes_u32(mb.len()), bytes_u32(cb.len()), bytes_u32(td.len()), bytes_u32(gd.len()), bytes_u32(md.len()), bytes_u32(cd.len()), bytes_u32(tr.len()), bytes_u32(cr.len()), bytes_u32(rs.len()), bytes_u32(ex.len()), bytes_u32(xc.len()), bytes_u32(ue.len()), bytes_u32(uc.len()), bytes_u32(ce.len()), bytes_u32(cc.len()), bytes_u32(bt.len()), bytes_u32(ute_u32), obj_id, init_s, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc, bt])
 }
 
-/// Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+/// Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+pub fn xal_btbl_field_end(bin: String, pos: i64, n: i64, clen: i64, need: i64) -> i64 {
+    let p1 = al_wrap((pos + 4));
+    if (p1 > n) {
+        -1
+    } else {
+        let off = bytes_u32_at(bin, pos);
+        if (off == 4294967295) {
+            let p2 = al_wrap((p1 + 4));
+            if (p2 > n) {
+                -1
+            } else {
+                let end = al_wrap((p2 + bytes_u32_at(bin, p1)));
+                if (end <= n) {
+                    end
+                } else {
+                    -1
+                }
+            }
+        } else if (al_wrap((off + need)) <= clen) {
+            p1
+        } else {
+            -1
+        }
+    }
+}
+
+/// Validate packed BTBL framing and local .cdata bounds before exposing an XAO7 payload.
 pub fn xal_validate_btbl_bin(bin: String, pos: i64, n: i64, clen: i64) -> bool {
     if (pos == n) {
         true
-    } else if (al_wrap((pos + 4)) > n) {
-        None
     } else {
-        let o1 = xal_read_u32_at(bin, pos);
-        let (ok1, p1) = (if (o1 == 4294967295) { (if (al_wrap((pos + 8)) > n) { (None, 0) } else { {
-    let sl = xal_read_u32_at(bin, al_wrap((pos + 4)));
-    let np = al_wrap((pos + al_wrap((8 + sl))));
-    if ((sl >= 0) && (np <= n)) {
-        (true, np)
-    } else {
-        (None, 0)
-    }
-} }) } else { (if ((o1 >= 0) && (al_wrap((o1 + 16)) <= clen)) { (true, al_wrap((pos + 4))) } else { (None, 0) }) });
-        if ((!al_truthy(ok1)) || (al_wrap((p1 + 4)) > n)) {
+        let p1 = xal_btbl_field_end(bin, pos, n, clen, 16);
+        if (p1 < 0) {
             None
         } else {
-            let o2 = xal_read_u32_at(bin, p1);
-            if (o2 == 4294967295) {
-                if (al_wrap((p1 + 8)) > n) {
-                    None
-                } else {
-                    let sl2 = xal_read_u32_at(bin, al_wrap((p1 + 4)));
-                    let np2 = al_wrap((p1 + al_wrap((8 + sl2))));
-                    if ((sl2 >= 0) && (np2 <= n)) {
-                        xal_validate_btbl_bin(bin, np2, n, clen)
-                    } else {
-                        None
-                    }
-                }
-            } else if ((o2 >= 0) && (al_wrap((o2 + 1)) <= clen)) {
-                xal_validate_btbl_bin(bin, al_wrap((p1 + 4)), n, clen)
-            } else {
-                None
-            }
+            let p2 = xal_btbl_field_end(bin, p1, n, clen, 1);
+            (if (p2 >= 0) { xal_validate_btbl_bin(bin, p2, n, clen) } else { None })
         }
     }
 }
@@ -4800,9 +4775,9 @@ pub fn xal_format_missing(miss_list: XalStrList) -> String {
     bytes_concat(vec!["Unresolved symbols (", tot.to_string(), "): ", prev, more])
 }
 
-/// Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
-/// Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
-pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_v256: XalIntV256) -> Val {
+/// Pass 2b: Per-object and split-slice relocation patching (local bit31 or packed external VA index)
+/// Resolve a local relocation from its section VA, or index the packed external VA table directly.
+pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_bin: String) -> Val {
     if (tc >= 2147483648) {
         let bva = al_at(base_vas, ((tc >> 29) & 3));
         if (bva == 0) {
@@ -4810,25 +4785,27 @@ pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_v256: XalIntV256) -> 
         } else {
             al_wrap((bva + (tc & 536870911)))
         }
+    } else if (tc < (vas_bin.len() >> 3)) {
+        bytes_u64_at(vas_bin, al_wrap((tc << 3)))
     } else {
-        xal_v256_ref(vas_v256, tc)
+        panic!("{}", "Relocation symbol index out of bounds");
     }
 }
 
 /// Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let rel_off = xal_read_u32_at(rel_bin, pos);
-        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let rel_off = bytes_u32_at(rel_bin, pos);
+        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
         if ((rel_off < 0) || (al_wrap((rel_off + 4)) > tlim)) {
             vec![None, concat("Object ", obj_id, ": TEXT_REL32 offset out of range")]
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted TEXT_REL32")]
         } else {
-            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
@@ -4838,7 +4815,7 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
                 } else {
                     let c1 = (if (rel_off > prev) { cons((&tbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
                     let c2 = cons(bytes_u32(rel), c1);
-                    xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, al_wrap((rel_off + 4)), c2, obj_id)
+                    xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, al_wrap((rel_off + 4)), c2, obj_id)
                 }
             }
         }
@@ -4846,13 +4823,13 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
 }
 
 /// Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, a64_cfg: Vec<Val>, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, a64_cfg: Vec<Val>, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let raw_off = xal_read_u32_at(rel_bin, pos);
-        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let raw_off = bytes_u32_at(rel_bin, pos);
+        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
         let kind = ((raw_off >> 29) & 7);
         let rel_off = (raw_off & 536870911);
         let rsize = (if (kind >= 2) { 8 } else { 4 });
@@ -4865,7 +4842,7 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted AArch64 text relocation")]
         } else {
-            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
@@ -4888,7 +4865,7 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                             let base_op = (if (kind == 0) { 2483027968 } else { 335544320 });
                             let word = (base_op | ((delta >> 2) & 67108863));
                             let c2 = cons(bytes_u32(word), c1);
-                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
                         }
                     }
                 } else if (kind == 2) {
@@ -4908,12 +4885,12 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                             let lo12 = (tva & 4095);
                             let add_w = (2432696320 | (al_wrap((lo12 << 10)) | (al_wrap((rd << 5)) | rd)));
                             let c2 = cons(concat(bytes_u32(adrp_w), bytes_u32(add_w)), c1);
-                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
                         }
                     }
                 } else {
                     let c2 = cons(bytes_u64(tva), c1);
-                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
                 }
             }
         }
@@ -4921,25 +4898,25 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
 }
 
 /// Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
-pub fn xal_patch_cdata_loop(cbytes: String, clen: i64, rel_bin: String, pos: i64, rlen: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_cdata_loop(cbytes: String, clen: i64, rel_bin: String, pos: i64, rlen: i64, base_vas: Vec<i64>, vas_bin: String, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rlen) {
         let c2 = (if (prev < clen) { cons((&cbytes[prev..clen] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let rel_off = xal_read_u32_at(rel_bin, pos);
-        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let rel_off = bytes_u32_at(rel_bin, pos);
+        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
         if ((rel_off < 0) || (al_wrap((rel_off + 8)) > clen)) {
             vec![None, concat("Object ", obj_id, ": CDATA_REL64 offset out of range")]
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted CDATA_REL64")]
         } else {
-            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
                 let c1 = (if (rel_off > prev) { cons((&cbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
                 let c2 = cons(bytes_u64(tva), c1);
-                xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_v256, al_wrap((rel_off + 8)), c2, obj_id)
+                xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_bin, al_wrap((rel_off + 8)), c2, obj_id)
             }
         }
     }
@@ -4956,7 +4933,8 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
         let kind = al_at(job, 0);
         let key = al_at(job, 1);
         let bvas = al_at(job, 6);
-        let vas_v256 = xal_u64bin_to_v256(al_at(job, 7));
+        let vas_bin = al_at(job, 7);
+        let _vas_check = (if ((vas_bin.len() & 7) == 0) { None } else { panic!("{}", "Truncated u64 table") });
         let oid = al_at(job, 8);
         let a64_cfg = al_vec_get_or(job, 10, None);
         if (kind == 0) {
@@ -4964,11 +4942,11 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
             let tr = al_at(job, 3);
             let cb = al_at(job, 4);
             let cr = al_at(job, 5);
-            let pt_res = (if (tr.len() == 0) { vec![tb, None] } else { (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_v256, a64_cfg, 0, None, oid) } else { xal_patch_text_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_v256, 0, None, oid) }) });
+            let pt_res = (if (tr.len() == 0) { vec![tb, None] } else { (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_bin, a64_cfg, 0, None, oid) } else { xal_patch_text_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_bin, 0, None, oid) }) });
             if al_truthy(al_at(pt_res, 1)) {
                 vec![sym("err"), key, al_at(pt_res, 1)]
             } else {
-                let pc_res = (if (cr.len() == 0) { vec![cb, None] } else { xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_v256, 0, None, oid) });
+                let pc_res = (if (cr.len() == 0) { vec![cb, None] } else { xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_bin, 0, None, oid) });
                 if al_truthy(al_at(pc_res, 1)) {
                     vec![sym("err"), key, al_at(pc_res, 1)]
                 } else {
@@ -4979,7 +4957,7 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
             let tb = al_at(job, 2);
             let tr = al_at(job, 3);
             let rng = al_at(job, 4);
-            let pt_res = (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, a64_cfg, al_at(rng, 0), None, oid) } else { xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, al_at(rng, 0), None, oid) });
+            let pt_res = (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, a64_cfg, al_at(rng, 0), None, oid) } else { xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, al_at(rng, 0), None, oid) });
             if al_truthy(al_at(pt_res, 1)) {
                 vec![sym("err"), key, al_at(pt_res, 1)]
             } else {
@@ -4988,7 +4966,7 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
         } else {
             let cb = al_at(job, 4);
             let cr = al_at(job, 5);
-            let pc_res = xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_v256, 0, None, oid);
+            let pc_res = xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_bin, 0, None, oid);
             if al_truthy(al_at(pc_res, 1)) {
                 vec![sym("err"), key, al_at(pc_res, 1)]
             } else {

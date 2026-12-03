@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 442 fns, 0 structs | 174 effectful]
+// [Alien pure view (ts) | 441 fns, 0 structs | 174 effectful]
 // effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1866,7 +1866,7 @@ export function xacResolveDaemonDir(opts: XacOpts, createP: boolean): XacResult<
   } else {
     const shPfx = ("chk_pfx() { p=\"$1\"; " + "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; " + "chk_pfx \"$d\" || exit 1; ");
     const shDef = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"";
-    const shChk = (al_truthy(createP) ? (shPfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") : (shPfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\""));
+    const shChk = (al_truthy(createP) ? (shPfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") : (shPfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\""));
     const ex = ((d === null) ? sysExec(["/bin/sh", "-c", (shDef + "; " + shChk)], "") : sysExec(["/bin/sh", "-c", ("PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " + shChk), "_", d], ""));
     const rc = nth(0n, ex);
     const out = nth(1n, ex);
@@ -1886,7 +1886,7 @@ export function xacResolveDaemonDir(opts: XacOpts, createP: boolean): XacResult<
 /** Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks. */
 /** @caps !exec */
 export function xacCheckDaemonSock(ddir: string, sock: string): string {
-  const shCmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1";
+  const shCmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1";
   const ex = sysExec(["/bin/sh", "-c", shCmd, "_", ddir, sock], "");
   const rc = nth(0n, ex);
   if ((rc === 0n)) {
@@ -1974,15 +1974,16 @@ export function xacUxRpcWorker(sock: string, waitMs: bigint): bigint {
   }
 }
 
-/** Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards. */
-/** @caps !exec */
+/** Keep the watchdog and the running executable, resolving its procfs path without a shell when possible. */
+/** @caps (!fs-ro !exec) */
 export function xacUxRpc(sock: string, reqStr: string, deadline: string, waitMs: string): XacResult<string> {
   if ((al_truthy(xacHasBadCtrlP(reqStr)) || al_truthy(xacStrContainsP(reqStr, "\n")) || al_truthy(xacStrContainsP(reqStr, "\r")))) {
     return cons(null, "unsafe control character in daemon request");
   } else if ((al_len(reqStr) > 65535n)) {
     return cons(null, "daemon request too large");
   } else {
-    const ex = sysExec(["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, waitMs], (reqStr + "\n"));
+    const self = sysReadlink("/proc/self");
+    const ex = sysExec(((al_truthy(self) && al_truthy(xacPosUintStr(self))) ? ["/usr/bin/timeout", "--kill-after=0.1s", deadline, ("/proc/" + self + "/exe"), "--internal-daemon-rpc", sock, waitMs] : ["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, waitMs]), (reqStr + "\n"));
     const rc = head(ex);
     if ((rc === 0n)) {
       const out = head(tail(ex));
@@ -1998,7 +1999,7 @@ export function xacUxRpc(sock: string, reqStr: string, deadline: string, waitMs:
 }
 
 /** Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit). */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacUxRpcControl(sock: string, req: string): XacResult<string> {
   return xacUxRpc(sock, req, "0.5s", "500");
 }
@@ -2021,13 +2022,13 @@ export function xacDaemonIdentityMatchesP(reply: XacResult<string>, fingerprint:
 }
 
 /** Confirm the selected compiler fingerprint before sending a build request. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacDaemonMatchesP(sock: string, fingerprint: string): boolean {
   return xacDaemonIdentityMatchesP(xacUxRpcControl(sock, "(identity)"), fingerprint);
 }
 
 /** Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacWaitDaemonLoop(ddir: string, sock: string, fingerprint: string, tries: bigint): boolean {
   const st = xacCheckDaemonSock(ddir, sock);
   if (al_equal(st, "ok")) {
@@ -2101,7 +2102,7 @@ export function xacEntryFlavor(entry: string): string {
 }
 
 /** Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons. */
-/** @caps !exec */
+/** @caps (!fs-ro !exec) */
 export function xacDaemonFlavor(sock: string): string {
   const r = xacUxRpcControl(sock, "(flavor)");
   if ((al_truthy(head(r)) && al_truthy(xacStartsWithP(tail(r), "FLAVOR ")))) {
@@ -4255,31 +4256,6 @@ export function xacAsciiTolower(c: bigint): bigint {
   }
 }
 
-/**
- * Conservative pre-check: any case-insensitive occurrence of "import" anywhere in the text (inside strings, comments or
- * |...| too), OR any `|` / `\` character (which can spell "import" as |i\mport| or |import|), forces the full parse.
- * Never misses an import form, whatever the lexical context.
- * Test whether the 6 bytes at index i spell 'import' case-insensitively.
- */
-export function xacImportAtP(s: string, i: bigint, n: bigint): boolean {
-  return (al_bool((al_wrap((i + 6n)) <= n)) && (al_bool((xacAsciiTolower(al_at(s, i)) === 105n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 1n)))) === 109n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 2n)))) === 112n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 3n)))) === 111n)) && (al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 4n)))) === 114n)) && al_bool((xacAsciiTolower(al_at(s, al_wrap((i + 5n)))) === 116n))))))));
-}
-
-/** Scan source text for any potential import form or '|'/'\' escape that requires full parsing. */
-export function xacMayHaveImportLoop(s: string, i: bigint, n: bigint): boolean {
-  if ((i >= n)) {
-    return null;
-  } else if (al_truthy(xacImportAtP(s, i, n))) {
-    return true;
-  } else if ((al_at(s, i) === 124n)) {
-    return true;
-  } else if ((al_at(s, i) === 92n)) {
-    return true;
-  } else {
-    return xacMayHaveImportLoop(s, al_wrap((i + 1n)), n);
-  }
-}
-
 /** Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token. */
 export function xacMatchDefmacroAtP(s: string, i: bigint, n: bigint): boolean {
   return ((al_wrap((i + 8n)) <= n) ? ((xacAsciiTolower(al_at(s, i)) === 100n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 1n)))) === 101n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 2n)))) === 102n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 3n)))) === 109n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 4n)))) === 97n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 5n)))) === 99n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 6n)))) === 114n) ? ((xacAsciiTolower(al_at(s, al_wrap((i + 7n)))) === 111n) ? ((al_wrap((i + 8n)) === n) ? true : xacIsDelim(al_at(s, al_wrap((i + 8n))))) : null) : null) : null) : null) : null) : null) : null) : null) : null);
@@ -4655,13 +4631,18 @@ export function xacDoEmitAir(opts: XacOpts, selfDir: string, t0: bigint): bigint
   }
 }
 
-/** Return true if source text could contain an (import ...) form and therefore requires AST import scanning. */
+/** Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source. */
+export function xacFindImportCase(s: string, i: bigint, last: bigint, lead: bigint): boolean {
+  const p = bytesFindByte(s, i, lead);
+  return ((p >= 0n) ? ((p <= last) ? ((((bytesU32At(s, p) & 3755991007n) === 1330662729n) && ((bytesU32At(s, al_wrap((p + 2n))) & 3755991007n) === 1414680400n)) ? true : xacFindImportCase(s, al_wrap((p + 1n)), last, lead)) : null) : null);
+}
+
+/** Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse. */
 export function xacMayHaveImportP(s: unknown): boolean {
-  if ((s === null)) {
-    return null;
-  } else {
-    return xacMayHaveImportLoop(s, 0n, al_len(s));
-  }
+  return ((!(s === null)) ? ((bytesFindByte(s, 0n, 124n) >= 0n) ? true : ((bytesFindByte(s, 0n, 92n) >= 0n) ? true : ((stringFind(s, "import", 0n) >= 0n) ? true : (() => {
+  const last = al_wrap((al_len(s) - 6n));
+  return al_or(xacFindImportCase(s, 0n, last, 73n), () => xacFindImportCase(s, 0n, last, 105n));
+})()))) : null);
 }
 
 /** Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore). */
@@ -7421,7 +7402,7 @@ export function xacRcCorpusPath(): unknown {
 /** @caps (!io !fs-ro !try) */
 export function xacReaderSelfTest(): bigint {
   const e1 = xacRcCheckAll(xacRcSnippets(), 0n);
-  const impOk = (al_truthy(xacMayHaveImportP("(def a () '|\"|) (import m)")) ? (al_truthy(xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) ? al_bool((!(al_truthy(xacMayHaveImportP("(def a () 1)"))))) : null) : null);
+  const impOk = (al_truthy(xacMayHaveImportP("(def a () '|\"|) (import m)")) ? (al_truthy(xacMayHaveImportP("(def a () '|;|) (IMPORT m)")) ? (al_truthy(xacMayHaveImportP("(ImPoRt m)")) ? (al_truthy(xacMayHaveImportP("(|i\\mport| m)")) ? (al_truthy(xacMayHaveImportP("\\")) ? al_bool((!(al_truthy(xacMayHaveImportP("(def a () 1)"))))) : null) : null) : null) : null) : null);
   const argsOk = (al_truthy(head(xacValidateArgs(""))) ? (al_truthy(head(xacValidateArgs("  "))) ? (al_truthy(head(xacValidateArgs("; comment"))) ? (al_truthy(head(xacValidateArgs("()"))) ? (al_truthy(head(xacValidateArgs("(|a b| 2.5) ; comment"))) ? (al_bool((head(xacValidateArgs("(42) (43)")) === null)) && (al_bool((head(xacValidateArgs("(42) tail")) === null)) && al_bool((head(xacValidateArgs("(42 . 43)")) === null)))) : null) : null) : null) : null) : null);
   const cp = xacRcCorpusPath();
   const e2 = ((cp === null) ? null : xacRcCheck(readFile(cp)));

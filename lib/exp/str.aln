@@ -21,9 +21,9 @@
 
   ;; ---- Internal character & list utilities ----
 
-  ;; Tests whether an ASCII byte code is horizontal or vertical whitespace.
+  ;; Tests whether an ASCII byte is space or belongs to the HTAB through CR range.
   (def- ws-byte-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12)))
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
 
   ;; Tests whether an ASCII byte code is a decimal digit '0'..'9'.
   (def- digit-byte-p ((b i64)) -> bool
@@ -98,12 +98,13 @@
 
   ;; ---- Trimming ----
 
-  ;; Finds the first non-whitespace byte index in s[i..n), returning n if all whitespace.
+  ;; Advances past both JSON whitespace and the extra vertical-tab/form-feed bytes accepted by exp.str.
   (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((ws-byte-p (byte s i)) (trim-left-idx s (fx+ i 1) n))
-      (t i)))
+    (let ((j (bytes-skip-ws s i)))
+      (if (and (fx< j n)
+               (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
+        (trim-left-idx s (fx+ j 1) n)
+        j)))
 
   ;; Finds one past the last non-whitespace byte index in s[lo..hi).
   (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
@@ -216,23 +217,24 @@
         (error "exp.str/split-str: separator must be non-empty")
         (split-str-loop s 0 (len s) sep nsep nil))))
 
-  ;; Accumulates unchanged slices and replacement strings for replace-all (linear copying; the string-find
-  ;; searches are O(n*m) worst case for adversarial patterns).
-  (def- replace-all-loop ((s str) (pos i64) (n i64) (old str) (nold i64) (new str) (acc StrList)) -> str
+  ;; Accumulates unchanged slices and replacement strings for replace-all (linear copying; searches retain
+  ;; string-find's O(n*m) worst case). A first miss can return the original input without copying.
+  (def- replace-all-loop ((s str) (pos i64) (n i64) (old str) (nold i64) (new str) (keep-new bool) (acc StrList)) -> str
     (let ((hit (string-find s old pos)))
       (if (fx< hit 0)
-        (let ((acc2 (if (fx< pos n) (cons (sub s pos n) acc) acc)))
-          (bytes-concat (reverse acc2)))
+        (if (fx= pos 0)
+          s
+          (bytes-concat (reverse (if (fx< pos n) (cons (sub s pos n) acc) acc))))
         (let* ((acc2 (if (fx> hit pos) (cons (sub s pos hit) acc) acc))
-               (acc3 (if (fx> (len new) 0) (cons new acc2) acc2)))
-          (replace-all-loop s (fx+ hit nold) n old nold new acc3)))))
+               (acc3 (if keep-new (cons new acc2) acc2)))
+          (replace-all-loop s (fx+ hit nold) n old nold new keep-new acc3)))))
 
   ;; Replaces all non-overlapping occurrences of old in s with new (returns s unchanged if old is empty).
   (def replace-all ((s str) (old str) (new str)) -> str
     (let ((nold (len old)))
       (if (fx= nold 0)
         s
-        (replace-all-loop s 0 (len s) old nold new nil))))
+        (replace-all-loop s 0 (len s) old nold new (fx> (len new) 0) nil))))
 
   ;; Filters out nil and empty strings from xs while preserving order, raising on any other non-string element
   ;; (silently dropping a number or symbol would lose data).
@@ -246,9 +248,18 @@
           ((fx> (len x) 0) (filter-nonempty (cdr xs) (cons x acc)))
           (t (filter-nonempty (cdr xs) acc))))))
 
+  ;; Joins an already non-empty string list directly; only lists with holes need a filtered copy.
+  (def- join-nonempty-scan ((xs (list any)) (rest (list any)) (sep str)) -> str
+    (if (null rest)
+      (string-join xs sep)
+      (let ((x (car rest)))
+        (if (and (stringp x) (fx> (len x) 0))
+          (join-nonempty-scan xs (cdr rest) sep)
+          (string-join (filter-nonempty xs nil) sep)))))
+
   ;; Joins the non-empty string elements of xs with separator sep (nil and "" are skipped; other values raise).
   (def join-nonempty ((xs (list any)) (sep str)) -> str
-    (string-join (filter-nonempty xs nil) sep))
+    (join-nonempty-scan xs xs sep))
 
   ;; ---- Formatting ----
 

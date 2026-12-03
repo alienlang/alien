@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 442 fns, 0 structs | 174 effectful]
+# [Alien pure view (python) | 441 fns, 0 structs | 174 effectful]
 # effects: sys-exec=62, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1553,7 +1553,7 @@ def xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult[str]:
     else:
         sh_pfx = ("chk_pfx() { p=\"$1\"; " + "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; " + "chk_pfx \"$d\" || exit 1; ")
         sh_def = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\""
-        sh_chk = ((sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") if al_truthy(create_p) else (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\""))
+        sh_chk = ((sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") if al_truthy(create_p) else (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\""))
         ex = (sys_exec(["/bin/sh", "-c", (sh_def + "; " + sh_chk)], "") if (d is None) else sys_exec(["/bin/sh", "-c", ("PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " + sh_chk), "_", d], ""))
         rc = nth(0, ex)
         out = nth(1, ex)
@@ -1569,7 +1569,7 @@ def xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult[str]:
 # Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 # !caps: !exec
 def xac_check_daemon_sock(ddir: str, sock: str) -> str:
-    sh_cmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1"
+    sh_cmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1"
     ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", ddir, sock], "")
     rc = nth(0, ex)
     if al_num_eq(rc, 0):
@@ -1615,15 +1615,16 @@ def xac_ux_rpc_worker(sock: str, wait_ms: int) -> int:
             print(reply)
             return 0
 
-# Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards.
-# !caps: !exec
+# Keep the watchdog and the running executable, resolving its procfs path without a shell when possible.
+# !caps: (!fs-ro !exec)
 def xac_ux_rpc(sock: str, req_str: str, deadline: str, wait_ms: str) -> XacResult[str]:
     if (al_truthy(xac_has_bad_ctrl_p(req_str)) or al_truthy(xac_str_contains_p(req_str, "\n")) or al_truthy(xac_str_contains_p(req_str, "\r"))):
         return cons(None, "unsafe control character in daemon request")
     elif (al_len(req_str) > 65535):
         return cons(None, "daemon request too large")
     else:
-        ex = sys_exec(["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, wait_ms], (req_str + "\n"))
+        self = sys_readlink("/proc/self")
+        ex = sys_exec((["/usr/bin/timeout", "--kill-after=0.1s", deadline, ("/proc/" + self + "/exe"), "--internal-daemon-rpc", sock, wait_ms] if (al_truthy(self) and al_truthy(xac_pos_uint_str(self))) else ["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, wait_ms]), (req_str + "\n"))
         rc = head(ex)
         if al_num_eq(rc, 0):
             out = head(tail(ex))
@@ -1636,7 +1637,7 @@ def xac_ux_rpc(sock: str, req_str: str, deadline: str, wait_ms: str) -> XacResul
             return cons(None, "daemon closed connection or timed out")
 
 # Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit).
-# !caps: !exec
+# !caps: (!fs-ro !exec)
 def xac_ux_rpc_control(sock: str, req: str) -> XacResult[str]:
     return xac_ux_rpc(sock, req, "0.5s", "500")
 
@@ -1655,12 +1656,12 @@ def xac_daemon_identity_matches_p(reply: XacResult[str], fingerprint: str) -> bo
     return (al_equal(tail(reply), ("PONG " + fingerprint)) if al_truthy(head(reply)) else None)
 
 # Confirm the selected compiler fingerprint before sending a build request.
-# !caps: !exec
+# !caps: (!fs-ro !exec)
 def xac_daemon_matches_p(sock: str, fingerprint: str) -> bool:
     return xac_daemon_identity_matches_p(xac_ux_rpc_control(sock, "(identity)"), fingerprint)
 
 # Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
-# !caps: !exec
+# !caps: (!fs-ro !exec)
 def xac_wait_daemon_loop(ddir: str, sock: str, fingerprint: str, tries: int) -> bool:
     st = xac_check_daemon_sock(ddir, sock)
     if al_equal(st, "ok"):
@@ -1718,7 +1719,7 @@ def xac_entry_flavor(entry: str) -> str:
         return "elf"
 
 # Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
-# !caps: !exec
+# !caps: (!fs-ro !exec)
 def xac_daemon_flavor(sock: str) -> str:
     r = xac_ux_rpc_control(sock, "(flavor)")
     if (al_truthy(head(r)) and al_truthy(xac_starts_with_p(tail(r), "FLAVOR "))):
@@ -3126,26 +3127,6 @@ def xac_ascii_tolower(c: int) -> int:
     else:
         return c
 
-# Conservative pre-check: any case-insensitive occurrence of "import" anywhere in the text (inside strings, comments or
-# |...| too), OR any `|` / `\` character (which can spell "import" as |i\mport| or |import|), forces the full parse.
-# Never misses an import form, whatever the lexical context.
-# Test whether the 6 bytes at index i spell 'import' case-insensitively.
-def xac_import_at_p(s: str, i: int, n: int) -> bool:
-    return (al_bool((al_wrap((i + 6)) <= n)) and (al_bool(al_num_eq(xac_ascii_tolower(al_at(s, i)), 105)) and (al_bool(al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 1)))), 109)) and (al_bool(al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 2)))), 112)) and (al_bool(al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 3)))), 111)) and (al_bool(al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 4)))), 114)) and al_bool(al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 5)))), 116))))))))
-
-# Scan source text for any potential import form or '|'/'\' escape that requires full parsing.
-def xac_may_have_import_loop(s: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return None
-    elif al_truthy(xac_import_at_p(s, i, n)):
-        return True
-    elif al_num_eq(al_at(s, i), 124):
-        return True
-    elif al_num_eq(al_at(s, i), 92):
-        return True
-    else:
-        return xac_may_have_import_loop(s, al_wrap((i + 1)), n)
-
 # Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token.
 def xac_match_defmacro_at_p(s: str, i: int, n: int) -> bool:
     return ((((((((((True if al_num_eq(al_wrap((i + 8)), n) else xac_is_delim(al_at(s, al_wrap((i + 8))))) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 7)))), 111) else None) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 6)))), 114) else None) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 5)))), 99) else None) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 4)))), 97) else None) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 3)))), 109) else None) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 2)))), 102) else None) if al_num_eq(xac_ascii_tolower(al_at(s, al_wrap((i + 1)))), 101) else None) if al_num_eq(xac_ascii_tolower(al_at(s, i)), 100) else None) if (al_wrap((i + 8)) <= n) else None)
@@ -3378,12 +3359,14 @@ def xac_do_emit_air(opts: XacOpts, self_dir: str, t0: int) -> int:
     else:
         return xac_let_tagged(e(xac_err_opts(opts, stage, e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_ok_with(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, stage, e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(), (lambda out_p: (lambda oerr: ((xac_cleanup_bundle(bpair), xac_err_opts(opts, stage, oerr, 1, t0))[-1] if (not (oerr is None)) else (lambda entry: (lambda ex: (lambda rc: (lambda out: (lambda err: (lambda nrc: (xac_cleanup_bundle(bpair), ((xac_emit_json_err(stage, xac_pick_err_msg(out, err, "AIR emission failed"), nrc, t0) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]) if (not al_num_eq(rc, 0)) else (lambda out_txt: (lambda wres: (xac_err_opts(opts, stage, ("cannot write --out file " + out_p + ": " + (al_at(wres, 1) if stringp(al_at(wres, 1)) else format_sexp(al_at(wres, 1)))), 1, t0) if (not al_eq(al_at(wres, 0), sym("ok"))) else ((print(bytes_concat(["{\"ok\":true,\"stage\":", xac_json_str(stage), ",\"file\":", xac_json_str(xac_orig_label(opts, "file")), ((",\"stdout\":" + xac_json_str(out_txt)) if (out_p is None) else (",\"out\":" + xac_json_str(out_p))), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_truthy(opts.get("json")) else ((xac_forward_io(out_txt, err) if (out_p is None) else None), 0)[-1])))(([sym("ok"), None] if (out_p is None) else xa_try((lambda : write_file(out_p, out_txt))))))(((out + "\n") if ((al_len(out) > 0) and (not al_num_eq(al_at(out, -1), 10))) else out))))[-1])(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec([compiler, "--call", entry, "--aln-file-arg", work_path, "--args", xac_emit_air_args_str(opts), "--raw"], "")))(("xa-emit-air-l-text" if al_truthy(is_l) else "xa-emit-air-text"))))(xac_validate_expand_out(opts, out_p, compiler)))(opts.get("lean-out"))))
 
-# Return true if source text could contain an (import ...) form and therefore requires AST import scanning.
+# Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source.
+def xac_find_import_case(s: str, i: int, last: int, lead: int) -> bool:
+    p = bytes_find_byte(s, i, lead)
+    return (((True if (al_num_eq((bytes_u32_at(s, p) & 3755991007), 1330662729) and al_num_eq((bytes_u32_at(s, al_wrap((p + 2))) & 3755991007), 1414680400)) else xac_find_import_case(s, al_wrap((p + 1)), last, lead)) if (p <= last) else None) if (p >= 0) else None)
+
+# Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 def xac_may_have_import_p(s: Any) -> bool:
-    if (s is None):
-        return None
-    else:
-        return xac_may_have_import_loop(s, 0, al_len(s))
+    return ((True if (bytes_find_byte(s, 0, 124) >= 0) else (True if (bytes_find_byte(s, 0, 92) >= 0) else (True if (string_find(s, "import", 0) >= 0) else (lambda last: al_or(xac_find_import_case(s, 0, last, 73), lambda: xac_find_import_case(s, 0, last, 105)))(al_wrap((al_len(s) - 6)))))) if (not (s is None)) else None)
 
 # Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
 def xac_mod_seg_start_p(c: int) -> bool:
@@ -5320,7 +5303,7 @@ def xac_rc_corpus_path() -> Any:
 # !caps: (!io !fs-ro !try)
 def xac_reader_self_test() -> int:
     e1 = xac_rc_check_all(xac_rc_snippets(), 0)
-    imp_ok = ((al_bool((not al_truthy(xac_may_have_import_p("(def a () 1)")))) if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) else None) if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) else None)
+    imp_ok = (((((al_bool((not al_truthy(xac_may_have_import_p("(def a () 1)")))) if al_truthy(xac_may_have_import_p("\\")) else None) if al_truthy(xac_may_have_import_p("(|i\\mport| m)")) else None) if al_truthy(xac_may_have_import_p("(ImPoRt m)")) else None) if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) else None) if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) else None)
     args_ok = ((((((al_bool((head(xac_validate_args("(42) (43)")) is None)) and (al_bool((head(xac_validate_args("(42) tail")) is None)) and al_bool((head(xac_validate_args("(42 . 43)")) is None)))) if al_truthy(head(xac_validate_args("(|a b| 2.5) ; comment"))) else None) if al_truthy(head(xac_validate_args("()"))) else None) if al_truthy(head(xac_validate_args("; comment"))) else None) if al_truthy(head(xac_validate_args("  "))) else None) if al_truthy(head(xac_validate_args(""))) else None)
     cp = xac_rc_corpus_path()
     e2 = (None if (cp is None) else xac_rc_check(read_file(cp)))
