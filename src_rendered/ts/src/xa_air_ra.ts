@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 413 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4427,6 +4427,158 @@ export function xaAirRaMfnMayStageP(mfn: unknown): unknown {
   return xaAirRaBlksMayStageP(blks, 0n, al_len(blks));
 }
 
+/** True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it). */
+export function xaAirRaMinstsNoLiveInP(minsts: unknown, i: unknown, n: unknown, defs: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const mi = al_vec_ref(minsts, i);
+    if (al_truthy(xaAirRaOpndsDefinedP(xaAirRaMinstUses(mi), defs))) {
+      return xaAirRaMinstsNoLiveInP(minsts, al_wrap((i + 1n)), n, xaAirRaOpndsAddDefs(xaAirRaMinstDefs(mi), defs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every operand's vreg is in the `defs` set. */
+export function xaAirRaOpndsDefinedP(opnds: unknown, defs: unknown): unknown {
+  if ((opnds === null)) {
+    return true;
+  } else if (defs.has(xaAirRaOpndVid(head(opnds)))) {
+    return xaAirRaOpndsDefinedP(tail(opnds), defs);
+  } else {
+    return null;
+  }
+}
+
+/** Adds every operand's vreg to the `defs` set. */
+export function xaAirRaOpndsAddDefs(opnds: unknown, defs: unknown): unknown {
+  if ((opnds === null)) {
+    return defs;
+  } else {
+    return xaAirRaOpndsAddDefs(tail(opnds), mapPut(defs, xaAirRaOpndVid(head(opnds)), true));
+  }
+}
+
+/**
+ * A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
+ * never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+ */
+export function xaAirRaSinkableExitP(blk: unknown, bid: unknown): unknown {
+  return ((!(bid === 0n)) ? ((xaAirRaMblkSuccs(blk) === null) ? ((xaAirRaMblkParams(blk) === null) ? ((!al_truthy(xaAirRaMblkHandlerP(blk))) ? (al_truthy(xaAirRaRpoColdBlkP(blk)) ? (() => {
+  const minsts = xaAirRaMblkMinsts(blk);
+  return xaAirRaMinstsNoLiveInP(minsts, 0n, al_len(minsts), new Map());
+})() : null) : null) : null) : null) : null);
+}
+
+/** Stable partition of a block order into the kept blocks followed by the sinkable exit blocks. */
+export function xaAirRaSinkExitsLoop(ord: unknown, blks: unknown, keep: unknown, sink: unknown): unknown {
+  if ((ord === null)) {
+    if ((sink === null)) {
+      return reverse(keep);
+    } else {
+      return xaAppendFast(reverse(keep), reverse(sink));
+    }
+  } else {
+    const bid = head(ord);
+    if (al_truthy(xaAirRaSinkableExitP(al_vec_ref(blks, bid), bid))) {
+      return xaAirRaSinkExitsLoop(tail(ord), blks, keep, cons(bid, sink));
+    } else {
+      return xaAirRaSinkExitsLoop(tail(ord), blks, cons(bid, keep), sink);
+    }
+  }
+}
+
+/**
+ * RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
+ * traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
+ */
+export function xaAirRaLinOrder(mfn: unknown): unknown {
+  const blks = xaAirRaMfnBlks(mfn);
+  const ord0 = xaAirRaSinkExitsLoop(xaAirRaRpoOrder(mfn), blks, null, null);
+  const preds = xaAirRaUniquePredsLoop(blks, 0n, al_len(blks), new Map());
+  const hm = xaAirRaTrapHoistMap(ord0, blks, preds, new Map(), new Map());
+  if ((al_len(head(hm)) === 0n)) {
+    return ord0;
+  } else {
+    return xaAirRaHoistTrapsLoop(ord0, head(hm), tail(hm), null);
+  }
+}
+
+/** Maps each block id to its only predecessor, or -1 when it has several (from every block's successor list). */
+export function xaAirRaUniquePredsLoop(blks: unknown, i: unknown, n: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaAirRaUniquePredsLoop(blks, al_wrap((i + 1n)), n, xaAirRaUniquePredsSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, i)), i, m));
+  }
+}
+
+/** Records predecessor `p` for each successor in `succs` (a second distinct predecessor turns the entry into -1). */
+export function xaAirRaUniquePredsSuccs(succs: unknown, p: unknown, m: unknown): unknown {
+  if ((succs === null)) {
+    return m;
+  } else {
+    const s = head(succs);
+    const cur = m.get(s);
+    return xaAirRaUniquePredsSuccs(tail(succs), p, ((cur === null) ? mapPut(m, s, p) : ((cur === p) ? m : mapPut(m, s, -1n))));
+  }
+}
+
+/**
+ * A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
+ * no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+ */
+export function xaAirRaHoistableTrapP(blk: unknown, bid: unknown, preds: unknown): unknown {
+  const minsts = xaAirRaMblkMinsts(blk);
+  const nm = al_len(minsts);
+  const tm = ((nm > 0n) ? al_vec_ref(minsts, al_wrap((nm - 1n))) : null);
+  const p = preds.get(bid);
+  return ((!(bid === 0n)) ? ((!(tm === null)) ? (al_equal(xaAirRaMinstOp(tm), "trap") ? ((xaAirRaMblkSuccs(blk) === null) ? ((xaAirRaMblkParams(blk) === null) ? ((!al_truthy(xaAirRaMblkHandlerP(blk))) ? (al_truthy(xaAirRaRpoColdBlkP(blk)) ? (numberp(p) && (al_bool((p >= 0n)) && (al_bool((!(al_truthy(xaAirRaMinstsFlagP(minsts, 0n, nm, 243n))))) && al_bool((!(al_truthy(xaAirRaMinstsNoLiveInP(minsts, 0n, nm, new Map())))))))) : null) : null) : null) : null) : null) : null) : null);
+}
+
+/** True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags. */
+export function xaAirRaMinstsFlagP(minsts: unknown, i: unknown, n: unknown, mask: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if ((!((xaAirRaMinstFlags(al_vec_ref(minsts, i)) & mask) === 0n))) {
+    return true;
+  } else {
+    return xaAirRaMinstsFlagP(minsts, al_wrap((i + 1n)), n, mask);
+  }
+}
+
+/** Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order. */
+export function xaAirRaTrapHoistMap(ord: unknown, blks: unknown, preds: unknown, hset: unknown, pm: unknown): unknown {
+  if ((ord === null)) {
+    return cons(hset, pm);
+  } else {
+    const bid = head(ord);
+    if (al_truthy(xaAirRaHoistableTrapP(al_vec_ref(blks, bid), bid, preds))) {
+      const p = preds.get(bid);
+      return xaAirRaTrapHoistMap(tail(ord), blks, preds, mapPut(hset, bid, true), mapPut(pm, p, cons(bid, pm.get(p))));
+    } else {
+      return xaAirRaTrapHoistMap(tail(ord), blks, preds, hset, pm);
+    }
+  }
+}
+
+/** Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order). */
+export function xaAirRaHoistTrapsLoop(ord: unknown, hset: unknown, pm: unknown, acc: unknown): unknown {
+  if ((ord === null)) {
+    return reverse(acc);
+  } else {
+    const bid = head(ord);
+    if (hset.has(bid)) {
+      return xaAirRaHoistTrapsLoop(tail(ord), hset, pm, acc);
+    } else {
+      const hs = pm.get(bid);
+      return xaAirRaHoistTrapsLoop(tail(ord), hset, pm, ((hs === null) ? cons(bid, acc) : xaAppendFast(hs, cons(bid, acc))));
+    }
+  }
+}
+
 /** Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization. */
 export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: unknown): unknown {
   if (al_truthy(xaAirRaSingleBlkP(mfn))) {
@@ -4442,7 +4594,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
     const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, null, initSt);
     return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(st, 0n), al_vec_ref(st, 4n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), true, needMovesP);
   } else {
-    const order = xaAirRaRpoOrder(mfn);
+    const order = xaAirRaLinOrder(mfn);
     const liv = xaAirRaLiveness(mfn, order, 0n);
     if ((!(nth(3n, liv) === null))) {
       return xaAirRaAllocateFastOpts(mfn, target, needMovesP);
@@ -4684,7 +4836,7 @@ export function xaAirRaFastAssignSafe(vregs: unknown, i: unknown, n: unknown, ta
 export function xaAirRaAllocateFastOpts(mfn: unknown, target: unknown, needMovesP: unknown): unknown {
   const blks = xaAirRaMfnBlks(mfn);
   const vregs = xaAirRaMfnVregs(mfn);
-  const order = xaAirRaRpoOrder(mfn);
+  const order = xaAirRaLinOrder(mfn);
   const acfg = xaAirRaComputeArenaCfg(blks, order);
   const idMap = head(acfg);
   const arenaIn = tail(acfg);
@@ -5168,7 +5320,7 @@ export function xaAirRaChkSumRawSizes(keys: XaAirRaIset, rawSizes: XaAirRaIntMap
 
 /** Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs. */
 export function xaAirRaCheckResult(mfn: unknown, target: unknown, res: unknown): unknown {
-  const order = xaAirRaRpoOrder(mfn);
+  const order = xaAirRaLinOrder(mfn);
   const liv = xaAirRaLiveness(mfn, order, 0n);
   const errs0 = ((!(nth(3n, liv) === null)) ? ["liveness worklist truncated before fixpoint"] : null);
   const ivinfo = xaAirRaBuildIntervals(mfn, order, nth(0n, liv), nth(1n, liv));

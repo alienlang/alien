@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 413 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4285,6 +4285,152 @@ pub fn xa_air_ra_mfn_may_stage_p(mfn: Val) -> Val {
     xa_air_ra_blks_may_stage_p(blks, 0, blks.len())
 }
 
+/// True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
+pub fn xa_air_ra_minsts_no_live_in_p(minsts: Val, i: Val, n: Val, defs: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let mi = al_vec_ref(minsts, i);
+        if al_truthy(xa_air_ra_opnds_defined_p(xa_air_ra_minst_uses(mi), defs)) {
+            xa_air_ra_minsts_no_live_in_p(minsts, al_wrap((i + 1)), n, xa_air_ra_opnds_add_defs(xa_air_ra_minst_defs(mi), defs))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every operand's vreg is in the `defs` set.
+pub fn xa_air_ra_opnds_defined_p(opnds: Val, defs: Val) -> Val {
+    if opnds.is_none() {
+        true
+    } else if defs.contains_key(xa_air_ra_opnd_vid(head(opnds))) {
+        xa_air_ra_opnds_defined_p(tail(opnds), defs)
+    } else {
+        None
+    }
+}
+
+/// Adds every operand's vreg to the `defs` set.
+pub fn xa_air_ra_opnds_add_defs(opnds: Val, defs: Val) -> Val {
+    if opnds.is_none() {
+        defs
+    } else {
+        xa_air_ra_opnds_add_defs(tail(opnds), map_put(defs, xa_air_ra_opnd_vid(head(opnds)), true))
+    }
+}
+
+/// A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
+/// never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+pub fn xa_air_ra_sinkable_exit_p(blk: Val, bid: Val) -> Val {
+    (if (!(bid == 0)) { (if xa_air_ra_mblk_succs(blk).is_none() { (if xa_air_ra_mblk_params(blk).is_none() { (if (!al_truthy(xa_air_ra_mblk_handler_p(blk))) { (if al_truthy(xa_air_ra_rpo_cold_blk_p(blk)) { {
+    let minsts = xa_air_ra_mblk_minsts(blk);
+    xa_air_ra_minsts_no_live_in_p(minsts, 0, minsts.len(), HashMap::new())
+} } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}
+
+/// Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
+pub fn xa_air_ra_sink_exits_loop(ord: Val, blks: Val, keep: Val, sink: Val) -> Val {
+    if ord.is_none() {
+        if sink.is_none() {
+            reverse(keep)
+        } else {
+            xa_append_fast(reverse(keep), reverse(sink))
+        }
+    } else {
+        let bid = head(ord);
+        if al_truthy(xa_air_ra_sinkable_exit_p(al_vec_ref(blks, bid), bid)) {
+            xa_air_ra_sink_exits_loop(tail(ord), blks, keep, cons(bid, sink))
+        } else {
+            xa_air_ra_sink_exits_loop(tail(ord), blks, cons(bid, keep), sink)
+        }
+    }
+}
+
+/// RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
+/// traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
+pub fn xa_air_ra_lin_order(mfn: Val) -> Val {
+    let blks = xa_air_ra_mfn_blks(mfn);
+    let ord0 = xa_air_ra_sink_exits_loop(xa_air_ra_rpo_order(mfn), blks, None, None);
+    let preds = xa_air_ra_unique_preds_loop(blks, 0, blks.len(), HashMap::new());
+    let hm = xa_air_ra_trap_hoist_map(ord0, blks, preds, HashMap::new(), HashMap::new());
+    if (head(hm).len() == 0) {
+        ord0
+    } else {
+        xa_air_ra_hoist_traps_loop(ord0, head(hm), tail(hm), None)
+    }
+}
+
+/// Maps each block id to its only predecessor, or -1 when it has several (from every block's successor list).
+pub fn xa_air_ra_unique_preds_loop(blks: Val, i: Val, n: Val, m: Val) -> Val {
+    if (i >= n) {
+        m
+    } else {
+        xa_air_ra_unique_preds_loop(blks, al_wrap((i + 1)), n, xa_air_ra_unique_preds_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, i)), i, m))
+    }
+}
+
+/// Records predecessor `p` for each successor in `succs` (a second distinct predecessor turns the entry into -1).
+pub fn xa_air_ra_unique_preds_succs(succs: Val, p: Val, m: Val) -> Val {
+    if succs.is_none() {
+        m
+    } else {
+        let s = head(succs);
+        let cur = m.get(s);
+        xa_air_ra_unique_preds_succs(tail(succs), p, (if cur.is_none() { map_put(m, s, p) } else { (if (cur == p) { m } else { map_put(m, s, -1) }) }))
+    }
+}
+
+/// A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
+/// no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+pub fn xa_air_ra_hoistable_trap_p(blk: Val, bid: Val, preds: Val) -> Val {
+    let minsts = xa_air_ra_mblk_minsts(blk);
+    let nm = minsts.len();
+    let tm = (if (nm > 0) { al_vec_ref(minsts, al_wrap((nm - 1))) } else { None });
+    let p = preds.get(bid);
+    (if (!(bid == 0)) { (if (!tm.is_none()) { (if (xa_air_ra_minst_op(tm) == "trap") { (if xa_air_ra_mblk_succs(blk).is_none() { (if xa_air_ra_mblk_params(blk).is_none() { (if (!al_truthy(xa_air_ra_mblk_handler_p(blk))) { (if al_truthy(xa_air_ra_rpo_cold_blk_p(blk)) { (numberp(p) && ((p >= 0) && ((!(al_truthy(xa_air_ra_minsts_flag_p(minsts, 0, nm, 243)))) && (!(al_truthy(xa_air_ra_minsts_no_live_in_p(minsts, 0, nm, HashMap::new()))))))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}
+
+/// True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
+pub fn xa_air_ra_minsts_flag_p(minsts: Val, i: Val, n: Val, mask: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if (!((xa_air_ra_minst_flags(al_vec_ref(minsts, i)) & mask) == 0)) {
+        true
+    } else {
+        xa_air_ra_minsts_flag_p(minsts, al_wrap((i + 1)), n, mask)
+    }
+}
+
+/// Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
+pub fn xa_air_ra_trap_hoist_map(ord: Val, blks: Val, preds: Val, hset: Val, pm: Val) -> Val {
+    if ord.is_none() {
+        cons(hset, pm)
+    } else {
+        let bid = head(ord);
+        if al_truthy(xa_air_ra_hoistable_trap_p(al_vec_ref(blks, bid), bid, preds)) {
+            let p = preds.get(bid);
+            xa_air_ra_trap_hoist_map(tail(ord), blks, preds, map_put(hset, bid, true), map_put(pm, p, cons(bid, pm.get(p))))
+        } else {
+            xa_air_ra_trap_hoist_map(tail(ord), blks, preds, hset, pm)
+        }
+    }
+}
+
+/// Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order).
+pub fn xa_air_ra_hoist_traps_loop(ord: Val, hset: Val, pm: Val, acc: Val) -> Val {
+    if ord.is_none() {
+        reverse(acc)
+    } else {
+        let bid = head(ord);
+        if hset.contains_key(bid) {
+            xa_air_ra_hoist_traps_loop(tail(ord), hset, pm, acc)
+        } else {
+            let hs = pm.get(bid);
+            xa_air_ra_hoist_traps_loop(tail(ord), hset, pm, (if hs.is_none() { cons(bid, acc) } else { xa_append_fast(hs, cons(bid, acc)) }))
+        }
+    }
+}
+
 /// Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
 pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val {
     if al_truthy(xa_air_ra_single_blk_p(mfn)) {
@@ -4300,7 +4446,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, None, init_st);
         xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, st[0], st[4], st[7], st[8], true, need_moves_p)
     } else {
-        let order = xa_air_ra_rpo_order(mfn);
+        let order = xa_air_ra_lin_order(mfn);
         let liv = xa_air_ra_liveness(mfn, order, 0);
         if (!(nth(3, liv)).is_none()) {
             xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p)
@@ -4542,7 +4688,7 @@ pub fn xa_air_ra_fast_assign_safe(vregs: Val, i: Val, n: Val, target: Val, cross
 pub fn xa_air_ra_allocate_fast_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val {
     let blks = xa_air_ra_mfn_blks(mfn);
     let vregs = xa_air_ra_mfn_vregs(mfn);
-    let order = xa_air_ra_rpo_order(mfn);
+    let order = xa_air_ra_lin_order(mfn);
     let acfg = xa_air_ra_compute_arena_cfg(blks, order);
     let id_map = head(acfg);
     let arena_in = tail(acfg);
@@ -5022,7 +5168,7 @@ pub fn xa_air_ra_chk_sum_raw_sizes(keys: XaAirRaIset, raw_sizes: XaAirRaIntMap, 
 
 /// Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
 pub fn xa_air_ra_check_result(mfn: Val, target: Val, res: Val) -> Val {
-    let order = xa_air_ra_rpo_order(mfn);
+    let order = xa_air_ra_lin_order(mfn);
     let liv = xa_air_ra_liveness(mfn, order, 0);
     let errs0 = (if (!(nth(3, liv)).is_none()) { vec!["liveness worklist truncated before fixpoint"] } else { None });
     let ivinfo = xa_air_ra_build_intervals(mfn, order, nth(0, liv), nth(1, liv));
