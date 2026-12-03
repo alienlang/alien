@@ -8543,34 +8543,32 @@ function xaBeX64BoolJoinInfo(blk, bid, useCntM) {
             const a0s = xaAirInstArgs(ins0);
             if ((!(pairp(d0s) && (tail(d0s) === null) && al_equal(xaAirVDstName(head(d0s)), cname) && al_equal(xaSbGetVal(cname, useCntM), 1n)))) {
               return null;
-            } else {
-              if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
+            } else if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
   const x0 = nth(0n, a0s);
   const x1 = nth(1n, a0s);
   return ((al_eq(xaAirVOpTag(x0), sym("var")) && (al_equal(xaAirVOpArg1(x0), pname) && (al_eq(xaAirVOpTag(x1), sym("imm-i")) && al_equal(xaAirVOpArg1(x1), 0n)))) || (al_eq(xaAirVOpTag(x1), sym("var")) && (al_equal(xaAirVOpArg1(x1), pname) && (al_eq(xaAirVOpTag(x0), sym("imm-i")) && al_equal(xaAirVOpArg1(x0), 0n)))));
 })()))) {
-                if (al_equal(op0, "l.eq")) {
-                  return [fbref, tbref];
-                } else {
-                  return [tbref, fbref];
-                }
-              } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.and") && al_truthy((() => {
+              if (al_equal(op0, "l.eq")) {
+                return [fbref, tbref];
+              } else {
+                return [tbref, fbref];
+              }
+            } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.and") && al_truthy((() => {
   const x0 = nth(0n, a0s);
   const x1 = nth(1n, a0s);
   return ((al_eq(xaAirVOpTag(x0), sym("var")) && (al_equal(xaAirVOpArg1(x0), pname) && (al_eq(xaAirVOpTag(x1), sym("imm-i")) && al_equal(xaAirVOpArg1(x1), 1n)))) || (al_eq(xaAirVOpTag(x1), sym("var")) && (al_equal(xaAirVOpArg1(x1), pname) && (al_eq(xaAirVOpTag(x0), sym("imm-i")) && al_equal(xaAirVOpArg1(x0), 1n)))));
 })()))) {
+              return [tbref, fbref];
+            } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.zext"))) {
+              const hasTy = (pairp(a0s) && al_eq(xaAirVOpTag(head(a0s)), sym("imm-type")));
+              const s0 = (al_truthy(hasTy) ? nth(1n, a0s) : head(a0s));
+              if ((al_eq(xaAirVOpTag(s0), sym("var")) && al_equal(xaAirVOpArg1(s0), pname))) {
                 return [tbref, fbref];
-              } else if ((al_truthy(xaAirVTypeIsP(pty, "b1")) && al_equal(op0, "l.zext"))) {
-                const hasTy = (pairp(a0s) && al_eq(xaAirVOpTag(head(a0s)), sym("imm-type")));
-                const s0 = (al_truthy(hasTy) ? nth(1n, a0s) : head(a0s));
-                if ((al_eq(xaAirVOpTag(s0), sym("var")) && al_equal(xaAirVOpArg1(s0), pname))) {
-                  return [tbref, fbref];
-                } else {
-                  return null;
-                }
               } else {
                 return null;
               }
+            } else {
+              return null;
             }
           } else {
             return null;

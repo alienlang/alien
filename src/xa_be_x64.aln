@@ -1828,12 +1828,13 @@
               (tied0-ok (and (xa-be-x64-mir-2addr-p opstr)
                              (xa-air-ra-bridge-raw-arg0-var-p raw-args)
                              (pairp uses) (pairp def-vids)))
-              (defs (if (and (fx= c2 99) (equal opstr "l.clo.self"))
-                      nil
-                      (if (null def-vids)
-                        nil
-                        (let ((fixed0 (xa-be-x64-mir-def-fixed0 opstr)))
-                          (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m fixed0 nil 0 nil nil tied0-ok 0 0 nil))))))
+              (defs
+                (cond
+                  ((and (fx= c2 99) (equal opstr "l.clo.self")) nil)
+                  ((null def-vids) nil)
+                  (t
+                   (let ((fixed0 (xa-be-x64-mir-def-fixed0 opstr)))
+                     (xa-be-x64-mir-build-defs-loop def-vids 0 vrep-m fixed0 nil 0 nil nil tied0-ok 0 0 nil))))))
          (xa-air-ra-mk-minst opstr uses defs clobbers flags)))
       ((fx= c0 118) ;; 'v': SIMD ops
        (let* ((uses (xa-be-x64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
@@ -6946,33 +6947,34 @@
                (nt-uses (if from-bjoin-p 0 (xa-be-x64-bref-var-count-loop cname (xa-air-v-op-arg2 tbref) 0)))
                (nf-uses (if from-bjoin-p 0 (xa-be-x64-bref-var-count-loop cname (xa-air-v-op-arg2 fbref) 0)))
                (n-edge (fx+ nt-uses nf-uses)))
-          (if (or (null uc) (not (fx= uc (fx+ 1 n-edge))))
-            0
-            (if (and (fx> n-edge 0)
-                     (or (not (xa-be-x64-bref-subst-safe-p cname tbref air-fn (nth 7 ctx)))
-                         (not (xa-be-x64-bref-subst-safe-p cname fbref air-fn (nth 7 ctx)))))
-              0
-              (let* ((last-ins (xa-air-v-inst-at insts (fx- ni 1)))
-                     (lop (str (xa-air-inst-op last-ins)))
-                     (ldsts (xa-air-inst-dsts last-ins)))
-                (cond
-                  ((or (xa-be-x64-cmp-op-p lop) (equal lop "l.fcmp"))
-                   (if (and (pairp ldsts) (null (cdr ldsts))
-                            (equal (xa-air-v-dst-name (car ldsts)) cname))
-                     (if (and (fx>= ni 2)
-                              (not (null (xa-be-x64-and-test-info
-                                           (xa-air-v-inst-at insts (fx- ni 2)) last-ins use-cnt-m
-                                           (nth 2 ctx) (nth 3 ctx) (nth 4 ctx)))))
-                       2
-                       1)
-                     0))
-                  ((or (equal lop "l.add.ovf") (equal lop "l.sub.ovf") (equal lop "l.mul.ovf")
-                       (equal lop "l.add.c") (equal lop "l.sub.c"))
-                   (if (and (pairp ldsts) (pairp (cdr ldsts))
-                            (equal (xa-air-v-dst-name (nth 1 ldsts)) cname))
-                     1
-                     0))
-                  (t 0))))))))))
+          (cond
+            ((or (null uc) (not (fx= uc (fx+ 1 n-edge)))) 0)
+            ((and (fx> n-edge 0)
+                  (or (not (xa-be-x64-bref-subst-safe-p cname tbref air-fn (nth 7 ctx)))
+                      (not (xa-be-x64-bref-subst-safe-p cname fbref air-fn (nth 7 ctx)))))
+             0)
+            (t
+             (let* ((last-ins (xa-air-v-inst-at insts (fx- ni 1)))
+                    (lop (str (xa-air-inst-op last-ins)))
+                    (ldsts (xa-air-inst-dsts last-ins)))
+               (cond
+                 ((or (xa-be-x64-cmp-op-p lop) (equal lop "l.fcmp"))
+                  (if (and (pairp ldsts) (null (cdr ldsts))
+                           (equal (xa-air-v-dst-name (car ldsts)) cname))
+                    (if (and (fx>= ni 2)
+                             (not (null (xa-be-x64-and-test-info
+                                          (xa-air-v-inst-at insts (fx- ni 2)) last-ins use-cnt-m
+                                          (nth 2 ctx) (nth 3 ctx) (nth 4 ctx)))))
+                      2
+                      1)
+                    0))
+                 ((or (equal lop "l.add.ovf") (equal lop "l.sub.ovf") (equal lop "l.mul.ovf")
+                      (equal lop "l.add.c") (equal lop "l.sub.c"))
+                  (if (and (pairp ldsts) (pairp (cdr ldsts))
+                           (equal (xa-air-v-dst-name (nth 1 ldsts)) cname))
+                    1
+                    0))
+                 (t 0))))))))))
 
 ;; Check if a block's `br` consumes a single-use flag produced by the immediately preceding cmp/fcmp/ovf op.
 (def xa-be-x64-fusible-br-p (insts ni term use-cnt-m)
@@ -7416,32 +7418,32 @@
                             (op0 (str (xa-air-inst-op ins0)))
                             (d0s (xa-air-inst-dsts ins0))
                             (a0s (xa-air-inst-args ins0)))
-                       (if (not (and (pairp d0s) (null (cdr d0s))
-                                     (equal (xa-air-v-dst-name (car d0s)) cname)
-                                     (equal (xa-sb-get-val cname use-cnt-m) 1)))
-                         nil
-                         (cond
-                           ((and (or (equal op0 "l.ne") (equal op0 "l.eq"))
-                                 (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
-                                   (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
-                                            (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 0))
-                                       (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
-                                            (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 0)))))
-                            (if (equal op0 "l.eq") (list fbref tbref) (list tbref fbref)))
-                           ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.and")
-                                 (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
-                                   (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
-                                            (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 1))
-                                       (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
-                                            (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 1)))))
-                            (list tbref fbref))
-                           ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.zext"))
-                            (let* ((has-ty (and (pairp a0s) (eq (xa-air-v-op-tag (car a0s)) 'imm-type)))
-                                   (s0 (if has-ty (nth 1 a0s) (car a0s))))
-                              (if (and (eq (xa-air-v-op-tag s0) 'var) (equal (xa-air-v-op-arg1 s0) pname))
-                                (list tbref fbref)
-                                nil)))
-                           (t nil)))))
+                       (cond
+                         ((not (and (pairp d0s) (null (cdr d0s))
+                                    (equal (xa-air-v-dst-name (car d0s)) cname)
+                                    (equal (xa-sb-get-val cname use-cnt-m) 1)))
+                          nil)
+                         ((and (or (equal op0 "l.ne") (equal op0 "l.eq"))
+                               (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
+                                 (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
+                                          (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 0))
+                                     (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
+                                          (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 0)))))
+                          (if (equal op0 "l.eq") (list fbref tbref) (list tbref fbref)))
+                         ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.and")
+                               (let ((x0 (nth 0 a0s)) (x1 (nth 1 a0s)))
+                                 (or (and (eq (xa-air-v-op-tag x0) 'var) (equal (xa-air-v-op-arg1 x0) pname)
+                                          (eq (xa-air-v-op-tag x1) 'imm-i) (equal (xa-air-v-op-arg1 x1) 1))
+                                     (and (eq (xa-air-v-op-tag x1) 'var) (equal (xa-air-v-op-arg1 x1) pname)
+                                          (eq (xa-air-v-op-tag x0) 'imm-i) (equal (xa-air-v-op-arg1 x0) 1)))))
+                          (list tbref fbref))
+                         ((and (xa-air-v-type-is-p pty "b1") (equal op0 "l.zext"))
+                          (let* ((has-ty (and (pairp a0s) (eq (xa-air-v-op-tag (car a0s)) 'imm-type)))
+                                 (s0 (if has-ty (nth 1 a0s) (car a0s))))
+                            (if (and (eq (xa-air-v-op-tag s0) 'var) (equal (xa-air-v-op-arg1 s0) pname))
+                              (list tbref fbref)
+                              nil)))
+                         (t nil))))
                     (t nil)))))))))))
 
 (def xa-be-x64-build-bool-joins (blks i n use-cnt-m m)
@@ -8066,20 +8068,22 @@
            (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m nil acc)
            (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m nil (cons ins acc))))
         (14
-         (let ((folded (if (pairp r1) (xa-be-x64-peep-fold-lea-load ins (car r1)) nil)))
-           (if (not (null folded))
-             (let* ((r (nth 1 folded))
-                    (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
-                    (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
-                    (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil))))
-               (xa-be-x64-peep-run (cdr r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 nil (cons folded acc)))
-             (let* ((d (nth 1 ins))
-                    (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
-                    (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-                    (sm1 (if (and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0))
-                           nil
-                           (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))))
-               (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 nil (cons ins acc))))))
+          (let ((folded (if (pairp r1) (xa-be-x64-peep-fold-lea-load ins (car r1)) nil)))
+            (if (not (null folded))
+              (let* ((r (nth 1 folded))
+                     (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
+                     (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
+                     (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil))))
+                (xa-be-x64-peep-run (cdr r1) ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 nil (cons folded acc)))
+              (let* ((d (nth 1 ins))
+                     (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
+                     (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
+                     (sm1
+                       (cond
+                         ((and (fx= (nth 2 ins) 5) (fx< (nth 3 ins) 0)) nil)
+                         ((null slot-m) nil)
+                         (t (xa-be-x64-peep-al-del-slot-reg d slot-m nil)))))
+                (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 nil (cons ins acc))))))
         (145
          (if (and (fx= (nth 1 ins) 8) (fx= (nth 2 ins) (nth 3 ins))
                   (pairp r1) (fx= (car (car r1)) 31)

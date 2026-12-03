@@ -1948,7 +1948,15 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 		fm1 := func() any { if (!(pfm == nil)) { return pfm }; return xaSbGetVal(dom, exitM) }()
 		fm0 := func() any { if (fm1 == nil) { return xaAirOptFmapEmpty() }; return fm1 }()
 		lpm := xaSbGetVal(b, lhPfacts)
-		epf := func() any { if (!(lpm == nil)) { return lpm }; return func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }() }()
+		epf := func() any {
+	if (!(lpm == nil)) {
+		return lpm
+	} else if (bparams == nil) {
+		return map[any]any{}
+	} else {
+		return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil)
+	}
+}()
 		fm2 := func() any { if (bparams == nil) { return fm0 }; return xaAirOptHApplyEdgePfacts(bparams, epf, fm0) }()
 		if (bparams == nil) {
 			return fm2

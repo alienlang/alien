@@ -2085,7 +2085,15 @@ func xaBeA64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 					d := nth(1, ins)
 					cm1 := func() any { if ((d < 31) && (!(copyM == nil))) { return xaBeA64PeepAlDelCopy(d, copyM, nil) }; return copyM }()
 					am1 := func() any { if ((d < 31) && (!(andM == nil))) { return xaBeA64PeepAlDelAnd(d, andM, nil) }; return andM }()
-					sm1 := func() any { if alEqual(nth(2, ins), 29) { return nil }; return func() any { if ((d < 31) && (!(slotM == nil))) { return xaBeA64PeepAlDelSlotReg(d, slotM, nil) }; return slotM }() }()
+					sm1 := func() any {
+	if alEqual(nth(2, ins), 29) {
+		return nil
+	} else if ((d < 31) && (!(slotM == nil))) {
+		return xaBeA64PeepAlDelSlotReg(d, slotM, nil)
+	} else {
+		return slotM
+	}
+}()
 					return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, alCons(ins, acc))
 				}
 			}
@@ -2170,7 +2178,15 @@ func xaBeA64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 			d := nth(1, ins)
 			cm1 := func() any { if ((d < 31) && (!(copyM == nil))) { return xaBeA64PeepAlDelCopy(d, copyM, nil) }; return copyM }()
 			am1 := func() any { if ((d < 31) && (!(andM == nil))) { return xaBeA64PeepAlDelAnd(d, andM, nil) }; return andM }()
-			sm1 := func() any { if (((alEq(op, alSym("add-r")) || alEq(op, alSym("sub-r")) || alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) && alEqual(nth(2, ins), 29)) || (alEq(op, alSym("add-r")) && alEqual(nth(3, ins), 29))) { return nil }; return func() any { if ((d < 31) && (!(slotM == nil))) { return xaBeA64PeepAlDelSlotReg(d, slotM, nil) }; return slotM }() }()
+			sm1 := func() any {
+	if (((alEq(op, alSym("add-r")) || alEq(op, alSym("sub-r")) || alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) && alEqual(nth(2, ins), 29)) || (alEq(op, alSym("add-r")) && alEqual(nth(3, ins), 29))) {
+		return nil
+	} else if ((d < 31) && (!(slotM == nil))) {
+		return xaBeA64PeepAlDelSlotReg(d, slotM, nil)
+	} else {
+		return slotM
+	}
+}()
 			return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, alCons(ins, acc))
 		default:
 			return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, nil, nil, nil, alCons(ins, acc))
@@ -7195,7 +7211,15 @@ func xaBeA64EmitFma(dstXloc any, d0Ty any, opA any, opB any, opC any, locMap any
 	cx := xaBeA64OpFprReg(opC, locMap, vmap, fr)
 	rD := func() any { if (dx >= 0) { return dx }; return 30 }()
 	ra := func() any { if (ax >= 0) { return ax }; return 30 }()
-	rb := func() any { if (bx >= 0) { return bx }; return func() any { if (ax < 0) { return 31 }; return 30 }() }()
+	rb := func() any {
+	if (bx >= 0) {
+		return bx
+	} else if (ax < 0) {
+		return 31
+	} else {
+		return 30
+	}
+}()
 	borrowP := ((cx < 0) && (ax < 0) && (bx < 0) && (dx < 0))
 	rc := func() any {
 	if (cx >= 0) {
@@ -10465,34 +10489,32 @@ func xaBeA64BoolJoinInfo(blk any, bid any, useCntM any) any {
 						a0s := xaAirInstArgs(ins0)
 						if (!(pairp(d0s) && (alTail(d0s) == nil) && alEqual(xaAirVDstName(alHead(d0s)), cname) && alEqual(xaSbGetVal(cname, useCntM), 1))) {
 							return nil
-						} else {
-							if ((alEqual(op0, "l.ne") || alEqual(op0, "l.eq")) && alTruthy(func() any {
+						} else if ((alEqual(op0, "l.ne") || alEqual(op0, "l.eq")) && alTruthy(func() any {
 	x0 := nth(0, a0s)
 	x1 := nth(1, a0s)
 	return ((alEq(xaAirVOpTag(x0), alSym("var")) && alEqual(xaAirVOpArg1(x0), pname) && alEq(xaAirVOpTag(x1), alSym("imm-i")) && alEqual(xaAirVOpArg1(x1), 0)) || (alEq(xaAirVOpTag(x1), alSym("var")) && alEqual(xaAirVOpArg1(x1), pname) && alEq(xaAirVOpTag(x0), alSym("imm-i")) && alEqual(xaAirVOpArg1(x0), 0)))
 }())) {
-								if alEqual(op0, "l.eq") {
-									return []any{fbref, tbref}
-								} else {
-									return []any{tbref, fbref}
-								}
-							} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.and") && alTruthy(func() any {
+							if alEqual(op0, "l.eq") {
+								return []any{fbref, tbref}
+							} else {
+								return []any{tbref, fbref}
+							}
+						} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.and") && alTruthy(func() any {
 	x0 := nth(0, a0s)
 	x1 := nth(1, a0s)
 	return ((alEq(xaAirVOpTag(x0), alSym("var")) && alEqual(xaAirVOpArg1(x0), pname) && alEq(xaAirVOpTag(x1), alSym("imm-i")) && alEqual(xaAirVOpArg1(x1), 1)) || (alEq(xaAirVOpTag(x1), alSym("var")) && alEqual(xaAirVOpArg1(x1), pname) && alEq(xaAirVOpTag(x0), alSym("imm-i")) && alEqual(xaAirVOpArg1(x0), 1)))
 }())) {
+							return []any{tbref, fbref}
+						} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.zext")) {
+							hasTy := (pairp(a0s) && alEq(xaAirVOpTag(alHead(a0s)), alSym("imm-type")))
+							s0 := func() any { if alTruthy(hasTy) { return nth(1, a0s) }; return alHead(a0s) }()
+							if (alEq(xaAirVOpTag(s0), alSym("var")) && alEqual(xaAirVOpArg1(s0), pname)) {
 								return []any{tbref, fbref}
-							} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.zext")) {
-								hasTy := (pairp(a0s) && alEq(xaAirVOpTag(alHead(a0s)), alSym("imm-type")))
-								s0 := func() any { if alTruthy(hasTy) { return nth(1, a0s) }; return alHead(a0s) }()
-								if (alEq(xaAirVOpTag(s0), alSym("var")) && alEqual(xaAirVOpArg1(s0), pname)) {
-									return []any{tbref, fbref}
-								} else {
-									return nil
-								}
 							} else {
 								return nil
 							}
+						} else {
+							return nil
 						}
 					} else {
 						return nil
@@ -12661,7 +12683,15 @@ func xaBeA64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 	uPl := func() any { if alTruthy(xaAirErrP(uRes)) { return func() any { panic(alTail(uRes)) }() }; return alTail(uRes) }()
 	uIrs := nth(0, uPl)
 	cmod0c1 := xaBeA64CmodResetCode(nth(1, uPl))
-	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return func() any { if alTruthy(sb) { return xaBeA64CompileModLoopOpts(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, true, nil) }; return xaBeA64CompileModPar(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, nil) }() }()
+	tRes := func() any {
+	if (alTail(fSp) == nil) {
+		return xaAirOk([]any{nil, cmod0c1})
+	} else if alTruthy(sb) {
+		return xaBeA64CompileModLoopOpts(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, true, nil)
+	} else {
+		return xaBeA64CompileModPar(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, nil)
+	}
+}()
 	tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 	topIrs := nth(0, tPl)
 	cmod0c := xaBeA64CmodResetCode(nth(1, tPl))

@@ -259,11 +259,10 @@ xa_air_opt_fmap_inter(Fm1, Fm2) ->
                                     N2 = al_len(M2),
                                     case ((N1 > xa_air_opt_join_limit()) orelse (N2 > xa_air_opt_join_limit())) of
                                         true -> xa_air_opt_fmap_empty();
-                                        false ->
-                                            case (N1 =< N2) of
-                                                true -> xa_air_opt_fmap_inter_loop(maps:keys(M1), M1, M2, xa_air_opt_fmap_empty());
-                                                false -> xa_air_opt_fmap_inter_loop(maps:keys(M2), M2, M1, xa_air_opt_fmap_empty())
-                                            end
+                                        false -> case (N1 =< N2) of
+                                            true -> xa_air_opt_fmap_inter_loop(maps:keys(M1), M1, M2, xa_air_opt_fmap_empty());
+                                            false -> xa_air_opt_fmap_inter_loop(maps:keys(M2), M2, M1, xa_air_opt_fmap_empty())
+                                        end
                                     end
                             end
                     end
@@ -355,11 +354,10 @@ xa_air_opt_pmap_inter(Pm1, Pm2) ->
                                     N2 = al_len(M2),
                                     case ((N1 > xa_air_opt_join_limit()) orelse (N2 > xa_air_opt_join_limit())) of
                                         true -> xa_air_opt_pmap_empty();
-                                        false ->
-                                            case (N1 =< N2) of
-                                                true -> xa_air_opt_pmap_inter_keys(maps:keys(M1), M1, M2, xa_air_opt_pmap_empty());
-                                                false -> xa_air_opt_pmap_inter_keys(maps:keys(M2), M2, M1, xa_air_opt_pmap_empty())
-                                            end
+                                        false -> case (N1 =< N2) of
+                                            true -> xa_air_opt_pmap_inter_keys(maps:keys(M1), M1, M2, xa_air_opt_pmap_empty());
+                                            false -> xa_air_opt_pmap_inter_keys(maps:keys(M2), M2, M1, xa_air_opt_pmap_empty())
+                                        end
                                     end
                             end
                     end
@@ -1949,11 +1947,10 @@ xa_air_opt_h_lh_scan_rpo(Rpo, Blocks, PredsM, InEdgesM, RpoNum, Idom, LhPfacts, 
                             Lpm = xa_sb_get_val(B, LhPfacts),
                             Epf_3 = case (not (Lpm =:= nil orelse Lpm =:= [])) of
                                 true -> Lpm;
-                                false ->
-                                    case (Bparams =:= nil orelse Bparams =:= []) of
-                                        true -> #{};
-                                        false -> xa_air_opt_h_collect_in_param_facts(InEdges, Bparams, ExitM, #{}, nil)
-                                    end
+                                false -> case (Bparams =:= nil orelse Bparams =:= []) of
+                                    true -> #{};
+                                    false -> xa_air_opt_h_collect_in_param_facts(InEdges, Bparams, ExitM, #{}, nil)
+                                end
                             end,
                             Fm2_1 = case (Bparams =:= nil orelse Bparams =:= []) of
                                 true -> Fm0_1;

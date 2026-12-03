@@ -2341,9 +2341,9 @@ function xaAirRtSGuarded(specs, st) {
   const chk = ((specs === null) ? (() => { throw new Error("xa-air-rt: checked access without guards"); })() : true);
   const err = xaAirRtFreshBlk("soob_", st);
   const r = xaAirRtSGuardsLoop(specs, null, [sym("blk-ref"), head(err), null], null, tail(err));
-  const st1 = xaAirRtOpenBlk(head(err), null, ["cold"], tail(r));
-  const st2 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), st1);
-  return xaAirRtOpenBlk(head(r), null, null, st2);
+  const __th_1 = xaAirRtOpenBlk(head(err), null, ["cold"], tail(r));
+  const __th_2 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), __th_1);
+  return xaAirRtOpenBlk(head(r), null, null, __th_2);
 }
 
 /**

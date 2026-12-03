@@ -8156,7 +8156,15 @@ func xaAirVCheckUntaggedStore(opstr any, args any, st any, valtbl any, dataMap a
 	hasHdr := (numberp(hdr) && (hdr >= 0) && (alMod(hdr, 8) == 0))
 	kind := func() any { if alTruthy(hasHdr) { return alMod(hdr, 256) }; return -1 }()
 	hsz := func() any { if alTruthy(hasHdr) { return alDiv((hdr - kind), 256) }; return 0 }()
-	tb := func() any { if (!(mty == nil)) { return xaAirTypeBytes(mty) }; return func() any { if (!(vty == nil)) { return xaAirTypeBytes(vty) }; return 8 }() }()
+	tb := func() any {
+	if (!(mty == nil)) {
+		return xaAirTypeBytes(mty)
+	} else if (!(vty == nil)) {
+		return xaAirTypeBytes(vty)
+	} else {
+		return 8
+	}
+}()
 	sw := func() any { if (tb > 0) { return tb }; return 8 }()
 	if (!(alEq(xaAirVOpTag(offOp), alSym("imm-i")))) {
 		e1 := func() any { if (alTruthy(emitP) && (privP == nil)) { return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " to untagged l.alloc ptr requires constant offset")) }; return errs }()
