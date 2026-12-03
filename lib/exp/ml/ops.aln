@@ -1,0 +1,550 @@
+;;; lib/exp/ml/ops.aln -- Pure ML tensor graph-building operations and layers
+;;;
+;;; 100% pure (--caps none). Provides validated unary, binary (with right-aligned
+;;; broadcasting), linear algebra, reduction, indexing, and composed ML ops
+;;; returning lazy Tensor DAG nodes.
+
+(module exp.ml.ops
+  (import exp.ml.num :as num)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (export t-neg t-abs t-exp t-log t-sqrt t-rsqrt t-tanh t-sigmoid
+          t-relu t-silu t-gelu t-sin t-cos t-cast
+          t-add t-sub t-mul t-div t-pow t-max t-min
+          t-eq t-ne t-lt t-le t-gt t-ge t-where
+          t-matmul t-bmm t-linear
+          t-sum t-mean t-reduce-max
+          t-embedding t-scatter-add t-concat t-tril-mask
+          t-softmax t-log-softmax t-rmsnorm t-layernorm
+          t-cross-entropy t-rope t-causal-sdpa)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal validation and shape helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff dtype is a floating-point tensor dtype.
+  (def- float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Returns t iff dtype is an integer index dtype (i32 or i64).
+  (def- int-index-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'i32) (eq dt 'i64)))
+
+  ;; Returns t iff dtype is a valid supported tensor dtype.
+  (def- valid-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)
+        (eq dt 'i32) (eq dt 'i64) (eq dt 'u8) (eq dt 'bool)))
+
+  ;; Unwraps a (cons 'ok val) shape result or raises a descriptive error.
+  (def- unwrap-shape ((fn-name str) (res (pair sym any))) -> any
+    (if (eq (car res) 'ok)
+      (cdr res)
+      (error (cat fn-name (cat ": " (cdr res))))))
+
+  ;; Appends two integer lists preserving order.
+  (def- append-i64 ((xs (list i64)) (ys (list i64))) -> (list i64)
+    (if (null xs)
+      ys
+      (cons (car xs) (append-i64 (cdr xs) ys))))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Replaces the element at index idx in a list of i64 with val.
+  (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
+    (if (fx= idx 0)
+      (cons val (cdr xs))
+      (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
+
+  ;; Returns the first k elements of a list of i64.
+  (def- take-i64 ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      '()
+      (cons (car xs) (take-i64 (cdr xs) (fx- k 1)))))
+
+  ;; Drops the first k elements of a list of i64.
+  (def- drop-i64 ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      xs
+      (drop-i64 (cdr xs) (fx- k 1))))
+
+  ;; Returns t iff two integer lists have identical elements.
+  (def- list-i64-eq ((a (list i64)) (b (list i64))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (list-i64-eq (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Expands a Tensor to target-shape if its shape differs.
+  (def- maybe-expand ((x ten/Tensor) (target-shape (list i64))) -> ten/Tensor
+    (if (list-i64-eq (ten/tensor-shape x) target-shape)
+      x
+      (ten/t-expand x target-shape)))
+
+  ;; Builds a unary op Tensor preserving input dtype and shape.
+  (def- make-unary ((op sym) (x ten/Tensor)) -> ten/Tensor
+    (ten/make-op-tensor op (ten/tensor-dtype x) (ten/tensor-shape x) (list x) '()))
+
+  ;; Builds a float-only unary op Tensor, validating that input has float dtype.
+  (def- make-float-unary ((fn-name str) (op sym) (x ten/Tensor)) -> ten/Tensor
+    (if (not (float-dtype-p (ten/tensor-dtype x)))
+      (error (cat fn-name ": requires floating-point tensor"))
+      (make-unary op x)))
+
+  ;; Builds a binary op Tensor with right-aligned broadcasting and dtype validation.
+  (def- make-binary ((fn-name str) (op sym) (out-dt-override any) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (let* ((dta (ten/tensor-dtype a))
+           (dtb (ten/tensor-dtype b)))
+      (if (not (eq dta dtb))
+        (error (cat fn-name ": dtype mismatch"))
+        (let* ((out-shape (unwrap-shape fn-name (sh/shape-broadcast (ten/tensor-shape a) (ten/tensor-shape b))))
+               (ae (maybe-expand a out-shape))
+               (be (maybe-expand b out-shape))
+               (out-dt (if (null out-dt-override) dta out-dt-override)))
+          (ten/make-op-tensor op out-dt out-shape (list ae be) '())))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unary ops
+  ;; ---------------------------------------------------------------------------
+
+  ;; Elementwise negation (-x).
+  (def t-neg ((x ten/Tensor)) -> ten/Tensor
+    (make-unary 'neg x))
+
+  ;; Elementwise absolute value (|x|).
+  (def t-abs ((x ten/Tensor)) -> ten/Tensor
+    (make-unary 'abs x))
+
+  ;; Elementwise exponential (exp(x)).
+  (def t-exp ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-exp" 'exp x))
+
+  ;; Elementwise natural logarithm (log(x)).
+  (def t-log ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-log" 'log x))
+
+  ;; Elementwise square root (sqrt(x)).
+  (def t-sqrt ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-sqrt" 'sqrt x))
+
+  ;; Elementwise reciprocal square root (1 / sqrt(x)).
+  (def t-rsqrt ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-rsqrt" 'rsqrt x))
+
+  ;; Elementwise hyperbolic tangent (tanh(x)).
+  (def t-tanh ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-tanh" 'tanh x))
+
+  ;; Elementwise logistic sigmoid (1 / (1 + exp(-x))).
+  (def t-sigmoid ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-sigmoid" 'sigmoid x))
+
+  ;; Elementwise rectified linear unit (max(x, 0), NaN-propagating).
+  (def t-relu ((x ten/Tensor)) -> ten/Tensor
+    (make-unary 'relu x))
+
+  ;; Elementwise SiLU / Swish activation (x * sigmoid(x)).
+  (def t-silu ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-silu" 'silu x))
+
+  ;; Elementwise exact GELU activation.
+  (def t-gelu ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-gelu" 'gelu x))
+
+  ;; Elementwise sine (sin(x)).
+  (def t-sin ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-sin" 'sin x))
+
+  ;; Elementwise cosine (cos(x)).
+  (def t-cos ((x ten/Tensor)) -> ten/Tensor
+    (make-float-unary "t-cos" 'cos x))
+
+  ;; Casts a Tensor elementwise to target-dtype.
+  (def t-cast ((x ten/Tensor) (target-dtype sym)) -> ten/Tensor
+    (cond
+      ((not (valid-dtype-p target-dtype))
+       (error "t-cast: unsupported target dtype"))
+      ((eq (ten/tensor-dtype x) target-dtype) x)
+      (t (ten/make-op-tensor 'cast target-dtype (ten/tensor-shape x) (list x) (list target-dtype)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Binary and ternary elementwise ops (with right-aligned broadcast)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Elementwise addition with right-aligned broadcasting.
+  (def t-add ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-add" 'add nil a b))
+
+  ;; Elementwise subtraction with right-aligned broadcasting.
+  (def t-sub ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-sub" 'sub nil a b))
+
+  ;; Elementwise multiplication with right-aligned broadcasting.
+  (def t-mul ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-mul" 'mul nil a b))
+
+  ;; Elementwise division with right-aligned broadcasting.
+  (def t-div ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-div" 'div nil a b))
+
+  ;; Elementwise power (a^b) with right-aligned broadcasting.
+  (def t-pow ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (if (not (float-dtype-p (ten/tensor-dtype a)))
+      (error "t-pow: requires floating-point tensors")
+      (make-binary "t-pow" 'pow nil a b)))
+
+  ;; Elementwise maximum with right-aligned broadcasting.
+  (def t-max ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-max" 'max nil a b))
+
+  ;; Elementwise minimum with right-aligned broadcasting.
+  (def t-min ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-min" 'min nil a b))
+
+  ;; Elementwise equality comparison returning a bool Tensor.
+  (def t-eq ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-eq" 'eq 'bool a b))
+
+  ;; Elementwise inequality comparison returning a bool Tensor.
+  (def t-ne ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-ne" 'ne 'bool a b))
+
+  ;; Elementwise less-than comparison returning a bool Tensor.
+  (def t-lt ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-lt" 'lt 'bool a b))
+
+  ;; Elementwise less-than-or-equal comparison returning a bool Tensor.
+  (def t-le ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-le" 'le 'bool a b))
+
+  ;; Elementwise greater-than comparison returning a bool Tensor.
+  (def t-gt ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-gt" 'gt 'bool a b))
+
+  ;; Elementwise greater-than-or-equal comparison returning a bool Tensor.
+  (def t-ge ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (make-binary "t-ge" 'ge 'bool a b))
+
+  ;; Elementwise ternary selection (cond ? x : y) with 3-way right-aligned broadcasting.
+  (def t-where ((cond-t ten/Tensor) (x ten/Tensor) (y ten/Tensor)) -> ten/Tensor
+    (cond
+      ((not (eq (ten/tensor-dtype cond-t) 'bool))
+       (error "t-where: condition tensor must have dtype 'bool"))
+      ((not (eq (ten/tensor-dtype x) (ten/tensor-dtype y)))
+       (error "t-where: branch tensors must have matching dtypes"))
+      (t
+       (let* ((sh-xy (unwrap-shape "t-where" (sh/shape-broadcast (ten/tensor-shape x) (ten/tensor-shape y))))
+              (out-sh (unwrap-shape "t-where" (sh/shape-broadcast (ten/tensor-shape cond-t) sh-xy)))
+              (ce (maybe-expand cond-t out-sh))
+              (xe (maybe-expand x out-sh))
+              (ye (maybe-expand y out-sh)))
+         (ten/make-op-tensor 'where (ten/tensor-dtype x) out-sh (list ce xe ye) '())))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Linear algebra
+  ;; ---------------------------------------------------------------------------
+
+  ;; 2D or batched ND matrix multiplication with broadcast leading batch dimensions.
+  (def t-matmul ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (let* ((dta (ten/tensor-dtype a))
+           (dtb (ten/tensor-dtype b)))
+      (cond
+        ((not (eq dta dtb))
+         (error "t-matmul: dtype mismatch"))
+        ((not (float-dtype-p dta))
+         (error "t-matmul: requires floating-point tensors"))
+        (t
+         (let* ((info (unwrap-shape "t-matmul" (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
+                (out-shape (car info)))
+           (ten/make-op-tensor 'matmul dta out-shape (list a b) '()))))))
+
+  ;; 3D batched matrix multiplication (B, M, K) @ (B, K, N) -> (B, M, N).
+  (def t-bmm ((a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (let* ((dta (ten/tensor-dtype a))
+           (dtb (ten/tensor-dtype b))
+           (sa (ten/tensor-shape a))
+           (sb (ten/tensor-shape b)))
+      (cond
+        ((not (eq dta dtb))
+         (error "t-bmm: dtype mismatch"))
+        ((not (float-dtype-p dta))
+         (error "t-bmm: requires floating-point tensors"))
+        ((or (not (fx= (ten/tensor-rank a) 3)) (not (fx= (ten/tensor-rank b) 3)))
+         (error "t-bmm: both inputs must have rank 3"))
+        ((not (fx= (car sa) (car sb)))
+         (error "t-bmm: batch dimension mismatch"))
+        ((not (fx= (nth-i64 sa 2) (nth-i64 sb 1)))
+         (error "t-bmm: inner dimension mismatch"))
+        (t
+         (let* ((out-shape (list (car sa) (nth-i64 sa 1) (nth-i64 sb 2))))
+           (ten/make-op-tensor 'bmm dta out-shape (list a b) '()))))))
+
+  ;; Linear layer: x @ transpose(w, -2, -1) + bias (when bias is non-nil).
+  (def t-linear ((x ten/Tensor) (w ten/Tensor) (bias any)) -> ten/Tensor
+    (let* ((wt (ten/t-transpose w -2 -1))
+           (y (t-matmul x wt)))
+      (if (null bias)
+        y
+        (t-add y bias))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reductions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a sum or reduce-max reduction Tensor along axis (or full when axis is nil).
+  (def- make-reduce ((fn-name str) (op sym) (x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
+    (if (null axis)
+      (ten/make-op-tensor op (ten/tensor-dtype x) '() (list x) (list nil nil))
+      (let* ((info (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)))
+             (out-shape (car info))
+             (norm-axis (car (cdr info))))
+        (ten/make-op-tensor op (ten/tensor-dtype x) out-shape (list x) (list norm-axis keepdim)))))
+
+  ;; Sum reduction along axis (or full reduction to rank-0 scalar when axis is nil).
+  (def t-sum ((x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
+    (make-reduce "t-sum" 'sum x axis keepdim))
+
+  ;; Mean reduction along axis (or full reduction to rank-0 scalar when axis is nil).
+  (def t-mean ((x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x)))
+      (if (not (float-dtype-p dt))
+        (error "t-mean: requires floating-point tensor")
+        (let* ((s (t-sum x axis keepdim))
+               (count
+                 (if (null axis)
+                   (ten/tensor-numel x)
+                   (let* ((info (unwrap-shape "t-mean" (sh/shape-reduce (ten/tensor-shape x) axis keepdim))))
+                     (car (cdr (cdr (cdr info)))))))
+               (denom (ten/tensor-full '() dt (f64 count))))
+          (t-div s denom)))))
+
+  ;; Maximum reduction along axis (or full reduction to rank-0 scalar when axis is nil).
+  (def t-reduce-max ((x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
+    (make-reduce "t-reduce-max" 'reduce-max x axis keepdim))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Structural and indexing ops
+  ;; ---------------------------------------------------------------------------
+
+  ;; Embedding lookup: table (V, D) indexed by ids (...) -> (..., D) via 'gather.
+  (def t-embedding ((table ten/Tensor) (ids ten/Tensor)) -> ten/Tensor
+    (cond
+      ((fx< (ten/tensor-rank table) 2)
+       (error "t-embedding: table must have rank >= 2"))
+      ((not (int-index-dtype-p (ten/tensor-dtype ids)))
+       (error "t-embedding: ids must have integer dtype ('i32 or 'i64)"))
+      (t
+       (let* ((out-shape (append-i64 (ten/tensor-shape ids) (cdr (ten/tensor-shape table)))))
+         (ten/make-op-tensor 'gather (ten/tensor-dtype table) out-shape (list table ids) '())))))
+
+  ;; Scatters and adds src rows into a zero-initialized (rows, cols) Tensor at idx positions.
+  (def t-scatter-add ((rows i64) (idx ten/Tensor) (src ten/Tensor)) -> ten/Tensor
+    (let* ((idx-sh (ten/tensor-shape idx))
+           (src-sh (ten/tensor-shape src))
+           (idx-rank (ten/tensor-rank idx))
+           (src-rank (ten/tensor-rank src)))
+      (cond
+        ((fx< rows 0)
+         (error "t-scatter-add: rows must be non-negative"))
+        ((not (int-index-dtype-p (ten/tensor-dtype idx)))
+         (error "t-scatter-add: idx must have integer dtype ('i32 or 'i64)"))
+        ((fx< src-rank idx-rank)
+         (error "t-scatter-add: src rank must be >= idx rank"))
+        ((not (list-i64-eq (take-i64 src-sh idx-rank) idx-sh))
+         (error "t-scatter-add: src leading dimensions must match idx shape"))
+        (t
+         (let* ((cols (sh/shape-numel (drop-i64 src-sh idx-rank))))
+           (ten/make-op-tensor 'scatter-add (ten/tensor-dtype src) (list rows cols)
+                               (list idx src) (list rows)))))))
+
+  ;; Checks that two shapes match on every dimension except norm-axis.
+  (def- concat-shapes-compatible-p ((s0 (list i64)) (s1 (list i64)) (dim i64) (norm-axis i64)) -> bool
+    (cond
+      ((and (null s0) (null s1)) t)
+      ((or (null s0) (null s1)) nil)
+      ((fx= dim norm-axis)
+       (concat-shapes-compatible-p (cdr s0) (cdr s1) (fx+ dim 1) norm-axis))
+      ((fx= (car s0) (car s1))
+       (concat-shapes-compatible-p (cdr s0) (cdr s1) (fx+ dim 1) norm-axis))
+      (t nil)))
+
+  ;; Validates all concat inputs and sums their sizes along norm-axis.
+  (def- concat-validate-loop ((ts (list ten/Tensor)) (dt sym) (ref-sh (list i64)) (norm-axis i64) (acc i64)) -> i64
+    (if (null ts)
+      acc
+      (let* ((cur (car ts))
+             (cur-sh (ten/tensor-shape cur)))
+        (cond
+          ((not (eq (ten/tensor-dtype cur) dt))
+           (error "t-concat: dtype mismatch across inputs"))
+          ((not (concat-shapes-compatible-p ref-sh cur-sh 0 norm-axis))
+           (error "t-concat: incompatible input shapes"))
+          (t
+           (concat-validate-loop (cdr ts) dt ref-sh norm-axis
+                                 (fx+ acc (nth-i64 cur-sh norm-axis))))))))
+
+  ;; Concatenates a non-empty list of Tensors along axis (supports negative axis).
+  (def t-concat ((inputs (list ten/Tensor)) (axis i64)) -> ten/Tensor
+    (if (null inputs)
+      (error "t-concat: inputs list must be non-empty")
+      (let* ((first (car inputs))
+             (dt (ten/tensor-dtype first))
+             (ref-sh (ten/tensor-shape first))
+             (r (ten/tensor-rank first))
+             (norm-axis (if (fx< axis 0) (fx+ r axis) axis)))
+        (if (or (fx< norm-axis 0) (fx>= norm-axis r))
+          (error "t-concat: axis out of range")
+          (let* ((total-dim (concat-validate-loop inputs dt ref-sh norm-axis 0))
+                 (out-shape (set-nth-i64 ref-sh norm-axis total-dim)))
+            (ten/make-op-tensor 'concat dt out-shape inputs (list norm-axis)))))))
+
+  ;; Creates an (s, s) causal attention mask with -inf above diagonal and 0.0 on/below.
+  (def t-tril-mask ((s i64) (dtype sym)) -> ten/Tensor
+    (cond
+      ((fx< s 0)
+       (error "t-tril-mask: size must be non-negative"))
+      ((not (float-dtype-p dtype))
+       (error "t-tril-mask: requires floating-point dtype"))
+      (t
+       (ten/make-op-tensor 'tril-mask dtype (list s s) '() (list s)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Composed ML building blocks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Numerically stable softmax along axis.
+  (def t-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
+    (let* ((m (t-reduce-max x axis t))
+           (e (t-exp (t-sub x m))))
+      (t-div e (t-sum e axis t))))
+
+  ;; Numerically stable log-softmax along axis.
+  (def t-log-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
+    (let* ((m (t-reduce-max x axis t))
+           (xm (t-sub x m)))
+      (t-sub xm (t-log (t-sum (t-exp xm) axis t)))))
+
+  ;; Root Mean Square Layer Normalization over the last dimension.
+  (def t-rmsnorm ((x ten/Tensor) (w ten/Tensor) (eps f64)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x))
+           (ms (t-mean (t-mul x x) -1 t))
+           (eps-t (ten/tensor-full '() dt eps)))
+      (t-mul (t-mul x (t-rsqrt (t-add ms eps-t))) w)))
+
+  ;; Layer Normalization over the last dimension with weight w and optional bias b.
+  (def t-layernorm ((x ten/Tensor) (w ten/Tensor) (b any) (eps f64)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x))
+           (mu (t-mean x -1 t))
+           (xc (t-sub x mu))
+           (var (t-mean (t-mul xc xc) -1 t))
+           (eps-t (ten/tensor-full '() dt eps))
+           (normed (t-mul (t-mul xc (t-rsqrt (t-add var eps-t))) w)))
+      (if (null b)
+        normed
+        (t-add normed b))))
+
+  ;; Mean cross-entropy loss over valid targets for logits (N, C) and targets (N,).
+  (def t-cross-entropy ((logits ten/Tensor) (targets ten/Tensor) (ignore-index i64)) -> ten/Tensor
+    (let* ((lsh (ten/tensor-shape logits))
+           (tsh (ten/tensor-shape targets))
+           (dt (ten/tensor-dtype logits))
+           (tdt (ten/tensor-dtype targets)))
+      (cond
+        ((not (fx= (ten/tensor-rank logits) 2))
+         (error "t-cross-entropy: logits must have rank 2 (N, C)"))
+        ((not (fx= (ten/tensor-rank targets) 1))
+         (error "t-cross-entropy: targets must have rank 1 (N,)"))
+        ((not (fx= (car lsh) (car tsh)))
+         (error "t-cross-entropy: batch size mismatch between logits and targets"))
+        ((not (int-index-dtype-p tdt))
+         (error "t-cross-entropy: targets must have integer dtype ('i32 or 'i64)"))
+        (t
+         (let* ((n (car lsh))
+                (c (nth-i64 lsh 1))
+                (log-probs (t-log-softmax logits -1))
+                (ign (ten/tensor-full '() tdt ignore-index))
+                (valid (t-ne targets ign))
+                (zero-idx (ten/tensor-full '() tdt 0))
+                (safe-targets (t-where valid targets zero-idx))
+                (lt-zero (t-lt safe-targets zero-idx))
+                (ge-c (t-ge safe-targets (ten/tensor-full '() tdt c)))
+                (neg-one (ten/tensor-full '() tdt -1))
+                (row-offsets (t-mul (ten/tensor-arange n tdt) (ten/tensor-full '() tdt c)))
+                (raw-flat-idx (t-add row-offsets safe-targets))
+                (flat-idx (t-where ge-c neg-one (t-where lt-zero neg-one raw-flat-idx)))
+                (flat-lp (ten/t-reshape log-probs (list (fx* n c) 1)))
+                (gathered (ten/t-squeeze (t-embedding flat-lp flat-idx) -1))
+                (nll (t-neg gathered))
+                (valid-f (t-cast valid dt))
+                (masked-nll (t-mul nll valid-f))
+                (total-loss (t-sum masked-nll nil nil))
+                (valid-count (t-sum valid-f nil nil))
+                (denom (t-max valid-count (ten/tensor-full '() dt 1.0))))
+           (t-div total-loss denom))))))
+
+  ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
+  (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor
+    (let* ((sh (ten/tensor-shape x))
+           (dt (ten/tensor-dtype x)))
+      (cond
+        ((not (fx= (ten/tensor-rank x) 4))
+         (error "t-rope: input must have rank 4 (B, H, S, D)"))
+        ((not (float-dtype-p dt))
+         (error "t-rope: requires floating-point tensor"))
+        (t
+         (let* ((s (nth-i64 sh 2))
+                (d (nth-i64 sh 3)))
+           (if (not (fx= (fxmod d 2) 0))
+             (error "t-rope: head dimension D must be even")
+             (let* ((half (fx/ d 2))
+                    (x1 (ten/t-slice x -1 0 half))
+                    (x2 (ten/t-slice x -1 half d))
+                    (idx (ten/tensor-arange half dt))
+                    (exp-arg (t-div (t-mul idx (ten/tensor-full '() dt -2.0))
+                                    (ten/tensor-full '() dt (f64 d))))
+                    (inv-freq (t-pow (ten/tensor-full '() dt base) exp-arg))
+                    (pos (ten/t-unsqueeze (ten/tensor-arange s dt) -1))
+                    (angles (t-mul pos (ten/t-unsqueeze inv-freq 0)))
+                    (cos-t (t-cos angles))
+                    (sin-t (t-sin angles))
+                    (out1 (t-sub (t-mul x1 cos-t) (t-mul x2 sin-t)))
+                    (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
+               (t-concat (list out1 out2) -1))))))))
+
+  ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
+  (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
+    (let* ((qsh (ten/tensor-shape q))
+           (ksh (ten/tensor-shape k))
+           (vsh (ten/tensor-shape v))
+           (dt (ten/tensor-dtype q)))
+      (cond
+        ((or (not (fx= (ten/tensor-rank q) 4))
+             (not (fx= (ten/tensor-rank k) 4))
+             (not (fx= (ten/tensor-rank v) 4)))
+         (error "t-causal-sdpa: q, k, v must have rank 4 (B, H, S, D)"))
+        ((or (not (eq dt (ten/tensor-dtype k)))
+             (not (eq dt (ten/tensor-dtype v))))
+         (error "t-causal-sdpa: q, k, v must have matching dtypes"))
+        ((not (float-dtype-p dt))
+         (error "t-causal-sdpa: requires floating-point tensors"))
+        ((or (not (fx= (nth-i64 qsh 0) (nth-i64 ksh 0)))
+             (not (fx= (nth-i64 qsh 0) (nth-i64 vsh 0)))
+             (not (fx= (nth-i64 qsh 1) (nth-i64 ksh 1)))
+             (not (fx= (nth-i64 qsh 1) (nth-i64 vsh 1)))
+             (not (fx= (nth-i64 qsh 2) (nth-i64 ksh 2)))
+             (not (fx= (nth-i64 qsh 2) (nth-i64 vsh 2)))
+             (not (fx= (nth-i64 qsh 3) (nth-i64 ksh 3))))
+         (error "t-causal-sdpa: q, k, v shape mismatch (expected matching B, H, S and q.D == k.D)"))
+        (t
+         (let* ((s (nth-i64 qsh 2))
+                (d (nth-i64 qsh 3))
+                (kt (ten/t-transpose k -2 -1))
+                (scale (ten/tensor-full '() dt (f64/ 1.0 (f64sqrt (f64 d)))))
+                (scores (t-mul (t-matmul q kt) scale))
+                (mask (t-tril-mask s dt))
+                (weights (t-softmax (t-add scores mask) -1)))
+           (t-matmul weights v)))))))

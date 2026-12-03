@@ -253,6 +253,36 @@
                  tally))))
     (run-modes repo-dir alien "m2a_rt_test" "tests/ml/m2a_rt_test.aln" nil "M2A_ALL_TESTS_PASSED" (ml-modes) t1)))
 
+;; Build a pure --caps none probe source importing shape, tensor, and ops.
+(def m2b-pure-probe-src () -> str
+  (cat "(import exp.ml.shape :as sh)\n"
+       "(import exp.ml.tensor :as ten)\n"
+       "(import exp.ml.ops :as ops)\n\n"
+       ";; Smoke-test pure --caps none compilation and execution of M2b pure tensors/ops.\n"
+       "(def main () -> str\n"
+       "  (let* ((a (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))\n"
+       "         (b (ten/tensor-from-f32-list '(2 2) '(5.0 6.0 7.0 8.0)))\n"
+       "         (c (ten/tensor-to-list (ops/t-matmul a b))))\n"
+       "    (if (and (fx= (len c) 4) (f64= (car c) 19.0))\n"
+       "      \"M2B_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m2b pure probe mismatch\"))))\n"))
+
+;; Run the M2b suite: --caps none purity check on shape+tensor+ops plus m2b_tensor_ops_test across all modes.
+(def run-m2b (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m2b_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m2b-pure-probe-src) 384))
+         (t1 (if (not wr)
+               (progn
+                 (print (cat "[FAIL] m2b pure probe write failed: " probe-path))
+                 (tally-fail tally))
+               (run-marker-check repo-dir
+                 "m2b pure --caps none (shape + tensor + ops)"
+                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+                 nil
+                 "M2B_PURE_CAPS_NONE_OK"
+                 tally))))
+    (run-modes repo-dir alien "m2b_tensor_ops_test" "tests/ml/m2b_tensor_ops_test.aln" nil "M2B_ALL_TESTS_PASSED" (ml-modes) t1)))
+
 ;; Run a future milestone suite if its test file exists, or print [SKIP] cleanly otherwise.
 (def run-optional-suite (repo-dir alien name rel-file marker tally) (!io !fs-ro !exec)
   (let ((full (sh/path-join repo-dir rel-file)))
@@ -270,7 +300,7 @@
          (t2 (if (or all-p (equal section "m1a")) (run-m1a repo-dir alien tmp-dir t1) t1))
          (t3 (if (or all-p (equal section "m1b")) (run-m1b repo-dir alien tmp-dir t2) t2))
          (t4 (if (or all-p (equal section "m2a")) (run-m2a repo-dir alien tmp-dir t3) t3))
-         (t5 (if (or all-p (equal section "m2b")) (run-optional-suite repo-dir alien "m2b" "tests/ml/m2b_tensor_ops_test.aln" "M2B_ALL_TESTS_PASSED" t4) t4))
+         (t5 (if (or all-p (equal section "m2b")) (run-m2b repo-dir alien tmp-dir t4) t4))
          (t6 (if (or all-p (equal section "m3a")) (run-optional-suite repo-dir alien "m3a" "tests/ml/m3a_autograd_test.aln" "M3A_ALL_TESTS_PASSED" t5) t5))
          (t7 (if (or all-p (equal section "m3b")) (run-optional-suite repo-dir alien "m3b" "tests/ml/m3b_fuse_test.aln" "M3B_ALL_TESTS_PASSED" t6) t6))
          (t8 (if (or all-p (equal section "m4")) (run-optional-suite repo-dir alien "m4" "tests/ml/m4_model_train_test.aln" "M4_ALL_TESTS_PASSED" t7) t7)))
