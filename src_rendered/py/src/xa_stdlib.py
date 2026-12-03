@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1133,9 +1133,9 @@ def xa_std_kr_tail(v):
     s = format_sexp(v)
     c = al_at(s, 0)
     n = al_len(s)
-    if al_equal(c, 34):
+    if al_num_eq(c, 34):
         return 8
-    elif al_equal(c, 35):
+    elif al_num_eq(c, 35):
         if al_truthy(xa_std_f64v_name_p(s)):
             return 11
         elif ((n >= 10) and al_equal(al_sub(s, 0, 10), "#<f32-vec:")):
@@ -1151,10 +1151,10 @@ def xa_std_kr_tail(v):
 
 # Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
 def xa_std_kr(v):
-    if numberp(v):
-        return 0
-    elif stringp(v):
+    if stringp(v):
         return 2
+    elif numberp(v):
+        return 0
     elif symbolp(v):
         return 3
     elif (v is None):
@@ -1204,46 +1204,73 @@ def xa_std_cmp_f64(a, b):
     else:
         return 0
 
-# Tail-recursive unsigned bytewise lexicographical comparison over two strings.
-def xa_std_cmp_str_loop(a, b, i, n, m):
-    if (i >= n):
-        if (i >= m):
+# Tail-recursive unsigned bytewise comparison over [i, lim), returning -1, 1, or 0 on tie.
+def xa_std_cmp_str_loop(a, b, i, lim):
+    if (i >= lim):
+        return 0
+    else:
+        d = al_wrap((al_at(a, i) - al_at(b, i)))
+        if al_num_eq(d, 0):
+            return xa_std_cmp_str_loop(a, b, al_wrap((i + 1)), lim)
+        elif (d < 0):
+            return -1
+        else:
+            return 1
+
+# Stage-0 prefix comparator stub delegating to bytewise xa-std-cmp-str-loop (embedded stdlib uses bytes-u32-at).
+def xa_std_cmp_str_u32(a, b, i, lim):
+    return xa_std_cmp_str_loop(a, b, i, lim)
+
+# Unsigned bytewise three-way string comparator with eq and byte-0 fast paths.
+def xa_std_cmp_str(a, b):
+    if al_eq(a, b):
+        return 0
+    else:
+        na = al_len(a)
+        nb = al_len(b)
+        if (na > 0):
+            if (nb > 0):
+                d0 = al_wrap((al_at(a, 0) - al_at(b, 0)))
+                if al_num_eq(d0, 0):
+                    lim = (na if (na < nb) else nb)
+                    c = (xa_std_cmp_str_u32(a, b, 1, lim) if (lim >= 5) else xa_std_cmp_str_loop(a, b, 1, lim))
+                    if al_num_eq(c, 0):
+                        if (na < nb):
+                            return -1
+                        elif (na > nb):
+                            return 1
+                        else:
+                            return 0
+                    else:
+                        return c
+                elif (d0 < 0):
+                    return -1
+                else:
+                    return 1
+            else:
+                return 1
+        elif al_num_eq(nb, 0):
             return 0
         else:
             return -1
-    elif (i >= m):
-        return 1
-    else:
-        x = al_at(a, i)
-        y = al_at(b, i)
-        if (x < y):
-            return -1
-        elif (x > y):
-            return 1
-        else:
-            return xa_std_cmp_str_loop(a, b, (i + 1), n, m)
-
-# Unsigned bytewise three-way string comparator.
-def xa_std_cmp_str(a, b):
-    return xa_std_cmp_str_loop(a, b, 0, al_len(a), al_len(b))
 
 # Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
 def xa_std_pk_loop(r, a, b, i, n):
     if (i >= n):
         return 0
     else:
-        va = (al_vec_ref(a, i) if al_equal(r, 9) else al_at(a, i))
-        vb = (al_vec_ref(b, i) if al_equal(r, 9) else al_at(b, i))
+        va = (al_vec_ref(a, i) if al_num_eq(r, 9) else al_at(a, i))
+        vb = (al_vec_ref(b, i) if al_num_eq(r, 9) else al_at(b, i))
         c = xa_std_cmp_num(va, vb)
-        if al_equal(c, 0):
-            return xa_std_pk_loop(r, a, b, (i + 1), n)
+        if al_num_eq(c, 0):
+            return xa_std_pk_loop(r, a, b, al_wrap((i + 1)), n)
         else:
             return c
 
 # Compares packed integer vectors by length first, then element-wise.
 def xa_std_pk_cmp(r, a, b):
-    la = (al_len(a) if al_equal(r, 9) else al_len(a))
-    lb = (al_len(b) if al_equal(r, 9) else al_len(b))
+    la = (al_len(a) if al_num_eq(r, 9) else al_len(a))
+    lb = (al_len(b) if al_num_eq(r, 9) else al_len(b))
     if (la < lb):
         return -1
     elif (la > lb):
@@ -1253,14 +1280,14 @@ def xa_std_pk_cmp(r, a, b):
 
 # Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 def xa_std_atom_cmp(r, a, b):
-    if al_equal(r, 0):
-        return xa_std_cmp_num(a, b)
-    elif al_equal(r, 1):
-        return xa_std_cmp_f64(a, b)
-    elif al_equal(r, 2):
+    if al_num_eq(r, 2):
         return xa_std_cmp_str(a, b)
-    elif al_equal(r, 3):
+    elif al_num_eq(r, 0):
+        return xa_std_cmp_num(a, b)
+    elif al_num_eq(r, 3):
         return xa_std_cmp_str(str(a), str(b))
+    elif al_num_eq(r, 1):
+        return xa_std_cmp_f64(a, b)
     else:
         return 0
 
@@ -1269,7 +1296,7 @@ def xa_std_push_elems(a, b, i, acc):
     if (i < 0):
         return acc
     else:
-        return xa_std_push_elems(a, b, (i - 1), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc))
+        return xa_std_push_elems(a, b, al_wrap((i - 1)), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc))
 
 # Collects map values aligned with its sorted key list for canonical map-to-map comparison.
 def xa_std_map_vals(m, ks, acc):
@@ -1285,7 +1312,7 @@ def xa_std_kcmp_vec(a, b, la, lb, rest):
     elif (la > lb):
         return 1
     else:
-        return xa_std_kcmp_loop(xa_std_push_elems(a, b, (la - 1), rest))
+        return xa_std_kcmp_loop(xa_std_push_elems(a, b, al_wrap((la - 1)), rest))
 
 # Compares two maps by size, then by sorted key lists, then by values in that canonical key order.
 def xa_std_kcmp_map(a, b, rest):
@@ -1305,18 +1332,18 @@ def xa_std_fv_loop(r, a, b, i, n):
     if (i >= n):
         return 0
     else:
-        va = (f64_vec_ref(a, i) if al_equal(r, 11) else al_at(a, i))
-        vb = (f64_vec_ref(b, i) if al_equal(r, 11) else al_at(b, i))
+        va = (f64_vec_ref(a, i) if al_num_eq(r, 11) else al_at(a, i))
+        vb = (f64_vec_ref(b, i) if al_num_eq(r, 11) else al_at(b, i))
         c = xa_std_cmp_f64(va, vb)
-        if al_equal(c, 0):
-            return xa_std_fv_loop(r, a, b, (i + 1), n)
+        if al_num_eq(c, 0):
+            return xa_std_fv_loop(r, a, b, al_wrap((i + 1)), n)
         else:
             return c
 
 # Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 def xa_std_fv_cmp(r, a, b):
-    la = (f64_vec_len(a) if al_equal(r, 11) else al_len(a))
-    lb = (f64_vec_len(b) if al_equal(r, 11) else al_len(b))
+    la = (f64_vec_len(a) if al_num_eq(r, 11) else al_len(a))
+    lb = (f64_vec_len(b) if al_num_eq(r, 11) else al_len(b))
     if (la < lb):
         return -1
     elif (la > lb):
@@ -1326,19 +1353,19 @@ def xa_std_fv_cmp(r, a, b):
 
 # Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
 def xa_std_kcmp_raw(r, a, b, rest):
-    c = (xa_std_pk_cmp(r, a, b) if (al_equal(r, 9) or al_equal(r, 13) or al_equal(r, 14)) else (xa_std_fv_cmp(r, a, b) if (al_equal(r, 11) or al_equal(r, 12)) else xa_std_cmp_str(str(a), str(b))))
-    if al_equal(c, 0):
+    c = (xa_std_pk_cmp(r, a, b) if (al_num_eq(r, 9) or al_num_eq(r, 13) or al_num_eq(r, 14)) else (xa_std_fv_cmp(r, a, b) if (al_num_eq(r, 11) or al_num_eq(r, 12)) else xa_std_cmp_str(str(a), str(b))))
+    if al_num_eq(c, 0):
         return xa_std_kcmp_loop(rest)
     else:
         return c
 
 # Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
 def xa_std_kcmp_step(r, a, b, rest):
-    if al_equal(r, 5):
+    if al_num_eq(r, 5):
         return xa_std_kcmp_loop(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rest)))
-    elif al_equal(r, 6):
+    elif al_num_eq(r, 6):
         return xa_std_kcmp_vec(a, b, al_len(a), al_len(b), rest)
-    elif al_equal(r, 7):
+    elif al_num_eq(r, 7):
         return xa_std_kcmp_map(a, b, rest)
     else:
         return xa_std_kcmp_raw(r, a, b, rest)
@@ -1351,44 +1378,51 @@ def xa_std_kcmp_loop(stk):
         pr = head(stk)
         a = head(pr)
         b = tail(pr)
-        ra = xa_std_kr(a)
-        rb = xa_std_kr(b)
-        if (ra < rb):
-            return -1
-        elif (ra > rb):
-            return 1
-        elif (ra < 5):
-            c = xa_std_atom_cmp(ra, a, b)
-            if al_equal(c, 0):
+        if (stringp(a) and stringp(b)):
+            c = xa_std_cmp_str(a, b)
+            if al_num_eq(c, 0):
                 return xa_std_kcmp_loop(tail(stk))
             else:
                 return c
         else:
-            return xa_std_kcmp_step(ra, a, b, tail(stk))
+            ra = xa_std_kr(a)
+            rb = xa_std_kr(b)
+            if (ra < rb):
+                return -1
+            elif (ra > rb):
+                return 1
+            elif (ra < 5):
+                c = xa_std_atom_cmp(ra, a, b)
+                if al_num_eq(c, 0):
+                    return xa_std_kcmp_loop(tail(stk))
+                else:
+                    return c
+            else:
+                return xa_std_kcmp_step(ra, a, b, tail(stk))
 
 # Each key is classified once (decorated as (rank aux . key), aux = the printed/raw bytes or the number to compare) so the
 # merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
 def xa_std_deco(k):
     r = xa_std_kr(k)
-    return cons(r, cons((str(k) if al_equal(r, 3) else (str(k) if al_equal(r, 8) else (str(k) if al_equal(r, 10) else k))), k))
+    return cons(r, cons((str(k) if al_num_eq(r, 3) else (str(k) if al_num_eq(r, 8) else (str(k) if al_num_eq(r, 10) else k))), k))
 
 # Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
 def xa_std_dcmp_aux(r, x, y):
     a = head(tail(x))
     b = head(tail(y))
-    if al_equal(r, 0):
+    if al_num_eq(r, 2):
+        return xa_std_cmp_str(a, b)
+    elif al_num_eq(r, 0):
         return xa_std_cmp_num(a, b)
-    elif al_equal(r, 2):
+    elif al_num_eq(r, 3):
         return xa_std_cmp_str(a, b)
-    elif al_equal(r, 1):
+    elif al_num_eq(r, 1):
         return xa_std_cmp_f64(a, b)
-    elif al_equal(r, 4):
+    elif al_num_eq(r, 4):
         return 0
-    elif al_equal(r, 3):
+    elif al_num_eq(r, 8):
         return xa_std_cmp_str(a, b)
-    elif al_equal(r, 8):
-        return xa_std_cmp_str(a, b)
-    elif al_equal(r, 10):
+    elif al_num_eq(r, 10):
         return xa_std_cmp_str(a, b)
     else:
         return xa_std_kcmp_loop([cons(tail(tail(x)), tail(tail(y)))])
@@ -1419,7 +1453,7 @@ def xa_std_ms_merge(a, b, acc, dir):
         return xa_std_ms_rev_onto(b, acc)
     elif (b is None):
         return xa_std_ms_rev_onto(a, acc)
-    elif ((xa_std_dcmp(head(a), head(b)) * dir) <= 0):
+    elif al_truthy((lambda c: (al_bool((c <= 0)) if al_num_eq(dir, 1) else al_bool((c >= 0))))(xa_std_dcmp(head(a), head(b)))):
         return xa_std_ms_merge(tail(a), b, cons(head(a), acc), dir)
     else:
         return xa_std_ms_merge(a, tail(b), cons(head(b), acc), dir)
@@ -1443,9 +1477,9 @@ def xa_std_undeco_rev(xs, acc):
 # Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
 def xa_std_ms_loop(runs, dir):
     if (tail(runs) is None):
-        return xa_std_undeco_rev((reverse(head(runs)) if al_equal(dir, 1) else head(runs)), None)
+        return xa_std_undeco_rev((reverse(head(runs)) if al_num_eq(dir, 1) else head(runs)), None)
     else:
-        return xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), (0 - dir))
+        return xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), al_wrap((0 - dir)))
 
 # Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
 def xa_std_ms_singles(ks, acc):
@@ -1454,12 +1488,235 @@ def xa_std_ms_singles(ks, acc):
     else:
         return xa_std_ms_singles(tail(ks), cons(cons(xa_std_deco(head(ks)), None), acc))
 
+# Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
+def xa_std_all_str_p(xs):
+    if (xs is None):
+        return True
+    elif stringp(head(xs)):
+        return xa_std_all_str_p(tail(xs))
+    else:
+        return None
+
+# Sorts a 2-key list directly with zero allocations when already ordered and no decoration overhead.
+def xa_std_sort2(a, b, ks):
+    if (stringp(a) and stringp(b)):
+        if (xa_std_cmp_str(a, b) <= 0):
+            return ks
+        else:
+            return cons(b, cons(a, None))
+    elif (numberp(a) and numberp(b)):
+        if (a <= b):
+            return ks
+        else:
+            return cons(b, cons(a, None))
+    elif (xa_std_kcmp_loop(cons(cons(a, b), None)) <= 0):
+        return ks
+    else:
+        return cons(b, cons(a, None))
+
+# Sorts 3 string keys ascending with 2-3 comparisons; returns ks unallocated when already sorted.
+def xa_std_sort3_str(a, b, c, ks):
+    if (xa_std_cmp_str(a, b) <= 0):
+        if (xa_std_cmp_str(b, c) <= 0):
+            return ks
+        elif (xa_std_cmp_str(a, c) <= 0):
+            return cons(a, cons(c, cons(b, None)))
+        else:
+            return cons(c, cons(a, cons(b, None)))
+    elif (xa_std_cmp_str(a, c) <= 0):
+        return cons(b, cons(a, cons(c, None)))
+    elif (xa_std_cmp_str(b, c) <= 0):
+        return cons(b, cons(c, cons(a, None)))
+    else:
+        return cons(c, cons(b, cons(a, None)))
+
+# Sorts 3 string keys descending into 3 cons cells for zero-reverse merge in the 7-key fast path.
+def xa_std_sort3_str_desc(a, b, c):
+    if (xa_std_cmp_str(a, b) <= 0):
+        if (xa_std_cmp_str(b, c) <= 0):
+            return cons(c, cons(b, cons(a, None)))
+        elif (xa_std_cmp_str(a, c) <= 0):
+            return cons(b, cons(c, cons(a, None)))
+        else:
+            return cons(b, cons(a, cons(c, None)))
+    elif (xa_std_cmp_str(a, c) <= 0):
+        return cons(c, cons(a, cons(b, None)))
+    elif (xa_std_cmp_str(b, c) <= 0):
+        return cons(a, cons(c, cons(b, None)))
+    else:
+        return cons(a, cons(b, cons(c, None)))
+
+# Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells.
+def xa_std_sort4_str(a, b, c, d):
+    ab = al_bool((xa_std_cmp_str(a, b) <= 0))
+    lo1 = (a if al_truthy(ab) else b)
+    hi1 = (b if al_truthy(ab) else a)
+    cd = al_bool((xa_std_cmp_str(c, d) <= 0))
+    lo2 = (c if al_truthy(cd) else d)
+    hi2 = (d if al_truthy(cd) else c)
+    if (xa_std_cmp_str(lo1, lo2) <= 0):
+        if (xa_std_cmp_str(hi1, lo2) <= 0):
+            return cons(lo1, cons(hi1, cons(lo2, cons(hi2, None))))
+        elif (xa_std_cmp_str(hi1, hi2) <= 0):
+            return cons(lo1, cons(lo2, cons(hi1, cons(hi2, None))))
+        else:
+            return cons(lo1, cons(lo2, cons(hi2, cons(hi1, None))))
+    elif (xa_std_cmp_str(hi2, lo1) <= 0):
+        return cons(lo2, cons(hi2, cons(lo1, cons(hi1, None))))
+    elif (xa_std_cmp_str(hi2, hi1) <= 0):
+        return cons(lo2, cons(lo1, cons(hi2, cons(hi1, None))))
+    else:
+        return cons(lo2, cons(lo1, cons(hi1, cons(hi2, None))))
+
+# Sorts 4 string keys descending so merging two descending runs yields ascending order with zero reverse.
+def xa_std_sort4_str_desc(a, b, c, d):
+    ab = al_bool((xa_std_cmp_str(a, b) <= 0))
+    lo1 = (a if al_truthy(ab) else b)
+    hi1 = (b if al_truthy(ab) else a)
+    cd = al_bool((xa_std_cmp_str(c, d) <= 0))
+    lo2 = (c if al_truthy(cd) else d)
+    hi2 = (d if al_truthy(cd) else c)
+    if (xa_std_cmp_str(lo1, lo2) <= 0):
+        if (xa_std_cmp_str(hi1, lo2) <= 0):
+            return cons(hi2, cons(lo2, cons(hi1, cons(lo1, None))))
+        elif (xa_std_cmp_str(hi1, hi2) <= 0):
+            return cons(hi2, cons(hi1, cons(lo2, cons(lo1, None))))
+        else:
+            return cons(hi1, cons(hi2, cons(lo2, cons(lo1, None))))
+    elif (xa_std_cmp_str(hi2, lo1) <= 0):
+        return cons(hi1, cons(lo1, cons(hi2, cons(lo2, None))))
+    elif (xa_std_cmp_str(hi2, hi1) <= 0):
+        return cons(hi1, cons(hi2, cons(lo1, cons(lo2, None))))
+    else:
+        return cons(hi2, cons(hi1, cons(lo1, cons(lo2, None))))
+
+# Merges two ascending string runs into one descending run onto acc without decoration.
+def xa_std_sms_merge_asc(a, b, acc):
+    if (a is None):
+        return xa_std_ms_rev_onto(b, acc)
+    elif (b is None):
+        return xa_std_ms_rev_onto(a, acc)
+    elif (xa_std_cmp_str(head(a), head(b)) <= 0):
+        return xa_std_sms_merge_asc(tail(a), b, cons(head(a), acc))
+    else:
+        return xa_std_sms_merge_asc(a, tail(b), cons(head(b), acc))
+
+# Merges two descending string runs into one ascending run onto acc without decoration or final reverse.
+def xa_std_sms_merge_desc(a, b, acc):
+    if (a is None):
+        return xa_std_ms_rev_onto(b, acc)
+    elif (b is None):
+        return xa_std_ms_rev_onto(a, acc)
+    elif (xa_std_cmp_str(head(a), head(b)) >= 0):
+        return xa_std_sms_merge_desc(tail(a), b, cons(head(a), acc))
+    else:
+        return xa_std_sms_merge_desc(a, tail(b), cons(head(b), acc))
+
+# Merges adjacent pairs of ascending string runs into descending runs in one bottom-up pass.
+def xa_std_sms_pass_asc(runs, acc):
+    if (runs is None):
+        return acc
+    elif (tail(runs) is None):
+        return cons(reverse(head(runs)), acc)
+    else:
+        return xa_std_sms_pass_asc(tail(tail(runs)), cons(xa_std_sms_merge_asc(head(runs), head(tail(runs)), None), acc))
+
+# Merges adjacent pairs of descending string runs into ascending runs in one bottom-up pass.
+def xa_std_sms_pass_desc(runs, acc):
+    if (runs is None):
+        return acc
+    elif (tail(runs) is None):
+        return cons(reverse(head(runs)), acc)
+    else:
+        return xa_std_sms_pass_desc(tail(tail(runs)), cons(xa_std_sms_merge_desc(head(runs), head(tail(runs)), None), acc))
+
+# Alternates ascending and descending undecorated string merge passes until one ascending run remains.
+def xa_std_sms_loop(runs, asc):
+    if (tail(runs) is None):
+        if al_truthy(asc):
+            return head(runs)
+        else:
+            return reverse(head(runs))
+    elif al_truthy(asc):
+        return xa_std_sms_loop(xa_std_sms_pass_asc(runs, None), None)
+    else:
+        return xa_std_sms_loop(xa_std_sms_pass_desc(runs, None), True)
+
+# Chunks a string key list into pre-sorted ascending 4-element runs to skip the first two merge passes.
+def xa_std_sms_runs4(ks, acc):
+    if (ks is None):
+        return acc
+    else:
+        a = head(ks)
+        t1 = tail(ks)
+        if (t1 is None):
+            return cons(ks, acc)
+        else:
+            b = head(t1)
+            t2 = tail(t1)
+            if (t2 is None):
+                return cons((ks if (xa_std_cmp_str(a, b) <= 0) else cons(b, cons(a, None))), acc)
+            else:
+                c = head(t2)
+                t3 = tail(t2)
+                if (t3 is None):
+                    return cons(xa_std_sort3_str(a, b, c, ks), acc)
+                else:
+                    return xa_std_sms_runs4(tail(t3), cons(xa_std_sort4_str(a, b, c, head(t3)), acc))
+
+# Sorts an all-string key list of length >= 5 using zero-reverse 2-run merge for 5..8 keys and 4-run merge sort above.
+def xa_std_sort_str_keys(a, b, c, d, r4):
+    e = head(r4)
+    t5 = tail(r4)
+    if (t5 is None):
+        return xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), r4, None)
+    else:
+        f = head(t5)
+        t6 = tail(t5)
+        if (t6 is None):
+            return xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), (r4 if (xa_std_cmp_str(e, f) >= 0) else cons(f, cons(e, None))), None)
+        else:
+            g = head(t6)
+            t7 = tail(t6)
+            if (t7 is None):
+                return xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), xa_std_sort3_str_desc(e, f, g), None)
+            elif (tail(t7) is None):
+                return xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), xa_std_sort4_str_desc(e, f, g, head(t7)), None)
+            else:
+                return xa_std_sms_loop(xa_std_sms_runs4(r4, cons(xa_std_sort4_str(a, b, c, d), None)), True)
+
 # Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 def xa_std_sort_keys(ks):
     if (ks is None):
         return None
-    elif (tail(ks) is None):
-        return ks
     else:
-        return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+        t1 = tail(ks)
+        if (t1 is None):
+            return ks
+        else:
+            a = head(ks)
+            b = head(t1)
+            t2 = tail(t1)
+            if (t2 is None):
+                return xa_std_sort2(a, b, ks)
+            else:
+                c = head(t2)
+                t3 = tail(t2)
+                if (t3 is None):
+                    if (stringp(a) and stringp(b) and stringp(c)):
+                        return xa_std_sort3_str(a, b, c, ks)
+                    else:
+                        return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                else:
+                    d = head(t3)
+                    t4 = tail(t3)
+                    if (t4 is None):
+                        if (stringp(a) and stringp(b) and stringp(c) and stringp(d)):
+                            return xa_std_sort4_str(a, b, c, d)
+                        else:
+                            return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                    elif (stringp(a) and stringp(b) and stringp(c) and stringp(d) and al_truthy(xa_std_all_str_p(t4))):
+                        return xa_std_sort_str_keys(a, b, c, d, t4)
+                    else:
+                        return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
 
