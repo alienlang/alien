@@ -12386,8 +12386,8 @@ export function xaBeA64InitQuotesLoop(quos: unknown, maxSlot: unknown, cmod: unk
 }
 
 /**
- * Synthesize the `xa_init_program` function (counted GC frame, symbol/bigint/quote init, optional sandbox guard,
- * and invocation of `top-fn` unless skipped under `--sandbox-worker`).
+ * Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
+ * for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
  */
 export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
   const qr = xaBeA64InitQuotesLoop(reverse(xaCmodXcmquos(cmod)), 0n, cmod, null);
@@ -12423,23 +12423,52 @@ export function xaBeA64InitProgramIrAs(initlbl: unknown, allowskip: unknown, cmo
   return xaBeA64InitNilSlotsLoop(0n, nslots, __th_7);
 })();
   const st2 = [xaRevPrepend(reverse(quocodeRev), xaRevPrepend(reverse(symbigRev), nth(0n, st1))), null, cmod1];
+  const splitXao = (al_truthy(allowskip) ? (al_bool((sbP === null)) && al_bool((!(al_equal(initlbl, "xa_init_program"))))) : null);
   const hasTop = ((!(xaCmodXcmtops(cmod1) === null)) ? true : xaSbHasP(topFn, fnLblMap));
   const skipLbl = (al_equal(al_len(xaCmodXcmobjpfx(cmod1)), 0n) ? ".La_skip_top" : (".La_skip_top_" + xaCmodXcmobjpfx(cmod1)));
-  const st3 = (al_truthy(hasTop) ? ((al_truthy(allowskip) && (sbP === null)) ? (() => {
+  const st4 = (al_truthy(splitXao) ? (() => {
+  const stEnd = (() => {
   const __th_1 = st2;
+  const __th_2 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_1);
+  const __th_3 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_2);
+  return xaBeA64Emit([sym("ret")], __th_3);
+})();
+  if (al_truthy(hasTop)) {
+    const __th_1 = stEnd;
+    const __th_2 = xaBeA64Emit([sym("lbl"), ("xa_top_" + xaCmodXcmobjpfx(cmod1))], __th_1);
+    const __th_3 = xaBeA64Emit([sym("stp-pre"), 29n, 30n, 31n, -2n], __th_2);
+    const __th_4 = xaBeA64Emit([sym("mov-rr"), 29n, 31n], __th_3);
+    const __th_5 = xaBeA64Emit([sym("sub-i"), 31n, 31n, 16n], __th_4);
+    const __th_6 = xaBeA64Emit([sym("movz"), 16n, 0n, 0n], __th_5);
+    const __th_7 = xaBeA64Emit([sym("stur-x"), 16n, 29n, -8n], __th_6);
+    const __th_8 = xaBeA64Emit([sym("adr-lbl"), 16n, "rt_opt_sbworker"], __th_7);
+    const __th_9 = xaBeA64Emit([sym("ldr-x"), 16n, 16n, 0n], __th_8);
+    const __th_10 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_9);
+    const __th_11 = xaBeA64Emit([sym("bcond"), "ne", skipLbl], __th_10);
+    const __th_12 = xaBeA64Emit([sym("bl"), xaBeA64FnLbl(topFn, fnLblMap)], __th_11);
+    const __th_13 = xaBeA64Emit([sym("lbl"), skipLbl], __th_12);
+    const __th_14 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_13);
+    const __th_15 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_14);
+    return xaBeA64Emit([sym("ret")], __th_15);
+  } else {
+    return stEnd;
+  }
+})() : (() => {
+  const st2b = ((al_truthy(allowskip) && (sbP === null) && al_equal(initlbl, "xa_init_program")) ? xaBeA64Emit([sym("bl"), "rt_freeze_const_globals"], st2) : st2);
+  const st3 = (al_truthy(hasTop) ? ((al_truthy(allowskip) && (sbP === null)) ? (() => {
+  const __th_1 = st2b;
   const __th_2 = xaBeA64Emit([sym("adr-lbl"), 16n, "rt_opt_sbworker"], __th_1);
   const __th_3 = xaBeA64Emit([sym("ldr-x"), 16n, 16n, 0n], __th_2);
   const __th_4 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_3);
   const __th_5 = xaBeA64Emit([sym("bcond"), "ne", skipLbl], __th_4);
   const __th_6 = xaBeA64Emit([sym("bl"), xaBeA64FnLbl(topFn, fnLblMap)], __th_5);
   return xaBeA64Emit([sym("lbl"), skipLbl], __th_6);
-})() : xaBeA64Emit([sym("bl"), xaBeA64FnLbl(topFn, fnLblMap)], st2)) : st2);
-  const st4 = (() => {
+})() : xaBeA64Emit([sym("bl"), xaBeA64FnLbl(topFn, fnLblMap)], st2b)) : st2b);
   const __th_1 = st3;
   const __th_2 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_1);
   const __th_3 = xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_2);
   return xaBeA64Emit([sym("ret")], __th_3);
-})();
+})());
   return cons(cmod1, reverse(nth(0n, st4)));
 }
 

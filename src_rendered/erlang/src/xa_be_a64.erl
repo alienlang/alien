@@ -12827,8 +12827,8 @@ xa_be_a64_init_quotes_loop(Quos, MaxSlot, Cmod, Acc) ->
             xa_be_a64_init_quotes_loop(al_cdr(Quos), M1, Cm1, _Th2)
     end.
 
-%% Synthesize the `xa_init_program` function (counted GC frame, symbol/bigint/quote init, optional sandbox guard,
-%% and invocation of `top-fn` unless skipped under `--sandbox-worker`).
+%% Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
+%% for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
 xa_be_a64_init_program_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
     Qr = xa_be_a64_init_quotes_loop(lists:reverse(xa_cmod_xcmquos(Cmod)), 0, Cmod, nil),
     Nq0 = al_nth(0, Qr),
@@ -12871,31 +12871,64 @@ xa_be_a64_init_program_ir_as(Initlbl, Allowskip, Cmod, TopFn, FnLblMap) ->
         xa_be_a64_init_nil_slots_loop(0, Nslots, _Th7)
     end,
     St2 = [xa_rev_prepend(lists:reverse(QuocodeRev), xa_rev_prepend(lists:reverse(SymbigRev), al_nth(0, St1))), nil, Cmod1],
+    SplitXao = case al_truthy(Allowskip) of true -> ((SbP =:= nil orelse SbP =:= []) andalso (not (Initlbl =:= "xa_init_program"))); false -> nil end,
     HasTop = case (not al_null(xa_cmod_xcmtops(Cmod1))) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xa_sb_has_p(TopFn, FnLblMap) end,
     SkipLbl = case (al_len(xa_cmod_xcmobjpfx(Cmod1)) =:= 0) of
         true -> ".La_skip_top";
         false -> (".La_skip_top_" ++ xa_cmod_xcmobjpfx(Cmod1))
     end,
-    St3 = case al_truthy(HasTop) of
+    St4 = case al_truthy(SplitXao) of
         true ->
-            case (al_truthy(Allowskip) andalso (SbP =:= nil orelse SbP =:= [])) of
+            StEnd = begin
+                _Th1_3 = St2,
+                _Th2_3 = xa_be_a64_emit(['mov-rr', 31, 29], _Th1_3),
+                _Th3_2 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th2_3),
+                xa_be_a64_emit([ret], _Th3_2)
+            end,
+            case al_truthy(HasTop) of
                 true ->
-                    _Th1_3 = St2,
-                    _Th2_3 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th1_3),
-                    _Th3_2 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th2_3),
-                    _Th4_2 = xa_be_a64_emit(['cmp-i', 16, 0], _Th3_2),
-                    _Th5_1 = xa_be_a64_emit([bcond, "ne", SkipLbl], _Th4_2),
-                    _Th6_1 = xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], _Th5_1),
-                    xa_be_a64_emit([lbl, SkipLbl], _Th6_1);
-                false -> xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], St2)
+                    _Th1_4 = StEnd,
+                    _Th2_4 = xa_be_a64_emit([lbl, ("xa_top_" ++ xa_cmod_xcmobjpfx(Cmod1))], _Th1_4),
+                    _Th3_3 = xa_be_a64_emit(['stp-pre', 29, 30, 31, -2], _Th2_4),
+                    _Th4_2 = xa_be_a64_emit(['mov-rr', 29, 31], _Th3_3),
+                    _Th5_1 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th4_2),
+                    _Th6_1 = xa_be_a64_emit([movz, 16, 0, 0], _Th5_1),
+                    _Th7_1 = xa_be_a64_emit(['stur-x', 16, 29, -8], _Th6_1),
+                    _Th8 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th7_1),
+                    _Th9 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th8),
+                    _Th10 = xa_be_a64_emit(['cmp-i', 16, 0], _Th9),
+                    _Th11 = xa_be_a64_emit([bcond, "ne", SkipLbl], _Th10),
+                    _Th12 = xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], _Th11),
+                    _Th13 = xa_be_a64_emit([lbl, SkipLbl], _Th12),
+                    _Th14 = xa_be_a64_emit(['mov-rr', 31, 29], _Th13),
+                    _Th15 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th14),
+                    xa_be_a64_emit([ret], _Th15);
+                false -> StEnd
             end;
-        false -> St2
-    end,
-    St4 = begin
-        _Th1_4 = St3,
-        _Th2_4 = xa_be_a64_emit(['mov-rr', 31, 29], _Th1_4),
-        _Th3_3 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th2_4),
-        xa_be_a64_emit([ret], _Th3_3)
+        false ->
+            St2b = case (al_truthy(Allowskip) andalso (SbP =:= nil orelse SbP =:= []) andalso (Initlbl =:= "xa_init_program")) of
+                true -> xa_be_a64_emit([bl, "rt_freeze_const_globals"], St2);
+                false -> St2
+            end,
+            St3 = case al_truthy(HasTop) of
+                true ->
+                    case (al_truthy(Allowskip) andalso (SbP =:= nil orelse SbP =:= [])) of
+                        true ->
+                            _Th1_5 = St2b,
+                            _Th2_5 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th1_5),
+                            _Th3_4 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th2_5),
+                            _Th4_3 = xa_be_a64_emit(['cmp-i', 16, 0], _Th3_4),
+                            _Th5_2 = xa_be_a64_emit([bcond, "ne", SkipLbl], _Th4_3),
+                            _Th6_2 = xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], _Th5_2),
+                            xa_be_a64_emit([lbl, SkipLbl], _Th6_2);
+                        false -> xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], St2b)
+                    end;
+                false -> St2b
+            end,
+            _Th1_6 = St3,
+            _Th2_6 = xa_be_a64_emit(['mov-rr', 31, 29], _Th1_6),
+            _Th3_5 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th2_6),
+            xa_be_a64_emit([ret], _Th3_5)
     end,
     [Cmod1 | lists:reverse(al_nth(0, St4))].
 

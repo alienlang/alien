@@ -2404,7 +2404,7 @@ pub fn xa_emit_init_topcode(topcode: Val, allowskip: Val, mod_: Val, buf: Val) -
     }
 }
 
-/// Compile the module initialization function (top-level exprs, lambdas, symbols, bignums, quotes) under label `initlbl`.
+/// Compile module initialization under `initlbl`; for XAO units, split top-level exprs into `xa_top_<objid>` so the linker freezes all units' constants first.
 pub fn xa_compile_init_program_as(initlbl: Val, mod_: Val) -> Val {
     let fres = xa_analyze_fn_body_with(None, xa_cmod_xcmtops(mod_));
     let boxed = head(fres);
@@ -2434,17 +2434,33 @@ pub fn xa_compile_init_program_as(initlbl: Val, mod_: Val) -> Val {
         let smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0);
         let smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1);
         let symbigcode = reverse(xa_cmod_xcmcode(smod2));
-        let nslots = (3 + xa_fnctx_xfcmaxslot(ctx2));
+        let nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2));
+        let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
+        let split_xao = (xa_cmod_sandbox_p(smod2).is_none() && (!(initlbl == "xa_init_program")));
         let buf = xa_asm(savedcode2, label(initlbl));
         let buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf);
         let buf_3 = xa_rt_pro_with(nslots, 0, buf_2);
         let buf_4 = xa_rev_prepend(symbigcode, buf_3);
         let buf_5 = xa_rev_prepend(quocode, buf_4);
-        let tpr = xa_emit_init_topcode(topcode, xa_cmod_sandbox_p(smod2).is_none(), smod2, buf_5);
-        let smod2b = tail(tpr);
-        let buf_6 = xa_rt_epi_onto(head(tpr));
-        let buf_7 = xa_rev_prepend(topcold, buf_6);
-        xa_cmod_upd(smod2b, _code, buf_7)
+        if al_truthy(split_xao) {
+            let buf1 = xa_rt_epi_onto(buf_5);
+            if topcode.is_none() {
+                xa_cmod_upd(smod2, _code, buf1)
+            } else {
+                let toplbl = concat("xa_top_", xa_cmod_xcmobjpfx(smod2));
+                let buf2 = xa_rt_pro_with(nslots, 0, xa_asm(buf1, label(toplbl)));
+                let tpr = xa_emit_init_topcode(topcode, true, smod2, buf2);
+                let smod2b = tail(tpr);
+                let buf3 = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)));
+                xa_cmod_upd(smod2b, _code, buf3)
+            }
+        } else {
+            let buf1 = (if (xa_cmod_sandbox_p(smod2).is_none() && (initlbl == "xa_init_program")) { xa_asm(buf_5, call("rt_freeze_const_globals")) } else { buf_5 });
+            let tpr = xa_emit_init_topcode(topcode, xa_cmod_sandbox_p(smod2).is_none(), smod2, buf1);
+            let smod2b = tail(tpr);
+            let buf2 = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)));
+            xa_cmod_upd(smod2b, _code, buf2)
+        }
     }
 }
 
@@ -3338,7 +3354,8 @@ pub fn xa_stream_compile_init_as(initlbl: Val, mod_: Val, vbase: Val, sst: Val) 
             let totw = nth(1, pi);
             let wquos = nth(2, pi);
             let smod2 = nth(3, pi);
-            let nslots = (3 + maxs);
+            let nslots0 = (3 + maxs);
+            let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
             let objpfx = xa_cmod_xcmobjpfx(smod2);
             let pbuf0 = xa_asm(None, label(initlbl));
             let pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0);
@@ -3347,7 +3364,8 @@ pub fn xa_stream_compile_init_as(initlbl: Val, mod_: Val, vbase: Val, sst: Val) 
             let pbuf4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf3);
             let sst2 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf4), smod2), vbase, sst1);
             let sst3 = xa_init_stream_par_quotes(wquos, totw, xa_fnctx_xfcslot(ctx1), xa_cmod_o2_p(smod2), smod2, vbase, sst2);
-            let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, None);
+            let fbuf = (if al_truthy(allowskip) { xa_asm(None, call("rt_freeze_const_globals")) } else { None });
+            let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, fbuf);
             let smod2b = tail(tpr);
             let tbuf = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)));
             let sst4 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), vbase, sst3);
@@ -3360,7 +3378,8 @@ pub fn xa_stream_compile_init_as(initlbl: Val, mod_: Val, vbase: Val, sst: Val) 
             let quocode = reverse(xa_cmod_xcmcode(qmod1));
             let smod2 = xa_cmod_upd(qmod1, _code, None);
             let objpfx = xa_cmod_xcmobjpfx(smod2);
-            let nslots = (3 + xa_fnctx_xfcmaxslot(ctx2));
+            let nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2));
+            let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
             let buf = xa_asm(None, label(initlbl));
             let buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf);
             let buf_3 = xa_rt_pro_with(nslots, 0, buf_2);
@@ -3368,11 +3387,12 @@ pub fn xa_stream_compile_init_as(initlbl: Val, mod_: Val, vbase: Val, sst: Val) 
             let buf_5 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_4);
             let buf_6 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_5);
             let buf_7 = xa_rev_prepend(quocode, buf_6);
-            let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_7);
+            let buf_8 = (if al_truthy(allowskip) { xa_asm(buf_7, call("rt_freeze_const_globals")) } else { buf_7 });
+            let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_8);
             let smod2b = tail(tpr);
-            let buf_8 = xa_rt_epi_onto(head(tpr));
-            let buf_9 = xa_rev_prepend(topcold, buf_8);
-            let opt = xa_peephole_for_mod(reverse(buf_9), smod2b);
+            let buf_9 = xa_rt_epi_onto(head(tpr));
+            let buf_10 = xa_rev_prepend(topcold, buf_9);
+            let opt = xa_peephole_for_mod(reverse(buf_10), smod2b);
             let sst2 = xa_stream_add_ir(opt, vbase, sst1);
             let smod3 = xa_cmod_upd(smod2b, _code, None);
             cons(smod3, sst2)
@@ -11118,19 +11138,21 @@ pub fn xa_air_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val {
     let smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0);
     let smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1);
     let symbigcode = reverse(xa_cmod_xcmcode(smod2));
-    let nslots = (3 + xa_fnctx_xfcmaxslot(ctx2));
+    let nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2));
+    let nslots = (if ((nslots0 & 1) == 0) { al_wrap((nslots0 + 1)) } else { nslots0 });
     let buf = xa_asm(None, label("xa_init_program"));
     let buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf);
     let buf_3 = xa_rt_pro_with(nslots, 0, buf_2);
     let buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag("xa_init_program", 4194304, smod2, buf_3));
     let buf_5 = xa_rev_prepend(symbigcode, buf_4);
     let buf_6 = xa_rev_prepend(quocode, buf_5);
-    let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
     let allowskip = xa_cmod_sandbox_p(smod2).is_none();
-    let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_6);
+    let buf_7 = (if al_truthy(allowskip) { xa_asm(buf_6, call("rt_freeze_const_globals")) } else { buf_6 });
+    let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
+    let tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_7);
     let smod2b = tail(tpr);
-    let buf_7 = xa_rt_epi_onto(head(tpr));
-    let opt = xa_peephole_for_mod(reverse(buf_7), smod2b);
+    let buf_8 = xa_rt_epi_onto(head(tpr));
+    let opt = xa_peephole_for_mod(reverse(buf_8), smod2b);
     let sst2 = xa_stream_add_ir(opt, 4194304, sst);
     let smod3 = xa_cmod_upd(smod2b, _code, None);
     cons(smod3, sst2)
@@ -12027,8 +12049,9 @@ pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
         let pbuf3 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf2);
         let sst1 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf3), smod2), 4194304, sst);
         let sst2 = xa_init_stream_par_quotes(wquos, totw, 0, xa_cmod_o2_p(smod2), smod2, 4194304, sst1);
+        let fbuf = xa_asm(None, call("rt_freeze_const_globals"));
         let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
-        let tpr = xa_emit_init_topcode(topcode, true, smod2, None);
+        let tpr = xa_emit_init_topcode(topcode, true, smod2, fbuf);
         let smod2b = tail(tpr);
         let tbuf = xa_rt_epi_onto(head(tpr));
         let sst3 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), 4194304, sst2);
@@ -12048,11 +12071,12 @@ pub fn xa_air_m4b_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
         let buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2);
         let buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3);
         let buf_5 = xa_rev_prepend(quocode, buf_4);
+        let buf_6 = xa_asm(buf_5, call("rt_freeze_const_globals"));
         let topcode = (if xa_cmod_xcmtops(smod2).is_none() { None } else { xa_asm(None, call(concat("xfn_", top_fn))) });
-        let tpr = xa_emit_init_topcode(topcode, true, smod2, buf_5);
+        let tpr = xa_emit_init_topcode(topcode, true, smod2, buf_6);
         let smod2b = tail(tpr);
-        let buf_6 = xa_rt_epi_onto(head(tpr));
-        let opt = xa_peephole_for_mod(reverse(buf_6), smod2b);
+        let buf_7 = xa_rt_epi_onto(head(tpr));
+        let opt = xa_peephole_for_mod(reverse(buf_7), smod2b);
         let sst2 = xa_stream_add_ir(opt, 4194304, sst);
         let smod3 = xa_cmod_upd(smod2b, _code, None);
         cons(smod3, sst2)

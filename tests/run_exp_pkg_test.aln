@@ -144,6 +144,9 @@
   (->> tally
     (run-modes repo-dir alien "exp_pkg --caps none" "tests/exp_pkg_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_sse_jsonrpc --caps none" "tests/exp_sse_jsonrpc_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_sse_regress --caps none" "tests/exp_sse_regress_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_jsonrpc_regress --caps try" "tests/exp_jsonrpc_regress_test.aln" (list "--caps" "try") "ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "exp_jsonrpc_regress encoder errors (--caps try)" (list alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/exp_jsonrpc_regress_test.aln" "--run" "main-try") nil nil)
     (run-marker-check repo-dir
       "exp.path Lean 4 extraction (--lean)"
       (list alien "--lib-dir" "lib" "--file" "lib/exp/path.aln" "--lean" "--lean-out" (sh/path-join tmp-dir "path.lean"))

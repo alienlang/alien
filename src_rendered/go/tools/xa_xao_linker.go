@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 554 fns, 0 structs | 151 effectful]
+// [Alien pure view (go) | 556 fns, 0 structs | 151 effectful]
 // effects: sys-exec=23, spawn=7, pmap=2
 package alien
 
@@ -3854,12 +3854,38 @@ func xalDetectArch(objs XalVecList) any {
 	return xalDetectArchLoop(objs, nil, nil)
 }
 
+// Collect matching `xa_top_<suffix>` symbols present in `sym-va` for each `xa_init_<suffix>` entry in object order.
+func xalCollectTopSyms(initSyms any, symVa any, acc any) any {
+	if (initSyms == nil) {
+		return reverse(acc)
+	} else {
+		isym := alHead(initSyms)
+		n := alLen(isym)
+		if ((n >= 8) && alTruthy(stringEqAt(isym, 0, "xa_init_"))) {
+			tsym := alCat("xa_top_", alSub(isym, 8, n))
+			return xalCollectTopSyms(alTail(initSyms), symVa, func() any { if alTruthy(alGet(symVa, tsym)) { return alCons(tsym, acc) }; return acc }())
+		} else {
+			return xalCollectTopSyms(alTail(initSyms), symVa, acc)
+		}
+	}
+}
+
 // Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 func xalP1Text(iobjs []XalIdxObjPair, curOff int64, symVa XalIntMap, toffsMap XalIdxIntMap, initSymsRev XalStrList, rtRev []XalIdxObjPair, nonrtRev []XalIdxObjPair, isA64 bool, venCounts any) []any {
 	if (iobjs == nil) {
 		pad := xalAlignPad(curOff, 16)
 		initOff := alWrap((curOff + pad))
-		initSyms := reverse(initSymsRev)
+		baseInitSyms := reverse(initSymsRev)
+		topSyms := xalCollectTopSyms(baseInitSyms, symVa, nil)
+		initSyms := func() any {
+	if (topSyms == nil) {
+		return baseInitSyms
+	} else if alTruthy(alGet(symVa, "rt_freeze_const_globals")) {
+		return append(baseInitSyms, alCons("rt_freeze_const_globals", topSyms))
+	} else {
+		return append(baseInitSyms, topSyms)
+	}
+}()
 		nInit := xalListLen(initSyms)
 		symVa2 := alPut(symVa, "xa_init_program", alWrap((4194304 + initOff)))
 		initEnd := func() any { if alTruthy(isA64) { return alWrap((initOff + alWrap((28 + alWrap((nInit * 4)))))) }; return alWrap((initOff + alWrap((10 + alWrap((nInit * 5)))))) }()
@@ -10626,10 +10652,49 @@ func xalStA64FwdVeneerAndGuards() any {
 	}
 }
 
-// Run all four AArch64 linker self-test suites in sequence.
+// Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64.
+func xalStInitFreezeTopOrder() any {
+	xRt := xalBuildObj("_runtime", nil, true, xalBytesOf([]any{195, 195}), []any{alCons("_start", 0), alCons("rt_freeze_const_globals", 1)}, nil, "", nil, "", nil, "", nil, nil, nil)
+	xU1 := xalBuildObj("u1", "xa_init_u1", nil, xalBytesOf([]any{195}), []any{alCons("xa_init_u1", 0)}, nil, "", nil, "", nil, "", nil, nil, nil)
+	xU2 := xalBuildObj("u2", "xa_init_u2", nil, xalBytesOf([]any{195, 195}), []any{alCons("xa_init_u2", 0), alCons("xa_top_u2", 1)}, nil, "", nil, "", nil, "", nil, nil, nil)
+	xU3 := xalBuildObj("u3", "xa_init_u3", nil, xalBytesOf([]any{195, 195}), []any{alCons("xa_init_u3", 0), alCons("xa_top_u3", 1)}, nil, "", nil, "", nil, "", nil, nil, nil)
+	aRet := bytesU32(3596551104)
+	aRet2 := bytesConcat([]any{aRet, aRet})
+	aRt := xalBuildObjArch("_runtime", nil, true, aRet2, []any{alCons("_start", 0), alCons("rt_freeze_const_globals", 4)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
+	aU1 := xalBuildObjArch("u1", "xa_init_u1", nil, aRet, []any{alCons("xa_init_u1", 0)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
+	aU2 := xalBuildObjArch("u2", "xa_init_u2", nil, aRet2, []any{alCons("xa_init_u2", 0), alCons("xa_top_u2", 4)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
+	aU3 := xalBuildObjArch("u3", "xa_init_u3", nil, aRet2, []any{alCons("xa_init_u3", 0), alCons("xa_top_u3", 4)}, nil, "", nil, "", nil, "", nil, nil, nil, true)
+	expFull := []any{"xa_init_u1", "xa_init_u2", "xa_init_u3", "rt_freeze_const_globals", "xa_top_u2", "xa_top_u3"}
+	expNotop := []any{"xa_init_u1"}
+	expNofreeze := []any{"xa_init_u2", "xa_top_u2"}
+	tx1 := xalP1LayoutText(xalIdxList([]any{xRt, xU1, xU2, xU3}, 0, nil), nil, 134217728)
+	tx2 := xalP1LayoutText(xalIdxList([]any{xRt, xU1}, 0, nil), nil, 134217728)
+	tx3 := xalP1LayoutText(xalIdxList([]any{xU2}, 0, nil), nil, 134217728)
+	ta1 := xalP1LayoutText(xalIdxList([]any{aRt, aU1, aU2, aU3}, 0, nil), true, 134217728)
+	ta2 := xalP1LayoutText(xalIdxList([]any{aRt, aU1}, 0, nil), true, 134217728)
+	ta3 := xalP1LayoutText(xalIdxList([]any{aU2}, 0, nil), true, 134217728)
+	if (alTruthy(alAt(tx1, 12)) || (!(alEqual(alAt(tx1, 1), expFull)))) {
+		return "x64 init/freeze/top ordering mismatch"
+	} else if (alTruthy(alAt(tx2, 12)) || (!(alEqual(alAt(tx2, 1), expNotop)))) {
+		return "x64 no-top init list mismatch"
+	} else if (alTruthy(alAt(tx3, 12)) || (!(alEqual(alAt(tx3, 1), expNofreeze)))) {
+		return "x64 no-freeze init/top list mismatch"
+	} else if (alTruthy(alAt(ta1, 12)) || (!(alEqual(alAt(ta1, 1), expFull)))) {
+		return "a64 init/freeze/top ordering mismatch"
+	} else if (alTruthy(alAt(ta2, 12)) || (!(alEqual(alAt(ta2, 1), expNotop)))) {
+		return "a64 no-top init list mismatch"
+	} else if (alTruthy(alAt(ta3, 12)) || (!(alEqual(alAt(ta3, 1), expNofreeze)))) {
+		return "a64 no-freeze init/top list mismatch"
+	} else {
+		return nil
+	}
+}
+
+// Run all AArch64 and init-freeze-top linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 func xalStA64Tests() any {
-	e1 := xalStA64Xao6AndParse()
+	e0 := xalStInitFreezeTopOrder()
+	e1 := func() any { if alTruthy(e0) { return e0 }; return xalStA64Xao6AndParse() }()
 	e2 := func() any { if alTruthy(e1) { return e1 }; return xalStA64LinkAndRelocs() }()
 	e3 := func() any { if alTruthy(e2) { return e2 }; return xalStA64VeneerAndGuards() }()
 	if alTruthy(e3) {

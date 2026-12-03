@@ -2928,12 +2928,29 @@
 (def xal-detect-arch ((objs xal-VecList))
   (xal-detect-arch-loop objs nil nil))
 
+;; Collect matching `xa_top_<suffix>` symbols present in `sym-va` for each `xa_init_<suffix>` entry in object order.
+(def xal-collect-top-syms (init-syms sym-va acc)
+  (if (null init-syms)
+    (reverse acc)
+    (let* ((isym (car init-syms))
+           (n (len isym)))
+      (if (and (fx>= n 8) (string-eq-at isym 0 "xa_init_"))
+        (let ((tsym (cat "xa_top_" (sub isym 8 n))))
+          (xal-collect-top-syms (cdr init-syms) sym-va (if (get sym-va tsym) (cons tsym acc) acc)))
+        (xal-collect-top-syms (cdr init-syms) sym-va acc)))))
+
 ;;; Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off
 (def xal-p1-text ((iobjs (list xal-IdxObjPair)) (cur-off i64) (sym-va xal-IntMap) (toffs-map xal-IdxIntMap) (init-syms-rev xal-StrList) (rt-rev (list xal-IdxObjPair)) (nonrt-rev (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
   (if (null iobjs)
     (let* ((pad (xal-align-pad cur-off 16))
            (init-off (fx+ cur-off pad))
-           (init-syms (reverse init-syms-rev))
+           (base-init-syms (reverse init-syms-rev))
+           (top-syms (xal-collect-top-syms base-init-syms sym-va nil))
+           (init-syms (cond
+                        ((null top-syms) base-init-syms)
+                        ((get sym-va "rt_freeze_const_globals")
+                         (append base-init-syms (cons "rt_freeze_const_globals" top-syms)))
+                        (t (append base-init-syms top-syms))))
            (n-init (xal-list-len init-syms))
            (sym-va2 (put sym-va "xa_init_program" (fx+ 4194304 init-off)))
            (init-end (if is-a64
@@ -8626,9 +8643,54 @@
                              "xal-a64-rel-tag accepted invalid kind 4")
                             (t nil)))))))))))))))
 
-;; Run all four AArch64 linker self-test suites in sequence.
+;; Self-test verifying xa_init_* -> rt_freeze_const_globals -> xa_top_* startup ordering on x86-64 and AArch64.
+(def xal-st-init-freeze-top-order ()
+  (let* ((x-rt (xal-build-obj "_runtime" nil t (xal-bytes-of '(195 195))
+                 (list (cons "_start" 0) (cons "rt_freeze_const_globals" 1)) nil "" nil "" nil "" nil nil nil))
+         (x-u1 (xal-build-obj "u1" "xa_init_u1" nil (xal-bytes-of '(195))
+                 (list (cons "xa_init_u1" 0)) nil "" nil "" nil "" nil nil nil))
+         (x-u2 (xal-build-obj "u2" "xa_init_u2" nil (xal-bytes-of '(195 195))
+                 (list (cons "xa_init_u2" 0) (cons "xa_top_u2" 1)) nil "" nil "" nil "" nil nil nil))
+         (x-u3 (xal-build-obj "u3" "xa_init_u3" nil (xal-bytes-of '(195 195))
+                 (list (cons "xa_init_u3" 0) (cons "xa_top_u3" 1)) nil "" nil "" nil "" nil nil nil))
+         (a-ret (bytes-u32 3596551104))
+         (a-ret2 (bytes-concat (list a-ret a-ret)))
+         (a-rt (xal-build-obj-arch "_runtime" nil t a-ret2
+                 (list (cons "_start" 0) (cons "rt_freeze_const_globals" 4)) nil "" nil "" nil "" nil nil nil t))
+         (a-u1 (xal-build-obj-arch "u1" "xa_init_u1" nil a-ret
+                 (list (cons "xa_init_u1" 0)) nil "" nil "" nil "" nil nil nil t))
+         (a-u2 (xal-build-obj-arch "u2" "xa_init_u2" nil a-ret2
+                 (list (cons "xa_init_u2" 0) (cons "xa_top_u2" 4)) nil "" nil "" nil "" nil nil nil t))
+         (a-u3 (xal-build-obj-arch "u3" "xa_init_u3" nil a-ret2
+                 (list (cons "xa_init_u3" 0) (cons "xa_top_u3" 4)) nil "" nil "" nil "" nil nil nil t))
+         (exp-full (list "xa_init_u1" "xa_init_u2" "xa_init_u3" "rt_freeze_const_globals" "xa_top_u2" "xa_top_u3"))
+         (exp-notop (list "xa_init_u1"))
+         (exp-nofreeze (list "xa_init_u2" "xa_top_u2"))
+         (tx1 (xal-p1-layout-text (xal-idx-list (list x-rt x-u1 x-u2 x-u3) 0 nil) nil 134217728))
+         (tx2 (xal-p1-layout-text (xal-idx-list (list x-rt x-u1) 0 nil) nil 134217728))
+         (tx3 (xal-p1-layout-text (xal-idx-list (list x-u2) 0 nil) nil 134217728))
+         (ta1 (xal-p1-layout-text (xal-idx-list (list a-rt a-u1 a-u2 a-u3) 0 nil) t 134217728))
+         (ta2 (xal-p1-layout-text (xal-idx-list (list a-rt a-u1) 0 nil) t 134217728))
+         (ta3 (xal-p1-layout-text (xal-idx-list (list a-u2) 0 nil) t 134217728)))
+    (cond
+      ((or (at tx1 12) (not (equal (at tx1 1) exp-full)))
+       "x64 init/freeze/top ordering mismatch")
+      ((or (at tx2 12) (not (equal (at tx2 1) exp-notop)))
+       "x64 no-top init list mismatch")
+      ((or (at tx3 12) (not (equal (at tx3 1) exp-nofreeze)))
+       "x64 no-freeze init/top list mismatch")
+      ((or (at ta1 12) (not (equal (at ta1 1) exp-full)))
+       "a64 init/freeze/top ordering mismatch")
+      ((or (at ta2 12) (not (equal (at ta2 1) exp-notop)))
+       "a64 no-top init list mismatch")
+      ((or (at ta3 12) (not (equal (at ta3 1) exp-nofreeze)))
+       "a64 no-freeze init/top list mismatch")
+      (t nil))))
+
+;; Run all AArch64 and init-freeze-top linker self-test suites in sequence.
 (def xal-st-a64-tests () (!fs !exec !actors !try)
-  (let* ((e1 (xal-st-a64-xao6-and-parse))
+  (let* ((e0 (xal-st-init-freeze-top-order))
+         (e1 (if e0 e0 (xal-st-a64-xao6-and-parse)))
          (e2 (if e1 e1 (xal-st-a64-link-and-relocs)))
          (e3 (if e2 e2 (xal-st-a64-veneer-and-guards))))
     (if e3 e3 (xal-st-a64-fwd-veneer-and-guards))))
