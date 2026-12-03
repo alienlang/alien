@@ -154,7 +154,7 @@ Every `-O2` optimization has **zero impact on pure-by-default semantics or Lean 
 
 ### Strict Immutability & Const-Frozen Globals
 
-Legacy `defvar`, `setq`, `while`, `TAG_CELL` mutable closure boxes, `!pure`, and `--pure` are permanently removed from the language. Because user values are strictly immutable:
+Alien has no mutable variables, no mutable globals, and no heap write barriers. Because user values are strictly immutable:
 
 - There are **zero mutable globals** and **zero heap write barriers** anywhere in compiled code.
 - Post-initialization constant globals are moved into **immortal read-only memory** (`0` static const roots scanned during GC).

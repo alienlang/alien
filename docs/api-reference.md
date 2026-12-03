@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's **222 public runtime builtins**, **6 embedded stdlib `pvec-*` operations**, and **12 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln). All builtins and public stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*`, which are never permitted inside a sandbox).
+Complete reference for Alien's canonical builtins, **6 embedded stdlib `pvec-*` operations**, **12 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), and opt-in experimental scripting packages in [`lib/exp/`](../lib/exp/SCRIPTING.md). All builtins and public stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -10,8 +10,8 @@ Complete reference for Alien's **222 public runtime builtins**, **6 embedded std
 - [1. 1-Token Type-Directed Polymorphic Operations](#1-1-token-type-directed-polymorphic-operations)
 - [2. Core: Pairs, Lists, Exact Integers, Strings, Symbols, Predicates & I/O](#2-core-pairs-lists-exact-integers-strings-symbols-predicates--io)
 - [3. Immutable Collections](#3-immutable-collections)
-  - [Flat Vectors (`#(...)`, `vec*`)](#flat-vectors--vec)
-  - [Persistent 32-Way HAMT Maps (`map*`)](#persistent-32-way-hamt-maps-map)
+  - [Flat Vectors (`#(...)`, `vec`)](#flat-vectors--vec)
+  - [Persistent 32-Way HAMT Maps (`map`)](#persistent-32-way-hamt-maps-map)
   - [Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)](#persistent-32-way-vectors-pvec-embedded-stdlib)
   - [Zero-Copy Slices (`slice*`)](#zero-copy-slices-slice)
   - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
@@ -57,17 +57,17 @@ These **12** 1-token defaults are statically specialized when operand types are 
 | Op | Signature | Cap | Supported Types & Behavior |
 |---|---|---|---|
 | `len` | `(len x)` | `pure` | Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`). |
-| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`/`vec-ref`. |
+| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec` and `str`. |
 | `put` | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On an affine unique `!T` handle, compiles to zero-branch in-place `rt_fbip_*` mutation. |
 | `str` | `(str x)` | `pure` | Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string. |
 | `sym` | `(sym x)` | `pure` | Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding). |
 | `int` | `(int x)` | `pure` | Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer. |
-| `cat` | `(cat s ...)` | `pure` | Concatenate 0 or more strings (alias for `string-append`). |
-| `sub` | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s` (alias for `substring`). |
-| `byte` | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` (alias for `char-code-at`). |
-| `get` | `(get m key)` | `pure` | HAMT map lookup returning value or `nil` (alias for `map-get`). |
-| `has` | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil` (alias for `map-has`). |
-| `del` | `(del m key)` | `pure` | Functional HAMT key removal (alias for `map-del`; in-place FBIP on `!map`). |
+| `cat` | `(cat s ...)` | `pure` | Concatenate 0 or more strings (unbounded via `apply`). |
+| `sub` | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
+| `byte` | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string. |
+| `get` | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
+| `has` | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
+| `del` | `(del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `!map`). |
 
 **Arithmetic & comparison overloading on `f64`**:
 - `+`, `-`, `*` (2+ operands), binary `/`, `<`, `>`, and `=` overload directly to unboxed SSE2 (`f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=`) when operands are statically typed `f64`, and also accept boxed `f64` operands dynamically at runtime with identical IEEE semantics.
@@ -114,22 +114,15 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `>=` | `(>= a b)` | `pure` | Greater than or equal (integers only; `Expected integer` on `f64`). |
 | `=` | `(= a b)` | `pure` | Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal). |
 
-### Strings, Characters & Symbols (`10` Core + `4` Zero-Alloc)
+### Strings & Characters
 
-*(See also [Zero-Allocation String Helpers](#zero-allocation-string-helpers) for `char-code-at`, `string-eq-at`, `string-find`, `string-join`.)*
+*(Use `len`, `cat`, `sub`, `byte`, `str`, `sym`, and `int` from [Section 1](#1-1-token-type-directed-polymorphic-operations) for length, concatenation, slicing, byte reads, and conversions; see also [Zero-Allocation String Helpers](#zero-allocation-string-helpers) for `string-eq-at`, `string-find`, `string-join`.)*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `string-length` | `(string-length s)` | `pure` | Byte length of string `s`. |
 | `string-ref` | `(string-ref s i)` | `pure` | Single-byte string at offset `i` of `s`. |
-| `substring` | `(substring s start end)` | `pure` | Byte slice `[start, end)` as a new string (same as `sub`). |
-| `string-append` | `(string-append s ...)` | `pure` | Concatenate 0+ strings (same as `cat`; unbounded via `apply`). |
 | `string-downcase` | `(string-downcase s)` | `pure` | ASCII lowercase copy of string `s`. |
 | `char-code` | `(char-code s)` | `pure` | Unsigned byte value (`0..255`) of the first byte of string `s`. |
-| `string-to-symbol` | `(string-to-symbol s)` | `pure` | Intern string `s` as a symbol (ASCII-only case folding). |
-| `string-to-number` | `(string-to-number s)` | `pure` | Lenient arbitrary-precision integer parse (`"12abc"` -> `12`, `"abc"` -> `0`). |
-| `symbol-to-string` | `(symbol-to-string sym)` | `pure` | Raw, unescaped name of symbol `sym`. |
-| `number-to-string` | `(number-to-string n)` | `pure` | Base-10 string representation of exact integer `n`. |
 
 ### Predicates & Equality (`9`)
 
@@ -150,7 +143,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `funcall` | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper tail call when in tail position of an unannotated function; see [Tail Calls](language-guide.md#tail-calls). |
-| `apply` | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `string-append`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
+| `apply` | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
 | `parse-lisp` | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. |
 | `format-sexp` | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
 | `format-program` | `(format-program forms)` | `pure` | Pretty-print a list of top-level S-expression forms into formatted Alien source. |
@@ -168,30 +161,23 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 ## 3. Immutable Collections
 
-### Flat Vectors (`#(...)`, `vec*`)
+### Flat Vectors (`#(...)`, `vec`)
+
+Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic-operations) for flat vector length, indexed reads (including negative indices), and functional/FBIP updates.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `#(...)` | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements). |
 | `vec` | `(vec x ...)` | `pure` | Construct a flat vector from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
-| `vec-ref` | `(vec-ref v i)` | `pure` | Element at index `i` (supports negative indices from end). |
-| `vec-set` | `(vec-set v i val)` | `pure` | Return copy of `v` with index `i` replaced by `val` (in-place FBIP on `!vec` or `-O2` proven unique). |
-| `vec-len` | `(vec-len v)` | `pure` | Number of elements in flat vector `v`. |
 | `vecp` | `(vecp x)` | `pure` | `t` iff `x` is a flat vector. |
 
-### Persistent 32-Way HAMT Maps (`map*`)
+### Persistent 32-Way HAMT Maps (`map`)
 
-Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`.
+Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) for lookup, update, removal, membership, and size.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `map` *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
-| `make-map` | `(make-map)` | `pure` | Return an empty HAMT map. |
-| `map-get` | `(map-get m k)` | `pure` | Value bound to `k` in `m`, or `nil` (alias: `get`). |
-| `map-put` | `(map-put m k v)` | `pure` | Return map with `k -> v` inserted/updated (alias: `put`; in-place FBIP on `!map`). |
-| `map-del` | `(map-del m k)` | `pure` | Return map with `k` removed (alias: `del`; in-place FBIP on `!map`). |
-| `map-has` | `(map-has m k)` | `pure` | `t` iff `k` is present in `m`, even if its value is `nil` (alias: `has`). |
-| `map-len` | `(map-len m)` | `pure` | Number of entries in `m`. |
 | `map-keys` | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via `xa-std-sort-keys`; 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
 | `map-from-pairs` | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
 | `map-merge` | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
@@ -228,7 +214,6 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `char-code-at` | `(char-code-at s i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` of `s` without allocating a 1-char string (alias: `byte`). |
 | `string-eq-at` | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`. |
 | `string-find` | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
 | `string-join` | `(string-join xs sep)` | `pure` | Join list of strings `xs` separated by `sep` (strictly requires a proper list of strings and a string separator). |
