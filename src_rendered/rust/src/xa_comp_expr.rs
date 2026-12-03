@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 783 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 794 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -516,6 +516,39 @@ pub fn xa_cg_pair_args(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
+/// Check whether any active lexical binding in `env` lives in an unboxed XMM register (`kind 3`).
+pub fn xa_env_has_xmm_p(env: Val) -> Val {
+    if env.is_none() {
+        None
+    } else if (head(tail(head(env))) == 3) {
+        true
+    } else {
+        xa_env_has_xmm_p(tail(env))
+    }
+}
+
+/// Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
+pub fn xa_cg_r10_free_e2_p(expr: Val, ctx: Val, mod_: Val) -> Val {
+    if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
+        None
+    } else {
+        let hn = head(expr).to_string();
+        let args = tail(expr);
+        let argc = xa_list_len(args);
+        if (xa_unshadowed_builtin_p(hn, ctx, mod_)).is_none() {
+            None
+        } else {
+            if ((argc == 1) && (hn == "fx-")) {
+                xa_atom_in_p(head(args), ctx)
+            } else if ((argc == 2) && ((hn == "fx+") || (hn == "fx-") || (hn == "fx*") || (hn == "fxand") || (hn == "fxor") || (hn == "fxxor") || (hn == "fxshl") || (hn == "fxshr"))) {
+                (if al_truthy(xa_atom_in_p(head(args), ctx)) { xa_atom_in_p(nth(1, args), ctx) } else { None })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 pub fn xa_cg_pair_args_alu(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_in_p(e2, ctx)) {
@@ -538,6 +571,14 @@ pub fn xa_cg_pair_args_alu(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
         let __th_1 = xa_emit(tail(r2), mov_rr(6, 0));
         let __th_2 = xa_emit_atom_into(e1, 0, ctx1, __th_1);
         cons(ctx1, __th_2)
+    } else if (al_truthy(xa_cmod_o2_p(mod_)) && xa_fnctx_xfcleaf(ctx).is_none() && (xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), 10)).is_none() && al_truthy(xa_cg_r10_free_e2_p(e2, ctx, mod_))) {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let r1 = xa_cg_expr(e1, None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, r1);
+        let m1 = xa_emit(tail(r1), mov_rr(10, 0));
+        let r2 = xa_cg_expr(e2, None, ctx1, m1);
+        let ctx2 = xa_ctx_restore_car(saved, r2);
+        cons(ctx2, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rr(0, 10)))
     } else {
         let saved = xa_fnctx_xfcslot(ctx);
         let sp = xa_ctx_alloc_slot(ctx);
@@ -3788,7 +3829,115 @@ pub fn xa_cg_let(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     cons(ctx3, tail(rb))
 }
 
-/// Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+/// Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`.
+pub fn xa_o2_reg_live_in_env_p(env: Val, r: Val, remexprs: Val, seen: Val) -> Val {
+    if env.is_none() {
+        None
+    } else {
+        let ent = head(env);
+        let nm = head(ent);
+        let loc = tail(ent);
+        if (nm == "") {
+            if ((head(loc) == 0) && (nth(1, loc) == r)) {
+                true
+            } else {
+                xa_o2_reg_live_in_env_p(tail(env), r, remexprs, seen)
+            }
+        } else if (!(xa_avl_get(nm, seen)).is_none()) {
+            xa_o2_reg_live_in_env_p(tail(env), r, remexprs, seen)
+        } else {
+            let nseen = xa_avl_put(nm, true, seen);
+            if ((head(loc) == 0) && (nth(1, loc) == r) && al_truthy(xa_exprs_use_var_p(remexprs, nm))) {
+                true
+            } else {
+                xa_o2_reg_live_in_env_p(tail(env), r, remexprs, nseen)
+            }
+        }
+    }
+}
+
+/// Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
+pub fn xa_o2_scratch_reg_free_p(r: Val, ctx: Val, savedenv: Val, remexprs: Val) -> Val {
+    if (xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), r)).is_none() {
+        true
+    } else if al_truthy(xa_env_uses_reg_p(savedenv, r)) {
+        None
+    } else {
+        (xa_o2_reg_live_in_env_p(xa_fnctx_xfcenv(ctx), r, remexprs, None)).is_none()
+    }
+}
+
+/// Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
+pub fn xa_pick_free_scratch_pair_dead(cands: Val, ctx: Val, savedenv: Val, remexprs: Val, first_free: Val) -> Val {
+    if cands.is_none() {
+        cons(first_free, None)
+    } else {
+        let r = head(cands);
+        if al_truthy(xa_o2_scratch_reg_free_p(r, ctx, savedenv, remexprs)) {
+            let ff = (if first_free.is_none() { r } else { first_free });
+            if (!(r == 8)) {
+                cons(ff, r)
+            } else {
+                xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, ff)
+            }
+        } else {
+            xa_pick_free_scratch_pair_dead(tail(cands), ctx, savedenv, remexprs, first_free)
+        }
+    }
+}
+
+/// Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
+pub fn xa_cg_letstar_live_to_body_p(vname: Val, rembnds: Val, body: Val) -> Val {
+    if rembnds.is_none() {
+        xa_exprs_use_var_p(body, vname)
+    } else if (pairp(head(rembnds)) && symbolp(head(head(rembnds))) && (head(head(rembnds)).to_string() == vname)) {
+        None
+    } else {
+        xa_cg_letstar_live_to_body_p(vname, tail(rembnds), body)
+    }
+}
+
+/// Extract the shortest prefix of `rembnds` (stopping before any shadow of `vname`) containing all references to `vname`.
+pub fn xa_cg_letstar_live_prefix_loop(vname: Val, rembnds: Val, cur: Val, best: Val) -> Val {
+    if rembnds.is_none() {
+        reverse(best)
+    } else {
+        let b = head(rembnds);
+        if (pairp(b).is_none() || symbolp(head(b)).is_none() || pairp(tail(b)).is_none()) {
+            reverse(best)
+        } else {
+            let ncur = cons(b, cur);
+            let nbest = (if al_truthy(xa_exprs_use_var_p(vec![nth(1, b)], vname)) { ncur } else { best });
+            if (head(b).to_string() == vname) {
+                reverse(nbest)
+            } else {
+                xa_cg_letstar_live_prefix_loop(vname, tail(rembnds), ncur, nbest)
+            }
+        }
+    }
+}
+
+/// Recognize a terminal unshadowed 3-arg container-update builtin (`put`/`*-vec-set`/`map-put`) with atomic args so `sreg` is read into `rdi/rsi/rdx` before any call.
+pub fn xa_cg_atomic_call_rhs_p(rhs: Val, ctx: Val, mod_: Val) -> Val {
+    if (pairp(rhs).is_none() || symbolp(head(rhs)).is_none()) {
+        None
+    } else {
+        let hn = head(rhs).to_string();
+        let args = tail(rhs);
+        (if (xa_list_len(args) == 3) { (if ((hn == "put") || (hn == "i64-vec-set") || (hn == "vec-set") || (hn == "f64-vec-set") || (hn == "f32-vec-set") || (hn == "i32-vec-set") || (hn == "u8-vec-set") || (hn == "map-put")) { (if al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_)) { xa_all_atoms_in_p(args, ctx) } else { None }) } else { None }) } else { None })
+    }
+}
+
+/// Split a non-empty list into `(init . last)` via tail-recursive accumulation.
+pub fn xa_list_init_last(xs: Val, acc: Val) -> Val {
+    if tail(xs).is_none() {
+        cons(reverse(acc), head(xs))
+    } else {
+        xa_list_init_last(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`.
 pub fn xa_cg_letstar_scratch_res(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
     let boxed = xa_fnctx_xfcboxed(ctx);
     if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
@@ -3797,13 +3946,33 @@ pub fn xa_cg_letstar_scratch_res(vname: Val, isfix: Val, sreg: Val, rembnds: Val
         let nenv = cons(cons(vname, vec![0, sreg, 0]), xa_fnctx_xfcenv(ctx));
         let nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
         let chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix);
-        let wexpr = vec![sym("let*"), rembnds, cons(sym("progn"), body)];
-        let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(ctx).len() > 0)) { xa_fnctx_xfcfn(ctx) } else { "" });
-        xa_o2_cf_ext_loop(vec![vec![wexpr, chkctx, tailo2]], selffn, true, mod_, sym("safe"))
+        let to_body = xa_cg_letstar_live_to_body_p(vname, rembnds, body);
+        if al_truthy(to_body) {
+            let wexpr = vec![sym("let*"), rembnds, cons(sym("progn"), body)];
+            let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(ctx).len() > 0)) { xa_fnctx_xfcfn(ctx) } else { "" });
+            xa_o2_cf_ext_loop(vec![vec![wexpr, chkctx, tailo2]], selffn, true, mod_, sym("safe"))
+        } else {
+            let pref = xa_cg_letstar_live_prefix_loop(vname, rembnds, None, None);
+            if pref.is_none() {
+                sym("safe")
+            } else {
+                let il = xa_list_init_last(pref, None);
+                let initb = head(il);
+                let lastb = tail(il);
+                let step = xa_o2_cf2_letstar_step(initb, chkctx, mod_, None);
+                let lastctx = (if step.is_none() { None } else { head(step) });
+                let chk_pref = (if ((!lastctx.is_none()) && al_truthy(xa_cg_atomic_call_rhs_p(nth(1, lastb), lastctx, mod_))) { initb } else { pref });
+                if chk_pref.is_none() {
+                    sym("safe")
+                } else {
+                    xa_o2_cf_ext_loop(vec![vec![vec![sym("let*"), chk_pref, 0], chkctx, None]], "", true, mod_, sym("safe"))
+                }
+            }
+        }
     }
 }
 
-/// Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
+/// Prove a `let*` binding can safely live in a caller-saved scratch register across its live range (or full remaining scope).
 pub fn xa_cg_letstar_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
     if sreg.is_none() {
         None
@@ -3819,9 +3988,9 @@ pub fn xa_cg_letstar_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, rembnds: Va
     }
 }
 
-/// Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
-pub fn xa_cg_letstar_pick_scratch(cands: Val, vname: Val, isfix: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
-    let fp = xa_pick_free_scratch_pair(cands, xa_fnctx_xfcenv(ctx), None);
+/// Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+pub fn xa_cg_letstar_pick_scratch(cands: Val, vname: Val, isfix: Val, rembnds: Val, body: Val, ctx: Val, savedenv: Val, remexprs: Val, tailo2: Val, mod_: Val) -> Val {
+    let fp = xa_pick_free_scratch_pair_dead(cands, ctx, savedenv, remexprs, None);
     let ff = head(fp);
     let fn8 = tail(fp);
     if ff.is_none() {
@@ -3839,7 +4008,7 @@ pub fn xa_cg_letstar_pick_scratch(cands: Val, vname: Val, isfix: Val, rembnds: V
 }
 
 /// Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
-pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     if bnds.is_none() {
         cons(ctx, mod_)
     } else {
@@ -3850,15 +4019,16 @@ pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx:
         let isbox = (xa_avl_get(vname, xa_fnctx_xfcboxed(ctx))).is_none().is_none();
         let ismut = (xa_avl_get(vname, xa_fnctx_xfcmut(ctx))).is_none().is_none();
         if (fregs.is_none().is_none() && isbox.is_none() && ismut.is_none()) {
-            xa_cg_letstar_reg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, ctx, mod_)
+            xa_cg_letstar_reg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, savedenv, ctx, mod_)
         } else if (al_truthy(tailo2) && isbox.is_none() && ismut.is_none()) {
-            xa_cg_letstar_reclaim(vname, rhs, tail(bnds), allowscr, body, ctx, mod_)
+            xa_cg_letstar_reclaim(vname, rhs, tail(bnds), allowscr, body, savedenv, ctx, mod_)
         } else {
             let iscapt = (xa_avl_get(vname, xa_fnctx_xfccapt(ctx))).is_none().is_none();
             let isfix = xa_fix_flag(isbox, ismut, rhs, ctx, mod_);
-            let sreg = (if (al_truthy(allowscr) && isbox.is_none() && ismut.is_none() && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, tail(bnds), body, ctx, tailo2, mod_) } else { None });
+            let remexprs = (if (al_truthy(allowscr) && isbox.is_none() && ismut.is_none() && iscapt.is_none()) { cons(rhs, xa_append_fast(xa_bnds_rhss(tail(bnds), None), body)) } else { None });
+            let sreg = (if (al_truthy(allowscr) && isbox.is_none() && ismut.is_none() && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, tail(bnds), body, ctx, savedenv, remexprs, tailo2, mod_) } else { None });
             if sreg.is_none().is_none() {
-                xa_cg_letstar_scratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, ctx, mod_)
+                xa_cg_letstar_scratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, savedenv, ctx, mod_)
             } else {
                 let sp = xa_ctx_alloc_slot(ctx);
                 let sl = head(sp);
@@ -3872,14 +4042,14 @@ pub fn xa_cg_letstar_loop(bnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx:
                 let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx2));
                 let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
                 let ctx3 = xa_fnctx_upd(ctx2, _env, nenv, _fix, nfix);
-                xa_cg_letstar_loop(tail(bnds), tailo2, allowscr, body, ctx3, mod3)
+                xa_cg_letstar_loop(tail(bnds), tailo2, allowscr, body, savedenv, ctx3, mod3)
             }
         }
     }
 }
 
 /// Evaluate a `let*` binding into a caller-saved scratch register and install it immediately into the lexical environment.
-pub fn xa_cg_letstar_scratch(vname: Val, rhs: Val, isfix: Val, sreg: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_scratch(vname: Val, rhs: Val, isfix: Val, sreg: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     let saved = xa_fnctx_xfcslot(ctx);
     let ev = (if al_truthy(xa_atom_p(rhs)) { cons(ctx, xa_emit_atom_into(rhs, sreg, ctx, mod_)) } else { {
     let rr = xa_cg_expr(rhs, None, ctx, mod_);
@@ -3891,11 +4061,11 @@ pub fn xa_cg_letstar_scratch(vname: Val, rhs: Val, isfix: Val, sreg: Val, rembnd
     let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
     let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, tail(ev));
     let ctx2 = xa_ctx_with_fix(xa_ctx_with_env(ctx1, nenv), nfix);
-    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, ctx2, tail(ev))
+    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, savedenv, ctx2, tail(ev))
 }
 
 /// Evaluate a tail-position `-O2` `let*` binding and place it in a reclaimed dead register, scratch register, or stack slot.
-pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     let isfix = xa_fix_flag(None, None, rhs, ctx, mod_);
     let saved = xa_fnctx_xfcslot(ctx);
     let ev = (if al_truthy(xa_atom_p(rhs)) { cons(ctx, xa_emit_atom_into(rhs, 0, ctx, mod_)) } else { {
@@ -3914,10 +4084,10 @@ pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, 
         let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
         let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
         let ctx2 = xa_fnctx_upd(ctx1, _env, nenv, _freeregs, tail(nfregs), _fix, nfix);
-        xa_cg_letstar_loop(rembnds, true, allowscr, body, ctx2, mod2)
+        xa_cg_letstar_loop(rembnds, true, allowscr, body, savedenv, ctx2, mod2)
     } else {
         let iscapt = (xa_avl_get(vname, xa_fnctx_xfccapt(ctx1))).is_none().is_none();
-        let sreg = (if (al_truthy(allowscr) && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, rembnds, body, ctx1, true, mod1) } else { None });
+        let sreg = (if (al_truthy(allowscr) && iscapt.is_none()) { xa_cg_letstar_pick_scratch(vec![8, 9, 11], vname, isfix, rembnds, body, ctx1, savedenv, remexprs, true, mod1) } else { None });
         if sreg.is_none().is_none() {
             let mod2 = xa_emit(mod1, mov_rr(sreg, 0));
             let loc = vec![0, sreg, 0];
@@ -3925,7 +4095,7 @@ pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, 
             let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
             let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
             let ctx2 = xa_ctx_with_fix(xa_ctx_with_env(ctx1, nenv), nfix);
-            xa_cg_letstar_loop(rembnds, true, allowscr, body, ctx2, mod2)
+            xa_cg_letstar_loop(rembnds, true, allowscr, body, savedenv, ctx2, mod2)
         } else {
             let sp = xa_ctx_alloc_slot(ctx1);
             let sl = head(sp);
@@ -3936,15 +4106,15 @@ pub fn xa_cg_letstar_reclaim(vname: Val, rhs: Val, rembnds: Val, allowscr: Val, 
             let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx2));
             let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
             let ctx3 = xa_fnctx_upd(ctx2, _env, nenv, _freeregs, None, _fix, nfix);
-            xa_cg_letstar_loop(rembnds, true, allowscr, body, ctx3, mod2)
+            xa_cg_letstar_loop(rembnds, true, allowscr, body, savedenv, ctx3, mod2)
         }
     }
 }
 
 /// Evaluate a `let*` binding into a free callee-saved register, using the atomic fast path when possible.
-pub fn xa_cg_letstar_reg(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_reg(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_p(rhs)) {
-        xa_cg_letstar_reg_atom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, ctx, mod_)
+        xa_cg_letstar_reg_atom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, savedenv, ctx, mod_)
     } else {
         let isfix = xa_fix_flag(None, None, rhs, ctx, mod_);
         let saved = xa_fnctx_xfcslot(ctx);
@@ -3956,12 +4126,12 @@ pub fn xa_cg_letstar_reg(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: 
         let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx1));
         let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
         let ctx2 = xa_fnctx_upd(ctx1, _env, nenv, _freeregs, remregs, _fix, nfix);
-        xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, ctx2, mod2)
+        xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2)
     }
 }
 
 /// Fast path loading an atomic `let*` RHS directly into a callee-saved register and recording its BCE/type facts.
-pub fn xa_cg_letstar_reg_atom(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, ctx: Val, mod_: Val) -> Val {
+pub fn xa_cg_letstar_reg_atom(vname: Val, rhs: Val, reg: Val, remregs: Val, rembnds: Val, tailo2: Val, allowscr: Val, body: Val, savedenv: Val, ctx: Val, mod_: Val) -> Val {
     let isfix = xa_fix_flag(None, None, rhs, ctx, mod_);
     let mod2 = xa_emit_atom_into(rhs, reg, ctx, mod_);
     let loc = vec![0, reg, 0];
@@ -3969,7 +4139,7 @@ pub fn xa_cg_letstar_reg_atom(vname: Val, rhs: Val, reg: Val, remregs: Val, remb
     let nfix0 = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
     let nfix = xa_bce_add_bnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
     let ctx2 = xa_fnctx_upd(ctx, _env, nenv, _freeregs, remregs, _fix, nfix);
-    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, ctx2, mod2)
+    xa_cg_letstar_loop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2)
 }
 
 /// Compile `(let* ((v e) ...) body ...)` with sequential scoping, `-O2` register reclamation, and scope restoration on exit.
@@ -3984,7 +4154,7 @@ pub fn xa_cg_letstar(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let allowscr = (if al_truthy(xa_cmod_o2_p(mod_)) { (xa_fnctx_xfcleaf(ctx).is_none() && (!(intail == 2))) } else { None });
     let initregs = (if al_truthy(tailo2) { xa_o2_reclaim_tail_regs(savedenv, savedregs, xa_append_fast(xa_bnds_rhss(bnds, None), body)) } else { savedregs });
     let ctx0 = (if al_truthy(tailo2) { xa_ctx_with_freeregs(ctx, initregs) } else { ctx });
-    let bd = xa_cg_letstar_loop(bnds, tailo2, allowscr, body, ctx0, mod_);
+    let bd = xa_cg_letstar_loop(bnds, tailo2, allowscr, body, savedenv, ctx0, mod_);
     let ctx1 = head(bd);
     let mod1 = tail(bd);
     let rb = xa_cg_seq(body, intail, ctx1, mod1);
@@ -7119,6 +7289,12 @@ pub fn xa_cg_builtin_checked(hname: Val, binfo: Val, args: Val, argc: Val, intai
         } else {
             xa_cg_fixed2("rt_b_bytes_skip_ws", args, intail, ctx, mod_)
         }
+    } else if ((argc == 3) && (hname == "bytes-find-byte")) {
+        if (xa_env_has_xmm_p(xa_fnctx_xfcenv(ctx)).is_none() && (xa_expr_type(head(args), ctx, mod_) == "str") && al_truthy(xa_expr_fixnum_p(nth(1, args), ctx, mod_)) && al_truthy(xa_expr_fixnum_p(nth(2, args), ctx, mod_))) {
+            xa_cg_fixed3("rt_b_bytes_find_byte_raw", args, intail, ctx, mod_)
+        } else {
+            xa_cg_fixed3("rt_b_bytes_find_byte", args, intail, ctx, mod_)
+        }
     } else if ((argc == 1) && (hname == "reverse")) {
         if (al_truthy(xa_cmod_o2_p(mod_)) && symbolp(head(args)) && al_truthy(xa_unshadowed_builtin_p("reverse", ctx, mod_)) && al_truthy({
     let pname = head(args).to_string();
@@ -7872,13 +8048,34 @@ pub fn xa_cg_fixed2(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> V
     cons(head(pr), xa_finish_tail(intail, head(pr), m1))
 }
 
-/// Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), spilling the first two only when the third is non-atomic.
-pub fn xa_cg_fixed3(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let a1 = head(args);
-    let a2 = nth(1, args);
-    let a3 = nth(2, args);
+/// Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global.
+pub fn xa_cg_atom_pure_local_p(expr: Val, ctx: Val) -> Val {
+    if (expr.is_none() || numberp(expr) || stringp(expr)) {
+        true
+    } else if symbolp(expr) {
+        let sname = expr.to_string();
+        ((xa_lex_lookup(sname, xa_fnctx_xfcenv(ctx))).is_none().is_none() && ((xa_avl_get(sname, xa_fnctx_xfcmut(ctx))).is_none() && (xa_avl_get(sname, xa_fnctx_xfcboxed(ctx))).is_none()))
+    } else if (pairp(expr) && symbolp(head(expr)) && (head(expr).to_string() == "quote")) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Evaluate 3 arguments into `rdi` (7), `rsi` (6), `rdx` (2), avoiding stack spills when `a3` or both `(a1, a2)` are pure atoms.
+pub fn xa_cg_load3_args(a1: Val, a2: Val, a3: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_in_p(a3, ctx)) {
-        xa_cg_fixed3_atom3(flbl, a1, a2, a3, intail, ctx, mod_)
+        let pr = xa_cg_pair_args(a1, a2, ctx, mod_);
+        let m1 = xa_emit_atom_into(a3, 2, head(pr), tail(pr));
+        cons(head(pr), m1)
+    } else if (al_truthy(xa_atom_in_p(a1, ctx)) && al_truthy(xa_cg_atom_pure_local_p(a1, ctx)) && al_truthy(xa_atom_in_p(a2, ctx)) && al_truthy(xa_cg_atom_pure_local_p(a2, ctx))) {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let r3 = xa_cg_expr(a3, None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, r3);
+        let m1 = xa_emit(tail(r3), mov_rr(2, 0));
+        let m2 = xa_emit_atom_into(a1, 7, ctx1, m1);
+        let m3 = xa_emit_atom_into(a2, 6, ctx1, m2);
+        cons(ctx1, m3)
     } else {
         let saved = xa_fnctx_xfcslot(ctx);
         let sp = xa_ctx_alloc_slots(2, ctx);
@@ -7893,16 +8090,42 @@ pub fn xa_cg_fixed3(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> V
         let m2 = xa_emit(tail(r2), mov_mr(5, xa_slot_off(s1), 0));
         let r3 = xa_cg_expr(a3, None, ctx3, m2);
         let ctx4 = xa_ctx_restore_car(saved, r3);
-        cons(ctx4, xa_emit(xa_emit(tail(r3), mov_rr(2, 0)), mov_rm(7, 5, xa_slot_off(s0)), mov_rm(6, 5, xa_slot_off(s1)), call(flbl), xa_finish_tail(intail, ctx4)))
+        cons(ctx4, xa_emit(xa_emit(tail(r3), mov_rr(2, 0)), mov_rm(7, 5, xa_slot_off(s0)), mov_rm(6, 5, xa_slot_off(s1))))
     }
 }
 
-/// Fast path for 3-argument runtime calls when the third argument is atomic and can load directly into `rdx`.
-pub fn xa_cg_fixed3_atom3(flbl: Val, a1: Val, a2: Val, a3: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let pr = xa_cg_pair_args(a1, a2, ctx, mod_);
-    let m1 = xa_emit_atom_into(a3, 2, head(pr), tail(pr));
-    let m2 = xa_emit(m1, call(flbl));
-    cons(head(pr), xa_finish_tail(intail, head(pr), m2))
+/// Emit an `-O2` inline nursery fast path for FBIP `i64-vec-set` / `put`, falling back to cold `rt_fbip_i64_vec_set` when tenured/OOB/negative.
+pub fn xa_cg_inline_fbip_i64vecset(a1: Val, a2: Val, a3: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let isi64v = (xa_expr_type(a1, ctx, mod_) == "i64-vec");
+    let ifix = xa_expr_fixnum_p(a2, ctx, mod_);
+    let vfix = xa_expr_fixnum_p(a3, ctx, mod_);
+    let inb = xa_bce_inbounds_p(a1, a2, ctx, mod_);
+    let pr = xa_cg_load3_args(a1, a2, a3, ctx, mod_);
+    let ctx1 = head(pr);
+    let lp1 = xa_cmod_label(".Ls", tail(pr));
+    let lslow = head(lp1);
+    let lp2 = xa_cmod_label(".Ld", tail(lp1));
+    let ldone = head(lp2);
+    let m1 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp2));
+    let m2 = (if al_truthy(ifix) { m1 } else { xa_emit(m1, test_ri(6, 7), jcc("ne", lslow)) });
+    let m3 = (if al_truthy(vfix) { m2 } else { xa_emit(m2, test_ri(2, 7), jcc("ne", lslow)) });
+    let m4 = xa_emit(m3, mov_rgs(10, 320), cmp_ri(10, 2), jcc("e", lslow), mov_rgs(10, 16), mov_rgs(11, 65488), cmp_rr(10, 11), cmovcc("b", 10, 11), lea_rm(11, 7, -5), cmp_rr(11, 10), jcc("b", lslow), mov_rgs(10, 24), cmp_rr(11, 10), jcc("ae", lslow));
+    let m5 = (if al_truthy(inb) { m4 } else { xa_emit(m4, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) });
+    cons(ctx1, xa_emit(m5, lea_rm(1, 7, 11), add_rr(1, 6), mov_rr(0, 2), sar_ri(0, 3), mov_mr(1, 0, 0), mov_rr(0, 7), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_fbip_i64_vec_set"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+}
+
+/// Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills.
+pub fn xa_cg_fixed3(flbl: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let a1 = head(args);
+    let a2 = nth(1, args);
+    let a3 = nth(2, args);
+    if (al_truthy(xa_cmod_o2_p(mod_)) && (flbl == "rt_fbip_i64_vec_set") && xa_fnctx_xfcleaf(ctx).is_none()) {
+        xa_cg_inline_fbip_i64vecset(a1, a2, a3, intail, ctx, mod_)
+    } else {
+        let pr = xa_cg_load3_args(a1, a2, a3, ctx, mod_);
+        let m1 = xa_emit(tail(pr), call(flbl));
+        cons(head(pr), xa_finish_tail(intail, head(pr), m1))
+    }
 }
 
 /// Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic.

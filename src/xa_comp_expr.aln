@@ -378,6 +378,37 @@
          (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
            (mov-rm 7 5 (xa-slot-off s0))))))))
 
+;; Check whether any active lexical binding in `env` lives in an unboxed XMM register (`kind 3`).
+(def xa-env-has-xmm-p (env)
+  (cond
+    ((null env) nil)
+    ((equal (car (cdr (car env))) 3) t)
+    (t (xa-env-has-xmm-p (cdr env)))))
+
+;; Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
+(def xa-cg-r10-free-e2-p (expr ctx mod)
+  (if (or (null (pairp expr)) (null (symbolp (car expr))))
+    nil
+    (let* ((hn (str (car expr)))
+           (args (cdr expr))
+           (argc (xa-list-len args)))
+      (if (null (xa-unshadowed-builtin-p hn ctx mod))
+        nil
+        (cond
+          ((and (equal argc 1) (equal hn "fx-"))
+           (xa-atom-in-p (car args) ctx))
+          ((and (equal argc 2)
+             (or (equal hn "fx+")
+               (equal hn "fx-")
+               (equal hn "fx*")
+               (equal hn "fxand")
+               (equal hn "fxor")
+               (equal hn "fxxor")
+               (equal hn "fxshl")
+               (equal hn "fxshr")))
+           (and (xa-atom-in-p (car args) ctx) (xa-atom-in-p (nth 1 args) ctx)))
+          (t nil))))))
+
 ;; Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 (def xa-cg-pair-args-alu (e1 e2 ctx mod)
   (cond
@@ -399,6 +430,19 @@
        (->> (xa-emit (cdr r2) (mov-rr 6 0))
          (xa-emit-atom-into e1 0 ctx1)
          (cons ctx1))))
+    ((and (xa-cmod-o2-p mod)
+       (null (xa-fnctx-xfcleaf ctx))
+       (null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) 10))
+       (xa-cg-r10-free-e2-p e2 ctx mod))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r1 (xa-cg-expr e1 nil ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r1))
+            (m1 (xa-emit (cdr r1) (mov-rr 10 0)))
+            (r2 (xa-cg-expr e2 nil ctx1 m1))
+            (ctx2 (xa-ctx-restore-car saved r2)))
+       (cons ctx2
+         (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
+           (mov-rr 0 10)))))
     (t
      (let* ((saved (xa-fnctx-xfcslot ctx))
             (sp (xa-ctx-alloc-slot ctx))
@@ -3027,7 +3071,91 @@
          (ctx3 (let ((__rec (car rb))) (xa-fnctx-upd __rec :env savedenv :slot savedslot :freeregs savedregs :fix savedfix))))
     (cons ctx3 (cdr rb))))
 
-;; Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+;; Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`.
+(def xa-o2-reg-live-in-env-p (env r remexprs seen)
+  (if (null env)
+    nil
+    (let* ((ent (car env))
+           (nm (car ent))
+           (loc (cdr ent)))
+      (cond
+        ((equal nm "")
+         (if (and (equal (car loc) 0) (equal (nth 1 loc) r))
+           t
+           (xa-o2-reg-live-in-env-p (cdr env) r remexprs seen)))
+        ((not (null (xa-avl-get nm seen)))
+         (xa-o2-reg-live-in-env-p (cdr env) r remexprs seen))
+        (t
+         (let ((nseen (xa-avl-put nm t seen)))
+           (if (and (equal (car loc) 0) (equal (nth 1 loc) r) (xa-exprs-use-var-p remexprs nm))
+             t
+             (xa-o2-reg-live-in-env-p (cdr env) r remexprs nseen))))))))
+
+;; Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
+(def xa-o2-scratch-reg-free-p (r ctx savedenv remexprs)
+  (cond
+    ((null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) r)) t)
+    ((xa-env-uses-reg-p savedenv r) nil)
+    (t (null (xa-o2-reg-live-in-env-p (xa-fnctx-xfcenv ctx) r remexprs nil)))))
+
+;; Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
+(def xa-pick-free-scratch-pair-dead (cands ctx savedenv remexprs first-free)
+  (if (null cands)
+    (cons first-free nil)
+    (let ((r (car cands)))
+      (if (xa-o2-scratch-reg-free-p r ctx savedenv remexprs)
+        (let ((ff (if (null first-free) r first-free)))
+          (if (not (equal r 8))
+            (cons ff r)
+            (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs ff)))
+        (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs first-free)))))
+
+;; Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
+(def xa-cg-letstar-live-to-body-p (vname rembnds body)
+  (cond
+    ((null rembnds) (xa-exprs-use-var-p body vname))
+    ((and (pairp (car rembnds)) (symbolp (car (car rembnds))) (equal (str (car (car rembnds))) vname))
+     nil)
+    (t (xa-cg-letstar-live-to-body-p vname (cdr rembnds) body))))
+
+;; Extract the shortest prefix of `rembnds` (stopping before any shadow of `vname`) containing all references to `vname`.
+(def xa-cg-letstar-live-prefix-loop (vname rembnds cur best)
+  (if (null rembnds)
+    (reverse best)
+    (let ((b (car rembnds)))
+      (if (or (null (pairp b)) (null (symbolp (car b))) (null (pairp (cdr b))))
+        (reverse best)
+        (let* ((ncur (cons b cur))
+               (nbest (if (xa-exprs-use-var-p (list (nth 1 b)) vname) ncur best)))
+          (if (equal (str (car b)) vname)
+            (reverse nbest)
+            (xa-cg-letstar-live-prefix-loop vname (cdr rembnds) ncur nbest)))))))
+
+;; Recognize a terminal unshadowed 3-arg container-update builtin (`put`/`*-vec-set`/`map-put`) with atomic args so `sreg` is read into `rdi/rsi/rdx` before any call.
+(def xa-cg-atomic-call-rhs-p (rhs ctx mod)
+  (if (or (null (pairp rhs)) (null (symbolp (car rhs))))
+    nil
+    (let ((hn (str (car rhs)))
+          (args (cdr rhs)))
+      (and (equal (xa-list-len args) 3)
+        (or (equal hn "put")
+          (equal hn "i64-vec-set")
+          (equal hn "vec-set")
+          (equal hn "f64-vec-set")
+          (equal hn "f32-vec-set")
+          (equal hn "i32-vec-set")
+          (equal hn "u8-vec-set")
+          (equal hn "map-put"))
+        (xa-unshadowed-builtin-p hn ctx mod)
+        (xa-all-atoms-in-p args ctx)))))
+
+;; Split a non-empty list into `(init . last)` via tail-recursive accumulation.
+(def xa-list-init-last (xs acc)
+  (if (null (cdr xs))
+    (cons (reverse acc) (car xs))
+    (xa-list-init-last (cdr xs) (cons (car xs) acc))))
+
+;; Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`.
 (def xa-cg-letstar-scratch-res (vname isfix sreg rembnds body ctx tailo2 mod)
   (let ((boxed (xa-fnctx-xfcboxed ctx)))
     (if (or (not (null (xa-avl-get vname boxed)))
@@ -3036,11 +3164,28 @@
       (let* ((nenv (cons (cons vname (list 0 sreg 0)) (xa-fnctx-xfcenv ctx)))
              (nfix (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
              (chkctx (xa-ctx-with-fix (xa-ctx-with-env ctx nenv) nfix))
-             (wexpr (list 'let* rembnds (cons 'progn body)))
-             (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl ctx)) 0)) (xa-fnctx-xfcfn ctx) "")))
-        (xa-o2-cf-ext-loop (list (list wexpr chkctx tailo2)) selffn t mod 'safe)))))
+             (to-body (xa-cg-letstar-live-to-body-p vname rembnds body)))
+        (if to-body
+          (let* ((wexpr (list 'let* rembnds (cons 'progn body)))
+                 (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl ctx)) 0)) (xa-fnctx-xfcfn ctx) "")))
+            (xa-o2-cf-ext-loop (list (list wexpr chkctx tailo2)) selffn t mod 'safe))
+          (let ((pref (xa-cg-letstar-live-prefix-loop vname rembnds nil nil)))
+            (if (null pref)
+              'safe
+              (let* ((il (xa-list-init-last pref nil))
+                     (initb (car il))
+                     (lastb (cdr il))
+                     (step (xa-o2-cf2-letstar-step initb chkctx mod nil))
+                     (lastctx (if (null step) nil (car step)))
+                     (chk-pref (if (and (not (null lastctx))
+                                        (xa-cg-atomic-call-rhs-p (nth 1 lastb) lastctx mod))
+                                 initb
+                                 pref)))
+                (if (null chk-pref)
+                  'safe
+                  (xa-o2-cf-ext-loop (list (list (list 'let* chk-pref 0) chkctx nil)) "" t mod 'safe))))))))))
 
-;; Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
+;; Prove a `let*` binding can safely live in a caller-saved scratch register across its live range (or full remaining scope).
 (def xa-cg-letstar-scratch-ok-p (vname isfix sreg rembnds body ctx tailo2 mod)
   (if (null sreg)
     nil
@@ -3050,9 +3195,9 @@
         ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
         (t t)))))
 
-;; Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
-(def xa-cg-letstar-pick-scratch (cands vname isfix rembnds body ctx tailo2 mod)
-  (let* ((fp (xa-pick-free-scratch-pair cands (xa-fnctx-xfcenv ctx) nil))
+;; Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+(def xa-cg-letstar-pick-scratch (cands vname isfix rembnds body ctx savedenv remexprs tailo2 mod)
+  (let* ((fp (xa-pick-free-scratch-pair-dead cands ctx savedenv remexprs nil))
          (ff (car fp))
          (fn8 (cdr fp)))
     (if (null ff)
@@ -3064,7 +3209,7 @@
           (t ff))))))
 
 ;; Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
-(def xa-cg-letstar-loop (bnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-loop (bnds tailo2 allowscr body savedenv ctx mod)
   (if (null bnds)
     (cons ctx mod)
     (let* ((b (car bnds))
@@ -3075,18 +3220,21 @@
            (ismut (null (null (xa-avl-get vname (xa-fnctx-xfcmut ctx))))))
       (cond
         ((and (null (null fregs)) (null isbox) (null ismut))
-         (xa-cg-letstar-reg vname rhs (car fregs) (cdr fregs) (cdr bnds) tailo2 allowscr body ctx mod))
+         (xa-cg-letstar-reg vname rhs (car fregs) (cdr fregs) (cdr bnds) tailo2 allowscr body savedenv ctx mod))
         ((and tailo2 (null isbox) (null ismut))
-         (xa-cg-letstar-reclaim vname rhs (cdr bnds) allowscr body ctx mod))
+         (xa-cg-letstar-reclaim vname rhs (cdr bnds) allowscr body savedenv ctx mod))
         (t
          (let* ((iscapt (null (null (xa-avl-get vname (xa-fnctx-xfccapt ctx)))))
                 (isfix (xa-fix-flag isbox ismut rhs ctx mod))
+                (remexprs (if (and allowscr (null isbox) (null ismut) (null iscapt))
+                            (cons rhs (xa-append-fast (xa-bnds-rhss (cdr bnds) nil) body))
+                            nil))
                 (sreg
                   (if (and allowscr (null isbox) (null ismut) (null iscapt))
-                    (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix (cdr bnds) body ctx tailo2 mod)
+                    (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix (cdr bnds) body ctx savedenv remexprs tailo2 mod)
                     nil)))
            (if (null (null sreg))
-             (xa-cg-letstar-scratch vname rhs isfix sreg (cdr bnds) tailo2 allowscr body ctx mod)
+             (xa-cg-letstar-scratch vname rhs isfix sreg (cdr bnds) tailo2 allowscr body savedenv ctx mod)
              (let* ((sp (xa-ctx-alloc-slot ctx))
                     (sl (car sp))
                     (ctx1 (cdr sp))
@@ -3099,10 +3247,10 @@
                     (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx2)))
                     (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
                     (ctx3 (xa-fnctx-upd ctx2 :env nenv :fix nfix)))
-               (xa-cg-letstar-loop (cdr bnds) tailo2 allowscr body ctx3 mod3)))))))))
+               (xa-cg-letstar-loop (cdr bnds) tailo2 allowscr body savedenv ctx3 mod3)))))))))
 
 ;; Evaluate a `let*` binding into a caller-saved scratch register and install it immediately into the lexical environment.
-(def xa-cg-letstar-scratch (vname rhs isfix sreg rembnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-scratch (vname rhs isfix sreg rembnds tailo2 allowscr body savedenv ctx mod)
   (let* ((saved (xa-fnctx-xfcslot ctx))
          (ev
            (if (xa-atom-p rhs)
@@ -3116,10 +3264,10 @@
          (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
          (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 (cdr ev)))
          (ctx2 (xa-ctx-with-fix (xa-ctx-with-env ctx1 nenv) nfix)))
-    (xa-cg-letstar-loop rembnds tailo2 allowscr body ctx2 (cdr ev))))
+    (xa-cg-letstar-loop rembnds tailo2 allowscr body savedenv ctx2 (cdr ev))))
 
 ;; Evaluate a tail-position `-O2` `let*` binding and place it in a reclaimed dead register, scratch register, or stack slot.
-(def xa-cg-letstar-reclaim (vname rhs rembnds allowscr body ctx mod)
+(def xa-cg-letstar-reclaim (vname rhs rembnds allowscr body savedenv ctx mod)
   (let* ((isfix (xa-fix-flag nil nil rhs ctx mod))
          (saved (xa-fnctx-xfcslot ctx))
          (ev
@@ -3139,10 +3287,10 @@
              (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
              (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
              (ctx2 (xa-fnctx-upd ctx1 :env nenv :freeregs (cdr nfregs) :fix nfix)))
-        (xa-cg-letstar-loop rembnds t allowscr body ctx2 mod2))
+        (xa-cg-letstar-loop rembnds t allowscr body savedenv ctx2 mod2))
       (let* ((iscapt (null (null (xa-avl-get vname (xa-fnctx-xfccapt ctx1)))))
              (sreg (if (and allowscr (null iscapt))
-                     (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix rembnds body ctx1 t mod1)
+                     (xa-cg-letstar-pick-scratch (list 8 9 11) vname isfix rembnds body ctx1 savedenv remexprs t mod1)
                      nil)))
         (if (null (null sreg))
           (let* ((mod2 (xa-emit mod1 (mov-rr sreg 0)))
@@ -3151,7 +3299,7 @@
                  (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
                  (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
                  (ctx2 (xa-ctx-with-fix (xa-ctx-with-env ctx1 nenv) nfix)))
-            (xa-cg-letstar-loop rembnds t allowscr body ctx2 mod2))
+            (xa-cg-letstar-loop rembnds t allowscr body savedenv ctx2 mod2))
           (let* ((sp (xa-ctx-alloc-slot ctx1))
                  (sl (car sp))
                  (ctx2 (cdr sp))
@@ -3161,12 +3309,12 @@
                  (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx2)))
                  (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
                  (ctx3 (xa-fnctx-upd ctx2 :env nenv :freeregs nil :fix nfix)))
-            (xa-cg-letstar-loop rembnds t allowscr body ctx3 mod2)))))))
+            (xa-cg-letstar-loop rembnds t allowscr body savedenv ctx3 mod2)))))))
 
 ;; Evaluate a `let*` binding into a free callee-saved register, using the atomic fast path when possible.
-(def xa-cg-letstar-reg (vname rhs reg remregs rembnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-reg (vname rhs reg remregs rembnds tailo2 allowscr body savedenv ctx mod)
   (if (xa-atom-p rhs)
-    (xa-cg-letstar-reg-atom vname rhs reg remregs rembnds tailo2 allowscr body ctx mod)
+    (xa-cg-letstar-reg-atom vname rhs reg remregs rembnds tailo2 allowscr body savedenv ctx mod)
     (let* ((isfix (xa-fix-flag nil nil rhs ctx mod))
            (saved (xa-fnctx-xfcslot ctx))
            (rr (xa-cg-expr rhs nil ctx mod))
@@ -3177,10 +3325,10 @@
            (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx1)))
            (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
            (ctx2 (xa-fnctx-upd ctx1 :env nenv :freeregs remregs :fix nfix)))
-      (xa-cg-letstar-loop rembnds tailo2 allowscr body ctx2 mod2))))
+      (xa-cg-letstar-loop rembnds tailo2 allowscr body savedenv ctx2 mod2))))
 
 ;; Fast path loading an atomic `let*` RHS directly into a callee-saved register and recording its BCE/type facts.
-(def xa-cg-letstar-reg-atom (vname rhs reg remregs rembnds tailo2 allowscr body ctx mod)
+(def xa-cg-letstar-reg-atom (vname rhs reg remregs rembnds tailo2 allowscr body savedenv ctx mod)
   (let* ((isfix (xa-fix-flag nil nil rhs ctx mod))
          (mod2 (xa-emit-atom-into rhs reg ctx mod))
          (loc (list 0 reg 0))
@@ -3188,7 +3336,7 @@
          (nfix0 (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
          (nfix (xa-bce-add-bnd vname loc rhs ctx nenv nfix0 mod2))
          (ctx2 (xa-fnctx-upd ctx :env nenv :freeregs remregs :fix nfix)))
-    (xa-cg-letstar-loop rembnds tailo2 allowscr body ctx2 mod2)))
+    (xa-cg-letstar-loop rembnds tailo2 allowscr body savedenv ctx2 mod2)))
 
 ;; Compile `(let* ((v e) ...) body ...)` with sequential scoping, `-O2` register reclamation, and scope restoration on exit.
 (def xa-cg-letstar (args intail ctx mod)
@@ -3208,7 +3356,7 @@
              (not (equal intail 2))))
          (initregs (if tailo2 (xa-o2-reclaim-tail-regs savedenv savedregs (xa-append-fast (xa-bnds-rhss bnds nil) body)) savedregs))
          (ctx0 (if tailo2 (xa-ctx-with-freeregs ctx initregs) ctx))
-         (bd (xa-cg-letstar-loop bnds tailo2 allowscr body ctx0 mod))
+         (bd (xa-cg-letstar-loop bnds tailo2 allowscr body savedenv ctx0 mod))
          (ctx1 (car bd))
          (mod1 (cdr bd))
          (rb (xa-cg-seq body intail ctx1 mod1))
@@ -6170,6 +6318,13 @@
        (if (xa-cmod-o2-p mod)
          (xa-cg-inline-bytes-skip-ws-over args intail ctx mod)
          (xa-cg-fixed2 "rt_b_bytes_skip_ws" args intail ctx mod)))
+      ((and (equal argc 3) (equal hname "bytes-find-byte"))
+       (if (and (null (xa-env-has-xmm-p (xa-fnctx-xfcenv ctx)))
+             (equal (xa-expr-type (car args) ctx mod) "str")
+             (xa-expr-fixnum-p (nth 1 args) ctx mod)
+             (xa-expr-fixnum-p (nth 2 args) ctx mod))
+         (xa-cg-fixed3 "rt_b_bytes_find_byte_raw" args intail ctx mod)
+         (xa-cg-fixed3 "rt_b_bytes_find_byte" args intail ctx mod)))
       ((and (equal argc 1) (equal hname "reverse"))
        (if (and (xa-cmod-o2-p mod)
              (symbolp (car args))
@@ -7059,39 +7214,117 @@
          (m1 (xa-emit (cdr pr) (call flbl))))
     (cons (car pr) (xa-finish-tail intail (car pr) m1))))
 
-;; Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), spilling the first two only when the third is non-atomic.
+;; Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global.
+(def xa-cg-atom-pure-local-p (expr ctx)
+  (cond
+    ((or (null expr) (numberp expr) (stringp expr)) t)
+    ((symbolp expr)
+     (let ((sname (str expr)))
+       (and (null (null (xa-lex-lookup sname (xa-fnctx-xfcenv ctx))))
+         (null (xa-avl-get sname (xa-fnctx-xfcmut ctx)))
+         (null (xa-avl-get sname (xa-fnctx-xfcboxed ctx))))))
+    ((and (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "quote")) t)
+    (t nil)))
+
+;; Evaluate 3 arguments into `rdi` (7), `rsi` (6), `rdx` (2), avoiding stack spills when `a3` or both `(a1, a2)` are pure atoms.
+(def xa-cg-load3-args (a1 a2 a3 ctx mod)
+  (cond
+    ((xa-atom-in-p a3 ctx)
+     (let* ((pr (xa-cg-pair-args a1 a2 ctx mod))
+            (m1 (xa-emit-atom-into a3 2 (car pr) (cdr pr))))
+       (cons (car pr) m1)))
+    ((and (xa-atom-in-p a1 ctx)
+       (xa-cg-atom-pure-local-p a1 ctx)
+       (xa-atom-in-p a2 ctx)
+       (xa-cg-atom-pure-local-p a2 ctx))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r3 (xa-cg-expr a3 nil ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r3))
+            (m1 (xa-emit (cdr r3) (mov-rr 2 0)))
+            (m2 (xa-emit-atom-into a1 7 ctx1 m1))
+            (m3 (xa-emit-atom-into a2 6 ctx1 m2)))
+       (cons ctx1 m3)))
+    (t
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (sp (xa-ctx-alloc-slots 2 ctx))
+            (s0 (car sp))
+            (s1 (+ s0 1))
+            (ctx1 (cdr sp))
+            (r1 (xa-cg-expr a1 nil ctx1 mod))
+            (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r1))
+            (m1 (xa-emit (cdr r1) (mov-mr 5 (xa-slot-off s0) 0)))
+            (r2 (xa-cg-expr a2 nil ctx2 m1))
+            (ctx3 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r2))
+            (m2 (xa-emit (cdr r2) (mov-mr 5 (xa-slot-off s1) 0)))
+            (r3 (xa-cg-expr a3 nil ctx3 m2))
+            (ctx4 (xa-ctx-restore-car saved r3)))
+       (cons ctx4
+         (xa-emit (xa-emit (cdr r3) (mov-rr 2 0))
+           (mov-rm 7 5 (xa-slot-off s0))
+           (mov-rm 6 5 (xa-slot-off s1))))))))
+
+;; Emit an `-O2` inline nursery fast path for FBIP `i64-vec-set` / `put`, falling back to cold `rt_fbip_i64_vec_set` when tenured/OOB/negative.
+(def xa-cg-inline-fbip-i64vecset (a1 a2 a3 intail ctx mod)
+  (let* ((isi64v (equal (xa-expr-type a1 ctx mod) "i64-vec"))
+         (ifix (xa-expr-fixnum-p a2 ctx mod))
+         (vfix (xa-expr-fixnum-p a3 ctx mod))
+         (inb (xa-bce-inbounds-p a1 a2 ctx mod))
+         (pr (xa-cg-load3-args a1 a2 a3 ctx mod))
+         (ctx1 (car pr))
+         (lp1 (xa-cmod-label ".Ls" (cdr pr)))
+         (lslow (car lp1))
+         (lp2 (xa-cmod-label ".Ld" (cdr lp1)))
+         (ldone (car lp2))
+         (m1 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp2)))
+         (m2 (if ifix m1 (xa-emit m1 (test-ri 6 7) (jcc "ne" lslow))))
+         (m3 (if vfix m2 (xa-emit m2 (test-ri 2 7) (jcc "ne" lslow))))
+         (m4 (xa-emit m3
+               (mov-rgs 10 320)
+               (cmp-ri 10 2)
+               (jcc "e" lslow)
+               (mov-rgs 10 16)
+               (mov-rgs 11 65488)
+               (cmp-rr 10 11)
+               (cmovcc "b" 10 11)
+               (lea-rm 11 7 -5)
+               (cmp-rr 11 10)
+               (jcc "b" lslow)
+               (mov-rgs 10 24)
+               (cmp-rr 11 10)
+               (jcc "ae" lslow)))
+         (m5 (if inb
+               m4
+               (xa-emit m4
+                 (mov-rm 1 7 3)
+                 (shl-ri 1 3)
+                 (cmp-rr 6 1)
+                 (jcc "ae" lslow)))))
+    (cons ctx1
+      (xa-emit m5
+        (lea-rm 1 7 11)
+        (add-rr 1 6)
+        (mov-rr 0 2)
+        (sar-ri 0 3)
+        (mov-mr 1 0 0)
+        (mov-rr 0 7)
+        (label ldone)
+        (xa-cmod-emit-cold (list 0 lslow))
+        (xa-cmod-emit-cold (list 9 "rt_fbip_i64_vec_set"))
+        (xa-cmod-emit-cold (list 7 ldone))
+        (xa-finish-tail intail ctx1)))))
+
+;; Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills.
 (def xa-cg-fixed3 (flbl args intail ctx mod)
   (let* ((a1 (car args))
          (a2 (nth 1 args))
          (a3 (nth 2 args)))
-    (if (xa-atom-in-p a3 ctx)
-      (xa-cg-fixed3-atom3 flbl a1 a2 a3 intail ctx mod)
-      (let* ((saved (xa-fnctx-xfcslot ctx))
-             (sp (xa-ctx-alloc-slots 2 ctx))
-             (s0 (car sp))
-             (s1 (+ s0 1))
-             (ctx1 (cdr sp))
-             (r1 (xa-cg-expr a1 nil ctx1 mod))
-             (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r1))
-             (m1 (xa-emit (cdr r1) (mov-mr 5 (xa-slot-off s0) 0)))
-             (r2 (xa-cg-expr a2 nil ctx2 m1))
-             (ctx3 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r2))
-             (m2 (xa-emit (cdr r2) (mov-mr 5 (xa-slot-off s1) 0)))
-             (r3 (xa-cg-expr a3 nil ctx3 m2))
-             (ctx4 (xa-ctx-restore-car saved r3)))
-        (cons ctx4
-          (xa-emit (xa-emit (cdr r3) (mov-rr 2 0))
-            (mov-rm 7 5 (xa-slot-off s0))
-            (mov-rm 6 5 (xa-slot-off s1))
-            (call flbl)
-            (xa-finish-tail intail ctx4)))))))
-
-;; Fast path for 3-argument runtime calls when the third argument is atomic and can load directly into `rdx`.
-(def xa-cg-fixed3-atom3 (flbl a1 a2 a3 intail ctx mod)
-  (let* ((pr (xa-cg-pair-args a1 a2 ctx mod))
-         (m1 (xa-emit-atom-into a3 2 (car pr) (cdr pr)))
-         (m2 (xa-emit m1 (call flbl))))
-    (cons (car pr) (xa-finish-tail intail (car pr) m2))))
+    (if (and (xa-cmod-o2-p mod)
+          (equal flbl "rt_fbip_i64_vec_set")
+          (null (xa-fnctx-xfcleaf ctx)))
+      (xa-cg-inline-fbip-i64vecset a1 a2 a3 intail ctx mod)
+      (let* ((pr (xa-cg-load3-args a1 a2 a3 ctx mod))
+             (m1 (xa-emit (cdr pr) (call flbl))))
+        (cons (car pr) (xa-finish-tail intail (car pr) m1))))))
 
 ;; Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic.
 (def xa-cg-fixed4 (flbl args intail ctx mod)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 783 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 794 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -576,6 +576,39 @@ export function xaCgPairArgs(e1: unknown, e2: unknown, ctx: unknown, mod: unknow
   }
 }
 
+/** Check whether any active lexical binding in `env` lives in an unboxed XMM register (`kind 3`). */
+export function xaEnvHasXmmP(env: unknown): unknown {
+  if ((env === null)) {
+    return null;
+  } else if (al_equal(head(tail(head(env))), 3n)) {
+    return true;
+  } else {
+    return xaEnvHasXmmP(tail(env));
+  }
+}
+
+/** Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`. */
+export function xaCgR10FreeE2P(expr: unknown, ctx: unknown, mod: unknown): unknown {
+  if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
+    return null;
+  } else {
+    const hn = String(head(expr));
+    const args = tail(expr);
+    const argc = xaListLen(args);
+    if ((xaUnshadowedBuiltinP(hn, ctx, mod) === null)) {
+      return null;
+    } else {
+      if ((al_equal(argc, 1n) && al_equal(hn, "fx-"))) {
+        return xaAtomInP(head(args), ctx);
+      } else if ((al_equal(argc, 2n) && (al_equal(hn, "fx+") || al_equal(hn, "fx-") || al_equal(hn, "fx*") || al_equal(hn, "fxand") || al_equal(hn, "fxor") || al_equal(hn, "fxxor") || al_equal(hn, "fxshl") || al_equal(hn, "fxshr")))) {
+        return (al_truthy(xaAtomInP(head(args), ctx)) ? xaAtomInP(nth(1n, args), ctx) : null);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
 /** Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines. */
 export function xaCgPairArgsAlu(e1: unknown, e2: unknown, ctx: unknown, mod: unknown): unknown {
   if (al_truthy(xaAtomInP(e2, ctx))) {
@@ -598,6 +631,14 @@ export function xaCgPairArgsAlu(e1: unknown, e2: unknown, ctx: unknown, mod: unk
     const __th_1 = xaEmit(tail(r2), movRr(6n, 0n));
     const __th_2 = xaEmitAtomInto(e1, 0n, ctx1, __th_1);
     return cons(ctx1, __th_2);
+  } else if ((al_truthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) === null) && (xaEnvUsesRegP(xaFnctxXfcenv(ctx), 10n) === null) && al_truthy(xaCgR10FreeE2P(e2, ctx, mod)))) {
+    const saved = xaFnctxXfcslot(ctx);
+    const r1 = xaCgExpr(e1, null, ctx, mod);
+    const ctx1 = xaCtxRestoreCar(saved, r1);
+    const m1 = xaEmit(tail(r1), movRr(10n, 0n));
+    const r2 = xaCgExpr(e2, null, ctx1, m1);
+    const ctx2 = xaCtxRestoreCar(saved, r2);
+    return cons(ctx2, xaEmit(xaEmit(tail(r2), movRr(6n, 0n)), movRr(0n, 10n)));
   } else {
     const saved = xaFnctxXfcslot(ctx);
     const sp = xaCtxAllocSlot(ctx);
@@ -3848,7 +3889,115 @@ export function xaCgLet(args: unknown, intail: unknown, ctx: unknown, mod: unkno
   return cons(ctx3, tail(rb));
 }
 
-/** Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`. */
+/** Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`. */
+export function xaO2RegLiveInEnvP(env: unknown, r: unknown, remexprs: unknown, seen: unknown): unknown {
+  if ((env === null)) {
+    return null;
+  } else {
+    const ent = head(env);
+    const nm = head(ent);
+    const loc = tail(ent);
+    if (al_equal(nm, "")) {
+      if ((al_equal(head(loc), 0n) && al_equal(nth(1n, loc), r))) {
+        return true;
+      } else {
+        return xaO2RegLiveInEnvP(tail(env), r, remexprs, seen);
+      }
+    } else if ((!(xaAvlGet(nm, seen) === null))) {
+      return xaO2RegLiveInEnvP(tail(env), r, remexprs, seen);
+    } else {
+      const nseen = xaAvlPut(nm, true, seen);
+      if ((al_equal(head(loc), 0n) && al_equal(nth(1n, loc), r) && al_truthy(xaExprsUseVarP(remexprs, nm)))) {
+        return true;
+      } else {
+        return xaO2RegLiveInEnvP(tail(env), r, remexprs, nseen);
+      }
+    }
+  }
+}
+
+/** Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`. */
+export function xaO2ScratchRegFreeP(r: unknown, ctx: unknown, savedenv: unknown, remexprs: unknown): unknown {
+  if ((xaEnvUsesRegP(xaFnctxXfcenv(ctx), r) === null)) {
+    return true;
+  } else if (al_truthy(xaEnvUsesRegP(savedenv, r))) {
+    return null;
+  } else {
+    return al_bool((xaO2RegLiveInEnvP(xaFnctxXfcenv(ctx), r, remexprs, null) === null));
+  }
+}
+
+/** Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan. */
+export function xaPickFreeScratchPairDead(cands: unknown, ctx: unknown, savedenv: unknown, remexprs: unknown, firstFree: unknown): unknown {
+  if ((cands === null)) {
+    return cons(firstFree, null);
+  } else {
+    const r = head(cands);
+    if (al_truthy(xaO2ScratchRegFreeP(r, ctx, savedenv, remexprs))) {
+      const ff = ((firstFree === null) ? r : firstFree);
+      if ((!(al_equal(r, 8n)))) {
+        return cons(ff, r);
+      } else {
+        return xaPickFreeScratchPairDead(tail(cands), ctx, savedenv, remexprs, ff);
+      }
+    } else {
+      return xaPickFreeScratchPairDead(tail(cands), ctx, savedenv, remexprs, firstFree);
+    }
+  }
+}
+
+/** Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`. */
+export function xaCgLetstarLiveToBodyP(vname: unknown, rembnds: unknown, body: unknown): unknown {
+  if ((rembnds === null)) {
+    return xaExprsUseVarP(body, vname);
+  } else if ((pairp(head(rembnds)) && symbolp(head(head(rembnds))) && al_equal(String(head(head(rembnds))), vname))) {
+    return null;
+  } else {
+    return xaCgLetstarLiveToBodyP(vname, tail(rembnds), body);
+  }
+}
+
+/** Extract the shortest prefix of `rembnds` (stopping before any shadow of `vname`) containing all references to `vname`. */
+export function xaCgLetstarLivePrefixLoop(vname: unknown, rembnds: unknown, cur: unknown, best: unknown): unknown {
+  if ((rembnds === null)) {
+    return reverse(best);
+  } else {
+    const b = head(rembnds);
+    if (((pairp(b) === null) || (symbolp(head(b)) === null) || (pairp(tail(b)) === null))) {
+      return reverse(best);
+    } else {
+      const ncur = cons(b, cur);
+      const nbest = (al_truthy(xaExprsUseVarP([nth(1n, b)], vname)) ? ncur : best);
+      if (al_equal(String(head(b)), vname)) {
+        return reverse(nbest);
+      } else {
+        return xaCgLetstarLivePrefixLoop(vname, tail(rembnds), ncur, nbest);
+      }
+    }
+  }
+}
+
+/** Recognize a terminal unshadowed 3-arg container-update builtin (`put`/`*-vec-set`/`map-put`) with atomic args so `sreg` is read into `rdi/rsi/rdx` before any call. */
+export function xaCgAtomicCallRhsP(rhs: unknown, ctx: unknown, mod: unknown): unknown {
+  if (((pairp(rhs) === null) || (symbolp(head(rhs)) === null))) {
+    return null;
+  } else {
+    const hn = String(head(rhs));
+    const args = tail(rhs);
+    return (al_equal(xaListLen(args), 3n) ? ((al_equal(hn, "put") || al_equal(hn, "i64-vec-set") || al_equal(hn, "vec-set") || al_equal(hn, "f64-vec-set") || al_equal(hn, "f32-vec-set") || al_equal(hn, "i32-vec-set") || al_equal(hn, "u8-vec-set") || al_equal(hn, "map-put")) ? (al_truthy(xaUnshadowedBuiltinP(hn, ctx, mod)) ? xaAllAtomsInP(args, ctx) : null) : null) : null);
+  }
+}
+
+/** Split a non-empty list into `(init . last)` via tail-recursive accumulation. */
+export function xaListInitLast(xs: unknown, acc: unknown): unknown {
+  if ((tail(xs) === null)) {
+    return cons(reverse(acc), head(xs));
+  } else {
+    return xaListInitLast(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`. */
 export function xaCgLetstarScratchRes(vname: unknown, isfix: unknown, sreg: unknown, rembnds: unknown, body: unknown, ctx: unknown, tailo2: unknown, mod: unknown): unknown {
   const boxed = xaFnctxXfcboxed(ctx);
   if (((!(xaAvlGet(vname, boxed) === null)) || al_truthy(xaBndsAnyBoxedP(rembnds, boxed)))) {
@@ -3857,13 +4006,33 @@ export function xaCgLetstarScratchRes(vname: unknown, isfix: unknown, sreg: unkn
     const nenv = cons(cons(vname, [0n, sreg, 0n]), xaFnctxXfcenv(ctx));
     const nfix = cons(cons(vname, isfix), xaFnctxXfcfix(ctx));
     const chkctx = xaCtxWithFix(xaCtxWithEnv(ctx, nenv), nfix);
-    const wexpr = [sym("let*"), rembnds, cons(sym("progn"), body)];
-    const selffn = ((al_truthy(tailo2) && (al_len(xaFnctxXfcbodylbl(ctx)) > 0n)) ? xaFnctxXfcfn(ctx) : "");
-    return xaO2CfExtLoop([[wexpr, chkctx, tailo2]], selffn, true, mod, sym("safe"));
+    const toBody = xaCgLetstarLiveToBodyP(vname, rembnds, body);
+    if (al_truthy(toBody)) {
+      const wexpr = [sym("let*"), rembnds, cons(sym("progn"), body)];
+      const selffn = ((al_truthy(tailo2) && (al_len(xaFnctxXfcbodylbl(ctx)) > 0n)) ? xaFnctxXfcfn(ctx) : "");
+      return xaO2CfExtLoop([[wexpr, chkctx, tailo2]], selffn, true, mod, sym("safe"));
+    } else {
+      const pref = xaCgLetstarLivePrefixLoop(vname, rembnds, null, null);
+      if ((pref === null)) {
+        return sym("safe");
+      } else {
+        const il = xaListInitLast(pref, null);
+        const initb = head(il);
+        const lastb = tail(il);
+        const step = xaO2Cf2LetstarStep(initb, chkctx, mod, null);
+        const lastctx = ((step === null) ? null : head(step));
+        const chkPref = (((!(lastctx === null)) && al_truthy(xaCgAtomicCallRhsP(nth(1n, lastb), lastctx, mod))) ? initb : pref);
+        if ((chkPref === null)) {
+          return sym("safe");
+        } else {
+          return xaO2CfExtLoop([[[sym("let*"), chkPref, 0n], chkctx, null]], "", true, mod, sym("safe"));
+        }
+      }
+    }
   }
 }
 
-/** Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body. */
+/** Prove a `let*` binding can safely live in a caller-saved scratch register across its live range (or full remaining scope). */
 export function xaCgLetstarScratchOkP(vname: unknown, isfix: unknown, sreg: unknown, rembnds: unknown, body: unknown, ctx: unknown, tailo2: unknown, mod: unknown): unknown {
   if ((sreg === null)) {
     return null;
@@ -3879,9 +4048,9 @@ export function xaCgLetstarScratchOkP(vname: unknown, isfix: unknown, sreg: unkn
   }
 }
 
-/** Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope. */
-export function xaCgLetstarPickScratch(cands: unknown, vname: unknown, isfix: unknown, rembnds: unknown, body: unknown, ctx: unknown, tailo2: unknown, mod: unknown): unknown {
-  const fp = xaPickFreeScratchPair(cands, xaFnctxXfcenv(ctx), null);
+/** Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range. */
+export function xaCgLetstarPickScratch(cands: unknown, vname: unknown, isfix: unknown, rembnds: unknown, body: unknown, ctx: unknown, savedenv: unknown, remexprs: unknown, tailo2: unknown, mod: unknown): unknown {
+  const fp = xaPickFreeScratchPairDead(cands, ctx, savedenv, remexprs, null);
   const ff = head(fp);
   const fn8 = tail(fp);
   if ((ff === null)) {
@@ -3899,7 +4068,7 @@ export function xaCgLetstarPickScratch(cands: unknown, vname: unknown, isfix: un
 }
 
 /** Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts. */
-export function xaCgLetstarLoop(bnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, ctx: unknown, mod: unknown): unknown {
+export function xaCgLetstarLoop(bnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, savedenv: unknown, ctx: unknown, mod: unknown): unknown {
   if ((bnds === null)) {
     return cons(ctx, mod);
   } else {
@@ -3910,15 +4079,16 @@ export function xaCgLetstarLoop(bnds: unknown, tailo2: unknown, allowscr: unknow
     const isbox = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) === null)) === null));
     const ismut = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfcmut(ctx)) === null)) === null));
     if (((al_bool((fregs === null)) === null) && (isbox === null) && (ismut === null))) {
-      return xaCgLetstarReg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, ctx, mod);
+      return xaCgLetstarReg(vname, rhs, head(fregs), tail(fregs), tail(bnds), tailo2, allowscr, body, savedenv, ctx, mod);
     } else if ((al_truthy(tailo2) && (isbox === null) && (ismut === null))) {
-      return xaCgLetstarReclaim(vname, rhs, tail(bnds), allowscr, body, ctx, mod);
+      return xaCgLetstarReclaim(vname, rhs, tail(bnds), allowscr, body, savedenv, ctx, mod);
     } else {
       const iscapt = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfccapt(ctx)) === null)) === null));
       const isfix = xaFixFlag(isbox, ismut, rhs, ctx, mod);
-      const sreg = ((al_truthy(allowscr) && (isbox === null) && (ismut === null) && (iscapt === null)) ? xaCgLetstarPickScratch([8n, 9n, 11n], vname, isfix, tail(bnds), body, ctx, tailo2, mod) : null);
+      const remexprs = ((al_truthy(allowscr) && (isbox === null) && (ismut === null) && (iscapt === null)) ? cons(rhs, xaAppendFast(xaBndsRhss(tail(bnds), null), body)) : null);
+      const sreg = ((al_truthy(allowscr) && (isbox === null) && (ismut === null) && (iscapt === null)) ? xaCgLetstarPickScratch([8n, 9n, 11n], vname, isfix, tail(bnds), body, ctx, savedenv, remexprs, tailo2, mod) : null);
       if ((al_bool((sreg === null)) === null)) {
-        return xaCgLetstarScratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, ctx, mod);
+        return xaCgLetstarScratch(vname, rhs, isfix, sreg, tail(bnds), tailo2, allowscr, body, savedenv, ctx, mod);
       } else {
         const sp = xaCtxAllocSlot(ctx);
         const sl = head(sp);
@@ -3932,14 +4102,14 @@ export function xaCgLetstarLoop(bnds: unknown, tailo2: unknown, allowscr: unknow
         const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx2));
         const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
         const ctx3 = xaFnctxUpd(ctx2, _env, nenv, _fix, nfix);
-        return xaCgLetstarLoop(tail(bnds), tailo2, allowscr, body, ctx3, mod3);
+        return xaCgLetstarLoop(tail(bnds), tailo2, allowscr, body, savedenv, ctx3, mod3);
       }
     }
   }
 }
 
 /** Evaluate a `let*` binding into a caller-saved scratch register and install it immediately into the lexical environment. */
-export function xaCgLetstarScratch(vname: unknown, rhs: unknown, isfix: unknown, sreg: unknown, rembnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, ctx: unknown, mod: unknown): unknown {
+export function xaCgLetstarScratch(vname: unknown, rhs: unknown, isfix: unknown, sreg: unknown, rembnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, savedenv: unknown, ctx: unknown, mod: unknown): unknown {
   const saved = xaFnctxXfcslot(ctx);
   const ev = (al_truthy(xaAtomP(rhs)) ? cons(ctx, xaEmitAtomInto(rhs, sreg, ctx, mod)) : (() => {
   const rr = xaCgExpr(rhs, null, ctx, mod);
@@ -3951,11 +4121,11 @@ export function xaCgLetstarScratch(vname: unknown, rhs: unknown, isfix: unknown,
   const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx1));
   const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, tail(ev));
   const ctx2 = xaCtxWithFix(xaCtxWithEnv(ctx1, nenv), nfix);
-  return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, ctx2, tail(ev));
+  return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, savedenv, ctx2, tail(ev));
 }
 
 /** Evaluate a tail-position `-O2` `let*` binding and place it in a reclaimed dead register, scratch register, or stack slot. */
-export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknown, allowscr: unknown, body: unknown, ctx: unknown, mod: unknown): unknown {
+export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknown, allowscr: unknown, body: unknown, savedenv: unknown, ctx: unknown, mod: unknown): unknown {
   const isfix = xaFixFlag(null, null, rhs, ctx, mod);
   const saved = xaFnctxXfcslot(ctx);
   const ev = (al_truthy(xaAtomP(rhs)) ? cons(ctx, xaEmitAtomInto(rhs, 0n, ctx, mod)) : (() => {
@@ -3974,10 +4144,10 @@ export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknow
     const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx1));
     const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
     const ctx2 = xaFnctxUpd(ctx1, _env, nenv, _freeregs, tail(nfregs), _fix, nfix);
-    return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx2, mod2);
+    return xaCgLetstarLoop(rembnds, true, allowscr, body, savedenv, ctx2, mod2);
   } else {
     const iscapt = al_bool((al_bool((xaAvlGet(vname, xaFnctxXfccapt(ctx1)) === null)) === null));
-    const sreg = ((al_truthy(allowscr) && (iscapt === null)) ? xaCgLetstarPickScratch([8n, 9n, 11n], vname, isfix, rembnds, body, ctx1, true, mod1) : null);
+    const sreg = ((al_truthy(allowscr) && (iscapt === null)) ? xaCgLetstarPickScratch([8n, 9n, 11n], vname, isfix, rembnds, body, ctx1, savedenv, remexprs, true, mod1) : null);
     if ((al_bool((sreg === null)) === null)) {
       const mod2 = xaEmit(mod1, movRr(sreg, 0n));
       const loc = [0n, sreg, 0n];
@@ -3985,7 +4155,7 @@ export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknow
       const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx1));
       const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
       const ctx2 = xaCtxWithFix(xaCtxWithEnv(ctx1, nenv), nfix);
-      return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx2, mod2);
+      return xaCgLetstarLoop(rembnds, true, allowscr, body, savedenv, ctx2, mod2);
     } else {
       const sp = xaCtxAllocSlot(ctx1);
       const sl = head(sp);
@@ -3996,15 +4166,15 @@ export function xaCgLetstarReclaim(vname: unknown, rhs: unknown, rembnds: unknow
       const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx2));
       const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
       const ctx3 = xaFnctxUpd(ctx2, _env, nenv, _freeregs, null, _fix, nfix);
-      return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx3, mod2);
+      return xaCgLetstarLoop(rembnds, true, allowscr, body, savedenv, ctx3, mod2);
     }
   }
 }
 
 /** Evaluate a `let*` binding into a free callee-saved register, using the atomic fast path when possible. */
-export function xaCgLetstarReg(vname: unknown, rhs: unknown, reg: unknown, remregs: unknown, rembnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, ctx: unknown, mod: unknown): unknown {
+export function xaCgLetstarReg(vname: unknown, rhs: unknown, reg: unknown, remregs: unknown, rembnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, savedenv: unknown, ctx: unknown, mod: unknown): unknown {
   if (al_truthy(xaAtomP(rhs))) {
-    return xaCgLetstarRegAtom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, ctx, mod);
+    return xaCgLetstarRegAtom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, savedenv, ctx, mod);
   } else {
     const isfix = xaFixFlag(null, null, rhs, ctx, mod);
     const saved = xaFnctxXfcslot(ctx);
@@ -4016,12 +4186,12 @@ export function xaCgLetstarReg(vname: unknown, rhs: unknown, reg: unknown, remre
     const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx1));
     const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
     const ctx2 = xaFnctxUpd(ctx1, _env, nenv, _freeregs, remregs, _fix, nfix);
-    return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, ctx2, mod2);
+    return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2);
   }
 }
 
 /** Fast path loading an atomic `let*` RHS directly into a callee-saved register and recording its BCE/type facts. */
-export function xaCgLetstarRegAtom(vname: unknown, rhs: unknown, reg: unknown, remregs: unknown, rembnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, ctx: unknown, mod: unknown): unknown {
+export function xaCgLetstarRegAtom(vname: unknown, rhs: unknown, reg: unknown, remregs: unknown, rembnds: unknown, tailo2: unknown, allowscr: unknown, body: unknown, savedenv: unknown, ctx: unknown, mod: unknown): unknown {
   const isfix = xaFixFlag(null, null, rhs, ctx, mod);
   const mod2 = xaEmitAtomInto(rhs, reg, ctx, mod);
   const loc = [0n, reg, 0n];
@@ -4029,7 +4199,7 @@ export function xaCgLetstarRegAtom(vname: unknown, rhs: unknown, reg: unknown, r
   const nfix0 = cons(cons(vname, isfix), xaFnctxXfcfix(ctx));
   const nfix = xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2);
   const ctx2 = xaFnctxUpd(ctx, _env, nenv, _freeregs, remregs, _fix, nfix);
-  return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, ctx2, mod2);
+  return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2);
 }
 
 /** Compile `(let* ((v e) ...) body ...)` with sequential scoping, `-O2` register reclamation, and scope restoration on exit. */
@@ -4044,7 +4214,7 @@ export function xaCgLetstar(args: unknown, intail: unknown, ctx: unknown, mod: u
   const allowscr = (al_truthy(xaCmodO2P(mod)) ? (al_bool((xaFnctxXfcleaf(ctx) === null)) && al_bool((!(al_equal(intail, 2n))))) : null);
   const initregs = (al_truthy(tailo2) ? xaO2ReclaimTailRegs(savedenv, savedregs, xaAppendFast(xaBndsRhss(bnds, null), body)) : savedregs);
   const ctx0 = (al_truthy(tailo2) ? xaCtxWithFreeregs(ctx, initregs) : ctx);
-  const bd = xaCgLetstarLoop(bnds, tailo2, allowscr, body, ctx0, mod);
+  const bd = xaCgLetstarLoop(bnds, tailo2, allowscr, body, savedenv, ctx0, mod);
   const ctx1 = head(bd);
   const mod1 = tail(bd);
   const rb = xaCgSeq(body, intail, ctx1, mod1);
@@ -7183,6 +7353,12 @@ export function xaCgBuiltinChecked(hname: unknown, binfo: unknown, args: unknown
     } else {
       return xaCgFixed2("rt_b_bytes_skip_ws", args, intail, ctx, mod);
     }
+  } else if ((al_equal(argc, 3n) && al_equal(hname, "bytes-find-byte"))) {
+    if (((xaEnvHasXmmP(xaFnctxXfcenv(ctx)) === null) && al_equal(xaExprType(head(args), ctx, mod), "str") && al_truthy(xaExprFixnumP(nth(1n, args), ctx, mod)) && al_truthy(xaExprFixnumP(nth(2n, args), ctx, mod)))) {
+      return xaCgFixed3("rt_b_bytes_find_byte_raw", args, intail, ctx, mod);
+    } else {
+      return xaCgFixed3("rt_b_bytes_find_byte", args, intail, ctx, mod);
+    }
   } else if ((al_equal(argc, 1n) && al_equal(hname, "reverse"))) {
     if ((al_truthy(xaCmodO2P(mod)) && symbolp(head(args)) && al_truthy(xaUnshadowedBuiltinP("reverse", ctx, mod)) && al_truthy((() => {
   const pname = String(head(args));
@@ -7938,13 +8114,34 @@ export function xaCgFixed2(flbl: unknown, args: unknown, intail: unknown, ctx: u
   return cons(head(pr), xaFinishTail(intail, head(pr), m1));
 }
 
-/** Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), spilling the first two only when the third is non-atomic. */
-export function xaCgFixed3(flbl: unknown, args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
-  const a1 = head(args);
-  const a2 = nth(1n, args);
-  const a3 = nth(2n, args);
+/** Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global. */
+export function xaCgAtomPureLocalP(expr: unknown, ctx: unknown): unknown {
+  if (((expr === null) || numberp(expr) || stringp(expr))) {
+    return true;
+  } else if (symbolp(expr)) {
+    const sname = String(expr);
+    return (al_bool((al_bool((xaLexLookup(sname, xaFnctxXfcenv(ctx)) === null)) === null)) && (al_bool((xaAvlGet(sname, xaFnctxXfcmut(ctx)) === null)) && al_bool((xaAvlGet(sname, xaFnctxXfcboxed(ctx)) === null))));
+  } else if ((pairp(expr) && symbolp(head(expr)) && al_equal(String(head(expr)), "quote"))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/** Evaluate 3 arguments into `rdi` (7), `rsi` (6), `rdx` (2), avoiding stack spills when `a3` or both `(a1, a2)` are pure atoms. */
+export function xaCgLoad3Args(a1: unknown, a2: unknown, a3: unknown, ctx: unknown, mod: unknown): unknown {
   if (al_truthy(xaAtomInP(a3, ctx))) {
-    return xaCgFixed3Atom3(flbl, a1, a2, a3, intail, ctx, mod);
+    const pr = xaCgPairArgs(a1, a2, ctx, mod);
+    const m1 = xaEmitAtomInto(a3, 2n, head(pr), tail(pr));
+    return cons(head(pr), m1);
+  } else if ((al_truthy(xaAtomInP(a1, ctx)) && al_truthy(xaCgAtomPureLocalP(a1, ctx)) && al_truthy(xaAtomInP(a2, ctx)) && al_truthy(xaCgAtomPureLocalP(a2, ctx)))) {
+    const saved = xaFnctxXfcslot(ctx);
+    const r3 = xaCgExpr(a3, null, ctx, mod);
+    const ctx1 = xaCtxRestoreCar(saved, r3);
+    const m1 = xaEmit(tail(r3), movRr(2n, 0n));
+    const m2 = xaEmitAtomInto(a1, 7n, ctx1, m1);
+    const m3 = xaEmitAtomInto(a2, 6n, ctx1, m2);
+    return cons(ctx1, m3);
   } else {
     const saved = xaFnctxXfcslot(ctx);
     const sp = xaCtxAllocSlots(2n, ctx);
@@ -7959,16 +8156,42 @@ export function xaCgFixed3(flbl: unknown, args: unknown, intail: unknown, ctx: u
     const m2 = xaEmit(tail(r2), movMr(5n, xaSlotOff(s1), 0n));
     const r3 = xaCgExpr(a3, null, ctx3, m2);
     const ctx4 = xaCtxRestoreCar(saved, r3);
-    return cons(ctx4, xaEmit(xaEmit(tail(r3), movRr(2n, 0n)), movRm(7n, 5n, xaSlotOff(s0)), movRm(6n, 5n, xaSlotOff(s1)), call(flbl), xaFinishTail(intail, ctx4)));
+    return cons(ctx4, xaEmit(xaEmit(tail(r3), movRr(2n, 0n)), movRm(7n, 5n, xaSlotOff(s0)), movRm(6n, 5n, xaSlotOff(s1))));
   }
 }
 
-/** Fast path for 3-argument runtime calls when the third argument is atomic and can load directly into `rdx`. */
-export function xaCgFixed3Atom3(flbl: unknown, a1: unknown, a2: unknown, a3: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
-  const pr = xaCgPairArgs(a1, a2, ctx, mod);
-  const m1 = xaEmitAtomInto(a3, 2n, head(pr), tail(pr));
-  const m2 = xaEmit(m1, call(flbl));
-  return cons(head(pr), xaFinishTail(intail, head(pr), m2));
+/** Emit an `-O2` inline nursery fast path for FBIP `i64-vec-set` / `put`, falling back to cold `rt_fbip_i64_vec_set` when tenured/OOB/negative. */
+export function xaCgInlineFbipI64vecset(a1: unknown, a2: unknown, a3: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
+  const isi64v = al_equal(xaExprType(a1, ctx, mod), "i64-vec");
+  const ifix = xaExprFixnumP(a2, ctx, mod);
+  const vfix = xaExprFixnumP(a3, ctx, mod);
+  const inb = xaBceInboundsP(a1, a2, ctx, mod);
+  const pr = xaCgLoad3Args(a1, a2, a3, ctx, mod);
+  const ctx1 = head(pr);
+  const lp1 = xaCmodLabel(".Ls", tail(pr));
+  const lslow = head(lp1);
+  const lp2 = xaCmodLabel(".Ld", tail(lp1));
+  const ldone = head(lp2);
+  const m1 = xaCgI64vecTag5Chk(isi64v, 7n, lslow, tail(lp2));
+  const m2 = (al_truthy(ifix) ? m1 : xaEmit(m1, testRi(6n, 7n), jcc("ne", lslow)));
+  const m3 = (al_truthy(vfix) ? m2 : xaEmit(m2, testRi(2n, 7n), jcc("ne", lslow)));
+  const m4 = xaEmit(m3, movRgs(10n, 320n), cmpRi(10n, 2n), jcc("e", lslow), movRgs(10n, 16n), movRgs(11n, 65488n), cmpRr(10n, 11n), cmovcc("b", 10n, 11n), leaRm(11n, 7n, -5n), cmpRr(11n, 10n), jcc("b", lslow), movRgs(10n, 24n), cmpRr(11n, 10n), jcc("ae", lslow));
+  const m5 = (al_truthy(inb) ? m4 : xaEmit(m4, movRm(1n, 7n, 3n), shlRi(1n, 3n), cmpRr(6n, 1n), jcc("ae", lslow)));
+  return cons(ctx1, xaEmit(m5, leaRm(1n, 7n, 11n), addRr(1n, 6n), movRr(0n, 2n), sarRi(0n, 3n), movMr(1n, 0n, 0n), movRr(0n, 7n), label(ldone), xaCmodEmitCold([0n, lslow]), xaCmodEmitCold([9n, "rt_fbip_i64_vec_set"]), xaCmodEmitCold([7n, ldone]), xaFinishTail(intail, ctx1)));
+}
+
+/** Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills. */
+export function xaCgFixed3(flbl: unknown, args: unknown, intail: unknown, ctx: unknown, mod: unknown): unknown {
+  const a1 = head(args);
+  const a2 = nth(1n, args);
+  const a3 = nth(2n, args);
+  if ((al_truthy(xaCmodO2P(mod)) && al_equal(flbl, "rt_fbip_i64_vec_set") && (xaFnctxXfcleaf(ctx) === null))) {
+    return xaCgInlineFbipI64vecset(a1, a2, a3, intail, ctx, mod);
+  } else {
+    const pr = xaCgLoad3Args(a1, a2, a3, ctx, mod);
+    const m1 = xaEmit(tail(pr), call(flbl));
+    return cons(head(pr), xaFinishTail(intail, head(pr), m1));
+  }
 }
 
 /** Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic. */
