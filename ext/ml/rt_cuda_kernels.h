@@ -1,0 +1,771 @@
+#ifndef ALIEN_ML_RT_CUDA_KERNELS_H
+#define ALIEN_ML_RT_CUDA_KERNELS_H
+
+static inline size_t rt_cuda_align_alloc(size_t nbytes) {
+    if (nbytes < 256u) return 256u;
+    if (nbytes <= (1u << 20)) {
+        size_t p = 256u;
+        while (p < nbytes) p <<= 1;
+        return p;
+    }
+    if (nbytes > SIZE_MAX - 255u) return nbytes;
+    return (nbytes + 255u) & ~(size_t)255u;
+}
+
+static bool rt_cuda_load_sym(void *h, const char *name, void *dst,
+                             char *errbuf, size_t errsz) {
+    void *sym = dlsym(h, name);
+    if (!sym) {
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "dlsym(%s) failed: %s",
+                     name, dlerror() ? dlerror() : "unknown");
+        }
+        return false;
+    }
+    memcpy(dst, &sym, sizeof(sym));
+    return true;
+}
+
+static bool rt_cuda_init(RtState *st, bool require_cuda, char *errbuf, size_t errsz) {
+    const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
+    const char *mock_lib = getenv("ALIEN_ML_CUDA_LIB");
+    const char *lib_path = "libcuda.so.1";
+
+    if (allow_mock && strcmp(allow_mock, "1") == 0 && mock_lib && mock_lib[0] != '\0') {
+        fprintf(stderr, "[alien-ml-rt] WARNING: loading test mock CUDA lib: %s\n", mock_lib);
+        lib_path = mock_lib;
+    }
+
+    void *h = dlopen(lib_path, RTLD_NOW);
+    if (!h) {
+        st->is_cuda = false;
+        if (!require_cuda) return true;
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "dlopen(%s) failed: %s",
+                     lib_path, dlerror() ? dlerror() : "unknown");
+        }
+        return false;
+    }
+
+    CudaApi cu;
+    memset(&cu, 0, sizeof(cu));
+    cu.dl_handle = h;
+
+    bool ok = true;
+    ok = ok && rt_cuda_load_sym(h, "cuInit", &cu.cuInit, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuDeviceGet", &cu.cuDeviceGet, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuDevicePrimaryCtxRetain", &cu.cuDevicePrimaryCtxRetain, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuCtxSetCurrent", &cu.cuCtxSetCurrent, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuDevicePrimaryCtxRelease", &cu.cuDevicePrimaryCtxRelease, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuMemAlloc_v2", &cu.cuMemAlloc_v2, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuMemFree_v2", &cu.cuMemFree_v2, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuMemcpyHtoD_v2", &cu.cuMemcpyHtoD_v2, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuMemcpyDtoH_v2", &cu.cuMemcpyDtoH_v2, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuModuleLoadDataEx", &cu.cuModuleLoadDataEx, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuModuleGetFunction", &cu.cuModuleGetFunction, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuModuleUnload", &cu.cuModuleUnload, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuLaunchKernel", &cu.cuLaunchKernel, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuStreamCreate", &cu.cuStreamCreate, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuStreamSynchronize", &cu.cuStreamSynchronize, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuStreamDestroy_v2", &cu.cuStreamDestroy_v2, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuEventCreate", &cu.cuEventCreate, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuEventRecord", &cu.cuEventRecord, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuEventSynchronize", &cu.cuEventSynchronize, errbuf, errsz);
+    ok = ok && rt_cuda_load_sym(h, "cuEventDestroy_v2", &cu.cuEventDestroy_v2, errbuf, errsz);
+
+    if (!ok) {
+        dlclose(h);
+        st->is_cuda = false;
+        return !require_cuda;
+    }
+
+    CUresult r = cu.cuInit(0);
+    if (r != CUDA_SUCCESS) {
+        dlclose(h);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuInit failed: %d", r);
+        st->is_cuda = false;
+        return !require_cuda;
+    }
+
+    r = cu.cuDeviceGet(&cu.dev, 0);
+    if (r != CUDA_SUCCESS) {
+        dlclose(h);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuDeviceGet(0) failed: %d", r);
+        st->is_cuda = false;
+        return !require_cuda;
+    }
+
+    r = cu.cuDevicePrimaryCtxRetain(&cu.ctx, cu.dev);
+    if (r != CUDA_SUCCESS) {
+        dlclose(h);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuDevicePrimaryCtxRetain failed: %d", r);
+        st->is_cuda = false;
+        return !require_cuda;
+    }
+
+    r = cu.cuCtxSetCurrent(cu.ctx);
+    if (r != CUDA_SUCCESS) {
+        cu.cuDevicePrimaryCtxRelease(cu.dev);
+        dlclose(h);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuCtxSetCurrent failed: %d", r);
+        st->is_cuda = false;
+        return !require_cuda;
+    }
+
+    r = cu.cuStreamCreate(&cu.stream, 0);
+    if (r != CUDA_SUCCESS) {
+        cu.cuDevicePrimaryCtxRelease(cu.dev);
+        dlclose(h);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamCreate failed: %d", r);
+        st->is_cuda = false;
+        return !require_cuda;
+    }
+
+    cu.loaded = true;
+    st->cu = cu;
+    st->is_cuda = true;
+    return true;
+}
+
+static void rt_cuda_shutdown(RtState *st) {
+    if (!st->cu.loaded && !st->cu.dl_handle) return;
+
+    if (st->cu.loaded) {
+        for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+            if (st->kernels[i].in_use && st->kernels[i].is_ptx && st->kernels[i].cu_mod) {
+                st->cu.cuModuleUnload(st->kernels[i].cu_mod);
+                st->kernels[i].cu_mod = NULL;
+                st->kernels[i].cu_fn = NULL;
+                st->kernels[i].in_use = false;
+            }
+        }
+        for (int i = 0; i < st->cu_pool_len; ++i) {
+            if (st->cu_pool[i].dev_ptr) {
+                st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
+            }
+        }
+        st->cu_pool_len = 0;
+        st->cu_pool_bytes = 0;
+
+        if (st->cu.stream) {
+            st->cu.cuStreamDestroy_v2(st->cu.stream);
+            st->cu.stream = NULL;
+        }
+        if (st->cu.ctx) {
+            st->cu.cuDevicePrimaryCtxRelease(st->cu.dev);
+            st->cu.ctx = NULL;
+        }
+    }
+
+    if (st->cu.dl_handle) {
+        dlclose(st->cu.dl_handle);
+        st->cu.dl_handle = NULL;
+    }
+    st->cu.loaded = false;
+    st->is_cuda = false;
+}
+
+static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, size_t *out_alloc) {
+    size_t alloc = rt_cuda_align_alloc(nbytes);
+    for (int i = 0; i < st->cu_pool_len; ++i) {
+        if (st->cu_pool[i].alloc_bytes == alloc) {
+            CUdeviceptr p = st->cu_pool[i].dev_ptr;
+            st->cu_pool[i] = st->cu_pool[st->cu_pool_len - 1];
+            st->cu_pool_len--;
+            st->cu_pool_bytes -= alloc;
+            st->cuda_reuses++;
+            *out_ptr = p;
+            *out_alloc = alloc;
+            return true;
+        }
+    }
+    CUdeviceptr p = 0;
+    if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) {
+        if (st->cu_pool_len > 0) {
+            for (int i = 0; i < st->cu_pool_len; ++i) {
+                if (st->cu_pool[i].dev_ptr) {
+                    st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
+                }
+            }
+            st->cu_pool_len = 0;
+            st->cu_pool_bytes = 0;
+            if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) return false;
+        } else {
+            return false;
+        }
+    }
+    st->cuda_allocs++;
+    *out_ptr = p;
+    *out_alloc = alloc;
+    return true;
+}
+
+static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
+    if (ptr == 0) return;
+    if (st->cu_pool_len < RT_MAX_POOL) {
+        st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
+        st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
+        st->cu_pool_len++;
+        st->cu_pool_bytes += alloc_bytes;
+    } else {
+        st->cu.cuMemFree_v2(ptr);
+    }
+}
+
+static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
+    char path[PATH_MAX];
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    int n;
+
+    if (xdg && xdg[0] == '/') {
+        if (mkdir(xdg, 0700) != 0 && errno != EEXIST) {
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "mkdir(%s) failed: %s", xdg, strerror(errno));
+            }
+            return false;
+        }
+        n = snprintf(path, sizeof(path), "%s/alien-ml", xdg);
+    } else {
+        n = snprintf(path, sizeof(path), "/tmp/alien-ml-cache-%lu", (unsigned long)getuid());
+    }
+
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cache dir path too long");
+        return false;
+    }
+
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "mkdir(%.128s) failed: %.64s", path, strerror(errno));
+        }
+        return false;
+    }
+
+    struct stat sb;
+    if (lstat(path, &sb) != 0) {
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "lstat(%.128s) failed: %.64s", path, strerror(errno));
+        }
+        return false;
+    }
+
+    if (!S_ISDIR(sb.st_mode) || sb.st_uid != getuid() || (sb.st_mode & 077) != 0) {
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "unsafe cache dir %.128s (mode=%o uid=%lu)",
+                     path, (unsigned)(sb.st_mode & 0777), (unsigned long)sb.st_uid);
+        }
+        return false;
+    }
+
+    memcpy(st->cache_dir, path, (size_t)n + 1);
+    return true;
+}
+
+static bool rt_sha256_file(const char *path, char out_hex[65]) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    RtSha256 ctx;
+    rt_sha256_init(&ctx);
+    uint8_t buf[8192];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) break;
+        rt_sha256_update(&ctx, buf, (size_t)r);
+    }
+    close(fd);
+    rt_sha256_hex(&ctx, out_hex);
+    return true;
+}
+
+static bool rt_verify_cached_so(const char *so_path, const char *sha_path) {
+    int fd = open(sha_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    char expected[66];
+    ssize_t r = read(fd, expected, 65);
+    close(fd);
+    if (r < 64) return false;
+    expected[64] = '\0';
+
+    char actual[65];
+    if (!rt_sha256_file(so_path, actual)) return false;
+    return memcmp(expected, actual, 64) == 0;
+}
+
+static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
+                          uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
+                          int naliases, const RtAlias *aliases,
+                          const uint8_t *code, size_t code_len,
+                          char *errcode, char *errbuf, size_t errsz) {
+    if (!name || !name[0] || bx == 0 || by == 0 || bz == 0 ||
+        naliases < 0 || naliases > RT_MAX_ALIASES) {
+        if (errcode) strcpy(errcode, "ERR_INVALID");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid kernel_load args");
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+        if (!st->kernels[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        if (errcode) strcpy(errcode, "ERR_LIMIT");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "kernel table full");
+        return -1;
+    }
+
+    RtKernel *k = &st->kernels[slot];
+    memset(k, 0, sizeof(*k));
+
+    if (is_ptx) {
+        if (!st->is_cuda || !st->cu.loaded) {
+            if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "PTX kernel requires CUDA");
+            return -1;
+        }
+        char *ptx_cstr = (char *)malloc(code_len + 1);
+        if (!ptx_cstr) {
+            if (errcode) strcpy(errcode, "ERR_OOM");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "OOM copying PTX");
+            return -1;
+        }
+        if (code_len > 0) memcpy(ptx_cstr, code, code_len);
+        ptx_cstr[code_len] = '\0';
+
+        CUmodule mod = NULL;
+        CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx_cstr, 0, NULL, NULL);
+        free(ptx_cstr);
+        if (r != CUDA_SUCCESS) {
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx failed: %d", r);
+            return -1;
+        }
+
+        CUfunction fn = NULL;
+        r = st->cu.cuModuleGetFunction(&fn, mod, name);
+        if (r != CUDA_SUCCESS) {
+            st->cu.cuModuleUnload(mod);
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", name, r);
+            return -1;
+        }
+
+        k->cu_mod = mod;
+        k->cu_fn = fn;
+    } else {
+        if (code_len > 0 &&
+            (memmem(code, code_len, "#include", 8) != NULL ||
+             memmem(code, code_len, "__asm__", 7) != NULL ||
+             memmem(code, code_len, "asm(", 4) != NULL)) {
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "forbidden token in C11 kernel source");
+            return -1;
+        }
+
+        static const char KEY_PREFIX[] = "c11-v1|-O3 -ffp-contract=off -fno-fast-math|";
+        RtSha256 ctx;
+        rt_sha256_init(&ctx);
+        rt_sha256_update(&ctx, KEY_PREFIX, sizeof(KEY_PREFIX) - 1);
+        if (code_len > 0) rt_sha256_update(&ctx, code, code_len);
+        char hex[65];
+        rt_sha256_hex(&ctx, hex);
+
+        char final_so[PATH_MAX];
+        char final_sha[PATH_MAX];
+        char lock_path[PATH_MAX];
+        int n1 = snprintf(final_so, sizeof(final_so), "%s/k_%s.so", st->cache_dir, hex);
+        int n2 = snprintf(final_sha, sizeof(final_sha), "%s/k_%s.sha", st->cache_dir, hex);
+        int n3 = snprintf(lock_path, sizeof(lock_path), "%s/.compile.lock", st->cache_dir);
+        if (n1 < 0 || (size_t)n1 >= sizeof(final_so) ||
+            n2 < 0 || (size_t)n2 >= sizeof(final_sha) ||
+            n3 < 0 || (size_t)n3 >= sizeof(lock_path)) {
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cache path too long");
+            return -1;
+        }
+
+        int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (lock_fd < 0 || flock(lock_fd, LOCK_EX) != 0) {
+            if (lock_fd >= 0) close(lock_fd);
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to lock kernel cache");
+            return -1;
+        }
+
+        if (!rt_verify_cached_so(final_so, final_sha)) {
+            int seq = ++st->next_kernel_id;
+            pid_t pid = getpid();
+            char tmp_c[PATH_MAX + 64], tmp_so[PATH_MAX + 64], tmp_sha[PATH_MAX + 64];
+            snprintf(tmp_c, sizeof(tmp_c), "%s/.tmp_%ld_%d.c", st->cache_dir, (long)pid, seq);
+            snprintf(tmp_so, sizeof(tmp_so), "%s/.tmp_%ld_%d.so", st->cache_dir, (long)pid, seq);
+            snprintf(tmp_sha, sizeof(tmp_sha), "%s/.tmp_%ld_%d.sha", st->cache_dir, (long)pid, seq);
+
+            int fd = open(tmp_c, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "open(%.128s) failed: %.64s", tmp_c, strerror(errno));
+                return -1;
+            }
+            bool w_ok = rt_write_file_all(fd, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1) &&
+                        (code_len == 0 || rt_write_file_all(fd, code, code_len));
+            close(fd);
+            if (!w_ok) {
+                unlink(tmp_c);
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "write temp kernel C failed");
+                return -1;
+            }
+
+            pid_t child = fork();
+            if (child < 0) {
+                unlink(tmp_c);
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "fork failed: %s", strerror(errno));
+                return -1;
+            }
+            if (child == 0) {
+                char *const argv_gcc[] = {
+                    "gcc", "-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math",
+                    "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm", NULL
+                };
+                execvp("gcc", argv_gcc);
+                char *const argv_cc[] = {
+                    "cc", "-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math",
+                    "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm", NULL
+                };
+                execvp("cc", argv_cc);
+                _exit(127);
+            }
+
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0) {
+                if (errno != EINTR) break;
+            }
+            unlink(tmp_c);
+
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                unlink(tmp_so);
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) {
+                    snprintf(errbuf, errsz, "C11 kernel compile failed (status=%d)", status);
+                }
+                return -1;
+            }
+
+            char so_hex[65];
+            if (!rt_sha256_file(tmp_so, so_hex)) {
+                unlink(tmp_so);
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "sha256 of compiled .so failed");
+                return -1;
+            }
+
+            int sfd = open(tmp_sha, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (sfd < 0) {
+                unlink(tmp_so);
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "open(%.128s) failed", tmp_sha);
+                return -1;
+            }
+            bool sw_ok = rt_write_file_all(sfd, so_hex, 64) && rt_write_file_all(sfd, "\n", 1);
+            close(sfd);
+            if (!sw_ok || rename(tmp_so, final_so) != 0 || rename(tmp_sha, final_sha) != 0) {
+                unlink(tmp_so);
+                unlink(tmp_sha);
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to commit compiled kernel to cache");
+                return -1;
+            }
+        }
+
+        void *h = dlopen(final_so, RTLD_NOW | RTLD_LOCAL);
+        close(lock_fd);
+        if (!h) {
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) {
+                const char *dlerr = dlerror();
+                snprintf(errbuf, errsz, "dlopen(%.110s) failed: %.110s",
+                         final_so, dlerr ? dlerr : "unknown");
+            }
+            return -1;
+        }
+        AlienKernelFn fn = NULL;
+        void *sym = dlsym(h, "alien_kernel_block");
+        if (!sym) {
+            dlclose(h);
+            if (errcode) strcpy(errcode, "ERR_COMPILE");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dlsym(alien_kernel_block) failed");
+            return -1;
+        }
+        memcpy(&fn, &sym, sizeof(fn));
+        k->dl_handle = h;
+        k->cpu_fn = fn;
+    }
+
+    k->in_use = true;
+    k->id = slot;
+    k->is_ptx = is_ptx;
+    snprintf(k->name, sizeof(k->name), "%s", name);
+    k->bx = bx;
+    k->by = by;
+    k->bz = bz;
+    k->smem_bytes = smem_bytes;
+    k->naliases = naliases;
+    if (naliases > 0 && aliases) {
+        memcpy(k->aliases, aliases, (size_t)naliases * sizeof(RtAlias));
+    }
+    return slot;
+}
+
+typedef struct {
+    AlienKernelFn fn;
+    uint32_t gx, gy, gz;
+    uint64_t start_block;
+    uint64_t end_block;
+    const AlienArg *args;
+    int32_t nargs;
+    _Atomic uint32_t *err_flag;
+} RtCpuLaunchTask;
+
+static void *rt_cpu_launch_worker(void *arg) {
+    RtCpuLaunchTask *t = (RtCpuLaunchTask *)arg;
+    uint64_t gxy = (uint64_t)t->gx * (uint64_t)t->gy;
+    for (uint64_t idx = t->start_block; idx < t->end_block; ++idx) {
+        uint32_t bz_i = (uint32_t)(idx / gxy);
+        uint64_t rem = idx % gxy;
+        uint32_t by_i = (uint32_t)(rem / (uint64_t)t->gx);
+        uint32_t bx_i = (uint32_t)(rem % (uint64_t)t->gx);
+        t->fn(bx_i, by_i, bz_i, t->gx, t->gy, t->gz, t->args, t->nargs, t->err_flag);
+    }
+    return NULL;
+}
+
+static bool rt_kernel_launch(RtState *st, int kid,
+                             uint32_t gx, uint32_t gy, uint32_t gz,
+                             uint32_t bx, uint32_t by, uint32_t bz,
+                             bool checked, int nargs,
+                             const AlienArg *args, const int *arg_slots,
+                             uint32_t *out_err_flag,
+                             char *errcode, char *errbuf, size_t errsz) {
+    if (out_err_flag) *out_err_flag = 0;
+
+    if (kid <= 0 || kid >= RT_MAX_KERNELS || !st->kernels[kid].in_use) {
+        if (errcode) strcpy(errcode, "ERR_INVALID");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid kernel id %d", kid);
+        return false;
+    }
+
+    RtKernel *k = &st->kernels[kid];
+    if (gx == 0 || gy == 0 || gz == 0 || bx != k->bx || by != k->by || bz != k->bz) {
+        if (errcode) strcpy(errcode, "ERR_INVALID");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid grid/block dimensions");
+        return false;
+    }
+
+    if (nargs < 0 || (nargs > 0 && !args)) {
+        if (errcode) strcpy(errcode, "ERR_INVALID");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid nargs");
+        return false;
+    }
+
+    /* Enforce backend match between kernel (c11 vs ptx) and slice args */
+    if (arg_slots) {
+        for (int i = 0; i < nargs; ++i) {
+            if (args[i].kind == 1 || args[i].kind == 2) {
+                if (arg_slots[i] <= 0 || arg_slots[i] >= RT_MAX_SLOTS || !st->slots[arg_slots[i]].in_use) {
+                    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+                    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid slice slot for arg %d", i);
+                    return false;
+                }
+                if (st->slots[arg_slots[i]].is_cuda != k->is_ptx) {
+                    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+                    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "backend mismatch between kernel and arg %d", i);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /* Strict non-overlap alias check */
+    if (arg_slots) {
+        for (int i = 0; i < nargs; ++i) {
+            if (arg_slots[i] <= 0) continue;
+            for (int j = i + 1; j < nargs; ++j) {
+                if (arg_slots[j] <= 0 || arg_slots[i] != arg_slots[j]) continue;
+                if (args[i].kind != 2 && args[j].kind != 2) continue;
+                bool allowed = false;
+                for (int a = 0; a < k->naliases; ++a) {
+                    if ((k->aliases[a].ro_idx == i && k->aliases[a].mut_idx == j &&
+                         args[i].kind == 1 && args[j].kind == 2) ||
+                        (k->aliases[a].ro_idx == j && k->aliases[a].mut_idx == i &&
+                         args[j].kind == 1 && args[i].kind == 2)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                if (!allowed) {
+                    if (errcode) strcpy(errcode, "ERR_ALIAS_VIOLATION");
+                    if (errbuf && errsz > 0) {
+                        snprintf(errbuf, errsz, "aliasing violation between args %d and %d (slot %d)",
+                                 i, j, arg_slots[i]);
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (k->is_ptx) {
+        if (!st->is_cuda || !st->cu.loaded) {
+            if (errcode) strcpy(errcode, "ERR_NO_CUDA");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
+            return false;
+        }
+
+        size_t max_params = (size_t)nargs * 2u + 2u;
+        void **params = (void **)calloc(max_params, sizeof(void *));
+        CUdeviceptr *dev_ptrs = (CUdeviceptr *)calloc((size_t)nargs + 1u, sizeof(CUdeviceptr));
+        int64_t *lens = (int64_t *)calloc((size_t)nargs + 1u, sizeof(int64_t));
+        if (!params || !dev_ptrs || !lens) {
+            free(params); free(dev_ptrs); free(lens);
+            if (errcode) strcpy(errcode, "ERR_OOM");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "OOM packing kernel params");
+            return false;
+        }
+
+        size_t p_idx = 0;
+        for (int i = 0; i < nargs; ++i) {
+            if (args[i].kind == 1 || args[i].kind == 2) {
+                dev_ptrs[i] = (arg_slots && arg_slots[i] > 0)
+                                  ? st->slots[arg_slots[i]].dev_ptr
+                                  : (CUdeviceptr)(uintptr_t)args[i].ptr;
+                lens[i] = args[i].len;
+                params[p_idx++] = &dev_ptrs[i];
+                params[p_idx++] = &lens[i];
+            } else {
+                params[p_idx++] = (void *)&args[i].val;
+            }
+        }
+
+        CUdeviceptr err_dev = 0;
+        size_t err_alloc = 0;
+        if (checked) {
+            uint32_t zero = 0;
+            if (!rt_cuda_alloc_dev(st, sizeof(uint32_t), &err_dev, &err_alloc) ||
+                st->cu.cuMemcpyHtoD_v2(err_dev, &zero, sizeof(uint32_t)) != CUDA_SUCCESS) {
+                if (err_dev) rt_cuda_free_dev(st, err_dev, err_alloc);
+                free(params); free(dev_ptrs); free(lens);
+                if (errcode) strcpy(errcode, "ERR_CUDA");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to alloc/zero CUDA err_flag");
+                return false;
+            }
+            params[p_idx++] = &err_dev;
+        }
+
+        CUresult r = st->cu.cuLaunchKernel(k->cu_fn, gx, gy, gz, bx, by, bz,
+                                           k->smem_bytes, st->cu.stream, params, NULL);
+        if (r == CUDA_SUCCESS) {
+            r = st->cu.cuStreamSynchronize(st->cu.stream);
+        }
+
+        uint32_t err_val = 0;
+        if (checked) {
+            if (r == CUDA_SUCCESS) {
+                r = st->cu.cuMemcpyDtoH_v2(&err_val, err_dev, sizeof(uint32_t));
+            }
+            rt_cuda_free_dev(st, err_dev, err_alloc);
+        }
+
+        free(params);
+        free(dev_ptrs);
+        free(lens);
+
+        if (r != CUDA_SUCCESS) {
+            if (errcode) strcpy(errcode, "ERR_CUDA");
+            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA launch/sync failed: %d", r);
+            return false;
+        }
+        if (out_err_flag) *out_err_flag = err_val;
+        return true;
+    }
+
+    _Atomic uint32_t err_flag = 0;
+    uint64_t gxy = 0, total = 0;
+    if (__builtin_mul_overflow((uint64_t)gx, (uint64_t)gy, &gxy) ||
+        __builtin_mul_overflow(gxy, (uint64_t)gz, &total) ||
+        total == 0 || total > (1ULL << 28)) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "grid block count overflow or exceeds limit");
+        return false;
+    }
+
+    if (total == 1) {
+        k->cpu_fn(0, 0, 0, gx, gy, gz, args, (int32_t)nargs, &err_flag);
+    } else {
+        int nthreads = total < 4 ? (int)total : 4;
+        pthread_t threads[4];
+        bool created[4] = {false, false, false, false};
+        RtCpuLaunchTask tasks[4];
+        uint64_t base = total / (uint64_t)nthreads;
+        uint64_t rem = total % (uint64_t)nthreads;
+        uint64_t cur = 0;
+
+        for (int t = 0; t < nthreads; ++t) {
+            uint64_t count = base + ((uint64_t)t < rem ? 1u : 0u);
+            tasks[t].fn = k->cpu_fn;
+            tasks[t].gx = gx;
+            tasks[t].gy = gy;
+            tasks[t].gz = gz;
+            tasks[t].start_block = cur;
+            tasks[t].end_block = cur + count;
+            tasks[t].args = args;
+            tasks[t].nargs = (int32_t)nargs;
+            tasks[t].err_flag = &err_flag;
+            cur += count;
+        }
+
+        for (int t = 1; t < nthreads; ++t) {
+            if (pthread_create(&threads[t], NULL, rt_cpu_launch_worker, &tasks[t]) == 0) {
+                created[t] = true;
+            } else {
+                rt_cpu_launch_worker(&tasks[t]);
+            }
+        }
+        rt_cpu_launch_worker(&tasks[0]);
+        for (int t = 1; t < nthreads; ++t) {
+            if (created[t]) {
+                pthread_join(threads[t], NULL);
+            }
+        }
+    }
+
+    if (out_err_flag) *out_err_flag = atomic_load(&err_flag);
+    return true;
+}
+
+static void rt_kernels_cleanup(RtState *st) {
+    for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+        if (st->kernels[i].in_use && !st->kernels[i].is_ptx && st->kernels[i].dl_handle) {
+            dlclose(st->kernels[i].dl_handle);
+            st->kernels[i].dl_handle = NULL;
+            st->kernels[i].cpu_fn = NULL;
+            st->kernels[i].in_use = false;
+        }
+    }
+}
+
+#endif /* ALIEN_ML_RT_CUDA_KERNELS_H */
