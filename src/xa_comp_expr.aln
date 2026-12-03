@@ -1,8 +1,13 @@
 ;;; xa_comp_expr.aln -- Expression codegen: values/mv-let, O(1) case jump-tables, inline fx*/vec/map/pid, --pure checks, TCO & reg-let
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
+;; Expression-codegen type aliases (Wave 1+2 parameterized containers).
+(type xa-comp-expr-reg-list (list i64))
+(type xa-comp-expr-str-list (list str))
+(type (xa-comp-expr-pair-list a b) (list (pair a b)))
+
 ;; Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers.
-(def xa-slot-off (slot) (let ((s8 (* slot 8))) (- -40 s8)))
+(def xa-slot-off ((slot i64)) -> i64 (let ((s8 (* slot 8))) (- -40 s8)))
 
 ;; Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
 (def xa-ctx-alloc-slot (ctx)
@@ -1168,7 +1173,7 @@
             (t (xa-bce-apply-eq e1 e2 fix ctx mod))))))))
 
 ;; Push a list of sub-conditions with a shared truth polarity onto the flow-narrowing worklist.
-(def xa-bce-push-list (xs wt wl)
+(def (xa-bce-push-list a b) ((xs (list a)) (wt b) (wl (xa-comp-expr-pair-list a b))) -> (xa-comp-expr-pair-list a b)
   (if (null xs)
     wl
     (xa-bce-push-list (cdr xs) wt (cons (cons (car xs) wt) wl))))
@@ -2186,7 +2191,7 @@
   (if (or isbox ismut) 0 (xa-expr-type rhs ctx mod)))
 
 ;; Map callee-saved register ids (`rbx`=3, `r14`=14, `r15`=15) to their 3-bit liveness bitmask positions.
-(def xa-o2-reg-bit (r)
+(def xa-o2-reg-bit ((r i64)) -> i64
   (cond
     ((equal r 3) 1)
     ((equal r 14) 2)
@@ -2194,7 +2199,7 @@
     (t 0)))
 
 ;; Membership test for an integer register id in a list.
-(def xa-int-in-list-p (x xs)
+(def xa-int-in-list-p ((x i64) (xs xa-comp-expr-reg-list)) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) x) t)
@@ -2220,7 +2225,7 @@
              (xa-o2-live-reg-mask (cdr env) remexprs nseen mask))))))))
 
 ;; Append callee-saved registers not present in the live bitmask to the available free-register pool.
-(def xa-o2-add-dead-regs (cands mask freeregs acc)
+(def xa-o2-add-dead-regs ((cands xa-comp-expr-reg-list) (mask i64) (freeregs xa-comp-expr-reg-list) (acc xa-comp-expr-reg-list)) -> xa-comp-expr-reg-list
   (if (null cands)
     (xa-append-fast freeregs (reverse acc))
     (let* ((r (car cands))
@@ -2543,7 +2548,7 @@
       (t (list 3 14 15 11 9 8)))))
 
 ;; Push expressions with a shared context onto the basic call-free analysis worklist.
-(def xa-o2-cf-push-list (es ctx wl)
+(def (xa-o2-cf-push-list a b) ((es (list a)) (ctx b) (wl (xa-comp-expr-pair-list a b))) -> (xa-comp-expr-pair-list a b)
   (if (null es)
     wl
     (xa-o2-cf-push-list (cdr es) ctx (cons (cons (car es) ctx) wl))))
@@ -3630,7 +3635,7 @@
       (xa-cg-eval-args-rev-slots (cdr args) (- topslot 1) ctx1 m1))))
 
 ;; Map 0-based call argument index (0..5) to the System V x86-64 register id (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
-(def xa-arg-reg (idx)
+(def xa-arg-reg ((idx i64)) -> i64
   (cond
     ((equal idx 0) 7)
     ((equal idx 1) 6)
