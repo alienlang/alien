@@ -43,6 +43,24 @@
   (def- st-dir-p (st) -> bool
     (and (not (null st)) (fx= (st-fmt st) 16384)))
 
+  ;; Rejects embedded NUL before passing a path to the kernel.
+  (def- has-nul-p ((p str)) -> bool
+    (fx>= (bytes-find-byte p 0 0) 0))
+
+  ;; Gathers nonempty segments by jumping between slashes without changing dot components.
+  (def- split-segments-loop ((p str) (pos i64) (n i64) (rev PathList)) -> PathList
+    (if (fx>= pos n)
+      (reverse rev)
+      (let ((slash (bytes-find-byte p pos 47)))
+        (cond
+          ((fx< slash 0) (reverse (cons (sub p pos n) rev)))
+          ((fx= slash pos) (split-segments-loop p (fx+ slash 1) n rev))
+          (t (split-segments-loop p (fx+ slash 1) n (cons (sub p pos slash) rev)))))))
+
+  ;; Splits the kernel path into components, leaving trailing-slash checks to the caller.
+  (def- split-segments ((p str)) -> PathList
+    (split-segments-loop p 0 (len p) nil))
+
   ;; Tests whether a path string is absolute (starts with '/').
   (def- abs-path-p ((p str)) -> bool
     (and (fx> (len p) 0) (fx= (char-code-at p 0) 47)))
@@ -118,7 +136,7 @@
              (let ((tgt (sys-readlink full)))
                (cond
                  ((null tgt) (cons 'err (cat "cannot readlink: " full)))
-                 ((or (fx= (len tgt) 0) (path/has-nul-p tgt)) (cons 'err (cat "invalid symlink target: " full)))
+                 ((or (fx= (len tgt) 0) (has-nul-p tgt)) (cons 'err (cat "invalid symlink target: " full)))
                  (t (cons 'link tgt)))))
             ((fx= fmt 16384) 'dir)
             ((fx= fmt 32768) 'file)
@@ -186,7 +204,7 @@
                            (next-want (if (null rem) (or want-dir (trailing-slash-p tgt)) want-dir)))
                       (resolve-loop (if (abs-path-p tgt) (list "/") stk)
                                     pend
-                                    (append (path/split-segments tgt) rem)
+                                    (append (split-segments tgt) rem)
                                     (fx+ hops 1)
                                     'dir
                                     next-want
@@ -208,21 +226,21 @@
   (def- canon-vec ((p str)) -> ResolveVec (!fs-ro !try)
     (cond
       ((fx= (len p) 0) (vec nil "empty path" nil))
-      ((path/has-nul-p p) (vec nil "path contains NUL byte" nil))
+      ((has-nul-p p) (vec nil "path contains NUL byte" nil))
       (t
        (let ((a (absolutize p)))
          (if (null (car a))
            (vec nil (cdr a) nil)
-           (resolve-loop (list "/") nil (path/split-segments (cdr a)) 0 'dir (trailing-slash-p (cdr a)) (map)))))))
+           (resolve-loop (list "/") nil (split-segments (cdr a)) 0 'dir (trailing-slash-p (cdr a)) (map)))))))
 
   ;; Validates inputs, canonicalizes workspace and the candidate path, and checks confinement, returning the
   ;; candidate's resolve-loop vector or (vec nil message nil) on any failure.
   (def- confine-vec ((workspace str) (raw-path str)) -> ResolveVec (!fs-ro !try)
     (cond
       ((fx= (len workspace) 0) (vec nil "workspace path must not be empty" nil))
-      ((path/has-nul-p workspace) (vec nil "workspace path contains NUL byte" nil))
+      ((has-nul-p workspace) (vec nil "workspace path contains NUL byte" nil))
       ((fx= (len raw-path) 0) (vec nil "path must not be empty" nil))
-      ((path/has-nul-p raw-path) (vec nil "path contains NUL byte" nil))
+      ((has-nul-p raw-path) (vec nil "path contains NUL byte" nil))
       (t
        (let ((wv (canon-vec workspace)))
          (if (not (at wv 0))
@@ -242,7 +260,7 @@
   ;; Tests for a symlink via sys-lstat S_IFLNK (40960); nil for empty/NUL paths and whenever lstat fails
   ;; (missing or unsearchable), so use realpath-m/resolve-canonical for fail-closed confinement decisions.
   (def symlink-p ((p str)) -> bool (!fs-ro !try)
-    (if (or (fx= (len p) 0) (path/has-nul-p p))
+    (if (or (fx= (len p) 0) (has-nul-p p))
       nil
       (let ((st (try-lstat p)))
         (if (null st)
@@ -285,7 +303,7 @@
   ;; Tests whether canonical path p (beneath the walk root) passes through a hidden entry below the root, so a
   ;; visible symlink to .env or .git/config never exposes hidden content.
   (def- hidden-below-root-p ((p str) (rootp str)) -> bool
-    (hidden-seg-p (path/split-segments (sub p (len rootp) (len p)))))
+    (hidden-seg-p (split-segments (sub p (len rootp) (len p)))))
 
   ;; Re-verifies after listing that dir is still a real (non-symlink) directory inside the walk root and that it is
   ;; searchable (a readable but unsearchable directory fails closed even when it only holds hidden entries),
@@ -315,9 +333,9 @@
   ;; be verified inside the root fails the walk.
   (def- walk-symlink ((full str) (rest PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
     (let ((tgt (sys-readlink full)))
-      (if (or (null tgt) (fx= (len tgt) 0) (path/has-nul-p tgt))
+      (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
         (vec (cat "cannot readlink: " full) acc)
-        (let ((r (resolve-loop (if (abs-path-p tgt) (list "/") stk) nil (path/split-segments tgt) 1 'dir (trailing-slash-p tgt) (map))))
+        (let ((r (resolve-loop (if (abs-path-p tgt) (list "/") stk) nil (split-segments tgt) 1 'dir (trailing-slash-p tgt) (map))))
           (cond
             ((at r 0)
              (let ((ct (stk-path (at r 1) (at r 2))))

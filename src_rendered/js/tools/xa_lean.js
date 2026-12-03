@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 829 fns, 0 structs | 58 effectful]
+// [Alien pure view (js) | 827 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -401,80 +401,22 @@ function xalCountLines(s) {
   }
 }
 
-/** Verifies byte-for-byte equality of a needle against a haystack starting at a given offset. */
-/** @param {string} hay @param {bigint} pos @param {string} needle @param {bigint} j @param {bigint} nlen @returns {boolean} */
-function xalMatchAtLoop(hay, pos, needle, j, nlen) {
-  if ((j >= nlen)) {
-    return true;
-  } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
-    return xalMatchAtLoop(hay, pos, needle, al_wrap((j + 1n)), nlen);
-  } else {
-    return null;
-  }
-}
-
-/** Scans haystack positions up to maxpos looking for a literal substring match. */
-/** @param {string} hay @param {bigint} pos @param {bigint} maxpos @param {string} needle @param {bigint} nlen @param {bigint} b0 @returns {boolean} */
-function xalStrContainsLoop(hay, pos, maxpos, needle, nlen, b0) {
-  if ((pos > maxpos)) {
-    return null;
-  } else {
-    const hit = bytesFindByte(hay, pos, b0);
-    if (((hit < 0n) || (hit > maxpos))) {
-      return null;
-    } else if (al_truthy(xalMatchAtLoop(hay, hit, needle, 1n, nlen))) {
-      return true;
-    } else {
-      return xalStrContainsLoop(hay, al_wrap((hit + 1n)), maxpos, needle, nlen, b0);
-    }
-  }
-}
-
-/** Reports whether a string contains a literal substring without regex overhead. */
+/** Reports whether a string contains a literal byte substring. */
 /** @param {string} hay @param {string} needle @returns {boolean} */
 function xalStrContainsP(hay, needle) {
-  const hlen = al_len(hay);
-  const nlen = al_len(needle);
-  if ((nlen === 0n)) {
-    return true;
-  } else if ((hlen < nlen)) {
-    return null;
-  } else {
-    return xalStrContainsLoop(hay, 0n, al_wrap((hlen - nlen)), needle, nlen, al_at(needle, 0n));
-  }
+  return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
 /** Reports whether a string starts with a given literal byte prefix. */
 /** @param {string} s @param {string} pfx @returns {boolean} */
 function xalStrStartsWithP(s, pfx) {
-  const slen = al_len(s);
-  const plen = al_len(pfx);
-  if ((slen < plen)) {
-    return null;
-  } else {
-    return xalMatchAtLoop(s, 0n, pfx, 0n, plen);
-  }
+  return stringEqAt(s, 0n, pfx);
 }
 
-/** Tail-recursively interleaves separator strings into an accumulator for linear-time joining. */
-/** @param {XalStrList} items @param {string} sep @param {boolean} first @param {XalStrList} acc @returns {string} */
-function xalJoinLoop(items, sep, first, acc) {
-  if ((items === null)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const acc1 = (al_truthy(first) ? acc : cons(sep, acc));
-    return xalJoinLoop(tail(items), sep, null, cons(head(items), acc1));
-  }
-}
-
-/** Joins a list of strings with a separator string using a single final bytes-concat. */
+/** Joins Lean source fragments in one allocation without building an interleaved list. */
 /** @param {XalStrList} items @param {string} sep @returns {string} */
 function xalJoin(items, sep) {
-  if ((items === null)) {
-    return "";
-  } else {
-    return xalJoinLoop(items, sep, true, null);
-  }
+  return stringJoin(items, sep);
 }
 
 /** Walks a vector backwards to construct its element list in original order. */
@@ -4333,21 +4275,27 @@ function xalAvalCtorPats() {
   return [".nil", ".int _", ".float _", ".str _", ".sym _", ".pair _ _", ".vec _", ".i64vec _", ".f64vec _", ".f32vec _", ".i32vec _", ".u8vec _", ".map _", ".err _"];
 }
 
-/** Emits `isFalse` disequality cases pairing one `AVal` constructor against every distinct constructor. */
+/** Prebuild the two fixed fragments of each disequality clause, sharing them across the matrix. */
+function xalDecavalFragments(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    return xalDecavalFragments(tail(ps), cons(cons(("  | " + p + ", "), (p + " => isFalse (by intro h; cases h)\n")), acc));
+  }
+}
+
+/** Emit the off-diagonal clauses in constructor order, omitting the shared diagonal entry. */
 function xalDecavalOffdiagInner(p1, all, acc) {
   if ((all === null)) {
     return acc;
   } else {
     const p2 = head(all);
-    if (al_equal(p1, p2)) {
-      return xalDecavalOffdiagInner(p1, tail(all), acc);
-    } else {
-      return xalDecavalOffdiagInner(p1, tail(all), cons(("  | " + p1 + ", " + p2 + " => isFalse (by intro h; cases h)\n"), acc));
-    }
+    return xalDecavalOffdiagInner(p1, tail(all), (al_eq(p1, p2) ? acc : cons(tail(p2), cons(head(p1), acc))));
   }
 }
 
-/** Iterates over all `AVal` constructors to build the complete off-diagonal matrix for `DecidableEq AVal`. */
+/** Assemble the complete matrix in one final join to keep Lean branch order stable. */
 function xalDecavalOffdiagLoop(ps, all, acc) {
   if ((ps === null)) {
     return bytesConcat(reverse(acc));
@@ -4356,9 +4304,9 @@ function xalDecavalOffdiagLoop(ps, all, acc) {
   }
 }
 
-/** Generates all pairwise distinct constructor cases of `decAVal` so `DecidableEq AVal` has zero catch-all overlap. */
+/** Generate every distinct constructor case so `DecidableEq AVal` needs no overlapping catch-all. */
 function xalEmitDecavalOffdiag() {
-  const ps = xalAvalCtorPats();
+  const ps = xalDecavalFragments(xalAvalCtorPats(), null);
   return xalDecavalOffdiagLoop(ps, ps, null);
 }
 
@@ -6316,25 +6264,25 @@ function xalTypeToLeanTop(ty, smap, dmap) {
   return xalTypeToLeanInner(ty, null, smap, dmap, true);
 }
 
-/** Recursively checks whether a Lean type derived from an Alien type expression supports `DecidableEq` (no floats). */
-function xalTypeDecidableEqPWith(ty, tpset, smap, dmap, depth) {
+/** Check Lean `DecidableEq` eligibility, threading the memo through recursive declarations. */
+function xalTypeDecidableEqMemo(ty, tpset, smap, dmap, depth, memo) {
   if ((depth <= 0n)) {
-    return true;
+    return [true, memo];
   } else if ((ty === null)) {
-    return true;
+    return [true, memo];
   } else if (symbolp(ty)) {
     if (((!(tpset === null)) && (!(member(ty, tpset) === null)))) {
-      return true;
+      return [true, memo];
     } else {
       const s = xalUnbangTypeStr(ty);
       if ((al_equal(s, "f64") || al_equal(s, "float") || al_equal(s, "f32-vec") || al_equal(s, "f64-vec"))) {
-        return null;
+        return [null, memo];
       } else if (((!(smap === null)) && smap.has(ty) && al_truthy(al_at(smap.get(ty), 3n)) && (al_at(smap.get(ty), 4n) === null))) {
-        return xalAllDecidableEqPWith(al_at(smap.get(ty), 2n), null, smap, dmap, al_wrap((depth - 1n)));
+        return xalDeclDecidableEqMemo(sym("struct"), smap.get(ty), smap, dmap, al_wrap((depth - 1n)), memo);
       } else if (((!(dmap === null)) && dmap.has(ty) && (al_at(dmap.get(ty), 2n) === null))) {
-        return xalDataDecidableEqPWith(al_at(dmap.get(ty), 1n), null, smap, dmap, al_wrap((depth - 1n)));
+        return xalDeclDecidableEqMemo(sym("data"), dmap.get(ty), smap, dmap, al_wrap((depth - 1n)), memo);
       } else {
-        return true;
+        return [true, memo];
       }
     }
   } else if ((pairp(ty) && al_truthy(xalProperListP(ty)) && symbolp(head(ty)))) {
@@ -6343,40 +6291,64 @@ function xalTypeDecidableEqPWith(ty, tpset, smap, dmap, depth) {
     const tlen = xalProperListLen(tail(ty));
     const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
-      return xalTypeDecidableEqPWith(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)));
+      return xalTypeDecidableEqMemo(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)), memo);
     } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
-      return true;
+      return [true, memo];
     } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
-      return (al_truthy(xalAllDecidableEqPWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllDecidableEqPWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
+      const [ok, next] = xalDeclDecidableEqMemo(sym("struct"), smap.get(hd), smap, dmap, al_wrap((depth - 1n)), memo);
+      if (al_truthy(ok)) {
+        return xalAllDecidableEqMemo(targs, tpset, smap, dmap, al_wrap((depth - 1n)), next);
+      } else {
+        return [null, next];
+      }
     } else if (((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n))))) {
-      return (al_truthy(xalDataDecidableEqPWith(al_at(dmap.get(hd), 1n), al_at(dmap.get(hd), 2n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllDecidableEqPWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
+      const [ok, next] = xalDeclDecidableEqMemo(sym("data"), dmap.get(hd), smap, dmap, al_wrap((depth - 1n)), memo);
+      if (al_truthy(ok)) {
+        return xalAllDecidableEqMemo(targs, tpset, smap, dmap, al_wrap((depth - 1n)), next);
+      } else {
+        return [null, next];
+      }
     } else {
-      return true;
+      return [true, memo];
     }
   } else {
-    return true;
+    return [true, memo];
   }
 }
 
-/** Checks whether a monomorphic Alien type expression can safely derive Lean's `DecidableEq`. */
-function xalTypeDecidableEqP(ty, smap, dmap, depth) {
-  return xalTypeDecidableEqPWith(ty, null, smap, dmap, depth);
-}
-
-/** Verifies `DecidableEq` eligibility across every field type of a struct or variant. */
-function xalAllDecidableEqPWith(ftypes, tpset, smap, dmap, depth) {
-  if ((ftypes === null)) {
-    return true;
-  } else if (al_truthy(xalTypeDecidableEqPWith(head(ftypes), tpset, smap, dmap, depth))) {
-    return xalAllDecidableEqPWith(tail(ftypes), tpset, smap, dmap, depth);
+/**
+ * Cache completed declaration checks only. Remaining depth preserves the original cycle cutoff.
+ * Fields use the declaration's own type parameters; caller type arguments are checked separately.
+ */
+function xalDeclDecidableEqMemo(tag, rec, smap, dmap, depth, memo) {
+  const key = [tag, al_at(rec, 0n), depth];
+  const hit = memo.get(key);
+  if ((hit === null)) {
+    const [ok, next] = (al_eq(tag, sym("struct")) ? xalAllDecidableEqMemo(al_at(rec, 2n), al_at(rec, 4n), smap, dmap, depth, memo) : xalDataDecidableEqMemo(al_at(rec, 1n), al_at(rec, 2n), smap, dmap, depth, memo));
+    return [ok, mapPut(next, key, (al_truthy(ok) ? sym("yes") : sym("no")))];
   } else {
-    return null;
+    return [al_eq(hit, sym("yes")), memo];
   }
 }
 
-/** Monomorphic wrapper checking `DecidableEq` eligibility across a list of field types. */
-function xalAllDecidableEqP(ftypes, smap, dmap, depth) {
-  return xalAllDecidableEqPWith(ftypes, null, smap, dmap, depth);
+/** Check every field in order, keeping memo entries from earlier siblings. */
+function xalAllDecidableEqMemo(ftypes, tpset, smap, dmap, depth, memo) {
+  if ((ftypes === null)) {
+    return [true, memo];
+  } else {
+    const [ok, next] = xalTypeDecidableEqMemo(head(ftypes), tpset, smap, dmap, depth, memo);
+    if (al_truthy(ok)) {
+      return xalAllDecidableEqMemo(tail(ftypes), tpset, smap, dmap, depth, next);
+    } else {
+      return [null, next];
+    }
+  }
+}
+
+/** Check equality eligibility for the fields of a struct using a fresh memo. */
+function xalAllDecidableEqPWith(ftypes, tpset, smap, dmap, depth) {
+  const [ok, _memo] = xalAllDecidableEqMemo(ftypes, tpset, smap, dmap, depth, new Map());
+  return ok;
 }
 
 /** Checks whether all instantiated type-argument kinds support faithful structural `DecidableEq` (excluding bool/float). */
@@ -6640,20 +6612,24 @@ function xalDataVariantLines(tretStr, vs, tpset, smap, dmap, acc) {
   }
 }
 
-/** Checks whether all variants of a `data` declaration are free of floats so `DecidableEq` can be derived. */
-function xalDataDecidableEqPWith(vs, tpset, smap, dmap, depth) {
+/** Check all variants, sharing completed type checks across their fields. */
+function xalDataDecidableEqMemo(vs, tpset, smap, dmap, depth, memo) {
   if ((vs === null)) {
-    return true;
-  } else if (al_truthy(xalAllDecidableEqPWith(al_at(head(vs), 2n), tpset, smap, dmap, depth))) {
-    return xalDataDecidableEqPWith(tail(vs), tpset, smap, dmap, depth);
+    return [true, memo];
   } else {
-    return null;
+    const [ok, next] = xalAllDecidableEqMemo(al_at(head(vs), 2n), tpset, smap, dmap, depth, memo);
+    if (al_truthy(ok)) {
+      return xalDataDecidableEqMemo(tail(vs), tpset, smap, dmap, depth, next);
+    } else {
+      return [null, next];
+    }
   }
 }
 
-/** Monomorphic wrapper checking whether a `data` declaration can derive `DecidableEq`. */
-function xalDataDecidableEqP(vs, smap, dmap, depth) {
-  return xalDataDecidableEqPWith(vs, null, smap, dmap, depth);
+/** Check equality eligibility for an inductive type using a fresh memo. */
+function xalDataDecidableEqPWith(vs, tpset, smap, dmap, depth) {
+  const [ok, _memo] = xalDataDecidableEqMemo(vs, tpset, smap, dmap, depth, new Map());
+  return ok;
 }
 
 /** Emits a Lean `inductive` declaration (with `Repr` and optional `DecidableEq`) for an Alien `data` type. */

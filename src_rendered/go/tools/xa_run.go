@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 81 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 package alien
 
@@ -389,7 +389,7 @@ func xarBadCtrlByteP(cc int64) bool {
 	return ((cc < 32) || (cc == 127))
 }
 
-// Tail-recursively scan a string for disallowed ASCII control bytes.
+// Reject ASCII control bytes without going through generic sequence indexing.
 func xarHasBadCtrlLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return nil
@@ -433,17 +433,6 @@ func xarWsByteP(cc int64) bool {
 	return ((cc == 32) || (cc == 9) || (cc == 10) || (cc == 13))
 }
 
-// Advance past leading ASCII whitespace to find the first non-blank index.
-func xarTrimLeft(s string, i int64, n int64) int64 {
-	if (i >= n) {
-		return i
-	} else if alTruthy(xarWsByteP(alAt(s, i))) {
-		return xarTrimLeft(s, alWrap((i + 1)), n)
-	} else {
-		return i
-	}
-}
-
 // Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
 func xarTrimRight(s string, lo int64, hi int64) int64 {
 	if (hi <= lo) {
@@ -461,7 +450,7 @@ func xarTrim(s any) string {
 		return ""
 	} else {
 		n := alLen(s)
-		lo := xarTrimLeft(s, 0, n)
+		lo := bytesSkipWs(s, 0)
 		hi := xarTrimRight(s, lo, n)
 		return alSub(s, lo, hi)
 	}
@@ -563,32 +552,9 @@ func xarMatchAtLoop(hay string, pos int64, needle string, j int64, nlen int64) b
 	}
 }
 
-// Linearly scan haystack positions for the first occurrence of needle.
-func xarStrFindLoop(hay string, pos int64, maxpos int64, needle string, nlen int64) int64 {
-	if (pos > maxpos) {
-		return -1
-	} else if alTruthy(xarMatchAtLoop(hay, pos, needle, 0, nlen)) {
-		return pos
-	} else {
-		return xarStrFindLoop(hay, alWrap((pos + 1)), maxpos, needle, nlen)
-	}
-}
-
 // Return true if needle occurs anywhere inside haystack.
 func xarStrContainsP(hay any, needle any) bool {
-	if ((hay == nil) || (needle == nil)) {
-		return nil
-	} else {
-		hlen := alLen(hay)
-		nlen := alLen(needle)
-		if (nlen == 0) {
-			return true
-		} else if (nlen > hlen) {
-			return nil
-		} else {
-			return (xarStrFindLoop(hay, 0, alWrap((hlen - nlen)), needle, nlen) >= 0)
-		}
-	}
+	return ((!(hay == nil)) && (!(needle == nil)) && (stringFind(hay, needle, 0) >= 0))
 }
 
 // Test list membership by structural equality.
@@ -620,23 +586,28 @@ func xarLcFirst(msg any) any {
 	}
 }
 
-// Tail-recursively split a path string on '/' into non-empty path segments.
-func xarSplitSlashesLoop(s any, i any, n any, start any, acc any) any {
-	if (i >= n) {
-		return reverse(func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
-	} else if (alAt(s, i) == 47) {
-		return xarSplitSlashesLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
+// Split a path into non-empty segments without allocating for repeated slashes.
+func xarSplitSlashesLoop(s string, start int64, n int64, acc XarStrList) XarStrList {
+	if (start >= n) {
+		return reverse(acc)
 	} else {
-		return xarSplitSlashesLoop(s, alWrap((i + 1)), n, start, acc)
+		hit := bytesFindByte(s, start, 47)
+		if (hit < 0) {
+			return reverse(alCons(alSub(s, start, n), acc))
+		} else if (hit == start) {
+			return xarSplitSlashesLoop(s, alWrap((start + 1)), n, acc)
+		} else {
+			return xarSplitSlashesLoop(s, alWrap((hit + 1)), n, alCons(alSub(s, start, hit), acc))
+		}
 	}
 }
 
 // Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments.
 func xarSplitSlashes(s any) any {
-	if ((s == nil) || (alLen(s) == 0)) {
+	if (s == nil) {
 		return nil
 	} else {
-		return xarSplitSlashesLoop(s, 0, alLen(s), 0, nil)
+		return xarSplitSlashesLoop(s, 0, alLen(s), nil)
 	}
 }
 
@@ -698,7 +669,7 @@ func xarProcEnvFindLoop(buf any, pos any, n any, name any, nlen any) any {
 		nul := bytesFindByte(buf, pos, 0)
 		end := func() any { if (nul < 0) { return n }; return nul }()
 		elen := alWrap((end - pos))
-		if ((elen > nlen) && (alAt(buf, alWrap((pos + nlen))) == 61) && alTruthy(xarMatchAtLoop(buf, pos, name, 0, nlen))) {
+		if ((elen > nlen) && (alAt(buf, alWrap((pos + nlen))) == 61) && alTruthy(stringEqAt(buf, pos, name))) {
 			return alCons(true, alSub(buf, alWrap((pos + alWrap((nlen + 1)))), end))
 		} else {
 			return xarProcEnvFindLoop(buf, alWrap((end + 1)), n, name, nlen)
@@ -844,10 +815,11 @@ func xarMountPrefixAtP(buf any, mpS any, mpE any, p any, plen any) any {
 	}
 }
 
-// Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed.
-func xarMountinfoTailInLine(buf any, pos any, end any) any {
-	dash := xarStrFindLoop(buf, pos, alWrap((end - 3)), " - ", 3)
-	if (dash < 0) {
+// Locate the first matching mountinfo separator without accepting any hit past this line.
+// Extract (fstype . super-options) from the same line, or return nil if malformed.
+func xarMountinfoTailInLine(buf string, pos int64, end int64) any {
+	dash := stringFind(buf, " - ", pos)
+	if ((dash < 0) || (dash > alWrap((end - 3)))) {
 		return nil
 	} else {
 		ftS := alWrap((dash + 3))
@@ -1629,31 +1601,23 @@ func xarParseHexUint(s any) any {
 	}
 }
 
-// Tail-recursively split string s on single byte delimiter sep, preserving empty fields.
-func xarSplitByteLoop(s string, i int64, n int64, sep int64, start int64, acc XarStrList) XarStrList {
-	if (i >= n) {
-		return reverse(alCons(alSub(s, start, n), acc))
-	} else if (alAt(s, i) == sep) {
-		return xarSplitByteLoop(s, alWrap((i + 1)), n, sep, alWrap((i + 1)), alCons(alSub(s, start, i), acc))
+// Split on a single byte, preserving empty fields (or omitting the last empty field for lines).
+func xarSplitByteLoop(s string, start int64, n int64, sep int64, omitFinalEmpty bool, acc XarStrList) XarStrList {
+	if (start >= n) {
+		return reverse(func() any { if alTruthy(omitFinalEmpty) { return acc }; return alCons("", acc) }())
 	} else {
-		return xarSplitByteLoop(s, alWrap((i + 1)), n, sep, start, acc)
-	}
-}
-
-// Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF.
-func xarSplitLinesLoop(s string, i int64, n int64, start int64, acc XarStrList) XarStrList {
-	if (i >= n) {
-		return reverse(func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
-	} else if (alAt(s, i) == 10) {
-		return xarSplitLinesLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), alCons(alSub(s, start, i), acc))
-	} else {
-		return xarSplitLinesLoop(s, alWrap((i + 1)), n, start, acc)
+		hit := bytesFindByte(s, start, sep)
+		if (hit < 0) {
+			return reverse(alCons(alSub(s, start, n), acc))
+		} else {
+			return xarSplitByteLoop(s, alWrap((hit + 1)), n, sep, omitFinalEmpty, alCons(alSub(s, start, hit), acc))
+		}
 	}
 }
 
 // Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
 func xarParseStatRec(line string) any {
-	fs := xarSplitByteLoop(line, 0, alLen(line), 124, 0, nil)
+	fs := xarSplitByteLoop(line, 0, alLen(line), 124, nil, nil)
 	if (!(alLen(fs) == 10)) {
 		return nil
 	} else {
@@ -1701,7 +1665,7 @@ func xarStatBatch(followP bool, paths XarStrList) XarResult {
 	if (!(rc == 0)) {
 		return alCons(nil, "stat failed")
 	} else {
-		lines := xarSplitLinesLoop(out, 0, alLen(out), 0, nil)
+		lines := xarSplitByteLoop(out, 0, alLen(out), 10, true, nil)
 		recs := func() any { if (alLen(lines) == alLen(paths)) { return xarParseStatLinesLoop(lines, nil) }; return nil }()
 		if (recs == nil) {
 			return alCons(nil, "unexpected stat output")

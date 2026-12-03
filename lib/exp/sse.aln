@@ -51,18 +51,13 @@
       i
       (trim-start s (fx+ i 1) n)))
 
-  ;; Scans backward from index i to the offset just past the last non-whitespace byte.
-  (def- trim-end ((s str) (i i64)) -> i64
-    (if (or (fx<= i 0) (not (ws-byte-p (char-code-at s (fx- i 1)))))
-      i
-      (trim-end s (fx- i 1))))
-
-  ;; Removes leading and trailing ASCII whitespace to normalize sentinel checks.
-  (def- str-trim ((s str)) -> str
+  ;; Recognizes the OpenAI sentinel without allocating a trimmed copy of every payload.
+  (def- done-data-p ((s str)) -> bool
     (let* ((n (len s))
-           (a (trim-start s 0 n))
-           (b (trim-end s n)))
-      (if (fx>= a b) "" (sub s a b))))
+           (start (trim-start s 0 n)))
+      (and (fx<= (fx+ start 6) n)
+           (string-eq-at s start "[DONE]")
+           (fx= (trim-start s (fx+ start 6) n) n))))
 
   ;; Strips one trailing LF and/or CR line terminator so line classifiers accept raw or chomped lines.
   (def- strip-line-ending ((line str)) -> str
@@ -385,36 +380,54 @@
         (cons (put (put st "sse" flushed-sse) "last-events" last-evs) ev))
       (sse-flush-line-state st)))
 
-  ;; Applies one classified (kind . val) SSE field pair to line-level parser state.
-  (def- sse-apply-parsed ((st map) parsed)
-    (let ((kind (car parsed))
-          (val (cdr parsed)))
-      (cond
-        ((eq kind 'blank) (sse-flush-line-state st))
-        ((eq kind 'comment) (cons st nil))
-        ((eq kind 'data)
-         (cons (put st "data-parts" (cons val (get st "data-parts"))) nil))
-        ((eq kind 'event)
-         (cons (put st "event-type" val) nil))
-        ((eq kind 'id)
-         ;; WHATWG SSE: ignore id fields containing U+0000 NULL
-         (if (fx< (bytes-find-byte val 0 0) 0)
-           (cons (put st "last-id" val) nil)
-           (cons st nil)))
-        ((eq kind 'retry)
-         (let ((ms (parse-retry-ms val)))
-           (if (fx>= ms 0)
-             (cons (put st "retry" ms) nil)
-             (cons st nil))))
-        (t (cons st nil)))))
+  ;; Gets a known field's value after dropping at most one ASCII space after its colon.
+  ;; field-end is eol for a field with no colon.
+  (def- field-value ((s str) (field-end i64) (eol i64)) -> str
+    (if (fx>= field-end eol)
+      ""
+      (let ((start (fx+ field-end 1)))
+        (if (and (fx< start eol) (fx= (char-code-at s start) 32))
+          (sub s (fx+ start 1) eol)
+          (sub s start eol)))))
 
-  ;; Feeds one already UTF-8-decoded, BOM-handled, EOL-stripped slice s[pos..eol) into parser state.
+  ;; Checks whether a known field name ends at the line boundary or exactly at the colon.
+  (def- field-end-p ((s str) (end i64) (eol i64)) -> bool
+    (or (fx= end eol) (and (fx< end eol) (fx= (char-code-at s end) 58))))
+
+  ;; Feeds one decoded slice directly, ignoring unrecognized fields without copying them.
   (def- sse-feed-clean-slice ((st map) (s str) (pos i64) (eol i64))
-    (sse-apply-parsed st (parse-clean-slice s pos eol)))
+    (if (fx>= pos eol)
+      (sse-flush-line-state st)
+      (case (char-code-at s pos)
+        (100
+         (let ((end (fx+ pos 4)))
+           (if (and (field-end-p s end eol) (string-eq-at s pos "data"))
+             (cons (put st "data-parts" (cons (field-value s end eol) (get st "data-parts"))) nil)
+             (cons st nil))))
+        (101
+         (let ((end (fx+ pos 5)))
+           (if (and (field-end-p s end eol) (string-eq-at s pos "event"))
+             (cons (put st "event-type" (field-value s end eol)) nil)
+             (cons st nil))))
+        (105
+         (let ((end (fx+ pos 2)))
+           (if (and (field-end-p s end eol) (string-eq-at s pos "id"))
+             (let ((val (field-value s end eol)))
+               (if (fx< (bytes-find-byte val 0 0) 0)
+                 (cons (put st "last-id" val) nil)
+                 (cons st nil)))
+             (cons st nil))))
+        (114
+         (let ((end (fx+ pos 5)))
+           (if (and (field-end-p s end eol) (string-eq-at s pos "retry"))
+             (let ((ms (parse-retry-ms (field-value s end eol))))
+               (if (fx>= ms 0) (cons (put st "retry" ms) nil) (cons st nil)))
+             (cons st nil))))
+        (else (cons st nil)))))
 
   ;; Feeds one already UTF-8-decoded, BOM-handled, EOL-stripped line into parser state.
   (def- sse-feed-clean-line ((st map) (s str))
-    (sse-apply-parsed st (parse-clean-line s)))
+    (sse-feed-clean-slice st s 0 (len s)))
 
   ;; Strips one trailing LF (and one immediately preceding CR if present), preserving bare trailing CRs.
   (def- strip-lf-ending ((line str)) -> str
@@ -431,14 +444,12 @@
   (def- feed-cr-segments-loop ((s str) (pos i64) (n i64) (st map) (ev-rev list))
     (let ((cr (if (fx< pos n) (bytes-find-byte s pos 13) -1)))
       (if (fx< cr 0)
-        (let* ((seg (if (fx= pos 0) s (sub s pos n)))
-               (step (sse-feed-clean-line st seg))
+        (let* ((step (sse-feed-clean-slice st s pos n))
                (st1 (car step))
                (ev (cdr step))
                (ev-rev1 (if (null ev) ev-rev (cons ev ev-rev))))
           (cons st1 ev-rev1))
-        (let* ((seg (sub s pos cr))
-               (step (sse-feed-clean-line st seg))
+        (let* ((step (sse-feed-clean-slice st s pos cr))
                (st1 (car step))
                (ev (cdr step))
                (ev-rev1 (if (null ev) ev-rev (cons ev ev-rev))))
@@ -557,7 +568,7 @@
                        ((fx= (char-code-at s pos) 58) (cons sse-st nil))
                        (t (sse-feed-clean-slice sse-st s pos eol)))
                      (let* ((parts1 (if (fx> eol pos) (cons (sub s pos eol) line-parts) line-parts))
-                            (full-line (string-join (reverse parts1) "")))
+                            (full-line (if (null (cdr parts1)) (car parts1) (string-join (reverse parts1) ""))))
                        (sse-feed-clean-line sse-st full-line))))
                  (sse-st1 (car step))
                  (ev (cdr step))
@@ -702,12 +713,11 @@
 
   ;; Validates an optional nullable string field in an OpenAI SSE object, returning (cons t str) or (cons nil err).
   (def- opt-str-field ((obj map) (key str) (err-msg str))
-    (if (and (has obj key) (not (json/json-null-p (get obj key))))
-      (let ((v (get obj key)))
-        (if (stringp v)
-          (cons t v)
-          (cons nil err-msg)))
-      (cons t "")))
+    (let ((v (get obj key)))
+      (cond
+        ((stringp v) (cons t v))
+        ((or (null v) (json/json-null-p v)) (cons t ""))
+        (t (cons nil err-msg)))))
 
   ;; Merges one streamed tool_call delta object into the index-keyed accumulator map.
   ;; Accepts absent/null index (defaulting to 0 like choices[].index), rejects non-string id/type/name/arguments,
@@ -852,33 +862,25 @@
   ;; Folds one SSE data payload into OpenAI streaming state, yielding (cons t (list next-state choice0-delta-str)).
   ;; Tracks per-index choices for n > 1 streams; ignores post-[DONE] events; rejects errors and malformed JSON.
   (def accumulate-openai-event ((state map) (data-str str))
-    (if (openai-done-p state)
-      (cons t (list state ""))
-      (let ((trimmed (str-trim data-str)))
-        (if (equal trimmed "[DONE]")
-          (cons t (list (put state "done" t) ""))
-          (let ((pr (json/parse data-str)))
-            (if (null (car pr))
-              (cons nil (cat "malformed SSE JSON: " (cdr pr)))
-              (let ((obj (cdr pr)))
-                (cond
-                  ((not (mapp obj))
-                   (cons nil "SSE JSON payload must be an object"))
-                  ((and (has obj "error")
-                        (not (json/json-null-p (get obj "error")))
-                        (not (json/json-false-p (get obj "error")))
-                        (not (null (get obj "error"))))
-                   (cons nil (format-stream-error (get obj "error"))))
-                  ((or (not (has obj "choices")) (json/json-null-p (get obj "choices")))
-                   (cons t (list state "")))
-                  (t
-                   (let ((choices (get obj "choices")))
-                     (cond
-                       ((not (vecp choices))
-                        (cons nil "SSE choices field must be an array"))
-                       ((fx= (len choices) 0) (cons t (list state "")))
-                       (t
-                        (apply-openai-choices-loop choices 0 (len choices) state nil)))))))))))))
+    (cond
+      ((openai-done-p state) (cons t (list state "")))
+      ((done-data-p data-str) (cons t (list (put state "done" t) "")))
+      (t
+       (let ((pr (json/parse data-str)))
+         (cond
+           ((null (car pr)) (cons nil (cat "malformed SSE JSON: " (cdr pr))))
+           ((not (mapp (cdr pr))) (cons nil "SSE JSON payload must be an object"))
+           (t
+            (let* ((obj (cdr pr))
+                   (err (get obj "error")))
+              (if (and err (not (json/json-null-p err)) (not (json/json-false-p err)))
+                (cons nil (format-stream-error err))
+                (let ((choices (get obj "choices")))
+                  (cond
+                    ((or (null choices) (json/json-null-p choices)) (cons t (list state "")))
+                    ((not (vecp choices)) (cons nil "SSE choices field must be an array"))
+                    ((fx= (len choices) 0) (cons t (list state "")))
+                    (t (apply-openai-choices-loop choices 0 (len choices) state nil))))))))))))
 
   ;; Folds a list of parsed SSE events through accumulate-openai-event until completion or error.
   (def- fold-openai-events ((events list) (state map))

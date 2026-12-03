@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 403 fns, 0 structs | 57 effectful]
+// [Alien pure view (ts) | 399 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -375,37 +375,15 @@ export function xavTrunc(s: string, maxn: bigint): string {
   }
 }
 
-/** Byte-by-byte equality loop backing prefix and suffix predicates. */
-export function xavMatchAtLoop(hay: string, pos: bigint, needle: string, j: bigint, nlen: bigint): boolean {
-  if ((j >= nlen)) {
-    return true;
-  } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
-    return xavMatchAtLoop(hay, pos, needle, al_wrap((j + 1n)), nlen);
-  } else {
-    return null;
-  }
-}
-
-/** Return true if string starts with the given literal prefix. */
+/** Match a literal prefix without an interpreted per-byte loop. */
 export function xavStrStartsWithP(s: string, pfx: string): boolean {
-  const slen = al_len(s);
-  const plen = al_len(pfx);
-  if ((slen < plen)) {
-    return null;
-  } else {
-    return xavMatchAtLoop(s, 0n, pfx, 0n, plen);
-  }
+  return stringEqAt(s, 0n, pfx);
 }
 
-/** Return true if string ends with the given literal suffix. */
+/** Match a literal suffix, rejecting shorter strings before computing the offset. */
 export function xavStrEndsWithP(s: string, sfx: string): boolean {
-  const slen = al_len(s);
-  const xlen = al_len(sfx);
-  if ((slen < xlen)) {
-    return null;
-  } else {
-    return xavMatchAtLoop(s, al_wrap((slen - xlen)), sfx, 0n, xlen);
-  }
+  const start = al_wrap((al_len(s) - al_len(sfx)));
+  return ((start >= 0n) ? stringEqAt(s, start, sfx) : null);
 }
 
 /** Return true if haystack contains the literal substring. */
@@ -629,9 +607,11 @@ export function xavMapUnionKeys<K, V>(ks: readonly K[], src: ReadonlyMap<K, V>, 
   }
 }
 
-/** Compute the functional key-union of two maps, iterating the smaller map for CFG merges. */
-export function xavMapUnion<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
-  if ((al_len(a) === 0n)) {
+/** Union the P1 sets, retaining either input unchanged when they already agree. */
+export function xavMapUnion(a: XaiStrSet, b: XaiStrSet): XaiStrSet {
+  if (al_eq(a, b)) {
+    return a;
+  } else if ((al_len(a) === 0n)) {
     return b;
   } else if ((al_len(b) === 0n)) {
     return a;
@@ -642,31 +622,12 @@ export function xavMapUnion<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): R
   }
 }
 
-/** Check that every key in a list exists in the comparison map. */
-export function xavMapKeysEqLoop<K, V>(ks: readonly K[], b: ReadonlyMap<K, V>): boolean {
-  if ((ks === null)) {
-    return true;
-  } else if (b.has(head(ks))) {
-    return xavMapKeysEqLoop(tail(ks), b);
-  } else {
-    return null;
-  }
+/** Compare boolean sets without materializing and sorting their keys. */
+export function xavSetEqP<K>(a: ReadonlyMap<K, boolean>, b: ReadonlyMap<K, boolean>): boolean {
+  return al_equal(a, b);
 }
 
-/** Test exact key-set equality between two HAMT maps for CFG fixed-point convergence. */
-export function xavSetEqP<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): boolean {
-  const la = al_len(a);
-  const lb = al_len(b);
-  if ((!(la === lb))) {
-    return null;
-  } else if ((la === 0n)) {
-    return true;
-  } else {
-    return xavMapKeysEqLoop(mapKeys(a), b);
-  }
-}
-
-/** rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit) */
+/** Join stack-slot taints. An allocation pointer survives only when both paths agree. */
 export function xavRslotsMergeVal(va: unknown, vb: unknown): unknown {
   if ((al_eq(va, true) || al_eq(vb, true))) {
     return true;
@@ -683,49 +644,36 @@ export function xavRslotsMergeVal(va: unknown, vb: unknown): unknown {
   }
 }
 
-/** Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator. */
-export function xavRslotsMergeKeys(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap, acc: XaiRslotsMap): XaiRslotsMap {
+/** Update only left-hand slots whose taint changes in the join. */
+export function xavRslotsMergeLeft(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap): XaiRslotsMap {
+  if ((ks === null)) {
+    return a;
+  } else {
+    const k = head(ks);
+    const old = a.get(k);
+    const v = xavRslotsMergeVal(old, b.get(k));
+    return xavRslotsMergeLeft(tail(ks), (al_eq(v, old) ? a : mapPut(a, k, v)), b);
+  }
+}
+
+/** Add right-only slots, demoting allocation pointers that lack left-hand proof. */
+export function xavRslotsMergeRight(ks: XaiIntList, acc: XaiRslotsMap, b: XaiRslotsMap): XaiRslotsMap {
   if ((ks === null)) {
     return acc;
   } else {
     const k = head(ks);
-    const v = xavRslotsMergeVal(a.get(k), b.get(k));
-    return xavRslotsMergeKeys(tail(ks), a, b, ((v === null) ? acc : mapPut(acc, k, v)));
+    return xavRslotsMergeRight(tail(ks), (acc.has(k) ? acc : mapPut(acc, k, xavRslotsMergeVal(null, b.get(k)))), b);
   }
 }
 
-/** Compute the conservative join of two raw-slot taint maps at a CFG merge point. */
+/** Reuse an equal slot map, or update a persistent input only at changed slots. */
 export function xavRslotsMerge(a: XaiRslotsMap, b: XaiRslotsMap): XaiRslotsMap {
-  if ((al_len(a) === 0n)) {
-    return xavRslotsMergeKeys(mapKeys(b), a, b, new Map());
-  } else if ((al_len(b) === 0n)) {
-    return xavRslotsMergeKeys(mapKeys(a), a, b, new Map());
+  if (al_equal(a, b)) {
+    return a;
+  } else if ((al_len(a) < al_len(b))) {
+    return xavRslotsMerge(b, a);
   } else {
-    return xavRslotsMergeKeys(mapKeys(b), a, b, xavRslotsMergeKeys(mapKeys(a), a, b, new Map()));
-  }
-}
-
-/** Compare rslots lattice tags for every offset key in `ks` across two maps. */
-export function xavRslotsEqLoop(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap): boolean {
-  if ((ks === null)) {
-    return true;
-  } else if (al_eq(a.get(head(ks)), b.get(head(ks)))) {
-    return xavRslotsEqLoop(tail(ks), a, b);
-  } else {
-    return null;
-  }
-}
-
-/** Test exact equality of two raw-slot taint maps for fixed-point convergence. */
-export function xavRslotsEqP(a: XaiRslotsMap, b: XaiRslotsMap): boolean {
-  const la = al_len(a);
-  const lb = al_len(b);
-  if ((!(la === lb))) {
-    return null;
-  } else if ((la === 0n)) {
-    return true;
-  } else {
-    return xavRslotsEqLoop(mapKeys(a), a, b);
+    return xavRslotsMergeRight(mapKeys(b), xavRslotsMergeLeft(mapKeys(a), a, b), b);
   }
 }
 
@@ -2141,30 +2089,23 @@ export function xavVkJoin1(a: bigint, b: bigint): bigint {
   }
 }
 
-/** Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge. */
-export function xavVkJoinLoop(v1: bigint, v2: bigint, r: bigint, acc: bigint): bigint {
-  if ((r >= 16n)) {
-    return acc;
-  } else {
-    const a = xavVkGet(v1, r);
-    const b = xavVkGet(v2, r);
-    const j = xavVkJoin1(a, b);
-    return xavVkJoinLoop(v1, v2, al_wrap((r + 1n)), (acc | al_wrap((j << (al_wrap((r << 1n)) & 63n)))));
-  }
-}
-
-/** Join two packed 16-GPR value-kind words, short-circuiting when equal. */
+/**
+ * Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+ * the original high bit is the low rank bit. Select the right lane only when its rank is larger.
+ */
 export function xavVkJoin(v1: bigint, v2: bigint): bigint {
-  if ((v1 === v2)) {
-    return v1;
-  } else {
-    return xavVkJoinLoop(v1, v2, 0n, 0n);
-  }
+  const diff = (v1 ^ v2);
+  const hiDiff = (diff & 1431655765n);
+  const rightHiWins = (v1 & hiDiff);
+  const rightLoWins = ((v2 >> 1n) & (diff >> 1n));
+  const right = (rightHiWins | (rightLoWins & (1431655765n ^ hiDiff)));
+  const lanes = (right | al_wrap((right << 1n)));
+  return (v1 ^ (lanes & diff));
 }
 
 /** Test exact equality of two CFG abstract states to detect worklist fixed-point convergence. */
 export function xavStateEqP(s1: readonly unknown[], s2: readonly unknown[]): boolean {
-  return ((nth(0n, s1) === nth(0n, s2)) ? ((nth(1n, s1) === nth(1n, s2)) ? ((nth(2n, s1) === nth(2n, s2)) ? ((nth(3n, s1) === nth(3n, s2)) ? ((nth(4n, s1) === nth(4n, s2)) ? ((nth(5n, s1) === nth(5n, s2)) ? ((nth(7n, s1) === nth(7n, s2)) ? ((nth(8n, s1) === nth(8n, s2)) ? ((nth(9n, s1) === nth(9n, s2)) ? xavRslotsEqP(nth(6n, s1), nth(6n, s2)) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  return (al_bool((nth(0n, s1) === nth(0n, s2))) && (al_bool((nth(1n, s1) === nth(1n, s2))) && (al_bool((nth(2n, s1) === nth(2n, s2))) && (al_bool((nth(3n, s1) === nth(3n, s2))) && (al_bool((nth(4n, s1) === nth(4n, s2))) && (al_bool((nth(5n, s1) === nth(5n, s2))) && (al_bool((nth(7n, s1) === nth(7n, s2))) && (al_bool((nth(8n, s1) === nth(8n, s2))) && (al_bool((nth(9n, s1) === nth(9n, s2))) && al_equal(nth(6n, s1), nth(6n, s2)))))))))));
 }
 
 /**
@@ -5900,22 +5841,24 @@ export function xavAirReachLoop(wl: XaiIntList, succsM: XaiIntListMap, seen: Xai
   }
 }
 
-/** Iterative Dominator Computation on Reachable Blocks (map-set intersection) */
-export function xavAirMapInterKeys<K, V>(ks: readonly K[], b: ReadonlyMap<K, V>, acc: ReadonlyMap<K, boolean>): ReadonlyMap<K, boolean> {
+/** Remove keys absent from the other dominator set, reusing unchanged trie nodes. */
+export function xavAirInterKeys(ks: XaiIntList, b: XaiIntSet, acc: XaiIntSet): XaiIntSet {
   if ((ks === null)) {
     return acc;
   } else {
     const key = head(ks);
-    return xavAirMapInterKeys(tail(ks), b, (b.has(key) ? mapPut(acc, key, true) : acc));
+    return xavAirInterKeys(tail(ks), b, (b.has(key) ? acc : mapDel(acc, key)));
   }
 }
 
-/** Compute the set intersection of two maps by key, iterating over the smaller map for speed. */
-export function xavAirMapInter<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): ReadonlyMap<K, boolean> {
-  if ((al_len(a) <= al_len(b))) {
-    return xavAirMapInterKeys(mapKeys(a), b, new Map());
+/** Intersect the smaller dominator set with the larger one without rebuilding it. */
+export function xavAirMapInter(a: XaiIntSet, b: XaiIntSet): XaiIntSet {
+  if (al_eq(a, b)) {
+    return a;
+  } else if ((al_len(a) <= al_len(b))) {
+    return xavAirInterKeys(mapKeys(a), b, a);
   } else {
-    return xavAirMapInterKeys(mapKeys(b), a, new Map());
+    return xavAirInterKeys(mapKeys(b), a, b);
   }
 }
 
@@ -6999,7 +6942,7 @@ export function xavAmirSoffsEqP(a: XaiIntIntMap, b: XaiIntIntMap): boolean {
 
 /** Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence. */
 export function xavAmirStEqP(s1: readonly unknown[], s2: readonly unknown[]): boolean {
-  return ((nth(0n, s1) === nth(0n, s2)) ? ((nth(1n, s1) === nth(1n, s2)) ? ((nth(2n, s1) === nth(2n, s2)) ? ((nth(3n, s1) === nth(3n, s2)) ? ((nth(4n, s1) === nth(4n, s2)) ? ((nth(5n, s1) === nth(5n, s2)) ? ((nth(8n, s1) === nth(8n, s2)) ? ((nth(9n, s1) === nth(9n, s2)) ? (al_truthy(xavRslotsEqP(nth(6n, s1), nth(6n, s2))) ? xavAmirSoffsEqP(nth(7n, s1), nth(7n, s2)) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  return ((nth(0n, s1) === nth(0n, s2)) ? ((nth(1n, s1) === nth(1n, s2)) ? ((nth(2n, s1) === nth(2n, s2)) ? ((nth(3n, s1) === nth(3n, s2)) ? ((nth(4n, s1) === nth(4n, s2)) ? ((nth(5n, s1) === nth(5n, s2)) ? ((nth(8n, s1) === nth(8n, s2)) ? ((nth(9n, s1) === nth(9n, s2)) ? (al_equal(nth(6n, s1), nth(6n, s2)) ? xavAmirSoffsEqP(nth(7n, s1), nth(7n, s2)) : null) : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match! */

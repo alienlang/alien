@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 623 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 620 fns, 0 structs | 23 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -244,58 +244,17 @@ def xan_format_ms(dt_ns) -> str:
     frac = (tenths % 10)
     return (str(whole) + "." + str(frac))
 
-# Byte-by-byte equality loop backing prefix and substring matching.
-def xan_match_at_loop(hay: str, pos: int, needle: str, j: int, nlen: int) -> bool:
-    if (j >= nlen):
-        return True
-    elif al_num_eq(al_at(hay, al_wrap((pos + j))), al_at(needle, j)):
-        return xan_match_at_loop(hay, pos, needle, al_wrap((j + 1)), nlen)
-    else:
-        return None
-
-# Return true if string begins with the literal prefix.
+# Recognize a literal byte prefix without an interpreted per-byte loop.
 def xan_str_starts_with_p(s: str, pfx: str) -> bool:
-    slen = al_len(s)
-    plen = al_len(pfx)
-    if (slen < plen):
-        return None
-    else:
-        return xan_match_at_loop(s, 0, pfx, 0, plen)
+    return string_eq_at(s, 0, pfx)
 
-# Scan haystack offsets for a literal needle substring.
-def xan_str_contains_loop(hay: str, pos: int, maxpos: int, needle: str, nlen: int) -> bool:
-    if (pos > maxpos):
-        return None
-    elif al_truthy(xan_match_at_loop(hay, pos, needle, 0, nlen)):
-        return True
-    else:
-        return xan_str_contains_loop(hay, al_wrap((pos + 1)), maxpos, needle, nlen)
-
-# Return true if haystack contains the literal substring.
+# Return true if a literal byte substring is present.
 def xan_str_contains_p(hay: str, needle: str) -> bool:
-    hlen = al_len(hay)
-    nlen = al_len(needle)
-    if al_num_eq(nlen, 0):
-        return True
-    elif (hlen < nlen):
-        return None
-    else:
-        return xan_str_contains_loop(hay, 0, al_wrap((hlen - nlen)), needle, nlen)
+    return al_bool((string_find(hay, needle, 0) >= 0))
 
-# Accumulate strings interleaved with a separator into a byte buffer.
-def xan_join_loop(items: XanStrList, sep: str, first: bool, acc: XanStrList) -> str:
-    if (items is None):
-        return bytes_concat(reverse(acc))
-    else:
-        acc1 = (acc if al_truthy(first) else cons(sep, acc))
-        return xan_join_loop(tail(items), sep, None, cons(head(items), acc1))
-
-# Concatenate a list of strings with a separator.
+# Join fragments without allocating a second list for separators.
 def xan_join(items: XanStrList, sep: str) -> str:
-    if (items is None):
-        return ""
-    else:
-        return xan_join_loop(items, sep, True, None)
+    return string_join(items, sep)
 
 # Escape quotes, backslashes, and control characters for --json diagnostic output.
 def xan_json_esc_loop(s: str, i: int, n: int, acc: XanStrList) -> str:
@@ -3654,9 +3613,22 @@ def xan_lin_merge_coeffs(a, b, acc):
 def xan_lin_add(l1, l2):
     return cons((head(l1) + head(l2)), xan_lin_merge_coeffs(tail(l1), tail(l2), None))
 
-# Negate a canonical linear form (multiplying constant and all coefficients by -1).
+# Negate ordered exact nonzero coefficients, sharing the last result cell with the final list.
+def xan_lin_neg_coeffs(cs, acc):
+    if (cs is None):
+        return reverse(acc)
+    else:
+        p = head(cs)
+        neg = cons(head(p), (0 - tail(p)))
+        rem = tail(cs)
+        if (rem is None):
+            return xan_rev_append(acc, [neg])
+        else:
+            return xan_lin_neg_coeffs(rem, cons(neg, acc))
+
+# Negate a canonical linear form directly: exact negation cannot introduce zero coefficients.
 def xan_lin_neg(l):
-    return xan_lin_scale(l, -1)
+    return cons((0 - head(l)), xan_lin_neg_coeffs(tail(l), None))
 
 # Subtract two canonical linear forms (l1 - l2) in exact BigInt arithmetic.
 def xan_lin_sub(l1, l2):
@@ -3683,16 +3655,20 @@ def xan_lin_coeff(cs, v):
         else:
             return xan_lin_coeff(tail(cs), v)
 
-# Compute the GCD across all variable coefficients of a linear inequality for Chvatal-Gomory tightening.
+# Return the gcd across sparse coefficients, stopping at a unit coefficient.
 def xan_lin_coeffs_gcd(cs, g):
     if (cs is None):
         return g
     else:
-        ng = xan_gcd(g, tail(head(cs)))
-        if al_num_eq(ng, 1):
+        c = tail(head(cs))
+        if (al_eq(c, 1) or al_eq(c, -1)):
             return 1
         else:
-            return xan_lin_coeffs_gcd(tail(cs), ng)
+            ng = xan_gcd(g, c)
+            if al_num_eq(ng, 1):
+                return 1
+            else:
+                return xan_lin_coeffs_gcd(tail(cs), ng)
 
 # Verify that a positive divisor d evenly divides every variable coefficient of a linear form.
 def xan_lin_all_div_p(cs, d):
@@ -4874,14 +4850,6 @@ def xan_s_gcd_norm_loop(act, bank, bn, srev, out_act):
                     return xan_s_gcd_norm_loop(tail(act), map_put(bank, bn, nlin), al_wrap((bn + 1)), cons([sym("div"), idx, g], srev), cons(cons(bn, nlin), out_act))
             else:
                 return xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
-
-# Negate every variable coefficient in a sparse linear combination while preserving variable order.
-def xan_lin_neg_coeffs(cs, acc):
-    if (cs is None):
-        return reverse(acc)
-    else:
-        p = head(cs)
-        return xan_lin_neg_coeffs(tail(cs), cons(cons(head(p), (0 - tail(p))), acc))
 
 # Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
 # Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.

@@ -200,29 +200,14 @@
 (def xav-trunc ((s str) (maxn i64)) -> str
   (if (fx<= (len s) maxn) s (sub s 0 maxn)))
 
-;; Byte-by-byte equality loop backing prefix and suffix predicates.
-(def xav-match-at-loop ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
-  (cond
-    ((fx>= j nlen) t)
-    ((fx= (at hay (fx+ pos j)) (at needle j))
-     (xav-match-at-loop hay pos needle (fx+ j 1) nlen))
-    (t nil)))
-
-;; Return true if string starts with the given literal prefix.
+;; Match a literal prefix without an interpreted per-byte loop.
 (def xav-str-starts-with-p ((s str) (pfx str)) -> bool
-  (let ((slen (len s))
-        (plen (len pfx)))
-    (if (fx< slen plen)
-      nil
-      (xav-match-at-loop s 0 pfx 0 plen))))
+  (string-eq-at s 0 pfx))
 
-;; Return true if string ends with the given literal suffix.
+;; Match a literal suffix, rejecting shorter strings before computing the offset.
 (def xav-str-ends-with-p ((s str) (sfx str)) -> bool
-  (let ((slen (len s))
-        (xlen (len sfx)))
-    (if (fx< slen xlen)
-      nil
-      (xav-match-at-loop s (fx- slen xlen) sfx 0 xlen))))
+  (let ((start (fx- (len s) (len sfx))))
+    (and (fx>= start 0) (string-eq-at s start sfx))))
 
 ;; Return true if haystack contains the literal substring.
 (def xav-str-contains-p ((hay str) (needle str)) -> bool
@@ -379,31 +364,20 @@
       (xav-map-union-keys (cdr ks) src
         (if (has dst key) dst (put dst key (get src key)))))))
 
-;; Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
-(def (xav-map-union k v) ((a (map k v)) (b (map k v))) -> (map k v)
+;; Union the P1 sets, retaining either input unchanged when they already agree.
+(def xav-map-union ((a xai-str-set) (b xai-str-set)) -> xai-str-set
   (cond
+    ((eq a b) a)
     ((fx= (map-len a) 0) b)
     ((fx= (map-len b) 0) a)
     ((fx< (map-len a) (map-len b)) (xav-map-union-keys (map-keys a) a b))
     (t (xav-map-union-keys (map-keys b) b a))))
 
-;; Check that every key in a list exists in the comparison map.
-(def (xav-map-keys-eq-loop k v) ((ks (list k)) (b (map k v))) -> bool
-  (cond
-    ((null ks) t)
-    ((has b (car ks)) (xav-map-keys-eq-loop (cdr ks) b))
-    (t nil)))
+;; Compare boolean sets without materializing and sorting their keys.
+(def (xav-set-eq-p k) ((a (map k bool)) (b (map k bool))) -> bool
+  (equal a b))
 
-;; Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
-(def (xav-set-eq-p k v) ((a (map k v)) (b (map k v))) -> bool
-  (let ((la (map-len a))
-        (lb (map-len b)))
-    (cond
-      ((not (fx= la lb)) nil)
-      ((fx= la 0) t)
-      (t (xav-map-keys-eq-loop (map-keys a) b)))))
-
-;; rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit)
+;; Join stack-slot taints. An allocation pointer survives only when both paths agree.
 (def xav-rslots-merge-val (va vb)
   (cond
     ((or (eq va t) (eq vb t)) t)
@@ -413,36 +387,29 @@
     ((or (eq va 'nfx) (eq vb 'nfx)) 'nfx)
     (t nil)))
 
-;; Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
-(def xav-rslots-merge-keys ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map) (acc xai-rslots-map)) -> xai-rslots-map
+;; Update only left-hand slots whose taint changes in the join.
+(def xav-rslots-merge-left ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
+  (if (null ks)
+    a
+    (let* ((k (car ks))
+           (old (get a k))
+           (v (xav-rslots-merge-val old (get b k))))
+      (xav-rslots-merge-left (cdr ks) (if (eq v old) a (put a k v)) b))))
+
+;; Add right-only slots, demoting allocation pointers that lack left-hand proof.
+(def xav-rslots-merge-right ((ks xai-int-list) (acc xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
   (if (null ks)
     acc
-    (let* ((k (car ks))
-           (v (xav-rslots-merge-val (get a k) (get b k))))
-      (xav-rslots-merge-keys (cdr ks) a b (if (null v) acc (put acc k v))))))
+    (let ((k (car ks)))
+      (xav-rslots-merge-right (cdr ks)
+        (if (has acc k) acc (put acc k (xav-rslots-merge-val nil (get b k)))) b))))
 
-;; Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+;; Reuse an equal slot map, or update a persistent input only at changed slots.
 (def xav-rslots-merge ((a xai-rslots-map) (b xai-rslots-map)) -> xai-rslots-map
   (cond
-    ((fx= (map-len a) 0) (xav-rslots-merge-keys (map-keys b) a b (map)))
-    ((fx= (map-len b) 0) (xav-rslots-merge-keys (map-keys a) a b (map)))
-    (t (xav-rslots-merge-keys (map-keys b) a b (xav-rslots-merge-keys (map-keys a) a b (map))))))
-
-;; Compare rslots lattice tags for every offset key in `ks` across two maps.
-(def xav-rslots-eq-loop ((ks xai-int-list) (a xai-rslots-map) (b xai-rslots-map)) -> bool
-  (cond
-    ((null ks) t)
-    ((eq (get a (car ks)) (get b (car ks))) (xav-rslots-eq-loop (cdr ks) a b))
-    (t nil)))
-
-;; Test exact equality of two raw-slot taint maps for fixed-point convergence.
-(def xav-rslots-eq-p ((a xai-rslots-map) (b xai-rslots-map)) -> bool
-  (let ((la (map-len a))
-        (lb (map-len b)))
-    (cond
-      ((not (fx= la lb)) nil)
-      ((fx= la 0) t)
-      (t (xav-rslots-eq-loop (map-keys a) a b)))))
+    ((equal a b) a)
+    ((fx< (map-len a) (map-len b)) (xav-rslots-merge b a))
+    (t (xav-rslots-merge-right (map-keys b) (xav-rslots-merge-left (map-keys a) a b) b))))
 
 ;; Test whether GPR `r` is marked non-fixnum-tagged in the 16-bit `nfx` mask.
 (def xav-nfx-p ((nfx i64) (r i64)) -> bool
@@ -1601,18 +1568,16 @@
     ((fx>= (xav-vk-rank a) (xav-vk-rank b)) a)
     (t b)))
 
-;; Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
-(def xav-vk-join-loop ((v1 i64) (v2 i64) (r i64) (acc i64)) -> i64
-  (if (fx>= r 16)
-    acc
-    (let* ((a (xav-vk-get v1 r))
-           (b (xav-vk-get v2 r))
-           (j (xav-vk-join1 a b)))
-      (xav-vk-join-loop v1 v2 (fx+ r 1) (fxor acc (fxshl j (fxshl r 1)))))))
-
-;; Join two packed 16-GPR value-kind words, short-circuiting when equal.
+;; Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+;; the original high bit is the low rank bit. Select the right lane only when its rank is larger.
 (def xav-vk-join ((v1 i64) (v2 i64)) -> i64
-  (if (fx= v1 v2) v1 (xav-vk-join-loop v1 v2 0 0)))
+  (let* ((diff (fxxor v1 v2))
+         (hi-diff (fxand diff 1431655765))
+         (right-hi-wins (fxand v1 hi-diff))
+         (right-lo-wins (fxand (fxshr v2 1) (fxshr diff 1)))
+         (right (fxor right-hi-wins (fxand right-lo-wins (fxxor 1431655765 hi-diff))))
+         (lanes (fxor right (fxshl right 1))))
+    (fxxor v1 (fxand lanes diff))))
 
 ;; Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
 (def xav-state-eq-p ((s1 list) (s2 list)) -> bool
@@ -1625,7 +1590,7 @@
        (fx= (nth 7 s1) (nth 7 s2))
        (fx= (nth 8 s1) (nth 8 s2))
        (fx= (nth 9 s1) (nth 9 s2))
-       (xav-rslots-eq-p (nth 6 s1) (nth 6 s2))))
+       (equal (nth 6 s1) (nth 6 s2))))
 
 ;; Merge two abstract states at a CFG join point.
 ;; Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
@@ -4937,18 +4902,19 @@
         (xav-air-reach-loop rem succs-m seen)
         (xav-air-reach-loop (xav-append-fast (get-or succs-m b nil) rem) succs-m (put seen b t))))))
 
-;; Iterative Dominator Computation on Reachable Blocks (map-set intersection)
-(def (xav-air-map-inter-keys k v) ((ks (list k)) (b (map k v)) (acc (map k bool))) -> (map k bool)
+;; Remove keys absent from the other dominator set, reusing unchanged trie nodes.
+(def xav-air-inter-keys ((ks xai-int-list) (b xai-int-set) (acc xai-int-set)) -> xai-int-set
   (if (null ks)
     acc
     (let ((key (car ks)))
-      (xav-air-map-inter-keys (cdr ks) b (if (has b key) (put acc key t) acc)))))
+      (xav-air-inter-keys (cdr ks) b (if (has b key) acc (del acc key))))))
 
-;; Compute the set intersection of two maps by key, iterating over the smaller map for speed.
-(def (xav-air-map-inter k v) ((a (map k v)) (b (map k v))) -> (map k bool)
-  (if (fx<= (map-len a) (map-len b))
-    (xav-air-map-inter-keys (map-keys a) b (map))
-    (xav-air-map-inter-keys (map-keys b) a (map))))
+;; Intersect the smaller dominator set with the larger one without rebuilding it.
+(def xav-air-map-inter ((a xai-int-set) (b xai-int-set)) -> xai-int-set
+  (cond
+    ((eq a b) a)
+    ((fx<= (map-len a) (map-len b)) (xav-air-inter-keys (map-keys a) b a))
+    (t (xav-air-inter-keys (map-keys b) a b))))
 
 ;; Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
 (def xav-air-init-dom-loop ((rblks xai-int-list) (all-reach xai-int-set) (dom-m xai-dom-map)) -> xai-dom-map
@@ -5794,7 +5760,7 @@
        (fx= (nth 5 s1) (nth 5 s2))
        (fx= (nth 8 s1) (nth 8 s2))
        (fx= (nth 9 s1) (nth 9 s2))
-       (xav-rslots-eq-p (nth 6 s1) (nth 6 s2))
+       (equal (nth 6 s1) (nth 6 s2))
        (xav-amir-soffs-eq-p (nth 7 s1) (nth 7 s2))))
 
 ;; Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!

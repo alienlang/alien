@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 829 fns, 0 structs | 58 effectful]
+// [Alien pure view (rust) | 827 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -315,74 +315,19 @@ pub fn xal_count_lines(s: String) -> i64 {
     }
 }
 
-/// Verifies byte-for-byte equality of a needle against a haystack starting at a given offset.
-pub fn xal_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i64) -> bool {
-    if (j >= nlen) {
-        true
-    } else if (al_at(hay, al_wrap((pos + j))) == al_at(needle, j)) {
-        xal_match_at_loop(hay, pos, needle, al_wrap((j + 1)), nlen)
-    } else {
-        None
-    }
-}
-
-/// Scans haystack positions up to maxpos looking for a literal substring match.
-pub fn xal_str_contains_loop(hay: String, pos: i64, maxpos: i64, needle: String, nlen: i64, b0: i64) -> bool {
-    if (pos > maxpos) {
-        None
-    } else {
-        let hit = bytes_find_byte(hay, pos, b0);
-        if ((hit < 0) || (hit > maxpos)) {
-            None
-        } else if al_truthy(xal_match_at_loop(hay, hit, needle, 1, nlen)) {
-            true
-        } else {
-            xal_str_contains_loop(hay, al_wrap((hit + 1)), maxpos, needle, nlen, b0)
-        }
-    }
-}
-
-/// Reports whether a string contains a literal substring without regex overhead.
+/// Reports whether a string contains a literal byte substring.
 pub fn xal_str_contains_p(hay: String, needle: String) -> bool {
-    let hlen = hay.len();
-    let nlen = needle.len();
-    if (nlen == 0) {
-        true
-    } else if (hlen < nlen) {
-        None
-    } else {
-        xal_str_contains_loop(hay, 0, al_wrap((hlen - nlen)), needle, nlen, al_at(needle, 0))
-    }
+    (string_find(hay, needle, 0) >= 0)
 }
 
 /// Reports whether a string starts with a given literal byte prefix.
 pub fn xal_str_starts_with_p(s: String, pfx: String) -> bool {
-    let slen = s.len();
-    let plen = pfx.len();
-    if (slen < plen) {
-        None
-    } else {
-        xal_match_at_loop(s, 0, pfx, 0, plen)
-    }
+    string_eq_at(s, 0, pfx)
 }
 
-/// Tail-recursively interleaves separator strings into an accumulator for linear-time joining.
-pub fn xal_join_loop(items: XalStrList, sep: String, first: bool, acc: XalStrList) -> String {
-    if items.is_none() {
-        bytes_concat(reverse(acc))
-    } else {
-        let acc1 = (if al_truthy(first) { acc } else { cons(sep, acc) });
-        xal_join_loop(tail(items), sep, None, cons(head(items), acc1))
-    }
-}
-
-/// Joins a list of strings with a separator string using a single final bytes-concat.
+/// Joins Lean source fragments in one allocation without building an interleaved list.
 pub fn xal_join(items: XalStrList, sep: String) -> String {
-    if items.is_none() {
-        ""
-    } else {
-        xal_join_loop(items, sep, true, None)
-    }
+    string_join(items, sep)
 }
 
 /// Walks a vector backwards to construct its element list in original order.
@@ -3679,21 +3624,27 @@ pub fn xal_aval_ctor_pats() -> Val {
     vec![".nil", ".int _", ".float _", ".str _", ".sym _", ".pair _ _", ".vec _", ".i64vec _", ".f64vec _", ".f32vec _", ".i32vec _", ".u8vec _", ".map _", ".err _"]
 }
 
-/// Emits `isFalse` disequality cases pairing one `AVal` constructor against every distinct constructor.
+/// Prebuild the two fixed fragments of each disequality clause, sharing them across the matrix.
+pub fn xal_decaval_fragments(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        xal_decaval_fragments(tail(ps), cons(cons(concat("  | ", p, ", "), concat(p, " => isFalse (by intro h; cases h)\n")), acc))
+    }
+}
+
+/// Emit the off-diagonal clauses in constructor order, omitting the shared diagonal entry.
 pub fn xal_decaval_offdiag_inner(p1: Val, all: Val, acc: Val) -> Val {
     if all.is_none() {
         acc
     } else {
         let p2 = head(all);
-        if (p1 == p2) {
-            xal_decaval_offdiag_inner(p1, tail(all), acc)
-        } else {
-            xal_decaval_offdiag_inner(p1, tail(all), cons(concat("  | ", p1, ", ", p2, " => isFalse (by intro h; cases h)\n"), acc))
-        }
+        xal_decaval_offdiag_inner(p1, tail(all), (if al_eq(p1, p2) { acc } else { cons(tail(p2), cons(head(p1), acc)) }))
     }
 }
 
-/// Iterates over all `AVal` constructors to build the complete off-diagonal matrix for `DecidableEq AVal`.
+/// Assemble the complete matrix in one final join to keep Lean branch order stable.
 pub fn xal_decaval_offdiag_loop(ps: Val, all: Val, acc: Val) -> Val {
     if ps.is_none() {
         bytes_concat(reverse(acc))
@@ -3702,9 +3653,9 @@ pub fn xal_decaval_offdiag_loop(ps: Val, all: Val, acc: Val) -> Val {
     }
 }
 
-/// Generates all pairwise distinct constructor cases of `decAVal` so `DecidableEq AVal` has zero catch-all overlap.
+/// Generate every distinct constructor case so `DecidableEq AVal` needs no overlapping catch-all.
 pub fn xal_emit_decaval_offdiag() -> Val {
-    let ps = xal_aval_ctor_pats();
+    let ps = xal_decaval_fragments(xal_aval_ctor_pats(), None);
     xal_decaval_offdiag_loop(ps, ps, None)
 }
 
@@ -5380,25 +5331,25 @@ pub fn xal_type_to_lean_top(ty: Val, smap: Val, dmap: Val) -> Val {
     xal_type_to_lean_inner(ty, None, smap, dmap, true)
 }
 
-/// Recursively checks whether a Lean type derived from an Alien type expression supports `DecidableEq` (no floats).
-pub fn xal_type_decidable_eq_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
+/// Check Lean `DecidableEq` eligibility, threading the memo through recursive declarations.
+pub fn xal_type_decidable_eq_memo(ty: Val, tpset: Val, smap: Val, dmap: Val, depth: Val, memo: Val) -> Val {
     if (depth <= 0) {
-        true
+        (true, memo)
     } else if ty.is_none() {
-        true
+        (true, memo)
     } else if symbolp(ty) {
         if ((!tpset.is_none()) && (!(member(ty, tpset)).is_none())) {
-            true
+            (true, memo)
         } else {
             let s = xal_unbang_type_str(ty);
             if ((s == "f64") || (s == "float") || (s == "f32-vec") || (s == "f64-vec")) {
-                None
+                (None, memo)
             } else if ((!smap.is_none()) && smap.contains_key(ty) && al_truthy(al_at(smap.get(ty), 3)) && (al_at(smap.get(ty), 4)).is_none()) {
-                xal_all_decidable_eq_p_with(al_at(smap.get(ty), 2), None, smap, dmap, al_wrap((depth - 1)))
+                xal_decl_decidable_eq_memo(sym("struct"), smap.get(ty), smap, dmap, al_wrap((depth - 1)), memo)
             } else if ((!dmap.is_none()) && dmap.contains_key(ty) && (al_at(dmap.get(ty), 2)).is_none()) {
-                xal_data_decidable_eq_p_with(al_at(dmap.get(ty), 1), None, smap, dmap, al_wrap((depth - 1)))
+                xal_decl_decidable_eq_memo(sym("data"), dmap.get(ty), smap, dmap, al_wrap((depth - 1)), memo)
             } else {
-                true
+                (true, memo)
             }
         }
     } else if (pairp(ty) && al_truthy(xal_proper_list_p(ty)) && symbolp(head(ty))) {
@@ -5407,40 +5358,62 @@ pub fn xal_type_decidable_eq_p_with(ty: Val, tpset: Val, smap: Val, dmap: Val, d
         let tlen = xal_proper_list_len(tail(ty));
         let hs = xal_unbang_type_str(head(ty));
         if ((string_downcase(hd.to_string()) == "list") && (tlen == 1)) {
-            xal_type_decidable_eq_p_with(head(targs), tpset, smap, dmap, al_wrap((depth - 1)))
+            xal_type_decidable_eq_memo(head(targs), tpset, smap, dmap, al_wrap((depth - 1)), memo)
         } else if ((((hs == "vec") || (hs == "pvec")) && (tlen == 1)) || (((hs == "map") || (hs == "pair")) && (tlen == 2))) {
-            true
+            (true, memo)
         } else if ((!smap.is_none()) && smap.contains_key(hd) && al_truthy(al_at(smap.get(hd), 3)) && (tlen == xal_proper_list_len(al_at(smap.get(hd), 4)))) {
-            (if al_truthy(xal_all_decidable_eq_p_with(al_at(smap.get(hd), 2), al_at(smap.get(hd), 4), smap, dmap, al_wrap((depth - 1)))) { xal_all_decidable_eq_p_with(targs, tpset, smap, dmap, al_wrap((depth - 1))) } else { None })
+            let (ok, next) = xal_decl_decidable_eq_memo(sym("struct"), smap.get(hd), smap, dmap, al_wrap((depth - 1)), memo);
+            if al_truthy(ok) {
+                xal_all_decidable_eq_memo(targs, tpset, smap, dmap, al_wrap((depth - 1)), next)
+            } else {
+                (None, next)
+            }
         } else if ((!dmap.is_none()) && dmap.contains_key(hd) && (tlen == xal_proper_list_len(al_at(dmap.get(hd), 2)))) {
-            (if al_truthy(xal_data_decidable_eq_p_with(al_at(dmap.get(hd), 1), al_at(dmap.get(hd), 2), smap, dmap, al_wrap((depth - 1)))) { xal_all_decidable_eq_p_with(targs, tpset, smap, dmap, al_wrap((depth - 1))) } else { None })
+            let (ok, next) = xal_decl_decidable_eq_memo(sym("data"), dmap.get(hd), smap, dmap, al_wrap((depth - 1)), memo);
+            if al_truthy(ok) {
+                xal_all_decidable_eq_memo(targs, tpset, smap, dmap, al_wrap((depth - 1)), next)
+            } else {
+                (None, next)
+            }
         } else {
-            true
+            (true, memo)
         }
     } else {
-        true
+        (true, memo)
     }
 }
 
-/// Checks whether a monomorphic Alien type expression can safely derive Lean's `DecidableEq`.
-pub fn xal_type_decidable_eq_p(ty: Val, smap: Val, dmap: Val, depth: Val) -> Val {
-    xal_type_decidable_eq_p_with(ty, None, smap, dmap, depth)
-}
-
-/// Verifies `DecidableEq` eligibility across every field type of a struct or variant.
-pub fn xal_all_decidable_eq_p_with(ftypes: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
-    if ftypes.is_none() {
-        true
-    } else if al_truthy(xal_type_decidable_eq_p_with(head(ftypes), tpset, smap, dmap, depth)) {
-        xal_all_decidable_eq_p_with(tail(ftypes), tpset, smap, dmap, depth)
+/// Cache completed declaration checks only. Remaining depth preserves the original cycle cutoff.
+/// Fields use the declaration's own type parameters; caller type arguments are checked separately.
+pub fn xal_decl_decidable_eq_memo(tag: Val, rec: Val, smap: Val, dmap: Val, depth: Val, memo: Val) -> Val {
+    let key = vec![tag, al_at(rec, 0), depth];
+    let hit = memo.get(key);
+    if hit.is_none() {
+        let (ok, next) = (if al_eq(tag, sym("struct")) { xal_all_decidable_eq_memo(al_at(rec, 2), al_at(rec, 4), smap, dmap, depth, memo) } else { xal_data_decidable_eq_memo(al_at(rec, 1), al_at(rec, 2), smap, dmap, depth, memo) });
+        (ok, map_put(next, key, (if al_truthy(ok) { sym("yes") } else { sym("no") })))
     } else {
-        None
+        (al_eq(hit, sym("yes")), memo)
     }
 }
 
-/// Monomorphic wrapper checking `DecidableEq` eligibility across a list of field types.
-pub fn xal_all_decidable_eq_p(ftypes: Val, smap: Val, dmap: Val, depth: Val) -> Val {
-    xal_all_decidable_eq_p_with(ftypes, None, smap, dmap, depth)
+/// Check every field in order, keeping memo entries from earlier siblings.
+pub fn xal_all_decidable_eq_memo(ftypes: Val, tpset: Val, smap: Val, dmap: Val, depth: Val, memo: Val) -> Val {
+    if ftypes.is_none() {
+        (true, memo)
+    } else {
+        let (ok, next) = xal_type_decidable_eq_memo(head(ftypes), tpset, smap, dmap, depth, memo);
+        if al_truthy(ok) {
+            xal_all_decidable_eq_memo(tail(ftypes), tpset, smap, dmap, depth, next)
+        } else {
+            (None, next)
+        }
+    }
+}
+
+/// Check equality eligibility for the fields of a struct using a fresh memo.
+pub fn xal_all_decidable_eq_p_with(ftypes: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
+    let (ok, _memo) = xal_all_decidable_eq_memo(ftypes, tpset, smap, dmap, depth, HashMap::new());
+    ok
 }
 
 /// Checks whether all instantiated type-argument kinds support faithful structural `DecidableEq` (excluding bool/float).
@@ -5693,20 +5666,24 @@ pub fn xal_data_variant_lines(tret_str: Val, vs: Val, tpset: Val, smap: Val, dma
     }
 }
 
-/// Checks whether all variants of a `data` declaration are free of floats so `DecidableEq` can be derived.
-pub fn xal_data_decidable_eq_p_with(vs: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
+/// Check all variants, sharing completed type checks across their fields.
+pub fn xal_data_decidable_eq_memo(vs: Val, tpset: Val, smap: Val, dmap: Val, depth: Val, memo: Val) -> Val {
     if vs.is_none() {
-        true
-    } else if al_truthy(xal_all_decidable_eq_p_with(al_at(head(vs), 2), tpset, smap, dmap, depth)) {
-        xal_data_decidable_eq_p_with(tail(vs), tpset, smap, dmap, depth)
+        (true, memo)
     } else {
-        None
+        let (ok, next) = xal_all_decidable_eq_memo(al_at(head(vs), 2), tpset, smap, dmap, depth, memo);
+        if al_truthy(ok) {
+            xal_data_decidable_eq_memo(tail(vs), tpset, smap, dmap, depth, next)
+        } else {
+            (None, next)
+        }
     }
 }
 
-/// Monomorphic wrapper checking whether a `data` declaration can derive `DecidableEq`.
-pub fn xal_data_decidable_eq_p(vs: Val, smap: Val, dmap: Val, depth: Val) -> Val {
-    xal_data_decidable_eq_p_with(vs, None, smap, dmap, depth)
+/// Check equality eligibility for an inductive type using a fresh memo.
+pub fn xal_data_decidable_eq_p_with(vs: Val, tpset: Val, smap: Val, dmap: Val, depth: Val) -> Val {
+    let (ok, _memo) = xal_data_decidable_eq_memo(vs, tpset, smap, dmap, depth, HashMap::new());
+    ok
 }
 
 /// Emits a Lean `inductive` declaration (with `Repr` and optional `DecidableEq`) for an Alien `data` type.

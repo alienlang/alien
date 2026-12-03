@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 623 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 620 fns, 0 structs | 23 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -233,69 +233,19 @@ pub fn xan_format_ms(dt_ns: Val) -> String {
     concat(whole.to_string(), ".", frac.to_string())
 }
 
-/// Byte-by-byte equality loop backing prefix and substring matching.
-pub fn xan_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i64) -> bool {
-    if (j >= nlen) {
-        true
-    } else if (al_at(hay, al_wrap((pos + j))) == al_at(needle, j)) {
-        xan_match_at_loop(hay, pos, needle, al_wrap((j + 1)), nlen)
-    } else {
-        None
-    }
-}
-
-/// Return true if string begins with the literal prefix.
+/// Recognize a literal byte prefix without an interpreted per-byte loop.
 pub fn xan_str_starts_with_p(s: String, pfx: String) -> bool {
-    let slen = s.len();
-    let plen = pfx.len();
-    if (slen < plen) {
-        None
-    } else {
-        xan_match_at_loop(s, 0, pfx, 0, plen)
-    }
+    string_eq_at(s, 0, pfx)
 }
 
-/// Scan haystack offsets for a literal needle substring.
-pub fn xan_str_contains_loop(hay: String, pos: i64, maxpos: i64, needle: String, nlen: i64) -> bool {
-    if (pos > maxpos) {
-        None
-    } else if al_truthy(xan_match_at_loop(hay, pos, needle, 0, nlen)) {
-        true
-    } else {
-        xan_str_contains_loop(hay, al_wrap((pos + 1)), maxpos, needle, nlen)
-    }
-}
-
-/// Return true if haystack contains the literal substring.
+/// Return true if a literal byte substring is present.
 pub fn xan_str_contains_p(hay: String, needle: String) -> bool {
-    let hlen = hay.len();
-    let nlen = needle.len();
-    if (nlen == 0) {
-        true
-    } else if (hlen < nlen) {
-        None
-    } else {
-        xan_str_contains_loop(hay, 0, al_wrap((hlen - nlen)), needle, nlen)
-    }
+    (string_find(hay, needle, 0) >= 0)
 }
 
-/// Accumulate strings interleaved with a separator into a byte buffer.
-pub fn xan_join_loop(items: XanStrList, sep: String, first: bool, acc: XanStrList) -> String {
-    if items.is_none() {
-        bytes_concat(reverse(acc))
-    } else {
-        let acc1 = (if al_truthy(first) { acc } else { cons(sep, acc) });
-        xan_join_loop(tail(items), sep, None, cons(head(items), acc1))
-    }
-}
-
-/// Concatenate a list of strings with a separator.
+/// Join fragments without allocating a second list for separators.
 pub fn xan_join(items: XanStrList, sep: String) -> String {
-    if items.is_none() {
-        ""
-    } else {
-        xan_join_loop(items, sep, true, None)
-    }
+    string_join(items, sep)
 }
 
 /// Escape quotes, backslashes, and control characters for --json diagnostic output.
@@ -4532,9 +4482,25 @@ pub fn xan_lin_add(l1: Val, l2: Val) -> Val {
     cons((head(l1) + head(l2)), xan_lin_merge_coeffs(tail(l1), tail(l2), None))
 }
 
-/// Negate a canonical linear form (multiplying constant and all coefficients by -1).
+/// Negate ordered exact nonzero coefficients, sharing the last result cell with the final list.
+pub fn xan_lin_neg_coeffs(cs: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(cs);
+        let neg = cons(head(p), (0 - tail(p)));
+        let rem = tail(cs);
+        if rem.is_none() {
+            xan_rev_append(acc, vec![neg])
+        } else {
+            xan_lin_neg_coeffs(rem, cons(neg, acc))
+        }
+    }
+}
+
+/// Negate a canonical linear form directly: exact negation cannot introduce zero coefficients.
 pub fn xan_lin_neg(l: Val) -> Val {
-    xan_lin_scale(l, -1)
+    cons((0 - head(l)), xan_lin_neg_coeffs(tail(l), None))
 }
 
 /// Subtract two canonical linear forms (l1 - l2) in exact BigInt arithmetic.
@@ -4568,16 +4534,21 @@ pub fn xan_lin_coeff(cs: Val, v: Val) -> Val {
     }
 }
 
-/// Compute the GCD across all variable coefficients of a linear inequality for Chvatal-Gomory tightening.
+/// Return the gcd across sparse coefficients, stopping at a unit coefficient.
 pub fn xan_lin_coeffs_gcd(cs: Val, g: Val) -> Val {
     if cs.is_none() {
         g
     } else {
-        let ng = xan_gcd(g, tail(head(cs)));
-        if (ng == 1) {
+        let c = tail(head(cs));
+        if (al_eq(c, 1) || al_eq(c, -1)) {
             1
         } else {
-            xan_lin_coeffs_gcd(tail(cs), ng)
+            let ng = xan_gcd(g, c);
+            if (ng == 1) {
+                1
+            } else {
+                xan_lin_coeffs_gcd(tail(cs), ng)
+            }
         }
     }
 }
@@ -5990,16 +5961,6 @@ pub fn xan_s_gcd_norm_loop(act: Val, bank: Val, bn: Val, srev: Val, out_act: Val
                 xan_s_gcd_norm_loop(tail(act), bank, bn, srev, cons(item, out_act))
             }
         }
-    }
-}
-
-/// Negate every variable coefficient in a sparse linear combination while preserving variable order.
-pub fn xan_lin_neg_coeffs(cs: Val, acc: Val) -> Val {
-    if cs.is_none() {
-        reverse(acc)
-    } else {
-        let p = head(cs);
-        xan_lin_neg_coeffs(tail(cs), cons(cons(head(p), (0 - tail(p))), acc))
     }
 }
 

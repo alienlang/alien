@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 403 fns, 0 structs | 20 effectful]
+// [Alien pure view (rust) | 402 fns, 0 structs | 20 effectful]
 // effects: sys-exec=17, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -362,11 +362,16 @@ pub fn xaf_is_sym_node(nd: Val) -> Val {
 /// [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
 /// `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
 /// Scan past a contiguous ASCII digit run for reader-exact number classification.
-pub fn xaf_digits_end(s: Val, i: Val, n: Val) -> Val {
-    if ((i < n) && (al_at(s, i) >= 48) && (al_at(s, i) <= 57)) {
-        xaf_digits_end(s, al_wrap((i + 1)), n)
-    } else {
+pub fn xaf_digits_end(s: String, i: i64, n: i64) -> i64 {
+    if (i >= n) {
         i
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xaf_digits_end(s, al_wrap((i + 1)), n)
+        } else {
+            i
+        }
     }
 }
 
@@ -464,30 +469,30 @@ pub fn xaf_list_head_low(nd: Vec<Val>) -> Val {
     }
 }
 
-/// Scan to the matching unescaped closing quote or bar of a string or |symbol| literal.
-pub fn xaf_skip_lit_loop(src: Val, i: Val, n: Val, term: Val) -> Val {
-    let hit = bytes_find_byte(src, i, term);
-    if (hit < 0) {
-        (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
+/// Scan an escaped string or |symbol| in one pass, carrying the last line start.
+pub fn xaf_skip_lit_loop(src: String, i: i64, n: i64, term: i64, ls: i64) -> Val {
+    if (i >= n) {
+        (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }), ls)
     } else {
-        let bs = bytes_find_byte(src, i, 92);
-        if ((bs < 0) || (bs > hit)) {
-            (true, al_wrap((hit + 1)))
-        } else if (al_wrap((bs + 1)) >= n) {
-            (None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
+        let c = al_at(src, i);
+        let next = al_wrap((i + 1));
+        if (c == term) {
+            (true, next, ls)
+        } else if (c == 92) {
+            if (next >= n) {
+                xaf_skip_lit_loop(src, n, n, term, ls)
+            } else {
+                let after = al_wrap((next + 1));
+                xaf_skip_lit_loop(src, after, n, term, (if (al_at(src, next) == 10) { after } else { ls }))
+            }
         } else {
-            xaf_skip_lit_loop(src, al_wrap((bs + 2)), n, term)
+            xaf_skip_lit_loop(src, next, n, term, (if (c == 10) { next } else { ls }))
         }
     }
 }
 
-/// Advance to the first delimiter byte terminating a plain atom token.
-pub fn xaf_scan_atom_end(src: Val, i: Val, n: Val) -> Val {
-    bytes_scan_atom(src, i)
-}
-
 /// Consume horizontal whitespace and an optional trailing `;` comment on the same line.
-pub fn xaf_scan_eol_cmt(src: Val, i: Val, n: Val) -> Val {
+pub fn xaf_scan_eol_cmt(src: String, i: i64, n: i64) -> Val {
     if (i >= n) {
         ("", i)
     } else {
@@ -507,7 +512,7 @@ pub fn xaf_scan_eol_cmt(src: Val, i: Val, n: Val) -> Val {
 
 /// Advance past leading trivia, also tracking current line-start offset ls in O(1).
 /// Collect leading comments and blank-line separators preceding the next token.
-pub fn xaf_scan_trivia_loop(src: Val, i: Val, n: Val, nls: Val, ls: Val, acc: Val) -> Val {
+pub fn xaf_scan_trivia_loop(src: String, i: i64, n: i64, nls: i64, ls: i64, acc: Val) -> Val {
     if (i >= n) {
         (reverse(acc), i, ls)
     } else {
@@ -515,8 +520,11 @@ pub fn xaf_scan_trivia_loop(src: Val, i: Val, n: Val, nls: Val, ls: Val, acc: Va
         if ((c == 32) || (c == 9) || (c == 13)) {
             xaf_scan_trivia_loop(src, al_wrap((i + 1)), n, nls, ls, acc)
         } else if (c == 10) {
-            let n2 = al_wrap((nls + 1));
-            xaf_scan_trivia_loop(src, al_wrap((i + 1)), n, n2, al_wrap((i + 1)), (if (n2 == 2) { cons(cons(sym("blank"), 1), acc) } else { acc }))
+            let next = bytes_skip_ws(src, al_wrap((i + 1)));
+            let last = xaf_find_last_nl(src, al_wrap((next - 1)));
+            let blank = ((nls > 0) || (last > i));
+            let n2 = (if al_truthy(blank) { 2 } else { 1 });
+            xaf_scan_trivia_loop(src, next, n, n2, al_wrap((last + 1)), (if (al_truthy(blank) && (nls < 2)) { cons(cons(sym("blank"), 1), acc) } else { acc }))
         } else if (c == 59) {
             let nl = bytes_find_byte(src, i, 10);
             let end = (if (nl < 0) { n } else { nl });
@@ -530,18 +538,8 @@ pub fn xaf_scan_trivia_loop(src: Val, i: Val, n: Val, nls: Val, ls: Val, acc: Va
     }
 }
 
-/// Advance the line-start byte offset across a scanned string or `|symbol|` literal so column tracking stays accurate after multiline tokens.
-pub fn xaf_lit_next_ls(src: Val, p: Val, end_p: Val, ls: Val) -> Val {
-    let nl = bytes_find_byte(src, p, 10);
-    if ((nl < 0) || (nl >= end_p)) {
-        ls
-    } else {
-        al_wrap((xaf_find_last_nl(src, al_wrap((end_p - 1))) + 1))
-    }
-}
-
-/// Unwind pending quote wrappers around a parsed node and append the item to the active container.
-pub fn xaf_attach_node(src: Val, node: Val, pos: Val, end_pos: Val, fstk: Val, qstk: Val) -> Val {
+/// Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
+pub fn xaf_attach_node(src: String, node: Val, end_pos: i64, fstk: Val, qstk: Val, pending_triv: Val) -> Val {
     if (pairp(qstk) && pairp(head(qstk))) {
         let qf = head(head(qstk));
         let qrem = tail(head(qstk));
@@ -552,7 +550,7 @@ pub fn xaf_attach_node(src: Val, node: Val, pos: Val, end_pos: Val, fstk: Val, q
         let it_triv = al_at(qf, 4);
         let inner_it = xaf_mk_item(it_triv, node, "");
         let qnode = vec![sym("quote"), qstr, inner_it, qstart, end_pos, qcol];
-        xaf_attach_node(src, qnode, pos, end_pos, fstk, cons(qrem, tail(qstk)))
+        xaf_attach_node(src, qnode, end_pos, fstk, cons(qrem, tail(qstk)), pending_triv)
     } else {
         let (eol, nxt) = xaf_scan_eol_cmt(src, end_pos, src.len());
         let fr = head(fstk);
@@ -560,7 +558,6 @@ pub fn xaf_attach_node(src: Val, node: Val, pos: Val, end_pos: Val, fstk: Val, q
         if (ds == 2) {
             (None, "Expected ')' after dotted pair tail", fstk, qstk)
         } else {
-            let pending_triv = al_at(fr, 4);
             let item = xaf_mk_item(pending_triv, node, eol);
             let nds = (if (ds == 1) { 2 } else { ds });
             let nfr = vec![al_at(fr, 0), cons(item, al_at(fr, 1)), al_at(fr, 2), al_at(fr, 3), None, nds];
@@ -601,7 +598,7 @@ pub fn xaf_close_list_items(ritems: Val) -> Val {
 }
 
 /// Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -> Val {
+pub fn xaf_parse_loop(src: String, i: i64, n: i64, ls: i64, fstk: Val, qstk: Val) -> Val {
     let (triv, p, ls1) = xaf_scan_trivia_loop(src, i, n, 0, ls, None);
     if (p >= n) {
         if ((!tail(fstk).is_none()) || (pairp(qstk) && pairp(head(qstk)))) {
@@ -666,7 +663,7 @@ pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -
                         (None, "Dotted pair syntax not allowed inside vector literal", None)
                     } else {
                         let nd = vec![sym("vec"), reverse(ritems), triv, st, end_p, col];
-                        let (ok, nxt, nf, nq) = xaf_attach_node(src, nd, p, end_p, tail(fstk), tail(qstk));
+                        let (ok, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4));
                         if ok.is_none() {
                             (None, nxt, None)
                         } else {
@@ -679,7 +676,7 @@ pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -
                         (None, items, None)
                     } else {
                         let nd = (if al_truthy(tail_it) { vec![sym("dot"), items, tail_it, triv, st, end_p, col] } else { vec![sym("list"), items, triv, st, end_p, col] });
-                        let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, p, end_p, tail(fstk), tail(qstk));
+                        let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4));
                         if ok2.is_none() {
                             (None, nxt, None)
                         } else {
@@ -689,12 +686,11 @@ pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -
                 }
             }
         } else if ((c == 34) || (c == 124)) {
-            let (ok, end_p) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c);
+            let (ok, end_p, ls2) = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1);
             if ok.is_none() {
                 (None, end_p, None)
             } else {
                 let col = al_wrap((p - ls1));
-                let ls2 = xaf_lit_next_ls(src, p, end_p, ls1);
                 let raw = (&src[p..end_p] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let nd = vec![sym("atom"), raw, (if (c == 34) { raw } else { xaf_bar_low(raw) }), p, end_p, col, (!(c == 34))];
                 let fr = head(fstk);
@@ -704,8 +700,8 @@ pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -
     let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
     cons(cons(qf2, tail(head(qstk))), tail(qstk))
 } } else { qstk });
-                let nfr = (if al_truthy(has_q) { fr } else { vec![al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)] });
-                let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, p, end_p, cons(nfr, tail(fstk)), nqstk);
+                let pending_triv = (if al_truthy(has_q) { al_at(fr, 4) } else { triv });
+                let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv);
                 if ok2.is_none() {
                     (None, nxt, None)
                 } else {
@@ -725,8 +721,8 @@ pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -
     let qf2 = vec![al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv];
     cons(cons(qf2, tail(head(qstk))), tail(qstk))
 } } else { qstk });
-            let nfr = (if al_truthy(has_q) { fr } else { vec![al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)] });
-            let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, p, end_p, cons(nfr, tail(fstk)), nqstk);
+            let pending_triv = (if al_truthy(has_q) { al_at(fr, 4) } else { triv });
+            let (ok2, nxt, nf, nq) = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv);
             if ok2.is_none() {
                 (None, nxt, None)
             } else {
@@ -4851,16 +4847,24 @@ pub fn xaf_emit_node(src: Val, nd: Val, col: Val) -> Val {
     }
 }
 
-/// Render top-level CST items with their leading trivia separated by trailing newlines.
+/// Render top-level CST items as fragments for a single final join with the shebang and trailing trivia.
 pub fn xaf_emit_top_loop(src: Val, items: Val, acc: Val) -> Val {
     if items.is_none() {
-        bytes_concat(reverse(acc))
+        acc
     } else {
         let it = head(items);
         let tr = xaf_emit_triv(xaf_item_triv(it), 0, None);
         let bs = xaf_emit_item_body(src, it, 0);
-        xaf_emit_top_loop(src, tail(items), cons(concat(tr, bs, "\n"), acc))
+        xaf_emit_top_loop(src, tail(items), cons("\n", cons(bs, cons(tr, acc))))
     }
+}
+
+/// Join formatted fragments once before checking the output against the compiler reader.
+pub fn xaf_emit_checked(src: String, sb_pfx: String, items: Val, trail: Val) -> Val {
+    let gitems = xaf_guard_lead_shebang(sb_pfx, items);
+    let body = xaf_emit_top_loop(src, gitems, vec![sb_pfx]);
+    let out = bytes_concat(reverse(cons(xaf_emit_triv(trail, 0, None), body)));
+    xaf_checked_out(sb_pfx, out)
 }
 
 /// The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
@@ -4930,16 +4934,14 @@ pub fn xaf_format_checked(src: String, flags: Vec<Val>) -> Val {
             if (!al_truthy(chg)) {
                 (true, None, src)
             } else {
-                let gitems = xaf_guard_lead_shebang(sb_pfx, items2);
-                xaf_checked_out(sb_pfx, concat(sb_pfx, xaf_emit_top_loop(src, gitems, None), xaf_emit_triv(trail, 0, None)))
+                xaf_emit_checked(src, sb_pfx, items2, trail)
             }
         } else {
             let (chg, items2) = xaf_xform_decl_items(items, b0, flags, None, None);
             if (!al_truthy(chg)) {
                 (true, None, src)
             } else {
-                let gitems = xaf_guard_lead_shebang(sb_pfx, items2);
-                xaf_checked_out(sb_pfx, concat(sb_pfx, xaf_emit_top_loop(src, gitems, None), xaf_emit_triv(trail, 0, None)))
+                xaf_emit_checked(src, sb_pfx, items2, trail)
             }
         }
     }

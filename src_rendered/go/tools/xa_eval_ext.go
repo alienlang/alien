@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 774 fns, 0 structs | 138 effectful]
+// [Alien pure view (go) | 775 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -527,32 +527,42 @@ func xaeGenvWithArenaDepth(genv []any, nad int64) []any {
 	return alPut(genv, 15, nad)
 }
 
-// Searches a lexical association list for a binding entry by pointer-equal key.
+// Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 func xaeLenvFind[K any, V any](sym K, lenv []struct{ Head K; Tail V }) any {
 	if (lenv == nil) {
 		return nil
 	} else {
 		ent := alHead(lenv)
+		rest := alTail(lenv)
 		if alEq(alHead(ent), sym) {
 			return ent
+		} else if (rest == nil) {
+			return nil
 		} else {
-			return xaeLenvFind(sym, alTail(lenv))
+			next := alHead(rest)
+			if alEq(alHead(next), sym) {
+				return next
+			} else {
+				return xaeLenvFind(sym, alTail(rest))
+			}
 		}
 	}
 }
 
-// Resolves lexical bindings first and uses one HAMT lookup for non-nil globals.
+// Private missing-binding marker keeps bound nil distinct from an absent global.
+func xaeUnboundSentinel() any {
+	return nil
+}
+
+// Resolves lexical bindings first and tests absence with one global HAMT lookup.
 func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 	ent := xaeLenvFind(sym, lenv)
 	if alTruthy(ent) {
 		return alTail(ent)
 	} else {
-		bm := xaeGenvBindings(genv)
-		v := alGet(bm, sym)
-		if alTruthy(v) {
+		v := alMapGetOr(xaeGenvBindings(genv), sym, xaeUnboundSentinel)
+		if (!(alEq(v, xaeUnboundSentinel))) {
 			return v
-		} else if alHas(bm, sym) {
-			return nil
 		} else if alEq(sym, true) {
 			return true
 		} else {
@@ -1867,8 +1877,12 @@ func xaeEvalNtD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
 		return alValues(xaeEnvLookup(expr, lenv, genv), genv)
 	} else if pairp(expr) {
-		v, ng := xaeEvalNtRawD(expr, lenv, genv, d)
-		return alValues(xaeSingle(v), ng)
+		if (d >= xaeMaxDepth(genv)) {
+			return xaeRaise("Maximum recursion depth exceeded")
+		} else {
+			v, ng := xaeEvalRawD(expr, lenv, genv, alWrap((d + 1)))
+			return alValues(xaeSingle(v), ng)
+		}
 	} else {
 		return alValues(expr, genv)
 	}
@@ -2023,13 +2037,12 @@ func xaeEvalLetBnds(bnds any, lenv any, genv any, acc any, seen any, who any) an
 	}
 }
 
-// Prepends evaluated (key . value) binding pairs onto an association list.
+// Prepends evaluated binding pairs in order, reusing the immutable entries.
 func xaeBindPairs[K any, V any](pairs []struct{ Head K; Tail V }, lenv []struct{ Head K; Tail V }) []struct{ Head K; Tail V } {
 	if (pairs == nil) {
 		return lenv
 	} else {
-		p := alHead(pairs)
-		return xaeBindPairs(alTail(pairs), alCons(alCons(alHead(p), alTail(p)), lenv))
+		return xaeBindPairs(alTail(pairs), alCons(alHead(pairs), lenv))
 	}
 }
 
@@ -2404,6 +2417,18 @@ func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
 		return alValues(xaeBCadr(argVals, genv), genv)
 	case alSym("cddr"):
 		return alValues(xaeBCddr(argVals, genv), genv)
+	case alSym("mod"):
+		return alValues(xaeBMod(argVals, genv), genv)
+	case alSym("get"), alSym("map-get"):
+		return alValues(xaeBMapGet(argVals, genv), genv)
+	case alSym("put"):
+		return alValues(xaeBPut(argVals, genv), genv)
+	case alSym("map-put"):
+		return alValues(xaeBMapPut(argVals, genv), genv)
+	case alSym("numberp"):
+		return alValues(xaeBNumberp(argVals, genv), genv)
+	case alSym("symbolp"):
+		return alValues(xaeBSymbolp(argVals, genv), genv)
 	default:
 		gSync := xaeSyncDepth(genv, d)
 		v, ng := xaeDispatchBuiltin(bname, argVals, gSync)

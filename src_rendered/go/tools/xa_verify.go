@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 623 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 620 fns, 0 structs | 23 effectful]
 // effects: pmap=2
 package alien
 
@@ -370,69 +370,19 @@ func xanFormatMs(dtNs any) string {
 	return alCat(alStr(whole), ".", alStr(frac))
 }
 
-// Byte-by-byte equality loop backing prefix and substring matching.
-func xanMatchAtLoop(hay string, pos int64, needle string, j int64, nlen int64) bool {
-	if (j >= nlen) {
-		return true
-	} else if (alAt(hay, alWrap((pos + j))) == alAt(needle, j)) {
-		return xanMatchAtLoop(hay, pos, needle, alWrap((j + 1)), nlen)
-	} else {
-		return nil
-	}
-}
-
-// Return true if string begins with the literal prefix.
+// Recognize a literal byte prefix without an interpreted per-byte loop.
 func xanStrStartsWithP(s string, pfx string) bool {
-	slen := alLen(s)
-	plen := alLen(pfx)
-	if (slen < plen) {
-		return nil
-	} else {
-		return xanMatchAtLoop(s, 0, pfx, 0, plen)
-	}
+	return stringEqAt(s, 0, pfx)
 }
 
-// Scan haystack offsets for a literal needle substring.
-func xanStrContainsLoop(hay string, pos int64, maxpos int64, needle string, nlen int64) bool {
-	if (pos > maxpos) {
-		return nil
-	} else if alTruthy(xanMatchAtLoop(hay, pos, needle, 0, nlen)) {
-		return true
-	} else {
-		return xanStrContainsLoop(hay, alWrap((pos + 1)), maxpos, needle, nlen)
-	}
-}
-
-// Return true if haystack contains the literal substring.
+// Return true if a literal byte substring is present.
 func xanStrContainsP(hay string, needle string) bool {
-	hlen := alLen(hay)
-	nlen := alLen(needle)
-	if (nlen == 0) {
-		return true
-	} else if (hlen < nlen) {
-		return nil
-	} else {
-		return xanStrContainsLoop(hay, 0, alWrap((hlen - nlen)), needle, nlen)
-	}
+	return (stringFind(hay, needle, 0) >= 0)
 }
 
-// Accumulate strings interleaved with a separator into a byte buffer.
-func xanJoinLoop(items XanStrList, sep string, first bool, acc XanStrList) string {
-	if (items == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		acc1 := func() any { if alTruthy(first) { return acc }; return alCons(sep, acc) }()
-		return xanJoinLoop(alTail(items), sep, nil, alCons(alHead(items), acc1))
-	}
-}
-
-// Concatenate a list of strings with a separator.
+// Join fragments without allocating a second list for separators.
 func xanJoin(items XanStrList, sep string) string {
-	if (items == nil) {
-		return ""
-	} else {
-		return xanJoinLoop(items, sep, true, nil)
-	}
+	return stringJoin(items, sep)
 }
 
 // Escape quotes, backslashes, and control characters for --json diagnostic output.
@@ -4724,9 +4674,25 @@ func xanLinAdd(l1 any, l2 any) any {
 	return alCons((alHead(l1) + alHead(l2)), xanLinMergeCoeffs(alTail(l1), alTail(l2), nil))
 }
 
-// Negate a canonical linear form (multiplying constant and all coefficients by -1).
+// Negate ordered exact nonzero coefficients, sharing the last result cell with the final list.
+func xanLinNegCoeffs(cs any, acc any) any {
+	if (cs == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(cs)
+		neg := alCons(alHead(p), (0 - alTail(p)))
+		rem := alTail(cs)
+		if (rem == nil) {
+			return xanRevAppend(acc, []any{neg})
+		} else {
+			return xanLinNegCoeffs(rem, alCons(neg, acc))
+		}
+	}
+}
+
+// Negate a canonical linear form directly: exact negation cannot introduce zero coefficients.
 func xanLinNeg(l any) any {
-	return xanLinScale(l, -1)
+	return alCons((0 - alHead(l)), xanLinNegCoeffs(alTail(l), nil))
 }
 
 // Subtract two canonical linear forms (l1 - l2) in exact BigInt arithmetic.
@@ -4760,16 +4726,21 @@ func xanLinCoeff(cs any, v any) any {
 	}
 }
 
-// Compute the GCD across all variable coefficients of a linear inequality for Chvatal-Gomory tightening.
+// Return the gcd across sparse coefficients, stopping at a unit coefficient.
 func xanLinCoeffsGcd(cs any, g any) any {
 	if (cs == nil) {
 		return g
 	} else {
-		ng := xanGcd(g, alTail(alHead(cs)))
-		if (ng == 1) {
+		c := alTail(alHead(cs))
+		if (alEq(c, 1) || alEq(c, -1)) {
 			return 1
 		} else {
-			return xanLinCoeffsGcd(alTail(cs), ng)
+			ng := xanGcd(g, c)
+			if (ng == 1) {
+				return 1
+			} else {
+				return xanLinCoeffsGcd(alTail(cs), ng)
+			}
 		}
 	}
 }
@@ -6230,16 +6201,6 @@ func xanSGcdNormLoop(act any, bank any, bn any, srev any, outAct any) any {
 				return xanSGcdNormLoop(alTail(act), bank, bn, srev, alCons(item, outAct))
 			}
 		}
-	}
-}
-
-// Negate every variable coefficient in a sparse linear combination while preserving variable order.
-func xanLinNegCoeffs(cs any, acc any) any {
-	if (cs == nil) {
-		return reverse(acc)
-	} else {
-		p := alHead(cs)
-		return xanLinNegCoeffs(alTail(cs), alCons(alCons(alHead(p), (0 - alTail(p))), acc))
 	}
 }
 

@@ -3394,9 +3394,9 @@ func xaireParseBlkRef(form any) XaaeParseRes {
 	}
 }
 
-// Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
+// Parse `(blk name ...)` specially; avoid walking other operand lists twice.
 func xaireParseOperand(form any) XaaeParseRes {
-	if (pairp(form) && alTruthy(xaireProperListP(form)) && (xaireListLen(form) >= 2) && alEqual(xaireIdentStr(alHead(form)), "blk")) {
+	if (pairp(form) && pairp(alTail(form)) && alEqual(xaireIdentStr(alHead(form)), "blk") && alTruthy(xaireProperListP(alTail(form)))) {
 		return xaireParseBlkRef(alTail(form))
 	} else {
 		return xaireParseSimpleOp(form)
@@ -3562,16 +3562,16 @@ func xaireParseSwArm(arm any) XaaeParseRes {
 	}
 }
 
-// Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
-func xaireParseSwArms(xs XaaeAnyList, acc XaaeAnyList) XaaeParseRes {
+// Parses switch arms in order and accumulates their flattened keys in reverse for a single final reversal.
+func xaireParseSwArms(xs XaaeAnyList, revArms XaaeAnyList) XaaeParseRes {
 	if (xs == nil) {
-		return xaireOk(acc)
+		return xaireOk(reverse(revArms))
 	} else {
 		ar := xaireParseSwArm(alHead(xs))
 		if alTruthy(xaireErrP(ar)) {
 			return ar
 		} else {
-			return xaireParseSwArms(alTail(xs), xaireAppend(acc, alTail(ar)))
+			return xaireParseSwArms(alTail(xs), xaireRevAppend(alTail(ar), revArms))
 		}
 	}
 }
@@ -4467,124 +4467,127 @@ func xaireParseModule(src any) XaaeParseRes {
 	}
 }
 
+// Engine state is private to the interpreter; AIR values never observe this representation.
+type XaaeState = []any
+
 // Reads slot 0 of engine state: the currently executing function record.
-func xaireStFn(st XaaeAnyList) XaaeAnyList {
-	return nth(0, st)
+func xaireStFn(st XaaeState) XaaeAnyList {
+	return alVecRef(st, 0)
 }
 
 // Reads slot 1 of engine state: the currently executing basic block record.
-func xaireStBlk(st XaaeAnyList) XaaeAnyList {
-	return nth(1, st)
+func xaireStBlk(st XaaeState) XaaeAnyList {
+	return alVecRef(st, 1)
 }
 
 // Reads slot 2 of engine state: the instruction index within the current block.
-func xaireStPc(st XaaeAnyList) int64 {
-	return nth(2, st)
+func xaireStPc(st XaaeState) int64 {
+	return alVecRef(st, 2)
 }
 
 // Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-func xaireStEnv(st XaaeAnyList) XaaeEnvMap {
-	return nth(3, st)
+func xaireStEnv(st XaaeState) XaaeEnvMap {
+	return alVecRef(st, 3)
 }
 
 // Reads slot 4 of engine state: the explicit call-return frame stack.
-func xaireStCstk(st XaaeAnyList) XaaeAnyList {
-	return nth(4, st)
+func xaireStCstk(st XaaeState) XaaeAnyList {
+	return alVecRef(st, 4)
 }
 
 // Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-func xaireStKstk(st XaaeAnyList) XaaeAnyList {
-	return nth(5, st)
+func xaireStKstk(st XaaeState) XaaeAnyList {
+	return alVecRef(st, 5)
 }
 
 // Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-func xaireStAstk(st XaaeAnyList) XaaeArenaStack {
-	return nth(6, st)
+func xaireStAstk(st XaaeState) XaaeArenaStack {
+	return alVecRef(st, 6)
 }
 
 // Reads slot 7 of engine state: the next monotonic arena generation counter.
-func xaireStNgen(st XaaeAnyList) int64 {
-	return nth(7, st)
+func xaireStNgen(st XaaeState) int64 {
+	return alVecRef(st, 7)
 }
 
 // Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-func xaireStDgen(st XaaeAnyList) XaaeGenSet {
-	return nth(8, st)
+func xaireStDgen(st XaaeState) XaaeGenSet {
+	return alVecRef(st, 8)
 }
 
 // Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-func xaireStAgen(st XaaeAnyList) XaaeIntMap {
-	return nth(9, st)
+func xaireStAgen(st XaaeState) XaaeIntMap {
+	return alVecRef(st, 9)
 }
 
 // Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-func xaireStMem(st XaaeAnyList) XaaeMemMap {
-	return nth(10, st)
+func xaireStMem(st XaaeState) XaaeMemMap {
+	return alVecRef(st, 10)
 }
 
 // Reads slot 11 of engine state: the virtual heap bump pointer.
-func xaireStHp(st XaaeAnyList) any {
-	return nth(11, st)
+func xaireStHp(st XaaeState) any {
+	return alVecRef(st, 11)
 }
 
 // Reads slot 12 of engine state: the simulated Thread Context slot map.
-func xaireStTc(st XaaeAnyList) XaaeMemMap {
-	return nth(12, st)
+func xaireStTc(st XaaeState) XaaeMemMap {
+	return alVecRef(st, 12)
 }
 
 // Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-func xaireStFuel(st XaaeAnyList) any {
-	return nth(13, st)
+func xaireStFuel(st XaaeState) any {
+	return alVecRef(st, 13)
 }
 
 // Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-func xaireStCyc(st XaaeAnyList) any {
-	return nth(14, st)
+func xaireStCyc(st XaaeState) any {
+	return alVecRef(st, 14)
 }
 
 // Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-func xaireStData(st XaaeAnyList) XaaeStrMap {
-	return nth(15, st)
+func xaireStData(st XaaeState) XaaeStrMap {
+	return alVecRef(st, 15)
 }
 
 // Reads slot 16 of engine state: the module function-name-to-record map.
-func xaireStFmap(st XaaeAnyList) XaaeStrMap {
-	return nth(16, st)
+func xaireStFmap(st XaaeState) XaaeStrMap {
+	return alVecRef(st, 16)
 }
 
 // Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-func xaireStChkf(st XaaeAnyList) bool {
-	return nth(17, st)
+func xaireStChkf(st XaaeState) bool {
+	return alVecRef(st, 17)
 }
 
 // Reads slot 18 of engine state: the next monotonic call frame id counter.
-func xaireStNfid(st XaaeAnyList) int64 {
-	return nth(18, st)
+func xaireStNfid(st XaaeState) int64 {
+	return alVecRef(st, 18)
 }
 
 // Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-func xaireStCfid(st XaaeAnyList) int64 {
-	return nth(19, st)
+func xaireStCfid(st XaaeState) int64 {
+	return alVecRef(st, 19)
 }
 
 // Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-func xaireStAsize(st XaaeAnyList) XaaeIntMap {
-	return nth(20, st)
+func xaireStAsize(st XaaeState) XaaeIntMap {
+	return alVecRef(st, 20)
 }
 
 // Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-func xaireStCurClo(st XaaeAnyList) any {
-	return nth(21, st)
+func xaireStCurClo(st XaaeState) any {
+	return alVecRef(st, 21)
 }
 
 // Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-func xaireStWithPc(st XaaeAnyList, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap) XaaeAnyList {
-	return []any{fn, blk, pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)}
+func xaireStWithPc(st XaaeState, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap) XaaeState {
+	return []any{fn, blk, pc, env, alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6), alVecRef(st, 7), alVecRef(st, 8), alVecRef(st, 9), alVecRef(st, 10), alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), alVecRef(st, 15), alVecRef(st, 16), alVecRef(st, 17), alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)}
 }
 
 // Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-func xaireStWithMem(st XaaeAnyList, pc int64, env XaaeEnvMap, agen XaaeIntMap, mem XaaeMemMap, hp any, tc XaaeMemMap, fuelCost any, asize XaaeIntMap) XaaeAnyList {
-	return []any{nth(0, st), nth(1, st), pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), agen, mem, hp, tc, (nth(13, st) - fuelCost), (nth(14, st) + fuelCost), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), asize, nth(21, st)}
+func xaireStWithMem(st XaaeState, pc int64, env XaaeEnvMap, agen XaaeIntMap, mem XaaeMemMap, hp any, tc XaaeMemMap, fuelCost any, asize XaaeIntMap) XaaeState {
+	return []any{alVecRef(st, 0), alVecRef(st, 1), pc, env, alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6), alVecRef(st, 7), alVecRef(st, 8), agen, mem, hp, tc, (alVecRef(st, 13) - fuelCost), (alVecRef(st, 14) + fuelCost), alVecRef(st, 15), alVecRef(st, 16), alVecRef(st, 17), alVecRef(st, 18), alVecRef(st, 19), asize, alVecRef(st, 21)}
 }
 
 // Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
@@ -4612,8 +4615,9 @@ func xaireEvalOp(op XaaeAnyList, env XaaeEnvMap, modData XaaeStrMap, valtypes Xa
 	tag := alHead(op)
 	if alEq(tag, alSym("var")) {
 		nm := nth(1, op)
-		if alHas(env, nm) {
-			return alValues(true, alGet(env, nm))
+		v := alGet(env, nm)
+		if (alTruthy(v) || alHas(env, nm)) {
+			return alValues(true, v)
 		} else {
 			return alValues(nil, []any{alSym("trap"), "user", alCat("undefined SSA variable: ", nm)})
 		}
@@ -4745,7 +4749,7 @@ func xaireBindDstsLoop(dsts XaaeAnyList, vals XaaeAnyList, env XaaeEnvMap, facts
 }
 
 // Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-func xaireJumpToBlk(st XaaeAnyList, fn XaaeAnyList, bname string, edgeArgOps XaaeAnyList) (any, any) {
+func xaireJumpToBlk(st XaaeState, fn XaaeAnyList, bname string, edgeArgOps XaaeAnyList) (any, any) {
 	blkMap := nth(4, fn)
 	tblk := alGet(blkMap, bname)
 	if (tblk == nil) {
@@ -5253,7 +5257,7 @@ func xairePackedApply(f any, args XaaeAnyList, astk XaaeArenaStack) (any, any) {
 
 // Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
 // !caps: !try
-func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeAnyList) any {
+func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeState) any {
 	argc := alHead(spec)
 	f := alTail(spec)
 	dgen := xaireStDgen(st)
@@ -5286,7 +5290,7 @@ func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeAnyList)
 
 // Runtime routine fallback for call.rt / tailcall.rt
 // !caps: !try
-func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
+func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 	astk := xaireStAstk(st)
 	dgen := xaireStDgen(st)
 	agen := xaireStAgen(st)
@@ -7005,7 +7009,7 @@ func xaireCasEqP(mty any, cur any, expv any) bool {
 }
 
 // Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
-func xaireEvalLMem(inst XaaeAnyList, st XaaeAnyList) any {
+func xaireEvalLMem(inst XaaeAnyList, st XaaeState) any {
 	op := nth(2, inst)
 	args := nth(3, inst)
 	dsts := nth(1, inst)
@@ -7595,7 +7599,7 @@ func xaireAllocFillLoop(mem XaaeMemMap, base any, off any, limit any, v any) Xaa
 
 // Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
 // `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
-func xaireEvalSimd(inst XaaeAnyList, st XaaeAnyList) any {
+func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 	op := nth(2, inst)
 	args := nth(3, inst)
 	dsts := nth(1, inst)
@@ -7680,7 +7684,7 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeAnyList) any {
 							return alValues(nil, eff1)
 						} else {
 							nm := xaireSimdStoreLoop(mem, eff, ety, xaireTypeBytes(ety), elems, 0)
-							return alValues(true, xaireStWithMem(st, alWrap((pc + 1)), env, agen, nm, nth(11, st), nth(12, st), 1, nth(20, st)))
+							return alValues(true, xaireStWithMem(st, alWrap((pc + 1)), env, agen, nm, alVecRef(st, 11), alVecRef(st, 12), 1, alVecRef(st, 20)))
 						}
 					}
 				}
@@ -7992,7 +7996,7 @@ func xaireVarResultsP(attrs XaaeAnyList) bool {
 }
 
 // Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeAnyList) bool {
+func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeState) bool {
 	ins := alVecRef(nth(3, xaireStBlk(st)), xaireStPc(st))
 	op := nth(2, ins)
 	args := nth(3, ins)
@@ -8058,7 +8062,7 @@ func xairePushTailRg(rg any, st any) any {
 		return alCons([]any{nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaireRgAdd(rg, nth(8, fr))}, alTail(cstk))
 	}
 }()
-		return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), ncstk, nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)}
+		return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), ncstk, alVecRef(st, 5), alVecRef(st, 6), alVecRef(st, 7), alVecRef(st, 8), alVecRef(st, 9), alVecRef(st, 10), alVecRef(st, 11), alVecRef(st, 12), alVecRef(st, 13), alVecRef(st, 14), alVecRef(st, 15), alVecRef(st, 16), alVecRef(st, 17), alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)}
 	}
 }
 
@@ -8097,7 +8101,7 @@ func xaireApplyFrameRgs(rgs any, rvals any, dgen any, mem any) (any, any) {
 
 // Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 // on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
+func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	cfid := xaireStCfid(st)
 	kstk := xaireStKstk(st)
 	astk := xaireStAstk(st)
@@ -8116,24 +8120,24 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 			if (ok2 == nil) {
 				return nil, env2
 			} else if alTruthy(isTail) {
-				return true, []any{calleeFn, eblk, 0, env2, nth(4, st), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), cfid, nth(20, st), cloV}
+				return true, []any{calleeFn, eblk, 0, env2, alVecRef(st, 4), kstk, astk, alVecRef(st, 7), alVecRef(st, 8), alVecRef(st, 9), alVecRef(st, 10), alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), alVecRef(st, 15), alVecRef(st, 16), alVecRef(st, 17), alVecRef(st, 18), cfid, alVecRef(st, 20), cloV}
 			} else {
-				nfid := nth(18, st)
+				nfid := alVecRef(st, 18)
 				retFrame := []any{xaireStFn(st), xaireStBlk(st), alWrap((xaireStPc(st) + 1)), xaireStEnv(st), dsts, cfid, xaireStCurClo(st), xaireCallFillsResultsP(calleeFn, st), nil}
-				return true, []any{calleeFn, eblk, 0, env2, alCons(retFrame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), cloV}
+				return true, []any{calleeFn, eblk, 0, env2, alCons(retFrame, alVecRef(st, 4)), kstk, astk, alVecRef(st, 7), alVecRef(st, 8), alVecRef(st, 9), alVecRef(st, 10), alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), alVecRef(st, 15), alVecRef(st, 16), alVecRef(st, 17), (nfid + 1), nfid, alVecRef(st, 20), cloV}
 			}
 		}
 	}
 }
 
 // Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-func xaireExecCall(calleeFn XaaeAnyList, argVals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) any {
+func xaireExecCall(calleeFn XaaeAnyList, argVals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) any {
 	return xaireExecCallClo(calleeFn, argVals, nil, dsts, isTail, st)
 }
 
 // Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
 // !caps: !try
-func xaireFoldRtBinop(rname string, acc any, rest XaaeAnyList, st XaaeAnyList) (any, any) {
+func xaireFoldRtBinop(rname string, acc any, rest XaaeAnyList, st XaaeState) (any, any) {
 	if (rest == nil) {
 		return true, []any{acc}
 	} else {
@@ -8158,7 +8162,7 @@ func xairePackedBuiltinLabel(name string, i int64, acc XaaeStrList) string {
 
 // Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
 // !caps: !try
-func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
+func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 	dgen := xaireStDgen(st)
 	astk := xaireStAstk(st)
 	mem := xaireStMem(st)
@@ -8386,8 +8390,8 @@ func xaireSaveCallResultCount(dsts XaaeAnyList, rvals XaaeAnyList, env XaaeEnvMa
 }
 
 // Returns engine state with its Thread Context slot map replaced, preserving all other fields.
-func xaireStWithTc(st XaaeAnyList, ntc XaaeMemMap) XaaeAnyList {
-	return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), ntc, nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)}
+func xaireStWithTc(st XaaeState, ntc XaaeMemMap) XaaeState {
+	return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6), alVecRef(st, 7), alVecRef(st, 8), alVecRef(st, 9), alVecRef(st, 10), alVecRef(st, 11), ntc, alVecRef(st, 13), alVecRef(st, 14), alVecRef(st, 15), alVecRef(st, 16), alVecRef(st, 17), alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)}
 }
 
 // Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones.
@@ -8434,12 +8438,12 @@ func xaireFindTryFrame(cstk XaaeAnyList) any {
 }
 
 // Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates.
-func xaireRestoreTrySt(tf XaaeAnyList, outerCstk XaaeAnyList, nastk XaaeArenaStack, ndgen XaaeGenSet, st XaaeAnyList) XaaeAnyList {
+func xaireRestoreTrySt(tf XaaeAnyList, outerCstk XaaeAnyList, nastk XaaeArenaStack, ndgen XaaeGenSet, st XaaeState) XaaeState {
 	return []any{nth(1, tf), nth(2, tf), nth(3, tf), nth(4, tf), outerCstk, nth(10, tf), nastk, xaireStNgen(st), ndgen, xaireStAgen(st), xaireStMem(st), xaireStHp(st), xaireStTc(st), xaireStFuel(st), xaireStCyc(st), xaireStData(st), xaireStFmap(st), xaireStChkf(st), xaireStNfid(st), nth(5, tf), xaireStAsize(st), nth(6, tf)}
 }
 
 // Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
-func xaireUnwindTrapFrame(trapRes XaaeAnyList, tf XaaeAnyList, outerCstk XaaeAnyList, st XaaeAnyList) any {
+func xaireUnwindTrapFrame(trapRes XaaeAnyList, tf XaaeAnyList, outerCstk XaaeAnyList, st XaaeState) any {
 	ua := xaireUnwindArenasTo(xaireStAstk(st), nth(11, tf), xaireStDgen(st))
 	nastk := alHead(ua)
 	ndgen := alTail(ua)
@@ -8449,7 +8453,7 @@ func xaireUnwindTrapFrame(trapRes XaaeAnyList, tf XaaeAnyList, outerCstk XaaeAny
 }
 
 // Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
-func xaireUnwindTrap(res XaaeAnyList, st XaaeAnyList) (any, any) {
+func xaireUnwindTrap(res XaaeAnyList, st XaaeState) (any, any) {
 	if (pairp(res) && alEq(alHead(res), alSym("trap")) && (!(alEqual(nth(1, res), "fuel")))) {
 		tf, outerCstk := xaireFindTryFrame(xaireStCstk(st))
 		if (tf == nil) {
@@ -8464,7 +8468,7 @@ func xaireUnwindTrap(res XaaeAnyList, st XaaeAnyList) (any, any) {
 
 // Delivers runtime/builtin return values to the current call's destinations, or directly
 // to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
-func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
+func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	fn := xaireStFn(st)
 	blk := xaireStBlk(st)
 	pc := xaireStPc(st)
@@ -8520,7 +8524,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 				if (ok2 == nil) {
 					return xaireUnwindTrap(nenv, st)
 				} else {
-					return true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1), (xaireStCyc(st) + 1), xaireStData(st), xaireStFmap(st), chkf, nth(18, st), rfid, xaireStAsize(st), rclo}
+					return true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1), (xaireStCyc(st) + 1), xaireStData(st), xaireStFmap(st), chkf, alVecRef(st, 18), rfid, xaireStAsize(st), rclo}
 				}
 			}
 		}
@@ -8529,7 +8533,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 
 // Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
 // !caps: !io
-func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
+func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	if (!(xaireListLen(vals) == 1)) {
 		return nil, []any{alSym("trap"), "arity", "rt_b_write_stdout expects 1 arg"}
 	} else {
@@ -8561,7 +8565,7 @@ func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st Xa
 
 // Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
 // !caps: (!io !try)
-func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
+func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	if (!(xaireListLen(vals) == 1)) {
 		return nil, []any{alSym("trap"), "arity", "rt_b_xa_try expects 1 arg"}
 	} else {
@@ -8590,7 +8594,7 @@ func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyL
 // Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 // arity) or to `__xa_b_*` builtin routines.
 // !caps: (!io !try)
-func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) any {
+func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) any {
 	ok, dc := xaireDeref(cloV, xaireStDgen(st))
 	if (ok == nil) {
 		return alValues(nil, dc)
@@ -8666,7 +8670,7 @@ func xaireFlattenApplyArgs(args XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, ac
 
 // Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
 // !caps: (!io !try)
-func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
+func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 	dsts := nth(1, inst)
 	op := nth(2, inst)
 	args := nth(3, inst)
@@ -9449,7 +9453,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 				nenv := xaireSaveResultCount(env, alSym("xaire-catch-results"), hname, nil)
 				cf := []any{xaireStCfid(st), fn, hname, nenv, xaireListLen(astk), hargs, xaireStCurClo(st)}
 				nkstk := alCons(cf, xaireStKstk(st))
-				return alValues(true, []any{fn, blk, alWrap((pc + 1)), nenv, nth(4, st), nkstk, astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)})
+				return alValues(true, []any{fn, blk, alWrap((pc + 1)), nenv, alVecRef(st, 4), nkstk, astk, ngen, dgen, alVecRef(st, 9), mem, alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), mdata, fmap, chkf, alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)})
 			}
 		}
 	} else if alEqual(op, "h.catch.exit") {
@@ -9465,13 +9469,13 @@ func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 				if (ok2 == nil) {
 					return alValues(nil, nenv)
 				} else {
-					return alValues(true, []any{fn, blk, alWrap((pc + 1)), xaireSaveResultCount(nenv, alSym("xaire-catch-results"), nth(2, alHead(kstk)), xaireResultCountAttr(nth(6, inst), args, env)), nth(4, st), alTail(kstk), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)})
+					return alValues(true, []any{fn, blk, alWrap((pc + 1)), xaireSaveResultCount(nenv, alSym("xaire-catch-results"), nth(2, alHead(kstk)), xaireResultCountAttr(nth(6, inst), args, env)), alVecRef(st, 4), alTail(kstk), astk, ngen, dgen, alVecRef(st, 9), mem, alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), mdata, fmap, chkf, alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)})
 				}
 			}
 		}
 	} else if alEqual(op, "h.arena.enter") {
 		nastk := alCons(alCons(ngen, xaireStCfid(st)), astk)
-		return alValues(true, []any{fn, blk, alWrap((pc + 1)), env, nth(4, st), nth(5, st), nastk, (ngen + 1), dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)})
+		return alValues(true, []any{fn, blk, alWrap((pc + 1)), env, alVecRef(st, 4), alVecRef(st, 5), nastk, (ngen + 1), dgen, alVecRef(st, 9), mem, alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), mdata, fmap, chkf, alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)})
 	} else if alEqual(op, "h.arena.exit") {
 		if ((astk == nil) || (!(alTail(alHead(astk)) == xaireStCfid(st)))) {
 			return alValues(nil, []any{alSym("trap"), "user", "h.arena.exit without active arena in current frame"})
@@ -9501,7 +9505,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 					if (ok2 == nil) {
 						return alValues(nil, nenv)
 					} else {
-						return alValues(true, []any{fn, blk, alWrap((pc + 1)), nenv, nth(4, st), nth(5, st), restAstk, ngen, ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nasize, nth(21, st)})
+						return alValues(true, []any{fn, blk, alWrap((pc + 1)), nenv, alVecRef(st, 4), alVecRef(st, 5), restAstk, ngen, ndgen, nagen, nmem, nhp, alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), mdata, fmap, chkf, alVecRef(st, 18), alVecRef(st, 19), nasize, alVecRef(st, 21)})
 					}
 				}
 			}
@@ -9534,7 +9538,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 			if (nf < 0) {
 				return alValues(nil, []any{alSym("trap"), "fuel", "h.fuel exhausted"})
 			} else {
-				return alValues(true, []any{fn, blk, alWrap((pc + 1)), env, nth(4, st), nth(5, st), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), nf, (nth(14, st) + cost), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)})
+				return alValues(true, []any{fn, blk, alWrap((pc + 1)), env, alVecRef(st, 4), alVecRef(st, 5), astk, ngen, dgen, alVecRef(st, 9), mem, alVecRef(st, 11), alVecRef(st, 12), nf, (alVecRef(st, 14) + cost), mdata, fmap, chkf, alVecRef(st, 18), alVecRef(st, 19), alVecRef(st, 20), alVecRef(st, 21)})
 			}
 		}
 	} else if alEqual(op, "h.case") {
@@ -10394,7 +10398,7 @@ func xaireRetResultCount(attrs XaaeAnyList, env XaaeEnvMap) any {
 // Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 // `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
 // !caps: (!io !try)
-func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
+func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 	op := nth(1, term)
 	args := nth(2, term)
 	fn := xaireStFn(st)
@@ -10490,7 +10494,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
-							return alValues(true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo})
+							return alValues(true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, nastk, alVecRef(st, 7), ndgen, alVecRef(st, 9), mem, alVecRef(st, 11), alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), mdata, fmap, chkf, alVecRef(st, 18), rfid, alVecRef(st, 20), rclo})
 						}
 					}
 				}
@@ -10635,7 +10639,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
-							return alValues(true, []any{targetFn, hblk, 0, nenv, ncstk, nkstk, nastk, nth(7, st), ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), targetFid, nasize, sclo})
+							return alValues(true, []any{targetFn, hblk, 0, nenv, ncstk, nkstk, nastk, alVecRef(st, 7), ndgen, nagen, nmem, nhp, alVecRef(st, 12), (alVecRef(st, 13) - 1), (alVecRef(st, 14) + 1), mdata, fmap, chkf, alVecRef(st, 18), targetFid, nasize, sclo})
 						}
 					}
 				}
@@ -10720,7 +10724,7 @@ func xaireFmtTrapVals(vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, acc Xaa
 
 // Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
 // !caps: (!io !try)
-func xaireStepLoop(st XaaeAnyList) (any, any) {
+func xaireStepLoop(st XaaeState) (any, any) {
 	if (xaireStFuel(st) <= 0) {
 		return []any{alSym("trap"), "fuel", "fuel limit exhausted"}, xaireStTc(st)
 	} else {

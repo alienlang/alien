@@ -124,13 +124,21 @@
 (def xa-air-rt-w2p-concat (groups)
   (reverse (xa-air-rt-w2p-concat-rev groups nil)))
 
+;; Builds the 256-byte ASCII lowercase map rt_intern_buf_ptr folds 1..4-byte names through (A-Z -> a-z, every
+;; other byte unchanged, matching rt_w2p_copy_lower) in reverse countdown order.
+(def xa-air-rt-w2p-lc256-rev (i acc)
+  (if (< i 0)
+    acc
+    (xa-air-rt-w2p-lc256-rev (- i 1) (cons (if (or (< i 65) (> i 90)) i (+ i 32)) acc))))
+
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 2 Static Data Forms
 ;;; ----------------------------------------------------------------------------
 
 ;; Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
-;; monitor/result symbols, ALNODE02 handshake tags, and /proc or /sys paths.
+;; monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase map.
 (def xa-air-rt-w2p-data ()
+  (cons (list 'data "rt_d_w2p_lc256" "raw" (xa-air-rt-w2p-lc256-rev 255 nil))
   '(
     (data "rt_d_w2p_msg_not_pid" "string" "Expected pid\n")
     (data "rt_d_w2p_msg_pid_rng" "string" "make-pid expects node and local ids in 0..4294967295\n")
@@ -165,7 +173,7 @@
     (data "rt_d_w2p_cpu_online" "raw" "/sys/devices/system/cpu/online")
     (data "rt_d_w2p_proc_task" "raw" "/proc/self/task/")
     (data "rt_d_w2p_localhost" "raw" "localhost")
-   ))
+   )))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Group 1: Locks, Perm Allocator, Thread TC, Symbol Multicore & Wire Codec
@@ -444,203 +452,6 @@
           (store-rel i64 (i64->ptr slot_a) 0 p)
           (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
           (ret (i64->val (or p 3))))))
-
-    ;; Long-symbol (n >= 8) lock-free leaf interning: keyed rt_hash_seed + 128-bit wymix SWAR 8-byte case-folded
-    ;; hash + qword exact-match compare with inline CI fallback (zero internal calls so all hot vars stay in registers).
-    (routine "rt_intern_buf_long" ((buf i64) (n i64)) -> (val)
-      (attrs noguard)
-      (let* ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
-             (h i64 (xor -3750763034362895579 seed))
-             (prime i64 1099511628211)
-             (k1 i64 -1800455987208640293)
-             (m80 i64 -9187201950435737472)
-             (c3f i64 4557430888798830399)
-             (c25 i64 2676586395008836901)
-             (i i64 0))
-        (while (<= (+ i 8) n)
-          (let ((w i64 (load i64 (i64->ptr (+ buf i)) 0)))
-            (if (== (and w m80) 0)
-              (let* ((up i64 (and (xor (+ w c3f) (+ w c25)) m80))
-                     (lw i64 (xor (or w (shr up 2)) seed))
-                     (hx i64 (xor h k1)))
-                (set! h (xor (* hx lw) (umulh hx lw)))
-                (set! i (+ i 8)))
-              (let ((e8 i64 (+ i 8)))
-                (while (< i e8)
-                  (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i))))
-                    (if (u< (- c 65) 26) (set! c (+ c 32)))
-                    (set! h (* (xor h c) prime))
-                    (set! i (+ i 1))))))))
-        (while (< i n)
-          (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i))))
-            (if (u< (- c 65) 26) (set! c (+ c 32)))
-            (set! h (* (xor h c) prime))
-            (set! i (+ i 1))))
-        (set! h (xor h (shr h 32)))
-        (set! h (* h -4658895280553007687))
-        (set! h (xor h (shr h 29)))
-        (let* ((bkt i64 (and h 16383))
-               (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
-               (cur i64 (load-acq i64 (i64->ptr slot_a) 0)))
-          (while (!= cur 0)
-            (if (== (load i64 (i64->ptr cur) 16) h)
-              (let* ((nv val (load val (i64->ptr cur) 8))
-                     (no i64 (- (val->i64 nv) 2))
-                     (nl i64 (load i64 (i64->ptr no) 8)))
-                (if (== nl n)
-                  (let ((sb i64 (+ no 16))
-                        (k i64 0)
-                        (eq i64 1))
-                    (while (<= (+ k 8) n)
-                      (if (!= (load i64 (i64->ptr (+ buf k)) 0)
-                              (load i64 (i64->ptr (+ sb k)) 0))
-                        (progn (set! eq 0) (break)))
-                      (set! k (+ k 8)))
-                    (if (and (!= eq 0)
-                             (== (load i64 (i64->ptr (+ buf (- n 8))) 0)
-                                 (load i64 (i64->ptr (+ sb (- n 8))) 0)))
-                      (ret (i64->val (or cur 3))))
-                    (let ((ck i64 0)
-                          (ok i64 1))
-                      (while (< ck n)
-                        (let ((c1 i64 (zext i64 (load i8 (i64->ptr buf) ck)))
-                              (c2 i64 (zext i64 (load i8 (i64->ptr sb) ck))))
-                          (if (!= c1 c2)
-                            (if (or (u>= (- c1 65) 26) (!= (+ c1 32) c2))
-                              (progn (set! ok 0) (break))))
-                          (set! ck (+ ck 1))))
-                      (if (!= ok 0) (ret (i64->val (or cur 3)))))))))
-            (set! cur (load-acq i64 (i64->ptr cur) 24)))
-          (tailcall "rt_intern_buf_miss" buf n bkt h))))
-
-    ;; Zero-alloc lock-free leaf fast path (both 1-core AND multicore via load-acq/store-rel).
-    ;; Dispatches n >= 8 to rt_intern_buf_long and keeps zero internal calls so n < 8 stays spill-free.
-    (routine "rt_intern_buf_ptr" ((buf i64) (n i64)) -> (val)
-      (attrs noguard)
-      (if (>= n 8) (tailcall "rt_intern_buf_long" buf n))
-      (if (== n 1)
-        (let ((c0 i64 (zext i64 (load i8 (i64->ptr buf) 0))))
-          (if (or (== c0 116) (== c0 84))
-            (let ((tv i64 (val->i64 (true))))
-              (if (and (!= tv 0) (!= tv 7)) (ret (i64->val tv)))))))
-      (let* ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
-             (h i64 (xor -3750763034362895579 seed))
-             (i i64 0))
-        (while (< i n)
-          (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i))))
-            (if (u< (- c 65) 26) (set! c (+ c 32)))
-            (set! h (* (xor h c) 1099511628211))
-            (set! i (+ i 1))))
-        ;; Avalanche finalizer (matches legacy xa_rt_gc_io.aln for uniform 16384-bucket spread)
-        (set! h (xor h (shr h 32)))
-        (set! h (* h -4658895280553007687))
-        (set! h (xor h (shr h 29)))
-        (let* ((bkt i64 (and h 16383))
-               (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
-               (cur i64 (load-acq i64 (i64->ptr slot_a) 0)))
-          ;; Lock-free bucket walk (safe in multicore: perm nodes never move/free, heads store-rel)
-          (while (!= cur 0)
-            (if (== (load i64 (i64->ptr cur) 16) h)
-              (let* ((nv val (load val (i64->ptr cur) 8))
-                     (no i64 (- (val->i64 nv) 2))
-                     (nl i64 (load i64 (i64->ptr no) 8)))
-                (if (== nl n)
-                  (let ((sb i64 (+ no 16)))
-                    (if (== n 0) (ret (i64->val (or cur 3))))
-                    (if (>= n 4)
-                      (if (and (== (zext i64 (load i32 (i64->ptr buf) 0))
-                                   (zext i64 (load i32 (i64->ptr sb) 0)))
-                               (== (zext i64 (load i32 (i64->ptr (+ buf (- n 4))) 0))
-                                   (zext i64 (load i32 (i64->ptr (+ sb (- n 4))) 0))))
-                        (ret (i64->val (or cur 3))))
-                      (if (== n 1)
-                        (if (== (zext i64 (load i8 (i64->ptr buf) 0))
-                                (zext i64 (load i8 (i64->ptr sb) 0)))
-                          (ret (i64->val (or cur 3))))
-                        (if (and (== (zext i64 (load i8 (i64->ptr buf) 0))
-                                     (zext i64 (load i8 (i64->ptr sb) 0)))
-                                 (== (zext i64 (load i8 (i64->ptr buf) 1))
-                                     (zext i64 (load i8 (i64->ptr sb) 1)))
-                                 (== (zext i64 (load i8 (i64->ptr buf) (- n 1)))
-                                     (zext i64 (load i8 (i64->ptr sb) (- n 1)))))
-                          (ret (i64->val (or cur 3))))))
-                    (let ((ck i64 0)
-                          (ok i64 1))
-                      (while (< ck n)
-                        (let ((c1 i64 (zext i64 (load i8 (i64->ptr buf) ck)))
-                              (c2 i64 (zext i64 (load i8 (i64->ptr sb) ck))))
-                          (if (!= c1 c2)
-                            (if (or (u>= (- c1 65) 26) (!= (+ c1 32) c2))
-                              (progn (set! ok 0) (break))))
-                          (set! ck (+ ck 1))))
-                      (if (!= ok 0) (ret (i64->val (or cur 3)))))))))
-            (set! cur (load-acq i64 (i64->ptr cur) 24)))
-          (tailcall "rt_intern_buf_miss" buf n bkt h))))
-
-    (routine "rt_intern_buf" ((buf i64) (n i64)) -> (val)
-      (tailcall "rt_intern_buf_ptr" buf n))
-
-    ;; Multicore-safe & 1-core lock-free hash-bucketed symbol interning (overrides M4a rt_b_string_to_symbol)
-    (routine "rt_b_string_to_symbol" ((s val)) -> (val)
-      (let ((ws i64 (val->i64 s)))
-        (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
-        (let* ((os i64 (- ws 2))
-               (slen i64 (load i64 (i64->ptr os) 8)))
-          ;; Fast path: delegate directly to zero-alloc lock-free rt_intern_buf_ptr whenever
-          ;; slen <= 512, multicore is active (perm alloc, nogc), or inside arena (perm alloc, nogc).
-          (if (or (u<= slen 512)
-                  (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
-                  (> (tc-load arena-depth) 0))
-            (tailcall "rt_intern_buf_ptr" (+ os 16) slen))
-          ;; Cold single-core non-arena path for heap string with slen > 512 (keeps s GC-rooted)
-          (let* ((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
-                 (h i64 (xor -3750763034362895579 seed))
-                 (prime i64 1099511628211)
-                 (k1 i64 -1800455987208640293)
-                 (m80 i64 -9187201950435737472)
-                 (c3f i64 4557430888798830399)
-                 (c25 i64 2676586395008836901)
-                 (buf i64 (+ os 16))
-                 (i i64 0))
-            (while (<= (+ i 8) slen)
-              (let ((w i64 (load i64 (i64->ptr (+ buf i)) 0)))
-                (if (== (and w m80) 0)
-                  (let* ((up i64 (and (xor (+ w c3f) (+ w c25)) m80))
-                         (lw i64 (xor (or w (shr up 2)) seed))
-                         (hx i64 (xor h k1)))
-                    (set! h (xor (* hx lw) (umulh hx lw)))
-                    (set! i (+ i 8)))
-                  (let ((e8 i64 (+ i 8)))
-                    (while (< i e8)
-                      (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i))))
-                        (if (u< (- c 65) 26) (set! c (+ c 32)))
-                        (set! h (* (xor h c) prime))
-                        (set! i (+ i 1))))))))
-            (while (< i slen)
-              (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i))))
-                (if (u< (- c 65) 26) (set! c (+ c 32)))
-                (set! h (* (xor h c) prime))
-                (set! i (+ i 1))))
-            (set! h (xor h (shr h 32)))
-            (set! h (* h -4658895280553007687))
-            (set! h (xor h (shr h 29)))
-            (let* ((bkt i64 (and h 16383))
-                   (found val (call "rt_w2p_sym_find_bucket" bkt buf slen h 1)))
-              (if (!= (val->i64 found) 7)
-                (ret found))
-              (let* ((nm val (call "rt_b_string_downcase" s))
-                     (p i64 (call "rt_alloc" 32))
-                     (pp ptr (i64->ptr p))
-                     (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
-                     (head i64 (load i64 (i64->ptr slot_a) 0)))
-                (store i64 pp 0 8216)
-                (store val pp 8 nm)
-                (store i64 pp 16 h)
-                (store i64 pp 24 head)
-                (call-void "rt_rem_slot" (+ p 8) (val->i64 nm))
-                (store-rel i64 (i64->ptr slot_a) 0 p)
-                (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
-                (ret (i64->val (or p 3)))))))))
 
     ;; Promote existing single-core symbols into permanent global table before threads spawn
     (routine "rt_w2p_enter_multicore" () -> ()
@@ -2189,6 +2000,245 @@
             (ret (i64->val (+ dst (and root 9223372036854775807)))))
           (ret (i64->val root)))))
    ))
+
+;;; ----------------------------------------------------------------------------
+;;; Group 1b: Symbol Interning Fast Paths
+;;; ----------------------------------------------------------------------------
+
+;; Alien-S let* bindings for t = w & 0x7f.. and out = the i64 variable w with every ASCII A-Z byte lane folded to
+;; a-z: the lane test ((t + 0x3f..) ^ (t + 0x25..)) & ~(w | 0x7f..) is branch-free and exact for all 256 byte
+;; values (lanes >= 0x80 never fold), matching rt_w2p_copy_lower and rt_d_w2p_lc256.
+(def xa-air-rt-w2p-lc-binds (w tv out)
+  (list (list tv 'i64 (list 'and w 9187201950435737471))
+        (list out 'i64
+          (list 'or w
+            (list 'shr
+              (list 'and (list 'xor (list '+ tv 4557430888798830399) (list '+ tv 2676586395008836901))
+                (list 'xor (list 'or w 9187201950435737471) -1))
+              2)))))
+
+;; Alien-S expression folding input byte k of bp through the rt_d_w2p_lc256 map (bound as tbl), shifted to lane k.
+(def xa-air-rt-w2p-lc-byte (k)
+  (let ((b (list 'zext 'i64 (list 'loadx 'i8 'tbl (list 'zext 'i64 (list 'load 'i8 'bp k)) 1 0))))
+    (if (< k 1) b (list 'shl b (* 8 k)))))
+
+;; Alien-S statements probing the symbol table with the hash h bound by the enclosing let*: load the bucket head (a
+;; plain indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), walk the chain to a
+;; node whose hash matches and whose name string nvp satisfies `match` (length at nvp+6, bytes at nvp+14), returning
+;; that symbol, else tail into rt_intern_buf_miss with length `nlen`.
+(def xa-air-rt-w2p-sym-probe (match nlen)
+  (list
+    '(impl (x86-64 (set! cur (loadx i64 (i64->ptr (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
+                               (and h 16383) 8 0)))
+       (portable (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
+                                                      (shl (and h 16383) 3)))
+                             0))))
+    (list 'while '(!= cur 0)
+      (list 'if '(== (load i64 (i64->ptr cur) 16) h)
+        (list 'let '((nvp ptr (i64->ptr (load i64 (i64->ptr cur) 8))))
+          (list 'if match '(ret (i64->val (+ cur 3))))))
+      '(set! cur (load-acq i64 (i64->ptr cur) 24)))
+    (list 'tailcall "rt_intern_buf_miss" '(ptr->i64 bp) nlen '(and h 16383) 'h)))
+
+;; One lookup of the lowercased word lw (bound last in `binds`, or outside when binds is nil): hash it with the keyed
+;; 128-bit wymix m = wymix(lw ^ seed, y), fold h = m ^ (m >> 32) so the bucket and HAMT low bits see every product
+;; bit, and probe for a name satisfying `match`, missing with length `nlen`.
+(def xa-air-rt-w2p-sym-lookup (binds y match nlen)
+  (cons 'let*
+    (cons (xa-air-rt-w2p-append binds
+            (list '(seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
+                  '(x i64 (xor lw seed))
+                  (list 'y 'i64 y)
+                  '(hm i64 (xor (* x y) (umulh x y)))
+                  '(h i64 (xor hm (shr hm 32)))
+                  '(cur i64 0)))
+      (xa-air-rt-w2p-sym-probe match nlen))))
+
+;; Match test of the 1..7-byte classes: the stored name has length nlen and its word `sword` equals lw.
+(def xa-air-rt-w2p-sym-match (nlen sword)
+  (list 'and (list '== '(load i64 nvp 6) nlen) (list '== sword 'lw)))
+
+;; rt_intern_buf_ptr, the zero-alloc lock-free lookup behind every interning entry (0 goes to rt_w2p_intern_empty,
+;; n >= 8 to rt_intern_buf_long). n in 1..7 folds the input into one lowercased word lw (1..4: exact little-endian
+;; bytes through rt_d_w2p_lc256; 5..7: SWAR-lowercased u32 pair at 0 and n-4), hashes it with the keyed 128-bit wymix
+;; m = wymix(lw ^ seed, seed + K + n) (K = 0x7f4a7c15), h = m ^ (m >> 32), and compares the same word of the stored
+;; lowercase name (the 3-byte class reads its NUL terminator as the fourth byte); each class probes frameless.
+(def xa-air-rt-w2p-intern-ptr-routine ()
+  (list 'routine "rt_intern_buf_ptr" '((buf i64) (n i64)) '-> '(val)
+    '(attrs noguard)
+    (list 'let '((bp ptr (i64->ptr buf)))
+      (list 'if '(u< n 4)
+        (list 'if '(u< n 2)
+          (list 'if '(== n 0)
+            '(tailcall "rt_w2p_intern_empty" (ptr->i64 bp))
+            (list 'let '((lw i64 (zext i64 (loadx i8 (i64->ptr (val->i64 (data "rt_d_w2p_lc256")))
+                                             (zext i64 (load i8 bp 0)) 1 0))))
+              '(if (== lw 116)
+                 (let ((tv i64 (val->i64 (true))))
+                   (if (and (!= tv 0) (!= tv 7)) (ret (i64->val tv)))))
+              (xa-air-rt-w2p-sym-lookup nil '(+ seed 2135587862)
+                (xa-air-rt-w2p-sym-match 1 '(zext i64 (load i8 nvp 14))) 1)))
+          (list 'if '(== n 2)
+            (xa-air-rt-w2p-sym-lookup
+              (list '(tbl ptr (i64->ptr (val->i64 (data "rt_d_w2p_lc256"))))
+                    (list 'lw 'i64 (list 'or (xa-air-rt-w2p-lc-byte 0) (xa-air-rt-w2p-lc-byte 1))))
+              '(+ seed 2135587863) (xa-air-rt-w2p-sym-match 2 '(and (zext i64 (load i32 nvp 14)) 65535)) 2)
+            (xa-air-rt-w2p-sym-lookup
+              (list '(tbl ptr (i64->ptr (val->i64 (data "rt_d_w2p_lc256"))))
+                    (list 'lw 'i64 (list 'or (list 'or (xa-air-rt-w2p-lc-byte 0) (xa-air-rt-w2p-lc-byte 1))
+                                     (xa-air-rt-w2p-lc-byte 2))))
+              '(+ seed 2135587864) (xa-air-rt-w2p-sym-match 3 '(zext i64 (load i32 nvp 14))) 3)))
+        (list 'if '(u>= n 8)
+          '(tailcall "rt_intern_buf_long" (ptr->i64 bp) n)
+          (list 'if '(== n 4)
+            (xa-air-rt-w2p-sym-lookup
+              (list '(tbl ptr (i64->ptr (val->i64 (data "rt_d_w2p_lc256"))))
+                    (list 'lw 'i64 (list 'or (list 'or (xa-air-rt-w2p-lc-byte 0) (xa-air-rt-w2p-lc-byte 1))
+                                     (list 'or (xa-air-rt-w2p-lc-byte 2) (xa-air-rt-w2p-lc-byte 3)))))
+              '(+ seed 2135587865) (xa-air-rt-w2p-sym-match 4 '(zext i64 (load i32 nvp 14))) 4)
+            (xa-air-rt-w2p-sym-lookup
+              (cons '(w i64 (or (zext i64 (load i32 bp 0)) (shl (zext i64 (load i32 (ptr+ bp n) -4)) 32)))
+                (xa-air-rt-w2p-lc-binds 'w 't1 'lw))
+              '(+ (+ seed n) 2135587861)
+              (xa-air-rt-w2p-sym-match 'n
+                '(or (zext i64 (load i32 nvp 14)) (shl (zext i64 (load i32 (ptr+ nvp n) 10)) 32)))
+              'n)))))))
+
+;; rt_intern_buf_long, the 8..16-byte lookup (only rt_intern_buf_ptr calls it, with n >= 8; n >= 17 goes to
+;; rt_w2p_intern_xlong): the overlapping qwords lw = L(q[0]) and b = L(q[n-8]) hash as m = wymix(lw ^ seed, b ^ (seed
+;; + K + n)), h = m ^ (m >> 32), and match the stored lowercase name's same two qwords, so the compare folds case.
+(def xa-air-rt-w2p-intern-long-routine ()
+  (list 'routine "rt_intern_buf_long" '((buf i64) (n i64)) '-> '(val)
+    '(attrs noguard)
+    (list 'let '((bp ptr (i64->ptr buf)))
+      '(if (u> n 16) (tailcall "rt_w2p_intern_xlong" (ptr->i64 bp) n))
+      (xa-air-rt-w2p-sym-lookup
+        (cons '(wa i64 (load i64 bp 0))
+          (xa-air-rt-w2p-append (xa-air-rt-w2p-lc-binds 'wa 'ta 'lw)
+            (cons '(wb i64 (load i64 (ptr+ bp n) -8)) (xa-air-rt-w2p-lc-binds 'wb 'tb 'b))))
+        '(xor b (+ (+ seed n) 2135587861))
+        '(and (== (load i64 nvp 6) n) (== (load i64 nvp 14) lw) (== (load i64 (ptr+ nvp n) 6) b))
+        'n))))
+
+;; rt_w2p_sym_hash, the keyed 128-bit wymix hash of names of n >= 17 bytes (rt_w2p_intern_xlong and the cold
+;; string->symbol path; shorter names would read before buf): acc = seed + K + n absorbs each qword before the final
+;; 16 bytes as acc = wymix(acc, L(q) ^ seed), then m = wymix(L(q[n-16]) ^ seed, L(q[n-8]) ^ acc), h = m ^ (m >> 32).
+(def xa-air-rt-w2p-sym-hash-routine ()
+  (list 'routine "rt_w2p_sym_hash" '((buf i64) (n i64)) '-> '(i64)
+    '(attrs noguard)
+    (list 'let* '((seed i64 (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0))
+                  (acc i64 (+ (+ seed n) 2135587861))
+                  (p i64 buf)
+                  (e i64 (+ buf (- n 16))))
+      (list 'while '(u< p e)
+        (list 'let*
+          (cons '(w i64 (load i64 (i64->ptr p) 0))
+            (xa-air-rt-w2p-append (xa-air-rt-w2p-lc-binds 'w 't1 'lw) '((x i64 (xor lw seed)))))
+          '(set! acc (xor (* acc x) (umulh acc x)))
+          '(set! p (+ p 8))))
+      (list 'let*
+        (cons '(wa i64 (load i64 (i64->ptr e) 0))
+          (xa-air-rt-w2p-append (xa-air-rt-w2p-lc-binds 'wa 'ta 'la)
+            (cons '(wb i64 (load i64 (i64->ptr e) 8))
+              (xa-air-rt-w2p-append (xa-air-rt-w2p-lc-binds 'wb 'tb 'lb)
+                '((xa i64 (xor la seed)) (yb i64 (xor lb acc)) (hm i64 (xor (* xa yb) (umulh xa yb))))))))
+        '(ret (xor hm (shr hm 32)))))))
+
+;; Returns the symbol interning fast paths: rt_intern_buf_ptr and its length classes (rt_w2p_intern_empty,
+;; rt_intern_buf_long, rt_w2p_intern_xlong with rt_w2p_sym_hash and the case-folding rt_w2p_intern_ci), rt_intern_buf,
+;; and string->symbol (rt_b_string_to_symbol with its cold and error paths).
+(def xa-air-rt-w2p-sym-routines ()
+  (cons (xa-air-rt-w2p-sym-hash-routine)
+    (xa-air-rt-w2p-append
+      '(
+        ;; Case-folding slow path of rt_w2p_intern_xlong (uppercase input or a full 64-bit hash collision): full
+        ;; rt_w2p_sym_find_bucket walk, then the insertion path on a miss.
+        (routine "rt_w2p_intern_ci" ((buf i64) (n i64) (h i64)) -> (val)
+          (let ((found val (call "rt_w2p_sym_find_bucket" (and h 16383) buf n h 1)))
+            (if (!= (val->i64 found) 7) (ret found))
+            (tailcall "rt_intern_buf_miss" buf n (and h 16383) h)))
+
+        ;; n >= 17 lock-free lookup: one rt_w2p_sym_hash call, then an exact qword compare against the first node whose
+        ;; hash and length match; a mismatch there defers to rt_w2p_intern_ci, a miss to rt_intern_buf_miss.
+        (routine "rt_w2p_intern_xlong" ((buf i64) (n i64)) -> (val)
+          (attrs noguard)
+          (let* ((h i64 (call "rt_w2p_sym_hash" buf n))
+                 (bp ptr (i64->ptr buf))
+                 (cur i64 0))
+            (impl (x86-64 (set! cur (loadx i64 (i64->ptr (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
+                                      (and h 16383) 8 0)))
+              (portable (set! cur (load-acq i64 (i64->ptr (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)
+                                                             (shl (and h 16383) 3)))
+                                    0))))
+            (while (!= cur 0)
+              (if (== (load i64 (i64->ptr cur) 16) h)
+                (let ((nvp ptr (i64->ptr (load i64 (i64->ptr cur) 8))))
+                  (if (== (load i64 nvp 6) n)
+                    (let ((j i64 0)
+                          (jn i64 (shr (- n 1) 3)))
+                      (while (< j jn)
+                        (if (!= (loadx i64 bp j 8 0) (loadx i64 nvp j 8 14))
+                          (tailcall "rt_w2p_intern_ci" (ptr->i64 bp) n h))
+                        (set! j (+ j 1)))
+                      (if (== (load i64 (ptr+ bp n) -8) (load i64 (ptr+ nvp n) 6))
+                        (ret (i64->val (+ cur 3))))
+                      (tailcall "rt_w2p_intern_ci" (ptr->i64 bp) n h)))))
+              (set! cur (load-acq i64 (i64->ptr cur) 24)))
+            (tailcall "rt_intern_buf_miss" (ptr->i64 bp) n (and h 16383) h)))
+       )
+      (cons
+        (list 'routine "rt_w2p_intern_empty" '((buf i64)) '-> '(val)
+          '(attrs noguard)
+          (list 'let '((bp ptr (i64->ptr buf)) (lw i64 0))
+            (xa-air-rt-w2p-sym-lookup nil '(+ seed 2135587861) '(== (load i64 nvp 6) 0) 0)))
+        (cons (xa-air-rt-w2p-intern-long-routine)
+          (cons (xa-air-rt-w2p-intern-ptr-routine)
+            '(
+              (routine "rt_intern_buf" ((buf i64) (n i64)) -> (val)
+                (tailcall "rt_intern_buf_ptr" buf n))
+
+              ;; string->symbol (overrides M4a rt_b_string_to_symbol): frameless type check and dispatch. Names up to
+              ;; 512 bytes, multicore and with-arena interning go straight to rt_intern_buf_ptr; longer single-core heap
+              ;; names take rt_w2p_s2sym_cold, which keeps s GC-rooted.
+              (routine "rt_b_string_to_symbol" ((s val)) -> (val)
+                (attrs noguard)
+                (let ((ws i64 (val->i64 s)))
+                  (if (!= (and ws 7) 2) (tailcall "rt_w2p_s2sym_bad"))
+                  (let ((slen i64 (load i64 (i64->ptr ws) 6)))
+                    (if (or (u<= slen 512)
+                            (!= (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
+                            (> (tc-load arena-depth) 0))
+                      (tailcall "rt_intern_buf_ptr" (+ ws 14) slen))
+                    (tailcall "rt_w2p_s2sym_cold" s slen))))
+
+              ;; Non-string string->symbol argument: raise the type error (nil if the error handler returns).
+              (routine "rt_w2p_s2sym_bad" () -> (val)
+                (call-void "rt_err_not_str")
+                (ret (nil)))
+
+              ;; Cold single-core non-arena string->symbol for a heap name over 512 bytes: rt_w2p_sym_hash and the
+              ;; bucket walk never allocate, so the payload address stays valid until rt_b_string_downcase builds the
+              ;; weak symbol's lowercase name.
+              (routine "rt_w2p_s2sym_cold" ((s val) (slen i64)) -> (val)
+                (let* ((h i64 (call "rt_w2p_sym_hash" (+ (val->i64 s) 14) slen))
+                       (bkt i64 (and h 16383))
+                       (found val (call "rt_w2p_sym_find_bucket" bkt (+ (val->i64 s) 14) slen h 1)))
+                  (if (!= (val->i64 found) 7)
+                    (ret found))
+                  (let* ((nm val (call "rt_b_string_downcase" s))
+                         (p i64 (call "rt_alloc" 32))
+                         (pp ptr (i64->ptr p))
+                         (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
+                         (head i64 (load i64 (i64->ptr slot_a) 0)))
+                    (store i64 pp 0 8216)
+                    (store val pp 8 nm)
+                    (store i64 pp 16 h)
+                    (store i64 pp 24 head)
+                    (call-void "rt_rem_slot" (+ p 8) (val->i64 nm))
+                    (store-rel i64 (i64->ptr slot_a) 0 p)
+                    (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 1))
+                    (ret (i64->val (or p 3))))))
+             )))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Group 2: Work-Steal Thread Pool, Futures & Parallel Combinators (Wave 2A)
@@ -5644,6 +5694,7 @@
 (def xa-air-rt-w2p-routines ()
   (xa-air-rt-w2p-concat
     (list (xa-air-rt-w2p-lock-codec-routines)
+          (xa-air-rt-w2p-sym-routines)
           (xa-air-rt-w2p-pool-routines)
           (xa-air-rt-w2p-actor-routines)
           (xa-air-rt-w2p-tcp-routines))))

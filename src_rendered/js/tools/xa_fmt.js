@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 403 fns, 0 structs | 20 effectful]
+// [Alien pure view (js) | 402 fns, 0 structs | 20 effectful]
 // effects: sys-exec=17, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -451,11 +451,17 @@ function xafIsSymNode(nd) {
  * `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
  * Scan past a contiguous ASCII digit run for reader-exact number classification.
  */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xafDigitsEnd(s, i, n) {
-  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
-    return xafDigitsEnd(s, al_wrap((i + 1n)), n);
-  } else {
+  if ((i >= n)) {
     return i;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xafDigitsEnd(s, al_wrap((i + 1n)), n);
+    } else {
+      return i;
+    }
   }
 }
 
@@ -556,29 +562,31 @@ function xafListHeadLow(nd) {
   }
 }
 
-/** Scan to the matching unescaped closing quote or bar of a string or |symbol| literal. */
-function xafSkipLitLoop(src, i, n, term) {
-  const hit = bytesFindByte(src, i, term);
-  if ((hit < 0n)) {
-    return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|")];
+/** Scan an escaped string or |symbol| in one pass, carrying the last line start. */
+/** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} term @param {bigint} ls */
+function xafSkipLitLoop(src, i, n, term, ls) {
+  if ((i >= n)) {
+    return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|"), ls];
   } else {
-    const bs = bytesFindByte(src, i, 92n);
-    if (((bs < 0n) || (bs > hit))) {
-      return [true, al_wrap((hit + 1n))];
-    } else if ((al_wrap((bs + 1n)) >= n)) {
-      return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|")];
+    const c = al_at(src, i);
+    const next = al_wrap((i + 1n));
+    if ((c === term)) {
+      return [true, next, ls];
+    } else if ((c === 92n)) {
+      if ((next >= n)) {
+        return xafSkipLitLoop(src, n, n, term, ls);
+      } else {
+        const after = al_wrap((next + 1n));
+        return xafSkipLitLoop(src, after, n, term, ((al_at(src, next) === 10n) ? after : ls));
+      }
     } else {
-      return xafSkipLitLoop(src, al_wrap((bs + 2n)), n, term);
+      return xafSkipLitLoop(src, next, n, term, ((c === 10n) ? next : ls));
     }
   }
 }
 
-/** Advance to the first delimiter byte terminating a plain atom token. */
-function xafScanAtomEnd(src, i, n) {
-  return bytesScanAtom(src, i);
-}
-
 /** Consume horizontal whitespace and an optional trailing `;` comment on the same line. */
+/** @param {string} src @param {bigint} i @param {bigint} n */
 function xafScanEolCmt(src, i, n) {
   if ((i >= n)) {
     return ["", i];
@@ -601,6 +609,7 @@ function xafScanEolCmt(src, i, n) {
  * Advance past leading trivia, also tracking current line-start offset ls in O(1).
  * Collect leading comments and blank-line separators preceding the next token.
  */
+/** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} nls @param {bigint} ls */
 function xafScanTriviaLoop(src, i, n, nls, ls, acc) {
   if ((i >= n)) {
     return [reverse(acc), i, ls];
@@ -609,8 +618,11 @@ function xafScanTriviaLoop(src, i, n, nls, ls, acc) {
     if (((c === 32n) || (c === 9n) || (c === 13n))) {
       return xafScanTriviaLoop(src, al_wrap((i + 1n)), n, nls, ls, acc);
     } else if ((c === 10n)) {
-      const n2 = al_wrap((nls + 1n));
-      return xafScanTriviaLoop(src, al_wrap((i + 1n)), n, n2, al_wrap((i + 1n)), ((n2 === 2n) ? cons(cons(sym("blank"), 1n), acc) : acc));
+      const next = bytesSkipWs(src, al_wrap((i + 1n)));
+      const last = xafFindLastNl(src, al_wrap((next - 1n)));
+      const blank = (al_bool((nls > 0n)) || al_bool((last > i)));
+      const n2 = (al_truthy(blank) ? 2n : 1n);
+      return xafScanTriviaLoop(src, next, n, n2, al_wrap((last + 1n)), ((al_truthy(blank) && (nls < 2n)) ? cons(cons(sym("blank"), 1n), acc) : acc));
     } else if ((c === 59n)) {
       const nl = bytesFindByte(src, i, 10n);
       const end = ((nl < 0n) ? n : nl);
@@ -624,18 +636,9 @@ function xafScanTriviaLoop(src, i, n, nls, ls, acc) {
   }
 }
 
-/** Advance the line-start byte offset across a scanned string or `|symbol|` literal so column tracking stays accurate after multiline tokens. */
-function xafLitNextLs(src, p, endP, ls) {
-  const nl = bytesFindByte(src, p, 10n);
-  if (((nl < 0n) || (nl >= endP))) {
-    return ls;
-  } else {
-    return al_wrap((xafFindLastNl(src, al_wrap((endP - 1n))) + 1n));
-  }
-}
-
-/** Unwind pending quote wrappers around a parsed node and append the item to the active container. */
-function xafAttachNode(src, node, pos, endPos, fstk, qstk) {
+/** Attach a complete node, carrying leaf trivia directly instead of copying the parent frame. */
+/** @param {string} src @param {bigint} endPos */
+function xafAttachNode(src, node, endPos, fstk, qstk, pendingTriv) {
   if ((pairp(qstk) && pairp(head(qstk)))) {
     const qf = head(head(qstk));
     const qrem = tail(head(qstk));
@@ -646,7 +649,7 @@ function xafAttachNode(src, node, pos, endPos, fstk, qstk) {
     const itTriv = al_at(qf, 4n);
     const innerIt = xafMkItem(itTriv, node, "");
     const qnode = [sym("quote"), qstr, innerIt, qstart, endPos, qcol];
-    return xafAttachNode(src, qnode, pos, endPos, fstk, cons(qrem, tail(qstk)));
+    return xafAttachNode(src, qnode, endPos, fstk, cons(qrem, tail(qstk)), pendingTriv);
   } else {
     const [eol, nxt] = xafScanEolCmt(src, endPos, al_len(src));
     const fr = head(fstk);
@@ -654,7 +657,6 @@ function xafAttachNode(src, node, pos, endPos, fstk, qstk) {
     if ((ds === 2n)) {
       return [null, "Expected ')' after dotted pair tail", fstk, qstk];
     } else {
-      const pendingTriv = al_at(fr, 4n);
       const item = xafMkItem(pendingTriv, node, eol);
       const nds = ((ds === 1n) ? 2n : ds);
       const nfr = [al_at(fr, 0n), cons(item, al_at(fr, 1n)), al_at(fr, 2n), al_at(fr, 3n), null, nds];
@@ -697,6 +699,7 @@ function xafCloseListItems(ritems) {
 }
 
 /** Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks. */
+/** @param {string} src @param {bigint} i @param {bigint} n @param {bigint} ls */
 function xafParseLoop(src, i, n, ls, fstk, qstk) {
   const [triv, p, ls1] = xafScanTriviaLoop(src, i, n, 0n, ls, null);
   if ((p >= n)) {
@@ -762,7 +765,7 @@ function xafParseLoop(src, i, n, ls, fstk, qstk) {
             return [null, "Dotted pair syntax not allowed inside vector literal", null];
           } else {
             const nd = [sym("vec"), reverse(ritems), triv, st, endP, col];
-            const [ok, nxt, nf, nq] = xafAttachNode(src, nd, p, endP, tail(fstk), tail(qstk));
+            const [ok, nxt, nf, nq] = xafAttachNode(src, nd, endP, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4n));
             if ((ok === null)) {
               return [null, nxt, null];
             } else {
@@ -775,7 +778,7 @@ function xafParseLoop(src, i, n, ls, fstk, qstk) {
             return [null, items, null];
           } else {
             const nd = (al_truthy(tailIt) ? [sym("dot"), items, tailIt, triv, st, endP, col] : [sym("list"), items, triv, st, endP, col]);
-            const [ok2, nxt, nf, nq] = xafAttachNode(src, nd, p, endP, tail(fstk), tail(qstk));
+            const [ok2, nxt, nf, nq] = xafAttachNode(src, nd, endP, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4n));
             if ((ok2 === null)) {
               return [null, nxt, null];
             } else {
@@ -785,12 +788,11 @@ function xafParseLoop(src, i, n, ls, fstk, qstk) {
         }
       }
     } else if (((c === 34n) || (c === 124n))) {
-      const [ok, endP] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c);
+      const [ok, endP, ls2] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, ls1);
       if ((ok === null)) {
         return [null, endP, null];
       } else {
         const col = al_wrap((p - ls1));
-        const ls2 = xafLitNextLs(src, p, endP, ls1);
         const raw = al_sub(src, p, endP);
         const nd = [sym("atom"), raw, ((c === 34n) ? raw : xafBarLow(raw)), p, endP, col, al_bool((!(c === 34n)))];
         const fr = head(fstk);
@@ -800,8 +802,8 @@ function xafParseLoop(src, i, n, ls, fstk, qstk) {
   const qf2 = [al_at(qf, 0n), al_at(qf, 1n), al_at(qf, 2n), al_at(qf, 3n), triv];
   return cons(cons(qf2, tail(head(qstk))), tail(qstk));
 })() : qstk);
-        const nfr = (al_truthy(hasQ) ? fr : [al_at(fr, 0n), al_at(fr, 1n), al_at(fr, 2n), al_at(fr, 3n), triv, al_at(fr, 5n)]);
-        const [ok2, nxt, nf, nq] = xafAttachNode(src, nd, p, endP, cons(nfr, tail(fstk)), nqstk);
+        const pendingTriv = (al_truthy(hasQ) ? al_at(fr, 4n) : triv);
+        const [ok2, nxt, nf, nq] = xafAttachNode(src, nd, endP, fstk, nqstk, pendingTriv);
         if ((ok2 === null)) {
           return [null, nxt, null];
         } else {
@@ -821,8 +823,8 @@ function xafParseLoop(src, i, n, ls, fstk, qstk) {
   const qf2 = [al_at(qf, 0n), al_at(qf, 1n), al_at(qf, 2n), al_at(qf, 3n), triv];
   return cons(cons(qf2, tail(head(qstk))), tail(qstk));
 })() : qstk);
-      const nfr = (al_truthy(hasQ) ? fr : [al_at(fr, 0n), al_at(fr, 1n), al_at(fr, 2n), al_at(fr, 3n), triv, al_at(fr, 5n)]);
-      const [ok2, nxt, nf, nq] = xafAttachNode(src, nd, p, endP, cons(nfr, tail(fstk)), nqstk);
+      const pendingTriv = (al_truthy(hasQ) ? al_at(fr, 4n) : triv);
+      const [ok2, nxt, nf, nq] = xafAttachNode(src, nd, endP, fstk, nqstk, pendingTriv);
       if ((ok2 === null)) {
         return [null, nxt, null];
       } else {
@@ -4994,16 +4996,25 @@ function xafEmitNode(src, nd, col) {
   }
 }
 
-/** Render top-level CST items with their leading trivia separated by trailing newlines. */
+/** Render top-level CST items as fragments for a single final join with the shebang and trailing trivia. */
 function xafEmitTopLoop(src, items, acc) {
   if ((items === null)) {
-    return bytesConcat(reverse(acc));
+    return acc;
   } else {
     const it = head(items);
     const tr = xafEmitTriv(xafItemTriv(it), 0n, null);
     const bs = xafEmitItemBody(src, it, 0n);
-    return xafEmitTopLoop(src, tail(items), cons((tr + bs + "\n"), acc));
+    return xafEmitTopLoop(src, tail(items), cons("\n", cons(bs, cons(tr, acc))));
   }
+}
+
+/** Join formatted fragments once before checking the output against the compiler reader. */
+/** @param {string} src @param {string} sbPfx */
+function xafEmitChecked(src, sbPfx, items, trail) {
+  const gitems = xafGuardLeadShebang(sbPfx, items);
+  const body = xafEmitTopLoop(src, gitems, [sbPfx]);
+  const out = bytesConcat(reverse(cons(xafEmitTriv(trail, 0n, null), body)));
+  return xafCheckedOut(sbPfx, out);
 }
 
 /**
@@ -5079,16 +5090,14 @@ function xafFormatChecked(src, flags) {
       if ((!al_truthy(chg))) {
         return [true, null, src];
       } else {
-        const gitems = xafGuardLeadShebang(sbPfx, items2);
-        return xafCheckedOut(sbPfx, (sbPfx + xafEmitTopLoop(src, gitems, null) + xafEmitTriv(trail, 0n, null)));
+        return xafEmitChecked(src, sbPfx, items2, trail);
       }
     } else {
       const [chg, items2] = xafXformDeclItems(items, b0, flags, null, null);
       if ((!al_truthy(chg))) {
         return [true, null, src];
       } else {
-        const gitems = xafGuardLeadShebang(sbPfx, items2);
-        return xafCheckedOut(sbPfx, (sbPfx + xafEmitTopLoop(src, gitems, null) + xafEmitTriv(trail, 0n, null)));
+        return xafEmitChecked(src, sbPfx, items2, trail);
       }
     }
   }

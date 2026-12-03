@@ -268,13 +268,27 @@
         (parse-environ-loop (cadr ex) 0 (len (cadr ex)) (make-map))
         (make-map))))
 
+  ;; Finds the first exact KEY=VALUE record without materializing unrelated environment entries.
+  (def- find-environ-value ((buf str) (pos i64) (n i64) (prefix str) (prefix-n i64))
+    (if (fx>= pos n)
+      nil
+      (let* ((nul (bytes-find-byte buf pos 0))
+             (end (if (fx< nul 0) n nul))
+             (val-pos (fx+ pos prefix-n)))
+        (if (and (fx<= val-pos end) (string-eq-at buf pos prefix))
+          (sub buf val-pos end)
+          (find-environ-value buf (fx+ end 1) n prefix prefix-n)))))
+
   ;; Read an exported environment variable by name, returning its exact string value or nil if unset (names must
   ;; match ^[A-Za-z_][A-Za-z0-9_]*$).
   (def getenv (name) !exec
     (if (not (valid-env-name-p name))
       nil
-      (let ((m (environ-map)))
-        (if (has m name) (get m name) nil))))
+      (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+        (if (fx= (car ex) 0)
+          (let ((buf (cadr ex)) (prefix (cat name "=")))
+            (find-environ-value buf 0 (len buf) prefix (len prefix)))
+          nil))))
 
   ;; Read an environment variable by name, returning fallback when the variable is unset.
   (def getenv-or (name fallback) !exec

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 185 fns, 0 structs | 81 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -295,7 +295,7 @@ export function xarBadCtrlByteP(cc: bigint): boolean {
   return (al_bool((cc < 32n)) || al_bool((cc === 127n)));
 }
 
-/** Tail-recursively scan a string for disallowed ASCII control bytes. */
+/** Reject ASCII control bytes without going through generic sequence indexing. */
 export function xarHasBadCtrlLoop(s: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return null;
@@ -339,17 +339,6 @@ export function xarWsByteP(cc: bigint): boolean {
   return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
-/** Advance past leading ASCII whitespace to find the first non-blank index. */
-export function xarTrimLeft(s: string, i: bigint, n: bigint): bigint {
-  if ((i >= n)) {
-    return i;
-  } else if (al_truthy(xarWsByteP(al_at(s, i)))) {
-    return xarTrimLeft(s, al_wrap((i + 1n)), n);
-  } else {
-    return i;
-  }
-}
-
 /** Retreat past trailing ASCII whitespace to find the trimmed exclusive end index. */
 export function xarTrimRight(s: string, lo: bigint, hi: bigint): bigint {
   if ((hi <= lo)) {
@@ -367,7 +356,7 @@ export function xarTrim(s: unknown): string {
     return "";
   } else {
     const n = al_len(s);
-    const lo = xarTrimLeft(s, 0n, n);
+    const lo = bytesSkipWs(s, 0n);
     const hi = xarTrimRight(s, lo, n);
     return al_sub(s, lo, hi);
   }
@@ -469,32 +458,9 @@ export function xarMatchAtLoop(hay: string, pos: bigint, needle: string, j: bigi
   }
 }
 
-/** Linearly scan haystack positions for the first occurrence of needle. */
-export function xarStrFindLoop(hay: string, pos: bigint, maxpos: bigint, needle: string, nlen: bigint): bigint {
-  if ((pos > maxpos)) {
-    return -1n;
-  } else if (al_truthy(xarMatchAtLoop(hay, pos, needle, 0n, nlen))) {
-    return pos;
-  } else {
-    return xarStrFindLoop(hay, al_wrap((pos + 1n)), maxpos, needle, nlen);
-  }
-}
-
 /** Return true if needle occurs anywhere inside haystack. */
 export function xarStrContainsP(hay: unknown, needle: unknown): boolean {
-  if (((hay === null) || (needle === null))) {
-    return null;
-  } else {
-    const hlen = al_len(hay);
-    const nlen = al_len(needle);
-    if ((nlen === 0n)) {
-      return true;
-    } else if ((nlen > hlen)) {
-      return null;
-    } else {
-      return al_bool((xarStrFindLoop(hay, 0n, al_wrap((hlen - nlen)), needle, nlen) >= 0n));
-    }
-  }
+  return (al_bool((!(hay === null))) && (al_bool((!(needle === null))) && al_bool((stringFind(hay, needle, 0n) >= 0n))));
 }
 
 /** Test list membership by structural equality. */
@@ -526,23 +492,28 @@ export function xarLcFirst(msg: unknown): unknown {
   }
 }
 
-/** Tail-recursively split a path string on '/' into non-empty path segments. */
-export function xarSplitSlashesLoop(s: unknown, i: unknown, n: unknown, start: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return reverse(((i > start) ? cons(al_sub(s, start, i), acc) : acc));
-  } else if ((al_at(s, i) === 47n)) {
-    return xarSplitSlashesLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), ((i > start) ? cons(al_sub(s, start, i), acc) : acc));
+/** Split a path into non-empty segments without allocating for repeated slashes. */
+export function xarSplitSlashesLoop(s: string, start: bigint, n: bigint, acc: XarStrList): XarStrList {
+  if ((start >= n)) {
+    return reverse(acc);
   } else {
-    return xarSplitSlashesLoop(s, al_wrap((i + 1n)), n, start, acc);
+    const hit = bytesFindByte(s, start, 47n);
+    if ((hit < 0n)) {
+      return reverse(cons(al_sub(s, start, n), acc));
+    } else if ((hit === start)) {
+      return xarSplitSlashesLoop(s, al_wrap((start + 1n)), n, acc);
+    } else {
+      return xarSplitSlashesLoop(s, al_wrap((hit + 1n)), n, cons(al_sub(s, start, hit), acc));
+    }
   }
 }
 
 /** Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments. */
 export function xarSplitSlashes(s: unknown): unknown {
-  if (((s === null) || (al_len(s) === 0n))) {
+  if ((s === null)) {
     return null;
   } else {
-    return xarSplitSlashesLoop(s, 0n, al_len(s), 0n, null);
+    return xarSplitSlashesLoop(s, 0n, al_len(s), null);
   }
 }
 
@@ -604,7 +575,7 @@ export function xarProcEnvFindLoop(buf: unknown, pos: unknown, n: unknown, name:
     const nul = bytesFindByte(buf, pos, 0n);
     const end = ((nul < 0n) ? n : nul);
     const elen = al_wrap((end - pos));
-    if (((elen > nlen) && (al_at(buf, al_wrap((pos + nlen))) === 61n) && al_truthy(xarMatchAtLoop(buf, pos, name, 0n, nlen)))) {
+    if (((elen > nlen) && (al_at(buf, al_wrap((pos + nlen))) === 61n) && al_truthy(stringEqAt(buf, pos, name)))) {
       return cons(true, al_sub(buf, al_wrap((pos + al_wrap((nlen + 1n)))), end));
     } else {
       return xarProcEnvFindLoop(buf, al_wrap((end + 1n)), n, name, nlen);
@@ -750,10 +721,13 @@ export function xarMountPrefixAtP(buf: unknown, mpS: unknown, mpE: unknown, p: u
   }
 }
 
-/** Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed. */
-export function xarMountinfoTailInLine(buf: unknown, pos: unknown, end: unknown): unknown {
-  const dash = xarStrFindLoop(buf, pos, al_wrap((end - 3n)), " - ", 3n);
-  if ((dash < 0n)) {
+/**
+ * Locate the first matching mountinfo separator without accepting any hit past this line.
+ * Extract (fstype . super-options) from the same line, or return nil if malformed.
+ */
+export function xarMountinfoTailInLine(buf: string, pos: bigint, end: bigint): unknown {
+  const dash = stringFind(buf, " - ", pos);
+  if (((dash < 0n) || (dash > al_wrap((end - 3n))))) {
     return null;
   } else {
     const ftS = al_wrap((dash + 3n));
@@ -1539,31 +1513,23 @@ export function xarParseHexUint(s: unknown): unknown {
   }
 }
 
-/** Tail-recursively split string s on single byte delimiter sep, preserving empty fields. */
-export function xarSplitByteLoop(s: string, i: bigint, n: bigint, sep: bigint, start: bigint, acc: XarStrList): XarStrList {
-  if ((i >= n)) {
-    return reverse(cons(al_sub(s, start, n), acc));
-  } else if ((al_at(s, i) === sep)) {
-    return xarSplitByteLoop(s, al_wrap((i + 1n)), n, sep, al_wrap((i + 1n)), cons(al_sub(s, start, i), acc));
+/** Split on a single byte, preserving empty fields (or omitting the last empty field for lines). */
+export function xarSplitByteLoop(s: string, start: bigint, n: bigint, sep: bigint, omitFinalEmpty: boolean, acc: XarStrList): XarStrList {
+  if ((start >= n)) {
+    return reverse((al_truthy(omitFinalEmpty) ? acc : cons("", acc)));
   } else {
-    return xarSplitByteLoop(s, al_wrap((i + 1n)), n, sep, start, acc);
-  }
-}
-
-/** Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF. */
-export function xarSplitLinesLoop(s: string, i: bigint, n: bigint, start: bigint, acc: XarStrList): XarStrList {
-  if ((i >= n)) {
-    return reverse(((i > start) ? cons(al_sub(s, start, i), acc) : acc));
-  } else if ((al_at(s, i) === 10n)) {
-    return xarSplitLinesLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(al_sub(s, start, i), acc));
-  } else {
-    return xarSplitLinesLoop(s, al_wrap((i + 1n)), n, start, acc);
+    const hit = bytesFindByte(s, start, sep);
+    if ((hit < 0n)) {
+      return reverse(cons(al_sub(s, start, n), acc));
+    } else {
+      return xarSplitByteLoop(s, al_wrap((hit + 1n)), n, sep, omitFinalEmpty, cons(al_sub(s, start, hit), acc));
+    }
   }
 }
 
 /** Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil. */
 export function xarParseStatRec(line: string): unknown {
-  const fs = xarSplitByteLoop(line, 0n, al_len(line), 124n, 0n, null);
+  const fs = xarSplitByteLoop(line, 0n, al_len(line), 124n, null, null);
   if ((!(al_len(fs) === 10n))) {
     return null;
   } else {
@@ -1611,7 +1577,7 @@ export function xarStatBatch(followP: boolean, paths: XarStrList): XarResult {
   if ((!(rc === 0n))) {
     return cons(null, "stat failed");
   } else {
-    const lines = xarSplitLinesLoop(out, 0n, al_len(out), 0n, null);
+    const lines = xarSplitByteLoop(out, 0n, al_len(out), 10n, true, null);
     const recs = ((al_len(lines) === al_len(paths)) ? xarParseStatLinesLoop(lines, null) : null);
     if ((recs === null)) {
       return cons(null, "unexpected stat output");

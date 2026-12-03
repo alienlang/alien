@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 774 fns, 0 structs | 138 effectful]
+// [Alien pure view (rust) | 775 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -346,32 +346,42 @@ pub fn xae_genv_with_arena_depth(genv: Vec<Val>, nad: i64) -> Vec<Val> {
     map_put(genv, 15, nad)
 }
 
-/// Searches a lexical association list for a binding entry by pointer-equal key.
+/// Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 pub fn xae_lenv_find<K, V>(sym_2: K, lenv: Vec<(K, V)>) -> Val {
     if lenv.is_none() {
         None
     } else {
         let ent = head(lenv);
+        let rest = tail(lenv);
         if al_eq(head(ent), sym_2) {
             ent
+        } else if rest.is_none() {
+            None
         } else {
-            xae_lenv_find(sym_2, tail(lenv))
+            let next = head(rest);
+            if al_eq(head(next), sym_2) {
+                next
+            } else {
+                xae_lenv_find(sym_2, tail(rest))
+            }
         }
     }
 }
 
-/// Resolves lexical bindings first and uses one HAMT lookup for non-nil globals.
+/// Private missing-binding marker keeps bound nil distinct from an absent global.
+pub fn xae_unbound_sentinel() -> Val {
+    None
+}
+
+/// Resolves lexical bindings first and tests absence with one global HAMT lookup.
 pub fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
     let ent = xae_lenv_find(sym_2, lenv);
     if al_truthy(ent) {
         tail(ent)
     } else {
-        let bm = xae_genv_bindings(genv);
-        let v = bm.get(sym_2);
-        if al_truthy(v) {
+        let v = al_map_get_or(xae_genv_bindings(genv), sym_2, xae_unbound_sentinel);
+        if (!(al_eq(v, xae_unbound_sentinel))) {
             v
-        } else if bm.contains_key(sym_2) {
-            None
         } else if al_eq(sym_2, true) {
             true
         } else {
@@ -1704,8 +1714,12 @@ pub fn xae_eval_nt_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if symbolp(expr) {
         (xae_env_lookup(expr, lenv, genv), genv)
     } else if pairp(expr) {
-        let (v, ng) = xae_eval_nt_raw_d(expr, lenv, genv, d);
-        (xae_single(v), ng)
+        if (d >= xae_max_depth(genv)) {
+            xae_raise("Maximum recursion depth exceeded")
+        } else {
+            let (v, ng) = xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)));
+            (xae_single(v), ng)
+        }
     } else {
         (expr, genv)
     }
@@ -1860,13 +1874,12 @@ pub fn xae_eval_let_bnds(bnds: Val, lenv: Val, genv: Val, acc: Val, seen: Val, w
     }
 }
 
-/// Prepends evaluated (key . value) binding pairs onto an association list.
+/// Prepends evaluated binding pairs in order, reusing the immutable entries.
 pub fn xae_bind_pairs<K, V>(pairs: Vec<(K, V)>, lenv: Vec<(K, V)>) -> Vec<(K, V)> {
     if pairs.is_none() {
         lenv
     } else {
-        let p = head(pairs);
-        xae_bind_pairs(tail(pairs), cons(cons(head(p), tail(p)), lenv))
+        xae_bind_pairs(tail(pairs), cons(head(pairs), lenv))
     }
 }
 
@@ -2240,6 +2253,18 @@ pub fn xae_dispatch_builtin_d(bname: Symbol, arg_vals: Val, genv: Val, d: i64) -
         (xae_b_cadr(arg_vals, genv), genv)
     } else if __xar_case_k == sym("cddr") {
         (xae_b_cddr(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("mod") {
+        (xae_b_mod(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("get") || __xar_case_k == sym("map-get") {
+        (xae_b_map_get(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("put") {
+        (xae_b_put(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("map-put") {
+        (xae_b_map_put(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("numberp") {
+        (xae_b_numberp(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("symbolp") {
+        (xae_b_symbolp(arg_vals, genv), genv)
     } else {
         let g_sync = xae_sync_depth(genv, d);
         let (v, ng) = xae_dispatch_builtin(bname, arg_vals, g_sync);
