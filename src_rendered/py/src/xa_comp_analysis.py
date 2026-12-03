@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1702 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1705 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -12628,7 +12628,7 @@ def xa_typ_join2(acc, val):
     else:
         return 0
 
-# Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `str`, `sym`, `vec`, `pair`, or `0`).
+# Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
 def xa_typ_quote_type(qv):
     if (qv is None):
         return 0
@@ -12826,77 +12826,85 @@ def xa_typ_st_field(sname, idx, stypes):
         else:
             return nth((idx - 1), tail(rec))
 
-# Recognizes `(vec '__struct_<name> ...)` constructor calls and returns `"struct:<name>"` (else `"vec"`).
-def xa_typ_vec_tag_type(args):
-    if (pairp(args) and pairp(head(args)) and al_equal(head(head(args)), sym("quote")) and symbolp(nth(1, head(args)))):
+# Checks whether `(quote __struct_<name>)` names a declared struct matching `hn`'s layout (`vec` vs raw f64/i64),
+# returning `(list st ftypes)` or `nil`.
+def xa_typ_vec_struct_spec(hn, args, stypes):
+    if (pairp(args) and pairp(head(args)) and symbolp(head(head(args))) and al_equal(str(head(head(args))), "quote") and pairp(tail(head(args))) and (tail(tail(head(args))) is None) and symbolp(nth(1, head(args)))):
         qs = string_downcase(str(nth(1, head(args))))
         if al_equal(qs, "__pvec"):
-            return "pvec"
-        elif ((al_len(qs) >= 10) and al_equal(al_sub(qs, 0, 9), "__struct_")):
-            return ("struct:" + al_sub(qs, 9, al_len(qs)))
-        else:
-            return "vec"
-    else:
-        return "vec"
-
-# Recognizes both struct-tagged and ADT-discriminant-tagged `(vec tag ...)` constructor calls using `stypes`.
-def xa_typ_vec_tag_type_in(args, stypes):
-    st = xa_typ_vec_tag_type(args)
-    if (not al_equal(st, "vec")):
-        return st
-    elif (pairp(args) and numberp(head(args))):
-        hit = xa_sb_get_val(("datatag:" + str(head(args))), stypes)
-        if (hit is None):
-            return "vec"
-        else:
-            return hit
-    else:
-        return "vec"
-
-# Sound constructor recognizer verifying arity and boxed-vs-raw heap subtag match when `sound-p` is non-nil.
-def xa_typ_vec_tag_type_in_op(hn, args, stypes, sound_p):
-    if (sound_p is None):
-        return xa_typ_vec_tag_type_in(args, stypes)
-    else:
-        st = xa_typ_vec_tag_type(args)
-        if al_equal(st, "pvec"):
             if (al_equal(hn, "vec") and al_equal(xa_list_len(args), 5)):
-                return "pvec"
+                return ["pvec", [0, 0, 0, 0]]
             else:
-                return "vec"
-        elif (not al_equal(st, "vec")):
-            rec = xa_typ_stypes_rec(st, stypes)
-            if ((rec is None) or (head(rec) < 0) or (not al_equal(xa_list_len(args), (head(rec) + 1)))):
-                return "vec"
-            else:
-                nf = head(rec)
+                return None
+        elif ((al_len(qs) >= 10) and al_equal(al_sub(qs, 0, 9), "__struct_")):
+            st = ("struct:" + al_sub(qs, 9, al_len(qs)))
+            rec = xa_sb_get_val(st, stypes)
+            if ((not (rec is None)) and (head(rec) >= 0) and al_equal(xa_list_len(tail(args)), head(rec))):
                 ftypes = tail(rec)
                 isgen = xa_typ_stypes_generic_p(st, stypes)
-                israwf64 = (((xa_typ_all_f64_fields_p(ftypes) if (nf <= 6) else None) if (nf >= 1) else None) if (isgen is None) else None)
-                israwi64 = (None if al_truthy(israwf64) else (((xa_typ_all_i64_fields_p(ftypes) if (nf <= 6) else None) if (nf >= 1) else None) if (isgen is None) else None))
-                if al_equal(hn, "__xa_raw_f64_struct"):
-                    if al_truthy(israwf64):
-                        return st
-                    else:
-                        return "vec"
-                elif al_equal(hn, "__xa_raw_i64_struct"):
-                    if al_truthy(israwi64):
-                        return st
-                    else:
-                        return "vec"
+                israwf64 = (xa_typ_all_f64_fields_p(ftypes) if (isgen is None) else None)
+                israwi64 = ((xa_typ_all_i64_fields_p(ftypes) if (isgen is None) else None) if (israwf64 is None) else None)
+                repok = ((al_bool((israwf64 is None)) and al_bool((israwi64 is None))) if al_equal(hn, "vec") else (israwf64 if al_equal(hn, "__xa_raw_f64_struct") else israwi64))
+                if al_truthy(repok):
+                    return [st, ftypes]
                 else:
-                    if (al_truthy(israwf64) or al_truthy(israwi64)):
-                        return "vec"
-                    else:
-                        return st
-        elif (al_equal(hn, "vec") and pairp(args) and numberp(head(args))):
-            hit = xa_sb_get_val(("datatag:" + str(head(args))), stypes)
-            if (hit is None):
-                return "vec"
+                    return None
             else:
-                return hit
+                return None
         else:
-            return "vec"
+            return None
+    else:
+        return None
+
+# Checks whether `(vec <tagk> ...)` names a declared ADT variant with matching arity, returning `(list dstr ftypes)` or `nil`.
+def xa_typ_vec_adt_spec(hn, args, stypes):
+    if (al_equal(hn, "vec") and pairp(args) and numberp(head(args))):
+        tagk = head(args)
+        dstr = xa_sb_get_val(("datatag:" + str(tagk)), stypes)
+        if (dstr is None):
+            return None
+        else:
+            tname = al_sub(dstr, 7, al_len(dstr))
+            dhit = xa_sb_get_val(("data:" + tname), stypes)
+            if (dhit is None):
+                return None
+            else:
+                base = head(dhit)
+                vmeta = nth(1, dhit)
+                idx = (tagk - base)
+                if ((idx >= 0) and (idx < xa_list_len(vmeta))):
+                    ftypes = nth(3, nth(idx, vmeta))
+                    if al_equal(xa_list_len(tail(args)), xa_list_len(ftypes)):
+                        return [dstr, ftypes]
+                    else:
+                        return None
+                else:
+                    return None
+    else:
+        return None
+
+# Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
+def xa_typ_vec_chk_step(st, fb, es, fts, env, kstk, state):
+    if (es is None):
+        return xa_typ_cont(st, kstk, state)
+    else:
+        ft = head(fts)
+        if ((ft is None) or al_equal(ft, 0) or al_equal(ft, "bool")):
+            return xa_typ_vec_chk_step(st, fb, tail(es), tail(fts), env, kstk, state)
+        else:
+            return xa_typ_eval(head(es), env, cons([12, st, fb, tail(es), tail(fts), env, ft], kstk), state)
+
+# Types `(vec tag ...)` and raw struct constructors as `"struct:<name>"` or `"pvec"` only when arity, layout,
+# and every element statically fit the declared fields; otherwise falls back to `"vec"` (or `0` for raw ops).
+def xa_typ_eval_vec(hn, args, env, kstk, state):
+    stypes = nth(2, state)
+    fb = ("vec" if al_equal(hn, "vec") else 0)
+    sp0 = xa_typ_vec_struct_spec(hn, args, stypes)
+    sp = (sp0 if (not (sp0 is None)) else xa_typ_vec_adt_spec(hn, args, stypes))
+    if (sp is None):
+        return xa_typ_cont(fb, kstk, state)
+    else:
+        return xa_typ_vec_chk_step(nth(0, sp), fb, tail(args), nth(1, sp), env, kstk, state)
 
 # Looks up a struct or ADT record in `stypes`, normalizing bare names with the `"struct:"` prefix.
 def xa_typ_stypes_rec(sname, stypes):
@@ -12933,7 +12941,7 @@ def xa_typ_vecset_struct(val, args, env, rem, state):
             if ((exp is None) or al_equal(exp, 0)):
                 return xa_typ_cont(val, rem, state)
             else:
-                return xa_typ_eval(nth(2, args), env, cons([11, val, exp], rem), state)
+                return xa_typ_eval(nth(2, args), env, cons([13, val, exp], rem), state)
         else:
             return xa_typ_cont("vec", rem, state)
 
@@ -13014,7 +13022,7 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
         elif al_equal(hn, "list"):
             return xa_typ_cont(("list" if (argc > 0) else 0), kstk, state)
         elif (al_equal(hn, "vec") or al_equal(hn, "__xa_raw_f64_struct") or al_equal(hn, "__xa_raw_i64_struct")):
-            return xa_typ_cont(xa_typ_vec_tag_type_in_op(hn, args, nth(2, state), nth(4, state)), kstk, state)
+            return xa_typ_eval_vec(hn, args, env, kstk, state)
         elif al_equal(hn, "__xa_raw_f64_ref"):
             return xa_typ_cont("f64", kstk, state)
         elif al_equal(hn, "__xa_raw_i64_ref"):
@@ -13064,10 +13072,10 @@ def xa_typ_eval_let(isstar, args, env, kstk, state):
 def xa_typ_eval(expr, env, kstk, state):
     if (expr is None):
         return xa_typ_cont(0, kstk, state)
-    elif numberp(expr):
-        return xa_typ_cont((1 if al_truthy(xa_fixnum_fits(expr)) else 0), kstk, state)
     elif f64p(expr):
         return xa_typ_cont("f64", kstk, state)
+    elif numberp(expr):
+        return xa_typ_cont((1 if al_truthy(xa_fixnum_fits(expr)) else 0), kstk, state)
     elif stringp(expr):
         return xa_typ_cont("str", kstk, state)
     elif symbolp(expr):
@@ -13255,10 +13263,18 @@ def xa_typ_cont(val, kstk, state):
                 return xa_typ_cont(0, rem, state)
         elif al_equal(kind, 10):
             return xa_typ_cont(("f64" if al_equal(val, "f64") else 0), rem, state)
-        elif al_equal(val, "__err__"):
-            return xa_typ_cont("__err__", rem, state)
+        elif al_equal(kind, 12):
+            if al_equal(val, nth(6, fr)):
+                return xa_typ_vec_chk_step(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), rem, state)
+            else:
+                return xa_typ_cont(nth(2, fr), rem, state)
+        elif al_equal(kind, 13):
+            if al_equal(val, "__err__"):
+                return xa_typ_cont("__err__", rem, state)
+            else:
+                return xa_typ_cont((nth(1, fr) if al_equal(val, nth(2, fr)) else "vec"), rem, state)
         else:
-            return xa_typ_cont((nth(1, fr) if al_equal(val, nth(2, fr)) else "vec"), rem, state)
+            return xa_typ_cont(0, rem, state)
 
 # Evaluates `xa-typ-eval` and maps unreachable `"__err__"` bottom results back to `0` (`any`).
 def xa_typ_infer_val(expr, env, state):
@@ -14535,25 +14551,83 @@ def xa_gtyp_erase_unbound_uvs(uvs, subst, acc):
         d = xa_gtyp_deref(head(uvs), subst)
         return xa_gtyp_erase_unbound_uvs(tail(uvs), subst, cons((None if (pairp(d) and al_equal(head(d), "uv")) else d), acc))
 
-# Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
-# variables and unifying fields, or infers untagged vector element types.
+# Checks element-wise whether a candidate `(vec tag ...)` argument type list statically satisfies expected
+# field types without throwing on mismatch; returns `(ok . updated-dyn)`.
+def xa_gtyp_vec_fields_fit_loop(vals, exps, dyn):
+    if (vals is None):
+        return cons(True, dyn)
+    else:
+        subst = head(dyn)
+        da = xa_gtyp_deref(head(vals), subst)
+        dk = xa_gtyp_deref(head(exps), subst)
+        if ((dk is None) or al_equal(dk, "bool")):
+            return xa_gtyp_vec_fields_fit_loop(tail(vals), tail(exps), dyn)
+        elif (pairp(dk) and al_equal(head(dk), "uv")):
+            if (da is None):
+                return xa_gtyp_vec_fields_fit_loop(tail(vals), tail(exps), dyn)
+            else:
+                ur = xa_gtyp_unify_one(da, dk, dyn)
+                if al_truthy(head(ur)):
+                    return xa_gtyp_vec_fields_fit_loop(tail(vals), tail(exps), tail(ur))
+                else:
+                    return cons(None, dyn)
+        elif ((da is None) or al_equal(da, "__err__")):
+            return cons(None, dyn)
+        elif (stringp(dk) and stringp(da) and (not al_equal(dk, da))):
+            return cons(None, dyn)
+        else:
+            ur = xa_gtyp_unify_one(da, dk, dyn)
+            if al_truthy(head(ur)):
+                return xa_gtyp_vec_fields_fit_loop(tail(vals), tail(exps), tail(ur))
+            else:
+                return cons(None, dyn)
+
+# Verifies length parity and element-wise static type fit for a candidate struct/ADT `(vec ...)` call.
+def xa_gtyp_vec_fields_fit_p(vals, exps, dyn):
+    if (not al_equal(xa_list_len(vals), xa_list_len(exps))):
+        return cons(None, dyn)
+    else:
+        return xa_gtyp_vec_fields_fit_loop(vals, exps, dyn)
+
+# Infers struct/ADT/`pvec` types for `(vec tag ...)` and raw struct constructors only when arity, layout,
+# and every element statically fit declared field types; otherwise infers untagged vector element types.
 def xa_gtyp_eval_vec(hn, args_orig, arg_vals, state, dyn):
     st0 = nth(3, state)
-    if (pairp(args_orig) and pairp(head(args_orig)) and al_equal(head(head(args_orig)), sym("quote")) and symbolp(nth(1, head(args_orig)))):
+    fb = ("vec" if al_equal(hn, "vec") else None)
+    if (pairp(args_orig) and pairp(head(args_orig)) and symbolp(head(head(args_orig))) and al_equal(str(head(head(args_orig))), "quote") and pairp(tail(head(args_orig))) and (tail(tail(head(args_orig))) is None) and symbolp(nth(1, head(args_orig)))):
         qs = string_downcase(str(nth(1, head(args_orig))))
-        if al_equal(qs, "__pvec"):
+        if (al_equal(qs, "__pvec") and al_equal(hn, "vec") and al_equal(xa_list_len(args_orig), 5)):
             return cons("pvec", dyn)
         elif ((al_len(qs) >= 10) and al_equal(al_sub(qs, 0, 9), "__struct_")):
             sname = al_sub(qs, 9, al_len(qs))
+            st = ("struct:" + sname)
+            rec = xa_sb_get_val(st, st0)
             tm = xa_sb_get_val((" ?typmeta:" + sname), st0)
-            if (tm is None):
-                return cons(("struct:" + sname), dyn)
+            if ((rec is None) or (head(rec) < 0) or (tm is None)):
+                if al_equal(hn, "vec"):
+                    return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+                else:
+                    return cons(None, dyn)
             else:
                 nt = nth(0, tm)
-                if (nt <= 0):
+                isgen = al_bool((nt > 0))
+                israwf64 = (xa_typ_all_f64_fields_p(tail(rec)) if (isgen is None) else None)
+                israwi64 = ((xa_typ_all_i64_fields_p(tail(rec)) if (isgen is None) else None) if (israwf64 is None) else None)
+                repok = ((al_bool((israwf64 is None)) and al_bool((israwi64 is None))) if al_equal(hn, "vec") else (israwf64 if al_equal(hn, "__xa_raw_f64_struct") else israwi64))
+                if (repok is None):
+                    if al_equal(hn, "vec"):
+                        return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+                    else:
+                        return cons(None, dyn)
+                elif (isgen is None):
                     exps = xa_gtyp_raw_list(nth(2, tm), None, st0, None)
-                    dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn)
-                    return cons(("struct:" + sname), dyn2)
+                    fit = xa_gtyp_vec_fields_fit_p(tail(arg_vals), exps, dyn)
+                    if al_truthy(head(fit)):
+                        return cons(st, tail(fit))
+                    elif al_equal(hn, "vec"):
+                        return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+                    else:
+                        return cons(None, dyn)
                 else:
                     tps = nth(1, tm)
                     fr = xa_gtyp_fresh_from_list(tps, None, tail(dyn))
@@ -14561,46 +14635,67 @@ def xa_gtyp_eval_vec(hn, args_orig, arg_vals, state, dyn):
                     dyn1 = cons(head(dyn), tail(fr))
                     uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, nth(2, tm), tmap1), None)
                     exps = xa_gtyp_raw_list(nth(2, tm), tmap1, st0, None)
-                    dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn1)
-                    euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None)
-                    return cons(xa_gtyp_resolve_eval(["g", sname, euvs], head(dyn2), None), dyn2)
+                    fit = xa_gtyp_vec_fields_fit_p(tail(arg_vals), exps, dyn1)
+                    if al_truthy(head(fit)):
+                        dyn2 = tail(fit)
+                        euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None)
+                        return cons(xa_gtyp_resolve_eval(["g", sname, euvs], head(dyn2), None), dyn2)
+                    elif al_equal(hn, "vec"):
+                        return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+                    else:
+                        return cons(None, dyn)
         else:
-            return xa_gtyp_eval_vec_elems(arg_vals, dyn)
-    elif (pairp(args_orig) and numberp(head(args_orig))):
+            if al_equal(hn, "vec"):
+                return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+            else:
+                return cons(None, dyn)
+    elif (al_equal(hn, "vec") and pairp(args_orig) and numberp(head(args_orig))):
         tagk = head(args_orig)
         dstr = xa_sb_get_val(("datatag:" + str(tagk)), st0)
         if (dstr is None):
             return xa_gtyp_eval_vec_elems(arg_vals, dyn)
         else:
             tname = al_sub(dstr, 7, al_len(dstr))
+            dhit = xa_sb_get_val(("data:" + tname), st0)
             tm = xa_sb_get_val((" ?typmeta:" + tname), st0)
-            if (tm is None):
-                return cons(dstr, dyn)
+            if ((dhit is None) or (tm is None)):
+                return xa_gtyp_eval_vec_elems(arg_vals, dyn)
             else:
-                nt = nth(0, tm)
-                dhit = xa_sb_get_val(("data:" + tname), st0)
-                base = (0 if (dhit is None) else head(dhit))
+                base = head(dhit)
+                vmeta = nth(1, dhit)
                 idx = (tagk - base)
                 rawvars = nth(2, tm)
-                if ((dhit is None) or (idx < 0) or (idx >= xa_list_len(rawvars))):
-                    return cons(dstr, dyn)
-                elif (nt <= 0):
-                    exps = xa_gtyp_raw_list(tail(nth(idx, rawvars)), None, st0, None)
-                    dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn)
-                    return cons(dstr, dyn2)
+                if ((idx < 0) or (idx >= xa_list_len(vmeta)) or (idx >= xa_list_len(rawvars))):
+                    return xa_gtyp_eval_vec_elems(arg_vals, dyn)
                 else:
-                    tps = nth(1, tm)
-                    fr = xa_gtyp_fresh_from_list(tps, None, tail(dyn))
-                    tmap1 = head(fr)
-                    dyn1 = cons(head(dyn), tail(fr))
-                    fields = tail(nth(idx, rawvars))
-                    uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, fields, tmap1), None)
-                    exps = xa_gtyp_raw_list(fields, tmap1, st0, None)
-                    dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn1)
-                    euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None)
-                    return cons(xa_gtyp_resolve_eval(["g", tname, euvs], head(dyn2), None), dyn2)
+                    nt = nth(0, tm)
+                    if (nt <= 0):
+                        exps = xa_gtyp_raw_list(tail(nth(idx, rawvars)), None, st0, None)
+                        fit = xa_gtyp_vec_fields_fit_p(tail(arg_vals), exps, dyn)
+                        if al_truthy(head(fit)):
+                            return cons(dstr, tail(fit))
+                        else:
+                            return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+                    else:
+                        tps = nth(1, tm)
+                        fr = xa_gtyp_fresh_from_list(tps, None, tail(dyn))
+                        tmap1 = head(fr)
+                        dyn1 = cons(head(dyn), tail(fr))
+                        fields = tail(nth(idx, rawvars))
+                        uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, fields, tmap1), None)
+                        exps = xa_gtyp_raw_list(fields, tmap1, st0, None)
+                        fit = xa_gtyp_vec_fields_fit_p(tail(arg_vals), exps, dyn1)
+                        if al_truthy(head(fit)):
+                            dyn2 = tail(fit)
+                            euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None)
+                            return cons(xa_gtyp_resolve_eval(["g", tname, euvs], head(dyn2), None), dyn2)
+                        else:
+                            return xa_gtyp_eval_vec_elems(arg_vals, dyn)
     else:
-        return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+        if al_equal(hn, "vec"):
+            return xa_gtyp_eval_vec_elems(arg_vals, dyn)
+        else:
+            return cons(fb, dyn)
 
 # Returns the element type (`"i64"` or `"f64"`) for `at`/`vec-ref` on primitive indexable types
 # (`str`, `slice`, and packed typed vectors), or `nil` otherwise.
@@ -15988,10 +16083,10 @@ def xa_gtyp_short_circuit_items(args, truth, env, state, dyn, acc):
 def xa_gtyp_eval(expr, env, kstk, state, dyn):
     if (expr is None):
         return xa_gtyp_cont(None, env, kstk, state, dyn)
-    elif numberp(expr):
-        return xa_gtyp_cont(("i64" if al_truthy(xa_fixnum_fits(expr)) else None), env, kstk, state, dyn)
     elif f64p(expr):
         return xa_gtyp_cont("f64", env, kstk, state, dyn)
+    elif numberp(expr):
+        return xa_gtyp_cont(("i64" if al_truthy(xa_fixnum_fits(expr)) else None), env, kstk, state, dyn)
     elif stringp(expr):
         return xa_gtyp_cont("str", env, kstk, state, dyn)
     elif symbolp(expr):
@@ -20907,6 +21002,8 @@ def xa_o2_ctor_local_immut_sym_p(a, tenv, mset):
 def xa_o2_ctor_ret_ok_p(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs):
     if ((rtype is None) or al_equal(rtype, 0) or al_equal(rtype, "bool")):
         return True
+    elif al_equal(bh, "vec-ref"):
+        return None
     elif (al_equal(bh, "__xa_raw_i64_ref") and al_equal(rtype, 1)):
         return True
     else:

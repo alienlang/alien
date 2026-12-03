@@ -1043,7 +1043,7 @@ xa_std_f64_scan_digits(S, I, N) ->
             end
     end.
 
-%% Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+%% Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow.
 xa_std_f64_exp_val(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -1051,7 +1051,7 @@ xa_std_f64_exp_val(S, I, N, Acc) ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
                 true ->
-                    xa_std_f64_exp_val(S, (I + 1), N, case (Acc > 1000000) of
+                    xa_std_f64_exp_val(S, (I + 1), N, case (Acc > 100000000000000) of
     true -> Acc;
     false -> ((Acc * 10) + (C - 48))
 end);

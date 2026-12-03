@@ -2779,7 +2779,8 @@
     ;; ---- coldio block end ----
 ;; f64 -> shortest decimal (Ryu) and decimal -> f64 (Eisel-Lemire): 1:1 ports of the former xa-rt-ryu-insts / xa-rt-el-insts
     (list "rt_el_scan" nil
-      '((extern "ry_ent" nogc)
+      '((caller-frame -224 -88)
+        (extern "ry_ent" nogc)
         (extern "rt_sandbox_tick" nogc)
         (set rsi (load64 rdi 6))
         (set rdi (lea rdi 14))
@@ -2882,10 +2883,9 @@
         (cmp rax 9)
         (jump-if ugt "rt_el_scan.exd")
         (cmp rdx 1000000)
-        (jump-if gt "rt_el_scan.en")
+        (jump-if gt "rt_el_scan.fail")
         (mul rdx 10)
         (add rdx rax)
-        (label "rt_el_scan.en")
         (add rdi 1)
         (jump "rt_el_scan.el")
         (label "rt_el_scan.exd")
@@ -3132,7 +3132,8 @@
         (ret))
       "f64-el")
     (list "rt_ryu" nil
-      '((extern "ry_ent" nogc)
+      '((caller-frame -464 -160)
+        (extern "ry_ent" nogc)
         (store64 rbp -280 r8)
         (set rax rdi)
         (shr rax 52)
@@ -11047,9 +11048,11 @@
     (mov-rr 0 14)
     xa-rt-epi-onto))
 
-;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil).
+;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
 (def xa-rt-data-bclo (clbl flbl arity acc)
   (xa-asm acc
+    (align8)
     (label clbl)
     (quad-data 10272)
     (quad-label flbl)
@@ -16730,10 +16733,9 @@
     (10 0 9)
     (5 "a" "rt_el_scan.exd")
     (10 2 1000000)
-    (5 "g" "rt_el_scan.en")
+    (5 "g" "rt_el_scan.fail")
     (77 2 2 10)
     (23 2 0)
-    (0 "rt_el_scan.en")
     (11 7 1)
     (7 "rt_el_scan.el")
     (0 "rt_el_scan.exd")
