@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 835 fns, 0 structs | 123 effectful]
-% effects: sys-exec=2, xa-jit-call=2, io=6
+% [Alien pure view (erlang) | 862 fns, 0 structs | 133 effectful]
+% effects: sys-exec=2, xa-jit-call=2, io=8
 -module(alien_mod).
--export([xa_assign_params/6, xa_assign_param_reg/8, xa_assign_param_slot/8, xa_add_fvar_env/3, xa_emit_tg_tag/4, xa_emit_tg_box_sub/4, xa_struct_tag_sym_name/1, xa_emit_tg_struct_tag/7, xa_emit_tg_pvec/5, xa_emit_tg_struct/6, xa_emit_raw_i64_guard/5, xa_emit_type_guard_core/8, xa_emit_param_type_guard/7, xa_parlocs_has_ext_nonleaf_p/3, xa_emit_param_guards_pass/7, xa_cf_src_reg/1, xa_emit_param_stores_cf/3, xa_emit_param_entry_typed/7, xa_emit_param_entry/3, xa_emit_store_loc_acc/3, xa_emit_reset_extra/2, xa_orig_fn_body/3, xa_body_is_raw_i64_ref_p/1, xa_fn_returns_raw_i64_p/2, xa_body_is_raw_i64_ctor_p/3, xa_seed_param_fix_loop/6, xa_seed_uniq_param_fix_loop/4, xa_seed_uniq_param_fix/5, xa_seed_param_fix/5, xa_mk_dummy_env/2, xa_fn_ret_guard_type/7, xa_fn_needs_ret_guard_p/2, xa_emit_prof_entry/3, xa_emit_sandbox_fuel/2, xa_emit_prologue_stack_guard/2, xa_emit_sandbox_stackchk/3, xa_compile_fn_nonleaf/10, xa_fspecs_names/2, xa_f64abi_split_params/7, xa_f64abi_bind_f64s/5, xa_f64abi_bind_gprs/5, xa_f64abi_order_parlocs/3, xa_f64abi_emit_unbox_f64s/2, xa_f64abi_emit_pack_gprs/2, xa_f64abi_ir_has_calls_p/1, xa_f64abi_emit_thunks/3, xa_compile_f64abi_fn/5, xa_compile_fn_common/7, xa_o2_retguard_o2val/2, xa_compile_leaf_fn/5, xa_fn_emit_u_entry_p/4, xa_seed_bce_ge0_loop/3, xa_seed_bce_lelen_loop/3, xa_seed_o2_bce_facts/3, xa_fn_body_label/2, xa_compile_leaf_fn_o2/5, xa_emit_charstr_fn/3, xa_o2_alist_get/2, xa_o2_build_regmap/3, xa_assign_params_o2/7, xa_assign_params_o2_entry/7, xa_filter_nonf64_params/3, xa_filter_unboxed_names/3, xa_assign_params_xmm_loop/9, xa_assign_params_xmm/9, xa_o2_cf_loop_regs/5, xa_maybe_licm_fn/7, xa_compile_fn_setup/11, xa_rt_pro_noalloc/2, xa_sw_unshad_p/3, xa_sw_qval_atom/1, xa_sw_leaf_val/3, xa_sw_fx_operand/4, xa_sw_match_eq_args/4, xa_sw_match_fx_args/5, xa_sw_tag_of_pred/1, xa_sw_fxcmp_cc/1, xa_sw_push_args_depth/3, xa_sw_test_loop/5, xa_sw_is_if3_p/3, xa_sw_branch1/5, xa_sw_analyze/5, xa_sw_emit_val_into/3, xa_sw_flip_cmp_cc/1, xa_sw_emit_cmp_reg_val/5, xa_sw_emit_eq/5, xa_sw_emit_fxcmp/6, xa_sw_emit_nump/4, xa_sw_push_chain_brs/6, xa_sw_push_andor/6, xa_sw_emit_br_head/8, xa_sw_br_loop/5, xa_sw_plan_loop/6, xa_maybe_emit_shrinkwrap/5, xa_compile_fn_body/14, xa_rt_pro_dyn/5, xa_prof_raw_bytes/2, xa_emit_lam_clo_save/2, xa_emit_opt_label/2, xa_hex_digit/1, xa_json_u00/1, xa_json_esc_loop/4, xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cflags_with_no_tc/2, xa_cmod_no_typecheck_p/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_compile_defuns_loop/2, xa_compile_lambdas_loop/1, xa_compile_lam_batch/2, xa_emit_hook_alias/3, xa_emit_stdlib_hooks_in/1, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_par_quotes/7, xa_init_syms_loop/2, xa_init_bigs_loop/2, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_init_tops_loop/3, xa_emit_init_topcode/4, xa_compile_init_program_as/2, xa_compile_init_program/1, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_data_exports/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/1, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_build_user_data/1, xa_rt_build_prefix/0, xa_peephole_for_mod/2, xa_filter_untraced_names/3, xa_build_inline_tbl_mod/2, xa_build_user_ir/1, xa_build_user_ir_shk/2, xa_build_module_ir/1, xa_rt_stream_prefix/0, xa_stream_flush_mod/3, xa_stream_compile_lambdas/3, xa_stream_lam_batch/4, xa_stream_compile_defuns/4, xa_take_drop/3, xa_par_reset_code/1, xa_par_clear_lams/1, xa_par_collect_str_defs/3, xa_par_flush_ir/3, xa_par_lam_batch/4, xa_par_compile_lambdas/3, xa_par_compile_defuns_loop/4, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_compile_chunk/1, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_opts/17, xa_par_merge_chunks/16, xa_par_mk_defun_tasks/8, xa_par_compile_defuns/4, xa_emit_pure_flag/4, xa_emit_sb_sort_hook/2, xa_stream_compile_init_as/4, xa_compile_stream_opts3/7, xa_compile_stream_opts3_pre/7, xa_o2_precheck_types_with/2, xa_o2_precheck_types/1, xa_o2_reuse_prety/2, xa_compile_stream_opts3_core_opts/8, xa_compile_stream_opts2/6, xa_compile_stream_opts/5, xa_compile_stream_core/4, xa_stream_compile_pfx/2, xa_compile_to_gas/1, xa_compile_to_elf_res/1, xa_compile_stream_opts3_core/7, xa_compile_to_elf_packed/1, xa_compile_to_elf_eval/1, xa_compile_to_elf_shaken/1, xa_compile_to_elf_o2/1, xa_compile_to_elf_shaken_o2/1, xa_compile_to_elf_profiled/1, xa_compile_to_elf_shaken_profiled/1, xa_compile_to_elf_contracts/1, xa_compile_to_elf_contracts_o2/1, xa_compile_to_elf_full_prof/8, xa_compile_to_elf_full/7, xa_compile_to_elf_caps/6, xa_compile_to_elf_hex_str/1, xa_compile_pfx/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_compile/3, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/8, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_xao_opt_hooks/2, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_hex_nib/1, xa_xao6_hex_dec_tail/4, xa_xao6_hex_dec_u32/5, xa_xao6_hex_decode/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao6_format/10, xa_compile_xao_core_fmt/6, xa_compile_xao_core/5, xa_compile_xao6_core/5, xa_compile_rt_xao/0, xa_compile_rt_xao6/0, xa_compile_stdlib_xao/0, xa_compile_stdlib_xao6/0, xa_xao_chk_extalist/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_compile_xao/3, xa_compile_xao6/3, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/8, xa_xao_a64_mv_ret_map/2, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/6, xa_compile_xao_a64_core/5, xa_compile_xao6_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao6_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao6_a64/0, xa_compile_xao_a64/3, xa_compile_xao6_a64/3, xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/6, xa_compile_xao_air_x64_core/5, xa_compile_xao6_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao6_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao6_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao6_air_x64/3, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_params_typed_p/1, xa_xif_strip_ret_ref/2, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_sanitize_params/4, xa_xif_apply_sig_if/4, xa_xif_apply_sig/3, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_apply_sigs/2, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_read_compile_req/2, xa_uxd_handle_compile_pre/3, xa_uxd_handle_compile/4, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_no_tc_p/1, xa_uxd_handle_eval/2, xa_uxd_dispatch_compile/4, xa_uxd_dispatch/4, xa_uxd_loop/4, xa_unix_daemon_serve/1, xa_comp_filter_list/3, xa_comp_std_funname_p/1, xa_comp_user_funname_p/1, xa_filter_user_funnames/2, xa_filter_std_funnames/2, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_ir_loop/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_build_user_ir_for_lean/2, xa_dump_ir_lean_core/2, xa_dump_ir_lean/1, xa_dump_ir_lean_o2/1, xa_dump_ir_lean_to/2, xa_dump_ir_lean_o2_to/2, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_dump_ir_sexp_core/2, xa_dump_ir_sexp_to/2, xa_dump_ir_sexp_o2_to/2, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1, xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_chk_no_xam_loop/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_index_helpers/2, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_syms_hit_mset_p/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_compile_ready/6, xa_umac_walker_src/0, xa_umac_ready_set/2, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs/1, xa_umac_prep_opts/2, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_h/6, xa_umac_run_pass_in/5, xa_umac_run_pass/3, xa_umac_run_pass_try_h/5, xa_umac_run_pass_try/4, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_expand_user_macros_safe_opts/2, xa_expand_user_macros_safe/1, xa_expand_user_macros_try/1, xa_expand_user_macros_opts/2, xa_expand_user_macros/1, xa_expand_program/1, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/3, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_sexp/1, xa_fmt_src_prog_loop/4, xa_expand_program_source/1, xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_pass1_units/4, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_macro_prelude/1, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_type_code_to_sym/1, xa_air_in_str_list_p/2, xa_air_struct_guard_expr/3, xa_air_body_expr/1, xa_air_wrap_ret_guard/3, xa_air_rev_param_types/4, xa_air_wrap_param_guards_rev/4, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_rebuild_params/4, xa_air_caps_to_form/2, xa_air_has_struct_param_p/2, xa_air_reconstruct_def/3, xa_air_reconstruct_defs_loop/3, xa_air_reconstruct_forms/1, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask/2, xa_air_std_roots/3, xa_air_shake_mod/4, xa_air_prep_cmod_opts/9, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_air_lower_and_opt/3, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_lower_compile_loop/11, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_air_par_lower_compile_rt/9, xa_air_compile_init_program/3, xa_air_build_fn_hdr_map_loop/3, xa_air_par_flatten_vec/3, xa_air_par_vhl_list/4, xa_air_par_vhl_chunk/1, xa_air_par_opt_compile_chunk_loop/9, xa_air_par_opt_compile_chunk/1, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_par_lower_mod_opts/3, xa_air_par_lower_cmod_opts/3, xa_air_par_lower_mod/2, xa_air_rr_build_fused_loop/10, xa_air_split_fused_chunks_loop/12, xa_air_par_fused_chunk_loop/11, xa_air_par_fused_chunk/1, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_to_elf_full_prof/8, xa_compile_air_to_elf_full/7, xa_compile_air_to_elf_packed/1, xa_air_m4a_rt_data/0, xa_asm_m4a_tail/1, xa_air_m4a_trampoline_ir/0, xa_air_m4a_stream_rt_irs/3, xa_air_m4a_compile_init_program/3, xa_compile_air_m4a_elf_full_prof/8, xa_compile_air_m4a_elf_full/5, xa_compile_air_m4a_elf_packed/1, xa_compile_air_m4a_elf/1, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data/1, xa_air_m4b_tramp_start_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir/0, xa_air_m4b_compile_init_program/3, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_extra_roots/3, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_stage2_rt_from_refs/6, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_stage2_rt/4, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
+-export([xa_assign_params/6, xa_assign_param_reg/8, xa_assign_param_slot/8, xa_add_fvar_env/3, xa_emit_tg_tag/4, xa_emit_tg_box_sub/4, xa_struct_tag_sym_name/1, xa_emit_tg_struct_tag/7, xa_emit_tg_pvec/5, xa_emit_tg_struct/6, xa_emit_raw_i64_guard/5, xa_emit_type_guard_core/8, xa_emit_param_type_guard/7, xa_parlocs_has_ext_nonleaf_p/3, xa_emit_param_guards_pass/7, xa_cf_src_reg/1, xa_emit_param_stores_cf/3, xa_emit_param_entry_typed/7, xa_emit_param_entry/3, xa_emit_store_loc_acc/3, xa_emit_reset_extra/2, xa_orig_fn_body/3, xa_body_is_raw_i64_ref_p/1, xa_fn_returns_raw_i64_p/2, xa_body_is_raw_i64_ctor_p/3, xa_seed_param_fix_loop/6, xa_seed_uniq_param_fix_loop/4, xa_seed_uniq_param_fix/5, xa_seed_param_fix/5, xa_mk_dummy_env/2, xa_fn_ret_guard_type/7, xa_fn_needs_ret_guard_p/2, xa_emit_prof_entry/3, xa_emit_sandbox_fuel/2, xa_emit_prologue_stack_guard/2, xa_emit_sandbox_stackchk/3, xa_compile_fn_nonleaf/10, xa_fspecs_names/2, xa_f64abi_split_params/7, xa_f64abi_bind_f64s/5, xa_f64abi_bind_gprs/5, xa_f64abi_order_parlocs/3, xa_f64abi_emit_unbox_f64s/2, xa_f64abi_emit_pack_gprs/2, xa_f64abi_ir_has_calls_p/1, xa_f64abi_emit_thunks/3, xa_compile_f64abi_fn/5, xa_compile_fn_common/7, xa_o2_retguard_o2val/2, xa_compile_leaf_fn/5, xa_fn_emit_u_entry_p/4, xa_seed_bce_ge0_loop/3, xa_seed_bce_lelen_loop/3, xa_seed_o2_bce_facts/3, xa_fn_body_label/2, xa_compile_leaf_fn_o2/5, xa_emit_charstr_fn/3, xa_o2_alist_get/2, xa_o2_build_regmap/3, xa_assign_params_o2/7, xa_assign_params_o2_entry/7, xa_filter_nonf64_params/3, xa_filter_unboxed_names/3, xa_assign_params_xmm_loop/9, xa_assign_params_xmm/9, xa_o2_cf_loop_regs/5, xa_maybe_licm_fn/7, xa_compile_fn_setup/11, xa_rt_pro_noalloc/2, xa_sw_unshad_p/3, xa_sw_qval_atom/1, xa_sw_leaf_val/3, xa_sw_fx_operand/4, xa_sw_match_eq_args/4, xa_sw_match_fx_args/5, xa_sw_tag_of_pred/1, xa_sw_fxcmp_cc/1, xa_sw_push_args_depth/3, xa_sw_test_loop/5, xa_sw_is_if3_p/3, xa_sw_branch1/5, xa_sw_analyze/5, xa_sw_emit_val_into/3, xa_sw_flip_cmp_cc/1, xa_sw_emit_cmp_reg_val/5, xa_sw_emit_eq/5, xa_sw_emit_fxcmp/6, xa_sw_emit_nump/4, xa_sw_push_chain_brs/6, xa_sw_push_andor/6, xa_sw_emit_br_head/8, xa_sw_br_loop/5, xa_sw_plan_loop/6, xa_maybe_emit_shrinkwrap/5, xa_compile_fn_body/14, xa_rt_pro_dyn/5, xa_prof_raw_bytes/2, xa_emit_lam_clo_save/2, xa_emit_opt_label/2, xa_hex_digit/1, xa_json_u00/1, xa_json_esc_loop/4, xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cflags_with_no_tc/2, xa_cmod_no_typecheck_p/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_compile_defuns_loop/2, xa_compile_lambdas_loop/1, xa_compile_lam_batch/2, xa_emit_hook_alias/3, xa_emit_stdlib_hooks_in/1, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_par_quotes/7, xa_init_syms_loop/2, xa_init_bigs_loop/2, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_init_tops_loop/3, xa_emit_init_topcode/4, xa_compile_init_program_as/2, xa_compile_init_program/1, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_data_exports/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_parse_lam_btbl_fid/1, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_build_user_data/1, xa_rt_build_prefix/0, xa_peephole_for_mod/2, xa_filter_untraced_names/3, xa_build_inline_tbl_mod/2, xa_build_user_ir/1, xa_build_user_ir_shk/2, xa_build_module_ir/1, xa_rt_stream_prefix/0, xa_stream_flush_mod/3, xa_stream_compile_lambdas/3, xa_stream_lam_batch/4, xa_stream_compile_defuns/4, xa_take_drop/3, xa_par_reset_code/1, xa_par_clear_lams/1, xa_par_collect_str_defs/3, xa_par_flush_ir/3, xa_par_lam_batch/4, xa_par_compile_lambdas/3, xa_par_compile_defuns_loop/4, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_compile_chunk/1, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_opts/17, xa_par_merge_chunks/16, xa_par_mk_defun_tasks/8, xa_par_compile_defuns/4, xa_emit_pure_flag/4, xa_emit_sb_sort_hook/2, xa_stream_compile_init_as/4, xa_compile_stream_opts3/7, xa_compile_stream_opts3_pre/7, xa_o2_precheck_types_with/2, xa_o2_precheck_types/1, xa_o2_reuse_prety/2, xa_compile_stream_opts3_core_opts/8, xa_compile_stream_opts2/6, xa_compile_stream_opts/5, xa_compile_stream_core/4, xa_stream_compile_pfx/2, xa_compile_to_gas/1, xa_compile_to_elf_res/1, xa_compile_stream_opts3_core/7, xa_compile_to_elf_packed/1, xa_compile_to_elf_eval/1, xa_compile_to_elf_shaken/1, xa_compile_to_elf_o2/1, xa_compile_to_elf_shaken_o2/1, xa_compile_to_elf_profiled/1, xa_compile_to_elf_shaken_profiled/1, xa_compile_to_elf_contracts/1, xa_compile_to_elf_contracts_o2/1, xa_compile_to_elf_full_prof/8, xa_compile_to_elf_full/7, xa_compile_to_elf_caps/6, xa_compile_to_elf_hex_str/1, xa_compile_pfx/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_compile/3, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/8, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_xao_opt_hooks/2, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_hex_nib/1, xa_xao6_hex_dec_tail/4, xa_xao6_hex_dec_u32/5, xa_xao6_hex_decode/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao6_format/10, xa_compile_xao_core_fmt/6, xa_compile_xao_core/5, xa_compile_xao6_core/5, xa_compile_rt_xao/0, xa_compile_rt_xao6/0, xa_compile_stdlib_xao/0, xa_compile_stdlib_xao6/0, xa_xao_chk_extalist/1, xa_xao_chk_ifitems/1, xa_xao_unpack_extforms/1, xa_compile_xao/3, xa_compile_xao6/3, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/8, xa_xao_a64_mv_ret_map/2, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/6, xa_compile_xao_a64_core/5, xa_compile_xao6_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao6_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao6_a64/0, xa_compile_xao_a64/3, xa_compile_xao6_a64/3, xa_xao_opt_hooks_air_x64/2, xa_air_xao_x64_flatten_irs/3, xa_air_xao_x64_quotes_buf/3, xa_air_xao_x64_init_ir_as/5, xa_air_xao_x64_par_chunk/1, xa_air_xao_x64_par_merge/14, xa_air_xao_x64_compile_par/5, xa_compile_xao_air_x64_core_fmt/6, xa_compile_xao_air_x64_core/5, xa_compile_xao6_air_x64_core/5, xa_compile_rt_xao_air_x64_fmt/1, xa_compile_rt_xao_air_x64/0, xa_compile_rt_xao6_air_x64/0, xa_compile_stdlib_xao_air_x64/0, xa_compile_stdlib_xao6_air_x64/0, xa_compile_xao_air_x64/3, xa_compile_xao6_air_x64/3, xa_xif_head_in_p/2, xa_xif_name_in_p/2, xa_xif_pick/3, xa_xif_strip_params/2, xa_xif_params_typed_p/1, xa_xif_strip_ret_ref/2, xa_xif_esc_line_rep/1, xa_xif_esc_line_loop/5, xa_xif_esc_line/1, xa_xif_sig_line/3, xa_xif_sig_lines/5, xa_xif_variant_names/2, xa_xif_meta_triggers/2, xa_xif_def_triggers/2, xa_xif_mod_triggers/3, xa_xif_slash_mod_triggers/3, xa_xif_meta_lines/2, xa_xif_join_names/2, xa_xif_strip_forms/2, xa_xif_strip_def/1, xa_xao_iface/1, xa_xif_item_kind_p/2, xa_xif_pick_item_metas/2, xa_xif_record_xu/3, xa_xif_raw_has_param_p/2, xa_xif_record_gfn/7, xa_xif_type_known_p/3, xa_xif_sanitize_params/4, xa_xif_apply_sig_if/4, xa_xif_apply_sig/3, xa_xif_put_extft/5, xa_xif_apply_sigs_loop/3, xa_xif_apply_sigs/2, xa_uxd_ws_p/1, xa_uxd_skip_ws_l/3, xa_uxd_trim_ws_r/3, xa_uxd_join_path/2, xa_uxd_regfile_p/1, xa_uxd_man_loop/5, xa_uxd_read_manifest/2, xa_uxd_one_line_loop/4, xa_uxd_one_line/1, xa_uxd_reply_close/2, xa_uxd_eval_cap_safe_p/1, xa_uxd_eval_caps_list_ok_p/1, xa_uxd_eval_caps_ok_p/1, xa_uxd_absolute_path_p/1, xa_uxd_req_backend/1, xa_uxd_read_compile_req/3, xa_uxd_handle_compile_pre/3, xa_uxd_handle_compile_air/2, xa_uxd_err_text/1, xa_uxd_err_line/1, xa_uxd_compile_air_reply/2, xa_uxd_compile_elf_reply/4, xa_uxd_eval_parse/1, xa_uxd_run_eval/1, xa_uxd_eval_worker/0, xa_uxd_eval_no_tc_p/1, xa_uxd_handle_eval/2, xa_uxd_prep_compile/3, xa_uxd_dispatch_control/4, xa_uxd_dispatch_air/3, xa_uxd_dispatch/4, xa_uxd_shutdown/2, xa_uxd_loop_air/3, xa_uxd_loop/4, xa_uxd_self_fingerprint/0, xa_unix_daemon_serve_air/1, xa_unix_daemon_serve/1, xa_comp_filter_list/3, xa_comp_std_funname_p/1, xa_comp_user_funname_p/1, xa_filter_user_funnames/2, xa_filter_std_funnames/2, xa_lean_nat/1, xa_lean_int/1, xa_lean_push_invalid/2, xa_lean_push_br/5, xa_lean_push_br8/5, xa_lean_push_regreg/4, xa_lean_push_regmem/5, xa_lean_push_memimm/5, xa_lean_push_sib/7, xa_lean_push_vex/5, xa_lean_push_veximm/5, xa_lean_push_aluimm/4, xa_lean_push_shiftimm/4, xa_lean_push_movimm/3, xa_lean_inst_checks/4, xa_lean_collect_ir_raw/5, xa_lean_collect_ir_loop/5, xa_lean_collect_rt_vex_loop/5, xa_lean_fmt_items_loop/3, xa_lean_fmt_checks/1, xa_lean_format_live_ir/1, xa_build_user_ir_for_lean/2, xa_dump_ir_lean_core/2, xa_dump_ir_lean/1, xa_dump_ir_lean_o2/1, xa_dump_ir_lean_to/2, xa_dump_ir_lean_o2_to/2, xa_ir_sexp_esc_loop/5, xa_ir_sexp_esc/1, xa_ir_sexp_arg/1, xa_ir_sexp_args_loop/2, xa_ir_sexp_inst/1, xa_ir_sexp_list_loop/2, xa_ir_sexp_list/1, xa_dump_ir_sexp_core/2, xa_dump_ir_sexp_to/2, xa_dump_ir_sexp_o2_to/2, xa_assemble_raw_ir_elf/1, xa_emit_raw_ir_gas_to/2, xa_enc_chunk_len/1, xa_enc_chunks_len/2, xa_check_enc_sizes_loop/5, xa_check_enc_sizes/1, xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_chk_no_xam_loop/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_index_helpers_in/4, xa_umac_index_helpers/2, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_syms_hit_mset_p/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_compile_ready/6, xa_umac_walker_src/0, xa_umac_ready_set/2, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs/1, xa_umac_prep_opts/2, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_h/6, xa_umac_run_pass_in/5, xa_umac_run_pass/3, xa_umac_run_pass_try_h/5, xa_umac_run_pass_try/4, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_expand_user_macros_safe_opts/2, xa_expand_user_macros_safe/1, xa_expand_user_macros_try/1, xa_expand_user_macros_opts/2, xa_expand_user_macros/1, xa_expand_program/1, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/3, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_sexp/1, xa_fmt_src_prog_loop/4, xa_expand_program_source/1, xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_pass1_units/4, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_macro_prelude/1, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_type_code_to_sym/1, xa_air_in_str_list_p/2, xa_air_struct_guard_expr/3, xa_air_body_expr/1, xa_air_wrap_ret_guard/3, xa_air_rev_param_types/4, xa_air_wrap_param_guards_rev/4, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_rebuild_params/4, xa_air_caps_to_form/2, xa_air_has_struct_param_p/2, xa_air_reconstruct_def/3, xa_air_reconstruct_defs_loop/3, xa_air_reconstruct_forms/1, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask/2, xa_air_std_roots/3, xa_air_shake_mod/4, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_air_lower_and_opt/3, xa_str_last_byte/3, xa_air_lam_owner/1, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_fns_loop/5, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/8, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_lower_compile_loop/11, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_air_par_lower_compile_rt/9, xa_air_compile_init_program/3, xa_air_build_fn_hdr_map_loop/3, xa_air_par_flatten_vec/3, xa_air_par_vhl_list/4, xa_air_par_vhl_chunk/1, xa_air_par_opt_compile_chunk_loop/9, xa_air_par_opt_compile_chunk/1, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_par_lower_mod_opts/3, xa_air_par_lower_cmod_opts/3, xa_air_par_lower_mod/2, xa_air_rr_build_fused_loop/10, xa_air_split_fused_chunks_loop/12, xa_air_par_fused_chunk_loop/11, xa_air_par_fused_chunk/1, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_to_elf_full_prof/8, xa_compile_air_to_elf_full/7, xa_compile_air_to_elf_packed/1, xa_air_m4a_rt_data/0, xa_asm_m4a_tail/1, xa_air_m4a_trampoline_ir/0, xa_air_m4a_stream_rt_irs/3, xa_air_m4a_compile_init_program/3, xa_compile_air_m4a_elf_full_prof/8, xa_compile_air_m4a_elf_full/5, xa_compile_air_m4a_elf_packed/1, xa_compile_air_m4a_elf/1, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data/1, xa_air_m4b_tramp_start_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir/0, xa_air_m4b_compile_init_program/3, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_extra_roots/3, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_stage2_rt_from_refs/6, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_stage2_rt/4, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
@@ -2038,6 +2038,119 @@ xa_emit_stdlib_hooks_in(Mod) ->
     _Th5 = xa_emit_hook_alias("xfn___xa_sort_keys", "xa-std-sort-keys", _Th4),
     xa_emit_hook_alias("xfn___xa_f64_parse", "xa-std-f64-parse", _Th5).
 
+%% Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
+xa_obj_sym(Pfx, Id, Mod) ->
+    Op = xa_cmod_xcmobjpfx(Mod),
+    case (al_len(Op) =:= 0) of
+        true -> (Pfx ++ al_str(Id));
+        false -> xa_cat3(Op, Pfx, al_str(Id))
+    end.
+
+%% Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
+xa_is_local_fn_p(Fname, Mod) ->
+    Hit = xa_sb_get(Fname, xa_cmod_xcmlocals(Mod)),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> nil;
+        false -> al_cdr(Hit)
+    end.
+
+%% Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
+xa_fn_lbl_of(Fid, Fname, Mod) ->
+    Op = xa_cmod_xcmobjpfx(Mod),
+    case (al_len(Op) =:= 0) of
+        true -> ("xfn_" ++ al_str(Fid));
+        false -> case al_truthy(xa_is_local_fn_p(Fname, Mod)) of
+            true -> xa_cat3(Op, "xfn:", Fname);
+            false -> ("xfn:" ++ Fname)
+        end
+    end.
+
+%% Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
+xa_clo_lbl_of(Fid, Fname, Mod) ->
+    Op = xa_cmod_xcmobjpfx(Mod),
+    case (al_len(Op) =:= 0) of
+        true -> ("xclo_" ++ al_str(Fid));
+        false -> case al_truthy(xa_is_local_fn_p(Fname, Mod)) of
+            true -> xa_cat3(Op, "xclo:", Fname);
+            false -> ("xclo:" ++ Fname)
+        end
+    end.
+
+%% Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
+xa_ctx_alloc_slot(Ctx) ->
+    S = xa_fnctx_xfcslot(Ctx),
+    Ns = (S + 1),
+    Mx = xa_max2(xa_fnctx_xfcmaxslot(Ctx), Ns),
+    Nctx = xa_fnctx_upd(Ctx, ':slot', Ns, ':maxslot', Mx),
+    [S | Nctx].
+
+%% Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
+xa_ctx_alloc_slots(Cnt, Ctx) ->
+    S = xa_fnctx_xfcslot(Ctx),
+    Ns = (S + Cnt),
+    Mx = xa_max2(xa_fnctx_xfcmaxslot(Ctx), Ns),
+    Nctx = xa_fnctx_upd(Ctx, ':slot', Ns, ':maxslot', Mx),
+    [S | Nctx].
+
+%% Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
+xa_ctx_restore_slot(Saved, Ctx) ->
+    xa_fnctx_upd(Ctx, ':slot', Saved).
+
+%% Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
+xa_cg_int_into(N, Reg, Mod) ->
+    case al_truthy(xa_fixnum_fits(N)) of
+        true -> xa_cg_int_fix_into(N, Reg, Mod);
+        false ->
+            Pair = xa_cmod_intern_big(al_str(N), Mod),
+            Bid = al_car(Pair),
+            Mod2 = al_cdr(Pair),
+            Lbl = xa_obj_sym("xbig_", Bid, Mod2),
+            xa_emit(Mod2, mov_rrip(Reg, Lbl))
+    end.
+
+%% Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
+xa_cg_int_fix_into(N, Reg, Mod) ->
+    N8 = (N * 8),
+    xa_emit(Mod, mov_ri(Reg, N8)).
+
+%% Materialize an integer literal into the primary result register rax.
+xa_cg_int(N, Mod) ->
+    xa_cg_int_into(N, 0, Mod).
+
+%% Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
+xa_cg_str_into(S, Reg, Mod) ->
+    case (al_len(S) =:= 0) of
+        true -> xa_emit(Mod, mov_rrip(Reg, "rt_val_empty_str"));
+        false ->
+            Pair = xa_cmod_intern_str(S, Mod),
+            Sid = al_car(Pair),
+            Mod2 = al_cdr(Pair),
+            Lbl = xa_obj_sym("xstr_", Sid, Mod2),
+            Mod3 = xa_emit(Mod2, lea_rip(Reg, Lbl)),
+            xa_emit(Mod3, add_ri(Reg, 2))
+    end.
+
+%% Materialize a string literal into rax.
+xa_cg_str(S, Mod) ->
+    xa_cg_str_into(S, 0, Mod).
+
+%% Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
+xa_cg_sym_lit_into(Sname, Reg, Mod) ->
+    Low = string:lowercase(Sname),
+    case (Low =:= "t") of
+        true -> xa_emit(Mod, mov_rrip(Reg, "rt_val_t"));
+        false ->
+            Pair = xa_cmod_intern_sym(Low, Mod),
+            Sid = al_car(Pair),
+            Mod2 = al_cdr(Pair),
+            Lbl = xa_obj_sym("xsym_", Sid, Mod2),
+            xa_emit(Mod2, mov_rrip(Reg, Lbl))
+    end.
+
+%% Materialize a symbol literal into rax.
+xa_cg_sym_lit(Sname, Mod) ->
+    xa_cg_sym_lit_into(Sname, 0, Mod).
+
 %% Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`.
 xa_init_syms_buf(Symord, Objpfx, Buf) ->
     case (Symord =:= nil orelse Symord =:= []) of
@@ -2407,6 +2520,7 @@ xa_init_bigs_loop(Bigord, Mod) ->
     end.
 
 %% Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
+%% An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
 xa_init_build_qval(Qv, Ctx, Mod) ->
     case (Qv =:= nil orelse Qv =:= []) of
         true -> [Ctx | xa_emit(Mod, mov_ri(0, 7))];
@@ -2417,7 +2531,7 @@ xa_init_build_qval(Qv, Ctx, Mod) ->
                 false -> case is_atom(Qv) of
                     true -> [Ctx | xa_cg_sym_lit(al_str(Qv), Mod)];
                     false -> case is_float(Qv) of
-                        true -> xa_cg_expr(['__xa_b_f64', f64_to_str(Qv)], nil, Ctx, Mod);
+                        true -> [Ctx | xa_emit(xa_cg_str_into(f64_to_str(Qv), 7, Mod), call("rt_b_f64"))];
                         false -> case al_null((is_list(Qv) andalso Qv =/= [])) of
                             true -> error(("Unsupported quoted literal value: " ++ format_sexp(Qv)));
                             false -> case (is_atom(al_car(Qv)) andalso (al_str(al_car(Qv)) =:= "__xa_vec_lit")) of
@@ -6637,26 +6751,45 @@ xa_uxd_eval_caps_ok_p(Caps) ->
 xa_uxd_absolute_path_p(Path) ->
     (is_list(Path) andalso (al_len(Path) > 0) andalso (al_at(Path, 0) =:= 47)).
 
-%% Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
+%% Backend a `compile-v2` request selects: its optional 15th element ("elf" or "air-m4b"), "elf" for the 13- and
+%% 14-element forms, or nil for any other value.
+xa_uxd_req_backend(Req) ->
+    B = xa_nth_safe(14, Req),
+    case ((B =:= nil orelse B =:= []) orelse (B =:= "elf")) of
+        true -> "elf";
+        false -> case (B =:= "air-m4b") of
+            true -> "air-m4b";
+            false -> nil
+        end
+    end.
+
+%% Validate a 13-, 14- or 15-element `compile-v2` daemon request (compiler binary fingerprint, a backend this daemon
+%% serves: `elf` needs the legacy daemon, `legacy-p`) and read/parse its source or manifest.
 % !caps: !fs
-xa_uxd_read_compile_req(Req, Fingerprint) ->
+xa_uxd_read_compile_req(Req, Fingerprint, LegacyP) ->
     Rlen = xa_list_len(Req),
-    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14))) orelse (not (al_nth(11, Req) =:= Fingerprint))) of
+    Backend = xa_uxd_req_backend(Req),
+    case (((not (Rlen =:= 13)) andalso (not (Rlen =:= 14)) andalso (not (Rlen =:= 15))) orelse (not (al_nth(11, Req) =:= Fingerprint))) of
         true -> [nil | "bad compile request or compiler identity mismatch"];
-        false ->
-            SrcPath = al_nth(1, Req),
-            OutPath = al_nth(2, Req),
-            IsMan = al_nth(9, Req),
-            case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse al_null(xa_uxd_absolute_path_p(OutPath)) orelse al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
-                true -> [nil | "bad compile paths"];
-                false -> case al_truthy(IsMan) of
-                    true -> xa_uxd_read_manifest(SrcPath, al_nth(12, Req));
-                    false -> case al_null(xa_uxd_regfile_p(SrcPath)) of
-                        true -> [nil | "file not found"];
-                        false -> [true | xa_std_parse_lisp(read_file(SrcPath))]
+        false -> case (Backend =:= nil orelse Backend =:= []) of
+            true -> [nil | "unsupported compile backend"];
+            false -> case ((Backend =:= "elf") andalso (not al_truthy(LegacyP))) of
+                true -> [nil | "backend elf unavailable: this daemon serves --backend air-m4b only"];
+                false -> SrcPath = al_nth(1, Req),
+                OutPath = al_nth(2, Req),
+                IsMan = al_nth(9, Req),
+                case (al_null(xa_uxd_absolute_path_p(SrcPath)) orelse al_null(xa_uxd_absolute_path_p(OutPath)) orelse al_null(xa_uxd_absolute_path_p(al_nth(12, Req)))) of
+                    true -> [nil | "bad compile paths"];
+                    false -> case al_truthy(IsMan) of
+                        true -> xa_uxd_read_manifest(SrcPath, al_nth(12, Req));
+                        false -> case al_null(xa_uxd_regfile_p(SrcPath)) of
+                            true -> [nil | "file not found"];
+                            false -> [true | xa_std_parse_lisp(read_file(SrcPath))]
+                        end
                     end
                 end
             end
+        end
     end.
 
 %% Compile pre-macro-expanded forms for a daemon `compile-v2` request against the cached runtime prefix and write the ELF output.
@@ -6688,38 +6821,64 @@ xa_uxd_handle_compile_pre(Forms, Req, Pfx) ->
     _ = xa_write_elf_raw(OutPath, Packed),
     ("OK " ++ (al_str(al_car(Packed)) ++ "\n")).
 
-%% Execute a daemon `compile-v2` request inside `xa-try`, replying `OK <bytes>` or single-line `ERR <msg>`.
-% !caps: (!try !fs !net !jit)
-xa_uxd_handle_compile(Cfd, Req, Pfx, Fingerprint) ->
-    Rres = al_try(fun() -> xa_uxd_read_compile_req(Req, Fingerprint) end),
-    case (not (al_at(Rres, 0) =:= ok)) of
+%% Compile pre-macro-expanded forms for an `air-m4b` daemon request through the portable M4b pipeline (request caps,
+%% shake, -O2, contracts, trace and `--no-typecheck`, as the cold `alien --backend air-m4b` build) and write the ELF.
+% !caps: (!jit !try !fs)
+xa_uxd_handle_compile_air(Forms, Req) ->
+    Caps = al_nth(3, Req),
+    TraceFn = al_nth(8, Req),
+    Tfn = case (is_list(TraceFn) andalso (al_len(TraceFn) > 0)) of
+        true -> TraceFn;
+        false -> nil
+    end,
+    Cmod = xa_air_prep_cmod_tc(Forms, case (Caps =:= nil orelse Caps =:= []) of
+    true -> "all";
+    false -> Caps
+end, al_nth(4, Req), al_nth(10, Req), al_nth(5, Req), al_nth(6, Req), al_nth(7, Req), Tfn, true, (not al_null(xa_nth_safe(13, Req))), true),
+    Packed = xa_compile_air_m4b_cmod_elf(Cmod, al_nth(10, Req)),
+    _ = xa_write_elf_raw(al_nth(2, Req), Packed),
+    ("OK " ++ (al_str(al_car(Packed)) ++ "\n")).
+
+%% Error payload of a failed `xa-try` (or an error message) as text.
+xa_uxd_err_text(V) ->
+    case is_list(V) of
+        true -> V;
+        false -> format_sexp(V)
+    end.
+
+%% Single-line `ERR <msg>` daemon reply for an error payload.
+xa_uxd_err_line(V) ->
+    ("ERR " ++ (xa_uxd_one_line(xa_uxd_err_text(V)) ++ "\n")).
+
+%% Compile a prepared `air-m4b` request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+% !caps: (!jit !try !fs)
+xa_uxd_compile_air_reply(Req, Forms) ->
+    Res = al_try(fun() -> xa_uxd_handle_compile_air(Forms, Req) end),
+    case (al_at(Res, 0) =:= ok) of
+        true -> al_at(Res, 1);
+        false -> xa_uxd_err_line(al_at(Res, 1))
+    end.
+
+%% Compile a prepared `elf` request against the legacy runtime prefix `pfx` (built under `xa-try` on the first `elf`
+%% request), reply, and return the prefix boxed in a list so the daemon keeps it warm for later `elf` requests.
+% !caps: (!try !fs !net)
+xa_uxd_compile_elf_reply(Cfd, Req, Forms, Pfx) ->
+    Pres = case (Pfx =:= nil orelse Pfx =:= []) of
+        true -> al_try(fun() -> xa_rt_stream_prefix() end);
+        false -> al_vec([ok, Pfx])
+    end,
+    case (not (al_at(Pres, 0) =:= ok)) of
         true ->
-            Emsg = case is_list(al_at(Rres, 1)) of
-                true -> al_at(Rres, 1);
-                false -> format_sexp(al_at(Rres, 1))
-            end,
-            xa_uxd_reply_close(Cfd, ("ERR " ++ (xa_uxd_one_line(Emsg) ++ "\n")));
+            _ = xa_uxd_reply_close(Cfd, xa_uxd_err_line(al_at(Pres, 1))),
+            [nil];
         false ->
-            Fres = al_at(Rres, 1),
-            case al_null(al_car(Fres)) of
-                true -> xa_uxd_reply_close(Cfd, ("ERR " ++ (xa_uxd_one_line(al_cdr(Fres)) ++ "\n")));
-                false ->
-                    Ures = xa_expand_user_macros_try(al_cdr(Fres)),
-                    case al_null(al_car(Ures)) of
-                        true -> xa_uxd_reply_close(Cfd, ("ERR " ++ (xa_uxd_one_line(al_cdr(Ures)) ++ "\n")));
-                        false ->
-                            Res = al_try(fun() -> xa_uxd_handle_compile_pre(al_cdr(Ures), Req, Pfx) end),
-                            case (al_at(Res, 0) =:= ok) of
-                                true -> xa_uxd_reply_close(Cfd, al_at(Res, 1));
-                                false ->
-                                    Emsg_1 = case is_list(al_at(Res, 1)) of
-                                        true -> al_at(Res, 1);
-                                        false -> format_sexp(al_at(Res, 1))
-                                    end,
-                                    xa_uxd_reply_close(Cfd, ("ERR " ++ (xa_uxd_one_line(Emsg_1) ++ "\n")))
-                            end
-                    end
-            end
+            P = al_at(Pres, 1),
+            Res = al_try(fun() -> xa_uxd_handle_compile_pre(Forms, Req, P) end),
+            _ = xa_uxd_reply_close(Cfd, case (al_at(Res, 0) =:= ok) of
+    true -> al_at(Res, 1);
+    false -> xa_uxd_err_line(al_at(Res, 1))
+end),
+            [P]
     end.
 
 %% Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
@@ -6839,85 +6998,185 @@ xa_uxd_handle_eval(Cfd, Line) ->
         false -> xa_uxd_reply_close(Cfd, "ERR eval worker failed or exceeded a resource limit\n")
     end.
 
-%% Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`.
-% !caps: (!try !fs !net !jit)
-% -spec xa_uxd_dispatch_compile(any(), string(), any(), any()) -> any().
-xa_uxd_dispatch_compile(Cfd, Line, Pfx, Fingerprint) ->
+%% Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try` (`legacy-p`: this
+%% daemon also serves `elf`), read its sources and expand user macros: `(t req . forms)` or `(nil . err-msg)`.
+% !caps: (!try !fs !jit)
+% -spec xa_uxd_prep_compile(string(), any(), any()) -> any().
+xa_uxd_prep_compile(Line, Fingerprint, LegacyP) ->
     Pres = xa_std_parse_lisp_try(Line),
     case (not (al_at(Pres, 0) =:= ok)) of
-        true -> xa_uxd_reply_close(Cfd, "ERR parse error\n");
+        true -> [nil | "parse error"];
         false ->
             Parsed = al_at(Pres, 1),
-            case (al_pairp(al_car(Parsed)) andalso al_null(al_cdr(Parsed)) andalso (al_car(al_car(Parsed)) =:= 'compile-v2')) of
-                true -> xa_uxd_handle_compile(Cfd, al_car(Parsed), Pfx, Fingerprint);
-                false -> xa_uxd_reply_close(Cfd, "ERR bad compile request\n")
+            case (not (al_pairp(al_car(Parsed)) andalso al_null(al_cdr(Parsed)) andalso (al_car(al_car(Parsed)) =:= 'compile-v2'))) of
+                true -> [nil | "bad compile request"];
+                false ->
+                    Req = al_car(Parsed),
+                    Rres = al_try(fun() -> xa_uxd_read_compile_req(Req, Fingerprint, LegacyP) end),
+                    case (not (al_at(Rres, 0) =:= ok)) of
+                        true -> [nil | xa_uxd_err_text(al_at(Rres, 1))];
+                        false -> case al_null(al_car(al_at(Rres, 1))) of
+                            true -> [nil | al_cdr(al_at(Rres, 1))];
+                            false -> Ures = xa_expand_user_macros_try(al_cdr(al_at(Rres, 1))),
+                            case al_null(al_car(Ures)) of
+                                true -> Ures;
+                                false -> [true | [Req | al_cdr(Ures)]]
+                            end
+                        end
+                    end
             end
     end.
 
-%% Route one Unix-socket daemon command (`(ping)`, `(identity)`, `(quit)`, `(eval ...)`, `(compile-v2 ...)`).
-% !caps: (!exec !net !try !fs !jit)
-xa_uxd_dispatch(Cfd, Line, Pfx, Fingerprint) ->
+%% Handle the backend-neutral daemon commands of one request line (`(ping)`, `(identity)`, `(flavor)` (the backend the
+%% daemon compiles: "elf" or "air-m4b"), `(eval ...)`, oversized and unknown requests reply and return t; `(quit)`
+%% replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+% !caps: (!exec !net)
+xa_uxd_dispatch_control(Cfd, Line, Fingerprint, Flavor) ->
     case (Line =:= "(ping)") of
         true -> _ = xa_uxd_reply_close(Cfd, "PONG\n"),
         true;
         false -> case (Line =:= "(identity)") of
             true -> _ = xa_uxd_reply_close(Cfd, ("PONG " ++ (Fingerprint ++ "\n"))),
             true;
-            false -> case (Line =:= "(quit)") of
-                true -> _ = xa_uxd_reply_close(Cfd, "BYE\n"),
-                nil;
-                false -> _ = case (al_len(Line) > 65535) of
-                    true -> xa_uxd_reply_close(Cfd, "ERR daemon request too large\n");
-                    false -> case al_truthy(string_eq_at(Line, 0, "(eval ")) of
-                        true -> xa_uxd_handle_eval(Cfd, Line);
-                        false -> case al_truthy(string_eq_at(Line, 0, "(compile-v2 ")) of
-                            true -> xa_uxd_dispatch_compile(Cfd, Line, Pfx, Fingerprint);
-                            false -> xa_uxd_reply_close(Cfd, "ERR unknown command\n")
+            false -> case (Line =:= "(flavor)") of
+                true -> _ = xa_uxd_reply_close(Cfd, ("FLAVOR " ++ (Flavor ++ "\n"))),
+                true;
+                false -> case (Line =:= "(quit)") of
+                    true -> _ = xa_uxd_reply_close(Cfd, "BYE\n"),
+                    nil;
+                    false -> case (al_len(Line) > 65535) of
+                        true -> _ = xa_uxd_reply_close(Cfd, "ERR daemon request too large\n"),
+                        true;
+                        false -> case al_truthy(string_eq_at(Line, 0, "(eval ")) of
+                            true -> _ = xa_uxd_handle_eval(Cfd, Line),
+                            true;
+                            false -> case al_truthy(string_eq_at(Line, 0, "(compile-v2 ")) of
+                                true -> compile;
+                                false -> _ = xa_uxd_reply_close(Cfd, "ERR unknown command\n"),
+                                true
+                            end
                         end
                     end
-                end,
-                true
+                end
             end
         end
     end.
 
-%% Accept loop for the warm Unix-socket compiler daemon, cleaning up socket file and fd on `(quit)` or accept failure.
+%% Route one portable-daemon request: control and eval commands plus `air-m4b` compiles (an `elf` compile is refused,
+%% so the client falls back to a cold compile); returns nil after `(quit)`.
 % !caps: (!exec !net !try !fs !jit)
-xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint) ->
+xa_uxd_dispatch_air(Cfd, Line, Fingerprint) ->
+    Ctl = xa_uxd_dispatch_control(Cfd, Line, Fingerprint, "air-m4b"),
+    case (not (Ctl =:= compile)) of
+        true -> Ctl;
+        false ->
+            Pr = xa_uxd_prep_compile(Line, Fingerprint, nil),
+            _ = xa_uxd_reply_close(Cfd, case al_truthy(al_car(Pr)) of
+    true -> xa_uxd_compile_air_reply(al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)));
+    false -> xa_uxd_err_line(al_cdr(Pr))
+end),
+            true
+    end.
+
+%% Route one legacy-daemon request like `xa-uxd-dispatch-air`, also serving `elf` compiles against the lazily built
+%% legacy runtime prefix `pfx`; returns nil after `(quit)`, else the (possibly new) prefix boxed in a list.
+% !caps: (!exec !net !try !fs !jit)
+xa_uxd_dispatch(Cfd, Line, Pfx, Fingerprint) ->
+    Ctl = xa_uxd_dispatch_control(Cfd, Line, Fingerprint, "elf"),
+    case (Ctl =:= nil orelse Ctl =:= []) of
+        true -> nil;
+        false -> case (not (Ctl =:= compile)) of
+            true -> [Pfx];
+            false -> Pr = xa_uxd_prep_compile(Line, Fingerprint, true),
+            case al_null(al_car(Pr)) of
+                true -> _ = xa_uxd_reply_close(Cfd, xa_uxd_err_line(al_cdr(Pr))),
+                [Pfx];
+                false -> case (xa_uxd_req_backend(al_car(al_cdr(Pr))) =:= "air-m4b") of
+                    true -> _ = xa_uxd_reply_close(Cfd, xa_uxd_compile_air_reply(al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)))),
+                    [Pfx];
+                    false -> xa_uxd_compile_elf_reply(Cfd, al_car(al_cdr(Pr)), al_cdr(al_cdr(Pr)), Pfx)
+                end
+            end
+        end
+    end.
+
+%% Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+% !caps: (!net !fs)
+xa_uxd_shutdown(Lfd, SockPath) ->
+    _ = unix_close(Lfd),
+    _2 = sys_unlink(SockPath),
+    0.
+
+%% Accept loop of the portable warm daemon: serve one bounded request line per connection until `(quit)`.
+% !caps: (!exec !net !try !fs !jit)
+xa_uxd_loop_air(Lfd, SockPath, Fingerprint) ->
     Cfd = unix_accept(Lfd),
     case (Cfd =:= nil orelse Cfd =:= []) of
-        true ->
-            _ = unix_close(Lfd),
-            _2 = sys_unlink(SockPath),
-            0;
+        true -> xa_uxd_shutdown(Lfd, SockPath);
         false ->
             Line = unix_read_line_bounded(Cfd, 65535, 2000),
             case ((Line =:= nil orelse Line =:= []) orelse (al_len(Line) =:= 0)) of
                 true -> _ = unix_close(Cfd),
-                xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint);
-                false -> case al_truthy(xa_uxd_dispatch(Cfd, Line, Pfx, Fingerprint)) of
-                    true -> xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint);
-                    false -> _ = unix_close(Lfd),
-                    _2_1 = sys_unlink(SockPath),
-                    0
+                xa_uxd_loop_air(Lfd, SockPath, Fingerprint);
+                false -> case al_truthy(xa_uxd_dispatch_air(Cfd, Line, Fingerprint)) of
+                    true -> xa_uxd_loop_air(Lfd, SockPath, Fingerprint);
+                    false -> xa_uxd_shutdown(Lfd, SockPath)
                 end
             end
     end.
 
-%% Start the warm compiler daemon on `sock-path`: fingerprint `/proc/$PPID/exe`, pre-build runtime prefix, and serve requests.
+%% Accept loop of the legacy warm daemon, threading the lazily built legacy runtime prefix `pfx` between requests.
 % !caps: (!exec !net !try !fs !jit)
-xa_unix_daemon_serve(SockPath) ->
+xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint) ->
+    Cfd = unix_accept(Lfd),
+    case (Cfd =:= nil orelse Cfd =:= []) of
+        true -> xa_uxd_shutdown(Lfd, SockPath);
+        false ->
+            Line = unix_read_line_bounded(Cfd, 65535, 2000),
+            case ((Line =:= nil orelse Line =:= []) orelse (al_len(Line) =:= 0)) of
+                true ->
+                    _ = unix_close(Cfd),
+                    xa_uxd_loop(Lfd, SockPath, Pfx, Fingerprint);
+                false ->
+                    St = xa_uxd_dispatch(Cfd, Line, Pfx, Fingerprint),
+                    case (St =:= nil orelse St =:= []) of
+                        true -> xa_uxd_shutdown(Lfd, SockPath);
+                        false -> xa_uxd_loop(Lfd, SockPath, al_car(St), Fingerprint)
+                    end
+            end
+    end.
+
+%% Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime:ctime`.
+% !caps: !exec
+xa_uxd_self_fingerprint() ->
     Identity = sys_exec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y:%Z' -- \"/proc/$PPID/exe\""], ""),
     case (not (al_car(Identity) =:= 0)) of
         true -> error("could not fingerprint running compiler");
         false ->
-            Fingerprint = al_car(al_cdr(Identity)),
-            Pfx = xa_rt_stream_prefix(),
-            Lfd = unix_listen(SockPath),
-            case (Lfd =:= nil orelse Lfd =:= []) of
-                true -> error(("unix-listen failed: " ++ SockPath));
-                false -> xa_uxd_loop(Lfd, SockPath, Pfx, al_sub(Fingerprint, 0, (al_len(Fingerprint) - 1)))
-            end
+            Fp = al_car(al_cdr(Identity)),
+            al_sub(Fp, 0, (al_len(Fp) - 1))
+    end.
+
+%% Portable warm compiler daemon (`alien --backend air-m4b --daemon-start`): listens on `sock-path` and serves
+%% `air-m4b` compiles, evals and control requests with zero legacy x86-64 codegen.
+% !caps: (!exec !net !try !fs !jit)
+xa_unix_daemon_serve_air(SockPath) ->
+    Fingerprint = xa_uxd_self_fingerprint(),
+    Lfd = unix_listen(SockPath),
+    case (Lfd =:= nil orelse Lfd =:= []) of
+        true -> error(("unix-listen failed: " ++ SockPath));
+        false -> xa_uxd_loop_air(Lfd, SockPath, Fingerprint)
+    end.
+
+%% Legacy warm compiler daemon (`alien --daemon-start`): like `xa-unix-daemon-serve-air`, plus `elf` compiles against
+%% the legacy runtime prefix, built on the first `elf` request.
+% !caps: (!exec !net !try !fs !jit)
+xa_unix_daemon_serve(SockPath) ->
+    Fingerprint = xa_uxd_self_fingerprint(),
+    Lfd = unix_listen(SockPath),
+    case (Lfd =:= nil orelse Lfd =:= []) of
+        true -> error(("unix-listen failed: " ++ SockPath));
+        false -> xa_uxd_loop(Lfd, SockPath, nil, Fingerprint)
     end.
 
 %% Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
@@ -11287,18 +11546,26 @@ xa_air_shake_mod(Mod, Force, StdRoots, KeepAllStdP) ->
 %% Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 % !caps: (!jit !io !try)
 xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP) ->
+    xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP, xa_cli_no_typecheck_p(), nil).
+
+%% `xa-air-prep-cmod-opts` with an explicit `no-tc` instead of the process argv `--no-typecheck` (so it needs no `!io`)
+%% and `pre-p` for forms whose user macros are already expanded: the warm daemon passes both per request.
+% !caps: (!jit !try)
+xa_air_prep_cmod_tc(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP, NoTc, PreP) ->
     Cspec = xa_parse_caps_spec(CapsStr),
     Tfn = case (is_list(TraceFn) andalso (al_len(TraceFn) > 0)) of
         true -> TraceFn;
         false -> nil
     end,
-    NoTc = xa_cli_no_typecheck_p(),
     Cflags0 = case (al_truthy(Contracts) orelse (not (Cspec =:= nil orelse Cspec =:= [])) orelse (not (Tfn =:= nil orelse Tfn =:= []))) of
         true -> [Contracts, Cspec, nil, Tfn];
         false -> nil
     end,
     Cflags = xa_cflags_with_no_tc(Cflags0, NoTc),
-    Uforms = xa_expand_user_macros(Forms),
+    Uforms = case al_truthy(PreP) of
+        true -> Forms;
+        false -> xa_expand_user_macros(Forms)
+    end,
     Hmask = xa_air_hook_mask([Uforms], 0),
     HasUserStd = (not al_null(xa_prep_user_std_defs(Uforms, nil))),
     NeedEmbed = case (NoStdHooksP =:= nil orelse NoStdHooksP =:= []) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case HasUserStd of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((not (Tfn =:= nil orelse Tfn =:= [])) orelse (not ((Hmask band 32) =:= 0))) end end,
@@ -13409,7 +13676,12 @@ xa_air_m4b_stage3_compile(Lfuncs, FnLblMap, DataMap, Cmod0d, TopFn, Sst2) ->
 %% `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 % !caps: (!jit !io !try)
 xa_compile_air_m4b_elf_full_prof(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
-    Cmod0 = xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
+    xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true), Prof).
+
+%% Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
+%% it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+% !caps: (!jit !try)
+xa_compile_air_m4b_cmod_elf(Cmod0, Prof) ->
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     Sb = xa_cmod_sandbox_p(Cmod0),

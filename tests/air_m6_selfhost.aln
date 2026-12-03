@@ -5,6 +5,8 @@
 ;;;   3. Stage-2 (the post-deletion compiler) serves --aln-manifest and --compile-daemon (whose neutral M4b hooks must
 ;;;      emit byte-identical output to direct xa-compile-air-m4b-elf-packed builds) and builds working --profile,
 ;;;      --profile-json, --trace, and --check-contracts binaries through `alien --compiler <stage2> --backend air-m4b`.
+;;;   4. Stage-2 runs the portable warm daemon (`--backend air-m4b --daemon-start`, entry xa-unix-daemon-serve-air):
+;;;      `--fast --backend air-m4b` builds are daemon-served and byte-identical to cold Stage-2 builds.
 ;;; Each stage runs under `timeout` (ALIEN_SELFHOST_TIMEOUT seconds, default 600) and, when `systemd-run --user --scope`
 ;;; works, a memory cap (ALIEN_SELFHOST_MEM_MAX, default 12G).
 ;;; Usage: PATH="$PWD/build:$PATH" ./tests/air_m6_selfhost.aln [work-dir]
@@ -146,6 +148,36 @@
          (rn (if (fx= (at rbn 0) 0) (run (list bn "--call" "run-ok")) rbn)))
     (chk (out-is rn "42") "Stage-2 accepts --no-typecheck forwarded by the alien CLI" (both rn) f4)))
 
+;; Stage-2 (portable-runtime compiler) serves `--fast --backend air-m4b` from its legacy-free warm daemon, matching cold
+;; (the daemon dir is a short private temp dir so the socket path stays under the AF_UNIX limit; always stopped).
+(def- stage2-fast-daemon (s2 alien w fail) (!io !fs !exec !try)
+  (let* ((src (sh/path-join w "s2_fast.aln"))
+         (_w (write-file src "(def s2-sq ((x i64)) -> i64 (* x x))\n(def main () (+ (s2-sq 6) 6))\n"))
+         (dw (sh/mktemp-dir "s2dd"))
+         (dd (sh/path-join dw "d"))
+         (rs (run (list alien "--compiler" s2 "--backend" "air-m4b" "--daemon-start" "--daemon-dir" dd "--json")))
+         (f1 (chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "\"ok\":true"))
+                  "Stage-2 starts the portable warm daemon (--backend air-m4b --daemon-start)" (both rs) fail))
+         (fb (sh/path-join w "s2_fast_bin"))
+         (cb (sh/path-join w "s2_cold_bin"))
+         (rf (if (fx> f1 fail)
+               rs
+               (run (list alien "--compiler" s2 "--fast" "--daemon-dir" dd "--json" "--backend" "air-m4b" "--file" src
+                          "--bin" fb))))
+         (rc (run (list alien "--compiler" s2 "--backend" "air-m4b" "--file" src "--bin" cb)))
+         (ro (if (fx= (at rf 0) 0) (run (list fb "--call" "main")) rf))
+         (rsp (run (list alien "--daemon-stop" "--daemon-dir" dd "--json")))
+         (_rm (sh/rm-rf dw))
+         (f2 (if (fx> f1 fail)
+               f1
+               (chk (and (fx= (at rf 0) 0) (s/contains (at rf 1) "\"backend\":\"daemon\"") (fx= (at rc 0) 0)
+                         (sh/files-equal-p fb cb) (out-is ro "42"))
+                    "Stage-2 --fast --backend air-m4b is daemon-served and byte-identical to the cold build (42)"
+                    (cat (both rf) (both rc) (both ro)) f1))))
+    (if (fx> f1 fail)
+      f2
+      (chk (and (fx= (at rsp 0) 0) (s/contains (at rsp 1) "\"ok\":true")) "Stage-2 --daemon-stop" (both rsp) f2))))
+
 ;; Verify the assembled source is fresh, run the fixed point and the Stage-2 feature checks, and exit 0 only on success.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -167,8 +199,8 @@
               (fp (fixed-point bound comp alien w 0))
               (f1 (car fp))
               (s2 (cdr fp))
-              (f3 (if (null s2) f1 (stage2-features s2 alien w (stage2-driver s2 w f1))))
+              (f3 (if (null s2) f1 (stage2-fast-daemon s2 alien w (stage2-features s2 alien w (stage2-driver s2 w f1)))))
               (_rm (if own-w (sh/rm-rf w) nil)))
          (if (fx= f3 0)
-           (progn (print "[PASS] air-m6 self-host gate (Stage-2 == Stage-3 + manifest + compile-daemon + profile/trace/contracts)") 0)
+           (progn (print "[PASS] air-m6 self-host gate (Stage-2 == Stage-3 + manifest + compile-daemon + profile/trace/contracts + --fast daemon)") 0)
            (progn (print (cat "[FAIL] air-m6 self-host gate: " (str f3) " check(s) failed")) 1)))))))

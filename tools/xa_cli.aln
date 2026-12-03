@@ -910,6 +910,7 @@
     (print "  --compile-daemon          Invoke native compiler --compile-daemon")
     (print "  --daemon-input <file>     Batch stdin file for --compile-daemon")
     (print "  --daemon-start            Start persistent background compile daemon in --daemon-dir")
+    (print "                            (with --backend air-m4b: the portable daemon, serving air-m4b builds only)")
     (print "  --daemon-stop             Stop persistent background compile daemon")
     (print "  --daemon-status           Report persistent compile daemon status")
     (print "  --daemon-dir <dir>        Daemon socket/PID directory (default: private per-user 0700 dir)")
@@ -943,7 +944,8 @@
     (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
     (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
     (print "  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
-    (print "  --fast                    Use warm background compile daemon when eligible (falls back to cold)")
+    (print "  --fast                    Use warm background compile daemon when eligible (--backend elf or air-m4b;")
+    (print "                            falls back to cold)")
     (print "  --json                    Emit machine-readable single-line JSON output and diagnostics")
     (print "  --dry-run                 Preview --setup-git-diff changes without writing config or files")
     (print "  --opt                     Run proof-carrying E-Graph AST optimizer (alien-opt) before compile")
@@ -1652,27 +1654,47 @@
   (let ((_ (sys-exec (list "/bin/rmdir" lockdir) "")))
     nil))
 
-;; Start xa-unix-daemon-serve detached in the background, record its PID, and await identity readiness.
-(def xac-launch-daemon ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str)) -> (xac-Result any)
+;; Daemon entry `--daemon-start` launches: the portable `xa-unix-daemon-serve-air` for `--backend air-m4b`, else the
+;; legacy `xa-unix-daemon-serve` (which also serves air-m4b requests).
+(def xac-daemon-entry ((opts xac-Opts)) -> str
+  (if (equal (get opts "backend") "air-m4b") "xa-unix-daemon-serve-air" "xa-unix-daemon-serve"))
+
+;; Backend flavour a daemon entry compiles (the `(flavor)` reply): "air-m4b" for the portable entry, else "elf".
+(def xac-entry-flavor ((entry str)) -> str
+  (if (equal entry "xa-unix-daemon-serve-air") "air-m4b" "elf"))
+
+;; Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
+(def xac-daemon-flavor ((sock str)) -> str !exec
+  (let ((r (xac-ux-rpc-control sock "(flavor)")))
+    (if (and (car r) (xac-starts-with-p (cdr r) "FLAVOR "))
+      (sub (cdr r) 7 (len (cdr r)))
+      "elf")))
+
+;; Start the daemon `entry` (see `xac-daemon-entry`) detached in the background, record its PID, and await identity readiness.
+(def xac-launch-daemon ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str) (entry str)) -> (xac-Result any)
   (!fs !exec)
-  (let* ((sh-cmd "\"$1\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"")
-         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" compiler sock pidfile) "")))
+  (let* ((sh-cmd "\"$1\" --call \"$4\" --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" compiler sock pidfile entry) "")))
     (cond
       ((not (fx= (car ex) 0))
        (cons nil (xac-pick-err-msg (cadr ex) (nth 2 ex) "failed to launch compile daemon")))
       ((xac-wait-daemon-loop ddir sock fingerprint 40) (cons t nil))
       (t (cons nil "compile daemon failed to report its compiler identity")))))
 
-;; Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh one.
-(def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str)) -> (xac-Result any) (!fs !exec)
+;; Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
+(def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str) (entry str)) -> (xac-Result any) (!fs !exec)
   (let ((sock-st (xac-check-daemon-sock ddir sock)))
     (cond
       ((equal sock-st "untrusted")
        (cons nil "untrusted daemon socket ownership or symlink"))
       ((equal sock-st "missing")
-       (xac-launch-daemon ddir sock pidfile compiler fingerprint))
+       (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
       ((xac-daemon-matches-p sock fingerprint)
-       (cons t nil))
+       (let ((fl (xac-daemon-flavor sock)))
+         (if (equal fl (xac-entry-flavor entry))
+           (cons t nil)
+           (cons nil (cat "running daemon serves --backend " fl "; use --daemon-stop before starting a --backend "
+                          (xac-entry-flavor entry) " daemon")))))
       (t
        (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")))))
 
@@ -1696,13 +1718,13 @@
         ((not (xac-acquire-start-lock lockdir 100))
          (xac-err-opts opts "daemon-start" "timeout waiting for daemon start lock" 1 t0))
         (t
-         (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint)))
+         (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint (xac-daemon-entry opts))))
            (xac-release-start-lock lockdir)
            (if (car res)
              (xac-emit-daemon-start-ok opts (xac-read-trusted-pid pidfile) sock ddir t0)
              (xac-err-opts opts "daemon-start" (cdr res) 1 t0))))))))
 
-;; Confirm /proc/<pid>/cmdline matches this daemon's socket before waiting for exit or sending SIGTERM.
+;; Confirm /proc/<pid>/cmdline is a managed daemon (either entry) on this socket before waiting for exit or sending SIGTERM.
 (def xac-stop-managed-daemon ((pid-str str) (sock str)) -> bool !exec
   (let ((pid (xac-parse-uint pid-str)))
     (and pid (> pid 1)
@@ -1710,7 +1732,7 @@
                   "PATH=/usr/bin:/bin; "
                   "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} "
                   "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} "
-                  "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; "
+                  "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; "
                   "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do "
                   "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; "
                   "is_daemon \"$1\" \"$2\" || exit 1; "
@@ -1785,6 +1807,7 @@
                     (if running "true" "false")
                     ",\"sock\":" (xac-json-str sock)
                     ",\"dir\":" (xac-json-str ddir)
+                    (if running (cat ",\"backend\":" (xac-json-str (xac-daemon-flavor sock))) "")
                     "}")))
               (if running
                 (print (cat "Daemon running (sock=" sock ", dir=" ddir ")"))
@@ -2665,11 +2688,12 @@
 (def xac-build-elf ((opts xac-Opts) (compiler str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec)
   (xac-build-elf-as opts compiler bin-path "elf" t0 emit-ok))
 
-;; Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon.
+;; Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
+;; (x86-64 `--backend elf` or `--backend air-m4b`, without XAO, `--gc-size` or profiling).
 (def xac-fast-eligible-p ((opts xac-Opts)) -> bool
   (and (not (null (get opts "fast")))
        (not (xac-a64-target-p opts))
-       (equal (get opts "backend") "elf")
+       (or (equal (get opts "backend") "elf") (equal (get opts "backend") "air-m4b"))
        (null (get opts "emit-air"))
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
@@ -2688,6 +2712,8 @@
   (if (xac-abs-path-p path) path (xac-path-join cwd path)))
 
 ;; Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
+;; `--backend air-m4b` requests carry the explicit `--no-typecheck` slot plus a 15th "air-m4b" backend element, and their
+;; shake slot follows the air-m4b default (on unless `--no-shake`), mirroring the cold `xa-compile-air-m4b-*` entries.
 (def xac-try-build-fast ((opts xac-Opts) (compiler str) (bin-path str)) -> bool (!fs !exec !try)
   (let* ((man (get opts "manifest"))
          (src (or man (get opts "file")))
@@ -2711,20 +2737,26 @@
                     (not (equal (xac-check-daemon-sock ddir sock) "ok"))
                     (not (xac-daemon-matches-p sock fingerprint)))
               nil
-              (let* ((no-tc-part (if (get opts "no-typecheck") " t" ""))
+              (let* ((m4b (equal (get opts "backend") "air-m4b"))
+                     (no-tc-part (cond
+                                   ((get opts "no-typecheck") " t")
+                                   (m4b " nil")
+                                   (t "")))
+                     (shk (if m4b (null (get opts "no-shake")) (get opts "shake")))
                      (req (bytes-concat
                             (list "(compile-v2 "
                                   (xac-lisp-str (xac-caller-path cwd src)) " "
                                   (xac-lisp-str (xac-caller-path cwd bin-path)) " "
                                   (xac-lisp-str caps) " "
-                                  (if (get opts "shake") "t" "nil") " t "
+                                  (if shk "t" "nil") " t "
                                   (if (get opts "o2") "t" "nil") " "
                                   (if (get opts "check-contracts") "t" "nil") " "
                                   (if trace (xac-lisp-str trace) "nil") " "
                                   (if man "t" "nil") " nil "
                                   (xac-lisp-str fingerprint) " "
                                   (xac-lisp-str cwd)
-                                  no-tc-part ")")))
+                                  no-tc-part
+                                  (if m4b " \"air-m4b\"" "") ")")))
                      (res (xac-ux-rpc sock req "30s" "30000")))
                 (and (car res)
                      (xac-starts-with-p (cdr res) "OK ")

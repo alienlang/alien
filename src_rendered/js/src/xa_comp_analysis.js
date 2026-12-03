@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1763 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1764 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -24891,6 +24891,11 @@ function xaO2UniqParamNames(params, pu, acc) {
   } else {
     return xaO2UniqParamNames(tail(params), tail(pu), ((head(pu) === null) ? acc : xaAvlPut(String(head(params)), true, acc)));
   }
+}
+
+/** Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value. */
+function xaUqWrapP(expr) {
+  return (pairp(expr) && (symbolp(head(expr)) && (al_equal(String(head(expr)), "__xa_uniq") && (pairp(tail(expr)) && pairp(tail(tail(expr)))))));
 }
 
 /** Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast. */

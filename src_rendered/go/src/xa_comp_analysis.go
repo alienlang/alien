@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1763 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1764 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -24558,6 +24558,11 @@ func xaO2UniqParamNames(params any, pu any, acc any) any {
 	} else {
 		return xaO2UniqParamNames(alTail(params), alTail(pu), func() any { if (alHead(pu) == nil) { return acc }; return xaAvlPut(alStr(alHead(params)), true, acc) }())
 	}
+}
+
+// Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
+func xaUqWrapP(expr any) any {
+	return (pairp(expr) && symbolp(alHead(expr)) && alEqual(alStr(alHead(expr)), "__xa_uniq") && pairp(alTail(expr)) && pairp(alTail(alTail(expr))))
 }
 
 // Adds the binders of a `let`/`let*` binding list whose initializer is a `(__xa_uniq <base> ...)` cast.

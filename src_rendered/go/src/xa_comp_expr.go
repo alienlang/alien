@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 817 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 802 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -106,29 +106,6 @@ type XaCompExprRegList = []int64
 type XaCompExprStrList = []string
 
 type XaCompExprPairList[A any, B any] = []struct{ Head A; Tail B }
-
-// Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
-func xaCtxAllocSlot(ctx any) any {
-	s := xaFnctxXfcslot(ctx)
-	ns := (s + 1)
-	mx := xaMax2(xaFnctxXfcmaxslot(ctx), ns)
-	nctx := xaFnctxUpd(ctx, _slot, ns, _maxslot, mx)
-	return alCons(s, nctx)
-}
-
-// Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
-func xaCtxAllocSlots(cnt any, ctx any) any {
-	s := xaFnctxXfcslot(ctx)
-	ns := (s + cnt)
-	mx := xaMax2(xaFnctxXfcmaxslot(ctx), ns)
-	nctx := xaFnctxUpd(ctx, _slot, ns, _maxslot, mx)
-	return alCons(s, nctx)
-}
-
-// Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-func xaCtxRestoreSlot(saved any, ctx any) any {
-	return xaFnctxUpd(ctx, _slot, saved)
-}
 
 // Discovered pure macro (via alien-fmt --discover-macros)
 // Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
@@ -340,50 +317,6 @@ func xaEmitStoreLoc(loc any, reg any, mod any) any {
 	}
 }
 
-// Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
-func xaObjSym(pfx any, id any, mod any) any {
-	op := xaCmodXcmobjpfx(mod)
-	if alEqual(alLen(op), 0) {
-		return alCat(pfx, alStr(id))
-	} else {
-		return xaCat3(op, pfx, alStr(id))
-	}
-}
-
-// Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
-func xaIsLocalFnP(fname any, mod any) any {
-	hit := xaSbGet(fname, xaCmodXcmlocals(mod))
-	if (hit == nil) {
-		return nil
-	} else {
-		return alTail(hit)
-	}
-}
-
-// Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
-func xaFnLblOf(fid any, fname any, mod any) any {
-	op := xaCmodXcmobjpfx(mod)
-	if alEqual(alLen(op), 0) {
-		return alCat("xfn_", alStr(fid))
-	} else if alTruthy(xaIsLocalFnP(fname, mod)) {
-		return xaCat3(op, "xfn:", fname)
-	} else {
-		return alCat("xfn:", fname)
-	}
-}
-
-// Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
-func xaCloLblOf(fid any, fname any, mod any) any {
-	op := xaCmodXcmobjpfx(mod)
-	if alEqual(alLen(op), 0) {
-		return alCat("xclo_", alStr(fid))
-	} else if alTruthy(xaIsLocalFnP(fname, mod)) {
-		return xaCat3(op, "xclo:", fname)
-	} else {
-		return alCat("xclo:", fname)
-	}
-}
-
 // Resolve the data label for a top-level global variable slot in standalone or XAO mode.
 func xaGlobLblOf(gid any, gname any, mod any) any {
 	if alEqual(alLen(xaCmodXcmobjpfx(mod)), 0) {
@@ -391,68 +324,6 @@ func xaGlobLblOf(gid any, gname any, mod any) any {
 	} else {
 		return alCat("xg:", gname)
 	}
-}
-
-// Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
-func xaCgIntInto(n any, reg any, mod any) any {
-	if alTruthy(xaFixnumFits(n)) {
-		return xaCgIntFixInto(n, reg, mod)
-	} else {
-		pair := xaCmodInternBig(alStr(n), mod)
-		bid := alHead(pair)
-		mod2 := alTail(pair)
-		lbl := xaObjSym("xbig_", bid, mod2)
-		return xaEmit(mod2, movRrip(reg, lbl))
-	}
-}
-
-// Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-func xaCgIntFixInto(n any, reg any, mod any) any {
-	n8 := (n * 8)
-	return xaEmit(mod, movRi(reg, n8))
-}
-
-// Materialize an integer literal into the primary result register rax.
-func xaCgInt(n any, mod any) any {
-	return xaCgIntInto(n, 0, mod)
-}
-
-// Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
-func xaCgStrInto(s any, reg any, mod any) any {
-	if alEqual(alLen(s), 0) {
-		return xaEmit(mod, movRrip(reg, "rt_val_empty_str"))
-	} else {
-		pair := xaCmodInternStr(s, mod)
-		sid := alHead(pair)
-		mod2 := alTail(pair)
-		lbl := xaObjSym("xstr_", sid, mod2)
-		mod3 := xaEmit(mod2, leaRip(reg, lbl))
-		return xaEmit(mod3, addRi(reg, 2))
-	}
-}
-
-// Materialize a string literal into rax.
-func xaCgStr(s any, mod any) any {
-	return xaCgStrInto(s, 0, mod)
-}
-
-// Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
-func xaCgSymLitInto(sname any, reg any, mod any) any {
-	low := stringDowncase(sname)
-	if alEqual(low, "t") {
-		return xaEmit(mod, movRrip(reg, "rt_val_t"))
-	} else {
-		pair := xaCmodInternSym(low, mod)
-		sid := alHead(pair)
-		mod2 := alTail(pair)
-		lbl := xaObjSym("xsym_", sid, mod2)
-		return xaEmit(mod2, movRrip(reg, lbl))
-	}
-}
-
-// Materialize a symbol literal into rax.
-func xaCgSymLit(sname any, mod any) any {
-	return xaCgSymLitInto(sname, 0, mod)
 }
 
 // Materialize any quoted datum into a register, using immediate encodings for atoms and interned quote slots for aggregates.
@@ -1028,11 +899,6 @@ func xaCgArenaDepth(ctx any) any {
 	} else {
 		return 0
 	}
-}
-
-// Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
-func xaUqWrapP(expr any) any {
-	return (pairp(expr) && symbolp(alHead(expr)) && alEqual(alStr(alHead(expr)), "__xa_uniq") && pairp(alTail(expr)) && pairp(alTail(alTail(expr))))
 }
 
 // Record or clear FBIP unique-ownership metadata (tagged with arena depth) for a newly bound variable.

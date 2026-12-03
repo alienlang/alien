@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 817 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 802 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -67,29 +67,6 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** @typedef {readonly string[]} XaCompExprStrList */
 
 /** @template A, B @typedef {readonly [A, B][]} XaCompExprPairList */
-
-/** Reserve one stack spill slot in the function context and advance the high-water max-slot watermark. */
-function xaCtxAllocSlot(ctx) {
-  const s = xaFnctxXfcslot(ctx);
-  const ns = (s + 1n);
-  const mx = xaMax2(xaFnctxXfcmaxslot(ctx), ns);
-  const nctx = xaFnctxUpd(ctx, _slot, ns, _maxslot, mx);
-  return cons(s, nctx);
-}
-
-/** Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark. */
-function xaCtxAllocSlots(cnt, ctx) {
-  const s = xaFnctxXfcslot(ctx);
-  const ns = (s + cnt);
-  const mx = xaMax2(xaFnctxXfcmaxslot(ctx), ns);
-  const nctx = xaFnctxUpd(ctx, _slot, ns, _maxslot, mx);
-  return cons(s, nctx);
-}
-
-/** Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark. */
-function xaCtxRestoreSlot(saved, ctx) {
-  return xaFnctxUpd(ctx, _slot, saved);
-}
 
 /**
  * Discovered pure macro (via alien-fmt --discover-macros)
@@ -302,50 +279,6 @@ function xaEmitStoreLoc(loc, reg, mod) {
   }
 }
 
-/** Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes. */
-function xaObjSym(pfx, id, mod) {
-  const op = xaCmodXcmobjpfx(mod);
-  if (al_equal(al_len(op), 0n)) {
-    return (pfx + String(id));
-  } else {
-    return xaCat3(op, pfx, String(id));
-  }
-}
-
-/** Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit. */
-function xaIsLocalFnP(fname, mod) {
-  const hit = xaSbGet(fname, xaCmodXcmlocals(mod));
-  if ((hit === null)) {
-    return null;
-  } else {
-    return tail(hit);
-  }
-}
-
-/** Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode. */
-function xaFnLblOf(fid, fname, mod) {
-  const op = xaCmodXcmobjpfx(mod);
-  if (al_equal(al_len(op), 0n)) {
-    return ("xfn_" + String(fid));
-  } else if (al_truthy(xaIsLocalFnP(fname, mod))) {
-    return xaCat3(op, "xfn:", fname);
-  } else {
-    return ("xfn:" + fname);
-  }
-}
-
-/** Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode. */
-function xaCloLblOf(fid, fname, mod) {
-  const op = xaCmodXcmobjpfx(mod);
-  if (al_equal(al_len(op), 0n)) {
-    return ("xclo_" + String(fid));
-  } else if (al_truthy(xaIsLocalFnP(fname, mod))) {
-    return xaCat3(op, "xclo:", fname);
-  } else {
-    return ("xclo:" + fname);
-  }
-}
-
 /** Resolve the data label for a top-level global variable slot in standalone or XAO mode. */
 function xaGlobLblOf(gid, gname, mod) {
   if (al_equal(al_len(xaCmodXcmobjpfx(mod)), 0n)) {
@@ -353,68 +286,6 @@ function xaGlobLblOf(gid, gname, mod) {
   } else {
     return ("xg:" + gname);
   }
-}
-
-/** Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load. */
-function xaCgIntInto(n, reg, mod) {
-  if (al_truthy(xaFixnumFits(n))) {
-    return xaCgIntFixInto(n, reg, mod);
-  } else {
-    const pair = xaCmodInternBig(String(n), mod);
-    const bid = head(pair);
-    const mod2 = tail(pair);
-    const lbl = xaObjSym("xbig_", bid, mod2);
-    return xaEmit(mod2, movRrip(reg, lbl));
-  }
-}
-
-/** Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register. */
-function xaCgIntFixInto(n, reg, mod) {
-  const n8 = (n * 8n);
-  return xaEmit(mod, movRi(reg, n8));
-}
-
-/** Materialize an integer literal into the primary result register rax. */
-function xaCgInt(n, mod) {
-  return xaCgIntInto(n, 0n, mod);
-}
-
-/** Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer. */
-function xaCgStrInto(s, reg, mod) {
-  if (al_equal(al_len(s), 0n)) {
-    return xaEmit(mod, movRrip(reg, "rt_val_empty_str"));
-  } else {
-    const pair = xaCmodInternStr(s, mod);
-    const sid = head(pair);
-    const mod2 = tail(pair);
-    const lbl = xaObjSym("xstr_", sid, mod2);
-    const mod3 = xaEmit(mod2, leaRip(reg, lbl));
-    return xaEmit(mod3, addRi(reg, 2n));
-  }
-}
-
-/** Materialize a string literal into rax. */
-function xaCgStr(s, mod) {
-  return xaCgStrInto(s, 0n, mod);
-}
-
-/** Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t. */
-function xaCgSymLitInto(sname, reg, mod) {
-  const low = stringDowncase(sname);
-  if (al_equal(low, "t")) {
-    return xaEmit(mod, movRrip(reg, "rt_val_t"));
-  } else {
-    const pair = xaCmodInternSym(low, mod);
-    const sid = head(pair);
-    const mod2 = tail(pair);
-    const lbl = xaObjSym("xsym_", sid, mod2);
-    return xaEmit(mod2, movRrip(reg, lbl));
-  }
-}
-
-/** Materialize a symbol literal into rax. */
-function xaCgSymLit(sname, mod) {
-  return xaCgSymLitInto(sname, 0n, mod);
 }
 
 /** Materialize any quoted datum into a register, using immediate encodings for atoms and interned quote slots for aggregates. */
@@ -994,11 +865,6 @@ function xaCgArenaDepth(ctx) {
   } else {
     return 0n;
   }
-}
-
-/** Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value. */
-function xaUqWrapP(expr) {
-  return (pairp(expr) && (symbolp(head(expr)) && (al_equal(String(head(expr)), "__xa_uniq") && (pairp(tail(expr)) && pairp(tail(tail(expr)))))));
 }
 
 /** Record or clear FBIP unique-ownership metadata (tagged with arena depth) for a newly bound variable. */
