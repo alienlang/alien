@@ -1,0 +1,626 @@
+;;; lib/exp/ml/math_pure.aln -- Pure IEEE-754 f64 software libm and ML activations
+;;;
+;;; 100% pure, --caps none compatible. Implements exp2, exp, log2, log, sin, cos,
+;;; tanh, rsqrt, pow, erf, sigmoid, silu, gelu-exact, and gelu-tanh in f64 with
+;;; <= 2 ULP error (|x| <= 2^20 for sin/cos, <= 4 ULP for pow) and <= 1 ULP after f32-round.
+
+(module exp.ml.math_pure
+  (import exp.ml.num :as num)
+  (import exp.ml.bin_codec :as bc)
+  (export exp2
+          exp
+          log2
+          log
+          sin
+          cos
+          tanh
+          rsqrt
+          pow
+          erf
+          sigmoid
+          silu
+          gelu-exact
+          gelu-tanh)
+
+  (type Dd (pair f64 f64))
+  (type Decomp (pair f64 i64))
+  (type TrigRed (pair i64 Dd))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Error-free double-double arithmetic (no FMA required)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes exact error-free sum (s . e) with s + e = a + b for arbitrary magnitudes.
+  (def- two-sum ((a f64) (b f64)) -> Dd
+    (let* ((s (f64+ a b))
+           (v (f64- s a))
+           (e (f64+ (f64- a (f64- s v)) (f64- b v))))
+      (cons s e)))
+
+  ;; Computes exact error-free sum (s . e) assuming |a| >= |b|.
+  (def- quick-two-sum ((a f64) (b f64)) -> Dd
+    (let* ((s (f64+ a b))
+           (e (f64- b (f64- s a))))
+      (cons s e)))
+
+  ;; Splits an f64 into exact high (26-bit) and low (27-bit) parts via Veltkamp split.
+  (def- veltkamp-split ((a f64)) -> Dd
+    (let* ((c (f64* 134217729.0 a))
+           (hi (f64- c (f64- c a)))
+           (lo (f64- a hi)))
+      (cons hi lo)))
+
+  ;; Computes exact error-free product (p . e) with p + e = a * b for |a|, |b| < 2^996.
+  (def- two-prod ((a f64) (b f64)) -> Dd
+    (let* ((p (f64* a b))
+           (sa (veltkamp-split a))
+           (sb (veltkamp-split b))
+           (ah (car sa))
+           (al (cdr sa))
+           (bh (car sb))
+           (bl (cdr sb))
+           (e (f64+ (f64+ (f64+ (f64- (f64* ah bh) p) (f64* ah bl)) (f64* al bh))
+                    (f64* al bl))))
+      (cons p e)))
+
+  ;; Adds two double-double values with full ~105-bit precision.
+  (def- dd-add ((a Dd) (b Dd)) -> Dd
+    (let* ((s (two-sum (car a) (car b)))
+           (t1 (two-sum (cdr a) (cdr b)))
+           (s2 (quick-two-sum (car s) (f64+ (cdr s) (car t1)))))
+      (quick-two-sum (car s2) (f64+ (cdr s2) (cdr t1)))))
+
+  ;; Multiplies two double-double values with ~105-bit precision.
+  (def- dd-mul ((a Dd) (b Dd)) -> Dd
+    (let* ((ah (car a))
+           (al (cdr a))
+           (bh (car b))
+           (bl (cdr b))
+           (p (two-prod ah bh))
+           (pl2 (f64+ (cdr p) (f64+ (f64* ah bl) (f64* al bh)))))
+      (quick-two-sum (car p) pl2)))
+
+  ;; Multiplies a double-double value by a single f64 with ~105-bit precision.
+  (def- dd-mul-d ((a Dd) (b f64)) -> Dd
+    (let* ((p (two-prod (car a) b)))
+      (quick-two-sum (car p) (f64+ (cdr p) (f64* (cdr a) b)))))
+
+  ;; Divides two double-double values with ~105-bit precision.
+  (def- dd-div ((a Dd) (b Dd)) -> Dd
+    (let* ((ah (car a))
+           (al (cdr a))
+           (bh (car b))
+           (bl (cdr b))
+           (qh (f64/ ah bh))
+           (p (two-prod qh bh))
+           (rem (f64- (f64+ (f64- (f64- ah (car p)) (cdr p)) al) (f64* qh bl)))
+           (ql (f64/ rem bh)))
+      (quick-two-sum qh ql)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact power-of-2 scaling and nearest-integer rounding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constructs exact normal power of two 2^e for e in [-1022, 1023] via IEEE-754 bits.
+  (def- pow2-normal ((e i64)) -> f64
+    (bc/bits-to-f64 (cons 0 (fxshl (fx+ e 1023) 20))))
+
+  ;; Scales x (typically in [0.5, 2.0]) by exact 2^k without double rounding on subnormals.
+  (def- scale-pow2 ((x f64) (k i64)) -> f64
+    (cond
+      ((fx> k 1025) (num/f64-copysign (num/f64-inf) x))
+      ((fx< k -1076) (num/f64-copysign 0.0 x))
+      ((fx> k 1023)
+       (f64* (f64* x (pow2-normal 512)) (pow2-normal (fx- k 512))))
+      ((fx< k -1022)
+       (f64* (f64* x (pow2-normal -512)) (pow2-normal (fx+ k 512))))
+      (t (f64* x (pow2-normal k)))))
+
+  ;; Rounds finite f64 with |x| < 2^50 to nearest i64 (ties away from zero).
+  (def- round-nearest-int ((x f64)) -> i64
+    (if (f64< x 0.0)
+      (f64->int (f64- x 0.5))
+      (f64->int (f64+ x 0.5))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Core exponential kernels (shared by exp, exp2, pow, tanh, erf)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates exp(r) - 1 - r via degree-13 Horner Taylor polynomial for |r| <= 0.35.
+  (def- exp-poly-tail ((r f64)) -> f64
+    (let* ((p (f64+ 2.0876756987868098e-9 (f64* r 1.6059043836821613e-10)))
+           (p (f64+ 2.505210838544172e-8 (f64* r p)))
+           (p (f64+ 2.7557319223985893e-7 (f64* r p)))
+           (p (f64+ 2.755731922398589e-6 (f64* r p)))
+           (p (f64+ 2.48015873015873e-5 (f64* r p)))
+           (p (f64+ 1.984126984126984e-4 (f64* r p)))
+           (p (f64+ 1.388888888888889e-3 (f64* r p)))
+           (p (f64+ 8.333333333333333e-3 (f64* r p)))
+           (p (f64+ 4.1666666666666664e-2 (f64* r p)))
+           (p (f64+ 0.16666666666666666 (f64* r p)))
+           (p (f64+ 0.5 (f64* r p))))
+      (f64* (f64* r r) p)))
+
+  ;; Evaluates exp(r + dr) to < 0.55 ULP for |r| <= 0.35 and |dr| < 2^-50.
+  (def- exp-poly-core ((r f64) (dr f64)) -> f64
+    (let ((q (exp-poly-tail r)))
+      (f64+ 1.0 (f64+ r (f64+ q (f64+ dr (f64* r dr)))))))
+
+  ;; Evaluates exp(r + dr) as a double-double pair for |r| <= 0.35.
+  (def- exp-poly-core-dd ((r f64) (dr f64)) -> Dd
+    (let* ((q (exp-poly-tail r))
+           (s1 (quick-two-sum 1.0 r))
+           (rem (f64+ (cdr s1) (f64+ q (f64+ dr (f64* r dr))))))
+      (quick-two-sum (car s1) rem)))
+
+  ;; Evaluates exp(-x) as a double-double pair for x in [0.3, 40.0].
+  (def- dd-exp-neg ((x f64)) -> Dd
+    (let* ((neg-x (num/f64-neg x))
+           (k (round-nearest-int (f64* neg-x 1.4426950408889634)))
+           (fk (f64 k))
+           (r-hi (f64- neg-x (f64* fk 0.6931471803691238)))
+           (r-lo (num/f64-neg (f64* fk 1.9082149292705877e-10)))
+           (rd (two-sum r-hi r-lo))
+           (ed (exp-poly-core-dd (car rd) (cdr rd))))
+      (cons (scale-pow2 (car ed) k) (scale-pow2 (cdr ed) k))))
+
+  ;; Evaluates exp(-x^2) as a double-double pair using exact two-prod for -x^2.
+  (def- dd-exp-neg-sq ((x f64)) -> Dd
+    (let* ((z (two-prod x (num/f64-neg x)))
+           (zh (car z))
+           (zl (cdr z)))
+      (if (f64< zh -745.1332191019412)
+        (cons 0.0 0.0)
+        (let* ((k (round-nearest-int (f64* zh 1.4426950408889634)))
+               (fk (f64 k))
+               (r-hi (f64- zh (f64* fk 0.6931471803691238)))
+               (r-lo (f64- zl (f64* fk 1.9082149292705877e-10)))
+               (rd (two-sum r-hi r-lo))
+               (ed (exp-poly-core-dd (car rd) (cdr rd))))
+          (cons (scale-pow2 (car ed) k) (scale-pow2 (cdr ed) k))))))
+
+  ;; Evaluates exp(r) - 1 as a double-double pair for |r| <= 0.7 with zero cancellation.
+  (def- expm1-small-dd ((r f64)) -> Dd
+    (let* ((p (f64+ 2.8114572543455206e-15 (f64* r 1.5619206968586225e-16)))
+           (p (f64+ 4.779477332387385e-14 (f64* r p)))
+           (p (f64+ 7.647163731819816e-13 (f64* r p)))
+           (p (f64+ 1.1470745597729725e-11 (f64* r p)))
+           (p (f64+ 1.6059043836821613e-10 (f64* r p)))
+           (p (f64+ 2.0876756987868098e-9 (f64* r p)))
+           (p (f64+ 2.505210838544172e-8 (f64* r p)))
+           (p (f64+ 2.7557319223985893e-7 (f64* r p)))
+           (p (f64+ 2.755731922398589e-6 (f64* r p)))
+           (p (f64+ 2.48015873015873e-5 (f64* r p)))
+           (p (f64+ 1.984126984126984e-4 (f64* r p)))
+           (p (f64+ 1.388888888888889e-3 (f64* r p)))
+           (p (f64+ 8.333333333333333e-3 (f64* r p)))
+           (p (f64+ 4.1666666666666664e-2 (f64* r p)))
+           (p (f64+ 0.16666666666666666 (f64* r p)))
+           (r2 (two-prod (f64* 0.5 r) r))
+           (r3 (f64* (f64* (f64* r r) r) p))
+           (tail (dd-add r2 (cons r3 0.0))))
+      (dd-add (cons r 0.0) tail)))
+
+  ;; Computes base-2 exponential 2^x to <= 1 ULP in f64 across the full IEEE-754 range.
+  (def exp2 ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((num/f64-ge x 1024.0) (num/f64-inf))
+      ((num/f64-le x -1075.0) 0.0)
+      ((f64= x 0.0) 1.0)
+      (t
+       (let* ((k (round-nearest-int x))
+              (f (f64- x (f64 k)))
+              (rd (dd-mul-d (cons 0.6931471805599453 2.3190468138462996e-17) f)))
+         (scale-pow2 (exp-poly-core (car rd) (cdr rd)) k)))))
+
+  ;; Computes natural exponential e^x to <= 1 ULP in f64 across the full IEEE-754 range.
+  (def exp ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64> x 709.782712893384) (num/f64-inf))
+      ((f64< x -745.1332191019412) 0.0)
+      ((f64= x 0.0) 1.0)
+      (t
+       (let* ((k (round-nearest-int (f64* x 1.4426950408889634)))
+              (fk (f64 k))
+              (r-hi (f64- x (f64* fk 0.6931471803691238)))
+              (r-lo (num/f64-neg (f64* fk 1.9082149292705877e-10)))
+              (rd (two-sum r-hi r-lo)))
+         (scale-pow2 (exp-poly-core (car rd) (cdr rd)) k)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; High-precision double-double logarithm kernels (log, log2, pow)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decomposes positive finite x into (m . e) with x = m * 2^e and m in [sqrt(0.5), sqrt(2)].
+  (def- decompose-pos ((x f64)) -> Decomp
+    (let* ((is-sub (f64< x 2.2250738585072014e-308))
+           (xn (if is-sub (f64* x 18014398509481984.0) x))
+           (e-adj (if is-sub -54 0))
+           (bits (bc/f64-to-bits xn))
+           (lo (car bits))
+           (hi (cdr bits))
+           (exp-bits (fxand (fxshr hi 20) 2047))
+           (e0 (fx+ (fx- exp-bits 1023) e-adj))
+           (m0 (bc/bits-to-f64 (cons lo (fxor (fxand hi 1048575) 1072693248)))))
+      (if (f64> m0 1.4142135623730951)
+        (cons (f64* 0.5 m0) (fx+ e0 1))
+        (cons m0 e0))))
+
+  ;; Computes ln(m) to ~80 bits as a double-double for m in [sqrt(0.5), sqrt(2)].
+  (def- dd-ln-mantissa ((m f64)) -> Dd
+    (let ((u (f64- m 1.0)))
+      (if (f64= u 0.0)
+        (cons 0.0 0.0)
+        (let* ((v (two-sum m 1.0))
+               (vh (car v))
+               (vl (cdr v))
+               (th (f64/ u vh))
+               (p (two-prod th vh))
+               (rem (f64- (f64- (f64- u (car p)) (cdr p)) (f64* th vl)))
+               (t-dd (quick-two-sum th (f64/ rem vh)))
+               (s-dd (dd-mul t-dd t-dd))
+               (sh (car s-dd))
+               (tail (f64+ 0.04 (f64* sh 0.037037037037037035)))
+               (tail (f64+ 0.043478260869565216 (f64* sh tail)))
+               (tail (f64+ 0.047619047619047616 (f64* sh tail)))
+               (tail (f64+ 0.05263157894736842 (f64* sh tail)))
+               (tail (f64+ 0.058823529411764705 (f64* sh tail)))
+               (tail (f64+ 0.06666666666666667 (f64* sh tail)))
+               (tail (f64+ 0.07692307692307693 (f64* sh tail)))
+               (tail (f64+ 0.09090909090909091 (f64* sh tail)))
+               (acc (dd-add (cons 0.1111111111111111 6.1679056923619804e-18)
+                            (dd-mul-d s-dd tail)))
+               (acc (dd-add (cons 0.14285714285714285 7.93016446160826e-18)
+                            (dd-mul s-dd acc)))
+               (acc (dd-add (cons 0.2 -1.1102230246251566e-17)
+                            (dd-mul s-dd acc)))
+               (acc (dd-add (cons 0.3333333333333333 1.850371707708594e-17)
+                            (dd-mul s-dd acc)))
+               (acc (dd-add (cons 1.0 0.0) (dd-mul s-dd acc)))
+               (res (dd-mul t-dd acc)))
+          (cons (f64* 2.0 (car res)) (f64* 2.0 (cdr res)))))))
+
+  ;; Computes ln(x) as a double-double pair for positive finite x.
+  (def- dd-log ((x f64)) -> Dd
+    (let* ((dec (decompose-pos x))
+           (m (car dec))
+           (e (cdr dec))
+           (lnm (dd-ln-mantissa m)))
+      (if (fx= e 0)
+        lnm
+        (dd-add (dd-mul-d (cons 0.6931471805599453 2.3190468138462996e-17) (f64 e))
+                lnm))))
+
+  ;; Computes log2(x) as a double-double pair for positive finite x.
+  (def- dd-log2 ((x f64)) -> Dd
+    (let* ((dec (decompose-pos x))
+           (m (car dec))
+           (e (cdr dec))
+           (lnm (dd-ln-mantissa m))
+           (frac (dd-mul lnm (cons 1.4426950408889634 2.0355273740931033e-17))))
+      (if (fx= e 0)
+        frac
+        (dd-add (cons (f64 e) 0.0) frac))))
+
+  ;; Computes natural logarithm ln(x) to <= 1 ULP in f64 across the full IEEE-754 range.
+  (def log ((x f64)) -> f64
+    (cond
+      ((or (num/f64-nan-p x) (f64< x 0.0)) (num/f64-nan))
+      ((f64= x 0.0) (num/f64-ninf))
+      ((num/f64-inf-p x) (num/f64-inf))
+      ((f64= x 1.0) 0.0)
+      (t (car (dd-log x)))))
+
+  ;; Computes base-2 logarithm log2(x) to <= 1 ULP in f64 across the full IEEE-754 range.
+  (def log2 ((x f64)) -> f64
+    (cond
+      ((or (num/f64-nan-p x) (f64< x 0.0)) (num/f64-nan))
+      ((f64= x 0.0) (num/f64-ninf))
+      ((num/f64-inf-p x) (num/f64-inf))
+      ((f64= x 1.0) 0.0)
+      (t (car (dd-log2 x)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Trigonometric functions (sin, cos) with 4-part Cody-Waite reduction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reduces finite x modulo pi/2 via 4-part Cody-Waite split (exact for |k| < 2^27).
+  (def- reduce-pio2 ((x f64)) -> TrigRed
+    (let* ((k (round-nearest-int (f64* x 0.6366197723675814)))
+           (fk (f64 k))
+           (t1 (f64- x (f64* fk 1.5707963109016418)))
+           (s12 (two-sum t1 (num/f64-neg (f64* fk 1.5893254712295857e-8))))
+           (rd (dd-add s12
+                       (cons (num/f64-neg (f64* fk 6.123233932053594e-17))
+                             (num/f64-neg (f64* fk 6.36831716351095e-25))))))
+      (cons k rd)))
+
+  ;; Evaluates sin(r + dr) on |r| <= pi/4 using degree-19 Taylor polynomial and dr correction.
+  (def- sin-kern ((r f64) (dr f64)) -> f64
+    (let* ((r2 (f64* r r))
+           (p (f64- 2.8114572543455206e-15 (f64* r2 8.22063524662433e-18)))
+           (p (f64+ -7.647163731819816e-13 (f64* r2 p)))
+           (p (f64+ 1.6059043836821613e-10 (f64* r2 p)))
+           (p (f64+ -2.505210838544172e-8 (f64* r2 p)))
+           (p (f64+ 2.755731922398589e-6 (f64* r2 p)))
+           (p (f64+ -1.984126984126984e-4 (f64* r2 p)))
+           (p (f64+ 8.333333333333333e-3 (f64* r2 p)))
+           (p (f64+ -0.16666666666666666 (f64* r2 p))))
+      (f64+ r (f64+ (f64* r (f64* r2 p)) (f64* dr (f64- 1.0 (f64* 0.5 r2)))))))
+
+  ;; Evaluates cos(r + dr) on |r| <= pi/4 using degree-18 Taylor polynomial and dr correction.
+  (def- cos-kern ((r f64) (dr f64)) -> f64
+    (let* ((r2 (f64* r r))
+           (p (f64- 4.779477332387385e-14 (f64* r2 1.5619206968586225e-16)))
+           (p (f64+ -1.1470745597729725e-11 (f64* r2 p)))
+           (p (f64+ 2.0876756987868098e-9 (f64* r2 p)))
+           (p (f64+ -2.7557319223985893e-7 (f64* r2 p)))
+           (p (f64+ 2.48015873015873e-5 (f64* r2 p)))
+           (p (f64+ -1.388888888888889e-3 (f64* r2 p)))
+           (p (f64+ 4.1666666666666664e-2 (f64* r2 p)))
+           (se (quick-two-sum 1.0 (f64* -0.5 r2))))
+      (f64+ (car se) (f64- (f64+ (cdr se) (f64* (f64* r2 r2) p)) (f64* dr r)))))
+
+  ;; Reduces huge finite arguments |x| > 1e8 modulo 2*pi to avoid fixnum overflow in reduction.
+  (def- pre-reduce-huge ((x f64)) -> f64
+    (let ((ax (num/f64-abs x)))
+      (cond
+        ((num/f64-ge ax 4503599627370496.0) 0.0)
+        ((f64> ax 1.0e8)
+         (let ((n (num/f64-trunc (f64* x 0.15915494309189535))))
+           (f64- x (f64* n 6.283185307179586))))
+        (t x))))
+
+  ;; Computes sine of x to <= 1 ULP in f64 for |x| <= 2^20, preserving signed zero.
+  (def sin ((x f64)) -> f64
+    (cond
+      ((or (num/f64-nan-p x) (num/f64-inf-p x)) (num/f64-nan))
+      ((f64= x 0.0) x)
+      ((f64< (num/f64-abs x) 7.450580596923828e-9) x)
+      (t
+       (let* ((xr (pre-reduce-huge x))
+              (red (reduce-pio2 xr))
+              (q (fxand (car red) 3))
+              (r (car (cdr red)))
+              (dr (cdr (cdr red))))
+         (cond
+           ((fx= q 0) (sin-kern r dr))
+           ((fx= q 1) (cos-kern r dr))
+           ((fx= q 2) (num/f64-neg (sin-kern r dr)))
+           (t (num/f64-neg (cos-kern r dr))))))))
+
+  ;; Computes cosine of x to <= 1 ULP in f64 for |x| <= 2^20.
+  (def cos ((x f64)) -> f64
+    (cond
+      ((or (num/f64-nan-p x) (num/f64-inf-p x)) (num/f64-nan))
+      ((f64< (num/f64-abs x) 7.450580596923828e-9) 1.0)
+      (t
+       (let* ((xr (pre-reduce-huge x))
+              (red (reduce-pio2 xr))
+              (q (fxand (car red) 3))
+              (r (car (cdr red)))
+              (dr (cdr (cdr red))))
+         (cond
+           ((fx= q 0) (cos-kern r dr))
+           ((fx= q 1) (num/f64-neg (sin-kern r dr)))
+           ((fx= q 2) (num/f64-neg (cos-kern r dr)))
+           (t (sin-kern r dr)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hyperbolic tangent and reciprocal square root
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes hyperbolic tangent tanh(x) to <= 1 ULP in f64 with exact signed-zero handling.
+  (def tanh ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64= x 0.0) x)
+      (t
+       (let ((ax (num/f64-abs x)))
+         (cond
+           ((num/f64-ge ax 20.0) (num/f64-copysign 1.0 x))
+           ((f64< ax 7.450580596923828e-9) x)
+           ((num/f64-le ax 0.35)
+            (let* ((td (expm1-small-dd (f64* 2.0 ax)))
+                   (res (car (dd-div td (dd-add td (cons 2.0 0.0))))))
+              (num/f64-copysign res x)))
+           (t
+            (let* ((em (dd-exp-neg (f64* 2.0 ax)))
+                   (num-dd (dd-add (cons 1.0 0.0)
+                                   (cons (num/f64-neg (car em))
+                                         (num/f64-neg (cdr em)))))
+                   (den-dd (dd-add (cons 1.0 0.0) em))
+                   (res (car (dd-div num-dd den-dd))))
+              (num/f64-copysign res x))))))))
+
+  ;; Computes reciprocal square root 1/sqrt(x) to <= 1 ULP in f64 with IEEE-754 special cases.
+  (def rsqrt ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64= x 0.0)
+       (if (num/f64-neg-zero-p x) (num/f64-ninf) (num/f64-inf)))
+      ((f64< x 0.0) (num/f64-nan))
+      ((num/f64-inf-p x) 0.0)
+      (t (f64/ 1.0 (f64sqrt x)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Power function pow(x, y) via double-double log2 * y -> exp2
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns true if finite f64 y represents an exact mathematical integer.
+  (def- f64-int-p ((y f64)) -> bool
+    (if (num/f64-ge (num/f64-abs y) 9007199254740992.0)
+      t
+      (f64= (num/f64-trunc y) y)))
+
+  ;; Returns true if finite f64 y represents an exact odd integer.
+  (def- f64-odd-int-p ((y f64)) -> bool
+    (if (or (not (f64-int-p y))
+            (num/f64-ge (num/f64-abs y) 9007199254740992.0))
+      nil
+      (num/f64-ne (f64* (num/f64-trunc (f64* y 0.5)) 2.0) y)))
+
+  ;; Computes x^y for positive finite x (x != 1) and finite nonzero y to <= 1 ULP in f64.
+  (def- pow-pos ((x f64) (y f64)) -> f64
+    (if (f64> (num/f64-abs y) 7.378697629483821e19)
+      (if (or (and (f64> x 1.0) (f64> y 0.0))
+              (and (f64< x 1.0) (f64< y 0.0)))
+        (num/f64-inf)
+        0.0)
+      (let* ((l2 (dd-log2 x))
+             (p (dd-mul-d l2 y))
+             (phi (car p)))
+        (cond
+          ((f64> phi 1025.0) (num/f64-inf))
+          ((f64< phi -1076.0) 0.0)
+          (t
+           (let* ((k (round-nearest-int phi))
+                  (f-dd (dd-add p (cons (num/f64-neg (f64 k)) 0.0)))
+                  (rd (dd-mul f-dd (cons 0.6931471805599453 2.3190468138462996e-17))))
+             (scale-pow2 (exp-poly-core (car rd) (cdr rd)) k)))))))
+
+  ;; Computes x^y to <= 2 ULP in f64 following full IEEE-754 special-case semantics.
+  (def pow ((x f64) (y f64)) -> f64
+    (cond
+      ((f64= y 0.0) 1.0)
+      ((f64= x 1.0) 1.0)
+      ((or (num/f64-nan-p x) (num/f64-nan-p y)) (num/f64-nan))
+      ((f64= x 0.0)
+       (let ((neg-odd (and (num/f64-neg-zero-p x) (f64-odd-int-p y))))
+         (cond
+           ((f64< y 0.0) (if neg-odd (num/f64-ninf) (num/f64-inf)))
+           (neg-odd (num/f64-neg-zero))
+           (t 0.0))))
+      ((f64= x -1.0)
+       (cond
+         ((num/f64-inf-p y) 1.0)
+         ((not (f64-int-p y)) (num/f64-nan))
+         ((f64-odd-int-p y) -1.0)
+         (t 1.0)))
+      ((num/f64-inf-p y)
+       (let ((ax (num/f64-abs x)))
+         (cond
+           ((f64> y 0.0) (if (f64> ax 1.0) (num/f64-inf) 0.0))
+           ((f64< ax 1.0) (num/f64-inf))
+           (t 0.0))))
+      ((num/f64-inf-p x)
+       (if (f64> x 0.0)
+         (if (f64> y 0.0) (num/f64-inf) 0.0)
+         (let ((odd-y (f64-odd-int-p y)))
+           (cond
+             ((f64> y 0.0) (if odd-y (num/f64-ninf) (num/f64-inf)))
+             (odd-y (num/f64-neg-zero))
+             (t 0.0)))))
+      ((f64< x 0.0)
+       (if (not (f64-int-p y))
+         (num/f64-nan)
+         (let ((sign (if (f64-odd-int-p y) -1.0 1.0)))
+           (f64* sign (pow-pos (num/f64-abs x) y)))))
+      (t (pow-pos x y))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Error function erf(x) and complementary error function erfc-cf(x)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates tail of reverse-Horner Kummer series in f64 from n down to 10.
+  (def- erf-kummer-f64-loop ((n i64) (zh f64) (s f64)) -> f64
+    (if (fx< n 10)
+      s
+      (let ((ns (f64+ 1.0 (f64/ (f64* s zh) (f64 (fx+ (fx* 2 n) 1))))))
+        (erf-kummer-f64-loop (fx- n 1) zh ns))))
+
+  ;; Evaluates head of reverse-Horner Kummer series in double-double from n down to 1.
+  (def- erf-kummer-dd-loop ((n i64) (z Dd) (s Dd)) -> Dd
+    (if (fx< n 1)
+      s
+      (let* ((denom (cons (f64 (fx+ (fx* 2 n) 1)) 0.0))
+             (ns (dd-add (cons 1.0 0.0) (dd-div (dd-mul s z) denom))))
+        (erf-kummer-dd-loop (fx- n 1) z ns))))
+
+  ;; Computes erf(x) for x in (0, 2.0) via all-positive Kummer series to <= 1 ULP.
+  (def- erf-kummer-pos ((x f64)) -> f64
+    (let* ((z (two-prod (f64* 2.0 x) x))
+           (s-tail (erf-kummer-f64-loop 42 (car z) 1.0))
+           (s-dd (erf-kummer-dd-loop 9 z (cons s-tail 0.0)))
+           (e-dd (dd-exp-neg-sq x))
+           (tosp (cons 1.1283791670955126 1.533545961316588e-17))
+           (p1 (dd-mul tosp e-dd))
+           (p2 (dd-mul-d p1 x)))
+      (car (dd-mul p2 s-dd))))
+
+  ;; Evaluates bottom-up Laplace continued fraction for erfc(x) from step j down to 1.
+  (def- erfc-cf-loop ((j i64) (x f64) (cf f64)) -> f64
+    (if (fx< j 1)
+      cf
+      (let ((ncf (f64/ (f64* 0.5 (f64 j)) (f64+ x cf))))
+        (erfc-cf-loop (fx- j 1) x ncf))))
+
+  ;; Computes erfc(x) for x >= 2.0 via Laplace continued fraction to <= 2 ULP.
+  (def- erfc-pos ((x f64) (steps i64)) -> f64
+    (let* ((cf (erfc-cf-loop steps x 0.0))
+           (e-dd (dd-exp-neg-sq x))
+           (osp (cons 0.5641895835477563 7.66772980658294e-18))
+           (num-dd (dd-mul osp e-dd))
+           (den-dd (two-sum x cf)))
+      (car (dd-div num-dd den-dd))))
+
+  ;; Computes Gauss error function erf(x) to <= 1 ULP in f64 across the full range.
+  (def erf ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64= x 0.0) x)
+      (t
+       (let ((ax (num/f64-abs x)))
+         (cond
+           ((num/f64-ge ax 6.0) (num/f64-copysign 1.0 x))
+           ((f64< ax 2.0) (num/f64-copysign (erf-kummer-pos ax) x))
+           (t (num/f64-copysign (f64- 1.0 (erfc-pos ax 50)) x)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Neural network activation functions (sigmoid, silu, gelu-exact, gelu-tanh)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes logistic sigmoid 1 / (1 + exp(-x)) with overflow-free branches.
+  (def sigmoid ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((num/f64-ge x 40.0) 1.0)
+      ((num/f64-le x -746.0) 0.0)
+      ((num/f64-ge x 0.0) (f64/ 1.0 (f64+ 1.0 (exp (num/f64-neg x)))))
+      (t
+       (let ((e (exp x)))
+         (f64/ e (f64+ 1.0 e))))))
+
+  ;; Computes SiLU (Swish-1) activation x * sigmoid(x), handling +/-inf without NaN.
+  (def silu ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64= x 0.0) x)
+      ((num/f64-inf-p x) (if (f64> x 0.0) (num/f64-inf) 0.0))
+      (t (f64* x (sigmoid x)))))
+
+  ;; Computes exact GELU activation 0.5 * x * (1 + erf(x / sqrt(2))), avoiding negative-tail cancellation.
+  (def gelu-exact ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64= x 0.0) x)
+      ((num/f64-inf-p x) (if (f64> x 0.0) (num/f64-inf) 0.0))
+      ((f64< x -2.8284271247461903)
+       (f64* (f64* 0.5 x) (erfc-pos (f64* (num/f64-neg x) 0.7071067811865476) 65)))
+      (t
+       (f64* (f64* 0.5 x) (f64+ 1.0 (erf (f64* x 0.7071067811865476)))))))
+
+  ;; Computes Hendrycks-Gimpel tanh GELU approximation without negative-tail cancellation.
+  (def gelu-tanh ((x f64)) -> f64
+    (cond
+      ((num/f64-nan-p x) x)
+      ((f64= x 0.0) x)
+      ((num/f64-inf-p x) (if (f64> x 0.0) (num/f64-inf) 0.0))
+      (t
+       (let* ((x3 (f64* (f64* x x) x))
+              (inner (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 x3)))))
+         (if (f64< inner -1.0)
+           (f64* x (sigmoid (f64* 2.0 inner)))
+           (f64* (f64* 0.5 x) (f64+ 1.0 (tanh inner)))))))))
