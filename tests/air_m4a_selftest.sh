@@ -67,7 +67,7 @@ eval_out=$("$EVAL" --self-test 2>&1) || {
   exit 1
 }
 case "$eval_out" in
-  *"64/64 passed"*) ;;
+  *"70/70 passed"*) ;;
   *)
     echo "FAIL: $EVAL --self-test unexpected output: $eval_out"
     exit 1
