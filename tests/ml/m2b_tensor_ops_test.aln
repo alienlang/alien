@@ -1,0 +1,398 @@
+;;; tests/ml/m2b_tensor_ops_test.aln -- M2b hard-gate test suite for exp.ml.{shape,tensor,ops,exec_rt}
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m2b_tensor_ops_test.aln --run main
+
+(import exp.sjson :as sjson)
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.num :as num)
+(import exp.ml.shape :as shx)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as xrt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and comparison helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts that expected equals actual structurally, raising a formatted error otherwise.
+(def assert-eq (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts that result pair res is (ok . val) and returns val.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts that result pair res is (err . msg).
+(def assert-err (name res)
+  (if (or (and (pairp res) (eq (car res) 'err))
+          (and (vecp res) (fx>= (len res) 1) (eq (at res 0) 'err)))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Converts an Alien number (f64 or i64) to f64.
+(def to-f64 (v)
+  (if (f64p v) v (f64 v)))
+
+;; Converts a JSON array (vector or list) of numbers into a list of f64.
+(def json-f64-list-loop (v i n acc)
+  (if (fx< i 0)
+    acc
+    (json-f64-list-loop v (fx- i 1) n (cons (to-f64 (at v i)) acc))))
+
+;; Converts a JSON vector or list of numbers into a flat list of f64.
+(def json-f64-list (x)
+  (if (vecp x)
+    (json-f64-list-loop x (fx- (len x) 1) (len x) nil)
+    (map to-f64 x)))
+
+;; Converts a JSON vector of integers into a list of i64.
+(def json-i64-list-loop (v i acc)
+  (if (fx< i 0)
+    acc
+    (json-i64-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Converts a JSON vector or list of integers into a flat list of i64.
+(def json-i64-list (x)
+  (if (vecp x)
+    (json-i64-list-loop x (fx- (len x) 1) nil)
+    x))
+
+;; Returns the absolute difference |a - b| for f64 values.
+(def f64-abs-diff (a b)
+  (let ((d (f64- a b)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Checks elementwise allclose between two flat numeric lists within absolute tolerance tol.
+(def allclose-loop (name xs ys tol idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch at index " (str idx))))
+    (t
+     (let* ((a (to-f64 (car xs)))
+            (b (to-f64 (car ys)))
+            (d (f64-abs-diff a b)))
+       (if (num/f64-le d tol)
+         (allclose-loop name (cdr xs) (cdr ys) tol (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": expected " (str b) " got " (str a)
+                     " diff=" (str d) " tol=" (str tol))))))))
+
+;; Asserts that actual numeric list matches expected within tol.
+(def assert-allclose (name actual expected tol)
+  (allclose-loop name actual expected tol 0))
+
+;; Evaluates a lazy Tensor on BOTH cpu-pure and cpu-rt, checking both against expected within tol.
+(def check-both! (sess name expr expected tol) (!io !fs !fs-ro !net !try)
+  (let* ((pure-t (ten/ml-eval-pure expr))
+         (pure-xs (ten/tensor-to-list pure-t))
+         (_p (assert-allclose (cat name " [pure]") pure-xs expected tol))
+         (rt-outs (assert-ok (cat name " [rt run]") (xrt/ml-run! sess (list expr) nil)))
+         (rt-t (car rt-outs))
+         (rt-xs (assert-ok (cat name " [rt dl]") (xrt/ml-to-host-list! sess rt-t)))
+         (_fr (assert-ok (cat name " [rt free]") (rt/rt-free sess (ten/tensor-rt-handle rt-t))))
+         (_r (assert-allclose (cat name " [rt]") rt-xs expected tol)))
+    t))
+
+;; Reads active_handles count from rt-info.
+(def get-active-handles (sess) (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (s (get-or info "active_handles" "-1")))
+    (strx/parse-int-strict s)))
+
+;; ---------------------------------------------------------------------------
+;; Test sections
+;; ---------------------------------------------------------------------------
+
+;; Tests broadcast binary ops: add, mul, sub, div, max.
+(def test-bcast-binary! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((ba (get-or g "bcast_add" nil))
+         (bm (get-or g "bcast_mul" nil))
+         (bs (get-or g "bcast_sub" nil))
+         (bd (get-or g "bcast_div" nil))
+         (bx (get-or g "bcast_max" nil))
+         (a (ten/tensor-from-f32-list (list 2 3 4) (json-f64-list (get-or ba "a" nil))))
+         (b (ten/tensor-from-f32-list (list 3 1) (json-f64-list (get-or ba "b" nil))))
+         (c (ten/tensor-from-f32-list (list 4) (json-f64-list (get-or bm "c" nil))))
+         (tol 1.0e-5))
+    (check-both! sess "bcast_add" (ops/t-add a b) (json-f64-list (get-or ba "out" nil)) tol)
+    (check-both! sess "bcast_mul" (ops/t-mul a c) (json-f64-list (get-or bm "out" nil)) tol)
+    (check-both! sess "bcast_sub" (ops/t-sub a b) (json-f64-list (get-or bs "out" nil)) tol)
+    (check-both! sess "bcast_div" (ops/t-div a b) (json-f64-list (get-or bd "out" nil)) tol)
+    (check-both! sess "bcast_max" (ops/t-max a b) (json-f64-list (get-or bx "out" nil)) tol)
+    (print "  [PASS] bcast binary (add/mul/sub/div/max)")))
+
+;; Tests all 13 unary ops against golden fixtures.
+(def test-unary! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((u (get-or g "unary" nil))
+         (x (ten/tensor-from-f32-list (list 15) (json-f64-list (get-or u "x" nil))))
+         (xp (ten/tensor-from-f32-list (list 15) (json-f64-list (get-or u "xp" nil))))
+         (tol 1.0e-5))
+    (check-both! sess "unary_neg" (ops/t-neg x) (json-f64-list (get-or u "neg" nil)) tol)
+    (check-both! sess "unary_abs" (ops/t-abs x) (json-f64-list (get-or u "abs" nil)) tol)
+    (check-both! sess "unary_exp" (ops/t-exp x) (json-f64-list (get-or u "exp" nil)) tol)
+    (check-both! sess "unary_log" (ops/t-log xp) (json-f64-list (get-or u "log" nil)) tol)
+    (check-both! sess "unary_sqrt" (ops/t-sqrt xp) (json-f64-list (get-or u "sqrt" nil)) tol)
+    (check-both! sess "unary_rsqrt" (ops/t-rsqrt xp) (json-f64-list (get-or u "rsqrt" nil)) tol)
+    (check-both! sess "unary_tanh" (ops/t-tanh x) (json-f64-list (get-or u "tanh" nil)) tol)
+    (check-both! sess "unary_sigmoid" (ops/t-sigmoid x) (json-f64-list (get-or u "sigmoid" nil)) tol)
+    (check-both! sess "unary_relu" (ops/t-relu x) (json-f64-list (get-or u "relu" nil)) tol)
+    (check-both! sess "unary_silu" (ops/t-silu x) (json-f64-list (get-or u "silu" nil)) tol)
+    (check-both! sess "unary_gelu" (ops/t-gelu x) (json-f64-list (get-or u "gelu" nil)) tol)
+    (check-both! sess "unary_sin" (ops/t-sin x) (json-f64-list (get-or u "sin" nil)) tol)
+    (check-both! sess "unary_cos" (ops/t-cos x) (json-f64-list (get-or u "cos" nil)) tol)
+    (print "  [PASS] all 13 unary ops")))
+
+;; Tests zero-copy views: transpose, permute, slice, and transpose+add.
+(def test-views! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((v (get-or g "views" nil))
+         (x (ten/tensor-from-f32-list (list 2 3 4) (json-f64-list (get-or v "x" nil))))
+         (rhs (ten/tensor-from-f32-list (list 2 4 3) (json-f64-list (get-or v "add_rhs" nil))))
+         (tol 1.0e-5))
+    (check-both! sess "view_transpose_1_2" (ten/t-transpose x 1 2) (json-f64-list (get-or v "transpose_1_2" nil)) tol)
+    (check-both! sess "view_permute_2_0_1" (ten/t-permute x (list 2 0 1)) (json-f64-list (get-or v "permute_2_0_1" nil)) tol)
+    (check-both! sess "view_slice_d2_1_3" (ten/t-slice x 2 1 3) (json-f64-list (get-or v "slice_d2_1_3" nil)) tol)
+    (check-both! sess "view_transpose_then_add"
+                 (ops/t-add (ten/t-transpose x 1 2) rhs)
+                 (json-f64-list (get-or v "transpose_then_add" nil)) tol)
+    (print "  [PASS] views (transpose/permute/slice/transpose+add)")))
+
+;; Tests matmul_2d, bmm_3d, bmm_bcast, and matmul_f64.
+(def test-matmul! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((m2 (get-or g "matmul_2d" nil))
+         (a2 (ten/tensor-from-f32-list (list 4 5) (json-f64-list (get-or m2 "a" nil))))
+         (b2 (ten/tensor-from-f32-list (list 5 3) (json-f64-list (get-or m2 "b" nil))))
+         (b3 (get-or g "bmm_3d" nil))
+         (a3 (ten/tensor-from-f32-list (list 2 3 4) (json-f64-list (get-or b3 "a" nil))))
+         (bb3 (ten/tensor-from-f32-list (list 2 4 5) (json-f64-list (get-or b3 "b" nil))))
+         (bbc (get-or g "bmm_bcast" nil))
+         (abc (ten/tensor-from-f32-list (list 2 3 4) (json-f64-list (get-or bbc "a" nil))))
+         (bbbc (ten/tensor-from-f32-list (list 1 4 5) (json-f64-list (get-or bbc "b" nil))))
+         (m64 (get-or g "matmul_f64" nil))
+         (a64 (ten/tensor-from-f64-list (list 4 5) (json-f64-list (get-or m64 "a" nil))))
+         (b64 (ten/tensor-from-f64-list (list 5 3) (json-f64-list (get-or m64 "b" nil)))))
+    (check-both! sess "matmul_2d" (ops/t-matmul a2 b2) (json-f64-list (get-or m2 "out" nil)) 1.0e-5)
+    (check-both! sess "bmm_3d" (ops/t-bmm a3 bb3) (json-f64-list (get-or b3 "out" nil)) 1.0e-5)
+    (check-both! sess "bmm_bcast" (ops/t-matmul abc bbbc) (json-f64-list (get-or bbc "out" nil)) 1.0e-5)
+    (check-both! sess "matmul_f64" (ops/t-matmul a64 b64) (json-f64-list (get-or m64 "out" nil)) 1.0e-12)
+    (print "  [PASS] matmul (2d/bmm_3d/bmm_bcast/f64)")))
+
+;; Tests sum, mean, and reduce-max (full, axis, and keepdim).
+(def test-reduce! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((r (get-or g "reduce" nil))
+         (x (ten/tensor-from-f32-list (list 2 3 4) (json-f64-list (get-or r "x" nil))))
+         (tol 1.0e-5))
+    (check-both! sess "reduce_sum_all" (ops/t-sum x nil nil) (json-f64-list (get-or r "sum_all" nil)) tol)
+    (check-both! sess "reduce_mean_all" (ops/t-mean x nil nil) (json-f64-list (get-or r "mean_all" nil)) tol)
+    (check-both! sess "reduce_sum_ax1" (ops/t-sum x 1 nil) (json-f64-list (get-or r "sum_ax1" nil)) tol)
+    (check-both! sess "reduce_mean_ax2_kd" (ops/t-mean x 2 t) (json-f64-list (get-or r "mean_ax2_kd" nil)) tol)
+    (check-both! sess "reduce_max_ax0" (ops/t-reduce-max x 0 nil) (json-f64-list (get-or r "max_ax0" nil)) tol)
+    (check-both! sess "reduce_max_ax2_kd" (ops/t-reduce-max x 2 t) (json-f64-list (get-or r "max_ax2_kd" nil)) tol)
+    (print "  [PASS] reductions (sum/mean/max full/axis/keepdim)")))
+
+;; Tests softmax, log_softmax, rmsnorm, and layernorm.
+(def test-norms-softmax! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((ns (get-or g "norms_softmax" nil))
+         (x (ten/tensor-from-f32-list (list 3 6) (json-f64-list (get-or ns "x" nil))))
+         (w (ten/tensor-from-f32-list (list 6) (json-f64-list (get-or ns "w" nil))))
+         (b (ten/tensor-from-f32-list (list 6) (json-f64-list (get-or ns "b" nil))))
+         (eps (to-f64 (get-or ns "eps" 1.0e-5)))
+         (tol 1.0e-5))
+    (check-both! sess "softmax" (ops/t-softmax x -1) (json-f64-list (get-or ns "softmax" nil)) tol)
+    (check-both! sess "log_softmax" (ops/t-log-softmax x -1) (json-f64-list (get-or ns "log_softmax" nil)) tol)
+    (check-both! sess "rmsnorm" (ops/t-rmsnorm x w eps) (json-f64-list (get-or ns "rmsnorm" nil)) tol)
+    (check-both! sess "layernorm" (ops/t-layernorm x w b eps) (json-f64-list (get-or ns "layernorm" nil)) tol)
+    (print "  [PASS] norms & softmax (softmax/log_softmax/rmsnorm/layernorm)")))
+
+;; Tests embedding and cross_entropy with ignore_index = -100.
+(def test-emb-ce! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((ec (get-or g "emb_ce" nil))
+         (emb-w (ten/tensor-from-f32-list (list 8 4) (json-f64-list (get-or ec "emb_w" nil))))
+         (emb-ids (ten/tensor-from-i32-list (list 5) (json-i64-list (get-or ec "emb_ids" nil))))
+         (ce-logits (ten/tensor-from-f32-list (list 5 8) (json-f64-list (get-or ec "ce_logits" nil))))
+         (ce-targets (ten/tensor-from-i32-list (list 5) (json-i64-list (get-or ec "ce_targets" nil))))
+         (tol 1.0e-5))
+    (check-both! sess "embedding" (ops/t-embedding emb-w emb-ids) (json-f64-list (get-or ec "emb_out" nil)) tol)
+    (check-both! sess "cross_entropy" (ops/t-cross-entropy ce-logits ce-targets -100) (json-f64-list (get-or ec "ce_loss" nil)) tol)
+    (print "  [PASS] embedding & cross_entropy (ignore_index=-100)")))
+
+;; Tests NeoX RoPE and causal scaled dot-product attention.
+(def test-rope-sdpa! (sess g) (!io !fs !fs-ro !net !try)
+  (let* ((rp (get-or g "rope" nil))
+         (rx (ten/tensor-from-f32-list (list 1 2 4 6) (json-f64-list (get-or rp "x" nil))))
+         (sd (get-or g "causal_sdpa" nil))
+         (q (ten/tensor-from-f32-list (list 2 2 4 4) (json-f64-list (get-or sd "q" nil))))
+         (k (ten/tensor-from-f32-list (list 2 2 4 4) (json-f64-list (get-or sd "k" nil))))
+         (v (ten/tensor-from-f32-list (list 2 2 4 4) (json-f64-list (get-or sd "v" nil))))
+         (tol 1.0e-5))
+    (check-both! sess "rope" (ops/t-rope rx 10000.0) (json-f64-list (get-or rp "out" nil)) tol)
+    (check-both! sess "causal_sdpa" (ops/t-causal-sdpa q k v) (json-f64-list (get-or sd "out" nil)) tol)
+    (print "  [PASS] rope & causal_sdpa")))
+
+;; Tests scatter-add, where, and concat on both cpu-pure and cpu-rt.
+(def test-structural! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((idx (ten/tensor-from-i32-list (list 3) (list 1 0 1)))
+         (src (ten/tensor-from-f32-list (list 3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (sa-exp (list 3.0 4.0 6.0 8.0 0.0 0.0))
+         (cond-t (ten/tensor-from-bool-list (list 2 2) (list t nil nil t)))
+         (wa (ten/tensor-from-f32-list (list 2 2) (list 10.0 20.0 30.0 40.0)))
+         (wb (ten/tensor-from-f32-list (list 2 2) (list -1.0 -2.0 -3.0 -4.0)))
+         (wh-exp (list 10.0 -2.0 -3.0 40.0))
+         (ca (ten/tensor-from-f32-list (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (cb (ten/tensor-from-f32-list (list 2 3) (list 5.0 6.0 7.0 8.0 9.0 10.0)))
+         (cat-exp (list 1.0 2.0 5.0 6.0 7.0 3.0 4.0 8.0 9.0 10.0))
+         (tol 1.0e-5))
+    (check-both! sess "scatter_add" (ops/t-scatter-add 3 idx src) sa-exp tol)
+    (check-both! sess "where" (ops/t-where cond-t wa wb) wh-exp tol)
+    (check-both! sess "concat_ax1" (ops/t-concat (list ca cb) 1) cat-exp tol)
+    (print "  [PASS] structural (scatter-add/where/concat)")))
+
+;; Audit regression tests covering findings #1-#11 and additional op coverage.
+(def test-audit-regressions! (sess) (!io !fs !fs-ro !net !try)
+  ;; 1. Chained view after non-contiguous reshape: transpose -> unsqueeze -> slice
+  (let* ((x (ops/t-add (ten/tensor-from-f32-list (list 2 3) (list 0.0 1.0 2.0 3.0 4.0 5.0))
+                       (ten/tensor-zeros (list 2 3) 'f32)))
+         (s (ten/t-slice (ten/t-unsqueeze (ten/t-transpose x 0 1) 0) 1 1 3)))
+    (check-both! sess "audit_chained_view" s (list 1.0 4.0 2.0 5.0) 1.0e-5))
+  ;; 2. Prefix-sliced rt-handle view + rank-0 squeeze download via ml-to-host-list!
+  (let* ((x-cpu (ten/tensor-from-f32-list (list 4) (list 10.0 20.0 30.0 40.0)))
+         (x-rt (assert-ok "upload prefix-slice" (xrt/ml-upload-tensor! sess x-cpu)))
+         (pref (ten/t-slice x-rt 0 0 2))
+         (pref-xs (assert-ok "dl prefix-slice" (xrt/ml-to-host-list! sess pref)))
+         (_p1 (assert-eq "prefix-slice len" 2 (length pref-xs)))
+         (_p2 (assert-allclose "prefix-slice vals" pref-xs (list 10.0 20.0) 1.0e-5))
+         (sq (ten/t-squeeze (ten/t-slice x-rt 0 0 1) 0))
+         (sq-xs (assert-ok "dl rank0-squeeze" (xrt/ml-to-host-list! sess sq)))
+         (_s1 (assert-eq "rank0-squeeze len" 1 (length sq-xs)))
+         (_s2 (assert-allclose "rank0-squeeze val" sq-xs (list 10.0) 1.0e-5))
+         (_fr (assert-ok "free prefix-slice" (rt/rt-free sess (ten/tensor-rt-handle x-rt)))))
+    t)
+  ;; 3. t-cross-entropy OOB target (-1) fails closed on both pure & rt; all-ignored returns 0.0
+  (let* ((logits (ten/tensor-from-f32-list (list 2 4) (list 1.0 2.0 3.0 4.0 4.0 3.0 2.0 1.0)))
+         (oob-tgt (ten/tensor-from-i32-list (list 2) (list 0 -1)))
+         (ce-oob (ops/t-cross-entropy logits oob-tgt -100))
+         (_ep (assert-err "ce_oob pure" (xa-try (lambda () (ten/ml-eval-pure ce-oob)))))
+         (_er (assert-err "ce_oob rt" (xrt/ml-run! sess (list ce-oob) nil)))
+         (ign-tgt (ten/tensor-from-i32-list (list 2) (list -100 -100)))
+         (ce-ign (ops/t-cross-entropy logits ign-tgt -100)))
+    (check-both! sess "ce_all_ignored" ce-ign (list 0.0) 1.0e-5))
+  ;; 4 & 11. shape-broadcast negative dim & shape-reshape ambiguous (0 -1)
+  (assert-err "shape-broadcast neg dim" (shx/shape-broadcast (list -5 2) (list 2)))
+  (assert-err "shape-reshape ambiguous 0 -1" (shx/shape-reshape (list 0 3) (list 0 -1)))
+  ;; 5. t-scatter-add with empty idx (0) and src (0 4) produces shape (3 4)
+  (let* ((e-idx (ten/tensor-from-i32-list (list 0) nil))
+         (e-src (ten/tensor-from-f32-list (list 0 4) nil))
+         (sa-empty (ops/t-scatter-add 3 e-idx e-src))
+         (_sh (assert-eq "scatter-add empty shape" (list 3 4) (ten/tensor-shape sa-empty))))
+    (check-both! sess "scatter_add_empty" sa-empty
+                 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 1.0e-5))
+  ;; 6. i32 wrapping t-sum parity + empty reduce-max raises error
+  (let* ((big-i32 (ten/tensor-from-i32-list (list 2) (list 2000000000 2000000000)))
+         (s-pure (ten/tensor-to-list (ten/ml-eval-pure (ops/t-sum big-i32 nil nil))))
+         (s-rt-outs (assert-ok "i32 sum rt" (xrt/ml-run! sess (list (ops/t-sum big-i32 nil nil)) nil)))
+         (s-rt-t (car s-rt-outs))
+         (s-rt (assert-ok "i32 sum dl" (xrt/ml-to-host-list! sess s-rt-t)))
+         (_fr (assert-ok "i32 sum free" (rt/rt-free sess (ten/tensor-rt-handle s-rt-t))))
+         (_eq (assert-eq "i32 wrapping sum parity" s-rt s-pure))
+         (empty-f32 (ten/tensor-from-f32-list (list 0) nil))
+         (_erm (assert-err "empty reduce-max pure" (xa-try (lambda () (ten/ml-eval-pure (ops/t-reduce-max empty-f32 0 nil)))))))
+    t)
+  ;; 7 & 10. ml-run! multi-output, duplicate-output, :donate (incl. empty outputs)
+  (let* ((a (ten/tensor-from-f32-list (list 3) (list 1.0 2.0 3.0)))
+         (b (ten/tensor-from-f32-list (list 3) (list 4.0 5.0 6.0)))
+         (a-rt (assert-ok "upload donate a" (xrt/ml-upload-tensor! sess a)))
+         (sum-e (ops/t-add a-rt b))
+         (mul-e (ops/t-mul a-rt b))
+         (outs (assert-ok "ml-run multi+dup+donate" (xrt/ml-run! sess (list sum-e mul-e sum-e) (list a-rt))))
+         (o1 (car outs))
+         (o2 (car (cdr outs)))
+         (o3 (car (cdr (cdr outs))))
+         (v1 (assert-ok "dl o1" (xrt/ml-to-host-list! sess o1)))
+         (v2 (assert-ok "dl o2" (xrt/ml-to-host-list! sess o2)))
+         (v3 (assert-ok "dl o3" (xrt/ml-to-host-list! sess o3)))
+         (_c1 (assert-allclose "multi o1" v1 (list 5.0 7.0 9.0) 1.0e-5))
+         (_c2 (assert-allclose "multi o2" v2 (list 4.0 10.0 18.0) 1.0e-5))
+         (_c3 (assert-allclose "dup o3" v3 (list 5.0 7.0 9.0) 1.0e-5))
+         (_stale (assert-err "donated handle stale" (xrt/ml-to-host-list! sess a-rt)))
+         (_f1 (assert-ok "free o1" (rt/rt-free sess (ten/tensor-rt-handle o1))))
+         (_f2 (assert-ok "free o2" (rt/rt-free sess (ten/tensor-rt-handle o2))))
+         (_f3 (assert-ok "free o3" (rt/rt-free sess (ten/tensor-rt-handle o3))))
+         (d-rt (assert-ok "upload empty-out donate" (xrt/ml-upload-tensor! sess a)))
+         (_eo (assert-ok "ml-run empty outputs donate" (xrt/ml-run! sess nil (list d-rt))))
+         (_dstale (assert-err "empty-out donated stale" (xrt/ml-to-host-list! sess d-rt)))
+         (_zero (assert-eq "donate active_handles == 0" 0 (get-active-handles sess))))
+    t)
+  ;; 8. t-causal-sdpa mismatched q/k sequence length fails cleanly
+  (let* ((q-bad (ten/tensor-zeros (list 1 1 2 4) 'f32))
+         (k-bad (ten/tensor-zeros (list 1 1 4 4) 'f32))
+         (v-bad (ten/tensor-zeros (list 1 1 4 4) 'f32)))
+    (assert-err "causal-sdpa mismatched seq" (xa-try (lambda () (ops/t-causal-sdpa q-bad k-bad v-bad)))))
+  ;; 10. t-pow, t-min, t-linear, t-cast, t-arange, rank-0 scalar ops
+  (let* ((pa (ten/tensor-from-f32-list (list 3) (list 2.0 3.0 4.0)))
+         (pb (ten/tensor-from-f32-list (list 3) (list 3.0 2.0 0.5)))
+         (lx (ten/tensor-from-f32-list (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (lw (ten/tensor-from-f32-list (list 2 3) (list 1.0 0.0 -1.0 0.5 0.5 0.5)))
+         (lb (ten/tensor-from-f32-list (list 2) (list 10.0 -1.0)))
+         (s1 (ten/tensor-full nil 'f32 3.0))
+         (s2 (ten/tensor-full nil 'f32 4.0)))
+    (check-both! sess "t_pow" (ops/t-pow pa pb) (list 8.0 9.0 2.0) 1.0e-5)
+    (check-both! sess "t_min" (ops/t-min pa pb) (list 2.0 2.0 0.5) 1.0e-5)
+    (check-both! sess "t_linear" (ops/t-linear lx lw lb) (list 8.0 2.0 8.0 6.5) 1.0e-5)
+    (check-both! sess "t_cast_i32_f32" (ops/t-cast (ten/tensor-from-i32-list (list 3) (list -2 0 5)) 'f32)
+                 (list -2.0 0.0 5.0) 1.0e-5)
+    (check-both! sess "t_arange" (ten/tensor-arange 4 'f32) (list 0.0 1.0 2.0 3.0) 1.0e-5)
+    (check-both! sess "rank0_add" (ops/t-add s1 s2) (list 7.0) 1.0e-5)
+    (check-both! sess "rank0_mul" (ops/t-mul s1 s2) (list 12.0) 1.0e-5))
+  (print "  [PASS] audit regressions & extra op coverage"))
+
+;; Verifies lib/exp/ml/shape.aln refinement contracts via --verify-native and optionally Lean 4 --verify.
+(def test-shape-verification! () (!io !fs-ro !exec)
+  (let* ((r-nat (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--verify-native" "--file" "lib/exp/ml/shape.aln") ""))
+         (_ok-nat (assert-eq "shape.aln --verify-native exit 0" 0 (at r-nat 0))))
+    (print "  [PASS] shape.aln --verify-native")
+    (let* ((lean-from-path (sh/which "lean"))
+           (lean-fallback (sh/path-join (sh/getenv-or "HOME" "") ".local/bin/lean"))
+           (has-lean (or (and lean-from-path (sh/file-p lean-from-path))
+                         (sh/file-p lean-fallback))))
+      (if has-lean
+        (let* ((r-lean (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--verify" "--file" "lib/exp/ml/shape.aln") ""))
+               (_ok-lean (assert-eq "shape.aln --verify (Lean 4) exit 0" 0 (at r-lean 0))))
+          (print "  [PASS] shape.aln --verify (Lean 4)"))
+        (print "  [SKIP] shape.aln --verify (Lean 4 not found)")))))
+
+;; Runs all M2b tensor op tests on cpu-pure and cpu-rt, checks zero leaked handles, and verifies shape.aln.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (print "=== M2b Tensor Ops Test Suite ===")
+  (let* ((raw-json (read-file "tests/ml/fixtures/m2b_golden.json"))
+         (g (assert-ok "decode m2b_golden.json" (sjson/decode raw-json)))
+         (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu"))))
+    (test-bcast-binary! sess g)
+    (test-unary! sess g)
+    (test-views! sess g)
+    (test-matmul! sess g)
+    (test-reduce! sess g)
+    (test-norms-softmax! sess g)
+    (test-emb-ce! sess g)
+    (test-rope-sdpa! sess g)
+    (test-structural! sess)
+    (test-audit-regressions! sess)
+    (let ((leaked (get-active-handles sess)))
+      (assert-eq "zero leaked handles" 0 leaked)
+      (print "  [PASS] active_handles == 0 (zero leaked handles)"))
+    (assert-ok "rt-stop" (rt/rt-stop sess))
+    (test-shape-verification!)
+    (print "M2B_ALL_TESTS_PASSED")
+    0))
