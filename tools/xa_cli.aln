@@ -608,12 +608,12 @@
      (car paths))
     (t (xac-probe-exec (cdr paths)))))
 
-;; Security: only ABSOLUTE results are accepted, so a "." / empty PATH entry (or a
-;; CWD-relative hit) can never make the CLI run a repo-planted tool.
+;; Security: only absolute $PATH entries without "."/".." segments are searched (never `command -v`, which in bash's
+;; POSIX mode turns an empty or "." entry into "$PWD/./tool"), so a CWD-relative or repo-planted tool is never run.
 (def xac-which ((name str)) -> any (!fs-ro !exec)
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
-                     "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac"
+                     "set -f; unset -f printf test 2>/dev/null; case \"$1\" in ''|*/*) exit 1;; esac; IFS=:; for _d in $PATH; do case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ]; then printf %s \"$_p\"; exit 0; fi; done; exit 1"
                      "_" name)
                ""))
          (rc (nth 0 ex))
@@ -621,6 +621,12 @@
     (if (and (fx= rc 0) (xac-abs-path-p out) (xac-executable-p out))
       out
       nil)))
+
+;; POSIX shell trust predicates for tool discovery (the lib/exp/sh.aln policy): same-named shell functions are unset
+;; and external tools run with PATH pinned; upg_ok/chk/anc_ok vet ownership and writability of every ancestor up to /,
+;; chk_hit vets a hit and its readlink -f target, and path_hit prints the first vetted absolute-$PATH match.
+(def xac-sh-trust-fns () -> str
+  "set -f; unset -f ls id getent readlink printf test 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
 
 ;; Strip trailing '/' characters from a non-root path so lstat inspects the link itself.
 (def xac-strip-trailing-slashes-loop ((p str) (hi i64)) -> str
@@ -1949,8 +1955,219 @@
         "      (let ((emsg (if (and (vecp res) (fx>= (len res) 2)) (at res 1) \"sandbox execution failed\")))\n"
         "        (error (if (stringp emsg) emsg (format-sexp emsg)))))))\n"))))
 
-;; Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output.
-(def xac-sjit-run-driver ((opts xac-Opts) (compiler str) (jit-path str) (io-pack (list any)) (fn-name str) (caps-str str) (max-bytes str) (max-steps str) (timeout-ms str) (safe-jit bool) (t0 i64)) -> i64 (!io !fs !exec)
+;; Report whether the host kernel runs natively on AArch64 (`uname -m` is aarch64 or arm64).
+(def xac-jit-host-a64-p () -> bool !exec
+  (let* ((ex (sys-exec (list "uname" "-m") ""))
+         (m (if (fx= (nth 0 ex) 0) (xac-trim (nth 1 ex)) "")))
+    (or (equal m "aarch64") (equal m "arm64"))))
+
+;; Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
+;; `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
+;; passes `anc_ok`, and entries under $HOME are owned by the current user.
+(def xac-jit-safe-exec-p ((path any)) -> bool (!fs-ro !exec)
+  (if (or (not (stringp path)) (not (xac-abs-path-p path))
+          (not (xac-regular-file-p path)) (not (xac-executable-p path))
+          (xac-has-bad-path-ctrl-p path))
+    nil
+    (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" (cat (xac-sh-trust-fns) "; chk_hit \"$1\"") "_" path) "")) 0)))
+
+;; Locate one qemu binary: a system bin dir or verified ~/.local/bin first, else the first vetted absolute-$PATH hit
+;; (`path_hit`) that also passes `xac-jit-safe-exec-p`; nil when absent or unsafe.
+(def xac-jit-find-qemu-one ((name str)) -> any (!fs-ro !exec)
+  (let ((q1 (xac-resolve-ext-bin name)))
+    (if (and (xac-abs-path-p q1) (xac-regular-file-p q1) (xac-executable-p q1))
+      q1
+      (let* ((ex (sys-exec (list "/bin/sh" "-c" (cat (xac-sh-trust-fns) "; path_hit \"$1\"") "_" name) ""))
+             (q2 (if (fx= (nth 0 ex) 0) (nth 1 ex) nil)))
+        (if (xac-jit-safe-exec-p q2) q2 nil)))))
+
+;; Locate qemu-aarch64 (or qemu-aarch64-static) used to run AArch64 compiler binaries on non-AArch64 hosts.
+(def xac-jit-find-qemu () -> any (!fs-ro !exec)
+  (let ((q1 (xac-jit-find-qemu-one "qemu-aarch64")))
+    (if (not (null q1)) q1 (xac-jit-find-qemu-one "qemu-aarch64-static"))))
+
+;; Read a little-endian u16 at `off` of a raw byte string.
+(def xac-jit-u16-at (raw (off i64)) -> i64
+  (fxor (at raw off) (fxshl (at raw (fx+ off 1)) 8)))
+
+;; Read a little-endian u64 at `off`, returning -1 for values >= 2^60 (never valid ELF offsets or sizes here).
+(def xac-jit-u64-at (raw (off i64)) -> i64
+  (let ((lo (bytes-u32-at raw off))
+        (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx< hi 268435456)
+      (fx+ lo (fxshl hi 32))
+      -1)))
+
+;; Round a note field size up to the ELF 4-byte note alignment.
+(def xac-jit-align4 ((n i64)) -> i64
+  (let ((r (fxand n 3)))
+    (if (fx= r 0) n (fx+ n (fx- 4 r)))))
+
+;; Collect `(file-start . file-end)` ranges of non-empty PT_LOAD segments, or 'invalid when any PT_LOAD lies
+;; outside the file or has memsz < filesz.
+(def xac-jit-collect-loads (raw (flen i64) (phoff i64) (i i64) (phnum i64) acc)
+  (if (fx>= i phnum)
+    acc
+    (let* ((ph (fx+ phoff (fx* i 56)))
+           (pty (bytes-u32-at raw ph)))
+      (if (fx= pty 1)
+        (let ((poff (xac-jit-u64-at raw (fx+ ph 8)))
+              (pfsz (xac-jit-u64-at raw (fx+ ph 32)))
+              (pmsz (xac-jit-u64-at raw (fx+ ph 40))))
+          (if (or (fx< poff 0) (fx< pfsz 0) (fx< pmsz pfsz)
+                  (fx> poff flen) (fx> pfsz (fx- flen poff)))
+            'invalid
+            (xac-jit-collect-loads raw flen phoff (fx+ i 1) phnum
+              (if (fx> pfsz 0) (cons (cons poff (fx+ poff pfsz)) acc) acc))))
+        (xac-jit-collect-loads raw flen phoff (fx+ i 1) phnum acc)))))
+
+;; True iff the file range [lo, hi) lies entirely inside one collected PT_LOAD range.
+(def xac-jit-in-loads-p ((lo i64) (hi i64) loads) -> bool
+  (cond
+    ((null loads) nil)
+    ((and (fx>= lo (car (car loads))) (fx<= hi (cdr (car loads)))) t)
+    (t (xac-jit-in-loads-p lo hi (cdr loads)))))
+
+;; Walk the ELF notes in [pos, end) for the `ALIEN_AIR_1` JIT capability note (type 0x41495201) whose descriptor
+;; matches the ELF machine: 'm4b-x64-jit (EM_X86_64) or 'a64-air-jit (EM_AARCH64); nil if none is present.
+(def xac-jit-scan-note-entries (raw (pos i64) (end i64) (emach i64)) -> any
+  (if (fx> (fx+ pos 12) end)
+    nil
+    (let ((nsz (bytes-u32-at raw pos))
+          (dsz (bytes-u32-at raw (fx+ pos 4)))
+          (nty (bytes-u32-at raw (fx+ pos 8))))
+      (if (or (fx> nsz 1024) (fx> dsz 4096))
+        nil
+        (let* ((npad (xac-jit-align4 nsz))
+               (dpad (xac-jit-align4 dsz))
+               (nxt (fx+ (fx+ pos 12) (fx+ npad dpad))))
+          (cond
+            ((or (fx<= nxt pos) (fx> nxt end)) nil)
+            ((and (fx= nty 1095324161)
+                  (fx= nsz 12)
+                  (fx= dsz 16)
+                  (equal (sub raw (fx+ pos 12) (fx+ pos 24)) (cat "ALIEN_" "AIR_1" (bytes-byte 0))))
+             (let ((desc (sub raw (fx+ pos 24) (fx+ pos 40))))
+               (cond
+                 ((and (fx= emach 62) (equal desc (cat "M4B_X64_" "JIT_V01" (bytes-byte 0)))) 'm4b-x64-jit)
+                 ((and (fx= emach 183) (equal desc (cat "A64_AIR_" "JIT_V01" (bytes-byte 0)))) 'a64-air-jit)
+                 (t (xac-jit-scan-note-entries raw nxt end emach)))))
+            (t (xac-jit-scan-note-entries raw nxt end emach))))))))
+
+;; Scan every PT_NOTE program header lying inside a PT_LOAD segment for the AIR JIT capability note.
+(def xac-jit-scan-note-phdrs (raw (flen i64) (phoff i64) (i i64) (phnum i64) loads (emach i64)) -> any
+  (if (fx>= i phnum)
+    nil
+    (let* ((ph (fx+ phoff (fx* i 56)))
+           (pty (bytes-u32-at raw ph)))
+      (if (fx= pty 4)
+        (let* ((poff (xac-jit-u64-at raw (fx+ ph 8)))
+               (pfsz (xac-jit-u64-at raw (fx+ ph 32)))
+               (pmsz (xac-jit-u64-at raw (fx+ ph 40)))
+               (hit (if (and (fx>= poff 64) (fx>= pfsz 12) (fx<= pfsz 65536) (fx>= pmsz pfsz)
+                             (fx<= poff flen) (fx<= pfsz (fx- flen poff))
+                             (xac-jit-in-loads-p poff (fx+ poff pfsz) loads))
+                      (xac-jit-scan-note-entries raw poff (fx+ poff pfsz) emach)
+                      nil)))
+          (if (not (null hit))
+            hit
+            (xac-jit-scan-note-phdrs raw flen phoff (fx+ i 1) phnum loads emach)))
+        (xac-jit-scan-note-phdrs raw flen phoff (fx+ i 1) phnum loads emach)))))
+
+;; Structurally inspect a static ELF64 LE executable (ET_EXEC, EV_CURRENT, 64-byte header) and return (e_machine .
+;; note-kind) where note-kind is the AIR JIT capability found via PT_NOTE (or nil); (0 . nil) for unreadable, non-ELF
+;; or malformed files. Marker bytes appended to a file or stored in user data never count: only a bounded PT_NOTE
+;; inside a PT_LOAD does.
+(def xac-jit-inspect-bin ((path str)) -> (pair i64 any) (!fs-ro !try)
+  (if (or (not (xac-regular-file-p path)) (> (xac-file-size path) 268435456))
+    (cons 0 nil)
+    (let ((tr (xa-try (lambda () (mmap-file path)))))
+      (if (and (vecp tr) (fx>= (len tr) 2) (eq (at tr 0) 'ok))
+        (let* ((raw (at tr 1))
+               (flen (if (stringp raw) (len raw) 0)))
+          (if (and (fx>= flen 64)
+                   (fx= (at raw 0) 127) (fx= (at raw 1) 69)
+                   (fx= (at raw 2) 76) (fx= (at raw 3) 70)
+                   (fx= (at raw 4) 2) (fx= (at raw 5) 1) (fx= (at raw 6) 1))
+            (let* ((etype (xac-jit-u16-at raw 16))
+                   (emach (xac-jit-u16-at raw 18))
+                   (phoff (xac-jit-u64-at raw 32))
+                   (phent (xac-jit-u16-at raw 54))
+                   (phnum (xac-jit-u16-at raw 56)))
+              (if (and (fx= etype 2) (fx= (bytes-u32-at raw 20) 1) (fx= (xac-jit-u16-at raw 52) 64)
+                       (fx= phent 56) (fx>= phnum 1) (fx<= phnum 128)
+                       (fx>= phoff 64) (fx<= phoff flen)
+                       (fx<= (fx* phnum 56) (fx- flen phoff)))
+                (let ((loads (xac-jit-collect-loads raw flen phoff 0 phnum nil)))
+                  (if (or (eq loads 'invalid) (null loads))
+                    (cons 0 nil)
+                    (cons emach (xac-jit-scan-note-phdrs raw flen phoff 0 phnum loads emach))))
+                (cons 0 nil)))
+            (cons 0 nil)))
+        (cons 0 nil)))))
+
+;; Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
+;; alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+;; `xac-jit-safe-exec-p`, before the default alien-compiler.
+(def xac-jit-resolve-comp-for ((opts xac-Opts) (self-dir str) (alt-name any)) -> (xac-Result str) (!fs-ro !exec)
+  (if (and (null (get opts "compiler")) (stringp alt-name))
+    (let* ((sib (xac-probe-exec (xac-join-all (xac-real-self-dir self-dir) (list alt-name))))
+           (hit (if (null sib)
+                  (let ((ph (xac-which alt-name)))
+                    (if (xac-jit-safe-exec-p ph) ph nil))
+                  sib)))
+      (if (null hit)
+        (xac-resolve-compiler opts self-dir)
+        (cons t hit)))
+    (xac-resolve-compiler opts self-dir)))
+
+;; Absolute, symlink-resolved form of a compiler path for running it under qemu-aarch64, whose option parser would
+;; otherwise take a relative path such as `-x/comp` for a flag; the path itself when it cannot be resolved.
+(def xac-jit-abs-comp ((comp str)) -> str (!fs-ro !try)
+  (let ((rp (xac-realpath comp)))
+    (if (and (stringp rp) (xac-abs-path-p rp)) rp comp)))
+
+;; Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
+;; carrying the A64 JIT note (through qemu-aarch64 off-host); --backend air-m4b needs the M4B x86-64 JIT note and
+;; never falls back to a legacy JIT compiler; the default backend runs the resolved compiler directly.
+(def xac-jit-resolve-runner ((opts xac-Opts) (self-dir str)) -> (xac-Result any) (!fs-ro !exec !try)
+  (cond
+    ((xac-a64-target-p opts)
+     (let* ((host-a64 (xac-jit-host-a64-p))
+            (qbin (if host-a64 nil (xac-jit-find-qemu))))
+       (if (and (not host-a64) (null qbin))
+         (cons nil "--jit-aln --target aarch64-linux requires qemu-aarch64 on this host (not found)")
+         (let ((cr (xac-jit-resolve-comp-for opts self-dir "alien-compiler-a64")))
+           (if (null (car cr))
+             cr
+             (let* ((comp (cdr cr))
+                    (info (xac-jit-inspect-bin comp)))
+               (cond
+                 ((eq (cdr info) 'a64-air-jit)
+                  (if (null qbin)
+                    (cons t (cons nil comp))
+                    (cons t (cons (list qbin) (xac-jit-abs-comp comp)))))
+                 ((fx= (car info) 183)
+                  (cons nil (cat "--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: " comp ")")))
+                 (t
+                  (cons nil (cat "--jit-aln --target aarch64-linux requires an AArch64 AIR compiler binary (pass --compiler <aarch64-compiler>; got non-AArch64 binary: " comp ")"))))))))))
+    ((equal (get opts "backend") "air-m4b")
+     (let ((cr (xac-jit-resolve-comp-for opts self-dir "alien-compiler-air-m4b")))
+       (if (null (car cr))
+         cr
+         (let ((comp (cdr cr)))
+           (if (eq (cdr (xac-jit-inspect-bin comp)) 'm4b-x64-jit)
+             (cons t (cons nil comp))
+             (cons nil (cat "--jit-aln --backend air-m4b requires an x86-64 air-m4b JIT compiler binary (pass --compiler <air-m4b-compiler>; refusing legacy JIT fallback on: " comp ")")))))))
+    (t
+     (let ((cr (xac-resolve-compiler opts self-dir)))
+       (if (null (car cr))
+         cr
+         (cons t (cons nil (cdr cr))))))))
+
+;; Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
+;; e.g. qemu-aarch64, when non-nil), and format output.
+(def xac-sjit-run-driver ((opts xac-Opts) (exec-pfx xac-StrList) (compiler str) (jit-path str) (io-pack (list any)) (fn-name str) (caps-str str) (max-bytes str) (max-steps str) (timeout-ms str) (safe-jit bool) (t0 i64)) -> i64 (!io !fs !exec)
   (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
     ((tmp-dir (xac-mktemp-dir "xa_cli_sjit")))
     (let* ((input-path (xac-path-join tmp-dir "input.aln"))
@@ -1974,8 +2191,8 @@
            (drv (xac-sjit-driver-src farg-snap has-lfarg fn-name caps-str max-bytes max-steps timeout-ms safe-jit))
            (_w3 (write-file driver-path drv))
            (in-flag (if safe-jit "--file-arg" "--aln-file-arg"))
-           (r0 (reverse (list compiler "--jit-aln" driver-path "--call" "xac-safe-jit-run"
-                              in-flag input-path "--args" wrapped-args)))
+           (r0 (reverse (append exec-pfx (list compiler "--jit-aln" driver-path "--call" "xac-safe-jit-run"
+                                                 in-flag input-path "--args" wrapped-args))))
            (r0b (if has-lfarg (xac-push-opt-kv r0 "--aln-file-arg" lfarg-snap) r0))
            (r1 (xac-push-opt-flag r0b "--raw" (get opts "raw")))
            (r2 (xac-push-opt-flag r1 "--format-program" (get opts "format-program")))
@@ -2014,7 +2231,7 @@
           nrc)))))
 
 ;; Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-(def xac-do-jit-sandboxed ((opts xac-Opts) (self-dir str) (safe-jit bool) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-jit-sandboxed ((opts xac-Opts) (self-dir str) (safe-jit bool) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let* ((caps-str (map-get-or opts "caps" "none"))
          (max-bytes (map-get-or opts "max-bytes" "4194304"))
          (max-steps (map-get-or opts "max-steps" "1000000"))
@@ -2054,7 +2271,7 @@
       (t
        (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
          ((args-src (xac-validate-args args-raw))
-          (compiler (xac-resolve-compiler opts self-dir)))
+          (runner (xac-jit-resolve-runner opts self-dir)))
          (let* ((src (read-file jit-path))
                 (farg-data (if (null farg) nil (read-file farg)))
                 (lfarg-data (if (null lfarg) nil (read-file lfarg))))
@@ -2066,20 +2283,34 @@
              ((and (not (null lfarg-data)) (> (len lfarg-data) 1048576))
               (xac-err-opts opts "jit" (cat "--aln-file-arg exceeds 1048576 byte limit: " lfarg) 1 t0))
              (t
-              (xac-sjit-run-driver opts compiler jit-path
+              (xac-sjit-run-driver opts (car runner) (cdr runner) jit-path
                 (list src args-src farg-data lfarg-data)
                 fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
 
-;; Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+;; Handle --jit-aln: validate the backend/target combination (elf, air-m4b, or aarch64-linux through qemu off-host),
+;; then route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 (def xac-do-jit ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
-  (let ((safe-jit (not (null (get opts "safe-jit"))))
-        (sandbox (not (null (get opts "sandbox"))))
-        (b (get opts "backend")))
+  (let* ((safe-jit (not (null (get opts "safe-jit"))))
+         (sandbox (not (null (get opts "sandbox"))))
+         (b (get opts "backend"))
+         (a64 (xac-a64-target-p opts))
+         (air-mode (or a64 (equal b "air-m4b")))
+         (mode-s (if a64 "--target aarch64-linux" "--backend air-m4b")))
     (cond
-      ((xac-a64-target-p opts)
-       (xac-err-opts opts "jit" "--jit-aln does not support --target aarch64-linux" 1 t0))
-      ((or (equal b "gas") (equal b "air"))
+      ((not (or (equal b "elf") (equal b "air-m4b")))
        (xac-err-opts opts "jit" (cat "--jit-aln does not support --backend " b) 1 t0))
+      ((and a64 (equal b "air-m4b"))
+       (xac-err-opts opts "jit" "--jit-aln --target aarch64-linux does not support --backend air-m4b (an x86-64 backend)" 1 t0))
+      ((and air-mode (not (null (get opts "bench"))))
+       (xac-err-opts opts "jit" (cat "--jit-aln with " mode-s " does not support --bench") 1 t0))
+      ((and air-mode (get opts "profile"))
+       (xac-err-opts opts "jit" (cat "--jit-aln with " mode-s " does not support --profile / --profile-json") 1 t0))
+      ((and air-mode (get opts "format-program"))
+       (xac-err-opts opts "jit" (cat "--jit-aln with " mode-s " does not support --format-program") 1 t0))
+      ((and a64 safe-jit (not (xac-jit-host-a64-p)))
+       (xac-err-opts opts "jit"
+         "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)"
+         1 t0))
       ((or safe-jit sandbox)
        (xac-do-jit-sandboxed opts self-dir safe-jit t0))
       (t
@@ -2093,11 +2324,13 @@
                 'bundled work-path bpair (xac-prepare-bundled-file opts jit-path)
                 (xac-let-ok-with (e (progn (xac-cleanup-bundle bpair)
                                            (xac-err-opts opts "jit" e 1 t0)))
-                  ((compiler (xac-resolve-compiler opts self-dir)))
-                  (let* ((run-fn (get opts "run"))
-                         (base0 (if (get opts "no-typecheck")
-                                  (list compiler "--no-typecheck" "--jit-aln" work-path)
-                                  (list compiler "--jit-aln" work-path)))
+                  ((runner (xac-jit-resolve-runner opts self-dir)))
+                  (let* ((compiler (cdr runner))
+                         (run-fn (get opts "run"))
+                         (base0 (append (car runner)
+                                        (if (get opts "no-typecheck")
+                                          (list compiler "--no-typecheck" "--jit-aln" work-path)
+                                          (list compiler "--jit-aln" work-path))))
                          (base1 (if (null run-fn) base0 (append base0 (list "--call" run-fn))))
                          (cmd (xac-append-run-flags base1 opts))
                          (ex (sys-exec cmd ""))
@@ -2513,9 +2746,10 @@
       (t
        (xac-finish-build opts bin-path "gas" err t0 emit-ok)))))
 
-;; Locate an external host tool (as/ld) in standard system bin dirs or an owner-verified ~/.local/bin.
+;; Locate an external host tool (as/ld/qemu) in standard system bin dirs or an owner-, mode- and ancestor-verified
+;; ~/.local/bin (`xac-sh-trust-fns`); the bare name when neither has it.
 (def xac-resolve-ext-bin ((name str)) -> str !exec
-  (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac")
+  (let* ((sh-cmd (cat (xac-sh-trust-fns) "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; for d in /usr/bin /bin /usr/local/bin; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac"))
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) ""))
          (p (if (fx= (car ex) 0) (cadr ex) "")))
     (if (fx> (len p) 0) p name)))

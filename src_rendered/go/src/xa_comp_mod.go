@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 825 fns, 0 structs | 118 effectful]
+// [Alien pure view (go) | 829 fns, 0 structs | 120 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 package alien
 
@@ -3799,12 +3799,28 @@ func xaCompileAirA64ToJitSandbox(forms0 any, symalist any, jitvbase any, caps an
 	return xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps)
 }
 
-// Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
+// Dispatch x86-64 W^X JIT compilation to the AIR x86-64 backend.
+// !caps: (!jit !io !try)
+func xaCompileAirX64ToJit(forms any, symalist any, jitvbase any) any {
+	return xaBeX64CompileJit(forms, symalist, jitvbase)
+}
+
+// Dispatch sandboxed x86-64 W^X JIT compilation to the AIR x86-64 backend.
+// !caps: !io
+func xaCompileAirX64ToJitSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
+	return xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps)
+}
+
+// Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
+// `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
+// otherwise the legacy x86-64 codegen for legacy-runtime hosts.
 // !caps: (!jit !io !try)
 func xaJitCompile(forms any, symalist any, jitvbase any) any {
 	seedtbl := xaBuildSymTblLoop(symalist, nil)
 	if (!(xaSbGet("__xa_arch_a64", seedtbl) == nil)) {
 		return xaBeA64CompileJit(forms, symalist, jitvbase)
+	} else if (!(xaSbGet("__xa_arch_x64_air", seedtbl) == nil)) {
+		return xaBeX64CompileJit(forms, symalist, jitvbase)
 	} else {
 		uforms := xaExpandUserMacros(forms)
 		mforms := xaPrepFormsWith(uforms, xaFormsUseStdP([]any{uforms}))
@@ -3943,12 +3959,15 @@ func xaSbxCheckDepth(forms any) any {
 	}
 }
 
-// Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
+// Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
+// no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
 // !caps: !io
 func xaJitCompileSandbox(forms0 any, symalist any, jitvbase any, caps any) any {
 	seedtbl := xaBuildSymTblLoop(symalist, nil)
 	if (!(xaSbGet("__xa_arch_a64", seedtbl) == nil)) {
 		return xaBeA64CompileJitSandbox(forms0, symalist, jitvbase, caps)
+	} else if (!(xaSbGet("__xa_arch_x64_air", seedtbl) == nil)) {
+		return xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps)
 	} else {
 		forms := xaNormVecLits(forms0)
 		_dchk := xaSbxCheckDepth(forms)
@@ -12579,15 +12598,19 @@ func xaAirM4bRtJsymEnts(syms any, idx any, acc any) any {
 	}
 }
 
-// Emit the `rt_jit_symtab` lookup table enabling runtime W^X JIT units to link against M4b runtime functions.
+// Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
+// AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 func xaAirM4bRtSymtabOnto(jitSyms any, acc any) any {
 	if (jitSyms == nil) {
 		return xaAsm(acc, label("rt_jit_symtab"), quadData(0), quadData(0))
 	} else {
-		__th_1 := acc
+		acc1 := xaAsm(acc, label("rt_js_arch"), ascii("__xa_arch_x64_air"), zeroBytes(1), align8())
+		__th_1 := acc1
 		__th_2 := xaAirM4bRtJsymStrs(jitSyms, 0, __th_1)
 		__th_3 := xaAsmLbl("rt_jit_symtab", __th_2)
-		return xaAirM4bRtJsymEnts(jitSyms, 0, __th_3)
+		__th_4 := xaOp1("quad-label", "rt_js_arch", __th_3)
+		__th_5 := xaOp1("quad-data", 1, __th_4)
+		return xaAirM4bRtJsymEnts(jitSyms, 0, __th_5)
 	}
 }
 
@@ -12918,7 +12941,10 @@ func xaAirM4bUnpackFusedLoop(rawVec any, idx any, n any, chunksRev any, jitP any
 	}
 }
 
-func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any) any {
+// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, jitNoteP any) any {
 	bcloTbl := xaAirRtBcloTable()
 	er0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil) }()
 	extraRoots := func() any { if ((!alTruthy(usesJitP)) && alTruthy(hasQuosP)) { return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))) }; return er0 }()
@@ -12939,7 +12965,7 @@ func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any
 	rtData := nth(0, raw)
 	rtRforms := nth(1, raw)
 	rtFnLblMap := nth(3, raw)
-	sst0 := xaStreamNew(176, nil)
+	sst0 := xaStreamNew(func() any { if alTruthy(jitNoteP) { return xaElfAirJitCodeOff() }; return 176 }(), nil)
 	sst1a := xaStreamAddIr(xaAirM4bTrampolineIr(), 4194304, sst0)
 	sst1 := func() any {
 	if alTruthy(usesJitP) {
@@ -13044,10 +13070,22 @@ func xaAirM4bStage1User(forms any, capsStr any, shk any, pure any, o2 any) any {
 	return []any{topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0}
 }
 
+// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+// compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+func xaAirM4bStage2RtOpts(lmod any, cmod0b any, usesJitP any, bcloRefs0 any, jitNoteP any) any {
+	uRefs := func() any { if (alTruthy(usesJitP) || (lmod == nil)) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
+	return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, nil, jitNoteP)
+}
+
 // M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 func xaAirM4bStage2Rt(lmod any, cmod0b any, usesJitP any, bcloRefs0 any) any {
-	uRefs := func() any { if (alTruthy(usesJitP) || (lmod == nil)) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
-	return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, nil)
+	return xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, nil)
+}
+
+// True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+// so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+func xaAirM4bJitNoteP(usesJitP any, cmod any) any {
+	return alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(cmod)) })
 }
 
 // M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
@@ -13114,8 +13152,9 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 			cmodBclos := func() any { if alTruthy(jitChunks) { return nil }; return xaAirRtCollectBcloRefs(nil, cmodp) }()
 			bcloRefs0 := func() any { if alTruthy(jitChunks) { return nil }; return xaAirM4bMergeBclos(chunkBclos, cmodBclos) }()
 			usesJitP := alOr(jitChunks, func() any { return xaAirRtAnyJitRefP(bcloRefs0) })
+			jitNoteP := xaAirM4bJitNoteP(usesJitP, cmodp)
 			cmodRt0 := xaCmodUpd(cmodp, _id, (id0 + 100000000))
-			s2 := xaAirM4bStage2RtFromRefs(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP)
+			s2 := xaAirM4bStage2RtFromRefs(uRefs, cmodRt0, usesJitP, bcloRefs0, hasQuosP, jitNoteP)
 			cmod0d := nth(0, s2)
 			sst2 := nth(1, s2)
 			bcloRefs := nth(2, s2)
@@ -13135,7 +13174,7 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 			bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 			rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
 			udata := xaBuildUserData(modf)
-			return xaStreamFinishElf(sstf, rtdata, udata, 0)
+			return xaStreamFinishElfOpts(sstf, rtdata, udata, 0, func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }())
 		}
 	} else {
 		fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -13150,8 +13189,9 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 		lmod0 := xaAirOptCompileHmodOpts(nil, hmod, noInl)
 		lmod := func() any { if (prof == nil) { return lmod0 }; return xaAirMkMod(xaAirModName(lmod0), xaAirModData(lmod0), xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, nil), xaAirModAttrs(lmod0)) }()
 		usesJitP := xaAirRtModUsesJitP(lmod)
+		jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
 		bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
-		s2 := xaAirM4bStage2Rt(lmod, cmod0b, usesJitP, bcloRefs0)
+		s2 := xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP)
 		cmod0d := nth(0, s2)
 		sst2 := nth(1, s2)
 		bcloRefs := nth(2, s2)
@@ -13162,7 +13202,7 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 		bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 		rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
 		udata := xaBuildUserData(modf)
-		return xaStreamFinishElf(sstf, rtdata, udata, 0)
+		return xaStreamFinishElfOpts(sstf, rtdata, udata, 0, func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }())
 	}
 }
 

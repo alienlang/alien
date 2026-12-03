@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 528 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 532 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6298,8 +6298,8 @@ def xa_page_align(n):
         diff = (4096 - rem)
         return (n + diff)
 
-# Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-def xa_push_elf_ehdr_raw(entry, acc):
+# Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
+def xa_push_elf_ehdr_phnum_raw(entry, phnum, acc):
     __th_1 = acc
     __th_2 = cons(xa_pk4(127, 69, 76, 70), __th_1)
     __th_3 = cons(xa_pk4(2, 1, 1, 0), __th_2)
@@ -6310,8 +6310,41 @@ def xa_push_elf_ehdr_raw(entry, acc):
     __th_8 = xa_push_u64_raw(64, __th_7)
     __th_9 = cons(-12, __th_8)
     __th_10 = cons(xa_pk4(64, 0, 56, 0), __th_9)
-    __th_11 = cons(xa_pk4(2, 0, 0, 0), __th_10)
+    __th_11 = cons(xa_pk_u32(phnum), __th_10)
     return cons(-4, __th_11)
+
+# Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+def xa_push_elf_ehdr_raw(entry, acc):
+    return xa_push_elf_ehdr_phnum_raw(entry, 2, acc)
+
+# First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+def xa_elf_air_jit_code_off():
+    return 272
+
+# Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
+# (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
+# AIR compiler binaries; it must be the last PHDR so the note bytes land at 232..272.
+def xa_push_air_jit_note_raw(vbase, desc, acc):
+    if (not (stringp(desc) and al_num_eq(al_len(desc), 15))):
+        raise RuntimeError("AIR JIT ELF note descriptor must be a 15-byte string")
+    else:
+        nva = (vbase + 232)
+        __th_1 = acc
+        __th_2 = cons(xa_pk_u32(4), __th_1)
+        __th_3 = cons(xa_pk_u32(4), __th_2)
+        __th_4 = xa_push_u64_raw(232, __th_3)
+        __th_5 = xa_push_u64_raw(nva, __th_4)
+        __th_6 = xa_push_u64_raw(nva, __th_5)
+        __th_7 = xa_push_u64_raw(40, __th_6)
+        __th_8 = xa_push_u64_raw(40, __th_7)
+        __th_9 = xa_push_u64_raw(4, __th_8)
+        __th_10 = cons(xa_pk_u32(12), __th_9)
+        __th_11 = cons(xa_pk_u32(16), __th_10)
+        __th_12 = cons(xa_pk_u32(1095324161), __th_11)
+        __th_13 = cons(("ALIEN_" + "AIR_1"), __th_12)
+        __th_14 = cons(-1, __th_13)
+        __th_15 = cons(desc, __th_14)
+        return cons(-1, __th_15)
 
 # Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment.
 def xa_push_elf_phdr_raw(flags, off, vaddr, filesz, memsz, acc):
@@ -7144,8 +7177,9 @@ def xa_stream_resolve_loop(revacc, tbl, out):
         else:
             return xa_stream_resolve_loop(tail(revacc), tbl, cons(el, out))
 
-# Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching.
-def xa_stream_finish_elf(sst, rtdata, udata, bsssize):
+# Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
+# `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
+def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
     vbase = 4194304
     codeend = head(sst)
     tbl1 = nth(1, sst)
@@ -7169,12 +7203,18 @@ def xa_stream_finish_elf(sst, rtdata, udata, bsssize):
     r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4)
     r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a)
     bodychunks = xa_stream_resolve_all(r5, tbl3)
-    h0 = xa_push_elf_ehdr_raw(entry, None)
+    note_p = al_bool((not (note_desc is None)))
+    h0 = xa_push_elf_ehdr_phnum_raw(entry, (3 if al_truthy(note_p) else 2), None)
     h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0)
     h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1)
-    chunks = xa_rev_prepend(h2, bodychunks)
+    h3 = (xa_push_air_jit_note_raw(vbase, note_desc, h2) if al_truthy(note_p) else h2)
+    chunks = xa_rev_prepend(h3, bodychunks)
     totbytes = (dataoff + datasz)
     return cons(totbytes, chunks)
+
+# Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image.
+def xa_stream_finish_elf(sst, rtdata, udata, bsssize):
+    return xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, None)
 
 # Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
 def xa_stream_finish_jit(sst, udata, jitvbase):

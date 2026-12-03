@@ -4741,8 +4741,8 @@
 (def xa-page-align (n)
   (let ((rem (mod n 4096))) (if (equal rem 0) n (let ((diff (- 4096 rem))) (+ n diff)))))
 
-;; Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-(def xa-push-elf-ehdr-raw (entry acc)
+;; Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
+(def xa-push-elf-ehdr-phnum-raw (entry phnum acc)
   (->> acc
     (cons (xa-pk4 127 69 76 70))
     (cons (xa-pk4 2 1 1 0))
@@ -4753,8 +4753,39 @@
     (xa-push-u64-raw 64)
     (cons -12)
     (cons (xa-pk4 64 0 56 0))
-    (cons (xa-pk4 2 0 0 0))
+    (cons (xa-pk-u32 phnum))
     (cons -4)))
+
+;; Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+(def xa-push-elf-ehdr-raw (entry acc)
+  (xa-push-elf-ehdr-phnum-raw entry 2 acc))
+
+;; First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note.
+(def xa-elf-air-jit-code-off () 272)
+
+;; Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
+;; (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
+;; AIR compiler binaries; it must be the last PHDR so the note bytes land at 232..272.
+(def xa-push-air-jit-note-raw (vbase desc acc)
+  (if (not (and (stringp desc) (fx= (len desc) 15)))
+    (error "AIR JIT ELF note descriptor must be a 15-byte string")
+    (let ((nva (+ vbase 232)))
+      (->> acc
+        (cons (xa-pk-u32 4))
+        (cons (xa-pk-u32 4))
+        (xa-push-u64-raw 232)
+        (xa-push-u64-raw nva)
+        (xa-push-u64-raw nva)
+        (xa-push-u64-raw 40)
+        (xa-push-u64-raw 40)
+        (xa-push-u64-raw 4)
+        (cons (xa-pk-u32 12))
+        (cons (xa-pk-u32 16))
+        (cons (xa-pk-u32 1095324161))
+        (cons (cat "ALIEN_" "AIR_1"))
+        (cons -1)
+        (cons desc)
+        (cons -1)))))
 
 ;; Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment.
 (def xa-push-elf-phdr-raw (flags off vaddr filesz memsz acc)
@@ -5476,8 +5507,9 @@
         ((vecp el) (xa-stream-resolve-loop (cdr revacc) tbl (cons (xa-stream-resolve-chunk el tbl) out)))
         (t (xa-stream-resolve-loop (cdr revacc) tbl (cons el out)))))))
 
-;; Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching.
-(def xa-stream-finish-elf (sst rtdata udata bsssize)
+;; Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
+;; `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
+(def xa-stream-finish-elf-opts (sst rtdata udata bsssize note-desc)
   (let* ((vbase 4194304)
          (codeend (car sst))
          (tbl1 (nth 1 sst))
@@ -5501,12 +5533,18 @@
          (r5a (xa-pass2-raw-loop rtnorm 0 datavaddr tbl3 r4))
          (r5 (xa-pass2-raw-loop unorm rtdsz datavaddr tbl3 r5a))
          (bodychunks (xa-stream-resolve-all r5 tbl3))
-         (h0 (xa-push-elf-ehdr-raw entry nil))
+         (note-p (not (null note-desc)))
+         (h0 (xa-push-elf-ehdr-phnum-raw entry (if note-p 3 2) nil))
          (h1 (xa-push-elf-phdr-raw 5 0 vbase codeend codeend h0))
          (h2 (xa-push-elf-phdr-raw 6 dataoff datavaddr datasz dmemsz h1))
-         (chunks (xa-rev-prepend h2 bodychunks))
+         (h3 (if note-p (xa-push-air-jit-note-raw vbase note-desc h2) h2))
+         (chunks (xa-rev-prepend h3 bodychunks))
          (totbytes (+ dataoff datasz)))
     (cons totbytes chunks)))
+
+;; Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image.
+(def xa-stream-finish-elf (sst rtdata udata bsssize)
+  (xa-stream-finish-elf-opts sst rtdata udata bsssize nil))
 
 ;; Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses.
 (def xa-stream-finish-jit (sst udata jitvbase)

@@ -1932,10 +1932,11 @@
                    (cons (vec pvec (xa-be-a64-resolve-rels-loop rels cvbase tbl3 nil)) acc))))
       (xa-be-a64-push-resolved-chunks (cdr placed) tbl3 acc1))))
 
-;; Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image.
-(def xa-be-a64-par-merge-packed (code-chunks data-forms bss-size)
+;; Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image;
+;; `jit-note-p` adds a third PT_NOTE PHDR carrying the `A64_AIR_JIT_V01` capability note (code then starts at 272).
+(def xa-be-a64-par-merge-packed-opts (code-chunks data-forms bss-size jit-note-p)
   (let* ((vbase 4194304)
-         (code-off 176)
+         (code-off (if jit-note-p (xa-elf-air-jit-code-off) 176))
          (sh (xa-be-a64-shift-chunks-loop code-chunks code-off vbase (map) nil))
          (code-end (nth 0 sh))
          (tbl1 (nth 1 sh))
@@ -1950,15 +1951,20 @@
          (tbl3 (put tbl2 "xa_bss_base" (cons bss-vaddr nil)))
          (entry (xa-be-a64-lookup-lbl "_start" tbl3 t))
          (dmemsz (+ (+ data-sz bss-pad) bss-size))
-         (r0 (xa-be-a64-push-ehdr entry 2 nil))
+         (r0 (xa-be-a64-push-ehdr entry (if jit-note-p 3 2) nil))
          (r1 (xa-be-a64-push-phdr 5 0 vbase code-end code-end 65536 r0))
          (r2 (xa-be-a64-push-phdr 6 data-off data-vaddr data-sz dmemsz 65536 r1))
-         (r3 (xa-be-a64-push-resolved-chunks placed tbl3 r2))
+         (r2b (if jit-note-p (xa-push-air-jit-note-raw vbase (cat "A64_AIR_" "JIT_V01") r2) r2))
+         (r3 (xa-be-a64-push-resolved-chunks placed tbl3 r2b))
          (gap (- data-off code-end))
          (r4 (xa-push-zeros-raw gap r3))
          (r5 (xa-be-a64-encode-loop data-forms 0 data-vaddr tbl3 r4))
          (tot-bytes (+ data-off data-sz)))
     (cons tot-bytes (reverse r5))))
+
+;; Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image.
+(def xa-be-a64-par-merge-packed (code-chunks data-forms bss-size)
+  (xa-be-a64-par-merge-packed-opts code-chunks data-forms bss-size nil))
 
 ;; Single-segment compatibility wrapper (for origin/arm64-style form lists)
 ;; Translate legacy/origin-style AArch64 mnemonic aliases (`label`, `adr`, `ldr`, `add`, etc.) to internal IR forms.
@@ -12617,8 +12623,9 @@
                      nil))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-         (data-forms (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms) udata)))
-    (xa-be-a64-par-merge-packed code-chunks data-forms 0)))
+         (data-forms (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs-f jit-syms) udata))
+         (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
+    (xa-be-a64-par-merge-packed-opts code-chunks data-forms 0 jit-note-p)))
 
 ;; Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks.
 (def xa-be-a64-finish-elf-from-user (u-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
