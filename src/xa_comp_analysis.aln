@@ -1560,7 +1560,7 @@
     ((equal argc 2)
      (if (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
            "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-           "slice-ref" "i64-vec-ref" "i32-vec-ref" "u8-vec-ref")
+           "slice-ref" "i32-vec-ref" "u8-vec-ref")
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "u8-vec-find") 1 0))
@@ -10532,7 +10532,7 @@
                "vec-len" "map-len" "string-find"
                "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte"
                "slice-len" "slice-ref" "f64-vec-len"
-               "i64-vec-len" "i64-vec-ref" "f32-vec-len"
+               "i64-vec-len" "f32-vec-len"
                "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum"))))))))
 
 ;; Builds an initial all-`1` parameter-flag list for fixnum-parameter inference.
@@ -11345,7 +11345,6 @@
          (cond
            ((or (equal val "str")
               (equal val "slice")
-              (equal val "i64-vec")
               (equal val "i32-vec")
               (equal val "u8-vec"))
             (xa-typ-cont 1 rem state))
@@ -11474,7 +11473,7 @@
          (and (equal argc 2) (xa-str-in hn "f32-vec-dot" "f32-vec-add")))
      "f32-vec")
     ((and (equal argc 2) (equal hn "f32-vec-scale"))
-     (if (equal idx 0) "f32-vec" "f64"))
+     (if (equal idx 0) "f32-vec" 0))
     ((or (and (equal argc 2) (equal hn "f32-vec-ref"))
          (and (equal argc 3) (equal hn "f32-vec-set")))
      (cond
@@ -13587,7 +13586,7 @@
     "fxand" "fxor" "fxxor" "fxshl" "fxshr" "f64" "f64+"
     "f64-" "f64*" "f64/" "f64sqrt" "f64<" "f64>" "f64=" "f64->int"
     "f64-vec-ref" "f64-vec-len" "vec-ref" "vec-len" "at" "len" "byte" "char-code-at"
-    "string-length" "i64-vec-ref" "i64-vec-len" "__xa_raw_f64_ref" "car" "cdr" "null" "not"
+    "string-length" "i64-vec-len" "__xa_raw_f64_ref" "car" "cdr" "null" "not"
     "eq" "pairp" "vecp" "f64p" "f32-vecp" "i32-vecp" "u8-vecp" "f64-vecp"
     "f32-vec-len" "i32-vec-len" "u8-vec-len" "i32-vec-ref" "u8-vec-ref" "u8-vec-sum"))
 
@@ -19235,7 +19234,7 @@
       "fx<" "fx>" "fx<=" "fx>=" "fx="
       "fxand" "fxor" "fxxor" "fxshl" "fxshr"
       "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
-      "i64-vec-ref" "i32-vec-ref" "u8-vec-ref")))
+      "i32-vec-ref" "u8-vec-ref")))
 
 ;; Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
 (def xa-o2-noalloc-builtin-p (hn args hasraw)

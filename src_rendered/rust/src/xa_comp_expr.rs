@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 784 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 783 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2296,10 +2296,10 @@ pub fn xa_expr_type_vecref(vexpr: Val, idx: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
-/// Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs).
+/// Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed.
 pub fn xa_expr_type_at(args: Val, ctx: Val, mod_: Val) -> Val {
     let ct = xa_expr_type(head(args), ctx, mod_);
-    if ((ct == "str") || (ct == "slice") || (ct == "i64-vec") || (ct == "i32-vec") || (ct == "u8-vec")) {
+    if ((ct == "str") || (ct == "slice") || (ct == "i32-vec") || (ct == "u8-vec")) {
         1
     } else if ((ct == "f64-vec") || (ct == "f32-vec")) {
         "f64"
@@ -2631,7 +2631,7 @@ pub fn xa_expr_fixnum_builtin_p(hname: Val, args: Val, argc: Val, ctx: Val, mod_
         true
     } else if ((argc == 1) && ((hname == "map-len") || (hname == "i64-vec-len") || (hname == "f32-vec-len") || (hname == "i32-vec-len") || (hname == "u8-vec-len") || (hname == "u8-vec-sum"))) {
         true
-    } else if ((argc == 2) && ((hname == "char-code-at") || (hname == "byte") || (hname == "i64-vec-ref") || (hname == "i32-vec-ref") || (hname == "u8-vec-ref"))) {
+    } else if ((argc == 2) && ((hname == "char-code-at") || (hname == "byte") || (hname == "i32-vec-ref") || (hname == "u8-vec-ref"))) {
         true
     } else if ((argc == 2) && (hname == "at")) {
         (xa_expr_type_at(args, ctx, mod_) == 1)
@@ -6595,15 +6595,7 @@ pub fn xa_cg_branch_equal(e1: Val, e2: Val, wanttrue: Val, lbl: Val, ctx: Val, m
         xa_cg_branch_eq_cstr(e2, e1, wanttrue, lbl, ctx, mod_)
     } else {
         let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let ctx1 = head(pr);
-        let m0 = tail(pr);
-        if al_truthy(wanttrue) {
-            xa_cg_branch_equal_true_to(lbl, ctx1, m0)
-        } else {
-            let lp = xa_cmod_label(".Lk", m0);
-            let lok = head(lp);
-            cons(ctx1, xa_emit(xa_emit(tail(lp), cmp_rr(7, 6)), jcc("e", lok), call("rt_equal_bool"), cmp_ri(0, 0), jcc("e", lbl), label(lok)))
-        }
+        cons(head(pr), xa_emit(tail(pr), call("rt_equal_bool"), cmp_ri(0, 0), jcc(xa_pick_cc("ne", wanttrue), lbl)))
     }
 }
 
@@ -6649,11 +6641,6 @@ pub fn xa_cg_branch_eq_cstr_true_with(slen: Val, c0: Val, lbl: Val, ctx: Val, mo
     let lp = xa_cmod_label(".Lf", mod_);
     let lfail = head(lp);
     cons(ctx, xa_emit(xa_emit(tail(lp), cmp_rr(0, 6)), jcc("e", lbl), lea_rm(1, 0, -2), test_ri(1, 7), jcc("ne", lfail), mov_rm(1, 0, 6), cmp_ri(1, slen), jcc("ne", lfail), movzx_rm8(1, 0, 14), cmp_ri(1, c0), jcc("ne", lfail), mov_rr(7, 0), call("rt_equal_bool"), cmp_ri(0, 0), jcc("ne", lbl), label(lfail)))
-}
-
-/// Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`.
-pub fn xa_cg_branch_equal_true_to(lbl: Val, ctx: Val, mod_: Val) -> Val {
-    cons(ctx, xa_emit(mod_, cmp_rr(7, 6), jcc("e", lbl), call("rt_equal_bool"), cmp_ri(0, 0), jcc("ne", lbl)))
 }
 
 /// Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
@@ -7314,7 +7301,7 @@ pub fn xa_cg_inline_pvecref_over(ty: Val, sub: Val, isi32: Val, slowlbl: Val, ar
     }
 }
 
-/// Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback.
+/// Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 pub fn xa_cg_inline_i64vecref_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let vexpr = head(args);
     let iexpr = nth(1, args);
@@ -7324,16 +7311,16 @@ pub fn xa_cg_inline_i64vecref_over(args: Val, intail: Val, ctx: Val, mod_: Val) 
     let inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod_);
     let pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod_);
     let ctx1 = head(pr);
+    let lp = xa_cmod_label(".Ld", tail(pr));
+    let ldone = head(lp);
     if (al_truthy(isi64v) && al_truthy(ifix) && al_truthy(inb)) {
-        cons(ctx1, xa_emit(xa_emit(tail(pr), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+        cons(ctx1, xa_emit(xa_emit(tail(lp), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_finish_tail(intail, ctx1)))
     } else {
-        let lp1 = xa_cmod_label(".Ls", tail(pr));
+        let lp1 = xa_cmod_label(".Ls", tail(lp));
         let lslow = head(lp1);
-        let lp2 = xa_cmod_label(".Ld", tail(lp1));
-        let ldone = head(lp2);
-        let m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp2));
+        let m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp1));
         let m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7);
-        cons(ctx1, xa_emit((if al_truthy(inb) { m8 } else { xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) }), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+        cons(ctx1, xa_emit((if al_truthy(inb) { m8 } else { xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) }), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
     }
 }
 
@@ -8860,7 +8847,7 @@ pub fn xa_cg_inline_eq_imm(expr: Val, imm: Val, intail: Val, ctx: Val, mod_: Val
     cons(ctx1, __th_3)
 }
 
-/// Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`.
+/// Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 pub fn xa_cg_inline_equal_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let e1 = head(args);
     let e2 = nth(1, args);
@@ -8868,16 +8855,9 @@ pub fn xa_cg_inline_equal_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> V
         xa_cg_inline_eq_over(args, intail, ctx, mod_)
     } else {
         let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let lp = xa_cmod_label(".Ld", tail(pr));
-        let ldone = head(lp);
-        let m3 = xa_emit(tail(lp), mov_rrip(0, "rt_val_t"));
-        let m4 = xa_emit(m3, cmp_rr(7, 6));
-        let m5 = xa_emit(m4, jcc("e", ldone));
-        let m6 = xa_emit(m5, call("rt_equal_bool"));
-        let m7 = xa_emit(m6, cmp_ri(0, 0));
-        let m8 = xa_emit_bool_cmov("ne", m7);
-        let m9 = xa_emit(m8, label(ldone));
-        cons(head(pr), xa_finish_tail(intail, head(pr), m9))
+        let ctx1 = head(pr);
+        let m1 = xa_emit(tail(pr), call("rt_equal_bool"), cmp_ri(0, 0));
+        cons(ctx1, xa_finish_tail(intail, ctx1, xa_emit_bool_cmov("ne", m1)))
     }
 }
 

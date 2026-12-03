@@ -2172,7 +2172,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
             false -> 0
         end;
         false -> case (Argc =:= 2) of
-            true -> case al_truthy(xa_str_in(Hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")) of
+            true -> case al_truthy(xa_str_in(Hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref")) of
                 true -> 1;
                 false -> 0
             end;
@@ -13712,7 +13712,7 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                     Hn = al_str(Hd),
                     case ((not al_null(xa_sb_has_p(Hn, Pfix))) orelse al_truthy(xa_sb_has_p(Hn, Funs))) of
                         true -> nil;
-                        false -> xa_str_in(Hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "i64-vec-ref", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
+                        false -> xa_str_in(Hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "string-length", "char-code", "char-code-at", "byte", "length", "len", "vec-len", "map-len", "string-find", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-byte", "slice-len", "slice-ref", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "i32-vec-ref", "u8-vec-len", "u8-vec-ref", "u8-vec-sum")
                     end
             end
         end
@@ -14801,7 +14801,7 @@ end, Rem, State);
                                             false -> xa_typ_cont("vec", Rem, State)
                                         end;
                                         false -> case (Kind =:= 6) of
-                                            true -> case ((Val =:= "str") orelse (Val =:= "slice") orelse (Val =:= "i64-vec") orelse (Val =:= "i32-vec") orelse (Val =:= "u8-vec")) of
+                                            true -> case ((Val =:= "str") orelse (Val =:= "slice") orelse (Val =:= "i32-vec") orelse (Val =:= "u8-vec")) of
                                                 true -> xa_typ_cont(1, Rem, State);
                                                 false -> case ((Val =:= "f64-vec") orelse (Val =:= "f32-vec")) of
                                                     true -> xa_typ_cont("f64", Rem, State);
@@ -15014,7 +15014,7 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
         false -> case ((Argc =:= 2) andalso (Hn =:= "f32-vec-scale")) of
             true -> case (Idx =:= 0) of
                 true -> "f32-vec";
-                false -> "f64"
+                false -> 0
             end;
             false -> case (((Argc =:= 2) andalso (Hn =:= "f32-vec-ref")) orelse ((Argc =:= 3) andalso (Hn =:= "f32-vec-set"))) of
                 true -> case (Idx =:= 0) of
@@ -17801,7 +17801,7 @@ xa_xmm_count_f64_params(Params, Ptypes, Mutset, Boxset, Cnt) ->
 
 %% Whitelist of builtins safe to call inside an unboxed `xmm8..xmm11` self-TCO loop without clobbering `xmm8..xmm11`.
 xa_xmm_allowed_builtin_p(Hn) ->
-    xa_str_in(Hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-ref", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum").
+    xa_str_in(Hn, "+", "-", "*", "<", "<=", ">", ">=", "=", "fx+", "fx-", "fx*", "fx<", "fx<=", "fx>", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "f64", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "f64->int", "f64-vec-ref", "f64-vec-len", "vec-ref", "vec-len", "at", "len", "byte", "char-code-at", "string-length", "i64-vec-len", "__xa_raw_f64_ref", "car", "cdr", "null", "not", "eq", "pairp", "vecp", "f64p", "f32-vecp", "i32-vecp", "u8-vecp", "f64-vecp", "f32-vec-len", "i32-vec-len", "u8-vec-len", "i32-vec-ref", "u8-vec-ref", "u8-vec-sum").
 
 %% Recognizes 1-arg struct field accessor functions (`__xa_raw_f64_ref`/`vec-ref`) that inline safely inside
 %% `xmm8..xmm11` loops.
@@ -24900,7 +24900,7 @@ xa_o2_noalloc_builtin1_p(Hn) ->
 xa_o2_noalloc_builtin2_p(Hn, Args, Hasraw) ->
     case (Hn =:= "vec-ref") of
         true -> (al_nth(1, Args) =:= 0);
-        false -> xa_str_in(Hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i64-vec-ref", "i32-vec-ref", "u8-vec-ref")
+        false -> xa_str_in(Hn, "eq", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "i32-vec-ref", "u8-vec-ref")
     end.
 
 %% Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
