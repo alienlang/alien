@@ -1,6 +1,6 @@
 ;;; lib/exp/fs_safe.aln — Syscall-backed canonical filesystem confinement helpers
 ;;;
-;;; Ready for integration once Worker 1 merges fundamental syscalls:
+;;; Syscall-backed canonical filesystem confinement helpers using:
 ;;;   sys-lstat, sys-readlink, sys-getcwd (capability: !fs-ro)
 ;;;
 ;;; Complements pure lexical helpers in `exp.path` with canonical symlink resolution
@@ -60,11 +60,13 @@
 
   ;; Canonicalizes an absolute or relative path, resolving all intermediate symlinks to root.
   (def realpath-m ((p str)) !fs-ro
-    (let* ((abs-p (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47))
-                    p
-                    (cat (sys-getcwd) "/" p)))
-           (segs (path/split-segments abs-p)))
-      (realpath-loop "/" segs 0)))
+    (if (fx= (len p) 0)
+      (cons nil "empty path")
+      (let* ((abs-p (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47))
+                      p
+                      (cat (sys-getcwd) "/" p)))
+             (segs (path/split-segments abs-p)))
+        (realpath-loop "/" segs 0))))
 
   ;; Validates path confinement against workspace root, resolving symlinks to prevent escapes.
   (def resolve-canonical ((workspace str) (raw-path str)) !fs-ro
@@ -85,41 +87,55 @@
                     (cons nil (cat "symlink escapes workspace: " raw-path)))))))))))
 
   ;; Reads directory entries via sys-readdir and initiates traversal loop over non-hidden entries.
-  (def- walk-dir-loop ((cur-dir str) (workspace str) (acc list)) !fs-ro
-    (let ((entries (sys-readdir cur-dir)))
-      (if (null entries)
+  (def- walk-dir-loop ((cur-dir str) (workspace str) (acc list) (visited list)) !fs-ro
+    (let ((c (realpath-m cur-dir)))
+      (if (or (null (car c)) (member (cdr c) visited))
         acc
-        (walk-entries-loop entries cur-dir workspace acc))))
+        (let ((nvisited (cons (cdr c) visited))
+              (entries (sys-readdir cur-dir)))
+          (if (null entries)
+            acc
+            (walk-entries-loop entries cur-dir workspace acc nvisited))))))
 
   ;; Iterates directory entry list, recursing into confined subdirectories and accumulating files.
-  (def- walk-entries-loop ((entries list) (cur-dir str) (workspace str) (acc list)) !fs-ro
+  (def- walk-entries-loop ((entries list) (cur-dir str) (workspace str) (acc list) (visited list)) !fs-ro
     (if (null entries)
       acc
       (let* ((ent (car entries))
              (full (if (equal cur-dir "/") (cat "/" ent) (cat cur-dir "/" ent))))
         (cond
           ((or (equal ent ".") (equal ent ".."))
-           (walk-entries-loop (cdr entries) cur-dir workspace acc))
+           (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
           ((symlink-p full)
            ;; Verify symlink target stays strictly within workspace
            (let ((res (resolve-canonical workspace full)))
              (if (null (car res))
-               (walk-entries-loop (cdr entries) cur-dir workspace acc)
+               (walk-entries-loop (cdr entries) cur-dir workspace acc visited)
                (let ((st (sys-stat (cdr res))))
-                 (if (and (not (null st)) (not (null (nth 3 st))))
-                   ;; Directory symlink inside workspace: recurse
-                   (let ((sub-acc (walk-dir-loop full workspace acc)))
-                     (walk-entries-loop (cdr entries) cur-dir workspace sub-acc))
-                   ;; File symlink inside workspace
-                   (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc)))))))
+                 (cond
+                   ((null st)
+                    ;; Dangling symlink: ignore
+                    (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
+                   ((not (null (nth 3 st)))
+                    ;; Directory symlink inside workspace: recurse with loop detection
+                    (let ((sub-acc (walk-dir-loop full workspace acc visited)))
+                      (walk-entries-loop (cdr entries) cur-dir workspace sub-acc visited)))
+                   (t
+                    ;; Regular file symlink inside workspace
+                    (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited)))))))
           (t
            (let ((st (sys-stat full)))
-             (if (and (not (null st)) (not (null (nth 3 st))))
-               ;; Directory: recurse
-               (let ((sub-acc (walk-dir-loop full workspace acc)))
-                 (walk-entries-loop (cdr entries) cur-dir workspace sub-acc))
-               ;; Regular file
-               (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc)))))))))
+             (cond
+               ((null st)
+                ;; Non-existent entry: ignore
+                (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
+               ((not (null (nth 3 st)))
+                ;; Directory: recurse with loop detection
+                (let ((sub-acc (walk-dir-loop full workspace acc visited)))
+                  (walk-entries-loop (cdr entries) cur-dir workspace sub-acc visited)))
+               (t
+                ;; Regular file
+                (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited)))))))))
 
   ;; Traverses directory hierarchy collecting regular files while ignoring escaping symlinks.
   (def walk-files-safe ((dir str) (workspace str)) !fs-ro
@@ -129,4 +145,4 @@
         canon-dir
         (if (null (car canon-ws))
           canon-ws
-          (cons t (walk-dir-loop (cdr canon-dir) (cdr canon-ws) nil)))))))
+          (cons t (walk-dir-loop (cdr canon-dir) (cdr canon-ws) nil nil)))))))

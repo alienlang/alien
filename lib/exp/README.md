@@ -53,6 +53,10 @@ Pure JSON Lines (JSONL) parser and formatter:
 
 ### `exp.fs_safe` (`lib/exp/fs_safe.aln`)
 Syscall-backed confinement and traversal companion:
-- **Status**: Ready for integration once Worker 1 merges `sys-lstat`, `sys-readlink`, and `sys-getcwd`.
+- **Status**: Live & verified (integrated with `sys-lstat`, `sys-readlink`, and `sys-getcwd`).
 - **Capabilities**: `!fs-ro`.
-- **Functions**: `symlink-p`, `realpath-m`, `resolve-canonical`, `walk-files-safe`.
+- **Functions**:
+  - `symlink-p`: `(symlink-p p) -> bool` (queries `sys-lstat` checking `S_IFLNK` bitmask `40960`).
+  - `realpath-m`: `(realpath-m p) -> (cons t canonical-path) | (cons nil err-msg)` (resolves all intermediate symlinks to root, bounded to 40 hops).
+  - `resolve-canonical`: `(resolve-canonical workspace raw-path) -> (cons t confined-canonical-path) | (cons nil err-msg)` (validates path confinement against workspace root, resolving symlinks to prevent escapes).
+  - `walk-files-safe`: `(walk-files-safe dir workspace) -> (cons t file-paths) | (cons nil err-msg)` (traverses directory hierarchy collecting regular files while ignoring escaping symlinks, dangling symlinks, and directory loops).

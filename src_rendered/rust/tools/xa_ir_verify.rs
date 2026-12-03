@@ -5115,7 +5115,7 @@ pub fn xav_amir_step_aux(ins: Val, prev_ins: Val, prev_aux: Val, aux: Val, vk: V
     let h0 = (aux & notw);
     let fx0 = ((aux >> 16) & notw);
     let h1 = (if ((op == 2) && ((nth(3, ins) == -5) || (nth(3, ins) == -2) || (nth(3, ins) == -1)) && (!(nth(2, ins) == 4)) && (!(nth(2, ins) == 5)) && (!(xav_vk_get(vk, nth(2, ins)) == 2))) { (h0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(xav_amir_hdr_has_p(aux, nth(2, ins)))) { (h0 | xav_bit(nth(1, ins))) } else { h0 }) });
-    let fx1 = (if ((op == 34) && (nth(2, ins) == 3)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 4) && (al_mod(nth(2, ins), 8) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 31) && ((nth(2, ins) & 7) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 24) || (op == 27)) && (nth(1, ins) == nth(2, ins))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 77) && (nth(3, ins) == 8)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 37) && (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) || al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 12) && (nth(2, ins) == 8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(1, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { fx0 }) }) }) }) }) }) }) });
+    let fx1 = (if ((op == 34) && (nth(2, ins) == 3)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 4) && (al_mod(nth(2, ins), 8) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 31) && ((nth(2, ins) & 7) == 0)) { (fx0 | xav_bit(nth(1, ins))) } else { (if (((op == 24) || (op == 27)) && (nth(1, ins) == nth(2, ins))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 77) && (nth(3, ins) == 8)) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 1) && al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 37) && (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) || al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 12) && (nth(2, ins) == 8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(1, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { (if ((op == 14) && (nth(3, ins) == -8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == nth(2, ins)) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) { (fx0 | xav_bit(nth(1, ins))) } else { fx0 }) }) }) }) }) }) }) }) });
     xav_amir_pack_aux(h1, fx1)
 }
 
@@ -5334,7 +5334,7 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
             let dst = nth(1, ins);
             let base = nth(2, ins);
             let disp = nth(3, ins);
-            if ((!((amask & xav_bit(base)) == 0)) && (!((disp & 7) == 0))) {
+            if (((!((amask & xav_bit(base)) == 0)) && (!((disp & 7) == 0))) || ((disp == -8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == base) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, base)))) {
                 (xav_vk_set(vk, dst, 1), rslots)
             } else {
                 xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
@@ -5790,31 +5790,41 @@ pub fn xav_amir_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l
 }
 
 /// Path-sensitive fixnum tag-guard check: if block ends in
-///   [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
+///   (13 r 7) (5 "ne" slow)
+///   OR [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 /// AND the taken target block `slow` is strictly distinct from `fall-blk` (b+1),
 /// then on the fallthrough successor (b+1), (r & 7) == 0 is proven (r is a fixnum!).
 pub fn xav_amir_fallthrough_fx_reg(imap: Val, s: Val, e: Val, l2b: Val, fall_blk: Val) -> Val {
     let i0 = al_wrap((e - 1));
-    if (i0 < al_wrap((s + 2))) {
+    if (i0 < al_wrap((s + 1))) {
         -1
     } else {
         let ins0 = imap.get(i0);
         let ins1 = imap.get(al_wrap((i0 - 1)));
-        let ins2 = imap.get(al_wrap((i0 - 2)));
-        if ((head(ins0) == 5) && (nth(1, ins0) == "ne") && al_truthy({
+        let ne_ok = (if (head(ins0) == 5) { (if (nth(1, ins0) == "ne") { {
     let tk = xav_lbl_key(nth(2, ins0));
     (l2b.contains_key(tk) && (!(l2b.get(tk) == fall_blk)))
-}) && (((head(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((head(ins1) == 10) && (nth(2, ins1) == 0))) && (head(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)) {
-            let tmp = nth(1, ins2);
-            if (al_wrap((i0 - 3)) >= s) {
-                let ins3 = imap.get(al_wrap((i0 - 3)));
-                if ((head(ins3) == 1) && (nth(1, ins3) == tmp)) {
-                    nth(2, ins3)
+} } else { None }) } else { None });
+        if (!al_truthy(ne_ok)) {
+            -1
+        } else if ((head(ins1) == 13) && (nth(2, ins1) == 7)) {
+            nth(1, ins1)
+        } else if (i0 >= al_wrap((s + 2))) {
+            let ins2 = imap.get(al_wrap((i0 - 2)));
+            if ((((head(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((head(ins1) == 10) && (nth(2, ins1) == 0))) && (head(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)) {
+                let tmp = nth(1, ins2);
+                if (al_wrap((i0 - 3)) >= s) {
+                    let ins3 = imap.get(al_wrap((i0 - 3)));
+                    if ((head(ins3) == 1) && (nth(1, ins3) == tmp)) {
+                        nth(2, ins3)
+                    } else {
+                        tmp
+                    }
                 } else {
                     tmp
                 }
             } else {
-                tmp
+                -1
             }
         } else {
             -1

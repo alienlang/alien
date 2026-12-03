@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 546 fns, 0 structs | 24 effectful]
+// [Alien pure view (ts) | 552 fns, 0 structs | 25 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2183,7 +2183,7 @@ export function xanFlattenModules(forms: unknown): unknown {
  * Reject special forms, keywords, and booleans as step heads inside ->> pipelines.
  */
 export function xanThreadBadHeadP(hn: unknown): unknown {
-  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "__xan_float") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "nil") || al_equal(hn, "t")))))))))))))))))))))))))))))))))))))))))))));
+  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "__xan_float") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "nil") || al_equal(hn, "t")))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
 /** Fast-path scan checking whether any form in the AST mentions the ->> thread-last macro. */
@@ -8851,6 +8851,61 @@ export function xanVcEvalVecLit(st: unknown, n: unknown): unknown {
   return cons(true, [[vid, sym("vec"), s2]]);
 }
 
+export function xanVcEvalOrSplitBrs(brs: unknown, tbrAcc: unknown, fstAcc: unknown): unknown {
+  if ((brs === null)) {
+    return cons(true, cons(reverse(tbrAcc), reverse(fstAcc)));
+  } else {
+    const b = head(brs);
+    const vid = al_at(b, 0n);
+    const k = al_at(b, 1n);
+    const s1 = al_at(b, 2n);
+    if ((!(al_eq(k, sym("bool"))))) {
+      return xanErrCat("Expected bool operand in value-position 'or', got ", String(k));
+    } else {
+      return xanLetOk((tPr(xanVcPruneStates([xanStAddTne(s1, vid, xanStFalseId())], null)))(fPr(xanVcPruneStates([xanStAddTeq(s1, vid, xanStFalseId())], null))), (() => {
+  const tbrs = xanVcStsToBrs(tPr, vid, sym("bool"), null);
+  return xanVcEvalOrSplitBrs(tail(brs), xanRevAppend(tbrs, tbrAcc), xanRevAppend(fPr, fstAcc));
+})());
+    }
+  }
+}
+
+export function xanVcEvalOrOnSts(args: unknown, env: unknown, sts: unknown, genv: unknown, expK: unknown, acc: unknown): unknown {
+  if ((sts === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xanLetOk((r(xanVcEvalOr(args, env, head(sts), genv, expK)))(), xanVcEvalOrOnSts(args, env, tail(sts), genv, expK, xanRevAppend(r, acc)));
+  }
+}
+
+export function xanVcEvalOr(args: unknown, env: unknown, st: unknown, genv: unknown, expK: unknown): unknown {
+  if ((args === null)) {
+    return cons(true, [[xanStFalseId(), sym("bool"), st]]);
+  } else if ((tail(args) === null)) {
+    return xanVcEval(head(args), env, st, genv, expK);
+  } else {
+    return xanLetOk((er(xanVcEval(head(args), env, st, genv, null)))(sp(xanVcEvalOrSplitBrs(er, null, null)), fbrs(xanVcEvalOrOnSts(tail(args), env, tail(sp), genv, expK, null))), cons(true, xanAppendFast(head(sp), fbrs)));
+  }
+}
+
+export function xanVcEvalAndOnSts(args: unknown, env: unknown, sts: unknown, genv: unknown, expK: unknown, acc: unknown): unknown {
+  if ((sts === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xanLetOk((r(xanVcEvalAnd(args, env, head(sts), genv, expK)))(), xanVcEvalAndOnSts(args, env, tail(sts), genv, expK, xanRevAppend(r, acc)));
+  }
+}
+
+export function xanVcEvalAnd(args: unknown, env: unknown, st: unknown, genv: unknown, expK: unknown): unknown {
+  if ((args === null)) {
+    return cons(true, [[xanStTrueId(), sym("bool"), st]]);
+  } else if ((tail(args) === null)) {
+    return xanVcEval(head(args), env, st, genv, expK);
+  } else {
+    return xanLetOk((cr(xanVcEvalCond(head(args), env, st, genv)))(tbrs(xanVcEvalAndOnSts(tail(args), env, head(cr), genv, expK, null)), fbrs(xanVcEvalOnSts(null, env, tail(cr), genv, expK, null))), cons(true, xanAppendFast(tbrs, fbrs)));
+  }
+}
+
 /** Main Symbolic Expression Evaluator -> (cons t (list (vec val-id kind st))) | (cons nil err) */
 export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknown, expK: unknown): unknown {
   if (numberp(expr)) {
@@ -8907,17 +8962,11 @@ export function xanVcEval(expr: unknown, env: unknown, st: unknown, genv: unknow
       }
     } else if (al_eq(hd, sym("__xa_vec_lit"))) {
       return xanVcEvalVecLit(st, alen);
-    } else if ((al_eq(hd, sym("and")) && (alen === 0n))) {
-      return cons(true, [[xanStTrueId(), sym("bool"), st]]);
-    } else if ((al_eq(hd, sym("or")) && (alen === 0n))) {
-      return cons(true, [[xanStFalseId(), sym("bool"), st]]);
-    } else if (((al_eq(hd, sym("and")) || al_eq(hd, sym("or"))) && (alen === 1n))) {
-      return xanVcEval(head(args), env, st, genv, expK);
     } else if (al_eq(hd, sym("and"))) {
-      return xanVcEval([sym("if"), head(args), cons(sym("and"), tail(args)), null], env, st, genv, expK);
+      return xanVcEvalAnd(args, env, st, genv, expK);
     } else if (al_eq(hd, sym("or"))) {
-      return xanVcEval([sym("let"), [[sym("__xan_or"), head(args)]], [sym("if"), sym("__xan_or"), sym("__xan_or"), cons(sym("or"), tail(args))]], env, st, genv, expK);
-    } else if ((al_eq(hd, sym("<")) || al_eq(hd, sym("<=")) || al_eq(hd, sym(">")) || al_eq(hd, sym(">=")) || al_eq(hd, sym("=")) || al_eq(hd, sym("fx<")) || al_eq(hd, sym("fx<=")) || al_eq(hd, sym("fx>")) || al_eq(hd, sym("fx>=")) || al_eq(hd, sym("fx=")) || al_eq(hd, sym("equal")) || al_eq(hd, sym("eq")) || al_eq(hd, sym("not")) || al_eq(hd, sym("and")) || al_eq(hd, sym("or")) || al_eq(hd, sym("null")) || al_eq(hd, sym("pairp")))) {
+      return xanVcEvalOr(args, env, st, genv, expK);
+    } else if ((al_eq(hd, sym("<")) || al_eq(hd, sym("<=")) || al_eq(hd, sym(">")) || al_eq(hd, sym(">=")) || al_eq(hd, sym("=")) || al_eq(hd, sym("fx<")) || al_eq(hd, sym("fx<=")) || al_eq(hd, sym("fx>")) || al_eq(hd, sym("fx>=")) || al_eq(hd, sym("fx=")) || al_eq(hd, sym("equal")) || al_eq(hd, sym("eq")) || al_eq(hd, sym("not")) || al_eq(hd, sym("null")) || al_eq(hd, sym("pairp")))) {
       return xanLetOk((cr(xanVcEvalCond(expr, env, st, genv)))(), (() => {
   const tbrs = xanVcStsToBrs(head(cr), xanStTrueId(), sym("bool"), null);
   const fbrs = xanVcStsToBrs(tail(cr), xanStFalseId(), sym("bool"), null);
@@ -10780,6 +10829,16 @@ export function xanStAllRejectedNot(srcs: unknown, idx: unknown): unknown {
   }
 }
 
+/** @caps (!io !try) */
+export function xanStR5OrHygiene(): unknown {
+  const okSrc = ("(def hygiene-or-false ((__xan_or bool)) -> i64\n" + "  (requires (not __xan_or))\n" + "  (ensures (= result 0))\n" + "  (let ((r (or nil __xan_or))) (if r 1 0)))\n" + "(def hygiene-or-true ((__xan_or bool)) -> i64\n" + "  (requires __xan_or)\n" + "  (ensures (= result 1))\n" + "  (let ((r (or nil __xan_or))) (if r 1 0)))\n" + "(def hygiene-or-3 ((__xan_or bool) (b bool)) -> i64\n" + "  (requires __xan_or)\n" + "  (ensures (= result 1))\n" + "  (let ((r (or nil b __xan_or))) (if r 1 0)))\n");
+  const okR = xanVerifySource(okSrc);
+  const badSrcs = ["(def capture-or ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil __xan_or))) (if r 1 0)))", "(def oob-via-or ((__xan_or bool)) -> i64 (let ((v (i64-vec-make 1 42)) (r (or nil __xan_or))) (if r (i64-vec-ref v 99) 0)))", "(def capture-or-nested ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil (or nil __xan_or)))) (if r 1 0)))", "(def bad-thread-dm ((x i64)) -> i64 (->> x (defmacro a)))"];
+  const badR = xanStAllRejected(badSrcs, 0n);
+  const ok = (al_truthy(head(okR)) ? head(badR) : null);
+  return xanStReport("r5-or-hygiene-fail-closed", ok, (al_truthy(ok) ? "R5-4 hygienic value-position or: capture-or & oob-via-or fail closed, valid __xan_or specs pass" : ((head(okR) === null) ? ("valid hygiene-or failed: " + tail(okR)) : tail(badR))));
+}
+
 /** Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG). */
 /** @caps (!io !try) */
 export function xanRunSelfTest(): unknown {
@@ -10793,7 +10852,8 @@ export function xanRunSelfTest(): unknown {
   const p7 = xanStOptEquiv();
   const p8 = xanStReader();
   const p9 = xanStCallGraph();
-  const ok = (al_truthy(p1) ? (al_truthy(p2) ? (al_truthy(p3) ? (al_truthy(p4) ? (al_truthy(p5) ? (al_truthy(p6) ? (al_truthy(p7) ? (al_truthy(p8) ? p9 : null) : null) : null) : null) : null) : null) : null) : null);
+  const p10 = xanStR5OrHygiene();
+  const ok = (al_truthy(p1) ? (al_truthy(p2) ? (al_truthy(p3) ? (al_truthy(p4) ? (al_truthy(p5) ? (al_truthy(p6) ? (al_truthy(p7) ? (al_truthy(p8) ? (al_truthy(p9) ? p10 : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const ms = xanFormatMs((sysTimeNs() - t0));
   print(((al_truthy(ok) ? "SELF-TEST ALL PASSED in " : "SELF-TEST FAILED in ") + ms + " ms"));
   if (al_truthy(ok)) {
