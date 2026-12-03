@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1842 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1846 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -5249,6 +5249,19 @@ pub fn xa_mac_adt_sub_one(fargs: Val, hasg: Val, guard: Val, body: Val, vsym: Va
     }
 }
 
+/// Bounded AST node counter. Walk each cdr spine directly and queue only nested pair heads.
+pub fn xa_mac_count_nodes_spine(e: Val, stk: Val, cnt: Val, maxcnt: Val) -> Val {
+    if (cnt > maxcnt) {
+        cnt
+    } else if (!pairp(e)) {
+        xa_mac_count_nodes_lim(stk, (cnt + 1), maxcnt)
+    } else if pairp(head(e)) {
+        xa_mac_count_nodes_spine(tail(e), cons(head(e), stk), (cnt + 1), maxcnt)
+    } else {
+        xa_mac_count_nodes_spine(tail(e), stk, (cnt + 2), maxcnt)
+    }
+}
+
 /// Bounded explicit-stack AST node counter used to short-circuit sandbox size checks.
 pub fn xa_mac_count_nodes_lim(stk: Val, cnt: Val, maxcnt: Val) -> Val {
     if stk.is_none() {
@@ -5256,13 +5269,7 @@ pub fn xa_mac_count_nodes_lim(stk: Val, cnt: Val, maxcnt: Val) -> Val {
     } else if (cnt > maxcnt) {
         cnt
     } else {
-        let e = head(stk);
-        let rem = tail(stk);
-        if pairp(e) {
-            xa_mac_count_nodes_lim(cons(head(e), cons(tail(e), rem)), (cnt + 1), maxcnt)
-        } else {
-            xa_mac_count_nodes_lim(rem, (cnt + 1), maxcnt)
-        }
+        xa_mac_count_nodes_spine(head(stk), tail(stk), cnt, maxcnt)
     }
 }
 
@@ -6410,16 +6417,40 @@ pub fn xa_mac_typed_params(params: Val, rebound: Val, acc: Val) -> Val {
     }
 }
 
-/// Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
-/// `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+/// Scopes a definition body's macro table with typed parameters that are never rebound. Untyped definitions
+/// cannot contribute an ADT type argument, so they do not need a whole-body binder scan.
 pub fn xa_mac_def_scope_stbl(params: Val, body: Val, stbl: Val) -> Val {
-    xa_avl_put(" ?mtparams", xa_mac_typed_params(params, xa_mac_body_binders(body, None), None), stbl)
+    let typed = xa_mac_typed_params(params, None, None);
+    let scoped = (if typed.is_none() { None } else { {
+    let rebound = xa_mac_body_binders(body, None);
+    if rebound.is_none() {
+        typed
+    } else {
+        xa_mac_typed_params(params, rebound, None)
+    }
+} });
+    xa_avl_put(" ?mtparams", scoped, stbl)
 }
 
-/// Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
-/// `defun`/`defun-local`, and expanding bodies.
-pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val {
-    let _sbx = xa_mac_sbx_chk(acc, stbl);
+/// Count only the new output spine cells and their forms. Its unchanged suffix is already counted.
+pub fn xa_mac_top_count_new(acc: Val, prev: Val, cnt: Val, lim: Val) -> Val {
+    if (cnt > lim) {
+        panic!("{}", "Sandbox error: expanded expression too large");
+    } else if al_eq(acc, prev) {
+        cnt
+    } else {
+        xa_mac_top_count_new(tail(acc), prev, xa_mac_count_nodes_spine(head(acc), None, (cnt + 1), lim), lim)
+    }
+}
+
+/// Check the size of newly emitted forms before expanding the next top-level form.
+pub fn xa_mac_top_next(forms: Val, stbl: Val, gid: Val, acc: Val, prev: Val, lim: Val, cnt: Val) -> Val {
+    let n = (if lim.is_none() { cnt } else { xa_mac_top_count_new(acc, prev, cnt, lim) });
+    xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, n)
+}
+
+/// Iterate the top-level expansion, retaining the sandbox node count across steps.
+pub fn xa_mac_expand_top_counted(forms: Val, stbl: Val, gid: Val, acc: Val, lim: Val, cnt: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -6428,18 +6459,18 @@ pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val 
         if (pairp(f) && symbolp(head(f))) {
             let hn = head(f).to_string();
             if ((hn == "defstruct") || (hn == "struct")) {
-                xa_mac_expand_top_loop(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc))
+                xa_mac_top_next(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc), acc, lim, cnt)
             } else if (hn == "data") {
-                xa_mac_expand_top_loop(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc))
+                xa_mac_top_next(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc), acc, lim, cnt)
             } else if ((hn == "export") || (hn == "__xa_mod_priv_meta")) {
-                xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+                xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             } else if (hn == "__xa_mod_top") {
                 let inner = nth(2, f);
                 if xa_mac_has_match_loop(vec![inner]).is_none() {
-                    xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+                    xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
                 } else {
                     let rw = xa_mac_rw_eval(inner, None, stbl, gid);
-                    xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(vec![sym("__xa_mod_top"), nth(1, f), head(rw)], acc))
+                    xa_mac_top_next(rem, stbl, tail(rw), cons(vec![sym("__xa_mod_top"), nth(1, f), head(rw)], acc), acc, lim, cnt)
                 }
             } else if ((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) {
                 let normhd = (if ((hn == "def") || (hn == "defun")) { sym("defun") } else { sym("defun-local") });
@@ -6457,7 +6488,7 @@ pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val 
                 let body_needs = xa_mac_has_match_loop(body);
                 if (body_needs.is_none() && (xa_mac_params_need_p(nth(2, f))).is_none() && (xa_mac_ret_needs_p(hasret, rawret)).is_none()) {
                     let nf = (if ((hn == "def") || (hn == "def-")) { cons(normhd, tail(f)) } else { f });
-                    xa_mac_expand_top_loop(rem, stbl, gid, cons(nf, acc))
+                    xa_mac_top_next(rem, stbl, gid, cons(nf, acc), acc, lim, cnt)
                 } else {
                     let rwp = xa_mac_rw_param_preds(nth(2, f), fnstbl, gid, None);
                     let rwr = xa_mac_rw_ret_pred(hasret, rawret, fnstbl, tail(rwp));
@@ -6465,20 +6496,32 @@ pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val 
                     let withcap = (if al_truthy(hascap) { cons(rawcap, head(rw)) } else { head(rw) });
                     let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(head(rwr), withcap)) } else { withcap });
                     let nf = cons(normhd, cons(hdr, cons(head(rwp), nrest)));
-                    xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(nf, acc))
+                    xa_mac_top_next(rem, stbl, tail(rw), cons(nf, acc), acc, lim, cnt)
                 }
             } else if xa_mac_has_match_loop(vec![f]).is_none() {
-                xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+                xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             } else {
                 let rw = xa_mac_rw_eval(f, None, stbl, gid);
-                xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(head(rw), acc))
+                xa_mac_top_next(rem, stbl, tail(rw), cons(head(rw), acc), acc, lim, cnt)
             }
         } else if xa_mac_has_match_loop(vec![f]).is_none() {
-            xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+            xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
         } else {
             let rw = xa_mac_rw_eval(f, None, stbl, gid);
-            xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(head(rw), acc))
+            xa_mac_top_next(rem, stbl, tail(rw), cons(head(rw), acc), acc, lim, cnt)
         }
+    }
+}
+
+/// Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
+pub fn xa_mac_expand_top_loop(forms: Val, stbl: Val, gid: Val, acc: Val) -> Val {
+    let hit = xa_avl_get("__sbx_nodelim", stbl);
+    let lim = tail(hit);
+    let cnt = (if hit.is_none() { 0 } else { xa_mac_count_nodes_spine(acc, None, 0, lim) });
+    if (al_truthy(hit) && (cnt > lim)) {
+        panic!("{}", "Sandbox error: expanded expression too large");
+    } else {
+        xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt)
     }
 }
 
