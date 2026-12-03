@@ -4898,6 +4898,7 @@
          (mod0 (xa-cmod-upd mod0a :o2 xcmo2))
          (mod1 (xa-scan-top-loop-pre pforms mod0))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)) nil))
+         (_prety (if o2 (xa-o2-precheck-types mod1s) nil))
          (mod1t (if o2 (xa-check-fn-caps-mod (xa-o2-transform-mod mod1s) nil) mod1s))
          (mod1f (xa-infer-fixparams mod1t))
          (mod1ty (xa-infer-types-mod mod1f))
@@ -7637,7 +7638,7 @@
 ;; Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
 (def xa-air-type-code-to-sym (tc)
   (cond
-    ((or (null tc) (equal tc 0) (equal tc "bool")) nil)
+    ((or (null tc) (equal tc 0) (equal tc "bool") (equal tc "pvec")) nil)
     ((equal tc 1) 'i64)
     ((stringp tc)
      (if (or (and (>= (len tc) 7) (equal (sub tc 0 7) "struct:"))
@@ -7655,38 +7656,43 @@
 
 ;; Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 (def xa-air-struct-guard-expr (var-sym pt cmod)
-  (if (not (stringp pt))
-    nil
-    (let ((nf (xa-typ-struct-nf pt cmod)))
-      (cond
-        ((numberp nf)
-         (let ((tsym (sym (xa-struct-tag-sym-name pt))))
-           (cond
-             ((and (xa-raw-f64-struct-p pt cmod) (>= nf 1))
-              (list '__xa_raw_f64_struct_p var-sym nf (list 'quote tsym)))
-             ((and (xa-raw-i64-struct-p pt cmod) (>= nf 1))
-              (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
-             (t
-              (list 'and (list 'vecp var-sym)
-                    (list 'fx= (list 'vec-len var-sym) (+ nf 1))
-                    (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
-        ((or (xa-adt-type-p pt cmod)
-             (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
-         (let* ((dpt (if (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
-                       (cat "data:" (sub pt 4 (len pt)))
-                       pt))
-                (drec (xa-typ-data-rec dpt cmod)))
-           (if (null drec)
-             nil
-             (let ((base (car drec))
-                   (nvars (xa-list-len (nth 1 drec))))
+  (cond
+    ((not (stringp pt)) nil)
+    ((equal pt "pvec")
+     (list 'and (list 'vecp var-sym)
+           (list 'fx= (list 'vec-len var-sym) 5)
+           (list 'eq (list 'vec-ref var-sym 0) (list 'quote '__pvec))))
+    (t
+     (let ((nf (xa-typ-struct-nf pt cmod)))
+       (cond
+         ((numberp nf)
+          (let ((tsym (sym (xa-struct-tag-sym-name pt))))
+            (cond
+              ((and (xa-raw-f64-struct-p pt cmod) (>= nf 1))
+               (list '__xa_raw_f64_struct_p var-sym nf (list 'quote tsym)))
+              ((and (xa-raw-i64-struct-p pt cmod) (>= nf 1))
+               (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
+              (t
                (list 'and (list 'vecp var-sym)
-                     (list 'fx>= (list 'vec-len var-sym) 1)
-                     (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
-                       (list 'and (list 'numberp '__air_tag)
-                             (list '>= '__air_tag base)
-                             (list '< '__air_tag (+ base nvars)))))))))
-        (t nil)))))
+                     (list 'fx= (list 'vec-len var-sym) (+ nf 1))
+                     (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
+         ((or (xa-adt-type-p pt cmod)
+              (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
+          (let* ((dpt (if (and (>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
+                        (cat "data:" (sub pt 4 (len pt)))
+                        pt))
+                 (drec (xa-typ-data-rec dpt cmod)))
+            (if (null drec)
+              nil
+              (let ((base (car drec))
+                    (nvars (xa-list-len (nth 1 drec))))
+                (list 'and (list 'vecp var-sym)
+                      (list 'fx>= (list 'vec-len var-sym) 1)
+                      (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
+                        (list 'and (list 'numberp '__air_tag)
+                              (list '>= '__air_tag base)
+                              (list '< '__air_tag (+ base nvars)))))))))
+         (t nil))))))
 
 ;; Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 (def xa-air-body-expr (body)
@@ -7749,6 +7755,15 @@
       (if (null (cdr cs)) (car cs) cs))
     (xa-air-caps-to-form (cdr dcaps) (cons (sym (cat "!" (car dcaps))) acc))))
 
+;; Check whether any parameter type in `ptypes` needs a reconstructed struct, ADT, or `pvec` runtime guard.
+(def xa-air-has-struct-param-p (ptypes cmod)
+  (if (null ptypes)
+    nil
+    (let ((pt (car ptypes)))
+      (if (and (stringp pt) (not (null (xa-air-struct-guard-expr 'p pt cmod))))
+        t
+        (xa-air-has-struct-param-p (cdr ptypes) cmod)))))
+
 ;; Reconstruct a standalone typed, capability-annotated, guard-wrapped, optionally traced `(def ...)` form for AIR lowering.
 (def xa-air-reconstruct-def (fname frec cmod)
   (cond
@@ -7757,14 +7772,21 @@
     ((equal fname "xa-std-rparen")
      (list 'def (sym fname) nil (xa-std-rparen)))
     (t
-     (let* ((params (nth 2 frec))
+     (let* ((oparams0 (nth 2 frec))
             (body0 (nth 3 frec))
-            (body1 (if (null body0) (list nil) body0))
+            (obody1 (if (null body0) (list nil) body0))
             (tt (xa-cmod-typtbl cmod))
             (ftypes (if (null tt) nil (car tt)))
             (fthit (if (null ftypes) nil (xa-sb-get fname ftypes)))
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
+            (guard-p (or (xa-air-has-struct-param-p ptypes cmod)
+                         (not (null (xa-air-struct-guard-expr '__air_ret rtype cmod)))))
+            (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
+            (params (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
+            (body1 (if rename-p
+                     (list (cons 'let (cons (xa-trace-param-bnds oparams0 params nil) obody1)))
+                     obody1))
             (body2 (xa-air-wrap-ret-guard body1 rtype cmod))
             (tfn (xa-cmod-trace-fn cmod))
             (traced-p (xa-trace-matches-p tfn fname))
@@ -7773,10 +7795,10 @@
             (body3 (cdr tr))
             (rp (xa-air-rev-param-types use-params ptypes nil nil))
             (body (xa-air-wrap-param-guards-rev (car rp) (cdr rp) body3 cmod))
-            (allowbig (xa-body-is-raw-i64-ctor-p fname body1 cmod))
+            (allowbig (xa-body-is-raw-i64-ctor-p fname obody1 cmod))
             (tparams (xa-air-rebuild-params use-params ptypes allowbig nil))
             (rsym (cond
-                    ((and (equal rtype 1) (xa-body-is-raw-i64-ref-p body1)) nil)
+                    ((and (equal rtype 1) (xa-body-is-raw-i64-ref-p obody1)) nil)
                     ((and (equal rtype 0) (equal (xa-cmod-declared-retcnt fname cmod) 1)) 'any)
                     (t (xa-air-type-code-to-sym rtype))))
             (fncaps (xa-cmod-fncaps cmod))
