@@ -19,7 +19,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Zero Syntax Overhead**: Pure S-expression ASTs with concise polymorphic defaults compile directly to native x86-64 and AArch64 machine code, built for agents to generate and transform without parser ceremony.
 - **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capability effects (such as `!io` or `!net`), enforced statically and at runtime.
 - **In-Place Native Speed**: Gradual types, generic ADTs, scoped arenas, and affine uniqueness unlock zero-allocation functional-but-in-place updates and AVX2 SIMD without sacrificing immutability.
-- **Built-In Formal Verification**: Inline refinement contracts prove invariants hold for **every possible input** (not just sampled unit-test cases), verified in one command via a zero-dependency native verifier or **Lean 4** (`0 sorry`), alongside a proof-carrying E-graph optimizer.
+- **Built-In Formal Verification (Beyond Rust-Style Safety)**: Rust's borrow checker stops memory bugs in safe code, but cannot prove your logic is right, prevent runtime index panics, enforce pure functions, or stop `unsafe`/FFI escapes (`145` static hazards in `mini_alien.rs` vs `0` in Alien). In Alien, inline refinements and `requires`/`ensures`/`decreases` clauses auto-generate and prove **freebie Lean 4 theorems** with zero handwritten proof code (for example, **13/13** theorems in [`contracts_demo.lean`](bench/verify/contracts_demo.lean) extracted in `1 ms` and **97 VCs / 71 kernel certs** checked natively in `~150 ms`, plus **504** kernel-checked compiler, GC, sandbox, and optimizer theorems with `0 sorry`) proving bounds safety, termination, overflow safety, and postconditions across **every possible input**.
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (~149 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.87x**, Go by up to **1.94x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
@@ -93,7 +93,15 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
 #print axioms unwrap_positive_spec
 ```
 
-> **Why verify with Lean 4 instead of relying only on unit tests?** Unit tests only check the specific examples you think to write (like `42` and `None`). **Lean 4** is a theorem prover whose small, audited kernel mathematically checks that a contract (such as `>= result 0`, array bounds, termination, or exhaustive pattern matching) holds for **all possible inputs**, including rare corner cases nobody tested. That is especially valuable for AI-generated code, where tests written by the same agent can share the same blind spots. See [Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
+> **Why verify with Lean 4 instead of relying only on unit tests (or Rust's borrow checker)?** Unit tests only check the specific examples you write, and languages like Rust prove memory safety in safe code without proving functional invariants, termination, or absence of index panics. **Lean 4** checks mathematically that a contract holds for **all possible inputs**.
+>
+> **How does auto-extraction catch bad code changes?** The contract on the signature is the **spec**, and the body is the **implementation**. If an agent refactors `(def debit-safe ((balance i64 (>= balance 0)) (spend i64 (>= spend 0))) -> (i64 (and (>= result 0) (<= result balance))) (if (> spend balance) 0 (- balance spend)))` and drops the `(> spend balance)` check, normal unit tests with `spend <= balance` still pass, but `alien --verify-native` immediately rejects it (`could not prove ensures in debit-safe`) and `alien --verify` fails in Lean 4. For critical modules, you can also lock theorems in a separate `.lean` file that imports the auto-extracted code so an agent cannot weaken the spec.
+>
+> **Real extracted theorems in this repo**:
+> - **Zero-handwritten-proof ("freebie") theorems**: [`bench/verify/contracts_demo.aln`](bench/verify/contracts_demo.aln) -> auto-extracted [`bench/verify/contracts_demo.lean`](bench/verify/contracts_demo.lean) (13 auto-proved `theorem *_spec` proofs covering ADT `match` guards, range clamping, safe debits, `i64-vec` bounds and read-after-write, and recursive `decreases` termination; `0 sorry`).
+> - **Extracted compiler & evaluator theorems**: [`bench/verify/verif_targets.aln`](bench/verify/verif_targets.aln) -> extracted [`bench/verify/alien_extracted.lean`](bench/verify/alien_extracted.lean) -> 8 universal theorems in [`bench/verify/alien_proofs.lean`](bench/verify/alien_proofs.lean) (5.09x less proof LOC and 53x fewer hypotheses than C11).
+>
+> See [Why Formal Verification & Example Workflows](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 ### 2. Human-Readable Code Review (`--render`)
 
@@ -348,7 +356,7 @@ In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus,
 
 ### Verifiability & Token Efficiency
 
-In mainstream languages, proving code correct in a theorem prover like **Lean 4** is rarely worth the effort because mutable state, pointer aliasing, and undefined behavior require hundreds of lines of manual memory proofs. Because Alien functions are pure and strictly immutable with managed GC, unmodified functions translate 1-to-1 into Lean 4 in milliseconds with zero static safety hazards (proving invariants across all inputs, not just unit-test cases), while 1-token S-expression defaults also give Alien the lowest LLM token and LOC count across all 6 languages:
+Languages like **Rust** pride themselves on compile-time memory safety, yet still rely on runtime bounds panics, allow `unsafe`/FFI/`RefCell` escapes (`145` static hazards in `mini_alien.rs`), lack static purity enforcement, and require external toolchains (like Charon/Aeneas) to reach a proof assistant. Because Alien functions are pure and strictly immutable with managed GC, unmodified functions translate 1-to-1 into **Lean 4** in milliseconds with **0 static hazards**, auto-proving refinement, bounds, and termination theorems as freebies ([`contracts_demo.lean`](bench/verify/contracts_demo.lean), [`alien_proofs.lean`](bench/verify/alien_proofs.lean)) while also using the fewest LLM tokens and lines of code across all 6 languages:
 
 ![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](docs/assets/bench-verification.svg)
 
