@@ -2594,21 +2594,18 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [sym("if"), [sym("<="), sym("n"), 0n], [sym("ret")]],
       [
-        sym("let"),
+        sym("let*"),
         [
-          [sym("m"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 0n]],
-          [sym("u"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 8n]]
+          [sym("ep"), sym("ptr"), [sym("i64->ptr"), sym("est")]],
+          [sym("m"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 0n]],
+          [sym("u"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 8n]]
         ],
         [
           sym("if"),
           [
             sym("or"),
             [sym("=="), sym("m"), 0n],
-            [
-              sym("u>"),
-              [sym("+"), sym("u"), sym("n")],
-              [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 16n]
-            ]
+            [sym("u>"), [sym("+"), sym("u"), sym("n")], [sym("load"), sym("i64"), sym("ep"), 16n]]
           ],
           [
             sym("progn"),
@@ -2618,10 +2615,33 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
           ]
         ],
         [
-          sym("memcpy"),
-          [sym("i64->ptr"), [sym("+"), [sym("+"), sym("m"), 24n], sym("u")]],
-          [sym("i64->ptr"), sym("src")],
-          sym("n")
+          sym("let"),
+          [[sym("dst"), sym("i64"), [sym("+"), [sym("+"), sym("m"), 24n], sym("u")]]],
+          [
+            sym("if"),
+            [sym("<"), sym("n"), 64n],
+            [
+              sym("let"),
+              [
+                [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("dst")]],
+                [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("src")]],
+                [sym("k"), sym("i64"), 0n]
+              ],
+              [
+                sym("while"),
+                [sym("<="), [sym("+"), sym("k"), 8n], sym("n")],
+                [sym("store"), sym("i64"), sym("dp"), sym("k"), [sym("load"), sym("i64"), sym("sp"), sym("k")]],
+                [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]
+              ],
+              [
+                sym("while"),
+                [sym("<"), sym("k"), sym("n")],
+                [sym("store"), sym("i8"), sym("dp"), sym("k"), [sym("load"), sym("i8"), sym("sp"), sym("k")]],
+                [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+              ]
+            ],
+            [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("src")], sym("n")]
+          ]
         ],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("est")], 8n, [sym("+"), sym("u"), sym("n")]]
       ]
@@ -2748,24 +2768,74 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
             ]
           ]
         ],
-        [sym("call-void"), "rt_w2p_enc_u8", sym("est"), 3n],
         [
-          sym("if"),
-          [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 0n], 0n],
-          [sym("ret")]
-        ],
-        [sym("call-void"), "rt_w2p_enc_u32", sym("est"), sym("slen")],
-        [
-          sym("if"),
-          [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 0n], 0n],
-          [sym("ret")]
-        ],
-        [
-          sym("call-void"),
-          "rt_w2p_enc_bytes",
-          sym("est"),
-          [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n],
-          sym("slen")
+          sym("let*"),
+          [
+            [sym("ep"), sym("ptr"), [sym("i64->ptr"), sym("est")]],
+            [sym("m"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 0n]],
+            [sym("u"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 8n]],
+            [sym("need"), sym("i64"), [sym("+"), 5n, sym("slen")]]
+          ],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("=="), sym("m"), 0n],
+              [sym("u>"), [sym("+"), sym("u"), sym("need")], [sym("load"), sym("i64"), sym("ep"), 16n]]
+            ],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_w2p_enc_reserve", sym("est"), sym("need")],
+              [sym("set!"), sym("m"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 0n]],
+              [sym("if"), [sym("=="), sym("m"), 0n], [sym("ret")]]
+            ]
+          ],
+          [
+            sym("let*"),
+            [
+              [sym("bp"), sym("i64"), [sym("+"), [sym("+"), sym("m"), 24n], sym("u")]],
+              [sym("src"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n]]
+            ],
+            [sym("store"), sym("i8"), [sym("i64->ptr"), sym("bp")], 0n, [sym("trunc"), sym("i8"), 3n]],
+            [
+              sym("store"),
+              sym("i32"),
+              [sym("i64->ptr"), sym("bp")],
+              1n,
+              [sym("trunc"), sym("i32"), sym("slen")]
+            ],
+            [
+              sym("if"),
+              [sym("<"), sym("slen"), 64n],
+              [
+                sym("let"),
+                [
+                  [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("bp"), 5n]]],
+                  [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("src")]],
+                  [sym("k"), sym("i64"), 0n]
+                ],
+                [
+                  sym("while"),
+                  [sym("<="), [sym("+"), sym("k"), 8n], sym("slen")],
+                  [sym("store"), sym("i64"), sym("dp"), sym("k"), [sym("load"), sym("i64"), sym("sp"), sym("k")]],
+                  [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]
+                ],
+                [
+                  sym("while"),
+                  [sym("<"), sym("k"), sym("slen")],
+                  [sym("store"), sym("i8"), sym("dp"), sym("k"), [sym("load"), sym("i8"), sym("sp"), sym("k")]],
+                  [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+                ]
+              ],
+              [
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("bp"), 5n]],
+                [sym("i64->ptr"), sym("src")],
+                sym("slen")
+              ]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("est")], 8n, [sym("+"), sym("u"), sym("need")]]
+          ]
         ]
       ]
     ],
@@ -3021,12 +3091,64 @@ export function xaAirRtW2pLockCodecRoutines(): unknown {
             [
               [sym("ns"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("w"), 3n]], 8n]],
               [sym("no"), sym("i64"), [sym("-"), [sym("val->i64"), sym("ns")], 2n]],
-              [sym("nl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("no")], 8n]]
+              [sym("nl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("no")], 8n]],
+              [sym("ep"), sym("ptr"), [sym("i64->ptr"), sym("est")]],
+              [sym("m"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 0n]],
+              [sym("u"), sym("i64"), [sym("load"), sym("i64"), sym("ep"), 8n]],
+              [sym("need"), sym("i64"), [sym("+"), 5n, sym("nl")]]
             ],
-            [sym("call-void"), "rt_w2p_enc_u8", sym("est"), 4n],
-            [sym("call-void"), "rt_w2p_enc_u32", sym("est"), sym("nl")],
-            [sym("call-void"), "rt_w2p_enc_bytes", sym("est"), [sym("+"), sym("no"), 16n], sym("nl")],
-            [sym("ret")]
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("=="), sym("m"), 0n],
+                [sym("u>"), [sym("+"), sym("u"), sym("need")], [sym("load"), sym("i64"), sym("ep"), 16n]]
+              ],
+              [
+                sym("progn"),
+                [sym("call-void"), "rt_w2p_enc_reserve", sym("est"), sym("need")],
+                [sym("set!"), sym("m"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("est")], 0n]],
+                [sym("if"), [sym("=="), sym("m"), 0n], [sym("ret")]]
+              ]
+            ],
+            [
+              sym("let"),
+              [[sym("bp"), sym("i64"), [sym("+"), [sym("+"), sym("m"), 24n], sym("u")]]],
+              [sym("store"), sym("i8"), [sym("i64->ptr"), sym("bp")], 0n, [sym("trunc"), sym("i8"), 4n]],
+              [sym("store"), sym("i32"), [sym("i64->ptr"), sym("bp")], 1n, [sym("trunc"), sym("i32"), sym("nl")]],
+              [
+                sym("if"),
+                [sym("<"), sym("nl"), 64n],
+                [
+                  sym("let"),
+                  [
+                    [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("bp"), 5n]]],
+                    [sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("no"), 16n]]],
+                    [sym("k"), sym("i64"), 0n]
+                  ],
+                  [
+                    sym("while"),
+                    [sym("<="), [sym("+"), sym("k"), 8n], sym("nl")],
+                    [sym("store"), sym("i64"), sym("dp"), sym("k"), [sym("load"), sym("i64"), sym("sp"), sym("k")]],
+                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 8n]]
+                  ],
+                  [
+                    sym("while"),
+                    [sym("<"), sym("k"), sym("nl")],
+                    [sym("store"), sym("i8"), sym("dp"), sym("k"), [sym("load"), sym("i8"), sym("sp"), sym("k")]],
+                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+                  ]
+                ],
+                [
+                  sym("memcpy"),
+                  [sym("i64->ptr"), [sym("+"), sym("bp"), 5n]],
+                  [sym("i64->ptr"), [sym("+"), sym("no"), 16n]],
+                  sym("nl")
+                ]
+              ],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("est")], 8n, [sym("+"), sym("u"), sym("need")]],
+              [sym("ret")]
+            ]
           ]
         ],
         [
