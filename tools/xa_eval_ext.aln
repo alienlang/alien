@@ -122,7 +122,7 @@
        (let ((desc (funcall v)))
          (and (vecp desc) (fx>= (len desc) 2) (eq (at desc 0) xae-future-sentinel)))))
 
-;; genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache)
+;; genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache barrier try-depth nest-try)
 ;; Reads the global symbol-to-value binding map from evaluator state.
 (def xae-genv-bindings (genv) (at genv 0))
 ;; Reads the local distributed-actor node descriptor from evaluator state.
@@ -149,6 +149,10 @@
 (def xae-genv-fcache (genv) (at genv 11))
 ;; 12: task barrier flag (t while evaluating a pmap/pmap-vec/pfold/force/par-let task body outside any catch-return of that body)
 (def xae-genv-barrier (genv) (at genv 12))
+;; Reads the current xa-try nesting depth from evaluator state (0 outside xa-try).
+(def xae-genv-try-depth (genv) (at genv 13))
+;; Reads the cached native xa-try nestability probe result (0 unchecked, 1 nestable, -1 not nestable).
+(def xae-genv-nest-try (genv) (at genv 14))
 
 ;; Returns updated evaluator state with a replaced global binding map.
 (def xae-genv-with-bindings (genv nb) (put genv 0 nb))
@@ -172,6 +176,10 @@
 (def xae-genv-with-fcache (genv nfc) (put genv 11 nfc))
 ;; Returns updated evaluator state with the parallel-task catch-return barrier flag updated.
 (def xae-genv-with-barrier (genv nb) (put genv 12 nb))
+;; Returns updated evaluator state with a replaced xa-try nesting depth.
+(def xae-genv-with-try-depth (genv td) (put genv 13 td))
+;; Returns updated evaluator state with a replaced native xa-try nestability cache flag.
+(def xae-genv-with-nest-try (genv nt) (put genv 14 nt))
 
 ;; Searches the lexical association list for a binding entry by pointer-equal symbol.
 (def xae-lenv-find (sym lenv)
@@ -1207,11 +1215,7 @@
   (cond
     ((symbolp lhs) lhs)
     ((and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)) (null (cddr lhs)))
-     (let ((_chk (if (and (symbolp (cadr lhs))
-                          (> (len (str (cadr lhs))) 0)
-                          (= (at (str (cadr lhs)) 0) 33))
-                   (xae-check-bang-type (cadr lhs))
-                   t)))
+     (let ((_chk (xae-validate-type-expr-bangs (cadr lhs))))
        (car lhs)))
     (t nil)))
 
@@ -1502,7 +1506,14 @@
                (ptypes (if (fx>= (len desc) 11) (at desc 9) nil))
                (rt (if (fx>= (len desc) 11) (at desc 10) nil))
                (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv)))
-               (use-genv (if same-env genv (xae-genv-with-depth cgenv (xae-genv-depth genv))))
+               (use-genv (if same-env genv
+                           (xae-genv-with-nest-try
+                             (xae-genv-with-try-depth
+                               (xae-genv-with-barrier
+                                 (xae-genv-with-depth cgenv (xae-genv-depth genv))
+                                 (xae-genv-barrier genv))
+                               (xae-genv-try-depth genv))
+                             (xae-genv-nest-try genv))))
                (chk-ctr (xae-genv-ctr use-genv))
                (has-rt (or (equal rt "any") (equal rt "bool") (not (xae-pt-trivial-p rt))))
                (call-lenv (xae-bind-params params arg-vals clenv cname)))
@@ -1785,7 +1796,7 @@
           (equal s "sym") (equal s "symbol") (equal s "slice")
           (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
           (equal s "i32-vec") (equal s "u8-vec") (equal s "vec")
-          (equal s "vector") (equal s "map")
+          (equal s "vector") (equal s "pvec") (equal s "map")
           (equal s "pid") (equal s "any") (equal s "t") (equal s "nil")
           (equal s "_") (equal s "list") (equal s "pair") (equal s "fn")
           (equal s "function") (equal s "values") (equal s "struct")
@@ -1810,18 +1821,56 @@
       (xae-raise "Uniqueness annotation ! only supported on vec/map/i64-vec/f64-vec/f32-vec/i32-vec/u8-vec"))))
 
 ;; Recursively validates all !-prefixed uniqueness annotations inside a type expression.
+;; Validates every type expression element in a proper type argument list.
+(def xae-validate-type-expr-list (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (xae-validate-type-expr-bangs (car xs))
+     (xae-validate-type-expr-list (cdr xs)))
+    (t t)))
+
+;; Validates !-uniqueness annotations and container type argument arities recursively inside a type expression.
 (def xae-validate-type-expr-bangs (texpr)
   (cond
     ((symbolp texpr)
      (if (xae-sym-bang-p texpr) (progn (xae-check-bang-type texpr) t) t))
     ((pairp texpr)
-     (xae-validate-type-expr-bangs (car texpr))
-     (xae-validate-type-expr-bangs (cdr texpr)))
+     (if (and (symbolp (car texpr)) (fx>= (xae-proper-list-len-loop texpr 0) 0))
+       (let* ((hd (car texpr))
+              (args (cdr texpr))
+              (isb (xae-sym-bang-p hd))
+              (s (if isb (xae-check-bang-type hd) (string-downcase (str hd))))
+              (n (xae-proper-list-len-loop args 0)))
+         (cond
+           ((and isb (equal s "vec"))
+            (if (not (fx= n 1))
+              (xae-raise "Type error: !vec expects 1 type argument")
+              (xae-validate-type-expr-list args)))
+           ((and isb (equal s "map"))
+            (if (not (fx= n 2))
+              (xae-raise "Type error: !map expects 2 type arguments")
+              (xae-validate-type-expr-list args)))
+           (isb
+            (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized")))
+           ((or (equal s "vec") (equal s "list") (equal s "pvec"))
+            (if (not (fx= n 1))
+              (xae-raise (cat "Type error: " s " expects 1 type argument"))
+              (xae-validate-type-expr-list args)))
+           ((or (equal s "map") (equal s "pair"))
+            (if (not (fx= n 2))
+              (xae-raise (cat "Type error: " s " expects 2 type arguments"))
+              (xae-validate-type-expr-list args)))
+           (t
+            (xae-validate-type-expr-list args))))
+       (progn
+         (xae-validate-type-expr-bangs (car texpr))
+         (xae-validate-type-expr-bangs (cdr texpr)))))
     (t t)))
 
 ;; Recognizes built-in parameterized type constructors (vec, list, map, pair, values, fn, struct).
 (def xae-builtin-type-ctor-p (s)
-  (or (equal s "vec") (equal s "list") (equal s "map") (equal s "pair")
+  (or (equal s "vec") (equal s "pvec") (equal s "list") (equal s "map") (equal s "pair")
       (equal s "values") (equal s "fn") (equal s "struct")))
 
 ;; Validates and lowercases generic type parameters, rejecting reserved names, slashes, !-prefixes, and duplicates.
@@ -1894,17 +1943,24 @@
     ((symbolp expr)
      (let ((s (xae-unbang-type-str expr)))
        (or (xae-known-type-sym-p expr)
-           (xae-sym-bang-p expr)
+           (and (xae-sym-bang-p expr) (xae-type-fbip-base-p s))
            (let ((ar (xae-lookup-tdecl-arity s smap)))
              (and (not (null ar)) (fx= ar 0))))))
     ((and (pairp expr) (fx>= (xae-proper-list-len-loop expr 0) 0)
           (symbolp (car expr)) (not (null (car expr))) (not (eq (car expr) t)))
      (let* ((hd (car expr))
             (args (cdr expr))
+            (raw-s (string-downcase (str hd)))
+            (is-bang (xae-sym-bang-p hd))
             (s (xae-unbang-type-str hd))
             (n (xae-proper-list-len-loop args 0)))
        (cond
-         ((or (equal s "list") (equal s "vec"))
+         ((and is-bang (equal s "vec"))
+          (and (fx= n 1) (xae-type-expr-p (car args) smap)))
+         ((and is-bang (equal s "map"))
+          (and (fx= n 2) (xae-type-expr-list-p args smap)))
+         (is-bang nil)
+         ((or (equal s "list") (equal s "vec") (equal s "pvec"))
           (and (fx= n 1) (xae-type-expr-p (car args) smap)))
          ((or (equal s "map") (equal s "pair"))
           (and (fx= n 2) (xae-type-expr-list-p args smap)))
@@ -1917,7 +1973,7 @@
                (xae-type-expr-list-p (car args) smap)
                (xae-type-expr-p (cadr args) smap)))
          (t
-          (let ((ar (xae-lookup-tdecl-arity (string-downcase (str hd)) smap)))
+          (let ((ar (xae-lookup-tdecl-arity raw-s smap)))
             (and (not (null ar)) (fx> ar 0) (fx= n ar)
                  (xae-type-expr-list-p args smap)))))))
     (t nil)))
@@ -2080,7 +2136,7 @@
     ((or (equal s "slice") (equal s "f64-vec") (equal s "i64-vec")
          (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")) s)
     ((or (equal s "vec") (equal s "vector")) "vec")
-    ((or (equal s "map") (equal s "pid") (equal s "pair") (equal s "list")) s)
+    ((or (equal s "pvec") (equal s "map") (equal s "pid") (equal s "pair") (equal s "list")) s)
     ((or (equal s "fn") (equal s "function")) "fn")
     (t (xae-struct-pt s))))
 
@@ -2096,10 +2152,10 @@
          ((has tpset s) 0)
          (t (xae-norm-sym-type s)))))
     ((and (pairp typ) (symbolp (car typ)))
-     (let ((hs (string-downcase (str (car typ)))))
+     (let ((hs (xae-unbang-type-str (car typ))))
        (cond
-         ((or (equal hs "vec") (equal hs "list") (equal hs "map") (equal hs "pair")
-              (equal hs "fn")) hs)
+         ((or (equal hs "vec") (equal hs "pvec") (equal hs "list") (equal hs "map") (equal hs "pair")) hs)
+         ((or (equal hs "fn") (equal hs "function")) "fn")
          ((equal hs "values") 0)
          ((and (equal hs "struct") (pairp (cdr typ)) (symbolp (cadr typ)))
           (xae-struct-pt (string-downcase (str (cadr typ)))))
@@ -2151,6 +2207,7 @@
     ((equal pt "pair") (pairp v))
     ((equal pt "fn") (functionp v))
     ((equal pt "vec") (vecp v))
+    ((equal pt "pvec") (pvecp v))
     ((equal pt "map") (mapp v))
     ((equal pt "slice") (slicep v))
     ((equal pt "pid") (pidp v))
@@ -2716,10 +2773,10 @@
                           (cadr after)
                           (xae-raise "defun -> requires return type and body"))
                         nil))
-              (_retchk (if has-ret (xae-validate-type-expr-bangs rawret) t))
               (rpair (if has-ret
                        (xae-split-ret-refinement rawret (xae-genv-structs genv))
                        (cons nil nil)))
+              (_retchk (if has-ret (xae-validate-type-expr-bangs (car rpair)) t))
               (rpred (cdr rpair))
               (after1 (if has-ret (cddr after) after))
               (rem (xae-split-defun-cap after1))
@@ -3367,6 +3424,14 @@
     (if (and (pairp res) (eq (car res) xae-ok-sentinel))
       (cdr res)
       (xae-raise-nonl (xae-err-text (cdr res))))))
+
+;; Builtin handler for pure try-parse-lisp returning #(ok forms) or #(err msg) without !try.
+(def xae-b-try-parse-lisp (args genv)
+  (let* ((src (xae-expect-str (xae-arity1 args "try-parse-lisp") "try-parse-lisp"))
+         (res (catch-return (cons xae-ok-sentinel (xae-parse-lisp src)))))
+    (if (and (pairp res) (eq (car res) xae-ok-sentinel))
+      (vec 'ok (cdr res))
+      (vec 'err (xae-err-text (cdr res))))))
 
 ;; Formats print/print-err/error arguments space-separated (strings unquoted) and tracks the last value.
 (def xae-fmt-print-items (args acc last)
@@ -4293,6 +4358,11 @@
       ((xae-mfl-consume-p hn) (xae-mfl-list tl nil fv acc1))
       ((xae-mfl-derive-p hn) (xae-mfl-list tl fl fv acc1))
       ((xae-mfl-lookup-p hn) (xae-mfl-lookup-args tl fl fv acc1))
+      ((or (equal hn "map-get-or") (equal hn "get-or"))
+       (if (and (pairp tl) (pairp (cdr tl)))
+         (let ((acc2 (xae-mfl-lookup-args (list (car tl) (cadr tl)) fl fv acc1)))
+           (xae-mfl-list (cddr tl) fl fv acc2))
+         (xae-mfl-list tl fl fv acc1)))
       ((equal hn "list") (xae-mfl-list-args tl fv acc1))
       (t (xae-mfl-list tl t fv acc1)))))
 
@@ -4890,17 +4960,24 @@
     ((symbolp expr)
      (let ((ls (xae-unbang-type-str expr)))
        (or (xae-known-type-sym-p expr)
-           (xae-sym-bang-p expr)
+           (and (xae-sym-bang-p expr) (xae-type-fbip-base-p ls))
            (let ((ar (xae-mod-lookup-type-arity ls typs aliases modmap)))
              (and (not (null ar)) (fx= ar 0))))))
     ((and (pairp expr) (fx>= (xae-proper-list-len-loop expr 0) 0)
           (symbolp (car expr)) (not (null (car expr))) (not (eq (car expr) t)))
      (let* ((hd (car expr))
             (args (cdr expr))
+            (raw-s (string-downcase (str hd)))
+            (is-bang (xae-sym-bang-p hd))
             (s (xae-unbang-type-str hd))
             (n (xae-proper-list-len-loop args 0)))
        (cond
-         ((or (equal s "list") (equal s "vec"))
+         ((and is-bang (equal s "vec"))
+          (and (fx= n 1) (xae-mod-type-expr-p (car args) typs aliases modmap)))
+         ((and is-bang (equal s "map"))
+          (and (fx= n 2) (xae-mod-type-expr-list-p args typs aliases modmap)))
+         (is-bang nil)
+         ((or (equal s "list") (equal s "vec") (equal s "pvec"))
           (and (fx= n 1) (xae-mod-type-expr-p (car args) typs aliases modmap)))
          ((or (equal s "map") (equal s "pair"))
           (and (fx= n 2) (xae-mod-type-expr-list-p args typs aliases modmap)))
@@ -4914,7 +4991,7 @@
                (xae-mod-type-expr-list-p (car args) typs aliases modmap)
                (xae-mod-type-expr-p (cadr args) typs aliases modmap)))
          (t
-          (let ((ar (xae-mod-lookup-type-arity (string-downcase (str hd)) typs aliases modmap)))
+          (let ((ar (xae-mod-lookup-type-arity raw-s typs aliases modmap)))
             (and (not (null ar)) (fx> ar 0) (fx= n ar)
                  (xae-mod-type-expr-list-p args typs aliases modmap)))))))
     (t nil)))
@@ -6933,7 +7010,9 @@
         (call-args (nth 2 args)))
     (xae-check-proper-list forms "xa-jit-call")
     (xae-check-proper-list call-args "xa-jit-call")
-    (let* ((jit-env0 (xae-make-env))
+    (let* ((jit-env0 (xae-genv-with-nest-try
+                       (xae-genv-with-try-depth (xae-make-env) (xae-genv-try-depth genv))
+                       (xae-genv-nest-try genv)))
            (fn-sym (sym fn-name))
            (bm0 (xae-genv-bindings jit-env0))
            (pre-val (if (has bm0 fn-sym) (get bm0 fn-sym) xae-ok-sentinel)))
@@ -7559,33 +7638,116 @@
   (xae-arity2 args "byte")
   (xae-b-char-code-at args genv))
 
-;; (xa-try thunk) -> #(ok v) | #(err msg); catches evaluator errors and native
-;; runtime errors alike (used for batch differential testing).
-;; Translates native xa-try + catch-return envelopes into #(ok v) or #(err msg) with AOT newline parity.
-(def xae-try-unwrap (r genv)
-  (if (eq (at r 0) 'ok)
-    (let ((res (at r 1)))
-      (cond
-        ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ok-sentinel))
-         (values (vec 'ok (at res 1)) (at res 2)))
-        ((and (pairp res) (eq (car res) xae-err-sentinel))
-         (values (vec 'err (if (vecp (cdr res)) (at (cdr res) 1) (cat (cdr res) "\n"))) genv))
-        ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ret-sentinel))
-         (values (vec 'err "return-val outside catch-return\n") genv))
-        (t (return-val res))))
-    (values r genv)))
+;; Builtin handler for 3-arg map-get-or / get-or returning the stored value (including nil) when present or default otherwise.
+(def xae-b-map-get-or (args genv)
+  (xae-arity3 args "map-get-or")
+  (let ((m (car args))
+        (k (cadr args))
+        (default (nth 2 args)))
+    (if (not (mapp m))
+      (xae-raise-nonl "map-get-or: expected map")
+      (if (has m k)
+        (get m k)
+        default))))
 
-;; Builtin handler for xa-try catching both evaluator-raised and native runtime errors into #(ok v) or #(err msg).
+;; Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
+(def xae-b-vec-get-or (args genv)
+  (xae-arity3 args "vec-get-or")
+  (let ((v (car args))
+        (i (cadr args))
+        (default (nth 2 args)))
+    (cond
+      ((not (vecp v)) (xae-raise-nonl "vec-get-or: expected vec"))
+      ((not (numberp i)) (xae-raise-nonl "vec-get-or: expected integer index"))
+      (t
+       (let* ((n (len v))
+              (idx (if (< i 0) (+ i n) i)))
+         (if (or (< idx 0) (>= idx n))
+           default
+           (at v idx)))))))
+
+;; Builtin handler for 3-arg pvec-get-or supporting negative indices and returning default when out of bounds.
+(def xae-b-pvec-get-or (args genv)
+  (xae-arity3 args "pvec-get-or")
+  (let ((v (car args))
+        (i (cadr args))
+        (default (nth 2 args)))
+    (cond
+      ((not (pvecp v)) (xae-raise-nonl "pvec-get-or: expected pvec"))
+      ((not (numberp i)) (xae-raise-nonl "pvec-get-or: expected integer index"))
+      (t
+       (let* ((n (pvec-len v))
+              (idx (if (< i 0) (+ i n) i)))
+         (if (or (< idx 0) (>= idx n))
+           default
+           (pvec-ref v idx)))))))
+
+;; Builtin handler for 2-arg list-head-or returning car on pairs, default on nil, or raising on non-lists.
+(def xae-b-list-head-or (args genv)
+  (xae-arity2 args "list-head-or")
+  (let ((xs (car args))
+        (default (cadr args)))
+    (cond
+      ((pairp xs) (car xs))
+      ((null xs) default)
+      (t (xae-raise-nonl "list-head-or: expected list")))))
+
+;; Probes once whether the host compiled runtime supports native nested xa-try (1 yes, -1 no).
+(def xae-probe-native-nest-try () !try
+  (let ((p (xa-try (lambda () (xa-try (lambda () t))))))
+    (if (and (vecp p) (eq (at p 0) 'ok)
+             (vecp (at p 1)) (eq (at (at p 1) 0) 'ok))
+      1
+      -1)))
+
+;; (xa-try thunk) -> #(ok v) | #(err msg); catches evaluator errors and native
+;; runtime errors alike (used for batch differential testing). Nestable both
+;; before and after native nestable xa-try lands.
+;; Translates native xa-try + catch-return envelopes into #(ok v) or #(err msg) with AOT newline parity and state restoration.
+(def xae-try-unwrap (r genv)
+  (let ((d0 (xae-genv-depth genv))
+        (c0 (xae-genv-chk genv))
+        (b0 (xae-genv-barrier genv))
+        (td0 (xae-genv-try-depth genv)))
+    (if (eq (at r 0) 'ok)
+      (let ((res (at r 1)))
+        (cond
+          ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ok-sentinel))
+           (values (vec 'ok (at res 1))
+                   (xae-genv-with-try-depth
+                     (xae-genv-with-barrier
+                       (xae-genv-with-chk
+                         (xae-genv-with-depth (at res 2) d0) c0) b0) td0)))
+          ((and (pairp res) (eq (car res) xae-err-sentinel))
+           (values (vec 'err (if (vecp (cdr res)) (at (cdr res) 1) (cat (cdr res) "\n"))) genv))
+          ((and (vecp res) (fx= (len res) 3) (eq (at res 0) xae-ret-sentinel))
+           (values (vec 'err "return-val outside catch-return\n") genv))
+          (t (return-val res))))
+      (values r genv))))
+
+;; Builtin handler for nestable xa-try catching both evaluator-raised and native runtime errors into #(ok v) or #(err msg).
 (def xae-b-xa-try (args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((f (xae-arity1 args "xa-try")))
     (if (or (not (functionp f)) (xae-futurep f))
       (xae-raise "xa-try expects a 0-arg function")
-      (xae-try-unwrap
-        (xa-try (lambda ()
-                  (catch-return
-                    (bind (v ng) (xae-apply-nt f nil genv)
-                      (vec xae-ok-sentinel v ng)))))
-        genv))))
+      (let* ((td (xae-genv-try-depth genv))
+             (nc0 (xae-genv-nest-try genv))
+             (nc (if (and (fx= td 0) (fx= nc0 0)) (xae-probe-native-nest-try) nc0))
+             (g0 (if (fx= nc nc0) genv (xae-genv-with-nest-try genv nc)))
+             (igenv (xae-genv-with-try-depth (xae-genv-with-barrier g0 nil) (fx+ td 1))))
+        (if (and (fx> td 0) (not (fx= nc 1)))
+          (xae-try-unwrap
+            (vec 'ok
+              (catch-return
+                (bind (v ng) (xae-apply-nt f nil igenv)
+                  (vec xae-ok-sentinel v ng))))
+            g0)
+          (xae-try-unwrap
+            (xa-try (lambda ()
+                      (catch-return
+                        (bind (v ng) (xae-apply-nt f nil igenv)
+                          (vec xae-ok-sentinel v ng)))))
+            g0))))))
 
 ;;; ============================================================================
 ;;; 9. Builtin Dispatch & Global Environment Construction (115 Builtins)
@@ -7698,6 +7860,12 @@
     (get (xae-b-map-get arg-vals genv))
     (has (xae-b-map-has arg-vals genv))
     (del (xae-b-map-del arg-vals genv))
+    (map-get-or (xae-b-map-get-or arg-vals genv))
+    (get-or (xae-b-map-get-or arg-vals genv))
+    (vec-get-or (xae-b-vec-get-or arg-vals genv))
+    (pvec-get-or (xae-b-pvec-get-or arg-vals genv))
+    (list-head-or (xae-b-list-head-or arg-vals genv))
+    (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
     (futurep (xae-b-futurep arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))
 
@@ -7866,8 +8034,9 @@
                  u8-vec-set u8-vec-find u8-vec-sum
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64< f64> f64=
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
-                 map len at put str sym int cat sub byte xa-try get has del))))
-    (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil)))
+                 map len at put str sym int cat sub byte xa-try get has del
+                 map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp))))
+    (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0)))
 
 ;; Removes a list of symbol keys from a binding map (used to strip impure builtins from macro environments).
 (def xae-del-syms (m syms)
@@ -9406,6 +9575,141 @@
     (xae-assert-run "par-qq-f64"
       "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))"
       (list nil t t)
+      (xae-make-env))
+    (xae-assert-run "par-stdlib-get-or"
+      "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))
+         (list
+           (map-get-or m 'a 99)
+           (map-get-or m 'b 99)
+           (map-get-or m 'c 99)
+           (get-or m 'a 99)
+           (get-or m 'b 99)
+           (get-or m 'c 99)
+           (vec-get-or v 0 -1)
+           (vec-get-or v -1 -1)
+           (vec-get-or v 3 -1)
+           (vec-get-or v -4 -1)
+           (vec-get-or v 100000000000000000000 -1)
+           (vec-get-or #() 0 -1)
+           (pvec-get-or pv 0 -1)
+           (pvec-get-or pv -1 -1)
+           (pvec-get-or pv 2 -1)
+           (pvec-get-or pv -3 -1)
+           (pvec-get-or (pvec-empty) 0 -1)
+           (list-head-or '(5 6) -1)
+           (list-head-or nil -1)
+           (list-head-or (cons 9 10) -1)
+           (try-parse-lisp \"(+ 1 2) 3\")
+           (vec-ref (try-parse-lisp \"(1 2\") 0)))"
+      (list 1 nil 99 1 nil 99 10 30 -1 -1 -1 -1 7 8 -1 -1 -1 5 -1 9 (vec 'ok (list (list '+ 1 2) 3)) 'err)
+      (xae-make-pure-env))
+    (xae-assert-run "par-stdlib-get-or-errs"
+      "(list
+         (xa-try (lambda () (map-get-or 5 'a 0)))
+         (xa-try (lambda () (get-or 5 'a 0)))
+         (xa-try (lambda () (vec-get-or '(1) 0 0)))
+         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))
+         (xa-try (lambda () (pvec-get-or #(1) 0 0)))
+         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))
+         (xa-try (lambda () (list-head-or 42 0)))
+         (xa-try (lambda () (try-parse-lisp 123)))
+         (equal (vec-ref (try-parse-lisp \"(a b\") 1)
+                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))"
+      (list (vec 'err "map-get-or: expected map")
+            (vec 'err "map-get-or: expected map")
+            (vec 'err "vec-get-or: expected vec")
+            (vec 'err "vec-get-or: expected integer index")
+            (vec 'err "pvec-get-or: expected pvec")
+            (vec 'err "pvec-get-or: expected integer index")
+            (vec 'err "list-head-or: expected list")
+            (vec 'err "Expected string\n")
+            t)
+      (xae-make-env))
+    (xae-assert-run "par-xa-try-nested"
+      "(list
+         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))
+         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))
+         (xa-try (lambda ()
+                   (let ((r1 (xa-try (lambda () (error \"e1\"))))
+                         (r2 (xa-try (lambda () 7))))
+                     (list r1 r2))))
+         (xa-try (lambda ()
+                   (let ((_ (xa-try (lambda () 1))))
+                     (error \"outer\"))))
+         (catch-return
+           (xa-try (lambda ()
+                     (xa-try (lambda () (return-val 99)))))))"
+      (list (vec 'ok (vec 'err "inner"))
+            (vec 'ok (vec 'ok (vec 'ok 42)))
+            (vec 'ok (list (vec 'err "e1") (vec 'ok 7)))
+            (vec 'err "outer")
+            (vec 'ok (vec 'err "return-val outside catch-return\n")))
+      (xae-make-env))
+    (xae-assert-run "par-param-containers"
+      "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))
+       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))
+       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))
+       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))
+       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))
+       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))
+       (let* (((v (!vec i64)) #(1 2))
+              ((m (!map str i64)) (map \"a\" 1))
+              ((p (pvec i64)) (pvec-push (pvec-empty) 3))
+              (b (make-box v p m (cons \"x\" 4) '(10 20))))
+         (list (vec-ref (f-uv v) 0)
+               (map-get (f-um m) \"k\")
+               (pvec-len (f-pv p))
+               (f-ls (box-ls b) (box-pr b))
+               (cv-p (CV v))
+               (cm-p (CM m))
+               (cp-p (CP p))))"
+      (list 99 7 2 (cons "x" 10) t t t)
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-uv"
+      "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-um"
+      "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-pv"
+      "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-bang-list"
+      "(def f ((xs (!list i64))) xs) (f '(1))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-arity-uvec"
+      "(def f ((v (!vec i64 str))) v) (f #(1 2))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-arity-umap"
+      "(def f ((m (!map i64))) m) (f (map 'a 1))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-bang-i64vec"
+      "(def f ((v (!i64-vec i64))) v) (f \"bad\")"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-arity-vec"
+      "(def f ((v (vec i64 str))) v) (f #(1 2))"
+      (xae-make-env))
+    (xae-assert-err "par-param-container-bad-arity-map"
+      "(struct S (m (map i64))) 1"
+      (xae-make-env))
+    (xae-assert-err "par-param-function-type-check"
+      "(def f ((g (function (i64) i64))) g) (f 123)"
+      (xae-make-env))
+    (xae-assert-run "par-mod-mac-map-get-or-default"
+      "(module M
+         (def helper (x) (+ x 10))
+         (def- mk (x) `(helper ,x))
+         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))
+         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))
+         (export helper m1 m2))
+       (import M :only (m1 m2))
+       (list (m1 5) (m2 7))"
+      (list 15 17)
+      (xae-make-env))
+    (xae-assert-run "par-xa-try-nested-jit-call"
+      "(xa-try (lambda ()
+         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))"
+      (vec 'ok (vec 'err "inner"))
       (xae-make-env))
     (xae-parity-state-reuse)
     (xae-parity-error-wording)))
