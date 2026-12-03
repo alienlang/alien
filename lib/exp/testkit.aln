@@ -162,11 +162,40 @@
              (fx= (fxand (nth 2 st) 61440) 32768)
              (not (fx= (fxand (nth 2 st) 292) 0))))))
 
+  ;; Read path under xa-try so permission or transient I/O errors return (nil . err-msg) instead of crashing.
+  (def- try-read-file (path) (!fs-ro !try)
+    (let ((tr (xa-try (lambda () (read-file path)))))
+      (if (eq (at tr 0) 'ok)
+        (cons t (at tr 1))
+        (cons nil (str (at tr 1))))))
+
   ;; -------------------------------------------------------------------------
   ;; Zero-fork Makefile COMPILER_MODULES parser & assembly freshness verifier
   ;; -------------------------------------------------------------------------
 
-  ;; Check whether a trimmed Makefile line ends with a backslash line continuation.
+  ;; Find the byte offset of the first unescaped '#' in a Makefile line, or -1 if none.
+  (def- find-mk-comment-idx (s i n)
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (at s i) 92)
+       (if (fx< (fx+ i 1) n)
+         (find-mk-comment-idx s (fx+ i 2) n)
+         -1))
+      ((fx= (at s i) 35) i)
+      (t (find-mk-comment-idx s (fx+ i 1) n))))
+
+  ;; Strip from the first unescaped '#' to end-of-line on a Makefile line.
+  (def- strip-mk-comment (s)
+    (let ((idx (find-mk-comment-idx s 0 (len s))))
+      (if (fx< idx 0) s (sub s 0 idx))))
+
+  ;; Strip unescaped '#' comments from every Makefile line before continuation joining and variable scanning.
+  (def- strip-mk-comments-loop (lines acc)
+    (if (null lines)
+      (reverse acc)
+      (strip-mk-comments-loop (cdr lines) (cons (strip-mk-comment (car lines)) acc))))
+
+  ;; Check whether a Makefile line ends with a backslash line continuation.
   (def- ends-with-backslash-p (s)
     (let ((n (len s)))
       (and (fx> n 0) (fx= (at s (fx- n 1)) 92))))
@@ -214,20 +243,22 @@
           nil))
       (split-words-loop rhs 0 (len rhs) nil)))
 
-  ;; Read each module file under repo-root and build the newline-separated bytes-concat piece list.
-  (def- read-modules-loop (repo-root mods first-p acc) !fs-ro
+  ;; Read each module file under repo-root with xa-try and build the newline-separated bytes-concat piece list.
+  (def- read-modules-loop (repo-root mods first-p acc) (!fs-ro !try)
     (if (null mods)
       (cons t (reverse acc))
       (let* ((rel (car mods))
              (full (path-join repo-root rel)))
         (if (not (readable-file-p full))
           (cons nil (cat "check-assembled: missing or unreadable module: " full))
-          (let* ((data (read-file full))
-                 (acc1 (if first-p acc (cons "\n" acc))))
-            (read-modules-loop repo-root (cdr mods) nil (cons data acc1)))))))
+          (let ((rd (try-read-file full)))
+            (if (not (car rd))
+              (cons nil (cat "check-assembled: cannot read module " full ": " (cdr rd)))
+              (let ((acc1 (if first-p acc (cons "\n" acc))))
+                (read-modules-loop repo-root (cdr mods) nil (cons (cdr rd) acc1)))))))))
 
   ;; Verify src/xa_compiler_all.aln equals the byte-exact concatenation of COMPILER_MODULES from Makefile (zero forks).
-  (def check-assembled (repo-root) !fs-ro
+  (def check-assembled (repo-root) (!fs-ro !try)
     (if (not (valid-nonempty-str-p repo-root))
       (cons nil "check-assembled: invalid repo-root")
       (let ((mk-path (path-join repo-root "Makefile"))
@@ -238,27 +269,33 @@
           ((not (readable-file-p all-path))
            (cons nil (cat "check-assembled: missing or unreadable assembled compiler: " all-path)))
           (t
-           (let* ((mk-src (read-file mk-path))
-                  (lines (split-lines-loop mk-src 0 (len mk-src) nil))
-                  (rhs (find-compiler-modules-rhs lines)))
-             (if (null rhs)
-               (cons nil "check-assembled: COMPILER_MODULES not found in Makefile")
-               (let ((mods (parse-compiler-modules rhs)))
-                 (if (null mods)
-                   (cons nil "check-assembled: empty or malformed COMPILER_MODULES in Makefile")
-                   (let ((rd (read-modules-loop repo-root mods t nil)))
-                     (if (not (car rd))
-                       rd
-                       (let* ((raw (bytes-concat (cdr rd)))
-                              (rn (len raw))
-                              (expected (if (and (fx> rn 0) (fx= (at raw (fx- rn 1)) 10))
-                                          raw
-                                          (cat raw "\n")))
-                              (actual (read-file all-path)))
-                         (if (equal expected actual)
-                           (cons t nil)
-                           (cons nil (cat "check-assembled: src/xa_compiler_all.aln is stale (expected "
-                                          (str (len expected)) " B, actual " (str (len actual)) " B)")))))))))))))))
+           (let ((mk-rd (try-read-file mk-path)))
+             (if (not (car mk-rd))
+               (cons nil (cat "check-assembled: cannot read Makefile " mk-path ": " (cdr mk-rd)))
+               (let* ((mk-src (cdr mk-rd))
+                      (lines (strip-mk-comments-loop (split-lines-loop mk-src 0 (len mk-src) nil) nil))
+                      (rhs (find-compiler-modules-rhs lines)))
+                 (if (null rhs)
+                   (cons nil "check-assembled: COMPILER_MODULES not found in Makefile")
+                   (let ((mods (parse-compiler-modules rhs)))
+                     (if (null mods)
+                       (cons nil "check-assembled: empty or malformed COMPILER_MODULES in Makefile")
+                       (let ((rd (read-modules-loop repo-root mods t nil)))
+                         (if (not (car rd))
+                           rd
+                           (let* ((raw (bytes-concat (cdr rd)))
+                                  (rn (len raw))
+                                  (expected (if (and (fx> rn 0) (fx= (at raw (fx- rn 1)) 10))
+                                              raw
+                                              (cat raw "\n")))
+                                  (act-rd (try-read-file all-path)))
+                             (if (not (car act-rd))
+                               (cons nil (cat "check-assembled: cannot read assembled compiler " all-path ": " (cdr act-rd)))
+                               (let ((actual (cdr act-rd)))
+                                 (if (equal expected actual)
+                                   (cons t nil)
+                                   (cons nil (cat "check-assembled: src/xa_compiler_all.aln is stale (expected "
+                                                  (str (len expected)) " B, actual " (str (len actual)) " B)")))))))))))))))))))
 
   ;; -------------------------------------------------------------------------
   ;; Backend entrypoint selection & compiler invocation

@@ -359,7 +359,7 @@
 (def xar-realpath (path) !exec
   (if (or (null path) (fx= (len path) 0) (xar-has-bad-ctrl-p path))
     nil
-    (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f -- \"$1\" 2>/dev/null" "_" path) ""))
+    (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; readlink -f -- \"$1\" 2>/dev/null" "_" path) ""))
            (out (xar-strip-one-nl (nth 1 ex))))
       (if (and (fx= (nth 0 ex) 0) (xar-abs-path-p out))
         out
@@ -367,7 +367,7 @@
 
 ;; Return the canonical absolute path of the running executable via /proc/$PPID/exe, falling back to argv0.
 (def xar-real-self-exe (argv0) !exec
-  (let* ((ex (sys-exec (list "/bin/sh" "-c" "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
+  (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; readlink -f \"/proc/$PPID/exe\" 2>/dev/null") ""))
          (out (xar-strip-one-nl (nth 1 ex))))
     (cond
       ((and (fx= (nth 0 ex) 0) (fx> (len out) 1) (xar-abs-path-p out)) out)
@@ -520,7 +520,7 @@
 ;; Recursively delete a temporary directory created by alien-run.
 (def xar-rm-temp-dir (dir) !exec
   (if (and (not (null dir)) (fx> (len dir) 0))
-    (let ((_ (sys-exec (list "/bin/rm" "-rf" "--" dir) "")))
+    (let ((_ (sys-exec (list "rm" "-rf" "--" dir) "")))
       nil)
     nil))
 
@@ -1011,7 +1011,7 @@
           (progn
             (xar-rm-temp-dir stage-dir)
             (vec 'sys-err "compiler succeeded but produced no binary"))
-          (let ((chm (sys-exec (list "/bin/chmod" "00755" "--" staged-bin) "")))
+          (let ((chm (sys-exec (list "chmod" "00755" "--" staged-bin) "")))
             (if (not (fx= (nth 0 chm) 0))
               (progn
                 (xar-rm-temp-dir stage-dir)
@@ -1243,7 +1243,7 @@
 
 ;; Run a child alien-run invocation with a custom TMPDIR to test --no-cache cleanup isolation.
 (def xar-st-exec-tmpdir (tmpdir cmd) (!io !exec)
-  (let* ((sh-cmd (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; export TMPDIR; shift; exec \"$@\"" "_" tmpdir) cmd))
+  (let* ((sh-cmd (append (list "/bin/sh" "-c" "TMPDIR=\"$1\"; export TMPDIR; shift; exec -- \"$@\"" "_" tmpdir) cmd))
          (t0 (sys-time-ns))
          (ex (sys-exec sh-cmd ""))
          (t1 (sys-time-ns)))
@@ -1273,7 +1273,7 @@
         (sys-mkdir sub-dir)
         (sys-mkdir tmp-root)
         (sys-mkdir real-sym-tgt)
-        (sys-exec (list "/bin/ln" "-s" real-sym-tgt sym-cache) "")
+        (sys-exec (list "ln" "-s" real-sym-tgt sym-cache) "")
         (write-file mod-leaf "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 10))\n")
         (write-file mod-wrap "(module wrap\n  (export wrap-val)\n  (import sub.leaf)\n  (def wrap-val () (+ (leaf-val) 5)))\n")
         (write-file app-script "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n")
@@ -1378,11 +1378,11 @@
                    ;; Test 9: Symlinked --cache-dir (direct, trailing-space evade, symlinked CWD) refused + setgid parent handled
                    (r9a (xar-st-exec (append base (list "--cache-dir" sym-cache args-script))))
                    (r9b (xar-st-exec (append base (list "--cache-dir" (cat sym-cache " ") args-script))))
-                   (r9c (xar-st-exec (append (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "_" sym-cache)
+                   (r9c (xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" sym-cache)
                                              base (list "--cache-dir" "relcache" args-script))))
                    (sgid-parent (xar-path-join work "sgid_parent"))
                    (_sg1 (sys-mkdir sgid-parent))
-                   (_sg2 (sys-exec (list "/bin/chmod" "2755" "--" sgid-parent) ""))
+                   (_sg2 (sys-exec (list "chmod" "2755" "--" sgid-parent) ""))
                    (r9d (xar-st-exec (append base (list "--cache-dir" (xar-path-join sgid-parent "subcache") args-script "sgid-ok"))))
                    (tgt-cnt (xar-st-dir-entry-count real-sym-tgt))
                    (ok9 (and (not (fx= (at r9a 0) 0))

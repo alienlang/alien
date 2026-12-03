@@ -10,7 +10,7 @@ Alien compiles standalone, zero-libc native ELF64 binaries fast enough to use di
 
 - **Opt-in library modules**: Everything under `lib/exp/` is pure Alien source code resolved via `(import exp.<name>)` and `--lib-dir lib` (auto-detected by `build/alien-run` whenever `<repo>/lib` exists). Nothing in `lib/exp/` is embedded in `src/xa_stdlib.aln` or the runtime binary.
 - **Zero external dependencies**: Both `build/alien-run` (`tools/xa_run.aln`) and the compiled scripts it runs are standalone zero-libc ELF64 binaries requiring only the Linux kernel (plus standard POSIX utilities when invoking shell/cache helpers).
-- **Capability-enforced isolation**: Pure helper modules compile under `--caps none` and are safe in sandboxes and `par-let`/`pmap-vec`; OS-facing scripting modules explicitly declare only the capabilities they use (`!io`, `!fs`, `!exec`, `!actors`).
+- **Capability-enforced isolation**: Pure helper modules compile under `--caps none` and are safe in sandboxes and `par-let`/`pmap-vec`; OS-facing scripting modules explicitly declare only the capabilities each function uses (`!io`, `!fs-ro`, `!fs`, `!exec`, `!actors`, `!try`, `!dyn`).
 - **Transitive SHA-256 caching**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported module, optimization tier (`O1`/`O2`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory.
 
 ---
@@ -67,6 +67,26 @@ build/alien-run greet.aln world
 
 When you edit `greet.aln` or any transitively imported module under `lib/` (including dotted paths like `(import exp.sh :as sh)` -> `lib/exp/sh.aln`), `build/alien-run` automatically computes a new SHA-256 cache key and recompiles cleanly.
 
+### 3. Direct Executable `#!` Shebang Scripts
+
+Alien's reader (across `alien-compiler`, `alien`, `alien-run`, `alien-fmt`, `alien-eval`, `alien-opt`, `alien-render`, `alien-lean`, `alien-verify`, and `alien-link`) skips a leading `#!` line 0, so scripts can be marked executable and invoked directly:
+
+```lisp
+#!/usr/bin/env alien-run
+(import exp.str :as s)
+
+(def xa-cli-main () !io
+  (let ((args (cdr (sys-argv))))
+    (print (s/join-nonempty (cons "hi" args) " "))
+    0))
+```
+
+```bash
+chmod +x hello.aln
+PATH="$PWD/build:$PATH" ./hello.aln alien shebang
+# => hi alien shebang
+```
+
 ---
 
 ## `build/alien-run` CLI Reference
@@ -98,16 +118,19 @@ Options:
 
 Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name> :as <alias>)` (qualified) with `--lib-dir lib` (or automatically via `build/alien-run`):
 
-| Module | File | Capabilities | Role |
+| Module | File | Capabilities (max across exports) | Actual Exports & Role |
 |---|---|---|---|
-| `exp.str` | `lib/exp/str.aln` | `pure` (`--caps none`) | Pure string splitting, trimming, joining, prefix/suffix/replace, and ASCII text utilities |
-| `exp.sjson` | `lib/exp/sjson.aln` | `pure` (`--caps none`) | Pure structured JSON/S-expression encoding, escaping, and lightweight parsing helpers |
-| `exp.cli` | `lib/exp/cli.aln` | `pure` (`--caps none`) | Pure declarative CLI flag/subcommand parsing, validation, and usage formatting over `argv` lists |
-| `exp.sh` | `lib/exp/sh.aln` | `!io !fs !exec` | Subprocess execution, status/output helpers, command composition, and POSIX shell quoting |
-| `exp.bench` | `lib/exp/bench.aln` | `!io !fs !exec` | Nanosecond wall-clock timing (`sys-time-ns`), warmup/iteration loops, and benchmark summary reporting |
-| `exp.testkit` | `lib/exp/testkit.aln` | `!io !fs !exec !actors` | Lightweight script/CLI test assertions, temporary workspace isolation, and parallel test-case helpers |
+| `exp.str` | [`lib/exp/str.aln`](str.aln) | `pure` (`--caps none`) | String predicates/search (`starts-with`, `ends-with`, `contains`, `index-of`, `last-index-of`, `blank-p`, `digits-p`), trimming (`trim`, `trim-left`, `trim-right`, `rstrip-nl`), splitting/replacing (`split-lines`, `split-char`, `split-ws`, `split-str`, `replace-all`, `join-nonempty`), formatting (`repeat`, `pad-left`, `pad-right`, `trunc`, `fmt-commas`, `fmt-f64-1`, `fmt-f64-2`, `fmt-ms-from-ns`, `fmt-table`), strict int parsing (`parse-uint`, `parse-pos-int`, `parse-int-strict`), sorting/dedup/stats (`sort-strings`, `sort-ints`, `sort-f64s`, `uniq-sorted`, `median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`, `max-f64`), and hex (`bytes-to-hex`, `hex-to-bytes`) |
+| `exp.sjson` | [`lib/exp/sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON sentinels (`SJsonAtom`, `SJNull`, `SJTrue`, `SJFalse`, `sjsonatom-p`, `sjnull-p`, `sjtrue-p`, `sjfalse-p`, `json-null`, `json-true`, `json-false`, `json-null-p`, `json-true-p`, `json-false-p`, `json-bool-p`, `json-bool`), encoding/decoding (`json-escape`, `encode`, `encode-pretty`, `decode`), and safe typed object accessors (`jget-str`, `jget-int`, `jget-f64`, `jget-bool`, `jget-map`, `jget-vec`) |
+| `exp.cli` | [`lib/exp/cli.aln`](cli.aln) | `pure` (`--caps none`) | Result helpers (`ok`, `err`, `ok-p`, `unwrap-or`), declarative typed option parsing (`parse-args` for `flag`, `str`, `int`, `pos-int`, `f64`, `multi-str`, `--`, `_pos`, built-in `--help`/`-h`), and help formatting (`format-usage`) |
+| `exp.sh` | [`lib/exp/sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Env (`getenv`, `getenv-or`, `getenv-many`), pure paths (`dirname`, `basename`, `path-join`), filesystem/temp (`cwd`, `realpath`, `abs-path`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `symlink-p`, `file-size`, `files-equal-p`, `read-file-or`, `write-atomic`, `mkdir-p`, `rm-rf`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-dir`, `mktemp-file`, `with-temp-dir`), host/tool discovery & CSPRNG (`sys-which`, `which`, `nproc`, `find-qemu-aarch64`, `find-lean`, `find-gnu-time`, `rand-hex`), and process execution / monitored parallel actor pool (`norm-rc`, `exec-cmd`, `exec-env`, `exec-in-dir`, `exec-timeout`, `exec-timed`, `exec-timed-rss`, `exec-ulimit-v`, `run-parallel`) |
+| `exp.bench` | [`lib/exp/bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 stats (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), Ryu-backed decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`) |
+| `exp.testkit` | [`lib/exp/testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork Makefile/assembly freshness check (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`: pure), and structured assertions (`expect-eq`, `expect-contains`, `expect-rc`: pure) |
 
 ### Capability Tiers
 
 1. **Pure modules (`exp.str`, `exp.sjson`, `exp.cli`)** — require zero capabilities (`--caps none`). They can be imported freely into verified pure logic, parallel `par-let`/`pmap-vec` pipelines, and sandboxed code.
-2. **OS scripting modules (`exp.sh`, `exp.bench`, `exp.testkit`)** — declare explicit `!io`, `!fs`, `!exec`, and/or `!actors` capabilities on effectful entrypoints so scripts retain Alien's static capability auditability while staying concise.
+2. **OS scripting modules (`exp.sh`, `exp.bench`, `exp.testkit`)** — keep pure helpers capability-free (`dirname`, `basename`, `path-join`, `norm-rc`, `median-*`, `min-*`, `max-*`, `fmt-f64-*`, `ratio-str`, `exceeds-limit-p`, `backend-entry`, `skip-scan`, `skip-tools`, `expect-*`) and annotate each effectful entrypoint with its minimal capability set (`!fs-ro`, `!fs`, `!io`, `!exec`, `!actors`, `!try`, `!dyn`):
+   - `exp.sh`: `!fs-ro` (`exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs-ro !try` (`files-equal-p`, `read-file-or`), `!fs` (`mkdir-p`), `!exec` (`getenv*`, `cwd`, `realpath`, `abs-path`, `symlink-p`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-*`, `exec-cmd`, `exec-env`, `exec-in-dir`, `exec-ulimit-v`), `!fs-ro !exec` (`rm-rf`, `sys-which`, `which`, `nproc`, `find-*`, `exec-timeout`), `!io !exec` (`exec-timed`), `!fs !exec !try` (`write-atomic`), `!io !fs !exec !try` (`exec-timed-rss`), `!fs-ro !exec !try !dyn` (`with-temp-dir`), `!io !fs-ro !exec !actors !try` (`run-parallel`). *(Note: Alien's `xa-try` is single-depth per actor thread, so do not nest `!try` helpers such as `read-file-or`/`write-atomic` inside a `with-temp-dir` thunk; use `read-file`/`write-file` directly inside `with-temp-dir` or manage cleanup with `mktemp-dir`/`rm-rf`.)*
+   - `exp.bench`: `!io !exec` (`time-cmd-reps`), `!io !fs !exec` (`run-ab-bench`).
+   - `exp.testkit`: `!fs-ro !try` (`check-assembled`), `!exec` (`compile-aln`).
