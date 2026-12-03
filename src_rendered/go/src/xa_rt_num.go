@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 72 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 71 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -275,28 +275,17 @@ func xaRtEmitF64ParseSpecialOnto(acc any) any {
 
 // Scan integer and fractional decimal digits into an 18-digit significand (r8) and base-10 exponent (r11).
 func xaRtEmitF64ParseDigitsOnto(acc any) any {
-	return xaAsm(acc, label("rt_f64p_digits"), movRi(8, 0), movRi(10, 0), movRi(11, 0), label("rt_f64p_int_loop"), cmpRr(1, 6), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_chk_dot"), orRi(9, 4), cmpRi(10, 0), jcc("ne", "rt_f64p_int_add"), cmpRi(0, 0), jcc("e", "rt_f64p_int_nxt"), label("rt_f64p_int_add"), cmpRi(10, 18), jcc("ge", "rt_f64p_int_ovf"), movRi(2, 10), imulRr(8, 2), addRr(8, 0), addRi(10, 1), xaRtF64pCntflag("rt_f64p_int_cf"), jmp("rt_f64p_int_nxt"), label("rt_f64p_int_ovf"), addRi(11, 1), label("rt_f64p_int_nxt"), addRi(1, 1), jmp("rt_f64p_int_loop"), label("rt_f64p_chk_dot"), movzxRx8(0, 7, 1), cmpRi(0, 46), jcc("ne", "rt_f64p_chk_exp"), addRi(1, 1), label("rt_f64p_frac_loop"), cmpRr(1, 6), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_chk_exp"), orRi(9, 4), cmpRi(10, 0), jcc("ne", "rt_f64p_frac_add"), cmpRi(0, 0), jcc("ne", "rt_f64p_frac_add"), subRi(11, 1), jmp("rt_f64p_frac_nxt"), label("rt_f64p_frac_add"), cmpRi(10, 18), jcc("ge", "rt_f64p_frac_nxt"), movRi(2, 10), imulRr(8, 2), addRr(8, 0), addRi(10, 1), xaRtF64pCntflag("rt_f64p_frac_cf"), subRi(11, 1), label("rt_f64p_frac_nxt"), addRi(1, 1), jmp("rt_f64p_frac_loop"), xaRtEmitF64ParseExpOnto)
+	return xaAsm(acc, label("rt_f64p_digits"), movRi(8, 0), movRi(10, 0), movRi(11, 0), label("rt_f64p_int_loop"), cmpRr(1, 6), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_chk_dot"), orRi(9, 4), cmpRi(10, 0), jcc("ne", "rt_f64p_int_add"), cmpRi(0, 0), jcc("e", "rt_f64p_int_nxt"), label("rt_f64p_int_add"), cmpRi(10, 18), jcc("ge", "rt_f64p_int_ovf"), imulRri(8, 8, 10), addRr(8, 0), addRi(10, 1), jmp("rt_f64p_int_nxt"), label("rt_f64p_int_ovf"), addRi(11, 1), label("rt_f64p_int_nxt"), addRi(1, 1), jmp("rt_f64p_int_loop"), label("rt_f64p_chk_dot"), movzxRx8(0, 7, 1), cmpRi(0, 46), jcc("ne", "rt_f64p_chk_exp"), addRi(1, 1), label("rt_f64p_frac_loop"), cmpRr(1, 6), jcc("ge", "rt_f64p_chk_exp"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_chk_exp"), orRi(9, 4), cmpRi(10, 0), jcc("ne", "rt_f64p_frac_add"), cmpRi(0, 0), jcc("ne", "rt_f64p_frac_add"), subRi(11, 1), jmp("rt_f64p_frac_nxt"), label("rt_f64p_frac_add"), cmpRi(10, 18), jcc("ge", "rt_f64p_frac_nxt"), imulRri(8, 8, 10), addRr(8, 0), addRi(10, 1), subRi(11, 1), label("rt_f64p_frac_nxt"), addRi(1, 1), jmp("rt_f64p_frac_loop"), xaRtEmitF64ParseExpOnto)
 }
 
-// Parse optional scientific-notation e/E[+-]digits exponent (clamped at 10000) and combine with r11.
+// Record the significand width once, then parse the optional scientific-notation exponent into r11.
 func xaRtEmitF64ParseExpOnto(acc any) any {
-	return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 101), jcc("e", "rt_f64p_exp_go"), cmpRi(0, 69), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1, 1), movRi(10, 0), movRi(2, 0), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 45), jcc("ne", "rt_f64p_eplus"), movRi(10, 1), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0, 43), jcc("ne", "rt_f64p_eloop"), addRi(1, 1), label("rt_f64p_eloop"), cmpRr(1, 6), jcc("ge", "rt_f64p_edone"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_edone"), cmpRi(2, 10000), jcc("ge", "rt_f64p_enxt"), imulRri(2, 2, 10), addRr(2, 0), label("rt_f64p_enxt"), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10, 0), jcc("e", "rt_f64p_eadd"), negR(2), label("rt_f64p_eadd"), addRr(11, 2), xaRtEmitF64ParseBuildOnto)
+	return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRi(10, 16), jcc("l", "rt_f64p_width_done"), orRi(9, 2), label("rt_f64p_width_done"), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 101), jcc("e", "rt_f64p_exp_go"), cmpRi(0, 69), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1, 1), movRi(10, 0), movRi(2, 0), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 45), jcc("ne", "rt_f64p_eplus"), movRi(10, 1), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0, 43), jcc("ne", "rt_f64p_eloop"), addRi(1, 1), label("rt_f64p_eloop"), cmpRr(1, 6), jcc("ge", "rt_f64p_edone"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_edone"), cmpRi(2, 10000), jcc("ge", "rt_f64p_enxt"), imulRri(2, 2, 10), addRr(2, 0), label("rt_f64p_enxt"), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10, 0), jcc("e", "rt_f64p_eadd"), negR(2), label("rt_f64p_eadd"), addRr(11, 2), xaRtEmitF64ParseBuildOnto)
 }
 
 // Convert parsed decimal mantissa/exponent via fast exact double scaling (or route to Eisel-Lemire/bignum slow path) and apply sign.
 func xaRtEmitF64ParseBuildOnto(acc any) any {
 	return xaAsm(acc, label("rt_f64p_build"), cmpRi(8, 0), jcc("e", "rt_f64p_mzero"), xaRtF64pSlowchk, cvtsi2sdXr(0, 8), cmpRi(11, 0), jcc("e", "rt_f64p_apply_sign"), jcc("l", "rt_f64p_neg_exp"), cmpRi(11, 308), jcc("g", "rt_f64p_ovf_inf"), call("rt_f64_pow10"), mulsdXx(0, 1), jmp("rt_f64p_apply_sign"), label("rt_f64p_ovf_inf"), movRi(0, 9218868437227405312), movqXr(0, 0), jmp("rt_f64p_apply_sign"), label("rt_f64p_neg_exp"), negR(11), cmpRi(11, 343), jcc("g", "rt_f64p_zero"), cmpRi(11, 308), jcc("le", "rt_f64p_ndiv"), movRi(0, 6103021453049119613), movqXr(2, 0), divsdXx(0, 2), subRi(11, 100), label("rt_f64p_ndiv"), call("rt_f64_pow10"), divsdXx(0, 1), jmp("rt_f64p_apply_sign"), label("rt_f64p_mzero"), testRi(9, 4), jcc("ne", "rt_f64p_zero"), andRi(9, -2), label("rt_f64p_zero"), movRi(0, 0), movqXr(0, 0), label("rt_f64p_apply_sign"), testRi(9, 1), jcc("e", "rt_f64p_box_ret"), movqRx(0, 0), movRi(2, -9223372036854775808), xorRr(0, 2), movqXr(0, 0), label("rt_f64p_box_ret"), jmp("rt_f64_box"))
-}
-
-// The fast path above is exact only for <= 15 significant digits and |decimal exponent| <= 22 (one rounding of an
-// exact integer by an exact power of ten). Anything else is parsed by the correctly rounded stdlib parser.
-// r9 bit 1 records "more than 15 significant digits were seen" (bit 0 is the sign).
-func xaRtF64pCntflag(lbl any, acc any) any {
-	__th_1 := acc
-	__th_2 := xaOp2("cmp-ri", 10, 16, __th_1)
-	__th_3 := xaOp2("jcc", "l", lbl, __th_2)
-	__th_4 := xaOp2("or-ri", 9, 2, __th_3)
-	return xaOp1("label", lbl, __th_4)
 }
 
 // Branch to rt_f64p_slow whenever >15 significant digits or |exponent| > 22 exceeds single-rounding f64 fast-path exactness.

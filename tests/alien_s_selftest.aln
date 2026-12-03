@@ -5631,8 +5631,8 @@
       (xa-sys-emit-routine "t" nil '((ror32 rax 5) (ret)) nil))))
 
 
-;; ---- guard for the emitted (optimized) group sha-core: it must equal the 1:1 port with exactly three documented rewrites
-;; applied (so a mutated constant, padding compare, rotate count or ct_eq in the emitted group is caught, not just "differs")
+;; ---- guard for the SHA core routines still derived from the 1:1 port
+;; The reworked update/final paths are exercised by the SecKat tests against external SHA-256 and RFC HMAC vectors.
 (def xa-sys-rw-drop (n l) (if (or (equal n 0) (null l)) l (xa-sys-rw-drop (- n 1) (cdr l))))
 
 (def xa-sys-rw-prefix-p (pat l)
@@ -5676,12 +5676,14 @@
     ((and (equal (nth 0 (car rs)) nm) (equal (nth 3 (car rs)) group)) (car rs))
     (t (xa-sys-t-find-routine nm group (cdr rs)))))
 
-(def xa-sys-t-sha-names () (list "rt_nsec_sha_init" "rt_nsec_sha_block" "rt_nsec_sha_update" "rt_nsec_sha_final" "rt_nsec_hmac" "rt_nsec_ct_eq"))
+;; The unchanged wrappers and the compressor retain their original instruction-level oracle.
+(def xa-sys-t-sha-names () (list "rt_nsec_sha_init" "rt_nsec_sha_block" "rt_nsec_hmac" "rt_nsec_ct_eq"))
 
+;; Compare a retained routine after applying the known compression rewrites to the original port.
 (def xa-sys-t-sha-guard1 (nm)
   (let ((opt (xa-sys-t-find-routine nm "sha-core" (xa-sys-ported-routines)))
         (one (xa-sys-t-find-routine nm "sha-core-1to1" (xa-sys-t-1to1-routines)))
-        (changed (or (equal nm "rt_nsec_sha_block") (equal nm "rt_nsec_sha_final"))))
+        (changed (equal nm "rt_nsec_sha_block")))
     (cond
       ((or (null opt) (null one)) (cat "sha guard: " nm " missing from sha-core or the 1:1 baseline"))
       ((not (equal (nth 2 opt) (xa-sys-rw (nth 2 one) nil)))

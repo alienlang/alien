@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 438 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 455 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -556,6 +556,14 @@ export function xaAirLEmit1Attrs(pfx: unknown, ty: unknown, op: unknown, args: u
   const vr = xaAirLFreshValLoop(pfx, xaAirLStVid(st), xaAirLStUsed(st));
   const vn = head(vr);
   const ins = xaAirMkInst([[vn, ty]], op, args, null, null, attrs);
+  return cons(vn, xaAirLStSetVidInst(st, tail(vr), ins));
+}
+
+/** Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind). */
+export function xaAirLEmit1Facts(pfx: unknown, ty: unknown, op: unknown, args: unknown, facts: unknown, st: unknown): unknown {
+  const vr = xaAirLFreshValLoop(pfx, xaAirLStVid(st), xaAirLStUsed(st));
+  const vn = head(vr);
+  const ins = xaAirMkInst([[vn, ty]], op, args, facts, null, null);
   return cons(vn, xaAirLStSetVidInst(st, tail(vr), ins));
 }
 
@@ -2746,7 +2754,7 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
     } else if ((al_equal(rtName, "rt_b_funcall") && pairp(vnames) && al_truthy(inTail) && (rcnt < 0n) && (xaAirLStAdepth(st1) === 0n) && (xaAirLStCstack(st1) === null) && (xaAirLStRetguards(st1) === null))) {
       const st2 = xaAirLCloseBlk(xaAirMkTerm("tailcall.clo", xaAirLMapVars(vnames, null), null, ((cap === null) ? [["pure", true]] : null)), st1);
       return xaAirLCont([sym("term")], kstk, st2);
-    } else if ((al_truthy(mvRtP) && al_truthy(inTail) && (rcnt < 0n) && (xaAirLStAdepth(st1) === 0n) && (xaAirLStCstack(st1) === null))) {
+    } else if ((al_truthy(mvRtP) && al_truthy(inTail) && (rcnt < 0n) && (xaAirLStAdepth(st1) === 0n) && (xaAirLStCstack(st1) === null) && (xaAirLStRetguards(st1) === null))) {
       const st2 = xaAirLCloseBlk(xaAirMkTerm("tailcall.rt", callArgs, null, attrs), st1);
       return xaAirLCont([sym("term")], kstk, st2);
     } else if ((al_truthy(mvRtP) && (effMv > 8n))) {
@@ -2819,7 +2827,7 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
       const st1 = xaAirLEmit0("call", cons([sym("imm-sym"), fname], vargs), st0);
       return xaAirLReturn([sym("mv"), null], inTail, wantMv, kstk, st1);
     } else if ((retcnt === 1n)) {
-      const r = xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0);
+      const r = ((pairp(calleeRg) && al_equal(head(calleeRg), "fix")) ? xaAirLEmit1Facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), ["fix"], st0) : xaAirLEmit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0));
       return xaAirLReturn([sym("ok"), head(r)], inTail, wantMv, kstk, tail(r));
     } else {
       const r = xaAirLEmitMv("r", xaAirLRetcntCapacity(retcnt), "call", cons([sym("imm-sym"), fname], vargs), null, st0);
@@ -6592,14 +6600,17 @@ export function xaAirH2lBuildDataKinds(data: unknown, acc: unknown): unknown {
   }
 }
 
-/** Extract the first recognized runtime kind name from an AIR fact list (`"pair"` or `("kind" "pair")`). */
+/**
+ * Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+ * fixnum fact `"fix"`, which maps to kind "fix").
+ */
 export function xaAirH2lExtractFactKind(facts: unknown): unknown {
   if ((facts === null)) {
     return null;
   } else {
     const f = head(facts);
     if (stringp(f)) {
-      if ((!(xaAirKindInfo(f) === null))) {
+      if ((al_equal(f, "fix") || (!(xaAirKindInfo(f) === null)))) {
         return f;
       } else {
         return xaAirH2lExtractFactKind(tail(facts));
@@ -6819,9 +6830,10 @@ export function xaAirH2lPropParamKinds(params: unknown, args: unknown, kindMap: 
 
 /**
  * Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
- * after parameter guards).
+ * after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
+ * have predecessors the terminator count misses and are skipped.
  */
-export function xaAirH2lPropSinglePred(blocks: unknown, b: unknown, nb: unknown, pcnts: unknown, pinfo: unknown, kindMap: unknown): unknown {
+export function xaAirH2lPropSinglePred(blocks: unknown, b: unknown, nb: unknown, pcnts: unknown, pinfo: unknown, irefs: unknown, kindMap: unknown): unknown {
   if ((b >= nb)) {
     return kindMap;
   } else {
@@ -6830,7 +6842,7 @@ export function xaAirH2lPropSinglePred(blocks: unknown, b: unknown, nb: unknown,
     const ps = xaAirBlkParams(blk);
     const ch = xaSbGetVal(bname, pcnts);
     const isHnd = xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler");
-    const nkm = (((!al_truthy(isHnd)) && pairp(ps) && (!(ch === null)) && (ch === 1n)) ? (() => {
+    const nkm = (((!al_truthy(isHnd)) && pairp(ps) && (!(ch === null)) && (ch === 1n) && (xaSbGetVal(bname, irefs) === null)) ? (() => {
   const ih = xaSbGetVal(bname, pinfo);
   const predB = head(ih);
   const eargs = tail(ih);
@@ -6840,7 +6852,240 @@ export function xaAirH2lPropSinglePred(blocks: unknown, b: unknown, nb: unknown,
     return kindMap;
   }
 })() : kindMap);
-    return xaAirH2lPropSinglePred(blocks, al_wrap((b + 1n)), nb, pcnts, pinfo, nkm);
+    return xaAirH2lPropSinglePred(blocks, al_wrap((b + 1n)), nb, pcnts, pinfo, irefs, nkm);
+  }
+}
+
+/** Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms). */
+export function xaAirH2lRecEdgeArgs(ops: unknown, emap: unknown): unknown {
+  if ((ops === null)) {
+    return emap;
+  } else {
+    const opnd = head(ops);
+    if (al_eq(xaAirVOpTag(opnd), sym("blk-ref"))) {
+      const tname = nth(1n, opnd);
+      return xaAirH2lRecEdgeArgs(tail(ops), xaSbPut(tname, cons(nth(2n, opnd), xaSbGetVal(tname, emap)), emap));
+    } else if ((pairp(opnd) && al_eq(head(opnd), sym("sw-arm")))) {
+      return xaAirH2lRecEdgeArgs(cons(nth(2n, opnd), tail(ops)), emap);
+    } else {
+      return xaAirH2lRecEdgeArgs(tail(ops), emap);
+    }
+  }
+}
+
+/**
+ * Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+ * handlers, h.case arms) to `acc`.
+ */
+export function xaAirH2lMarkInstBlkrefs(ops: unknown, acc: unknown): unknown {
+  if ((ops === null)) {
+    return acc;
+  } else {
+    const o = head(ops);
+    if (al_eq(xaAirVOpTag(o), sym("blk-ref"))) {
+      return xaAirH2lMarkInstBlkrefs(tail(ops), xaSbPut(nth(1n, o), true, acc));
+    } else if ((pairp(o) && al_eq(head(o), sym("sw-arm")))) {
+      return xaAirH2lMarkInstBlkrefs(cons(nth(2n, o), tail(ops)), acc);
+    } else {
+      return xaAirH2lMarkInstBlkrefs(tail(ops), acc);
+    }
+  }
+}
+
+/** Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector. */
+export function xaAirH2lScanInstBlkrefs(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirH2lScanInstBlkrefs(insts, al_wrap((i + 1n)), n, xaAirH2lMarkInstBlkrefs(xaAirInstArgs(al_vec_ref(insts, i)), acc));
+  }
+}
+
+/** One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands). */
+export function xaAirH2lScanEdges(blocks: unknown, b: unknown, nb: unknown, emap: unknown, irefs: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(emap, irefs);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const insts = xaAirBlkInsts(blk);
+    const nemap = ((term === null) ? emap : xaAirH2lRecEdgeArgs(xaAirTermArgs(term), emap));
+    const nirefs = xaAirH2lScanInstBlkrefs(insts, 0n, al_len(insts), irefs);
+    return xaAirH2lScanEdges(blocks, al_wrap((b + 1n)), nb, nemap, nirefs);
+  }
+}
+
+/** True iff every recorded edge passes exactly np arguments. */
+export function xaAirH2lMpEdgesArityP(edges: unknown, np: unknown): unknown {
+  if ((edges === null)) {
+    return true;
+  } else if ((xaListLen(head(edges)) === np)) {
+    return xaAirH2lMpEdgesArityP(tail(edges), np);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+ * that no instruction operand names and whose recorded edges all pass one argument per param.
+ */
+export function xaAirH2lMpCands(blocks: unknown, b: unknown, nb: unknown, emap: unknown, irefs: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const bname = xaAirBlkName(blk);
+    const ps = xaAirBlkParams(blk);
+    const edges = xaSbGetVal(bname, emap);
+    const ok = (pairp(ps) ? (pairp(edges) ? ((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) ? ((xaSbGetVal(bname, irefs) === null) ? xaAirH2lMpEdgesArityP(edges, xaListLen(ps)) : null) : null) : null) : null);
+    return xaAirH2lMpCands(blocks, al_wrap((b + 1n)), nb, emap, irefs, (al_truthy(ok) ? cons([bname, ps, edges], acc) : acc));
+  }
+}
+
+/** Add the val-typed params of one candidate block that have no kind yet to the candidate set. */
+export function xaAirH2lMpCsetParams(ps: unknown, kindMap: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const pnm = nth(0n, head(ps));
+    return xaAirH2lMpCsetParams(tail(ps), kindMap, ((al_truthy(xaSbHasP(pnm, kindMap)) || (!(al_equal(String(nth(1n, head(ps))), "val")))) ? acc : xaSbPut(pnm, true, acc)));
+  }
+}
+
+/** Set of all not-yet-kinded params of the candidate blocks. */
+export function xaAirH2lMpCset(cands: unknown, kindMap: unknown, acc: unknown): unknown {
+  if ((cands === null)) {
+    return acc;
+  } else {
+    return xaAirH2lMpCset(tail(cands), kindMap, xaAirH2lMpCsetParams(nth(1n, head(cands)), kindMap, acc));
+  }
+}
+
+/**
+ * Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
+ * Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+ */
+export function xaAirH2lMpArgKind(a: unknown, kindMap: unknown, cset: unknown, pk: unknown): unknown {
+  const tg = xaAirVOpTag(a);
+  if (al_eq(tg, sym("imm-i"))) {
+    if (al_truthy(xaAirLFixnumFits(xaAirVOpArg1(a)))) {
+      return "fix";
+    } else {
+      return sym("none");
+    }
+  } else if (al_eq(tg, sym("var"))) {
+    const vn = xaAirVOpArg1(a);
+    const k = xaSbGetVal(vn, kindMap);
+    if ((!(k === null))) {
+      if (al_equal(k, "fix")) {
+        return "fix";
+      } else {
+        return sym("none");
+      }
+    } else if (al_truthy(xaSbHasP(vn, pk))) {
+      return xaSbGetVal(vn, pk);
+    } else if (al_truthy(xaSbHasP(vn, cset))) {
+      return sym("top");
+    } else {
+      return sym("none");
+    }
+  } else {
+    return sym("none");
+  }
+}
+
+/** Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none. */
+export function xaAirH2lMpMeet(acc: unknown, k: unknown): unknown {
+  if (al_eq(k, sym("top"))) {
+    return acc;
+  } else if (al_eq(acc, sym("top"))) {
+    return k;
+  } else if ((al_eq(acc, sym("none")) || al_eq(k, sym("none")))) {
+    return sym("none");
+  } else if (al_equal(acc, k)) {
+    return acc;
+  } else {
+    return sym("none");
+  }
+}
+
+/** Meet of argument j over every edge. */
+export function xaAirH2lMpEdgesMeet(edges: unknown, j: unknown, kindMap: unknown, cset: unknown, pk: unknown, acc: unknown): unknown {
+  if (((edges === null) || al_eq(acc, sym("none")))) {
+    return acc;
+  } else {
+    return xaAirH2lMpEdgesMeet(tail(edges), j, kindMap, cset, pk, xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, head(edges)), kindMap, cset, pk)));
+  }
+}
+
+/** Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none). */
+export function xaAirH2lMpUpdateParams(ps: unknown, j: unknown, edges: unknown, kindMap: unknown, cset: unknown, pk: unknown, changed: unknown): unknown {
+  if ((ps === null)) {
+    return cons(pk, changed);
+  } else {
+    const pnm = nth(0n, head(ps));
+    if ((!(al_truthy(xaSbHasP(pnm, cset))))) {
+      return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, pk, changed);
+    } else {
+      const cur = (al_truthy(xaSbHasP(pnm, pk)) ? xaSbGetVal(pnm, pk) : sym("top"));
+      const nk = xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, sym("top"));
+      if ((al_eq(nk, sym("top")) || al_equal(nk, cur))) {
+        return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, pk, changed);
+      } else {
+        return xaAirH2lMpUpdateParams(tail(ps), al_wrap((j + 1n)), edges, kindMap, cset, xaSbPut(pnm, nk, pk), true);
+      }
+    }
+  }
+}
+
+/** One pass over all candidate blocks; returns (pk . changed). */
+export function xaAirH2lMpPass(cands: unknown, kindMap: unknown, cset: unknown, pk: unknown, changed: unknown): unknown {
+  if ((cands === null)) {
+    return cons(pk, changed);
+  } else {
+    const c = head(cands);
+    const r = xaAirH2lMpUpdateParams(nth(1n, c), 0n, nth(2n, c), kindMap, cset, pk, changed);
+    return xaAirH2lMpPass(tail(cands), kindMap, cset, head(r), tail(r));
+  }
+}
+
+/** Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing. */
+export function xaAirH2lMpFix(cands: unknown, kindMap: unknown, cset: unknown, pk: unknown, iters: unknown): unknown {
+  const r = xaAirH2lMpPass(cands, kindMap, cset, pk, null);
+  if ((tail(r) === null)) {
+    return head(r);
+  } else if ((iters <= 0n)) {
+    return new Map();
+  } else {
+    return xaAirH2lMpFix(cands, kindMap, cset, head(r), al_wrap((iters - 1n)));
+  }
+}
+
+/** Copy the params that settled on a concrete kind into the kind map. */
+export function xaAirH2lMpMerge(ks: unknown, pk: unknown, kindMap: unknown): unknown {
+  if ((ks === null)) {
+    return kindMap;
+  } else {
+    const k = xaSbGetVal(head(ks), pk);
+    return xaAirH2lMpMerge(tail(ks), pk, (stringp(k) ? xaSbPut(head(ks), k, kindMap) : kindMap));
+  }
+}
+
+/**
+ * Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
+ * incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
+ * some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
+ * typed accumulators and counters.
+ */
+export function xaAirH2lPropMultiPred(blocks: unknown, nb: unknown, sc: unknown, kindMap: unknown): unknown {
+  const cands = xaAirH2lMpCands(blocks, 1n, nb, head(sc), tail(sc), null);
+  const cset = xaAirH2lMpCset(cands, kindMap, new Map());
+  if ((al_len(cset) === 0n)) {
+    return kindMap;
+  } else {
+    const pk = xaAirH2lMpFix(cands, kindMap, cset, new Map(), al_wrap((al_wrap((2n * al_len(cset))) + 2n)));
+    return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap);
   }
 }
 
@@ -8895,7 +9140,8 @@ export function xaAirH2lFnWithData(fn: unknown, dataMap: unknown): unknown {
   const u0r = xaAirH2lSeedParams(fparams, new Map(), new Map());
   const sr = xaAirH2lSeedBlks(blocks, 0n, nb, head(u0r), new Map(), new Map(), tail(u0r), dataMap);
   const preds = xaAirH2lScanPreds(blocks, 0n, nb, new Map(), new Map());
-  const kmap1 = xaAirH2lPropSinglePred(blocks, 1n, nb, head(preds), tail(preds), nth(3n, sr));
+  const escan = xaAirH2lScanEdges(blocks, 0n, nb, new Map(), new Map());
+  const kmap1 = xaAirH2lPropMultiPred(blocks, nb, escan, xaAirH2lPropSinglePred(blocks, 1n, nb, head(preds), tail(preds), tail(escan), nth(3n, sr)));
   const valtbl = xaAirFnValtbl(fn);
   const elideM = xaAirH2lF64ElideSet(blocks, nb, valtbl, nth(2n, sr), kmap1);
   const hasReg = xaAirH2lFnHasRegionP(blocks, 0n, nb);

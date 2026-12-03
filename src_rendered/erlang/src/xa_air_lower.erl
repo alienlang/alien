@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 438 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 455 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_pureclop/1, xa_air_l_st_ismainp/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/8, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid/3, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_clear_pureclo/1, xa_air_l_st_set_opts/5, xa_air_l_st_set_mut/4, xa_air_l_st_set_lam/4, xa_air_l_st_mk_lam/10, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_emit_pair_data/2, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_params_loop/4, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/4, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_const_vec_loop/1, xa_air_l_const_vec_elems/1, xa_air_l_quote_eval/2, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_bind_parallel_env/2, xa_air_l_bind_mv_env/3, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_apply_refine/4, xa_air_l_apply_retguards_loop/4, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2, xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_eval_cond/8, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_pure_callee_sym_p/3, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_checked_ref/4, xa_air_l_case_collect_keys/3, xa_air_l_case_dense_loop/4, xa_air_l_case_dense_int_p/1, xa_air_l_mk_sw_arms_loop/4, xa_air_l_prep_sw_arms/5, xa_air_l_prep_sw_arms_reuse/4, xa_air_l_step_sw_arm/10, xa_air_l_emit_dense_switch/7, xa_air_l_eval_call/6, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/7, xa_air_l_scan_insts_eff/7, xa_air_l_scan_blks_eff/7, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/2, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/3, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects/1, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4, xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/1, xa_air_l_cmod_raw_i64_ctor_p/3, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_build_def/6, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_scan_cmod/3, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2, xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_bname/1, xa_air_h2l_st_bparams/1, xa_air_h2l_st_battrs/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_seed_params/3, xa_air_h2l_seed_dsts/2, xa_air_h2l_seed_insts/7, xa_air_h2l_seed_blks/8, xa_air_h2l_rec_term_preds/4, xa_air_h2l_scan_preds/5, xa_air_h2l_prop_param_kinds/3, xa_air_h2l_prop_single_pred/6, xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/3, xa_air_h2l_kind_spec/1, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_emit_gen_arith_body/10, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_vec_len/4, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/8, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_scan_f64_defs_insts/10, xa_air_h2l_scan_f64_defs_blks/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/9, xa_air_h2l_scan_f64_uses_insts/9, xa_air_h2l_scan_f64_uses_blks/8, xa_air_h2l_build_elide_set/3, xa_air_h2l_f64_elide_set/5, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/5, xa_air_h2l_insts_has_region_p/3, xa_air_h2l_fn_has_region_p/3, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
+-export([xa_air_l_fixnum_fits/1, xa_air_l_sym_eq/2, xa_air_l_head_name/1, xa_air_l_join_errs/2, xa_air_l_n_vals/2, xa_air_l_take_n/3, xa_air_l_map_vars/2, xa_air_l_bang_sym_p/1, xa_air_l_kw_free_p/3, xa_air_l_mk_st/4, xa_air_l_st_fn/1, xa_air_l_st_arity/1, xa_air_l_st_retcnt/1, xa_air_l_st_fnsigs/1, xa_air_l_st_datatbl/1, xa_air_l_st_datarev/1, xa_air_l_st_dataid/1, xa_air_l_st_vid/1, xa_air_l_st_bid/1, xa_air_l_st_used/1, xa_air_l_st_bname/1, xa_air_l_st_bparams/1, xa_air_l_st_binsts/1, xa_air_l_st_battrs/1, xa_air_l_st_fblks/1, xa_air_l_st_loophdr/1, xa_air_l_st_adepth/1, xa_air_l_st_cstack/1, xa_air_l_st_rcaps/1, xa_air_l_st_fncaps/1, xa_air_l_st_retguards/1, xa_air_l_st_selftgt/1, xa_air_l_st_pureclop/1, xa_air_l_st_ismainp/1, xa_air_l_st_lamid/1, xa_air_l_st_lifted/1, xa_air_l_st_setqnames/1, xa_air_l_st_mutkeys/1, xa_air_l_st_mutvals/1, xa_air_l_st_mutid/1, xa_air_l_st_rootfn/1, xa_air_l_st_with_cold/2, xa_air_l_st_reset_fn/8, xa_air_l_st_set_blk/5, xa_air_l_st_add_fblk/2, xa_air_l_st_set_vid/3, xa_air_l_st_set_vid_only/2, xa_air_l_st_set_vid_inst/3, xa_air_l_st_push_inst/2, xa_air_l_st_set_bid/2, xa_air_l_st_set_data/4, xa_air_l_st_set_loophdr/1, xa_air_l_st_set_adepth/2, xa_air_l_st_set_cstack/2, xa_air_l_st_add_cap/2, xa_air_l_st_clear_pureclo/1, xa_air_l_st_set_opts/5, xa_air_l_st_set_mut/4, xa_air_l_st_set_lam/4, xa_air_l_st_mk_lam/10, xa_air_l_st_restore_lam/4, xa_air_l_fresh_val_loop/3, xa_air_l_fresh_val/2, xa_air_l_fresh_vals_loop/4, xa_air_l_fresh_blk/2, xa_air_l_intern_data/5, xa_air_l_caps_attrs/1, xa_air_l_open_blk/4, xa_air_l_emit_inst/2, xa_air_l_close_blk/2, xa_air_l_emit1/5, xa_air_l_emit1_attrs/6, xa_air_l_emit1_facts/6, xa_air_l_mk_dst_specs/2, xa_air_l_emit_mv/6, xa_air_l_emit_0/3, xa_air_l_emit_str_const/2, xa_air_l_emit_nil/1, xa_air_l_emit_t/1, xa_air_l_emit_int/2, xa_air_l_emit_f64/2, xa_air_l_emit_pair_data/2, xa_air_l_emit_vec_data/2, xa_air_l_emit_sym/2, xa_air_l_b1_to_val/2, xa_air_l_pad_vals_loop/4, xa_air_l_guard_kind_sym/1, xa_air_l_guard_kind/1, xa_air_l_valid_ssa_nm_p/1, xa_air_l_fresh_param_name/3, xa_air_l_parse_param/1, xa_air_l_parse_params_collect/3, xa_air_l_finalize_params_loop/6, xa_air_l_parse_params_full/1, xa_air_l_parse_params_loop/4, xa_air_l_parse_one_cap/1, xa_air_l_parse_cap_list/2, xa_air_l_parse_caps/1, xa_air_l_strip_contracts/1, xa_air_l_ret_count_from_type/1, xa_air_l_ret_guards_list/3, xa_air_l_ret_guards_from_type/1, xa_air_l_let_bind_name/1, xa_air_l_special_form_p/1, xa_air_l_push_all_mode/5, xa_air_l_push_seq_mode/5, xa_air_l_bind_let_names/2, xa_air_l_bind_sym_names/2, xa_air_l_push_let_binds/6, xa_air_l_push_cond_clauses/5, xa_air_l_push_case_clauses/6, xa_air_l_push_thread_nonlast/3, xa_air_l_retcnt_capacity/1, xa_air_l_infer_call_retcnt/3, xa_air_l_infer_retcnt_loop/4, xa_air_l_seed_param_names_set/2, xa_air_l_infer_expr_retcnt/3, xa_air_l_infer_fn_retcnt/3, xa_air_l_fnsigs_to_retmap_defs/2, xa_air_l_call_can_mv_p/4, xa_air_l_expr_can_mv_loop/3, xa_air_l_build_mv_cand_set/2, xa_air_l_filter_mv_defs/4, xa_air_l_retcnt_fp_pass/3, xa_air_l_retcnt_fp_loop/3, xa_air_l_apply_retcnt_defs/4, xa_air_l_parse_def/1, xa_air_l_resolve_retcnts/2, xa_air_l_scan_top_loop/5, xa_air_l_validate_thread_steps/1, xa_air_l_const_vec_loop/1, xa_air_l_const_vec_elems/1, xa_air_l_quote_eval/2, xa_air_l_pred_kind/1, xa_air_l_cmp_op/1, xa_air_l_unary_h_op/1, xa_air_l_compound_pair_ops/1, xa_air_l_binary_h_op/1, xa_air_l_ternary_h_op/1, xa_air_l_rt_builtin/1, xa_air_l_fold_binop_loop/4, xa_air_l_build_list_loop/3, xa_air_l_build_map_loop/3, xa_air_l_check_let_binds/2, xa_air_l_check_mv_vars/2, xa_air_l_lookup_var/2, xa_air_l_bind_lex/4, xa_air_l_bind_parallel_env_st/3, xa_air_l_bind_mv_env_st/4, xa_air_l_bind_parallel_env/2, xa_air_l_bind_mv_env/3, xa_air_l_mut_blk_args_keys/3, xa_air_l_mut_blk_args/1, xa_air_l_put_mut_params/3, xa_air_l_open_blk_mut/4, xa_air_l_jump_term/3, xa_air_l_br_term/4, xa_air_l_apply_refine/4, xa_air_l_apply_retguards_loop/4, xa_air_l_result_count/1, xa_air_l_emit_catch_exit/3, xa_air_l_finish_val/4, xa_air_l_ret_guards_covered_p/2, xa_air_l_return/5, xa_air_l_jump_result/5, xa_air_l_open_join_return/5, xa_air_l_res_to_vars/3, xa_air_l_pure_clo_ok_p/1, xa_air_l_clo_call_attrs/1, xa_air_l_is_case_default_p/1, xa_air_l_is_cond_default_p/3, xa_air_l_unwind_arenas_loop/3, xa_air_l_eval_seq/6, xa_air_l_eval_cond/8, xa_air_l_eval_case_keys/7, xa_air_l_step_case_clause/9, xa_air_l_step_cond_clause/8, xa_air_l_finish_args/6, xa_air_l_eval_args_last/7, xa_air_l_eval_args/6, xa_air_l_pure_callee_sym_p/3, xa_air_l_plan_builtin_opts/8, xa_air_l_plan_builtin/7, xa_air_l_plan_call_opts/8, xa_air_l_plan_call/7, xa_air_l_eval_thread_step/7, xa_air_l_push_list_items/4, xa_air_l_push_cond_scan/2, xa_air_l_push_case_scan/2, xa_air_l_scan_setq_loop/2, xa_air_l_scan_setq_names/1, xa_air_l_push_bound_all/3, xa_air_l_push_let_bnd/4, xa_air_l_push_cond_bnd/3, xa_air_l_push_case_bnd/3, xa_air_l_collect_mkeys_loop/4, xa_air_l_union_mkeys_loop/3, xa_air_l_collect_setq_mkeys/3, xa_air_l_push_thread_bnd/3, xa_air_l_free_vars_loop/5, xa_air_l_seed_param_env_mut/5, xa_air_l_bind_body_params_mut/5, xa_air_l_emit_lam_caps_loop/5, xa_air_l_fresh_lam_name/3, xa_air_l_cap_vars_loop/2, xa_air_l_lower_lambda/4, xa_air_l_unbox_f64_loop/3, xa_air_l_store_raw_fields/5, xa_air_l_unwrap_tag_sym/1, xa_air_l_emit_raw_f64_struct/3, xa_air_l_unbox_i64_loop/3, xa_air_l_emit_raw_i64_struct/3, xa_air_l_emit_raw_checked_ref/4, xa_air_l_case_collect_keys/3, xa_air_l_case_dense_loop/4, xa_air_l_case_dense_int_p/1, xa_air_l_mk_sw_arms_loop/4, xa_air_l_prep_sw_arms/5, xa_air_l_prep_sw_arms_reuse/4, xa_air_l_step_sw_arm/10, xa_air_l_emit_dense_switch/7, xa_air_l_eval_call/6, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_reg_params_vt/5, xa_air_l_reg_dsts_vt/8, xa_air_l_reg_insts_vt/7, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_bind_body_params_loop/4, xa_air_l_lower_def/2, xa_air_l_lower_defs_loop/3, xa_air_l_op_local_eff/7, xa_air_l_scan_insts_eff/7, xa_air_l_scan_blks_eff/7, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/2, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/3, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects/1, xa_air_lower_mod_forms_ext/5, xa_air_l_lower_mod_forms_opts/4, xa_air_l_cmod_in_str_list_p/2, xa_air_l_cmod_tag_sym_name/1, xa_air_l_cmod_body_expr/1, xa_air_l_cmod_struct_guard_expr/3, xa_air_l_cmod_wrap_ret_guard/3, xa_air_l_cmod_has_struct_param_p/2, xa_air_l_cmod_rev_param_types/4, xa_air_l_cmod_wrap_param_guards_rev/4, xa_air_l_cmod_guard_reserved_names/0, xa_air_l_cmod_any_reserved_param_p/1, xa_air_l_cmod_guard_fresh_params/3, xa_air_l_cmod_raw_i64_ref_p/1, xa_air_l_cmod_raw_i64_ctor_p/3, xa_air_l_cmod_type_sym_name/2, xa_air_l_cmod_guard_kind_str/1, xa_air_l_cmod_collect_params/5, xa_air_l_cmod_caps_mask/2, xa_air_l_cmod_build_def/6, xa_air_l_cmod_scan_defs_loop/8, xa_air_l_cmod_parse_plist/4, xa_air_l_cmod_parse_opts/1, xa_air_l_scan_cmod/3, xa_air_l_lower_mod_cmod_opts/3, xa_air_lower_mod_forms_opts/4, xa_air_lower_mod_forms/3, xa_air_lower_forms/2, xa_air_lower_str/2, xa_air_lower_to_text/2, xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_bname/1, xa_air_h2l_st_bparams/1, xa_air_h2l_st_battrs/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_seed_params/3, xa_air_h2l_seed_dsts/2, xa_air_h2l_seed_insts/7, xa_air_h2l_seed_blks/8, xa_air_h2l_rec_term_preds/4, xa_air_h2l_scan_preds/5, xa_air_h2l_prop_param_kinds/3, xa_air_h2l_prop_single_pred/7, xa_air_h2l_rec_edge_args/2, xa_air_h2l_mark_inst_blkrefs/2, xa_air_h2l_scan_inst_blkrefs/4, xa_air_h2l_scan_edges/5, xa_air_h2l_mp_edges_arity_p/2, xa_air_h2l_mp_cands/6, xa_air_h2l_mp_cset_params/3, xa_air_h2l_mp_cset/3, xa_air_h2l_mp_arg_kind/4, xa_air_h2l_mp_meet/2, xa_air_h2l_mp_edges_meet/6, xa_air_h2l_mp_update_params/7, xa_air_h2l_mp_pass/5, xa_air_h2l_mp_fix/5, xa_air_h2l_mp_merge/3, xa_air_h2l_prop_multi_pred/4, xa_air_h2l_resolve_var/3, xa_air_h2l_subst_blkref/2, xa_air_h2l_subst_op/2, xa_air_h2l_subst_ops/3, xa_air_h2l_kind_spec/1, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_emit_gen_arith_body/10, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_rt_op_name/2, xa_air_h2l_emit_cons/6, xa_air_h2l_emit_car_cdr/5, xa_air_h2l_store_vec_elems/4, xa_air_h2l_emit_vec_new/5, xa_air_h2l_emit_vec_len/4, xa_air_h2l_box_i64_idx/2, xa_air_h2l_emit_vec_ref/8, xa_air_h2l_emit_str_len/4, xa_air_h2l_emit_str_byte/8, xa_air_h2l_emit_map_get/5, xa_air_h2l_f64_bin_lop/1, xa_air_h2l_f64_cmp_pred/1, xa_air_h2l_lookup_unboxed_f64/2, xa_air_h2l_unbox_f64_chk/5, xa_air_h2l_box_f64_to/5, xa_air_h2l_emit_f64_from_fix/6, xa_air_h2l_emit_f64_dyn_unboxed/3, xa_air_h2l_emit_f64_bin/10, xa_air_h2l_emit_f64_sqrt/6, xa_air_h2l_emit_f64_cmp/8, xa_air_h2l_emit_f64_unbox/4, xa_air_h2l_box_i64_idx_op/4, xa_air_h2l_reuse_attrs/2, xa_air_h2l_const_nonneg_idx/4, xa_air_h2l_emit_f64_to_str/11, xa_air_h2l_inst/4, xa_air_h2l_is_f64_consumer_op_p/5, xa_air_h2l_is_f64_box_cand_p/8, xa_air_h2l_scan_f64_defs_insts/10, xa_air_h2l_scan_f64_defs_blks/8, xa_air_h2l_mark_vars_stk/3, xa_air_h2l_mark_f64_arg/9, xa_air_h2l_scan_f64_uses_insts/9, xa_air_h2l_scan_f64_uses_blks/8, xa_air_h2l_build_elide_set/3, xa_air_h2l_f64_elide_set/5, xa_air_h2l_insts_loop/6, xa_air_h2l_blks_loop/5, xa_air_h2l_insts_has_region_p/3, xa_air_h2l_fn_has_region_p/3, xa_air_h2l_emit_shared_trap_blks/2, xa_air_h2l_fn_with_data/2, xa_air_h2l_fn/1, xa_air_h2l_fns_loop/3, xa_air_h2l_mod/1, xa_air_lower_to_l_mod_forms/3, xa_air_lower_to_l_forms/2, xa_air_lower_to_l_text/2]).
 
 %% Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]).
 xa_air_l_fixnum_fits(N) ->
@@ -414,6 +414,13 @@ xa_air_l_emit1_attrs(Pfx, Ty, Op, Args, Attrs, St) ->
     Vr = xa_air_l_fresh_val_loop(Pfx, xa_air_l_st_vid(St), xa_air_l_st_used(St)),
     Vn = al_car(Vr),
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, nil, Attrs),
+    [Vn | xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
+
+%% Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind).
+xa_air_l_emit1_facts(Pfx, Ty, Op, Args, Facts, St) ->
+    Vr = xa_air_l_fresh_val_loop(Pfx, xa_air_l_st_vid(St), xa_air_l_st_used(St)),
+    Vn = al_car(Vr),
+    Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, Facts, nil, nil),
     [Vn | xa_air_l_st_set_vid_inst(St, al_cdr(Vr), Ins)].
 
 %% Convert SSA variable names into `(name "val")` instruction destination descriptors.
@@ -2849,7 +2856,7 @@ xa_air_l_finish_args(Tag, Data, Vnames, Env, Kstk, St) ->
     false -> nil
 end), St1),
                                                                         xa_air_l_cont([term], Kstk, St2);
-                                                                        false -> case (al_truthy(MvRtP) andalso al_truthy(InTail_1) andalso (Rcnt < 0) andalso (xa_air_l_st_adepth(St1) =:= 0) andalso al_null(xa_air_l_st_cstack(St1))) of
+                                                                        false -> case (al_truthy(MvRtP) andalso al_truthy(InTail_1) andalso (Rcnt < 0) andalso (xa_air_l_st_adepth(St1) =:= 0) andalso al_null(xa_air_l_st_cstack(St1)) andalso al_null(xa_air_l_st_retguards(St1))) of
                                                                             true -> St2_1 = xa_air_l_close_blk(xa_air_mk_term("tailcall.rt", CallArgs, nil, Attrs), St1),
                                                                             xa_air_l_cont([term], Kstk, St2_1);
                                                                             false -> case (al_truthy(MvRtP) andalso (EffMv > 8)) of
@@ -2928,7 +2935,10 @@ end), St1),
                                                                                                             true -> St1_4 = xa_air_l_emit_0("call", [['imm-sym', Fname] | Vargs], St0),
                                                                                                             xa_air_l_return([mv, nil], InTail_2, WantMv_2, Kstk, St1_4);
                                                                                                             false -> case (Retcnt =:= 1) of
-                                                                                                                true -> R_22 = xa_air_l_emit1("r", "val", "call", [['imm-sym', Fname] | Vargs], St0),
+                                                                                                                true -> R_22 = case ((is_list(CalleeRg) andalso CalleeRg =/= []) andalso (al_car(CalleeRg) =:= "fix")) of
+                                                                                                                    true -> xa_air_l_emit1_facts("r", "val", "call", [['imm-sym', Fname] | Vargs], ["fix"], St0);
+                                                                                                                    false -> xa_air_l_emit1("r", "val", "call", [['imm-sym', Fname] | Vargs], St0)
+                                                                                                                end,
                                                                                                                 xa_air_l_return([ok, al_car(R_22)], InTail_2, WantMv_2, Kstk, al_cdr(R_22));
                                                                                                                 false -> R_23 = xa_air_l_emit_mv("r", xa_air_l_retcnt_capacity(Retcnt), "call", [['imm-sym', Fname] | Vargs], nil, St0),
                                                                                                                 xa_air_l_return([mv, al_car(R_23), nil, case (Retcnt < 0) of
@@ -6916,14 +6926,15 @@ xa_air_h2l_build_data_kinds(Data, Acc) ->
 end)
     end.
 
-%% Extract the first recognized runtime kind name from an AIR fact list (`"pair"` or `("kind" "pair")`).
+%% Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+%% fixnum fact `"fix"`, which maps to kind "fix").
 xa_air_h2l_extract_fact_kind(Facts) ->
     case (Facts =:= nil orelse Facts =:= []) of
         true -> nil;
         false ->
             F = al_car(Facts),
             case is_list(F) of
-                true -> case (not al_null(xa_air_kind_info(F))) of
+                true -> case ((F =:= "fix") orelse (not al_null(xa_air_kind_info(F)))) of
                     true -> F;
                     false -> xa_air_h2l_extract_fact_kind(al_cdr(Facts))
                 end;
@@ -7171,8 +7182,9 @@ xa_air_h2l_prop_param_kinds(Params, Args, KindMap) ->
     end.
 
 %% Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
-%% after parameter guards).
-xa_air_h2l_prop_single_pred(Blocks, B, Nb, Pcnts, Pinfo, KindMap) ->
+%% after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
+%% have predecessors the terminator count misses and are skipped.
+xa_air_h2l_prop_single_pred(Blocks, B, Nb, Pcnts, Pinfo, Irefs, KindMap) ->
     case (B >= Nb) of
         true -> KindMap;
         false ->
@@ -7181,7 +7193,7 @@ xa_air_h2l_prop_single_pred(Blocks, B, Nb, Pcnts, Pinfo, KindMap) ->
             Ps = xa_air_blk_params(Blk),
             Ch = xa_sb_get_val(Bname, Pcnts),
             IsHnd = xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"),
-            Nkm = case ((not al_truthy(IsHnd)) andalso (is_list(Ps) andalso Ps =/= []) andalso (not (Ch =:= nil orelse Ch =:= [])) andalso (Ch =:= 1)) of
+            Nkm = case ((not al_truthy(IsHnd)) andalso (is_list(Ps) andalso Ps =/= []) andalso (not (Ch =:= nil orelse Ch =:= [])) andalso (Ch =:= 1) andalso al_null(xa_sb_get_val(Bname, Irefs))) of
                 true ->
                     Ih = xa_sb_get_val(Bname, Pinfo),
                     PredB = al_car(Ih),
@@ -7192,7 +7204,228 @@ xa_air_h2l_prop_single_pred(Blocks, B, Nb, Pcnts, Pinfo, KindMap) ->
                     end;
                 false -> KindMap
             end,
-            xa_air_h2l_prop_single_pred(Blocks, al_wrap((B + 1)), Nb, Pcnts, Pinfo, Nkm)
+            xa_air_h2l_prop_single_pred(Blocks, al_wrap((B + 1)), Nb, Pcnts, Pinfo, Irefs, Nkm)
+    end.
+
+%% Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms).
+xa_air_h2l_rec_edge_args(Ops, Emap) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Emap;
+        false ->
+            Opnd = al_car(Ops),
+            case (xa_air_v_op_tag(Opnd) =:= 'blk-ref') of
+                true -> Tname = al_nth(1, Opnd),
+                xa_air_h2l_rec_edge_args(al_cdr(Ops), xa_sb_put(Tname, [al_nth(2, Opnd) | xa_sb_get_val(Tname, Emap)], Emap));
+                false -> case ((is_list(Opnd) andalso Opnd =/= []) andalso (al_car(Opnd) =:= 'sw-arm')) of
+                    true -> xa_air_h2l_rec_edge_args([al_nth(2, Opnd) | al_cdr(Ops)], Emap);
+                    false -> xa_air_h2l_rec_edge_args(al_cdr(Ops), Emap)
+                end
+            end
+    end.
+
+%% Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+%% handlers, h.case arms) to `acc`.
+xa_air_h2l_mark_inst_blkrefs(Ops, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            case (xa_air_v_op_tag(O) =:= 'blk-ref') of
+                true -> xa_air_h2l_mark_inst_blkrefs(al_cdr(Ops), xa_sb_put(al_nth(1, O), true, Acc));
+                false -> case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'sw-arm')) of
+                    true -> xa_air_h2l_mark_inst_blkrefs([al_nth(2, O) | al_cdr(Ops)], Acc);
+                    false -> xa_air_h2l_mark_inst_blkrefs(al_cdr(Ops), Acc)
+                end
+            end
+    end.
+
+%% Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
+xa_air_h2l_scan_inst_blkrefs(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false -> xa_air_h2l_scan_inst_blkrefs(Insts, al_wrap((I + 1)), N, xa_air_h2l_mark_inst_blkrefs(xa_air_inst_args(al_at(Insts, I)), Acc))
+    end.
+
+%% One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
+xa_air_h2l_scan_edges(Blocks, B, Nb, Emap, Irefs) ->
+    case (B >= Nb) of
+        true -> [Emap | Irefs];
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            Nemap = case (Term =:= nil orelse Term =:= []) of
+                true -> Emap;
+                false -> xa_air_h2l_rec_edge_args(xa_air_term_args(Term), Emap)
+            end,
+            Nirefs = xa_air_h2l_scan_inst_blkrefs(Insts, 0, al_len(Insts), Irefs),
+            xa_air_h2l_scan_edges(Blocks, al_wrap((B + 1)), Nb, Nemap, Nirefs)
+    end.
+
+%% True iff every recorded edge passes exactly np arguments.
+xa_air_h2l_mp_edges_arity_p(Edges, Np) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> true;
+        false -> case (xa_list_len(al_car(Edges)) =:= Np) of
+            true -> xa_air_h2l_mp_edges_arity_p(al_cdr(Edges), Np);
+            false -> nil
+        end
+    end.
+
+%% Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+%% that no instruction operand names and whose recorded edges all pass one argument per param.
+xa_air_h2l_mp_cands(Blocks, B, Nb, Emap, Irefs, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Bname = xa_air_blk_name(Blk),
+            Ps = xa_air_blk_params(Blk),
+            Edges = xa_sb_get_val(Bname, Emap),
+            Ok = case (is_list(Ps) andalso Ps =/= []) of true -> case (is_list(Edges) andalso Edges =/= []) of true -> case (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) of true -> case al_null(xa_sb_get_val(Bname, Irefs)) of true -> xa_air_h2l_mp_edges_arity_p(Edges, xa_list_len(Ps)); false -> nil end; false -> nil end; false -> nil end; false -> nil end,
+            xa_air_h2l_mp_cands(Blocks, al_wrap((B + 1)), Nb, Emap, Irefs, case al_truthy(Ok) of
+    true -> [[Bname, Ps, Edges] | Acc];
+    false -> Acc
+end)
+    end.
+
+%% Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+xa_air_h2l_mp_cset_params(Ps, KindMap, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            Pnm = al_nth(0, al_car(Ps)),
+            xa_air_h2l_mp_cset_params(al_cdr(Ps), KindMap, case (al_truthy(xa_sb_has_p(Pnm, KindMap)) orelse (not (al_str(al_nth(1, al_car(Ps))) =:= "val"))) of
+    true -> Acc;
+    false -> xa_sb_put(Pnm, true, Acc)
+end)
+    end.
+
+%% Set of all not-yet-kinded params of the candidate blocks.
+xa_air_h2l_mp_cset(Cands, KindMap, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> Acc;
+        false -> xa_air_h2l_mp_cset(al_cdr(Cands), KindMap, xa_air_h2l_mp_cset_params(al_nth(1, al_car(Cands)), KindMap, Acc))
+    end.
+
+%% Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
+%% Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+xa_air_h2l_mp_arg_kind(A, KindMap, Cset, Pk) ->
+    Tg = xa_air_v_op_tag(A),
+    case (Tg =:= 'imm-i') of
+        true -> case al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(A))) of
+            true -> "fix";
+            false -> none
+        end;
+        false -> case (Tg =:= var) of
+            true -> Vn = xa_air_v_op_arg1(A),
+            K = xa_sb_get_val(Vn, KindMap),
+            case (not (K =:= nil orelse K =:= [])) of
+                true -> case (K =:= "fix") of
+                    true -> "fix";
+                    false -> none
+                end;
+                false -> case al_truthy(xa_sb_has_p(Vn, Pk)) of
+                    true -> xa_sb_get_val(Vn, Pk);
+                    false -> case al_truthy(xa_sb_has_p(Vn, Cset)) of
+                        true -> top;
+                        false -> none
+                    end
+                end
+            end;
+            false -> none
+        end
+    end.
+
+%% Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none.
+xa_air_h2l_mp_meet(Acc, K) ->
+    case (K =:= top) of
+        true -> Acc;
+        false -> case (Acc =:= top) of
+            true -> K;
+            false -> case ((Acc =:= none) orelse (K =:= none)) of
+                true -> none;
+                false -> case (Acc =:= K) of
+                    true -> Acc;
+                    false -> none
+                end
+            end
+        end
+    end.
+
+%% Meet of argument j over every edge.
+xa_air_h2l_mp_edges_meet(Edges, J, KindMap, Cset, Pk, Acc) ->
+    case ((Edges =:= nil orelse Edges =:= []) orelse (Acc =:= none)) of
+        true -> Acc;
+        false -> xa_air_h2l_mp_edges_meet(al_cdr(Edges), J, KindMap, Cset, Pk, xa_air_h2l_mp_meet(Acc, xa_air_h2l_mp_arg_kind(al_nth(J, al_car(Edges)), KindMap, Cset, Pk)))
+    end.
+
+%% Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
+xa_air_h2l_mp_update_params(Ps, J, Edges, KindMap, Cset, Pk, Changed) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> [Pk | Changed];
+        false ->
+            Pnm = al_nth(0, al_car(Ps)),
+            case (not al_truthy(xa_sb_has_p(Pnm, Cset))) of
+                true -> xa_air_h2l_mp_update_params(al_cdr(Ps), al_wrap((J + 1)), Edges, KindMap, Cset, Pk, Changed);
+                false ->
+                    Cur = case al_truthy(xa_sb_has_p(Pnm, Pk)) of
+                        true -> xa_sb_get_val(Pnm, Pk);
+                        false -> top
+                    end,
+                    Nk = xa_air_h2l_mp_edges_meet(Edges, J, KindMap, Cset, Pk, top),
+                    case ((Nk =:= top) orelse (Nk =:= Cur)) of
+                        true -> xa_air_h2l_mp_update_params(al_cdr(Ps), al_wrap((J + 1)), Edges, KindMap, Cset, Pk, Changed);
+                        false -> xa_air_h2l_mp_update_params(al_cdr(Ps), al_wrap((J + 1)), Edges, KindMap, Cset, xa_sb_put(Pnm, Nk, Pk), true)
+                    end
+            end
+    end.
+
+%% One pass over all candidate blocks; returns (pk . changed).
+xa_air_h2l_mp_pass(Cands, KindMap, Cset, Pk, Changed) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> [Pk | Changed];
+        false ->
+            C = al_car(Cands),
+            R = xa_air_h2l_mp_update_params(al_nth(1, C), 0, al_nth(2, C), KindMap, Cset, Pk, Changed),
+            xa_air_h2l_mp_pass(al_cdr(Cands), KindMap, Cset, al_car(R), al_cdr(R))
+    end.
+
+%% Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+xa_air_h2l_mp_fix(Cands, KindMap, Cset, Pk, Iters) ->
+    R = xa_air_h2l_mp_pass(Cands, KindMap, Cset, Pk, nil),
+    case al_null(al_cdr(R)) of
+        true -> al_car(R);
+        false -> case (Iters =< 0) of
+            true -> #{};
+            false -> xa_air_h2l_mp_fix(Cands, KindMap, Cset, al_car(R), al_wrap((Iters - 1)))
+        end
+    end.
+
+%% Copy the params that settled on a concrete kind into the kind map.
+xa_air_h2l_mp_merge(Ks, Pk, KindMap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> KindMap;
+        false ->
+            K = xa_sb_get_val(al_car(Ks), Pk),
+            xa_air_h2l_mp_merge(al_cdr(Ks), Pk, case is_list(K) of
+    true -> xa_sb_put(al_car(Ks), K, KindMap);
+    false -> KindMap
+end)
+    end.
+
+%% Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
+%% incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
+%% some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
+%% typed accumulators and counters.
+xa_air_h2l_prop_multi_pred(Blocks, Nb, Sc, KindMap) ->
+    Cands = xa_air_h2l_mp_cands(Blocks, 1, Nb, al_car(Sc), al_cdr(Sc), nil),
+    Cset = xa_air_h2l_mp_cset(Cands, KindMap, #{}),
+    case (al_len(Cset) =:= 0) of
+        true -> KindMap;
+        false ->
+            Pk = xa_air_h2l_mp_fix(Cands, KindMap, Cset, #{}, al_wrap((al_wrap((2 * al_len(Cset))) + 2))),
+            xa_air_h2l_mp_merge(maps:keys(Pk), Pk, KindMap)
     end.
 
 %% Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
@@ -9317,7 +9550,8 @@ xa_air_h2l_fn_with_data(Fn, DataMap) ->
     U0r = xa_air_h2l_seed_params(Fparams, #{}, #{}),
     Sr = xa_air_h2l_seed_blks(Blocks, 0, Nb, al_car(U0r), #{}, #{}, al_cdr(U0r), DataMap),
     Preds = xa_air_h2l_scan_preds(Blocks, 0, Nb, #{}, #{}),
-    Kmap1 = xa_air_h2l_prop_single_pred(Blocks, 1, Nb, al_car(Preds), al_cdr(Preds), al_nth(3, Sr)),
+    Escan = xa_air_h2l_scan_edges(Blocks, 0, Nb, #{}, #{}),
+    Kmap1 = xa_air_h2l_prop_multi_pred(Blocks, Nb, Escan, xa_air_h2l_prop_single_pred(Blocks, 1, Nb, al_car(Preds), al_cdr(Preds), al_cdr(Escan), al_nth(3, Sr))),
     Valtbl = xa_air_fn_valtbl(Fn),
     ElideM = xa_air_h2l_f64_elide_set(Blocks, Nb, Valtbl, al_nth(2, Sr), Kmap1),
     HasReg = xa_air_h2l_fn_has_region_p(Blocks, 0, Nb),
