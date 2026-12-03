@@ -257,7 +257,7 @@ pub fn xa_air_ra_bm_from_list_loop(xs: Val, acc: Val) -> Val {
         if ((!numberp(x)) || (x < 0) || (x >= 60)) {
             -1
         } else {
-            xa_air_ra_bm_from_list_loop(tail(xs), (acc | al_wrap((1 << x))))
+            xa_air_ra_bm_from_list_loop(tail(xs), (acc | al_wrap((1 << (x & 63)))))
         }
     }
 }
@@ -1560,7 +1560,7 @@ pub fn xa_air_ra_liv_bm_scan_uses(opnds: Val, def_bm: Val, use_bm: Val) -> Val {
         if ((!numberp(v)) || (v < 0) || (v >= 60)) {
             -1
         } else {
-            let bit = al_wrap((1 << v));
+            let bit = al_wrap((1 << (v & 63)));
             if ((def_bm & bit) == 0) {
                 xa_air_ra_liv_bm_scan_uses(tail(opnds), def_bm, (use_bm | bit))
             } else {
@@ -1579,7 +1579,7 @@ pub fn xa_air_ra_liv_bm_scan_defs(opnds: Val, def_bm: Val) -> Val {
         if ((!numberp(v)) || (v < 0) || (v >= 60)) {
             -1
         } else {
-            xa_air_ra_liv_bm_scan_defs(tail(opnds), (def_bm | al_wrap((1 << v))))
+            xa_air_ra_liv_bm_scan_defs(tail(opnds), (def_bm | al_wrap((1 << (v & 63)))))
         }
     }
 }
@@ -1613,7 +1613,7 @@ pub fn xa_air_ra_liv_bm_ec_srcs(pairs: Val, acc: Val) -> Val {
         if ((!numberp(v)) || (v < 0) || (v >= 60)) {
             -1
         } else {
-            xa_air_ra_liv_bm_ec_srcs(tail(pairs), (acc | al_wrap((1 << v))))
+            xa_air_ra_liv_bm_ec_srcs(tail(pairs), (acc | al_wrap((1 << (v & 63)))))
         }
     }
 }
@@ -1690,7 +1690,7 @@ pub fn xa_air_ra_liv_bm_q_push(bs: Val, q: Val, in_wl: Val, bm_wl_p: Val) -> Val
     } else {
         let b = head(bs);
         if al_truthy(bm_wl_p) {
-            let bit = al_wrap((1 << b));
+            let bit = al_wrap((1 << (b & 63)));
             if ((in_wl & bit) == 0) {
                 xa_air_ra_liv_bm_q_push(tail(bs), xa_air_ra_q_push(b, q), (in_wl | bit), true)
             } else {
@@ -1714,7 +1714,7 @@ pub fn xa_air_ra_liv_bm_wl_loop(q: Val, in_wl: Val, bm_wl_p: Val, blks: Val, nbl
         let pop = xa_air_ra_q_pop(q);
         let bid = head(pop);
         let q1 = tail(pop);
-        let in_wl1 = (if al_truthy(bm_wl_p) { xa_air_ra_bm_andnot(in_wl, al_wrap((1 << bid))) } else { map_del(in_wl, bid) });
+        let in_wl1 = (if al_truthy(bm_wl_p) { xa_air_ra_bm_andnot(in_wl, al_wrap((1 << (bid & 63)))) } else { map_del(in_wl, bid) });
         let blk = al_vec_ref(blks, bid);
         let succs = xa_air_ra_mblk_succs(blk);
         let ec_map = al_vec_ref(ec_vec, bid);

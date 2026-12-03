@@ -5,16 +5,19 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -70,8 +73,8 @@ function xaAssignParams(params, regs, boxed, slot, env, locs) {
     return [env, reverse(locs), slot, regs];
   } else {
     const pname = String(head(params));
-    const isbox = ((xaAvlGet(pname, boxed) === null) === null);
-    if (((isbox === null) && ((regs === null) === null))) {
+    const isbox = al_bool((al_bool((xaAvlGet(pname, boxed) === null)) === null));
+    if (((isbox === null) && (al_bool((regs === null)) === null))) {
       return xaAssignParamReg(pname, head(regs), tail(params), tail(regs), boxed, slot, env, locs);
     } else {
       const boxflag = 0n;
@@ -242,7 +245,7 @@ function xaEmitParamTypeGuard(pt, reg, idx, flbl, allowbig, mod, acc) {
 /** Detect whether a call-free `-O2` self-TCO function allocates parameters into caller-saved `r8`/`r9`/`r11` (and not leaf `r10`). */
 function xaParlocsHasExtNonleafP(parlocs, hasext, has10) {
   if ((parlocs === null)) {
-    return (al_truthy(hasext) ? (has10 === null) : null);
+    return (al_truthy(hasext) ? al_bool((has10 === null)) : null);
   } else {
     const loc = head(parlocs);
     if (al_equal(head(loc), 0n)) {
@@ -420,7 +423,7 @@ function xaSeedParamFixLoop(pnames, flags, typs, mset, allowbig, acc) {
     const declType = ((typs === null) ? null : head(typs));
     const remFlags = ((flags === null) ? null : tail(flags));
     const remTyps = ((typs === null) ? null : tail(typs));
-    const ismut = (!(xaAvlGet(pn, mset) === null));
+    const ismut = al_bool((!(xaAvlGet(pn, mset) === null)));
     const val = (al_truthy(ismut) ? 0n : (((!(declType === null)) && (!(al_equal(declType, 0n)))) ? ((al_truthy(allowbig) && al_equal(declType, 1n)) ? 0n : declType) : ((al_equal(fpFlag, 1n) && (allowbig === null)) ? 1n : 0n)));
     const ent = cons(pn, val);
     return xaSeedParamFixLoop(tail(pnames), remFlags, remTyps, mset, allowbig, cons(ent, acc));
@@ -511,7 +514,7 @@ function xaFnNeedsRetGuardP(fname, mod) {
       const body = nth(3n, frec);
       const mset = nth(2n, xaAnalyzeFnBodyWith(params, body));
       const allowbig = xaBodyIsRawI64CtorP(fname, body, mod);
-      return (!(xaFnRetGuardType(fname, params, body, body, mset, allowbig, mod) === null));
+      return al_bool((!(xaFnRetGuardType(fname, params, body, body, mset, allowbig, mod) === null)));
     }
   }
 }
@@ -755,12 +758,12 @@ function xaCompileFnCommon(flbl, fname, params, body, fspecs, islam, mod) {
     const boxed = head(fres);
     const cset = nth(1n, fres);
     const mset = nth(2n, fres);
-    if (((boxed === null) === null)) {
+    if ((al_bool((boxed === null)) === null)) {
       throw new Error("Pure error: TAG_CELL mutable closure box is not supported");
     } else if (al_truthy(xaCmodSandboxP(mod))) {
       return xaCompileFnNonleaf(flbl, fname, params, body, fspecs, islam, boxed, cset, mset, mod);
     } else {
-      const profon = (al_truthy(xaCmodXcmprof(mod)) ? (al_len(fname) > 0n) : null);
+      const profon = (al_truthy(xaCmodXcmprof(mod)) ? al_bool((al_len(fname) > 0n)) : null);
       if (((profon === null) && al_truthy(xaCmodO2P(mod)) && (islam === null) && (boxed === null) && (cset === null) && al_equal(al_len(xaCmodXcmobjpfx(mod)), 0n) && (xaCmodRetguard(mod) === null) && (xaCmodContractsP(mod) === null) && al_truthy(xaO2FnF64abiP(fname, mod)))) {
         return xaCompileF64abiFn(flbl, fname, params, body, mod);
       } else {
@@ -939,9 +942,9 @@ function xaAssignParamsO2(params, rmap, boxed, slot, env, locs, remregs) {
     return [env, reverse(locs), slot, remregs];
   } else {
     const pname = String(head(params));
-    const isbox = ((xaAvlGet(pname, boxed) === null) === null);
+    const isbox = al_bool((al_bool((xaAvlGet(pname, boxed) === null)) === null));
     const hit = (al_truthy(isbox) ? null : xaO2AlistGet(pname, rmap));
-    if (((hit === null) === null)) {
+    if ((al_bool((hit === null)) === null)) {
       const loc = [0n, tail(hit), 0n];
       return xaAssignParamsO2(tail(params), rmap, boxed, slot, cons(cons(pname, loc), env), cons(loc, locs), remregs);
     } else {
@@ -1000,9 +1003,9 @@ function xaAssignParamsXmmLoop(params, ptypes, rmap, boxed, slot, env, locs, xmm
       const loc = [3n, xmmreg, 0n];
       return xaAssignParamsXmmLoop(tail(params), rpt, rmap, boxed, slot, cons(cons(pname, loc), env), cons(loc, locs), (xmmreg + 1n), remregs);
     } else {
-      const isbox = ((xaAvlGet(pname, boxed) === null) === null);
+      const isbox = al_bool((al_bool((xaAvlGet(pname, boxed) === null)) === null));
       const hit = (al_truthy(isbox) ? null : xaO2AlistGet(pname, rmap));
-      if (((hit === null) === null)) {
+      if ((al_bool((hit === null)) === null)) {
         const loc = [0n, tail(hit), 0n];
         return xaAssignParamsXmmLoop(tail(params), rpt, rmap, boxed, slot, cons(cons(pname, loc), env), cons(loc, locs), xmmreg, remregs);
       } else {
@@ -1075,7 +1078,7 @@ function xaCompileFnSetup(flbl, fname, params, body, fspecs, islam, boxed, cset,
   const parlocs = nth(1n, pas);
   const nextslot = nth(2n, pas);
   const freeregs = nth(3n, pas);
-  const canself = ((islam === null) && (cset === null));
+  const canself = (al_bool((islam === null)) && al_bool((cset === null)));
   if (al_truthy(canself)) {
     return xaCompileFnBody(flbl, fname, xaFnBodyLabel(flbl, mod), params, body, islam, boxed, cset, mset, env1, parlocs, nextslot, freeregs, mod);
   } else {
@@ -1102,7 +1105,7 @@ function xaRtProNoalloc(nslots, acc) {
 /** Check that a form or builtin name is not shadowed by function parameters, module functions, or globals for shrink-wrapping. */
 function xaSwUnshadP(hn, pnames, mod) {
   const low = stringDowncase(hn);
-  return ((xaPnamesFindIdx(hn, pnames, 0n) === null) && ((xaPnamesFindIdx(low, pnames, 0n) === null) && ((xaSbGet(hn, xaCmodXcmfuns(mod)) === null) && ((xaSbGet(low, xaCmodXcmfuns(mod)) === null) && (xaSbGet(low, xaCmodXcmglobs(mod)) === null)))));
+  return (al_bool((xaPnamesFindIdx(hn, pnames, 0n) === null)) && (al_bool((xaPnamesFindIdx(low, pnames, 0n) === null)) && (al_bool((xaSbGet(hn, xaCmodXcmfuns(mod)) === null)) && (al_bool((xaSbGet(low, xaCmodXcmfuns(mod)) === null)) && al_bool((xaSbGet(low, xaCmodXcmglobs(mod)) === null))))));
 }
 
 /** Classify a quoted datum (`nil`, fixnum, or symbol) as a shrink-wrap fast-return atom descriptor. */
@@ -1132,7 +1135,7 @@ function xaSwLeafVal(expr, pnames, mod) {
   } else if (symbolp(expr)) {
     const nm = String(expr);
     const pidx = xaPnamesFindIdx(nm, pnames, 0n);
-    if (((pidx === null) === null)) {
+    if ((al_bool((pidx === null)) === null)) {
       return [sym("reg"), xaArgReg(pidx)];
     } else if ((al_equal(nm, "nil") && (xaSbGet("nil", xaCmodXcmglobs(mod)) === null))) {
       return [sym("imm"), 7n];
@@ -1155,7 +1158,7 @@ function xaSwFxOperand(e, pnames, ctx, allowbig) {
   } else if (symbolp(e)) {
     const nm = String(e);
     const pidx = xaPnamesFindIdx(nm, pnames, 0n);
-    if ((((pidx === null) === null) && (allowbig === null) && al_equal(xaLexLookup(nm, xaFnctxXfcfix(ctx)), 1n))) {
+    if (((al_bool((pidx === null)) === null) && (allowbig === null) && al_equal(xaLexLookup(nm, xaFnctxXfcfix(ctx)), 1n))) {
       return [sym("reg"), xaArgReg(pidx)];
     } else {
       return null;
@@ -1253,7 +1256,7 @@ function xaSwTestLoop(wl, pnames, ctx, allowbig, mod) {
       return xaSwTestLoop(rem, pnames, ctx, allowbig, mod);
     } else if (symbolp(expr)) {
       const nm = String(expr);
-      if ((((xaPnamesFindIdx(nm, pnames, 0n) === null) === null) || ((al_equal(nm, "t") || al_equal(nm, "nil")) && (xaSbGet(stringDowncase(nm), xaCmodXcmglobs(mod)) === null)))) {
+      if (((al_bool((xaPnamesFindIdx(nm, pnames, 0n) === null)) === null) || ((al_equal(nm, "t") || al_equal(nm, "nil")) && (xaSbGet(stringDowncase(nm), xaCmodXcmglobs(mod)) === null)))) {
         return xaSwTestLoop(rem, pnames, ctx, allowbig, mod);
       } else {
         return null;
@@ -1283,12 +1286,12 @@ function xaSwTestLoop(wl, pnames, ctx, allowbig, mod) {
           return null;
         }
       } else if ((al_equal(argc, 2n) && al_equal(hn, "eq"))) {
-        if (((xaSwMatchEqArgs(head(args), nth(1n, args), pnames, mod) === null) === null)) {
+        if ((al_bool((xaSwMatchEqArgs(head(args), nth(1n, args), pnames, mod) === null)) === null)) {
           return xaSwTestLoop(rem, pnames, ctx, allowbig, mod);
         } else {
           return null;
         }
-      } else if ((al_equal(argc, 2n) && (!(xaSwFxcmpCc(hn) === null)) && ((xaSwMatchFxArgs(head(args), nth(1n, args), pnames, ctx, allowbig) === null) === null))) {
+      } else if ((al_equal(argc, 2n) && (!(xaSwFxcmpCc(hn) === null)) && (al_bool((xaSwMatchFxArgs(head(args), nth(1n, args), pnames, ctx, allowbig) === null)) === null))) {
         return xaSwTestLoop(rem, pnames, ctx, allowbig, mod);
       } else {
         return null;
@@ -1305,7 +1308,7 @@ function xaSwIsIf3P(expr, pnames, mod) {
 /** Recognize a frameless leaf return or 1-level nested `(if ...)` with at least one frameless leaf arm for shrink-wrapping. */
 function xaSwBranch1(e, pnames, ctx, allowbig, mod) {
   const lv = xaSwLeafVal(e, pnames, mod);
-  if (((lv === null) === null)) {
+  if ((al_bool((lv === null)) === null)) {
     return [sym("leaf"), lv];
   } else if (al_truthy(xaSwIsIf3P(e, pnames, mod))) {
     const tst = nth(1n, e);
@@ -1449,11 +1452,11 @@ function xaSwPushChainBrs(revargs, lastwt, lastlbl, midwt, midlbl, rem) {
 /** Expand `and`/`or` into short-circuit branch items and optional skip labels for shrink-wrap emission. */
 function xaSwPushAndor(isand, args, wanttrue, lbl, rem, mod) {
   if ((args === null)) {
-    const hits = (al_truthy(isand) ? wanttrue : (wanttrue === null));
+    const hits = (al_truthy(isand) ? wanttrue : al_bool((wanttrue === null)));
     return cons((al_truthy(hits) ? xaEmit(mod, jmp(lbl)) : mod), rem);
   } else if ((tail(args) === null)) {
     return cons(mod, cons([sym("br"), head(args), wanttrue, lbl], rem));
-  } else if (al_truthy((al_truthy(isand) ? (wanttrue === null) : wanttrue))) {
+  } else if (al_truthy((al_truthy(isand) ? al_bool((wanttrue === null)) : wanttrue))) {
     return cons(mod, xaSwPushChainBrs(reverse(args), wanttrue, lbl, wanttrue, lbl, rem));
   } else {
     const lp = xaCmodLabel(".Lsws", mod);
@@ -1476,10 +1479,10 @@ function xaSwEmitBrHead(expr, wanttrue, lbl, rem, pnames, ctx, allowbig, mod) {
     const ar = xaSwPushAndor(null, args, wanttrue, lbl, rem, mod);
     return xaSwBrLoop(tail(ar), pnames, ctx, allowbig, head(ar));
   } else if ((al_equal(hn, "null") || al_equal(hn, "not"))) {
-    return xaSwBrLoop(cons([sym("br"), head(args), (wanttrue === null), lbl], rem), pnames, ctx, allowbig, mod);
+    return xaSwBrLoop(cons([sym("br"), head(args), al_bool((wanttrue === null)), lbl], rem), pnames, ctx, allowbig, mod);
   } else {
     const tag = xaSwTagOfPred(hn);
-    if (((tag === null) === null)) {
+    if ((al_bool((tag === null)) === null)) {
       const reg = xaArgReg(xaPnamesFindIdx(String(head(args)), pnames, 0n));
       return xaEmit(mod, leaRm(10n, reg, (0n - tag)), testRi(10n, 7n), jcc((al_truthy(wanttrue) ? "e" : "ne"), lbl), xaSwBrLoop(rem, pnames, ctx, allowbig));
     } else if (al_equal(hn, "numberp")) {
@@ -1518,7 +1521,7 @@ function xaSwBrLoop(stk, pnames, ctx, allowbig, mod) {
       } else if (symbolp(expr)) {
         const nm = String(expr);
         const pidx = xaPnamesFindIdx(nm, pnames, 0n);
-        if (((pidx === null) === null)) {
+        if ((al_bool((pidx === null)) === null)) {
           return xaEmit(mod, cmpRi(xaArgReg(pidx), 7n), jcc((al_truthy(wanttrue) ? "ne" : "e"), lbl), xaSwBrLoop(rem, pnames, ctx, allowbig));
         } else {
           const truthy = al_equal(nm, "t");
@@ -1613,7 +1616,7 @@ function xaCompileFnBody(flbl, fname, bodylbl, params, body, islam, boxed, cset,
   const profraw = xaProfRawBytes(fname, bmod1);
   const ptypes = xaTypFnParams(fname, bmod1);
   const hasu = xaFnEmitUEntryP(ptypes, arity, islam, bmod1);
-  const cansw = (al_truthy(xaCmodO2P(bmod1)) ? ((xaCmodXcmprof(bmod1) === null) && ((xaCmodSandboxP(bmod1) === null) && ((xaTraceActiveP(bmod1) === null) && ((islam === null) && ((boxed === null) && ((cset === null) && ((xaParlocsHasKind3P(parlocs) === null) && ((rg === null) && (arity <= 6n))))))))) : null);
+  const cansw = (al_truthy(xaCmodO2P(bmod1)) ? (al_bool((xaCmodXcmprof(bmod1) === null)) && (al_bool((xaCmodSandboxP(bmod1) === null)) && (al_bool((xaTraceActiveP(bmod1) === null)) && (al_bool((islam === null)) && (al_bool((boxed === null)) && (al_bool((cset === null)) && (al_bool((xaParlocsHasKind3P(parlocs) === null)) && (al_bool((rg === null)) && al_bool((arity <= 6n)))))))))) : null);
   const swres = (al_truthy(cansw) ? xaMaybeEmitShrinkwrap(compbody, pnames, ctx0, allowbig, bmod1) : null);
   const bmod2 = ((swres === null) ? bmod1 : tail(swres));
   const buf = xaAsm(savedcode, label(flbl));
@@ -1721,7 +1724,7 @@ function xaTraceRetcntDefs(names, funs, declarations, acc) {
     const name = head(names);
     const fn = xaSbGetVal(name, funs);
     const body = nth(3n, fn);
-    const externP = (body === null);
+    const externP = al_bool((body === null));
     const params = xaParamNamesList(nth(2n, fn), null);
     const scalarP = al_equal(xaSbGetVal(name, declarations), 1n);
     const arity = ((al_truthy(externP) && (!al_truthy(scalarP))) ? -1n : 1n);
@@ -2061,7 +2064,7 @@ function xaCompileInitProgramAs(initlbl, mod) {
   const boxed = head(fres);
   const cset = nth(1n, fres);
   const mset = nth(2n, fres);
-  if ((al_truthy(xaCmodXcmpure(mod)) && ((boxed === null) === null))) {
+  if ((al_truthy(xaCmodXcmpure(mod)) && (al_bool((boxed === null)) === null))) {
     throw new Error("Pure mode forbids captured mutable cell");
   } else {
     const initregs = [3n, 14n, 15n];
@@ -2091,7 +2094,7 @@ function xaCompileInitProgramAs(initlbl, mod) {
     const buf_3 = xaRtProWith(nslots, 0n, buf_2);
     const buf_4 = xaRevPrepend(symbigcode, buf_3);
     const buf_5 = xaRevPrepend(quocode, buf_4);
-    const tpr = xaEmitInitTopcode(topcode, (xaCmodSandboxP(smod2) === null), smod2, buf_5);
+    const tpr = xaEmitInitTopcode(topcode, al_bool((xaCmodSandboxP(smod2) === null)), smod2, buf_5);
     const smod2b = tail(tpr);
     const buf_6 = xaRtEpiOnto(head(tpr));
     const buf_7 = xaRevPrepend(topcold, buf_6);
@@ -2229,7 +2232,7 @@ function xaFilterExportNames(names, eset, acc) {
     return reverse(acc);
   } else {
     const nm = head(names);
-    if (((xaSbGet(nm, eset) === null) === null)) {
+    if ((al_bool((xaSbGet(nm, eset) === null)) === null)) {
       return xaFilterExportNames(tail(names), eset, cons(nm, acc));
     } else {
       return xaFilterExportNames(tail(names), eset, acc);
@@ -2240,7 +2243,7 @@ function xaFilterExportNames(names, eset, acc) {
 /** Determine the list of externally visible exported function names (explicit exports, or all non-private functions). */
 function xaExportNamesFor(mod) {
   const exps = xaCmodXcmexports(mod);
-  if (((exps === null) === null)) {
+  if ((al_bool((exps === null)) === null)) {
     return xaFilterExportNames(xaCmodXcmfunord(mod), xaBuildNameSet(exps, null), null);
   } else {
     return xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null);
@@ -2962,7 +2965,7 @@ function xaStreamCompileInitAs(initlbl, mod, vbase, sst) {
   const boxed = head(fres);
   const cset = nth(1n, fres);
   const mset = nth(2n, fres);
-  if ((al_truthy(xaCmodXcmpure(mod)) && ((boxed === null) === null))) {
+  if ((al_truthy(xaCmodXcmpure(mod)) && (al_bool((boxed === null)) === null))) {
     throw new Error("Pure mode forbids captured mutable cell");
   } else {
     const initregs = [3n, 14n, 15n];
@@ -2993,7 +2996,7 @@ function xaStreamCompileInitAs(initlbl, mod, vbase, sst) {
     const buf_4 = xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, buf_3));
     const buf_5 = xaRevPrepend(symbigcode, buf_4);
     const buf_6 = xaRevPrepend(quocode, buf_5);
-    const allowskip = ((xaCmodSandboxP(smod2) === null) && (al_equal(initlbl, "xa_init_program") && al_equal(vbase, 4194304n)));
+    const allowskip = (al_bool((xaCmodSandboxP(smod2) === null)) && (al_equal(initlbl, "xa_init_program") && al_equal(vbase, 4194304n)));
     const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_6);
     const smod2b = tail(tpr);
     const buf_7 = xaRtEpiOnto(head(tpr));
@@ -3032,7 +3035,7 @@ function xaCompileStreamOpts3Core(forms, pfx, shk, prof, pure, o2, cflags) {
   const xcmo2 = ((al_truthy(o2) || (!(cflags === null))) ? [o2, null, null, cflags] : null);
   const mod0 = xaCmodUpd(mod0a, _prof, prof, _pure, true, _o2, xcmo2);
   const mod1 = xaScanTopLoopPre(pforms, mod0);
-  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk === null)));
+  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
   const mod1s = xaShakeMod(mod1u, shk);
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
   const _prety = (al_truthy(o2) ? xaO2PrecheckTypes(mod1c) : null);
@@ -3621,7 +3624,7 @@ function xaXaoPuMask(pu, idx, acc) {
   if ((pu === null)) {
     return acc;
   } else {
-    const nacc = (((idx < 60n) && (!(head(pu) === null))) ? (acc | al_wrap((1n << idx))) : acc);
+    const nacc = (((idx < 60n) && (!(head(pu) === null))) ? (acc | al_wrap((1n << (idx & 63n)))) : acc);
     return xaXaoPuMask(tail(pu), (idx + 1n), nacc);
   }
 }
@@ -4010,9 +4013,9 @@ function xaXao6StrLt(a, b) {
   const lim = ((la < lb) ? la : lb);
   const c = xaXao6StrCmpLoop(a, b, 0n, lim);
   if ((c === 0n)) {
-    return (la < lb);
+    return al_bool((la < lb));
   } else {
-    return (c < 0n);
+    return al_bool((c < 0n));
   }
 }
 
@@ -4146,7 +4149,7 @@ function xaXao6HasStartDef(defs) {
 /** Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO6`. */
 function xaXao6ObjHasLocalPfx(objId) {
   const n = al_len(objId);
-  return ((n >= 3n) && ((!(al_equal(objId, "_runtime"))) && ((al_at(objId, 0n) === 111n) && (al_at(objId, al_wrap((n - 1n))) === 95n))));
+  return (al_bool((n >= 3n)) && (al_bool((!(al_equal(objId, "_runtime")))) && (al_bool((al_at(objId, 0n) === 111n)) && al_bool((al_at(objId, al_wrap((n - 1n))) === 95n)))));
 }
 
 /** Check whether a symbol is internal to the current object (prefixed by `obj-id` or a text `xbody:` label). */
@@ -4164,7 +4167,7 @@ function xaXao6SplitDefsLoop(defs, objId, hasPfx, sec, secLen, locMap, gacc) {
     const off = tail(d);
     if (((off < 0n) || (off > secLen) || (off >= 536870912n) || (((sec === 1n) || (sec === 2n)) && (secLen === 0n)))) {
       throw new Error(("Object " + (objId + (": def " + (sym_2 + (" offset " + (String(off) + " out of range")))))));
-    } else if (al_truthy(xaXao6IsPrivateSym(sym_2, objId, hasPfx, (sec === 0n)))) {
+    } else if (al_truthy(xaXao6IsPrivateSym(sym_2, objId, hasPfx, al_bool((sec === 0n))))) {
       const code = (2147483648n | (al_wrap((sec << 29n)) | off));
       return xaXao6SplitDefsLoop(tail(defs), objId, hasPfx, sec, secLen, mapPut(locMap, sym_2, code), gacc);
     } else {
@@ -4431,7 +4434,7 @@ function xaXao6CollectCchk(mod) {
 function xaXao6GlobFlagP(mod, key) {
   const globs = xaCmodXcmglobs(mod);
   const hit = ((globs === null) ? null : xaSbGet(key, globs));
-  return ((!(hit === null)) && al_equal(tail(hit), 1n));
+  return (al_bool((!(hit === null))) && al_equal(tail(hit), 1n));
 }
 
 /** Assemble the complete binary `XAO6` object container (header, flags, section bytes, defs, relocs, exports, and uniq/cap maps). */
@@ -5229,7 +5232,7 @@ function xaUxdRegfileP(p) {
   if ((st === null)) {
     return null;
   } else {
-    return (nth(3n, st) === null);
+    return al_bool((nth(3n, st) === null));
   }
 }
 
@@ -5326,7 +5329,7 @@ function xaUxdEvalCapsOkP(caps) {
 
 /** Check that a daemon compile request path is a non-empty absolute path starting with `/`. */
 function xaUxdAbsolutePathP(path) {
-  return (stringp(path) && ((al_len(path) > 0n) && al_equal(al_at(path, 0n), 47n)));
+  return (stringp(path) && (al_bool((al_len(path) > 0n)) && al_equal(al_at(path, 0n), 47n)));
 }
 
 /** Validate a 13-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest. */
@@ -6345,7 +6348,7 @@ function xaUmacPushVec(v, i, n, stk) {
 /** Check whether a symbol name begins with the expander's reserved `__xam_` prefix. */
 function xaUmacXamPfxP(s) {
   const low = stringDowncase(s);
-  return ((al_len(low) >= 6n) && al_equal(al_sub(low, 0n, 6n), "__xam_"));
+  return (al_bool((al_len(low) >= 6n)) && al_equal(al_sub(low, 0n, 6n), "__xam_"));
 }
 
 /** Verify the digit-and-underscore suffix of a compiler-generated `__xam_p<digits>_<name>` hygienic macro parameter. */
@@ -6355,7 +6358,7 @@ function xaUmacXamPreDigitsP(low, i, n) {
   } else {
     const c = al_at(low, i);
     if (al_equal(c, 95n)) {
-      return ((i > 7n) && ((i + 1n) < n));
+      return (al_bool((i > 7n)) && al_bool(((i + 1n) < n)));
     } else if (((c >= 48n) && (c <= 57n))) {
       return xaUmacXamPreDigitsP(low, (i + 1n), n);
     } else {
@@ -6373,7 +6376,7 @@ function xaUmacXamPreP(s) {
 
 /** Check whether a symbol violates the reserved `__xam_` namespace (optionally allowing `__xam_p*` placeholders). */
 function xaUmacXamBadP(s, allowPre) {
-  return (al_truthy(xaUmacXamPfxP(s)) ? ((allowPre === null) || (xaUmacXamPreP(s) === null)) : null);
+  return (al_truthy(xaUmacXamPfxP(s)) ? (al_bool((allowPre === null)) || al_bool((xaUmacXamPreP(s) === null))) : null);
 }
 
 /** Walk user code (lists and vectors) rejecting any forbidden `__xam_*` symbol. */
@@ -6429,7 +6432,7 @@ function xaUmacChkNoXamLoop(stk) {
 
 /** Recognize a capability annotation symbol starting with `!` (such as `!fs` or `!net`). */
 function xaUmacCapAtomP(x) {
-  return (symbolp(x) && ((al_len(String(x)) > 1n) && al_equal(al_at(String(x), 0n), 33n)));
+  return (symbolp(x) && (al_bool((al_len(String(x)) > 1n)) && al_equal(al_at(String(x), 0n), 33n)));
 }
 
 /** Recognize a single `!cap` symbol or parenthesized `(!cap ...)` capability list on a function header. */
@@ -6439,7 +6442,7 @@ function xaUmacCapSpecP(x) {
 
 /** Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine. */
 function xaUmacReservedP(hn) {
-  return (al_equal(hn, "nil") || (al_equal(hn, "t") || (al_equal(hn, "quote") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "defmacro") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (((al_len(hn) >= 5n) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) || (((al_len(hn) >= 6n) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) || ((al_len(hn) >= 7n) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))));
+  return (al_equal(hn, "nil") || (al_equal(hn, "t") || (al_equal(hn, "quote") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "defmacro") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || ((al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) || ((al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) || (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
 /** Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names. */
@@ -7041,7 +7044,7 @@ function xaUmacParamRefEvals(ps, lex, stk) {
 
 /** Check whether a return type annotation carries a refinement predicate. */
 function xaUmacRetRefP(rt) {
-  return (!(tail(xaSplitRetRefinementIn(rt, null, null)) === null));
+  return al_bool((!(tail(xaSplitRetRefinementIn(rt, null, null)) === null)));
 }
 
 /** Collect type-namespace symbols referenced inside a return-type annotation. */
@@ -7114,7 +7117,7 @@ function xaUmacReachLoop(todo, vmap, tmap, allMset, vseen, tseen, formsAcc) {
         } else {
           const hf = tail(hit);
           const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
-          const already = (!(xaAvlGet(hnm0, tseen) === null));
+          const already = al_bool((!(xaAvlGet(hnm0, tseen) === null)));
           const tseen1 = xaAvlPut(nm, true, xaAvlPut(hnm0, true, tseen));
           const facc1 = (al_truthy(already) ? formsAcc : cons(hf, formsAcc));
           const hsyms = (al_truthy(already) ? null : xaUmacHelperExtraSyms(hf, vmap));
@@ -7136,7 +7139,7 @@ function xaUmacReachLoop(todo, vmap, tmap, allMset, vseen, tseen, formsAcc) {
         const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
         const vseen1 = (al_truthy(isType) ? xaAvlPut(nm, true, vseen) : xaAvlPut(nm, true, xaAvlPut(hnm0, true, vseen)));
         const tseen1 = (al_truthy(isType) ? xaAvlPut(hnm0, true, tseen) : tseen);
-        const already = (al_truthy(isType) ? (!(xaAvlGet(hnm0, tseen) === null)) : (!(xaAvlGet(hnm0, vseen) === null)));
+        const already = (al_truthy(isType) ? al_bool((!(xaAvlGet(hnm0, tseen) === null))) : al_bool((!(xaAvlGet(hnm0, vseen) === null))));
         const facc1 = (al_truthy(already) ? formsAcc : cons(hf, formsAcc));
         const isDef = (al_equal(hhd, "def") || (al_equal(hhd, "defun") || (al_equal(hhd, "def-") || al_equal(hhd, "defun-local"))));
         const hbody = ((al_truthy(isDef) && (already === null)) ? nth(4n, xaSplitDefunSig(tail(tail(tail(hf))))) : null);
@@ -7675,7 +7678,7 @@ function xaUmacDefHasSpecP(f) {
   } else {
     const sig = xaSplitDefunSig(tail(tail(tail(f))));
     const cs = xaSplitDefunContracts(nth(4n, sig), null, null, null);
-    return al_or(xaUmacParamsHaveRefP(nth(2n, f)), () => al_or((al_truthy(head(sig)) ? xaUmacRetRefP(nth(1n, sig)) : null), () => ((!(nth(0n, cs) === null)) || ((!(nth(1n, cs) === null)) || (!(nth(2n, cs) === null))))));
+    return al_or(xaUmacParamsHaveRefP(nth(2n, f)), () => al_or((al_truthy(head(sig)) ? xaUmacRetRefP(nth(1n, sig)) : null), () => (al_bool((!(nth(0n, cs) === null))) || (al_bool((!(nth(1n, cs) === null))) || al_bool((!(nth(2n, cs) === null)))))));
   }
 }
 
@@ -7702,7 +7705,7 @@ function xaUmacIndexPruneCands(forms, hset, cmap, dups) {
 /** Check whether a top-level form is a non-duplicate prunable private macro helper. */
 function xaUmacIsPrunableCandP(f, cmap, dups) {
   const nm = xaUmacPrivDefName(f);
-  return ((!(nm === null)) && ((!(xaAvlGet(nm, cmap) === null)) && (xaAvlGet(nm, dups) === null)));
+  return (al_bool((!(nm === null))) && (al_bool((!(xaAvlGet(nm, cmap) === null))) && al_bool((xaAvlGet(nm, dups) === null))));
 }
 
 /** Seed liveness pruning with all symbols referenced anywhere outside prunable private macro helpers. */
@@ -7915,7 +7918,7 @@ function xaMhCopyFormP(f) {
   return (pairp(f) ? (symbolp(head(f)) ? (pairp(tail(f)) ? (symbolp(nth(1n, f)) ? (al_truthy((() => {
   const hn = stringDowncase(String(head(f)));
   return (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local"))));
-})()) ? (stringFind(stringDowncase(String(nth(1n, f))), "/__xa_mh_", 0n) >= 0n) : null) : null) : null) : null) : null);
+})()) ? al_bool((stringFind(stringDowncase(String(nth(1n, f))), "/__xa_mh_", 0n) >= 0n)) : null) : null) : null) : null) : null);
 }
 
 /** Filter out `<mod>/__xa_mh_*` macro-time helper copies from an expanded form list. */
@@ -8600,7 +8603,7 @@ function xaXaoMacExportedP(mf, modExps) {
   if ((sl < 0n)) {
     return true;
   } else {
-    return (!(xaAvlGet(mnm, modExps) === null));
+    return al_bool((!(xaAvlGet(mnm, modExps) === null)));
   }
 }
 
@@ -8763,7 +8766,7 @@ function xaXaoIndexUnitHelpers(forms, uid, rmap, hmap, tmap, privRaw, pubRaw) {
         } else {
           const origNm = stringDowncase(String(nth(1n, f)));
           const isPub = (al_equal(hn, "def") || al_equal(hn, "defun"));
-          const isModPriv = ((isPub === null) && (stringFind(origNm, "/", 0n) >= 0n));
+          const isModPriv = (al_bool((isPub === null)) && al_bool((stringFind(origNm, "/", 0n) >= 0n)));
           const nf = xaXaoArwDefForm(f, rmap);
           const nm = stringDowncase(String(nth(1n, nf)));
           const entry = [uid, origNm, nth(2n, f), nth(1n, nf)];
@@ -8969,7 +8972,7 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
           const hf = tail(tagf);
           const hnm0 = stringDowncase(String((pairp(nth(1n, hf)) ? head(nth(1n, hf)) : nth(1n, hf))));
           const tkey = (String(uid) + (":" + hnm0));
-          const already = (!(xaAvlGet(tkey, temit) === null));
+          const already = al_bool((!(xaAvlGet(tkey, temit) === null)));
           const tseen1 = cons(xaAvlPut(nm, true, tvis), xaAvlPut(tkey, true, temit));
           const facc1 = (al_truthy(already) ? facc : cons(tagf, facc));
           const hsyms = (al_truthy(already) ? null : xaXaoTaggedExtraSyms(hf, hmap));
@@ -9002,14 +9005,14 @@ function xaXaoReachAll(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc) {
             if (al_truthy(isType)) {
               const tvis = head(tseen);
               const temit = tail(tseen);
-              const already = (!(xaAvlGet(fkey, temit) === null));
+              const already = al_bool((!(xaAvlGet(fkey, temit) === null)));
               const vseen1 = cons(xaAvlPut(nm, true, vvis), vemit);
               const tseen1 = cons(tvis, xaAvlPut(fkey, true, temit));
               const facc1 = (al_truthy(already) ? facc : cons(tagf, facc));
               const hsyms = (al_truthy(already) ? null : xaXaoTaggedExtraSyms(hf, hmap));
               return xaXaoReachAll(xaRevPrepend(hsyms, rem), hmap, tmap, mmap, vseen1, tseen1, mseen, facc1);
             } else {
-              const already = (!(xaAvlGet(fkey, vemit) === null));
+              const already = al_bool((!(xaAvlGet(fkey, vemit) === null)));
               const vseen1 = cons(xaAvlPut(nm, true, vvis), xaAvlPut(fkey, true, vemit));
               const facc1 = (al_truthy(already) ? facc : cons(tagf, facc));
               const isDef = (al_equal(hhd, "def") || (al_equal(hhd, "defun") || (al_equal(hhd, "def-") || al_equal(hhd, "defun-local"))));
@@ -9692,7 +9695,7 @@ function xaAirReconstructDef(fname, frec, cmod) {
     const chit = ((fncaps === null) ? null : xaSbGet(fname, fncaps));
     const cspec = (((chit === null) || (tail(chit) === null)) ? null : tail(chit));
     const dcaps0 = ((cspec === null) ? null : head(cspec));
-    const needIo = ((!(tfn === null)) ? (al_truthy(tracedP) ? tracedP : ((al_len(fname) < 7n) || (!(al_equal(al_sub(fname, 0n, 7n), "xa-std-"))))) : null);
+    const needIo = ((!(tfn === null)) ? (al_truthy(tracedP) ? tracedP : (al_bool((al_len(fname) < 7n)) || al_bool((!(al_equal(al_sub(fname, 0n, 7n), "xa-std-")))))) : null);
     const dcaps = ((al_truthy(needIo) && (xaAirInStrListP("io", dcaps0) === null)) ? cons("io", dcaps0) : dcaps0);
     const tail1 = ((dcaps === null) ? body : cons(xaAirCapsToForm(dcaps, null), body));
     const tail2 = ((rsym === null) ? tail1 : cons(sym("->"), cons(rsym, tail1)));
@@ -9852,15 +9855,15 @@ function xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const cflags = ((al_truthy(contracts) || (!(cspec === null)) || (!(tfn === null))) ? [contracts, cspec, null, tfn] : null);
   const uforms = xaExpandUserMacros(forms);
   const hmask = xaAirHookMask([uforms], 0n);
-  const hasUserStd = (!(xaPrepUserStdDefs(uforms, null) === null));
-  const needEmbed = ((noStdHooksP === null) ? true : (al_truthy(hasUserStd) ? hasUserStd : ((!(tfn === null)) || (!((hmask & 32n) === 0n)))));
+  const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
+  const needEmbed = ((noStdHooksP === null) ? true : (al_truthy(hasUserStd) ? hasUserStd : (al_bool((!(tfn === null))) || al_bool((!((hmask & 32n) === 0n))))));
   const pforms = xaPrepFormsWith(uforms, needEmbed);
   const stdRoots = xaAirStdRoots(noStdHooksP, hmask, tfn);
   const mod0a = xaCmodNew();
   const xcmo2 = ((al_truthy(o2) || (!(cflags === null))) ? [o2, null, null, cflags] : null);
   const mod0 = xaCmodUpd(mod0a, _prof, prof, _pure, (al_truthy(pure) ? true : true), _o2, xcmo2);
   const mod1 = xaScanTopLoopPre(pforms, mod0);
-  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, (shk === null)));
+  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
   const mod1s = xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd);
   const mod1c = xaCheckCapsMod((((shk === null) || (xaCmodCaps(mod1s) === null)) ? mod1s : xaCheckFnCapsMod(mod1s, true)));
   const _prety = (al_truthy(o2) ? xaO2PrecheckTypes(mod1c) : null);
@@ -10239,7 +10242,7 @@ function xaAirCompileFnsTgtLoop(funcs, fnLblMap, dataMap, cmod, fastRaP, sst, ta
     return cons(cmod, sst);
   } else {
     const afn = head(funcs);
-    const res = xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, cmod, fastRaP, (!(xaCmodSandboxP(cmod) === null)), target);
+    const res = xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, cmod, fastRaP, al_bool((!(xaCmodSandboxP(cmod) === null))), target);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -10264,7 +10267,7 @@ function xaAirParCompileChunkLoop(funcs, fnLblMap, dataMap, mod, fastRaP, sst, s
     return [mod, sst, sdefs];
   } else {
     const afn = head(funcs);
-    const res = xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, mod, fastRaP, (!(xaCmodSandboxP(mod) === null)), target);
+    const res = xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, mod, fastRaP, al_bool((!(xaCmodSandboxP(mod) === null))), target);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -10383,7 +10386,7 @@ function xaAirCompileInitProgram(cmod, topFn, sst) {
   const buf_5 = xaRevPrepend(symbigcode, buf_4);
   const buf_6 = xaRevPrepend(quocode, buf_5);
   const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
-  const allowskip = (xaCmodSandboxP(smod2) === null);
+  const allowskip = al_bool((xaCmodSandboxP(smod2) === null));
   const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_6);
   const smod2b = tail(tpr);
   const buf_7 = xaRtEpiOnto(head(tpr));
@@ -10644,7 +10647,7 @@ function xaAirTopFnP(fname, topFn, funs) {
   return (al_equal(fname, topFn) ? true : ((xaSbGet(fname, funs) === null) ? (() => {
   const pfx = ("__air_lam_" + (topFn + "_"));
   const pl = al_len(pfx);
-  return ((al_len(fname) >= pl) && al_equal(al_sub(fname, 0n, pl), pfx));
+  return (al_bool((al_len(fname) >= pl)) && al_equal(al_sub(fname, 0n, pl), pfx));
 })() : null));
 }
 
@@ -10681,7 +10684,7 @@ function xaAirCompileTopIrs(funcs, fnLblMap, dataMap, cmod, fastRaP, acc) {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnOpts(head(funcs), fnLblMap, dataMap, cmod, fastRaP, (!(xaCmodSandboxP(cmod) === null)));
+    const res = xaBeX64CompileFnOpts(head(funcs), fnLblMap, dataMap, cmod, fastRaP, al_bool((!(xaCmodSandboxP(cmod) === null))));
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -10735,8 +10738,8 @@ function xaCompileAirToElfFullProf(forms, capsStr, shk, prof, pure, o2, contract
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
-  const verifyP = (al_truthy(sb) ? sb : (!(xaCmodCaps(cmod0) === null)));
-  const parLowerP = ((sb === null) && (nF0 >= 160n));
+  const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
+  const parLowerP = (al_bool((sb === null)) && al_bool((nF0 >= 160n)));
   const pfx = xaRtStreamPrefix();
   const sst0 = head(pfx);
   const rtdata = tail(pfx);
@@ -10846,7 +10849,7 @@ function xaCompileAirToElfFullProf(forms, capsStr, shk, prof, pure, o2, contract
     const cm1 = ((topCres === null) ? head(mpr) : xaAirMergeChunkCmod(topCres, head(mpr)));
     return [cm1, tail(mpr), ((topCres === null) ? null : sym("chunk")), topCres];
   } else {
-    const noInl = (!(prof === null));
+    const noInl = al_bool((!(prof === null)));
     const lmod = (al_truthy(verifyP) ? xaAirOptVerifyHmodOpts(sb, hmod, noInl) : xaAirOptCompileHmodOpts(null, hmod, noInl));
     const lfuncs0 = xaAirModFuncs(lmod);
     const lfuncs = ((prof === null) ? lfuncs0 : xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0b), topFn, null));
@@ -11450,7 +11453,7 @@ function xaAirM4bUnpackFusedLoop(rawVec, idx, n, chunksRev, jitP, bseen, bacc, r
     const cbclos = nth(2n, it);
     const crefs = nth(3n, it);
     const njit = (al_truthy(jitP) ? jitP : cjit);
-    const nhq = (al_truthy(hasQuosP) ? hasQuosP : (!(nth(9n, pch) === null)));
+    const nhq = (al_truthy(hasQuosP) ? hasQuosP : al_bool((!(nth(9n, pch) === null))));
     const br = (al_truthy(njit) ? cons(bseen, bacc) : xaAirM4bDedupRefsLoop(cbclos, bseen, bacc));
     const rr = (al_truthy(njit) ? cons(rseen, racc) : xaAirM4bDedupRefsLoop(crefs, rseen, racc));
     return xaAirM4bUnpackFusedLoop(rawVec, al_wrap((idx + 1n)), n, cons(pch, chunksRev), njit, head(br), tail(br), head(rr), tail(rr), nhq);
@@ -11522,8 +11525,8 @@ function xaAirM4bStage1User(forms, capsStr, shk, pure, o2) {
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
-  const verifyP = (al_truthy(sb) ? sb : (!(xaCmodCaps(cmod0) === null)));
-  const parP = ((sb === null) && ((verifyP === null) && (nF0 >= 160n)));
+  const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
+  const parP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 160n))));
   const resPr = (al_truthy(parP) ? (() => {
   const sr = xaAirLScanCmod(cmod0, topFn, null);
   if (al_truthy(xaAirErrP(sr))) {
@@ -11592,8 +11595,8 @@ function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
-  const verifyP = (al_truthy(sb) ? sb : (!(xaCmodCaps(cmod0) === null)));
-  const parFusedP = ((sb === null) && ((verifyP === null) && (nF0 >= 64n)));
+  const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
+  const parFusedP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 64n))));
   if (al_truthy(parFusedP)) {
     const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
     const sr = xaAirLScanCmod(cmod0, topFn, null);
@@ -11605,7 +11608,7 @@ function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
       const defs = head(dSp);
       const topDefs = tail(dSp);
       const funs0 = xaCmodXcmfuns(cmod0);
-      const preJitP = ((!(xaSbGet("xa-jit-compile", funs0) === null)) || ((!(xaSbGet("xa-jit-compile-sandbox", funs0) === null)) || ((!(xaSbGet("xa_jit_compile", funs0) === null)) || (!(xaSbGet("xa_jit_compile_sandbox", funs0) === null)))));
+      const preJitP = (al_bool((!(xaSbGet("xa-jit-compile", funs0) === null))) || (al_bool((!(xaSbGet("xa-jit-compile-sandbox", funs0) === null))) || (al_bool((!(xaSbGet("xa_jit_compile", funs0) === null))) || al_bool((!(xaSbGet("xa_jit_compile_sandbox", funs0) === null))))));
       const nworkers = ((nF0 >= 160n) ? 8n : 4n);
       const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
       const cmodw = xaAirStripCmodWorker(cmodp, null);

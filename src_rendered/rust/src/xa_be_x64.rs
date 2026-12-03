@@ -875,7 +875,7 @@ pub fn xa_be_x64_term_may_use_tmp_p(tm: Val, valtbl: Val) -> Val {
     } else {
         let op = xa_air_term_op(tm).to_string();
         let args = xa_air_term_args(tm);
-        al_or((if ((op == "tailcall") || ((op == "tailcall.u") || (op == "tailcall.rt"))) { (if pairp(args) { {
+        al_or((if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) { (if pairp(args) { {
     let kc = xa_be_x64_count_args_kinds(tail(args), 0, 0, valtbl);
     ((head(kc) > 6) || (tail(kc) >= 2))
 } } else { None }) } else { None }), || (((op == "switch") && (pairp(args) && ((!(al_eq(xa_air_v_op_tag(head(args)), sym("var")))) || (!(xa_be_x64_switch_jtbl_info(args, valtbl)).is_none())))) || ((op == "ret") && (xa_list_len(args) > 1))))
@@ -5541,7 +5541,7 @@ pub fn xa_be_x64_emit_v_movemask(d0_xloc: Val, src_op: Val, valtbl: Val, loc_map
     xa_be_x64_emit(vec![97, tx, 5, tmp0], __th_4)
 };
     let s2 = (if (eb == 1) { {
-    let lmask = al_wrap((al_wrap((1 << lanes)) - 1));
+    let lmask = al_wrap((al_wrap((1 << (lanes & 63))) - 1));
     if (lanes < 16) {
         xa_be_x64_emit(vec![31, t0, lmask], s1)
     } else {

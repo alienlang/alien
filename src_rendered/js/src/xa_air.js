@@ -4,16 +4,19 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -71,7 +74,7 @@ function xaAirErr(msg) {
 
 /** Tests whether an AIR result pair represents an error (car is nil). */
 function xaAirErrP(res) {
-  return (head(res) === null);
+  return al_bool((head(res) === null));
 }
 
 /** Converts a Lisp list into a fixed-length vector, handling the empty-list case. */
@@ -140,7 +143,7 @@ function xaAirSymRepr(s) {
 
 /** Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F). */
 function xaAirHexCharP(c) {
-  return (((c >= 48n) && (c <= 57n)) || (((c >= 97n) && (c <= 102n)) || ((c >= 65n) && (c <= 70n))));
+  return ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || ((al_bool((c >= 97n)) && al_bool((c <= 102n))) || (al_bool((c >= 65n)) && al_bool((c <= 70n)))));
 }
 
 /** Tail-recursively checks that all remaining characters from the given index are hex digits. */
@@ -406,11 +409,11 @@ function xaAirVecElemTypeP(ty) {
 /** Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes. */
 function xaAirTypeValidP(ty) {
   if (stringp(ty)) {
-    return (xaAirScalarTypeBytes(ty) >= 0n);
+    return al_bool((xaAirScalarTypeBytes(ty) >= 0n));
   } else if ((pairp(ty) && al_equal(head(ty), sym("vec")) && pairp(tail(ty)) && pairp(tail(tail(ty))) && (tail(tail(tail(ty))) === null))) {
     const elem = nth(1n, ty);
     const lanes = nth(2n, ty);
-    return (stringp(elem) ? (al_truthy(xaAirVecElemTypeP(elem)) ? (numberp(lanes) && ((lanes >= 1n) && (lanes <= 65536n))) : null) : null);
+    return (stringp(elem) ? (al_truthy(xaAirVecElemTypeP(elem)) ? (numberp(lanes) && (al_bool((lanes >= 1n)) && al_bool((lanes <= 65536n)))) : null) : null);
   } else {
     return null;
   }
@@ -789,16 +792,16 @@ function xaAirFactValidP(f) {
     const hd = head(f);
     const n = xaListLen(f);
     if ((al_equal(hd, "kind") && al_equal(n, 2n))) {
-      return (stringp(nth(1n, f)) && (!(xaAirKindInfo(nth(1n, f)) === null)));
+      return (stringp(nth(1n, f)) && al_bool((!(xaAirKindInfo(nth(1n, f)) === null))));
     } else if ((al_equal(hd, "tag") && al_equal(n, 2n))) {
       const tg = nth(1n, f);
-      return (numberp(tg) && ((tg >= 0n) && (tg <= 7n)));
+      return (numberp(tg) && (al_bool((tg >= 0n)) && al_bool((tg <= 7n))));
     } else if ((al_equal(hd, "range") && al_equal(n, 3n))) {
       const lo = nth(1n, f);
       const hi = nth(2n, f);
-      return (numberp(lo) && (numberp(hi) && (lo <= hi)));
+      return (numberp(lo) && (numberp(hi) && al_bool((lo <= hi))));
     } else if ((al_equal(hd, "len-of") && al_equal(n, 2n))) {
-      return (stringp(nth(1n, f)) && (al_len(nth(1n, f)) > 0n));
+      return (stringp(nth(1n, f)) && al_bool((al_len(nth(1n, f)) > 0n)));
     } else {
       return null;
     }
@@ -1904,7 +1907,7 @@ function xaAirOpTakesKind0P(op) {
 
 /** Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name. */
 function xaAirTypeFormP(x) {
-  return al_or((pairp(x) ? (al_truthy(xaAirProperListP(x)) ? al_equal(xaAirIdentStr(head(x)), "type") : null) : null), () => (!al_truthy(xaAirErrP(xaAirParseType(x)))));
+  return al_or((pairp(x) ? (al_truthy(xaAirProperListP(x)) ? al_equal(xaAirIdentStr(head(x)), "type") : null) : null), () => al_bool((!al_truthy(xaAirErrP(xaAirParseType(x))))));
 }
 
 /** Parses a leading type argument, accepting either bare type syntax or explicit (type ...). */
@@ -1943,7 +1946,7 @@ function xaAirParseSymArg0(a0) {
 
 /** Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list). */
 function xaAirGuardKindP(k) {
-  return (stringp(k) && ((!(al_equal(k, "t"))) && (al_equal(k, "fix") || (al_equal(k, "number") || (al_equal(k, "list") || (!(xaAirKindInfo(k) === null)))))));
+  return (stringp(k) && (al_bool((!(al_equal(k, "t")))) && (al_equal(k, "fix") || (al_equal(k, "number") || (al_equal(k, "list") || al_bool((!(xaAirKindInfo(k) === null))))))));
 }
 
 /** Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...). */
@@ -2061,7 +2064,7 @@ function xaAirGroupedSwArmsP(r1) {
   } else if ((pairp(r1) && al_truthy(xaAirProperListP(r1)) && al_truthy(xaAirAllSwArmsP(r1)))) {
     const a0 = head(r1);
     const hd = xaAirIdentStr(head(a0));
-    return (((!(al_equal(hd, "i"))) && (!(al_equal(hd, "sym")))) || pairp(nth(1n, a0)));
+    return ((al_bool((!(al_equal(hd, "i")))) && al_bool((!(al_equal(hd, "sym"))))) || pairp(nth(1n, a0)));
   } else {
     return null;
   }
@@ -2362,7 +2365,7 @@ function xaAirSingleTypedDstP(dstForm) {
   if ((pairp(dstForm) && al_truthy(xaAirProperListP(dstForm)) && al_equal(xaListLen(dstForm), 2n))) {
     const nm = head(dstForm);
     const ty = nth(1n, dstForm);
-    return ((!(xaAirValIdentStr(nm) === null)) && (!al_truthy(xaAirErrP(xaAirParseType(ty)))));
+    return (al_bool((!(xaAirValIdentStr(nm) === null))) && al_bool((!al_truthy(xaAirErrP(xaAirParseType(ty))))));
   } else {
     return null;
   }
@@ -2635,7 +2638,7 @@ function xaAirParseTerm(form) {
 /** Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction. */
 function xaAirTermOpP(op) {
   const info = xaAirOpInfoTerm(op);
-  return (!(info === null));
+  return al_bool((!(info === null)));
 }
 
 /** Tail-recursively parses a list of non-empty symbol or string attribute tags. */
@@ -2923,7 +2926,7 @@ function xaAirParseFunc(form) {
 
 /** Tests whether a value is a non-float integer in the unsigned byte range 0..255. */
 function xaAirVByteIntP(x) {
-  return (numberp(x) && ((!f64p(x)) && ((x >= 0n) && (x <= 255n))));
+  return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= 255n)))));
 }
 
 /** Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads. */
@@ -2970,7 +2973,7 @@ function xaAirVDataPayloadOkP(kind, payload) {
 
 /** Checks whether a static data kind is a known heap header kind, bytes, or raw. */
 function xaAirDataKindValidP(k) {
-  return ((!(xaAirKindInfo(k) === null)) || (al_equal(k, "bytes") || al_equal(k, "raw")));
+  return (al_bool((!(xaAirKindInfo(k) === null))) || (al_equal(k, "bytes") || al_equal(k, "raw")));
 }
 
 /** Parses a module-level (data label kind payload) declaration after validating its kind and payload. */
@@ -4055,7 +4058,7 @@ function xaAirVOpType(op, valtbl) {
 
 /** Tests whether a non-nil AIR type equals a given scalar type name. */
 function xaAirVTypeIsP(ty, name) {
-  return ((!(ty === null)) && al_equal(String(ty), name));
+  return (al_bool((!(ty === null))) && al_equal(String(ty), name));
 }
 
 /** Tests whether a type is one of the unboxed raw integer types (i8, i16, i32, i64). */
@@ -4343,7 +4346,7 @@ function xaAirVIsSafepointP(inst, fnMap, privP) {
   } else if ((al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill"))) {
     return true;
   } else {
-    return ((!((flags & 1n) === 0n)) || ((!((flags & 64n) === 0n)) || al_equal(opstr, "h.arena.exit")));
+    return (al_bool((!((flags & 1n) === 0n))) || (al_bool((!((flags & 64n) === 0n))) || al_equal(opstr, "h.arena.exit")));
   }
 }
 
@@ -5851,7 +5854,7 @@ function xaAirVCheckInstsStruct(insts, i, n, b, seenNonRefine, blocks, blkidx, v
   return eb;
 })());
     const flags = xaAirVOpFlags(info);
-    const isRefine = (al_equal(opstr, "h.refine") || (!((flags & 4n) === 0n)));
+    const isRefine = (al_equal(opstr, "h.refine") || al_bool((!((flags & 4n) === 0n))));
     const e2 = ((al_truthy(isRefine) && al_truthy(seenNonRefine)) ? xaAirVPushErr(e1, fnName, blkName, src, ("Pinned op " + opstr + " must appear only in the leading prefix of block")) : e1);
     const nextNonRefine = (al_truthy(isRefine) ? seenNonRefine : true);
     const dres = xaAirVRegCheckDsts(dsts, b, i, valtbl, seenDefs, fmask, fnName, blkName, src, e2);
@@ -5866,7 +5869,7 @@ function xaAirVCheckInstsStruct(insts, i, n, b, seenNonRefine, blocks, blkidx, v
     const b16 = (al_truthy(xaAirVHasFactP(facts, "unique")) ? 16n : 0n);
     const nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
     const e4 = xaAirVCheckFactsList(facts, fnName, blkName, src, ("inst " + opstr), e3);
-    const isCatchEnt = ((!((flags & 128n) === 0n)) || al_equal(opstr, "h.catch.enter"));
+    const isCatchEnt = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
     const e5 = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, isCatchEnt, e4);
     const e6 = ((al_equal(opstr, "h.const") || al_equal(opstr, "h.refine") || (al_truthy(xaAirVHasImmDataArgP(args)) && (al_equal(opstr, "l.addr") || al_equal(opstr, "l.tag") || al_equal(opstr, "l.copy")))) ? (() => {
   const ea = xaAirVCheckUniqueConstDsts(dsts, valtbl, fnName, blkName, src, e5);
@@ -6269,7 +6272,7 @@ function xaAirVCheckVarDom(vars, b, idx, reachableP, valtbl, idom, fnName, blkNa
       const defBlk = nth(3n, ve);
       const defIdx = nth(4n, ve);
       const defOp = String(nth(5n, ve));
-      const ok = ((defBlk === b) ? ((defIdx < 0n) || ((defIdx < idx) || al_equal(defOp, "param"))) : ((reachableP === null) ? true : xaAirVDomP(defBlk, b, idom)));
+      const ok = ((defBlk === b) ? (al_bool((defIdx < 0n)) || (al_bool((defIdx < idx)) || al_equal(defOp, "param"))) : ((reachableP === null) ? true : xaAirVDomP(defBlk, b, idom)));
       if (al_truthy(ok)) {
         return xaAirVCheckVarDom(tail(vars), b, idx, reachableP, valtbl, idom, fnName, blkName, src, errs);
       } else {
@@ -6324,7 +6327,7 @@ function xaAirVCheckUniqueEdgeParams(argOps, bparams, idx, valtbl, blocks, usesM
       return xaAirVCheckUniqueEdgeParams(tail(argOps), tail(bparams), al_wrap((idx + 1n)), valtbl, blocks, usesM, fnName, blkName, errs);
     } else if ((al_eq(xaAirVOpTag(aop), sym("var")) && al_truthy((() => {
   const anm = xaAirVOpArg1(aop);
-  return (al_truthy(xaAirVHasFactP(xaAirVValFacts(anm, valtbl), "unique")) ? (xaAirVValConstOriginLoop(anm, valtbl, blocks, new Map(), 0n) === null) : null);
+  return (al_truthy(xaAirVHasFactP(xaAirVValFacts(anm, valtbl), "unique")) ? al_bool((xaAirVValConstOriginLoop(anm, valtbl, blocks, new Map(), 0n) === null)) : null);
 })()))) {
       const anm = xaAirVOpArg1(aop);
       const aroot = xaAirVRefineRoot(anm, valtbl, blocks, new Map(), 0n);
@@ -6782,10 +6785,10 @@ function xaAirVPropArenaEdges(edges, aout, kout, blocks, rstackM, ainM, kinM, wl
     const edgeK = tail(ep);
     const oldAh = xaSbGet(tb, ainM);
     const oldKh = xaSbGet(tb, kinM);
-    const seenP = (!(oldAh === null));
+    const seenP = al_bool((!(oldAh === null)));
     const newA = ((seenP === null) ? edgeA : (((tail(oldAh) === null) || (al_len(tail(oldAh)) === 0n)) ? edgeA : (((edgeA === null) || (al_len(edgeA) === 0n)) ? tail(oldAh) : xaAirVMergeArenaValsLoop(mapKeys(edgeA), tail(oldAh), edgeA, tail(oldAh)))));
     const newK = ((seenP === null) ? edgeK : xaAirVSetUnion(tail(oldKh), edgeK, orderedVars));
-    const changed = ((seenP === null) || ((!(al_truthy(xaAirVArenaValsEqP(tail(oldAh), newA, orderedVars)))) || (!(al_truthy(xaAirVSetEqP(tail(oldKh), newK, orderedVars))))));
+    const changed = (al_bool((seenP === null)) || (al_bool((!(al_truthy(xaAirVArenaValsEqP(tail(oldAh), newA, orderedVars))))) || al_bool((!(al_truthy(xaAirVSetEqP(tail(oldKh), newK, orderedVars)))))));
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVPropArenaEdges(tail(edges), aout, kout, blocks, rstackM, xaSbPut(tb, newA, ainM), xaSbPut(tb, newK, kinM), head(wp), tail(wp), orderedVars);
   }
@@ -7171,7 +7174,7 @@ function xaAirVStepYoungInsts(insts, i, n, yset, valtbl, hptrs, fnMap, privP, em
     const src = xaAirInstSrc(inst);
     const flags = xaAirVOpFlags(xaAirOpInfo(op));
     const e1 = (al_truthy(privP) ? errs : xaAirVCheckWbInst(inst, valtbl, hptrs, yset, emitP, fnName, blkName, errs));
-    const killsY = al_or(xaAirVIsSafepointP(inst, fnMap, privP), () => ((!((flags & 32n) === 0n)) || ((!((flags & 64n) === 0n)) || (al_equal(opstr, "h.arena.enter") || al_equal(opstr, "h.arena.exit")))));
+    const killsY = al_or(xaAirVIsSafepointP(inst, fnMap, privP), () => (al_bool((!((flags & 32n) === 0n))) || (al_bool((!((flags & 64n) === 0n))) || (al_equal(opstr, "h.arena.enter") || al_equal(opstr, "h.arena.exit")))));
     const y1 = (al_truthy(killsY) ? new Map() : yset);
     const y2 = ((al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill")) ? ((pairp(dsts) && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-i"))) ? (() => {
   const sz = xaAirVOpArg1(head(args));
@@ -7262,7 +7265,7 @@ function xaAirVYoungDfLoop(wl, inWl, blocks, succsM, inEdgesM, yinM, youtM, valt
 })());
     const oldYinH = xaSbGet(b, yinM);
     const oldYoutH = xaSbGet(b, youtM);
-    const needRun = ((oldYoutH === null) || ((oldYinH === null) || (!(al_truthy(xaAirVSetEqP(tail(oldYinH), newYin, orderedVars))))));
+    const needRun = (al_bool((oldYoutH === null)) || (al_bool((oldYinH === null)) || al_bool((!(al_truthy(xaAirVSetEqP(tail(oldYinH), newYin, orderedVars)))))));
     if ((needRun === null)) {
       return xaAirVYoungDfLoop(remWl, remIwl, blocks, succsM, inEdgesM, yinM, youtM, valtbl, hptrs, fnMap, privP, orderedVars);
     } else {
@@ -7418,7 +7421,7 @@ function xaAirVStepP1Insts(insts, i, n, rstk, defd, poisoned, fnMap, privP, orde
     const d1 = xaAirVAddPtrDsts(dsts, defdBase);
     const p3 = (al_truthy(xaAirVArgsAnyInMapP(args, poisoned)) ? xaAirVPoisonPtrDsts(dsts, p2) : p2);
     const cf = xaAirVStackCatchFrame(rstk);
-    const isCe = ((!((flags & 128n) === 0n)) || al_equal(opstr, "h.catch.enter"));
+    const isCe = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
     const needHs = (al_truthy(isCe) ? isCe : ((!(cf === null)) ? ((!(nth(1n, cf) === null)) ? isCall : null) : null));
     const p3Catch = (al_truthy(needHs) ? (((d1 === null) || (al_len(d1) === 0n)) ? p3 : xaAirVPoisonAll(mapKeys(d1), d1, p3)) : p3);
     const hs1 = (((!(cf === null)) && (!(nth(1n, cf) === null)) && al_truthy(isCall)) ? (() => {
@@ -7480,10 +7483,10 @@ function xaAirVP1PropEdges(edges, dout, pout, blocks, dinM, pinM, wl, inWl, orde
     const edgeP = tail(ep);
     const oldDh = xaSbGet(tb, dinM);
     const oldPh = xaSbGet(tb, pinM);
-    const seenP = (!(oldDh === null));
+    const seenP = al_bool((!(oldDh === null)));
     const newD = ((seenP === null) ? edgeD : xaAirVSetUnion(tail(oldDh), edgeD, orderedVars));
     const newP = ((seenP === null) ? edgeP : xaAirVSetUnion(tail(oldPh), edgeP, orderedVars));
-    const changed = ((seenP === null) || ((!(al_truthy(xaAirVSetEqP(tail(oldDh), newD, orderedVars)))) || (!(al_truthy(xaAirVSetEqP(tail(oldPh), newP, orderedVars))))));
+    const changed = (al_bool((seenP === null)) || (al_bool((!(al_truthy(xaAirVSetEqP(tail(oldDh), newD, orderedVars))))) || al_bool((!(al_truthy(xaAirVSetEqP(tail(oldPh), newP, orderedVars)))))));
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVP1PropEdges(tail(edges), dout, pout, blocks, xaSbPut(tb, newD, dinM), xaSbPut(tb, newP, pinM), head(wp), tail(wp), orderedVars);
   }
@@ -7566,7 +7569,7 @@ function xaAirVTailcallSafepointP(term, fnMap, privP) {
         if ((ceff === null)) {
           return null;
         } else {
-          return (!((ceff & 28n) === 0n));
+          return al_bool((!((ceff & 28n) === 0n)));
         }
       }
     }
@@ -7652,7 +7655,7 @@ function xaAirVHdrKindTag(kind) {
 
 /** Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds. */
 function xaAirVHdrKindValidP(kind) {
-  return ((kind === 8n) || ((kind === 16n) || ((kind === 24n) || ((kind === 32n) || ((kind === 40n) || ((kind === 48n) || ((kind === 56n) || ((kind === 72n) || ((kind === 88n) || ((kind === 104n) || ((kind === 120n) || ((kind === 136n) || ((kind === 152n) || ((kind === 168n) || ((kind === 176n) || ((kind === 184n) || ((kind === 200n) || ((kind === 216n) || ((kind === 232n) || (kind === 248n))))))))))))))))))));
+  return (al_bool((kind === 8n)) || (al_bool((kind === 16n)) || (al_bool((kind === 24n)) || (al_bool((kind === 32n)) || (al_bool((kind === 40n)) || (al_bool((kind === 48n)) || (al_bool((kind === 56n)) || (al_bool((kind === 72n)) || (al_bool((kind === 88n)) || (al_bool((kind === 104n)) || (al_bool((kind === 120n)) || (al_bool((kind === 136n)) || (al_bool((kind === 152n)) || (al_bool((kind === 168n)) || (al_bool((kind === 176n)) || (al_bool((kind === 184n)) || (al_bool((kind === 200n)) || (al_bool((kind === 216n)) || (al_bool((kind === 232n)) || al_bool((kind === 248n)))))))))))))))))))));
 }
 
 /** Generates an 8-byte-stepped list of field byte offsets up to a size limit for init checking. */
@@ -7822,8 +7825,8 @@ function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, fnMap, privP,
       const u1 = ((pname === null) ? untagged : xaAirVSetDel(pname, untagged));
       return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
     } else {
-      const isCe = ((!((flags & 128n) === 0n)) || al_equal(opstr, "h.catch.enter"));
-      const inCatch = (!(xaAirVStackCatchFrame(rstk) === null));
+      const isCe = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
+      const inCatch = al_bool((!(xaAirVStackCatchFrame(rstk) === null)));
       const isCatchCall = (al_truthy(inCatch) ? xaAirVAnyCallOpP(opstr) : null);
       const e1 = ((al_truthy(emitP) && (al_truthy(spP) || al_truthy(isCe) || al_truthy(isCatchCall)) && (al_len(untagged) > 0n)) ? xaAirVEmitUntaggedErrs(orderedVars, untagged, ((al_truthy(isCe) || al_truthy(isCatchCall)) ? " not tagged with l.tag before catch handler edge" : " not tagged with l.tag before safepoint"), fnName, blkName, src, errs) : errs);
       const nr = (al_truthy(isCe) ? cons([sym("catch"), null, 0n, 0n], rstk) : (((!((flags & 256n) === 0n)) || al_equal(opstr, "h.catch.exit")) ? ((pairp(rstk) && pairp(head(rstk)) && al_eq(head(head(rstk)), sym("catch"))) ? tail(rstk) : rstk) : (((!((flags & 32n) === 0n)) || al_equal(opstr, "h.arena.enter")) ? cons(sym("arena"), rstk) : (((!((flags & 64n) === 0n)) || al_equal(opstr, "h.arena.exit")) ? ((pairp(rstk) && al_eq(head(rstk), sym("arena"))) ? tail(rstk) : rstk) : rstk))));
@@ -7856,7 +7859,7 @@ function xaAirVAllocWmapEqP(w1, w2) {
   } else if ((n1 === 0n)) {
     return true;
   } else {
-    return (al_len(xaAirVAllocMergeWmapLoop(mapKeys(w1), w1, w2, new Map())) === n1);
+    return al_bool((al_len(xaAirVAllocMergeWmapLoop(mapKeys(w1), w1, w2, new Map())) === n1));
   }
 }
 
@@ -7958,7 +7961,7 @@ function xaAirVAllocPropEdges(edges, uout, blocks, uinM, wl, inWl, orderedVars) 
     const edgeU = xaAirVAllocEdgeParams(argOps, tparams, uout, uclean);
     const oldH = xaSbGet(tb, uinM);
     const newU = ((oldH === null) ? edgeU : (((tail(oldH) === null) || (al_len(tail(oldH)) === 0n)) ? edgeU : (((edgeU === null) || (al_len(edgeU) === 0n)) ? tail(oldH) : xaAirVAllocMergeLoop(mapKeys(edgeU), tail(oldH), edgeU, tail(oldH)))));
-    const changed = ((oldH === null) || (!(al_truthy(xaAirVAllocEqP(tail(oldH), newU, orderedVars)))));
+    const changed = (al_bool((oldH === null)) || al_bool((!(al_truthy(xaAirVAllocEqP(tail(oldH), newU, orderedVars))))));
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVAllocPropEdges(tail(edges), uout, blocks, xaSbPut(tb, newU, uinM), head(wp), tail(wp), orderedVars);
   }
@@ -8215,7 +8218,7 @@ function xaAirVConsumeProp(edges, cout, blocks, cinM, wl, inWl, valtbl, orderedV
     const edgeC = xaAirVConsumeEdgeParams(argOps, tparams, cout, valtbl, blocks, cclean);
     const oldH = xaSbGet(tb, cinM);
     const newC = ((oldH === null) ? edgeC : xaAirVSetUnion(tail(oldH), edgeC, orderedVars));
-    const changed = ((oldH === null) || (!(al_truthy(xaAirVSetEqP(tail(oldH), newC, orderedVars)))));
+    const changed = (al_bool((oldH === null)) || al_bool((!(al_truthy(xaAirVSetEqP(tail(oldH), newC, orderedVars))))));
     const wp = (al_truthy(changed) ? xaAirVWlPush(tb, wl, inWl) : cons(wl, inWl));
     return xaAirVConsumeProp(tail(edges), cout, blocks, xaSbPut(tb, newC, cinM), head(wp), tail(wp), valtbl, orderedVars);
   }
@@ -8408,7 +8411,7 @@ function xaAirVCheckAttrCaps(attrs, allowed, fnName, blkName, src, opstr, errs, 
       return xaAirVCheckAttrCaps(tail(attrs), allowed, fnName, blkName, src, opstr, e1, true);
     } else if ((pairp(a) && al_equal(String(head(a)), "caps"))) {
       const e1 = xaAirVCheckCapAllowed(tail(a), allowed, fnName, blkName, src, opstr, errs);
-      return xaAirVCheckAttrCaps(tail(attrs), allowed, fnName, blkName, src, opstr, e1, (al_truthy(hasCap) ? hasCap : (!(tail(a) === null))));
+      return xaAirVCheckAttrCaps(tail(attrs), allowed, fnName, blkName, src, opstr, e1, (al_truthy(hasCap) ? hasCap : al_bool((!(tail(a) === null)))));
     } else {
       return xaAirVCheckAttrCaps(tail(attrs), allowed, fnName, blkName, src, opstr, errs, hasCap);
     }
@@ -8588,7 +8591,7 @@ function xaAirVVerifyFnOpts(fn, modAttrs, fnMap, dataMap, allowPrivP) {
   const e1 = xaAirVCheckMvCounts(head(rmvc), tail(rmvc), "Function return signature", fnName, null, null, e1b);
   if ((nb <= 0n)) {
     const errs = reverse(xaAirVPushErr(e1, fnName, null, null, "Function has no basic blocks"));
-    return [(errs === null), errs];
+    return [al_bool((errs === null)), errs];
   } else {
     const blk0 = xaAirVBlkAt(blocks, 0n);
     const e2 = xaAirVCheckEntryParamsLoop(fparams, xaAirBlkParams(blk0), 0n, fnName, xaAirBlkName(blk0), e1);
@@ -8612,18 +8615,18 @@ function xaAirVVerifyFnOpts(fn, modAttrs, fnMap, dataMap, allowPrivP) {
     const e6 = xaAirVCheckDomBlks(blocks, 0n, nb, rpoNum, valtbl, idom, htargetsM, fnName, e5);
     const usesM = ((!((featMask & 24n) === 0n)) ? xaAirVCountFnUses(blocks, 0n, nb, valtbl, new Map()) : new Map());
     const e7 = xaAirVCheckUniqueBlksUses(blocks, 0n, nb, inEdgesM, valtbl, usesM, fnName, e6);
-    const rres = xaAirVCheckRegionsCfg(fn, orderedVars, (!((featMask & 1n) === 0n)), succsM, e7);
+    const rres = xaAirVCheckRegionsCfg(fn, orderedVars, al_bool((!((featMask & 1n) === 0n))), succsM, e7);
     const rstackM = head(rres);
     const e8 = tail(rres);
-    const doYoungWb = (al_truthy(allowPrivP) ? allowPrivP : (!((featMask & 4n) === 0n)));
-    const doP1 = (al_truthy(allowPrivP) ? allowPrivP : (!((featMask & 2n) === 0n)));
+    const doYoungWb = (al_truthy(allowPrivP) ? allowPrivP : al_bool((!((featMask & 4n) === 0n))));
+    const doP1 = (al_truthy(allowPrivP) ? allowPrivP : al_bool((!((featMask & 2n) === 0n))));
     const hptrs = (al_truthy(doYoungWb) ? xaAirVComputeHeapPtrs(blocks, edgesM) : new Map());
     const e9 = (al_truthy(doYoungWb) ? xaAirVCheckYoungAndWb(fn, rpo, rpoNum, succsM, inEdgesM, hptrs, fnMap, privP, orderedVars, e8) : e8);
     const e10 = xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars, doP1, doYoungWb, e9);
     const e11 = ((!((featMask & 8n) === 0n)) ? xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10) : e10);
     const e12 = xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11);
     const errs = reverse(e12);
-    return [(errs === null), errs];
+    return [al_bool((errs === null)), errs];
   }
 }
 
@@ -8742,7 +8745,7 @@ function xaAirVerifyModOpts(mod, allowPrivP) {
   const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), e1);
   const e2 = xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b);
   const errs = reverse(e2);
-  return [(errs === null), errs];
+  return [al_bool((errs === null)), errs];
 }
 
 /** Public entry point verifying an unprivileged air-mod record. */

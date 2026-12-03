@@ -10065,7 +10065,7 @@ pub fn xa_symcase_try_slots(klist: Val, mask: Val, mult: Val, sh: Val, smap: Val
     } else {
         let it = head(klist);
         let key = head(it);
-        let slot = ((al_wrap((key * mult)) >> sh) & mask);
+        let slot = ((al_wrap((key * mult)) >> (sh & 63)) & mask);
         let sstr = slot.to_string();
         if al_truthy(xa_sb_has_p(sstr, smap)) {
             None
@@ -13362,7 +13362,7 @@ pub fn xa_f64abi_rt_is_f64_p(expr: Val, ctx: Val, mod_: Val) -> Val {
             if al_truthy(xa_sb_has_p(hn, xa_cmod_xcmfuns(mod_))) {
                 al_or(xa_o2_fn_f64abi_p(hn, mod_), || pairp(xa_f64_struct_acc_idx(hn, args, ctx, mod_)))
             } else {
-                (if ((argc == 1) && ((hn == "f64") || (hn == "f64sqrt"))) { true } else { (if ((argc == 2) && ((hn == "f64+") || ((hn == "f64-") || ((hn == "f64*") || (hn == "f64/"))))) { true } else { (if ((argc == 2) && ((hn == "__xa_raw_f64_ref") || (hn == "f64-vec-ref"))) { true } else { (if ((argc == 2) && ((hn == "at") && (xa_expr_type(head(args), ctx, mod_) == "f64-vec"))) { true } else { (if (argc >= 2) { (if ((hn == "+") || ((hn == "-") || ((hn == "*") || (hn == "/")))) { xa_f64abi_all_f64_p(args, ctx, mod_) } else { None }) } else { None }) }) }) }) })
+                (if ((argc == 1) && ((hn == "f64") || (hn == "f64sqrt"))) { true } else { (if ((argc == 2) && ((hn == "f64+") || (hn == "f64-") || (hn == "f64*") || (hn == "f64/"))) { true } else { (if ((argc == 2) && ((hn == "__xa_raw_f64_ref") || (hn == "f64-vec-ref"))) { true } else { (if ((argc == 2) && (hn == "at") && (xa_expr_type(head(args), ctx, mod_) == "f64-vec")) { true } else { (if (argc >= 2) { (if ((hn == "+") || (hn == "-") || (hn == "*") || (hn == "/")) { xa_f64abi_all_f64_p(args, ctx, mod_) } else { None }) } else { None }) }) }) }) })
             }
         }
     }

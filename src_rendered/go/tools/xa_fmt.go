@@ -523,12 +523,13 @@ func xafBarNameLoop(raw any, i any, n any, acc any) any {
 }
 
 // Matching key of a symbol token. A plain atom is its lower-cased text; |name| is the SAME symbol as the plain atom `name`
-// (so it keys like it), except that names the reader would not read back as a symbol (nil, t, numbers, `.`, the empty
-// name) get a "|" prefix so no plain atom can ever alias them.
+// (so it keys like it, including |t| / |T| -> "t"), except that names the reader would not read back as a symbol (nil,
+// numbers, `.`, the empty name) or names already starting with "|" get a "|" prefix so the map is bijective and no plain
+// atom or distinct bar symbol can ever alias another.
 func xafBarLow(raw any) any {
 	name := xafBarNameLoop(raw, 1, alLen(raw), nil)
 	low := stringDowncase(name)
-	if (alEqual(low, "nil") || alEqual(low, "t") || alEqual(name, ".") || (alLen(name) == 0) || alTruthy(xafAtomIsNumP(name))) {
+	if (alEqual(low, "nil") || alEqual(name, ".") || (alLen(name) == 0) || (alAt(low, 0) == 124) || alTruthy(xafAtomIsNumP(name))) {
 		return alCat("|", low)
 	} else {
 		return low
@@ -1172,26 +1173,18 @@ func xafMentionsAny(nd any, tmap any) any {
 	}
 }
 
-// t if nd contains (outside quotes) a call whose head is a user/opaque macro.
+// t if nd contains (at quasiquote depth 0, outside quotes) a call whose head is a user/opaque macro.
 // Such calls may expand to arbitrary symbols, so textual capture checks are unsound.
 func xafHasUserMacCallLoop(stk any, bound any) any {
 	if (stk == nil) {
 		return nil
 	} else {
-		nd := alHead(stk)
+		ent := alHead(stk)
+		nd := alHead(ent)
+		qq := alTail(ent)
 		rem := alTail(stk)
 		k := alAt(nd, 0)
-		if alEq(k, alSym("quote")) {
-			if alEqual(alAt(nd, 1), "'") {
-				return xafHasUserMacCallLoop(rem, bound)
-			} else {
-				return xafHasUserMacCallLoop(alCons(xafItemNode(alAt(nd, 2)), rem), bound)
-			}
-		} else if alEq(k, alSym("vec")) {
-			return xafHasUserMacCallLoop(xafPushItemNodes(alAt(nd, 1), rem), bound)
-		} else if alEq(k, alSym("dot")) {
-			return xafHasUserMacCallLoop(alCons(xafItemNode(alAt(nd, 2)), xafPushItemNodes(alAt(nd, 1), rem)), bound)
-		} else if alEq(k, alSym("list")) {
+		if (alEq(k, alSym("list")) && (qq == 0)) {
 			items := alAt(nd, 1)
 			hn := func() any { if pairp(items) { return xafSymLow(xafItemNode(alHead(items))) }; return nil }()
 			if alEqual(hn, "quote") {
@@ -1199,8 +1192,10 @@ func xafHasUserMacCallLoop(stk any, bound any) any {
 			} else if alTruthy(xafIsUserMacP(hn, bound)) {
 				return true
 			} else {
-				return xafHasUserMacCallLoop(xafPushItemNodes(items, rem), bound)
+				return xafHasUserMacCallLoop(xafMentionsPushChildren(nd, qq, rem), bound)
 			}
+		} else if (alEq(k, alSym("quote")) || alEq(k, alSym("vec")) || alEq(k, alSym("dot")) || alEq(k, alSym("list"))) {
+			return xafHasUserMacCallLoop(xafMentionsPushChildren(nd, qq, rem), bound)
 		} else {
 			return xafHasUserMacCallLoop(rem, bound)
 		}
@@ -1209,7 +1204,7 @@ func xafHasUserMacCallLoop(stk any, bound any) any {
 
 // Check whether an expression contains an unquoted user/opaque macro call whose expansion could capture variables.
 func xafHasUserMacCallP(nd any, bound any) any {
-	return xafHasUserMacCallLoop([]any{nd}, bound)
+	return xafHasUserMacCallLoop([]any{alCons(nd, 0)}, bound)
 }
 
 // t if nd contains (anywhere, including inside quotes) a compiler-internal __xa*/__xam* symbol.
@@ -1380,27 +1375,27 @@ func xafAllBndsValidP(bitems any) any {
 }
 
 // Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
-func xafParLetSeqSafeLoop(bitems any, seen any) any {
+func xafParLetSeqSafeLoop(bitems any, seen any, bound any) any {
 	if (bitems == nil) {
 		return true
 	} else {
 		bnd := xafItemNode(alHead(bitems))
 		nm := xafBndLhsSym(bnd)
 		rhs := xafItemNode(xafBndRhsItem(bnd))
-		if alTruthy(xafMentionsAny(rhs, seen)) {
+		if (alTruthy(xafMentionsAny(rhs, seen)) || ((alLen(seen) > 0) && alTruthy(xafHasUserMacCallP(rhs, bound)))) {
 			return nil
 		} else {
-			return xafParLetSeqSafeLoop(alTail(bitems), func() any { if (nm == nil) { return seen }; return alPut(seen, nm, true) }())
+			return xafParLetSeqSafeLoop(alTail(bitems), func() any { if (nm == nil) { return seen }; return alPut(seen, nm, true) }(), bound)
 		}
 	}
 }
 
 // Decide whether a parallel `let` can be safely converted to sequential `let*` without changing scoping.
-func xafParLetSeqSafeP(bitems any) any {
+func xafParLetSeqSafeP(bitems any, bound any) any {
 	if ((bitems == nil) || (alTail(bitems) == nil)) {
 		return true
 	} else {
-		return xafParLetSeqSafeLoop(bitems, map[any]any{})
+		return xafParLetSeqSafeLoop(bitems, map[any]any{}, bound)
 	}
 }
 
@@ -1825,7 +1820,7 @@ func xafTryThreadLetstar(hdIt any, bndsIt any, bodyIt any, trail any, bound any)
 
 // Transform A: Flatten nested (let ...) / (let* ...) into a single (let* ...)
 // Preserves every comment in exact source order!
-func xafFlattenLetLoop(curNd any, accBnds any, accTrail any, anyMerged any) (any, any) {
+func xafFlattenLetLoop(curNd any, accBnds any, accTrail any, anyMerged any, bound any) (any, any) {
 	items := alAt(curNd, 1)
 	hdIt := alHead(items)
 	hn := xafSymLow(xafItemNode(hdIt))
@@ -1838,7 +1833,7 @@ func xafFlattenLetLoop(curNd any, accBnds any, accTrail any, anyMerged any) (any
 	} else {
 		bitems := alAt(bndsNd, 1)
 		isLet := alEqual(hn, "let")
-		seqOk := func() any { if alTruthy(isLet) { return xafParLetSeqSafeP(bitems) }; return true }()
+		seqOk := func() any { if alTruthy(isLet) { return xafParLetSeqSafeP(bitems, bound) }; return true }()
 		if ((anyMerged == nil) && (!alTruthy(seqOk))) {
 			return nil, curNd
 		} else {
@@ -1854,14 +1849,14 @@ func xafFlattenLetLoop(curNd any, accBnds any, accTrail any, anyMerged any) (any
 				b0Hn := xafListHeadLow(b0Nd)
 				if ((alEqual(b0Hn, "let") || alEqual(b0Hn, "let*")) && (xafListLen(alAt(b0Nd, 1)) >= 3) && alTruthy(func() any {
 	ib := xafItemNode(alHead(alTail(alAt(b0Nd, 1))))
-	return alAnd(alEq(alAt(ib, 0), alSym("list")), func() any { return alAnd(xafAllBndsValidP(alAt(ib, 1)), func() any { return alOr(alEqual(b0Hn, "let*"), func() any { return xafParLetSeqSafeP(alAt(ib, 1)) }) }) })
+	return alAnd(alEq(alAt(ib, 0), alSym("list")), func() any { return alAnd(xafAllBndsValidP(alAt(ib, 1)), func() any { return alOr(alEqual(b0Hn, "let*"), func() any { return xafParLetSeqSafeP(alAt(ib, 1), bound) }) }) })
 }())) {
 					b0Lead := xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), nil))
 					b0Eol := func() any { if (alLen(xafItemEol(b0It)) > 0) { return []any{alCons(alSym("cmt"), xafItemEol(b0It))} }; return nil }()
 					iitems := alAt(b0Nd, 1)
 					ihdIt := xafPrependTrivToItem(b0Lead, alHead(iitems))
 					nextNd := xafMkListNode(alCons(ihdIt, alTail(iitems)), alAt(b0Nd, 2))
-					return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true)
+					return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true, bound)
 				} else if alTruthy(anyMerged) {
 					body2 := func() any { if (afterBnds == nil) { return body }; return alCons(xafPrependTrivToItem(afterBnds, alHead(body)), alTail(body)) }()
 					return true, xafMkListNode(alCons(xafMkSymItem("let*"), alCons(xafMkItem(nil, xafMkListNode(nacc, nil), ""), body2)), ntrail)
@@ -2024,6 +2019,10 @@ func xafValidMacroBinderP(low any) any {
 		if (n == 0) {
 			return nil
 		} else if alEqual(low, "nil") {
+			return nil
+		} else if alEqual(low, "|nil") {
+			return nil
+		} else if alEqual(low, "|") {
 			return nil
 		} else if alEqual(low, "t") {
 			return nil
@@ -4080,7 +4079,7 @@ func xafXformLetForm(nd any, hn any, bound any, flags any) (any, any) {
 		if alTruthy(lt1Chg) {
 			return true, lt1Nd
 		} else {
-			flatChg, fnd := func() any { if (alTruthy(alAt(flags, 0)) && (!(alHas(bound, "let*"))) && (alEqual(hn, "let") || alEqual(hn, "let*"))) { return xafFlattenLetLoop(nd, nil, nil, nil) }; return alValues(nil, nd) }()
+			flatChg, fnd := func() any { if (alTruthy(alAt(flags, 0)) && (!(alHas(bound, "let*"))) && (alEqual(hn, "let") || alEqual(hn, "let*"))) { return xafFlattenLetLoop(nd, nil, nil, nil, bound) }; return alValues(nil, nd) }()
 			fitems := alAt(fnd, 1)
 			fhn := xafSymLow(xafItemNode(alHead(fitems)))
 			fbndsIt := alHead(alTail(fitems))
@@ -4091,7 +4090,7 @@ func xafXformLetForm(nd any, hn any, bound any, flags any) (any, any) {
 			bdchg, bd2 := xafXformItems(fbody, nb, flags, nil, nil)
 			any1 := alOr(flatChg, func() any { return alOr(bchg, func() any { return bdchg }) })
 			cur := func() any { if alTruthy(any1) { return xafMkListNode(alCons(alHead(fitems), alCons(xafItemWithNode(fbndsIt, func() any { if alTruthy(bchg) { return xafMkListNode(b2, alAt(fbndsNd, 2)) }; return fbndsNd }()), bd2)), alAt(fnd, 2)) }; return nd }()
-			flat2, fnd2 := func() any { if (alTruthy(alAt(flags, 0)) && (!(alHas(bound, "let*"))) && (alEqual(fhn, "let") || alEqual(fhn, "let*"))) { return xafFlattenLetLoop(cur, nil, nil, nil) }; return alValues(nil, cur) }()
+			flat2, fnd2 := func() any { if (alTruthy(alAt(flags, 0)) && (!(alHas(bound, "let*"))) && (alEqual(fhn, "let") || alEqual(fhn, "let*"))) { return xafFlattenLetLoop(cur, nil, nil, nil, bound) }; return alValues(nil, cur) }()
 			any2 := alOr(any1, func() any { return flat2 })
 			c2items := alAt(fnd2, 1)
 			c2hn := xafSymLow(xafItemNode(alHead(c2items)))
@@ -7318,6 +7317,9 @@ func xafRunAuditRegressionTests() any {
 		print("[FAIL] audit-r4-h1-upper-bar-internal-sym-discover-blocked")
 		return nil
 	}
+}(), func() any {
+	allDef := []any{true, true, true, true, nil, nil}
+	return xafAllPass(xafStUnchanged("audit-r4-4-cond-bar-t-let-blocked", "(def f (a b)\n  (let ((|t| nil))\n    (if a 1 (if b 2 3))))\n", allDef), xafStUnchanged("audit-r4-4-cond-bar-T-param-blocked", "(def f (|T| a b)\n  (if a 1 (if b 2 3)))\n", allDef), xafStUnchanged("audit-r4-4-cond-bar-t-test-blocked", "(def f (a b)\n  (if |t| 1 (if b 2 3)))\n", allDef), xafStUnchanged("audit-r4-4-fold-iflet-bar-t-blocked", "(import macros)\n(def f (x)\n  (let ((|t| x))\n    (if |t| (+ |t| 1) 99)))\n", allFold), xafStUnchanged("audit-r4-4-fold-iflet-bar-nil-empty-blocked", "(import macros)\n(def f (x)\n  (list\n    (let ((|nil| x)) (if |nil| (+ |nil| 1) 99))\n    (let ((|| x)) (if || (+ || 1) 99))))\n", allFold), xafStCase("audit-rev-h4-bar-pipe-bijective-let", "(def f (x)\n  (let ((|\\|12| x) (|12| 99))\n    (let ((z (+ |\\|12| |12|)))\n      z)))\n", "(def f (x)\n  (let* ((|\\|12| x)\n         (|12| 99)\n         (z (+ |\\|12| |12|)))\n    z))\n", allDef), xafStCase("audit-rev-h4-fold-bar-pipe-nil-valid-binder", "(import macros)\n(def f (x)\n  (let ((|\\|nil| x))\n    (if |\\|nil| (+ |\\|nil| 1) 99)))\n", "(import macros)\n(def f (x)\n  (if-let (|\\|nil| x)\n    (+ |\\|nil| 1)\n    99))\n", allFold), xafStUnchanged("audit-sol-4-par-let-inner-macro-not-letstar", "(defmacro get-x () `x)\n(def main ()\n  (let ((x 10))\n    (let ((x 20) (y (get-x)))\n      (list x y))))\n", allDef), xafStUnchanged("audit-sol-4-par-let-outer-macro-not-letstar", "(defmacro get-x () `x)\n(def main (x)\n  (let ((x 20) (y (get-x)))\n    (let ((z 30))\n      (list x y z))))\n", allDef))
 }())
 }
 
@@ -7351,12 +7353,12 @@ func xafRunSelfTest() any {
 	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "number-grammar-matches-reader"))
 	return ok
 }(), func() any {
-	ok := (alEqual(xafBarLow("|X|"), "x") && alEqual(xafBarLow("|nil|"), "|nil") && alEqual(xafBarLow("|T|"), "|t") && alEqual(xafBarLow("|12|"), "|12") && alEqual(xafBarLow("||"), "|") && alEqual(xafBarLow("|.|"), "|.") && alEqual(xafBarLow("|a\\|b|"), "a|b") && alEqual(xafBarLow("|a\\nb|"), "a\nb"))
+	ok := (alEqual(xafBarLow("|X|"), "x") && alEqual(xafBarLow("|nil|"), "|nil") && alEqual(xafBarLow("|T|"), "t") && alEqual(xafBarLow("|12|"), "|12") && alEqual(xafBarLow("||"), "|") && alEqual(xafBarLow("|.|"), "|.") && alEqual(xafBarLow("|\\|12|"), "||12") && alEqual(xafBarLow("|\\|nil|"), "||nil") && alEqual(xafBarLow("|\\|.|"), "||.") && alEqual(xafBarLow("|\\||"), "||") && alEqual(xafBarLow("|a\\|b|"), "a|b") && alEqual(xafBarLow("|a\\nb|"), "a\nb"))
 	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "bar-symbol-keys"))
 	return ok
 }(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), alAnd(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return alAnd(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) }) }), alAnd(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all), func() any { return xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) }), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests())
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 111/111 cases passed")
+		print("[PASS] alien-fmt self-test: 120/120 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

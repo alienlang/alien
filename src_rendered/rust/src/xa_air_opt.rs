@@ -1769,9 +1769,9 @@ pub fn xa_air_opt_h_eval_fx_bin(opstr: Val, a: Val, b: Val) -> Val {
     } else if (opstr == "h.fx.xor") {
         cons(true, (a ^ b))
     } else if (opstr == "h.fx.shl") {
-        cons(true, al_wrap((a << b)))
+        cons(true, al_wrap((a << (b & 63))))
     } else if (opstr == "h.fx.shr") {
-        cons(true, (a >> b))
+        cons(true, (a >> (b & 63)))
     } else if ((opstr == "h.fx.div") && (!(b == 0))) {
         cons(true, al_wrap(al_div(a, b)))
     } else if ((opstr == "h.fx.mod") && (!(b == 0))) {
@@ -3024,10 +3024,10 @@ pub fn xa_air_opt_l_eval_bin(opstr: Val, a: Val, b: Val) -> Val {
     } else if (opstr == "l.xor") {
         cons(true, (a ^ b))
     } else if (opstr == "l.sar") {
-        cons(true, (a >> b))
+        cons(true, (a >> (b & 63)))
     } else if (opstr == "l.shr") {
         if (a >= 0) {
-            cons(true, (a >> b))
+            cons(true, (a >> (b & 63)))
         } else {
             None
         }

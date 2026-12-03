@@ -23,12 +23,14 @@
 
   ;; Queries file metadata via sys-lstat and checks S_IFLNK bitmask to identify symlinks.
   (def symlink-p ((p str)) !fs-ro
-    (let ((st (sys-lstat p)))
-      (if (null st)
-        nil
-        ;; S_IFLNK is octal 0120000 = 40960 in decimal; mode is (nth 2 st)
-        (let ((mode (nth 2 st)))
-          (fx= (fxand mode 61440) 40960)))))
+    (if (or (fx= (len p) 0) (path/has-nul-p p))
+      nil
+      (let ((st (sys-lstat p)))
+        (if (null st)
+          nil
+          ;; S_IFLNK is octal 0120000 = 40960 in decimal; mode is (nth 2 st)
+          (let ((mode (nth 2 st)))
+            (fx= (fxand mode 61440) 40960))))))
 
   ;; Resolves path segments step-by-step through symlinks from root '/', bounded to 40 hops.
   (def- realpath-loop ((cur str) (segs list) (hops i64)) !fs-ro
@@ -42,8 +44,12 @@
             ((or (equal seg "") (equal seg "."))
              (realpath-loop cur rem hops))
             ((equal seg "..")
-             (let* ((cur-segs (path/split-segments cur))
-                    (parent (if (null (cdr cur-segs)) "/" (cat "/" (string-join (reverse (cdr (reverse cur-segs))) "/")))))
+             (let ((parent (if (or (equal cur "/") (equal cur ""))
+                             "/"
+                             (let ((cur-segs (path/split-segments cur)))
+                               (if (or (null cur-segs) (null (cdr cur-segs)))
+                                 "/"
+                                 (cat "/" (string-join (reverse (cdr (reverse cur-segs))) "/")))))))
                (realpath-loop parent rem hops)))
             (t
              (let ((next-p (if (equal cur "/") (cat "/" seg) (cat cur "/" seg))))
@@ -51,56 +57,75 @@
                  (let ((target (sys-readlink next-p)))
                    (if (null target)
                      (cons nil (cat "cannot readlink: " next-p))
-                     (let ((is-target-abs (and (fx> (len target) 0) (fx= (char-code-at target 0) 47)))
-                           (target-segs (path/split-segments target)))
-                       (if is-target-abs
-                         (realpath-loop "/" (append target-segs rem) (fx+ hops 1))
-                         (realpath-loop cur (append target-segs rem) (fx+ hops 1))))))
+                     (if (path/has-nul-p target)
+                       (cons nil "symlink target contains NUL byte")
+                       (let ((is-target-abs (and (fx> (len target) 0) (fx= (char-code-at target 0) 47)))
+                             (target-segs (path/split-segments target)))
+                         (if is-target-abs
+                           (realpath-loop "/" (append target-segs rem) (fx+ hops 1))
+                           (realpath-loop cur (append target-segs rem) (fx+ hops 1)))))))
                  (realpath-loop next-p rem hops)))))))))
 
   ;; Canonicalizes an absolute or relative path, resolving all intermediate symlinks to root.
   (def realpath-m ((p str)) !fs-ro
-    (if (fx= (len p) 0)
-      (cons nil "empty path")
-      (let* ((abs-p (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47))
-                      p
-                      (cat (sys-getcwd) "/" p)))
-             (segs (path/split-segments abs-p)))
-        (realpath-loop "/" segs 0))))
+    (cond
+      ((fx= (len p) 0)
+       (cons nil "empty path"))
+      ((path/has-nul-p p)
+       (cons nil "path contains NUL byte"))
+      (t
+       (let* ((abs-p (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47))
+                       p
+                       (cat (sys-getcwd) "/" p)))
+              (segs (path/split-segments abs-p)))
+         (realpath-loop "/" segs 0)))))
 
   ;; Validates path confinement against workspace root, resolving symlinks to prevent escapes.
   (def resolve-canonical ((workspace str) (raw-path str)) !fs-ro
-    (let ((lex (path/resolve-lexical workspace raw-path)))
-      (if (null (car lex))
-        lex
-        (let ((ws-c (realpath-m workspace)))
-          (if (null (car ws-c))
-            ws-c
-            (let ((tgt-c (realpath-m (cdr lex))))
-              (if (null (car tgt-c))
-                tgt-c
-                (let* ((cws (path/strip-trailing-slash (cdr ws-c)))
-                       (ctgt (path/strip-trailing-slash (cdr tgt-c)))
-                       (prefix (if (equal cws "/") "/" (cat cws "/"))))
-                  (if (or (equal ctgt cws) (starts-with ctgt prefix))
-                    (cons t ctgt)
-                    (cons nil (cat "symlink escapes workspace: " raw-path)))))))))))
+    (cond
+      ((fx= (len workspace) 0)
+       (cons nil "workspace path must not be empty"))
+      ((path/has-nul-p workspace)
+       (cons nil "workspace path contains NUL byte"))
+      ((fx= (len raw-path) 0)
+       (cons nil "path must not be empty"))
+      ((path/has-nul-p raw-path)
+       (cons nil "path contains NUL byte"))
+      (t
+       (let ((ws-c (realpath-m workspace)))
+         (if (null (car ws-c))
+           ws-c
+           (let* ((cws (path/strip-trailing-slash (cdr ws-c)))
+                  (candidate (if (and (fx> (len raw-path) 0) (fx= (char-code-at raw-path 0) 47))
+                               raw-path
+                               (if (equal cws "/")
+                                 (cat "/" raw-path)
+                                 (cat cws "/" raw-path))))
+                  (tgt-c (realpath-m candidate)))
+             (if (null (car tgt-c))
+               tgt-c
+               (let* ((ctgt (path/strip-trailing-slash (cdr tgt-c)))
+                      (prefix (if (equal cws "/") "/" (cat cws "/"))))
+                 (if (or (equal ctgt cws) (starts-with ctgt prefix))
+                   (cons t ctgt)
+                   (cons nil (cat "path escapes workspace: " raw-path)))))))))))
 
   ;; Reads directory entries via sys-readdir and initiates traversal loop over non-hidden entries.
-  (def- walk-dir-loop ((cur-dir str) (workspace str) (acc list) (visited list)) !fs-ro
+  (def- walk-dir-loop ((cur-dir str) (workspace str) (acc list) (visited map)) !fs-ro
     (let ((c (realpath-m cur-dir)))
-      (if (or (null (car c)) (member (cdr c) visited))
-        acc
-        (let ((nvisited (cons (cdr c) visited))
-              (entries (sys-readdir cur-dir)))
+      (if (or (null (car c)) (has visited (cdr c)))
+        (values acc visited)
+        (let* ((canon-dir (cdr c))
+               (nvisited (put visited canon-dir t))
+               (entries (sys-readdir canon-dir)))
           (if (null entries)
-            acc
-            (walk-entries-loop entries cur-dir workspace acc nvisited))))))
+            (values acc nvisited)
+            (walk-entries-loop entries canon-dir workspace acc nvisited))))))
 
   ;; Iterates directory entry list, recursing into confined subdirectories and accumulating files.
-  (def- walk-entries-loop ((entries list) (cur-dir str) (workspace str) (acc list) (visited list)) !fs-ro
+  (def- walk-entries-loop ((entries list) (cur-dir str) (workspace str) (acc list) (visited map)) !fs-ro
     (if (null entries)
-      acc
+      (values acc visited)
       (let* ((ent (car entries))
              (full (if (equal cur-dir "/") (cat "/" ent) (cat cur-dir "/" ent))))
         (cond
@@ -111,18 +136,22 @@
            (let ((res (resolve-canonical workspace full)))
              (if (null (car res))
                (walk-entries-loop (cdr entries) cur-dir workspace acc visited)
-               (let ((st (sys-stat (cdr res))))
+               (let* ((canon-tgt (cdr res))
+                      (st (sys-stat canon-tgt)))
                  (cond
                    ((null st)
                     ;; Dangling symlink: ignore
                     (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
                    ((not (null (nth 3 st)))
                     ;; Directory symlink inside workspace: recurse with loop detection
-                    (let ((sub-acc (walk-dir-loop full workspace acc visited)))
-                      (walk-entries-loop (cdr entries) cur-dir workspace sub-acc visited)))
+                    (bind (sub-acc sub-visited) (walk-dir-loop canon-tgt workspace acc visited)
+                      (walk-entries-loop (cdr entries) cur-dir workspace sub-acc sub-visited)))
+                   ((fx= (fxand (nth 2 st) 61440) 32768)
+                    ;; Regular file symlink inside workspace (S_IFREG)
+                    (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited))
                    (t
-                    ;; Regular file symlink inside workspace
-                    (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited)))))))
+                    ;; Non-regular file (FIFO, socket, device node): skip
+                    (walk-entries-loop (cdr entries) cur-dir workspace acc visited)))))))
           (t
            (let ((st (sys-stat full)))
              (cond
@@ -131,11 +160,14 @@
                 (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
                ((not (null (nth 3 st)))
                 ;; Directory: recurse with loop detection
-                (let ((sub-acc (walk-dir-loop full workspace acc visited)))
-                  (walk-entries-loop (cdr entries) cur-dir workspace sub-acc visited)))
+                (bind (sub-acc sub-visited) (walk-dir-loop full workspace acc visited)
+                  (walk-entries-loop (cdr entries) cur-dir workspace sub-acc sub-visited)))
+               ((fx= (fxand (nth 2 st) 61440) 32768)
+                ;; Regular file (S_IFREG)
+                (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited))
                (t
-                ;; Regular file
-                (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited)))))))))
+                ;; Non-regular file (FIFO, socket, device node): skip
+                (walk-entries-loop (cdr entries) cur-dir workspace acc visited)))))))))
 
   ;; Traverses directory hierarchy collecting regular files while ignoring escaping symlinks.
   (def walk-files-safe ((dir str) (workspace str)) !fs-ro
@@ -145,4 +177,5 @@
         canon-dir
         (if (null (car canon-ws))
           canon-ws
-          (cons t (walk-dir-loop (cdr canon-dir) (cdr canon-ws) nil nil)))))))
+          (bind (files visited) (walk-dir-loop (cdr canon-dir) (cdr canon-ws) nil (map))
+            (cons t files)))))))

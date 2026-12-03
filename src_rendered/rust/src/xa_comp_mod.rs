@@ -3553,7 +3553,7 @@ pub fn xa_xao_pu_mask(pu: Val, idx: Val, acc: Val) -> Val {
     if pu.is_none() {
         acc
     } else {
-        let nacc = (if ((idx < 60) && (!head(pu).is_none())) { (acc | al_wrap((1 << idx))) } else { acc });
+        let nacc = (if ((idx < 60) && (!head(pu).is_none())) { (acc | al_wrap((1 << (idx & 63)))) } else { acc });
         xa_xao_pu_mask(tail(pu), (idx + 1), nacc)
     }
 }

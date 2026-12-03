@@ -6,12 +6,13 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 
 # Classifies an ASCII byte as S-expression whitespace (2), delimiter (1), or atom byte (0).
 def xa_air_rt_w1s_delim_code(b):
-    if ((b == 32) or (b == 9) or (b == 10) or (b == 13)):
+    if (al_num_eq(b, 32) or al_num_eq(b, 9) or al_num_eq(b, 10) or al_num_eq(b, 13)):
         return 2
-    elif ((b == 40) or (b == 41) or (b == 59) or (b == 34) or (b == 39) or (b == 44) or (b == 96)):
+    elif (al_num_eq(b, 40) or al_num_eq(b, 41) or al_num_eq(b, 59) or al_num_eq(b, 34) or al_num_eq(b, 39) or al_num_eq(b, 44) or al_num_eq(b, 96)):
         return 1
     else:
         return 0

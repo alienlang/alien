@@ -1,5 +1,19 @@
 # [Alien pure view (python) | 6 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -13,7 +27,7 @@ def xa_std_find_special(raw, idx, lim):
         return idx
     else:
         cc = char_code(string_ref(raw, idx))
-        if ((cc == 96) or (cc == 36)):
+        if (al_equal(cc, 96) or al_equal(cc, 36)):
             return idx
         else:
             return xa_std_find_special(raw, (idx + 1), lim)
@@ -28,7 +42,7 @@ def xa_std_expand_loop(raw, idx, lim, lp, rp, acc):
             return xa_std_expand_loop(raw, pos, lim, lp, rp, cons(al_sub(raw, idx, pos), acc))
         else:
             cc = char_code(string_ref(raw, pos))
-            if (cc == 96):
+            if al_equal(cc, 96):
                 return xa_std_expand_loop(raw, (pos + 1), lim, lp, rp, cons(lp, acc))
             else:
                 return xa_std_expand_loop(raw, (pos + 1), lim, lp, rp, cons(rp, acc))

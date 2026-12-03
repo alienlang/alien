@@ -5,16 +5,19 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -143,7 +146,7 @@ function xaeSingle(v) {
 
 /** Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range. */
 function xaeFix61p(n) {
-  return ((n >= -1152921504606846976n) && (n <= 1152921504606846975n));
+  return (al_bool((n >= -1152921504606846976n)) && al_bool((n <= 1152921504606846975n)));
 }
 
 /** Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range. */
@@ -216,7 +219,7 @@ function xaeMakeFuture(val) {
 function xaeFuturep(v) {
   return (al_truthy(functionp(v)) ? (() => {
   const desc = v();
-  return (vecp(desc) && ((al_len(desc) >= 2n) && al_eq(al_at(desc, 0n), xaeFutureSentinel)));
+  return (vecp(desc) && (al_bool((al_len(desc) >= 2n)) && al_eq(al_at(desc, 0n), xaeFutureSentinel)));
 })() : null);
 }
 
@@ -700,7 +703,7 @@ function xaeEscapeStr(s) {
 
 /** Recognizes 2-element (quote x) lists so the formatter prints them using shorthand 'x syntax. */
 function xaeIsQuoteForm(v) {
-  return (pairp(v) && (al_eq(head(v), sym("quote")) && (pairp(tail(v)) && (tail(tail(v)) === null))));
+  return (pairp(v) && (al_eq(head(v), sym("quote")) && (pairp(tail(v)) && al_bool((tail(tail(v)) === null)))));
 }
 
 /** Splits a pair chain into reversed proper elements and its final tail (nil or dotted cdr). */
@@ -929,12 +932,12 @@ function xaeFormatProgram(forms) {
 
 /** Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR). */
 function xaeIsWs(cc) {
-  return ((cc === 32n) || ((cc === 9n) || ((cc === 10n) || (cc === 13n))));
+  return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Tests whether an ASCII byte code terminates an unquoted atom token. */
 function xaeIsDelim(cc) {
-  return al_or(xaeIsWs(cc), () => ((cc === 40n) || ((cc === 41n) || ((cc === 59n) || ((cc === 34n) || ((cc === 39n) || ((cc === 44n) || (cc === 96n))))))));
+  return al_or(xaeIsWs(cc), () => (al_bool((cc === 40n)) || (al_bool((cc === 41n)) || (al_bool((cc === 59n)) || (al_bool((cc === 34n)) || (al_bool((cc === 39n)) || (al_bool((cc === 44n)) || al_bool((cc === 96n)))))))));
 }
 
 /** Advances the scanner index past a semicolon line comment up to the terminating newline or EOF. */
@@ -1122,13 +1125,13 @@ function xaeFlLitP(s) {
   if (al_equal(e1, i1)) {
     return null;
   } else {
-    const dot = ((e1 < n) && al_equal(al_at(s, e1), 46n));
+    const dot = (al_bool((e1 < n)) && al_equal(al_at(s, e1), 46n));
     const e2 = (al_truthy(dot) ? xaeFlDigits(s, (e1 + 1n), n) : e1);
     if ((al_truthy(dot) && al_equal(e2, (e1 + 1n)))) {
       return null;
     } else {
       const e3 = xaeFlExpEnd(s, e2, n);
-      return (al_equal(e3, n) ? (al_truthy(dot) ? dot : (e3 > e2)) : null);
+      return (al_equal(e3, n) ? (al_truthy(dot) ? dot : al_bool((e3 > e2))) : null);
     }
   }
 }
@@ -1179,7 +1182,7 @@ function xaeDotMarker() {
 
 /** Detects the NaN dotted-pair sentinel produced exclusively by an unescaped bare "." token. */
 function xaeDotP(x) {
-  return (f64p(x) && (!(x === x)));
+  return (f64p(x) && al_bool((!(x === x))));
 }
 
 /** Converts a non-structural dotted-pair sentinel back into the ordinary symbol '. */
@@ -1944,9 +1947,9 @@ function xaeEvalCaseClauses(key, cls, lenv, genv) {
 /** Recognizes unshadowed t, else, or otherwise cond tests so shadowed variables still evaluate normally. */
 function xaeCondDefaultP(tst, lenv, genv) {
   if (al_eq(tst, true)) {
-    return (xaeLenvFind(true, lenv) === null);
+    return al_bool((xaeLenvFind(true, lenv) === null));
   } else if ((al_eq(tst, sym("else")) || al_eq(tst, sym("otherwise")))) {
-    return ((xaeLenvFind(tst, lenv) === null) && (!xaeGenvBindings(genv).has(tst)));
+    return (al_bool((xaeLenvFind(tst, lenv) === null)) && al_bool((!xaeGenvBindings(genv).has(tst))));
   } else {
     return null;
   }
@@ -2209,7 +2212,7 @@ function xaeApplyTail(fn, argVals, genv) {
       const sameEnv = al_eq(xaeGenvId(cgenv), xaeGenvId(genv));
       const useGenv = (al_truthy(sameEnv) ? genv : xaeGenvWithDepth(cgenv, xaeGenvDepth(genv)));
       const chkCtr = xaeGenvCtr(useGenv);
-      const hasRt = (al_equal(rt, "any") || (al_equal(rt, "bool") || (!al_truthy(xaePtTrivialP(rt)))));
+      const hasRt = (al_equal(rt, "any") || (al_equal(rt, "bool") || al_bool((!al_truthy(xaePtTrivialP(rt))))));
       const callLenv = xaeBindParams(params, argVals, clenv, cname);
       if ((!(ptypes === null))) {
         xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname);
@@ -2305,7 +2308,7 @@ function xaeIsAdtVariantSymP(s, smap) {
     return null;
   } else {
     const st = xaeStructLookup(s, smap);
-    return ((!(st === null)) && numberp(head(st)));
+    return (al_bool((!(st === null))) && numberp(head(st)));
   }
 }
 
@@ -2628,7 +2631,7 @@ function xaeTypeFbipBaseP(s) {
 function xaeSymBangP(x) {
   return (symbolp(x) ? (() => {
   const s = String(x);
-  return ((al_len(s) > 0n) && (al_at(s, 0n) === 33n));
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
 })() : null);
 }
 
@@ -2759,7 +2762,7 @@ function xaeTypeExprP(expr, smap) {
     const s = xaeUnbangTypeStr(expr);
     return al_or(xaeKnownTypeSymP(expr), () => al_or(xaeSymBangP(expr), () => (() => {
   const ar = xaeLookupTdeclArity(s, smap);
-  return ((!(ar === null)) && (ar === 0n));
+  return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
 })()));
   } else if ((pairp(expr) && (xaeProperListLenLoop(expr, 0n) >= 0n) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_eq(head(expr), true))))) {
     const hd = head(expr);
@@ -3052,7 +3055,7 @@ function xaeRetMarker(typ) {
 
 /** Checks whether an integer fits in signed 64-bit two's-complement raw i64 range. */
 function xaeFix64p(v) {
-  return (numberp(v) && ((v >= -9223372036854775808n) && (v <= 9223372036854775807n)));
+  return (numberp(v) && (al_bool((v >= -9223372036854775808n)) && al_bool((v <= 9223372036854775807n))));
 }
 
 /** Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, and fixnum/raw-i64 checks. */
@@ -3066,7 +3069,7 @@ function xaeTypeOkP(pt, v, smap) {
   } else if (pairp(pt)) {
     const st = smap.get(head(pt));
     if (((!(st === null)) && symbolp(head(st)))) {
-      return (vecp(v) && ((al_len(v) === al_wrap((tail(st) + 1n))) && al_eq(al_at(v, 0n), head(st))));
+      return (vecp(v) && (al_bool((al_len(v) === al_wrap((tail(st) + 1n)))) && al_eq(al_at(v, 0n), head(st))));
     } else {
       const dt = smap.get(tail(pt));
       if ((dt === null)) {
@@ -3074,7 +3077,7 @@ function xaeTypeOkP(pt, v, smap) {
       } else {
         return (vecp(v) ? ((al_len(v) >= 1n) ? (() => {
   const tg = al_at(v, 0n);
-  return (numberp(tg) ? (al_truthy(xaeFix61p(tg)) ? ((tg >= head(dt)) && (tg < al_wrap((head(dt) + tail(dt))))) : null) : null);
+  return (numberp(tg) ? (al_truthy(xaeFix61p(tg)) ? (al_bool((tg >= head(dt))) && al_bool((tg < al_wrap((head(dt) + tail(dt)))))) : null) : null);
 })() : null) : null);
       }
     }
@@ -3087,7 +3090,7 @@ function xaeTypeOkP(pt, v, smap) {
   } else if (al_equal(pt, "bool")) {
     return true;
   } else if (al_equal(pt, "list")) {
-    return ((v === null) || pairp(v));
+    return (al_bool((v === null)) || pairp(v));
   } else if (al_equal(pt, "pair")) {
     return pairp(v);
   } else if (al_equal(pt, "fn")) {
@@ -3101,15 +3104,15 @@ function xaeTypeOkP(pt, v, smap) {
   } else if (al_equal(pt, "pid")) {
     return pidp(v);
   } else if (al_equal(pt, "i64-vec")) {
-    return Array.isArray(v);
+    return al_bool(Array.isArray(v));
   } else if (al_equal(pt, "f32-vec")) {
-    return (v instanceof Float32Array);
+    return al_bool((v instanceof Float32Array));
   } else if (al_equal(pt, "i32-vec")) {
-    return (v instanceof Int32Array);
+    return al_bool((v instanceof Int32Array));
   } else if (al_equal(pt, "u8-vec")) {
-    return (v instanceof Uint8Array);
+    return al_bool((v instanceof Uint8Array));
   } else if (al_equal(pt, "f64-vec")) {
-    return (v instanceof Float64Array);
+    return al_bool((v instanceof Float64Array));
   } else if (al_equal(pt, "i64raw")) {
     return xaeFix64p(v);
   } else {
@@ -3165,7 +3168,7 @@ function xaeCheckRets(pend, v, smap, cname) {
 
 /** Identifies type descriptors (nil, any/0, bool) that impose no runtime representation check. */
 function xaePtTrivialP(pt) {
-  return ((pt === null) || (al_equal(pt, 0n) || al_equal(pt, "bool")));
+  return (al_bool((pt === null)) || (al_equal(pt, 0n) || al_equal(pt, "bool")));
 }
 
 /** Tests whether a return-type descriptor is already registered in the current tail frame's pending list. */
@@ -3236,7 +3239,7 @@ function xaeFieldTexprP(texpr, tpset, smap) {
     return true;
   } else if (symbolp(texpr)) {
     const low = stringDowncase(String(texpr));
-    return ((stringFind(low, "/", 0n) >= 0n) || (tpset.has(low) || ((!(smap.get(texpr) === null)) || ((!(smap.get(stringToSymbol(low)) === null)) || (!(smap.get(stringToSymbol(("__typ_decl:" + low))) === null))))));
+    return (al_bool((stringFind(low, "/", 0n) >= 0n)) || (al_bool(tpset.has(low)) || (al_bool((!(smap.get(texpr) === null))) || (al_bool((!(smap.get(stringToSymbol(low)) === null))) || al_bool((!(smap.get(stringToSymbol(("__typ_decl:" + low))) === null)))))));
   } else if ((pairp(texpr) && (xaeProperListLenLoop(texpr, 0n) >= 0n) && symbolp(head(texpr)))) {
     return true;
   } else {
@@ -4240,7 +4243,7 @@ xaeDefB(xaeBNumberp, "numberp", numberp, any);
 /** Builtin handler for functionp that excludes interpreted futures from matching as functions. */
 function xaeBFunctionp(args, genv) {
   const v = xaeArity1(args, "functionp");
-  return (al_truthy(functionp(v)) ? (!al_truthy(xaeFuturep(v))) : null);
+  return (al_truthy(functionp(v)) ? al_bool((!al_truthy(xaeFuturep(v)))) : null);
 }
 
 xaeDefB(xaeBEq, "eq", eq, any, any);
@@ -4477,9 +4480,9 @@ function xaeBMod(args, genv) {
 function xaeBLt(args, genv) {
   xaeArity2(args, "<");
   if ((f64p(head(args)) && f64p(head(tail(args))))) {
-    return (head(args) < head(tail(args)));
+    return al_bool((head(args) < head(tail(args))));
   } else {
-    return (xaeExpectInt(head(args), "<") < xaeExpectInt(head(tail(args)), "<"));
+    return al_bool((xaeExpectInt(head(args), "<") < xaeExpectInt(head(tail(args)), "<")));
   }
 }
 
@@ -4487,9 +4490,9 @@ function xaeBLt(args, genv) {
 function xaeBGt(args, genv) {
   xaeArity2(args, ">");
   if ((f64p(head(args)) && f64p(head(tail(args))))) {
-    return (head(args) > head(tail(args)));
+    return al_bool((head(args) > head(tail(args))));
   } else {
-    return (xaeExpectInt(head(args), ">") > xaeExpectInt(head(tail(args)), ">"));
+    return al_bool((xaeExpectInt(head(args), ">") > xaeExpectInt(head(tail(args)), ">")));
   }
 }
 
@@ -4501,9 +4504,9 @@ xaeDefB(xaeBGe, ">=", GtEq, int, int);
 function xaeBNumEq(args, genv) {
   xaeArity2(args, "=");
   if ((f64p(head(args)) && f64p(head(tail(args))))) {
-    return (head(args) === head(tail(args)));
+    return al_bool((head(args) === head(tail(args))));
   } else {
-    return (xaeExpectInt(head(args), "=") === xaeExpectInt(head(tail(args)), "="));
+    return al_bool((xaeExpectInt(head(args), "=") === xaeExpectInt(head(tail(args)), "=")));
   }
 }
 
@@ -4923,12 +4926,12 @@ function xaeBNodeConnect(args, genv) {
 
 /** Checks whether an ASCII byte code is a valid leading identifier character (A-Z, a-z, _). */
 function xaeModAlphaP(c) {
-  return (((c >= 65n) && (c <= 90n)) || (((c >= 97n) && (c <= 122n)) || (c === 95n)));
+  return ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || al_bool((c === 95n))));
 }
 
 /** Checks whether an ASCII byte code is valid inside a module/alias segment (alphanumeric, _, -). */
 function xaeModRestP(c) {
-  return al_or(xaeModAlphaP(c), () => (((c >= 48n) && (c <= 57n)) || (c === 45n)));
+  return al_or(xaeModAlphaP(c), () => ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 45n))));
 }
 
 /** Scans remaining bytes of a module alias segment to ensure all match xae-mod-rest-p. */
@@ -4950,7 +4953,7 @@ function xaeModValidSegP(s) {
 /** Validates dot-separated module path segments (at most 8 segments, each starting with alpha/_). */
 function xaeModValidNameLoop(s, i, n, dotstart, segCnt) {
   if ((i >= n)) {
-    return ((i > dotstart) && (segCnt <= 8n));
+    return (al_bool((i > dotstart)) && al_bool((segCnt <= 8n)));
   } else {
     const c = al_at(s, i);
     if ((c === 46n)) {
@@ -5081,7 +5084,7 @@ function xaeModFieldTexprP(texpr, tpset, typmap) {
     return true;
   } else if (symbolp(texpr)) {
     const low = stringDowncase(String(texpr));
-    return ((stringFind(low, "/", 0n) >= 0n) || (tpset.has(low) || typmap.has(low)));
+    return (al_bool((stringFind(low, "/", 0n) >= 0n)) || (al_bool(tpset.has(low)) || al_bool(typmap.has(low))));
   } else if ((pairp(texpr) && (xaeProperListLenLoop(texpr, 0n) >= 0n) && symbolp(head(texpr)))) {
     return true;
   } else {
@@ -5368,7 +5371,7 @@ function xaeModIsExportedTypeP(tmod, nm, modmap) {
   if ((mrec === null)) {
     return null;
   } else {
-    return ((al_at(mrec, 0n)).has(nm) && (al_at(mrec, 2n)).has(nm));
+    return (al_bool((al_at(mrec, 0n)).has(nm)) && al_bool((al_at(mrec, 2n)).has(nm)));
   }
 }
 
@@ -5388,7 +5391,7 @@ function xaeModIsAdtCtorP(nm, unqual, env) {
       if ((mrec === null)) {
         return null;
       } else {
-        return ((al_at(mrec, 0n)).has(nm) && al_eq((al_at(mrec, 3n)).get(nm), sym("nullary")));
+        return (al_bool((al_at(mrec, 0n)).has(nm)) && al_eq((al_at(mrec, 3n)).get(nm), sym("nullary")));
       }
     }
   }
@@ -5687,7 +5690,7 @@ function xaeMflMemq(x, xs) {
 
 /** Checks whether a symbol's lowercase name is in the set of flowing variable/helper names. */
 function xaeMflNameInP(v, fv) {
-  return (symbolp(v) && ((!(v === null)) && (!(fv.get(stringDowncase(String(v))) === null))));
+  return (symbolp(v) && (al_bool((!(v === null))) && al_bool((!(fv.get(stringDowncase(String(v))) === null)))));
 }
 
 /** Checks whether any variable in a bind/mv-let target list is in the flowing-names set. */
@@ -5735,7 +5738,7 @@ function xaeMflList(xs, fl, fv, acc) {
  * Recognizes non-quote call expressions when detecting computed lookup tables probed by quoted keys.
  */
 function xaeMflCallFormP(x) {
-  return (pairp(x) && (symbolp(head(x)) && (!al_truthy(xaeMflQuoteFormP(x)))));
+  return (pairp(x) && (symbolp(head(x)) && al_bool((!al_truthy(xaeMflQuoteFormP(x))))));
 }
 
 /** Checks whether any argument to a lookup call is a quoted probe literal. */
@@ -5752,7 +5755,7 @@ function xaeMflAnyQuoteP(xs) {
 /** Analyzes lookup arguments so quoted probes and computed tables probed by quoted keys do not flow as templates. */
 function xaeMflLookupArgsIn(xs, fl, qp, fv, acc) {
   if (pairp(xs)) {
-    return xaeMflLookupArgsIn(tail(xs), fl, qp, fv, xaeMflSub(head(xs), (al_truthy(fl) ? ((!al_truthy(xaeMflQuoteFormP(head(xs)))) && (!(al_truthy(qp) && al_truthy(xaeMflCallFormP(head(xs)))))) : null), fv, acc));
+    return xaeMflLookupArgsIn(tail(xs), fl, qp, fv, xaeMflSub(head(xs), (al_truthy(fl) ? (al_bool((!al_truthy(xaeMflQuoteFormP(head(xs))))) && al_bool((!(al_truthy(qp) && al_truthy(xaeMflCallFormP(head(xs))))))) : null), fv, acc));
   } else {
     return acc;
   }
@@ -5766,7 +5769,7 @@ function xaeMflLookupArgs(xs, fl, fv, acc) {
 /** (list 'def 'name ...) builds a definition: the quoted name belongs to the use site */
 function xaeMflListArgs(xs, fv, acc) {
   if ((pairp(xs) && al_truthy(xaeMflDefinerQuoteP(head(xs))) && pairp(tail(xs)))) {
-    return xaeMflList(tail(tail(xs)), true, fv, xaeMflSub(nth(1n, xs), (!(al_truthy(xaeMflQuoteFormP(nth(1n, xs))))), fv, acc));
+    return xaeMflList(tail(tail(xs)), true, fv, xaeMflSub(nth(1n, xs), al_bool((!(al_truthy(xaeMflQuoteFormP(nth(1n, xs)))))), fv, acc));
   } else {
     return xaeMflList(xs, true, fv, acc);
   }
@@ -6575,7 +6578,7 @@ function xaeModTypeExprP(expr, typs, aliases, modmap) {
     const ls = xaeUnbangTypeStr(expr);
     return al_or(xaeKnownTypeSymP(expr), () => al_or(xaeSymBangP(expr), () => (() => {
   const ar = xaeModLookupTypeArity(ls, typs, aliases, modmap);
-  return ((!(ar === null)) && (ar === 0n));
+  return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
 })()));
   } else if ((pairp(expr) && (xaeProperListLenLoop(expr, 0n) >= 0n) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_eq(head(expr), true))))) {
     const hd = head(expr);
@@ -6985,12 +6988,12 @@ function xaePvInternalOpP(hn) {
 
 /** Checks whether a symbol name carries the reserved __xa_ compiler prefix. */
 function xaePvXaPfxP(s) {
-  return ((al_len(s) >= 5n) && al_equal(al_sub(stringDowncase(s), 0n, 5n), "__xa_"));
+  return (al_bool((al_len(s) >= 5n)) && al_equal(al_sub(stringDowncase(s), 0n, 5n), "__xa_"));
 }
 
 /** Checks whether a symbol name carries the __xa_licm_ loop-invariant code motion prefix allowed in let/setq. */
 function xaePvLicmPfxP(s) {
-  return ((al_len(s) >= 10n) && al_equal(al_sub(stringDowncase(s), 0n, 10n), "__xa_licm_"));
+  return (al_bool((al_len(s) >= 10n)) && al_equal(al_sub(stringDowncase(s), 0n, 10n), "__xa_licm_"));
 }
 
 /** Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions. */
@@ -7004,7 +7007,7 @@ function xaePvBadBindP(s, allowLicm) {
     return true;
   } else if (al_truthy(xaePvXaPfxP(low))) {
     if (al_truthy(allowLicm)) {
-      return (xaePvLicmPfxP(low) === null);
+      return al_bool((xaePvLicmPfxP(low) === null));
     } else {
       return true;
     }
@@ -7016,13 +7019,13 @@ function xaePvBadBindP(s, allowLicm) {
 /** Rejects forbidden internal compiler symbols appearing in expression value positions. */
 function xaePvBadValSymP(s) {
   const low = stringDowncase(s);
-  return (al_equal(low, "__xa_vec_lit") ? true : al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? (xaePvLicmPfxP(low) === null) : null))));
+  return (al_equal(low, "__xa_vec_lit") ? true : al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? al_bool((xaePvLicmPfxP(low) === null)) : null))));
 }
 
 /** Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit). */
 function xaePvBadOpHeadP(s) {
   const low = stringDowncase(s);
-  return al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? (!(al_equal(low, "__xa_vec_lit"))) : null)));
+  return al_or(xaePvInternalOpP(low), () => al_or(xaeMacXamPfxP(low), () => (al_truthy(xaePvXaPfxP(low)) ? al_bool((!(al_equal(low, "__xa_vec_lit")))) : null)));
 }
 
 /** Raises the compiler-parity error for forbidden internal compiler operators in user code. */
@@ -7054,7 +7057,7 @@ function xaePvShapeLetBnds(bnds, hn) {
   } else {
     const b = head(bnds);
     const n = (pairp(b) ? xaePvPlen(b, 0n) : -1n);
-    if ((al_equal(n, 2n) && ((head(b) === null) === null) && (symbolp(head(b)) || (pairp(head(b)) && symbolp(head(head(b))))))) {
+    if ((al_equal(n, 2n) && (al_bool((head(b) === null)) === null) && (symbolp(head(b)) || (pairp(head(b)) && symbolp(head(head(b))))))) {
       return xaePvShapeLetBnds(tail(bnds), hn);
     } else {
       return xaeRaise(("Invalid " + hn + " binding: " + xaeFormatSexp(b)));
@@ -7070,7 +7073,7 @@ function xaePvShapeParams(ps) {
     return xaeRaise("Malformed argument list");
   } else {
     const p = head(ps);
-    if (((symbolp(p) && ((p === null) === null)) || (pairp(p) && symbolp(head(p))))) {
+    if (((symbolp(p) && (al_bool((p === null)) === null)) || (pairp(p) && symbolp(head(p))))) {
       return xaePvShapeParams(tail(ps));
     } else {
       return xaeRaise("Malformed argument list");
@@ -7140,7 +7143,7 @@ function xaePvShapeFormB(hn, args, n) {
   } else if (al_equal(hn, "cond")) {
     return xaePvShapeCondCls(args);
   } else if (al_equal(hn, "defvar")) {
-    if ((al_equal(n, 2n) && symbolp(head(args)) && ((head(args) === null) === null))) {
+    if ((al_equal(n, 2n) && symbolp(head(args)) && (al_bool((head(args) === null)) === null))) {
       return true;
     } else {
       return xaeRaise("defvar requires name and value");
@@ -7152,7 +7155,7 @@ function xaePvShapeFormB(hn, args, n) {
       return xaePvShapeMatchCls(tail(args));
     }
   } else if ((al_equal(hn, "def") || al_equal(hn, "defun") || al_equal(hn, "def-") || al_equal(hn, "defun-local"))) {
-    if (((n >= 3n) && symbolp(head(args)) && ((head(args) === null) === null))) {
+    if (((n >= 3n) && symbolp(head(args)) && (al_bool((head(args) === null)) === null))) {
       return xaePvShapeParams(nth(1n, args));
     } else {
       return xaeRaise("defun requires name, params, and body");
@@ -7203,7 +7206,7 @@ function xaePvShapeFormA(hn, args, n) {
   } else if (al_equal(hn, "setq")) {
     if ((al_equal(n, 2n) === null)) {
       return xaeRaise("Malformed setq");
-    } else if ((symbolp(head(args)) && ((head(args) === null) === null))) {
+    } else if ((symbolp(head(args)) && (al_bool((head(args) === null)) === null))) {
       return true;
     } else {
       return xaeRaise(("setq target must be symbol: " + xaeFormatSexp(head(args))));
@@ -7687,7 +7690,7 @@ function xaePvForm(hd, hn, args, istop) {
 /** Recursively validates a single expression node for forbidden symbols and malformed special forms. */
 function xaePvExpr(e, istop) {
   if (symbolp(e)) {
-    if ((((e === null) === null) && al_truthy(xaePvBadValSymP(String(e))))) {
+    if (((al_bool((e === null)) === null) && al_truthy(xaePvBadValSymP(String(e))))) {
       return xaePvForbid(String(e));
     } else {
       return true;
@@ -7962,12 +7965,12 @@ function xaeMacCapSpecP(x) {
 /** Checks whether a symbol carries the reserved __xam_ internal macro-expander prefix. */
 function xaeMacXamPfxP(s) {
   const low = stringDowncase(s);
-  return ((al_len(low) >= 6n) && al_equal(al_sub(low, 0n, 6n), "__xam_"));
+  return (al_bool((al_len(low) >= 6n)) && al_equal(al_sub(low, 0n, 6n), "__xam_"));
 }
 
 /** Lists special forms, contract/proof keywords, and reserved prefixes that cannot be named by defmacro. */
 function xaeMacReservedP(hn) {
-  return (al_equal(hn, "nil") || (al_equal(hn, "t") || (al_equal(hn, "quote") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "defmacro") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (((al_len(hn) >= 5n) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) || (((al_len(hn) >= 6n) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) || ((al_len(hn) >= 7n) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))));
+  return (al_equal(hn, "nil") || (al_equal(hn, "t") || (al_equal(hn, "quote") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "defmacro") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "law") || (al_equal(hn, "bidi-law") || (al_equal(hn, "verify-theorem") || (al_equal(hn, "requires") || (al_equal(hn, "ensures") || (al_equal(hn, "decreases") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || ((al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) || ((al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) || (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))));
 }
 
 /** Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed. */
@@ -8033,7 +8036,7 @@ function xaeMacDerivedP(s, am, i, n) {
     return null;
   } else if (al_truthy((() => {
   const c = al_at(s, i);
-  return (!(((c >= 48n) && (c <= 57n)) || ((c >= 97n) && (c <= 122n)) || ((c >= 65n) && (c <= 90n))));
+  return al_bool((!(((c >= 48n) && (c <= 57n)) || ((c >= 97n) && (c <= 122n)) || ((c >= 65n) && (c <= 90n)))));
 })())) {
     if (am.has(al_sub(s, 0n, i))) {
       return true;
@@ -8721,7 +8724,7 @@ function xaeMacExpExpr(expr, mmap, lex, step, mid, tot, menv) {
   } else if ((!al_truthy(xaeProperListP(expr)))) {
     if ((symbolp(head(expr)) && al_truthy((() => {
   const hn = stringDowncase(String(head(expr)));
-  return (mmap.has(hn) && (!lex.has(hn)));
+  return (al_bool(mmap.has(hn)) && al_bool((!lex.has(hn))));
 })()))) {
       return xaeRaise(("Malformed macro call: improper argument list in " + String(head(expr))));
     } else {
@@ -9237,7 +9240,7 @@ function xaeMhCopyFormP(f) {
   return (pairp(f) ? (symbolp(head(f)) ? (pairp(tail(f)) ? (symbolp(head(tail(f))) ? (al_truthy((() => {
   const hn = stringDowncase(String(head(f)));
   return (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local"))));
-})()) ? (stringFind(stringDowncase(String(head(tail(f)))), "/__xa_mh_", 0n) >= 0n) : null) : null) : null) : null) : null);
+})()) ? al_bool((stringFind(stringDowncase(String(head(tail(f)))), "/__xa_mh_", 0n) >= 0n)) : null) : null) : null) : null) : null);
 }
 
 /** Strips temporary /__xa_mh_* macro-time helper copies out of the form list after macro expansion completes. */
@@ -11443,7 +11446,7 @@ function xaeTestDistAt(base) {
     const cRes = (al_truthy(cOk) ? tail(tail(childMsg)) : null);
     const cRc = (al_truthy(cOk) ? nth(0n, cRes) : -1n);
     const cOut = (al_truthy(cOk) ? nth(1n, cRes) : "");
-    return (al_truthy(xaeAssertOk("dist-ok-l", okL, true)) ? (al_truthy(xaeAssertOk("dist-me1", me1S, "#<pid:1.1>")) ? (al_truthy(xaeAssertOk("dist-n1-rx", (al_truthy(n2Ok) ? n2Val : null), [true, cons(sym("ok"), [sym("direct-hi"), makePid(2n, 1n), 777n])])) ? (al_truthy(xaeAssertOk("dist-child-rc", cRc, 0n)) ? (al_truthy(xaeAssertOk("dist-child-out", (stringFind(cOut, "DIST_NODE2_PASS", 0n) >= 0n), true)) ? xaeAssertErr("dist-unconn", "(send (make-pid 99 1) 'nope)", env3) : null) : null) : null) : null) : null);
+    return (al_truthy(xaeAssertOk("dist-ok-l", okL, true)) ? (al_truthy(xaeAssertOk("dist-me1", me1S, "#<pid:1.1>")) ? (al_truthy(xaeAssertOk("dist-n1-rx", (al_truthy(n2Ok) ? n2Val : null), [true, cons(sym("ok"), [sym("direct-hi"), makePid(2n, 1n), 777n])])) ? (al_truthy(xaeAssertOk("dist-child-rc", cRc, 0n)) ? (al_truthy(xaeAssertOk("dist-child-out", al_bool((stringFind(cOut, "DIST_NODE2_PASS", 0n) >= 0n)), true)) ? xaeAssertErr("dist-unconn", "(send (make-pid 99 1) 'nope)", env3) : null) : null) : null) : null) : null);
   }
 }
 

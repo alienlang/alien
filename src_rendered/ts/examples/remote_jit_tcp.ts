@@ -5,7 +5,8 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
   for (const ch of s) {
@@ -106,7 +107,7 @@ function astBoundedP(form: unknown, maxNodes: unknown, maxDepth: unknown): unkno
  */
 // local
 function validReqFieldsP(replyPid: unknown, replyPort: unknown, code: unknown, fnName: unknown): boolean {
-  return (al_truthy(pidp(replyPid)) ? (numberp(replyPort) ? ((replyPort >= 1024n) ? ((replyPort <= 65535n) ? (pairp(code) ? (al_truthy(astBoundedP(code, 4096n, 64n)) ? (stringp(fnName) && ((al_len(fnName) > 0n) && (al_len(fnName) <= 128n))) : null) : null) : null) : null) : null) : null);
+  return (al_truthy(pidp(replyPid)) ? (numberp(replyPort) ? ((replyPort >= 1024n) ? ((replyPort <= 65535n) ? (pairp(code) ? (al_truthy(astBoundedP(code, 4096n, 64n)) ? (stringp(fnName) && (al_bool((al_len(fnName) > 0n)) && al_bool((al_len(fnName) <= 128n)))) : null) : null) : null) : null) : null) : null);
 }
 
 /** Strips trailing CR/LF characters from sys-exec stdout strings such as mktemp paths and ports. */

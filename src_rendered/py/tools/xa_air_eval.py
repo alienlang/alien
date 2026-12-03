@@ -7,8 +7,48 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
+def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+    if type(x) is int: return x
+    if type(x) is float:
+        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
+        return int(x)
+    if type(x) is str:
+        i, n = 0, len(x)
+        while i < n and x[i] in " \t\n\r": i += 1
+        j = i + 1 if i < n and x[i] in "+-" else i
+        k = j
+        while k < n and "0" <= x[k] <= "9": k += 1
+        return int(x[i:k]) if k > j else 0
+    raise TypeError("int: unsupported operand")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -58,7 +98,7 @@ def xaire_u32_mod():
 
 # Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range.
 def xaire_fixnum_p(v):
-    return (numberp(v) and ((not f64p(v)) and ((v >= xaire_fx_min()) and (v <= xaire_fx_max()))))
+    return (numberp(v) and (al_bool((not f64p(v))) and (al_bool((v >= xaire_fx_min())) and al_bool((v <= xaire_fx_max())))))
 
 # Wraps an arbitrary integer into signed 61-bit two's-complement range for h.fx.* ops.
 def xaire_fx_wrap(n):
@@ -96,23 +136,23 @@ def xaire_pow2(k):
 
 # Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension.
 def xaire_type_bits(ty):
-    if (ty == "i8"):
+    if al_equal(ty, "i8"):
         return 8
-    elif (ty == "i16"):
+    elif al_equal(ty, "i16"):
         return 16
-    elif (ty == "i32"):
+    elif al_equal(ty, "i32"):
         return 32
-    elif (ty == "i64"):
+    elif al_equal(ty, "i64"):
         return 64
-    elif (ty == "f32"):
+    elif al_equal(ty, "f32"):
         return 32
-    elif (ty == "f64"):
+    elif al_equal(ty, "f64"):
         return 64
-    elif (ty == "ptr"):
+    elif al_equal(ty, "ptr"):
         return 64
-    elif (ty == "val"):
+    elif al_equal(ty, "val"):
         return 64
-    elif (ty == "b1"):
+    elif al_equal(ty, "b1"):
         return 1
     else:
         return 64
@@ -120,28 +160,28 @@ def xaire_type_bits(ty):
 # Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations.
 def xaire_type_bytes(ty):
     if stringp(ty):
-        if (ty == "i8"):
+        if al_equal(ty, "i8"):
             return 1
-        elif (ty == "i16"):
+        elif al_equal(ty, "i16"):
             return 2
-        elif (ty == "i32"):
+        elif al_equal(ty, "i32"):
             return 4
-        elif (ty == "f32"):
+        elif al_equal(ty, "f32"):
             return 4
-        elif (ty == "b1"):
+        elif al_equal(ty, "b1"):
             return 1
-        elif ((ty == "i64") or (ty == "f64") or (ty == "ptr") or (ty == "val")):
+        elif (al_equal(ty, "i64") or al_equal(ty, "f64") or al_equal(ty, "ptr") or al_equal(ty, "val")):
             return 8
         else:
             return 8
-    elif (pairp(ty) and (head(ty) == sym("vec"))):
+    elif (pairp(ty) and al_equal(head(ty), sym("vec"))):
         return (xaire_type_bytes(nth(1, ty)) * nth(2, ty))
     else:
         return 8
 
 # Wraps an integer into signed two's-complement range for an arbitrary AIR integer bit width.
 def xaire_int_wrap(n, w):
-    if (w == 64):
+    if al_num_eq(w, 64):
         return xaire_i64_wrap(n)
     else:
         m = xaire_pow2(w)
@@ -154,7 +194,7 @@ def xaire_int_wrap(n, w):
 
 # Masks an integer into unsigned [0, 2^w) range for bitwise, shift, and unsigned AIR-L operations.
 def xaire_uwrap(n, w):
-    if (w == 64):
+    if al_num_eq(w, 64):
         return (n % xaire_u64_mod())
     else:
         return (n % xaire_pow2(w))
@@ -165,11 +205,11 @@ def xaire_u64_binop(a, b, kind):
     ub = xaire_uwrap(b, 64)
     m = xaire_u32_mod()
     alo = (ua % m)
-    ahi = (ua // m)
+    ahi = al_div(ua, m)
     blo = (ub % m)
-    bhi = (ub // m)
-    rlo = (lambda __xar_k: ((alo & blo) if __xar_k == 0 else ((alo | blo) if __xar_k == 1 else (alo ^ blo))))(kind)
-    rhi = (lambda __xar_k: ((ahi & bhi) if __xar_k == 0 else ((ahi | bhi) if __xar_k == 1 else (ahi ^ bhi))))(kind)
+    bhi = al_div(ub, m)
+    rlo = (lambda __xar_k: ((alo & blo) if al_equal(__xar_k, 0) else ((alo | blo) if al_equal(__xar_k, 1) else (alo ^ blo))))(kind)
+    rhi = (lambda __xar_k: ((ahi & bhi) if al_equal(__xar_k, 0) else ((ahi | bhi) if al_equal(__xar_k, 1) else (ahi ^ bhi))))(kind)
     return ((rhi * m) + rlo)
 
 # Exact 64-bit unsigned bitwise AND implemented via 32-bit fixnum half-words.
@@ -187,7 +227,7 @@ def xaire_u64_xor(a, b):
 # Computes width-masked bitwise complement by subtracting from 2^w - 1.
 def xaire_u64_not(a, w):
     u = xaire_uwrap(a, w)
-    m = (xaire_u64_mod() if (w == 64) else xaire_pow2(w))
+    m = (xaire_u64_mod() if al_num_eq(w, 64) else xaire_pow2(w))
     return ((m - 1) - u)
 
 # Tail-recursive bit-counting loop over an unsigned integer for l.popcnt.
@@ -195,7 +235,7 @@ def xaire_popcnt_loop(u, acc):
     if (u <= 0):
         return acc
     else:
-        return xaire_popcnt_loop((u // 2), (acc + (u % 2)))
+        return xaire_popcnt_loop(al_div(u, 2), (acc + (u % 2)))
 
 # Counts set bits in a width-masked integer for the AIR-L l.popcnt instruction.
 def xaire_popcnt(a, w):
@@ -206,27 +246,27 @@ def xaire_bitlen_loop(u, acc):
     if (u <= 0):
         return acc
     else:
-        return xaire_bitlen_loop((u // 2), (acc + 1))
+        return xaire_bitlen_loop(al_div(u, 2), (acc + 1))
 
 # Counts leading zeros in a 64-bit unsigned value, returning 64 for zero per AIR-L l.clz.
 def xaire_clz64(a):
     u = xaire_uwrap(a, 64)
-    if (u == 0):
+    if al_num_eq(u, 0):
         return 64
     else:
         return (64 - xaire_bitlen_loop(u, 0))
 
 # Tail-recursive trailing-zero counter that halts at the lowest set bit.
 def xaire_ctz_loop(u, acc):
-    if ((u <= 0) or ((u % 2) == 1)):
+    if ((u <= 0) or al_num_eq((u % 2), 1)):
         return acc
     else:
-        return xaire_ctz_loop((u // 2), (acc + 1))
+        return xaire_ctz_loop(al_div(u, 2), (acc + 1))
 
 # Counts trailing zeros in a 64-bit unsigned value, returning 64 for zero per AIR-L l.ctz.
 def xaire_ctz64(a):
     u = xaire_uwrap(a, 64)
-    if (u == 0):
+    if al_num_eq(u, 0):
         return 64
     else:
         return xaire_ctz_loop(u, 0)
@@ -236,29 +276,29 @@ def xaire_bswap_loop(u, nbytes, acc):
     if (nbytes <= 0):
         return acc
     else:
-        return xaire_bswap_loop((u // 256), (nbytes - 1), ((acc * 256) + (u % 256)))
+        return xaire_bswap_loop(al_div(u, 256), (nbytes - 1), ((acc * 256) + (u % 256)))
 
 # Reverses byte order of a w-bit integer and re-wraps as signed for AIR-L l.bswap.
 def xaire_bswap(a, w):
-    nb = (w // 8)
+    nb = al_div(w, 8)
     return xaire_int_wrap(xaire_bswap_loop(xaire_uwrap(a, w), nb, 0), w)
 
 # Performs 32-bit right rotation modulo 32, wrapping signed only when the destination width is i32.
 def xaire_rotr32(a, k, w):
     u = xaire_uwrap(a, 32)
     r = (k % 32)
-    res = (u if (r == 0) else (lambda p: (lambda p2: (lambda lo: (lambda hi: ((lo * p2) + hi))((u // p)))((u % p)))(xaire_pow2((32 - r))))(xaire_pow2(r)))
-    if (w == 32):
+    res = (u if al_num_eq(r, 0) else (lambda p: (lambda p2: (lambda lo: (lambda hi: ((lo * p2) + hi))(al_div(u, p)))((u % p)))(xaire_pow2((32 - r))))(xaire_pow2(r)))
+    if al_num_eq(w, 32):
         return xaire_int_wrap(res, 32)
     else:
         return res
 
 # Truncated-toward-zero integer division matching x86-64 IDIV/AIR-L l.sdiv semantics.
 def xaire_trunc_div(a, b):
-    neg = (not ((a < 0) == (b < 0)))
+    neg = al_bool((not al_equal(al_bool((a < 0)), al_bool((b < 0)))))
     aa = ((0 - a) if (a < 0) else a)
     bb = ((0 - b) if (b < 0) else b)
-    q = (aa // bb)
+    q = al_div(aa, bb)
     if al_truthy(neg):
         return (0 - q)
     else:
@@ -304,7 +344,7 @@ def xaire_list_set_loop(xs, idx, v, i, acc):
     if (xs is None):
         return reverse(acc)
     else:
-        return xaire_list_set_loop(tail(xs), idx, v, (i + 1), cons((v if (i == idx) else head(xs)), acc))
+        return xaire_list_set_loop(tail(xs), idx, v, (i + 1), cons((v if al_num_eq(i, idx) else head(xs)), acc))
 
 # Functional indexed update for struct field lists without mutating host state.
 def xaire_list_set(xs, idx, v):
@@ -353,7 +393,7 @@ def xaire_parse_hex_loop(s, i, n, acc):
 # Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals.
 def xaire_parse_hex(s):
     n = al_len(s)
-    if (n == 0):
+    if al_num_eq(n, 0):
         return None
     else:
         return xaire_parse_hex_loop(s, 0, n, 0)
@@ -372,12 +412,12 @@ def xaire_all_digits_p(s, i, n):
 # Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text.
 def xaire_parse_int_str(s):
     n = al_len(s)
-    if (n == 0):
+    if al_num_eq(n, 0):
         return None
-    elif ((n > 1) and (al_at(s, 0) == 45) and al_truthy(xaire_all_digits_p(s, 1, n))):
-        return int(s)
+    elif ((n > 1) and al_num_eq(al_at(s, 0), 45) and al_truthy(xaire_all_digits_p(s, 1, n))):
+        return al_int(s)
     elif al_truthy(xaire_all_digits_p(s, 0, n)):
-        return int(s)
+        return al_int(s)
     else:
         return None
 
@@ -390,13 +430,13 @@ def xaire_hex_digit_ch(d):
 
 # Tail-recursive unsigned integer to lowercase hex digit accumulator.
 def xaire_to_hex_loop(u, acc):
-    if (u == 0):
+    if al_num_eq(u, 0):
         if (acc is None):
             return "0"
         else:
             return bytes_concat(acc)
     else:
-        return xaire_to_hex_loop((u // 16), cons(xaire_hex_digit_ch((u % 16)), acc))
+        return xaire_to_hex_loop(al_div(u, 16), cons(xaire_hex_digit_ch((u % 16)), acc))
 
 # Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing.
 def xaire_to_hex(u):
@@ -421,7 +461,7 @@ def xaire_ident_str(x):
 # Extracts a valid AIR SSA variable or parameter identifier, rejecting the reserved boolean symbol t.
 def xaire_val_ident_str(x):
     s = xaire_ident_str(x)
-    if ((s is None) or (s == "t")):
+    if ((s is None) or al_equal(s, "t")):
         return None
     else:
         return s
@@ -466,15 +506,15 @@ def xaire_f64_ninf():
 
 # Tests IEEE-754 NaN via reflexivity failure (x != x).
 def xaire_f64_nan_p(x):
-    return (not (x == x))
+    return al_bool((not al_num_eq(x, x)))
 
 # Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
 def xaire_f64_neg_zero_p(x):
-    return ((x == f64(0)) and ((f64(1) / x) < f64(0)))
+    return (al_bool(al_num_eq(x, f64(0))) and al_bool(((f64(1) / x) < f64(0))))
 
 # Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
 def xaire_f64_ldexp(x, k):
-    if (k == 0):
+    if al_num_eq(k, 0):
         return x
     elif (k >= 64):
         return xaire_f64_ldexp((x * xaire_f64_two64()), (k - 64))
@@ -488,15 +528,15 @@ def xaire_f64_ldexp(x, k):
 # Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
 def xaire_bits_to_f64(u64):
     u = xaire_uwrap(u64, 64)
-    sign = (u // xaire_i64_half())
+    sign = al_div(u, xaire_i64_half())
     rem1 = (u % xaire_i64_half())
     p52 = 4503599627370496
-    exp = (rem1 // p52)
+    exp = al_div(rem1, p52)
     frac = (rem1 % p52)
-    mag = ((xaire_f64_inf() if (frac == 0) else xaire_f64_nan()) if (exp == 2047) else ((f64(0) if (frac == 0) else xaire_f64_ldexp(f64(frac), -1074)) if (exp == 0) else xaire_f64_ldexp(f64((p52 + frac)), (exp - 1075))))
+    mag = ((xaire_f64_inf() if al_num_eq(frac, 0) else xaire_f64_nan()) if al_num_eq(exp, 2047) else ((f64(0) if al_num_eq(frac, 0) else xaire_f64_ldexp(f64(frac), -1074)) if al_num_eq(exp, 0) else xaire_f64_ldexp(f64((p52 + frac)), (exp - 1075))))
     if al_truthy(xaire_f64_nan_p(mag)):
         return mag
-    elif (sign == 1):
+    elif al_num_eq(sign, 1):
         return (mag * f64(-1))
     else:
         return mag
@@ -514,18 +554,18 @@ def xaire_f64_scale_step(ax, e, lo, hi):
 def xaire_f64_to_bits(x):
     if al_truthy(xaire_f64_nan_p(x)):
         return 9221120237041090560
-    elif (x == xaire_f64_inf()):
+    elif al_num_eq(x, xaire_f64_inf()):
         return 9218868437227405312
-    elif (x == xaire_f64_ninf()):
+    elif al_num_eq(x, xaire_f64_ninf()):
         return 18442240474082181120
-    elif (x == f64(0)):
+    elif al_num_eq(x, f64(0)):
         if al_truthy(xaire_f64_neg_zero_p(x)):
             return xaire_i64_half()
         else:
             return 0
     else:
         sign = (1 if (x < f64(0)) else 0)
-        ax = ((x * f64(-1)) if (sign == 1) else x)
+        ax = ((x * f64(-1)) if al_num_eq(sign, 1) else x)
         p52 = 4503599627370496
         min_norm = xaire_f64_ldexp(f64(1), -1022)
         sign_bit = (sign * xaire_i64_half())
@@ -546,14 +586,14 @@ def xaire_bits32_to_f64(u32):
     u = xaire_uwrap(u32, 32)
     p31 = 2147483648
     p23 = 8388608
-    sign = (u // p31)
+    sign = al_div(u, p31)
     rem1 = (u % p31)
-    exp = (rem1 // p23)
+    exp = al_div(rem1, p23)
     frac = (rem1 % p23)
-    mag = ((xaire_f64_inf() if (frac == 0) else xaire_f64_nan()) if (exp == 255) else ((f64(0) if (frac == 0) else xaire_f64_ldexp(f64(frac), -149)) if (exp == 0) else xaire_f64_ldexp(f64((p23 + frac)), (exp - 150))))
+    mag = ((xaire_f64_inf() if al_num_eq(frac, 0) else xaire_f64_nan()) if al_num_eq(exp, 255) else ((f64(0) if al_num_eq(frac, 0) else xaire_f64_ldexp(f64(frac), -149)) if al_num_eq(exp, 0) else xaire_f64_ldexp(f64((p23 + frac)), (exp - 150))))
     if al_truthy(xaire_f64_nan_p(mag)):
         return mag
-    elif (sign == 1):
+    elif al_num_eq(sign, 1):
         return (mag * f64(-1))
     else:
         return mag
@@ -562,11 +602,11 @@ def xaire_bits32_to_f64(u32):
 def xaire_f64_to_bits32(x):
     if al_truthy(xaire_f64_nan_p(x)):
         return 2143289344
-    elif (x == xaire_f64_inf()):
+    elif al_num_eq(x, xaire_f64_inf()):
         return 2139095040
-    elif (x == xaire_f64_ninf()):
+    elif al_num_eq(x, xaire_f64_ninf()):
         return 4286578688
-    elif (x == f64(0)):
+    elif al_num_eq(x, f64(0)):
         if al_truthy(xaire_f64_neg_zero_p(x)):
             return 2147483648
         else:
@@ -574,9 +614,9 @@ def xaire_f64_to_bits32(x):
     else:
         u64 = xaire_f64_to_bits(x)
         p52 = 4503599627370496
-        sign = (u64 // xaire_i64_half())
+        sign = al_div(u64, xaire_i64_half())
         rem1 = (u64 % xaire_i64_half())
-        exp64 = (rem1 // p52)
+        exp64 = al_div(rem1, p52)
         frac64 = (rem1 % p52)
         mant53 = (p52 + frac64)
         e64 = (exp64 - 1075)
@@ -587,10 +627,10 @@ def xaire_f64_to_bits32(x):
             shift = (-126 - (e64 + 52))
             total_r = ((29 + shift) if (shift > 0) else 29)
             den = xaire_pow2(total_r)
-            q = (mant53 // den)
+            q = al_div(mant53, den)
             rem = (mant53 % den)
-            half = (den // 2)
-            up = ((rem > half) or ((rem == half) and ((q % 2) == 1)))
+            half = al_div(den, 2)
+            up = (al_bool((rem > half)) or (al_bool(al_num_eq(rem, half)) and al_bool(al_num_eq((q % 2), 1))))
             q1 = ((q + 1) if al_truthy(up) else q)
             if (shift > 0):
                 if (q1 >= 8388608):
@@ -599,7 +639,7 @@ def xaire_f64_to_bits32(x):
                     return (sb32 + q1)
             else:
                 exp32 = ((exp64 - 896) + (1 if (q1 >= 16777216) else 0))
-                q2 = ((q1 // 2) if (q1 >= 16777216) else q1)
+                q2 = (al_div(q1, 2) if (q1 >= 16777216) else q1)
                 if (exp32 >= 255):
                     return (sb32 + 2139095040)
                 else:
@@ -613,11 +653,11 @@ def xaire_round_f32(x):
 def xaire_cvt_f64_to_i64(x):
     u = xaire_f64_to_bits(x)
     p52 = 4503599627370496
-    sign = (u // xaire_i64_half())
+    sign = al_div(u, xaire_i64_half())
     rem1 = (u % xaire_i64_half())
-    exp = (rem1 // p52)
+    exp = al_div(rem1, p52)
     frac = (rem1 % p52)
-    if (exp == 2047):
+    if al_num_eq(exp, 2047):
         return xaire_i64_min()
     elif (exp < 1023):
         return 0
@@ -627,16 +667,16 @@ def xaire_cvt_f64_to_i64(x):
             return xaire_i64_min()
         else:
             m = (p52 + frac)
-            mag = ((m * xaire_pow2((ub - 52))) if (ub >= 52) else (m // xaire_pow2((52 - ub))))
-            if (sign == 1):
+            mag = ((m * xaire_pow2((ub - 52))) if (ub >= 52) else al_div(m, xaire_pow2((52 - ub))))
+            if al_num_eq(sign, 1):
                 return (0 - mag)
             else:
                 return mag
 
 # Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even.
 def xaire_round_dyadic_f64(mag, exp, sign):
-    if (mag == 0):
-        if (sign == 1):
+    if al_num_eq(mag, 0):
+        if al_num_eq(sign, 1):
             return xaire_f64_neg_zero()
         else:
             return f64(0)
@@ -645,26 +685,26 @@ def xaire_round_dyadic_f64(mag, exp, sign):
         sh = (bl - 53)
         e_top = (exp + (bl - 1))
         if (e_top > 1023):
-            if (sign == 1):
+            if al_num_eq(sign, 1):
                 return xaire_f64_ninf()
             else:
                 return xaire_f64_inf()
         elif (e_top < -1075):
-            if (sign == 1):
+            if al_num_eq(sign, 1):
                 return xaire_f64_neg_zero()
             else:
                 return f64(0)
         else:
             sh1 = ((-1074 - exp) if (e_top < -1022) else sh)
-            mant = ((mag * xaire_pow2((0 - sh1))) if (sh1 <= 0) else (lambda d: (lambda q: (lambda rem: (lambda half: (lambda up: ((q + 1) if al_truthy(up) else q))(((rem > half) or ((rem == half) and ((q % 2) == 1)))))((d // 2)))((mag % d)))((mag // d)))(xaire_pow2(sh1)))
+            mant = ((mag * xaire_pow2((0 - sh1))) if (sh1 <= 0) else (lambda d: (lambda q: (lambda rem: (lambda half: (lambda up: ((q + 1) if al_truthy(up) else q))((al_bool((rem > half)) or (al_bool(al_num_eq(rem, half)) and al_bool(al_num_eq((q % 2), 1))))))(al_div(d, 2)))((mag % d)))(al_div(mag, d)))(xaire_pow2(sh1)))
             exp1 = (exp + sh1)
             p52 = 4503599627370496
             p53 = 9007199254740992
-            norm_mant = ((mant // 2) if (mant >= p53) else mant)
+            norm_mant = (al_div(mant, 2) if (mant >= p53) else mant)
             norm_exp = ((exp1 + 1) if (mant >= p53) else exp1)
             top_e = (norm_exp + 52)
             if (top_e > 1023):
-                if (sign == 1):
+                if al_num_eq(sign, 1):
                     return xaire_f64_ninf()
                 else:
                     return xaire_f64_inf()
@@ -676,8 +716,8 @@ def xaire_round_dyadic_f64(mag, exp, sign):
 
 # Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding.
 def xaire_round_dyadic_f32(mag, exp, sign):
-    if (mag == 0):
-        if (sign == 1):
+    if al_num_eq(mag, 0):
+        if al_num_eq(sign, 1):
             return xaire_f64_neg_zero()
         else:
             return f64(0)
@@ -686,26 +726,26 @@ def xaire_round_dyadic_f32(mag, exp, sign):
         sh = (bl - 24)
         e_top = (exp + (bl - 1))
         if (e_top > 127):
-            if (sign == 1):
+            if al_num_eq(sign, 1):
                 return xaire_f64_ninf()
             else:
                 return xaire_f64_inf()
         elif (e_top < -150):
-            if (sign == 1):
+            if al_num_eq(sign, 1):
                 return xaire_f64_neg_zero()
             else:
                 return f64(0)
         else:
             sh1 = ((-149 - exp) if (e_top < -126) else sh)
-            mant = ((mag * xaire_pow2((0 - sh1))) if (sh1 <= 0) else (lambda d: (lambda q: (lambda rem: (lambda half: (lambda up: ((q + 1) if al_truthy(up) else q))(((rem > half) or ((rem == half) and ((q % 2) == 1)))))((d // 2)))((mag % d)))((mag // d)))(xaire_pow2(sh1)))
+            mant = ((mag * xaire_pow2((0 - sh1))) if (sh1 <= 0) else (lambda d: (lambda q: (lambda rem: (lambda half: (lambda up: ((q + 1) if al_truthy(up) else q))((al_bool((rem > half)) or (al_bool(al_num_eq(rem, half)) and al_bool(al_num_eq((q % 2), 1))))))(al_div(d, 2)))((mag % d)))(al_div(mag, d)))(xaire_pow2(sh1)))
             exp1 = (exp + sh1)
             p23 = 8388608
             p24 = 16777216
-            norm_mant = ((mant // 2) if (mant >= p24) else mant)
+            norm_mant = (al_div(mant, 2) if (mant >= p24) else mant)
             norm_exp = ((exp1 + 1) if (mant >= p24) else exp1)
             top_e = (norm_exp + 23)
             if (top_e > 127):
-                if (sign == 1):
+                if al_num_eq(sign, 1):
                     return xaire_f64_ninf()
                 else:
                     return xaire_f64_inf()
@@ -719,13 +759,13 @@ def xaire_round_dyadic_f32(mag, exp, sign):
 def xaire_f64_unpack_fin(x):
     u = xaire_f64_to_bits(x)
     p52 = 4503599627370496
-    sign = (u // xaire_i64_half())
+    sign = al_div(u, xaire_i64_half())
     rem1 = (u % xaire_i64_half())
-    exp = (rem1 // p52)
+    exp = al_div(rem1, p52)
     frac = (rem1 % p52)
-    if ((exp == 0) and (frac == 0)):
+    if (al_num_eq(exp, 0) and al_num_eq(frac, 0)):
         return [sign, 0, 0]
-    elif (exp == 0):
+    elif al_num_eq(exp, 0):
         return [sign, frac, -1074]
     else:
         return [sign, (p52 + frac), (exp - 1075)]
@@ -734,19 +774,19 @@ def xaire_f64_unpack_fin(x):
 def xaire_fma_core(a, b, c, is_f32):
     if (al_truthy(xaire_f64_nan_p(a)) or al_truthy(xaire_f64_nan_p(b)) or al_truthy(xaire_f64_nan_p(c))):
         return xaire_f64_nan()
-    elif ((a == xaire_f64_inf()) or (a == xaire_f64_ninf()) or (b == xaire_f64_inf()) or (b == xaire_f64_ninf())):
-        if ((a == f64(0)) or (b == f64(0))):
+    elif (al_num_eq(a, xaire_f64_inf()) or al_num_eq(a, xaire_f64_ninf()) or al_num_eq(b, xaire_f64_inf()) or al_num_eq(b, xaire_f64_ninf())):
+        if (al_num_eq(a, f64(0)) or al_num_eq(b, f64(0))):
             return xaire_f64_nan()
         else:
             p = (a * b)
-            pneg = (p < f64(0))
-            if ((c == xaire_f64_inf()) and al_truthy(pneg)):
+            pneg = al_bool((p < f64(0)))
+            if (al_num_eq(c, xaire_f64_inf()) and al_truthy(pneg)):
                 return xaire_f64_nan()
-            elif ((c == xaire_f64_ninf()) and (not al_truthy(pneg))):
+            elif (al_num_eq(c, xaire_f64_ninf()) and (not al_truthy(pneg))):
                 return xaire_f64_nan()
             else:
                 return p
-    elif ((c == xaire_f64_inf()) or (c == xaire_f64_ninf())):
+    elif (al_num_eq(c, xaire_f64_inf()) or al_num_eq(c, xaire_f64_ninf())):
         return c
     else:
         ua = xaire_f64_unpack_fin(a)
@@ -761,38 +801,38 @@ def xaire_fma_core(a, b, c, is_f32):
         sc = nth(0, uc)
         mc = nth(1, uc)
         ec = nth(2, uc)
-        psign = (0 if (sa == sb) else 1)
+        psign = (0 if al_num_eq(sa, sb) else 1)
         pmag = (ma * mb)
         pexp = (ea + eb)
-        if ((pmag == 0) and (mc == 0)):
-            if ((psign == 1) and (sc == 1)):
+        if (al_num_eq(pmag, 0) and al_num_eq(mc, 0)):
+            if (al_num_eq(psign, 1) and al_num_eq(sc, 1)):
                 return xaire_f64_neg_zero()
             else:
                 return f64(0)
-        elif (pmag == 0):
+        elif al_num_eq(pmag, 0):
             if al_truthy(is_f32):
                 return xaire_round_f32(c)
             else:
                 return c
-        elif (mc == 0):
+        elif al_num_eq(mc, 0):
             if al_truthy(is_f32):
                 return xaire_round_dyadic_f32(pmag, pexp, psign)
             else:
                 return xaire_round_dyadic_f64(pmag, pexp, psign)
         else:
-            p_signed = ((0 - pmag) if (psign == 1) else pmag)
-            c_signed = ((0 - mc) if (sc == 1) else mc)
+            p_signed = ((0 - pmag) if al_num_eq(psign, 1) else pmag)
+            c_signed = ((0 - mc) if al_num_eq(sc, 1) else mc)
             diff = (pexp - ec)
             if (diff > 120):
                 sh = (diff - 120)
                 d = xaire_pow2(sh)
                 c_hi = xaire_trunc_div(c_signed, d)
-                c_stk = (0 if ((c_signed % d) == 0) else (-1 if (c_signed < 0) else 1))
+                c_stk = (0 if al_num_eq((c_signed % d), 0) else (-1 if (c_signed < 0) else 1))
                 p_sc = (p_signed * xaire_pow2(120))
                 tot = (p_sc + (c_hi + c_stk))
                 tsign = (1 if (tot < 0) else 0)
                 tmag = ((0 - tot) if (tot < 0) else tot)
-                if (tot == 0):
+                if al_num_eq(tot, 0):
                     return f64(0)
                 elif al_truthy(is_f32):
                     return xaire_round_dyadic_f32(tmag, (pexp - 120), tsign)
@@ -802,12 +842,12 @@ def xaire_fma_core(a, b, c, is_f32):
                 sh = (-120 - diff)
                 d = xaire_pow2(sh)
                 p_hi = xaire_trunc_div(p_signed, d)
-                p_stk = (0 if ((p_signed % d) == 0) else (-1 if (p_signed < 0) else 1))
+                p_stk = (0 if al_num_eq((p_signed % d), 0) else (-1 if (p_signed < 0) else 1))
                 c_sc = (c_signed * xaire_pow2(120))
                 tot = (c_sc + (p_hi + p_stk))
                 tsign = (1 if (tot < 0) else 0)
                 tmag = ((0 - tot) if (tot < 0) else tot)
-                if (tot == 0):
+                if al_num_eq(tot, 0):
                     return f64(0)
                 elif al_truthy(is_f32):
                     return xaire_round_dyadic_f32(tmag, (ec - 120), tsign)
@@ -818,7 +858,7 @@ def xaire_fma_core(a, b, c, is_f32):
                 p_sc = (p_signed * xaire_pow2((pexp - base_e)))
                 c_sc = (c_signed * xaire_pow2((ec - base_e)))
                 tot = (p_sc + c_sc)
-                if (tot == 0):
+                if al_num_eq(tot, 0):
                     return f64(0)
                 else:
                     tsign = (1 if (tot < 0) else 0)
@@ -838,37 +878,37 @@ def xaire_f32_fma(a, b, c):
 
 # Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp.
 def xaire_fcmp(pred, a, b):
-    ord = ((a == a) and (b == b))
-    if ((pred == "eq") or (pred == "oeq") or (pred == "==")):
-        return ((a == b) if al_truthy(ord) else None)
-    elif ((pred == "ne") or (pred == "une") or (pred == "!=")):
-        return ((not al_truthy(ord)) or (not (a == b)))
-    elif (pred == "one"):
-        return ((not (a == b)) if al_truthy(ord) else None)
-    elif (pred == "ueq"):
-        return ((not al_truthy(ord)) or (a == b))
-    elif ((pred == "lt") or (pred == "olt") or (pred == "<")):
-        return ((a < b) if al_truthy(ord) else None)
-    elif ((pred == "le") or (pred == "ole") or (pred == "<=")):
-        return (((a < b) or (a == b)) if al_truthy(ord) else None)
-    elif ((pred == "gt") or (pred == "ogt") or (pred == ">")):
-        return ((a > b) if al_truthy(ord) else None)
-    elif ((pred == "ge") or (pred == "oge") or (pred == ">=")):
-        return (((a > b) or (a == b)) if al_truthy(ord) else None)
-    elif (pred == "ult"):
-        return ((not al_truthy(ord)) or (a < b))
-    elif (pred == "ule"):
-        return ((not al_truthy(ord)) or ((a < b) or (a == b)))
-    elif (pred == "ugt"):
-        return ((not al_truthy(ord)) or (a > b))
-    elif (pred == "uge"):
-        return ((not al_truthy(ord)) or ((a > b) or (a == b)))
-    elif (pred == "ord"):
+    ord = (al_bool(al_num_eq(a, a)) and al_bool(al_num_eq(b, b)))
+    if (al_equal(pred, "eq") or al_equal(pred, "oeq") or al_equal(pred, "==")):
+        return (al_bool(al_num_eq(a, b)) if al_truthy(ord) else None)
+    elif (al_equal(pred, "ne") or al_equal(pred, "une") or al_equal(pred, "!=")):
+        return (al_bool((not al_truthy(ord))) or al_bool((not al_num_eq(a, b))))
+    elif al_equal(pred, "one"):
+        return (al_bool((not al_num_eq(a, b))) if al_truthy(ord) else None)
+    elif al_equal(pred, "ueq"):
+        return (al_bool((not al_truthy(ord))) or al_bool(al_num_eq(a, b)))
+    elif (al_equal(pred, "lt") or al_equal(pred, "olt") or al_equal(pred, "<")):
+        return (al_bool((a < b)) if al_truthy(ord) else None)
+    elif (al_equal(pred, "le") or al_equal(pred, "ole") or al_equal(pred, "<=")):
+        return ((al_bool((a < b)) or al_bool(al_num_eq(a, b))) if al_truthy(ord) else None)
+    elif (al_equal(pred, "gt") or al_equal(pred, "ogt") or al_equal(pred, ">")):
+        return (al_bool((a > b)) if al_truthy(ord) else None)
+    elif (al_equal(pred, "ge") or al_equal(pred, "oge") or al_equal(pred, ">=")):
+        return ((al_bool((a > b)) or al_bool(al_num_eq(a, b))) if al_truthy(ord) else None)
+    elif al_equal(pred, "ult"):
+        return (al_bool((not al_truthy(ord))) or al_bool((a < b)))
+    elif al_equal(pred, "ule"):
+        return (al_bool((not al_truthy(ord))) or (al_bool((a < b)) or al_bool(al_num_eq(a, b))))
+    elif al_equal(pred, "ugt"):
+        return (al_bool((not al_truthy(ord))) or al_bool((a > b)))
+    elif al_equal(pred, "uge"):
+        return (al_bool((not al_truthy(ord))) or (al_bool((a > b)) or al_bool(al_num_eq(a, b))))
+    elif al_equal(pred, "ord"):
         return ord
-    elif (pred == "uno"):
-        return (not al_truthy(ord))
+    elif al_equal(pred, "uno"):
+        return al_bool((not al_truthy(ord)))
     else:
-        return ((a == b) if al_truthy(ord) else None)
+        return (al_bool(al_num_eq(a, b)) if al_truthy(ord) else None)
 
 # Wraps a signed 64-bit wrapped integer as a tagged AIR-L raw i64 runtime value.
 def xaire_mk_i64(n):
@@ -959,11 +999,11 @@ def xaire_unwrap_f64(v):
 # Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value.
 def xaire_b1_true_p(v):
     if al_truthy(xaire_tag_head_p(v, sym("xaire-b1"))):
-        return (not (nth(1, v) is None))
+        return al_bool((not (nth(1, v) is None)))
     elif al_truthy(xaire_tag_head_p(v, sym("xaire-i64"))):
-        return (not (nth(1, v) == 0))
+        return al_bool((not al_num_eq(nth(1, v), 0)))
     else:
-        return (not (v is None))
+        return al_bool((not (v is None)))
 
 # Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap).
 def xaire_deref(v, dead_gens):
@@ -1059,14 +1099,14 @@ def xaire_deref_mem(v, dead_gens, mem):
     elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (not (mem is None))):
         addr = nth(1, dv)
         htag = nth(2, dv)
-        if (htag == 1):
+        if al_num_eq(htag, 1):
             return (True, cons(xaire_mem_load(mem, (addr + 8), "val"), xaire_mem_load(mem, (addr + 16), "val")))
-        elif (htag == 5):
+        elif al_num_eq(htag, 5):
             hk = xaire_href_hdr_kind(addr, mem)
-            if (numberp(hk) and (hk == 104)):
+            if (numberp(hk) and al_num_eq(hk, 104)):
                 vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
                 return (True, xaire_list_to_vec(xaire_href_vec_to_list(mem, addr, 0, vlen, None)))
-            elif (numberp(hk) and (hk == 216)):
+            elif (numberp(hk) and al_num_eq(hk, 216)):
                 return (True, xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64")))
             else:
                 return (True, dv)
@@ -1101,14 +1141,14 @@ def xaire_reify_mem_val(v, mem, dgen, depth):
     elif al_truthy(xaire_tag_head_p(v, sym("xaire-href"))):
         addr = nth(1, v)
         htag = nth(2, v)
-        if (htag == 1):
+        if al_num_eq(htag, 1):
             return cons(xaire_reify_mem_val(xaire_mem_load(mem, (addr + 8), "val"), mem, dgen, al_wrap((depth + 1))), xaire_reify_mem_val(xaire_mem_load(mem, (addr + 16), "val"), mem, dgen, al_wrap((depth + 1))))
-        elif (htag == 5):
+        elif al_num_eq(htag, 5):
             hk = xaire_href_hdr_kind(addr, mem)
-            if (numberp(hk) and (hk == 104)):
+            if (numberp(hk) and al_num_eq(hk, 104)):
                 vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
                 return xaire_list_to_vec(xaire_reify_list_items(xaire_href_vec_to_list(mem, addr, 0, vlen, None), mem, dgen, depth, None))
-            elif (numberp(hk) and (hk == 216)):
+            elif (numberp(hk) and al_num_eq(hk, 216)):
                 return xaire_unwrap_f64(xaire_mem_load(mem, (addr + 8), "f64"))
             else:
                 return v
@@ -1137,14 +1177,14 @@ def xaire_href_raw_payload_eq(a1, a2, off, totb, is_f64, mem):
     elif al_truthy(is_f64):
         f1 = xaire_unwrap_f64(xaire_mem_load(mem, (a1 + off), "f64"))
         f2 = xaire_unwrap_f64(xaire_mem_load(mem, (a2 + off), "f64"))
-        if (f64p(f1) and f64p(f2) and (f1 == f2)):
+        if (f64p(f1) and f64p(f2) and al_num_eq(f1, f2)):
             return xaire_href_raw_payload_eq(a1, a2, (off + 8), totb, is_f64, mem)
         else:
             return None
     else:
         i1 = xaire_unwrap_int(xaire_mem_load(mem, (a1 + off), "i64"))
         i2 = xaire_unwrap_int(xaire_mem_load(mem, (a2 + off), "i64"))
-        if (numberp(i1) and numberp(i2) and (i1 == i2)):
+        if (numberp(i1) and numberp(i2) and al_num_eq(i1, i2)):
             return xaire_href_raw_payload_eq(a1, a2, (off + 8), totb, is_f64, mem)
         else:
             return None
@@ -1169,14 +1209,14 @@ def xaire_href_raw_vs_vec_eq(a1, v2, i, k, is_f64, dead_gens, mem):
         elif al_truthy(is_f64):
             f1 = xaire_unwrap_f64(xaire_mem_load(mem, (a1 + 8 + (i * 8)), "f64"))
             f2 = xaire_unwrap_f64(el2)
-            if (f64p(f1) and f64p(f2) and (f1 == f2)):
+            if (f64p(f1) and f64p(f2) and al_num_eq(f1, f2)):
                 return xaire_href_raw_vs_vec_eq(a1, v2, (i + 1), k, is_f64, dead_gens, mem)
             else:
                 return (True, None)
         else:
             i1 = xaire_unwrap_int(xaire_mem_load(mem, (a1 + 8 + (i * 8)), "i64"))
             i2 = xaire_unwrap_strict_int(el2)
-            if (numberp(i1) and numberp(i2) and (i1 == i2)):
+            if (numberp(i1) and numberp(i2) and al_num_eq(i1, i2)):
                 return xaire_href_raw_vs_vec_eq(a1, v2, (i + 1), k, is_f64, dead_gens, mem)
             else:
                 return (True, None)
@@ -1203,26 +1243,26 @@ def xaire_deep_equal_wl(wl, dead_gens, mem):
             elif (al_truthy(xaire_tag_head_p(dx, sym("xaire-clo"))) or al_truthy(xaire_tag_head_p(dy, sym("xaire-clo")))):
                 return (True, None)
             elif (al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(dy, sym("xaire-href")))):
-                if ((nth(1, dx) == nth(1, dy)) and (nth(2, dx) == nth(2, dy))):
+                if (al_num_eq(nth(1, dx), nth(1, dy)) and al_num_eq(nth(2, dx), nth(2, dy))):
                     return xaire_deep_equal_wl(rem, dead_gens, mem)
-                elif ((nth(2, dx) == 5) and (nth(2, dy) == 5) and (not (mem is None))):
+                elif (al_num_eq(nth(2, dx), 5) and al_num_eq(nth(2, dy), 5) and (not (mem is None))):
                     a1 = nth(1, dx)
                     a2 = nth(1, dy)
                     hk1 = xaire_href_hdr_kind(a1, mem)
                     hk2 = xaire_href_hdr_kind(a2, mem)
                     tb1 = xaire_href_totb(a1, mem)
                     tb2 = xaire_href_totb(a2, mem)
-                    if (numberp(hk1) and numberp(hk2) and (hk1 == hk2) and ((hk1 == 120) or (hk1 == 152)) and (tb1 == tb2) and (tb1 >= 16)):
-                        if al_truthy(xaire_href_raw_payload_eq(a1, a2, 16, tb1, (hk1 == 120), mem)):
+                    if (numberp(hk1) and numberp(hk2) and al_num_eq(hk1, hk2) and (al_num_eq(hk1, 120) or al_num_eq(hk1, 152)) and al_num_eq(tb1, tb2) and (tb1 >= 16)):
+                        if al_truthy(xaire_href_raw_payload_eq(a1, a2, 16, tb1, al_bool(al_num_eq(hk1, 120)), mem)):
                             t1 = xaire_mem_load(mem, (a1 + 8), "val")
                             t2 = xaire_mem_load(mem, (a2 + 8), "val")
                             return xaire_deep_equal_wl(cons(cons(t1, t2), rem), dead_gens, mem)
                         else:
                             return (True, None)
-                    elif (numberp(hk1) and numberp(hk2) and (hk1 == 104) and (hk2 == 104)):
+                    elif (numberp(hk1) and numberp(hk2) and al_num_eq(hk1, 104) and al_num_eq(hk2, 104)):
                         n1 = xaire_unwrap_int(xaire_mem_load(mem, (a1 + 8), "i64"))
                         n2 = xaire_unwrap_int(xaire_mem_load(mem, (a2 + 8), "i64"))
-                        if (numberp(n1) and numberp(n2) and (n1 == n2)):
+                        if (numberp(n1) and numberp(n2) and al_num_eq(n1, n2)):
                             return xaire_deep_equal_wl(xaire_href_vec_push_wl(a1, a2, 0, n1, rem, mem), dead_gens, mem)
                         else:
                             return (True, None)
@@ -1230,15 +1270,15 @@ def xaire_deep_equal_wl(wl, dead_gens, mem):
                         return (True, None)
                 else:
                     return (True, None)
-            elif (((al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) and (nth(2, dx) == 5) and vecp(dy)) or (al_truthy(xaire_tag_head_p(dy, sym("xaire-href"))) and (nth(2, dy) == 5) and vecp(dx))) and (not (mem is None))):
+            elif (((al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) and al_num_eq(nth(2, dx), 5) and vecp(dy)) or (al_truthy(xaire_tag_head_p(dy, sym("xaire-href"))) and al_num_eq(nth(2, dy), 5) and vecp(dx))) and (not (mem is None))):
                 hv = (dx if al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) else dy)
                 vv = (dy if al_truthy(xaire_tag_head_p(dx, sym("xaire-href"))) else dx)
                 a1 = nth(1, hv)
                 hk = xaire_href_hdr_kind(a1, mem)
                 tb = xaire_href_totb(a1, mem)
-                if (numberp(hk) and ((hk == 120) or (hk == 152)) and (tb >= 16) and (al_len(vv) == ((tb - 8) // 8))):
-                    k = ((tb - 16) // 8)
-                    okc, eqp = xaire_href_raw_vs_vec_eq(a1, vv, 1, k, (hk == 120), dead_gens, mem)
+                if (numberp(hk) and (al_num_eq(hk, 120) or al_num_eq(hk, 152)) and (tb >= 16) and al_num_eq(al_len(vv), al_div((tb - 8), 8))):
+                    k = al_div((tb - 16), 8)
+                    okc, eqp = xaire_href_raw_vs_vec_eq(a1, vv, 1, k, al_bool(al_num_eq(hk, 120)), dead_gens, mem)
                     if (okc is None):
                         return (None, eqp)
                     elif (eqp is None):
@@ -1251,19 +1291,19 @@ def xaire_deep_equal_wl(wl, dead_gens, mem):
             elif (al_truthy(xaire_tag_head_p(dx, sym("xaire-struct"))) and al_truthy(xaire_tag_head_p(dy, sym("xaire-struct")))):
                 fx = nth(2, dx)
                 fy = nth(2, dy)
-                if ((nth(1, dx) == nth(1, dy)) and (xaire_list_len(fx) == xaire_list_len(fy))):
+                if (al_equal(nth(1, dx), nth(1, dy)) and al_num_eq(xaire_list_len(fx), xaire_list_len(fy))):
                     return xaire_deep_equal_wl(xaire_push_zip_wl(fx, fy, rem), dead_gens, mem)
                 else:
                     return (True, None)
             elif (pairp(dx) and (not al_truthy(xaire_raw_p(dx))) and (not al_truthy(xaire_special_val_p(dx))) and pairp(dy) and (not al_truthy(xaire_raw_p(dy))) and (not al_truthy(xaire_special_val_p(dy)))):
                 return xaire_deep_equal_wl(cons(cons(head(dx), head(dy)), cons(cons(tail(dx), tail(dy)), rem)), dead_gens, mem)
             elif (vecp(dx) and vecp(dy)):
-                if (al_len(dx) == al_len(dy)):
+                if al_num_eq(al_len(dx), al_len(dy)):
                     return xaire_deep_equal_wl(xaire_push_zip_wl(xaire_vec_to_list(dx), xaire_vec_to_list(dy), rem), dead_gens, mem)
                 else:
                     return (True, None)
             elif (mapp(dx) and mapp(dy)):
-                if (not (al_len(dx) == al_len(dy))):
+                if (not al_num_eq(al_len(dx), al_len(dy))):
                     return (True, None)
                 else:
                     okm, nwl = xaire_push_map_cmp_wl(map_keys(dx), dx, dy, rem)
@@ -1271,7 +1311,7 @@ def xaire_deep_equal_wl(wl, dead_gens, mem):
                         return (True, None)
                     else:
                         return xaire_deep_equal_wl(nwl, dead_gens, mem)
-            elif (dx == dy):
+            elif al_equal(dx, dy):
                 return xaire_deep_equal_wl(rem, dead_gens, mem)
             else:
                 return (True, None)
@@ -1293,7 +1333,7 @@ def xaire_rt_list_length(xs, dead_gens, mem, n):
     ok, dv = xaire_deref(xs, dead_gens)
     if (ok is None):
         return (None, dv)
-    elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (nth(2, dv) == 1)):
+    elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 1)):
         return xaire_rt_list_length(xaire_mem_load(mem, (nth(1, dv) + 16), "val"), dead_gens, mem, al_wrap((n + 1)))
     elif (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))):
         return xaire_rt_list_length(tail(dv), dead_gens, mem, al_wrap((n + 1)))
@@ -1345,7 +1385,7 @@ def xaire_evac_finish(val, stk, dead_gens, outer_gen, evst):
         tag = nth(0, fr)
         if al_eq(tag, sym("ev-aobj")):
             og = nth(1, fr)
-            return xaire_evac_finish((val if (og == 0) else xaire_mk_aobj(og, val)), rem, dead_gens, outer_gen, evst)
+            return xaire_evac_finish((val if al_num_eq(og, 0) else xaire_mk_aobj(og, val)), rem, dead_gens, outer_gen, evst)
         elif al_eq(tag, sym("ev-href-slot")):
             src_addr = nth(1, fr)
             dst_base = nth(2, fr)
@@ -1481,9 +1521,9 @@ def xaire_evacuate_list(vals, dead_gens, outer_gen, evst, acc):
 def xaire_fmt_f64(x):
     if al_truthy(xaire_f64_nan_p(x)):
         return "nan"
-    elif (x == xaire_f64_inf()):
+    elif al_num_eq(x, xaire_f64_inf()):
         return "inf"
-    elif (x == xaire_f64_ninf()):
+    elif al_num_eq(x, xaire_f64_ninf()):
         return "-inf"
     else:
         return f64_to_str(x)
@@ -1518,7 +1558,7 @@ def xaire_fmt_vec_elems(ety, elems, acc):
         return reverse(acc)
     else:
         el = head(elems)
-        return xaire_fmt_vec_elems(ety, tail(elems), cons((xaire_bits_to_f64(el) if (ety == "f64") else (xaire_bits32_to_f64(el) if (ety == "f32") else el)), acc))
+        return xaire_fmt_vec_elems(ety, tail(elems), cons((xaire_bits_to_f64(el) if al_equal(ety, "f64") else (xaire_bits32_to_f64(el) if al_equal(ety, "f32") else el)), acc))
 
 # Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps.
 def xaire_fmt_loop(stk, out):
@@ -1529,7 +1569,7 @@ def xaire_fmt_loop(stk, out):
         rem = tail(stk)
         tag = head(top)
         item = tail(top)
-        if (tag == 0):
+        if al_num_eq(tag, 0):
             return xaire_fmt_loop(rem, cons(item, out))
         elif al_truthy(xaire_tag_head_p(item, sym("xaire-aobj"))):
             return xaire_fmt_loop(cons(cons(1, nth(2, item)), rem), out)
@@ -1603,157 +1643,157 @@ def xaire_format_val(v):
 
 # Kind info: (list kind-num tag)
 def xaire_kind_info(name):
-    if (name == "pair"):
+    if al_equal(name, "pair"):
         return [8, 1]
-    elif (name == "string"):
+    elif al_equal(name, "string"):
         return [16, 2]
-    elif (name == "symbol"):
+    elif al_equal(name, "symbol"):
         return [24, 3]
-    elif (name == "closure"):
+    elif al_equal(name, "closure"):
         return [32, 4]
-    elif (name == "cell"):
+    elif al_equal(name, "cell"):
         return [40, 5]
-    elif (name == "bigint"):
+    elif al_equal(name, "bigint"):
         return [48, 6]
-    elif (name == "f64-vec"):
+    elif al_equal(name, "f64-vec"):
         return [56, 5]
-    elif (name == "pid"):
+    elif al_equal(name, "pid"):
         return [72, 5]
-    elif (name == "f32-vec"):
+    elif al_equal(name, "f32-vec"):
         return [88, 5]
-    elif (name == "vec"):
+    elif al_equal(name, "vec"):
         return [104, 5]
-    elif (name == "raw-f64-struct"):
+    elif al_equal(name, "raw-f64-struct"):
         return [120, 5]
-    elif (name == "i64-vec"):
+    elif al_equal(name, "i64-vec"):
         return [136, 5]
-    elif (name == "raw-i64-struct"):
+    elif al_equal(name, "raw-i64-struct"):
         return [152, 5]
-    elif (name == "map"):
+    elif al_equal(name, "map"):
         return [168, 5]
-    elif (name == "future"):
+    elif al_equal(name, "future"):
         return [176, 5]
-    elif (name == "i32-vec"):
+    elif al_equal(name, "i32-vec"):
         return [184, 5]
-    elif (name == "slice"):
+    elif al_equal(name, "slice"):
         return [200, 5]
-    elif (name == "f64"):
+    elif al_equal(name, "f64"):
         return [216, 5]
-    elif (name == "hnode"):
+    elif al_equal(name, "hnode"):
         return [232, 5]
-    elif (name == "u8-vec"):
+    elif al_equal(name, "u8-vec"):
         return [248, 5]
     else:
         return None
 
 # Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI.
 def xaire_tc_slot_info(name):
-    if (name == "base"):
+    if al_equal(name, "base"):
         return [0, None]
-    elif (name == "thread-kind"):
+    elif al_equal(name, "thread-kind"):
         return [8, None]
-    elif (name == "nursery-start"):
+    elif al_equal(name, "nursery-start"):
         return [16, None]
-    elif (name == "nursery-end"):
+    elif al_equal(name, "nursery-end"):
         return [24, None]
-    elif (name == "nursery-size"):
+    elif al_equal(name, "nursery-size"):
         return [32, None]
-    elif (name == "old-start"):
+    elif al_equal(name, "old-start"):
         return [40, None]
-    elif (name == "old-end"):
+    elif al_equal(name, "old-end"):
         return [48, None]
-    elif (name == "old-bump"):
+    elif al_equal(name, "old-bump"):
         return [56, None]
-    elif (name == "old-alt-start"):
+    elif al_equal(name, "old-alt-start"):
         return [64, None]
-    elif (name == "old-alt-end"):
+    elif al_equal(name, "old-alt-end"):
         return [72, None]
-    elif (name == "semi-size"):
+    elif al_equal(name, "semi-size"):
         return [80, None]
-    elif (name == "is-major"):
+    elif al_equal(name, "is-major"):
         return [96, None]
-    elif (name == "weak-sym-head"):
+    elif al_equal(name, "weak-sym-head"):
         return [104, None]
-    elif (name == "weak-sym-dirty"):
+    elif al_equal(name, "weak-sym-dirty"):
         return [112, None]
-    elif (name == "remset-buf"):
+    elif al_equal(name, "remset-buf"):
         return [120, None]
-    elif (name == "remset-count"):
+    elif al_equal(name, "remset-count"):
         return [128, None]
-    elif (name == "remset-cap"):
+    elif al_equal(name, "remset-cap"):
         return [136, None]
-    elif (name == "gc-minor-cnt"):
+    elif al_equal(name, "gc-minor-cnt"):
         return [144, None]
-    elif (name == "gc-major-cnt"):
+    elif al_equal(name, "gc-major-cnt"):
         return [152, None]
-    elif (name == "gc-bytes-alloc"):
+    elif al_equal(name, "gc-bytes-alloc"):
         return [160, None]
-    elif (name == "gc-bytes-live"):
+    elif al_equal(name, "gc-bytes-live"):
         return [168, None]
-    elif (name == "extra-argc"):
+    elif al_equal(name, "extra-argc"):
         return [200, None]
-    elif (name == "catch-top"):
+    elif al_equal(name, "catch-top"):
         return [208, None]
-    elif (name == "mv-count"):
+    elif al_equal(name, "mv-count"):
         return [216, None]
-    elif (name == "mv-marker"):
+    elif al_equal(name, "mv-marker"):
         return [224, None]
-    elif (name == "mv-roots"):
+    elif al_equal(name, "mv-roots"):
         return [232, True]
-    elif (name == "non-main"):
+    elif al_equal(name, "non-main"):
         return [272, None]
-    elif (name == "jit-roots"):
+    elif al_equal(name, "jit-roots"):
         return [280, True]
-    elif (name == "sandbox"):
+    elif al_equal(name, "sandbox"):
         return [320, None]
-    elif (name == "jit-chain"):
+    elif al_equal(name, "jit-chain"):
         return [400, True]
-    elif (name == "equal-depth"):
+    elif al_equal(name, "equal-depth"):
         return [440, None]
-    elif (name == "fmt-depth"):
+    elif al_equal(name, "fmt-depth"):
         return [448, None]
-    elif (name == "caps-mask"):
+    elif al_equal(name, "caps-mask"):
         return [496, None]
-    elif (name == "stack-limit"):
+    elif al_equal(name, "stack-limit"):
         return [504, None]
-    elif (name == "extra-args"):
+    elif al_equal(name, "extra-args"):
         return [512, True]
-    elif (name == "catch-records"):
+    elif al_equal(name, "catch-records"):
         return [8704, None]
-    elif (name == "arena-stack"):
+    elif al_equal(name, "arena-stack"):
         return [63424, None]
-    elif (name == "sb-stack-limit"):
+    elif al_equal(name, "sb-stack-limit"):
         return [65472, None]
-    elif (name == "root-stash"):
+    elif al_equal(name, "root-stash"):
         return [65480, True]
-    elif (name == "arena-base"):
+    elif al_equal(name, "arena-base"):
         return [65488, None]
-    elif (name == "arena-depth"):
+    elif al_equal(name, "arena-depth"):
         return [65496, None]
-    elif (name == "errbuf"):
+    elif al_equal(name, "errbuf"):
         return [65536, None]
-    elif (name == "efw"):
+    elif al_equal(name, "efw"):
         return [66560, None]
     else:
         return None
 
 # Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store.
 def xaire_tc_slot_qwords(name):
-    if (name == "mv-roots"):
+    if al_equal(name, "mv-roots"):
         return 4
-    elif (name == "extra-args"):
+    elif al_equal(name, "extra-args"):
         return 1024
-    elif (name == "jit-roots"):
+    elif al_equal(name, "jit-roots"):
         return 2
-    elif (name == "sandbox"):
+    elif al_equal(name, "sandbox"):
         return 10
-    elif (name == "catch-records"):
+    elif al_equal(name, "catch-records"):
         return 6836
-    elif (name == "arena-stack"):
+    elif al_equal(name, "arena-stack"):
         return 256
-    elif (name == "errbuf"):
+    elif al_equal(name, "errbuf"):
         return 128
-    elif (name == "efw"):
+    elif al_equal(name, "efw"):
         return 8
     elif (not (xaire_tc_slot_info(name) is None)):
         return 1
@@ -1785,20 +1825,20 @@ def xaire_val_is_kind_p(v, kname, dead_gens, mem):
     ok, dv = xaire_deref(v, dead_gens)
     if (ok is None):
         return (None, dv)
-    elif (kname == "fix"):
+    elif al_equal(kname, "fix"):
         return (True, xaire_fixnum_p(dv))
-    elif (kname == "number"):
-        return (True, ((lambda tg, hk: ((tg == 6) or ((tg == 5) and (numberp(hk) and (hk == 216)))))(nth(2, dv), xaire_href_hdr_kind(nth(1, dv), mem)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else (numberp(dv) or f64p(dv))))
-    elif (kname == "list"):
-        return (True, ((nth(2, dv) == 1) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else ((dv is None) or (pairp(dv) and ((not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv))))))))
+    elif al_equal(kname, "number"):
+        return (True, ((lambda tg, hk: (al_bool(al_num_eq(tg, 6)) or (al_bool(al_num_eq(tg, 5)) and (numberp(hk) and al_bool(al_num_eq(hk, 216))))))(nth(2, dv), xaire_href_hdr_kind(nth(1, dv), mem)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else (numberp(dv) or f64p(dv))))
+    elif al_equal(kname, "list"):
+        return (True, (al_bool(al_num_eq(nth(2, dv), 1)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else (al_bool((dv is None)) or (pairp(dv) and (al_bool((not al_truthy(xaire_raw_p(dv)))) and al_bool((not al_truthy(xaire_special_val_p(dv)))))))))
     elif al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))):
         ki = xaire_kind_info(kname)
         addr = nth(1, dv)
         tg = nth(2, dv)
         hk = xaire_href_hdr_kind(addr, mem)
-        return (True, ((not (ki is None)) and ((tg == nth(1, ki)) and (numberp(hk) and (hk == nth(0, ki))))))
+        return (True, (al_bool((not (ki is None))) and (al_bool(al_num_eq(tg, nth(1, ki))) and (numberp(hk) and al_bool(al_num_eq(hk, nth(0, ki)))))))
     else:
-        return (True, (None if al_truthy(xaire_raw_p(dv)) else ((pairp(dv) and (not al_truthy(xaire_special_val_p(dv)))) if (kname == "pair") else (stringp(dv) if (kname == "string") else (((not (dv is None)) and symbolp(dv)) if (kname == "symbol") else (xaire_tag_head_p(dv, sym("xaire-clo")) if (kname == "closure") else ((numberp(dv) and (not al_truthy(xaire_fixnum_p(dv)))) if (kname == "bigint") else (isinstance(dv, list) if (kname == "f64-vec") else (pidp(dv) if (kname == "pid") else (isinstance(dv, list) if (kname == "f32-vec") else ((True if vecp(dv) else ((nth(1, dv) == "vec") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None)) if (kname == "vec") else (((nth(1, dv) == "raw-f64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if (kname == "raw-f64-struct") else (isinstance(dv, list) if (kname == "i64-vec") else (((nth(1, dv) == "raw-i64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if (kname == "raw-i64-struct") else (mapp(dv) if (kname == "map") else (futurep(dv) if (kname == "future") else (isinstance(dv, list) if (kname == "i32-vec") else (slicep(dv) if (kname == "slice") else (f64p(dv) if (kname == "f64") else (isinstance(dv, list) if (kname == "u8-vec") else (((nth(1, dv) == "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if (kname == "cell") else (((nth(1, dv) == "hnode") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if (kname == "hnode") else None))))))))))))))))))))))
+        return (True, (None if al_truthy(xaire_raw_p(dv)) else ((pairp(dv) and al_bool((not al_truthy(xaire_special_val_p(dv))))) if al_equal(kname, "pair") else (stringp(dv) if al_equal(kname, "string") else ((al_bool((not (dv is None))) and symbolp(dv)) if al_equal(kname, "symbol") else (xaire_tag_head_p(dv, sym("xaire-clo")) if al_equal(kname, "closure") else ((numberp(dv) and al_bool((not al_truthy(xaire_fixnum_p(dv))))) if al_equal(kname, "bigint") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f64-vec") else (pidp(dv) if al_equal(kname, "pid") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f32-vec") else ((True if vecp(dv) else (al_equal(nth(1, dv), "vec") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None)) if al_equal(kname, "vec") else ((al_equal(nth(1, dv), "raw-f64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-f64-struct") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i64-vec") else ((al_equal(nth(1, dv), "raw-i64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-i64-struct") else (mapp(dv) if al_equal(kname, "map") else (futurep(dv) if al_equal(kname, "future") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i32-vec") else (slicep(dv) if al_equal(kname, "slice") else (f64p(dv) if al_equal(kname, "f64") else (al_bool(isinstance(dv, list)) if al_equal(kname, "u8-vec") else ((al_equal(nth(1, dv), "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "cell") else ((al_equal(nth(1, dv), "hnode") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "hnode") else None))))))))))))))))))))))
 
 # Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
 def xaire_val_len(v, dead_gens):
@@ -1838,21 +1878,21 @@ def xaire_check_fact(v, fact, env, dead_gens, mem, ctx):
     if (ok0 is None):
         return (None, dv)
     elif stringp(fact):
-        if (fact == "fix"):
+        if al_equal(fact, "fix"):
             if al_truthy(xaire_fixnum_p(dv)):
                 return (True, None)
             else:
                 return (None, [sym("fact-fail"), (ctx + ": expected fix, got " + xaire_format_val(v))])
-        elif (fact == "nonzero"):
+        elif al_equal(fact, "nonzero"):
             nv = xaire_unwrap_strict_int(dv)
             fv = xaire_unwrap_f64(dv)
             if numberp(nv):
-                if (not (nv == 0)):
+                if (not al_num_eq(nv, 0)):
                     return (True, None)
                 else:
                     return (None, [sym("fact-fail"), (ctx + ": expected nonzero, got 0")])
             elif f64p(fv):
-                if (not (fv == f64(0))):
+                if (not al_num_eq(fv, f64(0))):
                     return (True, None)
                 else:
                     return (None, [sym("fact-fail"), (ctx + ": expected nonzero f64, got 0.0")])
@@ -1862,7 +1902,7 @@ def xaire_check_fact(v, fact, env, dead_gens, mem, ctx):
             return (True, None)
     elif pairp(fact):
         hd = head(fact)
-        if (hd == "kind"):
+        if al_equal(hd, "kind"):
             k = nth(1, fact)
             ok, res = xaire_val_is_kind_p(dv, k, dead_gens, mem)
             if (ok is None):
@@ -1871,16 +1911,16 @@ def xaire_check_fact(v, fact, env, dead_gens, mem, ctx):
                 return (True, None)
             else:
                 return (None, [sym("fact-fail"), (ctx + ": expected (kind " + (k + ("), got " + xaire_format_val(v))))])
-        elif (hd == "tag"):
+        elif al_equal(hd, "tag"):
             tg = nth(1, fact)
             ok, actual = xaire_val_tag(dv, dead_gens, mem)
             if (ok is None):
                 return (None, actual)
-            elif (actual == tg):
+            elif al_num_eq(actual, tg):
                 return (True, None)
             else:
                 return (None, [sym("fact-fail"), (ctx + ": expected (tag " + (str(tg) + ("), got tag " + str(actual))))])
-        elif (hd == "range"):
+        elif al_equal(hd, "range"):
             lo = nth(1, fact)
             hi = nth(2, fact)
             nv = xaire_unwrap_strict_int(dv)
@@ -1888,17 +1928,17 @@ def xaire_check_fact(v, fact, env, dead_gens, mem, ctx):
                 return (True, None)
             else:
                 return (None, [sym("fact-fail"), (ctx + ": expected (range " + (str(lo) + (" " + (str(hi) + ("), got " + xaire_format_val(v))))))])
-        elif (hd == "len-of"):
+        elif al_equal(hd, "len-of"):
             tname = nth(1, fact)
             nv = xaire_unwrap_strict_int(dv)
-            th = (tname in env)
+            th = al_bool((tname in env))
             if (not al_truthy(th)):
                 return (None, [sym("fact-fail"), (ctx + ": len-of target not in scope: " + tname)])
             else:
                 ok, tlen = xaire_val_len(env.get(tname), dead_gens)
                 if (ok is None):
                     return (None, tlen)
-                elif (numberp(nv) and numberp(tlen) and (nv == tlen)):
+                elif (numberp(nv) and numberp(tlen) and al_num_eq(nv, tlen)):
                     return (True, None)
                 else:
                     return (None, [sym("fact-fail"), (ctx + ": expected (len-of " + (tname + (")=" + (str(tlen) + (", got " + xaire_format_val(v))))))])
@@ -1967,12 +2007,12 @@ def xaire_val_to_word64(v):
 # Decodes a 64-bit tagged Alien machine word back into nil, t, a signed fixnum, or a tagged heap href.
 def xaire_word64_to_val(u64):
     tg = (u64 % 8)
-    if (u64 == 7):
+    if al_num_eq(u64, 7):
         return None
-    elif (u64 == 19):
+    elif al_num_eq(u64, 19):
         return True
-    elif (tg == 0):
-        return (xaire_i64_wrap(u64) // 8)
+    elif al_num_eq(tg, 0):
+        return al_div(xaire_i64_wrap(u64), 8)
     else:
         return xaire_mk_href((u64 - tg), tg)
 
@@ -2007,7 +2047,7 @@ def xaire_read_byte(mem, addr):
     off = (addr % 8)
     waddr = (addr - off)
     u = xaire_word_as_u64(mem.get(waddr))
-    return ((u // xaire_pow2((off * 8))) % 256)
+    return (al_div(u, xaire_pow2((off * 8))) % 256)
 
 # Updates a single byte inside an 8-byte word cell, converting the touched word into raw wraw bits.
 def xaire_write_byte(mem, addr, b):
@@ -2015,7 +2055,7 @@ def xaire_write_byte(mem, addr, b):
     waddr = (addr - off)
     u = xaire_word_as_u64(mem.get(waddr))
     sh = xaire_pow2((off * 8))
-    oldb = ((u // sh) % 256)
+    oldb = (al_div(u, sh) % 256)
     nu = ((u - (oldb * sh)) + ((b % 256) * sh))
     return map_put(mem, waddr, [sym("wraw"), nu])
 
@@ -2032,32 +2072,32 @@ def xaire_write_bytes_le_loop(mem, addr, u, i, n):
     if (i >= n):
         return mem
     else:
-        return xaire_write_bytes_le_loop(xaire_write_byte(mem, (addr + i), (u % 256)), addr, (u // 256), al_wrap((i + 1)), n)
+        return xaire_write_bytes_le_loop(xaire_write_byte(mem, (addr + i), (u % 256)), addr, al_div(u, 256), al_wrap((i + 1)), n)
 
 # Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads.
 def xaire_mem_load(mem, addr, ty):
-    if ((ty == "val") and ((addr % 8) == 0)):
+    if (al_equal(ty, "val") and al_num_eq((addr % 8), 0)):
         return xaire_word_as_val(mem.get(addr))
-    elif (ty == "val"):
+    elif al_equal(ty, "val"):
         return xaire_word64_to_val(xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
-    elif (ty == "ptr"):
-        u = (xaire_word_as_u64(mem.get(addr)) if ((addr % 8) == 0) else xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
+    elif al_equal(ty, "ptr"):
+        u = (xaire_word_as_u64(mem.get(addr)) if al_num_eq((addr % 8), 0) else xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
         return xaire_mk_ptr(u)
-    elif (ty == "f64"):
-        u = (xaire_word_as_u64(mem.get(addr)) if ((addr % 8) == 0) else xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
+    elif al_equal(ty, "f64"):
+        u = (xaire_word_as_u64(mem.get(addr)) if al_num_eq((addr % 8), 0) else xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
         return xaire_mk_f64(xaire_bits_to_f64(u))
-    elif (ty == "f32"):
+    elif al_equal(ty, "f32"):
         u = xaire_read_bytes_le_loop(mem, addr, 0, 4, 0)
         return xaire_mk_f64(xaire_bits32_to_f64(u))
-    elif (ty == "b1"):
+    elif al_equal(ty, "b1"):
         b = xaire_read_byte(mem, addr)
-        return xaire_mk_b1((not (b == 0)))
-    elif (ty == "i64"):
-        u = (xaire_word_as_u64(mem.get(addr)) if ((addr % 8) == 0) else xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
+        return xaire_mk_b1(al_bool((not al_num_eq(b, 0))))
+    elif al_equal(ty, "i64"):
+        u = (xaire_word_as_u64(mem.get(addr)) if al_num_eq((addr % 8), 0) else xaire_read_bytes_le_loop(mem, addr, 0, 8, 0))
         return xaire_mk_i64(u)
-    elif ((ty == "i32") or (ty == "i16") or (ty == "i8")):
+    elif (al_equal(ty, "i32") or al_equal(ty, "i16") or al_equal(ty, "i8")):
         w = xaire_type_bits(ty)
-        nb = (w // 8)
+        nb = al_div(w, 8)
         u = xaire_read_bytes_le_loop(mem, addr, 0, nb, 0)
         return xaire_mk_int_typed(u, ty)
     else:
@@ -2065,36 +2105,36 @@ def xaire_mem_load(mem, addr, ty):
 
 # Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise.
 def xaire_mem_store(mem, addr, ty, v):
-    if ((ty == "val") and ((addr % 8) == 0)):
+    if (al_equal(ty, "val") and al_num_eq((addr % 8), 0)):
         return map_put(mem, addr, [sym("wval"), v])
-    elif (ty == "val"):
+    elif al_equal(ty, "val"):
         return xaire_write_bytes_le_loop(mem, addr, xaire_val_to_word64(v), 0, 8)
-    elif (ty == "ptr"):
+    elif al_equal(ty, "ptr"):
         u = xaire_uwrap(xaire_unwrap_int(v), 64)
-        if ((addr % 8) == 0):
+        if al_num_eq((addr % 8), 0):
             return map_put(mem, addr, [sym("wraw"), u])
         else:
             return xaire_write_bytes_le_loop(mem, addr, u, 0, 8)
-    elif (ty == "f64"):
+    elif al_equal(ty, "f64"):
         u = xaire_f64_to_bits(xaire_unwrap_f64(v))
-        if ((addr % 8) == 0):
+        if al_num_eq((addr % 8), 0):
             return map_put(mem, addr, [sym("wraw"), u])
         else:
             return xaire_write_bytes_le_loop(mem, addr, u, 0, 8)
-    elif (ty == "f32"):
+    elif al_equal(ty, "f32"):
         u = xaire_f64_to_bits32(xaire_unwrap_f64(v))
         return xaire_write_bytes_le_loop(mem, addr, u, 0, 4)
-    elif (ty == "b1"):
+    elif al_equal(ty, "b1"):
         return xaire_write_byte(mem, addr, (1 if al_truthy(xaire_b1_true_p(v)) else 0))
-    elif (ty == "i64"):
+    elif al_equal(ty, "i64"):
         u = xaire_uwrap(xaire_unwrap_int(v), 64)
-        if ((addr % 8) == 0):
+        if al_num_eq((addr % 8), 0):
             return map_put(mem, addr, [sym("wraw"), u])
         else:
             return xaire_write_bytes_le_loop(mem, addr, u, 0, 8)
-    elif ((ty == "i32") or (ty == "i16") or (ty == "i8")):
+    elif (al_equal(ty, "i32") or al_equal(ty, "i16") or al_equal(ty, "i8")):
         w = xaire_type_bits(ty)
-        nb = (w // 8)
+        nb = al_div(w, 8)
         u = xaire_uwrap(xaire_unwrap_int(v), w)
         return xaire_write_bytes_le_loop(mem, addr, u, 0, nb)
     else:
@@ -2102,13 +2142,13 @@ def xaire_mem_store(mem, addr, ty, v):
 
 # Validates that the stored value matches the float or integer/pointer memory type before calling xaire-mem-store.
 def xaire_mem_store_safe(mem, addr, ty, v, op):
-    if ((ty == "f64") or (ty == "f32")):
+    if (al_equal(ty, "f64") or al_equal(ty, "f32")):
         fv = xaire_unwrap_f64(v)
         if f64p(fv):
             return (True, xaire_mem_store(mem, addr, ty, v))
         else:
             return (None, [sym("trap"), "type", (op + ": expected f64 for " + (ty + " store"))])
-    elif ((ty == "ptr") or (ty == "i64") or (ty == "i32") or (ty == "i16") or (ty == "i8")):
+    elif (al_equal(ty, "ptr") or al_equal(ty, "i64") or al_equal(ty, "i32") or al_equal(ty, "i16") or al_equal(ty, "i8")):
         iv = xaire_unwrap_int(v)
         if numberp(iv):
             return (True, xaire_mem_store(mem, addr, ty, v))
@@ -2183,7 +2223,7 @@ def xaire_memcpy_rev_loop(mem, dst, src, i):
 def xaire_memcpy(mem, dst, src, n):
     if (n <= 0):
         return mem
-    elif (((dst % 8) == 0) and ((src % 8) == 0) and ((n % 8) == 0)):
+    elif (al_num_eq((dst % 8), 0) and al_num_eq((src % 8), 0) and al_num_eq((n % 8), 0)):
         if ((dst > src) and (dst < (src + n))):
             return xaire_memcpy_words_rev_loop(mem, dst, src, (n - 8))
         else:
@@ -2210,7 +2250,7 @@ def xaire_err(msg):
 
 # Tests whether a parser result pair represents an error.
 def xaire_err_p(r):
-    return (head(r) is None)
+    return al_bool((head(r) is None))
 
 # Pre-check balanced parens/strings so invalid input fails cleanly before parse-lisp.
 # Scans past a double-quoted string literal (respecting backslash escapes), returning nil if unterminated.
@@ -2219,9 +2259,9 @@ def xaire_scan_str_bal(s, i, n):
         return None
     else:
         cc = al_at(s, i)
-        if (cc == 34):
+        if al_num_eq(cc, 34):
             return al_wrap((i + 1))
-        elif (cc == 92):
+        elif al_num_eq(cc, 92):
             if (al_wrap((i + 1)) < n):
                 return xaire_scan_str_bal(s, al_wrap((i + 2)), n)
             else:
@@ -2235,9 +2275,9 @@ def xaire_scan_bar_bal(s, i, n):
         return None
     else:
         cc = al_at(s, i)
-        if (cc == 124):
+        if al_num_eq(cc, 124):
             return al_wrap((i + 1))
-        elif (cc == 92):
+        elif al_num_eq(cc, 92):
             if (al_wrap((i + 1)) < n):
                 return xaire_scan_bar_bal(s, al_wrap((i + 2)), n)
             else:
@@ -2249,20 +2289,20 @@ def xaire_scan_bar_bal(s, i, n):
 def xaire_skip_cmt_bal(s, i, n):
     if (i >= n):
         return n
-    elif (al_at(s, i) == 10):
+    elif al_num_eq(al_at(s, i), 10):
         return al_wrap((i + 1))
     else:
         return xaire_skip_cmt_bal(s, al_wrap((i + 1)), n)
 
 # Checks whether an ASCII byte is horizontal or vertical whitespace (space, tab, LF, CR).
 def xaire_ws_p(cc):
-    return ((cc == 32) or ((cc == 9) or ((cc == 10) or (cc == 13))))
+    return (al_bool(al_num_eq(cc, 32)) or (al_bool(al_num_eq(cc, 9)) or (al_bool(al_num_eq(cc, 10)) or al_bool(al_num_eq(cc, 13)))))
 
 # Pre-validates balanced parens, strings, |symbols|, and trailing quotes so malformed AIR
 # fails with a clean parse trap instead of crashing host parse-lisp.
 def xaire_check_bal_loop(s, i, n, depth, qpend):
     if (i >= n):
-        if (not (depth == 0)):
+        if (not al_num_eq(depth, 0)):
             return xaire_err("unclosed '(' in input")
         elif al_truthy(qpend):
             return xaire_err("dangling quote at end of input")
@@ -2272,26 +2312,26 @@ def xaire_check_bal_loop(s, i, n, depth, qpend):
         cc = al_at(s, i)
         if al_truthy(xaire_ws_p(cc)):
             return xaire_check_bal_loop(s, al_wrap((i + 1)), n, depth, qpend)
-        elif (cc == 59):
+        elif al_num_eq(cc, 59):
             return xaire_check_bal_loop(s, xaire_skip_cmt_bal(s, al_wrap((i + 1)), n), n, depth, qpend)
-        elif (cc == 34):
+        elif al_num_eq(cc, 34):
             ni = xaire_scan_str_bal(s, al_wrap((i + 1)), n)
             if (ni is None):
                 return xaire_err("unterminated string literal")
             else:
                 return xaire_check_bal_loop(s, ni, n, depth, None)
-        elif (cc == 124):
+        elif al_num_eq(cc, 124):
             ni = xaire_scan_bar_bal(s, al_wrap((i + 1)), n)
             if (ni is None):
                 return xaire_err("unterminated |symbol|")
             else:
                 return xaire_check_bal_loop(s, ni, n, depth, None)
-        elif ((cc == 39) or (cc == 96) or (cc == 44)):
-            ni = (al_wrap((i + 2)) if ((cc == 44) and (al_wrap((i + 1)) < n) and (al_at(s, al_wrap((i + 1))) == 64)) else al_wrap((i + 1)))
+        elif (al_num_eq(cc, 39) or al_num_eq(cc, 96) or al_num_eq(cc, 44)):
+            ni = (al_wrap((i + 2)) if (al_num_eq(cc, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)) else al_wrap((i + 1)))
             return xaire_check_bal_loop(s, ni, n, depth, True)
-        elif (cc == 40):
+        elif al_num_eq(cc, 40):
             return xaire_check_bal_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None)
-        elif (cc == 41):
+        elif al_num_eq(cc, 41):
             if al_truthy(qpend):
                 return xaire_err("dangling quote before ')'")
             elif (depth <= 0):
@@ -2311,11 +2351,11 @@ def xaire_safe_parse_lisp(src):
 
 # Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1).
 def xaire_scalar_type_p(ty):
-    return ((ty == "val") or ((ty == "i64") or ((ty == "i32") or ((ty == "i16") or ((ty == "i8") or ((ty == "f64") or ((ty == "f32") or ((ty == "ptr") or (ty == "b1")))))))))
+    return (al_equal(ty, "val") or (al_equal(ty, "i64") or (al_equal(ty, "i32") or (al_equal(ty, "i16") or (al_equal(ty, "i8") or (al_equal(ty, "f64") or (al_equal(ty, "f32") or (al_equal(ty, "ptr") or al_equal(ty, "b1")))))))))
 
 # Recognizes valid SIMD vector lane element types (i64..i8, f64, f32).
 def xaire_vec_elem_p(ty):
-    return ((ty == "i64") or ((ty == "i32") or ((ty == "i16") or ((ty == "i8") or ((ty == "f64") or (ty == "f32"))))))
+    return (al_equal(ty, "i64") or (al_equal(ty, "i32") or (al_equal(ty, "i16") or (al_equal(ty, "i8") or (al_equal(ty, "f64") or al_equal(ty, "f32"))))))
 
 # Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`.
 def xaire_parse_type(form):
@@ -2330,11 +2370,11 @@ def xaire_parse_type(form):
             return xaire_ok(form)
         else:
             return xaire_err(("invalid type " + form))
-    elif (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) == 3)):
+    elif (pairp(form) and al_truthy(xaire_proper_list_p(form)) and al_num_eq(xaire_list_len(form), 3)):
         hd = xaire_ident_str(head(form))
         el = xaire_ident_str(nth(1, form))
         lanes = nth(2, form)
-        if (((hd == "v") or (hd == "vec")) and stringp(el) and al_truthy(xaire_vec_elem_p(el)) and numberp(lanes) and (lanes >= 1) and (lanes <= 65536)):
+        if ((al_equal(hd, "v") or al_equal(hd, "vec")) and stringp(el) and al_truthy(xaire_vec_elem_p(el)) and numberp(lanes) and (lanes >= 1) and (lanes <= 65536)):
             return xaire_ok([sym("vec"), el, lanes])
         else:
             return xaire_err("invalid vector type")
@@ -2343,7 +2383,7 @@ def xaire_parse_type(form):
 
 # Recognizes valid bare symbolic AIR §4.2 fact names (fix, nonzero, immutable, unique, young, noescape).
 def xaire_fact_valid_str_p(s):
-    return ((s == "fix") or ((s == "nonzero") or ((s == "immutable") or ((s == "unique") or ((s == "young") or (s == "noescape"))))))
+    return (al_equal(s, "fix") or (al_equal(s, "nonzero") or (al_equal(s, "immutable") or (al_equal(s, "unique") or (al_equal(s, "young") or al_equal(s, "noescape"))))))
 
 # Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`.
 def xaire_parse_fact(form):
@@ -2361,26 +2401,26 @@ def xaire_parse_fact(form):
     elif (pairp(form) and al_truthy(xaire_proper_list_p(form))):
         hd = xaire_ident_str(head(form))
         n = xaire_list_len(form)
-        if ((hd == "kind") and (n == 2)):
+        if (al_equal(hd, "kind") and al_num_eq(n, 2)):
             k = xaire_ident_str(nth(1, form))
             if (stringp(k) and (not (xaire_kind_info(k) is None))):
                 return xaire_ok(["kind", k])
             else:
                 return xaire_err("invalid kind in fact")
-        elif ((hd == "tag") and (n == 2)):
+        elif (al_equal(hd, "tag") and al_num_eq(n, 2)):
             tg = nth(1, form)
             if (numberp(tg) and (tg >= 0) and (tg <= 7)):
                 return xaire_ok(["tag", tg])
             else:
                 return xaire_err("invalid tag in fact")
-        elif ((hd == "range") and (n == 3)):
+        elif (al_equal(hd, "range") and al_num_eq(n, 3)):
             lo = nth(1, form)
             hi = nth(2, form)
             if (numberp(lo) and numberp(hi) and (lo <= hi)):
                 return xaire_ok(["range", lo, hi])
             else:
                 return xaire_err("invalid range in fact")
-        elif ((hd == "len-of") and (n == 2)):
+        elif (al_equal(hd, "len-of") and al_num_eq(n, 2)):
             vn = xaire_val_ident_str(nth(1, form))
             if stringp(vn):
                 return xaire_ok(["len-of", vn])
@@ -2475,7 +2515,7 @@ def xaire_hex_imm_p(s):
     if ((n < 3) or (n > 18)):
         return None
     else:
-        return ((al_at(s, 0) == 35) and ((al_at(s, 1) == 120) or (al_at(s, 1) == 88)))
+        return (al_bool(al_num_eq(al_at(s, 0), 35)) and (al_bool(al_num_eq(al_at(s, 1), 120)) or al_bool(al_num_eq(al_at(s, 1), 88))))
 
 # Advances an index past contiguous ASCII decimal digits for float literal validation.
 def xaire_scan_digits(s, i, n):
@@ -2488,18 +2528,18 @@ def xaire_scan_digits(s, i, n):
 def xaire_fl_lit_valid_p(s):
     n = al_len(s)
     c0 = (al_at(s, 0) if (n > 0) else 0)
-    i1 = (1 if ((c0 == 45) or (c0 == 43)) else 0)
+    i1 = (1 if (al_num_eq(c0, 45) or al_num_eq(c0, 43)) else 0)
     e1 = xaire_scan_digits(s, i1, n)
-    if (e1 == i1):
+    if al_num_eq(e1, i1):
         return None
     else:
-        dot = ((e1 < n) and (al_at(s, e1) == 46))
+        dot = (al_bool((e1 < n)) and al_bool(al_num_eq(al_at(s, e1), 46)))
         e2 = (xaire_scan_digits(s, al_wrap((e1 + 1)), n) if al_truthy(dot) else e1)
-        if (al_truthy(dot) and (e2 == al_wrap((e1 + 1)))):
+        if (al_truthy(dot) and al_num_eq(e2, al_wrap((e1 + 1)))):
             return None
         else:
-            e3 = ((lambda j: (lambda k: (-1 if (k == j) else k))(xaire_scan_digits(s, j, n)))((al_wrap((e2 + 2)) if ((al_wrap((e2 + 1)) < n) and ((al_at(s, al_wrap((e2 + 1))) == 45) or (al_at(s, al_wrap((e2 + 1))) == 43))) else al_wrap((e2 + 1)))) if ((e2 < n) and ((al_at(s, e2) == 101) or (al_at(s, e2) == 69))) else e2)
-            return (e3 == n)
+            e3 = ((lambda j: (lambda k: (-1 if al_num_eq(k, j) else k))(xaire_scan_digits(s, j, n)))((al_wrap((e2 + 2)) if ((al_wrap((e2 + 1)) < n) and (al_num_eq(al_at(s, al_wrap((e2 + 1))), 45) or al_num_eq(al_at(s, al_wrap((e2 + 1))), 43))) else al_wrap((e2 + 1)))) if ((e2 < n) and (al_num_eq(al_at(s, e2), 101) or al_num_eq(al_at(s, e2), 69))) else e2)
+            return al_bool(al_num_eq(e3, n))
 
 # Parses a float token string supporting `#x` IEEE-754 bit patterns, +/-inf, nan, and validated decimal literals.
 def xaire_parse_f64_str(s):
@@ -2510,11 +2550,11 @@ def xaire_parse_f64_str(s):
             return None
         else:
             return xaire_bits_to_f64(u)
-    elif ((low == "inf") or (low == "+inf")):
+    elif (al_equal(low, "inf") or al_equal(low, "+inf")):
         return xaire_f64_inf()
-    elif (low == "-inf"):
+    elif al_equal(low, "-inf"):
         return xaire_f64_ninf()
-    elif (low == "nan"):
+    elif al_equal(low, "nan"):
         return xaire_f64_nan()
     elif al_truthy(xaire_fl_lit_valid_p(s)):
         return f64(s)
@@ -2541,7 +2581,7 @@ def xaire_parse_f_operand(v):
 def xaire_parse_simple_op(form):
     if (form is None):
         return xaire_ok([sym("imm-nil")])
-    elif (form == True):
+    elif al_equal(form, True):
         return xaire_ok([sym("imm-t")])
     elif symbolp(form):
         s = symbol_to_string(form)
@@ -2558,45 +2598,45 @@ def xaire_parse_simple_op(form):
     elif (pairp(form) and al_truthy(xaire_proper_list_p(form))):
         hd = xaire_ident_str(head(form))
         n = xaire_list_len(form)
-        if ((hd == "quote") and (n == 2)):
+        if (al_equal(hd, "quote") and al_num_eq(n, 2)):
             return xaire_ok([sym("imm-quote"), nth(1, form)])
-        elif ((hd == "i") and (n == 2) and numberp(nth(1, form))):
+        elif (al_equal(hd, "i") and al_num_eq(n, 2) and numberp(nth(1, form))):
             return xaire_ok([sym("imm-i"), nth(1, form)])
-        elif ((hd == "f") and (n == 2)):
+        elif (al_equal(hd, "f") and al_num_eq(n, 2)):
             return xaire_parse_f_operand(nth(1, form))
-        elif ((hd == "sym") and (n == 2)):
+        elif (al_equal(hd, "sym") and al_num_eq(n, 2)):
             s = xaire_ident_str(nth(1, form))
             if (s is None):
                 return xaire_err("invalid (sym ...)")
             else:
                 return xaire_ok([sym("imm-sym"), s])
-        elif ((hd == "str") and (n == 2) and stringp(nth(1, form))):
+        elif (al_equal(hd, "str") and al_num_eq(n, 2) and stringp(nth(1, form))):
             return xaire_ok([sym("imm-str"), nth(1, form)])
-        elif ((hd == "data") and (n == 2)):
+        elif (al_equal(hd, "data") and al_num_eq(n, 2)):
             lbl = xaire_ident_str(nth(1, form))
             if (lbl is None):
                 return xaire_err("invalid (data ...)")
             else:
                 return xaire_ok([sym("imm-data"), lbl])
-        elif ((hd == "type") and (n == 2)):
+        elif (al_equal(hd, "type") and al_num_eq(n, 2)):
             tr = xaire_parse_type(nth(1, form))
             if al_truthy(xaire_err_p(tr)):
                 return tr
             else:
                 return xaire_ok([sym("imm-type"), tail(tr)])
-        elif ((hd == "kind") and (n == 2)):
+        elif (al_equal(hd, "kind") and al_num_eq(n, 2)):
             k = xaire_ident_str(nth(1, form))
-            if (stringp(k) and ((not (xaire_kind_info(k) is None)) or (k == "fix") or (k == "number") or (k == "list"))):
+            if (stringp(k) and ((not (xaire_kind_info(k) is None)) or al_equal(k, "fix") or al_equal(k, "number") or al_equal(k, "list"))):
                 return xaire_ok([sym("imm-kind"), k])
             else:
                 return xaire_err("unknown kind")
-        elif ((hd == "fact") and (n == 2)):
+        elif (al_equal(hd, "fact") and al_num_eq(n, 2)):
             fr = xaire_parse_fact(nth(1, form))
             if al_truthy(xaire_err_p(fr)):
                 return fr
             else:
                 return xaire_ok([sym("imm-fact"), tail(fr)])
-        elif ((hd == "v") or (hd == "vec")):
+        elif (al_equal(hd, "v") or al_equal(hd, "vec")):
             tr = xaire_parse_type(form)
             if al_truthy(xaire_err_p(tr)):
                 return tr
@@ -2641,7 +2681,7 @@ def xaire_parse_blk_ref(form):
 
 # Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
 def xaire_parse_operand(form):
-    if (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 2) and (xaire_ident_str(head(form)) == "blk")):
+    if (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 2) and al_equal(xaire_ident_str(head(form)), "blk")):
         return xaire_parse_blk_ref(tail(form))
     else:
         return xaire_parse_simple_op(form)
@@ -2659,19 +2699,19 @@ def xaire_parse_op_list(xs, acc):
 
 # Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand.
 def xaire_op_takes_type0_p(op):
-    return ((op == "l.load") or ((op == "l.load.imm") or ((op == "l.load.vol") or ((op == "l.store") or ((op == "l.loadx") or ((op == "l.storex") or ((op == "l.load.acq") or ((op == "l.load.sc") or ((op == "l.store.rel") or ((op == "l.store.sc") or ((op == "l.cas") or ((op == "l.xchg") or ((op == "l.xadd") or ((op == "v.load") or (op == "v.store")))))))))))))))
+    return (al_equal(op, "l.load") or (al_equal(op, "l.load.imm") or (al_equal(op, "l.load.vol") or (al_equal(op, "l.store") or (al_equal(op, "l.loadx") or (al_equal(op, "l.storex") or (al_equal(op, "l.load.acq") or (al_equal(op, "l.load.sc") or (al_equal(op, "l.store.rel") or (al_equal(op, "l.store.sc") or (al_equal(op, "l.cas") or (al_equal(op, "l.xchg") or (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))))))))))))))
 
 # Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name.
 def xaire_op_takes_sym0_p(op):
-    return ((op == "call") or ((op == "call.u") or ((op == "call.rt") or ((op == "tailcall") or ((op == "tailcall.u") or ((op == "tailcall.rt") or ((op == "h.clo.new") or ((op == "l.cpu.has") or ((op == "l.sys") or ((op == "l.sym.addr") or (op == "trap")))))))))))
+    return (al_equal(op, "call") or (al_equal(op, "call.u") or (al_equal(op, "call.rt") or (al_equal(op, "tailcall") or (al_equal(op, "tailcall.u") or (al_equal(op, "tailcall.rt") or (al_equal(op, "h.clo.new") or (al_equal(op, "l.cpu.has") or (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))))))))))
 
 # Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type.
 def xaire_type_form_p(x):
-    return al_or((((xaire_ident_str(head(x)) == "type") if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None), lambda: (not al_truthy(xaire_err_p(xaire_parse_type(x)))))
+    return al_or(((al_equal(xaire_ident_str(head(x)), "type") if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None), lambda: al_bool((not al_truthy(xaire_err_p(xaire_parse_type(x))))))
 
 # Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node.
 def xaire_parse_type_arg0(a0):
-    if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and (xaire_ident_str(head(a0)) == "type")):
+    if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "type")):
         return xaire_parse_simple_op(a0)
     else:
         tr = xaire_parse_type(a0)
@@ -2682,7 +2722,7 @@ def xaire_parse_type_arg0(a0):
 
 # Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing.
 def xaire_parse_sym_arg0(a0):
-    if (symbolp(a0) and (not (a0 == True))):
+    if (symbolp(a0) and (not al_equal(a0, True))):
         s = symbol_to_string(a0)
         if (al_len(s) > 0):
             return xaire_ok([sym("imm-sym"), s])
@@ -2698,18 +2738,18 @@ def xaire_parse_sym_arg0(a0):
 
 # Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`.
 def xaire_parse_kind_arg0(a0):
-    if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and (xaire_ident_str(head(a0)) == "kind")):
+    if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "kind")):
         return xaire_parse_simple_op(a0)
     else:
         k = xaire_ident_str(a0)
-        if (stringp(k) and ((not (xaire_kind_info(k) is None)) or (k == "fix") or (k == "number") or (k == "list"))):
+        if (stringp(k) and ((not (xaire_kind_info(k) is None)) or al_equal(k, "fix") or al_equal(k, "number") or al_equal(k, "list"))):
             return xaire_ok([sym("imm-kind"), k])
         else:
             return xaire_err("unknown kind")
 
 # Parses the fact operand of `h.refine` (bare fact or `(fact F)`) into an `imm-fact` node.
 def xaire_parse_fact_arg(a1):
-    if (pairp(a1) and al_truthy(xaire_proper_list_p(a1)) and (xaire_ident_str(head(a1)) == "fact")):
+    if (pairp(a1) and al_truthy(xaire_proper_list_p(a1)) and al_equal(xaire_ident_str(head(a1)), "fact")):
         return xaire_parse_simple_op(a1)
     else:
         fr = xaire_parse_fact(a1)
@@ -2730,17 +2770,17 @@ def xaire_parse_sw_key(k):
         return xaire_ok([sym("k-sym"), symbol_to_string(k)])
     elif stringp(k):
         return xaire_ok([sym("k-str"), k])
-    elif (pairp(k) and al_truthy(xaire_proper_list_p(k)) and (xaire_list_len(k) == 2)):
+    elif (pairp(k) and al_truthy(xaire_proper_list_p(k)) and al_num_eq(xaire_list_len(k), 2)):
         hd = xaire_ident_str(head(k))
-        if ((hd == "i") and numberp(nth(1, k))):
+        if (al_equal(hd, "i") and numberp(nth(1, k))):
             return xaire_ok([sym("k-int"), nth(1, k)])
-        elif (hd == "sym"):
+        elif al_equal(hd, "sym"):
             s = xaire_ident_str(nth(1, k))
             if stringp(s):
                 return xaire_ok([sym("k-sym"), s])
             else:
                 return xaire_err("invalid switch key")
-        elif ((hd == "str") and stringp(nth(1, k))):
+        elif (al_equal(hd, "str") and stringp(nth(1, k))):
             return xaire_ok([sym("k-str"), nth(1, k)])
         else:
             return xaire_err("invalid switch key")
@@ -2749,7 +2789,7 @@ def xaire_parse_sw_key(k):
 
 # Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm.
 def xaire_sw_key_tag_list_p(k):
-    return ((((lambda hd: ((hd == "i") or ((hd == "sym") or (hd == "str"))))(xaire_ident_str(head(k))) if (xaire_list_len(k) == 2) else None) if al_truthy(xaire_proper_list_p(k)) else None) if pairp(k) else None)
+    return ((((lambda hd: (al_equal(hd, "i") or (al_equal(hd, "sym") or al_equal(hd, "str"))))(xaire_ident_str(head(k))) if al_num_eq(xaire_list_len(k), 2) else None) if al_truthy(xaire_proper_list_p(k)) else None) if pairp(k) else None)
 
 # Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block.
 def xaire_parse_sw_key_group(ks, bref, acc):
@@ -2764,7 +2804,7 @@ def xaire_parse_sw_key_group(ks, bref, acc):
 
 # Parses a single `(key-or-keys target)` arm of a `switch` or `h.case` dispatch.
 def xaire_parse_sw_arm(arm):
-    if (not (pairp(arm) and al_truthy(xaire_proper_list_p(arm)) and (xaire_list_len(arm) == 2))):
+    if (not (pairp(arm) and al_truthy(xaire_proper_list_p(arm)) and al_num_eq(xaire_list_len(arm), 2))):
         return xaire_err("malformed switch arm")
     else:
         kform = head(arm)
@@ -2795,7 +2835,7 @@ def xaire_parse_sw_arms(xs, acc):
 def xaire_all_sw_arms_p(xs):
     if (xs is None):
         return True
-    elif (pairp(head(xs)) and al_truthy(xaire_proper_list_p(head(xs))) and (xaire_list_len(head(xs)) == 2)):
+    elif (pairp(head(xs)) and al_truthy(xaire_proper_list_p(head(xs))) and al_num_eq(xaire_list_len(head(xs)), 2)):
         return xaire_all_sw_arms_p(tail(xs))
     else:
         return None
@@ -2807,17 +2847,17 @@ def xaire_grouped_sw_arms_p(r1):
     elif (pairp(r1) and al_truthy(xaire_proper_list_p(r1)) and al_truthy(xaire_all_sw_arms_p(r1))):
         a0 = head(r1)
         hd = xaire_ident_str(head(a0))
-        return (((not (hd == "i")) and ((not (hd == "sym")) and (not (hd == "str")))) or pairp(nth(1, a0)))
+        return ((al_bool((not al_equal(hd, "i"))) and (al_bool((not al_equal(hd, "sym"))) and al_bool((not al_equal(hd, "str"))))) or pairp(nth(1, a0)))
     else:
         return None
 
 # Recognizes a `(default target)` clause in `switch` and `h.case`.
 def xaire_default_clause_p(x):
-    return ((((xaire_list_len(x) == 2) and (xaire_ident_str(head(x)) == "default")) if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None)
+    return (((al_bool(al_num_eq(xaire_list_len(x), 2)) and al_equal(xaire_ident_str(head(x)), "default")) if al_truthy(xaire_proper_list_p(x)) else None) if pairp(x) else None)
 
 # Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms.
 def xaire_op_tag_hd_p(hd):
-    return ((hd == "i") or ((hd == "f") or ((hd == "sym") or ((hd == "str") or ((hd == "data") or ((hd == "type") or ((hd == "kind") or ((hd == "fact") or (hd == "blk")))))))))
+    return (al_equal(hd, "i") or (al_equal(hd, "f") or (al_equal(hd, "sym") or (al_equal(hd, "str") or (al_equal(hd, "data") or (al_equal(hd, "type") or (al_equal(hd, "kind") or (al_equal(hd, "fact") or al_equal(hd, "blk")))))))))
 
 # Parses ungrouped `h.case` tail entries supporting `(default ...)`, `(key target)` arms, and bare trailing default targets.
 def xaire_parse_hcase_flat(xs, acc):
@@ -2826,10 +2866,10 @@ def xaire_parse_hcase_flat(xs, acc):
     else:
         x = head(xs)
         rem = tail(xs)
-        if (pairp(x) and al_truthy(xaire_proper_list_p(x)) and (xaire_list_len(x) == 2)):
+        if (pairp(x) and al_truthy(xaire_proper_list_p(x)) and al_num_eq(xaire_list_len(x), 2)):
             hd = xaire_ident_str(head(x))
             x1 = nth(1, x)
-            if (hd == "default"):
+            if al_equal(hd, "default"):
                 dr = xaire_parse_blk_ref(x1)
                 if al_truthy(xaire_err_p(dr)):
                     return dr
@@ -2922,8 +2962,8 @@ def xaire_parse_op_args(op, raw_args):
                 return xaire_parse_typed0_rest(a0, rest)
             else:
                 return xaire_parse_op_list(raw_args, None)
-        elif ((op == "l.tc.load") or (op == "l.tc.store")):
-            if ((((op == "l.tc.load") and (n >= 2)) or ((op == "l.tc.store") and (n >= 3))) and al_truthy(xaire_type_form_p(a0))):
+        elif (al_equal(op, "l.tc.load") or al_equal(op, "l.tc.store")):
+            if (((al_equal(op, "l.tc.load") and (n >= 2)) or (al_equal(op, "l.tc.store") and (n >= 3))) and al_truthy(xaire_type_form_p(a0))):
                 r0 = xaire_parse_type_arg0(a0)
                 r1 = xaire_parse_sym_arg0(head(rest))
                 rr = xaire_parse_op_list(tail(rest), None)
@@ -2937,13 +2977,13 @@ def xaire_parse_op_args(op, raw_args):
                     return xaire_ok(cons(tail(r0), cons(tail(r1), tail(rr))))
             else:
                 return xaire_parse_sym0_rest(a0, rest)
-        elif ((op == "l.store.wb") and (n == 4) and al_truthy(xaire_type_form_p(a0))):
+        elif (al_equal(op, "l.store.wb") and al_num_eq(n, 4) and al_truthy(xaire_type_form_p(a0))):
             return xaire_parse_typed0_rest(a0, rest)
-        elif (((op == "l.zext") or (op == "l.sext") or (op == "l.trunc") or (op == "l.bitcast") or (op == "v.broadcast")) and (n == 2) and al_truthy(xaire_type_form_p(a0))):
+        elif ((al_equal(op, "l.zext") or al_equal(op, "l.sext") or al_equal(op, "l.trunc") or al_equal(op, "l.bitcast") or al_equal(op, "v.broadcast")) and al_num_eq(n, 2) and al_truthy(xaire_type_form_p(a0))):
             return xaire_parse_typed0_rest(a0, rest)
         elif al_truthy(xaire_op_takes_sym0_p(op)):
             return xaire_parse_sym0_rest(a0, rest)
-        elif ((op == "h.is") or (op == "h.check")):
+        elif (al_equal(op, "h.is") or al_equal(op, "h.check")):
             r0 = xaire_parse_kind_arg0(a0)
             rr = xaire_parse_op_list(rest, None)
             if al_truthy(xaire_err_p(r0)):
@@ -2952,7 +2992,7 @@ def xaire_parse_op_args(op, raw_args):
                 return rr
             else:
                 return xaire_ok(cons(tail(r0), tail(rr)))
-        elif ((op == "h.refine") and (n == 2)):
+        elif (al_equal(op, "h.refine") and al_num_eq(n, 2)):
             r0 = xaire_parse_operand(a0)
             r1 = xaire_parse_fact_arg(nth(1, raw_args))
             if al_truthy(xaire_err_p(r0)):
@@ -2961,19 +3001,19 @@ def xaire_parse_op_args(op, raw_args):
                 return r1
             else:
                 return xaire_ok([tail(r0), tail(r1)])
-        elif ((op == "h.catch.enter") and (n == 1)):
-            br1 = (xaire_parse_blk_ref(tail(a0)) if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and (xaire_ident_str(head(a0)) == "blk")) else xaire_parse_blk_ref(a0))
+        elif (al_equal(op, "h.catch.enter") and al_num_eq(n, 1)):
+            br1 = (xaire_parse_blk_ref(tail(a0)) if (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "blk")) else xaire_parse_blk_ref(a0))
             if al_truthy(xaire_err_p(br1)):
                 return br1
             else:
                 return xaire_ok([tail(br1)])
-        elif ((op == "l.fcmp") and (n == 3) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and (xaire_ident_str(head(a0)) == "sym")))):
+        elif (al_equal(op, "l.fcmp") and al_num_eq(n, 3) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "sym")))):
             return xaire_parse_sym0_rest(a0, rest)
-        elif ((op == "v.reduce") and (n == 2) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and (xaire_ident_str(head(a0)) == "sym")))):
+        elif (al_equal(op, "v.reduce") and al_num_eq(n, 2) and (symbolp(a0) or stringp(a0) or (pairp(a0) and al_truthy(xaire_proper_list_p(a0)) and al_equal(xaire_ident_str(head(a0)), "sym")))):
             return xaire_parse_sym0_rest(a0, rest)
-        elif ((op == "l.fence") and (n == 1) and symbolp(a0)):
+        elif (al_equal(op, "l.fence") and al_num_eq(n, 1) and symbolp(a0)):
             return xaire_ok([[sym("imm-sym"), symbol_to_string(a0)]])
-        elif ((op == "h.struct.new") or ((op == "h.struct.get") and (n == 3))):
+        elif (al_equal(op, "h.struct.new") or (al_equal(op, "h.struct.get") and al_num_eq(n, 3))):
             k0 = xaire_ident_str(a0)
             if (stringp(k0) and (not (xaire_kind_info(k0) is None))):
                 rr = xaire_parse_op_list(rest, None)
@@ -2983,7 +3023,7 @@ def xaire_parse_op_args(op, raw_args):
                     return xaire_ok(cons([sym("imm-kind"), k0], tail(rr)))
             else:
                 return xaire_parse_op_list(raw_args, None)
-        elif (op == "h.case"):
+        elif al_equal(op, "h.case"):
             r0 = xaire_parse_operand(a0)
             rr = xaire_parse_hcase_tail(rest)
             if al_truthy(xaire_err_p(r0)):
@@ -2999,7 +3039,7 @@ def xaire_parse_op_args(op, raw_args):
 def xaire_clause_head_p(x):
     if (pairp(x) and al_truthy(xaire_proper_list_p(x))):
         hd = xaire_ident_str(head(x))
-        return ((hd == "facts") or ((hd == "src") or ((hd == "ord") or ((hd == "reuse") or ((hd == "cap") or ((hd == "eff") or (hd == "attr")))))))
+        return (al_equal(hd, "facts") or (al_equal(hd, "src") or (al_equal(hd, "ord") or (al_equal(hd, "reuse") or (al_equal(hd, "cap") or (al_equal(hd, "eff") or al_equal(hd, "attr")))))))
     else:
         return None
 
@@ -3020,20 +3060,20 @@ def xaire_parse_clauses(xs, facts, src, attrs):
             return xaire_err("malformed trailing clause")
         else:
             hd = xaire_ident_str(head(cl))
-            if (hd == "facts"):
+            if al_equal(hd, "facts"):
                 fr = xaire_parse_facts_loop(tail(cl), None)
                 if al_truthy(xaire_err_p(fr)):
                     return fr
                 else:
                     return xaire_parse_clauses(tail(xs), xaire_append(facts, tail(fr)), src, attrs)
-            elif (hd == "src"):
+            elif al_equal(hd, "src"):
                 return xaire_parse_clauses(tail(xs), facts, nth(1, cl), attrs)
-            elif (hd == "ord"):
+            elif al_equal(hd, "ord"):
                 return xaire_parse_clauses(tail(xs), facts, src, cons(["ord", xaire_ident_str(nth(1, cl))], attrs))
-            elif (hd == "reuse"):
-                rv = (nth(1, cl) if (xaire_list_len(cl) == 2) else True)
-                return xaire_parse_clauses(tail(xs), facts, src, cons(["reuse", (not (rv is None))], attrs))
-            elif (hd == "attr"):
+            elif al_equal(hd, "reuse"):
+                rv = (nth(1, cl) if al_num_eq(xaire_list_len(cl), 2) else True)
+                return xaire_parse_clauses(tail(xs), facts, src, cons(["reuse", al_bool((not (rv is None)))], attrs))
+            elif al_equal(hd, "attr"):
                 return xaire_parse_clauses(tail(xs), facts, src, cons([xaire_ident_str(nth(1, cl)), nth(2, cl)], attrs))
             else:
                 return xaire_parse_clauses(tail(xs), facts, src, attrs)
@@ -3046,7 +3086,7 @@ def xaire_parse_dst_spec(spec):
             return xaire_err("invalid dst name")
         else:
             return xaire_ok([nm, "val"])
-    elif (pairp(spec) and al_truthy(xaire_proper_list_p(spec)) and (xaire_list_len(spec) == 2)):
+    elif (pairp(spec) and al_truthy(xaire_proper_list_p(spec)) and al_num_eq(xaire_list_len(spec), 2)):
         nm = xaire_val_ident_str(head(spec))
         tr = xaire_parse_type(nth(1, spec))
         if (nm is None):
@@ -3071,7 +3111,7 @@ def xaire_parse_dsts_loop(xs, acc):
 
 # Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type.
 def xaire_single_typed_dst_p(dst_form):
-    return ((((xaire_list_len(dst_form) == 2) and ((not (xaire_val_ident_str(head(dst_form)) is None)) and (not al_truthy(xaire_err_p(xaire_parse_type(nth(1, dst_form))))))) if al_truthy(xaire_proper_list_p(dst_form)) else None) if pairp(dst_form) else None)
+    return (((al_bool(al_num_eq(xaire_list_len(dst_form), 2)) and (al_bool((not (xaire_val_ident_str(head(dst_form)) is None))) and al_bool((not al_truthy(xaire_err_p(xaire_parse_type(nth(1, dst_form)))))))) if al_truthy(xaire_proper_list_p(dst_form)) else None) if pairp(dst_form) else None)
 
 # Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list).
 def xaire_parse_dsts(dst_form):
@@ -3097,7 +3137,7 @@ def xaire_parse_inst(form):
         return xaire_err("malformed instruction")
     else:
         hd = xaire_ident_str(head(form))
-        if (hd == "="):
+        if al_equal(hd, "="):
             if (xaire_list_len(form) < 3):
                 return xaire_err("(= dst (op ...)) requires dst and op")
             else:
@@ -3150,7 +3190,7 @@ def xaire_parse_term(form):
         op = xaire_ident_str(head(form))
         if (op is None):
             return xaire_err("empty terminator op")
-        elif (op == "br"):
+        elif al_equal(op, "br"):
             raw = tail(form)
             if (xaire_list_len(raw) < 3):
                 return xaire_err("br requires cond and 2 targets")
@@ -3169,7 +3209,7 @@ def xaire_parse_term(form):
                     return cr
                 else:
                     return xaire_ok([sym("term"), op, [tail(cnd), tail(b1), tail(b2)]])
-        elif (op == "jump"):
+        elif al_equal(op, "jump"):
             raw = tail(form)
             if (raw is None):
                 return xaire_err("jump requires target")
@@ -3177,14 +3217,14 @@ def xaire_parse_term(form):
                 split = xaire_split_tail_clauses(reverse(tail(raw)), None)
                 ra = cons(head(raw), head(split))
                 cr = xaire_parse_clauses(tail(split), None, None, None)
-                br1 = (xaire_parse_blk_ref(head(ra)) if ((xaire_list_len(ra) == 1) and pairp(head(ra))) else (lambda bn, ar: (xaire_err("invalid jump target") if (bn is None) else (ar if al_truthy(xaire_err_p(ar)) else xaire_ok([sym("blk-ref"), bn, tail(ar)]))))(xaire_ident_str(head(ra)), xaire_parse_blk_ref_args(tail(ra), None)))
+                br1 = (xaire_parse_blk_ref(head(ra)) if (al_num_eq(xaire_list_len(ra), 1) and pairp(head(ra))) else (lambda bn, ar: (xaire_err("invalid jump target") if (bn is None) else (ar if al_truthy(xaire_err_p(ar)) else xaire_ok([sym("blk-ref"), bn, tail(ar)]))))(xaire_ident_str(head(ra)), xaire_parse_blk_ref_args(tail(ra), None)))
                 if al_truthy(xaire_err_p(br1)):
                     return br1
                 elif al_truthy(xaire_err_p(cr)):
                     return cr
                 else:
                     return xaire_ok([sym("term"), op, [tail(br1)], nth(2, tail(cr))])
-        elif (op == "switch"):
+        elif al_equal(op, "switch"):
             raw = tail(form)
             if (xaire_list_len(raw) < 2):
                 return xaire_err("switch requires value, arms, default")
@@ -3255,7 +3295,7 @@ def xaire_parse_block(form):
         bname = xaire_ident_str(nth(1, form))
         pforms = nth(2, form)
         rest = tail(tail(tail(form)))
-        if (not (hd == "block")):
+        if (not al_equal(hd, "block")):
             return xaire_err("expected (block ...)")
         elif (bname is None):
             return xaire_err("invalid block name")
@@ -3266,7 +3306,7 @@ def xaire_parse_block(form):
             if al_truthy(xaire_err_p(pr)):
                 return pr
             else:
-                has_attrs = ((((xaire_ident_str(head(head(rest))) == "attrs") if al_truthy(xaire_proper_list_p(head(rest))) else None) if pairp(head(rest)) else None) if pairp(rest) else None)
+                has_attrs = (((al_equal(xaire_ident_str(head(head(rest))), "attrs") if al_truthy(xaire_proper_list_p(head(rest))) else None) if pairp(head(rest)) else None) if pairp(rest) else None)
                 body = (tail(rest) if al_truthy(has_attrs) else rest)
                 br1 = xaire_parse_blk_body(body, None)
                 if al_truthy(xaire_err_p(br1)):
@@ -3328,7 +3368,7 @@ def xaire_parse_func(form):
         fname = xaire_ident_str(nth(1, form))
         pforms = nth(2, form)
         after_p = tail(tail(tail(form)))
-        if (not (hd == "func")):
+        if (not al_equal(hd, "func")):
             return xaire_err("expected (func ...)")
         elif (fname is None):
             return xaire_err("invalid func name")
@@ -3339,13 +3379,13 @@ def xaire_parse_func(form):
             if al_truthy(xaire_err_p(pr)):
                 return pr
             else:
-                has_arrow = (pairp(after_p) and (xaire_ident_str(head(after_p)) == "->"))
+                has_arrow = (pairp(after_p) and al_equal(xaire_ident_str(head(after_p)), "->"))
                 rr = ((xaire_parse_rets_loop(nth(1, after_p), None) if (pairp(tail(after_p)) and al_truthy(xaire_proper_list_p(nth(1, after_p)))) else xaire_err("-> must be followed by return types")) if al_truthy(has_arrow) else xaire_ok(None))
                 body0 = (tail(tail(after_p)) if al_truthy(has_arrow) else after_p)
                 if al_truthy(xaire_err_p(rr)):
                     return rr
                 else:
-                    has_attrs = ((((xaire_ident_str(head(head(body0))) == "attrs") if al_truthy(xaire_proper_list_p(head(body0))) else None) if pairp(head(body0)) else None) if pairp(body0) else None)
+                    has_attrs = (((al_equal(xaire_ident_str(head(head(body0))), "attrs") if al_truthy(xaire_proper_list_p(head(body0))) else None) if pairp(head(body0)) else None) if pairp(body0) else None)
                     bforms = (tail(body0) if al_truthy(has_attrs) else body0)
                     if (bforms is None):
                         return xaire_err("func requires at least one block")
@@ -3359,7 +3399,7 @@ def xaire_parse_func(form):
 
 # Checks that a data payload element is an integer byte in 0..255.
 def xaire_byte_int_p(x):
-    return (numberp(x) and ((not f64p(x)) and ((x >= 0) and (x <= 255))))
+    return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= 255)))))
 
 # Validates that a list contains only integer byte values 0..255.
 def xaire_byte_list_ok_p(xs):
@@ -3409,9 +3449,9 @@ def xaire_str_to_cbytes_loop(s, i, n, acc):
 
 # Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer.
 def xaire_resolve_data_val(kind, payload):
-    if (kind == "string"):
+    if al_equal(kind, "string"):
         return (True, (payload if stringp(payload) else str(payload)))
-    elif (kind == "bytes"):
+    elif al_equal(kind, "bytes"):
         if stringp(payload):
             return (True, payload)
         else:
@@ -3420,7 +3460,7 @@ def xaire_resolve_data_val(kind, payload):
                 return (None, ("invalid bytes payload: " + bs))
             else:
                 return (True, xaire_byte_list_to_str_loop(bs, None))
-    elif (kind == "raw"):
+    elif al_equal(kind, "raw"):
         if (numberp(payload) and (not f64p(payload))):
             return (True, xaire_mk_i64(payload))
         elif stringp(payload):
@@ -3431,15 +3471,15 @@ def xaire_resolve_data_val(kind, payload):
                 return (None, ("invalid raw payload: " + bs))
             else:
                 return (True, [sym("xaire-raw-bytes"), bs])
-    elif (kind == "symbol"):
+    elif al_equal(kind, "symbol"):
         return (True, (payload if symbolp(payload) else string_to_symbol(str(payload))))
-    elif (kind == "bigint"):
-        return (True, (payload if numberp(payload) else (int(payload) if stringp(payload) else int(str(payload)))))
-    elif (kind == "f64"):
+    elif al_equal(kind, "bigint"):
+        return (True, (payload if numberp(payload) else (al_int(payload) if stringp(payload) else al_int(str(payload)))))
+    elif al_equal(kind, "f64"):
         return (True, (payload if f64p(payload) else (f64(payload) if numberp(payload) else ((lambda fv: (fv if f64p(fv) else f64(0)))(xaire_parse_f64_str(payload)) if stringp(payload) else f64(0)))))
-    elif (kind == "vec"):
+    elif al_equal(kind, "vec"):
         return (True, (payload if vecp(payload) else ([] if (payload is None) else (xaire_list_to_vec(payload) if al_truthy(xaire_proper_list_p(payload)) else [payload]))))
-    elif (kind == "pair"):
+    elif al_equal(kind, "pair"):
         return (True, payload)
     else:
         return (True, payload)
@@ -3454,10 +3494,10 @@ def xaire_parse_mod_items(items, data_map, fn_map, fn_order):
             return xaire_err("malformed module item")
         else:
             hd = xaire_ident_str(head(it))
-            if (hd == "attrs"):
+            if al_equal(hd, "attrs"):
                 return xaire_parse_mod_items(tail(items), data_map, fn_map, fn_order)
-            elif (hd == "data"):
-                if (not (xaire_list_len(it) == 4)):
+            elif al_equal(hd, "data"):
+                if (not al_num_eq(xaire_list_len(it), 4)):
                     return xaire_err("(data LABEL KIND PAYLOAD) expects 3 args")
                 else:
                     lbl = xaire_ident_str(nth(1, it))
@@ -3471,7 +3511,7 @@ def xaire_parse_mod_items(items, data_map, fn_map, fn_order):
                             return xaire_err(dv)
                         else:
                             return xaire_parse_mod_items(tail(items), map_put(data_map, lbl, dv), fn_map, fn_order)
-            elif (hd == "func"):
+            elif al_equal(hd, "func"):
                 fr = xaire_parse_func(it)
                 if al_truthy(xaire_err_p(fr)):
                     return fr
@@ -3497,7 +3537,7 @@ def xaire_parse_module(src):
                 return xaire_err("expected single (air-module ...) form")
             else:
                 m = head(forms)
-                if (not (pairp(m) and al_truthy(xaire_proper_list_p(m)) and (xaire_list_len(m) >= 2) and (xaire_ident_str(head(m)) == "air-module"))):
+                if (not (pairp(m) and al_truthy(xaire_proper_list_p(m)) and (xaire_list_len(m) >= 2) and al_equal(xaire_ident_str(head(m)), "air-module"))):
                     return xaire_err("expected (air-module NAME ...)")
                 else:
                     ir = xaire_parse_mod_items(tail(tail(m)), {}, {}, None)
@@ -3787,7 +3827,7 @@ def xaire_str_hash56(s):
 
 # Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
 def xaire_rt_num_binop(rname, vals, dgen, astk):
-    if (not (xaire_list_len(vals) == 2)):
+    if (not al_num_eq(xaire_list_len(vals), 2)):
         return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
     else:
         ok1, a = xaire_deref(nth(0, vals), dgen)
@@ -3798,20 +3838,20 @@ def xaire_rt_num_binop(rname, vals, dgen, astk):
             if (ok2 is None):
                 return (None, b)
             elif (numberp(a) and numberp(b)):
-                if (((rname == "rt_div2") or (rname == "rt_mod2")) and (b == 0)):
+                if ((al_equal(rname, "rt_div2") or al_equal(rname, "rt_mod2")) and al_num_eq(b, 0)):
                     return (None, [sym("trap"), "div0", (rname + ": division by zero")])
                 else:
-                    r = ((a + b) if ((rname == "rt_add2") or (rname == "rt_b_add")) else ((a - b) if ((rname == "rt_sub2") or (rname == "rt_b_sub")) else ((a * b) if ((rname == "rt_mul2") or (rname == "rt_b_mul")) else ((a // b) if (rname == "rt_div2") else (a % b)))))
+                    r = ((a + b) if (al_equal(rname, "rt_add2") or al_equal(rname, "rt_b_add")) else ((a - b) if (al_equal(rname, "rt_sub2") or al_equal(rname, "rt_b_sub")) else ((a * b) if (al_equal(rname, "rt_mul2") or al_equal(rname, "rt_b_mul")) else (al_div(a, b) if al_equal(rname, "rt_div2") else (a % b)))))
                     return (True, [(r if al_truthy(xaire_fixnum_p(r)) else xaire_wrap_arena(r, astk))])
-            elif (f64p(a) and f64p(b) and (not (rname == "rt_mod2"))):
-                r = ((a + b) if ((rname == "rt_add2") or (rname == "rt_b_add")) else ((a - b) if ((rname == "rt_sub2") or (rname == "rt_b_sub")) else ((a * b) if ((rname == "rt_mul2") or (rname == "rt_b_mul")) else (a / b))))
+            elif (f64p(a) and f64p(b) and (not al_equal(rname, "rt_mod2"))):
+                r = ((a + b) if (al_equal(rname, "rt_add2") or al_equal(rname, "rt_b_add")) else ((a - b) if (al_equal(rname, "rt_sub2") or al_equal(rname, "rt_b_sub")) else ((a * b) if (al_equal(rname, "rt_mul2") or al_equal(rname, "rt_b_mul")) else (a / b))))
                 return (True, [xaire_wrap_arena(r, astk)])
             else:
                 return (None, [sym("trap"), "type", (rname + " expects matching numbers")])
 
 # Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
 def xaire_rt_num_cmp(rname, vals, dgen):
-    if (not (xaire_list_len(vals) == 2)):
+    if (not al_num_eq(xaire_list_len(vals), 2)):
         return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
     else:
         ok1, a = xaire_deref(nth(0, vals), dgen)
@@ -3822,10 +3862,10 @@ def xaire_rt_num_cmp(rname, vals, dgen):
             if (ok2 is None):
                 return (None, b)
             elif (numberp(a) and numberp(b)):
-                res = ((a < b) if (rname == "rt_b_lt") else ((a <= b) if (rname == "rt_b_le") else ((a > b) if (rname == "rt_b_gt") else ((a >= b) if (rname == "rt_b_ge") else (a == b)))))
+                res = (al_bool((a < b)) if al_equal(rname, "rt_b_lt") else (al_bool((a <= b)) if al_equal(rname, "rt_b_le") else (al_bool((a > b)) if al_equal(rname, "rt_b_gt") else (al_bool((a >= b)) if al_equal(rname, "rt_b_ge") else al_bool(al_num_eq(a, b))))))
                 return (True, [(True if al_truthy(res) else None)])
             elif (f64p(a) and f64p(b)):
-                res = ((a < b) if (rname == "rt_b_lt") else (((a < b) or (a == b)) if (rname == "rt_b_le") else ((a > b) if (rname == "rt_b_gt") else (((a > b) or (a == b)) if (rname == "rt_b_ge") else (a == b)))))
+                res = (al_bool((a < b)) if al_equal(rname, "rt_b_lt") else ((al_bool((a < b)) or al_bool(al_num_eq(a, b))) if al_equal(rname, "rt_b_le") else (al_bool((a > b)) if al_equal(rname, "rt_b_gt") else ((al_bool((a > b)) or al_bool(al_num_eq(a, b))) if al_equal(rname, "rt_b_ge") else al_bool(al_num_eq(a, b))))))
                 return (True, [(True if al_truthy(res) else None)])
             else:
                 return (None, [sym("trap"), "type", (rname + " expects matching numbers")])
@@ -3856,9 +3896,9 @@ def xaire_check_str_range(s_op, i_op, j_op, dgen, opname):
 def xaire_href_totb(addr, mem):
     w = mem.get(addr)
     if al_truthy(xaire_tag_head_p(w, sym("wraw"))):
-        return (nth(1, w) // 256)
+        return al_div(nth(1, w), 256)
     elif numberp(w):
-        return (w // 256)
+        return al_div(w, 256)
     else:
         return 0
 
@@ -3878,9 +3918,9 @@ def xaire_rt_unbox_f64(v, dgen, mem):
         return (True, dv)
     elif numberp(dv):
         return (True, f64(dv))
-    elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (nth(2, dv) == 5)):
+    elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
         hk = xaire_href_hdr_kind(nth(1, dv), mem)
-        if (numberp(hk) and (hk == 216)):
+        if (numberp(hk) and al_num_eq(hk, 216)):
             return (True, xaire_unwrap_f64(xaire_mem_load(mem, (nth(1, dv) + 8), "f64")))
         else:
             return (None, [sym("trap"), "type", "expected f64 or number"])
@@ -3893,13 +3933,13 @@ def xaire_call_rt(rname, vals, st):
     dgen = xaire_st_dgen(st)
     agen = xaire_st_agen(st)
     mem = xaire_st_mem(st)
-    if ((rname == "rt_cons_slow") or (rname == "rt_b_cons")):
-        if (xaire_list_len(vals) == 2):
+    if (al_equal(rname, "rt_cons_slow") or al_equal(rname, "rt_b_cons")):
+        if al_num_eq(xaire_list_len(vals), 2):
             return (True, [xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
-    elif (rname == "rt_f64_box"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_f64_box"):
+        if al_num_eq(xaire_list_len(vals), 1):
             fv = xaire_unwrap_f64(nth(0, vals))
             if f64p(fv):
                 return (True, [xaire_wrap_arena(fv, astk)])
@@ -3907,8 +3947,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", "rt_f64_box expects f64"])
         else:
             return (None, [sym("trap"), "arity", "rt_f64_box expects 1 arg"])
-    elif (rname == "rt_f64_unbox"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_f64_unbox"):
+        if al_num_eq(xaire_list_len(vals), 1):
             okf, fv = xaire_rt_unbox_f64(nth(0, vals), dgen, mem)
             if (okf is None):
                 return (None, fv)
@@ -3916,8 +3956,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [xaire_mk_f64(fv)])
         else:
             return (None, [sym("trap"), "arity", "rt_f64_unbox expects 1 arg"])
-    elif (rname == "rt_val_to_i64"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_val_to_i64"):
+        if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -3929,8 +3969,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [xaire_mk_i64(dv)])
         else:
             return (None, [sym("trap"), "arity", "rt_val_to_i64 expects 1 arg"])
-    elif (rname == "rt_i64_to_val"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_i64_to_val"):
+        if al_num_eq(xaire_list_len(vals), 1):
             iv = xaire_unwrap_int(nth(0, vals))
             if numberp(iv):
                 return (True, [(iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk))])
@@ -3938,8 +3978,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", "rt_i64_to_val expects i64"])
         else:
             return (None, [sym("trap"), "arity", "rt_i64_to_val expects 1 arg"])
-    elif ((rname == "rt_b_f64_add") or (rname == "rt_b_f64_sub") or (rname == "rt_b_f64_mul") or (rname == "rt_b_f64_div")):
-        if (xaire_list_len(vals) == 2):
+    elif (al_equal(rname, "rt_b_f64_add") or al_equal(rname, "rt_b_f64_sub") or al_equal(rname, "rt_b_f64_mul") or al_equal(rname, "rt_b_f64_div")):
+        if al_num_eq(xaire_list_len(vals), 2):
             ok1, fa = xaire_rt_unbox_f64(nth(0, vals), dgen, mem)
             if (ok1 is None):
                 return (None, fa)
@@ -3948,12 +3988,12 @@ def xaire_call_rt(rname, vals, st):
                 if (ok2 is None):
                     return (None, fb)
                 else:
-                    r = ((fa + fb) if (rname == "rt_b_f64_add") else ((fa - fb) if (rname == "rt_b_f64_sub") else ((fa * fb) if (rname == "rt_b_f64_mul") else (fa / fb))))
+                    r = ((fa + fb) if al_equal(rname, "rt_b_f64_add") else ((fa - fb) if al_equal(rname, "rt_b_f64_sub") else ((fa * fb) if al_equal(rname, "rt_b_f64_mul") else (fa / fb))))
                     return (True, [xaire_wrap_arena(r, astk)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
-    elif (rname == "rt_b_f64_sqrt"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_b_f64_sqrt"):
+        if al_num_eq(xaire_list_len(vals), 1):
             ok1, fa = xaire_rt_unbox_f64(nth(0, vals), dgen, mem)
             if (ok1 is None):
                 return (None, fa)
@@ -3961,8 +4001,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [xaire_wrap_arena(f64sqrt(fa), astk)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_f64_sqrt expects 1 arg"])
-    elif ((rname == "rt_b_f64_lt") or (rname == "rt_b_f64_gt") or (rname == "rt_b_f64_eq")):
-        if (xaire_list_len(vals) == 2):
+    elif (al_equal(rname, "rt_b_f64_lt") or al_equal(rname, "rt_b_f64_gt") or al_equal(rname, "rt_b_f64_eq")):
+        if al_num_eq(xaire_list_len(vals), 2):
             ok1, fa = xaire_rt_unbox_f64(nth(0, vals), dgen, mem)
             if (ok1 is None):
                 return (None, fa)
@@ -3971,16 +4011,16 @@ def xaire_call_rt(rname, vals, st):
                 if (ok2 is None):
                     return (None, fb)
                 else:
-                    res = ((fa < fb) if (rname == "rt_b_f64_lt") else ((fa > fb) if (rname == "rt_b_f64_gt") else (fa == fb)))
+                    res = (al_bool((fa < fb)) if al_equal(rname, "rt_b_f64_lt") else (al_bool((fa > fb)) if al_equal(rname, "rt_b_f64_gt") else al_bool(al_num_eq(fa, fb))))
                     return (True, [(True if al_truthy(res) else None)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
-    elif ((rname == "rt_add2") or (rname == "rt_sub2") or (rname == "rt_mul2") or (rname == "rt_div2") or (rname == "rt_mod2") or (rname == "rt_b_add") or (rname == "rt_b_sub") or (rname == "rt_b_mul")):
+    elif (al_equal(rname, "rt_add2") or al_equal(rname, "rt_sub2") or al_equal(rname, "rt_mul2") or al_equal(rname, "rt_div2") or al_equal(rname, "rt_mod2") or al_equal(rname, "rt_b_add") or al_equal(rname, "rt_b_sub") or al_equal(rname, "rt_b_mul")):
         return xaire_rt_num_binop(rname, vals, dgen, astk)
-    elif ((rname == "rt_b_lt") or (rname == "rt_b_le") or (rname == "rt_b_gt") or (rname == "rt_b_ge") or (rname == "rt_b_num_eq")):
+    elif (al_equal(rname, "rt_b_lt") or al_equal(rname, "rt_b_le") or al_equal(rname, "rt_b_gt") or al_equal(rname, "rt_b_ge") or al_equal(rname, "rt_b_num_eq")):
         return xaire_rt_num_cmp(rname, vals, dgen)
-    elif (rname == "rt_b_equal"):
-        if (xaire_list_len(vals) == 2):
+    elif al_equal(rname, "rt_b_equal"):
+        if al_num_eq(xaire_list_len(vals), 2):
             oke, eqr = xaire_deep_equal_wl([cons(nth(0, vals), nth(1, vals))], dgen, mem)
             if (oke is None):
                 return (None, eqr)
@@ -3988,8 +4028,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [(True if al_truthy(eqr) else None)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_equal expects 2 args"])
-    elif (rname == "rt_b_numberp"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_b_numberp"):
+        if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref_mem(nth(0, vals), dgen, mem)
             if (okd is None):
                 return (None, dv)
@@ -3999,13 +4039,13 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [(True if numberp(dv) else None)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_numberp expects 1 arg"])
-    elif (rname == "rt_b_vec"):
+    elif al_equal(rname, "rt_b_vec"):
         return (True, [xaire_wrap_arena(xaire_list_to_vec(vals), astk)])
-    elif ((rname == "rt_b_vec_len") or (rname == "rt_b_length")):
-        if (xaire_list_len(vals) == 1):
+    elif (al_equal(rname, "rt_b_vec_len") or al_equal(rname, "rt_b_length")):
+        if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref(nth(0, vals), dgen)
-            is_length = (rname == "rt_b_length")
-            is_heap_vec = (((nth(2, dv) == 5) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else None) if al_truthy(okd) else None)
+            is_length = al_equal(rname, "rt_b_length")
+            is_heap_vec = ((al_bool(al_num_eq(nth(2, dv), 5)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) else None) if al_truthy(okd) else None)
             addr = (nth(1, dv) if al_truthy(is_heap_vec) else 0)
             hk = (xaire_href_hdr_kind(addr, mem) if al_truthy(is_heap_vec) else None)
             if (okd is None):
@@ -4014,10 +4054,10 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [al_len(dv)])
             elif al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))):
                 return (True, [xaire_list_len(nth(2, dv))])
-            elif (hk == 104):
+            elif al_equal(hk, 104):
                 return (True, [xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))])
-            elif ((hk == 120) or (hk == 152)):
-                return (True, [((xaire_href_totb(addr, mem) - 8) // 8)])
+            elif (al_equal(hk, 120) or al_equal(hk, 152)):
+                return (True, [al_div((xaire_href_totb(addr, mem) - 8), 8)])
             elif (al_truthy(is_length) and stringp(dv)):
                 return (True, [al_len(dv)])
             elif al_truthy(is_length):
@@ -4026,8 +4066,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", "rt_b_vec_len expects vec or struct"])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 1 arg")])
-    elif (rname == "rt_b_vec_ref"):
-        if (xaire_list_len(vals) == 2):
+    elif al_equal(rname, "rt_b_vec_ref"):
+        if al_num_eq(xaire_list_len(vals), 2):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -4044,24 +4084,24 @@ def xaire_call_rt(rname, vals, st):
                     return (None, idx)
                 else:
                     return (True, [nth(idx, fs)])
-            elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (nth(2, dv) == 5)):
+            elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
                 addr = nth(1, dv)
                 hk = xaire_href_hdr_kind(addr, mem)
-                if (numberp(hk) and (hk == 104)):
+                if (numberp(hk) and al_num_eq(hk, 104)):
                     vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
                     oki, idx = xaire_resolve_idx(nth(1, vals), vlen, "rt_b_vec_ref")
                     if (oki is None):
                         return (None, idx)
                     else:
                         return (True, [xaire_mem_load(mem, (addr + 16 + (idx * 8)), "val")])
-                elif (numberp(hk) and ((hk == 120) or (hk == 152))):
-                    nfields = ((xaire_href_totb(addr, mem) - 8) // 8)
+                elif (numberp(hk) and (al_num_eq(hk, 120) or al_num_eq(hk, 152))):
+                    nfields = al_div((xaire_href_totb(addr, mem) - 8), 8)
                     oki, idx = xaire_resolve_idx(nth(1, vals), nfields, "rt_b_vec_ref")
                     if (oki is None):
                         return (None, idx)
-                    elif (idx == 0):
+                    elif al_num_eq(idx, 0):
                         return (True, [xaire_mem_load(mem, (addr + 8), "val")])
-                    elif (hk == 120):
+                    elif al_num_eq(hk, 120):
                         return (True, [xaire_wrap_arena(xaire_unwrap_f64(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "f64")), astk)])
                     else:
                         iv = xaire_unwrap_int(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "i64"))
@@ -4072,8 +4112,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", "rt_b_vec_ref expects vec or struct"])
         else:
             return (None, [sym("trap"), "arity", "rt_b_vec_ref expects 2 args"])
-    elif ((rname == "rt_b_vec_set") or (rname == "rt_fbip_vec_set")):
-        if (xaire_list_len(vals) == 3):
+    elif (al_equal(rname, "rt_b_vec_set") or al_equal(rname, "rt_fbip_vec_set")):
+        if al_num_eq(xaire_list_len(vals), 3):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -4090,10 +4130,10 @@ def xaire_call_rt(rname, vals, st):
                     return (None, idx)
                 else:
                     return (True, [xaire_wrap_arena(xaire_mk_struct(nth(1, dv), xaire_list_set(fs, idx, nth(2, vals))), astk)])
-            elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (nth(2, dv) == 5)):
+            elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
                 addr = nth(1, dv)
                 hk = xaire_href_hdr_kind(addr, mem)
-                if (numberp(hk) and (hk == 104)):
+                if (numberp(hk) and al_num_eq(hk, 104)):
                     vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
                     oki, idx = xaire_resolve_idx(nth(1, vals), vlen, rname)
                     if (oki is None):
@@ -4107,8 +4147,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", (rname + " expects vec or struct")])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 3 args")])
-    elif (rname == "rt_b_string_length"):
-        if (xaire_list_len(vals) == 1):
+    elif al_equal(rname, "rt_b_string_length"):
+        if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -4118,8 +4158,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", "rt_b_string_length expects string"])
         else:
             return (None, [sym("trap"), "arity", "rt_b_string_length expects 1 arg"])
-    elif (rname == "rt_b_char_code_at"):
-        if (xaire_list_len(vals) == 2):
+    elif al_equal(rname, "rt_b_char_code_at"):
+        if al_num_eq(xaire_list_len(vals), 2):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -4133,8 +4173,8 @@ def xaire_call_rt(rname, vals, st):
                     return (True, [al_at(dv, idx)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_char_code_at expects 2 args"])
-    elif ((rname == "rt_str_append2") or (rname == "rt_b_string_append")):
-        if ((rname == "rt_str_append2") and (not (xaire_list_len(vals) == 2))):
+    elif (al_equal(rname, "rt_str_append2") or al_equal(rname, "rt_b_string_append")):
+        if (al_equal(rname, "rt_str_append2") and (not al_num_eq(xaire_list_len(vals), 2))):
             return (None, [sym("trap"), "arity", "rt_str_append2 expects 2 args"])
         else:
             okd, dvals = xaire_deref_list(vals, dgen, None)
@@ -4144,13 +4184,13 @@ def xaire_call_rt(rname, vals, st):
                 return (None, [sym("trap"), "type", (rname + " expects strings")])
             else:
                 return (True, [xaire_wrap_arena(bytes_concat(dvals), astk)])
-    elif (rname == "rt_b_make_map"):
-        if (xaire_list_len(vals) == 0):
+    elif al_equal(rname, "rt_b_make_map"):
+        if al_num_eq(xaire_list_len(vals), 0):
             return (True, [xaire_wrap_arena({}, astk)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_make_map expects 0 args"])
-    elif ((rname == "rt_b_map_get") or (rname == "rt_b_map_get_sym_raw") or (rname == "rt_b_map_get_raw")):
-        if (xaire_list_len(vals) == 2):
+    elif (al_equal(rname, "rt_b_map_get") or al_equal(rname, "rt_b_map_get_sym_raw") or al_equal(rname, "rt_b_map_get_raw")):
+        if al_num_eq(xaire_list_len(vals), 2):
             okd, dm = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dm)
@@ -4168,8 +4208,8 @@ def xaire_call_rt(rname, vals, st):
                         return (True, [dm.get(dk)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
-    elif ((rname == "rt_b_map_put") or (rname == "rt_fbip_map_put")):
-        if (xaire_list_len(vals) == 3):
+    elif (al_equal(rname, "rt_b_map_put") or al_equal(rname, "rt_fbip_map_put")):
+        if al_num_eq(xaire_list_len(vals), 3):
             okd, dm = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dm)
@@ -4187,7 +4227,7 @@ def xaire_call_rt(rname, vals, st):
                         return (True, [xaire_wrap_arena(map_put(dm, dk, nth(2, vals)), astk)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 3 args")])
-    elif (rname == "rt_fbip_reverse"):
+    elif al_equal(rname, "rt_fbip_reverse"):
         if ((xaire_list_len(vals) < 1) or (xaire_list_len(vals) > 2)):
             return (None, [sym("trap"), "arity", "rt_fbip_reverse expects 1 or 2 args"])
         else:
@@ -4197,8 +4237,8 @@ def xaire_call_rt(rname, vals, st):
                 return (None, revl)
             else:
                 return (True, [xaire_wrap_arena(revl, astk)])
-    elif (rname == "rt_slice_chk"):
-        if (xaire_list_len(vals) == 3):
+    elif al_equal(rname, "rt_slice_chk"):
+        if al_num_eq(xaire_list_len(vals), 3):
             oks, rinfo = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname)
             if (oks is None):
                 return (None, rinfo)
@@ -4206,8 +4246,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [None])
         else:
             return (None, [sym("trap"), "arity", "rt_slice_chk expects 3 args"])
-    elif (rname == "rt_str_range_to_str"):
-        if (xaire_list_len(vals) == 3):
+    elif al_equal(rname, "rt_str_range_to_str"):
+        if al_num_eq(xaire_list_len(vals), 3):
             oks, rinfo = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname)
             if (oks is None):
                 return (None, rinfo)
@@ -4215,8 +4255,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [xaire_wrap_arena(al_sub((nth(0, rinfo)), nth(1, rinfo), nth(2, rinfo)), astk)])
         else:
             return (None, [sym("trap"), "arity", "rt_str_range_to_str expects 3 args"])
-    elif (rname == "rt_str_range_to_sym"):
-        if (xaire_list_len(vals) == 3):
+    elif al_equal(rname, "rt_str_range_to_sym"):
+        if al_num_eq(xaire_list_len(vals), 3):
             oks, rinfo = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname)
             if (oks is None):
                 return (None, rinfo)
@@ -4224,8 +4264,8 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [string_to_symbol(al_sub((nth(0, rinfo)), nth(1, rinfo), nth(2, rinfo)))])
         else:
             return (None, [sym("trap"), "arity", "rt_str_range_to_sym expects 3 args"])
-    elif (rname == "rt_map_get_str_range"):
-        if (xaire_list_len(vals) == 4):
+    elif al_equal(rname, "rt_map_get_str_range"):
+        if al_num_eq(xaire_list_len(vals), 4):
             okm, dm = xaire_deref(nth(0, vals), dgen)
             if (okm is None):
                 return (None, dm)
@@ -4239,8 +4279,8 @@ def xaire_call_rt(rname, vals, st):
                     return (True, [dm.get(al_sub((nth(0, rinfo)), nth(1, rinfo), nth(2, rinfo)))])
         else:
             return (None, [sym("trap"), "arity", "rt_map_get_str_range expects 4 args"])
-    elif (rname == "rt_str_range_eq"):
-        if (xaire_list_len(vals) == 4):
+    elif al_equal(rname, "rt_str_range_eq"):
+        if al_num_eq(xaire_list_len(vals), 4):
             oks, rinfo = xaire_check_str_range(nth(0, vals), nth(1, vals), nth(2, vals), dgen, rname)
             if (oks is None):
                 return (None, rinfo)
@@ -4250,13 +4290,13 @@ def xaire_call_rt(rname, vals, st):
                     return (None, d4)
                 elif (stringp(d4) or al_truthy(slicep(d4))):
                     s4 = (slice_to_string(d4) if al_truthy(slicep(d4)) else d4)
-                    return (True, [(True if (al_sub((nth(0, rinfo)), nth(1, rinfo), nth(2, rinfo)) == s4) else None)])
+                    return (True, [(True if al_equal(al_sub((nth(0, rinfo)), nth(1, rinfo), nth(2, rinfo)), s4) else None)])
                 else:
                     return (True, [None])
         else:
             return (None, [sym("trap"), "arity", "rt_str_range_eq expects 4 args"])
-    elif (rname == "rt_b_put"):
-        if (xaire_list_len(vals) == 3):
+    elif al_equal(rname, "rt_b_put"):
+        if al_num_eq(xaire_list_len(vals), 3):
             okd, coll = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, coll)
@@ -4328,23 +4368,23 @@ def xaire_resolve_idx(iv, len_n, opname):
 def xaire_eval_h_num_op(op, a, b, astk):
     if ((not numberp(a)) or (not numberp(b))):
         return (None, [sym("trap"), "type", (op + ": expected integer operands")])
-    elif (op == "h.add"):
+    elif al_equal(op, "h.add"):
         r = (a + b)
         return (True, (r if al_truthy(xaire_fixnum_p(r)) else xaire_wrap_arena(r, astk)))
-    elif (op == "h.sub"):
+    elif al_equal(op, "h.sub"):
         r = (a - b)
         return (True, (r if al_truthy(xaire_fixnum_p(r)) else xaire_wrap_arena(r, astk)))
-    elif (op == "h.mul"):
+    elif al_equal(op, "h.mul"):
         r = (a * b)
         return (True, (r if al_truthy(xaire_fixnum_p(r)) else xaire_wrap_arena(r, astk)))
-    elif (op == "h.div"):
-        if (b == 0):
+    elif al_equal(op, "h.div"):
+        if al_num_eq(b, 0):
             return (None, [sym("trap"), "div0", "h.div division by zero"])
         else:
-            r = (a // b)
+            r = al_div(a, b)
             return (True, (r if al_truthy(xaire_fixnum_p(r)) else xaire_wrap_arena(r, astk)))
-    elif (op == "h.mod"):
-        if (b == 0):
+    elif al_equal(op, "h.mod"):
+        if al_num_eq(b, 0):
             return (None, [sym("trap"), "div0", "h.mod division by zero"])
         else:
             r = (a % b)
@@ -4356,128 +4396,128 @@ def xaire_eval_h_num_op(op, a, b, astk):
 def xaire_eval_h_fx_op(op, a, b):
     if ((not al_truthy(xaire_fixnum_p(a))) or (not al_truthy(xaire_fixnum_p(b)))):
         return (None, [sym("trap"), "type", (op + ": expected fixnum operands")])
-    elif (op == "h.fx.add"):
+    elif al_equal(op, "h.fx.add"):
         return (True, xaire_fx_wrap((a + b)))
-    elif (op == "h.fx.sub"):
+    elif al_equal(op, "h.fx.sub"):
         return (True, xaire_fx_wrap((a - b)))
-    elif (op == "h.fx.mul"):
+    elif al_equal(op, "h.fx.mul"):
         return (True, xaire_fx_wrap((a * b)))
-    elif (op == "h.fx.div"):
-        if (b == 0):
+    elif al_equal(op, "h.fx.div"):
+        if al_num_eq(b, 0):
             return (None, [sym("trap"), "div0", "h.fx.div division by zero"])
         else:
-            return (True, xaire_fx_wrap((a // b)))
-    elif (op == "h.fx.mod"):
-        if (b == 0):
+            return (True, xaire_fx_wrap(al_div(a, b)))
+    elif al_equal(op, "h.fx.mod"):
+        if al_num_eq(b, 0):
             return (None, [sym("trap"), "div0", "h.fx.mod division by zero"])
         else:
             return (True, xaire_fx_wrap((a % b)))
-    elif (op == "h.fx.and"):
+    elif al_equal(op, "h.fx.and"):
         return (True, (a & b))
-    elif (op == "h.fx.or"):
+    elif al_equal(op, "h.fx.or"):
         return (True, (a | b))
-    elif (op == "h.fx.xor"):
+    elif al_equal(op, "h.fx.xor"):
         return (True, (a ^ b))
-    elif (op == "h.fx.shl"):
-        return (True, al_wrap((a << (b & 63))))
-    elif (op == "h.fx.shr"):
-        return (True, (a >> (b & 63)))
+    elif al_equal(op, "h.fx.shl"):
+        return (True, al_wrap((a << ((b & 63) & 63))))
+    elif al_equal(op, "h.fx.shr"):
+        return (True, (a >> ((b & 63) & 63)))
     else:
         return (None, [sym("trap"), "user", ("unknown h.fx op " + op)])
 
 # Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
 def xaire_eval_h_cmp(op, a, b, dead_gens, mem):
-    if (op == "h.eq"):
-        res = (((nth(1, a) == nth(1, b)) and (nth(2, a) == nth(2, b))) if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) else al_eq(a, b))
+    if al_equal(op, "h.eq"):
+        res = ((al_bool(al_num_eq(nth(1, a), nth(1, b))) and al_bool(al_num_eq(nth(2, a), nth(2, b)))) if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) else al_eq(a, b))
         return (True, xaire_mk_b1(res))
-    elif (op == "h.ne"):
-        res = (((nth(1, a) == nth(1, b)) and (nth(2, a) == nth(2, b))) if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) else al_eq(a, b))
-        return (True, xaire_mk_b1((not al_truthy(res))))
-    elif (op == "h.equal"):
+    elif al_equal(op, "h.ne"):
+        res = ((al_bool(al_num_eq(nth(1, a), nth(1, b))) and al_bool(al_num_eq(nth(2, a), nth(2, b)))) if (al_truthy(xaire_tag_head_p(a, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(b, sym("xaire-href")))) else al_eq(a, b))
+        return (True, xaire_mk_b1(al_bool((not al_truthy(res)))))
+    elif al_equal(op, "h.equal"):
         oke, eqr = xaire_deep_equal_wl([cons(a, b)], dead_gens, mem)
         if (oke is None):
             return (None, eqr)
         else:
             return (True, xaire_mk_b1(eqr))
-    elif ((op == "h.fx.eq") or (op == "h.fx.lt") or (op == "h.fx.le") or (op == "h.fx.gt") or (op == "h.fx.ge")):
+    elif (al_equal(op, "h.fx.eq") or al_equal(op, "h.fx.lt") or al_equal(op, "h.fx.le") or al_equal(op, "h.fx.gt") or al_equal(op, "h.fx.ge")):
         if ((not al_truthy(xaire_fixnum_p(a))) or (not al_truthy(xaire_fixnum_p(b)))):
             return (None, [sym("trap"), "type", (op + ": expected fixnum operands")])
         else:
-            return (True, xaire_mk_b1(((a == b) if (op == "h.fx.eq") else ((a < b) if (op == "h.fx.lt") else ((a <= b) if (op == "h.fx.le") else ((a > b) if (op == "h.fx.gt") else ((a >= b) if (op == "h.fx.ge") else None)))))))
+            return (True, xaire_mk_b1((al_bool(al_num_eq(a, b)) if al_equal(op, "h.fx.eq") else (al_bool((a < b)) if al_equal(op, "h.fx.lt") else (al_bool((a <= b)) if al_equal(op, "h.fx.le") else (al_bool((a > b)) if al_equal(op, "h.fx.gt") else (al_bool((a >= b)) if al_equal(op, "h.fx.ge") else None)))))))
     else:
         if ((not numberp(a)) or (not numberp(b))):
             return (None, [sym("trap"), "type", (op + ": expected integer operands")])
         else:
-            return (True, xaire_mk_b1(((a == b) if (op == "h.num.eq") else ((a < b) if (op == "h.lt") else ((a <= b) if (op == "h.le") else ((a > b) if (op == "h.gt") else ((a >= b) if (op == "h.ge") else None)))))))
+            return (True, xaire_mk_b1((al_bool(al_num_eq(a, b)) if al_equal(op, "h.num.eq") else (al_bool((a < b)) if al_equal(op, "h.lt") else (al_bool((a <= b)) if al_equal(op, "h.le") else (al_bool((a > b)) if al_equal(op, "h.gt") else (al_bool((a >= b)) if al_equal(op, "h.ge") else None)))))))
 
 # Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
 # edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
 def xaire_eval_l_int2(op, a, b, w):
-    if (op == "l.add"):
-        return (True, xaire_mk_int_typed((a + b), ("i64" if (w == 64) else ("i" + str(w)))))
-    elif (op == "l.sub"):
-        return (True, xaire_mk_int_typed((a - b), ("i64" if (w == 64) else ("i" + str(w)))))
-    elif (op == "l.mul"):
-        return (True, xaire_mk_int_typed((a * b), ("i64" if (w == 64) else ("i" + str(w)))))
-    elif (op == "l.and"):
-        return (True, xaire_mk_int_typed(xaire_u64_and(a, b), ("i64" if (w == 64) else ("i" + str(w)))))
-    elif (op == "l.or"):
-        return (True, xaire_mk_int_typed(xaire_u64_or(a, b), ("i64" if (w == 64) else ("i" + str(w)))))
-    elif (op == "l.xor"):
-        return (True, xaire_mk_int_typed(xaire_u64_xor(a, b), ("i64" if (w == 64) else ("i" + str(w)))))
-    elif (op == "l.shl"):
+    if al_equal(op, "l.add"):
+        return (True, xaire_mk_int_typed((a + b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
+    elif al_equal(op, "l.sub"):
+        return (True, xaire_mk_int_typed((a - b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
+    elif al_equal(op, "l.mul"):
+        return (True, xaire_mk_int_typed((a * b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
+    elif al_equal(op, "l.and"):
+        return (True, xaire_mk_int_typed(xaire_u64_and(a, b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
+    elif al_equal(op, "l.or"):
+        return (True, xaire_mk_int_typed(xaire_u64_or(a, b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
+    elif al_equal(op, "l.xor"):
+        return (True, xaire_mk_int_typed(xaire_u64_xor(a, b), ("i64" if al_num_eq(w, 64) else ("i" + str(w)))))
+    elif al_equal(op, "l.shl"):
         k = (b % 64)
         res = xaire_int_wrap((xaire_uwrap(a, w) * xaire_pow2(k)), w)
         return (True, xaire_mk_i64(res))
-    elif (op == "l.shr"):
+    elif al_equal(op, "l.shr"):
         k = (b % 64)
-        res = xaire_int_wrap((xaire_uwrap(a, w) // xaire_pow2(k)), w)
+        res = xaire_int_wrap(al_div(xaire_uwrap(a, w), xaire_pow2(k)), w)
         return (True, xaire_mk_i64(res))
-    elif (op == "l.sar"):
+    elif al_equal(op, "l.sar"):
         k = (b % 64)
-        res = xaire_int_wrap((xaire_int_wrap(a, w) // xaire_pow2(k)), w)
+        res = xaire_int_wrap(al_div(xaire_int_wrap(a, w), xaire_pow2(k)), w)
         return (True, xaire_mk_i64(res))
-    elif (op == "l.sdiv"):
+    elif al_equal(op, "l.sdiv"):
         sa = xaire_int_wrap(a, w)
         sb = xaire_int_wrap(b, w)
         wmin = (0 - xaire_pow2((w - 1)))
-        if (sb == 0):
+        if al_num_eq(sb, 0):
             return (None, [sym("trap"), "div0", "l.sdiv division by zero"])
-        elif ((sa == wmin) and (sb == -1)):
+        elif (al_num_eq(sa, wmin) and al_num_eq(sb, -1)):
             return (True, xaire_mk_i64(wmin))
         else:
             return (True, xaire_mk_i64(xaire_int_wrap(xaire_trunc_div(sa, sb), w)))
-    elif (op == "l.srem"):
+    elif al_equal(op, "l.srem"):
         sa = xaire_int_wrap(a, w)
         sb = xaire_int_wrap(b, w)
         wmin = (0 - xaire_pow2((w - 1)))
-        if (sb == 0):
+        if al_num_eq(sb, 0):
             return (None, [sym("trap"), "div0", "l.srem division by zero"])
-        elif ((sa == wmin) and (sb == -1)):
+        elif (al_num_eq(sa, wmin) and al_num_eq(sb, -1)):
             return (True, xaire_mk_i64(0))
         else:
             return (True, xaire_mk_i64(xaire_int_wrap(xaire_trunc_rem(sa, sb), w)))
-    elif (op == "l.udiv"):
+    elif al_equal(op, "l.udiv"):
         ua = xaire_uwrap(a, w)
         ub = xaire_uwrap(b, w)
-        if (ub == 0):
+        if al_num_eq(ub, 0):
             return (None, [sym("trap"), "div0", "l.udiv division by zero"])
         else:
-            return (True, xaire_mk_i64(xaire_int_wrap((ua // ub), w)))
-    elif (op == "l.urem"):
+            return (True, xaire_mk_i64(xaire_int_wrap(al_div(ua, ub), w)))
+    elif al_equal(op, "l.urem"):
         ua = xaire_uwrap(a, w)
         ub = xaire_uwrap(b, w)
-        if (ub == 0):
+        if al_num_eq(ub, 0):
             return (None, [sym("trap"), "div0", "l.urem division by zero"])
         else:
             return (True, xaire_mk_i64(xaire_int_wrap((ua % ub), w)))
-    elif (op == "l.mulh"):
+    elif al_equal(op, "l.mulh"):
         prod = (xaire_i64_wrap(a) * xaire_i64_wrap(b))
-        return (True, xaire_mk_i64(xaire_i64_wrap((prod // xaire_u64_mod()))))
-    elif (op == "l.umulh"):
+        return (True, xaire_mk_i64(xaire_i64_wrap(al_div(prod, xaire_u64_mod()))))
+    elif al_equal(op, "l.umulh"):
         prod = (xaire_uwrap(a, 64) * xaire_uwrap(b, 64))
-        return (True, xaire_mk_i64(xaire_i64_wrap((prod // xaire_u64_mod()))))
-    elif (op == "l.rotr32"):
+        return (True, xaire_mk_i64(xaire_i64_wrap(al_div(prod, xaire_u64_mod()))))
+    elif al_equal(op, "l.rotr32"):
         return (True, xaire_mk_i64(xaire_rotr32(a, b, w)))
     else:
         return (None, [sym("trap"), "user", ("unknown l int2 op " + op)])
@@ -4517,22 +4557,22 @@ def xaire_host_tag5_subtag(dv):
 
 # Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5).
 def xaire_host_load_shortcut(op, mty, base, off, dgen):
-    if (not ((op == "l.load") or (op == "l.load.imm") or (op == "l.load.vol"))):
+    if (not (al_equal(op, "l.load") or al_equal(op, "l.load.imm") or al_equal(op, "l.load.vol"))):
         return (None, None)
     else:
         okd, dv = xaire_deref(base, dgen)
         if (okd is None):
             return (sym("err"), dv)
         elif (pairp(dv) and (not al_truthy(xaire_raw_p(dv))) and (not al_truthy(xaire_special_val_p(dv)))):
-            if (off == 7):
+            if al_num_eq(off, 7):
                 return (True, head(dv))
-            elif (off == 15):
+            elif al_num_eq(off, 15):
                 return (True, tail(dv))
             else:
                 return (None, None)
         elif al_truthy(xaire_tag_head_p(dv, sym("xaire-clo"))):
-            if ((off >= 36) and (((off - 36) % 8) == 0)):
-                idx = ((off - 36) // 8)
+            if ((off >= 36) and al_num_eq(((off - 36) % 8), 0)):
+                idx = al_div((off - 36), 8)
                 caps = nth(2, dv)
                 if ((idx >= 0) and (idx < xaire_list_len(caps))):
                     return (True, nth(idx, caps))
@@ -4540,41 +4580,41 @@ def xaire_host_load_shortcut(op, mty, base, off, dgen):
                     return (None, None)
             else:
                 return (None, None)
-        elif (f64p(dv) and (off == 3)):
+        elif (f64p(dv) and al_num_eq(off, 3)):
             return (True, xaire_mk_f64(dv))
-        elif (vecp(dv) and (off == 3)):
+        elif (vecp(dv) and al_num_eq(off, 3)):
             return (True, xaire_mk_i64(al_len(dv)))
-        elif (vecp(dv) and (off >= 11) and (((off - 11) % 8) == 0)):
-            idx = ((off - 11) // 8)
+        elif (vecp(dv) and (off >= 11) and al_num_eq(((off - 11) % 8), 0)):
+            idx = al_div((off - 11), 8)
             if ((idx >= 0) and (idx < al_len(dv))):
                 return (True, al_vec_ref(dv, idx))
             else:
                 return (None, None)
-        elif (stringp(dv) and (off == 6)):
+        elif (stringp(dv) and al_num_eq(off, 6)):
             return (True, xaire_mk_i64(al_len(dv)))
-        elif (stringp(dv) and (mty == "i8") and (off >= 14)):
+        elif (stringp(dv) and al_equal(mty, "i8") and (off >= 14)):
             idx = (off - 14)
             if ((idx >= 0) and (idx < al_len(dv))):
                 return (True, xaire_mk_int_typed(al_at(dv, idx), "i8"))
             else:
                 return (None, None)
-        elif (mapp(dv) and (off == 3)):
+        elif (mapp(dv) and al_num_eq(off, 3)):
             return (True, xaire_mk_i64(al_len(dv)))
-        elif (mapp(dv) and (off == 11)):
-            if (al_len(dv) == 0):
+        elif (mapp(dv) and al_num_eq(off, 11)):
+            if al_num_eq(al_len(dv), 0):
                 return (True, None)
             else:
                 return (True, [sym("xaire-hamt-fallback")])
-        elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) and (off == 3)):
+        elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) and al_num_eq(off, 3)):
             return (True, xaire_mk_i64(4294967296))
-        elif ((not (dv is None)) and symbolp(dv) and (off == 13)):
+        elif ((not (dv is None)) and symbolp(dv) and al_num_eq(off, 13)):
             return (True, xaire_mk_i64(0))
-        elif (off == -5):
+        elif al_num_eq(off, -5):
             st5 = xaire_host_tag5_subtag(dv)
             if (st5 is None):
                 return (None, None)
             else:
-                totb = ((16 + (al_len(dv) * 8)) if vecp(dv) else (((16 + (xaire_list_len(nth(2, dv)) * 8)) if (nth(1, dv) == "vec") else ((1 + xaire_list_len(nth(2, dv))) * 8)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else 16))
+                totb = ((16 + (al_len(dv) * 8)) if vecp(dv) else (((16 + (xaire_list_len(nth(2, dv)) * 8)) if al_equal(nth(1, dv), "vec") else ((1 + xaire_list_len(nth(2, dv))) * 8)) if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else 16))
                 return (True, xaire_mk_i64(((totb * 256) + st5)))
         else:
             return (None, None)
@@ -4584,9 +4624,9 @@ def xaire_host_loadx_shortcut(base, idx, scale, disp, mty, dgen):
     okd, dv = xaire_deref(base, dgen)
     if (okd is None):
         return (sym("err"), dv)
-    elif (vecp(dv) and (mty == "val") and (scale == 8) and (disp == 11) and (idx >= 0) and (idx < al_len(dv))):
+    elif (vecp(dv) and al_equal(mty, "val") and al_num_eq(scale, 8) and al_num_eq(disp, 11) and (idx >= 0) and (idx < al_len(dv))):
         return (True, al_vec_ref(dv, idx))
-    elif (stringp(dv) and (mty == "i8") and (scale == 1) and (disp == 14) and (idx >= 0) and (idx < al_len(dv))):
+    elif (stringp(dv) and al_equal(mty, "i8") and al_num_eq(scale, 1) and al_num_eq(disp, 14) and (idx >= 0) and (idx < al_len(dv))):
         return (True, xaire_mk_int_typed(al_at(dv, idx), "i8"))
     else:
         return (None, None)
@@ -4595,28 +4635,28 @@ def xaire_host_loadx_shortcut(base, idx, scale, disp, mty, dgen):
 def xaire_eval_l_ovf(op, a, b):
     sa = xaire_i64_wrap(a)
     sb = xaire_i64_wrap(b)
-    if (op == "l.add.ovf"):
+    if al_equal(op, "l.add.ovf"):
         sum_2 = (sa + sb)
         res = xaire_i64_wrap(sum_2)
-        return (True, [xaire_mk_i64(res), xaire_mk_b1((not (sum_2 == res)))])
-    elif (op == "l.sub.ovf"):
+        return (True, [xaire_mk_i64(res), xaire_mk_b1(al_bool((not al_num_eq(sum_2, res))))])
+    elif al_equal(op, "l.sub.ovf"):
         diff = (sa - sb)
         res = xaire_i64_wrap(diff)
-        return (True, [xaire_mk_i64(res), xaire_mk_b1((not (diff == res)))])
-    elif (op == "l.mul.ovf"):
+        return (True, [xaire_mk_i64(res), xaire_mk_b1(al_bool((not al_num_eq(diff, res))))])
+    elif al_equal(op, "l.mul.ovf"):
         prod = (sa * sb)
         res = xaire_i64_wrap(prod)
-        return (True, [xaire_mk_i64(res), xaire_mk_b1((not (prod == res)))])
-    elif (op == "l.add.c"):
+        return (True, [xaire_mk_i64(res), xaire_mk_b1(al_bool((not al_num_eq(prod, res))))])
+    elif al_equal(op, "l.add.c"):
         ua = xaire_uwrap(a, 64)
         ub = xaire_uwrap(b, 64)
         usum = (ua + ub)
-        carry = (usum >= xaire_u64_mod())
+        carry = al_bool((usum >= xaire_u64_mod()))
         return (True, [xaire_mk_i64(xaire_i64_wrap(usum)), xaire_mk_b1(carry)])
-    elif (op == "l.sub.c"):
+    elif al_equal(op, "l.sub.c"):
         ua = xaire_uwrap(a, 64)
         ub = xaire_uwrap(b, 64)
-        borrow = (ua < ub)
+        borrow = al_bool((ua < ub))
         return (True, [xaire_mk_i64(xaire_i64_wrap((ua - ub))), xaire_mk_b1(borrow)])
     else:
         return (None, [sym("trap"), "user", ("unknown ovf op " + op)])
@@ -4627,12 +4667,12 @@ def xaire_eval_l_cmp(op, a, b):
     sb = xaire_i64_wrap(b)
     ua = xaire_uwrap(a, 64)
     ub = xaire_uwrap(b, 64)
-    return xaire_mk_b1(((ua == ub) if (op == "l.eq") else ((not (ua == ub)) if (op == "l.ne") else ((sa < sb) if (op == "l.lt") else ((sa <= sb) if (op == "l.le") else ((sa > sb) if (op == "l.gt") else ((sa >= sb) if (op == "l.ge") else ((ua < ub) if (op == "l.ult") else ((ua <= ub) if (op == "l.ule") else ((ua > ub) if (op == "l.ugt") else ((ua >= ub) if (op == "l.uge") else None)))))))))))
+    return xaire_mk_b1((al_bool(al_num_eq(ua, ub)) if al_equal(op, "l.eq") else (al_bool((not al_num_eq(ua, ub))) if al_equal(op, "l.ne") else (al_bool((sa < sb)) if al_equal(op, "l.lt") else (al_bool((sa <= sb)) if al_equal(op, "l.le") else (al_bool((sa > sb)) if al_equal(op, "l.gt") else (al_bool((sa >= sb)) if al_equal(op, "l.ge") else (al_bool((ua < ub)) if al_equal(op, "l.ult") else (al_bool((ua <= ub)) if al_equal(op, "l.ule") else (al_bool((ua > ub)) if al_equal(op, "l.ugt") else (al_bool((ua >= ub)) if al_equal(op, "l.uge") else None)))))))))))
 
 # Evaluates AIR-L scalar IEEE-754 f64/f32 arithmetic, sqrt, exact FMA, and float/int conversions with INT64_MIN sentinel.
 def xaire_eval_l_float(op, args, d0ty):
-    is_f32 = (d0ty == "f32")
-    if (op == "l.fadd"):
+    is_f32 = al_equal(d0ty, "f32")
+    if al_equal(op, "l.fadd"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.fadd expects 2 args"])
         else:
@@ -4646,7 +4686,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 else:
                     r = (a + b)
                     return (True, xaire_mk_f64((xaire_round_f32(r) if al_truthy(is_f32) else r)))
-    elif (op == "l.fsub"):
+    elif al_equal(op, "l.fsub"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.fsub expects 2 args"])
         else:
@@ -4660,7 +4700,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 else:
                     r = (a - b)
                     return (True, xaire_mk_f64((xaire_round_f32(r) if al_truthy(is_f32) else r)))
-    elif (op == "l.fmul"):
+    elif al_equal(op, "l.fmul"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.fmul expects 2 args"])
         else:
@@ -4674,7 +4714,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 else:
                     r = (a * b)
                     return (True, xaire_mk_f64((xaire_round_f32(r) if al_truthy(is_f32) else r)))
-    elif (op == "l.fdiv"):
+    elif al_equal(op, "l.fdiv"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.fdiv expects 2 args"])
         else:
@@ -4688,7 +4728,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 else:
                     r = (a / b)
                     return (True, xaire_mk_f64((xaire_round_f32(r) if al_truthy(is_f32) else r)))
-    elif (op == "l.fsqrt"):
+    elif al_equal(op, "l.fsqrt"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.fsqrt expects 1 arg"])
         else:
@@ -4698,7 +4738,7 @@ def xaire_eval_l_float(op, args, d0ty):
             else:
                 r = f64sqrt(a)
                 return (True, xaire_mk_f64((xaire_round_f32(r) if al_truthy(is_f32) else r)))
-    elif (op == "l.fma"):
+    elif al_equal(op, "l.fma"):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.fma expects 3 args"])
         else:
@@ -4716,7 +4756,7 @@ def xaire_eval_l_float(op, args, d0ty):
                     else:
                         r = (xaire_f32_fma(a, b, c) if al_truthy(is_f32) else xaire_f64_fma(a, b, c))
                         return (True, xaire_mk_f64(r))
-    elif (op == "l.cvt.i64.f64"):
+    elif al_equal(op, "l.cvt.i64.f64"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.cvt.i64.f64 expects 1 arg"])
         else:
@@ -4725,7 +4765,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 return (None, a)
             else:
                 return (True, xaire_mk_i64(xaire_cvt_f64_to_i64(a)))
-    elif (op == "l.cvt.f64.i64"):
+    elif al_equal(op, "l.cvt.f64.i64"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.cvt.f64.i64 expects 1 arg"])
         else:
@@ -4734,7 +4774,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 return (None, a)
             else:
                 return (True, xaire_mk_f64(f64(xaire_i64_wrap(a))))
-    elif (op == "l.cvt.f32.f64"):
+    elif al_equal(op, "l.cvt.f32.f64"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.cvt.f32.f64 expects 1 arg"])
         else:
@@ -4743,7 +4783,7 @@ def xaire_eval_l_float(op, args, d0ty):
                 return (None, a)
             else:
                 return (True, xaire_mk_f64(xaire_round_f32(a)))
-    elif (op == "l.cvt.f64.f32"):
+    elif al_equal(op, "l.cvt.f64.f32"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.cvt.f64.f32 expects 1 arg"])
         else:
@@ -4758,60 +4798,60 @@ def xaire_eval_l_float(op, args, d0ty):
 # SIMD helpers (float lanes stored as raw bits u64/u32)
 # Decodes a raw binary32 or binary64 SIMD lane bit pattern into a host f64.
 def xaire_simd_lane_to_f64(ety, bits):
-    if (ety == "f32"):
+    if al_equal(ety, "f32"):
         return xaire_bits32_to_f64(bits)
     else:
         return xaire_bits_to_f64(bits)
 
 # Encodes a host f64 into a raw binary32 or binary64 SIMD lane bit pattern.
 def xaire_simd_f64_to_lane(ety, fv):
-    if (ety == "f32"):
+    if al_equal(ety, "f32"):
         return xaire_f64_to_bits32(fv)
     else:
         return xaire_f64_to_bits(fv)
 
 # Computes single-lane SIMD addition with binary32/binary64 float rounding or width-masked integer wrap.
 def xaire_simd_lane_add(ety, a, b):
-    if ((ety == "f64") or (ety == "f32")):
+    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
-        return xaire_simd_f64_to_lane(ety, (lambda r: (xaire_round_f32(r) if (ety == "f32") else r))((fa + fb)))
+        return xaire_simd_f64_to_lane(ety, (lambda r: (xaire_round_f32(r) if al_equal(ety, "f32") else r))((fa + fb)))
     else:
         return xaire_int_wrap((a + b), xaire_type_bits(ety))
 
 # Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap.
 def xaire_simd_lane_mul(ety, a, b):
-    if ((ety == "f64") or (ety == "f32")):
+    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
-        return xaire_simd_f64_to_lane(ety, (lambda r: (xaire_round_f32(r) if (ety == "f32") else r))((fa * fb)))
+        return xaire_simd_f64_to_lane(ety, (lambda r: (xaire_round_f32(r) if al_equal(ety, "f32") else r))((fa * fb)))
     else:
         return xaire_int_wrap((a * b), xaire_type_bits(ety))
 
 # Computes single-lane SIMD fused multiply-add using exact single-rounding FMA for floats or wrapped int math.
 def xaire_simd_lane_fma(ety, a, b, c):
-    if ((ety == "f64") or (ety == "f32")):
+    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
         fc = xaire_simd_lane_to_f64(ety, c)
-        return xaire_simd_f64_to_lane(ety, (xaire_f32_fma(fa, fb, fc) if (ety == "f32") else xaire_f64_fma(fa, fb, fc)))
+        return xaire_simd_f64_to_lane(ety, (xaire_f32_fma(fa, fb, fc) if al_equal(ety, "f32") else xaire_f64_fma(fa, fb, fc)))
     else:
         return xaire_int_wrap(((a * b) + c), xaire_type_bits(ety))
 
 # Computes single-lane SIMD equality mask (all-ones bitmask on equal non-NaN lanes, 0 otherwise).
 def xaire_simd_lane_cmpeq(ety, a, b):
-    if ((ety == "f64") or (ety == "f32")):
+    if (al_equal(ety, "f64") or al_equal(ety, "f32")):
         fa = xaire_simd_lane_to_f64(ety, a)
         fb = xaire_simd_lane_to_f64(ety, b)
-        eqp = ((fa == fa) and ((fb == fb) and (fa == fb)))
+        eqp = (al_bool(al_num_eq(fa, fa)) and (al_bool(al_num_eq(fb, fb)) and al_bool(al_num_eq(fa, fb))))
         if al_truthy(eqp):
-            if (ety == "f32"):
+            if al_equal(ety, "f32"):
                 return 4294967295
             else:
                 return 18446744073709551615
         else:
             return 0
-    elif (a == b):
+    elif al_num_eq(a, b):
         return -1
     else:
         return 0
@@ -4823,7 +4863,7 @@ def xaire_simd_map2(op, ety, xs, ys, acc):
     else:
         a = head(xs)
         b = head(ys)
-        r = (xaire_simd_lane_add(ety, a, b) if (op == "v.add") else (xaire_simd_lane_mul(ety, a, b) if (op == "v.mul") else xaire_simd_lane_cmpeq(ety, a, b)))
+        r = (xaire_simd_lane_add(ety, a, b) if al_equal(op, "v.add") else (xaire_simd_lane_mul(ety, a, b) if al_equal(op, "v.mul") else xaire_simd_lane_cmpeq(ety, a, b)))
         return xaire_simd_map2(op, ety, tail(xs), tail(ys), cons(r, acc))
 
 # Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
@@ -4845,7 +4885,7 @@ def xaire_simd_load_loop(mem, addr, ety, eb, i, n, acc):
     if (i >= n):
         return reverse(acc)
     else:
-        raw = (xaire_read_bytes_le_loop(mem, (addr + (i * eb)), 0, 8, 0) if (ety == "f64") else (xaire_read_bytes_le_loop(mem, (addr + (i * eb)), 0, 4, 0) if (ety == "f32") else xaire_unwrap_int(xaire_mem_load(mem, (addr + (i * eb)), ety))))
+        raw = (xaire_read_bytes_le_loop(mem, (addr + (i * eb)), 0, 8, 0) if al_equal(ety, "f64") else (xaire_read_bytes_le_loop(mem, (addr + (i * eb)), 0, 4, 0) if al_equal(ety, "f32") else xaire_unwrap_int(xaire_mem_load(mem, (addr + (i * eb)), ety))))
         return xaire_simd_load_loop(mem, addr, ety, eb, al_wrap((i + 1)), n, cons(raw, acc))
 
 # Stores SIMD lane values contiguously into virtual memory in little-endian element order.
@@ -4853,7 +4893,7 @@ def xaire_simd_store_loop(mem, addr, ety, eb, elems, i):
     if (elems is None):
         return mem
     else:
-        nm = (xaire_write_bytes_le_loop(mem, (addr + (i * eb)), head(elems), 0, 8) if (ety == "f64") else (xaire_write_bytes_le_loop(mem, (addr + (i * eb)), head(elems), 0, 4) if (ety == "f32") else xaire_mem_store(mem, (addr + (i * eb)), ety, xaire_mk_i64(head(elems)))))
+        nm = (xaire_write_bytes_le_loop(mem, (addr + (i * eb)), head(elems), 0, 8) if al_equal(ety, "f64") else (xaire_write_bytes_le_loop(mem, (addr + (i * eb)), head(elems), 0, 4) if al_equal(ety, "f32") else xaire_mem_store(mem, (addr + (i * eb)), ety, xaire_mk_i64(head(elems)))))
         return xaire_simd_store_loop(nm, addr, ety, eb, tail(elems), al_wrap((i + 1)))
 
 # Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`.
@@ -4862,7 +4902,7 @@ def xaire_simd_movemask_loop(ety, elems, bit, acc):
         return acc
     else:
         el = head(elems)
-        msb = ((xaire_uwrap(el, 64) >= xaire_i64_half()) if (ety == "f64") else ((xaire_uwrap(el, 32) >= 2147483648) if (ety == "f32") else (xaire_int_wrap(el, xaire_type_bits(ety)) < 0)))
+        msb = (al_bool((xaire_uwrap(el, 64) >= xaire_i64_half())) if al_equal(ety, "f64") else (al_bool((xaire_uwrap(el, 32) >= 2147483648)) if al_equal(ety, "f32") else al_bool((xaire_int_wrap(el, xaire_type_bits(ety)) < 0))))
         return xaire_simd_movemask_loop(ety, tail(elems), (bit * 2), ((acc + bit) if al_truthy(msb) else acc))
 
 # Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
@@ -4871,15 +4911,15 @@ def xaire_simd_reduce_loop(rop, ety, elems, acc):
         return acc
     else:
         raw = head(elems)
-        is_fl = ((ety == "f64") or (ety == "f32"))
+        is_fl = (al_equal(ety, "f64") or al_equal(ety, "f32"))
         x = (xaire_simd_lane_to_f64(ety, raw) if al_truthy(is_fl) else raw)
-        nxt = (((lambda r: (xaire_round_f32(r) if (ety == "f32") else r))((acc * x)) if al_truthy(is_fl) else xaire_int_wrap((acc * x), xaire_type_bits(ety))) if (rop == "mul") else (((x if (x < acc) else acc) if al_truthy(is_fl) else (x if (x < acc) else acc)) if (rop == "min") else (((x if (x > acc) else acc) if al_truthy(is_fl) else (x if (x > acc) else acc)) if (rop == "max") else (xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) if (rop == "and") else (xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) if (rop == "or") else (xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) if (rop == "xor") else ((lambda r: (xaire_round_f32(r) if (ety == "f32") else r))((acc + x)) if al_truthy(is_fl) else xaire_int_wrap((acc + x), xaire_type_bits(ety)))))))))
+        nxt = (((lambda r: (xaire_round_f32(r) if al_equal(ety, "f32") else r))((acc * x)) if al_truthy(is_fl) else xaire_int_wrap((acc * x), xaire_type_bits(ety))) if al_equal(rop, "mul") else (((x if (x < acc) else acc) if al_truthy(is_fl) else (x if (x < acc) else acc)) if al_equal(rop, "min") else (((x if (x > acc) else acc) if al_truthy(is_fl) else (x if (x > acc) else acc)) if al_equal(rop, "max") else (xaire_int_wrap(xaire_u64_and(acc, x), xaire_type_bits(ety)) if al_equal(rop, "and") else (xaire_int_wrap(xaire_u64_or(acc, x), xaire_type_bits(ety)) if al_equal(rop, "or") else (xaire_int_wrap(xaire_u64_xor(acc, x), xaire_type_bits(ety)) if al_equal(rop, "xor") else ((lambda r: (xaire_round_f32(r) if al_equal(ety, "f32") else r))((acc + x)) if al_truthy(is_fl) else xaire_int_wrap((acc + x), xaire_type_bits(ety)))))))))
         return xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
 
 # Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 def xaire_cpu_has_p(feat):
     f = string_downcase(feat)
-    return ((f == "avx2") or ((f == "fma") or ((f == "sse2") or ((f == "sse4.2") or ((f == "lzcnt") or ((f == "tzcnt") or ((f == "popcnt") or ((f == "bmi1") or (f == "bmi2")))))))))
+    return (al_equal(f, "avx2") or (al_equal(f, "fma") or (al_equal(f, "sse2") or (al_equal(f, "sse4.2") or (al_equal(f, "lzcnt") or (al_equal(f, "tzcnt") or (al_equal(f, "popcnt") or (al_equal(f, "bmi1") or al_equal(f, "bmi2")))))))))
 
 # Separates an optional leading `imm-type` operand from the remaining instruction operands.
 def xaire_extract_mty_and_rest(args, default_ty):
@@ -4890,26 +4930,26 @@ def xaire_extract_mty_and_rest(args, default_ty):
 
 # Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints).
 def xaire_cas_eq_p(mty, cur, expv):
-    if (mty == "val"):
+    if al_equal(mty, "val"):
         if (al_truthy(xaire_tag_head_p(cur, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(expv, sym("xaire-href")))):
-            return ((nth(1, cur) == nth(1, expv)) and (nth(2, cur) == nth(2, expv)))
+            return (al_bool(al_num_eq(nth(1, cur), nth(1, expv))) and al_bool(al_num_eq(nth(2, cur), nth(2, expv))))
         else:
             return al_eq(cur, expv)
-    elif (mty == "f64"):
+    elif al_equal(mty, "f64"):
         fc = xaire_unwrap_f64(cur)
         fe = xaire_unwrap_f64(expv)
-        return (f64p(fc) and (f64p(fe) and (xaire_f64_to_bits(fc) == xaire_f64_to_bits(fe))))
-    elif (mty == "f32"):
+        return (f64p(fc) and (f64p(fe) and al_bool(al_num_eq(xaire_f64_to_bits(fc), xaire_f64_to_bits(fe)))))
+    elif al_equal(mty, "f32"):
         fc = xaire_unwrap_f64(cur)
         fe = xaire_unwrap_f64(expv)
-        return (f64p(fc) and (f64p(fe) and (xaire_f64_to_bits32(fc) == xaire_f64_to_bits32(fe))))
-    elif (mty == "b1"):
-        return (xaire_b1_true_p(cur) == xaire_b1_true_p(expv))
+        return (f64p(fc) and (f64p(fe) and al_bool(al_num_eq(xaire_f64_to_bits32(fc), xaire_f64_to_bits32(fe)))))
+    elif al_equal(mty, "b1"):
+        return al_equal(xaire_b1_true_p(cur), xaire_b1_true_p(expv))
     else:
         w = xaire_type_bits(mty)
         ic = xaire_unwrap_int(cur)
         ie = xaire_unwrap_int(expv)
-        return (numberp(ic) and (numberp(ie) and (xaire_uwrap(ic, w) == xaire_uwrap(ie, w))))
+        return (numberp(ic) and (numberp(ie) and al_bool(al_num_eq(xaire_uwrap(ic, w), xaire_uwrap(ie, w)))))
 
 # Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
 def xaire_eval_l_mem(inst, st):
@@ -4931,8 +4971,8 @@ def xaire_eval_l_mem(inst, st):
     tc = xaire_st_tc(st)
     chkf = xaire_st_chkf(st)
     mdata = xaire_st_data(st)
-    if ((op == "l.alloc") or (op == "l.alloc.fill")):
-        need = (3 if (op == "l.alloc.fill") else 2)
+    if (al_equal(op, "l.alloc") or al_equal(op, "l.alloc.fill")):
+        need = (3 if al_equal(op, "l.alloc.fill") else 2)
         if (xaire_list_len(args) < need):
             return (None, [sym("trap"), "arity", (op + " missing args")])
         else:
@@ -4950,16 +4990,16 @@ def xaire_eval_l_mem(inst, st):
                     elif (sz < 0):
                         return (None, [sym("trap"), "bounds", "l.alloc negative size"])
                     else:
-                        asz = (lambda a: (8 if (a < 8) else a))((((sz + 7) // 8) * 8))
-                        words = (asz // 8)
-                        fcost = ((1 + words) if (op == "l.alloc.fill") else 1)
+                        asz = (lambda a: (8 if (a < 8) else a))((al_div((sz + 7), 8) * 8))
+                        words = al_div(asz, 8)
+                        fcost = ((1 + words) if al_equal(op, "l.alloc.fill") else 1)
                         if ((xaire_st_fuel(st) - fcost) < 0):
                             return (None, [sym("trap"), "fuel", (op + " fuel limit exhausted")])
                         else:
                             base = hp
                             nhp = (hp + asz)
                             m1 = xaire_mem_store(mem, base, "i64", xaire_mk_i64(hdr))
-                            m2 = (xaire_alloc_fill_loop(m1, base, 8, asz, nth(2, vals)) if (op == "l.alloc.fill") else m1)
+                            m2 = (xaire_alloc_fill_loop(m1, base, 8, asz, nth(2, vals)) if al_equal(op, "l.alloc.fill") else m1)
                             agen1 = (agen if (xaire_st_astk(st) is None) else xaire_record_alloc_gen(agen, base, 0, asz, head(head(xaire_st_astk(st)))))
                             asize1 = map_put(asize, base, asz)
                             res = xaire_mk_ptr(base)
@@ -4968,7 +5008,7 @@ def xaire_eval_l_mem(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen1, m2, nhp, tc, fcost, asize1))
-    elif (op == "l.tag"):
+    elif al_equal(op, "l.tag"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.tag expects 2 args"])
         else:
@@ -4989,7 +5029,7 @@ def xaire_eval_l_mem(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.addr"):
+    elif al_equal(op, "l.addr"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.addr expects 1 arg"])
         else:
@@ -5008,7 +5048,7 @@ def xaire_eval_l_mem(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.load") or (op == "l.load.imm") or (op == "l.load.vol") or (op == "l.load.acq") or (op == "l.load.sc")):
+    elif (al_equal(op, "l.load") or al_equal(op, "l.load.imm") or al_equal(op, "l.load.vol") or al_equal(op, "l.load.acq") or al_equal(op, "l.load.sc")):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         mty = head(mr)
         rem = tail(mr)
@@ -5039,11 +5079,11 @@ def xaire_eval_l_mem(inst, st):
                         else:
                             eff = (baddr + off)
                             w = xaire_type_bytes(mty)
-                            is_atom = ((op == "l.load.acq") or (op == "l.load.sc"))
+                            is_atom = (al_equal(op, "l.load.acq") or al_equal(op, "l.load.sc"))
                             okl, eff1 = xaire_check_addr_live(eff, dgen, agen)
                             if (okl is None):
                                 return (None, eff1)
-                            elif (al_truthy(is_atom) and (not ((eff % w) == 0))):
+                            elif (al_truthy(is_atom) and (not al_num_eq((eff % w), 0))):
                                 return (None, [sym("trap"), "bounds", (op + ": unaligned atomic access")])
                             else:
                                 res = xaire_mem_load(mem, eff, mty)
@@ -5052,8 +5092,8 @@ def xaire_eval_l_mem(inst, st):
                                     return (None, nenv)
                                 else:
                                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.store") or (op == "l.store.rel") or (op == "l.store.sc") or (op == "l.store.wb")):
-        mr = xaire_extract_mty_and_rest(args, ("val" if (op == "l.store.wb") else None))
+    elif (al_equal(op, "l.store") or al_equal(op, "l.store.rel") or al_equal(op, "l.store.sc") or al_equal(op, "l.store.wb")):
+        mr = xaire_extract_mty_and_rest(args, ("val" if al_equal(op, "l.store.wb") else None))
         mty0 = head(mr)
         rem = tail(mr)
         if (xaire_list_len(rem) < 3):
@@ -5074,11 +5114,11 @@ def xaire_eval_l_mem(inst, st):
                     else:
                         eff = (baddr + off)
                         w = xaire_type_bytes(mty)
-                        is_atom = ((op == "l.store.rel") or (op == "l.store.sc"))
+                        is_atom = (al_equal(op, "l.store.rel") or al_equal(op, "l.store.sc"))
                         okl, eff1 = xaire_check_addr_live(eff, dgen, agen)
                         if (okl is None):
                             return (None, eff1)
-                        elif (al_truthy(is_atom) and (not ((eff % w) == 0))):
+                        elif (al_truthy(is_atom) and (not al_num_eq((eff % w), 0))):
                             return (None, [sym("trap"), "bounds", (op + ": unaligned atomic access")])
                         else:
                             oks, nm = xaire_mem_store_safe(mem, eff, mty, nth(2, vals), op)
@@ -5086,7 +5126,7 @@ def xaire_eval_l_mem(inst, st):
                                 return (None, nm)
                             else:
                                 return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, 1, asize))
-    elif (op == "l.loadx"):
+    elif al_equal(op, "l.loadx"):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         mty = head(mr)
         rem = tail(mr)
@@ -5131,7 +5171,7 @@ def xaire_eval_l_mem(inst, st):
                                         return (None, nenv)
                                     else:
                                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.storex"):
+    elif al_equal(op, "l.storex"):
         mr = xaire_extract_mty_and_rest(args, None)
         mty0 = head(mr)
         rem = tail(mr)
@@ -5168,7 +5208,7 @@ def xaire_eval_l_mem(inst, st):
                                     return (None, nm)
                                 else:
                                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, 1, asize))
-    elif (op == "l.cas"):
+    elif al_equal(op, "l.cas"):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         mty = head(mr)
         rem = tail(mr)
@@ -5192,7 +5232,7 @@ def xaire_eval_l_mem(inst, st):
                         okl, eff1 = xaire_check_addr_live(eff, dgen, agen)
                         if (okl is None):
                             return (None, eff1)
-                        elif (not ((eff % w) == 0)):
+                        elif (not al_num_eq((eff % w), 0)):
                             return (None, [sym("trap"), "bounds", "l.cas: unaligned atomic access"])
                         else:
                             cur = xaire_mem_load(mem, eff, mty)
@@ -5203,13 +5243,13 @@ def xaire_eval_l_mem(inst, st):
                             if (oks is None):
                                 return (None, nm)
                             else:
-                                res = ([cur, xaire_mk_b1(eqp)] if (xaire_list_len(dsts) == 2) else [cur])
+                                res = ([cur, xaire_mk_b1(eqp)] if al_num_eq(xaire_list_len(dsts), 2) else [cur])
                                 ok2, nenv = xaire_bind_dsts_loop(dsts, res, env, facts, chkf, dgen, nm, nth(1, fn))
                                 if (ok2 is None):
                                     return (None, nenv)
                                 else:
                                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen, nm, hp, tc, 1, asize))
-    elif ((op == "l.xchg") or (op == "l.xadd")):
+    elif (al_equal(op, "l.xchg") or al_equal(op, "l.xadd")):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         mty = head(mr)
         rem = tail(mr)
@@ -5233,9 +5273,9 @@ def xaire_eval_l_mem(inst, st):
                         okl, eff1 = xaire_check_addr_live(eff, dgen, agen)
                         if (okl is None):
                             return (None, eff1)
-                        elif (not ((eff % w) == 0)):
+                        elif (not al_num_eq((eff % w), 0)):
                             return (None, [sym("trap"), "bounds", (op + ": unaligned atomic access")])
-                        elif (op == "l.xchg"):
+                        elif al_equal(op, "l.xchg"):
                             cur = xaire_mem_load(mem, eff, mty)
                             arg = nth(2, vals)
                             oks, nm = xaire_mem_store_safe(mem, eff, mty, arg, op)
@@ -5265,7 +5305,7 @@ def xaire_eval_l_mem(inst, st):
                                         return (None, nenv)
                                     else:
                                         return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, agen, nm, hp, tc, 1, asize))
-    elif (op == "l.memcpy"):
+    elif al_equal(op, "l.memcpy"):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.memcpy expects 3 args"])
         else:
@@ -5291,7 +5331,7 @@ def xaire_eval_l_mem(inst, st):
                         else:
                             nm = xaire_memcpy(mem, daddr, saddr, n)
                             return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, (1 + n), asize))
-    elif (op == "l.memset"):
+    elif al_equal(op, "l.memset"):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.memset expects 3 args"])
         else:
@@ -5317,7 +5357,7 @@ def xaire_eval_l_mem(inst, st):
                         else:
                             nm = xaire_memset_loop(mem, daddr, bv, 0, n)
                             return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, hp, tc, (1 + n), asize))
-    elif (op == "l.tc.load"):
+    elif al_equal(op, "l.tc.load"):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         mty = head(mr)
         rem = tail(mr)
@@ -5327,7 +5367,7 @@ def xaire_eval_l_mem(inst, st):
         qw = xaire_tc_slot_qwords(sname)
         if (sinfo is None):
             return (None, [sym("trap"), "user", ("unknown TC slot: " + sname)])
-        elif ((not (nrem == 1)) and (not (nrem == 2))):
+        elif ((not al_num_eq(nrem, 1)) and (not al_num_eq(nrem, 2))):
             return (None, [sym("trap"), "arity", "l.tc.load expects slot [idx]"])
         else:
             ok, ivals = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None)
@@ -5342,13 +5382,13 @@ def xaire_eval_l_mem(inst, st):
                 else:
                     key = (nth(0, sinfo) + (idx * 8))
                     raw_v = tc.get(key)
-                    res = (raw_v if (not (raw_v is None)) else (None if al_truthy(nth(1, sinfo)) else (None if (mty == "val") else (xaire_mk_ptr(0) if (mty == "ptr") else (xaire_mk_f64(f64(0)) if (mty == "f64") else xaire_mk_i64(0))))))
+                    res = (raw_v if (not (raw_v is None)) else (None if al_truthy(nth(1, sinfo)) else (None if al_equal(mty, "val") else (xaire_mk_ptr(0) if al_equal(mty, "ptr") else (xaire_mk_f64(f64(0)) if al_equal(mty, "f64") else xaire_mk_i64(0))))))
                     ok2, nenv = xaire_bind_dsts_loop(dsts, [res], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.tc.store"):
+    elif al_equal(op, "l.tc.store"):
         mr = xaire_extract_mty_and_rest(args, None)
         rem = tail(mr)
         sname = (nth(1, head(rem)) if (pairp(rem) and pairp(head(rem))) else "")
@@ -5363,13 +5403,13 @@ def xaire_eval_l_mem(inst, st):
             elif ((xaire_list_len(vals) < 1) or (xaire_list_len(vals) > 2)):
                 return (None, [sym("trap"), "arity", "l.tc.store expects slot [idx] val"])
             else:
-                oki, idx = (xaire_req_int(nth(0, vals), op) if (xaire_list_len(vals) == 2) else (True, 0))
+                oki, idx = (xaire_req_int(nth(0, vals), op) if al_num_eq(xaire_list_len(vals), 2) else (True, 0))
                 if (oki is None):
                     return (None, idx)
-                elif ((xaire_list_len(vals) == 2) and ((idx < 0) or (idx >= qw))):
+                elif (al_num_eq(xaire_list_len(vals), 2) and ((idx < 0) or (idx >= qw))):
                     return (None, [sym("trap"), "bounds", ("l.tc.store index out of bounds for " + sname)])
                 else:
-                    sv = (nth(1, vals) if (xaire_list_len(vals) == 2) else nth(0, vals))
+                    sv = (nth(1, vals) if al_num_eq(xaire_list_len(vals), 2) else nth(0, vals))
                     key = (nth(0, sinfo) + (idx * 8))
                     ntc = map_put(tc, key, sv)
                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, mem, hp, ntc, 1, asize))
@@ -5401,7 +5441,7 @@ def xaire_eval_simd(inst, st):
     mem = xaire_st_mem(st)
     chkf = xaire_st_chkf(st)
     mdata = xaire_st_data(st)
-    if (op == "v.load"):
+    if al_equal(op, "v.load"):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         vty = head(mr)
         rem = tail(mr)
@@ -5435,7 +5475,7 @@ def xaire_eval_simd(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "v.store"):
+    elif al_equal(op, "v.store"):
         mr = xaire_extract_mty_and_rest(args, None)
         rem = tail(mr)
         if (xaire_list_len(rem) < 3):
@@ -5465,7 +5505,7 @@ def xaire_eval_simd(inst, st):
                         else:
                             nm = xaire_simd_store_loop(mem, eff, ety, xaire_type_bytes(ety), elems, 0)
                             return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, nth(11, st), nth(12, st), 1, nth(20, st)))
-    elif (op == "v.broadcast"):
+    elif al_equal(op, "v.broadcast"):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         vty = head(mr)
         rem = tail(mr)
@@ -5477,12 +5517,12 @@ def xaire_eval_simd(inst, st):
             ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
             if (ok is None):
                 return (None, vals)
-            elif ((ety == "f64") or (ety == "f32")):
+            elif (al_equal(ety, "f64") or al_equal(ety, "f32")):
                 okf, fv = xaire_req_f64(nth(0, vals), op)
                 if (okf is None):
                     return (None, fv)
                 else:
-                    sv = xaire_simd_f64_to_lane(ety, (xaire_round_f32(fv) if (ety == "f32") else fv))
+                    sv = xaire_simd_f64_to_lane(ety, (xaire_round_f32(fv) if al_equal(ety, "f32") else fv))
                     res = xaire_mk_vec(ety, xaire_simd_bcast_loop(lanes, sv, None))
                     ok2, nenv = xaire_bind_dsts_loop(dsts, [res], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
@@ -5501,7 +5541,7 @@ def xaire_eval_simd(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "v.add") or (op == "v.mul") or (op == "v.cmpeq")):
+    elif (al_equal(op, "v.add") or al_equal(op, "v.mul") or al_equal(op, "v.cmpeq")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 vectors")])
         else:
@@ -5511,7 +5551,7 @@ def xaire_eval_simd(inst, st):
             else:
                 v0 = nth(0, vals)
                 v1 = nth(1, vals)
-                if ((not al_truthy(xaire_tag_head_p(v0, sym("xaire-vec")))) or (not al_truthy(xaire_tag_head_p(v1, sym("xaire-vec")))) or (not (nth(1, v0) == nth(1, v1))) or (not (xaire_list_len(nth(2, v0)) == xaire_list_len(nth(2, v1))))):
+                if ((not al_truthy(xaire_tag_head_p(v0, sym("xaire-vec")))) or (not al_truthy(xaire_tag_head_p(v1, sym("xaire-vec")))) or (not al_equal(nth(1, v0), nth(1, v1))) or (not al_num_eq(xaire_list_len(nth(2, v0)), xaire_list_len(nth(2, v1))))):
                     return (None, [sym("trap"), "type", (op + " expects matching xaire-vec operands")])
                 else:
                     ety = nth(1, v0)
@@ -5521,7 +5561,7 @@ def xaire_eval_simd(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "v.fma"):
+    elif al_equal(op, "v.fma"):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "v.fma expects 3 vectors"])
         else:
@@ -5532,7 +5572,7 @@ def xaire_eval_simd(inst, st):
                 v0 = nth(0, vals)
                 v1 = nth(1, vals)
                 v2 = nth(2, vals)
-                if ((not al_truthy(xaire_tag_head_p(v0, sym("xaire-vec")))) or (not al_truthy(xaire_tag_head_p(v1, sym("xaire-vec")))) or (not al_truthy(xaire_tag_head_p(v2, sym("xaire-vec")))) or (not (nth(1, v0) == nth(1, v1))) or (not (nth(1, v0) == nth(1, v2)))):
+                if ((not al_truthy(xaire_tag_head_p(v0, sym("xaire-vec")))) or (not al_truthy(xaire_tag_head_p(v1, sym("xaire-vec")))) or (not al_truthy(xaire_tag_head_p(v2, sym("xaire-vec")))) or (not al_equal(nth(1, v0), nth(1, v1))) or (not al_equal(nth(1, v0), nth(1, v2)))):
                     return (None, [sym("trap"), "type", "v.fma expects matching xaire-vec operands"])
                 else:
                     ety = nth(1, v0)
@@ -5542,7 +5582,7 @@ def xaire_eval_simd(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "v.movemask"):
+    elif al_equal(op, "v.movemask"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "v.movemask expects 1 vector"])
         else:
@@ -5560,7 +5600,7 @@ def xaire_eval_simd(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "v.reduce"):
+    elif al_equal(op, "v.reduce"):
         has_rop = (pairp(args) and al_eq(head(head(args)), sym("imm-sym")))
         rop = (nth(1, head(args)) if al_truthy(has_rop) else "add")
         rem = (tail(args) if al_truthy(has_rop) else args)
@@ -5577,7 +5617,7 @@ def xaire_eval_simd(inst, st):
                 else:
                     ety = nth(1, v0)
                     es = nth(2, v0)
-                    is_fl = ((ety == "f64") or (ety == "f32"))
+                    is_fl = (al_equal(ety, "f64") or al_equal(ety, "f32"))
                     init = (xaire_simd_lane_to_f64(ety, head(es)) if al_truthy(is_fl) else head(es))
                     red = xaire_simd_reduce_loop(rop, ety, tail(es), init)
                     res = (xaire_mk_f64(red) if al_truthy(is_fl) else xaire_mk_int_typed(red, ety))
@@ -5594,13 +5634,13 @@ def xaire_match_sw_key_p(v, kdesc):
     ktag = head(kdesc)
     if al_eq(ktag, sym("k-int")):
         nv = xaire_unwrap_strict_int(v)
-        return (numberp(nv) and (nv == nth(1, kdesc)))
+        return (numberp(nv) and al_bool(al_num_eq(nv, nth(1, kdesc))))
     elif al_eq(ktag, sym("k-sym")):
-        return ((not (v is None)) and ((not al_eq(v, True)) and (symbolp(v) and (symbol_to_string(v) == nth(1, kdesc)))))
+        return (al_bool((not (v is None))) and (al_bool((not al_eq(v, True))) and (symbolp(v) and al_equal(symbol_to_string(v), nth(1, kdesc)))))
     elif al_eq(ktag, sym("k-str")):
-        return (stringp(v) and (v == nth(1, kdesc)))
+        return (stringp(v) and al_equal(v, nth(1, kdesc)))
     elif al_eq(ktag, sym("k-nil")):
-        return (v is None)
+        return al_bool((v is None))
     elif al_eq(ktag, sym("k-t")):
         return al_eq(v, True)
     else:
@@ -5626,7 +5666,7 @@ def xaire_match_case_arms(v, arms, dead_gens):
 def xaire_var_results_p(attrs):
     if (attrs is None):
         return None
-    elif (xaire_ident_str(head(attrs)) == "var-results"):
+    elif al_equal(xaire_ident_str(head(attrs)), "var-results"):
         return True
     else:
         return xaire_var_results_p(tail(attrs))
@@ -5636,8 +5676,8 @@ def xaire_call_fills_results_p(callee_fn, st):
     ins = al_vec_ref(nth(3, xaire_st_blk(st)), xaire_st_pc(st))
     op = nth(2, ins)
     args = nth(3, ins)
-    rname = (nth(1, head(args)) if ((op == "call.rt") and pairp(args)) else None)
-    return (True if (op == "call.clo") else (True if (op == "h.mv.call") else (True if (rname == "rt_b_funcall") else (True if (rname == "rt_b_apply") else xaire_var_results_p(nth(7, callee_fn))))))
+    rname = (nth(1, head(args)) if (al_equal(op, "call.rt") and pairp(args)) else None)
+    return (True if al_equal(op, "call.clo") else (True if al_equal(op, "h.mv.call") else (True if al_equal(rname, "rt_b_funcall") else (True if al_equal(rname, "rt_b_apply") else xaire_var_results_p(nth(7, callee_fn))))))
 
 # Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 # on tail calls and trapping if a tail call occurs inside an active catch or arena region.
@@ -5645,7 +5685,7 @@ def xaire_exec_call_clo(callee_fn, arg_vals, clo_v, dsts, is_tail, st):
     cfid = xaire_st_cfid(st)
     kstk = xaire_st_kstk(st)
     astk = xaire_st_astk(st)
-    if (al_truthy(is_tail) and ((pairp(kstk) and (nth(0, head(kstk)) == cfid)) or (pairp(astk) and (tail(head(astk)) == cfid)))):
+    if (al_truthy(is_tail) and ((pairp(kstk) and al_num_eq(nth(0, head(kstk)), cfid)) or (pairp(astk) and al_num_eq(tail(head(astk)), cfid)))):
         return (None, [sym("trap"), "user", "tailcall illegal inside active catch or arena region"])
     else:
         fparams = nth(2, callee_fn)
@@ -5686,47 +5726,47 @@ def xaire_call_builtin_vals(bname, vals, st):
     dgen = xaire_st_dgen(st)
     astk = xaire_st_astk(st)
     mem = xaire_st_mem(st)
-    if (bname == "vec"):
+    if al_equal(bname, "vec"):
         return xaire_call_rt("rt_b_vec", vals, st)
-    elif (bname == "+"):
+    elif al_equal(bname, "+"):
         if (vals is None):
             return (True, [0])
         elif (tail(vals) is None):
             return xaire_call_rt("rt_add2", [head(vals), 0], st)
         else:
             return xaire_fold_rt_binop("rt_add2", head(vals), tail(vals), st)
-    elif (bname == "-"):
+    elif al_equal(bname, "-"):
         if (vals is None):
             return (None, [sym("trap"), "arity", "- expects at least 1 arg"])
         elif (tail(vals) is None):
             return xaire_call_rt("rt_sub2", [0, head(vals)], st)
         else:
             return xaire_fold_rt_binop("rt_sub2", head(vals), tail(vals), st)
-    elif (bname == "*"):
+    elif al_equal(bname, "*"):
         if (vals is None):
             return (True, [1])
         elif (tail(vals) is None):
             return xaire_call_rt("rt_mul2", [head(vals), 1], st)
         else:
             return xaire_fold_rt_binop("rt_mul2", head(vals), tail(vals), st)
-    elif (bname == "/"):
+    elif al_equal(bname, "/"):
         return xaire_call_rt("rt_div2", vals, st)
-    elif (bname == "mod"):
+    elif al_equal(bname, "mod"):
         return xaire_call_rt("rt_mod2", vals, st)
-    elif (bname == "<"):
+    elif al_equal(bname, "<"):
         return xaire_call_rt("rt_b_lt", vals, st)
-    elif (bname == "<="):
+    elif al_equal(bname, "<="):
         return xaire_call_rt("rt_b_le", vals, st)
-    elif (bname == ">"):
+    elif al_equal(bname, ">"):
         return xaire_call_rt("rt_b_gt", vals, st)
-    elif (bname == ">="):
+    elif al_equal(bname, ">="):
         return xaire_call_rt("rt_b_ge", vals, st)
-    elif (bname == "="):
+    elif al_equal(bname, "="):
         return xaire_call_rt("rt_b_num_eq", vals, st)
-    elif (bname == "equal"):
+    elif al_equal(bname, "equal"):
         return xaire_call_rt("rt_b_equal", vals, st)
-    elif (bname == "eq"):
-        if (xaire_list_len(vals) == 2):
+    elif al_equal(bname, "eq"):
+        if al_num_eq(xaire_list_len(vals), 2):
             ok1, da = xaire_deref(nth(0, vals), dgen)
             if (ok1 is None):
                 return (None, da)
@@ -5735,13 +5775,13 @@ def xaire_call_builtin_vals(bname, vals, st):
                 if (ok2 is None):
                     return (None, db)
                 else:
-                    return (True, [((True if ((nth(1, da) == nth(1, db)) and (nth(2, da) == nth(2, db))) else None) if (al_truthy(xaire_tag_head_p(da, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(db, sym("xaire-href")))) else (True if al_eq(da, db) else None))])
+                    return (True, [((True if (al_num_eq(nth(1, da), nth(1, db)) and al_num_eq(nth(2, da), nth(2, db))) else None) if (al_truthy(xaire_tag_head_p(da, sym("xaire-href"))) and al_truthy(xaire_tag_head_p(db, sym("xaire-href")))) else (True if al_eq(da, db) else None))])
         else:
             return (None, [sym("trap"), "arity", "eq expects 2 args"])
-    elif (bname == "cons"):
+    elif al_equal(bname, "cons"):
         return xaire_call_rt("rt_b_cons", vals, st)
-    elif ((bname == "car") or (bname == "cdr")):
-        if (xaire_list_len(vals) == 1):
+    elif (al_equal(bname, "car") or al_equal(bname, "cdr")):
+        if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -5750,13 +5790,13 @@ def xaire_call_builtin_vals(bname, vals, st):
             elif ((not pairp(dv)) or al_truthy(xaire_raw_p(dv)) or al_truthy(xaire_special_val_p(dv))):
                 return (None, [sym("trap"), "type", (bname + ": expected pair")])
             else:
-                return (True, [(head(dv) if (bname == "car") else tail(dv))])
+                return (True, [(head(dv) if al_equal(bname, "car") else tail(dv))])
         else:
             return (None, [sym("trap"), "arity", (bname + " expects 1 arg")])
-    elif (bname == "list"):
+    elif al_equal(bname, "list"):
         return (True, [xaire_wrap_arena(vals, astk)])
-    elif ((bname == "not") or (bname == "null")):
-        if (xaire_list_len(vals) == 1):
+    elif (al_equal(bname, "not") or al_equal(bname, "null")):
+        if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
@@ -5764,11 +5804,11 @@ def xaire_call_builtin_vals(bname, vals, st):
                 return (True, [(True if (dv is None) else None)])
         else:
             return (None, [sym("trap"), "arity", (bname + " expects 1 arg")])
-    elif (bname == "numberp"):
+    elif al_equal(bname, "numberp"):
         return xaire_call_rt("rt_b_numberp", vals, st)
-    elif ((bname == "pairp") or (bname == "stringp") or (bname == "symbolp") or (bname == "vecp") or (bname == "mapp") or (bname == "f64p") or (bname == "slicep") or (bname == "functionp")):
-        if (xaire_list_len(vals) == 1):
-            k = ("pair" if (bname == "pairp") else ("string" if (bname == "stringp") else ("symbol" if (bname == "symbolp") else ("vec" if (bname == "vecp") else ("map" if (bname == "mapp") else ("f64" if (bname == "f64p") else ("slice" if (bname == "slicep") else "closure")))))))
+    elif (al_equal(bname, "pairp") or al_equal(bname, "stringp") or al_equal(bname, "symbolp") or al_equal(bname, "vecp") or al_equal(bname, "mapp") or al_equal(bname, "f64p") or al_equal(bname, "slicep") or al_equal(bname, "functionp")):
+        if al_num_eq(xaire_list_len(vals), 1):
+            k = ("pair" if al_equal(bname, "pairp") else ("string" if al_equal(bname, "stringp") else ("symbol" if al_equal(bname, "symbolp") else ("vec" if al_equal(bname, "vecp") else ("map" if al_equal(bname, "mapp") else ("f64" if al_equal(bname, "f64p") else ("slice" if al_equal(bname, "slicep") else "closure")))))))
             okk, res = xaire_val_is_kind_p(nth(0, vals), k, dgen, mem)
             if (okk is None):
                 return (None, res)
@@ -5776,29 +5816,29 @@ def xaire_call_builtin_vals(bname, vals, st):
                 return (True, [(True if al_truthy(res) else None)])
         else:
             return (None, [sym("trap"), "arity", (bname + " expects 1 arg")])
-    elif (bname == "vec-len"):
+    elif al_equal(bname, "vec-len"):
         return xaire_call_rt("rt_b_vec_len", vals, st)
-    elif (bname == "length"):
+    elif al_equal(bname, "length"):
         return xaire_call_rt("rt_b_length", vals, st)
-    elif (bname == "vec-ref"):
+    elif al_equal(bname, "vec-ref"):
         return xaire_call_rt("rt_b_vec_ref", vals, st)
-    elif (bname == "vec-set"):
+    elif al_equal(bname, "vec-set"):
         return xaire_call_rt("rt_b_vec_set", vals, st)
-    elif (bname == "string-length"):
+    elif al_equal(bname, "string-length"):
         return xaire_call_rt("rt_b_string_length", vals, st)
-    elif ((bname == "char-code-at") or (bname == "byte")):
+    elif (al_equal(bname, "char-code-at") or al_equal(bname, "byte")):
         return xaire_call_rt("rt_b_char_code_at", vals, st)
-    elif ((bname == "cat") or (bname == "string-append")):
+    elif (al_equal(bname, "cat") or al_equal(bname, "string-append")):
         return xaire_call_rt("rt_b_string_append", vals, st)
-    elif (bname == "make-map"):
+    elif al_equal(bname, "make-map"):
         return xaire_call_rt("rt_b_make_map", vals, st)
-    elif ((bname == "get") or (bname == "map-get")):
+    elif (al_equal(bname, "get") or al_equal(bname, "map-get")):
         return xaire_call_rt("rt_b_map_get", vals, st)
-    elif (bname == "map-put"):
+    elif al_equal(bname, "map-put"):
         return xaire_call_rt("rt_b_map_put", vals, st)
-    elif (bname == "put"):
+    elif al_equal(bname, "put"):
         return xaire_call_rt("rt_b_put", vals, st)
-    elif (bname == "reverse"):
+    elif al_equal(bname, "reverse"):
         return xaire_call_rt("rt_fbip_reverse", vals, st)
     else:
         return (sym("unknown"), None)
@@ -5881,11 +5921,11 @@ def xaire_exec_clo_call(clo_v, call_args, dsts, is_tail, st):
             nparams = xaire_list_len(nth(2, callee))
             ncaps = xaire_list_len(caps)
             nargs = xaire_list_len(call_args)
-            if (nparams == nargs):
+            if al_num_eq(nparams, nargs):
                 return xaire_exec_call_clo(callee, call_args, clo_v, dsts, is_tail, st)
-            elif ((ncaps > 0) and (nparams == (ncaps + nargs))):
+            elif ((ncaps > 0) and al_num_eq(nparams, (ncaps + nargs))):
                 return xaire_exec_call_clo(callee, xaire_append(caps, call_args), clo_v, dsts, is_tail, st)
-            elif (nparams == (1 + nargs)):
+            elif al_num_eq(nparams, (1 + nargs)):
                 return xaire_exec_call_clo(callee, cons(dc, call_args), clo_v, dsts, is_tail, st)
             else:
                 return (None, [sym("trap"), "arity", ("call.clo arity mismatch to " + cname)])
@@ -5941,7 +5981,7 @@ def xaire_exec_inst(inst, st):
     chkf = xaire_st_chkf(st)
     mdata = xaire_st_data(st)
     fmap = xaire_st_fmap(st)
-    if (op == "h.const"):
+    if al_equal(op, "h.const"):
         if (args is None):
             return (None, [sym("trap"), "arity", "h.const expects 1 arg"])
         else:
@@ -5969,7 +6009,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.null?"):
+    elif al_equal(op, "h.null?"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.null? expects 1 arg"])
         else:
@@ -5981,12 +6021,12 @@ def xaire_exec_inst(inst, st):
                 if (okd is None):
                     return (None, dv)
                 else:
-                    ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_b1((dv is None))], env, facts, chkf, dgen, mem, nth(1, fn))
+                    ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_b1(al_bool((dv is None)))], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.is"):
+    elif al_equal(op, "h.is"):
         if ((xaire_list_len(args) < 2) or (not al_eq(head(nth(0, args)), sym("imm-kind")))):
             return (None, [sym("trap"), "arity", "h.is expects kind and val"])
         else:
@@ -6004,7 +6044,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.check"):
+    elif al_equal(op, "h.check"):
         if ((xaire_list_len(args) < 2) or (not al_eq(head(nth(0, args)), sym("imm-kind")))):
             return (None, [sym("trap"), "arity", "h.check expects kind and val"])
         else:
@@ -6024,7 +6064,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.refine"):
+    elif al_equal(op, "h.refine"):
         if ((xaire_list_len(args) < 2) or (not al_eq(head(nth(1, args)), sym("imm-fact")))):
             return (None, [sym("trap"), "arity", "h.refine expects val and fact"])
         else:
@@ -6042,7 +6082,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "h.add") or (op == "h.sub") or (op == "h.mul") or (op == "h.div") or (op == "h.mod")):
+    elif (al_equal(op, "h.add") or al_equal(op, "h.sub") or al_equal(op, "h.mul") or al_equal(op, "h.div") or al_equal(op, "h.mod")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -6067,7 +6107,7 @@ def xaire_exec_inst(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "h.fx.add") or (op == "h.fx.sub") or (op == "h.fx.mul") or (op == "h.fx.div") or (op == "h.fx.mod") or (op == "h.fx.and") or (op == "h.fx.or") or (op == "h.fx.xor") or (op == "h.fx.shl") or (op == "h.fx.shr")):
+    elif (al_equal(op, "h.fx.add") or al_equal(op, "h.fx.sub") or al_equal(op, "h.fx.mul") or al_equal(op, "h.fx.div") or al_equal(op, "h.fx.mod") or al_equal(op, "h.fx.and") or al_equal(op, "h.fx.or") or al_equal(op, "h.fx.xor") or al_equal(op, "h.fx.shl") or al_equal(op, "h.fx.shr")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -6088,7 +6128,7 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "h.lt") or (op == "h.le") or (op == "h.gt") or (op == "h.ge") or (op == "h.num.eq") or (op == "h.fx.eq") or (op == "h.fx.lt") or (op == "h.fx.le") or (op == "h.fx.gt") or (op == "h.fx.ge") or (op == "h.eq") or (op == "h.ne") or (op == "h.equal")):
+    elif (al_equal(op, "h.lt") or al_equal(op, "h.le") or al_equal(op, "h.gt") or al_equal(op, "h.ge") or al_equal(op, "h.num.eq") or al_equal(op, "h.fx.eq") or al_equal(op, "h.fx.lt") or al_equal(op, "h.fx.le") or al_equal(op, "h.fx.gt") or al_equal(op, "h.fx.ge") or al_equal(op, "h.eq") or al_equal(op, "h.ne") or al_equal(op, "h.equal")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -6109,7 +6149,7 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.f64.box"):
+    elif al_equal(op, "h.f64.box"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.f64.box expects 1 arg"])
         else:
@@ -6127,7 +6167,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.f64.unbox"):
+    elif al_equal(op, "h.f64.unbox"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.f64.unbox expects 1 arg"])
         else:
@@ -6148,7 +6188,7 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.cons"):
+    elif al_equal(op, "h.cons"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.cons expects 2 args"])
         else:
@@ -6162,7 +6202,7 @@ def xaire_exec_inst(inst, st):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "h.car") or (op == "h.cdr")):
+    elif (al_equal(op, "h.car") or al_equal(op, "h.cdr")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", (op + " expects 1 arg")])
         else:
@@ -6182,13 +6222,13 @@ def xaire_exec_inst(inst, st):
                 elif ((not pairp(dv)) or al_truthy(xaire_raw_p(dv)) or al_truthy(xaire_special_val_p(dv))):
                     return (None, [sym("trap"), "type", (op + ": expected pair")])
                 else:
-                    res = (head(dv) if (op == "h.car") else tail(dv))
+                    res = (head(dv) if al_equal(op, "h.car") else tail(dv))
                     ok2, nenv = xaire_bind_dsts_loop(dsts, [res], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.vec.new"):
+    elif al_equal(op, "h.vec.new"):
         ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
         if (ok is None):
             return (None, vals)
@@ -6199,7 +6239,7 @@ def xaire_exec_inst(inst, st):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.vec.len"):
+    elif al_equal(op, "h.vec.len"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.vec.len expects 1 arg"])
         else:
@@ -6222,10 +6262,10 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-                elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (nth(2, dv) == 5)):
+                elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
                     addr = nth(1, dv)
                     hk = xaire_href_hdr_kind(addr, mem)
-                    vlen = (xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64")) if (numberp(hk) and (hk == 104)) else (((xaire_href_totb(addr, mem) - 8) // 8) if (numberp(hk) and ((hk == 120) or (hk == 152))) else None))
+                    vlen = (xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64")) if (numberp(hk) and al_num_eq(hk, 104)) else (al_div((xaire_href_totb(addr, mem) - 8), 8) if (numberp(hk) and (al_num_eq(hk, 120) or al_num_eq(hk, 152))) else None))
                     if (vlen is None):
                         return (None, [sym("trap"), "type", "h.vec.len expects vec or struct"])
                     else:
@@ -6236,7 +6276,7 @@ def xaire_exec_inst(inst, st):
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
                 else:
                     return (None, [sym("trap"), "type", "h.vec.len expects vec or struct"])
-    elif (op == "h.vec.ref"):
+    elif al_equal(op, "h.vec.ref"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.vec.ref expects 2 args"])
         else:
@@ -6268,10 +6308,10 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-                elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and (nth(2, dv) == 5)):
+                elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) and al_num_eq(nth(2, dv), 5)):
                     addr = nth(1, dv)
                     hk = xaire_href_hdr_kind(addr, mem)
-                    if (numberp(hk) and (hk == 104)):
+                    if (numberp(hk) and al_num_eq(hk, 104)):
                         vlen = xaire_unwrap_int(xaire_mem_load(mem, (addr + 8), "i64"))
                         oki, idx = xaire_resolve_idx(nth(1, vals), vlen, "h.vec.ref")
                         if (oki is None):
@@ -6282,13 +6322,13 @@ def xaire_exec_inst(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-                    elif (numberp(hk) and ((hk == 120) or (hk == 152))):
-                        nfields = ((xaire_href_totb(addr, mem) - 8) // 8)
+                    elif (numberp(hk) and (al_num_eq(hk, 120) or al_num_eq(hk, 152))):
+                        nfields = al_div((xaire_href_totb(addr, mem) - 8), 8)
                         oki, idx = xaire_resolve_idx(nth(1, vals), nfields, "h.vec.ref")
                         if (oki is None):
                             return (None, idx)
                         else:
-                            rv = (xaire_mem_load(mem, (addr + 8), "val") if (idx == 0) else (xaire_wrap_arena(xaire_unwrap_f64(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "f64")), astk) if (hk == 120) else (lambda iv: (iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk)))(xaire_unwrap_int(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "i64")))))
+                            rv = (xaire_mem_load(mem, (addr + 8), "val") if al_num_eq(idx, 0) else (xaire_wrap_arena(xaire_unwrap_f64(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "f64")), astk) if al_num_eq(hk, 120) else (lambda iv: (iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk)))(xaire_unwrap_int(xaire_mem_load(mem, (addr + 16 + ((idx - 1) * 8)), "i64")))))
                             ok2, nenv = xaire_bind_dsts_loop(dsts, [rv], env, facts, chkf, dgen, mem, nth(1, fn))
                             if (ok2 is None):
                                 return (None, nenv)
@@ -6298,7 +6338,7 @@ def xaire_exec_inst(inst, st):
                         return (None, [sym("trap"), "type", "h.vec.ref expects vec or struct"])
                 else:
                     return (None, [sym("trap"), "type", "h.vec.ref expects vec or struct"])
-    elif ((op == "h.vec.set") or (op == "h.vec.set.reuse")):
+    elif (al_equal(op, "h.vec.set") or al_equal(op, "h.vec.set.reuse")):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", (op + " expects 3 args")])
         else:
@@ -6334,7 +6374,7 @@ def xaire_exec_inst(inst, st):
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
                 else:
                     return (None, [sym("trap"), "type", (op + " expects vec or struct")])
-    elif (op == "h.str.len"):
+    elif al_equal(op, "h.str.len"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.str.len expects 1 arg"])
         else:
@@ -6353,7 +6393,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.str.byte"):
+    elif al_equal(op, "h.str.byte"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.str.byte expects 2 args"])
         else:
@@ -6376,7 +6416,7 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.str.cat"):
+    elif al_equal(op, "h.str.cat"):
         ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
         if (ok is None):
             return (None, vals)
@@ -6393,7 +6433,7 @@ def xaire_exec_inst(inst, st):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.map.get"):
+    elif al_equal(op, "h.map.get"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.map.get expects 2 args"])
         else:
@@ -6420,7 +6460,7 @@ def xaire_exec_inst(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "h.map.put") or (op == "h.map.put.reuse")):
+    elif (al_equal(op, "h.map.put") or al_equal(op, "h.map.put.reuse")):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", (op + " expects 3 args")])
         else:
@@ -6448,7 +6488,7 @@ def xaire_exec_inst(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.rev.reuse"):
+    elif al_equal(op, "h.rev.reuse"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"])
         else:
@@ -6467,7 +6507,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.struct.new"):
+    elif al_equal(op, "h.struct.new"):
         has_k = (pairp(args) and al_eq(head(nth(0, args)), sym("imm-kind")))
         kname = (nth(1, nth(0, args)) if al_truthy(has_k) else "vec")
         fargs = (tail(args) if al_truthy(has_k) else args)
@@ -6481,7 +6521,7 @@ def xaire_exec_inst(inst, st):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.struct.get"):
+    elif al_equal(op, "h.struct.get"):
         has_k = (pairp(args) and al_eq(head(nth(0, args)), sym("imm-kind")))
         kname = (nth(1, nth(0, args)) if al_truthy(has_k) else None)
         rem = (tail(args) if al_truthy(has_k) else args)
@@ -6500,7 +6540,7 @@ def xaire_exec_inst(inst, st):
                     if (idx is None):
                         return (None, [sym("trap"), "type", "h.struct.get expects int index"])
                     elif al_truthy(xaire_tag_head_p(ds, sym("xaire-struct"))):
-                        if ((not (kname is None)) and (not (kname == nth(1, ds)))):
+                        if ((not (kname is None)) and (not al_equal(kname, nth(1, ds)))):
                             return (None, [sym("trap"), "type", ("h.struct.get kind mismatch: expected " + kname)])
                         else:
                             fs = nth(2, ds)
@@ -6523,7 +6563,7 @@ def xaire_exec_inst(inst, st):
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
                     else:
                         return (None, [sym("trap"), "type", "h.struct.get expects struct or vec"])
-    elif (op == "h.clo.new"):
+    elif al_equal(op, "h.clo.new"):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "h.clo.new expects closure fn name"])
         else:
@@ -6532,14 +6572,14 @@ def xaire_exec_inst(inst, st):
             if (ok is None):
                 return (None, caps)
             else:
-                clo = ([sym("xaire-clo"), al_sub(cname, 7, al_len(cname)), caps, sym("builtin")] if (stringp(cname) and (al_len(cname) > 7) and (al_sub(cname, 0, 7) == "__xa_b_")) else xaire_mk_clo(cname, caps))
+                clo = ([sym("xaire-clo"), al_sub(cname, 7, al_len(cname)), caps, sym("builtin")] if (stringp(cname) and (al_len(cname) > 7) and al_equal(al_sub(cname, 0, 7), "__xa_b_")) else xaire_mk_clo(cname, caps))
                 res = xaire_wrap_arena(clo, astk)
                 ok2, nenv = xaire_bind_dsts_loop(dsts, [res], env, facts, chkf, dgen, mem, nth(1, fn))
                 if (ok2 is None):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.catch.enter"):
+    elif al_equal(op, "h.catch.enter"):
         if ((xaire_list_len(args) < 1) or (not al_eq(head(nth(0, args)), sym("blk-ref")))):
             return (None, [sym("trap"), "arity", "h.catch.enter expects handler block"])
         else:
@@ -6554,9 +6594,9 @@ def xaire_exec_inst(inst, st):
                 cf = [xaire_st_cfid(st), fn, hname, nenv, xaire_list_len(astk), hargs, xaire_st_cur_clo(st)]
                 nkstk = cons(cf, xaire_st_kstk(st))
                 return (True, [fn, blk, al_wrap((pc + 1)), nenv, nth(4, st), nkstk, astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
-    elif (op == "h.catch.exit"):
+    elif al_equal(op, "h.catch.exit"):
         kstk = xaire_st_kstk(st)
-        if ((kstk is None) or (not (nth(0, head(kstk)) == xaire_st_cfid(st)))):
+        if ((kstk is None) or (not al_num_eq(nth(0, head(kstk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.catch.exit without active catch frame in current call"])
         else:
             ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
@@ -6568,11 +6608,11 @@ def xaire_exec_inst(inst, st):
                     return (None, nenv)
                 else:
                     return (True, [fn, blk, al_wrap((pc + 1)), xaire_save_result_count(nenv, sym("xaire-catch-results"), nth(2, head(kstk)), xaire_result_count_attr(nth(6, inst), args, env)), nth(4, st), tail(kstk), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
-    elif (op == "h.arena.enter"):
+    elif al_equal(op, "h.arena.enter"):
         nastk = cons(cons(ngen, xaire_st_cfid(st)), astk)
         return (True, [fn, blk, al_wrap((pc + 1)), env, nth(4, st), nth(5, st), nastk, (ngen + 1), dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
-    elif (op == "h.arena.exit"):
-        if ((astk is None) or (not (tail(head(astk)) == xaire_st_cfid(st)))):
+    elif al_equal(op, "h.arena.exit"):
+        if ((astk is None) or (not al_num_eq(tail(head(astk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.arena.exit without active arena in current frame"])
         else:
             ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
@@ -6601,7 +6641,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, [fn, blk, al_wrap((pc + 1)), nenv, nth(4, st), nth(5, st), rest_astk, ngen, ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nasize, nth(21, st)])
-    elif (op == "h.fuel"):
+    elif al_equal(op, "h.fuel"):
         ok1, amt = ((True, 1) if (args is None) else (lambda okv, fv: ((None, fv) if (okv is None) else (lambda iv: ((True, iv) if numberp(iv) else (None, [sym("trap"), "type", "h.fuel expects integer amount"])))(xaire_unwrap_strict_int(fv))))(*(xaire_eval_op(nth(0, args), env, mdata, vt))))
         if (ok1 is None):
             return (None, amt)
@@ -6614,7 +6654,7 @@ def xaire_exec_inst(inst, st):
                 return (None, [sym("trap"), "fuel", "h.fuel exhausted"])
             else:
                 return (True, [fn, blk, al_wrap((pc + 1)), env, nth(4, st), nth(5, st), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), nf, (nth(14, st) + cost), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
-    elif (op == "h.case"):
+    elif al_equal(op, "h.case"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.case expects scrutinee"])
         else:
@@ -6631,7 +6671,7 @@ def xaire_exec_inst(inst, st):
                         return (None, [sym("trap"), "bounds", "h.case: no matching arm and no default"])
                     else:
                         return xaire_jump_to_blk(st, fn, nth(1, bref), nth(2, bref))
-    elif ((op == "call") or (op == "call.u")):
+    elif (al_equal(op, "call") or al_equal(op, "call.u")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", (op + " expects callee")])
         else:
@@ -6645,7 +6685,7 @@ def xaire_exec_inst(inst, st):
                     return (None, vals)
                 else:
                     return xaire_exec_call(callee, vals, dsts, None, st)
-    elif (op == "call.clo"):
+    elif al_equal(op, "call.clo"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "call.clo expects closure"])
         else:
@@ -6654,7 +6694,7 @@ def xaire_exec_inst(inst, st):
                 return (None, vals)
             else:
                 return xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
-    elif (op == "call.rt"):
+    elif al_equal(op, "call.rt"):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "call.rt expects runtime fn"])
         else:
@@ -6665,12 +6705,12 @@ def xaire_exec_inst(inst, st):
                 return (None, vals)
             elif (not (cfn is None)):
                 return xaire_exec_call(cfn, vals, dsts, None, st)
-            elif (rname == "rt_b_funcall"):
+            elif al_equal(rname, "rt_b_funcall"):
                 if (xaire_list_len(vals) < 1):
                     return (None, [sym("trap"), "arity", "rt_b_funcall expects closure"])
                 else:
                     return xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
-            elif (rname == "rt_b_apply"):
+            elif al_equal(rname, "rt_b_apply"):
                 if (xaire_list_len(vals) < 2):
                     return (None, [sym("trap"), "arity", "rt_b_apply expects closure and args"])
                 else:
@@ -6689,7 +6729,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "h.mv.call"):
+    elif al_equal(op, "h.mv.call"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.mv.call expects target"])
         else:
@@ -6711,7 +6751,7 @@ def xaire_exec_inst(inst, st):
                     return (None, vals)
                 else:
                     return xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
-    elif ((op == "l.add") or (op == "l.sub") or (op == "l.mul") or (op == "l.and") or (op == "l.or") or (op == "l.xor") or (op == "l.shl") or (op == "l.shr") or (op == "l.sar") or (op == "l.sdiv") or (op == "l.udiv") or (op == "l.srem") or (op == "l.urem") or (op == "l.mulh") or (op == "l.umulh") or (op == "l.rotr32")):
+    elif (al_equal(op, "l.add") or al_equal(op, "l.sub") or al_equal(op, "l.mul") or al_equal(op, "l.and") or al_equal(op, "l.or") or al_equal(op, "l.xor") or al_equal(op, "l.shl") or al_equal(op, "l.shr") or al_equal(op, "l.sar") or al_equal(op, "l.sdiv") or al_equal(op, "l.udiv") or al_equal(op, "l.srem") or al_equal(op, "l.urem") or al_equal(op, "l.mulh") or al_equal(op, "l.umulh") or al_equal(op, "l.rotr32")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -6737,7 +6777,7 @@ def xaire_exec_inst(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.add.ovf") or (op == "l.sub.ovf") or (op == "l.mul.ovf") or (op == "l.add.c") or (op == "l.sub.c")):
+    elif (al_equal(op, "l.add.ovf") or al_equal(op, "l.sub.ovf") or al_equal(op, "l.mul.ovf") or al_equal(op, "l.add.c") or al_equal(op, "l.sub.c")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -6762,7 +6802,7 @@ def xaire_exec_inst(inst, st):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.not") or (op == "l.neg") or (op == "l.popcnt") or (op == "l.clz") or (op == "l.ctz") or (op == "l.bswap")):
+    elif (al_equal(op, "l.not") or al_equal(op, "l.neg") or al_equal(op, "l.popcnt") or al_equal(op, "l.clz") or al_equal(op, "l.ctz") or al_equal(op, "l.bswap")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", (op + " expects 1 arg")])
         else:
@@ -6775,14 +6815,14 @@ def xaire_exec_inst(inst, st):
                 if (ok1 is None):
                     return (None, a)
                 else:
-                    rv = (xaire_int_wrap(xaire_u64_not(a, w), w) if (op == "l.not") else (xaire_int_wrap((0 - a), w) if (op == "l.neg") else (xaire_popcnt(a, w) if (op == "l.popcnt") else (xaire_clz64(a) if (op == "l.clz") else (xaire_ctz64(a) if (op == "l.ctz") else xaire_bswap(a, w))))))
+                    rv = (xaire_int_wrap(xaire_u64_not(a, w), w) if al_equal(op, "l.not") else (xaire_int_wrap((0 - a), w) if al_equal(op, "l.neg") else (xaire_popcnt(a, w) if al_equal(op, "l.popcnt") else (xaire_clz64(a) if al_equal(op, "l.clz") else (xaire_ctz64(a) if al_equal(op, "l.ctz") else xaire_bswap(a, w))))))
                     res = xaire_mk_int_typed(rv, (nth(1, head(dsts)) if pairp(dsts) else "i64"))
                     ok2, nenv = xaire_bind_dsts_loop(dsts, [res], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.eq") or (op == "l.ne") or (op == "l.lt") or (op == "l.le") or (op == "l.gt") or (op == "l.ge") or (op == "l.ult") or (op == "l.ule") or (op == "l.ugt") or (op == "l.uge")):
+    elif (al_equal(op, "l.eq") or al_equal(op, "l.ne") or al_equal(op, "l.lt") or al_equal(op, "l.le") or al_equal(op, "l.gt") or al_equal(op, "l.ge") or al_equal(op, "l.ult") or al_equal(op, "l.ule") or al_equal(op, "l.ugt") or al_equal(op, "l.uge")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -6804,7 +6844,7 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.select"):
+    elif al_equal(op, "l.select"):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.select expects 3 args"])
         else:
@@ -6818,7 +6858,7 @@ def xaire_exec_inst(inst, st):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.zext") or (op == "l.sext") or (op == "l.trunc")):
+    elif (al_equal(op, "l.zext") or al_equal(op, "l.sext") or al_equal(op, "l.trunc")):
         dty = (nth(1, head(dsts)) if pairp(dsts) else "i64")
         mr = xaire_extract_mty_and_rest(args, dty)
         mty = head(mr)
@@ -6837,14 +6877,14 @@ def xaire_exec_inst(inst, st):
                 else:
                     sw = xaire_type_bits(sty)
                     dw = xaire_type_bits(mty)
-                    rv = (xaire_int_wrap(xaire_uwrap(raw, sw), dw) if (op == "l.zext") else (xaire_int_wrap(xaire_int_wrap(raw, sw), dw) if (op == "l.sext") else xaire_int_wrap(xaire_uwrap(raw, dw), dw)))
+                    rv = (xaire_int_wrap(xaire_uwrap(raw, sw), dw) if al_equal(op, "l.zext") else (xaire_int_wrap(xaire_int_wrap(raw, sw), dw) if al_equal(op, "l.sext") else xaire_int_wrap(xaire_uwrap(raw, dw), dw)))
                     res = xaire_mk_int_typed(rv, mty)
                     ok2, nenv = xaire_bind_dsts_loop(dsts, [res], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.bitcast"):
+    elif al_equal(op, "l.bitcast"):
         dty = (nth(1, head(dsts)) if pairp(dsts) else "i64")
         mr = xaire_extract_mty_and_rest(args, dty)
         mty = head(mr)
@@ -6858,7 +6898,7 @@ def xaire_exec_inst(inst, st):
                 return (None, vals)
             else:
                 v0 = nth(0, vals)
-                okr, res = ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_f64(xaire_bits_to_f64(iv)))))(*(xaire_req_int(v0, op))) if ((mty == "f64") and ((sty == "i64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) else ((lambda okf, fv: ((None, fv) if (okf is None) else (True, xaire_mk_i64(xaire_f64_to_bits(fv)))))(*(xaire_req_f64(v0, op))) if ((mty == "i64") and ((sty == "f64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-f64"))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_f64(xaire_bits32_to_f64(iv)))))(*(xaire_req_int(v0, op))) if ((mty == "f32") and ((sty == "i32") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) else ((lambda okf, fv: ((None, fv) if (okf is None) else (True, xaire_mk_int_typed(xaire_f64_to_bits32(fv), "i32"))))(*(xaire_req_f64(v0, op))) if ((mty == "i32") and ((sty == "f32") or al_truthy(xaire_tag_head_p(v0, sym("xaire-f64"))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_ptr(iv))))(*(xaire_req_int(v0, op))) if ((mty == "ptr") and ((sty == "i64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_i64(iv))))(*(xaire_req_int(v0, op))) if ((mty == "i64") and ((sty == "ptr") or al_truthy(xaire_tag_head_p(v0, sym("xaire-ptr"))))) else ((lambda okd, dv: ((None, dv) if (okd is None) else (True, xaire_mk_i64(xaire_val_to_word64(dv)))))(*(xaire_deref(v0, dgen))) if ((mty == "i64") and ((sty == "val") or (not al_truthy(xaire_raw_p(v0))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_word64_to_val(xaire_uwrap(iv, 64)))))(*(xaire_req_int(v0, op))) if ((mty == "val") and ((sty == "i64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))) or al_truthy(xaire_tag_head_p(v0, sym("xaire-ptr"))))) else (True, v0)))))))))
+                okr, res = ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_f64(xaire_bits_to_f64(iv)))))(*(xaire_req_int(v0, op))) if (al_equal(mty, "f64") and (al_equal(sty, "i64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) else ((lambda okf, fv: ((None, fv) if (okf is None) else (True, xaire_mk_i64(xaire_f64_to_bits(fv)))))(*(xaire_req_f64(v0, op))) if (al_equal(mty, "i64") and (al_equal(sty, "f64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-f64"))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_f64(xaire_bits32_to_f64(iv)))))(*(xaire_req_int(v0, op))) if (al_equal(mty, "f32") and (al_equal(sty, "i32") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) else ((lambda okf, fv: ((None, fv) if (okf is None) else (True, xaire_mk_int_typed(xaire_f64_to_bits32(fv), "i32"))))(*(xaire_req_f64(v0, op))) if (al_equal(mty, "i32") and (al_equal(sty, "f32") or al_truthy(xaire_tag_head_p(v0, sym("xaire-f64"))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_ptr(iv))))(*(xaire_req_int(v0, op))) if (al_equal(mty, "ptr") and (al_equal(sty, "i64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_mk_i64(iv))))(*(xaire_req_int(v0, op))) if (al_equal(mty, "i64") and (al_equal(sty, "ptr") or al_truthy(xaire_tag_head_p(v0, sym("xaire-ptr"))))) else ((lambda okd, dv: ((None, dv) if (okd is None) else (True, xaire_mk_i64(xaire_val_to_word64(dv)))))(*(xaire_deref(v0, dgen))) if (al_equal(mty, "i64") and (al_equal(sty, "val") or (not al_truthy(xaire_raw_p(v0))))) else ((lambda oki, iv: ((None, iv) if (oki is None) else (True, xaire_word64_to_val(xaire_uwrap(iv, 64)))))(*(xaire_req_int(v0, op))) if (al_equal(mty, "val") and (al_equal(sty, "i64") or al_truthy(xaire_tag_head_p(v0, sym("xaire-i64"))) or al_truthy(xaire_tag_head_p(v0, sym("xaire-ptr"))))) else (True, v0)))))))))
                 if (okr is None):
                     return (None, res)
                 else:
@@ -6867,7 +6907,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.val.bits"):
+    elif al_equal(op, "l.val.bits"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.val.bits expects 1 operand"])
         else:
@@ -6885,7 +6925,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.fix.word"):
+    elif al_equal(op, "l.fix.word"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.fix.word expects 1 operand"])
         else:
@@ -6903,7 +6943,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif ((op == "l.fadd") or (op == "l.fsub") or (op == "l.fmul") or (op == "l.fdiv") or (op == "l.fsqrt") or (op == "l.fma") or (op == "l.cvt.i64.f64") or (op == "l.cvt.f64.i64") or (op == "l.cvt.f32.f64") or (op == "l.cvt.f64.f32")):
+    elif (al_equal(op, "l.fadd") or al_equal(op, "l.fsub") or al_equal(op, "l.fmul") or al_equal(op, "l.fdiv") or al_equal(op, "l.fsqrt") or al_equal(op, "l.fma") or al_equal(op, "l.cvt.i64.f64") or al_equal(op, "l.cvt.f64.i64") or al_equal(op, "l.cvt.f32.f64") or al_equal(op, "l.cvt.f64.f32")):
         d0ty = (nth(1, head(dsts)) if pairp(dsts) else "f64")
         ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
         if (ok is None):
@@ -6918,7 +6958,7 @@ def xaire_exec_inst(inst, st):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.fcmp"):
+    elif al_equal(op, "l.fcmp"):
         has_p = (pairp(args) and al_eq(head(head(args)), sym("imm-sym")))
         pred = (nth(1, head(args)) if al_truthy(has_p) else "eq")
         rem = (tail(args) if al_truthy(has_p) else args)
@@ -6943,13 +6983,13 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.cycles"):
+    elif al_equal(op, "l.cycles"):
         ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_i64(xaire_st_cyc(st))], env, facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.clo.self"):
+    elif al_equal(op, "l.clo.self"):
         cclo = xaire_st_cur_clo(st)
         if (cclo is None):
             return (None, [sym("trap"), "type", "l.clo.self called outside closure invocation"])
@@ -6959,7 +6999,7 @@ def xaire_exec_inst(inst, st):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.cpu.has"):
+    elif al_equal(op, "l.cpu.has"):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "l.cpu.has expects feature name"])
         else:
@@ -6969,7 +7009,7 @@ def xaire_exec_inst(inst, st):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.ptr.to.i64"):
+    elif al_equal(op, "l.ptr.to.i64"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"])
         else:
@@ -6986,7 +7026,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.i64.to.ptr"):
+    elif al_equal(op, "l.i64.to.ptr"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"])
         else:
@@ -7003,7 +7043,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.ptr.add"):
+    elif al_equal(op, "l.ptr.add"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.ptr.add expects 2 operands"])
         else:
@@ -7024,7 +7064,7 @@ def xaire_exec_inst(inst, st):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.val.from.i64"):
+    elif al_equal(op, "l.val.from.i64"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.val.from.i64 expects 1 operand"])
         else:
@@ -7041,13 +7081,13 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.hp.get"):
+    elif al_equal(op, "l.hp.get"):
         ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_i64(xaire_st_hp(st))], env, facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.hp.set"):
+    elif al_equal(op, "l.hp.set"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.hp.set expects 1 operand"])
         else:
@@ -7060,7 +7100,7 @@ def xaire_exec_inst(inst, st):
                     return (None, nhp)
                 else:
                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, xaire_st_agen(st), mem, xaire_uwrap(nhp, 64), xaire_st_tc(st), 1, xaire_st_asize(st)))
-    elif (op == "l.hl.get"):
+    elif al_equal(op, "l.hl.get"):
         tc = xaire_st_tc(st)
         hl0 = tc.get(-1)
         hl = (hl0 if numberp(hl0) else (lambda ne: (ne if numberp(ne) else 268500992))(tc.get(24)))
@@ -7069,7 +7109,7 @@ def xaire_exec_inst(inst, st):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.hl.set"):
+    elif al_equal(op, "l.hl.set"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.hl.set expects 1 operand"])
         else:
@@ -7083,14 +7123,14 @@ def xaire_exec_inst(inst, st):
                 else:
                     ntc = map_put(xaire_st_tc(st), -1, xaire_uwrap(nhl, 64))
                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, xaire_st_agen(st), mem, xaire_st_hp(st), ntc, 1, xaire_st_asize(st)))
-    elif (op == "l.fp.get"):
+    elif al_equal(op, "l.fp.get"):
         fp = (140737488355328 - ((1 + xaire_st_cfid(st)) * 64))
         ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_i64(fp)], env, facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.sym.addr"):
+    elif al_equal(op, "l.sym.addr"):
         if ((xaire_list_len(args) < 1) or (not al_eq(head(nth(0, args)), sym("imm-sym"))) or (not stringp(nth(1, nth(0, args))))):
             return (None, [sym("trap"), "arity", "l.sym.addr expects (sym LABEL)"])
         else:
@@ -7101,7 +7141,7 @@ def xaire_exec_inst(inst, st):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (op == "l.alloca"):
+    elif al_equal(op, "l.alloca"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.alloca expects 1 operand"])
         else:
@@ -7115,7 +7155,7 @@ def xaire_exec_inst(inst, st):
                 elif ((xaire_st_fuel(st) - 1) < 0):
                     return (None, [sym("trap"), "fuel", "l.alloca fuel limit exhausted"])
                 else:
-                    asz = (((sz + 15) // 16) * 16)
+                    asz = (al_div((sz + 15), 16) * 16)
                     tc = xaire_st_tc(st)
                     sp0 = tc.get(-2)
                     base = (sp0 if numberp(sp0) else 536870912)
@@ -7128,7 +7168,7 @@ def xaire_exec_inst(inst, st):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, xaire_st_agen(st), m1, xaire_st_hp(st), ntc, 1, xaire_st_asize(st)))
-    elif (op == "l.icache.flush"):
+    elif al_equal(op, "l.icache.flush"):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.icache.flush expects 2 operands"])
         else:
@@ -7145,14 +7185,14 @@ def xaire_exec_inst(inst, st):
                         return (None, _l)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env))
-    elif ((op == "l.fence") or (op == "l.spin-hint")):
+    elif (al_equal(op, "l.fence") or al_equal(op, "l.spin-hint")):
         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env))
-    elif (op == "l.sys"):
+    elif al_equal(op, "l.sys"):
         sname = (nth(1, nth(0, args)) if (pairp(args) and stringp(nth(1, nth(0, args)))) else "")
         return (None, [sym("trap"), "cap", ("l.sys syscall not permitted in interpreter: " + sname)])
-    elif ((op == "l.alloc") or (op == "l.alloc.fill") or (op == "l.tag") or (op == "l.addr") or (op == "l.load") or (op == "l.load.imm") or (op == "l.load.vol") or (op == "l.store") or (op == "l.loadx") or (op == "l.storex") or (op == "l.store.wb") or (op == "l.memcpy") or (op == "l.memset") or (op == "l.tc.load") or (op == "l.tc.store") or (op == "l.load.acq") or (op == "l.load.sc") or (op == "l.store.rel") or (op == "l.store.sc") or (op == "l.cas") or (op == "l.xchg") or (op == "l.xadd")):
+    elif (al_equal(op, "l.alloc") or al_equal(op, "l.alloc.fill") or al_equal(op, "l.tag") or al_equal(op, "l.addr") or al_equal(op, "l.load") or al_equal(op, "l.load.imm") or al_equal(op, "l.load.vol") or al_equal(op, "l.store") or al_equal(op, "l.loadx") or al_equal(op, "l.storex") or al_equal(op, "l.store.wb") or al_equal(op, "l.memcpy") or al_equal(op, "l.memset") or al_equal(op, "l.tc.load") or al_equal(op, "l.tc.store") or al_equal(op, "l.load.acq") or al_equal(op, "l.load.sc") or al_equal(op, "l.store.rel") or al_equal(op, "l.store.sc") or al_equal(op, "l.cas") or al_equal(op, "l.xchg") or al_equal(op, "l.xadd")):
         return xaire_eval_l_mem(inst, st)
-    elif ((op == "v.load") or (op == "v.store") or (op == "v.add") or (op == "v.mul") or (op == "v.fma") or (op == "v.broadcast") or (op == "v.cmpeq") or (op == "v.movemask") or (op == "v.reduce")):
+    elif (al_equal(op, "v.load") or al_equal(op, "v.store") or al_equal(op, "v.add") or al_equal(op, "v.mul") or al_equal(op, "v.fma") or al_equal(op, "v.broadcast") or al_equal(op, "v.cmpeq") or al_equal(op, "v.movemask") or al_equal(op, "v.reduce")):
         return xaire_eval_simd(inst, st)
     else:
         return (None, [sym("trap"), "user", ("unsupported instruction: " + op)])
@@ -7168,7 +7208,7 @@ def xaire_fit_mv_vals(xs, n, acc):
 
 # Pops any arenas owned by a returning call frame and marks their generations dead in `dead-gens`.
 def xaire_drop_arenas_for_frame(astk, dgen, cfid):
-    if (pairp(astk) and (tail(head(astk)) == cfid)):
+    if (pairp(astk) and al_num_eq(tail(head(astk)), cfid)):
         return xaire_drop_arenas_for_frame(tail(astk), map_put(dgen, head(head(astk)), True), cfid)
     else:
         return cons(astk, dgen)
@@ -7179,16 +7219,16 @@ def xaire_result_count_attr(attrs, args, env):
         return None
     else:
         a = head(attrs)
-        if (head(a) == "catch-result-count"):
+        if al_equal(head(a), "catch-result-count"):
             v = nth(1, a)
             if (numberp(v) and (not f64p(v)) and (v >= 0) and (v <= 8)):
                 return v
-            elif ((v == "call") and pairp(args) and al_eq(head(head(args)), sym("var"))):
+            elif (al_equal(v, "call") and pairp(args) and al_eq(head(head(args)), sym("var"))):
                 return xaire_read_result_count(env, sym("xaire-call-results"), nth(1, head(args)))
             elif (pairp(v) and pairp(tail(v)) and stringp(nth(1, v))):
-                if (head(v) == "handler"):
+                if al_equal(head(v), "handler"):
                     return xaire_read_result_count(env, sym("xaire-catch-results"), nth(1, v))
-                elif (head(v) == "join"):
+                elif al_equal(head(v), "join"):
                     return xaire_read_result_count(env, sym("xaire-join-results"), nth(1, v))
                 else:
                     return None
@@ -7211,7 +7251,7 @@ def xaire_ret_result_count(attrs, env):
         return None
     else:
         a = head(attrs)
-        if (head(a) == "catch-result-handler"):
+        if al_equal(head(a), "catch-result-handler"):
             handler = nth(1, a)
             if stringp(handler):
                 return xaire_read_result_count(env, sym("xaire-catch-results"), handler)
@@ -7233,7 +7273,7 @@ def xaire_exec_term(term, st):
     chkf = xaire_st_chkf(st)
     mdata = xaire_st_data(st)
     fmap = xaire_st_fmap(st)
-    if (op == "jump"):
+    if al_equal(op, "jump"):
         if ((xaire_list_len(args) < 1) or (not al_eq(head(nth(0, args)), sym("blk-ref")))):
             return (None, [sym("trap"), "arity", "jump expects block ref"])
         else:
@@ -7244,7 +7284,7 @@ def xaire_exec_term(term, st):
             count = (None if (attrs is None) else xaire_result_count_attr(attrs, bargs, env))
             nst = (st if ((count is None) and (xaire_read_result_count(env, sym("xaire-join-results"), bname) is None)) else xaire_st_with_pc(st, fn, xaire_st_blk(st), xaire_st_pc(st), xaire_save_result_count(env, sym("xaire-join-results"), bname, count)))
             return xaire_jump_to_blk(nst, fn, bname, bargs)
-    elif (op == "br"):
+    elif al_equal(op, "br"):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "br expects cond and 2 targets"])
         else:
@@ -7254,7 +7294,7 @@ def xaire_exec_term(term, st):
             else:
                 bref = (nth(1, args) if al_truthy(xaire_b1_true_p(cnd)) else nth(2, args))
                 return xaire_jump_to_blk(st, fn, nth(1, bref), nth(2, bref))
-    elif (op == "switch"):
+    elif al_equal(op, "switch"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "switch expects scrutinee"])
         else:
@@ -7271,7 +7311,7 @@ def xaire_exec_term(term, st):
                         return (None, [sym("trap"), "bounds", "switch: no default block"])
                     else:
                         return xaire_jump_to_blk(st, fn, nth(1, bref), nth(2, bref))
-    elif (op == "ret"):
+    elif al_equal(op, "ret"):
         ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
         if (ok is None):
             return (None, vals)
@@ -7302,7 +7342,7 @@ def xaire_exec_term(term, st):
                     return (None, nenv)
                 else:
                     return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
-    elif ((op == "tailcall") or (op == "tailcall.u")):
+    elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", (op + " expects callee")])
         else:
@@ -7316,7 +7356,7 @@ def xaire_exec_term(term, st):
                     return (None, vals)
                 else:
                     return xaire_exec_call(callee, vals, None, True, st)
-    elif (op == "tailcall.clo"):
+    elif al_equal(op, "tailcall.clo"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "tailcall.clo expects closure"])
         else:
@@ -7325,14 +7365,14 @@ def xaire_exec_term(term, st):
                 return (None, vals)
             else:
                 return xaire_exec_clo_call(head(vals), tail(vals), None, True, st)
-    elif (op == "tailcall.rt"):
+    elif al_equal(op, "tailcall.rt"):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "tailcall.rt expects runtime fn"])
         else:
             cfid = xaire_st_cfid(st)
             kstk = xaire_st_kstk(st)
             astk = xaire_st_astk(st)
-            if ((pairp(kstk) and (nth(0, head(kstk)) == cfid)) or (pairp(astk) and (tail(head(astk)) == cfid))):
+            if ((pairp(kstk) and al_num_eq(nth(0, head(kstk)), cfid)) or (pairp(astk) and al_num_eq(tail(head(astk)), cfid))):
                 return (None, [sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"])
             else:
                 rname = nth(1, nth(0, args))
@@ -7342,12 +7382,12 @@ def xaire_exec_term(term, st):
                     return (None, vals)
                 elif (not (cfn is None)):
                     return xaire_exec_call(cfn, vals, None, True, st)
-                elif (rname == "rt_b_funcall"):
+                elif al_equal(rname, "rt_b_funcall"):
                     if (xaire_list_len(vals) < 1):
                         return (None, [sym("trap"), "arity", "rt_b_funcall expects closure"])
                     else:
                         return xaire_exec_clo_call(head(vals), tail(vals), None, True, st)
-                elif (rname == "rt_b_apply"):
+                elif al_equal(rname, "rt_b_apply"):
                     if (xaire_list_len(vals) < 2):
                         return (None, [sym("trap"), "arity", "rt_b_apply expects closure and args"])
                     else:
@@ -7362,7 +7402,7 @@ def xaire_exec_term(term, st):
                         return (None, rvals)
                     else:
                         return xaire_return_rvals(rvals, None, True, st)
-    elif (op == "h.catch-ret"):
+    elif al_equal(op, "h.catch-ret"):
         if (xaire_st_kstk(st) is None):
             return (None, [sym("trap"), "user", "h.catch-ret with no active catch frame"])
         else:
@@ -7404,15 +7444,15 @@ def xaire_exec_term(term, st):
                         np = xaire_list_len(hparams)
                         nv = xaire_list_len(evac_vals)
                         ne = xaire_list_len(extra)
-                        cand = (None if (np == 0) else (evac_vals if ((ne > 0) and (np == nv)) else (xaire_append(extra, evac_vals) if (ne > 0) else evac_vals)))
-                        bind_vals = (None if (np == 0) else xaire_fit_mv_vals(cand, np, None))
+                        cand = (None if al_num_eq(np, 0) else (evac_vals if ((ne > 0) and al_num_eq(np, nv)) else (xaire_append(extra, evac_vals) if (ne > 0) else evac_vals)))
+                        bind_vals = (None if al_num_eq(np, 0) else xaire_fit_mv_vals(cand, np, None))
                         henv = xaire_save_result_count(senv, sym("xaire-catch-results"), hname, nv)
                         ok2, nenv = xaire_bind_params_loop(hparams, bind_vals, henv, chkf, ndgen, nmem, (nth(1, target_fn) + ":" + hname))
                         if (ok2 is None):
                             return (None, nenv)
                         else:
                             return (True, [target_fn, hblk, 0, nenv, ncstk, nkstk, nastk, nth(7, st), ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), target_fid, nasize, sclo])
-    elif (op == "trap"):
+    elif al_equal(op, "trap"):
         kind = (nth(1, nth(0, args)) if (pairp(args) and stringp(nth(1, nth(0, args)))) else "user")
         ok, rvals = (xaire_eval_ops_loop(tail(args), env, mdata, vt, None) if pairp(args) else (True, None))
         if (ok is None):
@@ -7420,7 +7460,7 @@ def xaire_exec_term(term, st):
         else:
             msg = (kind if (rvals is None) else xaire_join_sp(xaire_fmt_vals_list(rvals, None)))
             return (None, [sym("trap"), kind, msg])
-    elif (op == "h.case"):
+    elif al_equal(op, "h.case"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.case expects scrutinee"])
         else:
@@ -7437,7 +7477,7 @@ def xaire_exec_term(term, st):
                         return (None, [sym("trap"), "bounds", "h.case: no matching arm and no default"])
                     else:
                         return xaire_jump_to_blk(st, fn, nth(1, bref), nth(2, bref))
-    elif (op == "unreachable"):
+    elif al_equal(op, "unreachable"):
         return (None, [sym("trap"), "user", "reached unreachable"])
     else:
         return (None, [sym("trap"), "user", ("unsupported terminator: " + op)])
@@ -7484,21 +7524,21 @@ def xaire_step_loop(st):
 
 # Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
 def xaire_coerce_cli_arg(arg, pty):
-    if (pty == "i64"):
+    if al_equal(pty, "i64"):
         return xaire_mk_i64((arg if numberp(arg) else 0))
-    elif (pty == "i32"):
+    elif al_equal(pty, "i32"):
         return xaire_mk_int_typed((arg if numberp(arg) else 0), "i32")
-    elif (pty == "i16"):
+    elif al_equal(pty, "i16"):
         return xaire_mk_int_typed((arg if numberp(arg) else 0), "i16")
-    elif (pty == "i8"):
+    elif al_equal(pty, "i8"):
         return xaire_mk_int_typed((arg if numberp(arg) else 0), "i8")
-    elif (pty == "f64"):
+    elif al_equal(pty, "f64"):
         return xaire_mk_f64((arg if f64p(arg) else (f64(arg) if numberp(arg) else f64(0))))
-    elif (pty == "f32"):
+    elif al_equal(pty, "f32"):
         return xaire_mk_f64(xaire_round_f32((arg if f64p(arg) else (f64(arg) if numberp(arg) else f64(0)))))
-    elif (pty == "b1"):
-        return xaire_mk_b1((not (arg is None)))
-    elif (pty == "ptr"):
+    elif al_equal(pty, "b1"):
+        return xaire_mk_b1(al_bool((not (arg is None))))
+    elif al_equal(pty, "ptr"):
         return xaire_mk_ptr((arg if numberp(arg) else 0))
     else:
         return arg
@@ -7529,7 +7569,7 @@ def xaire_materialize_raw_data_loop(keys, mdata, mem, dptr):
         v = mdata.get(k)
         if al_truthy(xaire_tag_head_p(v, sym("xaire-raw-bytes"))):
             nmem, nbytes = xaire_write_raw_bytes_loop(mem, dptr, nth(1, v), 0)
-            step = (8 if (nbytes <= 0) else (((nbytes + 7) // 8) * 8))
+            step = (8 if (nbytes <= 0) else (al_div((nbytes + 7), 8) * 8))
             nmdata = map_put(mdata, k, xaire_mk_ptr(dptr))
             return xaire_materialize_raw_data_loop(tail(keys), nmdata, nmem, (dptr + step))
         else:
@@ -7589,7 +7629,7 @@ def xaire_res_ok_str(res):
 def xaire_st_check(name, src, fn, args, fuel, chk, exp_tag, exp_val, acc):
     res = xaire_run_src(src, fn, args, fuel, chk)
     tag = head(res)
-    pass_ = (None if (not al_eq(tag, exp_tag)) else ((xaire_res_ok_str(res) == exp_val) if al_eq(exp_tag, sym("done")) else ((nth(1, res) == exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
+    pass_ = (None if (not al_eq(tag, exp_tag)) else (al_equal(xaire_res_ok_str(res), exp_val) if al_eq(exp_tag, sym("done")) else (al_equal(nth(1, res), exp_val) if al_eq(exp_tag, sym("trap")) else (True if al_eq(exp_tag, sym("fact-fail")) else None))))
     return cons([name, pass_, xaire_res_ok_str(res), exp_val], acc)
 
 # Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
@@ -7729,7 +7769,7 @@ def xaire_run_all_self_tests():
 def xaire_report_self_tests(results, pass_cnt, fail_cnt):
     if (results is None):
         print(("AIR-EVAL SELF-TEST: " + (str(pass_cnt) + ("/" + (str((pass_cnt + fail_cnt)) + " passed")))))
-        if (fail_cnt == 0):
+        if al_num_eq(fail_cnt, 0):
             return 0
         else:
             return 1
@@ -7782,33 +7822,33 @@ def xaire_parse_cli(args, cfg):
     else:
         a = head(args)
         rem = tail(args)
-        if ((a == "--help") or (a == "-h")):
+        if (al_equal(a, "--help") or al_equal(a, "-h")):
             return xaire_parse_cli(rem, map_put(cfg, "help", True))
-        elif (a == "--self-test"):
+        elif al_equal(a, "--self-test"):
             return xaire_parse_cli(rem, map_put(cfg, "self-test", True))
-        elif (a == "--check-facts"):
+        elif al_equal(a, "--check-facts"):
             return xaire_parse_cli(rem, map_put(cfg, "check-facts", True))
-        elif (a == "--file"):
+        elif al_equal(a, "--file"):
             if (rem is None):
                 return cons(None, "missing value for --file")
             else:
                 return xaire_parse_cli(tail(rem), map_put(cfg, "file", head(rem)))
-        elif (a == "--eval"):
+        elif al_equal(a, "--eval"):
             if (rem is None):
                 return cons(None, "missing value for --eval")
             else:
                 return xaire_parse_cli(tail(rem), map_put(cfg, "eval", head(rem)))
-        elif (a == "--call"):
+        elif al_equal(a, "--call"):
             if (rem is None):
                 return cons(None, "missing value for --call")
             else:
                 return xaire_parse_cli(tail(rem), map_put(cfg, "call", head(rem)))
-        elif (a == "--args"):
+        elif al_equal(a, "--args"):
             if (rem is None):
                 return cons(None, "missing value for --args")
             else:
                 return xaire_parse_cli(tail(rem), map_put(cfg, "args", head(rem)))
-        elif (a == "--fuel"):
+        elif al_equal(a, "--fuel"):
             if (rem is None):
                 return cons(None, "missing value for --fuel")
             else:
@@ -7817,7 +7857,7 @@ def xaire_parse_cli(args, cfg):
                     return cons(None, ("invalid --fuel value: " + head(rem)))
                 else:
                     return xaire_parse_cli(tail(rem), map_put(cfg, "fuel", fv))
-        elif (a == "--expect-trap"):
+        elif al_equal(a, "--expect-trap"):
             if (rem is None):
                 return cons(None, "missing value for --expect-trap")
             else:
@@ -7890,12 +7930,12 @@ def xa_cli_main():
                         else:
                             return 1
                     elif al_eq(head(res), sym("trap")):
-                        if ((not (exp_trap is None)) and (nth(1, res) == exp_trap)):
+                        if ((not (exp_trap is None)) and al_equal(nth(1, res), exp_trap)):
                             return 0
                         else:
                             return 1
                     elif al_eq(head(res), sym("fact-fail")):
-                        if ((not (exp_trap is None)) and (exp_trap == "fact-fail")):
+                        if ((not (exp_trap is None)) and al_equal(exp_trap, "fact-fail")):
                             return 0
                         else:
                             return 1

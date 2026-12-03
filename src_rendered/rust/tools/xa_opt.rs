@@ -2270,7 +2270,7 @@ pub fn xao_ls_pow2(k: Val) -> Val {
     if (k <= 0) {
         1
     } else if (k < 60) {
-        al_wrap((1 << k))
+        al_wrap((1 << (k & 63)))
     } else if (k == 60) {
         1152921504606846976
     } else if (k == 61) {

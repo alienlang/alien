@@ -94,7 +94,7 @@ pub fn demo() -> Val {
             None
         }
         Some(__xar_m) => {
-            if (isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) {
+            if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                 let rc = head(__xar_m);
                 let _out = head(tail(__xar_m));
                 let _err = head(tail(tail(__xar_m)));
@@ -113,7 +113,7 @@ pub fn demo() -> Val {
             -1
         }
         Some(__xar_m) => {
-            if (isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null)))) {
+            if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
                 let rc = head(__xar_m);
                 let _out = head(tail(__xar_m));
                 let _err = head(tail(tail(__xar_m)));

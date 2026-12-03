@@ -5,16 +5,19 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -340,9 +343,9 @@ export function xalStrLt(a: unknown, b: unknown): unknown {
   const lim = ((la < lb) ? la : lb);
   const c = xalStrCmpLoop(a, b, 0n, lim);
   if ((c === 0n)) {
-    return (la < lb);
+    return al_bool((la < lb));
   } else {
-    return (c < 0n);
+    return al_bool((c < 0n));
   }
 }
 
@@ -644,7 +647,7 @@ export function xalStripExt(name: unknown): unknown {
 
 /** Check whether a byte is safe for sanitized cache filenames (alphanumeric, '_', '-', '.'). */
 export function xalIsStemOk(c: unknown): unknown {
-  return (((c >= 48n) && (c <= 57n)) || (((c >= 65n) && (c <= 90n)) || (((c >= 97n) && (c <= 122n)) || ((c === 95n) || ((c === 45n) || (c === 46n))))));
+  return ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || (al_bool((c === 95n)) || (al_bool((c === 45n)) || al_bool((c === 46n)))))));
 }
 
 /** Collapse runs of unsafe path characters into single underscores to form a safe cache stem. */
@@ -788,7 +791,7 @@ export function xalReadAuthenticNotry(key: unknown, path: unknown): unknown {
 /** Return true if a cached file exists and passes HMAC-SHA256 authentication under key. */
 /** @caps (!fs-ro !try) */
 export function xalAuthenticP(key: unknown, path: unknown): unknown {
-  return (!(xalReadAuthentic(key, path) === null));
+  return al_bool((!(xalReadAuthentic(key, path) === null)));
 }
 
 /** Keep the authenticated object bytes for decoding after the entire plan has passed validation. */
@@ -1205,7 +1208,7 @@ export function xalParseU60Slice(s: unknown, start: unknown, end: unknown): unkn
 /** Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals. */
 export function xalObjHasLocalPfx(objId: unknown): unknown {
   const n = al_len(objId);
-  return ((n >= 3n) && ((!(al_equal(objId, "_runtime"))) && ((al_at(objId, 0n) === 111n) && (al_at(objId, al_wrap((n - 1n))) === 95n))));
+  return (al_bool((n >= 3n)) && (al_bool((!(al_equal(objId, "_runtime")))) && (al_bool((al_at(objId, 0n) === 111n)) && al_bool((al_at(objId, al_wrap((n - 1n))) === 95n)))));
 }
 
 /** Check whether a symbol name ends with '_body' (used to identify internal tail-entry labels). */
@@ -1234,7 +1237,7 @@ export function xalIsPrivateSym(sym_2: unknown, objId: unknown, hasPfx: unknown)
 
 /** Identify unit-private .text labels (xbody:* and unexported xfn:*_body tail entries). */
 export function xalIsPrivateTextSym(sym_2: unknown, bodyClosures: unknown): unknown {
-  return al_or(stringEqAt(sym_2, 0n, "xbody:"), () => (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? (al_truthy(xalBodySuffixP(sym_2)) ? (!(bodyClosures.has(("xclo:" + xalSliceOpt(sym_2, 4n, al_len(sym_2)))))) : null) : null));
+  return al_or(stringEqAt(sym_2, 0n, "xbody:"), () => (al_truthy(stringEqAt(sym_2, 0n, "xfn:")) ? (al_truthy(xalBodySuffixP(sym_2)) ? al_bool((!(bodyClosures.has(("xclo:" + xalSliceOpt(sym_2, 4n, al_len(sym_2))))))) : null) : null));
 }
 
 /** Split defs into (global-defs-bin, updated-loc-map) where loc-map[sym] = 0x80000000 | (sec<<29) | off */
@@ -1548,7 +1551,7 @@ export function xalDecodeXao2(raw: unknown): unknown {
     } else if ((!(p19 === n))) {
       throw new Error("Corrupted XAO6 payload length mismatch");
     } else {
-      return [[xalSliceOpt(raw, p0, p1), (((flags & 2n) === 0n) ? null : xalSliceOpt(raw, p1, p2)), (!((flags & 1n) === 0n)), xalSliceOpt(raw, p2, p3), xalSliceOpt(raw, p3, p4), xalSliceOpt(raw, p4, p5), xalSliceOpt(raw, p5, p6), xalSliceOpt(raw, p6, p7), xalSliceOpt(raw, p7, p8), xalSliceOpt(raw, p8, p9), xalSliceOpt(raw, p9, p10), xalSliceOpt(raw, p10, p11), xalSliceOpt(raw, p11, p12), xalSliceOpt(raw, p12, p13), xalSliceOpt(raw, p13, p14), xalSliceOpt(raw, p14, p15), xalSliceOpt(raw, p15, p16), xalSliceOpt(raw, p16, p17), xalSliceOpt(raw, p17, p18), xalSliceOpt(raw, p18, p19), (!((flags & 4n) === 0n)), (!((flags & 8n) === 0n)), (!((flags & 16n) === 0n))], null];
+      return [[xalSliceOpt(raw, p0, p1), (((flags & 2n) === 0n) ? null : xalSliceOpt(raw, p1, p2)), al_bool((!((flags & 1n) === 0n))), xalSliceOpt(raw, p2, p3), xalSliceOpt(raw, p3, p4), xalSliceOpt(raw, p4, p5), xalSliceOpt(raw, p5, p6), xalSliceOpt(raw, p6, p7), xalSliceOpt(raw, p7, p8), xalSliceOpt(raw, p8, p9), xalSliceOpt(raw, p9, p10), xalSliceOpt(raw, p10, p11), xalSliceOpt(raw, p11, p12), xalSliceOpt(raw, p12, p13), xalSliceOpt(raw, p13, p14), xalSliceOpt(raw, p14, p15), xalSliceOpt(raw, p15, p16), xalSliceOpt(raw, p16, p17), xalSliceOpt(raw, p17, p18), xalSliceOpt(raw, p18, p19), al_bool((!((flags & 4n) === 0n))), al_bool((!((flags & 8n) === 0n))), al_bool((!((flags & 16n) === 0n)))], null];
     }
   }
 }
@@ -1821,7 +1824,7 @@ export function xalSerializeXao1(obj: unknown): unknown {
  * Check whether a byte is horizontal/CR line whitespace inside an XAO1 line (space, tab, CR).
  */
 export function xalIsLineWs(c: unknown): unknown {
-  return ((c === 32n) || ((c === 9n) || (c === 13n)));
+  return (al_bool((c === 32n)) || (al_bool((c === 9n)) || al_bool((c === 13n))));
 }
 
 /** Advance past leading horizontal whitespace within an XAO1 line slice. */
@@ -1989,7 +1992,7 @@ export function xalParseFlagArg(s: unknown, p0: unknown, end: unknown): unknown 
     } else {
       const [v, ok] = xalParseIntSlice(s, a0, a1);
       if ((al_truthy(ok) && ((v === 0n) || (v === 1n)))) {
-        return [(v === 1n), true];
+        return [al_bool((v === 1n)), true];
       } else {
         return [null, null];
       }
@@ -2089,7 +2092,7 @@ export function xalXao1Finish(st: unknown, sawEnd: unknown): unknown {
 
 /** Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB]. */
 export function xalXao1SecLenOk(v: unknown, ok: unknown): unknown {
-  return (al_truthy(ok) ? ((v >= 0n) && (v <= 268435456n)) : null);
+  return (al_truthy(ok) ? (al_bool((v >= 0n)) && al_bool((v <= 268435456n))) : null);
 }
 
 /** Parse and alignment-check an AArch64 relocation line, packing (kind<<29 | off) into parse state. */
@@ -2356,12 +2359,12 @@ export function xalParseXao1(text: unknown): unknown {
 
 /** Check whether a byte is Lisp whitespace recognized by the signature scanner. */
 export function xalIsLispWs(c: unknown): unknown {
-  return ((c === 32n) || ((c === 10n) || ((c === 9n) || ((c === 13n) || ((c === 12n) || ((c === 11n) || ((c >= 28n) && (c <= 31n))))))));
+  return (al_bool((c === 32n)) || (al_bool((c === 10n)) || (al_bool((c === 9n)) || (al_bool((c === 13n)) || (al_bool((c === 12n)) || (al_bool((c === 11n)) || (al_bool((c >= 28n)) && al_bool((c <= 31n)))))))));
 }
 
 /** Check whether a byte delimits a Lisp atom token in the signature scanner. */
 export function xalIsLispDelim(c: unknown): unknown {
-  return al_or(xalIsLispWs(c), () => ((c === 40n) || ((c === 41n) || ((c === 34n) || ((c === 39n) || ((c === 59n) || ((c === 44n) || (c === 96n))))))));
+  return al_or(xalIsLispWs(c), () => (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 59n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
 /** Skip a double-quoted Lisp string literal while respecting backslash escapes. */
@@ -2424,7 +2427,7 @@ export function xalScanLispAtom(s: unknown, i: unknown, n: unknown, hasUp: unkno
     if (al_truthy(xalIsLispDelim(c))) {
       return [i, hasUp];
     } else {
-      return xalScanLispAtom(s, al_wrap((i + 1n)), n, (al_truthy(hasUp) ? hasUp : ((c >= 65n) && (c <= 90n))));
+      return xalScanLispAtom(s, al_wrap((i + 1n)), n, (al_truthy(hasUp) ? hasUp : (al_bool((c >= 65n)) && al_bool((c <= 90n)))));
     }
   }
 }
@@ -2503,7 +2506,7 @@ export function xalFinalizeModDefsLoop(curMod: unknown, mexp: unknown, mdefs: un
     const umask = al_at(ent, 3n);
     const cmask = al_at(ent, 4n);
     const mangled = (curMod + "/" + raw);
-    const isExp = (mexp.has(raw) || (mexp.has("*") || mexp.has(":all")));
+    const isExp = (al_bool(mexp.has(raw)) || (al_bool(mexp.has("*")) || al_bool(mexp.has(":all"))));
     if (((kind === 1n) && al_truthy(isExp))) {
       return xalFinalizeModDefsLoop(curMod, mexp, tail(mdefs), mapPut(defuns, mangled, ar), ldefuns, cons(cons(mangled, ar), topOrd), xalPutNonzeroMask(uniqs, mangled, umask), xalPutNonzeroMask(caps, mangled, cmask));
     } else {
@@ -2592,14 +2595,14 @@ export function xalFinishScanDecls(u2: unknown, c2: unknown, mst: unknown): unkn
 
 /** Check whether the signature scanner state is currently inspecting a defun's return-type or capability header. */
 export function xalScanInHdrP(hst: unknown): unknown {
-  return ((hst === 9n) || ((hst === 10n) || ((hst === 12n) || ((hst === 13n) || (hst === 14n)))));
+  return (al_bool((hst === 9n)) || (al_bool((hst === 10n)) || (al_bool((hst === 12n)) || (al_bool((hst === 13n)) || al_bool((hst === 14n))))));
 }
 
 /** Single-pass tail-recursive Lisp scanner collecting defun arities, module exports, imports, refs, decl hashes, and !unique/cap masks. */
 /** @caps !try @unique refs: !map */
 export function xalScanLoop(s: unknown, i: unknown, n: unknown, depth: unknown, tq: unknown, hst: unknown, hkind: unknown, hname: unknown, pc: unknown, defuns: unknown, ldefuns: unknown, topOrd: unknown, refs: ReadonlyMap<unknown, unknown>, mst: unknown): unknown {
   const curMod = al_at(mst, 0n);
-  const inMod = (!(al_len(curMod) === 0n));
+  const inMod = al_bool((!(al_len(curMod) === 0n)));
   const bdepth = (al_truthy(inMod) ? 1n : 0n);
   if ((i >= n)) {
     if (al_truthy(inMod)) {
@@ -2635,9 +2638,9 @@ export function xalScanLoop(s: unknown, i: unknown, n: unknown, depth: unknown, 
         const nmst = (((hst === 4n) && (depth === al_wrap((bdepth + 3n)))) ? (() => {
   const ptok = al_at(nmst0, 8n);
   const k = al_wrap((pc - 1n));
-  const isBang = ((ptok === 1n) && ((al_wrap((ni - i)) >= 4n) && ((al_at(s, al_wrap((i + 1n))) === 33n) && ((k >= 0n) && (k < 60n)))));
+  const isBang = (al_bool((ptok === 1n)) && (al_bool((al_wrap((ni - i)) >= 4n)) && (al_bool((al_at(s, al_wrap((i + 1n))) === 33n)) && (al_bool((k >= 0n)) && al_bool((k < 60n))))));
   const um0 = al_at(nmst0, 7n);
-  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << k))) === 0n)) ? (um0 | al_wrap((1n << k))) : um0);
+  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << (k & 63n)))) === 0n)) ? (um0 | al_wrap((1n << (k & 63n)))) : um0);
   return mapPut(mapPut(nmst0, 7n, um1), 8n, al_wrap((ptok + 1n)));
 })() : nmst0);
         const nhst = (((hst === 4n) || (hst === 7n) || (hst === 8n) || (hst === 11n)) ? hst : 0n);
@@ -2646,7 +2649,7 @@ export function xalScanLoop(s: unknown, i: unknown, n: unknown, depth: unknown, 
     } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
       const ni = (((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n)) ? al_wrap((i + 2n)) : al_wrap((i + 1n)));
       if ((depth === bdepth)) {
-        return xalScanLoop(s, ni, n, depth, ((c === 39n) || (c === 96n)), 0n, 0n, "", 0n, defuns, ldefuns, topOrd, refs, mst);
+        return xalScanLoop(s, ni, n, depth, (al_bool((c === 39n)) || al_bool((c === 96n))), 0n, 0n, "", 0n, defuns, ldefuns, topOrd, refs, mst);
       } else if (al_truthy(xalScanInHdrP(hst))) {
         const [d2, ld2, to2, nmst] = xalRecFormDef(hkind, hname, pc, al_at(mst, 7n), ((hst === 14n) ? al_at(mst, 10n) : 0n), mst, defuns, ldefuns, topOrd);
         return xalScanLoop(s, ni, n, depth, null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
@@ -2699,16 +2702,16 @@ export function xalScanLoop(s: unknown, i: unknown, n: unknown, depth: unknown, 
         return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
       } else {
         const nd = al_wrap((depth - 1n));
-        const inDecl = ((hst === 6n) || ((hst === 7n) || (hst === 8n)));
+        const inDecl = (al_bool((hst === 6n)) || (al_bool((hst === 7n)) || al_bool((hst === 8n))));
         const nmst = (al_truthy(inDecl) ? xalPushDeclTok(mst, ")") : mst);
         const nhst = (((hst === 4n) && (nd >= al_wrap((bdepth + 2n)))) ? 4n : ((hst === 11n) ? ((nd >= al_wrap((bdepth + 2n))) ? 11n : 12n) : (((hst === 7n) && (nd >= al_wrap((bdepth + 1n)))) ? 7n : (((hst === 8n) && (nd >= al_wrap((bdepth + 1n)))) ? 8n : 0n))));
         return xalScanLoop(s, al_wrap((i + 1n)), n, nd, null, nhst, hkind, hname, pc, defuns, ldefuns, topOrd, refs, nmst);
       }
     } else {
-      const [e, hasUp] = ((c === 124n) ? [xalSkipBarSym(s, al_wrap((i + 1n)), n), null] : xalScanLispAtom(s, al_wrap((i + 1n)), n, ((c >= 65n) && (c <= 90n))));
-      const isDot = ((al_wrap((e - i)) === 1n) && (c === 46n));
+      const [e, hasUp] = ((c === 124n) ? [xalSkipBarSym(s, al_wrap((i + 1n)), n), null] : xalScanLispAtom(s, al_wrap((i + 1n)), n, (al_bool((c >= 65n)) && al_bool((c <= 90n)))));
+      const isDot = (al_bool((al_wrap((e - i)) === 1n)) && al_bool((c === 46n)));
       const isInt = ((!al_truthy(isDot)) ? (((c === 45n) || ((c >= 48n) && (c <= 57n))) ? xalIsIntSlice(s, i, e) : null) : null);
-      const isSym = ((!al_truthy(isDot)) && (!al_truthy(isInt)));
+      const isSym = (al_bool((!al_truthy(isDot))) && al_bool((!al_truthy(isInt))));
       const rawTok = ((al_truthy(isSym) || (!(hst === 0n))) ? ((c === 124n) ? xalBarName(al_sub(s, i, e)) : al_sub(s, i, e)) : "");
       const tok = (al_truthy(hasUp) ? stringDowncase(rawTok) : rawTok);
       const nrefs: ReadonlyMap<unknown, unknown> = (al_truthy(isSym) ? mapPut(refs, tok, true) : refs); // !unique
@@ -2751,14 +2754,14 @@ export function xalScanLoop(s: unknown, i: unknown, n: unknown, depth: unknown, 
           const nmst = ((depth === al_wrap((bdepth + 3n))) ? (() => {
   const ptok = al_at(mstTr, 8n);
   const k = al_wrap((pc - 1n));
-  const isBang = ((ptok === 1n) ? (al_truthy(isSym) ? ((al_len(tok) >= 2n) && ((al_at(tok, 0n) === 33n) && ((k >= 0n) && (k < 60n)))) : null) : null);
+  const isBang = ((ptok === 1n) ? (al_truthy(isSym) ? (al_bool((al_len(tok) >= 2n)) && (al_bool((al_at(tok, 0n) === 33n)) && (al_bool((k >= 0n)) && al_bool((k < 60n))))) : null) : null);
   const um0 = al_at(mstTr, 7n);
-  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << k))) === 0n)) ? (um0 | al_wrap((1n << k))) : um0);
+  const um1 = ((al_truthy(isBang) && ((um0 & al_wrap((1n << (k & 63n)))) === 0n)) ? (um0 | al_wrap((1n << (k & 63n)))) : um0);
   return mapPut(mapPut(mstTr, 7n, um1), 8n, al_wrap((ptok + 1n)));
 })() : (((depth === al_wrap((bdepth + 4n))) && al_truthy(isSym) && al_equal(tok, "!unique") && (al_at(mstTr, 8n) === 2n)) ? (() => {
   const k = al_wrap((pc - 1n));
   const um0 = al_at(mstTr, 7n);
-  const um1 = (((k >= 0n) && (k < 60n) && ((um0 & al_wrap((1n << k))) === 0n)) ? (um0 | al_wrap((1n << k))) : um0);
+  const um1 = (((k >= 0n) && (k < 60n) && ((um0 & al_wrap((1n << (k & 63n)))) === 0n)) ? (um0 | al_wrap((1n << (k & 63n)))) : um0);
   return mapPut(mstTr, 7n, um1);
 })() : mstTr));
           return xalScanLoop(s, e, n, depth, null, 4n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, nmst);
@@ -2892,7 +2895,7 @@ export function xalScanSummary(src: unknown, sz: unknown, mt: unknown, hash16: u
     const dbin = al_at(sig, 7n);
     const ubin = xalPackU64Map(al_at(sig, 8n));
     const cbinCaps = xalPackU64Map(al_at(sig, 9n));
-    const hasStd = (defuns.has("xa-std-parse-lisp") || ldefuns.has("xa-std-parse-lisp"));
+    const hasStd = (al_bool(defuns.has("xa-std-parse-lisp")) || al_bool(ldefuns.has("xa-std-parse-lisp")));
     const tbin = xalPackTopOrdLoop(topOrd, null);
     const cbin = xalPackExtCandsLoop(xalSortStrList(mapKeys(refs)), defuns, ldefuns, modRaw, al_at(sig, 10n), null);
     const ibin = xalPackImportsLoop(xalSortStrList(mapKeys(imports)), selfMods, null);
@@ -2963,7 +2966,7 @@ export function xalDecSigEntries(buf: unknown, pos: unknown, n: unknown, rem: un
     const sz = xalReadU64At(buf, p1);
     const mt = xalReadU64At(buf, al_wrap((p1 + 8n)));
     const h16 = xalReadSliceAt(buf, al_wrap((p1 + 16n)), 64n, "XSG7 hash16");
-    const hstd = (!(xalReadU32At(buf, al_wrap((p1 + 80n))) === 0n));
+    const hstd = al_bool((!(xalReadU32At(buf, al_wrap((p1 + 80n))) === 0n)));
     const tl = xalReadU32At(buf, al_wrap((p1 + 84n)));
     const t0 = al_wrap((p1 + 88n));
     const tbin = xalReadSliceAt(buf, t0, tl, "XSG7 top-ord");
@@ -3222,7 +3225,7 @@ export function xalDetectArchLoop(objs: unknown, seenX64: unknown, seenA64: unkn
   } else {
     const obj = head(objs);
     const a64 = ((al_len(obj) > 22n) ? al_at(obj, 22n) : null);
-    const nx64 = (al_truthy(seenX64) ? seenX64 : (!al_truthy(a64)));
+    const nx64 = (al_truthy(seenX64) ? seenX64 : al_bool((!al_truthy(a64))));
     const na64 = (al_truthy(seenA64) ? seenA64 : a64);
     if ((al_truthy(nx64) && al_truthy(na64))) {
       return [null, "Cannot link mixed x86-64 and aarch64 objects"];
@@ -3923,7 +3926,7 @@ export function xalPatchTextA64Loop(tbytes: unknown, tlim: unknown, textVa: unkn
           const thresh = al_at(a64Cfg, 1n);
           const rawD = al_wrap((tva - pc));
           const absD = ((rawD < 0n) ? al_wrap((0n - rawD)) : rawD);
-          const useV = (absD >= thresh);
+          const useV = al_bool((absD >= thresh));
           const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? veneerMap.get(tva) : null) : tva);
           if ((effTva === null)) {
             return [null, ("Object " + objId + ": missing AArch64 veneer for target")];
@@ -4253,7 +4256,7 @@ export function xalEmitInitCallsA64(initSyms: unknown, curOff: unknown, symVa: u
     const pc = al_wrap((4194304n + curOff));
     const rawD = al_wrap((tva - pc));
     const absD = ((rawD < 0n) ? al_wrap((0n - rawD)) : rawD);
-    const useV = (absD >= veneerThresh);
+    const useV = al_bool((absD >= veneerThresh));
     const effTva = (al_truthy(useV) ? (al_truthy(veneerMap) ? veneerMap.get(tva) : null) : tva);
     if ((effTva === null)) {
       return [0n, null, ("xa_init_program AArch64 veneer missing for " + isym)];
@@ -4648,7 +4651,7 @@ export function xalLinkXaoObjectsWithThresh(objs: unknown, outElf: unknown, bssS
                   const sv5b = mapPut(symVa5, "xa_exports_table", al_wrap((datavaddr + d4a)));
                   const d5 = al_wrap((d4a + al_wrap((al_wrap((nExps * 24n)) + 24n))));
                   const d5a = al_wrap((d5 + xalAlignPad(d5, 8n)));
-                  const needProf = (!al_truthy(sv5b.get("xa_prof_table")));
+                  const needProf = al_bool((!al_truthy(sv5b.get("xa_prof_table"))));
                   const sv5c = (al_truthy(needProf) ? mapPut(sv5b, "xa_prof_table", al_wrap((datavaddr + d5a))) : sv5b);
                   const datasz = (al_truthy(needProf) ? al_wrap((d5a + 8n)) : d5a);
                   const bsspad = xalAlignPad(datasz, 8n);
@@ -5131,7 +5134,7 @@ export function xalXao6Cmd(cmd: unknown): unknown {
 
 /** Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints. */
 export function xalXao6MissingErrP(outS: unknown, errS: unknown): unknown {
-  return ((stringFind(errS, "Unknown exported function", 0n) >= 0n) || ((stringFind(outS, "Unknown exported function", 0n) >= 0n) || ((stringFind(errS, "Unknown --call function", 0n) >= 0n) || (stringFind(outS, "Unknown --call function", 0n) >= 0n))));
+  return (al_bool((stringFind(errS, "Unknown exported function", 0n) >= 0n)) || (al_bool((stringFind(outS, "Unknown exported function", 0n) >= 0n)) || (al_bool((stringFind(errS, "Unknown --call function", 0n) >= 0n)) || al_bool((stringFind(outS, "Unknown --call function", 0n) >= 0n)))));
 }
 
 /** Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1. */
@@ -5632,7 +5635,7 @@ export function xalHasNulP(s: unknown, i: unknown, n: unknown): unknown {
 export function xalBadRelSegsP(s: unknown, i: unknown, n: unknown, segStart: unknown): unknown {
   if ((i >= n)) {
     const seg = al_sub(s, segStart, n);
-    return ((al_len(seg) === 0n) || (al_equal(seg, ".") || al_equal(seg, "..")));
+    return (al_bool((al_len(seg) === 0n)) || (al_equal(seg, ".") || al_equal(seg, "..")));
   } else if ((al_at(s, i) === 47n)) {
     const seg = al_sub(s, segStart, i);
     if (((al_len(seg) === 0n) || al_equal(seg, ".") || al_equal(seg, ".."))) {
@@ -5651,15 +5654,15 @@ export function xalValidPlanPathP(p: unknown, cacheDir: unknown): unknown {
   if (((pn === 0n) || al_truthy(xalHasNulP(p, 0n, pn)))) {
     return null;
   } else {
-    const isDot = ((al_len(cacheDir) === 0n) || al_equal(cacheDir, "."));
+    const isDot = (al_bool((al_len(cacheDir) === 0n)) || al_equal(cacheDir, "."));
     const pfx = (al_truthy(isDot) ? "" : ((al_at(cacheDir, al_wrap((al_len(cacheDir) - 1n))) === 47n) ? cacheDir : (cacheDir + "/")));
     const plen = al_len(pfx);
     if (al_truthy(isDot)) {
-      return ((!(al_at(p, 0n) === 47n)) && (!(al_truthy(xalBadRelSegsP(p, 0n, pn, 0n)))));
+      return (al_bool((!(al_at(p, 0n) === 47n))) && al_bool((!(al_truthy(xalBadRelSegsP(p, 0n, pn, 0n))))));
     } else {
       return ((pn > plen) ? (al_truthy(stringEqAt(p, 0n, pfx)) ? (() => {
   const rel = al_sub(p, plen, pn);
-  return ((stringFind(rel, "/", 0n) < 0n) && (!(al_truthy(xalBadRelSegsP(rel, 0n, al_len(rel), 0n)))));
+  return (al_bool((stringFind(rel, "/", 0n) < 0n)) && al_bool((!(al_truthy(xalBadRelSegsP(rel, 0n, al_len(rel), 0n))))));
 })() : null) : null);
     }
   }
@@ -5703,7 +5706,7 @@ export function xalTryLoadPlan(key: unknown, planPath: unknown, mkey: unknown, c
     } else if ((!(al_truthy(stringEqAt(buf, 4n, mkey))))) {
       return [null, null, null, null];
     } else {
-      const incStd = (!(xalReadU32At(buf, 68n) === 0n));
+      const incStd = al_bool((!(xalReadU32At(buf, 68n) === 0n)));
       const cnt = xalReadU32At(buf, 72n);
       if (((cnt < 0n) || (cnt > 1000000n))) {
         throw new Error("Invalid _plan_v2.bin entry count");
@@ -6387,7 +6390,7 @@ export function xalCollectGlobalDeclsH16(sums: unknown, hasAny: unknown, acc: un
     }
   } else {
     const dbin = al_at(head(sums), 7n);
-    return xalCollectGlobalDeclsH16(tail(sums), (al_truthy(hasAny) ? hasAny : (al_len(dbin) > 0n)), cons(dbin, acc));
+    return xalCollectGlobalDeclsH16(tail(sums), (al_truthy(hasAny) ? hasAny : al_bool((al_len(dbin) > 0n))), cons(dbin, acc));
   }
 }
 
@@ -6402,7 +6405,7 @@ export function xalMacTolower(c: unknown): unknown {
 
 /** Check whether a byte terminates a Lisp symbol token during defmacro prescanning. */
 export function xalMacDelimP(c: unknown): unknown {
-  return ((c <= 32n) || ((c === 40n) || ((c === 41n) || ((c === 59n) || ((c === 34n) || ((c === 39n) || ((c === 44n) || (c === 96n))))))));
+  return (al_bool((c <= 32n)) || (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 59n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
 /** Skip from ';' to the end of the line during defmacro prescanning. */
@@ -6482,17 +6485,17 @@ export function xalMacScanBar(s: unknown, idx: unknown, n: unknown, pos: unknown
   } else {
     const c = al_at(s, idx);
     if ((c === 124n)) {
-      return cons((al_truthy(ok) ? (pos === 8n) : null), al_wrap((idx + 1n)));
+      return cons((al_truthy(ok) ? al_bool((pos === 8n)) : null), al_wrap((idx + 1n)));
     } else if ((c === 92n)) {
       if ((al_wrap((idx + 1n)) >= n)) {
         return cons(null, n);
       } else {
         const uc = xalMacBarUnesc(al_at(s, al_wrap((idx + 1n))));
-        const nok = (al_truthy(ok) ? ((pos < 8n) && (xalMacTolower(uc) === xalMacDefmacroByte(pos))) : null);
+        const nok = (al_truthy(ok) ? (al_bool((pos < 8n)) && al_bool((xalMacTolower(uc) === xalMacDefmacroByte(pos)))) : null);
         return xalMacScanBar(s, al_wrap((idx + 2n)), n, al_wrap((pos + 1n)), nok);
       }
     } else {
-      const nok = (al_truthy(ok) ? ((pos < 8n) && (xalMacTolower(c) === xalMacDefmacroByte(pos))) : null);
+      const nok = (al_truthy(ok) ? (al_bool((pos < 8n)) && al_bool((xalMacTolower(c) === xalMacDefmacroByte(pos)))) : null);
       return xalMacScanBar(s, al_wrap((idx + 1n)), n, al_wrap((pos + 1n)), nok);
     }
   }
@@ -6590,7 +6593,7 @@ export function xalXmeCollectLoop(fstats: unknown, srcShas: unknown, prePath: un
     const h16 = al_at(fs, 4n);
     const srcSha = head(srcShas);
     const xp = xalXmePath(cacheDir, compKey, idx, srcSha, preSha);
-    const need = ((!queued.has(xp)) && (!(al_truthy(xalAuthenticP(secret, xp)))));
+    const need = (al_bool((!queued.has(xp))) && al_bool((!(al_truthy(xalAuthenticP(secret, xp))))));
     const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
     const jobs2 = (al_truthy(need) ? cons([sym("mexp"), compilerBin, p, prePath, [cacheDir, idx, h16, srcSha, preSha, compKey], xp, sz, secret], jobsRev) : jobsRev);
     return xalXmeCollectLoop(tail(fstats), tail(srcShas), prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(xp, pathsRev));
@@ -7001,7 +7004,7 @@ export function xalIncrPipeline(userPaths: unknown, fstats: unknown, rtX2: unkno
     } else {
       const [sums, sigCache1, hasStdParse] = xalMergeAllSummaries(userPaths, hitMap, missMap, sigCache0);
       const _sv = ((!(misses === null)) ? xalSaveSigCache(secret, sigCachePath, sigCache1) : null);
-      const includeStdlib = (!al_truthy(hasStdParse));
+      const includeStdlib = al_bool((!al_truthy(hasStdParse)));
       const scanNs = al_wrap((sysTimeNs() - tScan0));
       const tComp0 = sysTimeNs();
       const stdX2 = xalPathJoin(cacheDir, ("_stdlib_" + compKey + ".xao2"));
@@ -7632,7 +7635,7 @@ export function xalRunSelfTest(): unknown {
                       return [null, ("Self-test link: " + lerr)];
                     } else {
                       const st = sysStat(elfPath);
-                      const isExec = (al_truthy(st) ? (!((nth(2n, st) & 64n) === 0n)) : null);
+                      const isExec = (al_truthy(st) ? al_bool((!((nth(2n, st) & 64n) === 0n))) : null);
                       const exres = sysExec([elfPath], "");
                       const rc = head(exres);
                       xalRmTempDir(td);
@@ -7761,7 +7764,7 @@ export function xaljJsonEscChar(cc: unknown): unknown {
 
 /** Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi]. */
 export function xaljContAtP(s: unknown, i: unknown, n: unknown, lo: unknown, hi: unknown): unknown {
-  return ((i < n) && ((al_at(s, i) >= lo) && (al_at(s, i) <= hi)));
+  return (al_bool((i < n)) && (al_bool((al_at(s, i) >= lo)) && al_bool((al_at(s, i) <= hi))));
 }
 
 /**
@@ -7917,7 +7920,7 @@ export function xalStNameEscape(): unknown {
  * Check that a string is a 64-character lowercase hexadecimal SHA-256 digest.
  */
 export function xalStHexOkP(h: unknown): unknown {
-  return ((al_len(h) === 64n) && al_equal(h, stringDowncase(h)));
+  return (al_bool((al_len(h) === 64n)) && al_equal(h, stringDowncase(h)));
 }
 
 /** Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames. */
