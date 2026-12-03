@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 794 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 795 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2264,14 +2264,28 @@ pub fn xa_expr_type_qval(qv: Val) -> Val {
     }
 }
 
-/// Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity matches.
-pub fn xa_expr_type_vec(args: Val, mod_: Val) -> Val {
+/// Verify every field argument of a candidate `(vec '__struct_foo ...)` statically matches its declared field type.
+pub fn xa_expr_type_vec_fields_ok(es: Val, st: Val, idx: Val, nf: Val, ctx: Val, mod_: Val) -> Val {
+    if (es.is_none() || (idx > nf)) {
+        true
+    } else {
+        let ft = xa_typ_struct_field_type(st, idx, mod_);
+        if (ft.is_none() || (ft == 0) || (ft == "bool") || (xa_expr_type(head(es), ctx, mod_) == ft)) {
+            xa_expr_type_vec_fields_ok(tail(es), st, (idx + 1), nf, ctx, mod_)
+        } else {
+            None
+        }
+    }
+}
+
+/// Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity and field types match.
+pub fn xa_expr_type_vec(args: Val, ctx: Val, mod_: Val) -> Val {
     if (pairp(args) && pairp(head(args)) && symbolp(head(head(args))) && (head(head(args)).to_string() == "quote") && pairp(tail(head(args))) && tail(tail(head(args))).is_none() && symbolp(nth(1, head(args)))) {
         let qs = string_downcase((nth(1, head(args))).to_string());
         if ((qs.len() >= 10) && ((&qs[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__struct_")) {
             let st = concat("struct:", (&qs[9..qs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
             let nf = xa_typ_struct_nf(st, mod_);
-            if (numberp(nf) && (xa_list_len(args) == (nf + 1)) && (xa_raw_f64_struct_p(st, mod_)).is_none() && (xa_raw_i64_struct_p(st, mod_)).is_none()) {
+            if (numberp(nf) && (xa_list_len(args) == (nf + 1)) && (xa_raw_f64_struct_p(st, mod_)).is_none() && (xa_raw_i64_struct_p(st, mod_)).is_none() && al_truthy(xa_expr_type_vec_fields_ok(tail(args), st, 1, nf, ctx, mod_))) {
                 st
             } else {
                 "vec"
@@ -2494,7 +2508,7 @@ pub fn xa_expr_type_call(hname: Val, args: Val, ctx: Val, mod_: Val) -> Val {
                 "list"
             } else if (hname_2 == "vec") {
                 if (argc >= 1) {
-                    xa_expr_type_vec(args, mod_)
+                    xa_expr_type_vec(args, ctx, mod_)
                 } else {
                     "vec"
                 }
@@ -2586,6 +2600,8 @@ pub fn xa_expr_type_cond(cls: Val, ctx: Val, mod_: Val) -> Val {
 pub fn xa_expr_type(expr: Val, ctx: Val, mod_: Val) -> Val {
     if expr.is_none() {
         0
+    } else if f64p(expr) {
+        "f64"
     } else if numberp(expr) {
         if al_truthy(xa_fixnum_fits(expr)) {
             1

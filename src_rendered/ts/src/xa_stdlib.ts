@@ -1131,14 +1131,14 @@ export function xaStdF64ScanDigits(s: unknown, i: unknown, n: unknown): unknown 
   }
 }
 
-/** Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow. */
+/** Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow. */
 export function xaStdF64ExpVal(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return xaStdF64ExpVal(s, (i + 1n), n, ((acc > 1000000n) ? acc : ((acc * 10n) + (c - 48n))));
+      return xaStdF64ExpVal(s, (i + 1n), n, ((acc > 100000000000000n) ? acc : ((acc * 10n) + (c - 48n))));
     } else {
       return acc;
     }

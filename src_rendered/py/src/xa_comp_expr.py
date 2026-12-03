@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 794 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 795 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1945,14 +1945,25 @@ def xa_expr_type_qval(qv):
     else:
         return 0
 
-# Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity matches.
-def xa_expr_type_vec(args, mod):
+# Verify every field argument of a candidate `(vec '__struct_foo ...)` statically matches its declared field type.
+def xa_expr_type_vec_fields_ok(es, st, idx, nf, ctx, mod):
+    if ((es is None) or (idx > nf)):
+        return True
+    else:
+        ft = xa_typ_struct_field_type(st, idx, mod)
+        if ((ft is None) or al_equal(ft, 0) or al_equal(ft, "bool") or al_equal(xa_expr_type(head(es), ctx, mod), ft)):
+            return xa_expr_type_vec_fields_ok(tail(es), st, (idx + 1), nf, ctx, mod)
+        else:
+            return None
+
+# Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity and field types match.
+def xa_expr_type_vec(args, ctx, mod):
     if (pairp(args) and pairp(head(args)) and symbolp(head(head(args))) and al_equal(str(head(head(args))), "quote") and pairp(tail(head(args))) and (tail(tail(head(args))) is None) and symbolp(nth(1, head(args)))):
         qs = string_downcase(str(nth(1, head(args))))
         if ((al_len(qs) >= 10) and al_equal(al_sub(qs, 0, 9), "__struct_")):
             st = ("struct:" + al_sub(qs, 9, al_len(qs)))
             nf = xa_typ_struct_nf(st, mod)
-            if (numberp(nf) and al_equal(xa_list_len(args), (nf + 1)) and (xa_raw_f64_struct_p(st, mod) is None) and (xa_raw_i64_struct_p(st, mod) is None)):
+            if (numberp(nf) and al_equal(xa_list_len(args), (nf + 1)) and (xa_raw_f64_struct_p(st, mod) is None) and (xa_raw_i64_struct_p(st, mod) is None) and al_truthy(xa_expr_type_vec_fields_ok(tail(args), st, 1, nf, ctx, mod))):
                 return st
             else:
                 return "vec"
@@ -2144,7 +2155,7 @@ def xa_expr_type_call(hname, args, ctx, mod):
                 return "list"
             elif al_equal(hname_2, "vec"):
                 if (argc >= 1):
-                    return xa_expr_type_vec(args, mod)
+                    return xa_expr_type_vec(args, ctx, mod)
                 else:
                     return "vec"
             elif (al_equal(hname_2, "vec-set") and (argc >= 1)):
@@ -2218,6 +2229,8 @@ def xa_expr_type_cond(cls, ctx, mod):
 def xa_expr_type(expr, ctx, mod):
     if (expr is None):
         return 0
+    elif f64p(expr):
+        return "f64"
     elif numberp(expr):
         if al_truthy(xa_fixnum_fits(expr)):
             return 1

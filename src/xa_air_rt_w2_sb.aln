@@ -344,8 +344,8 @@
                 (ret)))))
         (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
         (call-void "rt_write_cstr" 2 msg)
-        (if (== (call "rt_print_backtrace") 0)
-          (call-void "rt_fatal_nl" msg))
+        (call-void "rt_fatal_nl" msg)
+        (call-void "rt_print_backtrace")
         (sys-void exit_group 1)
         (ret)))
 

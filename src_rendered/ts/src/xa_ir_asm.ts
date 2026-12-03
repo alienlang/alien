@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 481 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 482 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1088,9 +1088,14 @@ export function xaSysSlotRbpuse(): unknown {
   return 21n;
 }
 
-/** Expected tuple length (22) of the Alien-S compile state vector, verified by selftest. */
-export function xaSysStateSize(): unknown {
+/** Named index (22) recording an explicit (caller-frame lo hi) window for frameless rbp stores. */
+export function xaSysSlotCframe(): unknown {
   return 22n;
+}
+
+/** Expected tuple length (23) of the Alien-S compile state vector, verified by selftest. */
+export function xaSysStateSize(): unknown {
+  return 23n;
 }
 
 /** Tail-recursively rebuild the Alien-S compile state list with one slot replaced. */
@@ -1534,7 +1539,7 @@ export function xaSysMemrole(mn: unknown): unknown {
 
 /**
  * index of a register operand whose VALUE is copied into another register / pushed
- * Enforce Alien-S memory safety rules: forbid rsp stores/lea and out-of-window or indexed rbp accesses.
+ * Enforce Alien-S memory safety rules: forbid rsp stores/lea, frameless rbp stores/lea (unless caller-frame bounded), and out-of-window or indexed rbp accesses.
  */
 export function xaSysMemErr(what: unknown, mn: unknown, args: unknown, st: unknown): unknown {
   const r = xaSysMemrole(mn);
@@ -1548,6 +1553,17 @@ export function xaSysMemErr(what: unknown, mn: unknown, args: unknown, st: unkno
       return (what + ": stores through rsp are rejected (the return address lives there)");
     } else if ((al_equal(b, 4n) && al_equal(k, "lea"))) {
       return (what + ": lea of rsp is rejected (stack aliasing)");
+    } else if ((al_equal(b, 5n) && (nth(9n, st) === null) && (al_equal(k, "store") || al_equal(k, "lea")))) {
+      const cf = nth(xaSysSlotCframe(), st);
+      if ((cf === null)) {
+        return (what + (al_equal(k, "lea") ? ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)" : ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)"));
+      } else if ((off === null)) {
+        return (what + ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)");
+      } else if ((!((off >= head(cf)) && (off <= tail(cf))))) {
+        return (what + (al_equal(k, "lea") ? ": rbp lea offset outside the declared caller-frame window" : ": rbp store offset outside the declared caller-frame window"));
+      } else {
+        return null;
+      }
     } else if ((al_equal(b, 5n) && al_truthy(nth(9n, st)) && (off === null))) {
       return (what + ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)");
     } else if ((al_equal(b, 5n) && al_truthy(nth(9n, st)) && (!((off <= nth(18n, st)) && (off >= (0n - nth(14n, st))))))) {
@@ -1585,14 +1601,14 @@ export function xaSysCompareOpP(mn: unknown): unknown {
 }
 
 /**
- * STRUCTURAL rule: rsp (and rbp in a prologued routine) may appear as a register operand only as the destination,
- * as a memory base (the memory checks above then apply) or in a compare; every other read of it is rejected, so no
- * op can copy or combine it into another register (this covers imul-rri, mul/div, cmov, push, call-r, ...).
+ * STRUCTURAL rule: rsp and rbp may appear as a register operand only as the destination,
+ * as a memory base (the memory checks above then apply), in a compare, or (for frameless rbp) in push;
+ * every other read is rejected so no op can copy or combine it into another register.
  */
 export function xaSysCopyScan(spec: unknown, args: unknown, i: unknown, mn: unknown, st: unknown): unknown {
   if ((args === null)) {
     return null;
-  } else if ((al_equal(al_sub(spec, i, (i + 1n)), "r") && (al_equal(head(args), 4n) || (al_equal(head(args), 5n) && al_truthy(nth(9n, st)))) && (!(al_equal(i, xaSysDestIdx(mn)))) && (!(al_truthy(xaSysMemrole(mn)) && al_equal(i, nth(0n, xaSysMemrole(mn))))) && (!al_truthy(xaSysCompareOpP(mn))))) {
+  } else if ((al_equal(al_sub(spec, i, (i + 1n)), "r") && (al_equal(head(args), 4n) || (al_equal(head(args), 5n) && (al_truthy(nth(9n, st)) || (!(al_equal(mn, "push")))))) && (!(al_equal(i, xaSysDestIdx(mn)))) && (!(al_truthy(xaSysMemrole(mn)) && al_equal(i, nth(0n, xaSysMemrole(mn))))) && (!al_truthy(xaSysCompareOpP(mn))))) {
     return true;
   } else {
     return xaSysCopyScan(spec, tail(args), (i + 1n), mn, st);
@@ -2220,6 +2236,8 @@ export function xaSysHPrologue(f: unknown, st: unknown): unknown {
     return xaSysErr(st, "prologue: a jump, call or address-of a local label before the prologue could skip it");
   } else if ((!(xaSysClobberBad(nth(4n, st), st) === null))) {
     return xaSysErr(st, "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)");
+  } else if ((!(nth(xaSysSlotCframe(), st) === null))) {
+    return xaSysErr(st, "prologue: incompatible with (caller-frame ...)");
   } else if (al_truthy(nth(xaSysSlotRbpuse(), st))) {
     return xaSysErr(st, "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)");
   } else if (((n < 3n) || (n > 4096n))) {
@@ -2241,6 +2259,8 @@ export function xaSysHFrameEnter(f: unknown, st: unknown): unknown {
     return xaSysErr(st, "frame-enter: expected (frame-enter <bytes>)");
   } else if ((!(al_equal(xaListLen(nth(0n, st)), 1n)))) {
     return xaSysErr(st, "frame-enter must be the first statement (and appear once)");
+  } else if ((!(nth(xaSysSlotCframe(), st) === null))) {
+    return xaSysErr(st, "frame-enter: incompatible with (caller-frame ...)");
   } else if (((n < 8n) || (n > 1048576n) || (!(al_equal(al_mod(n, 8n), 0n))))) {
     return xaSysErr(st, "frame-enter: bytes must be a multiple of 8 in 8..1048576");
   } else {
@@ -2801,6 +2821,22 @@ export function xaSysAttrs(fs: unknown, st: unknown): unknown {
     } else {
       return xaSysAttrs(tail(fs), xaSysStSet(st, 11n, xaSysRevapp(rs, nth(11n, st))));
     }
+  } else if (al_equal(h, "caller-frame")) {
+    if ((!(al_equal(xaListLen(head(fs)), 3n)))) {
+      return cons("caller-frame: expected (caller-frame <lo> <hi>)", null);
+    } else {
+      const lo = nth(1n, head(fs));
+      const hi = nth(2n, head(fs));
+      if ((!(al_truthy(xaSysIntP(lo)) && al_truthy(xaSysIntP(hi))))) {
+        return cons("caller-frame: expected (caller-frame <lo> <hi>)", null);
+      } else if (((lo < -1048576n) || (hi > -40n) || (lo > hi))) {
+        return cons("caller-frame: window must satisfy -1048576 <= lo <= hi <= -40", null);
+      } else if ((!(nth(xaSysSlotCframe(), st) === null))) {
+        return cons("caller-frame: duplicate declaration", null);
+      } else {
+        return xaSysAttrs(tail(fs), xaSysStSet(st, xaSysSlotCframe(), cons(lo, hi)));
+      }
+    }
   } else {
     return [st, fs];
   }
@@ -2870,7 +2906,7 @@ export function xaSysNameBadP(nm: unknown): unknown {
  * the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
  */
 export function xaSysSt0(nameOp: unknown, env: unknown): unknown {
-  return [null, 0n, null, (stringp(env) ? null : env), null, null, null, null, null, null, nameOp, null, null, null, null, 0n, true, 0n, null, null, null, null];
+  return [null, 0n, null, (stringp(env) ? null : env), null, null, null, null, null, null, nameOp, null, null, null, null, 0n, true, 0n, null, null, null, null, null];
 }
 
 /** Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators. */

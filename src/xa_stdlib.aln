@@ -729,13 +729,13 @@
     (let ((c (char-code-at s i)))
       (if (and (>= c 48) (<= c 57)) (xa-std-f64-scan-digits s (+ i 1) n) i))))
 
-;; Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+;; Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow.
 (def xa-std-f64-exp-val (s i n acc)
   (if (>= i n)
     acc
     (let ((c (char-code-at s i)))
       (if (and (>= c 48) (<= c 57))
-        (xa-std-f64-exp-val s (+ i 1) n (if (> acc 1000000) acc (+ (* acc 10) (- c 48))))
+        (xa-std-f64-exp-val s (+ i 1) n (if (> acc 100000000000000) acc (+ (* acc 10) (- c 48))))
         acc))))
 
 ;; Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent.

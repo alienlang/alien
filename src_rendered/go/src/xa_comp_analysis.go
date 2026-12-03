@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1578 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1581 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -14117,7 +14117,7 @@ func xaTypJoin2(acc any, val any) any {
 	}
 }
 
-// Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `str`, `sym`, `vec`, `pair`, or `0`).
+// Infers the gradual type of a quoted literal datum (`bool`, fixnum `1`, `f64`, `str`, `sym`, `vec`, `pair`, or `0`).
 func xaTypQuoteType(qv any) any {
 	if (qv == nil) {
 		return 0
@@ -14356,83 +14356,102 @@ func xaTypStField(sname any, idx any, stypes any) any {
 	}
 }
 
-// Recognizes `(vec '__struct_<name> ...)` constructor calls and returns `"struct:<name>"` (else `"vec"`).
-func xaTypVecTagType(args any) any {
-	if (pairp(args) && pairp(alHead(args)) && alEqual(alHead(alHead(args)), alSym("quote")) && symbolp(nth(1, alHead(args)))) {
+// Checks whether `(quote __struct_<name>)` names a declared struct matching `hn`'s layout (`vec` vs raw f64/i64),
+// returning `(list st ftypes)` or `nil`.
+func xaTypVecStructSpec(hn any, args any, stypes any) any {
+	if (pairp(args) && pairp(alHead(args)) && symbolp(alHead(alHead(args))) && alEqual(alStr(alHead(alHead(args))), "quote") && pairp(alTail(alHead(args))) && (alTail(alTail(alHead(args))) == nil) && symbolp(nth(1, alHead(args)))) {
 		qs := stringDowncase(alStr(nth(1, alHead(args))))
 		if ((alLen(qs) >= 10) && alEqual(alSub(qs, 0, 9), "__struct_")) {
-			return alCat("struct:", alSub(qs, 9, alLen(qs)))
-		} else {
-			return "vec"
-		}
-	} else {
-		return "vec"
-	}
-}
-
-// Recognizes both struct-tagged and ADT-discriminant-tagged `(vec tag ...)` constructor calls using `stypes`.
-func xaTypVecTagTypeIn(args any, stypes any) any {
-	st := xaTypVecTagType(args)
-	if (!(alEqual(st, "vec"))) {
-		return st
-	} else if (pairp(args) && numberp(alHead(args))) {
-		hit := xaSbGetVal(alCat("datatag:", alStr(alHead(args))), stypes)
-		if (hit == nil) {
-			return "vec"
-		} else {
-			return hit
-		}
-	} else {
-		return "vec"
-	}
-}
-
-// Sound constructor recognizer verifying arity and boxed-vs-raw heap subtag match when `sound-p` is non-nil.
-func xaTypVecTagTypeInOp(hn any, args any, stypes any, soundP any) any {
-	if (soundP == nil) {
-		return xaTypVecTagTypeIn(args, stypes)
-	} else {
-		st := xaTypVecTagType(args)
-		if (!(alEqual(st, "vec"))) {
-			rec := xaTypStypesRec(st, stypes)
-			if ((rec == nil) || (alHead(rec) < 0) || (!(alEqual(xaListLen(args), (alHead(rec) + 1))))) {
-				return "vec"
-			} else {
-				nf := alHead(rec)
+			st := alCat("struct:", alSub(qs, 9, alLen(qs)))
+			rec := xaSbGetVal(st, stypes)
+			if ((!(rec == nil)) && (alHead(rec) >= 0) && alEqual(xaListLen(alTail(args)), alHead(rec))) {
 				ftypes := alTail(rec)
 				isgen := xaTypStypesGenericP(st, stypes)
-				israwf64 := alAnd((isgen == nil), func() any { return alAnd((nf >= 1), func() any { return alAnd((nf <= 6), func() any { return xaTypAllF64FieldsP(ftypes) }) }) })
-				israwi64 := func() any { if alTruthy(israwf64) { return nil }; return alAnd((isgen == nil), func() any { return alAnd((nf >= 1), func() any { return alAnd((nf <= 6), func() any { return xaTypAllI64FieldsP(ftypes) }) }) }) }()
-				if alEqual(hn, "__xa_raw_f64_struct") {
-					if alTruthy(israwf64) {
-						return st
-					} else {
-						return "vec"
-					}
-				} else if alEqual(hn, "__xa_raw_i64_struct") {
-					if alTruthy(israwi64) {
-						return st
-					} else {
-						return "vec"
-					}
+				israwf64 := alAnd((isgen == nil), func() any { return xaTypAllF64FieldsP(ftypes) })
+				israwi64 := alAnd((israwf64 == nil), func() any { return alAnd((isgen == nil), func() any { return xaTypAllI64FieldsP(ftypes) }) })
+				repok := func() any {
+	if alEqual(hn, "vec") {
+		return ((israwf64 == nil) && (israwi64 == nil))
+	} else if alEqual(hn, "__xa_raw_f64_struct") {
+		return israwf64
+	} else {
+		return israwi64
+	}
+}()
+				if alTruthy(repok) {
+					return []any{st, ftypes}
 				} else {
-					if (alTruthy(israwf64) || alTruthy(israwi64)) {
-						return "vec"
-					} else {
-						return st
-					}
+					return nil
 				}
-			}
-		} else if (alEqual(hn, "vec") && pairp(args) && numberp(alHead(args))) {
-			hit := xaSbGetVal(alCat("datatag:", alStr(alHead(args))), stypes)
-			if (hit == nil) {
-				return "vec"
 			} else {
-				return hit
+				return nil
 			}
 		} else {
-			return "vec"
+			return nil
 		}
+	} else {
+		return nil
+	}
+}
+
+// Checks whether `(vec <tagk> ...)` names a declared ADT variant with matching arity, returning `(list dstr ftypes)` or `nil`.
+func xaTypVecAdtSpec(hn any, args any, stypes any) any {
+	if (alEqual(hn, "vec") && pairp(args) && numberp(alHead(args))) {
+		tagk := alHead(args)
+		dstr := xaSbGetVal(alCat("datatag:", alStr(tagk)), stypes)
+		if (dstr == nil) {
+			return nil
+		} else {
+			tname := alSub(dstr, 7, alLen(dstr))
+			dhit := xaSbGetVal(alCat("data:", tname), stypes)
+			if (dhit == nil) {
+				return nil
+			} else {
+				base := alHead(dhit)
+				vmeta := nth(1, dhit)
+				idx := (tagk - base)
+				if ((idx >= 0) && (idx < xaListLen(vmeta))) {
+					ftypes := nth(3, nth(idx, vmeta))
+					if alEqual(xaListLen(alTail(args)), xaListLen(ftypes)) {
+						return []any{dstr, ftypes}
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Advances explicit-stack field-type validation for a candidate struct/ADT `(vec tag ...)` constructor call.
+func xaTypVecChkStep(st any, fb any, es any, fts any, env any, kstk any, state any) any {
+	if (es == nil) {
+		return xaTypCont(st, kstk, state)
+	} else {
+		ft := alHead(fts)
+		if ((ft == nil) || alEqual(ft, 0) || alEqual(ft, "bool")) {
+			return xaTypVecChkStep(st, fb, alTail(es), alTail(fts), env, kstk, state)
+		} else {
+			return xaTypEval(alHead(es), env, alCons([]any{12, st, fb, alTail(es), alTail(fts), env, ft}, kstk), state)
+		}
+	}
+}
+
+// Types `(vec tag ...)` and raw struct constructors as `"struct:<name>"` only when arity, layout, and every
+// element statically fit the declared fields; otherwise falls back to `"vec"` (or `0` for raw ops).
+func xaTypEvalVec(hn any, args any, env any, kstk any, state any) any {
+	stypes := nth(2, state)
+	fb := func() any { if alEqual(hn, "vec") { return "vec" }; return 0 }()
+	sp0 := xaTypVecStructSpec(hn, args, stypes)
+	sp := func() any { if (!(sp0 == nil)) { return sp0 }; return xaTypVecAdtSpec(hn, args, stypes) }()
+	if (sp == nil) {
+		return xaTypCont(fb, kstk, state)
+	} else {
+		return xaTypVecChkStep(nth(0, sp), fb, alTail(args), nth(1, sp), env, kstk, state)
 	}
 }
 
@@ -14483,7 +14502,7 @@ func xaTypVecsetStruct(val any, args any, env any, rem any, state any) any {
 			if ((exp == nil) || alEqual(exp, 0)) {
 				return xaTypCont(val, rem, state)
 			} else {
-				return xaTypEval(nth(2, args), env, alCons([]any{11, val, exp}, rem), state)
+				return xaTypEval(nth(2, args), env, alCons([]any{13, val, exp}, rem), state)
 			}
 		} else {
 			return xaTypCont("vec", rem, state)
@@ -14569,7 +14588,7 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 		} else if alEqual(hn, "list") {
 			return xaTypCont(func() any { if (argc > 0) { return "list" }; return 0 }(), kstk, state)
 		} else if (alEqual(hn, "vec") || alEqual(hn, "__xa_raw_f64_struct") || alEqual(hn, "__xa_raw_i64_struct")) {
-			return xaTypCont(xaTypVecTagTypeInOp(hn, args, nth(2, state), nth(4, state)), kstk, state)
+			return xaTypEvalVec(hn, args, env, kstk, state)
 		} else if alEqual(hn, "__xa_raw_f64_ref") {
 			return xaTypCont("f64", kstk, state)
 		} else if alEqual(hn, "__xa_raw_i64_ref") {
@@ -14628,10 +14647,10 @@ func xaTypEvalLet(isstar any, args any, env any, kstk any, state any) any {
 func xaTypEval(expr any, env any, kstk any, state any) any {
 	if (expr == nil) {
 		return xaTypCont(0, kstk, state)
-	} else if numberp(expr) {
-		return xaTypCont(func() any { if alTruthy(xaFixnumFits(expr)) { return 1 }; return 0 }(), kstk, state)
 	} else if f64p(expr) {
 		return xaTypCont("f64", kstk, state)
+	} else if numberp(expr) {
+		return xaTypCont(func() any { if alTruthy(xaFixnumFits(expr)) { return 1 }; return 0 }(), kstk, state)
 	} else if stringp(expr) {
 		return xaTypCont("str", kstk, state)
 	} else if symbolp(expr) {
@@ -14846,10 +14865,20 @@ func xaTypCont(val any, kstk any, state any) any {
 			}
 		} else if alEqual(kind, 10) {
 			return xaTypCont(func() any { if alEqual(val, "f64") { return "f64" }; return 0 }(), rem, state)
-		} else if alEqual(val, "__err__") {
-			return xaTypCont("__err__", rem, state)
+		} else if alEqual(kind, 12) {
+			if alEqual(val, nth(6, fr)) {
+				return xaTypVecChkStep(nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), rem, state)
+			} else {
+				return xaTypCont(nth(2, fr), rem, state)
+			}
+		} else if alEqual(kind, 13) {
+			if alEqual(val, "__err__") {
+				return xaTypCont("__err__", rem, state)
+			} else {
+				return xaTypCont(func() any { if alEqual(val, nth(2, fr)) { return nth(1, fr) }; return "vec" }(), rem, state)
+			}
 		} else {
-			return xaTypCont(func() any { if alEqual(val, nth(2, fr)) { return nth(1, fr) }; return "vec" }(), rem, state)
+			return xaTypCont(0, rem, state)
 		}
 	}
 }
@@ -15923,21 +15952,90 @@ func xaGtypChkBiArgs(hn any, argc any, args any, idx any, state any, dyn any) an
 	}
 }
 
-// Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
-// variables and unifying fields.
+// Checks element-wise whether a candidate `(vec tag ...)` argument type list statically satisfies expected
+// field types without throwing on mismatch; returns `(ok . updated-dyn)`.
+func xaGtypVecFieldsFitLoop(vals any, exps any, dyn any) any {
+	if (vals == nil) {
+		return alCons(true, dyn)
+	} else {
+		subst := alHead(dyn)
+		da := xaGtypDeref(alHead(vals), subst)
+		dk := xaGtypDeref(alHead(exps), subst)
+		if ((dk == nil) || alEqual(dk, "bool")) {
+			return xaGtypVecFieldsFitLoop(alTail(vals), alTail(exps), dyn)
+		} else if (pairp(dk) && alEqual(alHead(dk), "uv")) {
+			if (da == nil) {
+				return xaGtypVecFieldsFitLoop(alTail(vals), alTail(exps), dyn)
+			} else {
+				ur := xaGtypUnifyOne(da, dk, dyn)
+				if alTruthy(alHead(ur)) {
+					return xaGtypVecFieldsFitLoop(alTail(vals), alTail(exps), alTail(ur))
+				} else {
+					return alCons(nil, dyn)
+				}
+			}
+		} else if ((da == nil) || alEqual(da, "__err__")) {
+			return alCons(nil, dyn)
+		} else if (stringp(dk) && stringp(da) && (!(alEqual(dk, da)))) {
+			return alCons(nil, dyn)
+		} else {
+			ur := xaGtypUnifyOne(da, dk, dyn)
+			if alTruthy(alHead(ur)) {
+				return xaGtypVecFieldsFitLoop(alTail(vals), alTail(exps), alTail(ur))
+			} else {
+				return alCons(nil, dyn)
+			}
+		}
+	}
+}
+
+// Verifies length parity and element-wise static type fit for a candidate struct/ADT `(vec ...)` call.
+func xaGtypVecFieldsFitP(vals any, exps any, dyn any) any {
+	if (!(alEqual(xaListLen(vals), xaListLen(exps)))) {
+		return alCons(nil, dyn)
+	} else {
+		return xaGtypVecFieldsFitLoop(vals, exps, dyn)
+	}
+}
+
+// Infers struct/ADT types for `(vec tag ...)` and raw struct constructors only when arity, layout, and every
+// element statically fit declared field types; otherwise falls back to `"vec"` (or `nil` for raw ops).
 func xaGtypEvalVec(hn any, args_orig any, arg_vals any, state any, dyn any) any {
 	st0 := nth(3, state)
-	if (pairp(args_orig) && pairp(alHead(args_orig)) && alEqual(alHead(alHead(args_orig)), alSym("quote")) && symbolp(nth(1, alHead(args_orig)))) {
+	fb := func() any { if alEqual(hn, "vec") { return "vec" }; return nil }()
+	if (pairp(args_orig) && pairp(alHead(args_orig)) && symbolp(alHead(alHead(args_orig))) && alEqual(alStr(alHead(alHead(args_orig))), "quote") && pairp(alTail(alHead(args_orig))) && (alTail(alTail(alHead(args_orig))) == nil) && symbolp(nth(1, alHead(args_orig)))) {
 		qs := stringDowncase(alStr(nth(1, alHead(args_orig))))
 		if ((alLen(qs) >= 10) && alEqual(alSub(qs, 0, 9), "__struct_")) {
 			sname := alSub(qs, 9, alLen(qs))
+			st := alCat("struct:", sname)
+			rec := xaSbGetVal(st, st0)
 			tm := xaSbGetVal(alCat(" ?typmeta:", sname), st0)
-			if (tm == nil) {
-				return alCons(alCat("struct:", sname), dyn)
+			if ((rec == nil) || (alHead(rec) < 0) || (tm == nil)) {
+				return alCons(fb, dyn)
 			} else {
 				nt := nth(0, tm)
-				if (nt <= 0) {
-					return alCons(alCat("struct:", sname), dyn)
+				isgen := (nt > 0)
+				israwf64 := alAnd((isgen == nil), func() any { return xaTypAllF64FieldsP(alTail(rec)) })
+				israwi64 := alAnd((israwf64 == nil), func() any { return alAnd((isgen == nil), func() any { return xaTypAllI64FieldsP(alTail(rec)) }) })
+				repok := func() any {
+	if alEqual(hn, "vec") {
+		return ((israwf64 == nil) && (israwi64 == nil))
+	} else if alEqual(hn, "__xa_raw_f64_struct") {
+		return israwf64
+	} else {
+		return israwi64
+	}
+}()
+				if (repok == nil) {
+					return alCons(fb, dyn)
+				} else if (isgen == nil) {
+					exps := xaGtypNormList(alTail(rec), nil)
+					fit := xaGtypVecFieldsFitP(alTail(arg_vals), exps, dyn)
+					if alTruthy(alHead(fit)) {
+						return alCons(st, alTail(fit))
+					} else {
+						return alCons(fb, dyn)
+					}
 				} else {
 					tps := nth(1, tm)
 					fr := xaGtypFreshFromList(tps, nil, alTail(dyn))
@@ -15945,50 +16043,69 @@ func xaGtypEvalVec(hn any, args_orig any, arg_vals any, state any, dyn any) any 
 					dyn1 := alCons(alHead(dyn), alTail(fr))
 					uvs := xaGtypUvsFromTmap(tps, tmap1, nil)
 					exps := xaGtypRawList(nth(2, tm), tmap1, st0, nil)
-					dyn2 := xaGtypChkArgPairs(hn, alTail(arg_vals), exps, state, dyn1)
-					return alCons(xaGtypResolveEval([]any{"g", sname, uvs}, alHead(dyn2), nil), dyn2)
+					fit := xaGtypVecFieldsFitP(alTail(arg_vals), exps, dyn1)
+					if alTruthy(alHead(fit)) {
+						return alCons(xaGtypResolveEval([]any{"g", sname, uvs}, alHead(alTail(fit)), nil), alTail(fit))
+					} else {
+						return alCons(fb, dyn)
+					}
 				}
 			}
 		} else {
-			return alCons("vec", dyn)
+			return alCons(fb, dyn)
 		}
-	} else if (pairp(args_orig) && numberp(alHead(args_orig))) {
+	} else if (alEqual(hn, "vec") && pairp(args_orig) && numberp(alHead(args_orig))) {
 		tagk := alHead(args_orig)
 		dstr := xaSbGetVal(alCat("datatag:", alStr(tagk)), st0)
 		if (dstr == nil) {
 			return alCons("vec", dyn)
 		} else {
 			tname := alSub(dstr, 7, alLen(dstr))
+			dhit := xaSbGetVal(alCat("data:", tname), st0)
 			tm := xaSbGetVal(alCat(" ?typmeta:", tname), st0)
-			if (tm == nil) {
-				return alCons(dstr, dyn)
+			if ((dhit == nil) || (tm == nil)) {
+				return alCons("vec", dyn)
 			} else {
-				nt := nth(0, tm)
-				if (nt <= 0) {
-					return alCons(dstr, dyn)
+				base := alHead(dhit)
+				vmeta := nth(1, dhit)
+				idx := (tagk - base)
+				if ((idx < 0) || (idx >= xaListLen(vmeta))) {
+					return alCons("vec", dyn)
 				} else {
-					dhit := xaSbGetVal(alCat("data:", tname), st0)
-					base := alHead(dhit)
-					idx := (tagk - base)
-					rawvars := nth(2, tm)
-					if ((idx >= 0) && (idx < xaListLen(rawvars))) {
-						tps := nth(1, tm)
-						fr := xaGtypFreshFromList(tps, nil, alTail(dyn))
-						tmap1 := alHead(fr)
-						dyn1 := alCons(alHead(dyn), alTail(fr))
-						fields := alTail(nth(idx, rawvars))
-						uvs := xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, fields, tmap1), nil)
-						exps := xaGtypRawList(fields, tmap1, st0, nil)
-						dyn2 := xaGtypChkArgPairs(hn, alTail(arg_vals), exps, state, dyn1)
-						return alCons(xaGtypResolveEval([]any{"g", tname, uvs}, alHead(dyn2), nil), dyn2)
+					nt := nth(0, tm)
+					if (nt <= 0) {
+						exps := xaGtypNormList(nth(3, nth(idx, vmeta)), nil)
+						fit := xaGtypVecFieldsFitP(alTail(arg_vals), exps, dyn)
+						if alTruthy(alHead(fit)) {
+							return alCons(dstr, alTail(fit))
+						} else {
+							return alCons("vec", dyn)
+						}
 					} else {
-						return alCons(dstr, dyn)
+						rawvars := nth(2, tm)
+						if (idx < xaListLen(rawvars)) {
+							tps := nth(1, tm)
+							fr := xaGtypFreshFromList(tps, nil, alTail(dyn))
+							tmap1 := alHead(fr)
+							dyn1 := alCons(alHead(dyn), alTail(fr))
+							fields := alTail(nth(idx, rawvars))
+							uvs := xaGtypUvsFromTmap(tps, xaGtypVariantTmap(tps, fields, tmap1), nil)
+							exps := xaGtypRawList(fields, tmap1, st0, nil)
+							fit := xaGtypVecFieldsFitP(alTail(arg_vals), exps, dyn1)
+							if alTruthy(alHead(fit)) {
+								return alCons(xaGtypResolveEval([]any{"g", tname, uvs}, alHead(alTail(fit)), nil), alTail(fit))
+							} else {
+								return alCons("vec", dyn)
+							}
+						} else {
+							return alCons("vec", dyn)
+						}
 					}
 				}
 			}
 		}
 	} else {
-		return alCons("vec", dyn)
+		return alCons(fb, dyn)
 	}
 }
 
@@ -16344,10 +16461,10 @@ func xaGtypShortCircuitItems(args any, truth any, env any, state any, subst any,
 func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 	if (expr == nil) {
 		return xaGtypCont(nil, env, kstk, state, dyn)
-	} else if numberp(expr) {
-		return xaGtypCont(func() any { if alTruthy(xaFixnumFits(expr)) { return "i64" }; return nil }(), env, kstk, state, dyn)
 	} else if f64p(expr) {
 		return xaGtypCont("f64", env, kstk, state, dyn)
+	} else if numberp(expr) {
+		return xaGtypCont(func() any { if alTruthy(xaFixnumFits(expr)) { return "i64" }; return nil }(), env, kstk, state, dyn)
 	} else if stringp(expr) {
 		return xaGtypCont("str", env, kstk, state, dyn)
 	} else if symbolp(expr) {
@@ -22068,6 +22185,8 @@ func xaO2CtorLocalImmutSymP(a any, tenv any, mset any) any {
 func xaO2CtorRetOkP(hn any, bh any, b0 any, params any, ptypes any, rtype any, ftypes any, stypes any, funs any) any {
 	if ((rtype == nil) || alEqual(rtype, 0) || alEqual(rtype, "bool")) {
 		return true
+	} else if alEqual(bh, "vec-ref") {
+		return nil
 	} else if (alEqual(bh, "__xa_raw_i64_ref") && alEqual(rtype, 1)) {
 		return true
 	} else {
