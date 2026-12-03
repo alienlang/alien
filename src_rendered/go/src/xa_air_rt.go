@@ -2377,9 +2377,9 @@ func xaAirRtSGuarded(specs any, st any) any {
 	chk := func() any { if (specs == nil) { return func() any { panic("xa-air-rt: checked access without guards") }() }; return true }()
 	err := xaAirRtFreshBlk("soob_", st)
 	r := xaAirRtSGuardsLoop(specs, nil, []any{alSym("blk-ref"), alHead(err), nil}, nil, alTail(err))
-	st1 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, alTail(r))
-	st2 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), st1)
-	return xaAirRtOpenBlk(alHead(r), nil, nil, st2)
+	__th_1 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, alTail(r))
+	__th_2 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), __th_1)
+	return xaAirRtOpenBlk(alHead(r), nil, nil, __th_2)
 }
 
 // Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),

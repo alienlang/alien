@@ -2678,10 +2678,11 @@
 (def xa-air-ra-w-insts (minsts i n bw wm)
   (if (fx>= i n)
     wm
-    (let* ((mi (vec-ref minsts i))
-           (wm1 (xa-air-ra-w-opnds (xa-air-ra-minst-uses mi) bw wm))
-           (wm2 (xa-air-ra-w-opnds (xa-air-ra-minst-defs mi) bw wm1)))
-      (xa-air-ra-w-insts minsts (fx+ i 1) n bw wm2))))
+    (let ((mi (vec-ref minsts i)))
+      (->> wm
+        (xa-air-ra-w-opnds (xa-air-ra-minst-uses mi) bw)
+        (xa-air-ra-w-opnds (xa-air-ra-minst-defs mi) bw)
+        (xa-air-ra-w-insts minsts (fx+ i 1) n bw)))))
 
 ;; Accumulates loop-depth-weighted spill costs for all vregs across `order`.
 (def xa-air-ra-w-blks (ord blks ord-pos backedges hdr-m wm)
@@ -2700,10 +2701,11 @@
            (wm0 (if (and (pairp params) (xa-sb-has-p bid hdr-m))
                   (xa-air-ra-w-vids params (fx* 2 bw) wm)
                   (xa-air-ra-w-vids params bw wm)))
-           (minsts (xa-air-ra-mblk-minsts blk))
-           (wm1 (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw wm0))
-           (wm2 (xa-air-ra-w-ecs (xa-air-ra-mblk-edge-copies blk) bw wm1)))
-      (xa-air-ra-w-blks (cdr ord) blks ord-pos backedges hdr-m wm2))))
+           (minsts (xa-air-ra-mblk-minsts blk)))
+      (->> wm0
+        (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw)
+        (xa-air-ra-w-ecs (xa-air-ra-mblk-edge-copies blk) bw)
+        (xa-air-ra-w-blks (cdr ord) blks ord-pos backedges hdr-m)))))
 
 ;; Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
 (def xa-air-ra-compute-weights (order blks)

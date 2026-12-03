@@ -8907,11 +8907,10 @@ xa_air_v_check_untagged_store(Opstr, Args, St, Valtbl, DataMap, PrivP, FnName, B
     end,
     Tb = case (not (Mty =:= nil orelse Mty =:= [])) of
         true -> xa_air_type_bytes(Mty);
-        false ->
-            case (not (Vty =:= nil orelse Vty =:= [])) of
-                true -> xa_air_type_bytes(Vty);
-                false -> 8
-            end
+        false -> case (not (Vty =:= nil orelse Vty =:= [])) of
+            true -> xa_air_type_bytes(Vty);
+            false -> 8
+        end
     end,
     Sw = case (Tb > 0) of
         true -> Tb;

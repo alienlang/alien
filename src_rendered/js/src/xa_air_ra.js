@@ -3406,9 +3406,10 @@ function xaAirRaWInsts(minsts, i, n, bw, wm) {
     return wm;
   } else {
     const mi = al_vec_ref(minsts, i);
-    const wm1 = xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, wm);
-    const wm2 = xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, wm1);
-    return xaAirRaWInsts(minsts, al_wrap((i + 1n)), n, bw, wm2);
+    const __th_1 = wm;
+    const __th_2 = xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, __th_1);
+    const __th_3 = xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, __th_2);
+    return xaAirRaWInsts(minsts, al_wrap((i + 1n)), n, bw, __th_3);
   }
 }
 
@@ -3433,9 +3434,10 @@ function xaAirRaWBlks(ord, blks, ordPos, backedges, hdrM, wm) {
     const params = xaAirRaMblkParams(blk);
     const wm0 = ((pairp(params) && al_truthy(xaSbHasP(bid, hdrM))) ? xaAirRaWVids(params, al_wrap((2n * bw)), wm) : xaAirRaWVids(params, bw, wm));
     const minsts = xaAirRaMblkMinsts(blk);
-    const wm1 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, wm0);
-    const wm2 = xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, wm1);
-    return xaAirRaWBlks(tail(ord), blks, ordPos, backedges, hdrM, wm2);
+    const __th_1 = wm0;
+    const __th_2 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, __th_1);
+    const __th_3 = xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, __th_2);
+    return xaAirRaWBlks(tail(ord), blks, ordPos, backedges, hdrM, __th_3);
   }
 }
 
