@@ -1,8 +1,12 @@
 ;;; examples/multicore_actors.aln -- Erlang-style multicore actors + selective recv-match + 1 MiB zero-copy + SIMD vecs
 ;;; Run: build/alien --file examples/multicore_actors.aln --run demo
 
+(type WorkerId i64)
+(type WorkerPids (list pid))
+(type EchoTuple (list any))
+
 (data ActorMsg
-  (WorkResult (id i64) (val i64))
+  (WorkResult (id WorkerId) (val i64))
   (BinBatch (buf str) (f32s f32-vec) (u8s u8-vec))
   (EchoReply (nbytes i64) (b0 i64) (buf str) (f32s f32-vec) (u8s u8-vec)))
 
@@ -17,8 +21,14 @@
 
 ;; Actor shell functions (!actors)
 ;; Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
-(def- worker ((parent pid) (id i64) (n i64)) !actors
+(def- worker ((parent pid) (id WorkerId) (n i64)) !actors
   (send parent (WorkResult id (fib n 0 1))))
+
+;; Spawns one Fibonacci worker actor per worker id and returns their collected pids.
+(def- spawn-fib-workers ((parent pid) (ids (list WorkerId)) (n i64) (acc WorkerPids)) -> WorkerPids !actors
+  (if (null ids)
+    (reverse acc)
+    (spawn-fib-workers parent (cdr ids) n (cons (spawn worker (list parent (car ids) n)) acc))))
 
 ;; Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
 (def- collect-results ((k i64) (acc i64)) -> i64 !actors
@@ -39,7 +49,7 @@
      (error "Timed out waiting for BinBatch"))))
 
 ;; Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
-(def- recv-echo () !actors
+(def- recv-echo () -> EchoTuple !actors
   (recv-match
     ((EchoReply nb b0 buf fv uv) :when (> nb 0)
      (list nb b0 buf fv uv))
@@ -49,10 +59,7 @@
 ;; Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check.
 (def demo () !actors
   (let* ((me (self))
-         (_p1 (spawn worker (list me 1 30)))
-         (_p2 (spawn worker (list me 2 30)))
-         (_p3 (spawn worker (list me 3 30)))
-         (_p4 (spawn worker (list me 4 30)))
+         (_workers (spawn-fib-workers me (list 1 2 3 4) 30 nil))
          (total (collect-results 4 0))
          ;; Promote 1 MiB binary once to off-heap atomic ref-counted SHARED_BIN,
          ;; then fan out with packed f32-vec/u8-vec to 2 OS-thread actors (zero copies!).

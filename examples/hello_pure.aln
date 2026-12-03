@@ -1,7 +1,9 @@
 ;;; examples/hello_pure.aln -- Pure-by-default Alien v2 showcase
-;;; Showcases: (module)/(import :as), generic (data)/(struct), inline refinements,
-;;; explicit !unique (!vec/!map/!i32-vec) with put/at, scoped (with-arena ...),
-;;; deep match with :when, 8/32-wide packed vecs, persistent HAMT, and bytes-*.
+;;; Showcases: (module)/(import :as), generic (data)/(struct), (type ...) aliases,
+;;; parameterized containers ((vec T), (list T), (map K V), (!map K V), (!vec T)),
+;;; explicit function type params, checked (fn ...) types, inline refinements,
+;;; safe map-get-or/vec-get-or lookups, scoped (with-arena ...), deep match with :when,
+;;; 8/32-wide packed vecs, persistent HAMT, and bytes-*.
 ;;; Run: build/alien --file examples/hello_pure.aln --run demo
 
 (module adt.core
@@ -31,18 +33,30 @@
 
 (import adt.core :as adt)
 
+(type EntryVec (vec i64))
+(type ScoreMap (map str i64))
+(type EntryIndex (map str EntryVec))
+
+;; Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+(def (swap a b) ((p (pair a b))) -> (pair b a)
+  (cons (cdr p) (car p)))
+
+;; Applies a statically checked unary endomorphism twice to a polymorphic value.
+(def (apply-twice a) ((f (fn (a) a)) (x a)) -> a
+  (f (f x)))
+
 ;; Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 (def- clamp-pos ((x i64 (> x 0))) -> (i64 (>= result 0))
   (if (> x 100) 100 x))
 
-;; Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates.
-(def- build-unique-index ((i i64) (n i64) (m !map)) -> !map
+;; Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
+(def- build-unique-index ((i i64) (n i64) (m (!map str EntryVec))) -> (!map str EntryVec)
   (if (>= i n)
     m
     (let* ((k (cat "agent-" (str i)))
-           ((v0 !vec) (vec 0 0))
-           ((v1 !vec) (put v0 0 i))
-           ((v2 !vec) (put v1 1 (* i i))))
+           ((v0 (!vec i64)) (vec 0 0))
+           ((v1 (!vec i64)) (put v0 0 i))
+           ((v2 (!vec i64)) (put v1 1 (* i i))))
       (build-unique-index (+ i 1) n (put m k v2)))))
 
 ;; Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
@@ -52,7 +66,7 @@
     (bump-i32 (put iv i (+ (at iv i) 1)) (+ i 1) n)))
 
 ;; Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
-(def- simd-summary ()
+(def- simd-summary () -> (list i64)
   (let* ((fv (f32-vec-from-list (list (f64 1) (f64 2) (f64 3) (f64 4))))
          (fv2 (f32-vec-scale fv (f64 2)))
          (fdot (f64->int (f32-vec-dot fv fv2)))
@@ -65,23 +79,32 @@
     (list fdot isum uidx usum)))
 
 ;; Returns map length along with the indexed id and square for key as multiple return values.
-(def- stats ((m map) (key str))
-  (let (((v vec) (get m key)))
-    (values (len m) (at v 0) (at v 1))))
+(def- stats ((m EntryIndex) (key str))
+  (let (((v EntryVec) (map-get-or m key (vec 0 0))))
+    (values (len m) (vec-get-or v 0 0) (vec-get-or v 1 0))))
 
-;; End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*.
+;; Looks up a default score from a typed ScoreMap with a non-negative fallback.
+(def- default-score ((m ScoreMap) (key str)) -> i64
+  (map-get-or m key 0))
+
+;; End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
+;; checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
 (def demo ()
-  (let* ((boxed (adt/make-box (clamp-pos 21)))
+  (let* ((seed-pair (swap (cons 0 19)))
+         (seed-val (apply-twice (lambda (n) (+ n 1)) (car seed-pair)))
+         (boxed (adt/make-box (clamp-pos seed-val)))
          (opt-hit (adt/Some (adt/Ok (adt/box-val boxed))))
          (opt-miss (adt/None))
+         ((defaults ScoreMap) (map "fallback" 7))
+         (fallback (default-score defaults "fallback"))
          (arena-res
            (with-arena
-             (let* (((m0 !map) (map))
-                    ((m1 !map) (build-unique-index 0 100 m0))
+             (let* (((m0 (!map str EntryVec)) (map))
+                    ((m1 (!map str EntryVec)) (build-unique-index 0 100 m0))
                     (orig-cnt (len m1))
-                    ((m2 !map) (del m1 "agent-0"))
+                    ((m2 (!map str EntryVec)) (del m1 "agent-0"))
                     (s-score (adt/score-result opt-hit))
-                    (s-none (adt/unwrap-or opt-miss 7)))
+                    (s-none (adt/unwrap-or opt-miss fallback)))
                (bind (cnt id sq) (stats m2 "agent-42")
                  (list orig-cnt cnt id sq s-score s-none)))))
          (hdr (bytes-concat (list "ALIN" (bytes-u32 1) (bytes-u64 42))))

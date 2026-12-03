@@ -10,6 +10,10 @@
           encode-line
           encode-lines)
 
+  (type LineList (list str))
+  (type ValueList (list any))
+  (type ParseResult (pair bool any))
+
   ;; ---------------------------------------------------------------------------
   ;; Internal line and whitespace helpers
   ;; ---------------------------------------------------------------------------
@@ -38,7 +42,7 @@
       (if (fx>= a b) "" (sub s a b))))
 
   ;; Scans string for newline byte delimiters and accumulates line substrings into a list.
-  (def- split-nl-loop ((s str) (pos i64) (n i64) (acc list)) -> list
+  (def- split-nl-loop ((s str) (pos i64) (n i64) (acc LineList)) -> LineList
     (if (fx>= pos n)
       (reverse acc)
       (let ((nl (bytes-find-byte s pos 10)))
@@ -47,14 +51,14 @@
           (split-nl-loop s (fx+ nl 1) n (cons (sub s pos nl) acc))))))
 
   ;; Splits text into raw lines on newline boundaries, returning nil for empty input string.
-  (def- split-lines ((s str)) -> list
+  (def- split-lines ((s str)) -> LineList
     (let ((n (len s)))
       (if (fx= n 0)
         nil
         (split-nl-loop s 0 n nil))))
 
   ;; Checks whether all remaining lines in list consist solely of whitespace characters.
-  (def- all-blank-p ((lines list)) -> bool
+  (def- all-blank-p ((lines LineList)) -> bool
     (if (null lines)
       t
       (let ((trimmed (str-trim (car lines))))
@@ -67,7 +71,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Parses JSONL lines sequentially, tracking 1-based line numbers and failing on syntax error.
-  (def- parse-lines-loop ((lines list) (line-no i64) (acc list))
+  (def- parse-lines-loop ((lines LineList) (line-no i64) (acc ValueList)) -> ParseResult
     (if (null lines)
       (cons t (reverse acc))
       (let ((trimmed (str-trim (car lines))))
@@ -79,11 +83,11 @@
               (parse-lines-loop (cdr lines) (fx+ line-no 1) (cons (cdr pr) acc))))))))
 
   ;; Parses newline-delimited JSON text into list of values, reporting line numbers on error.
-  (def parse-lines ((text str))
+  (def parse-lines ((text str)) -> ParseResult
     (parse-lines-loop (split-lines text) 1 nil))
 
   ;; Leniently recovers valid records when corruption occurs strictly on final non-empty line.
-  (def- parse-recover-loop ((lines list) (line-no i64) (acc list))
+  (def- parse-recover-loop ((lines LineList) (line-no i64) (acc ValueList))
     (if (null lines)
       (values (cons t (reverse acc)) nil)
       (let ((trimmed (str-trim (car lines))))
@@ -109,11 +113,11 @@
     (cat (json/stringify val) "\n"))
 
   ;; Accumulates newline-terminated JSON strings for all values into a single joined string.
-  (def- encode-lines-loop ((vals list) (acc list)) -> str
+  (def- encode-lines-loop ((vals ValueList) (acc LineList)) -> str
     (if (null vals)
       (string-join (reverse acc) "")
       (encode-lines-loop (cdr vals) (cons (encode-line (car vals)) acc))))
 
   ;; Serializes a list of values into a multi-line JSON Lines (JSONL) document string.
-  (def encode-lines ((vals list)) -> str
+  (def encode-lines ((vals ValueList)) -> str
     (encode-lines-loop vals nil)))
