@@ -393,10 +393,11 @@
             (let ((msg (cat "[SKIP] elf_vs_gas cross-check: " (sub text inner-start close))))
               (collect-gas-skips-loop text (fx+ close 1) n (cons msg acc))))))))
 
-  ;; Extract sorted, unique, normalized `[SKIP]` lines from test output, matching tools/xa_run_tests.aln.
+  ;; Extract sorted, unique, normalized `[SKIP]` lines from test output, matching tools/xa_run_tests.aln; raises on a
+  ;; non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".
   (def skip-scan (text) -> StrList
     (if (not (stringp text))
-      nil
+      (error "exp.testkit/skip-scan: text must be a string (pass the captured output, not the result vector)")
       (let* ((lines (split-lines-loop text 0 (len text) nil))
              (explicit (collect-explicit-skips lines nil)))
         (if (not (null explicit))
@@ -454,9 +455,10 @@
       (vec t label "")
       (vec nil label (cat label ": expected " (format-sexp expected) ", got " (format-sexp actual)))))
 
-  ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic).
+  ;; Assert haystack contains needle as a substring, returning #(t label "") or #(nil label diagnostic); an empty
+  ;; needle fails, since it would match any output (e.g. an unset expected-banner variable).
   (def expect-contains ((label str) haystack needle) -> CheckRes
-    (if (and (stringp haystack) (stringp needle) (fx>= (string-find haystack needle 0) 0))
+    (if (and (stringp haystack) (stringp needle) (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0))
       (vec t label "")
       (vec nil label (cat label ": expected output containing " (format-sexp needle)
                           ", got " (if (stringp haystack) (format-sexp (trunc-str haystack 160)) (format-sexp haystack))))))

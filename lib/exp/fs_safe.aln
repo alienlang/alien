@@ -1,10 +1,21 @@
 ;;; lib/exp/fs_safe.aln — Syscall-backed canonical filesystem confinement helpers
 ;;;
 ;;; Syscall-backed canonical filesystem confinement helpers using:
-;;;   sys-lstat, sys-readlink, sys-getcwd (capability: !fs-ro)
+;;;   sys-lstat, sys-readlink, sys-readdir, sys-getcwd (capability: !fs-ro)
 ;;;
 ;;; Complements pure lexical helpers in `exp.path` with canonical symlink resolution
 ;;; across all intermediate directory components and safe directory traversal.
+;;;
+;;; ADVISORY ONLY: every answer is computed from path strings at one instant. A process that
+;;; can rename or replace components inside the tree concurrently (time-of-check/time-of-use)
+;;; can make a later open of an approved path reach a different object. Use these helpers to
+;;; reject static escapes (symlinks, `..`, unreadable components), never as a sandbox against
+;;; concurrent writers; Alien has no descriptor-relative (openat/O_NOFOLLOW) primitive yet.
+;;;
+;;; Fail-closed rules: a component whose lstat fails is treated as missing only when its parent
+;;; directory can be listed and does not contain it; an unlistable or unsearchable parent, an
+;;; entry that is listed but cannot be stat'ed, and a non-directory used as an intermediate
+;;; component are errors, never "not a symlink".
 
 (module exp.fs_safe
   (import exp.path :as path)
@@ -14,177 +25,333 @@
           walk-files-safe)
 
   (type PathList (list str))
-  (type VisitedMap (map str bool))
+  (type MemoMap (map str any))
   (type PathResult (pair bool str))
   (type WalkResult (pair bool any))
+  (type ResolveVec (vec any))
+  (type WalkState (vec any))
 
-  ;; Tests whether string begins with exact prefix string without copying characters.
-  (def- starts-with ((s str) (prefix str)) -> bool
-    (let ((ns (len s))
-          (np (len prefix)))
-      (if (fx> np ns)
-        nil
-        (equal (sub s 0 np) prefix))))
+  ;; ---------------------------------------------------------------------------
+  ;; Mode-bit and path-string helpers
+  ;; ---------------------------------------------------------------------------
 
-  ;; Queries file metadata via sys-lstat and checks S_IFLNK bitmask to identify symlinks.
+  ;; Extracts the S_IFMT file-type bits (mode & 0170000) from a sys-lstat/sys-stat result list.
+  (def- st-fmt (st) -> i64
+    (fxand (nth 2 st) 61440))
+
+  ;; Tests whether a sys-lstat result describes a real directory (S_IFDIR, not a symlink).
+  (def- st-dir-p (st) -> bool
+    (and (not (null st)) (fx= (st-fmt st) 16384)))
+
+  ;; Tests whether a path string is absolute (starts with '/').
+  (def- abs-path-p ((p str)) -> bool
+    (and (fx> (len p) 0) (fx= (char-code-at p 0) 47)))
+
+  ;; Appends one entry name to a canonical directory path without doubling the root slash.
+  (def- child-path ((dir str) (name str)) -> str
+    (if (equal dir "/")
+      (cat "/" name)
+      (cat dir "/" name)))
+
+  ;; Tests whether canonical path p equals root or lies strictly beneath it (sibling prefixes excluded).
+  (def- within-p ((p str) (root str)) -> bool
+    (cond
+      ((equal p root) t)
+      ((equal root "/") (abs-path-p p))
+      (t (path/starts-with-p p (cat root "/")))))
+
+  ;; Tests whether an entry name is hidden (starts with '.'), so the walk skips it.
+  (def- hidden-name-p ((name str)) -> bool
+    (and (fx> (len name) 0) (fx= (char-code-at name 0) 46)))
+
+  ;; Tests whether some permission class (user/group/other) may search a directory without reading it.
+  (def- search-without-read-p ((mode i64)) -> bool
+    (or (and (not (fx= (fxand mode 64) 0)) (fx= (fxand mode 256) 0))
+        (and (not (fx= (fxand mode 8) 0)) (fx= (fxand mode 32) 0))
+        (and (not (fx= (fxand mode 1) 0)) (fx= (fxand mode 4) 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fail-closed component classification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Explains why a nil sys-readdir of canonical dir cannot be trusted as "empty": an error string, or nil when
+  ;; dir is searchable and no permission class could search it without reading (so nil really means empty).
+  (def- empty-dir-problem ((dir str)) !fs-ro
+    (let ((probe (sys-lstat (child-path dir "."))))
+      (cond
+        ((null probe) (cat "cannot read directory: " dir))
+        ((not (st-dir-p probe)) (cat "not a directory: " dir))
+        ((search-without-read-p (nth 2 probe)) (cat "cannot verify directory is readable: " dir))
+        (t nil))))
+
+  ;; Classifies a failed lstat of entry name under canonical dir: 'missing when dir is listable and lacks the
+  ;; name (ENOENT), otherwise an error string (EACCES, ENAMETOOLONG, unlistable parent, ...).
+  (def- lstat-failure-kind ((dir str) (name str) (full str)) !fs-ro
+    (let ((ents (sys-readdir dir)))
+      (cond
+        ((null ents)
+         (let ((prob (empty-dir-problem dir)))
+           (if (null prob) 'missing prob)))
+        ((member name ents) (cat "cannot stat path component: " full))
+        (t 'missing))))
+
+  ;; Classifies path full (entry seg of canonical dir top) as 'dir, 'file, 'other, 'missing, (link . target),
+  ;; or (err . message); unverifiable components are errors rather than "not a symlink".
+  (def- classify-raw ((full str) (top str) (seg str)) !fs-ro
+    (let ((st (sys-lstat full)))
+      (if (null st)
+        (let ((k (lstat-failure-kind top seg full)))
+          (if (stringp k) (cons 'err k) k))
+        (let ((fmt (st-fmt st)))
+          (cond
+            ((fx= fmt 40960)
+             (let ((tgt (sys-readlink full)))
+               (cond
+                 ((null tgt) (cons 'err (cat "cannot readlink: " full)))
+                 ((or (fx= (len tgt) 0) (path/has-nul-p tgt)) (cons 'err (cat "invalid symlink target: " full)))
+                 (t (cons 'link tgt)))))
+            ((fx= fmt 16384) 'dir)
+            ((fx= fmt 32768) 'file)
+            (t 'other))))))
+
+  ;; Memoized classify-raw over one resolution (a symlink farm re-visits the same prefixes), returning
+  ;; (values classification updated-memo).
+  (def- classify ((full str) (top str) (seg str) (memo MemoMap)) !fs-ro
+    (if (has memo full)
+      (values (get memo full) memo)
+      (let ((c (classify-raw full top seg)))
+        (values c (put memo full c)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical resolution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins the canonical prefix (top of stk) with missing trailing components pend (stored reversed).
+  (def- stk-path ((stk PathList) (pend PathList)) -> str
+    (if (null pend)
+      (car stk)
+      (child-path (car stk) (string-join (reverse pend) "/"))))
+
+  ;; Resolves segs from the canonical prefix stack stk (top = current directory, bottom = "/"), following at
+  ;; most 40 symlinks; pend holds missing trailing components (realpath -m). Linear in components: ".." pops
+  ;; the stack instead of re-splitting. Returns (vec t stk pend kind) with kind of the final component in
+  ;; 'dir/'file/'other/'missing, or (vec nil message where) where `where` is the directory whose contents could
+  ;; not be verified (string), 'loop, or nil for definite errors such as a file used as a directory.
+  (def- resolve-loop ((stk PathList) (pend PathList) (segs PathList) (hops i64) (kind sym) (memo MemoMap)) -> ResolveVec !fs-ro
+    (if (null segs)
+      (vec t stk pend kind)
+      (let ((seg (car segs))
+            (rem (cdr segs)))
+        (cond
+          ((or (equal seg "") (equal seg "."))
+           (resolve-loop stk pend rem hops kind memo))
+          ((equal seg "..")
+           (cond
+             ((not (null pend))
+              (resolve-loop stk (cdr pend) rem hops (if (null (cdr pend)) 'dir 'missing) memo))
+             ((null (cdr stk)) (resolve-loop stk pend rem hops 'dir memo))
+             (t (resolve-loop (cdr stk) pend rem hops 'dir memo))))
+          ((not (null pend))
+           (resolve-loop stk (cons seg pend) rem hops 'missing memo))
+          (t
+           (let* ((top (car stk))
+                  (full (child-path top seg)))
+             (bind (cls memo2) (classify full top seg memo)
+               (cond
+                 ((eq cls 'dir) (resolve-loop (cons full stk) pend rem hops 'dir memo2))
+                 ((eq cls 'missing) (resolve-loop stk (list seg) rem hops 'missing memo2))
+                 ((or (eq cls 'file) (eq cls 'other))
+                  (if (null rem)
+                    (resolve-loop (cons full stk) pend rem hops cls memo2)
+                    (vec nil (cat "not a directory: " full) nil)))
+                 ((and (pairp cls) (eq (car cls) 'link))
+                  (if (fx>= hops 40)
+                    (vec nil (cat "too many levels of symbolic links: " full) 'loop)
+                    (let ((tgt (cdr cls)))
+                      (resolve-loop (if (abs-path-p tgt) (list "/") stk)
+                                    pend
+                                    (append (path/split-segments tgt) rem)
+                                    (fx+ hops 1)
+                                    'dir
+                                    memo2))))
+                 ((pairp cls) (vec nil (cdr cls) top))
+                 (t (vec nil (cat "cannot classify path component: " full) top))))))))))
+
+  ;; Makes p absolute against the kernel cwd, failing closed when getcwd is not an absolute path
+  ;; (an "(unreachable)/..." cwd outside the process root).
+  (def- absolutize ((p str)) -> PathResult !fs-ro
+    (if (abs-path-p p)
+      (cons t p)
+      (let ((cwd (sys-getcwd)))
+        (if (abs-path-p cwd)
+          (cons t (child-path cwd p))
+          (cons nil (cat "current directory is not reachable: " cwd))))))
+
+  ;; Canonicalizes p from "/" and returns the raw resolve-loop vector (input errors as (vec nil msg nil)).
+  (def- canon-vec ((p str)) -> ResolveVec !fs-ro
+    (cond
+      ((fx= (len p) 0) (vec nil "empty path" nil))
+      ((path/has-nul-p p) (vec nil "path contains NUL byte" nil))
+      (t
+       (let ((a (absolutize p)))
+         (if (null (car a))
+           (vec nil (cdr a) nil)
+           (resolve-loop (list "/") nil (path/split-segments (cdr a)) 0 'dir (map)))))))
+
+  ;; Validates inputs, canonicalizes workspace and the candidate path, and checks confinement, returning the
+  ;; candidate's resolve-loop vector or (vec nil message nil) on any failure.
+  (def- confine-vec ((workspace str) (raw-path str)) -> ResolveVec !fs-ro
+    (cond
+      ((fx= (len workspace) 0) (vec nil "workspace path must not be empty" nil))
+      ((path/has-nul-p workspace) (vec nil "workspace path contains NUL byte" nil))
+      ((fx= (len raw-path) 0) (vec nil "path must not be empty" nil))
+      ((path/has-nul-p raw-path) (vec nil "path contains NUL byte" nil))
+      (t
+       (let ((wv (canon-vec workspace)))
+         (if (not (at wv 0))
+           (vec nil (at wv 1) nil)
+           (let* ((cws (stk-path (at wv 1) (at wv 2)))
+                  (candidate (if (abs-path-p raw-path) raw-path (child-path cws raw-path)))
+                  (tv (canon-vec candidate)))
+             (cond
+               ((not (at tv 0)) (vec nil (at tv 1) nil))
+               ((within-p (stk-path (at tv 1) (at tv 2)) cws) tv)
+               (t (vec nil (cat "path escapes workspace: " raw-path) nil)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests for a symlink via sys-lstat S_IFLNK (40960); nil for empty/NUL paths and whenever lstat fails
+  ;; (missing or unsearchable), so use realpath-m/resolve-canonical for fail-closed confinement decisions.
   (def symlink-p ((p str)) -> bool !fs-ro
     (if (or (fx= (len p) 0) (path/has-nul-p p))
       nil
       (let ((st (sys-lstat p)))
         (if (null st)
           nil
-          ;; S_IFLNK is octal 0120000 = 40960 in decimal; mode is (nth 2 st)
-          (let ((mode (nth 2 st)))
-            (fx= (fxand mode 61440) 40960))))))
+          (fx= (st-fmt st) 40960)))))
 
-  ;; Resolves path segments step-by-step through symlinks from root '/', bounded to 40 hops.
-  (def- realpath-loop ((cur str) (segs PathList) (hops i64)) -> PathResult !fs-ro
-    (cond
-      ((fx> hops 40)
-       (cons nil (cat "too many levels of symbolic links: " cur)))
-      ((null segs) (cons t cur))
-      (t
-       (let* ((seg (car segs))
-              (rem (cdr segs)))
-         (cond
-           ((or (equal seg "") (equal seg "."))
-            (realpath-loop cur rem hops))
-           ((equal seg "..")
-            (let ((parent (if (or (equal cur "/") (equal cur ""))
-                            "/"
-                            (let ((cur-segs (path/split-segments cur)))
-                              (if (or (null cur-segs) (null (cdr cur-segs)))
-                                "/"
-                                (cat "/" (string-join (reverse (cdr (reverse cur-segs))) "/")))))))
-              (realpath-loop parent rem hops)))
-           (t
-            (let ((next-p (if (equal cur "/") (cat "/" seg) (cat cur "/" seg))))
-              (if (symlink-p next-p)
-                (let ((target (sys-readlink next-p)))
-                  (cond
-                    ((null target)
-                     (cons nil (cat "cannot readlink: " next-p)))
-                    ((path/has-nul-p target)
-                     (cons nil "symlink target contains NUL byte"))
-                    (t
-                     (let ((is-target-abs (and (fx> (len target) 0) (fx= (char-code-at target 0) 47)))
-                           (target-segs (path/split-segments target)))
-                       (if is-target-abs
-                         (realpath-loop "/" (append target-segs rem) (fx+ hops 1))
-                         (realpath-loop cur (append target-segs rem) (fx+ hops 1)))))))
-                (realpath-loop next-p rem hops)))))))))
-
-  ;; Canonicalizes an absolute or relative path, resolving all intermediate symlinks to root.
+  ;; Canonicalizes a path like `realpath -m` (missing trailing components allowed, <= 40 symlinks), returning
+  ;; (cons t path) or (cons nil err); fails closed on unverifiable components and non-directory intermediates.
+  ;; Advisory: the answer can be stale as soon as it returns if the tree changes concurrently.
   (def realpath-m ((p str)) -> PathResult !fs-ro
-    (cond
-      ((fx= (len p) 0)
-       (cons nil "empty path"))
-      ((path/has-nul-p p)
-       (cons nil "path contains NUL byte"))
-      (t
-       (let* ((abs-p (if (and (fx> (len p) 0) (fx= (char-code-at p 0) 47))
-                       p
-                       (cat (sys-getcwd) "/" p)))
-              (segs (path/split-segments abs-p)))
-         (realpath-loop "/" segs 0)))))
+    (let ((v (canon-vec p)))
+      (if (at v 0)
+        (cons t (stk-path (at v 1) (at v 2)))
+        (cons nil (at v 1)))))
 
-  ;; Validates path confinement against workspace root, resolving symlinks to prevent escapes.
+  ;; Resolves raw-path against workspace with full symlink canonicalization and returns (cons t path) only when
+  ;; it stays inside the canonical workspace, else (cons nil err). ADVISORY (path-based TOCTOU): a concurrent
+  ;; writer can swap a component after the check, so this rejects static escapes but is not an open-time sandbox.
   (def resolve-canonical ((workspace str) (raw-path str)) -> PathResult !fs-ro
+    (let ((v (confine-vec workspace raw-path)))
+      (if (at v 0)
+        (cons t (stk-path (at v 1) (at v 2)))
+        (cons nil (at v 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Confined directory walk
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests whether path p lies strictly beneath the walk root, given rootp = root + "/" (or "/" for root "/").
+  (def- under-root-p ((p str) (rootp str)) -> bool
+    (path/starts-with-p p rootp))
+
+  ;; Tests whether any segment in segs is a hidden name (starts with '.').
+  (def- hidden-seg-p ((segs PathList)) -> bool
     (cond
-      ((fx= (len workspace) 0)
-       (cons nil "workspace path must not be empty"))
-      ((path/has-nul-p workspace)
-       (cons nil "workspace path contains NUL byte"))
-      ((fx= (len raw-path) 0)
-       (cons nil "path must not be empty"))
-      ((path/has-nul-p raw-path)
-       (cons nil "path contains NUL byte"))
-      (t
-       (let ((ws-c (realpath-m workspace)))
-         (if (null (car ws-c))
-           ws-c
-           (let* ((cws (path/strip-trailing-slash (cdr ws-c)))
-                  (candidate
-                    (cond
-                      ((and (fx> (len raw-path) 0) (fx= (char-code-at raw-path 0) 47))
-                       raw-path)
-                      ((equal cws "/") (cat "/" raw-path))
-                      (t (cat cws "/" raw-path))))
-                  (tgt-c (realpath-m candidate)))
-             (if (null (car tgt-c))
-               tgt-c
-               (let* ((ctgt (path/strip-trailing-slash (cdr tgt-c)))
-                      (prefix (if (equal cws "/") "/" (cat cws "/"))))
-                 (if (or (equal ctgt cws) (starts-with ctgt prefix))
-                   (cons t ctgt)
-                   (cons nil (cat "path escapes workspace: " raw-path)))))))))))
+      ((null segs) nil)
+      ((hidden-name-p (car segs)) t)
+      (t (hidden-seg-p (cdr segs)))))
 
-  ;; Reads directory entries via sys-readdir and initiates traversal loop over non-hidden entries.
-  (def- walk-dir-loop ((cur-dir str) (workspace str) (acc PathList) (visited VisitedMap)) !fs-ro
-    (let ((c (realpath-m cur-dir)))
-      (if (or (null (car c)) (has visited (cdr c)))
-        (values acc visited)
-        (let* ((canon-dir (cdr c))
-               (nvisited (put visited canon-dir t))
-               (entries (sys-readdir canon-dir)))
-          (if (null entries)
-            (values acc nvisited)
-            (walk-entries-loop entries canon-dir workspace acc nvisited))))))
+  ;; Tests whether canonical path p (beneath the walk root) passes through a hidden entry below the root, so a
+  ;; visible symlink to .env or .git/config never exposes hidden content.
+  (def- hidden-below-root-p ((p str) (rootp str)) -> bool
+    (hidden-seg-p (path/split-segments (sub p (len rootp) (len p)))))
 
-  ;; Iterates directory entry list, recursing into confined subdirectories and accumulating files.
-  (def- walk-entries-loop ((entries PathList) (cur-dir str) (workspace str) (acc PathList) (visited VisitedMap)) !fs-ro
-    (if (null entries)
-      (values acc visited)
-      (let* ((ent (car entries))
-             (full (if (equal cur-dir "/") (cat "/" ent) (cat cur-dir "/" ent))))
-        (cond
-          ((or (equal ent ".") (equal ent ".."))
-           (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
-          ((symlink-p full)
-           ;; Verify symlink target stays strictly within workspace
-           (let ((res (resolve-canonical workspace full)))
-             (if (null (car res))
-               (walk-entries-loop (cdr entries) cur-dir workspace acc visited)
-               (let* ((canon-tgt (cdr res))
-                      (st (sys-stat canon-tgt)))
-                 (cond
-                   ((null st)
-                    ;; Dangling symlink: ignore
-                    (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
-                   ((not (null (nth 3 st)))
-                    ;; Directory symlink inside workspace: recurse with loop detection
-                    (bind (sub-acc sub-visited) (walk-dir-loop canon-tgt workspace acc visited)
-                      (walk-entries-loop (cdr entries) cur-dir workspace sub-acc sub-visited)))
-                   ((fx= (fxand (nth 2 st) 61440) 32768)
-                    ;; Regular file symlink inside workspace (S_IFREG)
-                    (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited))
-                   (t
-                    ;; Non-regular file (FIFO, socket, device node): skip
-                    (walk-entries-loop (cdr entries) cur-dir workspace acc visited)))))))
-          (t
-           (let ((st (sys-stat full)))
-             (cond
-               ((null st)
-                ;; Non-existent entry: ignore
-                (walk-entries-loop (cdr entries) cur-dir workspace acc visited))
-               ((not (null (nth 3 st)))
-                ;; Directory: recurse with loop detection
-                (bind (sub-acc sub-visited) (walk-dir-loop full workspace acc visited)
-                  (walk-entries-loop (cdr entries) cur-dir workspace sub-acc sub-visited)))
-               ((fx= (fxand (nth 2 st) 61440) 32768)
-                ;; Regular file (S_IFREG)
-                (walk-entries-loop (cdr entries) cur-dir workspace (cons full acc) visited))
-               (t
-                ;; Non-regular file (FIFO, socket, device node): skip
-                (walk-entries-loop (cdr entries) cur-dir workspace acc visited)))))))))
+  ;; Re-verifies after listing that dir is still a real (non-symlink) directory inside the walk root and that it is
+  ;; searchable (a readable but unsearchable directory fails closed even when it only holds hidden entries),
+  ;; returning an error message or nil (narrows, but cannot close, a concurrent component swap; see the header).
+  (def- dir-recheck ((dir str) (root str) (rootp str)) !fs-ro
+    (cond
+      ((not (or (equal dir root) (under-root-p dir rootp))) (cat "walk left its root: " dir))
+      ((not (st-dir-p (sys-lstat dir))) (cat "directory changed during walk: " dir))
+      ((null (sys-lstat (child-path dir "."))) (cat "cannot search directory: " dir))
+      (t nil)))
 
-  ;; Traverses directory hierarchy collecting regular files while ignoring escaping symlinks.
+  ;; Lists canonical dir (stk = its canonical prefix stack) and walks its non-hidden entries, returning
+  ;; (vec err acc); an unreadable directory is an error, never a silently empty one.
+  (def- walk-dir ((dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState !fs-ro
+    (let ((ents (sys-readdir dir)))
+      (if (null ents)
+        (vec (empty-dir-problem dir) acc)
+        (let ((chk (dir-recheck dir root rootp)))
+          (if (null chk)
+            (walk-entries ents dir stk root rootp acc)
+            (vec chk acc))))))
+
+  ;; Handles one symlink entry: resolves it from its canonical parent and reports it (by link path) only when it
+  ;; names a regular file inside the walk root whose path below the root has no hidden segment. Directory links are
+  ;; not followed: an in-root target is reached once through its real path (so no visited set is needed), an
+  ;; escaping one is ignored. Loops, dangling, hidden-target and escaping links are skipped; a target that cannot
+  ;; be verified inside the root fails the walk.
+  (def- walk-symlink ((full str) (rest PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState !fs-ro
+    (let ((tgt (sys-readlink full)))
+      (if (or (null tgt) (fx= (len tgt) 0) (path/has-nul-p tgt))
+        (vec (cat "cannot readlink: " full) acc)
+        (let ((r (resolve-loop (if (abs-path-p tgt) (list "/") stk) nil (path/split-segments tgt) 1 'dir (map))))
+          (cond
+            ((at r 0)
+             (let ((ct (stk-path (at r 1) (at r 2))))
+               (if (and (eq (at r 3) 'file) (under-root-p ct rootp) (not (hidden-below-root-p ct rootp)))
+                 (walk-entries rest dir stk root rootp (cons full acc))
+                 (walk-entries rest dir stk root rootp acc))))
+            ((and (stringp (at r 2)) (or (equal (at r 2) root) (under-root-p (at r 2) rootp)))
+             (vec (at r 1) acc))
+            (t (walk-entries rest dir stk root rootp acc)))))))
+
+  ;; Iterates the entries of canonical dir: regular files are collected, real subdirectories walked by
+  ;; concatenating the verified parent (linear in the tree, no per-directory re-canonicalization), hidden names,
+  ;; FIFOs, sockets and devices skipped; an entry that is still listed but cannot be stat'ed fails the walk.
+  (def- walk-entries ((ents PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState !fs-ro
+    (if (null ents)
+      (vec nil acc)
+      (let ((e (car ents))
+            (rest (cdr ents)))
+        (if (hidden-name-p e)
+          (walk-entries rest dir stk root rootp acc)
+          (let* ((full (child-path dir e))
+                 (st (sys-lstat full)))
+            (if (null st)
+              (if (member e (sys-readdir dir))
+                (vec (cat "cannot stat directory entry: " full) acc)
+                (walk-entries rest dir stk root rootp acc))
+              (let ((fmt (st-fmt st)))
+                (cond
+                  ((fx= fmt 32768) (walk-entries rest dir stk root rootp (cons full acc)))
+                  ((fx= fmt 16384)
+                   (let ((r (walk-dir full (cons full stk) root rootp acc)))
+                     (if (null (at r 0))
+                       (walk-entries rest dir stk root rootp (at r 1))
+                       r)))
+                  ((fx= fmt 40960) (walk-symlink full rest dir stk root rootp acc))
+                  (t (walk-entries rest dir stk root rootp acc))))))))))
+
+  ;; Collects regular files under dir (resolved against workspace) without ever leaving dir: hidden entries,
+  ;; escaping/dangling/looping symlinks, symlinks to hidden files and directory symlinks are skipped (in-root
+  ;; targets are walked through their real path), other in-root file symlinks are reported by link path, unreadable
+  ;; or unsearchable directories fail with (cons nil err); returns (cons t paths) in discovery order. Advisory (TOCTOU): a concurrent writer can still
+  ;; swap components mid-walk, so treat the result as a hint, not a sandbox.
   (def walk-files-safe ((dir str) (workspace str)) -> WalkResult !fs-ro
-    (let ((canon-dir (resolve-canonical workspace dir))
-          (canon-ws (realpath-m workspace)))
+    (let ((v (confine-vec workspace dir)))
       (cond
-        ((null (car canon-dir)) canon-dir)
-        ((null (car canon-ws)) canon-ws)
+        ((not (at v 0)) (cons nil (at v 1)))
+        ((not (eq (at v 3) 'dir)) (cons nil (cat "not a directory: " dir)))
         (t
-         (bind (files visited) (walk-dir-loop (cdr canon-dir) (cdr canon-ws) nil (map))
-           (cons t files)))))))
+         (let* ((stk (at v 1))
+                (root (car stk))
+                (r (walk-dir root stk root (if (equal root "/") "/" (cat root "/")) nil)))
+           (if (null (at r 0))
+             (cons t (reverse (at r 1)))
+             (cons nil (at r 0)))))))))

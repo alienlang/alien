@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 735 fns, 0 structs | 123 effectful]
+// [Alien pure view (rust) | 736 fns, 0 structs | 123 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6083,7 +6083,9 @@ pub fn xae_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, on
         } else {
             let ks = string_downcase(kw.to_string());
             if (ks == ":as") {
-                if ((!alias.is_none()) || (!pairp(tail(opts))) || (!symbolp(head(tail(opts))))) {
+                if (!alias.is_none()) {
+                    xae_raise(concat("Module error: duplicate :as option in import of ", tname))
+                } else if ((!pairp(tail(opts))) || (!symbolp(head(tail(opts))))) {
                     xae_raise(concat("Module error: invalid :as option in import of ", tname))
                 } else {
                     let al = string_downcase(head(tail(opts)).to_string());
@@ -10839,17 +10841,22 @@ pub fn xae_expect_i64vec(v: Val, name: Val) -> Val {
     }
 }
 
-/// Validates a proper list of 61-bit fixnum integers for i64-vec-from-list.
-pub fn xae_check_i64_list(xs: Val, who: Val) -> Val {
+/// Checks a packed i64 lane before calling the native builtin, preserving its integer error.
+pub fn xae_expect_i64_elem(v: Val) -> Val {
+    if al_truthy(xae_fix64p(v)) {
+        v
+    } else {
+        xae_raise("Expected integer")
+    }
+}
+
+/// Validates a proper list of signed 64-bit integers for i64-vec-from-list.
+pub fn xae_check_i64_list(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if pairp(xs) {
-        let x = xae_expect_int(head(xs), who);
-        if al_truthy(xae_fix61p(x)) {
-            xae_check_i64_list(tail(xs), who)
-        } else {
-            xae_raise("Expected integer")
-        }
+        xae_expect_i64_elem(head(xs));
+        xae_check_i64_list(tail(xs))
     } else {
         xae_raise("Expected pair")
     }
@@ -10859,28 +10866,28 @@ xae_def_b(xae_b_i64_vecp, "i64-vecp", i64_vecp, any);
 
 xae_def_b(xae_b_i64_vec_len, "i64-vec-len", i64_vec_len, i64vec);
 
-/// Builtin handler for i64-vec-make enforcing size 0..33554432 and 61-bit fixnum fill value.
+/// Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value.
 pub fn xae_b_i64_vec_make(args: Val, genv: Val) -> Val {
     xae_arity2(args, "i64-vec-make");
     let n = xae_expect_idx(head(args), "i64-vec-make");
     if ((n < 0) || (n > 33554432)) {
         xae_raise("Vector size out of range (valid sizes are 0 to 33554432 elements)")
     } else {
-        let fill = xae_expect_idx(head(tail(args)), "i64-vec-make");
+        let fill = xae_expect_i64_elem(head(tail(args)));
         vec![fill; (n) as usize]
     }
 }
 
-/// Builtin handler for i64-vec-from-list checking fixnum list elements before constructing a packed i64-vec.
+/// Builtin handler for i64-vec-from-list checking signed 64-bit elements before constructing a packed i64-vec.
 pub fn xae_b_i64_vec_from_list(args: Val, genv: Val) -> Val {
     let xs = xae_arity1(args, "i64-vec-from-list");
-    xae_check_i64_list(xs, "i64-vec-from-list");
+    xae_check_i64_list(xs);
     xs.clone()
 }
 
 xae_def_b_ref(xae_b_i64_vec_ref, "i64-vec-ref", i64vec, int, i64_vec_len, i64_vec_ref);
 
-/// Builtin handler for i64-vec-set supporting negative indexing and enforcing 61-bit fixnum index and element values.
+/// Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
 pub fn xae_b_i64_vec_set(args: Val, genv: Val) -> Val {
     xae_arity3(args, "i64-vec-set");
     let v = xae_expect_i64vec(head(args), "i64-vec-set");
@@ -10890,7 +10897,7 @@ pub fn xae_b_i64_vec_set(args: Val, genv: Val) -> Val {
     if ((ridx < 0) || (ridx >= n)) {
         xae_raise("Index out of bounds")
     } else {
-        let val = xae_expect_idx(nth(2, args), "i64-vec-set");
+        let val = xae_expect_i64_elem(nth(2, args));
         i64_vec_set(v, ridx, val)
     }
 }

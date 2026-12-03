@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 373 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 375 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_fixnum_fits/1, xa_be_x64_i32_fits/1, xa_be_x64_align_up/2, xa_be_x64_max2/2, xa_be_x64_in_list_p/2, xa_be_x64_join_errs_loop/2, xa_be_x64_join_errs/1, xa_be_x64_hex_digit/1, xa_be_x64_parse_hex_loop/4, xa_be_x64_u64_to_i64/1, xa_be_x64_parse_hex_i64/1, xa_be_x64_float_special_bits/1, xa_be_x64_norm_qval_push_vec/4, xa_be_x64_norm_qval_map_alist/3, xa_be_x64_norm_qval_loop/2, xa_be_x64_norm_qval_take/4, xa_be_x64_norm_qval/1, xa_be_x64_fn_lbl/2, xa_be_x64_clo_lbl/2, xa_be_x64_fn_arity/2, xa_be_x64_c_clobbers/0, xa_be_x64_rt_variadic_p/1, xa_be_x64_rt_nogc_p/1, xa_be_x64_rt_fixed_arity_1/1, xa_be_x64_rt_fixed_arity_2/1, xa_be_x64_rt_abi/1, xa_be_x64_gpr_id/1, xa_be_x64_xmm_id/1, xa_be_x64_fr_counted_p/1, xa_be_x64_fr_frameless_p/1, xa_be_x64_fr_n_gc_ra/1, xa_be_x64_fr_max_stage/1, xa_be_x64_fr_n_tot/1, xa_be_x64_fr_stage_start/1, xa_be_x64_fr_saved_roots/1, xa_be_x64_fr_saved_raw_offs/1, xa_be_x64_fr_raw_map/1, xa_be_x64_fr_tmp0/1, xa_be_x64_fr_tmp1/1, xa_be_x64_fr_tmp2/1, xa_be_x64_fr_tmp3/1, xa_be_x64_fr_raw_sub/1, xa_be_x64_fr_tot_bytes/1, xa_be_x64_fr_vrep_m/1, xa_be_x64_fr_has_simd/1, xa_be_x64_fr_live_m/1, xa_be_x64_fr_prof_fid/1, xa_be_x64_fr_prof_off/1, xa_be_x64_fr_alloca_base/1, xa_be_x64_fr_alloca_map/1, xa_be_x64_fr_pos_after_prof/1, xa_be_x64_fr_top_used/1, xa_be_x64_attr_flag_p/2, xa_be_x64_switch_jtbl_scan/5, xa_be_x64_switch_jtbl_info/2, xa_be_x64_scan_raw_slots/6, xa_be_x64_vregs_has_simd_p/3, xa_be_x64_split_raw_slots/5, xa_be_x64_map_16b_slots/3, xa_be_x64_map_8b_slots/3, xa_be_x64_extract_root_regs/2, xa_be_x64_map_saved_regs/3, xa_be_x64_count_params_kinds/3, xa_be_x64_count_args_kinds/4, xa_be_x64_extra_args_need_p/2, xa_be_x64_movs_need_tmp_p/1, xa_be_x64_parcopies_need_tmp_p/1, xa_be_x64_fn_has_any_call_p/3, xa_be_x64_insts_have_call_p/3, xa_be_x64_inst_stage_need/1, xa_be_x64_term_stage_need/1, xa_be_x64_blk_max_stage/4, xa_be_x64_inst_may_use_tmp_p/1, xa_be_x64_term_may_use_tmp_p/2, xa_be_x64_blk_uses_tmp_p/3, xa_be_x64_fn_uses_tmp_p/4, xa_be_x64_fn_max_stage/4, xa_be_x64_scan_blk_frame/5, xa_be_x64_scan_fn_frame/5, xa_be_x64_build_frame_opts/5, xa_be_x64_build_frame/4, xa_be_x64_resolve_loc_typed/3, xa_be_x64_resolve_loc/2, xa_be_x64_gc_slot_off/1, xa_be_x64_stage_slot_off/2, xa_be_x64_stage_argv_off/2, xa_be_x64_emit/2, xa_be_x64_emit_cold/2, xa_be_x64_new_lbl/2, xa_be_x64_op_gpr_id/1, xa_be_x64_op_xmm_id/1, xa_be_x64_pick_temp_loop/2, xa_be_x64_pick_gpr_temp/1, xa_be_x64_pick_xmm_temp/1, xa_be_x64_load_gpr/3, xa_be_x64_store_gpr/3, xa_be_x64_load_xmm/4, xa_be_x64_xmm_save_ins/4, xa_be_x64_xmm_rest_ins/4, xa_be_x64_store_xmm/4, xa_be_x64_mov_xloc/4, xa_be_x64_emit_parcopy_movs/3, xa_be_x64_new_data_lbl/2, xa_be_x64_emit_static_f64_box/3, xa_be_x64_emit_byte_list_data/2, xa_be_x64_emit_i64_list_data/2, xa_be_x64_emit_i32_list_data/2, xa_be_x64_vec_to_list_loop/4, xa_be_x64_vec_to_list/1, xa_be_x64_load_const_reg/5, xa_be_x64_vreg_loc/4, xa_be_x64_load_op_gpr/8, xa_be_x64_load_op_xmm/7, xa_be_x64_const_i32_if_ok/3, xa_be_x64_store_const_xloc/5, xa_be_x64_move_op_to_xloc/8, xa_be_x64_mir_use_kind/1, xa_be_x64_mir_mk_use_cfg/5, xa_be_x64_mir_add_uses_nofixed/4, xa_be_x64_mir_add_uses_raw/9, xa_be_x64_mir_2addr_p/1, xa_be_x64_mir_def_fixed0/1, xa_be_x64_mir_build_defs_loop/12, xa_be_x64_mir_build_defs/11, xa_be_x64_mir_inst/5, xa_be_x64_collect_clo_self_insts/5, xa_be_x64_collect_clo_self_blks/5, xa_be_x64_mir_insts_loop/8, xa_be_x64_mir_insts_rev/9, xa_be_x64_mir_blocks_loop/14, xa_be_x64_build_mir/2, xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/3, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/6, xa_be_x64_emit_alloc/10, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_call_rt/8, xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_soft_fma/11, xa_be_x64_emit_hw_fma/10, xa_be_x64_emit_hw_fma_core/11, xa_be_x64_emit_v_fma/8, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_lower_inst/5, xa_be_x64_sys_num/1, xa_be_x64_emit_fma/10, xa_be_x64_bref_var_pairs/6, xa_be_x64_bref_edge_movs/3, xa_be_x64_const_edge_args/7, xa_be_x64_edge_has_const_p/1, xa_be_x64_bref_has_copies_p/3, xa_be_x64_emit_edge_copies_movs/5, xa_be_x64_emit_edge_copies/5, xa_be_x64_emit_jump_to_bref/6, xa_be_x64_load_imm_typed_args/6, xa_be_x64_partition_ret_args/5, xa_be_x64_typed_reg_pairs/7, xa_be_x64_store_mv_extra_typed/7, xa_be_x64_emit_ret/4, xa_be_x64_store_mv_extra/8, xa_be_x64_mv_reg_pairs_typed/7, xa_be_x64_emit_mv_fwd_epilogue/2, xa_be_x64_emit_tailcall_clo/4, xa_be_x64_emit_switch_arms/9, xa_be_x64_jtbl_prep_arms/6, xa_be_x64_emit_jtbl_data/5, xa_be_x64_emit_jtbl_tramps/5, xa_be_x64_emit_switch_jtbl/6, xa_be_x64_invert_cc/1, xa_be_x64_emit_cc_br/8, xa_be_x64_emit_fcmp2_br/8, xa_be_x64_count_ops_wl/2, xa_be_x64_count_insts_uses/4, xa_be_x64_count_fn_uses_blks/4, xa_be_x64_bref_var_count_loop/3, xa_be_x64_bref_subst_safe_loop/3, xa_be_x64_bref_subst_safe_p/4, xa_be_x64_bref_subst_args/4, xa_be_x64_bref_subst/3, xa_be_x64_and_test_info/6, xa_be_x64_fusible_br_kind/7, xa_be_x64_fusible_br_p/4, xa_be_x64_lower_fused_and_br/8, xa_be_x64_lower_fused_br/7, xa_be_x64_emit_trap_call/3, xa_be_x64_emit_trap_call_cold/3, xa_be_x64_trap_label/1, xa_be_x64_lower_term/6, xa_be_x64_collect_handler_params/7, xa_be_x64_emit_handler_entry/3, xa_be_x64_fusible_load_zext_p/3, xa_be_x64_lower_blk_insts/7, xa_be_x64_bool_join_info/3, xa_be_x64_build_bool_joins/5, xa_be_x64_resolve_bref/3, xa_be_x64_norm_term_bjoin/2, xa_be_x64_lower_blks_loop/4, xa_be_x64_partition_cold_order_ex/5, xa_be_x64_partition_cold_order/4, xa_be_x64_alloc_blk_lbls/4, xa_be_x64_chk_reg_p/1, xa_be_x64_chk_cc_p/1, xa_be_x64_chk_one_inst/3, xa_be_x64_chk_neg_rbp_p/1, xa_be_x64_ir_uses_neg_rbp_p/1, xa_be_x64_chk_scan_loop/10, xa_be_x64_chk_local_refs/3, xa_be_x64_check_ir_opts/4, xa_be_x64_check_ir/3, xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_count_refs/2, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/1, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_zf_sf_cc_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_emit_fn_body/17, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_check_all_fns_ir/2, xa_be_x64_ir_has_pushi_p/1, xa_be_x64_ir_has_op_p/2, xa_be_x64_ir_has_exact_op_p/2, xa_be_x64_ir_index_exact/3, xa_be_x64_ir_has_r10_copy_p/1, xa_be_x64_ir_has_lbl_ref_p/2, xa_be_x64_ir_has_lbl_def_p/2, xa_be_x64_ir_has_mov_reg_p/2, xa_be_x64_ir_has_src_reg_p/2, xa_be_x64_ir_count_op/3, xa_be_x64_tail_frame_test_loop/4, xa_be_x64_tail_frame_selftest/1, xa_be_x64_selftest/0]).
+-export([xa_be_x64_fixnum_fits/1, xa_be_x64_i32_fits/1, xa_be_x64_align_up/2, xa_be_x64_max2/2, xa_be_x64_in_list_p/2, xa_be_x64_join_errs_loop/2, xa_be_x64_join_errs/1, xa_be_x64_hex_digit/1, xa_be_x64_parse_hex_loop/4, xa_be_x64_u64_to_i64/1, xa_be_x64_parse_hex_i64/1, xa_be_x64_float_special_bits/1, xa_be_x64_norm_qval_push_vec/4, xa_be_x64_norm_qval_map_alist/3, xa_be_x64_norm_qval_loop/2, xa_be_x64_norm_qval_take/4, xa_be_x64_norm_qval/1, xa_be_x64_fn_lbl/2, xa_be_x64_clo_lbl/2, xa_be_x64_fn_arity/2, xa_be_x64_c_clobbers/0, xa_be_x64_rt_variadic_p/1, xa_be_x64_rt_nogc_p/1, xa_be_x64_rt_fixed_arity_1/1, xa_be_x64_rt_fixed_arity_2/1, xa_be_x64_rt_abi/1, xa_be_x64_gpr_id/1, xa_be_x64_xmm_id/1, xa_be_x64_fr_counted_p/1, xa_be_x64_fr_frameless_p/1, xa_be_x64_fr_n_gc_ra/1, xa_be_x64_fr_max_stage/1, xa_be_x64_fr_n_tot/1, xa_be_x64_fr_stage_start/1, xa_be_x64_fr_saved_roots/1, xa_be_x64_fr_saved_raw_offs/1, xa_be_x64_fr_raw_map/1, xa_be_x64_fr_tmp0/1, xa_be_x64_fr_tmp1/1, xa_be_x64_fr_tmp2/1, xa_be_x64_fr_tmp3/1, xa_be_x64_fr_raw_sub/1, xa_be_x64_fr_tot_bytes/1, xa_be_x64_fr_vrep_m/1, xa_be_x64_fr_has_simd/1, xa_be_x64_fr_live_m/1, xa_be_x64_fr_prof_fid/1, xa_be_x64_fr_prof_off/1, xa_be_x64_fr_alloca_base/1, xa_be_x64_fr_alloca_map/1, xa_be_x64_fr_pos_after_prof/1, xa_be_x64_fr_top_used/1, xa_be_x64_fr_xloc_map/1, xa_be_x64_attr_flag_p/2, xa_be_x64_switch_jtbl_scan/5, xa_be_x64_switch_jtbl_info/2, xa_be_x64_scan_raw_slots/6, xa_be_x64_vregs_has_simd_p/3, xa_be_x64_split_raw_slots/5, xa_be_x64_map_16b_slots/3, xa_be_x64_map_8b_slots/3, xa_be_x64_extract_root_regs/2, xa_be_x64_map_saved_regs/3, xa_be_x64_count_params_kinds/3, xa_be_x64_count_args_kinds/4, xa_be_x64_extra_args_need_p/2, xa_be_x64_movs_need_tmp_p/1, xa_be_x64_parcopies_need_tmp_p/1, xa_be_x64_fn_has_any_call_p/3, xa_be_x64_insts_have_call_p/3, xa_be_x64_inst_stage_need/1, xa_be_x64_term_stage_need/1, xa_be_x64_blk_max_stage/4, xa_be_x64_inst_may_use_tmp_p/1, xa_be_x64_term_may_use_tmp_p/2, xa_be_x64_blk_uses_tmp_p/3, xa_be_x64_fn_uses_tmp_p/4, xa_be_x64_fn_max_stage/4, xa_be_x64_scan_blk_frame/5, xa_be_x64_scan_fn_frame/5, xa_be_x64_build_xloc_map/8, xa_be_x64_build_frame_opts/5, xa_be_x64_build_frame/4, xa_be_x64_resolve_loc_typed/3, xa_be_x64_resolve_loc/2, xa_be_x64_gc_slot_off/1, xa_be_x64_stage_slot_off/2, xa_be_x64_stage_argv_off/2, xa_be_x64_emit/2, xa_be_x64_emit_cold/2, xa_be_x64_new_lbl/2, xa_be_x64_op_gpr_id/1, xa_be_x64_op_xmm_id/1, xa_be_x64_pick_temp_loop/2, xa_be_x64_pick_gpr_temp/1, xa_be_x64_pick_xmm_temp/1, xa_be_x64_load_gpr/3, xa_be_x64_store_gpr/3, xa_be_x64_load_xmm/4, xa_be_x64_xmm_save_ins/4, xa_be_x64_xmm_rest_ins/4, xa_be_x64_store_xmm/4, xa_be_x64_mov_xloc/4, xa_be_x64_emit_parcopy_movs/3, xa_be_x64_new_data_lbl/2, xa_be_x64_emit_static_f64_box/3, xa_be_x64_emit_byte_list_data/2, xa_be_x64_emit_i64_list_data/2, xa_be_x64_emit_i32_list_data/2, xa_be_x64_vec_to_list_loop/4, xa_be_x64_vec_to_list/1, xa_be_x64_load_const_reg/5, xa_be_x64_vreg_loc/4, xa_be_x64_load_op_gpr/8, xa_be_x64_load_op_xmm/7, xa_be_x64_const_i32_if_ok/3, xa_be_x64_store_const_xloc/5, xa_be_x64_move_op_to_xloc/8, xa_be_x64_mir_use_kind/1, xa_be_x64_mir_mk_use_cfg/5, xa_be_x64_mir_add_uses_nofixed/4, xa_be_x64_mir_add_uses_raw/9, xa_be_x64_mir_2addr_p/1, xa_be_x64_mir_def_fixed0/1, xa_be_x64_mir_build_defs_loop/12, xa_be_x64_mir_build_defs/11, xa_be_x64_mir_inst/5, xa_be_x64_collect_clo_self_insts/5, xa_be_x64_collect_clo_self_blks/5, xa_be_x64_mir_insts_loop/8, xa_be_x64_mir_insts_rev/9, xa_be_x64_mir_blocks_loop/14, xa_be_x64_build_mir/2, xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/3, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/10, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/6, xa_be_x64_emit_alloc/10, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_call_rt/8, xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_soft_fma/11, xa_be_x64_emit_hw_fma/10, xa_be_x64_emit_hw_fma_core/11, xa_be_x64_emit_v_fma/8, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_lower_inst/5, xa_be_x64_sys_num/1, xa_be_x64_emit_fma/10, xa_be_x64_bref_var_pairs/6, xa_be_x64_bref_edge_movs/3, xa_be_x64_const_edge_args/7, xa_be_x64_edge_has_const_p/1, xa_be_x64_bref_has_copies_p/3, xa_be_x64_emit_edge_copies_movs/5, xa_be_x64_emit_edge_copies/5, xa_be_x64_emit_jump_to_bref/6, xa_be_x64_load_imm_typed_args/6, xa_be_x64_partition_ret_args/5, xa_be_x64_typed_reg_pairs/7, xa_be_x64_store_mv_extra_typed/7, xa_be_x64_emit_ret/4, xa_be_x64_store_mv_extra/8, xa_be_x64_mv_reg_pairs_typed/7, xa_be_x64_emit_mv_fwd_epilogue/2, xa_be_x64_emit_tailcall_clo/4, xa_be_x64_emit_switch_arms/9, xa_be_x64_jtbl_prep_arms/6, xa_be_x64_emit_jtbl_data/5, xa_be_x64_emit_jtbl_tramps/5, xa_be_x64_emit_switch_jtbl/6, xa_be_x64_invert_cc/1, xa_be_x64_emit_cc_br/8, xa_be_x64_emit_fcmp2_br/8, xa_be_x64_count_ops_wl/2, xa_be_x64_count_insts_uses/4, xa_be_x64_count_fn_uses_blks/4, xa_be_x64_bref_var_count_loop/3, xa_be_x64_bref_subst_safe_loop/3, xa_be_x64_bref_subst_safe_p/4, xa_be_x64_bref_subst_args/4, xa_be_x64_bref_subst/3, xa_be_x64_and_test_info/6, xa_be_x64_fusible_br_kind/7, xa_be_x64_fusible_br_p/4, xa_be_x64_lower_fused_and_br/8, xa_be_x64_lower_fused_br/7, xa_be_x64_emit_trap_call/3, xa_be_x64_emit_trap_call_cold/3, xa_be_x64_trap_label/1, xa_be_x64_lower_term/6, xa_be_x64_collect_handler_params/7, xa_be_x64_emit_handler_entry/3, xa_be_x64_fusible_load_zext_p/3, xa_be_x64_lower_blk_insts/7, xa_be_x64_bool_join_info/3, xa_be_x64_build_bool_joins/5, xa_be_x64_resolve_bref/3, xa_be_x64_norm_term_bjoin/2, xa_be_x64_lower_blks_loop/4, xa_be_x64_partition_cold_order_ex/5, xa_be_x64_partition_cold_order/4, xa_be_x64_alloc_blk_lbls/4, xa_be_x64_chk_reg_p/1, xa_be_x64_chk_cc_p/1, xa_be_x64_chk_one_inst/3, xa_be_x64_chk_neg_rbp_p/1, xa_be_x64_ir_uses_neg_rbp_p/1, xa_be_x64_chk_scan_loop/10, xa_be_x64_chk_local_refs/3, xa_be_x64_check_ir_opts/4, xa_be_x64_check_ir/3, xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_count_refs/2, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/1, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_zf_sf_cc_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peephole/4, xa_be_x64_ins_rbp_below_p/2, xa_be_x64_ir_uses_rbp_below_p/2, xa_be_x64_patch_prologue_sub/5, xa_be_x64_trim_frame/2, xa_be_x64_emit_fn_body_ex/18, xa_be_x64_emit_fn_body/17, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_check_all_fns_ir/2, xa_be_x64_ir_has_pushi_p/1, xa_be_x64_ir_has_op_p/2, xa_be_x64_ir_has_exact_op_p/2, xa_be_x64_ir_index_exact/3, xa_be_x64_ir_has_r10_copy_p/1, xa_be_x64_ir_has_lbl_ref_p/2, xa_be_x64_ir_has_lbl_def_p/2, xa_be_x64_ir_has_mov_reg_p/2, xa_be_x64_ir_has_src_reg_p/2, xa_be_x64_ir_count_op/3, xa_be_x64_tail_frame_test_loop/4, xa_be_x64_tail_frame_selftest/1, xa_be_x64_selftest/0]).
 -export_type([xa_be_x64_str_list/0, xa_be_x64_i64_list/0, xa_be_x64_i64_pair/0, xa_be_x64_slot_map/0, xa_be_x64_reg_off_list/0, xa_be_x64_alist/2]).
 
 %% Backend x86-64 type aliases (Wave 1+2 parameterized containers).
@@ -265,13 +265,13 @@ xa_be_x64_rt_variadic_p(RtName) ->
 %% safepoint flags and avoid forcing a counted GC frame.
 % -spec xa_be_x64_rt_nogc_p(string()) -> boolean().
 xa_be_x64_rt_nogc_p(RtName) ->
-    ((RtName =:= "rt_b_fx_add") orelse (RtName =:= "rt_b_fx_sub") orelse (RtName =:= "rt_b_fx_mul") orelse (RtName =:= "rt_b_fx_div") orelse (RtName =:= "rt_b_fx_mod") orelse (RtName =:= "rt_b_fx_lt") orelse (RtName =:= "rt_b_fx_gt") orelse (RtName =:= "rt_b_fx_le") orelse (RtName =:= "rt_b_fx_ge") orelse (RtName =:= "rt_b_fx_eq") orelse (RtName =:= "rt_b_fxand") orelse (RtName =:= "rt_b_fxor") orelse (RtName =:= "rt_b_fxxor") orelse (RtName =:= "rt_b_fxshl") orelse (RtName =:= "rt_b_fxshr") orelse (RtName =:= "rt_b_fx_sub_v") orelse (RtName =:= "rt_b_null") orelse (RtName =:= "rt_b_not") orelse (RtName =:= "rt_b_pairp") orelse (RtName =:= "rt_b_symbolp") orelse (RtName =:= "rt_b_stringp") orelse (RtName =:= "rt_b_numberp") orelse (RtName =:= "rt_b_functionp") orelse (RtName =:= "rt_b_vecp") orelse (RtName =:= "rt_b_mapp") orelse (RtName =:= "rt_b_pidp") orelse (RtName =:= "rt_b_slicep") orelse (RtName =:= "rt_b_futurep") orelse (RtName =:= "rt_b_f64p") orelse (RtName =:= "rt_b_f64_vecp") orelse (RtName =:= "rt_b_i64_vecp") orelse (RtName =:= "rt_b_f32_vecp") orelse (RtName =:= "rt_b_i32_vecp") orelse (RtName =:= "rt_b_u8_vecp") orelse (RtName =:= "rt_b_eq") orelse (RtName =:= "rt_b_equal") orelse (RtName =:= "rt_equal_bool") orelse (RtName =:= "rt_cmp") orelse (RtName =:= "rt_cmp_i") orelse (RtName =:= "rt_b_len") orelse (RtName =:= "rt_b_length") orelse (RtName =:= "rt_b_vec_len") orelse (RtName =:= "rt_b_string_length") orelse (RtName =:= "rt_b_slice_len") orelse (RtName =:= "rt_b_map_len") orelse (RtName =:= "rt_b_f64_vec_len") orelse (RtName =:= "rt_b_i64_vec_len") orelse (RtName =:= "rt_b_f32_vec_len") orelse (RtName =:= "rt_b_i32_vec_len") orelse (RtName =:= "rt_b_u8_vec_len") orelse (RtName =:= "rt_b_char_code") orelse (RtName =:= "rt_b_char_code_at") orelse (RtName =:= "rt_b_string_eq_at") orelse (RtName =:= "rt_b_string_find") orelse (RtName =:= "rt_b_f64_lt") orelse (RtName =:= "rt_b_f64_gt") orelse (RtName =:= "rt_b_f64_eq") orelse (RtName =:= "rt_b_i32_vec_ref") orelse (RtName =:= "rt_b_u8_vec_ref") orelse (RtName =:= "rt_b_u8_vec_find") orelse (RtName =:= "rt_b_u8_vec_sum") orelse (RtName =:= "rt_b_slice_ref") orelse (RtName =:= "rt_b_slice_eq") orelse (RtName =:= "rt_slice_chk") orelse (RtName =:= "rt_map_get_str_range") orelse (RtName =:= "rt_str_range_eq") orelse (RtName =:= "rt_b_map_has") orelse (RtName =:= "rt_b_map_get") orelse (RtName =:= "rt_b_map_get_raw") orelse (RtName =:= "rt_b_map_has_raw") orelse (RtName =:= "rt_b_map_get_sym_raw") orelse (RtName =:= "rt_b_map_has_sym_raw") orelse (RtName =:= "rt_b_bytes_byte") orelse (RtName =:= "rt_b_bytes_u32_at") orelse (RtName =:= "rt_b_bytes_find_byte") orelse (RtName =:= "rt_b_bytes_skip_ws") orelse (RtName =:= "rt_b_unix_close") orelse (RtName =:= "rt_rem_slot") orelse (RtName =:= "rt_arena_enter") orelse (RtName =:= "rt_arena_exit_mv") orelse (RtName =:= "rt_arena_unwind_to") orelse (RtName =:= "rt_arena_unwind_to_depth") orelse (RtName =:= "rt_f64_unbox") orelse (RtName =:= "rt_val_to_i64") orelse (RtName =:= "rt_b_recv_stash_take") orelse (RtName =:= "rt_b_recv_stash_put") orelse (RtName =:= "rt_b_recv_deadline") orelse (RtName =:= "rt_b_lt") orelse (RtName =:= "rt_b_gt") orelse (RtName =:= "rt_b_le") orelse (RtName =:= "rt_b_ge") orelse (RtName =:= "rt_b_num_eq") orelse (RtName =:= "rt_b_nth") orelse (RtName =:= "rt_f64_both") orelse (RtName =:= "rt_big_cmp_abs") orelse (RtName =:= "rt_el_core") orelse (RtName =:= "rt_ryu_ent_mv") orelse (RtName =:= "rt_sha256_blocks_shani")).
+    ((RtName =:= "rt_b_fx_add") orelse (RtName =:= "rt_b_fx_sub") orelse (RtName =:= "rt_b_fx_mul") orelse (RtName =:= "rt_b_fx_div") orelse (RtName =:= "rt_b_fx_mod") orelse (RtName =:= "rt_b_fx_lt") orelse (RtName =:= "rt_b_fx_gt") orelse (RtName =:= "rt_b_fx_le") orelse (RtName =:= "rt_b_fx_ge") orelse (RtName =:= "rt_b_fx_eq") orelse (RtName =:= "rt_b_fxand") orelse (RtName =:= "rt_b_fxor") orelse (RtName =:= "rt_b_fxxor") orelse (RtName =:= "rt_b_fxshl") orelse (RtName =:= "rt_b_fxshr") orelse (RtName =:= "rt_b_fx_sub_v") orelse (RtName =:= "rt_b_null") orelse (RtName =:= "rt_b_not") orelse (RtName =:= "rt_b_pairp") orelse (RtName =:= "rt_b_symbolp") orelse (RtName =:= "rt_b_stringp") orelse (RtName =:= "rt_b_numberp") orelse (RtName =:= "rt_b_functionp") orelse (RtName =:= "rt_b_vecp") orelse (RtName =:= "rt_b_mapp") orelse (RtName =:= "rt_b_pidp") orelse (RtName =:= "rt_b_slicep") orelse (RtName =:= "rt_b_futurep") orelse (RtName =:= "rt_b_f64p") orelse (RtName =:= "rt_b_f64_vecp") orelse (RtName =:= "rt_b_i64_vecp") orelse (RtName =:= "rt_b_f32_vecp") orelse (RtName =:= "rt_b_i32_vecp") orelse (RtName =:= "rt_b_u8_vecp") orelse (RtName =:= "rt_b_eq") orelse (RtName =:= "rt_b_equal") orelse (RtName =:= "rt_equal_bool") orelse (RtName =:= "rt_cmp") orelse (RtName =:= "rt_cmp_i") orelse (RtName =:= "rt_b_len") orelse (RtName =:= "rt_b_length") orelse (RtName =:= "rt_b_vec_len") orelse (RtName =:= "rt_b_string_length") orelse (RtName =:= "rt_b_slice_len") orelse (RtName =:= "rt_b_map_len") orelse (RtName =:= "rt_b_f64_vec_len") orelse (RtName =:= "rt_b_i64_vec_len") orelse (RtName =:= "rt_b_f32_vec_len") orelse (RtName =:= "rt_b_i32_vec_len") orelse (RtName =:= "rt_b_u8_vec_len") orelse (RtName =:= "rt_b_char_code") orelse (RtName =:= "rt_b_char_code_at") orelse (RtName =:= "rt_b_string_eq_at") orelse (RtName =:= "rt_b_string_find") orelse (RtName =:= "rt_b_f64_lt") orelse (RtName =:= "rt_b_f64_gt") orelse (RtName =:= "rt_b_f64_eq") orelse (RtName =:= "rt_b_i32_vec_ref") orelse (RtName =:= "rt_b_u8_vec_ref") orelse (RtName =:= "rt_b_u8_vec_find") orelse (RtName =:= "rt_b_u8_vec_sum") orelse (RtName =:= "rt_b_slice_ref") orelse (RtName =:= "rt_b_slice_eq") orelse (RtName =:= "rt_slice_chk") orelse (RtName =:= "rt_map_get_str_range") orelse (RtName =:= "rt_str_range_eq") orelse (RtName =:= "rt_b_map_has") orelse (RtName =:= "rt_b_map_get") orelse (RtName =:= "rt_b_map_get_raw") orelse (RtName =:= "rt_b_map_has_raw") orelse (RtName =:= "rt_b_map_get_sym_raw") orelse (RtName =:= "rt_b_map_has_sym_raw") orelse (RtName =:= "rt_b_bytes_byte") orelse (RtName =:= "rt_b_bytes_u32_at") orelse (RtName =:= "rt_b_bytes_find_byte") orelse (RtName =:= "rt_b_bytes_skip_ws") orelse (RtName =:= "rt_b_unix_close") orelse (RtName =:= "rt_rem_slot") orelse (RtName =:= "rt_arena_enter") orelse (RtName =:= "rt_arena_exit_mv") orelse (RtName =:= "rt_arena_unwind_to") orelse (RtName =:= "rt_arena_unwind_to_depth") orelse (RtName =:= "rt_f64_unbox") orelse (RtName =:= "rt_val_to_i64") orelse (RtName =:= "rt_val_to_raw_i64") orelse (RtName =:= "rt_b_recv_stash_take") orelse (RtName =:= "rt_b_recv_stash_put") orelse (RtName =:= "rt_b_recv_deadline") orelse (RtName =:= "rt_b_lt") orelse (RtName =:= "rt_b_gt") orelse (RtName =:= "rt_b_le") orelse (RtName =:= "rt_b_ge") orelse (RtName =:= "rt_b_num_eq") orelse (RtName =:= "rt_b_nth") orelse (RtName =:= "rt_f64_both") orelse (RtName =:= "rt_big_cmp_abs") orelse (RtName =:= "rt_el_core") orelse (RtName =:= "rt_ryu_ent_mv") orelse (RtName =:= "rt_sha256_blocks_shani")).
 
 %% Lookup table for 0- and 1-argument fixed-arity runtime helpers (delegates >=2 to -2).
 xa_be_x64_rt_fixed_arity_1(RtName) ->
     case ((RtName =:= "rt_b_make_map") orelse (RtName =:= "rt_b_read_line") orelse (RtName =:= "rt_b_cli_args") orelse (RtName =:= "rt_b_sys_argv") orelse (RtName =:= "rt_b_sys_time_ns") orelse (RtName =:= "rt_b_sys_getcwd") orelse (RtName =:= "rt_b_self") orelse (RtName =:= "rt_b_recv") orelse (RtName =:= "rt_b_recv_stash_take") orelse (RtName =:= "rt_arena_enter") orelse (RtName =:= "rt_arena_exit_mv")) of
         true -> 0;
-        false -> case ((RtName =:= "rt_b_car") orelse (RtName =:= "rt_b_cdr") orelse (RtName =:= "rt_b_cadr") orelse (RtName =:= "rt_b_cddr") orelse (RtName =:= "rt_b_caar") orelse (RtName =:= "rt_b_cdar") orelse (RtName =:= "rt_b_null") orelse (RtName =:= "rt_b_not") orelse (RtName =:= "rt_b_pairp") orelse (RtName =:= "rt_b_symbolp") orelse (RtName =:= "rt_b_stringp") orelse (RtName =:= "rt_b_numberp") orelse (RtName =:= "rt_b_functionp") orelse (RtName =:= "rt_b_vecp") orelse (RtName =:= "rt_b_mapp") orelse (RtName =:= "rt_b_pidp") orelse (RtName =:= "rt_b_slicep") orelse (RtName =:= "rt_b_futurep") orelse (RtName =:= "rt_b_f64p") orelse (RtName =:= "rt_b_f64_vecp") orelse (RtName =:= "rt_b_i64_vecp") orelse (RtName =:= "rt_b_f32_vecp") orelse (RtName =:= "rt_b_i32_vecp") orelse (RtName =:= "rt_b_u8_vecp") orelse (RtName =:= "rt_b_len") orelse (RtName =:= "rt_b_length") orelse (RtName =:= "rt_b_vec_len") orelse (RtName =:= "rt_b_string_length") orelse (RtName =:= "rt_b_slice_len") orelse (RtName =:= "rt_b_map_len") orelse (RtName =:= "rt_b_map_keys") orelse (RtName =:= "rt_b_map_from_pairs") orelse (RtName =:= "rt_b_reverse") orelse (RtName =:= "rt_b_str") orelse (RtName =:= "rt_b_sym") orelse (RtName =:= "rt_b_int") orelse (RtName =:= "rt_b_char_code") orelse (RtName =:= "rt_b_string_downcase") orelse (RtName =:= "rt_b_string_to_symbol") orelse (RtName =:= "rt_b_symbol_to_string") orelse (RtName =:= "rt_b_string_to_number") orelse (RtName =:= "rt_b_number_to_string") orelse (RtName =:= "rt_b_f64") orelse (RtName =:= "rt_b_f64_to_int") orelse (RtName =:= "rt_b_f64_to_str") orelse (RtName =:= "rt_f64_to_str_raw") orelse (RtName =:= "rt_b_f64_sqrt") orelse (RtName =:= "rt_b_format_sexp") orelse (RtName =:= "rt_b_format_program") orelse (RtName =:= "rt_b_parse_lisp") orelse (RtName =:= "rt_b_sha256") orelse (RtName =:= "rt_b_read_file") orelse (RtName =:= "rt_b_mmap_file") orelse (RtName =:= "rt_b_sys_stat") orelse (RtName =:= "rt_b_sys_lstat") orelse (RtName =:= "rt_b_sys_readlink") orelse (RtName =:= "rt_b_sys_mkdir") orelse (RtName =:= "rt_b_sys_unlink") orelse (RtName =:= "rt_b_sys_readdir") orelse (RtName =:= "rt_b_xa_try") orelse (RtName =:= "rt_b_force") orelse (RtName =:= "rt_b_future") orelse (RtName =:= "rt_b_par_run") orelse (RtName =:= "rt_b_monitor") orelse (RtName =:= "rt_b_recv_timeout") orelse (RtName =:= "rt_b_recv_deadline") orelse (RtName =:= "rt_b_recv_mbox_raw") orelse (RtName =:= "rt_b_recv_stash_put") orelse (RtName =:= "rt_b_unix_listen") orelse (RtName =:= "rt_b_unix_accept") orelse (RtName =:= "rt_b_unix_connect") orelse (RtName =:= "rt_b_unix_read_line") orelse (RtName =:= "rt_b_unix_close") orelse (RtName =:= "rt_b_proc_spawn") orelse (RtName =:= "rt_b_proc_read_line") orelse (RtName =:= "rt_b_proc_wait") orelse (RtName =:= "rt_b_bytes_byte") orelse (RtName =:= "rt_b_bytes_u32") orelse (RtName =:= "rt_b_bytes_u64") orelse (RtName =:= "rt_b_bytes_concat") orelse (RtName =:= "rt_b_slice_to_string") orelse (RtName =:= "rt_b_slice_to_symbol") orelse (RtName =:= "rt_b_f64_vec_from_list") orelse (RtName =:= "rt_b_f64_vec_len") orelse (RtName =:= "rt_b_f64_vec_sum") orelse (RtName =:= "rt_b_i64_vec_from_list") orelse (RtName =:= "rt_b_i64_vec_len") orelse (RtName =:= "rt_b_i64_vec_sum") orelse (RtName =:= "rt_b_f32_vec_from_list") orelse (RtName =:= "rt_b_f32_vec_len") orelse (RtName =:= "rt_b_f32_vec_sum") orelse (RtName =:= "rt_b_i32_vec_from_list") orelse (RtName =:= "rt_b_i32_vec_len") orelse (RtName =:= "rt_b_i32_vec_sum") orelse (RtName =:= "rt_b_u8_vec_from_list") orelse (RtName =:= "rt_b_u8_vec_len") orelse (RtName =:= "rt_b_u8_vec_sum") orelse (RtName =:= "rt_alloc") orelse (RtName =:= "rt_neg") orelse (RtName =:= "rt_arena_exit") orelse (RtName =:= "rt_f64_unbox") orelse (RtName =:= "rt_f64_box") orelse (RtName =:= "rt_f64_box_slow") orelse (RtName =:= "rt_val_to_i64") orelse (RtName =:= "rt_i64_to_val") orelse (RtName =:= "rt_unwind_return") orelse (RtName =:= "rt_fbip_reverse") orelse (RtName =:= "rt_sb_longjmp") orelse (RtName =:= "rt_u64_to_val")) of
+        false -> case ((RtName =:= "rt_b_car") orelse (RtName =:= "rt_b_cdr") orelse (RtName =:= "rt_b_cadr") orelse (RtName =:= "rt_b_cddr") orelse (RtName =:= "rt_b_caar") orelse (RtName =:= "rt_b_cdar") orelse (RtName =:= "rt_b_null") orelse (RtName =:= "rt_b_not") orelse (RtName =:= "rt_b_pairp") orelse (RtName =:= "rt_b_symbolp") orelse (RtName =:= "rt_b_stringp") orelse (RtName =:= "rt_b_numberp") orelse (RtName =:= "rt_b_functionp") orelse (RtName =:= "rt_b_vecp") orelse (RtName =:= "rt_b_mapp") orelse (RtName =:= "rt_b_pidp") orelse (RtName =:= "rt_b_slicep") orelse (RtName =:= "rt_b_futurep") orelse (RtName =:= "rt_b_f64p") orelse (RtName =:= "rt_b_f64_vecp") orelse (RtName =:= "rt_b_i64_vecp") orelse (RtName =:= "rt_b_f32_vecp") orelse (RtName =:= "rt_b_i32_vecp") orelse (RtName =:= "rt_b_u8_vecp") orelse (RtName =:= "rt_b_len") orelse (RtName =:= "rt_b_length") orelse (RtName =:= "rt_b_vec_len") orelse (RtName =:= "rt_b_string_length") orelse (RtName =:= "rt_b_slice_len") orelse (RtName =:= "rt_b_map_len") orelse (RtName =:= "rt_b_map_keys") orelse (RtName =:= "rt_b_map_from_pairs") orelse (RtName =:= "rt_b_reverse") orelse (RtName =:= "rt_b_str") orelse (RtName =:= "rt_b_sym") orelse (RtName =:= "rt_b_int") orelse (RtName =:= "rt_b_char_code") orelse (RtName =:= "rt_b_string_downcase") orelse (RtName =:= "rt_b_string_to_symbol") orelse (RtName =:= "rt_b_symbol_to_string") orelse (RtName =:= "rt_b_string_to_number") orelse (RtName =:= "rt_b_number_to_string") orelse (RtName =:= "rt_b_f64") orelse (RtName =:= "rt_b_f64_to_int") orelse (RtName =:= "rt_b_f64_to_str") orelse (RtName =:= "rt_f64_to_str_raw") orelse (RtName =:= "rt_b_f64_sqrt") orelse (RtName =:= "rt_b_format_sexp") orelse (RtName =:= "rt_b_format_program") orelse (RtName =:= "rt_b_parse_lisp") orelse (RtName =:= "rt_b_sha256") orelse (RtName =:= "rt_b_read_file") orelse (RtName =:= "rt_b_mmap_file") orelse (RtName =:= "rt_b_sys_stat") orelse (RtName =:= "rt_b_sys_lstat") orelse (RtName =:= "rt_b_sys_readlink") orelse (RtName =:= "rt_b_sys_mkdir") orelse (RtName =:= "rt_b_sys_unlink") orelse (RtName =:= "rt_b_sys_readdir") orelse (RtName =:= "rt_b_xa_try") orelse (RtName =:= "rt_b_force") orelse (RtName =:= "rt_b_future") orelse (RtName =:= "rt_b_par_run") orelse (RtName =:= "rt_b_monitor") orelse (RtName =:= "rt_b_recv_timeout") orelse (RtName =:= "rt_b_recv_deadline") orelse (RtName =:= "rt_b_recv_mbox_raw") orelse (RtName =:= "rt_b_recv_stash_put") orelse (RtName =:= "rt_b_unix_listen") orelse (RtName =:= "rt_b_unix_accept") orelse (RtName =:= "rt_b_unix_connect") orelse (RtName =:= "rt_b_unix_read_line") orelse (RtName =:= "rt_b_unix_close") orelse (RtName =:= "rt_b_proc_spawn") orelse (RtName =:= "rt_b_proc_read_line") orelse (RtName =:= "rt_b_proc_wait") orelse (RtName =:= "rt_b_bytes_byte") orelse (RtName =:= "rt_b_bytes_u32") orelse (RtName =:= "rt_b_bytes_u64") orelse (RtName =:= "rt_b_bytes_concat") orelse (RtName =:= "rt_b_slice_to_string") orelse (RtName =:= "rt_b_slice_to_symbol") orelse (RtName =:= "rt_b_f64_vec_from_list") orelse (RtName =:= "rt_b_f64_vec_len") orelse (RtName =:= "rt_b_f64_vec_sum") orelse (RtName =:= "rt_b_i64_vec_from_list") orelse (RtName =:= "rt_b_i64_vec_len") orelse (RtName =:= "rt_b_i64_vec_sum") orelse (RtName =:= "rt_b_f32_vec_from_list") orelse (RtName =:= "rt_b_f32_vec_len") orelse (RtName =:= "rt_b_f32_vec_sum") orelse (RtName =:= "rt_b_i32_vec_from_list") orelse (RtName =:= "rt_b_i32_vec_len") orelse (RtName =:= "rt_b_i32_vec_sum") orelse (RtName =:= "rt_b_u8_vec_from_list") orelse (RtName =:= "rt_b_u8_vec_len") orelse (RtName =:= "rt_b_u8_vec_sum") orelse (RtName =:= "rt_alloc") orelse (RtName =:= "rt_neg") orelse (RtName =:= "rt_arena_exit") orelse (RtName =:= "rt_f64_unbox") orelse (RtName =:= "rt_f64_box") orelse (RtName =:= "rt_f64_box_slow") orelse (RtName =:= "rt_val_to_i64") orelse (RtName =:= "rt_val_to_raw_i64") orelse (RtName =:= "rt_i64_to_val") orelse (RtName =:= "rt_unwind_return") orelse (RtName =:= "rt_fbip_reverse") orelse (RtName =:= "rt_sb_longjmp") orelse (RtName =:= "rt_u64_to_val")) of
             true -> 1;
             false -> xa_be_x64_rt_fixed_arity_2(RtName)
         end
@@ -390,105 +390,110 @@ xa_be_x64_xmm_id(Rname) ->
     end.
 
 %% Frame descriptor:
-%% (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
-%%       stage-start saved-roots-regs saved-raw-offs raw-off-map
-%%       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
-%%       prof-fid prof-off alloca-base alloca-map
-%%       [pos-after-prof top-used])
-%%       prof-fid prof-off alloca-base alloca-map)
+%% (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+%%      stage-start saved-roots-regs saved-raw-offs raw-off-map
+%%      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+%%      prof-fid prof-off alloca-base alloca-map
+%%      pos-after-prof top-used xloc-map)
 %% Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 xa_be_x64_fr_counted_p(Fr) ->
-    al_nth(1, Fr).
+    al_at(Fr, 1).
 
 %% Frame accessor: whether the function omits push rbp / mov rbp, rsp completely.
 xa_be_x64_fr_frameless_p(Fr) ->
-    al_nth(2, Fr).
+    al_at(Fr, 2).
 
 %% Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots.
 xa_be_x64_fr_n_gc_ra(Fr) ->
-    al_nth(3, Fr).
+    al_at(Fr, 3).
 
 %% Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function.
 xa_be_x64_fr_max_stage(Fr) ->
-    al_nth(4, Fr).
+    al_at(Fr, 4).
 
 %% Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots).
 xa_be_x64_fr_n_tot(Fr) ->
-    al_nth(5, Fr).
+    al_at(Fr, 5).
 
 %% Frame accessor: starting GC-slot index of the reusable call/closure staging area.
 xa_be_x64_fr_stage_start(Fr) ->
-    al_nth(6, Fr).
+    al_at(Fr, 6).
 
 %% Frame accessor: ordered list of callee-saved root GPR names preserved across the call.
 xa_be_x64_fr_saved_roots(Fr) ->
-    al_nth(7, Fr).
+    al_at(Fr, 7).
 
 %% Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames.
 xa_be_x64_fr_saved_raw_offs(Fr) ->
-    al_nth(8, Fr).
+    al_at(Fr, 8).
 
 %% Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement.
 xa_be_x64_fr_raw_map(Fr) ->
-    al_nth(9, Fr).
+    al_at(Fr, 9).
 
 %% Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0.
 xa_be_x64_fr_tmp0(Fr) ->
-    al_nth(10, Fr).
+    al_at(Fr, 10).
 
 %% Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1.
 xa_be_x64_fr_tmp1(Fr) ->
-    al_nth(11, Fr).
+    al_at(Fr, 11).
 
 %% Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2.
 xa_be_x64_fr_tmp2(Fr) ->
-    al_nth(12, Fr).
+    al_at(Fr, 12).
 
 %% Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3.
 xa_be_x64_fr_tmp3(Fr) ->
-    al_nth(13, Fr).
+    al_at(Fr, 13).
 
 %% Frame accessor: bytes to subtract from rsp below the pushed GC header+slots.
 xa_be_x64_fr_raw_sub(Fr) ->
-    al_nth(14, Fr).
+    al_at(Fr, 14).
 
 %% Frame accessor: total 16B-aligned frame bytes allocated below saved rbp.
 xa_be_x64_fr_tot_bytes(Fr) ->
-    al_nth(15, Fr).
+    al_at(Fr, 15).
 
 %% Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val").
 xa_be_x64_fr_vrep_m(Fr) ->
-    al_nth(16, Fr).
+    al_at(Fr, 16).
 
 %% Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore.
 xa_be_x64_fr_has_simd(Fr) ->
-    al_nth(17, Fr).
+    al_at(Fr, 17).
 
 %% Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params).
 xa_be_x64_fr_live_m(Fr) ->
-    al_nth(18, Fr).
+    al_at(Fr, 18).
 
 %% Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled.
 xa_be_x64_fr_prof_fid(Fr) ->
-    al_nth(19, Fr).
+    al_at(Fr, 19).
 
 %% Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled.
 xa_be_x64_fr_prof_off(Fr) ->
-    al_nth(20, Fr).
+    al_at(Fr, 20).
 
 %% Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers.
 xa_be_x64_fr_alloca_base(Fr) ->
-    al_nth(21, Fr).
+    al_at(Fr, 21).
 
 %% Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base.
 xa_be_x64_fr_alloca_map(Fr) ->
-    al_nth(22, Fr).
+    al_at(Fr, 22).
 
+%% Frame accessor: frame byte offset immediately after the optional profiler timestamp slot.
 xa_be_x64_fr_pos_after_prof(Fr) ->
-    al_nth(23, Fr).
+    al_at(Fr, 23).
 
+%% Frame accessor: total bytes occupied by GC header and slots above the raw frame area.
 xa_be_x64_fr_top_used(Fr) ->
-    al_nth(24, Fr).
+    al_at(Fr, 24).
+
+%% Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand.
+xa_be_x64_fr_xloc_map(Fr) ->
+    al_at(Fr, 25).
 
 %% Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
 xa_be_x64_attr_flag_p(Attrs, Key) ->
@@ -958,6 +963,79 @@ xa_be_x64_scan_fn_frame(Blks, I, N, Mx, Hc) ->
             end
     end.
 
+%% Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function.
+xa_be_x64_build_xloc_map(Vregs, I, N, LocMap, Rmap1, Tmp0, Tmp1, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Vr = al_at(Vregs, I),
+            Vid = xa_air_ra_vreg_id(Vr),
+            Loc = maps:get(Vid, LocMap, nil),
+            case (Loc =:= nil orelse Loc =:= []) of
+                true -> xa_be_x64_build_xloc_map(Vregs, al_wrap((I + 1)), N, LocMap, Rmap1, Tmp0, Tmp1, Acc);
+                false ->
+                    Vname = xa_air_ra_vreg_name(Vr),
+                    Xloc = case is_list(Loc) of
+                        true -> Gid = xa_be_x64_gpr_id(Loc),
+                        case (Gid >= 0) of
+                            true -> [gpr | Gid];
+                            false ->
+                                Xid = xa_be_x64_xmm_id(Loc),
+                                case (Xid >= 0) of
+                                    true -> [xmm | Xid];
+                                    false -> nil
+                                end
+                        end;
+                        false -> case (is_list(Loc) andalso Loc =/= []) of
+                            true -> Tag = al_car(Loc),
+                            case (Tag =:= 'gc-slot') of
+                                true -> [mem | al_wrap((-16 - al_wrap((8 * al_nth(1, Loc)))))];
+                                false -> case (Tag =:= 'raw-slot') of
+                                    true -> Off = maps:get(al_nth(1, Loc), Rmap1, nil),
+                                    case (Off =:= nil orelse Off =:= []) of
+                                        true -> nil;
+                                        false ->
+                                            [case (xa_air_ra_vreg_rep(Vr) =:= "simd") of
+    true -> 'mem-simd';
+    false -> mem
+end | Off]
+                                    end;
+                                    false -> case (Tag =:= 'simd-slot') of
+                                        true -> Off_1 = maps:get(al_nth(1, Loc), Rmap1, nil),
+                                        case (Off_1 =:= nil orelse Off_1 =:= []) of
+                                            true -> nil;
+                                            false -> ['mem-simd' | Off_1]
+                                        end;
+                                        false -> case (Tag =:= 'scratch-slot') of
+                                            true -> [mem | Tmp0];
+                                            false -> case (Tag =:= 'fp-tmp') of
+                                                true -> ['mem-16tmp' | Tmp0];
+                                                false -> case (Tag =:= 'fp-tmp2') of
+                                                    true -> ['mem-16tmp' | Tmp1];
+                                                    false -> case (Tag =:= 'simd-tmp') of
+                                                        true -> ['mem-simd' | Tmp0];
+                                                        false -> case (Tag =:= 'simd-tmp2') of
+                                                            true -> ['mem-simd' | Tmp1];
+                                                            false -> nil
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end;
+                            false -> nil
+                        end
+                    end,
+                    Nacc = case (Xloc =:= nil orelse Xloc =:= []) of
+                        true -> Acc;
+                        false -> al_put(Acc, Vname, Xloc)
+                    end,
+                    xa_be_x64_build_xloc_map(Vregs, al_wrap((I + 1)), N, LocMap, Rmap1, Tmp0, Tmp1, Nacc)
+            end
+    end.
+
 %% Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
 %% GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
 xa_be_x64_build_frame_opts(AirFn, Mfn, RaRes, VrepM, FramelessMode) ->
@@ -1074,7 +1152,8 @@ end) of true -> (not al_truthy(xa_be_x64_fn_uses_tmp_p(Blks, 0, Nb, Valtbl))); f
         true -> 0;
         false -> al_wrap((TotalBelow - TopUsed))
     end,
-    ['x64-frame', EffCounted, FramelessP, EffNgcRa, MaxStage, NTot, StageStart, SavedRoots, SavedRawOffs, Rmap1, Tmp0Off, Tmp1Off, Tmp2Off, Tmp3Off, RawSub, TotalBelow, VrepM, HasSimd, LiveM, ProfFid, ProfOff, AllocaBaseRbpOff, AllocaOffsMap, PosAfterProf, TopUsed].
+    XlocMap = xa_be_x64_build_xloc_map(Vregs, 0, Nv, LocMap, Rmap1, Tmp0Off, Tmp1Off, #{}),
+    al_vec(['x64-frame', EffCounted, FramelessP, EffNgcRa, MaxStage, NTot, StageStart, SavedRoots, SavedRawOffs, Rmap1, Tmp0Off, Tmp1Off, Tmp2Off, Tmp3Off, RawSub, TotalBelow, VrepM, HasSimd, LiveM, ProfFid, ProfOff, AllocaBaseRbpOff, AllocaOffsMap, PosAfterProf, TopUsed, XlocMap]).
 
 %% Build the default x86-64 frame descriptor using conservative frameless eligibility.
 xa_be_x64_build_frame(AirFn, Mfn, RaRes, VrepM) ->
@@ -1157,7 +1236,7 @@ xa_be_x64_stage_argv_off(Fr, Argc) ->
 %% (list acc cold-acc cmod)
 %% Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 xa_be_x64_emit(Ins, St) ->
-    [[Ins | al_nth(0, St)], al_nth(1, St), al_nth(2, St)].
+    [[Ins | al_car(St)] | al_cdr(St)].
 
 %% Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 xa_be_x64_emit_cold(Ins, St) ->
@@ -1703,30 +1782,35 @@ end], _Th4_1)
         end
     end.
 
-%% Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand.
+%% Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss.
 xa_be_x64_vreg_loc(Vname, LocMap, Vmap, Fr) ->
-    Vid = xa_sb_get_val(Vname, Vmap),
-    case (Vid =:= nil orelse Vid =:= []) of
-        true -> error(("Unknown AIR vreg: " ++ Vname));
+    Xloc = maps:get(Vname, al_at(Fr, 25), nil),
+    case (not (Xloc =:= nil orelse Xloc =:= [])) of
+        true -> Xloc;
         false ->
-            Loc = xa_sb_get_val(Vid, LocMap),
-            case (Loc =:= nil orelse Loc =:= []) of
-                true -> error(("Unallocated AIR vreg: " ++ Vname));
-                false -> case is_list(Loc) of
-                    true -> Gid = xa_be_x64_gpr_id(Loc),
-                    case (Gid >= 0) of
-                        true -> [gpr | Gid];
-                        false ->
-                            Xid = xa_be_x64_xmm_id(Loc),
-                            case (Xid >= 0) of
-                                true -> [xmm | Xid];
-                                false -> error(("Unknown x64 register: " ++ Loc))
-                            end
-                    end;
-                    false -> Rep = xa_sb_get_val(Vid, xa_be_x64_fr_vrep_m(Fr)),
-                    SimdP = ((not (Rep =:= nil orelse Rep =:= [])) andalso (Rep =:= "simd")),
-                    xa_be_x64_resolve_loc_typed(Loc, SimdP, Fr)
-                end
+            Vid = xa_sb_get_val(Vname, Vmap),
+            case (Vid =:= nil orelse Vid =:= []) of
+                true -> error(("Unknown AIR vreg: " ++ Vname));
+                false ->
+                    Loc = xa_sb_get_val(Vid, LocMap),
+                    case (Loc =:= nil orelse Loc =:= []) of
+                        true -> error(("Unallocated AIR vreg: " ++ Vname));
+                        false -> case is_list(Loc) of
+                            true -> Gid = xa_be_x64_gpr_id(Loc),
+                            case (Gid >= 0) of
+                                true -> [gpr | Gid];
+                                false ->
+                                    Xid = xa_be_x64_xmm_id(Loc),
+                                    case (Xid >= 0) of
+                                        true -> [xmm | Xid];
+                                        false -> error(("Unknown x64 register: " ++ Loc))
+                                    end
+                            end;
+                            false -> Rep = xa_sb_get_val(Vid, xa_be_x64_fr_vrep_m(Fr)),
+                            SimdP = ((not (Rep =:= nil orelse Rep =:= [])) andalso (Rep =:= "simd")),
+                            xa_be_x64_resolve_loc_typed(Loc, SimdP, Fr)
+                        end
+                    end
             end
     end.
 
@@ -2370,7 +2454,7 @@ xa_be_x64_build_mir(AirFn, Target) ->
     Bmap = xa_air_ra_bridge_blk_map_loop(Blocks, 0, Nblks, #{}),
     Bpvids = xa_air_ra_bridge_blk_param_vids_loop(Blocks, 0, Nblks, Vmap, nil),
     CloSelfVids = xa_be_x64_collect_clo_self_blks(Blocks, 0, Nblks, Vmap, nil),
-    AllCallerClobs = xa_append_fast(xa_air_ra_tgt_scratch(Target), xa_air_ra_tgt_fp(Target)),
+    AllCallerClobs = xa_air_ra_tgt_all_caller(Target),
     AbnEdgesM = case ((Nblks =:= 0) orelse (not al_truthy(xa_air_ra_blocks_have_handler_p(Blocks, 0, Nblks)))) of
         true -> #{};
         false -> xa_air_ra_bridge_catch_wl(xa_air_ra_q_push(0, [nil]), xa_sb_put(0, true, #{}), Blocks, Bmap, xa_sb_put(0, nil, #{}), #{})
@@ -9393,11 +9477,11 @@ xa_be_x64_count_ops_wl(Wl, M) ->
             Tag = xa_air_v_op_tag(Op),
             case (Tag =:= var) of
                 true -> Vn = xa_air_v_op_arg1(Op),
-                C = xa_sb_get_val(Vn, M),
-                xa_be_x64_count_ops_wl(Rest, xa_sb_put(Vn, case (C =:= nil orelse C =:= []) of
+                C = maps:get(Vn, M, nil),
+                xa_be_x64_count_ops_wl(Rest, al_put(M, Vn, case (C =:= nil orelse C =:= []) of
     true -> 1;
     false -> al_wrap((C + 1))
-end, M));
+end));
                 false -> case (Tag =:= 'blk-ref') of
                     true -> xa_be_x64_count_ops_wl(xa_rev_prepend(xa_air_v_op_arg2(Op), Rest), M);
                     false -> case (Tag =:= 'sw-arm') of
@@ -11677,7 +11761,7 @@ xa_be_x64_selftest() ->
         false -> al_nth(2, M4bIrs)
     end,
     M4bOk = case al_truthy(M4bSysOk) of true -> case (not (M4bMod =:= nil orelse M4bMod =:= [])) of true -> case (not al_truthy(xa_air_err_p(M4bRes))) of true -> case al_truthy(xa_be_x64_ir_has_op_p(M4bAlIr, 18)) of true -> case al_truthy(xa_be_x64_ir_has_op_p(M4bAlIr, 14)) of true -> case al_truthy(al_car(xa_be_x64_check_ir_opts(M4bAlIr, nil, 0, true))) of true -> case (not al_truthy(xa_be_x64_ir_has_op_p(M4bFlIr, 18))) of true -> case al_truthy(al_car(xa_be_x64_check_ir_opts(M4bFlIr, nil, 0, true))) of true -> case al_truthy(xa_be_x64_ir_has_op_p(M4bSyIr, 53)) of true -> al_car(xa_be_x64_check_ir_opts(M4bSyIr, nil, 0, true)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
-    ShFr = ['x64-frame', nil, nil, 0, 0, 0, 0, nil, nil, #{}, -16, -24, -32, -40, 48, 48, #{}, nil, #{}, nil, 0, 0, #{}],
+    ShFr = al_vec(['x64-frame', nil, nil, 0, 0, 0, 0, nil, nil, #{}, -16, -24, -32, -40, 48, 48, #{}, nil, #{}, nil, 0, 0, #{}, 0, 0, #{}]),
     ShVm = xa_sb_put("a", 0, xa_sb_put("b", 1, #{})),
     ShLm = xa_sb_put(0, "rcx", xa_sb_put(1, "rax", #{})),
     ShIr = lists:reverse(al_nth(0, xa_be_x64_emit_shift(57, 57, "shl", "i64", [gpr | 0], [var, "a"], [var, "b"], ShLm, ShVm, ShFr, #{}, [nil, nil, Cmod0]))),
@@ -11890,6 +11974,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_vec(Xs) -> {al_vec, Xs}.
+
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
     Len = length(L),
@@ -11899,6 +11985,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

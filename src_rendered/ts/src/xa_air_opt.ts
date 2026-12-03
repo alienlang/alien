@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 282 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -828,6 +828,34 @@ export function xaAirOptAllDstsUnusedP(dsts: readonly unknown[], usesM: XaAirOpt
   }
 }
 
+/** Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list. */
+export function xaAirOptCountUsesOps(wl: readonly unknown[], usesM: XaAirOptUseMap): XaAirOptUseMap {
+  if ((wl === null)) {
+    return usesM;
+  } else {
+    const op = head(wl);
+    const rem = tail(wl);
+    const tag = xaAirVOpTag(op);
+    if (al_eq(tag, sym("var"))) {
+      const v = xaAirVOpArg1(op);
+      const c0 = usesM.get(v);
+      const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
+      return xaAirOptCountUsesOps(rem, mapPut(usesM, v, c));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirOptCountUsesOps(xaRevPrepend(xaAirVOpArg2(op), rem), usesM);
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      const bref = xaAirVOpArg2(op);
+      if (al_eq(xaAirVOpTag(bref), sym("blk-ref"))) {
+        return xaAirOptCountUsesOps(xaRevPrepend(xaAirVOpArg2(bref), rem), usesM);
+      } else {
+        return xaAirOptCountUsesOps(rem, usesM);
+      }
+    } else {
+      return xaAirOptCountUsesOps(rem, usesM);
+    }
+  }
+}
+
 /** Increments use counts in the live use-count map for each SSA variable referenced by an op. */
 export function xaAirOptIncVarsUses(vars: XaAirOptStrList, usesM: XaAirOptUseMap): XaAirOptUseMap {
   if ((vars === null)) {
@@ -858,13 +886,12 @@ export function xaAirOptDecVarsUses(vars: XaAirOptStrList, usesM: XaAirOptUseMap
   }
 }
 
-/** Accumulates SSA variable use counts across all instructions in a basic block. */
+/** Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation. */
 export function xaAirOptCountUsesInsts(insts: readonly unknown[], i: bigint, n: bigint, usesM: XaAirOptUseMap): XaAirOptUseMap {
   if ((i >= n)) {
     return usesM;
   } else {
-    const vars = xaAirVInstVars(al_vec_ref(insts, i));
-    return xaAirOptCountUsesInsts(insts, al_wrap((i + 1n)), n, xaAirOptIncVarsUses(vars, usesM));
+    return xaAirOptCountUsesInsts(insts, al_wrap((i + 1n)), n, xaAirOptCountUsesOps(xaAirInstArgs(al_vec_ref(insts, i)), usesM));
   }
 }
 
@@ -877,7 +904,7 @@ export function xaAirOptCountUsesBlks(blocks: readonly unknown[], b: bigint, nb:
     const insts = xaAirBlkInsts(blk);
     const u1 = xaAirOptCountUsesInsts(insts, 0n, al_len(insts), usesM);
     const term = xaAirBlkTerm(blk);
-    const u2 = ((term === null) ? u1 : xaAirOptIncVarsUses(xaAirVTermVars(term), u1));
+    const u2 = ((term === null) ? u1 : xaAirOptCountUsesOps(xaAirTermArgs(term), u1));
     return xaAirOptCountUsesBlks(blocks, al_wrap((b + 1n)), nb, u2);
   }
 }
@@ -885,7 +912,7 @@ export function xaAirOptCountUsesBlks(blocks: readonly unknown[], b: bigint, nb:
 /** Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts. */
 export function xaAirOptDceFilterRev(insts: readonly unknown[], i: bigint, usesM: XaAirOptUseMap, acc: readonly unknown[], changed: boolean): readonly unknown[] {
   if ((i < 0n)) {
-    return [xaAirListToVec(acc), usesM, changed];
+    return [(al_truthy(changed) ? xaAirListToVec(acc) : insts), usesM, changed];
   } else {
     const ins = al_vec_ref(insts, i);
     if (al_truthy(xaAirOptDceDroppableP(ins, usesM))) {

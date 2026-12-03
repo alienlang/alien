@@ -1106,7 +1106,52 @@
                 (print "  [PASS] cgap-regressions (u64/i64 bigint, tag-cse moving-GC, vlin/mlin/rlin verify+parity, ret-list/num, numberp)")
                 t)))))))))
 
-;; Run Step 6 (all 13 counted audit regression checks 6a..6k), returning final pass-cnt or -1.
+;; Run check 6l: Opus O2 audit regressions (F3 movsx-rr peephole + P5 AIR self-TCO parameter guards).
+(def check-audit-6l-o2audit (w comp alien) (!io !fs !exec)
+  (let* ((r-peep (sh/exec-cmd (list comp "--call" "xa-peephole-o2" "--args" "(((1 0 3) (145 32 0 2) (1 3 0) (21)))") ""))
+         (r-m0 (sh/exec-cmd (list comp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)") ""))
+         (r-m8 (sh/exec-cmd (list comp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 8 0 2) 8)") ""))
+         (o-peep (s/trim-right (at r-peep 1)))
+         (o-m0 (s/trim-right (at r-m0 1)))
+         (o-m8 (s/trim-right (at r-m8 1))))
+    (if (or (not (equal o-peep "((1 0 3) (145 32 0 2) (1 3 0) (21))"))
+            (not (equal o-m0 "t"))
+            (not (equal o-m8 "nil")))
+      (progn
+        (print (cat "FAIL: F3 movsx-rr peephole check: peep=" o-peep " mod0=" o-m0 " mod8=" o-m8))
+        nil)
+      (let* ((src-p (sh/path-join w "o2audit_p5.aln"))
+             (b-o1 (sh/path-join w "p5_air_o1"))
+             (b-o2 (sh/path-join w "p5_air_o2"))
+             (exp "(55 #(err \"Runtime type error\\n\") #(err \"i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\\n\"))")
+             (_ws (write-file src-p
+                    (cat "(def f ((x vec) y) (if (null y) 99 (f y nil)))\n"
+                         "(def g ((x i64) (n i64)) (if (fx<= n 0) (list x) (g (+ x 1) (fx- n 1))))\n"
+                         "(def good ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (good (fx- n 1) (fx+ acc n))))\n"
+                         "(def main () !try\n"
+                         "  (list (good 10 0)\n"
+                         "        (xa-try (lambda () (f (vec 1 2) \"not-a-vec\")))\n"
+                         "        (xa-try (lambda () (g 1152921504606846975 1)))))\n")))
+             (c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" "air" "-O1" "--file" src-p "--out-elf" b-o1) ""))
+             (c2 (sh/exec-cmd (list alien "--compiler" comp "--backend" "air" "-O2" "--file" src-p "--out-elf" b-o2) "")))
+        (if (or (not (fx= (at c1 0) 0)) (not (fx= (at c2 0) 0)))
+          (progn
+            (print "FAIL: P5 AIR self-TCO compile failed")
+            nil)
+          (let* ((r1 (sh/exec-cmd (list b-o1 "--call" "main") ""))
+                 (r2 (sh/exec-cmd (list b-o2 "--call" "main") ""))
+                 (o1 (s/trim-right (at r1 1)))
+                 (o2 (s/trim-right (at r2 1))))
+            (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0))
+                    (not (equal o1 exp)) (not (equal o2 exp)))
+              (progn
+                (print (cat "FAIL: P5 AIR self-TCO pguards: o1=" o1 " o2=" o2))
+                nil)
+              (progn
+                (print "  [PASS] opus-o2audit-m3 (F3 movsx-rr peephole + P5 AIR self-TCO pguards)")
+                t))))))))
+
+;; Run Step 6 (all 14 counted audit regression checks 6a..6l), returning final pass-cnt or -1.
 (def run-m3-phase6 (w comp alien eval-bin pass-cnt) (!io !fs !exec)
   (if (and (check-audit-c2 w comp alien eval-bin)
            (check-audit-h2 w comp alien)
@@ -1117,8 +1162,9 @@
            (check-audit-r2 w comp alien eval-bin)
            (check-audit-r3-linearity w comp)
            (check-audit-r3-fbip w comp)
-           (check-audit-6k-cgap w comp alien))
-    (fx+ pass-cnt 13)
+           (check-audit-6k-cgap w comp alien)
+           (check-audit-6l-o2audit w comp alien))
+    (fx+ pass-cnt 14)
     -1))
 
 ;; Execute the complete AIR M3 selftest suite inside work-dir w, returning process exit code 0 or 1.

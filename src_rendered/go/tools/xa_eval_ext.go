@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 735 fns, 0 structs | 123 effectful]
+// [Alien pure view (go) | 736 fns, 0 structs | 123 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -6400,7 +6400,9 @@ func xaeModParseImpOpts(opts any, tname any, expmap any, alias any, onlyset any,
 		} else {
 			ks := stringDowncase(alStr(kw))
 			if alEqual(ks, ":as") {
-				if ((!(alias == nil)) || (!pairp(alTail(opts))) || (!symbolp(alHead(alTail(opts))))) {
+				if (!(alias == nil)) {
+					return xaeRaise(alCat("Module error: duplicate :as option in import of ", tname))
+				} else if ((!pairp(alTail(opts))) || (!symbolp(alHead(alTail(opts))))) {
 					return xaeRaise(alCat("Module error: invalid :as option in import of ", tname))
 				} else {
 					al := stringDowncase(alStr(alHead(alTail(opts))))
@@ -11377,17 +11379,22 @@ func xaeExpectI64vec(v any, name any) any {
 	}
 }
 
-// Validates a proper list of 61-bit fixnum integers for i64-vec-from-list.
-func xaeCheckI64List(xs any, who any) any {
+// Checks a packed i64 lane before calling the native builtin, preserving its integer error.
+func xaeExpectI64Elem(v any) any {
+	if alTruthy(xaeFix64p(v)) {
+		return v
+	} else {
+		return xaeRaise("Expected integer")
+	}
+}
+
+// Validates a proper list of signed 64-bit integers for i64-vec-from-list.
+func xaeCheckI64List(xs any) any {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
-		x := xaeExpectInt(alHead(xs), who)
-		if alTruthy(xaeFix61p(x)) {
-			return xaeCheckI64List(alTail(xs), who)
-		} else {
-			return xaeRaise("Expected integer")
-		}
+		xaeExpectI64Elem(alHead(xs))
+		return xaeCheckI64List(alTail(xs))
 	} else {
 		return xaeRaise("Expected pair")
 	}
@@ -11401,22 +11408,22 @@ func init() {
 	xaeDefB(xaeBI64VecLen, "i64-vec-len", i64VecLen, i64vec)
 }
 
-// Builtin handler for i64-vec-make enforcing size 0..33554432 and 61-bit fixnum fill value.
+// Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value.
 func xaeBI64VecMake(args any, genv any) any {
 	xaeArity2(args, "i64-vec-make")
 	n := xaeExpectIdx(alHead(args), "i64-vec-make")
 	if ((n < 0) || (n > 33554432)) {
 		return xaeRaise("Vector size out of range (valid sizes are 0 to 33554432 elements)")
 	} else {
-		fill := xaeExpectIdx(alHead(alTail(args)), "i64-vec-make")
+		fill := xaeExpectI64Elem(alHead(alTail(args)))
 		return i64VecMake(n, fill)
 	}
 }
 
-// Builtin handler for i64-vec-from-list checking fixnum list elements before constructing a packed i64-vec.
+// Builtin handler for i64-vec-from-list checking signed 64-bit elements before constructing a packed i64-vec.
 func xaeBI64VecFromList(args any, genv any) any {
 	xs := xaeArity1(args, "i64-vec-from-list")
-	xaeCheckI64List(xs, "i64-vec-from-list")
+	xaeCheckI64List(xs)
 	return i64VecFromList(xs)
 }
 
@@ -11424,7 +11431,7 @@ func init() {
 	xaeDefBRef(xaeBI64VecRef, "i64-vec-ref", i64vec, int, i64VecLen, i64VecRef)
 }
 
-// Builtin handler for i64-vec-set supporting negative indexing and enforcing 61-bit fixnum index and element values.
+// Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
 func xaeBI64VecSet(args any, genv any) any {
 	xaeArity3(args, "i64-vec-set")
 	v := xaeExpectI64vec(alHead(args), "i64-vec-set")
@@ -11434,7 +11441,7 @@ func xaeBI64VecSet(args any, genv any) any {
 	if ((ridx < 0) || (ridx >= n)) {
 		return xaeRaise("Index out of bounds")
 	} else {
-		val := xaeExpectIdx(nth(2, args), "i64-vec-set")
+		val := xaeExpectI64Elem(nth(2, args))
 		return i64VecSet(v, ridx, val)
 	}
 }

@@ -40,17 +40,20 @@
         nil
         (equal (sub s 0 np) prefix))))
 
-  ;; Accumulates remaining list items separated by delimiter into target string.
-  (def- join-loop ((parts SegList) (sep str) (acc str)) -> str
-    (if (null parts)
-      acc
-      (join-loop (cdr parts) sep (cat acc sep (car parts)))))
+  ;; Concatenates adjacent pairs of strings with the delimiter, halving the list for the next join pass.
+  (def- join-pass ((parts SegList) (sep str) (acc SegList)) -> SegList
+    (cond
+      ((null parts) (reverse acc))
+      ((null (cdr parts)) (reverse (cons (car parts) acc)))
+      (t (join-pass (cddr parts) sep (cons (cat (car parts) sep (cadr parts)) acc)))))
 
-  ;; Joins a list of path segment strings using a delimiter string without trailing separator.
+  ;; Joins path segment strings with a delimiter by balanced pairwise passes: O(L log N) bytes copied instead
+  ;; of the O(L*N) left fold, using only Lean-modelled ops (the builtin string-join is not extractable).
   (def- join-parts ((parts SegList) (sep str)) -> str
-    (if (null parts)
-      ""
-      (join-loop (cdr parts) sep (car parts))))
+    (cond
+      ((null parts) "")
+      ((null (cdr parts)) (car parts))
+      (t (join-parts (join-pass parts sep nil) sep))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure lexical path operations
@@ -142,7 +145,23 @@
   (def segs-safe-root-p ((segs SegList)) -> bool
     (segs-safe-p segs 0))
 
-  ;; Confines path strictly within workspace root lexically, rejecting escapes and NUL bytes.
+  ;; Tests whether normalized path p lies inside normalized workspace ws: equal to it, or beneath it without climbing
+  ;; back out (a workspace made only of ".." segments, such as "../..", can be followed by more ".." segments), or
+  ;; (for ".") any relative path that does not climb above the starting directory.
+  (def- inside-ws-p ((p str) (ws str)) -> bool
+    (cond
+      ((equal p ws) t)
+      ((equal ws "/") (fx= (char-code-at p 0) 47))
+      ((equal ws ".")
+       (not (or (fx= (char-code-at p 0) 47) (equal p "..") (starts-with-p p "../"))))
+      ((starts-with-p p (cat ws "/"))
+       (let ((rest (sub p (fx+ (len ws) 1) (len p))))
+         (not (or (equal rest "..") (starts-with-p rest "../")))))
+      (t nil)))
+
+  ;; Confines raw-path to workspace lexically (no I/O): joins, normalizes '.'/'..'/'//', then checks containment,
+  ;; so re-entrant paths like ws/x/../../ws/y are accepted exactly as resolve-canonical accepts them. Returns
+  ;; (cons t normalized-path) or (cons nil err) for empty/NUL inputs and paths that end up outside the workspace.
   (def resolve-lexical ((workspace str) (raw-path str)) -> PathResult
     (let ((ws-stripped (strip-trailing-slash workspace))
           (n (len raw-path)))
@@ -157,25 +176,17 @@
          (cons nil "path contains NUL byte"))
         (t
          (let* ((ws (normalize-lexical ws-stripped))
-                (prefix (if (equal ws "/") "/" (cat ws "/"))))
+                (prefix (if (equal ws "/") "/" (cat ws "/")))
+                (is-abs (fx= (char-code-at raw-path 0) 47))
+                (joined (cond
+                          (is-abs raw-path)
+                          ((equal ws "/") (cat "/" raw-path))
+                          (t (cat ws "/" raw-path))))
+                (norm (normalize-lexical joined)))
            (cond
-             ;; Absolute raw-path: must reside under workspace prefix
-             ((fx= (char-code-at raw-path 0) 47)
-              (cond
-                ((equal raw-path ws)
-                 (cons t ws))
-                ((starts-with-p raw-path prefix)
-                 (let* ((rel (sub raw-path (len prefix) n))
-                        (segs (split-segments rel)))
-                   (if (segs-safe-p segs 0)
-                     (cons t (normalize-lexical raw-path))
-                     (cons nil (cat "path escapes workspace: " raw-path)))))
-                (t
-                 (cons nil (cat "path outside workspace: " raw-path)))))
-             ;; Relative raw-path: check segments and join with workspace
+             ((inside-ws-p norm ws)
+              (cons t norm))
+             ((and is-abs (not (equal raw-path ws)) (not (starts-with-p raw-path prefix)))
+              (cons nil (cat "path outside workspace: " raw-path)))
              (t
-              (let ((segs (split-segments raw-path)))
-                (if (segs-safe-p segs 0)
-                  (let ((joined (if (equal ws "/") (cat "/" raw-path) (cat ws "/" raw-path))))
-                    (cons t (normalize-lexical joined)))
-                  (cons nil (cat "path escapes workspace: " raw-path))))))))))))
+              (cons nil (cat "path escapes workspace: " raw-path))))))))))
