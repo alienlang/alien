@@ -1707,10 +1707,11 @@
 (def xa-air-rt-s-guarded (specs st)
   (let* ((chk (if (null specs) (error "xa-air-rt: checked access without guards") t))
          (err (xa-air-rt-fresh-blk "soob_" st))
-         (r (xa-air-rt-s-guards-loop specs nil (list 'blk-ref (car err) nil) nil (cdr err)))
-         (st1 (xa-air-rt-open-blk (car err) nil (list "cold") (cdr r)))
-         (st2 (xa-air-rt-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil) st1)))
-    (xa-air-rt-open-blk (car r) nil nil st2)))
+         (r (xa-air-rt-s-guards-loop specs nil (list 'blk-ref (car err) nil) nil (cdr err))))
+    (->> (xa-air-rt-open-blk (car err) nil (list "cold") (cdr r))
+      (xa-air-rt-close-blk
+        (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil))
+      (xa-air-rt-open-blk (car r) nil nil))))
 
 ;; Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
 ;; "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are

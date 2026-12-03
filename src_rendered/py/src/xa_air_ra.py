@@ -2748,9 +2748,10 @@ def xa_air_ra_w_insts(minsts, i, n, bw, wm):
         return wm
     else:
         mi = al_vec_ref(minsts, i)
-        wm1 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, wm)
-        wm2 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, wm1)
-        return xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, wm2)
+        __th_1 = wm
+        __th_2 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, __th_1)
+        __th_3 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, __th_2)
+        return xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, __th_3)
 
 # Accumulates loop-depth-weighted spill costs for all vregs across `order`.
 def xa_air_ra_w_blks(ord, blks, ord_pos, backedges, hdr_m, wm):
@@ -2764,9 +2765,10 @@ def xa_air_ra_w_blks(ord, blks, ord_pos, backedges, hdr_m, wm):
         params = xa_air_ra_mblk_params(blk)
         wm0 = (xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm) if (pairp(params) and al_truthy(xa_sb_has_p(bid, hdr_m))) else xa_air_ra_w_vids(params, bw, wm))
         minsts = xa_air_ra_mblk_minsts(blk)
-        wm1 = xa_air_ra_w_insts(minsts, 0, al_len(minsts), bw, wm0)
-        wm2 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, wm1)
-        return xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, wm2)
+        __th_1 = wm0
+        __th_2 = xa_air_ra_w_insts(minsts, 0, al_len(minsts), bw, __th_1)
+        __th_3 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, __th_2)
+        return xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, __th_3)
 
 # Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
 def xa_air_ra_compute_weights(order, blks):

@@ -1669,11 +1669,10 @@ end, al_nth(1, Ins), al_nth(2, al_car(R1))],
                             end,
                             Sm1_2 = case (al_nth(2, Ins) =:= 29) of
                                 true -> nil;
-                                false ->
-                                    case ((D_1 < 31) andalso (not (SlotM =:= nil orelse SlotM =:= []))) of
-                                        true -> xa_be_a64_peep_al_del_slot_reg(D_1, SlotM, nil);
-                                        false -> SlotM
-                                    end
+                                false -> case ((D_1 < 31) andalso (not (SlotM =:= nil orelse SlotM =:= []))) of
+                                    true -> xa_be_a64_peep_al_del_slot_reg(D_1, SlotM, nil);
+                                    false -> SlotM
+                                end
                             end,
                             xa_be_a64_peep_run(R1, RefM, SafeSlotMin, HasJtblP, Cm1_2, Am1_2, Sm1_2, [Ins | Acc])
                     end
@@ -1826,11 +1825,10 @@ end],
                 end,
                 Sm1_9 = case ((((Op =:= 'add-r') orelse (Op =:= 'sub-r') orelse (Op =:= 'add-i12') orelse (Op =:= 'sub-i12')) andalso (al_nth(2, Ins) =:= 29)) orelse ((Op =:= 'add-r') andalso (al_nth(3, Ins) =:= 29))) of
                     true -> nil;
-                    false ->
-                        case ((D_3 < 31) andalso (not (SlotM =:= nil orelse SlotM =:= []))) of
-                            true -> xa_be_a64_peep_al_del_slot_reg(D_3, SlotM, nil);
-                            false -> SlotM
-                        end
+                    false -> case ((D_3 < 31) andalso (not (SlotM =:= nil orelse SlotM =:= []))) of
+                        true -> xa_be_a64_peep_al_del_slot_reg(D_3, SlotM, nil);
+                        false -> SlotM
+                    end
                 end,
                 xa_be_a64_peep_run(R1, RefM, SafeSlotMin, HasJtblP, Cm1_8, Am1_8, Sm1_9, [Ins | Acc]);
                 _ -> xa_be_a64_peep_run(R1, RefM, SafeSlotMin, HasJtblP, nil, nil, nil, [Ins | Acc])
@@ -7471,11 +7469,10 @@ xa_be_a64_emit_fma(DstXloc, D0Ty, OpA, OpB, OpC, LocMap, Vmap, Fr, DataMap, St) 
     end,
     Rb = case (Bx >= 0) of
         true -> Bx;
-        false ->
-            case (Ax < 0) of
-                true -> 31;
-                false -> 30
-            end
+        false -> case (Ax < 0) of
+            true -> 31;
+            false -> 30
+        end
     end,
     BorrowP = ((Cx < 0) andalso (Ax < 0) andalso (Bx < 0) andalso (Dx < 0)),
     Rc = case (Cx >= 0) of
@@ -11305,36 +11302,35 @@ xa_be_a64_bool_join_info(Blk, Bid, UseCntM) ->
                                             A0s = xa_air_inst_args(Ins0),
                                             case (not ((is_list(D0s) andalso D0s =/= []) andalso al_null(al_cdr(D0s)) andalso (xa_air_v_dst_name(al_car(D0s)) =:= Cname) andalso (xa_sb_get_val(Cname, UseCntM) =:= 1))) of
                                                 true -> nil;
-                                                false ->
-                                                    case (((Op0 =:= "l.ne") orelse (Op0 =:= "l.eq")) andalso al_truthy(begin
+                                                false -> case (((Op0 =:= "l.ne") orelse (Op0 =:= "l.eq")) andalso al_truthy(begin
     X0 = al_nth(0, A0s),
     X1 = al_nth(1, A0s),
     (((xa_air_v_op_tag(X0) =:= var) andalso (xa_air_v_op_arg1(X0) =:= Pname) andalso (xa_air_v_op_tag(X1) =:= 'imm-i') andalso (xa_air_v_op_arg1(X1) =:= 0)) orelse ((xa_air_v_op_tag(X1) =:= var) andalso (xa_air_v_op_arg1(X1) =:= Pname) andalso (xa_air_v_op_tag(X0) =:= 'imm-i') andalso (xa_air_v_op_arg1(X0) =:= 0)))
 end)) of
-                                                        true -> case (Op0 =:= "l.eq") of
-                                                            true -> [Fbref, Tbref];
-                                                            false -> [Tbref, Fbref]
-                                                        end;
-                                                        false -> case (al_truthy(xa_air_v_type_is_p(Pty, "b1")) andalso (Op0 =:= "l.and") andalso al_truthy(begin
+                                                    true -> case (Op0 =:= "l.eq") of
+                                                        true -> [Fbref, Tbref];
+                                                        false -> [Tbref, Fbref]
+                                                    end;
+                                                    false -> case (al_truthy(xa_air_v_type_is_p(Pty, "b1")) andalso (Op0 =:= "l.and") andalso al_truthy(begin
     X0_1 = al_nth(0, A0s),
     X1_1 = al_nth(1, A0s),
     (((xa_air_v_op_tag(X0_1) =:= var) andalso (xa_air_v_op_arg1(X0_1) =:= Pname) andalso (xa_air_v_op_tag(X1_1) =:= 'imm-i') andalso (xa_air_v_op_arg1(X1_1) =:= 1)) orelse ((xa_air_v_op_tag(X1_1) =:= var) andalso (xa_air_v_op_arg1(X1_1) =:= Pname) andalso (xa_air_v_op_tag(X0_1) =:= 'imm-i') andalso (xa_air_v_op_arg1(X0_1) =:= 1)))
 end)) of
-                                                            true -> [Tbref, Fbref];
-                                                            false -> case (al_truthy(xa_air_v_type_is_p(Pty, "b1")) andalso (Op0 =:= "l.zext")) of
-                                                                true -> HasTy = ((is_list(A0s) andalso A0s =/= []) andalso (xa_air_v_op_tag(al_car(A0s)) =:= 'imm-type')),
-                                                                S0 = case al_truthy(HasTy) of
-                                                                    true -> al_nth(1, A0s);
-                                                                    false -> al_car(A0s)
-                                                                end,
-                                                                case ((xa_air_v_op_tag(S0) =:= var) andalso (xa_air_v_op_arg1(S0) =:= Pname)) of
-                                                                    true -> [Tbref, Fbref];
-                                                                    false -> nil
-                                                                end;
+                                                        true -> [Tbref, Fbref];
+                                                        false -> case (al_truthy(xa_air_v_type_is_p(Pty, "b1")) andalso (Op0 =:= "l.zext")) of
+                                                            true -> HasTy = ((is_list(A0s) andalso A0s =/= []) andalso (xa_air_v_op_tag(al_car(A0s)) =:= 'imm-type')),
+                                                            S0 = case al_truthy(HasTy) of
+                                                                true -> al_nth(1, A0s);
+                                                                false -> al_car(A0s)
+                                                            end,
+                                                            case ((xa_air_v_op_tag(S0) =:= var) andalso (xa_air_v_op_arg1(S0) =:= Pname)) of
+                                                                true -> [Tbref, Fbref];
                                                                 false -> nil
-                                                            end
+                                                            end;
+                                                            false -> nil
                                                         end
                                                     end
+                                                end
                                             end;
                                             false -> nil
                                         end
@@ -13210,17 +13206,15 @@ xa_be_a64_finish_elf_from_user(UChunks, Cmod0c, UsesJitP, BcloRefs0, RtPr, TopFn
 xa_be_a64_merge_top_fused(TopRes, Mpl, NewId) ->
     case (TopRes =:= nil orelse TopRes =:= []) of
         true -> [nil, al_nth(1, Mpl), al_nth(2, Mpl), al_nth(3, Mpl), al_nth(4, Mpl)];
-        false ->
-            case al_truthy(xa_air_err_p(TopRes)) of
-                true -> error(al_cdr(TopRes));
-                false ->
-                    Cmod = al_nth(1, Mpl),
-                    M2 = xa_be_a64_par_merge_fused_res(al_vec([TopRes]), 0, 1, Cmod, NewId, nil, lists:reverse(al_nth(2, Mpl)), al_nth(3, Mpl), al_nth(4, Mpl), xa_cmod_xcmsyms(Cmod), xa_cmod_xcmsymord(Cmod), xa_cmod_xcmstrs(Cmod), xa_cmod_xcmstrord(Cmod), xa_cmod_xcmbigs(Cmod), xa_cmod_xcmbigord(Cmod), xa_cmod_xcmquos(Cmod), xa_cmod_xcmdata(Cmod)),
-                    case al_truthy(xa_air_err_p(M2)) of
-                        true -> error(al_cdr(M2));
-                        false -> al_cdr(M2)
-                    end
+        false -> case al_truthy(xa_air_err_p(TopRes)) of
+            true -> error(al_cdr(TopRes));
+            false -> Cmod = al_nth(1, Mpl),
+            M2 = xa_be_a64_par_merge_fused_res(al_vec([TopRes]), 0, 1, Cmod, NewId, nil, lists:reverse(al_nth(2, Mpl)), al_nth(3, Mpl), al_nth(4, Mpl), xa_cmod_xcmsyms(Cmod), xa_cmod_xcmsymord(Cmod), xa_cmod_xcmstrs(Cmod), xa_cmod_xcmstrord(Cmod), xa_cmod_xcmbigs(Cmod), xa_cmod_xcmbigord(Cmod), xa_cmod_xcmquos(Cmod), xa_cmod_xcmdata(Cmod)),
+            case al_truthy(xa_air_err_p(M2)) of
+                true -> error(al_cdr(M2));
+                false -> al_cdr(M2)
             end
+        end
     end.
 
 %% Select the full AArch64 runtime when JIT is used, else tree-shake it (re-including sandbox worker if isolated sandbox is live).
@@ -13491,11 +13485,10 @@ xa_be_a64_compile_jit_from_cmod(Cmod0, Symalist, Jitvbase) ->
     Cmod0c1 = xa_be_a64_cmod_reset_code(al_nth(1, UPl)),
     TRes = case al_null(al_cdr(FSp)) of
         true -> xa_air_ok([nil, Cmod0c1]);
-        false ->
-            case al_truthy(Sb) of
-                true -> xa_be_a64_compile_mod_loop_opts(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, true, nil);
-                false -> xa_be_a64_compile_mod_par(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil)
-            end
+        false -> case al_truthy(Sb) of
+            true -> xa_be_a64_compile_mod_loop_opts(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, true, nil);
+            false -> xa_be_a64_compile_mod_par(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, nil, nil)
+        end
     end,
     TPl = case al_truthy(xa_air_err_p(TRes)) of
         true -> error(al_cdr(TRes));

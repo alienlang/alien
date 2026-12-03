@@ -202,11 +202,13 @@
                     (xa-air-opt-fmap-inter-delta k1s k2m (map) m1 m2 base)))
                 (let ((n1 (map-len m1))
                       (n2 (map-len m2)))
-                  (if (or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
-                    (xa-air-opt-fmap-empty)
-                    (if (fx<= n1 n2)
-                      (xa-air-opt-fmap-inter-loop (map-keys m1) m1 m2 (xa-air-opt-fmap-empty))
-                      (xa-air-opt-fmap-inter-loop (map-keys m2) m2 m1 (xa-air-opt-fmap-empty)))))))))))))
+                  (cond
+                    ((or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
+                     (xa-air-opt-fmap-empty))
+                    ((fx<= n1 n2)
+                     (xa-air-opt-fmap-inter-loop (map-keys m1) m1 m2 (xa-air-opt-fmap-empty)))
+                    (t
+                     (xa-air-opt-fmap-inter-loop (map-keys m2) m2 m1 (xa-air-opt-fmap-empty)))))))))))))
 
 ;; Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata)
 (def xa-air-opt-pmap-empty ()
@@ -273,11 +275,13 @@
                     (xa-air-opt-pmap-inter-delta k1s k2m (map) m1 m2 base)))
                 (let ((n1 (map-len m1))
                       (n2 (map-len m2)))
-                  (if (or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
-                    (xa-air-opt-pmap-empty)
-                    (if (fx<= n1 n2)
-                      (xa-air-opt-pmap-inter-keys (map-keys m1) m1 m2 (xa-air-opt-pmap-empty))
-                      (xa-air-opt-pmap-inter-keys (map-keys m2) m2 m1 (xa-air-opt-pmap-empty)))))))))))))
+                  (cond
+                    ((or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
+                     (xa-air-opt-pmap-empty))
+                    ((fx<= n1 n2)
+                     (xa-air-opt-pmap-inter-keys (map-keys m1) m1 m2 (xa-air-opt-pmap-empty)))
+                    (t
+                     (xa-air-opt-pmap-inter-keys (map-keys m2) m2 m1 (xa-air-opt-pmap-empty)))))))))))))
 
 ;; Generic operand substitution (subst maps vname -> operand)
 ;; Transitively resolves a 'var operand through a substitution map (capped at 64 hops against cycles).
@@ -1503,9 +1507,12 @@
                        (fm1 (if (not (null pfm)) pfm (xa-sb-get-val dom exit-m)))
                        (fm0 (if (null fm1) (xa-air-opt-fmap-empty) fm1))
                        (lpm (xa-sb-get-val b lh-pfacts))
-                       (epf (if (not (null lpm))
-                              lpm
-                              (if (null bparams) (map) (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil))))
+                       (epf
+                         (cond
+                           ((not (null lpm)) lpm)
+                           ((null bparams) (map))
+                           (t
+                            (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil))))
                        (fm2 (if (null bparams) fm0 (xa-air-opt-h-apply-edge-pfacts bparams epf fm0))))
                   (if (null bparams) fm2 (xa-air-opt-h-seed-params bparams fm2))))))
            (sr (xa-air-opt-h-lh-scan-insts insts 0 (vec-len insts) in-fm cond-m nil nil))

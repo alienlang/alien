@@ -7599,23 +7599,22 @@ def xa_be_a64_bool_join_info(blk, bid, use_cnt_m):
                         a0s = xa_air_inst_args(ins0)
                         if (not (pairp(d0s) and (tail(d0s) is None) and al_equal(xa_air_v_dst_name(head(d0s)), cname) and al_equal(xa_sb_get_val(cname, use_cnt_m), 1))):
                             return None
-                        else:
-                            if ((al_equal(op0, "l.ne") or al_equal(op0, "l.eq")) and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 0)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 0))))))(nth(0, a0s), nth(1, a0s)))):
-                                if al_equal(op0, "l.eq"):
-                                    return [fbref, tbref]
-                                else:
-                                    return [tbref, fbref]
-                            elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.and") and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 1)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 1))))))(nth(0, a0s), nth(1, a0s)))):
+                        elif ((al_equal(op0, "l.ne") or al_equal(op0, "l.eq")) and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 0)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 0))))))(nth(0, a0s), nth(1, a0s)))):
+                            if al_equal(op0, "l.eq"):
+                                return [fbref, tbref]
+                            else:
                                 return [tbref, fbref]
-                            elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.zext")):
-                                has_ty = (pairp(a0s) and al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")))
-                                s0 = (nth(1, a0s) if al_truthy(has_ty) else head(a0s))
-                                if (al_eq(xa_air_v_op_tag(s0), sym("var")) and al_equal(xa_air_v_op_arg1(s0), pname)):
-                                    return [tbref, fbref]
-                                else:
-                                    return None
+                        elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.and") and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 1)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 1))))))(nth(0, a0s), nth(1, a0s)))):
+                            return [tbref, fbref]
+                        elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.zext")):
+                            has_ty = (pairp(a0s) and al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")))
+                            s0 = (nth(1, a0s) if al_truthy(has_ty) else head(a0s))
+                            if (al_eq(xa_air_v_op_tag(s0), sym("var")) and al_equal(xa_air_v_op_arg1(s0), pname)):
+                                return [tbref, fbref]
                             else:
                                 return None
+                        else:
+                            return None
                     else:
                         return None
 

@@ -3486,9 +3486,10 @@ func xaAirRaWInsts(minsts any, i any, n any, bw any, wm any) any {
 		return wm
 	} else {
 		mi := alVecRef(minsts, i)
-		wm1 := xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, wm)
-		wm2 := xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, wm1)
-		return xaAirRaWInsts(minsts, alWrap((i + 1)), n, bw, wm2)
+		__th_1 := wm
+		__th_2 := xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, __th_1)
+		__th_3 := xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, __th_2)
+		return xaAirRaWInsts(minsts, alWrap((i + 1)), n, bw, __th_3)
 	}
 }
 
@@ -3519,9 +3520,10 @@ func xaAirRaWBlks(ord any, blks any, ordPos any, backedges any, hdrM any, wm any
 		params := xaAirRaMblkParams(blk)
 		wm0 := func() any { if (pairp(params) && alTruthy(xaSbHasP(bid, hdrM))) { return xaAirRaWVids(params, alWrap((2 * bw)), wm) }; return xaAirRaWVids(params, bw, wm) }()
 		minsts := xaAirRaMblkMinsts(blk)
-		wm1 := xaAirRaWInsts(minsts, 0, alLen(minsts), bw, wm0)
-		wm2 := xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, wm1)
-		return xaAirRaWBlks(alTail(ord), blks, ordPos, backedges, hdrM, wm2)
+		__th_1 := wm0
+		__th_2 := xaAirRaWInsts(minsts, 0, alLen(minsts), bw, __th_1)
+		__th_3 := xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, __th_2)
+		return xaAirRaWBlks(alTail(ord), blks, ordPos, backedges, hdrM, __th_3)
 	}
 }
 

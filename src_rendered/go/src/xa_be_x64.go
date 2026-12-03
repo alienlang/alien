@@ -9107,34 +9107,32 @@ func xaBeX64BoolJoinInfo(blk any, bid any, useCntM any) any {
 						a0s := xaAirInstArgs(ins0)
 						if (!(pairp(d0s) && (alTail(d0s) == nil) && alEqual(xaAirVDstName(alHead(d0s)), cname) && alEqual(xaSbGetVal(cname, useCntM), 1))) {
 							return nil
-						} else {
-							if ((alEqual(op0, "l.ne") || alEqual(op0, "l.eq")) && alTruthy(func() any {
+						} else if ((alEqual(op0, "l.ne") || alEqual(op0, "l.eq")) && alTruthy(func() any {
 	x0 := nth(0, a0s)
 	x1 := nth(1, a0s)
 	return ((alEq(xaAirVOpTag(x0), alSym("var")) && alEqual(xaAirVOpArg1(x0), pname) && alEq(xaAirVOpTag(x1), alSym("imm-i")) && alEqual(xaAirVOpArg1(x1), 0)) || (alEq(xaAirVOpTag(x1), alSym("var")) && alEqual(xaAirVOpArg1(x1), pname) && alEq(xaAirVOpTag(x0), alSym("imm-i")) && alEqual(xaAirVOpArg1(x0), 0)))
 }())) {
-								if alEqual(op0, "l.eq") {
-									return []any{fbref, tbref}
-								} else {
-									return []any{tbref, fbref}
-								}
-							} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.and") && alTruthy(func() any {
+							if alEqual(op0, "l.eq") {
+								return []any{fbref, tbref}
+							} else {
+								return []any{tbref, fbref}
+							}
+						} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.and") && alTruthy(func() any {
 	x0 := nth(0, a0s)
 	x1 := nth(1, a0s)
 	return ((alEq(xaAirVOpTag(x0), alSym("var")) && alEqual(xaAirVOpArg1(x0), pname) && alEq(xaAirVOpTag(x1), alSym("imm-i")) && alEqual(xaAirVOpArg1(x1), 1)) || (alEq(xaAirVOpTag(x1), alSym("var")) && alEqual(xaAirVOpArg1(x1), pname) && alEq(xaAirVOpTag(x0), alSym("imm-i")) && alEqual(xaAirVOpArg1(x0), 1)))
 }())) {
+							return []any{tbref, fbref}
+						} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.zext")) {
+							hasTy := (pairp(a0s) && alEq(xaAirVOpTag(alHead(a0s)), alSym("imm-type")))
+							s0 := func() any { if alTruthy(hasTy) { return nth(1, a0s) }; return alHead(a0s) }()
+							if (alEq(xaAirVOpTag(s0), alSym("var")) && alEqual(xaAirVOpArg1(s0), pname)) {
 								return []any{tbref, fbref}
-							} else if (alTruthy(xaAirVTypeIsP(pty, "b1")) && alEqual(op0, "l.zext")) {
-								hasTy := (pairp(a0s) && alEq(xaAirVOpTag(alHead(a0s)), alSym("imm-type")))
-								s0 := func() any { if alTruthy(hasTy) { return nth(1, a0s) }; return alHead(a0s) }()
-								if (alEq(xaAirVOpTag(s0), alSym("var")) && alEqual(xaAirVOpArg1(s0), pname)) {
-									return []any{tbref, fbref}
-								} else {
-									return nil
-								}
 							} else {
 								return nil
 							}
+						} else {
+							return nil
 						}
 					} else {
 						return nil
@@ -9879,7 +9877,15 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 				d := nth(1, ins)
 				cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 				am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
-				sm1 := func() any { if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) { return nil }; return func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }() }()
+				sm1 := func() any {
+	if ((nth(2, ins) == 5) && (nth(3, ins) < 0)) {
+		return nil
+	} else if (slotM == nil) {
+		return nil
+	} else {
+		return xaBeX64PeepAlDelSlotReg(d, slotM, nil)
+	}
+}()
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, nil, alCons(ins, acc))
 			}
 		case 145:

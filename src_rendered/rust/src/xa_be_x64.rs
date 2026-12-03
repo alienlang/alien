@@ -8331,34 +8331,32 @@ pub fn xa_be_x64_bool_join_info(blk: Val, bid: Val, use_cnt_m: Val) -> Val {
                         let a0s = xa_air_inst_args(ins0);
                         if (!(pairp(d0s) && tail(d0s).is_none() && (xa_air_v_dst_name(head(d0s)) == cname) && (xa_sb_get_val(cname, use_cnt_m) == 1))) {
                             None
-                        } else {
-                            if (((op0 == "l.ne") || (op0 == "l.eq")) && al_truthy({
+                        } else if (((op0 == "l.ne") || (op0 == "l.eq")) && al_truthy({
     let x0 = nth(0, a0s);
     let x1 = nth(1, a0s);
     ((al_eq(xa_air_v_op_tag(x0), sym("var")) && ((xa_air_v_op_arg1(x0) == pname) && (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) && (xa_air_v_op_arg1(x1) == 0)))) || (al_eq(xa_air_v_op_tag(x1), sym("var")) && ((xa_air_v_op_arg1(x1) == pname) && (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) && (xa_air_v_op_arg1(x0) == 0)))))
 })) {
-                                if (op0 == "l.eq") {
-                                    vec![fbref, tbref]
-                                } else {
-                                    vec![tbref, fbref]
-                                }
-                            } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.and") && al_truthy({
+                            if (op0 == "l.eq") {
+                                vec![fbref, tbref]
+                            } else {
+                                vec![tbref, fbref]
+                            }
+                        } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.and") && al_truthy({
     let x0 = nth(0, a0s);
     let x1 = nth(1, a0s);
     ((al_eq(xa_air_v_op_tag(x0), sym("var")) && ((xa_air_v_op_arg1(x0) == pname) && (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) && (xa_air_v_op_arg1(x1) == 1)))) || (al_eq(xa_air_v_op_tag(x1), sym("var")) && ((xa_air_v_op_arg1(x1) == pname) && (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) && (xa_air_v_op_arg1(x0) == 1)))))
 })) {
+                            vec![tbref, fbref]
+                        } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.zext")) {
+                            let has_ty = (pairp(a0s) && al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")));
+                            let s0 = (if al_truthy(has_ty) { nth(1, a0s) } else { head(a0s) });
+                            if (al_eq(xa_air_v_op_tag(s0), sym("var")) && (xa_air_v_op_arg1(s0) == pname)) {
                                 vec![tbref, fbref]
-                            } else if (al_truthy(xa_air_v_type_is_p(pty, "b1")) && (op0 == "l.zext")) {
-                                let has_ty = (pairp(a0s) && al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")));
-                                let s0 = (if al_truthy(has_ty) { nth(1, a0s) } else { head(a0s) });
-                                if (al_eq(xa_air_v_op_tag(s0), sym("var")) && (xa_air_v_op_arg1(s0) == pname)) {
-                                    vec![tbref, fbref]
-                                } else {
-                                    None
-                                }
                             } else {
                                 None
                             }
+                        } else {
+                            None
                         }
                     } else {
                         None

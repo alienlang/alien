@@ -6471,7 +6471,11 @@
          (has-hdr (and (numberp hdr) (>= hdr 0) (= (mod hdr 8) 0)))
          (kind (if has-hdr (mod hdr 256) -1))
          (hsz (if has-hdr (/ (- hdr kind) 256) 0))
-         (tb (if (not (null mty)) (xa-air-type-bytes mty) (if (not (null vty)) (xa-air-type-bytes vty) 8)))
+         (tb
+           (cond
+             ((not (null mty)) (xa-air-type-bytes mty))
+             ((not (null vty)) (xa-air-type-bytes vty))
+             (t 8)))
          (sw (if (> tb 0) tb 8)))
     (cond
       ((not (eq (xa-air-v-op-tag off-op) 'imm-i))
