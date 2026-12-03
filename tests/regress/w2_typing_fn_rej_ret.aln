@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k
+(def bad () -> (fn (i64) str) (lambda (x) (fx+ x 1)))
+(def main () (bad))

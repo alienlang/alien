@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k
+;; H2: untyped module calling a local non-function binding is rejected statically.
+(def main () (let ((x 42)) (x 1)))
