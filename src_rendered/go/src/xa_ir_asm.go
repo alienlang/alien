@@ -3862,15 +3862,14 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	}
 }
 
-// Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS.
+// Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them.
 func xaPeepEflagsSafeNextP(ins any) any {
 	if (pairp(ins) == nil) {
 		return nil
 	} else {
-		op := alHead(ins)
-		__xar_case_k := op
+		__xar_case_k := alHead(ins)
 		switch __xar_case_k {
-		case 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 16, 17, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 59, 60:
+		case 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 59:
 			return true
 		default:
 			return nil

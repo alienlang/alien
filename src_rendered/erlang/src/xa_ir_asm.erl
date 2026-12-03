@@ -3667,14 +3667,13 @@ xa_peep_op_modifies_reg_p(Ins, Reg) ->
         _ -> true
     end.
 
-%% Test whether a lookahead instruction is statically proven to clobber or not read EFLAGS.
+%% Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them.
 xa_peep_eflags_safe_next_p(Ins) ->
     case al_null((is_list(Ins) andalso Ins =/= [])) of
         true -> nil;
         false ->
-            Op = al_car(Ins),
-            case Op of
-                AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 3; AlCase_1 =:= 4; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 59; AlCase_1 =:= 60 -> true;
+            case al_car(Ins) of
+                AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 59 -> true;
                 _ -> nil
             end
     end.
