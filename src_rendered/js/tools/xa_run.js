@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 184 fns, 0 structs | 81 effectful]
-// effects: sys-exec=34, io=1
+// [Alien pure view (js) | 185 fns, 0 structs | 81 effectful]
+// effects: sys-exec=34, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -144,44 +144,68 @@ function xarLetErrWith(errSpec, bnds, ...body) {
 /** Tagged tuple vector returned by compilation or self-test helpers. */
 /** @typedef {readonly unknown[]} XarVecRes */
 
-/** Write non-empty text to stdout without duplicating a trailing newline. */
-/** @param {string} s @caps !io @returns {unknown} */
+/** Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline. */
+/** @param {string} s @caps (!io !try) @returns {unknown} */
 function xarWriteStdout(s) {
-  const n = al_len(s);
-  if ((n === 0n)) {
+  if ((al_len(s) === 0n)) {
     return null;
-  } else if ((al_at(s, -1n) === 10n)) {
-    return print(al_sub(s, 0n, al_wrap((n - 1n))));
   } else {
-    return print(s);
+    const _r = xaTry((() => {
+  return writeStdout(s);
+}));
+    return null;
   }
 }
 
-/** Write non-empty text to fd 2 via print-err without duplicating a trailing newline. */
-/** @param {string} s @param {bigint} n @caps !io @returns {unknown} */
+/** Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated). */
+/** @param {string} s @param {bigint} n @caps (!io !fs-ro !exec !try) @returns {unknown} */
 function xarPrintErrRaw(s, n) {
-  if ((al_at(s, -1n) === 10n)) {
+  if ((al_at(s, al_wrap((n - 1n))) === 10n)) {
     return printErr(al_sub(s, 0n, al_wrap((n - 1n))));
   } else {
-    return printErr(s);
+    const catBin = (al_truthy(xarExecutableP("/usr/bin/cat")) ? "/usr/bin/cat" : "/bin/cat");
+    const sp = xaTry((() => {
+  return procSpawn(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", ("exec " + catBin + " >&2")]);
+}));
+    if ((!(al_eq(al_at(sp, 0n), sym("ok"))))) {
+      return printErr(s);
+    } else {
+      const h = al_at(sp, 1n);
+      const wr = xaTry((() => {
+  procWrite(h, s);
+  procWrite(h, null);
+  return true;
+}));
+      const _cl = (al_eq(al_at(wr, 0n), sym("ok")) ? null : xaTry((() => {
+  return procWrite(h, null);
+})));
+      const wt = xaTry((() => {
+  return procWait(h);
+}));
+      if ((al_eq(al_at(wr, 0n), sym("ok")) && al_eq(al_at(wt, 0n), sym("ok")) && (al_at(wt, 1n) === 0n))) {
+        return null;
+      } else {
+        return printErr(s);
+      }
+    }
   }
 }
 
 /** Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise. */
-/** @param {string} s @caps (!io !fs-ro) @returns {unknown} */
+/** @param {string} s @caps (!io !fs-ro !exec !try) @returns {unknown} */
 function xarWriteStderr(s) {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
-  } else if ((!(sysStat("/dev/stderr") === null))) {
+  } else if ((!(xarTryStat("/dev/stderr") === null))) {
     return xarPrintErrRaw(s, n);
   } else {
     return xarWriteStdout(s);
   }
 }
 
-/** Relay captured child stdout and stderr faithfully without adding spurious blank lines. */
-/** @param {string} out @param {string} err @caps (!io !fs-ro) @returns {unknown} */
+/** Relay captured child stdout and stderr faithfully without adding spurious blank lines or trailing newlines. */
+/** @param {string} out @param {string} err @caps (!io !fs-ro !exec !try) @returns {unknown} */
 function xarForwardIo(out, err) {
   xarWriteStdout(out);
   xarWriteStderr(err);
@@ -199,7 +223,7 @@ function xarNormRc(rc) {
 }
 
 /** Print an alien-run error line to stderr and return the requested process exit code. */
-/** @param {string} msg @param {bigint} code @caps (!io !fs-ro) @returns {bigint} */
+/** @param {string} msg @param {bigint} code @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xarErr(msg, code) {
   xarWriteStderr(("alien-run: error: " + msg + "\n"));
   return code;
@@ -1326,16 +1350,30 @@ function xarRealSelfDir(argv0) {
   }
 }
 
-/** Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking. */
+/**
+ * POSIX shell trust predicates for PATH tool discovery (matching tools/xa_cli.aln plus non-UPG group-write and
+ * intermediate symlink-hop checks): unsets shadow functions incl. '['/true, skips empty/relative/dot PATH entries,
+ * verifies owner under $HOME, and rejects world/untrusted-group writable hits, intermediate symlink dirs, and ancestors.
+ */
+/** @returns {string} */
+function xarShTrustFns() {
+  return "IFS=' \t\n'; set -f; unset -f '[' test true ls id getent readlink printf 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_uw() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; under_home() { case \"${HOME-}\" in /*) ;; *) return 1;; esac; h=\"${HOME-}\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || :); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || :); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chain_ok() { _p=\"$1\"; _hops=0; while :; do case \"$_p\" in /*) ;; *) return 1;; esac; _cur=\"/\"; _rem=\"${_p#/}\"; while [ -n \"$_rem\" ]; do _seg=\"${_rem%%/*}\"; if [ \"$_seg\" = \"$_rem\" ]; then _rem=\"\"; else _rem=\"${_rem#*/}\"; fi; anc_ok \"$_cur\" || return 1; case \"$_seg\" in ''|.) continue;; ..) if [ \"$_cur\" != \"/\" ]; then _cur=\"${_cur%/*}\"; [ -n \"$_cur\" ] || _cur=\"/\"; fi; continue;; esac; if [ \"$_cur\" = \"/\" ]; then _nxt=\"/$_seg\"; else _nxt=\"$_cur/$_seg\"; fi; if [ -L \"$_nxt\" ]; then no_uw \"$_cur\" || return 1; if under_home \"$_cur\"; then chk \"$_cur\" || return 1; fi; _hops=$((_hops + 1)); [ \"$_hops\" -le 40 ] || return 1; _tgt=$(PATH=/usr/bin:/bin readlink -- \"$_nxt\" 2>/dev/null) || return 1; [ -n \"$_tgt\" ] || return 1; case \"$_tgt\" in /*) _p=\"$_tgt\";; *) if [ \"$_cur\" = \"/\" ]; then _p=\"/$_tgt\"; else _p=\"$_cur/$_tgt\"; fi;; esac; if [ -n \"$_rem\" ]; then _p=\"$_p/$_rem\"; fi; continue 2; fi; _cur=\"$_nxt\"; done; return 0; done; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; chain_ok \"$1\" || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_uw \"$hd\" && no_uw \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_uw \"$rhd\" && no_uw \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _nl='\n'; _ifs=\"$IFS\"; IFS=:; set -f; for _d in ${PATH-}; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d\" in *\"$_nl\"*) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; while [ \"${#_d}\" -gt 1 ]; do case \"$_d\" in */) _d=\"${_d%/}\";; *) break;; esac; done; if [ \"$_d\" = / ]; then _p=\"/$1\"; else _p=\"$_d/$1\"; fi; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )";
+}
+
+/** Resolve a bare binary name on trusted absolute PATH entries, skipping empty/relative/dot entries and verifying owner/permissions. */
 /** @param {string} name @caps (!fs-ro !exec !try) @returns {unknown} */
 function xarWhich(name) {
-  const ex = sysExec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "");
-  const rc = nth(0n, ex);
-  const out = xarStripOneNl(nth(1n, ex));
-  if (((rc === 0n) && al_truthy(xarAbsPathP(out)) && al_truthy(xarRegularFileP(out)) && al_truthy(xarExecutableP(out)))) {
-    return out;
-  } else {
+  if (((al_len(name) === 0n) || al_equal(name, ".") || al_equal(name, "..") || (bytesFindByte(name, 0n, 47n) >= 0n) || al_truthy(xarHasBadCtrlP(name)))) {
     return null;
+  } else {
+    const ex = sysExec(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", (xarShTrustFns() + "; case \"$1\" in ''|.|..|*/*) exit 1;; esac; path_hit \"$1\""), "_", name], "");
+    const rc = nth(0n, ex);
+    const out = xarStripOneNl(nth(1n, ex));
+    if (((rc === 0n) && al_truthy(xarAbsPathP(out)) && (!al_truthy(xarHasBadCtrlP(out))) && al_truthy(xarRegularFileP(out)) && al_truthy(xarExecutableP(out)))) {
+      return out;
+    } else {
+      return null;
+    }
   }
 }
 
@@ -2472,7 +2510,7 @@ function xarRunCompiled(binPath, scriptPath, scriptArgs) {
 }
 
 /** Emit compiler diagnostics on failed script compilation and return its normalized exit code. */
-/** @param {XarVecRes} cres @caps (!io !fs-ro) @returns {bigint} */
+/** @param {XarVecRes} cres @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xarReportCompileFail(cres) {
   const rc = al_vec_get_or(cres, 1n, 1n);
   const out = al_vec_get_or(cres, 2n, "");

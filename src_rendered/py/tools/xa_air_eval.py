@@ -4780,6 +4780,8 @@ def xaire_host_load_shortcut(op: str, mty: Any, base: Any, off: Any, dgen: XaaeG
                 return (True, [sym("xaire-hamt-fallback")])
         elif (al_truthy(xaire_tag_head_p(dv, sym("xaire-hamt-fallback"))) and al_num_eq(off, 3)):
             return (True, xaire_mk_i64(4294967296))
+        elif ((al_eq(dv, True) or ((not (dv is None)) and symbolp(dv))) and al_equal(mty, "val") and al_num_eq(off, 5)):
+            return (True, ("t" if al_eq(dv, True) else string_downcase(symbol_to_string(dv))))
         elif ((not (dv is None)) and symbolp(dv) and al_num_eq(off, 13)):
             return (True, xaire_mk_i64(0))
         elif al_num_eq(off, -5):
@@ -8423,7 +8425,9 @@ def xaire_run_all_self_tests() -> XaaeAnyList:
     acc_86 = xaire_st_check_io("51c.rt_xa_try_nested_barrier_arena_rg", m51c, "xa_main", None, 5000, None, sym("done"), "(values #(ok #(err \"inner\")) #(err \"after-inner\") err err #(ok 99) #(err \"arena-boom\") err)", "side", acc_85)
     m51d = "(air-module m51d\n                  (func spin () -> (val) (block entry () (jump lp)) (block lp () (h.fuel) (jump lp)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= cs (h.clo.new spin))\n                      (= r (call.rt (sym rt_b_xa_try) cs))\n                      (ret r))))"
     acc_87 = xaire_st_check("51d.rt_xa_try_fuel_propagates", m51d, "xa_main", None, 200, None, sym("trap"), "fuel", acc_86)
-    return reverse(acc_87)
+    m52 = "(air-module m52\n                 (func xa_main () -> (i64 i64 i64 i64 i64)\n                   (block entry ()\n                     (= s (h.const (sym FooBar)))\n                     (= nm (l.load val s (i 5)))\n                     (= (ln i64) (l.load i64 nm (i 6)))\n                     (= (b0 i8) (l.load i8 nm (i 14)))\n                     (= (b0z i64) (l.zext i64 b0))\n                     (= (i5 i64) (l.sub ln (i 1)))\n                     (= (bl i8) (l.loadx i8 nm i5 (i 1) (i 14)))\n                     (= (blz i64) (l.zext i64 bl))\n                     (= tv (h.const t))\n                     (= tnm (l.load val tv (i 5)))\n                     (= (tln i64) (l.load i64 tnm (i 6)))\n                     (= (tb i8) (l.load i8 tnm (i 14)))\n                     (= (tbz i64) (l.zext i64 tb))\n                     (ret ln b0z blz tln tbz))))"
+    acc_88 = xaire_st_check("52.sym_name_load", m52, "xa_main", None, 1000, None, sym("done"), "(values 6 102 114 1 116)", acc_87)
+    return reverse(acc_88)
 
 # Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
 # zero padding of the 8-byte-rounded data area), modelling an i64 `l.load` at `14 + idx` on a string.

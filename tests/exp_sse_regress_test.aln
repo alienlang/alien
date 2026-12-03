@@ -734,6 +734,87 @@
     (assert-equal "a5 ghost flush resets event-type" "message" (get ev-after "event"))
     (assert-equal "a5 ghost flush next data" "plain" (get ev-after "data"))))
 
+;; Builds an OpenAI tool_calls JSON array string with indices from i stepping by step for rem items.
+(def- mk-tc-entries-loop (i step rem acc)
+  (if (fx<= rem 0)
+    (cat "{\"choices\":[{\"delta\":{\"tool_calls\":[" (string-join (reverse acc) ",") "]}}]}")
+    (mk-tc-entries-loop (fx+ i step)
+                        step
+                        (fx- rem 1)
+                        (cons (cat "{\"index\":" (str i) ",\"id\":\"c" (str i) "\"}") acc))))
+
+;; Verifies a finalized tool-call list has exact ascending indices 0..n-1.
+(def- check-tc-order-loop (tcs expected n)
+  (if (fx>= expected n)
+    (assert-true "EXP-11 exact end of tool_calls" (null tcs))
+    (progn
+      (assert-true "EXP-11 non-empty tool_calls" (pairp tcs))
+      (assert-equal "EXP-11 tool_call index order" expected (get (car tcs) "index"))
+      (check-tc-order-loop (cdr tcs) (fx+ expected 1) n))))
+
+;; Tests EXP-11 (linear/O(K log K) sort-int-keys) and EXP-14 (tool_calls & choice.finish_reason null/type validation).
+(def test-exp11-and-exp14 ()
+  ;; EXP-11: large ascending and reverse-inserted tool-call index sets (map-keys yields ascending keys -> O(K) fast path)
+  (let* ((chunk-asc (mk-tc-entries-loop 0 1 2000 nil))
+         (st-asc (car (cdr (sse/accumulate-openai-event (sse/openai-state-init) chunk-asc))))
+         (tcs-asc (sse/openai-state-tool-calls st-asc))
+         (chunk-rev (mk-tc-entries-loop 999 -1 1000 nil))
+         (st-rev (car (cdr (sse/accumulate-openai-event (sse/openai-state-init) chunk-rev))))
+         (tcs-rev (sse/openai-state-tool-calls st-rev))
+         (ch-rev (sse/accumulate-openai-event
+                   (sse/openai-state-init)
+                   "{\"choices\":[{\"index\":5,\"delta\":{\"content\":\"e\"}},{\"index\":2,\"delta\":{\"content\":\"c\"}},{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":9,\"delta\":{\"content\":\"z\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}"))
+         (choices (sse/openai-state-choices (car (cdr ch-rev)))))
+    (assert-equal "EXP-11 ascending count" 2000 (len tcs-asc))
+    (check-tc-order-loop tcs-asc 0 2000)
+    (assert-equal "EXP-11 reverse count" 1000 (len tcs-rev))
+    (check-tc-order-loop tcs-rev 0 1000)
+    (assert-equal "EXP-11 choice indices sorted"
+                  (list 0 1 2 5 9)
+                  (list (car (at choices 0)) (car (at choices 1)) (car (at choices 2)) (car (at choices 3)) (car (at choices 4)))))
+
+  ;; EXP-14: tool_calls index:null defaults to 0; nullable string fields accept null and reject non-strings
+  (let* ((r-null-idx (sse/accumulate-openai-event
+                       (sse/openai-state-init)
+                       "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":null,\"id\":\"call_0\",\"type\":null,\"function\":{\"name\":\"fn_\",\"arguments\":null}}]}}]}"))
+         (st1 (if (car r-null-idx) (car (cdr r-null-idx)) (sse/openai-state-init)))
+         (r-cont (sse/accumulate-openai-event
+                   st1
+                   "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"function\":{\"name\":\"ok\",\"arguments\":\"{}\"}}]}}]}"))
+         (tcs1 (if (car r-cont) (sse/openai-state-tool-calls (car (cdr r-cont))) nil)))
+    (assert-true "EXP-14 index:null accepted" (car r-null-idx))
+    (assert-true "EXP-14 null continuation accepted" (car r-cont))
+    (assert-equal "EXP-14 merged tool call count" 1 (len tcs1))
+    (assert-equal "EXP-14 merged index" 0 (get (car tcs1) "index"))
+    (assert-equal "EXP-14 merged id" "call_0" (get (car tcs1) "id"))
+    (assert-equal "EXP-14 merged name" "fn_ok" (get (car tcs1) "name"))
+    (assert-equal "EXP-14 merged args" "{}" (get (car tcs1) "arguments")))
+  (assert-false "EXP-14 reject non-string tool_call.id"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":123}]}}]}")))
+  (assert-false "EXP-14 reject non-string tool_call.type"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":true}]}}]}")))
+  (assert-false "EXP-14 reject non-string function.name"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":123}}]}}]}")))
+  (assert-false "EXP-14 reject non-string function.arguments"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"arguments\":{\"a\":1}}}]}}]}")))
+  ;; R2-F3: choice.finish_reason rejects non-string non-null values consistently with other string fields
+  (assert-true "R2-F3 choice.finish_reason null accepted"
+               (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                 "{\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"content\":\"hi\"}}]}")))
+  (assert-false "R2-F3 reject int choice.finish_reason"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"index\":0,\"finish_reason\":123,\"delta\":{\"content\":\"hi\"}}]}")))
+  (assert-false "R2-F3 reject bool choice.finish_reason"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"index\":0,\"finish_reason\":true,\"delta\":{\"content\":\"hi\"}}]}")))
+  (assert-false "R2-F3 reject obj choice.finish_reason"
+                (car (sse/accumulate-openai-event (sse/openai-state-init)
+                                                  "{\"choices\":[{\"index\":0,\"finish_reason\":{},\"delta\":{\"content\":\"hi\"}}]}"))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -750,4 +831,5 @@
     (test-f7-openai-multi-choice)
     (test-a2-streaming-bounded-memory)
     (test-a5-chunk-flush)
+    (test-exp11-and-exp14)
     "ALL_TESTS_PASSED"))

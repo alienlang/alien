@@ -1,0 +1,74 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Verify symbol case edge cases: |Foo| case-insensitivity, t/nil/|nil| keys, multi-key clauses,
+;; empty key lists, empty bodies, no default, clauses after default, quote key, and PHF fallback.
+
+;; Dispatch mixed-case escaped keys, t, nil, |nil|, multi-key clauses, and an empty key list.
+(def sym-edges (k)
+  (case k
+    (() 'impossible)
+    ((|Foo| |Bar|) 'fb)
+    (|Baz| 'bz)
+    (|Qux| 'qx)
+    ((t) 'was-t)
+    ((nil) 'was-nil)
+    (|nil| 'was-sym-nil)
+    (quote 'was-quote)
+    (empty-body)
+    (else 'def)
+    (after-def 'unreachable)))
+
+;; Dispatch >=4 symbols without a default clause (misses must return nil).
+(def sym-no-def (k)
+  (case k
+    (alpha 1)
+    (beta 2)
+    (gamma 3)
+    (delta 4)))
+
+;; Dispatch symbols identical at bytes 0..15, midpoint, and last byte to test PHF fallback.
+(def sym-fallback (k)
+  (case k
+    (aaaaaaaaaaaaaaaa1aaaaaaaaaaaaaaa 1)
+    (aaaaaaaaaaaaaaaa2aaaaaaaaaaaaaaa 2)
+    (aaaaaaaaaaaaaaaa3aaaaaaaaaaaaaaa 3)
+    (aaaaaaaaaaaaaaaa4aaaaaaaaaaaaaaa 4)
+    (else 0)))
+
+;; Dispatch >=4 PHF symbols alongside a >=256-byte symbol key (excluded from PHF, matched in symbol tail chain).
+(def sym-nonphf (k)
+  (case k
+    (alpha 1)
+    (beta 2)
+    (gamma 3)
+    (delta 4)
+    (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 99)
+    (else 0)))
+
+;; Run all edge-case checks and return one summary list.
+(def main ()
+  (let ((long260 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    (list (sym-edges 'foo)
+          (sym-edges 'BAR)
+          (sym-edges (sym "Baz"))
+          (sym-edges (sym "QUX"))
+          (sym-edges t)
+          (sym-edges (sym "T"))
+          (sym-edges nil)
+          (sym-edges '|nil|)
+          (sym-edges (sym "nil"))
+          (sym-edges 'quote)
+          (sym-edges 'empty-body)
+          (sym-edges 'after-def)
+          (sym-edges 'other)
+          (sym-no-def 'alpha)
+          (sym-no-def 'delta)
+          (sym-no-def 'missing)
+          (sym-no-def 123)
+          (sym-no-def t)
+          (sym-fallback 'aaaaaaaaaaaaaaaa1aaaaaaaaaaaaaaa)
+          (sym-fallback 'aaaaaaaaaaaaaaaa3aaaaaaaaaaaaaaa)
+          (sym-fallback 'aaaaaaaaaaaaaaaa9aaaaaaaaaaaaaaa)
+          (sym-nonphf 'beta)
+          (sym-nonphf (sym long260))
+          (sym-nonphf (sym (cat long260 "z")))
+          (sym-nonphf 'other))))

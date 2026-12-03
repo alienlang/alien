@@ -47,6 +47,11 @@
   (def- abs-path-p ((p str)) -> bool
     (and (fx> (len p) 0) (fx= (char-code-at p 0) 47)))
 
+  ;; Tests whether a non-root path ends with a trailing '/' (POSIX ENOTDIR check for non-directory targets).
+  (def- trailing-slash-p ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 1) (fx= (char-code-at p (fx- n 1)) 47))))
+
   ;; Appends one entry name to a canonical directory path without doubling the root slash.
   (def- child-path ((dir str) (name str)) -> str
     (if (equal dir "/")
@@ -138,46 +143,49 @@
       (child-path (car stk) (string-join (reverse pend) "/"))))
 
   ;; Resolves segs from the canonical prefix stack stk (top = current directory, bottom = "/"), following at
-  ;; most 40 symlinks; pend holds missing trailing components (realpath -m). Linear in components: ".." pops
-  ;; the stack instead of re-splitting. Returns (vec t stk pend kind) with kind of the final component in
-  ;; 'dir/'file/'other/'missing, or (vec nil message where) where `where` is the directory whose contents could
-  ;; not be verified (string), 'loop, or nil for definite errors such as a file used as a directory.
-  (def- resolve-loop ((stk PathList) (pend PathList) (segs PathList) (hops i64) (kind sym) (memo MemoMap)) -> ResolveVec (!fs-ro !try)
+  ;; most 40 symlinks; pend holds missing trailing components (realpath -m), and want-dir enforces POSIX trailing-'/'
+  ;; ENOTDIR semantics on regular files/other entries (including via symlink targets). Returns (vec t stk pend kind)
+  ;; with kind in 'dir/'file/'other/'missing, or (vec nil message where).
+  (def- resolve-loop ((stk PathList) (pend PathList) (segs PathList) (hops i64) (kind sym) (want-dir bool) (memo MemoMap)) -> ResolveVec (!fs-ro !try)
     (if (null segs)
-      (vec t stk pend kind)
+      (if (and want-dir (or (eq kind 'file) (eq kind 'other)))
+        (vec nil (cat "not a directory: " (stk-path stk pend)) nil)
+        (vec t stk pend kind))
       (let ((seg (car segs))
             (rem (cdr segs)))
         (cond
           ((or (equal seg "") (equal seg "."))
-           (resolve-loop stk pend rem hops kind memo))
+           (resolve-loop stk pend rem hops kind want-dir memo))
           ((equal seg "..")
            (cond
              ((not (null pend))
-              (resolve-loop stk (cdr pend) rem hops (if (null (cdr pend)) 'dir 'missing) memo))
-             ((null (cdr stk)) (resolve-loop stk pend rem hops 'dir memo))
-             (t (resolve-loop (cdr stk) pend rem hops 'dir memo))))
+              (resolve-loop stk (cdr pend) rem hops (if (null (cdr pend)) 'dir 'missing) want-dir memo))
+             ((null (cdr stk)) (resolve-loop stk pend rem hops 'dir want-dir memo))
+             (t (resolve-loop (cdr stk) pend rem hops 'dir want-dir memo))))
           ((not (null pend))
-           (resolve-loop stk (cons seg pend) rem hops 'missing memo))
+           (resolve-loop stk (cons seg pend) rem hops 'missing want-dir memo))
           (t
            (let* ((top (car stk))
                   (full (child-path top seg)))
              (bind (cls memo2) (classify full top seg memo)
                (cond
-                 ((eq cls 'dir) (resolve-loop (cons full stk) pend rem hops 'dir memo2))
-                 ((eq cls 'missing) (resolve-loop stk (list seg) rem hops 'missing memo2))
+                 ((eq cls 'dir) (resolve-loop (cons full stk) pend rem hops 'dir want-dir memo2))
+                 ((eq cls 'missing) (resolve-loop stk (list seg) rem hops 'missing want-dir memo2))
                  ((or (eq cls 'file) (eq cls 'other))
-                  (if (null rem)
-                    (resolve-loop (cons full stk) pend rem hops cls memo2)
+                  (if (and (null rem) (not want-dir))
+                    (resolve-loop (cons full stk) pend rem hops cls want-dir memo2)
                     (vec nil (cat "not a directory: " full) nil)))
                  ((and (pairp cls) (eq (car cls) 'link))
                   (if (fx>= hops 40)
                     (vec nil (cat "too many levels of symbolic links: " full) 'loop)
-                    (let ((tgt (cdr cls)))
+                    (let* ((tgt (cdr cls))
+                           (next-want (if (null rem) (or want-dir (trailing-slash-p tgt)) want-dir)))
                       (resolve-loop (if (abs-path-p tgt) (list "/") stk)
                                     pend
                                     (append (path/split-segments tgt) rem)
                                     (fx+ hops 1)
                                     'dir
+                                    next-want
                                     memo2))))
                  ((pairp cls) (vec nil (cdr cls) top))
                  (t (vec nil (cat "cannot classify path component: " full) top))))))))))
@@ -201,7 +209,7 @@
        (let ((a (absolutize p)))
          (if (null (car a))
            (vec nil (cdr a) nil)
-           (resolve-loop (list "/") nil (path/split-segments (cdr a)) 0 'dir (map)))))))
+           (resolve-loop (list "/") nil (path/split-segments (cdr a)) 0 'dir (trailing-slash-p (cdr a)) (map)))))))
 
   ;; Validates inputs, canonicalizes workspace and the candidate path, and checks confinement, returning the
   ;; candidate's resolve-loop vector or (vec nil message nil) on any failure.
@@ -305,7 +313,7 @@
     (let ((tgt (sys-readlink full)))
       (if (or (null tgt) (fx= (len tgt) 0) (path/has-nul-p tgt))
         (vec (cat "cannot readlink: " full) acc)
-        (let ((r (resolve-loop (if (abs-path-p tgt) (list "/") stk) nil (path/split-segments tgt) 1 'dir (map))))
+        (let ((r (resolve-loop (if (abs-path-p tgt) (list "/") stk) nil (path/split-segments tgt) 1 'dir (trailing-slash-p tgt) (map))))
           (cond
             ((at r 0)
              (let ((ct (stk-path (at r 1) (at r 2))))

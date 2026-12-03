@@ -230,19 +230,17 @@
        mode)
       (t nil)))
 
-  ;; Shared POSIX shell trust predicates with pinned PATH: upg_ok accepts a group-writable entry only for a user
-  ;; private group (named after the user, no other listed members); chk requires ownership and no other-write;
-  ;; anc_ok rejects any ancestor (from the entry up to /) that others could rename entries in (o+w or untrusted g+w
-  ;; without the sticky bit).
+  ;; Shared POSIX shell trust predicates with pinned PATH: resets IFS/globbing/shadow functions (incl. '[' and true),
+  ;; upg_ok accepts a group-writable entry only for a user private group, chk requires ownership and no untrusted write,
+  ;; and anc_ok rejects any ancestor (from the entry up to /) that others could rename entries in.
   (def- safe-home-chk-sh () -> str
-    "upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }")
+    "IFS=' \t\n'; set -f; unset -f '[' test true ls id getent readlink printf 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }")
 
-  ;; Shared POSIX shell validator for tool hits: the file and its directory must not be world-writable, every
-  ;; ancestor of both the hit and its readlink -f target must pass anc_ok, and entries under $HOME must pass chk.
-  ;; path_hit searches only absolute $PATH entries without "."/".." segments (never `command -v`, which in bash's
-  ;; POSIX mode turns an empty or "." entry into "$PWD/./tool") and prints the first chk_hit-approved match.
+  ;; Shared POSIX shell validator for tool hits: rejects world/non-UPG group-writable files, dirs, ancestors, and
+  ;; intermediate symlink-hop directories (<= 40 hops), and enforces owner checks under $HOME; path_hit searches only
+  ;; absolute non-dot $PATH entries.
   (def- safe-hit-chk-sh () -> str
-    "no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _ifs=\"$IFS\"; IFS=:; set -f; for _d in $PATH; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
+    "no_uw() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; under_home() { case \"${HOME-}\" in /*) ;; *) return 1;; esac; h=\"${HOME-}\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || :); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || :); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chain_ok() { _p=\"$1\"; _hops=0; while :; do case \"$_p\" in /*) ;; *) return 1;; esac; _cur=\"/\"; _rem=\"${_p#/}\"; while [ -n \"$_rem\" ]; do _seg=\"${_rem%%/*}\"; if [ \"$_seg\" = \"$_rem\" ]; then _rem=\"\"; else _rem=\"${_rem#*/}\"; fi; anc_ok \"$_cur\" || return 1; case \"$_seg\" in ''|.) continue;; ..) if [ \"$_cur\" != \"/\" ]; then _cur=\"${_cur%/*}\"; [ -n \"$_cur\" ] || _cur=\"/\"; fi; continue;; esac; if [ \"$_cur\" = \"/\" ]; then _nxt=\"/$_seg\"; else _nxt=\"$_cur/$_seg\"; fi; if [ -L \"$_nxt\" ]; then no_uw \"$_cur\" || return 1; if under_home \"$_cur\"; then chk \"$_cur\" || return 1; fi; _hops=$((_hops + 1)); [ \"$_hops\" -le 40 ] || return 1; _tgt=$(PATH=/usr/bin:/bin readlink -- \"$_nxt\" 2>/dev/null) || return 1; [ -n \"$_tgt\" ] || return 1; case \"$_tgt\" in /*) _p=\"$_tgt\";; *) if [ \"$_cur\" = \"/\" ]; then _p=\"/$_tgt\"; else _p=\"$_cur/$_tgt\"; fi;; esac; if [ -n \"$_rem\" ]; then _p=\"$_p/$_rem\"; fi; continue 2; fi; _cur=\"$_nxt\"; done; return 0; done; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; chain_ok \"$1\" || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_uw \"$hd\" && no_uw \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_uw \"$rhd\" && no_uw \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _nl='\n'; _ifs=\"$IFS\"; IFS=:; set -f; for _d in ${PATH-}; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d\" in *\"$_nl\"*) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; while [ \"${#_d}\" -gt 1 ]; do case \"$_d\" in */) _d=\"${_d%/}\";; *) break;; esac; done; if [ \"$_d\" = / ]; then _p=\"/$1\"; else _p=\"$_d/$1\"; fi; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
 
   ;; -------------------------------------------------------------------------
   ;; Environment variables
@@ -475,25 +473,33 @@
           (let ((r (try-read-file path)))
             (if (car r) (cdr r) fallback))))))
 
-  ;; Atomically write content to path via a sibling temp file and sys-rename, refusing symlinks/dirs, catching I/O
-  ;; errors, and removing the partial temp file whenever the write or rename fails.
+  ;; Validate a write-atomic permission mode: nil defaults to 0644 (420), exact integers 0..511 pass through, all else fails closed with nil.
+  (def- normalize-write-mode (mode)
+    (cond
+      ((null mode) 420)
+      ((and (numberp mode) (not (f64p mode)) (>= mode 0) (<= mode 511)) mode)
+      (t nil)))
+
+  ;; Atomically write content to path via a sibling temp file and sys-rename, refusing invalid modes and symlinks/dirs,
+  ;; catching I/O errors, and removing the partial temp file whenever the write or rename fails.
   (def write-atomic (path content mode) -> bool (!fs !try)
-    (if (or (not (valid-nonempty-str-p path))
-            (not (stringp content))
-            (symlink-p path)
-            (dir-p path))
-      nil
-      (let* ((m (if (and (numberp mode) (>= mode 0) (<= mode 511)) mode 420))
-             (parent (dirname path))
-             (base (basename path))
-             (tmp (path-join parent (cat ".tmp." base "." (rand-hex 8)))))
-        (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
-          nil
-          (let ((wr (xa-try (lambda () (bytes-write-file content tmp m)))))
-            (cond
-              ((not (eq (at wr 0) 'ok)) (progn (sys-unlink tmp) nil))
-              ((and (not (symlink-p path)) (sys-rename tmp path)) t)
-              (t (progn (sys-unlink tmp) nil))))))))
+    (let ((m (normalize-write-mode mode)))
+      (if (or (null m)
+              (not (valid-nonempty-str-p path))
+              (not (stringp content))
+              (symlink-p path)
+              (dir-p path))
+        nil
+        (let* ((parent (dirname path))
+               (base (basename path))
+               (tmp (path-join parent (cat ".tmp." base "." (rand-hex 8)))))
+          (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp))
+            nil
+            (let ((wr (xa-try (lambda () (bytes-write-file content tmp m)))))
+              (cond
+                ((not (eq (at wr 0) 'ok)) (progn (sys-unlink tmp) nil))
+                ((and (not (symlink-p path)) (sys-rename tmp path)) t)
+                (t (progn (sys-unlink tmp) nil)))))))))
 
   ;; Recursively create directory prefixes via sys-mkdir so mkdir-p requires zero subprocess forks.
   (def- mkdir-p-rec ((path str)) -> bool !fs
@@ -707,8 +713,8 @@
         (if (not (null sys-hit))
           sys-hit
           (let* ((script (cat (safe-home-chk-sh)
-                              "; " (safe-hit-chk-sh) "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac; exit 1"))
-                 (ex (sys-exec (list "/bin/sh" "-c" script "_" name) ""))
+                              "; " (safe-hit-chk-sh) "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"${HOME-}\" in /*) case \"${HOME-}\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"${HOME-}/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"${HOME-}/.local/bin\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac; exit 1"))
+                 (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" name) ""))
                  (out (chomp-nl (cadr ex))))
             (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
               out
@@ -723,8 +729,8 @@
         (if (not (null sys-hit))
           sys-hit
           (let* ((script (cat (safe-home-chk-sh) "; " (safe-hit-chk-sh)
-                              "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for d in \"$HOME/.local/bin\" \"$HOME/.local/lean4/bin\" \"$HOME/.elan/bin\" \"$HOME/.cargo/bin\"; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$d\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi; done ;; esac ;; esac; path_hit \"$1\" && exit 0; exit 1"))
-                 (ex (sys-exec (list "/bin/sh" "-c" script "_" name) ""))
+                              "; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"${HOME-}\" in /*) case \"${HOME-}\" in */..|*/../*|*\"$nl\"*) ;; *) for d in \"${HOME-}/.local/bin\" \"${HOME-}/.local/lean4/bin\" \"${HOME-}/.elan/bin\" \"${HOME-}/.cargo/bin\"; do p=\"$d/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$d\" && chk \"$p\" && chk_hit \"$p\"; then printf '%s' \"$p\"; exit 0; fi; done ;; esac ;; esac; path_hit \"$1\" && exit 0; exit 1"))
+                 (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" name) ""))
                  (out (chomp-nl (cadr ex))))
             (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
               out
@@ -748,8 +754,8 @@
   ;; Locate an executable lean binary in safe user install directories or validated absolute PATH entries, or nil.
   (def find-lean () (!fs-ro !exec)
     (let* ((script (cat (safe-home-chk-sh) "; " (safe-hit-chk-sh)
-                        "; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\" && chk_hit \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; path_hit lean && exit 0; exit 1"))
-           (ex (sys-exec (list "/bin/sh" "-c" script) ""))
+                        "; nl='\n'; case \"${HOME-}\" in /*) case \"${HOME-}\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"${HOME-}/.local/lean4/bin/lean\" \"${HOME-}/.local/bin/lean\" \"${HOME-}/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\" && chk_hit \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; path_hit lean && exit 0; exit 1"))
+           (ex (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script) ""))
            (out (chomp-nl (cadr ex))))
       (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
         out
@@ -798,18 +804,84 @@
       name
       (probe-sys-dirs name (list "/usr/bin" "/bin" "/usr/local/bin"))))
 
-  ;; Shell trampoline that execs the bare program name $1 from /usr/bin, /bin or /usr/local/bin, else from the first
-  ;; absolute $PATH entry without "."/".." segments that holds it; never the CWD, the target directory, or an empty,
-  ;; "." or relative entry. Exits 127 with a diagnostic when nothing matches.
-  (def- resolve-exec-sh () -> str
-    "p=\"$1\"; shift; for d in /usr/bin /bin /usr/local/bin; do if [ -f \"$d/$p\" ] && [ -x \"$d/$p\" ]; then exec -- \"$d/$p\" \"$@\"; fi; done; IFS=:; set -f; for d in $PATH; do case \"$d\" in /*) ;; *) continue;; esac; case \"$d/\" in */./*|*/../*) continue;; esac; if [ -f \"$d/$p\" ] && [ -x \"$d/$p\" ]; then exec -- \"$d/$p\" \"$@\"; fi; done; printf '%s\\n' \"exp.sh: command not found in /usr/bin, /bin, /usr/local/bin or an absolute PATH entry: $p\" >&2; exit 127")
+  ;; Shell helper that resolves bare program name $1 against /usr/bin, /bin, /usr/local/bin, then absolute non-dot
+  ;; entries of the effective PATH ($2 = "i" inherit / "s" set to $3 / "u" unset), printing the path without execing
+  ;; so child environment variables such as IFS are never clobbered by /bin/sh.
+  (def- resolve-bare-sh () -> str
+    "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; p=\"$1\"; mode=\"$2\"; ep=\"$3\"; case \"$p\" in ''|.|..|*/*) exit 127;; esac; for d in /usr/bin /bin /usr/local/bin; do if [ -f \"$d/$p\" ] && [ -x \"$d/$p\" ]; then printf '%s\\n' \"$d/$p\"; exit 0; fi; done; if [ \"$mode\" = u ]; then exit 127; fi; if [ \"$mode\" = s ]; then sp=\"$ep\"; else sp=\"${PATH-}\"; fi; IFS=:; for d in $sp; do case \"$d\" in /*) ;; *) continue;; esac; case \"$d/\" in */./*|*/../*) continue;; esac; while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; if [ \"$d\" = / ]; then cand=\"/$p\"; else cand=\"$d/$p\"; fi; if [ -f \"$cand\" ] && [ -x \"$cand\" ]; then printf '%s\\n' \"$cand\"; exit 0; fi; done; exit 127")
 
-  ;; Returns argv unchanged when argv[0] is an explicit path (contains '/'), else routes it through the resolve-exec
-  ;; trampoline, so env/timeout/time/taskset/cd wrappers never run their own $PATH search over empty or relative entries.
-  (def- guard-argv ((argv StrList)) -> StrList
-    (if (fx>= (bytes-find-byte (car argv) 0 47) 0)
+  ;; Scans validated env-pairs for the effective override of target matching build-env-args precedence (last set wins
+  ;; over unsets), returning #("s" val), #("u" ""), or #("i" "") for inherit.
+  (def- find-env-override (pairs (target str) (seen-unset bool) last-set) -> ExecRes
+    (if (null pairs)
+      (cond
+        ((not (null last-set)) (vec "s" (cdr last-set)))
+        (seen-unset (vec "u" ""))
+        (t (vec "i" "")))
+      (let* ((ent (car pairs))
+             (k (car ent))
+             (v (cdr ent)))
+        (if (equal k target)
+          (if (null v)
+            (find-env-override (cdr pairs) target t last-set)
+            (find-env-override (cdr pairs) target seen-unset (cons t v)))
+          (find-env-override (cdr pairs) target seen-unset last-set)))))
+
+  ;; Reads the parent process's exported IFS, SHELLOPTS, and BASHOPTS via /usr/bin/env -0, returning
+  ;; #(ifs-mode ifs-val sh-opts-sets) so wrapper shells can strip SHELLOPTS/BASHOPTS while preserving child env.
+  (def- read-parent-sh-env () -> ExecRes !exec
+    (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+      (if (not (fx= (car ex) 0))
+        (vec "k" "" nil)
+        (let* ((m (parse-environ-loop (cadr ex) 0 (len (cadr ex)) (make-map)))
+               (im (if (has m "IFS") "s" "u"))
+               (iv (if (has m "IFS") (get m "IFS") ""))
+               (o1 (if (has m "BASHOPTS") (list (cat "BASHOPTS=" (get m "BASHOPTS"))) nil))
+               (o2 (if (has m "SHELLOPTS") (cons (cat "SHELLOPTS=" (get m "SHELLOPTS")) o1) o1)))
+          (vec im iv o2)))))
+
+  ;; Filters inherited SHELLOPTS/BASHOPTS assignments to drop any key explicitly set or unset by env-pairs.
+  (def- filter-inherited-sh-opts (env-pairs (opts StrList) (acc StrList)) -> StrList
+    (if (null opts)
+      (reverse acc)
+      (let* ((kv (car opts))
+             (eq-i (bytes-find-byte kv 0 61))
+             (k (if (fx> eq-i 0) (sub kv 0 eq-i) ""))
+             (ov (find-env-override env-pairs k nil nil)))
+        (if (equal (at ov 0) "i")
+          (filter-inherited-sh-opts env-pairs (cdr opts) (cons kv acc))
+          (filter-inherited-sh-opts env-pairs (cdr opts) acc)))))
+
+  ;; Wraps argv with /usr/bin/env to restore inherited SHELLOPTS/BASHOPTS after a stripped /bin/sh trampoline when
+  ;; argv[0] contains no '=' and sets is non-empty.
+  (def- restore-sh-opts-argv ((opts StrList) (argv StrList)) -> StrList
+    (if (or (null opts) (fx>= (bytes-find-byte (car argv) 0 61) 0))
       argv
-      (cons "/bin/sh" (cons "-c" (cons (resolve-exec-sh) (cons "_" argv))))))
+      (cons "/usr/bin/env" (cons "--" (append opts argv)))))
+
+  ;; Determines the exact IFS state (#("s" val), #("u" ""), or #("k" "")) to restore across any /bin/sh wrapper.
+  (def- effective-ifs (env-pairs) -> ExecRes !exec
+    (let ((ov (find-env-override env-pairs "IFS" nil nil)))
+      (if (equal (at ov 0) "i")
+        (let ((pe (read-parent-sh-env)))
+          (vec (at pe 0) (at pe 1)))
+        ov)))
+
+  ;; Resolves a bare argv[0] (no '/') into an absolute executable path using system dirs then effective absolute PATH
+  ;; entries, returning #(t resolved-argv "") or #(nil nil err-msg); explicit paths pass through unchanged.
+  (def- resolve-bare-argv (env-pairs (argv StrList)) -> ExecRes !exec
+    (if (fx>= (bytes-find-byte (car argv) 0 47) 0)
+      (vec t argv "")
+      (let* ((p-ov (find-env-override env-pairs "PATH" nil nil))
+             (ex (sys-exec
+                   (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                         "/bin/sh" "-c" (resolve-bare-sh) "_" (car argv) (at p-ov 0) (at p-ov 1))
+                   ""))
+             (out (chomp-nl (cadr ex))))
+        (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
+          (vec t (cons out (cdr argv)) "")
+          (vec nil nil (cat "exp.sh: command not found in /usr/bin, /bin, /usr/local/bin or an absolute PATH entry: "
+                            (car argv) "\n"))))))
 
   ;; Execute argv with stdin string via sys-exec, returning #(norm-rc stdout stderr).
   (def exec-cmd (argv stdin) -> ExecRes !exec
@@ -844,44 +916,75 @@
                (t
                 (build-env-args (cdr pairs) unsets (cons (cat k "=" v) sets))))))))))
 
-  ;; Runs an already-guarded argv under /usr/bin/env with the validated env-pairs (exec-cmd when there are none).
-  (def- exec-env-resolved (env-pairs (argv StrList) stdin) -> ExecRes !exec
+  ;; Guards an argv[0] containing '=' against /usr/bin/env assignment parsing while stripping SHELLOPTS/BASHOPTS from
+  ;; the wrapper shell and preserving exact IFS.
+  (def- wrap-eq-argv (env-pairs (argv StrList)) -> StrList !exec
+    (if (fx>= (bytes-find-byte (car argv) 0 61) 0)
+      (let ((ifs (effective-ifs env-pairs)))
+        (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+              "/bin/sh" "-c"
+              "case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 2; exec -- \"$@\""
+              "_" (at ifs 0) (at ifs 1)))
+      nil))
+
+  ;; Builds the /usr/bin/env command for already-validated env-pairs and resolved argv (or returns argv when empty).
+  (def- build-env-cmd (env-pairs (built ExecRes) (argv StrList)) -> StrList !exec
     (if (null env-pairs)
-      (exec-cmd argv stdin)
-      (let ((built (build-env-args env-pairs nil nil)))
-        (if (not (at built 0))
-          (vec 127 "" (at built 2))
-          (let* ((safe-argv (if (fx>= (bytes-find-byte (car argv) 0 61) 0)
-                              (cons "/bin/sh" (cons "-c" (cons "exec -- \"$@\"" (cons "_" argv))))
-                              argv))
-                 (full (cons "/usr/bin/env"
-                             (append (at built 1)
-                                     (cons "--" (append (at built 2) safe-argv))))))
-            (exec-cmd full stdin))))))
+      argv
+      (let* ((eq-pfx (wrap-eq-argv env-pairs argv))
+             (safe-argv (if (null eq-pfx) argv (append eq-pfx argv))))
+        (cons "/usr/bin/env"
+              (append (at built 1)
+                      (cons "--" (append (at built 2) safe-argv)))))))
 
   ;; Execute argv with modified environment pairs ((k . val) to set, (k . nil) to unset) via /usr/bin/env; a bare
-  ;; argv[0] goes through the resolve-exec trampoline (system dirs, then absolute PATH entries; never the CWD).
+  ;; argv[0] is resolved first (system dirs, then effective absolute PATH entries; never CWD) so IFS is never clobbered.
   (def exec-env (env-pairs argv stdin) -> ExecRes !exec
     (cond
       ((not (valid-argv-p argv)) (vec 127 "" "exec-env: invalid argv"))
       ((null env-pairs) (exec-cmd argv stdin))
-      (t (exec-env-resolved env-pairs (guard-argv argv) stdin))))
+      (t
+       (let ((built (build-env-args env-pairs nil nil)))
+         (if (not (at built 0))
+           (vec 127 "" (at built 2))
+           (let ((res (resolve-bare-argv env-pairs argv)))
+             (if (not (at res 0))
+               (vec 127 "" (at res 2))
+               (exec-cmd (build-env-cmd env-pairs built (at res 1)) stdin))))))))
 
-  ;; Builds the `/bin/sh -c 'cd -- "$1" && shift && exec -- "$@"'` trampoline for a guarded argv inside dir.
-  (def- in-dir-argv ((dir str) (argv StrList)) -> StrList
-    (cons "/bin/sh"
-          (cons "-c"
-                (cons "CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\""
-                      (cons "_" (cons dir argv))))))
+  ;; Builds the `/bin/sh -c` chdir trampoline around argv without assigning shell vars (preserving im/iv/d/CDPATH),
+  ;; stripping SHELLOPTS/BASHOPTS from the wrapper shell and restoring exact IFS right before exec.
+  (def- in-dir-argv ((dir str) (argv StrList) (ifs ExecRes)) -> StrList
+    (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                  "/bin/sh" "-c"
+                  "unset -f cd 2>/dev/null; case \"$3\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$3\";; esac && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; exec -- \"$@\"; }"
+                  "_" (at ifs 0) (at ifs 1) dir)
+            argv))
 
-  ;; Execute argv inside working directory dir with optional env-pairs via a positional-parameter /bin/sh; a bare
-  ;; argv[0] goes through the resolve-exec trampoline (system dirs, then absolute PATH entries), so a binary planted
-  ;; in dir or reached through an empty/relative $PATH entry is never run.
+  ;; Builds the chdir-wrapped command with validated env-pairs and resolved argv, preserving inherited IFS and SHELLOPTS/BASHOPTS.
+  (def- build-in-dir-cmd ((dir str) env-pairs (built ExecRes) (rargv StrList)) -> StrList !exec
+    (let* ((pe (read-parent-sh-env))
+           (ifs-ov (find-env-override env-pairs "IFS" nil nil))
+           (ifs (if (equal (at ifs-ov 0) "i") (vec (at pe 0) (at pe 1)) ifs-ov))
+           (inh-opts (filter-inherited-sh-opts env-pairs (at pe 2) nil))
+           (ecmd (build-env-cmd env-pairs built rargv))
+           (inner (restore-sh-opts-argv inh-opts ecmd)))
+      (in-dir-argv dir inner ifs)))
+
+  ;; Execute argv inside working directory dir with optional env-pairs; bare argv[0] is resolved beforehand (system
+  ;; dirs, then effective absolute PATH entries; never dir/CWD) and IFS/SHELLOPTS/exported vars are preserved.
   (def exec-in-dir (dir env-pairs argv stdin) -> ExecRes !exec
     (cond
       ((not (valid-nonempty-str-p dir)) (vec 127 "" "exec-in-dir: invalid working directory"))
       ((not (valid-argv-p argv)) (vec 127 "" "exec-in-dir: invalid argv"))
-      (t (exec-env-resolved env-pairs (in-dir-argv dir (guard-argv argv)) stdin))))
+      (t
+       (let ((built (if (null env-pairs) (vec t nil nil) (build-env-args env-pairs nil nil))))
+         (if (not (at built 0))
+           (vec 127 "" (at built 2))
+           (let ((res (resolve-bare-argv env-pairs argv)))
+             (if (not (at res 0))
+               (vec 127 "" (at res 2))
+               (exec-cmd (build-in-dir-cmd dir env-pairs built (at res 1)) stdin))))))))
 
   ;; Convert a positive timeout value (int or decimal string) to a validated string, or nil.
   (def- norm-pos-str (v)
@@ -889,13 +992,6 @@
       ((and (numberp v) (> v 0)) (str v))
       ((and (stringp v) (not (null (parse-pos-int v)))) v)
       (t nil)))
-
-  ;; Builds the `timeout -k 2 -- <secs> argv` command for a guarded argv, or nil when no trusted timeout exists.
-  (def- timeout-argv ((sec-s str) (argv StrList)) (!fs-ro !exec)
-    (let ((tbin (sys-which "timeout")))
-      (if (null tbin)
-        nil
-        (cons tbin (cons "-k" (cons "2" (cons "--" (cons sec-s argv))))))))
 
   ;; Execute argv under `timeout -k 2 -- <secs>` (SIGTERM at secs, SIGKILL 2 s later) with optional env-pairs. Fails
   ;; closed with #(127 "" msg) when no trusted timeout binary exists instead of running without a limit. A
@@ -906,10 +1002,18 @@
         ((null sec-s) (vec 127 "" "exec-timeout: secs must be a positive integer"))
         ((not (valid-argv-p argv)) (vec 127 "" "exec-timeout: invalid argv"))
         (t
-         (let ((targv (timeout-argv sec-s (guard-argv argv))))
-           (if (null targv)
-             (vec 127 "" "exec-timeout: timeout not found (refusing to run without a time limit)")
-             (exec-env-resolved env-pairs targv stdin)))))))
+         (let ((built (if (null env-pairs) (vec t nil nil) (build-env-args env-pairs nil nil))))
+           (if (not (at built 0))
+             (vec 127 "" (at built 2))
+             (let ((tbin (sys-which "timeout")))
+               (if (null tbin)
+                 (vec 127 "" "exec-timeout: timeout not found (refusing to run without a time limit)")
+                 (let ((res (resolve-bare-argv env-pairs argv)))
+                   (if (not (at res 0))
+                     (vec 127 "" (at res 2))
+                     (let* ((ecmd (build-env-cmd env-pairs built (at res 1)))
+                            (targv (cons tbin (cons "-k" (cons "2" (cons "--" (cons sec-s ecmd)))))))
+                       (exec-cmd targv stdin))))))))))))
 
   ;; Execute argv and return #(norm-rc stdout stderr elapsed-ms) using monotonic sys-time-ns.
   (def exec-timed (argv stdin) -> ExecRes (!io !exec)
@@ -944,8 +1048,8 @@
       (t nil)))
 
   ;; Execute argv with optional GNU time Max-RSS capture (`-q`) and CPU pinning (trusted taskset only), returning
-  ;; #(rc out err ms max-rss-kb); a bare argv[0] goes through the resolve-exec trampoline so time/taskset never search
-  ;; empty or relative $PATH entries.
+  ;; #(rc out err ms max-rss-kb); a bare argv[0] is resolved directly so time/taskset never search unsafe PATH entries
+  ;; and IFS is preserved.
   (def exec-timed-rss (time-bin pin-cpu argv stdin) -> ExecRes (!io !fs !exec !try)
     (let ((pin-s (norm-pin-cpu pin-cpu)))
       (cond
@@ -954,29 +1058,32 @@
         ((and (not (null pin-cpu)) (null pin-s))
          (vec 127 "" "exec-timed-rss: invalid pin-cpu (expected nil, non-negative integer, or CPU list string)" 0 nil))
         (t
-         (let* ((rargv (guard-argv argv))
-                (taskset-bin (if (null pin-s) nil (sys-which "taskset")))
-                (cmd1 (if (and (not (null pin-s)) (not (null taskset-bin)))
-                        (cons taskset-bin (cons "-c" (cons "--" (cons pin-s rargv))))
-                        rargv))
-                (use-time (and (valid-nonempty-str-p time-bin) (file-p time-bin) (exec-p time-bin)))
-                (rss-file (if use-time (mktemp-file nil "alien-rss") nil))
-                (cmd2 (if (not (null rss-file))
-                        (cons time-bin (cons "-q" (cons "-f" (cons "%M" (cons "-o" (cons rss-file (cons "--" cmd1)))))))
-                        cmd1))
-                (t0 (sys-time-ns))
-                (res (exec-cmd cmd2 stdin))
-                (t1 (sys-time-ns))
-                (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
-                (rss-kb (if (null rss-file)
-                          nil
-                          (let* ((txt (trim-str (read-file-or rss-file "")))
-                                 (_u (sys-unlink rss-file)))
-                            (parse-nonneg-int txt)))))
-           (vec (at res 0) (at res 1) (at res 2) dt rss-kb))))))
+         (let ((rres (resolve-bare-argv nil argv)))
+           (if (not (at rres 0))
+             (vec 127 "" (at rres 2) 0 nil)
+             (let* ((rargv (at rres 1))
+                    (taskset-bin (if (null pin-s) nil (sys-which "taskset")))
+                    (cmd1 (if (and (not (null pin-s)) (not (null taskset-bin)))
+                            (cons taskset-bin (cons "-c" (cons "--" (cons pin-s rargv))))
+                            rargv))
+                    (use-time (and (valid-nonempty-str-p time-bin) (file-p time-bin) (exec-p time-bin)))
+                    (rss-file (if use-time (mktemp-file nil "alien-rss") nil))
+                    (cmd2 (if (not (null rss-file))
+                            (cons time-bin (cons "-q" (cons "-f" (cons "%M" (cons "-o" (cons rss-file (cons "--" cmd1)))))))
+                            cmd1))
+                    (t0 (sys-time-ns))
+                    (res (exec-cmd cmd2 stdin))
+                    (t1 (sys-time-ns))
+                    (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+                    (rss-kb (if (null rss-file)
+                              nil
+                              (let* ((txt (trim-str (read-file-or rss-file "")))
+                                     (_u (sys-unlink rss-file)))
+                                (parse-nonneg-int txt)))))
+               (vec (at res 0) (at res 1) (at res 2) dt rss-kb))))))))
 
-  ;; Execute argv under a virtual memory cap `ulimit -v <kb>` via positional-parameter `/bin/sh` (a bare argv[0] goes
-  ;; through the resolve-exec trampoline, never an empty/relative $PATH entry).
+  ;; Execute argv under a virtual memory cap `ulimit -v <kb>` via positional-parameter `/bin/sh` while stripping
+  ;; SHELLOPTS/BASHOPTS from the wrapper shell, preserving inherited IFS/SHELLOPTS/vars, and resolving bare argv[0].
   (def exec-ulimit-v (kb argv stdin) -> ExecRes !exec
     (let ((kb-s (norm-pos-str kb)))
       (cond
@@ -985,14 +1092,20 @@
         ((not (valid-argv-p argv))
          (vec 127 "" "exec-ulimit-v: invalid argv"))
         (t
-         (let ((sh-argv (cons "/bin/sh"
-                              (cons "-c"
-                                    (cons "ulimit -v \"$1\" && shift && exec -- \"$@\""
-                                          (cons "_" (cons kb-s (guard-argv argv))))))))
-           (exec-cmd sh-argv stdin))))))
+         (let ((rres (resolve-bare-argv nil argv)))
+           (if (not (at rres 0))
+             (vec 127 "" (at rres 2))
+             (let* ((pe (read-parent-sh-env))
+                    (inner (restore-sh-opts-argv (at pe 2) (at rres 1)))
+                    (sh-argv (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                                           "/bin/sh" "-c"
+                                           "unset -f ulimit 2>/dev/null; ulimit -v \"$3\" && { case \"$1\" in s) IFS=\"$2\"; export IFS;; u) unset IFS;; esac; shift 3; exec -- \"$@\"; }"
+                                           "_" (at pe 0) (at pe 1) kb-s)
+                                     inner)))
+               (exec-cmd sh-argv stdin))))))))
 
-  ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, routing a
-  ;; bare argv[0] through the resolve-exec trampoline and failing closed when a timeout is requested but unavailable.
+  ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread, resolving
+  ;; bare argv[0] cleanly, preserving IFS/SHELLOPTS, and failing closed when a timeout is requested but unavailable.
   (def- run-one-spec ((item ExecRes)) -> ExecRes (!io !fs-ro !exec)
     (let* ((id (at item 1))
            (argv (at item 2))
@@ -1000,21 +1113,38 @@
            (dir (at item 4))
            (tsecs (at item 5))
            (t0 (sys-time-ns))
-           (res (cond
-                  ((not (valid-argv-p argv))
-                   (vec 127 "" "run-parallel: invalid argv"))
-                  ((and (not (null dir)) (not (valid-nonempty-str-p dir)))
-                   (vec 127 "" "run-parallel: invalid cwd"))
-                  (t
-                   (let ((cmd1 (if (null dir) (guard-argv argv) (in-dir-argv dir (guard-argv argv)))))
-                     (if (null tsecs)
-                       (exec-env-resolved env-pairs cmd1 "")
-                       (let* ((sec-s (norm-pos-str tsecs))
-                              (targv (if (null sec-s) nil (timeout-argv sec-s cmd1))))
-                         (cond
-                           ((null sec-s) (vec 127 "" "run-parallel: timeout-secs must be a positive integer"))
-                           ((null targv) (vec 127 "" "run-parallel: timeout not found (refusing to run without a time limit)"))
-                           (t (exec-env-resolved env-pairs targv "")))))))))
+           (res
+             (cond
+               ((not (valid-argv-p argv))
+                (vec 127 "" "run-parallel: invalid argv"))
+               ((and (not (null dir)) (not (valid-nonempty-str-p dir)))
+                (vec 127 "" "run-parallel: invalid cwd"))
+               (t
+                (let ((built (if (null env-pairs) (vec t nil nil) (build-env-args env-pairs nil nil))))
+                  (if (not (at built 0))
+                    (vec 127 "" (at built 2))
+                    (let* ((sec-s (if (null tsecs) nil (norm-pos-str tsecs)))
+                           (tbin
+                             (cond
+                               ((null tsecs) nil)
+                               ((null sec-s) nil)
+                               (t (sys-which "timeout")))))
+                      (cond
+                        ((and (not (null tsecs)) (null sec-s))
+                         (vec 127 "" "run-parallel: timeout-secs must be a positive integer"))
+                        ((and (not (null tsecs)) (null tbin))
+                         (vec 127 "" "run-parallel: timeout not found (refusing to run without a time limit)"))
+                        (t
+                         (let ((rres (resolve-bare-argv env-pairs argv)))
+                           (if (not (at rres 0))
+                             (vec 127 "" (at rres 2))
+                             (let* ((cmd1 (if (null dir)
+                                            (build-env-cmd env-pairs built (at rres 1))
+                                            (build-in-dir-cmd dir env-pairs built (at rres 1))))
+                                    (cmd2 (if (null tsecs)
+                                            cmd1
+                                            (cons tbin (cons "-k" (cons "2" (cons "--" (cons sec-s cmd1))))))))
+                               (exec-cmd cmd2 ""))))))))))))
            (t1 (sys-time-ns))
            (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
       (vec id (at res 0) (at res 1) (at res 2) dt)))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 494 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 527 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4259,29 +4259,391 @@ func xaAirLEmitRawCheckedRef(sub any, objV any, ci any, st any) any {
 	return alCons(alHead(resr), st10)
 }
 
-// Validate that all keys in a `case` clause are distinct 61-bit fixnums eligible for a dense `switch` terminator.
-func xaAirLCaseCollectKeys(keys any, seen any, kacc any) any {
-	if (keys == nil) {
-		return alCons(seen, reverse(kacc))
+// Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128).
+func xaAirLSymcaseAsciiP(s any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if (alAt(s, i) >= 128) {
+		return nil
 	} else {
-		k := alHead(keys)
-		if (numberp(k) && alTruthy(xaAirLFixnumFits(k)) && (xaSbHasP(k, seen) == nil)) {
-			return xaAirLCaseCollectKeys(alTail(keys), xaSbPut(k, true, seen), alCons(k, kacc))
-		} else {
+		return xaAirLSymcaseAsciiP(s, alWrap((i + 1)), n)
+	}
+}
+
+// Sample one discriminating byte from a symbol name (`>= 0` fixed offset, `-1` last, `-2` mid, `<= -100` clamped).
+func xaAirLSymcaseByteAt(s any, sel any) any {
+	if (sel >= 0) {
+		return alAt(s, sel)
+	} else if (sel == -1) {
+		return alAt(s, alWrap((alLen(s) - 1)))
+	} else if (sel <= -100) {
+		k := alWrap((-100 - sel))
+		lst := alWrap((alLen(s) - 1))
+		return alAt(s, func() any { if (k < lst) { return k }; return lst }())
+	} else {
+		return alAt(s, (alLen(s) >> 1))
+	}
+}
+
+// Pack symbol length and up to two sampled bytes into a compact hash pre-key.
+func xaAirLSymcaseKey(s any, sel1 any, sel2 any) any {
+	n := alLen(s)
+	b1 := func() any { if (sel1 == nil) { return 0 }; return xaAirLSymcaseByteAt(s, sel1) }()
+	b2 := func() any { if (sel2 == nil) { return 0 }; return xaAirLSymcaseByteAt(s, sel2) }()
+	return alWrap((alWrap((n << 16)) + alWrap((alWrap((b1 << 8)) + b2))))
+}
+
+// Combine symbol length and three sampled bytes via shifts and XOR when two bytes cannot disambiguate all keys.
+func xaAirLSymcaseKey3(s any, sel1 any, sel2 any, sel3 any) any {
+	n := alLen(s)
+	b1 := xaAirLSymcaseByteAt(s, sel1)
+	b2 := xaAirLSymcaseByteAt(s, sel2)
+	b3 := xaAirLSymcaseByteAt(s, sel3)
+	return (((alWrap((n << 18)) ^ alWrap((b1 << 11))) ^ alWrap((b2 << 5))) ^ b3)
+}
+
+// Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint).
+func xaAirLSymcaseCandsLoop(cur any, lim any, acc any) any {
+	if (cur >= lim) {
+		return reverse(alCons(-2, alCons(-1, acc)))
+	} else {
+		return xaAirLSymcaseCandsLoop(alWrap((cur + 1)), lim, alCons(cur, acc))
+	}
+}
+
+// Build clamped byte-offset selectors `-100 - k` for offsets `k` in `cur..lim-1` to distinguish mixed-length names.
+func xaAirLSymcaseClampCandsLoop(cur any, lim any, acc any) any {
+	if (cur >= lim) {
+		return reverse(acc)
+	} else {
+		return xaAirLSymcaseClampCandsLoop(alWrap((cur + 1)), lim, alCons(alWrap((-100 - cur)), acc))
+	}
+}
+
+// Take at most `n` leading elements of `xs` to bound the 3-byte selector triple search.
+func xaAirLSymcaseTake(xs any, n any, acc any) any {
+	if ((xs == nil) || (n <= 0)) {
+		return reverse(acc)
+	} else {
+		return xaAirLSymcaseTake(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), acc))
+	}
+}
+
+// Test whether a 0-, 1-, or 2-byte selector tuple assigns a unique pre-key to every symbol entry.
+func xaAirLSymcasePairKeys(syms any, sel1 any, sel2 any, seen any, acc any) any {
+	if (syms == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(syms)
+		k := xaAirLSymcaseKey(alHead(it), sel1, sel2)
+		if alTruthy(xaSbHasP(k, seen)) {
 			return nil
+		} else {
+			return xaAirLSymcasePairKeys(alTail(syms), sel1, sel2, xaSbPut(k, true, seen), alCons(alCons(k, it), acc))
 		}
 	}
 }
 
-// Inspect `case` clauses to verify all non-default keys are unique fixnums with at least 4 total keys
-// for dense switch lowering.
-func xaAirLCaseDenseLoop(cls any, seen any, nkeys any, armsRev any) any {
-	if (cls == nil) {
-		if (nkeys >= 4) {
-			return []any{reverse(armsRev), nil}
-		} else {
+// Test whether a 3-byte selector triple assigns a unique pre-key to every symbol entry.
+func xaAirLSymcasePairKeys3(syms any, sel1 any, sel2 any, sel3 any, seen any, acc any) any {
+	if (syms == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(syms)
+		k := xaAirLSymcaseKey3(alHead(it), sel1, sel2, sel3)
+		if alTruthy(xaSbHasP(k, seen)) {
 			return nil
+		} else {
+			return xaAirLSymcasePairKeys3(alTail(syms), sel1, sel2, sel3, xaSbPut(k, true, seen), alCons(alCons(k, it), acc))
 		}
+	}
+}
+
+// Search pairs of byte-offset selectors for a collision-free symbol pre-key.
+func xaAirLSymcaseFindSels2(syms any, c1 any, rem2 any, allc any) any {
+	if (c1 == nil) {
+		return nil
+	} else if (rem2 == nil) {
+		nx := alTail(c1)
+		if ((nx == nil) || (alTail(nx) == nil)) {
+			return nil
+		} else {
+			return xaAirLSymcaseFindSels2(syms, nx, alTail(nx), allc)
+		}
+	} else {
+		res := xaAirLSymcasePairKeys(syms, alHead(c1), alHead(rem2), nil, nil)
+		if (!(res == nil)) {
+			return []any{alHead(c1), alHead(rem2), res}
+		} else {
+			return xaAirLSymcaseFindSels2(syms, c1, alTail(rem2), allc)
+		}
+	}
+}
+
+// Try single byte-offset selectors first before falling back to 2-byte selector pairs.
+func xaAirLSymcaseFindSels1(syms any, cands any, allc any) any {
+	if (cands == nil) {
+		return xaAirLSymcaseFindSels2(syms, allc, func() any { if pairp(allc) { return alTail(allc) }; return nil }(), allc)
+	} else {
+		res := xaAirLSymcasePairKeys(syms, alHead(cands), nil, nil, nil)
+		if (!(res == nil)) {
+			return []any{alHead(cands), nil, res}
+		} else {
+			return xaAirLSymcaseFindSels1(syms, alTail(cands), allc)
+		}
+	}
+}
+
+// Search ordered selector triples from the candidate list for a collision-free 3-byte pre-key.
+func xaAirLSymcaseFindSels3(syms any, c1 any, c2 any, c3 any) any {
+	if (c1 == nil) {
+		return nil
+	} else if ((c2 == nil) || (alTail(c2) == nil)) {
+		if (alTail(c1) == nil) {
+			return nil
+		} else {
+			n2 := alTail(alTail(c1))
+			return xaAirLSymcaseFindSels3(syms, alTail(c1), n2, func() any { if pairp(n2) { return alTail(n2) }; return nil }())
+		}
+	} else if (c3 == nil) {
+		return xaAirLSymcaseFindSels3(syms, c1, alTail(c2), alTail(alTail(c2)))
+	} else {
+		r := xaAirLSymcasePairKeys3(syms, alHead(c1), alHead(c2), alHead(c3), nil, nil)
+		if (!(r == nil)) {
+			return []any{alHead(c1), alHead(c2), alHead(c3), r}
+		} else {
+			return xaAirLSymcaseFindSels3(syms, c1, c2, alTail(c3))
+		}
+	}
+}
+
+// Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
+func xaAirLSymcaseFindSels(syms any, minlen any, maxlen any) any {
+	res0 := xaAirLSymcasePairKeys(syms, nil, nil, nil, nil)
+	if (!(res0 == nil)) {
+		return []any{nil, nil, nil, res0}
+	} else {
+		lim := func() any { if (minlen < 16) { return minlen }; return 16 }()
+		clim := func() any { if (maxlen < 16) { return maxlen }; return 16 }()
+		cands := xaAppendFast(xaAirLSymcaseCandsLoop(0, lim, nil), xaAirLSymcaseClampCandsLoop(lim, clim, nil))
+		r12 := xaAirLSymcaseFindSels1(syms, cands, cands)
+		if (!(r12 == nil)) {
+			return []any{alHead(r12), nth(1, r12), nil, nth(2, r12)}
+		} else {
+			r3 := xaAirLSymcasePairKeys3(syms, 0, -2, -1, nil, nil)
+			if (!(r3 == nil)) {
+				return []any{0, -2, -1, r3}
+			} else {
+				tc := xaAirLSymcaseTake(cands, 12, nil)
+				return xaAirLSymcaseFindSels3(syms, tc, func() any { if pairp(tc) { return alTail(tc) }; return nil }(), func() any { if (pairp(tc) && pairp(alTail(tc))) { return alTail(alTail(tc)) }; return nil }())
+			}
+		}
+	}
+}
+
+// Round a symbol count up to the next power of two (minimum `p`) for perfect-hash table sizing.
+func xaAirLSymcaseNextPow2(n any, p any) any {
+	if (p >= n) {
+		return p
+	} else {
+		return xaAirLSymcaseNextPow2(n, alWrap((p * 2)))
+	}
+}
+
+// Test whether `((key * mult) >> sh) & mask` maps every symbol pre-key to a distinct table slot.
+func xaAirLSymcaseTrySlots(klist any, mask any, mult any, sh any, smap any) any {
+	if (klist == nil) {
+		return smap
+	} else {
+		it := alHead(klist)
+		key := alHead(it)
+		slot := ((alWrap((key * mult)) >> sh) & mask)
+		if alTruthy(xaSbHasP(slot, smap)) {
+			return nil
+		} else {
+			return xaAirLSymcaseTrySlots(alTail(klist), mask, mult, sh, xaSbPut(slot, alTail(it), smap))
+		}
+	}
+}
+
+// Search candidate right-shift amounts for a collision-free multiplicative perfect hash.
+func xaAirLSymcaseTryShifts(klist any, mask any, mult any, shifts any) any {
+	if (shifts == nil) {
+		return nil
+	} else {
+		sh := alHead(shifts)
+		hit := xaAirLSymcaseTrySlots(klist, mask, mult, sh, nil)
+		if (!(hit == nil)) {
+			return alCons(sh, hit)
+		} else {
+			return xaAirLSymcaseTryShifts(klist, mask, mult, alTail(shifts))
+		}
+	}
+}
+
+// Search candidate hash multipliers for a collision-free slot mapping.
+func xaAirLSymcaseTryMults(klist any, mask any, mults any, shifts any) any {
+	if (mults == nil) {
+		return nil
+	} else {
+		mult := alHead(mults)
+		hit := xaAirLSymcaseTryShifts(klist, mask, mult, shifts)
+		if (!(hit == nil)) {
+			return alCons(mult, hit)
+		} else {
+			return xaAirLSymcaseTryMults(klist, mask, alTail(mults), shifts)
+		}
+	}
+}
+
+// Search candidate power-of-two table sizes (up to 256) for a minimal collision-free perfect hash.
+func xaAirLSymcaseTryMs(klist any, ms any, mults any, shifts any) any {
+	if (ms == nil) {
+		return nil
+	} else {
+		m := alHead(ms)
+		hit := xaAirLSymcaseTryMults(klist, alWrap((m - 1)), mults, shifts)
+		if (!(hit == nil)) {
+			return []any{m, alHead(hit), alHead(alTail(hit)), alTail(alTail(hit))}
+		} else {
+			return xaAirLSymcaseTryMs(klist, alTail(ms), mults, shifts)
+		}
+	}
+}
+
+// Solve an O(1) multiplicative perfect hash `(sel1 sel2 msz mult sh smap sel3)` for a symbol `case`, or nil.
+func xaAirLSymcaseSolve(syms any, cnt any, minlen any, maxlen any) any {
+	sels := xaAirLSymcaseFindSels(syms, minlen, maxlen)
+	if (sels == nil) {
+		return nil
+	} else {
+		sel1 := alHead(sels)
+		sel2 := nth(1, sels)
+		sel3 := nth(2, sels)
+		klist := nth(3, sels)
+		m0 := xaAirLSymcaseNextPow2(cnt, 4)
+		m1 := func() any { if (alWrap((m0 * 2)) < 256) { return alWrap((m0 * 2)) }; return 256 }()
+		m2 := func() any { if (alWrap((m0 * 4)) < 256) { return alWrap((m0 * 4)) }; return 256 }()
+		ms := func() any {
+	if (m0 > 256) {
+		return nil
+	} else if (m0 == 256) {
+		return []any{256}
+	} else if (m1 == m2) {
+		return []any{m0, m1}
+	} else {
+		return []any{m0, m1, m2}
+	}
+}()
+		s1 := []any{16, 8, 0, 12, 4, 20, 24, 28, 22, 18, 14, 10, 6, 2, 26, 30, 32, 34, 36}
+		h1 := xaAirLSymcaseTryMs(klist, ms, []any{1}, []any{0, 8, 16, 1, 2, 4, 12, 20})
+		sol := func() any { if (!(h1 == nil)) { return h1 }; return xaAirLSymcaseTryMs(klist, ms, []any{1103515245, 1664525, 2147483629, 1597334677, 2050157723, 1839767929, 134775813, 2000000033, 1013904223, 48271}, s1) }()
+		if (sol == nil) {
+			return nil
+		} else {
+			return []any{sel1, sel2, alHead(sol), nth(1, sol), nth(2, sol), nth(3, sol), sel3}
+		}
+	}
+}
+
+// Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
+func xaAirLCaseScanKeys(keys any, armIdx any, pst any, keptP any) any {
+	if (keys == nil) {
+		return alCons(keptP, pst)
+	} else {
+		k := alHead(keys)
+		rem := alTail(keys)
+		seenSym := nth(0, pst)
+		seenFx := nth(1, pst)
+		seenNil := nth(2, pst)
+		tArm := nth(3, pst)
+		pi := nth(4, pst)
+		nonphf := nth(5, pst)
+		fi := nth(6, pst)
+		allRev := nth(7, pst)
+		if (k == nil) {
+			if alTruthy(seenNil) {
+				return xaAirLCaseScanKeys(rem, armIdx, pst, keptP)
+			} else {
+				return xaAirLCaseScanKeys(rem, armIdx, []any{seenSym, seenFx, true, tArm, pi, nonphf, fi, alCons([]any{nil, nil, armIdx}, allRev)}, true)
+			}
+		} else if (alEq(k, true) || (symbolp(k) && alEqual(stringDowncase(symbolToString(k)), "t"))) {
+			if (!(tArm == nil)) {
+				return xaAirLCaseScanKeys(rem, armIdx, pst, keptP)
+			} else {
+				return xaAirLCaseScanKeys(rem, armIdx, []any{seenSym, seenFx, seenNil, armIdx, pi, nonphf, fi, alCons([]any{true, true, armIdx}, allRev)}, true)
+			}
+		} else if symbolp(k) {
+			orig := symbolToString(k)
+			low := stringDowncase(orig)
+			if alTruthy(xaSbHasP(low, seenSym)) {
+				return xaAirLCaseScanKeys(rem, armIdx, pst, keptP)
+			} else {
+				nsym := xaSbPut(low, true, seenSym)
+				slen := alLen(low)
+				if ((slen >= 1) && (slen < 256) && alTruthy(xaAirLSymcaseAsciiP(low, 0, slen))) {
+					pc := nth(1, pi)
+					nmin := func() any {
+	if (pc == 0) {
+		return slen
+	} else if (slen < nth(2, pi)) {
+		return slen
+	} else {
+		return nth(2, pi)
+	}
+}()
+					nmax := func() any {
+	if (pc == 0) {
+		return slen
+	} else if (slen > nth(3, pi)) {
+		return slen
+	} else {
+		return nth(3, pi)
+	}
+}()
+					npi := []any{alCons([]any{low, orig, armIdx}, nth(0, pi)), alWrap((pc + 1)), nmin, nmax}
+					return xaAirLCaseScanKeys(rem, armIdx, []any{nsym, seenFx, seenNil, tArm, npi, nonphf, fi, alCons([]any{alSym("phf-sym"), orig, armIdx}, allRev)}, true)
+				} else {
+					return xaAirLCaseScanKeys(rem, armIdx, []any{nsym, seenFx, seenNil, tArm, pi, alCons([]any{orig, armIdx}, nonphf), fi, alCons([]any{alSym("nonphf-sym"), orig, armIdx}, allRev)}, true)
+				}
+			}
+		} else if (numberp(k) && (!f64p(k)) && alTruthy(xaAirLFixnumFits(k))) {
+			if alTruthy(xaSbHasP(k, seenFx)) {
+				return xaAirLCaseScanKeys(rem, armIdx, pst, keptP)
+			} else {
+				nfx := xaSbPut(k, true, seenFx)
+				fc := nth(1, fi)
+				nmin := func() any {
+	if (fc == 0) {
+		return k
+	} else if (k < nth(2, fi)) {
+		return k
+	} else {
+		return nth(2, fi)
+	}
+}()
+				nmax := func() any {
+	if (fc == 0) {
+		return k
+	} else if (k > nth(3, fi)) {
+		return k
+	} else {
+		return nth(3, fi)
+	}
+}()
+				nfi := []any{alCons(alCons(k, armIdx), nth(0, fi)), alWrap((fc + 1)), nmin, nmax}
+				return xaAirLCaseScanKeys(rem, armIdx, []any{seenSym, nfx, seenNil, tArm, pi, nonphf, nfi, alCons([]any{alSym("fix"), k, armIdx}, allRev)}, true)
+			}
+		} else {
+			return xaAirLCaseScanKeys(rem, armIdx, []any{seenSym, seenFx, seenNil, tArm, pi, nonphf, fi, alCons([]any{alSym("other"), k, armIdx}, allRev)}, true)
+		}
+	}
+}
+
+// Scan `case` clauses up to the first default clause; return `(pst arms def-body)` or nil on malformed syntax.
+func xaAirLCaseScanClauses(cls any, pst any, armsRev any, nextArm any) any {
+	if (cls == nil) {
+		return []any{pst, reverse(armsRev), nil}
 	} else {
 		cl := alHead(cls)
 		rem := alTail(cls)
@@ -4291,11 +4653,7 @@ func xaAirLCaseDenseLoop(cls any, seen any, nkeys any, armsRev any) any {
 			hd := alHead(cl)
 			body := alTail(cl)
 			if alTruthy(xaAirLIsCaseDefaultP(hd)) {
-				if ((rem == nil) && (nkeys >= 4)) {
-					return []any{reverse(armsRev), body}
-				} else {
-					return nil
-				}
+				return []any{pst, reverse(armsRev), body}
 			} else if (pairp(hd) && (!alTruthy(xaAirProperListP(hd)))) {
 				return nil
 			} else {
@@ -4309,14 +4667,13 @@ func xaAirLCaseDenseLoop(cls any, seen any, nkeys any, armsRev any) any {
 	}
 }()
 				if (keys == nil) {
-					return nil
+					return xaAirLCaseScanClauses(rem, pst, armsRev, nextArm)
 				} else {
-					kr := xaAirLCaseCollectKeys(keys, seen, nil)
-					if (kr == nil) {
-						return nil
+					kr := xaAirLCaseScanKeys(keys, nextArm, pst, nil)
+					if alTruthy(alHead(kr)) {
+						return xaAirLCaseScanClauses(rem, alTail(kr), alCons(alCons(nextArm, body), armsRev), alWrap((nextArm + 1)))
 					} else {
-						uKeys := alTail(kr)
-						return xaAirLCaseDenseLoop(rem, alHead(kr), alWrap((nkeys + xaListLen(uKeys))), alCons(alCons(uKeys, body), armsRev))
+						return xaAirLCaseScanClauses(rem, alTail(kr), armsRev, nextArm)
 					}
 				}
 			}
@@ -4324,48 +4681,435 @@ func xaAirLCaseDenseLoop(cls any, seen any, nkeys any, armsRev any) any {
 	}
 }
 
-// Return `(arms default-body)` when a `case` form qualifies for a dense integer `switch` jump table, else nil.
-func xaAirLCaseDenseIntP(cls any) any {
-	return xaAirLCaseDenseLoop(cls, map[any]any{}, 0, nil)
-}
-
-// Build `sw-arm` terminator operands mapping each integer key in a clause to its target arm block.
-func xaAirLMkSwArmsLoop(keys any, blkName any, margs any, acc any) any {
-	if (keys == nil) {
+// Keep only keys that can still match in the fallback chain after tag-partitioned symbol PHF and/or fixnum dispatch.
+func xaAirLCaseFilterRem(items any, useSym any, useFx any, acc any) any {
+	if (items == nil) {
 		return reverse(acc)
 	} else {
-		return xaAirLMkSwArmsLoop(alTail(keys), blkName, margs, alCons([]any{alSym("sw-arm"), alHead(keys), []any{alSym("blk-ref"), blkName, margs}}, acc))
+		it := alHead(items)
+		kd := nth(0, it)
+		rem := alTail(items)
+		if (alEq(kd, alSym("phf-sym")) || alEq(kd, alSym("nonphf-sym"))) {
+			if alTruthy(useSym) {
+				return xaAirLCaseFilterRem(rem, useSym, useFx, acc)
+			} else {
+				return xaAirLCaseFilterRem(rem, useSym, useFx, alCons([]any{alSym("sym"), nth(1, it), nth(2, it)}, acc))
+			}
+		} else if alEq(kd, true) {
+			if alTruthy(useSym) {
+				return xaAirLCaseFilterRem(rem, useSym, useFx, acc)
+			} else {
+				return xaAirLCaseFilterRem(rem, useSym, useFx, alCons(it, acc))
+			}
+		} else if alEq(kd, alSym("fix")) {
+			if alTruthy(useFx) {
+				return xaAirLCaseFilterRem(rem, useSym, useFx, acc)
+			} else {
+				return xaAirLCaseFilterRem(rem, useSym, useFx, alCons(it, acc))
+			}
+		} else {
+			return xaAirLCaseFilterRem(rem, useSym, useFx, alCons(it, acc))
+		}
 	}
 }
 
-// Allocate a fresh arm block per dense `case` clause and construct the initial list of `sw-arm` switch targets.
-func xaAirLPrepSwArms(armSpecs any, margs any, st any, blkBodyAcc any, swArmsAcc any) any {
-	if (armSpecs == nil) {
-		return []any{reverse(blkBodyAcc), swArmsAcc, st}
+// Plan fast-path `case` lowering (symbol PHF and/or fixnum switch/BST plus remaining chain), or nil to use the linear chain.
+func xaAirLCasePlan(cls any) any {
+	initPst := []any{map[any]any{}, map[any]any{}, nil, nil, []any{nil, 0, 0, 0}, nil, []any{nil, 0, 0, 0}, nil}
+	sc := xaAirLCaseScanClauses(cls, initPst, nil, 0)
+	if (sc == nil) {
+		return nil
 	} else {
-		as := alHead(armSpecs)
-		keys := alHead(as)
-		body := alTail(as)
-		br := xaAirLFreshBlk("swa_", st)
+		pst := nth(0, sc)
+		arms := nth(1, sc)
+		defBody := nth(2, sc)
+		tArm := nth(3, pst)
+		pi := nth(4, pst)
+		phfSyms := reverse(nth(0, pi))
+		phfCnt := nth(1, pi)
+		phfMin := nth(2, pi)
+		phfMax := nth(3, pi)
+		nonphf := reverse(nth(5, pst))
+		fi := nth(6, pst)
+		fxItems := reverse(nth(0, fi))
+		fxCnt := nth(1, fi)
+		fxMin := nth(2, fi)
+		fxMax := nth(3, fi)
+		allItems := reverse(nth(7, pst))
+		sol := func() any { if ((phfCnt >= 4) && (phfCnt <= 256)) { return xaAirLSymcaseSolve(phfSyms, phfCnt, phfMin, phfMax) }; return nil }()
+		useSym := (!(sol == nil))
+		useFx := (fxCnt >= 4)
+		if ((!alTruthy(useSym)) && (!alTruthy(useFx))) {
+			return nil
+		} else {
+			symSpec := func() any { if alTruthy(useSym) { return []any{sol, phfMin, phfMax, tArm, nonphf} }; return nil }()
+			fxSpec := func() any { if alTruthy(useFx) { return []any{fxItems, fxCnt, fxMin, fxMax} }; return nil }()
+			remItems := xaAirLCaseFilterRem(allItems, useSym, useFx, nil)
+			return []any{arms, defBody, symSpec, fxSpec, remItems}
+		}
+	}
+}
+
+// Allocate one shared arm block per reachable `case` clause and return `(arm-blk-map arm-blks st)`.
+func xaAirLCaseAllocArms(arms any, abMap any, abAcc any, st any) any {
+	if (arms == nil) {
+		return []any{abMap, reverse(abAcc), st}
+	} else {
+		a := alHead(arms)
+		br := xaAirLFreshBlk("csa_", st)
 		ab := alHead(br)
-		swas := xaAirLMkSwArmsLoop(keys, ab, margs, nil)
-		return xaAirLPrepSwArms(alTail(armSpecs), margs, alTail(br), alCons(alCons(ab, body), blkBodyAcc), xaAppendFast(swArmsAcc, swas))
+		return xaAirLCaseAllocArms(alTail(arms), xaSbPut(alHead(a), ab, abMap), alCons(alCons(ab, alTail(a)), abAcc), alTail(br))
 	}
 }
 
-// Rebuild `sw-arm` targets reusing allocated arm blocks with the post-`sw-b` mutable-variable block arguments.
-func xaAirLPrepSwArmsReuse(armSpecs any, armBlks any, margs any, swArmsAcc any) any {
-	if ((armSpecs == nil) || (armBlks == nil)) {
-		return swArmsAcc
+// Emit AIR-L instructions loading and zero-extending one discriminating byte from symbol name `nm` (length `ln`).
+func xaAirLSymcaseEmitByte(nm any, ln any, lm1Opt any, sel any, st any) any {
+	if (sel >= 0) {
+		rb := xaAirLEmit1("csb", "i8", "l.load", []any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), nm}, []any{alSym("imm-i"), alWrap((14 + sel))}}, st)
+		return xaAirLEmit1("csbz", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(rb)}}, alTail(rb))
+	} else if (sel == -1) {
+		ri := func() any { if (lm1Opt == nil) { return xaAirLEmit1("csi", "i64", "l.sub", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), 1}}, st) }; return alCons(lm1Opt, st) }()
+		rb := xaAirLEmit1("csb", "i8", "l.loadx", []any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), nm}, []any{alSym("var"), alHead(ri)}, []any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 14}}, alTail(ri))
+		return xaAirLEmit1("csbz", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(rb)}}, alTail(rb))
+	} else if (sel <= -100) {
+		k := alWrap((-100 - sel))
+		rl := func() any { if (lm1Opt == nil) { return xaAirLEmit1("csl", "i64", "l.sub", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), 1}}, st) }; return alCons(lm1Opt, st) }()
+		rc := xaAirLEmit1("csc", "b1", "l.ult", []any{[]any{alSym("var"), alHead(rl)}, []any{alSym("imm-i"), k}}, alTail(rl))
+		ri := xaAirLEmit1("csi", "i64", "l.select", []any{[]any{alSym("var"), alHead(rc)}, []any{alSym("var"), alHead(rl)}, []any{alSym("imm-i"), k}}, alTail(rc))
+		rb := xaAirLEmit1("csb", "i8", "l.loadx", []any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), nm}, []any{alSym("var"), alHead(ri)}, []any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 14}}, alTail(ri))
+		return xaAirLEmit1("csbz", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(rb)}}, alTail(rb))
 	} else {
-		keys := alHead(alHead(armSpecs))
-		ab := alHead(alHead(armBlks))
-		swas := xaAirLMkSwArmsLoop(keys, ab, margs, nil)
-		return xaAirLPrepSwArmsReuse(alTail(armSpecs), alTail(armBlks), margs, xaAppendFast(swArmsAcc, swas))
+		ri := xaAirLEmit1("csi", "i64", "l.shr", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), 1}}, st)
+		rb := xaAirLEmit1("csb", "i8", "l.loadx", []any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), nm}, []any{alSym("var"), alHead(ri)}, []any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 14}}, alTail(ri))
+		return xaAirLEmit1("csbz", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(rb)}}, alTail(rb))
 	}
 }
 
-// Lower each dense `switch` arm block sequentially, finishing with the default block once all arms are emitted.
+// Emit AIR-L instructions computing the packed length+bytes hash pre-key matching `xa-air-l-symcase-key`/`key3`.
+func xaAirLSymcaseEmitKey(nm any, ln any, lm1Opt any, sel1 any, sel2 any, sel3 any, st any) any {
+	if (!(sel3 == nil)) {
+		k0 := xaAirLEmit1("csk", "i64", "l.shl", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), 18}}, st)
+		b1 := xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel1, alTail(k0))
+		s1 := xaAirLEmit1("css", "i64", "l.shl", []any{[]any{alSym("var"), alHead(b1)}, []any{alSym("imm-i"), 11}}, alTail(b1))
+		k1 := xaAirLEmit1("csk", "i64", "l.xor", []any{[]any{alSym("var"), alHead(k0)}, []any{alSym("var"), alHead(s1)}}, alTail(s1))
+		b2 := xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel2, alTail(k1))
+		s2 := xaAirLEmit1("css", "i64", "l.shl", []any{[]any{alSym("var"), alHead(b2)}, []any{alSym("imm-i"), 5}}, alTail(b2))
+		k2 := xaAirLEmit1("csk", "i64", "l.xor", []any{[]any{alSym("var"), alHead(k1)}, []any{alSym("var"), alHead(s2)}}, alTail(s2))
+		b3 := xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel3, alTail(k2))
+		return xaAirLEmit1("csk", "i64", "l.xor", []any{[]any{alSym("var"), alHead(k2)}, []any{alSym("var"), alHead(b3)}}, alTail(b3))
+	} else {
+		k0 := xaAirLEmit1("csk", "i64", "l.shl", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), 16}}, st)
+		k1 := func() any {
+	if (sel1 == nil) {
+		return k0
+	} else {
+		b1 := xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel1, alTail(k0))
+		s1 := xaAirLEmit1("css", "i64", "l.shl", []any{[]any{alSym("var"), alHead(b1)}, []any{alSym("imm-i"), 8}}, alTail(b1))
+		return xaAirLEmit1("csk", "i64", "l.or", []any{[]any{alSym("var"), alHead(k0)}, []any{alSym("var"), alHead(s1)}}, alTail(s1))
+	}
+}()
+		if (sel2 == nil) {
+			return k1
+		} else {
+			b2 := xaAirLSymcaseEmitByte(nm, ln, lm1Opt, sel2, alTail(k1))
+			return xaAirLEmit1("csk", "i64", "l.or", []any{[]any{alSym("var"), alHead(k1)}, []any{alSym("var"), alHead(b2)}}, alTail(b2))
+		}
+	}
+}
+
+// Build dense `sw-arm` entries for all `0..lim-1` PHF slots, allocating a verification block for each occupied slot.
+func xaAirLSymcaseBuildSlots(idx any, lim any, smap any, abMap any, missB any, margs any, swAcc any, sbAcc any, st any) any {
+	if (idx >= lim) {
+		return []any{reverse(swAcc), reverse(sbAcc), st}
+	} else {
+		hit := xaSbGetVal(idx, smap)
+		if (hit == nil) {
+			return xaAirLSymcaseBuildSlots(alWrap((idx + 1)), lim, smap, abMap, missB, margs, alCons([]any{alSym("sw-arm"), idx, []any{alSym("blk-ref"), missB, margs}}, swAcc), sbAcc, st)
+		} else {
+			br := xaAirLFreshBlk("css_", st)
+			sb := alHead(br)
+			ab := xaSbGetVal(nth(2, hit), abMap)
+			return xaAirLSymcaseBuildSlots(alWrap((idx + 1)), lim, smap, abMap, missB, margs, alCons([]any{alSym("sw-arm"), idx, []any{alSym("blk-ref"), sb, margs}}, swAcc), alCons([]any{sb, nth(1, hit), ab}, sbAcc), alTail(br))
+		}
+	}
+}
+
+// Emit exact `h.eq` symbol verification blocks for every occupied PHF slot.
+func xaAirLSymcaseEmitSlotBlks(sblks any, subj any, missB any, st any) any {
+	if (sblks == nil) {
+		return st
+	} else {
+		it := alHead(sblks)
+		sb := nth(0, it)
+		orig := nth(1, it)
+		ab := nth(2, it)
+		st1 := xaAirLOpenBlkMut(sb, nil, nil, st)
+		sr := xaAirLEmitSym(orig, st1)
+		er := xaAirLEmit1("cse", "b1", "h.eq", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(sr)}}, alTail(sr))
+		st2 := xaAirLCloseBlk(xaAirLBrTerm(alHead(er), ab, missB, alTail(er)), alTail(er))
+		return xaAirLSymcaseEmitSlotBlks(alTail(sblks), subj, missB, st2)
+	}
+}
+
+// Emit the linear `h.eq` tail chain for excluded non-PHF symbol keys (empty, >= 256 bytes, or non-ASCII).
+func xaAirLSymcaseEmitNonphf(items any, subj any, abMap any, defB any, st any) any {
+	it := alHead(items)
+	rem := alTail(items)
+	ab := xaSbGetVal(nth(1, it), abMap)
+	sr := xaAirLEmitSym(nth(0, it), st)
+	er := xaAirLEmit1("csne", "b1", "h.eq", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(sr)}}, alTail(sr))
+	if (rem == nil) {
+		return xaAirLCloseBlk(xaAirLBrTerm(alHead(er), ab, defB, alTail(er)), alTail(er))
+	} else {
+		br := xaAirLFreshBlk("csnt_", alTail(er))
+		nb := alHead(br)
+		__th_1 := br
+		__th_2 := alTail(__th_1)
+		__th_3 := xaAirLCloseBlk(xaAirLBrTerm(alHead(er), ab, nb, alTail(br)), __th_2)
+		__th_4 := xaAirLOpenBlkMut(nb, nil, nil, __th_3)
+		return xaAirLSymcaseEmitNonphf(rem, subj, abMap, defB, __th_4)
+	}
+}
+
+// Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+func xaAirLSymcaseEmit(symB any, subj any, symSpec any, abMap any, defB any, st any) any {
+	sol := nth(0, symSpec)
+	minlen := nth(1, symSpec)
+	maxlen := nth(2, symSpec)
+	tArm := nth(3, symSpec)
+	nonphf := nth(4, symSpec)
+	sel1 := nth(0, sol)
+	sel2 := nth(1, sol)
+	msz := nth(2, sol)
+	mult := nth(3, sol)
+	sh := nth(4, sol)
+	smap := nth(5, sol)
+	sel3 := nth(6, sol)
+	mr := func() any { if (nonphf == nil) { return alCons(defB, st) }; return xaAirLFreshBlk("csnp_", st) }()
+	missB := alHead(mr)
+	st0 := xaAirLOpenBlkMut(symB, nil, nil, alTail(mr))
+	st1 := func() any {
+	if (tArm == nil) {
+		return st0
+	} else {
+		tab := xaSbGetVal(tArm, abMap)
+		tv := xaAirLEmitT(st0)
+		te := xaAirLEmit1("cst", "b1", "h.eq", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(tv)}}, alTail(tv))
+		bp := xaAirLFreshBlk("csph_", alTail(te))
+		__th_1 := bp
+		__th_2 := alTail(__th_1)
+		__th_3 := xaAirLCloseBlk(xaAirLBrTerm(alHead(te), tab, alHead(bp), alTail(bp)), __th_2)
+		return xaAirLOpenBlkMut(alHead(bp), nil, nil, __th_3)
+	}
+}()
+	nmr := xaAirLEmit1("csnm", "val", "l.load", []any{[]any{alSym("imm-type"), "val"}, []any{alSym("var"), subj}, []any{alSym("imm-i"), 5}}, st1)
+	nm := alHead(nmr)
+	lnr := xaAirLEmit1("csln", "i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), nm}, []any{alSym("imm-i"), 6}}, alTail(nmr))
+	ln := alHead(lnr)
+	lres := func() any {
+	if (minlen == maxlen) {
+		r := xaAirLEmit1("cslk", "b1", "l.eq", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), minlen}}, alTail(lnr))
+		return []any{nil, alHead(r), alTail(r)}
+	} else {
+		dr := xaAirLEmit1("csld", "i64", "l.sub", []any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), minlen}}, alTail(lnr))
+		r := xaAirLEmit1("cslk", "b1", "l.ule", []any{[]any{alSym("var"), alHead(dr)}, []any{alSym("imm-i"), alWrap((maxlen - minlen))}}, alTail(dr))
+		return []any{func() any { if (minlen == 1) { return alHead(dr) }; return nil }(), alHead(r), alTail(r)}
+	}
+}()
+	lm1Opt := nth(0, lres)
+	lokV := nth(1, lres)
+	bh := xaAirLFreshBlk("csh_", nth(2, lres))
+	st2 := func() any {
+	__th_1 := bh
+	__th_2 := alTail(__th_1)
+	__th_3 := xaAirLCloseBlk(xaAirLBrTerm(lokV, alHead(bh), missB, alTail(bh)), __th_2)
+	return xaAirLOpenBlkMut(alHead(bh), nil, nil, __th_3)
+}()
+	sr := func() any {
+	if ((sel1 == nil) && (sel2 == nil) && (sel3 == nil) && (mult == 1) && (sh == 16)) {
+		return alCons(ln, st2)
+	} else {
+		kr := xaAirLSymcaseEmitKey(nm, ln, lm1Opt, sel1, sel2, sel3, st2)
+		pr := func() any { if (mult == 1) { return kr }; return xaAirLEmit1("csm", "i64", "l.mul", []any{[]any{alSym("var"), alHead(kr)}, []any{alSym("imm-i"), mult}}, alTail(kr)) }()
+		if (sh == 0) {
+			return pr
+		} else {
+			return xaAirLEmit1("csh", "i64", "l.shr", []any{[]any{alSym("var"), alHead(pr)}, []any{alSym("imm-i"), sh}}, alTail(pr))
+		}
+	}
+}()
+	slr := xaAirLEmit1("cssl", "i64", "l.and", []any{[]any{alSym("var"), alHead(sr)}, []any{alSym("imm-i"), alWrap((msz - 1))}}, alTail(sr))
+	margs := xaAirLMutBlkArgs(alTail(slr))
+	slb := xaAirLSymcaseBuildSlots(0, msz, smap, abMap, missB, margs, nil, nil, alTail(slr))
+	swArms := nth(0, slb)
+	sblks := nth(1, slb)
+	swTerm := xaAirMkTerm("switch", alCons([]any{alSym("var"), alHead(slr)}, xaAppendFast(swArms, []any{[]any{alSym("blk-ref"), missB, margs}})), nil, nil)
+	st3 := xaAirLCloseBlk(swTerm, nth(2, slb))
+	st4 := xaAirLSymcaseEmitSlotBlks(sblks, subj, missB, st3)
+	if (nonphf == nil) {
+		return st4
+	} else {
+		return xaAirLSymcaseEmitNonphf(nonphf, subj, abMap, defB, xaAirLOpenBlkMut(missB, nil, nil, st4))
+	}
+}
+
+// Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
+func xaAirLCaseFxRuns(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLCaseFxRuns(alTail(xs), alCons([]any{alHead(xs)}, acc))
+	}
+}
+
+// Merge two sorted lists of `(key . arm-idx)` pairs by ascending fixnum key.
+func xaAirLCaseFxMerge(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xaRevPrepend(acc, a)
+	} else if (alHead(alHead(a)) < alHead(alHead(b))) {
+		return xaAirLCaseFxMerge(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaAirLCaseFxMerge(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Perform one pairwise merge pass over a list of sorted fixnum-key runs.
+func xaAirLCaseFxMergePass(runs any, acc any) any {
+	if (runs == nil) {
+		return reverse(acc)
+	} else if (alTail(runs) == nil) {
+		return reverse(alCons(alHead(runs), acc))
+	} else {
+		return xaAirLCaseFxMergePass(alTail(alTail(runs)), alCons(xaAirLCaseFxMerge(alHead(runs), alHead(alTail(runs)), nil), acc))
+	}
+}
+
+// Sort `(key . arm-idx)` runs to a single ascending list using bottom-up merge sort.
+func xaAirLCaseFxSortLoop(runs any) any {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaAirLCaseFxSortLoop(xaAirLCaseFxMergePass(runs, nil))
+	}
+}
+
+// Build `sw-arm` operands mapping each fixnum `(key . arm-idx)` entry to its shared arm block.
+func xaAirLCaseFxMkArms(items any, abMap any, margs any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		ab := xaSbGetVal(alTail(it), abMap)
+		return xaAirLCaseFxMkArms(alTail(items), abMap, margs, alCons([]any{alSym("sw-arm"), alHead(it), []any{alSym("blk-ref"), ab, margs}}, acc))
+	}
+}
+
+// Emit a balanced binary search tree of `l.lt`/`l.eq` compares over sorted vector `arr` using an explicit worklist.
+func xaAirLCaseFxEmitBst(work any, arr any, kv any, abMap any, defB any, st any) any {
+	if (work == nil) {
+		return st
+	} else {
+		item := alHead(work)
+		rem := alTail(work)
+		blk := nth(0, item)
+		lo := nth(1, item)
+		hi := nth(2, item)
+		openP := nth(3, item)
+		n := alWrap((hi - lo))
+		st0 := func() any { if alTruthy(openP) { return st }; return xaAirLOpenBlkMut(blk, nil, nil, st) }()
+		if (n == 1) {
+			e0 := alVecRef(arr, lo)
+			ab0 := xaSbGetVal(alTail(e0), abMap)
+			cr := xaAirLEmit1("csbe", "b1", "l.eq", []any{[]any{alSym("var"), kv}, []any{alSym("imm-i"), alHead(e0)}}, st0)
+			st1 := xaAirLCloseBlk(xaAirLBrTerm(alHead(cr), ab0, defB, alTail(cr)), alTail(cr))
+			return xaAirLCaseFxEmitBst(rem, arr, kv, abMap, defB, st1)
+		} else if (n == 2) {
+			e0 := alVecRef(arr, lo)
+			ab0 := xaSbGetVal(alTail(e0), abMap)
+			br1 := xaAirLFreshBlk("csb_", st0)
+			cr := xaAirLEmit1("csbe", "b1", "l.eq", []any{[]any{alSym("var"), kv}, []any{alSym("imm-i"), alHead(e0)}}, alTail(br1))
+			st1 := xaAirLCloseBlk(xaAirLBrTerm(alHead(cr), ab0, alHead(br1), alTail(cr)), alTail(cr))
+			return xaAirLCaseFxEmitBst(alCons([]any{alHead(br1), alWrap((lo + 1)), hi, nil}, rem), arr, kv, abMap, defB, st1)
+		} else {
+			mid := alWrap((lo + (n >> 1)))
+			piv := alHead(alVecRef(arr, mid))
+			brl := xaAirLFreshBlk("csbl_", st0)
+			brr := xaAirLFreshBlk("csbr_", alTail(brl))
+			cr := xaAirLEmit1("csbl", "b1", "l.lt", []any{[]any{alSym("var"), kv}, []any{alSym("imm-i"), piv}}, alTail(brr))
+			st1 := xaAirLCloseBlk(xaAirLBrTerm(alHead(cr), alHead(brl), alHead(brr), alTail(cr)), alTail(cr))
+			return xaAirLCaseFxEmitBst(alCons([]any{alHead(brl), lo, mid, nil}, alCons([]any{alHead(brr), mid, hi, nil}, rem)), arr, kv, abMap, defB, st1)
+		}
+	}
+}
+
+// Emit fixnum `case` dispatch inside `int-b`: unbox `k`, then emit a dense/small `switch` or O(log n) balanced BST.
+func xaAirLCaseFxEmit(intB any, subj any, bitsOpt any, fxSpec any, abMap any, defB any, st any) any {
+	fxItems := nth(0, fxSpec)
+	fxCnt := nth(1, fxSpec)
+	fxMin := nth(2, fxSpec)
+	fxMax := nth(3, fxSpec)
+	span := ((fxMax - fxMin) + 1)
+	denseP := ((span > 0) && (span <= 256) && (span <= (alWrap((2 * fxCnt)) + 8)))
+	st0 := xaAirLOpenBlkMut(intB, nil, nil, st)
+	wr := func() any { if (bitsOpt == nil) { return xaAirLEmit1("sww", "i64", "l.val.bits", []any{[]any{alSym("var"), subj}}, st0) }; return alCons(bitsOpt, st0) }()
+	kr := xaAirLEmit1("swk", "i64", "l.sar", []any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 3}}, alTail(wr))
+	if (alTruthy(denseP) || (fxCnt < 8)) {
+		margs := xaAirLMutBlkArgs(alTail(kr))
+		swArms := xaAirLCaseFxMkArms(fxItems, abMap, margs, nil)
+		swTerm := xaAirMkTerm("switch", alCons([]any{alSym("var"), alHead(kr)}, xaAppendFast(swArms, []any{[]any{alSym("blk-ref"), defB, margs}})), nil, nil)
+		return xaAirLCloseBlk(swTerm, alTail(kr))
+	} else {
+		sorted := xaAirLCaseFxSortLoop(xaAirLCaseFxRuns(fxItems, nil))
+		arr := xaAirListToVec(sorted)
+		return xaAirLCaseFxEmitBst([]any{[]any{intB, 0, fxCnt, true}}, arr, alHead(kr), abMap, defB, alTail(kr))
+	}
+}
+
+// Emit one condition check (`h.null?`, `h.eq`, or `h.equal`) for a fallback-chain `case` key item.
+func xaAirLCaseEmitRemTest(it any, subj any, st any) any {
+	kd := nth(0, it)
+	k := nth(1, it)
+	if alEq(kd, nil) {
+		return xaAirLEmit1("c", "b1", "h.null?", []any{[]any{alSym("var"), subj}}, st)
+	} else if alEq(kd, true) {
+		r0 := xaAirLEmitT(st)
+		return xaAirLEmit1("c", "b1", "h.eq", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(r0)}}, alTail(r0))
+	} else if alEq(kd, alSym("sym")) {
+		r0 := xaAirLEmitSym(k, st)
+		return xaAirLEmit1("c", "b1", "h.eq", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(r0)}}, alTail(r0))
+	} else if alEq(kd, alSym("fix")) {
+		r0 := xaAirLEmitInt(k, st)
+		return xaAirLEmit1("c", "b1", "h.eq", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(r0)}}, alTail(r0))
+	} else {
+		r0 := xaAirLQuoteEval(k, st)
+		return xaAirLEmit1("c", "b1", "h.equal", []any{[]any{alSym("var"), subj}, []any{alSym("var"), alHead(r0)}}, alTail(r0))
+	}
+}
+
+// Emit the remaining linear chain over keys not handled by symbol PHF or fixnum dispatch, falling through to `def-b`.
+func xaAirLCaseEmitRemChain(items any, subj any, abMap any, defB any, st any) any {
+	it := alHead(items)
+	rem := alTail(items)
+	ab := xaSbGetVal(nth(2, it), abMap)
+	cr := xaAirLCaseEmitRemTest(it, subj, st)
+	if (rem == nil) {
+		return xaAirLCloseBlk(xaAirLBrTerm(alHead(cr), ab, defB, alTail(cr)), alTail(cr))
+	} else {
+		br := xaAirLFreshBlk("csr_", alTail(cr))
+		nb := alHead(br)
+		__th_1 := br
+		__th_2 := alTail(__th_1)
+		__th_3 := xaAirLCloseBlk(xaAirLBrTerm(alHead(cr), ab, nb, alTail(br)), __th_2)
+		__th_4 := xaAirLOpenBlkMut(nb, nil, nil, __th_3)
+		return xaAirLCaseEmitRemChain(rem, subj, abMap, defB, __th_4)
+	}
+}
+
+// Lower each fast-path `case` arm block sequentially, finishing with the default block once all arms are emitted.
 func xaAirLStepSwArm(armBlks any, defB any, defBody any, env any, inTail any, wantMv any, jblk any, jcnt any, kstk any, st any) any {
 	if (armBlks == nil) {
 		st1 := xaAirLOpenBlkMut(defB, nil, nil, st)
@@ -4390,35 +5134,55 @@ func xaAirLStepSwArm(armBlks any, defB any, defBody any, env any, inTail any, wa
 	}
 }
 
-// Lower a qualifying integer `case` into a fixnum tag check, arithmetic shift unbox, AIR `switch`
-// terminator, and arm lowering sequence.
-func xaAirLEmitDenseSwitch(subj any, spec any, env any, inTail any, wantMv any, kstk any, st any) any {
-	armSpecs := nth(0, spec)
-	defBody := nth(1, spec)
-	margs := xaAirLMutBlkArgs(st)
-	pr := xaAirLPrepSwArms(armSpecs, margs, st, nil, nil)
-	armBlks := nth(0, pr)
-	swArms := nth(1, pr)
-	st1 := nth(2, pr)
-	brd := xaAirLFreshBlk("swd_", st1)
+// Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+func xaAirLEmitCasePlan(subj any, plan any, env any, inTail any, wantMv any, kstk any, st any) any {
+	arms := nth(0, plan)
+	defBody := nth(1, plan)
+	symSpec := nth(2, plan)
+	fxSpec := nth(3, plan)
+	remItems := nth(4, plan)
+	hasSym := (!(symSpec == nil))
+	hasFx := (!(fxSpec == nil))
+	hasRem := (!(remItems == nil))
+	ar := xaAirLCaseAllocArms(arms, map[any]any{}, nil, st)
+	abMap := nth(0, ar)
+	armBlks := nth(1, ar)
+	brd := xaAirLFreshBlk("csd_", nth(2, ar))
 	defB := alHead(brd)
-	brs := xaAirLFreshBlk("sws_", alTail(brd))
-	swB := alHead(brs)
-	brj := xaAirLFreshBlk("swj_", alTail(brs))
+	brj := xaAirLFreshBlk("csj_", alTail(brd))
 	jblk := alHead(brj)
-	st2 := alTail(brj)
-	wr := xaAirLEmit1("sww", "i64", "l.val.bits", []any{[]any{alSym("var"), subj}}, st2)
-	w := alHead(wr)
-	tgr := xaAirLEmit1("swtg", "i64", "l.and", []any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 7}}, alTail(wr))
-	isf := xaAirLEmit1("swfx", "b1", "l.eq", []any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 0}}, alTail(tgr))
-	st3 := xaAirLCloseBlk(xaAirLBrTerm(alHead(isf), swB, defB, alTail(isf)), alTail(isf))
-	st4 := xaAirLOpenBlkMut(swB, nil, nil, st3)
-	margsSw := xaAirLMutBlkArgs(st4)
-	skr := xaAirLEmit1("swk", "i64", "l.sar", []any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 3}}, st4)
-	swArms2 := func() any { if (margsSw == nil) { return swArms }; return xaAirLPrepSwArmsReuse(armSpecs, armBlks, margsSw, nil) }()
-	swTerm := xaAirMkTerm("switch", alCons([]any{alSym("var"), alHead(skr)}, xaAppendFast(swArms2, []any{[]any{alSym("blk-ref"), defB, margsSw}})), nil, nil)
-	st5 := xaAirLCloseBlk(swTerm, alTail(skr))
-	return xaAirLStepSwArm(armBlks, defB, defBody, env, inTail, wantMv, jblk, 0, kstk, st5)
+	brn := func() any { if alTruthy(hasRem) { return xaAirLFreshBlk("csn_", alTail(brj)) }; return alCons(defB, alTail(brj)) }()
+	nextB := alHead(brn)
+	brs := func() any { if alTruthy(hasSym) { return xaAirLFreshBlk("cssy_", alTail(brn)) }; return alCons(nil, alTail(brn)) }()
+	symB := alHead(brs)
+	bri := func() any { if alTruthy(hasFx) { return xaAirLFreshBlk("csi_", alTail(brs)) }; return alCons(nil, alTail(brs)) }()
+	intB := alHead(bri)
+	st1 := alTail(bri)
+	st2 := func() any {
+	if (alTruthy(hasSym) && alTruthy(hasFx)) {
+		brc := xaAirLFreshBlk("csci_", st1)
+		chkB := alHead(brc)
+		wr := xaAirLEmit1("csw", "i64", "l.val.bits", []any{[]any{alSym("var"), subj}}, alTail(brc))
+		tgr := xaAirLEmit1("cstg", "i64", "l.and", []any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}}, alTail(wr))
+		iss := xaAirLEmit1("cssm", "b1", "l.eq", []any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 3}}, alTail(tgr))
+		sa := xaAirLCloseBlk(xaAirLBrTerm(alHead(iss), symB, chkB, alTail(iss)), alTail(iss))
+		sb := xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, sa)
+		sc := xaAirLOpenBlkMut(chkB, nil, nil, sb)
+		isf := xaAirLEmit1("csfx", "b1", "l.eq", []any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 0}}, sc)
+		sd := xaAirLCloseBlk(xaAirLBrTerm(alHead(isf), intB, nextB, alTail(isf)), alTail(isf))
+		return xaAirLCaseFxEmit(intB, subj, alHead(wr), fxSpec, abMap, defB, sd)
+	} else if alTruthy(hasSym) {
+		iss := xaAirLEmit1("cssm", "b1", "h.is", []any{[]any{alSym("imm-kind"), "symbol"}, []any{alSym("var"), subj}}, st1)
+		sa := xaAirLCloseBlk(xaAirLBrTerm(alHead(iss), symB, nextB, alTail(iss)), alTail(iss))
+		return xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, sa)
+	} else {
+		isf := xaAirLEmit1("csfx", "b1", "h.is", []any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), subj}}, st1)
+		sa := xaAirLCloseBlk(xaAirLBrTerm(alHead(isf), intB, nextB, alTail(isf)), alTail(isf))
+		return xaAirLCaseFxEmit(intB, subj, nil, fxSpec, abMap, defB, sa)
+	}
+}()
+	st3 := func() any { if alTruthy(hasRem) { return xaAirLCaseEmitRemChain(remItems, subj, abMap, defB, xaAirLOpenBlkMut(nextB, nil, nil, st2)) }; return st2 }()
+	return xaAirLStepSwArm(armBlks, defB, defBody, env, inTail, wantMv, jblk, 0, kstk, st3)
 }
 
 // Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
@@ -5496,9 +6260,9 @@ func xaAirLCont(vres any, kstk any, st any) any {
 				nr := xaAirLEmitNil(st)
 				return xaAirLReturn([]any{alSym("ok"), alHead(nr)}, inTail, wantMv, rem, alTail(nr))
 			} else {
-				swspec := xaAirLCaseDenseIntP(cls)
-				if (!(swspec == nil)) {
-					return xaAirLEmitDenseSwitch(subj, swspec, env, inTail, wantMv, rem, st)
+				plan := xaAirLCasePlan(cls)
+				if (!(plan == nil)) {
+					return xaAirLEmitCasePlan(subj, plan, env, inTail, wantMv, rem, st)
 				} else {
 					brj := xaAirLFreshBlk("csj_", st)
 					return xaAirLStepCaseClause(cls, subj, env, inTail, wantMv, alHead(brj), 0, rem, alTail(brj))

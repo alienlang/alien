@@ -72,30 +72,42 @@
 ;; Output, Exit Code & Diagnostic Helpers
 ;; ---------------------------------------------------------------------------
 
-;; Write non-empty text to stdout without duplicating a trailing newline.
-(def xar-write-stdout ((s str)) -> any !io
-  (let ((n (len s)))
-    (cond
-      ((fx= n 0) nil)
-      ((fx= (at s -1) 10) (print (sub s 0 (fx- n 1))))
-      (t (print s)))))
+;; Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
+(def xar-write-stdout ((s str)) -> any (!io !try)
+  (if (fx= (len s) 0)
+    nil
+    (let ((_r (xa-try (lambda () (write-stdout s)))))
+      nil)))
 
-;; Write non-empty text to fd 2 via print-err without duplicating a trailing newline.
-(def xar-print-err-raw ((s str) (n i64)) -> any !io
-  (if (fx= (at s -1) 10)
+;; Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
+(def xar-print-err-raw ((s str) (n i64)) -> any (!io !fs-ro !exec !try)
+  (if (fx= (at s (fx- n 1)) 10)
     (print-err (sub s 0 (fx- n 1)))
-    (print-err s)))
+    (let* ((cat-bin (if (xar-executable-p "/usr/bin/cat") "/usr/bin/cat" "/bin/cat"))
+           (sp (xa-try (lambda ()
+                         (proc-spawn
+                           (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                                 "/bin/sh" "-c" (cat "exec " cat-bin " >&2")))))))
+      (if (not (eq (at sp 0) 'ok))
+        (print-err s)
+        (let* ((h (at sp 1))
+               (wr (xa-try (lambda () (progn (proc-write h s) (proc-write h nil) t))))
+               (_cl (if (eq (at wr 0) 'ok) nil (xa-try (lambda () (proc-write h nil)))))
+               (wt (xa-try (lambda () (proc-wait h)))))
+          (if (and (eq (at wr 0) 'ok) (eq (at wt 0) 'ok) (fx= (at wt 1) 0))
+            nil
+            (print-err s)))))))
 
 ;; Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise.
-(def xar-write-stderr ((s str)) -> any (!io !fs-ro)
+(def xar-write-stderr ((s str)) -> any (!io !fs-ro !exec !try)
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
-      ((not (null (sys-stat "/dev/stderr"))) (xar-print-err-raw s n))
+      ((not (null (xar-try-stat "/dev/stderr"))) (xar-print-err-raw s n))
       (t (xar-write-stdout s)))))
 
-;; Relay captured child stdout and stderr faithfully without adding spurious blank lines.
-(def xar-forward-io ((out str) (err str)) -> any (!io !fs-ro)
+;; Relay captured child stdout and stderr faithfully without adding spurious blank lines or trailing newlines.
+(def xar-forward-io ((out str) (err str)) -> any (!io !fs-ro !exec !try)
   (progn
     (xar-write-stdout out)
     (xar-write-stderr err)
@@ -108,7 +120,7 @@
     rc))
 
 ;; Print an alien-run error line to stderr and return the requested process exit code.
-(def xar-err ((msg str) (code i64)) -> i64 (!io !fs-ro)
+(def xar-err ((msg str) (code i64)) -> i64 (!io !fs-ro !exec !try)
   (progn
     (xar-write-stderr (cat "alien-run: error: " msg "\n"))
     code))
@@ -898,18 +910,35 @@
       (xar-dirname exe)
       "")))
 
-;; Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
+;; POSIX shell trust predicates for PATH tool discovery (matching tools/xa_cli.aln plus non-UPG group-write and
+;; intermediate symlink-hop checks): unsets shadow functions incl. '['/true, skips empty/relative/dot PATH entries,
+;; verifies owner under $HOME, and rejects world/untrusted-group writable hits, intermediate symlink dirs, and ancestors.
+(def xar-sh-trust-fns () -> str
+  "IFS=' \t\n'; set -f; unset -f '[' test true ls id getent readlink printf 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_uw() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; under_home() { case \"${HOME-}\" in /*) ;; *) return 1;; esac; h=\"${HOME-}\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || :); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || :); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chain_ok() { _p=\"$1\"; _hops=0; while :; do case \"$_p\" in /*) ;; *) return 1;; esac; _cur=\"/\"; _rem=\"${_p#/}\"; while [ -n \"$_rem\" ]; do _seg=\"${_rem%%/*}\"; if [ \"$_seg\" = \"$_rem\" ]; then _rem=\"\"; else _rem=\"${_rem#*/}\"; fi; anc_ok \"$_cur\" || return 1; case \"$_seg\" in ''|.) continue;; ..) if [ \"$_cur\" != \"/\" ]; then _cur=\"${_cur%/*}\"; [ -n \"$_cur\" ] || _cur=\"/\"; fi; continue;; esac; if [ \"$_cur\" = \"/\" ]; then _nxt=\"/$_seg\"; else _nxt=\"$_cur/$_seg\"; fi; if [ -L \"$_nxt\" ]; then no_uw \"$_cur\" || return 1; if under_home \"$_cur\"; then chk \"$_cur\" || return 1; fi; _hops=$((_hops + 1)); [ \"$_hops\" -le 40 ] || return 1; _tgt=$(PATH=/usr/bin:/bin readlink -- \"$_nxt\" 2>/dev/null) || return 1; [ -n \"$_tgt\" ] || return 1; case \"$_tgt\" in /*) _p=\"$_tgt\";; *) if [ \"$_cur\" = \"/\" ]; then _p=\"/$_tgt\"; else _p=\"$_cur/$_tgt\"; fi;; esac; if [ -n \"$_rem\" ]; then _p=\"$_p/$_rem\"; fi; continue 2; fi; _cur=\"$_nxt\"; done; return 0; done; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; chain_ok \"$1\" || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_uw \"$hd\" && no_uw \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_uw \"$rhd\" && no_uw \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _nl='\n'; _ifs=\"$IFS\"; IFS=:; set -f; for _d in ${PATH-}; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d\" in *\"$_nl\"*) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; while [ \"${#_d}\" -gt 1 ]; do case \"$_d\" in */) _d=\"${_d%/}\";; *) break;; esac; done; if [ \"$_d\" = / ]; then _p=\"/$1\"; else _p=\"$_d/$1\"; fi; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
+
+;; Resolve a bare binary name on trusted absolute PATH entries, skipping empty/relative/dot entries and verifying owner/permissions.
 (def xar-which ((name str)) -> any (!fs-ro !exec !try)
-  (let* ((ex (sys-exec
-               (list "/bin/sh" "-c"
-                     "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac"
-                     "_" name)
-               ""))
-         (rc (nth 0 ex))
-         (out (xar-strip-one-nl (nth 1 ex))))
-    (if (and (fx= rc 0) (xar-abs-path-p out) (xar-regular-file-p out) (xar-executable-p out))
-      out
-      nil)))
+  (if (or (fx= (len name) 0)
+          (equal name ".")
+          (equal name "..")
+          (fx>= (bytes-find-byte name 0 47) 0)
+          (xar-has-bad-ctrl-p name))
+    nil
+    (let* ((ex (sys-exec
+                 (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                       "/bin/sh" "-c"
+                       (cat (xar-sh-trust-fns) "; case \"$1\" in ''|.|..|*/*) exit 1;; esac; path_hit \"$1\"")
+                       "_" name)
+                 ""))
+           (rc (nth 0 ex))
+           (out (xar-strip-one-nl (nth 1 ex))))
+      (if (and (fx= rc 0)
+               (xar-abs-path-p out)
+               (not (xar-has-bad-ctrl-p out))
+               (xar-regular-file-p out)
+               (xar-executable-p out))
+        out
+        nil))))
 
 ;; Join candidate binary names onto an absolute directory path for sibling probing.
 (def xar-join-abs-all ((dir str) (names xar-StrList) (acc xar-StrList)) -> xar-StrList
@@ -1869,7 +1898,7 @@
       (xar-norm-rc rc))))
 
 ;; Emit compiler diagnostics on failed script compilation and return its normalized exit code.
-(def xar-report-compile-fail ((cres xar-VecRes)) -> i64 (!io !fs-ro)
+(def xar-report-compile-fail ((cres xar-VecRes)) -> i64 (!io !fs-ro !exec !try)
   (let ((rc (vec-get-or cres 1 1))
         (out (vec-get-or cres 2 ""))
         (err (vec-get-or cres 3 "")))

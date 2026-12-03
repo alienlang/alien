@@ -4107,6 +4107,8 @@
            (values t (list 'xaire-hamt-fallback))))
         ((and (xaire-tag-head-p dv 'xaire-hamt-fallback) (= off 3))
          (values t (xaire-mk-i64 4294967296)))
+        ((and (or (eq dv t) (and (not (null dv)) (symbolp dv))) (equal mty "val") (= off 5))
+         (values t (if (eq dv t) "t" (string-downcase (symbol-to-string dv)))))
         ((and (not (null dv)) (symbolp dv) (= off 13))
          (values t (xaire-mk-i64 0)))
         ((= off -5)
@@ -8484,7 +8486,27 @@
                       (= cs (h.clo.new spin))
                       (= r (call.rt (sym rt_b_xa_try) cs))
                       (ret r))))")
-         (acc (xaire-st-check "51d.rt_xa_try_fuel_propagates" m51d "xa_main" nil 200 nil 'trap "fuel" acc)))
+         (acc (xaire-st-check "51d.rt_xa_try_fuel_propagates" m51d "xa_main" nil 200 nil 'trap "fuel" acc))
+         ;; 52. symbol name pointer load (`l.load val sym 5`), length, fixed/indexed byte loads, and `t`
+         (m52 "(air-module m52
+                 (func xa_main () -> (i64 i64 i64 i64 i64)
+                   (block entry ()
+                     (= s (h.const (sym FooBar)))
+                     (= nm (l.load val s (i 5)))
+                     (= (ln i64) (l.load i64 nm (i 6)))
+                     (= (b0 i8) (l.load i8 nm (i 14)))
+                     (= (b0z i64) (l.zext i64 b0))
+                     (= (i5 i64) (l.sub ln (i 1)))
+                     (= (bl i8) (l.loadx i8 nm i5 (i 1) (i 14)))
+                     (= (blz i64) (l.zext i64 bl))
+                     (= tv (h.const t))
+                     (= tnm (l.load val tv (i 5)))
+                     (= (tln i64) (l.load i64 tnm (i 6)))
+                     (= (tb i8) (l.load i8 tnm (i 14)))
+                     (= (tbz i64) (l.zext i64 tb))
+                     (ret ln b0z blz tln tbz))))")
+         (acc (xaire-st-check "52.sym_name_load" m52 "xa_main" nil 1000 nil 'done
+                "(values 6 102 114 1 116)" acc)))
     (reverse acc)))
 
 ;; Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and

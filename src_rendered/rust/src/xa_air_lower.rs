@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 494 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 527 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4071,29 +4071,349 @@ pub fn xa_air_l_emit_raw_checked_ref(sub: Val, obj_v: Val, ci: Val, st: Val) -> 
     cons(head(resr), st10)
 }
 
-/// Validate that all keys in a `case` clause are distinct 61-bit fixnums eligible for a dense `switch` terminator.
-pub fn xa_air_l_case_collect_keys(keys: Val, seen: Val, kacc: Val) -> Val {
-    if keys.is_none() {
-        cons(seen, reverse(kacc))
+/// Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128).
+pub fn xa_air_l_symcase_ascii_p(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if (al_at(s, i) >= 128) {
+        None
     } else {
-        let k = head(keys);
-        if (numberp(k) && al_truthy(xa_air_l_fixnum_fits(k)) && (xa_sb_has_p(k, seen)).is_none()) {
-            xa_air_l_case_collect_keys(tail(keys), xa_sb_put(k, true, seen), cons(k, kacc))
-        } else {
+        xa_air_l_symcase_ascii_p(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Sample one discriminating byte from a symbol name (`>= 0` fixed offset, `-1` last, `-2` mid, `<= -100` clamped).
+pub fn xa_air_l_symcase_byte_at(s: Val, sel: Val) -> Val {
+    if (sel >= 0) {
+        al_at(s, sel)
+    } else if (sel == -1) {
+        al_at(s, al_wrap((s.len() - 1)))
+    } else if (sel <= -100) {
+        let k = al_wrap((-100 - sel));
+        let lst = al_wrap((s.len() - 1));
+        al_at(s, (if (k < lst) { k } else { lst }))
+    } else {
+        al_at(s, (s.len() >> 1))
+    }
+}
+
+/// Pack symbol length and up to two sampled bytes into a compact hash pre-key.
+pub fn xa_air_l_symcase_key(s: Val, sel1: Val, sel2: Val) -> Val {
+    let n = s.len();
+    let b1 = (if sel1.is_none() { 0 } else { xa_air_l_symcase_byte_at(s, sel1) });
+    let b2 = (if sel2.is_none() { 0 } else { xa_air_l_symcase_byte_at(s, sel2) });
+    al_wrap((al_wrap((n << 16)) + al_wrap((al_wrap((b1 << 8)) + b2))))
+}
+
+/// Combine symbol length and three sampled bytes via shifts and XOR when two bytes cannot disambiguate all keys.
+pub fn xa_air_l_symcase_key3(s: Val, sel1: Val, sel2: Val, sel3: Val) -> Val {
+    let n = s.len();
+    let b1 = xa_air_l_symcase_byte_at(s, sel1);
+    let b2 = xa_air_l_symcase_byte_at(s, sel2);
+    let b3 = xa_air_l_symcase_byte_at(s, sel3);
+    (((al_wrap((n << 18)) ^ al_wrap((b1 << 11))) ^ al_wrap((b2 << 5))) ^ b3)
+}
+
+/// Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint).
+pub fn xa_air_l_symcase_cands_loop(cur: Val, lim: Val, acc: Val) -> Val {
+    if (cur >= lim) {
+        reverse(cons(-2, cons(-1, acc)))
+    } else {
+        xa_air_l_symcase_cands_loop(al_wrap((cur + 1)), lim, cons(cur, acc))
+    }
+}
+
+/// Build clamped byte-offset selectors `-100 - k` for offsets `k` in `cur..lim-1` to distinguish mixed-length names.
+pub fn xa_air_l_symcase_clamp_cands_loop(cur: Val, lim: Val, acc: Val) -> Val {
+    if (cur >= lim) {
+        reverse(acc)
+    } else {
+        xa_air_l_symcase_clamp_cands_loop(al_wrap((cur + 1)), lim, cons(al_wrap((-100 - cur)), acc))
+    }
+}
+
+/// Take at most `n` leading elements of `xs` to bound the 3-byte selector triple search.
+pub fn xa_air_l_symcase_take(xs: Val, n: Val, acc: Val) -> Val {
+    if (xs.is_none() || (n <= 0)) {
+        reverse(acc)
+    } else {
+        xa_air_l_symcase_take(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+    }
+}
+
+/// Test whether a 0-, 1-, or 2-byte selector tuple assigns a unique pre-key to every symbol entry.
+pub fn xa_air_l_symcase_pair_keys(syms: Val, sel1: Val, sel2: Val, seen: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(syms);
+        let k = xa_air_l_symcase_key(head(it), sel1, sel2);
+        if al_truthy(xa_sb_has_p(k, seen)) {
             None
+        } else {
+            xa_air_l_symcase_pair_keys(tail(syms), sel1, sel2, xa_sb_put(k, true, seen), cons(cons(k, it), acc))
         }
     }
 }
 
-/// Inspect `case` clauses to verify all non-default keys are unique fixnums with at least 4 total keys
-/// for dense switch lowering.
-pub fn xa_air_l_case_dense_loop(cls: Val, seen: Val, nkeys: Val, arms_rev: Val) -> Val {
-    if cls.is_none() {
-        if (nkeys >= 4) {
-            vec![reverse(arms_rev), None]
-        } else {
+/// Test whether a 3-byte selector triple assigns a unique pre-key to every symbol entry.
+pub fn xa_air_l_symcase_pair_keys3(syms: Val, sel1: Val, sel2: Val, sel3: Val, seen: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(syms);
+        let k = xa_air_l_symcase_key3(head(it), sel1, sel2, sel3);
+        if al_truthy(xa_sb_has_p(k, seen)) {
             None
+        } else {
+            xa_air_l_symcase_pair_keys3(tail(syms), sel1, sel2, sel3, xa_sb_put(k, true, seen), cons(cons(k, it), acc))
         }
+    }
+}
+
+/// Search pairs of byte-offset selectors for a collision-free symbol pre-key.
+pub fn xa_air_l_symcase_find_sels2(syms: Val, c1: Val, rem2: Val, allc: Val) -> Val {
+    if c1.is_none() {
+        None
+    } else if rem2.is_none() {
+        let nx = tail(c1);
+        if (nx.is_none() || tail(nx).is_none()) {
+            None
+        } else {
+            xa_air_l_symcase_find_sels2(syms, nx, tail(nx), allc)
+        }
+    } else {
+        let res = xa_air_l_symcase_pair_keys(syms, head(c1), head(rem2), None, None);
+        if (!res.is_none()) {
+            vec![head(c1), head(rem2), res]
+        } else {
+            xa_air_l_symcase_find_sels2(syms, c1, tail(rem2), allc)
+        }
+    }
+}
+
+/// Try single byte-offset selectors first before falling back to 2-byte selector pairs.
+pub fn xa_air_l_symcase_find_sels1(syms: Val, cands: Val, allc: Val) -> Val {
+    if cands.is_none() {
+        xa_air_l_symcase_find_sels2(syms, allc, (if pairp(allc) { tail(allc) } else { None }), allc)
+    } else {
+        let res = xa_air_l_symcase_pair_keys(syms, head(cands), None, None, None);
+        if (!res.is_none()) {
+            vec![head(cands), None, res]
+        } else {
+            xa_air_l_symcase_find_sels1(syms, tail(cands), allc)
+        }
+    }
+}
+
+/// Search ordered selector triples from the candidate list for a collision-free 3-byte pre-key.
+pub fn xa_air_l_symcase_find_sels3(syms: Val, c1: Val, c2: Val, c3: Val) -> Val {
+    if c1.is_none() {
+        None
+    } else if (c2.is_none() || tail(c2).is_none()) {
+        if tail(c1).is_none() {
+            None
+        } else {
+            let n2 = tail(tail(c1));
+            xa_air_l_symcase_find_sels3(syms, tail(c1), n2, (if pairp(n2) { tail(n2) } else { None }))
+        }
+    } else if c3.is_none() {
+        xa_air_l_symcase_find_sels3(syms, c1, tail(c2), tail(tail(c2)))
+    } else {
+        let r = xa_air_l_symcase_pair_keys3(syms, head(c1), head(c2), head(c3), None, None);
+        if (!r.is_none()) {
+            vec![head(c1), head(c2), head(c3), r]
+        } else {
+            xa_air_l_symcase_find_sels3(syms, c1, c2, tail(c3))
+        }
+    }
+}
+
+/// Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
+pub fn xa_air_l_symcase_find_sels(syms: Val, minlen: Val, maxlen: Val) -> Val {
+    let res0 = xa_air_l_symcase_pair_keys(syms, None, None, None, None);
+    if (!res0.is_none()) {
+        vec![None, None, None, res0]
+    } else {
+        let lim = (if (minlen < 16) { minlen } else { 16 });
+        let clim = (if (maxlen < 16) { maxlen } else { 16 });
+        let cands = xa_append_fast(xa_air_l_symcase_cands_loop(0, lim, None), xa_air_l_symcase_clamp_cands_loop(lim, clim, None));
+        let r12 = xa_air_l_symcase_find_sels1(syms, cands, cands);
+        if (!r12.is_none()) {
+            vec![head(r12), nth(1, r12), None, nth(2, r12)]
+        } else {
+            let r3 = xa_air_l_symcase_pair_keys3(syms, 0, -2, -1, None, None);
+            if (!r3.is_none()) {
+                vec![0, -2, -1, r3]
+            } else {
+                let tc = xa_air_l_symcase_take(cands, 12, None);
+                xa_air_l_symcase_find_sels3(syms, tc, (if pairp(tc) { tail(tc) } else { None }), (if (pairp(tc) && pairp(tail(tc))) { tail(tail(tc)) } else { None }))
+            }
+        }
+    }
+}
+
+/// Round a symbol count up to the next power of two (minimum `p`) for perfect-hash table sizing.
+pub fn xa_air_l_symcase_next_pow2(n: Val, p: Val) -> Val {
+    if (p >= n) {
+        p
+    } else {
+        xa_air_l_symcase_next_pow2(n, al_wrap((p * 2)))
+    }
+}
+
+/// Test whether `((key * mult) >> sh) & mask` maps every symbol pre-key to a distinct table slot.
+pub fn xa_air_l_symcase_try_slots(klist: Val, mask: Val, mult: Val, sh: Val, smap: Val) -> Val {
+    if klist.is_none() {
+        smap
+    } else {
+        let it = head(klist);
+        let key = head(it);
+        let slot = ((al_wrap((key * mult)) >> (sh & 63)) & mask);
+        if al_truthy(xa_sb_has_p(slot, smap)) {
+            None
+        } else {
+            xa_air_l_symcase_try_slots(tail(klist), mask, mult, sh, xa_sb_put(slot, tail(it), smap))
+        }
+    }
+}
+
+/// Search candidate right-shift amounts for a collision-free multiplicative perfect hash.
+pub fn xa_air_l_symcase_try_shifts(klist: Val, mask: Val, mult: Val, shifts: Val) -> Val {
+    if shifts.is_none() {
+        None
+    } else {
+        let sh = head(shifts);
+        let hit = xa_air_l_symcase_try_slots(klist, mask, mult, sh, None);
+        if (!hit.is_none()) {
+            cons(sh, hit)
+        } else {
+            xa_air_l_symcase_try_shifts(klist, mask, mult, tail(shifts))
+        }
+    }
+}
+
+/// Search candidate hash multipliers for a collision-free slot mapping.
+pub fn xa_air_l_symcase_try_mults(klist: Val, mask: Val, mults: Val, shifts: Val) -> Val {
+    if mults.is_none() {
+        None
+    } else {
+        let mult = head(mults);
+        let hit = xa_air_l_symcase_try_shifts(klist, mask, mult, shifts);
+        if (!hit.is_none()) {
+            cons(mult, hit)
+        } else {
+            xa_air_l_symcase_try_mults(klist, mask, tail(mults), shifts)
+        }
+    }
+}
+
+/// Search candidate power-of-two table sizes (up to 256) for a minimal collision-free perfect hash.
+pub fn xa_air_l_symcase_try_ms(klist: Val, ms: Val, mults: Val, shifts: Val) -> Val {
+    if ms.is_none() {
+        None
+    } else {
+        let m = head(ms);
+        let hit = xa_air_l_symcase_try_mults(klist, al_wrap((m - 1)), mults, shifts);
+        if (!hit.is_none()) {
+            vec![m, head(hit), head(tail(hit)), tail(tail(hit))]
+        } else {
+            xa_air_l_symcase_try_ms(klist, tail(ms), mults, shifts)
+        }
+    }
+}
+
+/// Solve an O(1) multiplicative perfect hash `(sel1 sel2 msz mult sh smap sel3)` for a symbol `case`, or nil.
+pub fn xa_air_l_symcase_solve(syms: Val, cnt: Val, minlen: Val, maxlen: Val) -> Val {
+    let sels = xa_air_l_symcase_find_sels(syms, minlen, maxlen);
+    if sels.is_none() {
+        None
+    } else {
+        let sel1 = head(sels);
+        let sel2 = nth(1, sels);
+        let sel3 = nth(2, sels);
+        let klist = nth(3, sels);
+        let m0 = xa_air_l_symcase_next_pow2(cnt, 4);
+        let m1 = (if (al_wrap((m0 * 2)) < 256) { al_wrap((m0 * 2)) } else { 256 });
+        let m2 = (if (al_wrap((m0 * 4)) < 256) { al_wrap((m0 * 4)) } else { 256 });
+        let ms = (if (m0 > 256) { None } else { (if (m0 == 256) { vec![256] } else { (if (m1 == m2) { vec![m0, m1] } else { vec![m0, m1, m2] }) }) });
+        let s1 = vec![16, 8, 0, 12, 4, 20, 24, 28, 22, 18, 14, 10, 6, 2, 26, 30, 32, 34, 36];
+        let h1 = xa_air_l_symcase_try_ms(klist, ms, vec![1], vec![0, 8, 16, 1, 2, 4, 12, 20]);
+        let sol = (if (!h1.is_none()) { h1 } else { xa_air_l_symcase_try_ms(klist, ms, vec![1103515245, 1664525, 2147483629, 1597334677, 2050157723, 1839767929, 134775813, 2000000033, 1013904223, 48271], s1) });
+        if sol.is_none() {
+            None
+        } else {
+            vec![sel1, sel2, head(sol), nth(1, sol), nth(2, sol), nth(3, sol), sel3]
+        }
+    }
+}
+
+/// Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
+pub fn xa_air_l_case_scan_keys(keys: Val, arm_idx: Val, pst: Val, kept_p: Val) -> Val {
+    if keys.is_none() {
+        cons(kept_p, pst)
+    } else {
+        let k = head(keys);
+        let rem = tail(keys);
+        let seen_sym = nth(0, pst);
+        let seen_fx = nth(1, pst);
+        let seen_nil = nth(2, pst);
+        let t_arm = nth(3, pst);
+        let pi = nth(4, pst);
+        let nonphf = nth(5, pst);
+        let fi = nth(6, pst);
+        let all_rev = nth(7, pst);
+        if k.is_none() {
+            if al_truthy(seen_nil) {
+                xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            } else {
+                xa_air_l_case_scan_keys(rem, arm_idx, vec![seen_sym, seen_fx, true, t_arm, pi, nonphf, fi, cons(vec![None, None, arm_idx], all_rev)], true)
+            }
+        } else if (al_eq(k, true) || (symbolp(k) && (string_downcase(symbol_to_string(k)) == "t"))) {
+            if (!t_arm.is_none()) {
+                xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            } else {
+                xa_air_l_case_scan_keys(rem, arm_idx, vec![seen_sym, seen_fx, seen_nil, arm_idx, pi, nonphf, fi, cons(vec![true, true, arm_idx], all_rev)], true)
+            }
+        } else if symbolp(k) {
+            let orig = symbol_to_string(k);
+            let low = string_downcase(orig);
+            if al_truthy(xa_sb_has_p(low, seen_sym)) {
+                xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            } else {
+                let nsym = xa_sb_put(low, true, seen_sym);
+                let slen = low.len();
+                if ((slen >= 1) && (slen < 256) && al_truthy(xa_air_l_symcase_ascii_p(low, 0, slen))) {
+                    let pc = nth(1, pi);
+                    let nmin = (if (pc == 0) { slen } else { (if (slen < nth(2, pi)) { slen } else { nth(2, pi) }) });
+                    let nmax = (if (pc == 0) { slen } else { (if (slen > nth(3, pi)) { slen } else { nth(3, pi) }) });
+                    let npi = vec![cons(vec![low, orig, arm_idx], nth(0, pi)), al_wrap((pc + 1)), nmin, nmax];
+                    xa_air_l_case_scan_keys(rem, arm_idx, vec![nsym, seen_fx, seen_nil, t_arm, npi, nonphf, fi, cons(vec![sym("phf-sym"), orig, arm_idx], all_rev)], true)
+                } else {
+                    xa_air_l_case_scan_keys(rem, arm_idx, vec![nsym, seen_fx, seen_nil, t_arm, pi, cons(vec![orig, arm_idx], nonphf), fi, cons(vec![sym("nonphf-sym"), orig, arm_idx], all_rev)], true)
+                }
+            }
+        } else if (numberp(k) && (!f64p(k)) && al_truthy(xa_air_l_fixnum_fits(k))) {
+            if al_truthy(xa_sb_has_p(k, seen_fx)) {
+                xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            } else {
+                let nfx = xa_sb_put(k, true, seen_fx);
+                let fc = nth(1, fi);
+                let nmin = (if (fc == 0) { k } else { (if (k < nth(2, fi)) { k } else { nth(2, fi) }) });
+                let nmax = (if (fc == 0) { k } else { (if (k > nth(3, fi)) { k } else { nth(3, fi) }) });
+                let nfi = vec![cons(cons(k, arm_idx), nth(0, fi)), al_wrap((fc + 1)), nmin, nmax];
+                xa_air_l_case_scan_keys(rem, arm_idx, vec![seen_sym, nfx, seen_nil, t_arm, pi, nonphf, nfi, cons(vec![sym("fix"), k, arm_idx], all_rev)], true)
+            }
+        } else {
+            xa_air_l_case_scan_keys(rem, arm_idx, vec![seen_sym, seen_fx, seen_nil, t_arm, pi, nonphf, fi, cons(vec![sym("other"), k, arm_idx], all_rev)], true)
+        }
+    }
+}
+
+/// Scan `case` clauses up to the first default clause; return `(pst arms def-body)` or nil on malformed syntax.
+pub fn xa_air_l_case_scan_clauses(cls: Val, pst: Val, arms_rev: Val, next_arm: Val) -> Val {
+    if cls.is_none() {
+        vec![pst, reverse(arms_rev), None]
     } else {
         let cl = head(cls);
         let rem = tail(cls);
@@ -4103,24 +4423,19 @@ pub fn xa_air_l_case_dense_loop(cls: Val, seen: Val, nkeys: Val, arms_rev: Val) 
             let hd = head(cl);
             let body = tail(cl);
             if al_truthy(xa_air_l_is_case_default_p(hd)) {
-                if (rem.is_none() && (nkeys >= 4)) {
-                    vec![reverse(arms_rev), body]
-                } else {
-                    None
-                }
+                vec![pst, reverse(arms_rev), body]
             } else if (pairp(hd) && (!al_truthy(xa_air_proper_list_p(hd)))) {
                 None
             } else {
                 let keys = (if hd.is_none() { None } else { (if pairp(hd) { hd } else { vec![hd] }) });
                 if keys.is_none() {
-                    None
+                    xa_air_l_case_scan_clauses(rem, pst, arms_rev, next_arm)
                 } else {
-                    let kr = xa_air_l_case_collect_keys(keys, seen, None);
-                    if kr.is_none() {
-                        None
+                    let kr = xa_air_l_case_scan_keys(keys, next_arm, pst, None);
+                    if al_truthy(head(kr)) {
+                        xa_air_l_case_scan_clauses(rem, tail(kr), cons(cons(next_arm, body), arms_rev), al_wrap((next_arm + 1)))
                     } else {
-                        let u_keys = tail(kr);
-                        xa_air_l_case_dense_loop(rem, head(kr), al_wrap((nkeys + xa_list_len(u_keys))), cons(cons(u_keys, body), arms_rev))
+                        xa_air_l_case_scan_clauses(rem, tail(kr), arms_rev, next_arm)
                     }
                 }
             }
@@ -4128,48 +4443,421 @@ pub fn xa_air_l_case_dense_loop(cls: Val, seen: Val, nkeys: Val, arms_rev: Val) 
     }
 }
 
-/// Return `(arms default-body)` when a `case` form qualifies for a dense integer `switch` jump table, else nil.
-pub fn xa_air_l_case_dense_int_p(cls: Val) -> Val {
-    xa_air_l_case_dense_loop(cls, HashMap::new(), 0, None)
-}
-
-/// Build `sw-arm` terminator operands mapping each integer key in a clause to its target arm block.
-pub fn xa_air_l_mk_sw_arms_loop(keys: Val, blk_name: Val, margs: Val, acc: Val) -> Val {
-    if keys.is_none() {
+/// Keep only keys that can still match in the fallback chain after tag-partitioned symbol PHF and/or fixnum dispatch.
+pub fn xa_air_l_case_filter_rem(items: Val, use_sym: Val, use_fx: Val, acc: Val) -> Val {
+    if items.is_none() {
         reverse(acc)
     } else {
-        xa_air_l_mk_sw_arms_loop(tail(keys), blk_name, margs, cons(vec![sym("sw-arm"), head(keys), vec![sym("blk-ref"), blk_name, margs]], acc))
+        let it = head(items);
+        let kd = nth(0, it);
+        let rem = tail(items);
+        if (al_eq(kd, sym("phf-sym")) || al_eq(kd, sym("nonphf-sym"))) {
+            if al_truthy(use_sym) {
+                xa_air_l_case_filter_rem(rem, use_sym, use_fx, acc)
+            } else {
+                xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(vec![sym("sym"), nth(1, it), nth(2, it)], acc))
+            }
+        } else if al_eq(kd, true) {
+            if al_truthy(use_sym) {
+                xa_air_l_case_filter_rem(rem, use_sym, use_fx, acc)
+            } else {
+                xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(it, acc))
+            }
+        } else if al_eq(kd, sym("fix")) {
+            if al_truthy(use_fx) {
+                xa_air_l_case_filter_rem(rem, use_sym, use_fx, acc)
+            } else {
+                xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(it, acc))
+            }
+        } else {
+            xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(it, acc))
+        }
     }
 }
 
-/// Allocate a fresh arm block per dense `case` clause and construct the initial list of `sw-arm` switch targets.
-pub fn xa_air_l_prep_sw_arms(arm_specs: Val, margs: Val, st: Val, blk_body_acc: Val, sw_arms_acc: Val) -> Val {
-    if arm_specs.is_none() {
-        vec![reverse(blk_body_acc), sw_arms_acc, st]
+/// Plan fast-path `case` lowering (symbol PHF and/or fixnum switch/BST plus remaining chain), or nil to use the linear chain.
+pub fn xa_air_l_case_plan(cls: Val) -> Val {
+    let init_pst = vec![HashMap::new(), HashMap::new(), None, None, vec![None, 0, 0, 0], None, vec![None, 0, 0, 0], None];
+    let sc = xa_air_l_case_scan_clauses(cls, init_pst, None, 0);
+    if sc.is_none() {
+        None
     } else {
-        let as_ = head(arm_specs);
-        let keys = head(as_);
-        let body = tail(as_);
-        let br = xa_air_l_fresh_blk("swa_", st);
+        let pst = nth(0, sc);
+        let arms = nth(1, sc);
+        let def_body = nth(2, sc);
+        let t_arm = nth(3, pst);
+        let pi = nth(4, pst);
+        let phf_syms = reverse(nth(0, pi));
+        let phf_cnt = nth(1, pi);
+        let phf_min = nth(2, pi);
+        let phf_max = nth(3, pi);
+        let nonphf = reverse(nth(5, pst));
+        let fi = nth(6, pst);
+        let fx_items = reverse(nth(0, fi));
+        let fx_cnt = nth(1, fi);
+        let fx_min = nth(2, fi);
+        let fx_max = nth(3, fi);
+        let all_items = reverse(nth(7, pst));
+        let sol = (if ((phf_cnt >= 4) && (phf_cnt <= 256)) { xa_air_l_symcase_solve(phf_syms, phf_cnt, phf_min, phf_max) } else { None });
+        let use_sym = (!sol.is_none());
+        let use_fx = (fx_cnt >= 4);
+        if ((!al_truthy(use_sym)) && (!al_truthy(use_fx))) {
+            None
+        } else {
+            let sym_spec = (if al_truthy(use_sym) { vec![sol, phf_min, phf_max, t_arm, nonphf] } else { None });
+            let fx_spec = (if al_truthy(use_fx) { vec![fx_items, fx_cnt, fx_min, fx_max] } else { None });
+            let rem_items = xa_air_l_case_filter_rem(all_items, use_sym, use_fx, None);
+            vec![arms, def_body, sym_spec, fx_spec, rem_items]
+        }
+    }
+}
+
+/// Allocate one shared arm block per reachable `case` clause and return `(arm-blk-map arm-blks st)`.
+pub fn xa_air_l_case_alloc_arms(arms: Val, ab_map: Val, ab_acc: Val, st: Val) -> Val {
+    if arms.is_none() {
+        vec![ab_map, reverse(ab_acc), st]
+    } else {
+        let a = head(arms);
+        let br = xa_air_l_fresh_blk("csa_", st);
         let ab = head(br);
-        let swas = xa_air_l_mk_sw_arms_loop(keys, ab, margs, None);
-        xa_air_l_prep_sw_arms(tail(arm_specs), margs, tail(br), cons(cons(ab, body), blk_body_acc), xa_append_fast(sw_arms_acc, swas))
+        xa_air_l_case_alloc_arms(tail(arms), xa_sb_put(head(a), ab, ab_map), cons(cons(ab, tail(a)), ab_acc), tail(br))
     }
 }
 
-/// Rebuild `sw-arm` targets reusing allocated arm blocks with the post-`sw-b` mutable-variable block arguments.
-pub fn xa_air_l_prep_sw_arms_reuse(arm_specs: Val, arm_blks: Val, margs: Val, sw_arms_acc: Val) -> Val {
-    if (arm_specs.is_none() || arm_blks.is_none()) {
-        sw_arms_acc
+/// Emit AIR-L instructions loading and zero-extending one discriminating byte from symbol name `nm` (length `ln`).
+pub fn xa_air_l_symcase_emit_byte(nm: Val, ln: Val, lm1_opt: Val, sel: Val, st: Val) -> Val {
+    if (sel >= 0) {
+        let rb = xa_air_l_emit1("csb", "i8", "l.load", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), nm], vec![sym("imm-i"), al_wrap((14 + sel))]], st);
+        xa_air_l_emit1("csbz", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(rb)]], tail(rb))
+    } else if (sel == -1) {
+        let ri = (if lm1_opt.is_none() { xa_air_l_emit1("csi", "i64", "l.sub", vec![vec![sym("var"), ln], vec![sym("imm-i"), 1]], st) } else { cons(lm1_opt, st) });
+        let rb = xa_air_l_emit1("csb", "i8", "l.loadx", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), nm], vec![sym("var"), head(ri)], vec![sym("imm-i"), 1], vec![sym("imm-i"), 14]], tail(ri));
+        xa_air_l_emit1("csbz", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(rb)]], tail(rb))
+    } else if (sel <= -100) {
+        let k = al_wrap((-100 - sel));
+        let rl = (if lm1_opt.is_none() { xa_air_l_emit1("csl", "i64", "l.sub", vec![vec![sym("var"), ln], vec![sym("imm-i"), 1]], st) } else { cons(lm1_opt, st) });
+        let rc = xa_air_l_emit1("csc", "b1", "l.ult", vec![vec![sym("var"), head(rl)], vec![sym("imm-i"), k]], tail(rl));
+        let ri = xa_air_l_emit1("csi", "i64", "l.select", vec![vec![sym("var"), head(rc)], vec![sym("var"), head(rl)], vec![sym("imm-i"), k]], tail(rc));
+        let rb = xa_air_l_emit1("csb", "i8", "l.loadx", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), nm], vec![sym("var"), head(ri)], vec![sym("imm-i"), 1], vec![sym("imm-i"), 14]], tail(ri));
+        xa_air_l_emit1("csbz", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(rb)]], tail(rb))
     } else {
-        let keys = head(head(arm_specs));
-        let ab = head(head(arm_blks));
-        let swas = xa_air_l_mk_sw_arms_loop(keys, ab, margs, None);
-        xa_air_l_prep_sw_arms_reuse(tail(arm_specs), tail(arm_blks), margs, xa_append_fast(sw_arms_acc, swas))
+        let ri = xa_air_l_emit1("csi", "i64", "l.shr", vec![vec![sym("var"), ln], vec![sym("imm-i"), 1]], st);
+        let rb = xa_air_l_emit1("csb", "i8", "l.loadx", vec![vec![sym("imm-type"), "i8"], vec![sym("var"), nm], vec![sym("var"), head(ri)], vec![sym("imm-i"), 1], vec![sym("imm-i"), 14]], tail(ri));
+        xa_air_l_emit1("csbz", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), head(rb)]], tail(rb))
     }
 }
 
-/// Lower each dense `switch` arm block sequentially, finishing with the default block once all arms are emitted.
+/// Emit AIR-L instructions computing the packed length+bytes hash pre-key matching `xa-air-l-symcase-key`/`key3`.
+pub fn xa_air_l_symcase_emit_key(nm: Val, ln: Val, lm1_opt: Val, sel1: Val, sel2: Val, sel3: Val, st: Val) -> Val {
+    if (!sel3.is_none()) {
+        let k0 = xa_air_l_emit1("csk", "i64", "l.shl", vec![vec![sym("var"), ln], vec![sym("imm-i"), 18]], st);
+        let b1 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel1, tail(k0));
+        let s1 = xa_air_l_emit1("css", "i64", "l.shl", vec![vec![sym("var"), head(b1)], vec![sym("imm-i"), 11]], tail(b1));
+        let k1 = xa_air_l_emit1("csk", "i64", "l.xor", vec![vec![sym("var"), head(k0)], vec![sym("var"), head(s1)]], tail(s1));
+        let b2 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel2, tail(k1));
+        let s2 = xa_air_l_emit1("css", "i64", "l.shl", vec![vec![sym("var"), head(b2)], vec![sym("imm-i"), 5]], tail(b2));
+        let k2 = xa_air_l_emit1("csk", "i64", "l.xor", vec![vec![sym("var"), head(k1)], vec![sym("var"), head(s2)]], tail(s2));
+        let b3 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel3, tail(k2));
+        xa_air_l_emit1("csk", "i64", "l.xor", vec![vec![sym("var"), head(k2)], vec![sym("var"), head(b3)]], tail(b3))
+    } else {
+        let k0 = xa_air_l_emit1("csk", "i64", "l.shl", vec![vec![sym("var"), ln], vec![sym("imm-i"), 16]], st);
+        let k1 = (if sel1.is_none() { k0 } else { {
+    let b1 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel1, tail(k0));
+    let s1 = xa_air_l_emit1("css", "i64", "l.shl", vec![vec![sym("var"), head(b1)], vec![sym("imm-i"), 8]], tail(b1));
+    xa_air_l_emit1("csk", "i64", "l.or", vec![vec![sym("var"), head(k0)], vec![sym("var"), head(s1)]], tail(s1))
+} });
+        if sel2.is_none() {
+            k1
+        } else {
+            let b2 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel2, tail(k1));
+            xa_air_l_emit1("csk", "i64", "l.or", vec![vec![sym("var"), head(k1)], vec![sym("var"), head(b2)]], tail(b2))
+        }
+    }
+}
+
+/// Build dense `sw-arm` entries for all `0..lim-1` PHF slots, allocating a verification block for each occupied slot.
+pub fn xa_air_l_symcase_build_slots(idx: Val, lim: Val, smap: Val, ab_map: Val, miss_b: Val, margs: Val, sw_acc: Val, sb_acc: Val, st: Val) -> Val {
+    if (idx >= lim) {
+        vec![reverse(sw_acc), reverse(sb_acc), st]
+    } else {
+        let hit = xa_sb_get_val(idx, smap);
+        if hit.is_none() {
+            xa_air_l_symcase_build_slots(al_wrap((idx + 1)), lim, smap, ab_map, miss_b, margs, cons(vec![sym("sw-arm"), idx, vec![sym("blk-ref"), miss_b, margs]], sw_acc), sb_acc, st)
+        } else {
+            let br = xa_air_l_fresh_blk("css_", st);
+            let sb = head(br);
+            let ab = xa_sb_get_val(nth(2, hit), ab_map);
+            xa_air_l_symcase_build_slots(al_wrap((idx + 1)), lim, smap, ab_map, miss_b, margs, cons(vec![sym("sw-arm"), idx, vec![sym("blk-ref"), sb, margs]], sw_acc), cons(vec![sb, nth(1, hit), ab], sb_acc), tail(br))
+        }
+    }
+}
+
+/// Emit exact `h.eq` symbol verification blocks for every occupied PHF slot.
+pub fn xa_air_l_symcase_emit_slot_blks(sblks: Val, subj: Val, miss_b: Val, st: Val) -> Val {
+    if sblks.is_none() {
+        st
+    } else {
+        let it = head(sblks);
+        let sb = nth(0, it);
+        let orig = nth(1, it);
+        let ab = nth(2, it);
+        let st1 = xa_air_l_open_blk_mut(sb, None, None, st);
+        let sr = xa_air_l_emit_sym(orig, st1);
+        let er = xa_air_l_emit1("cse", "b1", "h.eq", vec![vec![sym("var"), subj], vec![sym("var"), head(sr)]], tail(sr));
+        let st2 = xa_air_l_close_blk(xa_air_l_br_term(head(er), ab, miss_b, tail(er)), tail(er));
+        xa_air_l_symcase_emit_slot_blks(tail(sblks), subj, miss_b, st2)
+    }
+}
+
+/// Emit the linear `h.eq` tail chain for excluded non-PHF symbol keys (empty, >= 256 bytes, or non-ASCII).
+pub fn xa_air_l_symcase_emit_nonphf(items: Val, subj: Val, ab_map: Val, def_b: Val, st: Val) -> Val {
+    let it = head(items);
+    let rem = tail(items);
+    let ab = xa_sb_get_val(nth(1, it), ab_map);
+    let sr = xa_air_l_emit_sym(nth(0, it), st);
+    let er = xa_air_l_emit1("csne", "b1", "h.eq", vec![vec![sym("var"), subj], vec![sym("var"), head(sr)]], tail(sr));
+    if rem.is_none() {
+        xa_air_l_close_blk(xa_air_l_br_term(head(er), ab, def_b, tail(er)), tail(er))
+    } else {
+        let br = xa_air_l_fresh_blk("csnt_", tail(er));
+        let nb = head(br);
+        let __th_1 = br;
+        let __th_2 = tail(__th_1);
+        let __th_3 = xa_air_l_close_blk(xa_air_l_br_term(head(er), ab, nb, tail(br)), __th_2);
+        let __th_4 = xa_air_l_open_blk_mut(nb, None, None, __th_3);
+        xa_air_l_symcase_emit_nonphf(rem, subj, ab_map, def_b, __th_4)
+    }
+}
+
+/// Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+pub fn xa_air_l_symcase_emit(sym_b: Val, subj: Val, sym_spec: Val, ab_map: Val, def_b: Val, st: Val) -> Val {
+    let sol = nth(0, sym_spec);
+    let minlen = nth(1, sym_spec);
+    let maxlen = nth(2, sym_spec);
+    let t_arm = nth(3, sym_spec);
+    let nonphf = nth(4, sym_spec);
+    let sel1 = nth(0, sol);
+    let sel2 = nth(1, sol);
+    let msz = nth(2, sol);
+    let mult = nth(3, sol);
+    let sh = nth(4, sol);
+    let smap = nth(5, sol);
+    let sel3 = nth(6, sol);
+    let mr = (if nonphf.is_none() { cons(def_b, st) } else { xa_air_l_fresh_blk("csnp_", st) });
+    let miss_b = head(mr);
+    let st0 = xa_air_l_open_blk_mut(sym_b, None, None, tail(mr));
+    let st1 = (if t_arm.is_none() { st0 } else { {
+    let tab = xa_sb_get_val(t_arm, ab_map);
+    let tv = xa_air_l_emit_t(st0);
+    let te = xa_air_l_emit1("cst", "b1", "h.eq", vec![vec![sym("var"), subj], vec![sym("var"), head(tv)]], tail(tv));
+    let bp = xa_air_l_fresh_blk("csph_", tail(te));
+    let __th_1 = bp;
+    let __th_2 = tail(__th_1);
+    let __th_3 = xa_air_l_close_blk(xa_air_l_br_term(head(te), tab, head(bp), tail(bp)), __th_2);
+    xa_air_l_open_blk_mut(head(bp), None, None, __th_3)
+} });
+    let nmr = xa_air_l_emit1("csnm", "val", "l.load", vec![vec![sym("imm-type"), "val"], vec![sym("var"), subj], vec![sym("imm-i"), 5]], st1);
+    let nm = head(nmr);
+    let lnr = xa_air_l_emit1("csln", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], vec![sym("var"), nm], vec![sym("imm-i"), 6]], tail(nmr));
+    let ln = head(lnr);
+    let lres = (if (minlen == maxlen) { {
+    let r = xa_air_l_emit1("cslk", "b1", "l.eq", vec![vec![sym("var"), ln], vec![sym("imm-i"), minlen]], tail(lnr));
+    vec![None, head(r), tail(r)]
+} } else { {
+    let dr = xa_air_l_emit1("csld", "i64", "l.sub", vec![vec![sym("var"), ln], vec![sym("imm-i"), minlen]], tail(lnr));
+    let r = xa_air_l_emit1("cslk", "b1", "l.ule", vec![vec![sym("var"), head(dr)], vec![sym("imm-i"), al_wrap((maxlen - minlen))]], tail(dr));
+    vec![(if (minlen == 1) { head(dr) } else { None }), head(r), tail(r)]
+} });
+    let lm1_opt = nth(0, lres);
+    let lok_v = nth(1, lres);
+    let bh = xa_air_l_fresh_blk("csh_", nth(2, lres));
+    let st2 = {
+    let __th_1 = bh;
+    let __th_2 = tail(__th_1);
+    let __th_3 = xa_air_l_close_blk(xa_air_l_br_term(lok_v, head(bh), miss_b, tail(bh)), __th_2);
+    xa_air_l_open_blk_mut(head(bh), None, None, __th_3)
+};
+    let sr = (if (sel1.is_none() && sel2.is_none() && sel3.is_none() && (mult == 1) && (sh == 16)) { cons(ln, st2) } else { {
+    let kr = xa_air_l_symcase_emit_key(nm, ln, lm1_opt, sel1, sel2, sel3, st2);
+    let pr = (if (mult == 1) { kr } else { xa_air_l_emit1("csm", "i64", "l.mul", vec![vec![sym("var"), head(kr)], vec![sym("imm-i"), mult]], tail(kr)) });
+    if (sh == 0) {
+        pr
+    } else {
+        xa_air_l_emit1("csh", "i64", "l.shr", vec![vec![sym("var"), head(pr)], vec![sym("imm-i"), sh]], tail(pr))
+    }
+} });
+    let slr = xa_air_l_emit1("cssl", "i64", "l.and", vec![vec![sym("var"), head(sr)], vec![sym("imm-i"), al_wrap((msz - 1))]], tail(sr));
+    let margs = xa_air_l_mut_blk_args(tail(slr));
+    let slb = xa_air_l_symcase_build_slots(0, msz, smap, ab_map, miss_b, margs, None, None, tail(slr));
+    let sw_arms = nth(0, slb);
+    let sblks = nth(1, slb);
+    let sw_term = xa_air_mk_term("switch", cons(vec![sym("var"), head(slr)], xa_append_fast(sw_arms, vec![vec![sym("blk-ref"), miss_b, margs]])), None, None);
+    let st3 = xa_air_l_close_blk(sw_term, nth(2, slb));
+    let st4 = xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st3);
+    if nonphf.is_none() {
+        st4
+    } else {
+        xa_air_l_symcase_emit_nonphf(nonphf, subj, ab_map, def_b, xa_air_l_open_blk_mut(miss_b, None, None, st4))
+    }
+}
+
+/// Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
+pub fn xa_air_l_case_fx_runs(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_l_case_fx_runs(tail(xs), cons(vec![head(xs)], acc))
+    }
+}
+
+/// Merge two sorted lists of `(key . arm-idx)` pairs by ascending fixnum key.
+pub fn xa_air_l_case_fx_merge(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xa_rev_prepend(acc, b)
+    } else if b.is_none() {
+        xa_rev_prepend(acc, a)
+    } else if (head(head(a)) < head(head(b))) {
+        xa_air_l_case_fx_merge(tail(a), b, cons(head(a), acc))
+    } else {
+        xa_air_l_case_fx_merge(a, tail(b), cons(head(b), acc))
+    }
+}
+
+/// Perform one pairwise merge pass over a list of sorted fixnum-key runs.
+pub fn xa_air_l_case_fx_merge_pass(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xa_air_l_case_fx_merge_pass(tail(tail(runs)), cons(xa_air_l_case_fx_merge(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Sort `(key . arm-idx)` runs to a single ascending list using bottom-up merge sort.
+pub fn xa_air_l_case_fx_sort_loop(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xa_air_l_case_fx_sort_loop(xa_air_l_case_fx_merge_pass(runs, None))
+    }
+}
+
+/// Build `sw-arm` operands mapping each fixnum `(key . arm-idx)` entry to its shared arm block.
+pub fn xa_air_l_case_fx_mk_arms(items: Val, ab_map: Val, margs: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        let ab = xa_sb_get_val(tail(it), ab_map);
+        xa_air_l_case_fx_mk_arms(tail(items), ab_map, margs, cons(vec![sym("sw-arm"), head(it), vec![sym("blk-ref"), ab, margs]], acc))
+    }
+}
+
+/// Emit a balanced binary search tree of `l.lt`/`l.eq` compares over sorted vector `arr` using an explicit worklist.
+pub fn xa_air_l_case_fx_emit_bst(work: Val, arr: Val, kv: Val, ab_map: Val, def_b: Val, st: Val) -> Val {
+    if work.is_none() {
+        st
+    } else {
+        let item = head(work);
+        let rem = tail(work);
+        let blk = nth(0, item);
+        let lo = nth(1, item);
+        let hi = nth(2, item);
+        let open_p = nth(3, item);
+        let n = al_wrap((hi - lo));
+        let st0 = (if al_truthy(open_p) { st } else { xa_air_l_open_blk_mut(blk, None, None, st) });
+        if (n == 1) {
+            let e0 = al_vec_ref(arr, lo);
+            let ab0 = xa_sb_get_val(tail(e0), ab_map);
+            let cr = xa_air_l_emit1("csbe", "b1", "l.eq", vec![vec![sym("var"), kv], vec![sym("imm-i"), head(e0)]], st0);
+            let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab0, def_b, tail(cr)), tail(cr));
+            xa_air_l_case_fx_emit_bst(rem, arr, kv, ab_map, def_b, st1)
+        } else if (n == 2) {
+            let e0 = al_vec_ref(arr, lo);
+            let ab0 = xa_sb_get_val(tail(e0), ab_map);
+            let br1 = xa_air_l_fresh_blk("csb_", st0);
+            let cr = xa_air_l_emit1("csbe", "b1", "l.eq", vec![vec![sym("var"), kv], vec![sym("imm-i"), head(e0)]], tail(br1));
+            let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab0, head(br1), tail(cr)), tail(cr));
+            xa_air_l_case_fx_emit_bst(cons(vec![head(br1), al_wrap((lo + 1)), hi, None], rem), arr, kv, ab_map, def_b, st1)
+        } else {
+            let mid = al_wrap((lo + (n >> 1)));
+            let piv = head(al_vec_ref(arr, mid));
+            let brl = xa_air_l_fresh_blk("csbl_", st0);
+            let brr = xa_air_l_fresh_blk("csbr_", tail(brl));
+            let cr = xa_air_l_emit1("csbl", "b1", "l.lt", vec![vec![sym("var"), kv], vec![sym("imm-i"), piv]], tail(brr));
+            let st1 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), head(brl), head(brr), tail(cr)), tail(cr));
+            xa_air_l_case_fx_emit_bst(cons(vec![head(brl), lo, mid, None], cons(vec![head(brr), mid, hi, None], rem)), arr, kv, ab_map, def_b, st1)
+        }
+    }
+}
+
+/// Emit fixnum `case` dispatch inside `int-b`: unbox `k`, then emit a dense/small `switch` or O(log n) balanced BST.
+pub fn xa_air_l_case_fx_emit(int_b: Val, subj: Val, bits_opt: Val, fx_spec: Val, ab_map: Val, def_b: Val, st: Val) -> Val {
+    let fx_items = nth(0, fx_spec);
+    let fx_cnt = nth(1, fx_spec);
+    let fx_min = nth(2, fx_spec);
+    let fx_max = nth(3, fx_spec);
+    let span = ((fx_max - fx_min) + 1);
+    let dense_p = ((span > 0) && ((span <= 256) && (span <= (al_wrap((2 * fx_cnt)) + 8))));
+    let st0 = xa_air_l_open_blk_mut(int_b, None, None, st);
+    let wr = (if bits_opt.is_none() { xa_air_l_emit1("sww", "i64", "l.val.bits", vec![vec![sym("var"), subj]], st0) } else { cons(bits_opt, st0) });
+    let kr = xa_air_l_emit1("swk", "i64", "l.sar", vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 3]], tail(wr));
+    if (al_truthy(dense_p) || (fx_cnt < 8)) {
+        let margs = xa_air_l_mut_blk_args(tail(kr));
+        let sw_arms = xa_air_l_case_fx_mk_arms(fx_items, ab_map, margs, None);
+        let sw_term = xa_air_mk_term("switch", cons(vec![sym("var"), head(kr)], xa_append_fast(sw_arms, vec![vec![sym("blk-ref"), def_b, margs]])), None, None);
+        xa_air_l_close_blk(sw_term, tail(kr))
+    } else {
+        let sorted = xa_air_l_case_fx_sort_loop(xa_air_l_case_fx_runs(fx_items, None));
+        let arr = xa_air_list_to_vec(sorted);
+        xa_air_l_case_fx_emit_bst(vec![vec![int_b, 0, fx_cnt, true]], arr, head(kr), ab_map, def_b, tail(kr))
+    }
+}
+
+/// Emit one condition check (`h.null?`, `h.eq`, or `h.equal`) for a fallback-chain `case` key item.
+pub fn xa_air_l_case_emit_rem_test(it: Val, subj: Val, st: Val) -> Val {
+    let kd = nth(0, it);
+    let k = nth(1, it);
+    if al_eq(kd, None) {
+        xa_air_l_emit1("c", "b1", "h.null?", vec![vec![sym("var"), subj]], st)
+    } else if al_eq(kd, true) {
+        let r0 = xa_air_l_emit_t(st);
+        xa_air_l_emit1("c", "b1", "h.eq", vec![vec![sym("var"), subj], vec![sym("var"), head(r0)]], tail(r0))
+    } else if al_eq(kd, sym("sym")) {
+        let r0 = xa_air_l_emit_sym(k, st);
+        xa_air_l_emit1("c", "b1", "h.eq", vec![vec![sym("var"), subj], vec![sym("var"), head(r0)]], tail(r0))
+    } else if al_eq(kd, sym("fix")) {
+        let r0 = xa_air_l_emit_int(k, st);
+        xa_air_l_emit1("c", "b1", "h.eq", vec![vec![sym("var"), subj], vec![sym("var"), head(r0)]], tail(r0))
+    } else {
+        let r0 = xa_air_l_quote_eval(k, st);
+        xa_air_l_emit1("c", "b1", "h.equal", vec![vec![sym("var"), subj], vec![sym("var"), head(r0)]], tail(r0))
+    }
+}
+
+/// Emit the remaining linear chain over keys not handled by symbol PHF or fixnum dispatch, falling through to `def-b`.
+pub fn xa_air_l_case_emit_rem_chain(items: Val, subj: Val, ab_map: Val, def_b: Val, st: Val) -> Val {
+    let it = head(items);
+    let rem = tail(items);
+    let ab = xa_sb_get_val(nth(2, it), ab_map);
+    let cr = xa_air_l_case_emit_rem_test(it, subj, st);
+    if rem.is_none() {
+        xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab, def_b, tail(cr)), tail(cr))
+    } else {
+        let br = xa_air_l_fresh_blk("csr_", tail(cr));
+        let nb = head(br);
+        let __th_1 = br;
+        let __th_2 = tail(__th_1);
+        let __th_3 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab, nb, tail(br)), __th_2);
+        let __th_4 = xa_air_l_open_blk_mut(nb, None, None, __th_3);
+        xa_air_l_case_emit_rem_chain(rem, subj, ab_map, def_b, __th_4)
+    }
+}
+
+/// Lower each fast-path `case` arm block sequentially, finishing with the default block once all arms are emitted.
 pub fn xa_air_l_step_sw_arm(arm_blks: Val, def_b: Val, def_body: Val, env: Val, in_tail: Val, want_mv: Val, jblk: Val, jcnt: Val, kstk: Val, st: Val) -> Val {
     if arm_blks.is_none() {
         let st1 = xa_air_l_open_blk_mut(def_b, None, None, st);
@@ -4194,35 +4882,53 @@ pub fn xa_air_l_step_sw_arm(arm_blks: Val, def_b: Val, def_body: Val, env: Val, 
     }
 }
 
-/// Lower a qualifying integer `case` into a fixnum tag check, arithmetic shift unbox, AIR `switch`
-/// terminator, and arm lowering sequence.
-pub fn xa_air_l_emit_dense_switch(subj: Val, spec: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
-    let arm_specs = nth(0, spec);
-    let def_body = nth(1, spec);
-    let margs = xa_air_l_mut_blk_args(st);
-    let pr = xa_air_l_prep_sw_arms(arm_specs, margs, st, None, None);
-    let arm_blks = nth(0, pr);
-    let sw_arms = nth(1, pr);
-    let st1 = nth(2, pr);
-    let brd = xa_air_l_fresh_blk("swd_", st1);
+/// Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+pub fn xa_air_l_emit_case_plan(subj: Val, plan: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
+    let arms = nth(0, plan);
+    let def_body = nth(1, plan);
+    let sym_spec = nth(2, plan);
+    let fx_spec = nth(3, plan);
+    let rem_items = nth(4, plan);
+    let has_sym = (!sym_spec.is_none());
+    let has_fx = (!fx_spec.is_none());
+    let has_rem = (!rem_items.is_none());
+    let ar = xa_air_l_case_alloc_arms(arms, HashMap::new(), None, st);
+    let ab_map = nth(0, ar);
+    let arm_blks = nth(1, ar);
+    let brd = xa_air_l_fresh_blk("csd_", nth(2, ar));
     let def_b = head(brd);
-    let brs = xa_air_l_fresh_blk("sws_", tail(brd));
-    let sw_b = head(brs);
-    let brj = xa_air_l_fresh_blk("swj_", tail(brs));
+    let brj = xa_air_l_fresh_blk("csj_", tail(brd));
     let jblk = head(brj);
-    let st2 = tail(brj);
-    let wr = xa_air_l_emit1("sww", "i64", "l.val.bits", vec![vec![sym("var"), subj]], st2);
-    let w = head(wr);
-    let tgr = xa_air_l_emit1("swtg", "i64", "l.and", vec![vec![sym("var"), w], vec![sym("imm-i"), 7]], tail(wr));
-    let isf = xa_air_l_emit1("swfx", "b1", "l.eq", vec![vec![sym("var"), head(tgr)], vec![sym("imm-i"), 0]], tail(tgr));
-    let st3 = xa_air_l_close_blk(xa_air_l_br_term(head(isf), sw_b, def_b, tail(isf)), tail(isf));
-    let st4 = xa_air_l_open_blk_mut(sw_b, None, None, st3);
-    let margs_sw = xa_air_l_mut_blk_args(st4);
-    let skr = xa_air_l_emit1("swk", "i64", "l.sar", vec![vec![sym("var"), w], vec![sym("imm-i"), 3]], st4);
-    let sw_arms2 = (if margs_sw.is_none() { sw_arms } else { xa_air_l_prep_sw_arms_reuse(arm_specs, arm_blks, margs_sw, None) });
-    let sw_term = xa_air_mk_term("switch", cons(vec![sym("var"), head(skr)], xa_append_fast(sw_arms2, vec![vec![sym("blk-ref"), def_b, margs_sw]])), None, None);
-    let st5 = xa_air_l_close_blk(sw_term, tail(skr));
-    xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk, 0, kstk, st5)
+    let brn = (if al_truthy(has_rem) { xa_air_l_fresh_blk("csn_", tail(brj)) } else { cons(def_b, tail(brj)) });
+    let next_b = head(brn);
+    let brs = (if al_truthy(has_sym) { xa_air_l_fresh_blk("cssy_", tail(brn)) } else { cons(None, tail(brn)) });
+    let sym_b = head(brs);
+    let bri = (if al_truthy(has_fx) { xa_air_l_fresh_blk("csi_", tail(brs)) } else { cons(None, tail(brs)) });
+    let int_b = head(bri);
+    let st1 = tail(bri);
+    let st2 = (if (al_truthy(has_sym) && al_truthy(has_fx)) { {
+    let brc = xa_air_l_fresh_blk("csci_", st1);
+    let chk_b = head(brc);
+    let wr = xa_air_l_emit1("csw", "i64", "l.val.bits", vec![vec![sym("var"), subj]], tail(brc));
+    let tgr = xa_air_l_emit1("cstg", "i64", "l.and", vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 7]], tail(wr));
+    let iss = xa_air_l_emit1("cssm", "b1", "l.eq", vec![vec![sym("var"), head(tgr)], vec![sym("imm-i"), 3]], tail(tgr));
+    let sa = xa_air_l_close_blk(xa_air_l_br_term(head(iss), sym_b, chk_b, tail(iss)), tail(iss));
+    let sb = xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, sa);
+    let sc = xa_air_l_open_blk_mut(chk_b, None, None, sb);
+    let isf = xa_air_l_emit1("csfx", "b1", "l.eq", vec![vec![sym("var"), head(tgr)], vec![sym("imm-i"), 0]], sc);
+    let sd = xa_air_l_close_blk(xa_air_l_br_term(head(isf), int_b, next_b, tail(isf)), tail(isf));
+    xa_air_l_case_fx_emit(int_b, subj, head(wr), fx_spec, ab_map, def_b, sd)
+} } else { (if al_truthy(has_sym) { {
+    let iss = xa_air_l_emit1("cssm", "b1", "h.is", vec![vec![sym("imm-kind"), "symbol"], vec![sym("var"), subj]], st1);
+    let sa = xa_air_l_close_blk(xa_air_l_br_term(head(iss), sym_b, next_b, tail(iss)), tail(iss));
+    xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, sa)
+} } else { {
+    let isf = xa_air_l_emit1("csfx", "b1", "h.is", vec![vec![sym("imm-kind"), "fix"], vec![sym("var"), subj]], st1);
+    let sa = xa_air_l_close_blk(xa_air_l_br_term(head(isf), int_b, next_b, tail(isf)), tail(isf));
+    xa_air_l_case_fx_emit(int_b, subj, None, fx_spec, ab_map, def_b, sa)
+} }) });
+    let st3 = (if al_truthy(has_rem) { xa_air_l_case_emit_rem_chain(rem_items, subj, ab_map, def_b, xa_air_l_open_blk_mut(next_b, None, None, st2)) } else { st2 });
+    xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk, 0, kstk, st3)
 }
 
 /// Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
@@ -5300,9 +6006,9 @@ pub fn xa_air_l_cont(vres: Val, kstk: Val, st: Val) -> Val {
                 let nr = xa_air_l_emit_nil(st);
                 xa_air_l_return(vec![sym("ok"), head(nr)], in_tail, want_mv, rem, tail(nr))
             } else {
-                let swspec = xa_air_l_case_dense_int_p(cls);
-                if (!swspec.is_none()) {
-                    xa_air_l_emit_dense_switch(subj, swspec, env, in_tail, want_mv, rem, st)
+                let plan = xa_air_l_case_plan(cls);
+                if (!plan.is_none()) {
+                    xa_air_l_emit_case_plan(subj, plan, env, in_tail, want_mv, rem, st)
                 } else {
                     let brj = xa_air_l_fresh_blk("csj_", st);
                     xa_air_l_step_case_clause(cls, subj, env, in_tail, want_mv, head(brj), 0, rem, tail(brj))

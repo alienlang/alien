@@ -250,24 +250,49 @@
       tail
       (rev-append (cdr rev) (cons (car rev) tail))))
 
-  ;; Inserts an integer into an ascending sorted list in O(1) stack for deterministic tool-call ordering.
-  (def- insert-int-sorted-loop ((x i64) (xs list) (rev-prefix list)) -> list
-    (if (null xs)
-      (rev-append rev-prefix (list x))
-      (let ((h (car xs)))
-        (if (<= x h)
-          (rev-append rev-prefix (cons x xs))
-          (insert-int-sorted-loop x (cdr xs) (cons h rev-prefix))))))
+  ;; Checks in O(K) with zero allocations whether a list of integers is already in non-decreasing ascending order.
+  (def- int-list-sorted-p ((xs list)) -> bool
+    (cond
+      ((or (null xs) (null (cdr xs))) t)
+      ((<= (car xs) (cadr xs)) (int-list-sorted-p (cdr xs)))
+      (t nil)))
 
-  ;; Sorts integer indices in ascending numeric order via tail-recursive insertion sort.
-  (def- sort-ints-loop ((xs list) (acc list)) -> list
-    (if (null xs)
-      acc
-      (sort-ints-loop (cdr xs) (insert-int-sorted-loop (car xs) acc nil))))
+  ;; Tail-recursively merges two ascending integer lists into a single ascending list in O(1) stack space.
+  (def- merge-sorted-ints-loop ((a list) (b list) (rev-acc list)) -> list
+    (cond
+      ((null a) (rev-append rev-acc b))
+      ((null b) (rev-append rev-acc a))
+      ((<= (car a) (car b))
+       (merge-sorted-ints-loop (cdr a) b (cons (car a) rev-acc)))
+      (t
+       (merge-sorted-ints-loop a (cdr b) (cons (car b) rev-acc)))))
 
-  ;; Returns a list of fixnum keys sorted in ascending numeric order.
+  ;; Wraps each integer element into a singleton sorted run for bottom-up O(K log K) merge sort.
+  (def- singleton-runs-loop ((xs list) (acc list)) -> list
+    (if (null xs)
+      (reverse acc)
+      (singleton-runs-loop (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Performs one pairwise merge pass over sorted integer runs in O(1) stack space.
+  (def- merge-runs-pass ((runs list) (acc list)) -> list
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t
+       (merge-runs-pass (cddr runs)
+                        (cons (merge-sorted-ints-loop (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merges adjacent sorted runs until one fully sorted list remains.
+  (def- merge-runs-all ((runs list)) -> list
+    (if (null (cdr runs))
+      (car runs)
+      (merge-runs-all (merge-runs-pass runs nil))))
+
+  ;; Returns a list of integer keys sorted in ascending numeric order: O(K) zero-alloc when already sorted, else O(K log K) merge sort.
   (def- sort-int-keys ((xs list)) -> list
-    (sort-ints-loop xs nil))
+    (if (int-list-sorted-p xs)
+      xs
+      (merge-runs-all (singleton-runs-loop xs nil))))
 
   ;; Validates that value is a non-negative 61-bit fixnum suitable for a tool-call index.
   (def- nonneg-fixnum-p (v) -> bool
@@ -668,42 +693,65 @@
            (t (cat "SSE stream error: " (json/stringify err-val))))))
       (t (cat "SSE stream error: " (json/stringify err-val)))))
 
+  ;; Validates an optional nullable string field in an OpenAI SSE object, returning (cons t str) or (cons nil err).
+  (def- opt-str-field ((obj map) (key str) (err-msg str))
+    (if (and (has obj key) (not (json/json-null-p (get obj key))))
+      (let ((v (get obj key)))
+        (if (stringp v)
+          (cons t v)
+          (cons nil err-msg)))
+      (cons t "")))
+
   ;; Merges one streamed tool_call delta object into the index-keyed accumulator map.
-  ;; Preserves prior id/type across empty continuations and concatenates split name/arguments chunks.
+  ;; Accepts absent/null index (defaulting to 0 like choices[].index), rejects non-string id/type/name/arguments,
+  ;; preserves prior id/type across empty continuations, and concatenates split name/arguments chunks.
   (def- merge-one-tool-call ((tc-map map) tc)
     (if (not (mapp tc))
       (cons nil "SSE tool_call entry must be an object")
-      (let ((idx-ok (if (has tc "index") (nonneg-fixnum-p (get tc "index")) t)))
+      (let* ((has-idx (and (has tc "index") (not (json/json-null-p (get tc "index")))))
+             (idx-ok (if has-idx (nonneg-fixnum-p (get tc "index")) t)))
         (if (not idx-ok)
           (cons nil "SSE tool_call index must be a non-negative integer")
-          (let* ((idx (if (has tc "index") (get tc "index") 0))
-                 (slot (if (has tc-map idx)
-                         (get tc-map idx)
-                         (map "id" "" "type" "function" "name-parts" nil "args-parts" nil)))
-                 (id-chunk (json/get-str tc "id" ""))
-                 (next-id (if (fx> (len id-chunk) 0) id-chunk (get slot "id")))
-                 (type-chunk (json/get-str tc "type" ""))
-                 (next-type (if (fx> (len type-chunk) 0) type-chunk (get slot "type")))
-                 (has-fn (and (has tc "function") (not (json/json-null-p (get tc "function"))))))
-            (if (not has-fn)
-              (let ((slot1 (put (put slot "id" next-id) "type" next-type)))
-                (cons t (put tc-map idx slot1)))
-              (let ((fn-obj (get tc "function")))
-                (if (not (mapp fn-obj))
-                  (cons nil "SSE tool_call.function must be an object")
-                  (let* ((name-chunk (json/get-str fn-obj "name" ""))
-                         (args-chunk (json/get-str fn-obj "arguments" ""))
-                         (name-parts (if (fx> (len name-chunk) 0)
-                                       (cons name-chunk (get slot "name-parts"))
-                                       (get slot "name-parts")))
-                         (args-parts (if (fx> (len args-chunk) 0)
-                                       (cons args-chunk (get slot "args-parts"))
-                                       (get slot "args-parts")))
-                         (slot1 (map "id" next-id
-                                     "type" next-type
-                                     "name-parts" name-parts
-                                     "args-parts" args-parts)))
-                    (cons t (put tc-map idx slot1)))))))))))
+          (let ((id-r (opt-str-field tc "id" "SSE tool_call.id must be a string or null")))
+            (if (null (car id-r))
+              id-r
+              (let ((type-r (opt-str-field tc "type" "SSE tool_call.type must be a string or null")))
+                (if (null (car type-r))
+                  type-r
+                  (let* ((idx (if has-idx (get tc "index") 0))
+                         (slot (if (has tc-map idx)
+                                 (get tc-map idx)
+                                 (map "id" "" "type" "function" "name-parts" nil "args-parts" nil)))
+                         (id-chunk (cdr id-r))
+                         (next-id (if (fx> (len id-chunk) 0) id-chunk (get slot "id")))
+                         (type-chunk (cdr type-r))
+                         (next-type (if (fx> (len type-chunk) 0) type-chunk (get slot "type")))
+                         (has-fn (and (has tc "function") (not (json/json-null-p (get tc "function"))))))
+                    (if (not has-fn)
+                      (let ((slot1 (put (put slot "id" next-id) "type" next-type)))
+                        (cons t (put tc-map idx slot1)))
+                      (let ((fn-obj (get tc "function")))
+                        (if (not (mapp fn-obj))
+                          (cons nil "SSE tool_call.function must be an object")
+                          (let ((name-r (opt-str-field fn-obj "name" "SSE tool_call.function.name must be a string or null")))
+                            (if (null (car name-r))
+                              name-r
+                              (let ((args-r (opt-str-field fn-obj "arguments" "SSE tool_call.function.arguments must be a string or null")))
+                                (if (null (car args-r))
+                                  args-r
+                                  (let* ((name-chunk (cdr name-r))
+                                         (args-chunk (cdr args-r))
+                                         (name-parts (if (fx> (len name-chunk) 0)
+                                                       (cons name-chunk (get slot "name-parts"))
+                                                       (get slot "name-parts")))
+                                         (args-parts (if (fx> (len args-chunk) 0)
+                                                       (cons args-chunk (get slot "args-parts"))
+                                                       (get slot "args-parts")))
+                                         (slot1 (map "id" next-id
+                                                     "type" next-type
+                                                     "name-parts" name-parts
+                                                     "args-parts" args-parts)))
+                                    (cons t (put tc-map idx slot1)))))))))))))))))))
 
   ;; Folds a JSON vector of tool_call deltas into the accumulator map, stopping on first error.
   (def- merge-tool-calls-loop ((tcs vec) (i i64) (n i64) (tc-map map))
@@ -742,38 +790,41 @@
              (idx-ok (if has-idx (nonneg-fixnum-p (get choice "index")) t)))
         (if (not idx-ok)
           (cons nil "SSE choice index must be a non-negative integer")
-          (let* ((cidx (if has-idx (get choice "index") 0))
-                 (choices-map (get state "choices"))
-                 (slot0 (if (has choices-map cidx) (get choices-map cidx) (openai-empty-choice)))
-                 (fr (json/get-str choice "finish_reason" ""))
-                 (slot1 (if (fx> (len fr) 0) (put slot0 "finish-reason" fr) slot0))
-                 (has-delta (and (has choice "delta") (not (json/json-null-p (get choice "delta"))))))
-            (if (not has-delta)
-              (let* ((next-choices (put choices-map cidx slot1))
-                     (st1 (put state "choices" next-choices))
-                     (st2 (if (fx= cidx 0)
-                            (put (put (put st1 "content-parts" (get slot1 "content-parts"))
-                                      "tool-calls" (get slot1 "tool-calls"))
-                                 "finish-reason" (get slot1 "finish-reason"))
-                            st1)))
-                (cons t (list st2 "")))
-              (let ((delta (get choice "delta")))
-                (if (not (mapp delta))
-                  (cons nil "SSE choice delta must be an object")
-                  (let ((applied (apply-openai-delta slot1 delta)))
-                    (if (null (car applied))
-                      applied
-                      (let* ((slot2 (car (cdr applied)))
-                             (delta-str (car (cdr (cdr applied))))
-                             (next-choices (put choices-map cidx slot2))
-                             (st1 (put state "choices" next-choices))
-                             (st2 (if (fx= cidx 0)
-                                    (put (put (put st1 "content-parts" (get slot2 "content-parts"))
-                                              "tool-calls" (get slot2 "tool-calls"))
-                                         "finish-reason" (get slot2 "finish-reason"))
-                                    st1))
-                             (c0-delta (if (fx= cidx 0) delta-str "")))
-                        (cons t (list st2 c0-delta)))))))))))))
+          (let ((fr-r (opt-str-field choice "finish_reason" "SSE choice.finish_reason must be a string or null")))
+            (if (null (car fr-r))
+              fr-r
+              (let* ((cidx (if has-idx (get choice "index") 0))
+                     (choices-map (get state "choices"))
+                     (slot0 (if (has choices-map cidx) (get choices-map cidx) (openai-empty-choice)))
+                     (fr (cdr fr-r))
+                     (slot1 (if (fx> (len fr) 0) (put slot0 "finish-reason" fr) slot0))
+                     (has-delta (and (has choice "delta") (not (json/json-null-p (get choice "delta"))))))
+                (if (not has-delta)
+                  (let* ((next-choices (put choices-map cidx slot1))
+                         (st1 (put state "choices" next-choices))
+                         (st2 (if (fx= cidx 0)
+                                (put (put (put st1 "content-parts" (get slot1 "content-parts"))
+                                          "tool-calls" (get slot1 "tool-calls"))
+                                     "finish-reason" (get slot1 "finish-reason"))
+                                st1)))
+                    (cons t (list st2 "")))
+                  (let ((delta (get choice "delta")))
+                    (if (not (mapp delta))
+                      (cons nil "SSE choice delta must be an object")
+                      (let ((applied (apply-openai-delta slot1 delta)))
+                        (if (null (car applied))
+                          applied
+                          (let* ((slot2 (car (cdr applied)))
+                                 (delta-str (car (cdr (cdr applied))))
+                                 (next-choices (put choices-map cidx slot2))
+                                 (st1 (put state "choices" next-choices))
+                                 (st2 (if (fx= cidx 0)
+                                        (put (put (put st1 "content-parts" (get slot2 "content-parts"))
+                                                  "tool-calls" (get slot2 "tool-calls"))
+                                             "finish-reason" (get slot2 "finish-reason"))
+                                        st1))
+                                 (c0-delta (if (fx= cidx 0) delta-str "")))
+                            (cons t (list st2 c0-delta)))))))))))))))
 
   ;; Iterates all entries in an OpenAI choices array, updating each indexed choice and returning choice 0 delta text.
   (def- apply-openai-choices-loop ((choices vec) (i i64) (n i64) (state map) (c0-deltas-rev list))
