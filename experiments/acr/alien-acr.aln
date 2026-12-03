@@ -19,6 +19,7 @@
     (list "O1" 'flag nil nil "Compile at -O1 optimization level (default)")
     (list "O2" 'flag nil nil "Compile at -O2 optimization level")
     (list "coop" 'flag nil nil "Cooperative mode (no preemption checkpoints, ablation)")
+    (list "target" 'str nil "" "Target architecture: x86_64-linux (default) or aarch64-linux")
     (list "run" 'flag nil nil "Execute the compiled ELF immediately after building")
     (list "workers" 'pos-int nil nil "Set ALIEN_ACR_WORKERS=<N> (1..64) when running (--run)")
     (list "budget" 'pos-int nil nil "Set ALIEN_ACR_BUDGET=<N> (1..100000000) when running (--run)")
@@ -48,6 +49,7 @@
 (def- ab-val-opt-p (tok)
   (or (equal tok "--file")
       (equal tok "--out-elf")
+      (equal tok "--target")
       (equal tok "--workers")
       (equal tok "--budget")
       (equal tok "--stack-kb")
@@ -182,11 +184,14 @@
     (sh/path-join repo "src/xa_compiler_all.aln")
     (sh/path-join repo "experiments/acr/driver.aln")
     (sh/path-join repo "experiments/acr/x64-switch.aln")
+    (sh/path-join repo "experiments/acr/a64-switch.aln")
     (sh/path-join repo "experiments/acr/acr-links.aln")
     (sh/path-join repo "experiments/acr/acr-runtime.aln")
     (sh/path-join repo "experiments/acr/acr-dirty-io.aln")
+    (sh/path-join repo "experiments/acr/acr-reactor.aln")
     (sh/path-join repo "experiments/acr/acr-pass.aln")
-    (sh/path-join repo "experiments/acr/acr-compile.aln")))
+    (sh/path-join repo "experiments/acr/acr-compile.aln")
+    (sh/path-join repo "experiments/acr/acr-compile-a64.aln")))
 
 ;; Hash a list of source file paths in order, failing closed if any file is missing or unreadable.
 (def- ab-hash-files-loop (paths acc) (!fs-ro !try)
@@ -541,7 +546,7 @@
       (ab-no-needles-p (at r 1)
         (list "(import" "spawn" "self" "send" "recv" "receive" "monitor" "!actors"
               "supervisor" "link" "unlink" "trap-exit" "exit-actor" "epoll"
-              "__acr_rt_" "node-" "future" "pmap" "pfold" "par-run")))))
+              "__acr_rt_" "acr-tcp-" "unix-" "node-" "future" "pmap" "pfold" "par-run")))))
 
 ;; Compile user input via stock alien-compiler (actor-free fast path) and atomically publish to dest.
 (def- ab-compile-stock-fastpath (stock-compiler o2-p input-flags dest) (!fs !exec !try)
@@ -626,10 +631,18 @@
         (ab-emit-io (at res 1) (at res 2))
         (at res 0)))))
 
+;; Build the command vector to execute a compiled ELF binary for target (using qemu-aarch64 for aarch64-linux if available).
+(def- ab-run-argv-for-target (a64-p elf-path fwd-args) !fs-ro
+  (if (and a64-p (sh/exec-p "/usr/local/bin/qemu-aarch64"))
+    (cons "/usr/local/bin/qemu-aarch64" (cons elf-path fwd-args))
+    (cons elf-path fwd-args)))
+
 ;; Execute compile and optional --run mode for a user --file source.
 (def- ab-cmd-compile-run (opts fwd-args repo) (!io !fs !exec !try)
   (let* ((in-file (get opts "file"))
          (out-elf (get opts "out-elf"))
+         (target (get opts "target"))
+         (a64-p (equal target "aarch64-linux"))
          (do-run (get opts "run"))
          (o2-p (get opts "O2"))
          (coop-p (get opts "coop"))
@@ -638,9 +651,12 @@
          (has-tune (or (not (null (get opts "workers")))
                        (not (null (get opts "budget")))
                        (not (null (get opts "stack-kb")))))
-         (use-stock-fp (and (not coop-p) (not no-fp) (not has-tune) (fx= (len bc-arg) 0)
+         (use-stock-fp (and (not a64-p) (not coop-p) (not no-fp) (not has-tune) (fx= (len bc-arg) 0)
                             (ab-source-actor-free-p in-file)))
          (entry-fn (cond
+                     ((and a64-p coop-p) "xa-acr-compile-a64-elf-coop-packed")
+                     ((and a64-p o2-p) "xa-acr-compile-a64-elf-o2-packed")
+                     (a64-p "xa-acr-compile-a64-elf-packed")
                      (coop-p "xa-acr-compile-elf-coop-packed")
                      (o2-p "xa-acr-compile-elf-o2-packed")
                      (t "xa-acr-compile-elf-packed")))
@@ -673,7 +689,7 @@
                       ((not do-run) 0)
                       (t
                        (let* ((env-pairs (ab-build-run-env (get opts "workers") (get opts "budget") (get opts "stack-kb")))
-                              (rres (sh/exec-env env-pairs (cons out-elf fwd-args) "")))
+                              (rres (sh/exec-env env-pairs (ab-run-argv-for-target a64-p out-elf fwd-args) "")))
                          (ab-emit-io (at rres 1) (at rres 2))
                          (at rres 0)))))
                   (let ((rdir (sh/mktemp-dir "alien_acr_run")))
@@ -692,7 +708,7 @@
                             (ab-emit-io (at cres 1) (at cres 2))
                             (at cres 0))
                           (let* ((env-pairs (ab-build-run-env (get opts "workers") (get opts "budget") (get opts "stack-kb")))
-                                 (rres (sh/exec-env env-pairs (cons tmp-elf fwd-args) "")))
+                                 (rres (sh/exec-env env-pairs (ab-run-argv-for-target a64-p tmp-elf fwd-args) "")))
                             (sh/rm-rf rdir)
                             (ab-emit-io (at rres 1) (at rres 2))
                             (at rres 0)))))))))))))))
@@ -705,6 +721,7 @@
          (o1-p (get opts "O1"))
          (o2-p (get opts "O2"))
          (coop-p (get opts "coop"))
+         (target (get opts "target"))
          (do-run (get opts "run"))
          (workers (get opts "workers"))
          (budget (get opts "budget"))
@@ -724,6 +741,10 @@
        (ab-die (cat "unexpected positional argument: " (car pos) " (use --file <path> or -- before run args)")))
       ((not (null tune-err))
        (ab-die tune-err))
+      ((and (fx> (len target) 0)
+            (not (equal target "x86_64-linux"))
+            (not (equal target "aarch64-linux")))
+       (ab-die (cat "unsupported --target: " target " (expected x86_64-linux or aarch64-linux)")))
       ((and o1-p o2-p)
        (ab-die "cannot combine -O1 and -O2"))
       ((and coop-p o2-p)
