@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 441 fns, 0 structs | 174 effectful]
+// [Alien pure view (go) | 448 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -1459,7 +1459,7 @@ func xacPrintHelp() int64 {
 	print("Usage: alien [options]")
 	print("")
 	print("Modes:")
-	print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+	print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln")
 	print("  --file <path>             Input .aln source file to compile or extract")
 	print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
 	print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -1493,6 +1493,11 @@ func xacPrintHelp() int64 {
 	print("Backend & Output:")
 	print("  --backend <elf|gas|air|air-m4a|air-m4b>")
 	print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
+	print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
+	print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
+	print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
+	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
+	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
 	print("  --target <x86-64-linux|aarch64-linux>")
 	print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
 	print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
@@ -1620,6 +1625,45 @@ func xacTakeBackend(rest XacStrList, opts XacOpts) XacResult[any] {
 		} else {
 			return alCons(nil, alCat("invalid --backend value: ", b, " (expected elf, gas, air, air-m4a, or air-m4b)"))
 		}
+	}
+}
+
+// Validate and store a --runtime value ("stock" or "acr") into opts.
+func xacSetRuntime(val string, rest XacStrList, opts XacOpts) XacResult[any] {
+	if alEqual(val, "acr") {
+		return xacParseArgsLoop(rest, alPut(alPut(opts, "acr", true), "runtime-set", true))
+	} else if alEqual(val, "stock") {
+		return xacParseArgsLoop(rest, alPut(alPut(opts, "acr", nil), "runtime-set", true))
+	} else {
+		return alCons(nil, alCat("invalid --runtime value: ", val, " (expected stock or acr)"))
+	}
+}
+
+// Consume and validate the --runtime <stock|acr> flag.
+func xacTakeRuntime(rest XacStrList, opts XacOpts) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, "missing value for --runtime (expected stock or acr)")
+	} else {
+		return xacSetRuntime(alHead(rest), alTail(rest), opts)
+	}
+}
+
+// Validate and store an --acr-workers integer in 1..64 into opts.
+func xacSetAcrWorkers(raw string, rest XacStrList, opts XacOpts) XacResult[any] {
+	val := xacParseUint(raw)
+	if ((val == nil) || (val < 1) || (val > 64)) {
+		return alCons(nil, alCat("invalid --acr-workers value: ", raw, " (expected integer 1..64)"))
+	} else {
+		return xacParseArgsLoop(rest, alPut(opts, "acr-workers", alStr(val)))
+	}
+}
+
+// Consume and validate the --acr-workers <1..64> flag.
+func xacTakeAcrWorkers(rest XacStrList, opts XacOpts) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, "missing integer value for --acr-workers (expected 1..64)")
+	} else {
+		return xacSetAcrWorkers(alHead(rest), alTail(rest), opts)
 	}
 }
 
@@ -1862,6 +1906,20 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeCaps(rest, opts)
 		} else if alEqual(a, "--backend") {
 			return xacTakeBackend(rest, opts)
+		} else if alEqual(a, "--acr") {
+			return xacParseArgsLoop(rest, alPut(alPut(opts, "acr", true), "runtime-set", true))
+		} else if alEqual(a, "--runtime") {
+			return xacTakeRuntime(rest, opts)
+		} else if alTruthy(xacStartsWithP(a, "--runtime=")) {
+			return xacSetRuntime(alSub(a, 10, alLen(a)), rest, opts)
+		} else if alEqual(a, "--acr-coop") {
+			return xacParseArgsLoop(rest, alPut(opts, "acr-coop", true))
+		} else if alEqual(a, "--acr-workers") {
+			return xacTakeAcrWorkers(rest, opts)
+		} else if alTruthy(xacStartsWithP(a, "--acr-workers=")) {
+			return xacSetAcrWorkers(alSub(a, 14, alLen(a)), rest, opts)
+		} else if alEqual(a, "--no-actor-fastpath") {
+			return xacParseArgsLoop(rest, alPut(opts, "no-actor-fastpath", true))
 		} else if alEqual(a, "--target") {
 			return xacTakeTarget(rest, opts)
 		} else if (alEqual(a, "--bin") || alEqual(a, "--out-elf")) {
@@ -2043,6 +2101,16 @@ func xacCompilerModules() XacStrList {
 		"xa_comp_analysis.aln",
 		"xa_comp_expr.aln",
 		"xa_comp_mod.aln",
+		"xa_acr_driver.aln",
+		"xa_acr_x64_switch.aln",
+		"xa_acr_a64_switch.aln",
+		"xa_acr_links.aln",
+		"xa_acr_runtime.aln",
+		"xa_acr_dirty_io.aln",
+		"xa_acr_reactor.aln",
+		"xa_acr_pass.aln",
+		"xa_acr_compile.aln",
+		"xa_acr_compile_a64.aln",
 	}
 }
 
@@ -3836,7 +3904,26 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		tail0 := func() any { if alTruthy(xacPosUintStr(gcszS)) { return []any{"--out-elf", binPath, "--gc-size", gcszS} }; return []any{"--out-elf", binPath} }()
 		tail := func() any { if alTruthy(alGet(opts, "no-typecheck")) { return append(tail0, []any{"--no-typecheck"}) }; return tail0 }()
 		cmd := func() any {
-			if alTruthy(isA64) {
+			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
+				coop := alGet(opts, "acr-coop")
+				o2 := alGet(opts, "o2")
+				entry := func() any {
+					if (alTruthy(isA64) && alTruthy(coop)) {
+						return "xa-acr-compile-a64-elf-coop-packed"
+					} else if (alTruthy(isA64) && alTruthy(o2)) {
+						return "xa-acr-compile-a64-elf-o2-packed"
+					} else if alTruthy(isA64) {
+						return "xa-acr-compile-a64-elf-packed"
+					} else if alTruthy(coop) {
+						return "xa-acr-compile-elf-coop-packed"
+					} else if alTruthy(o2) {
+						return "xa-acr-compile-elf-o2-packed"
+					} else {
+						return "xa-acr-compile-elf-packed"
+					}
+				}()
+				return append([]any{compiler, "--call", entry}, inFlags, tail)
+			} else if alTruthy(isA64) {
 				if (alTruthy(prof) ||
 					alTruthy(useFull) ||
 					alTruthy(alGet(opts, "no-shake")) ||
@@ -4175,55 +4262,87 @@ func xacBuildGas(opts XacOpts, compiler string, binPath string, t0 int64, emitOk
 	}
 }
 
-// Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward.
+// Execute the built binary's --run/--call entrypoint (or direct standalone execution for --acr without --bin),
+// applying optional ALIEN_ACR_WORKERS and qemu-aarch64 emulation, and cleaning up temporary executables afterward.
 // !caps: (!io !fs !exec !try)
 func xacRunBuilt(opts XacOpts, binPath string, tmpBin bool, usedBackend string, t0 int64) int64 {
 	runFn := alGet(opts, "run")
-	if (runFn == nil) {
+	acrAutoRun := alAnd(
+		alGet(opts, "acr"),
+		func() any {
+			return alAnd(tmpBin, func() any { return (runFn == nil) })
+		},
+	)
+	if ((runFn == nil) && (!alTruthy(acrAutoRun))) {
 		if alTruthy(tmpBin) {
 			xacSafeUnlink(binPath)
 		}
 		return 0
 	} else {
-		cmd := xacAppendRunFlags([]any{xacExplicitPath(binPath), "--call", runFn}, opts)
-		ex := sysExec(cmd, "")
-		rc := nth(0, ex)
-		out := nth(1, ex)
-		err := nth(2, ex)
-		nrc := xacNormRc(rc)
-		if alTruthy(alGet(opts, "json")) {
-			if (rc == 0) {
-				print(
-					bytesConcat(
-						[]any{
-							"{\"ok\":true,\"stage\":\"run\",\"bin\":",
-							xacJsonStr(func() any { if alTruthy(tmpBin) { return "" }; return binPath }()),
-							",\"backend\":",
-							xacJsonStr(usedBackend),
-							",\"stdout\":",
-							xacJsonStr(out),
-							",\"stderr\":",
-							xacJsonStr(err),
-							",\"rc\":0,\"ms\":",
-							xacFormatMs((sysTimeNs() - t0)),
-							"}",
-						},
-					),
-				)
-			} else {
-				xacEmitJsonErr("run", xacPickErrMsg(out, err, "program exited with non-zero status"), nrc, t0)
+		needQemu := alAnd(
+			alGet(opts, "acr"),
+			func() any {
+				return alAnd(xacA64TargetP(opts), func() any { return (!alTruthy(xacJitHostA64P())) })
+			},
+		)
+		qbin := func() any { if alTruthy(needQemu) { return xacJitFindQemu() }; return nil }()
+		if (alTruthy(needQemu) && (qbin == nil)) {
+			if alTruthy(tmpBin) {
+				xacSafeUnlink(binPath)
 			}
+			return xacErrOpts(
+				opts,
+				"run",
+				"--acr --target aarch64-linux execution requires qemu-aarch64 (not found)",
+				1,
+				t0,
+			)
 		} else {
-			xacForwardIo(out, err)
+			exePath := func() any { if alTruthy(needQemu) { return xacJitAbsComp(binPath) }; return xacExplicitPath(binPath) }()
+			baseCmd := func() any { if (runFn == nil) { return []any{exePath} }; return []any{exePath, "--call", runFn} }()
+			cmd0 := xacAppendRunFlags(baseCmd, opts)
+			cmd1 := func() any { if alTruthy(needQemu) { return alCons(qbin, cmd0) }; return cmd0 }()
+			acrW := alGet(opts, "acr-workers")
+			cmd := func() any { if (!(acrW == nil)) { return alCons("/bin/sh", alCons("-c", alCons("ALIEN_ACR_WORKERS=\"$1\"; shift; export ALIEN_ACR_WORKERS; exec \"$@\"", alCons("alien-acr", alCons(acrW, cmd1))))) }; return cmd1 }()
+			ex := sysExec(cmd, "")
+			rc := nth(0, ex)
+			out := nth(1, ex)
+			err := nth(2, ex)
+			nrc := xacNormRc(rc)
+			if alTruthy(alGet(opts, "json")) {
+				if (rc == 0) {
+					print(
+						bytesConcat(
+							[]any{
+								"{\"ok\":true,\"stage\":\"run\",\"bin\":",
+								xacJsonStr(func() any { if alTruthy(tmpBin) { return "" }; return binPath }()),
+								",\"backend\":",
+								xacJsonStr(usedBackend),
+								",\"stdout\":",
+								xacJsonStr(out),
+								",\"stderr\":",
+								xacJsonStr(err),
+								",\"rc\":0,\"ms\":",
+								xacFormatMs((sysTimeNs() - t0)),
+								"}",
+							},
+						),
+					)
+				} else {
+					xacEmitJsonErr("run", xacPickErrMsg(out, err, "program exited with non-zero status"), nrc, t0)
+				}
+			} else {
+				xacForwardIo(out, err)
+			}
+			if alTruthy(tmpBin) {
+				xacSafeUnlink(binPath)
+			}
+			return nrc
 		}
-		if alTruthy(tmpBin) {
-			xacSafeUnlink(binPath)
-		}
-		return nrc
 	}
 }
 
-// Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
+// Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) int64 {
 	destination := alGet(opts, "bin")
@@ -4234,9 +4353,26 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 		func() any {
 			staged := alOr(xaoDestination, func() any { return xacPathJoin(tmpDir, "out_bin") })
 			fastStaged := func() any { if alTruthy(tmpDir) { return xacPathJoin(tmpDir, "out_fast") }; return nil }()
-			emitOk := ((alGet(opts, "json") == nil) || (alGet(opts, "run") == nil))
+			willRun := alOr(
+				(!(alGet(opts, "run") == nil)),
+				func() any {
+					return alAnd(alGet(opts, "acr"), func() any { return (destination == nil) })
+				},
+			)
+			emitOk := func() any {
+				if alTruthy(alGet(opts, "json")) {
+					return (!alTruthy(willRun))
+				} else if (alTruthy(alGet(opts, "acr")) && (destination == nil)) {
+					return nil
+				} else {
+					return true
+				}
+			}()
 			res := func() any {
-				if alTruthy(alGet(opts, "xao-cache")) {
+				if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
+					bname := func() any { if alTruthy(xacA64TargetP(opts)) { return "acr-a64" }; return "acr" }()
+					return alCons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname)
+				} else if alTruthy(alGet(opts, "xao-cache")) {
 					return alCons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao")
 				} else if alTruthy(xacA64TargetP(opts)) {
 					if alEqual(alGet(opts, "backend"), "gas") {
@@ -4701,10 +4837,87 @@ func xacEnsureBundleCached(xaoDir any, bundleSrc string) XacResult[string] {
 	}
 }
 
+// Return true iff source text src contains none of the conservative actor/import/socket needles.
+func xacAcrNoNeedlesP(src string, needles XacStrList) bool {
+	if (needles == nil) {
+		return true
+	} else if (stringFind(src, alHead(needles), 0) >= 0) {
+		return nil
+	} else {
+		return xacAcrNoNeedlesP(src, alTail(needles))
+	}
+}
+
+// Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+// !caps: (!fs-ro !try)
+func xacAcrSourceActorFreeP(path string) bool {
+	r := xaTry(
+		func() any {
+			return readFile(path)
+		},
+	)
+	if (!(alEq(alAt(r, 0), alSym("ok")))) {
+		return nil
+	} else {
+		return xacAcrNoNeedlesP(
+			alAt(r, 1),
+			[]any{
+				"(import",
+				"(load",
+				"(include",
+				"(require",
+				"spawn",
+				"self",
+				"send",
+				"recv",
+				"receive",
+				"monitor",
+				"!actors",
+				"supervisor",
+				"link",
+				"unlink",
+				"trap-exit",
+				"exit-actor",
+				"epoll",
+				"__acr",
+				"acr-",
+				"unix-",
+				"node-",
+				"future",
+				"pmap",
+				"pfold",
+				"par-run",
+			},
+		)
+	}
+}
+
 // Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // !caps: (!io !fs !net !exec !try)
 func xacDoCompileFile(opts XacOpts, fileP string, compiler string, selfDir string, t0 int64) int64 {
-	effOpts := func() any { if (alTruthy(alGet(opts, "auto-xao")) && (alGet(opts, "xao-cache") == nil)) { return alPut(opts, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache")) }; return opts }()
+	acrFp := alAnd(
+		alGet(opts, "acr"),
+		func() any {
+			return alAnd(
+				(alGet(opts, "acr-coop") == nil),
+				func() any {
+					return alAnd(
+						(alGet(opts, "acr-workers") == nil),
+						func() any {
+							return alAnd(
+								(alGet(opts, "no-actor-fastpath") == nil),
+								func() any {
+									return alAnd((!alTruthy(xacA64TargetP(opts))), func() any { return xacAcrSourceActorFreeP(fileP) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	opts0 := func() any { if alTruthy(acrFp) { return alPut(alPut(opts, "acr-fastpath", true), "backend", "air-m4b") }; return opts }()
+	effOpts := func() any { if (alTruthy(alGet(opts0, "auto-xao")) && (alGet(opts0, "xao-cache") == nil)) { return alPut(opts0, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache")) }; return opts0 }()
 	xaoDir := alGet(effOpts, "xao-cache")
 	useXao := ((!(xaoDir == nil)) && (alGet(effOpts, "opt") == nil))
 	if alTruthy(useXao) {
@@ -10096,6 +10309,53 @@ func xacReaderSelfTest() int64 {
 	}
 }
 
+// Reject invalid --acr option combinations and ACR-only flags used without --acr.
+func xacAcrConflictErr(opts XacOpts) any {
+	if (alGet(opts, "acr") == nil) {
+		if alTruthy(alGet(opts, "acr-coop")) {
+			return alCons("cli", "--acr-coop requires --acr (or --runtime acr)")
+		} else if (!(alGet(opts, "acr-workers") == nil)) {
+			return alCons("cli", "--acr-workers requires --acr (or --runtime acr)")
+		} else if alTruthy(alGet(opts, "no-actor-fastpath")) {
+			return alCons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
+		} else {
+			return nil
+		}
+	} else if (alTruthy(alGet(opts, "acr-coop")) && alTruthy(alGet(opts, "o2"))) {
+		return alCons("compile", "--acr-coop cannot be combined with -O2")
+	} else if (!(alGet(opts, "jit-aln") == nil)) {
+		return alCons("cli", "--acr cannot be combined with --jit-aln")
+	} else if (alTruthy(alGet(opts, "sandbox")) || alTruthy(alGet(opts, "safe-jit"))) {
+		return alCons("cli", "--acr cannot be combined with --sandbox or --safe-jit")
+	} else if (alTruthy(alGet(opts, "backend-set")) && (!(alEqual(alGet(opts, "backend"), "air-m4b")))) {
+		return alCons("compile", alCat("--acr does not support --backend ", alGet(opts, "backend")))
+	} else if alTruthy(alGet(opts, "fast")) {
+		return alCons("compile", "--acr cannot be combined with --fast")
+	} else if (alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) {
+		return alCons("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+	} else if (!(alGet(opts, "eval-fast") == nil)) {
+		return alCons("cli", "--acr cannot be combined with --eval-fast")
+	} else if (alTruthy(alGet(opts, "compile-daemon")) ||
+		alTruthy(alGet(opts, "daemon-start")) ||
+		alTruthy(alGet(opts, "daemon-stop")) ||
+		alTruthy(alGet(opts, "daemon-status"))) {
+		return alCons("cli", "--acr cannot be combined with daemon modes")
+	} else if (alTruthy(alGet(opts, "verify")) ||
+		alTruthy(alGet(opts, "verify-native")) ||
+		alTruthy(alGet(opts, "lean")) ||
+		(!(alGet(opts, "render") == nil)) ||
+		alTruthy(alGet(opts, "fmt")) ||
+		alTruthy(alGet(opts, "expand-macros")) ||
+		alTruthy(alGet(opts, "emit-air")) ||
+		alTruthy(alGet(opts, "emit-air-l")) ||
+		(!(alGet(opts, "setup-git-diff") == nil)) ||
+		alTruthy(alGet(opts, "reader-self-test"))) {
+		return alCons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
+	} else {
+		return nil
+	}
+}
+
 // Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 func xacNoTypecheckConflictErr(opts XacOpts) any {
 	if (alGet(opts, "no-typecheck") == nil) {
@@ -10160,6 +10420,8 @@ func xaCliMain() int64 {
 						} else {
 							return alCons("verify-native", ce)
 						}
+					} else if (!(xacAcrConflictErr(opts0) == nil)) {
+						return xacAcrConflictErr(opts0)
 					} else if (!(xacNoTypecheckConflictErr(opts0) == nil)) {
 						return xacNoTypecheckConflictErr(opts0)
 					} else if (!(xacFmtOnlyOptErr(opts0) == nil)) {

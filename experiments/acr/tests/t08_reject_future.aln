@@ -1,8 +1,0 @@
-;;; experiments/acr/tests/t08_reject_future.aln -- Negative fixture: future must be rejected by alien-acr
-
-;; Entry point invoking unsupported future/force so alien-acr fails closed at compile time.
-(def xa-cli-main () !io
-  (let* ((f (future (fx+ 20 22)))
-         (v (force f)))
-    (print (str v))
-    0))

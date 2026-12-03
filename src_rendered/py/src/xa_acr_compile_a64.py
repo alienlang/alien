@@ -1,0 +1,813 @@
+# [Alien pure view (python) | 40 fns, 0 structs | 6 effectful]
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Return t iff string s starts with prefix pfx.
+# local
+def xa_acr_a64_starts_with_p(s, pfx):
+    return (
+        stringp(s) and
+        (
+            stringp(pfx) and
+            (al_bool((al_len(s) >= al_len(pfx))) and al_equal(al_sub(s, 0, al_len(pfx)), pfx))
+        )
+    )
+
+# Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
+# local
+def xa_acr_a64_asm_root(roots, name):
+    if (roots is None):
+        return None
+    elif al_equal(name, head(head(roots))):
+        return head(roots)
+    else:
+        return xa_acr_a64_asm_root(tail(roots), name)
+
+# Verify lowered SSA argument types match the exact expected native ABI parameter types.
+# local
+def xa_acr_a64_asm_args_match(args, types, table):
+    if (args is None):
+        return al_bool((types is None))
+    elif (types is None):
+        return None
+    elif al_equal(xa_air_v_op_type(head(args), table), head(types)):
+        return xa_acr_a64_asm_args_match(tail(args), tail(types), table)
+    else:
+        return None
+
+# Check a lowered call or tailcall against declared handwritten ASM root signatures.
+# local
+def xa_acr_a64_asm_sig_ok(args, rets, table, roots):
+    root = xa_acr_a64_asm_root(roots, xa_air_v_callee_name(args))
+    return (
+        True
+        if (root is None)
+        else (
+            xa_acr_a64_asm_args_match(tail(args), nth(1, root), table)
+            if al_equal(nth(2, root), rets)
+            else None
+        )
+    )
+
+# Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
+# local
+def xa_acr_a64_check_asm_insts(is_, i, n, table, roots):
+    if (i >= n):
+        return True
+    else:
+        ins = xa_air_v_inst_at(is_, i)
+        op = xa_air_inst_op(ins)
+        if (al_truthy(xa_air_v_any_call_op_p(op)) and
+            (not al_truthy(xa_acr_a64_asm_sig_ok(xa_air_inst_args(ins), xa_acr_param_types(xa_air_inst_dsts(ins), None), table, roots)))):
+            raise RuntimeError(("acr-compile-a64: ASM call signature mismatch: " + xa_air_v_callee_name(xa_air_inst_args(ins))))
+        else:
+            return xa_acr_a64_check_asm_insts(is_, al_wrap((i + 1)), n, table, roots)
+
+# Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
+# local
+def xa_acr_a64_check_asm_blocks(bs, i, n, table, rets, roots):
+    if (i >= n):
+        return True
+    else:
+        b = xa_air_v_blk_at(bs, i)
+        is_ = xa_air_blk_insts(b)
+        term = xa_air_blk_term(b)
+        op = xa_air_term_op(term)
+        xa_acr_a64_check_asm_insts(is_, 0, xa_air_v_ninsts(is_), table, roots)
+        if ((al_equal(op, "tailcall.rt") or al_equal(op, "tailcall") or al_equal(op, "tailcall.u")) and
+            (not al_truthy(xa_acr_a64_asm_sig_ok(xa_air_term_args(term), rets, table, roots)))):
+            raise RuntimeError(("acr-compile-a64: ASM tailcall signature mismatch: " + xa_air_v_callee_name(xa_air_term_args(term))))
+        else:
+            return xa_acr_a64_check_asm_blocks(bs, al_wrap((i + 1)), n, table, rets, roots)
+
+# Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+# local
+def xa_acr_a64_check_asm_calls(fs, roots):
+    if (fs is None):
+        return True
+    else:
+        f = head(fs)
+        bs = xa_air_fn_blocks(f)
+        xa_acr_a64_check_asm_blocks(bs, 0, xa_air_v_nblks(bs), xa_air_fn_valtbl(f), xa_air_fn_rets(f), roots)
+        return xa_acr_a64_check_asm_calls(tail(fs), roots)
+
+# Scan an AArch64 IR instruction list for all (lbl name) definitions, failing closed on duplicates
+# and returning normalized label-only placeholders ((label name) ...) for xa-acr-validate-manifest.
+# local
+def xa_acr_a64_scan_asm_lbls(insts, seen, acc):
+    if (insts is None):
+        return xa_acr_ok(reverse(acc))
+    else:
+        ins = head(insts)
+        op = (head(ins) if pairp(ins) else None)
+        if al_eq(op, sym("lbl")):
+            nm = nth(1, ins)
+            if (not stringp(nm)):
+                return xa_acr_err("acr-compile-a64: non-string label in AArch64 ASM IR")
+            elif (not (xa_sb_get(nm, seen) is None)):
+                return xa_acr_err(("acr-compile-a64: duplicate AArch64 ASM label: " + nm))
+            else:
+                return xa_acr_a64_scan_asm_lbls(tail(insts), xa_sb_put(nm, True, seen), cons([0, nm], acc))
+        else:
+            return xa_acr_a64_scan_asm_lbls(tail(insts), seen, acc)
+
+# Build the combined AArch64 ACR runtime + dirty-I/O + epoll reactor handwritten ASM IR.
+# local
+def xa_acr_a64_full_asm_ir():
+    return xa_append_fast(xa_acr_a64_switch_runtime_ir(), xa_acr_reactor_a64_asm_ir())
+
+# Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record using label
+# placeholders derived directly from the real AArch64 handwritten ASM IR.
+def xa_acr_a64_manifest(a64_asm_ir):
+    chk = xa_be_a64_check_ir_opts(a64_asm_ir, None, 0, True)
+    if (head(chk) is None):
+        raise RuntimeError(("acr-compile-a64: AArch64 ASM IR check failed: " + xa_be_a64_join_errs(tail(chk))))
+    else:
+        lsr = xa_acr_a64_scan_asm_lbls(a64_asm_ir, {}, None)
+        if (not al_truthy(xa_acr_ok_p(lsr))):
+            raise RuntimeError(tail(lsr))
+        else:
+            dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None)
+            dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None)
+            return xa_acr_mk_manifest(
+                "xa_acr_runtime_dio_reactor_a64",
+                xa_append_fast(xa_acr_rt_forms(), xa_append_fast(dio_forms, xa_acr_reactor_forms())),
+                xa_append_fast(xa_acr_rt_expected_sigs(), xa_append_fast(dio_sigs, xa_acr_reactor_expected_sigs())),
+                None,
+                tail(lsr),
+                xa_append_fast(
+                    xa_acr_rt_asm_roots(),
+                    xa_append_fast(
+                        xa_acr_reactor_asm_roots(),
+                        [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
+                    )
+                ),
+                xa_append_fast(xa_acr_rt_data_ir(), xa_append_fast(xa_acr_dio_data_ir(), xa_acr_reactor_data_ir())),
+                xa_append_fast(
+                    xa_acr_rt_data_labels(),
+                    xa_append_fast(xa_acr_dio_data_labels(), xa_acr_reactor_data_labels())
+                ),
+                xa_append_fast(
+                    xa_acr_rt_reloc_targets(),
+                    xa_append_fast(xa_acr_dio_reloc_targets(), xa_acr_reactor_reloc_targets())
+                )
+            )
+
+# Return t iff external target label lbl is a known noreturn error trap or unwind/guard exit.
+# local
+def xa_acr_a64_known_trap_p(lbl):
+    return (
+        al_or(
+            xa_acr_a64_starts_with_p(lbl, "rt_err_"),
+            lambda: al_or(
+                xa_acr_a64_starts_with_p(lbl, "rt_prim_oob"),
+                lambda: al_or(
+                    xa_acr_a64_starts_with_p(lbl, "rt_tail_guard"),
+                    lambda: (
+                        al_equal(lbl, "rt_div_zero") or
+                        (
+                            al_equal(lbl, "rt_fatal_str") or
+                            (
+                                al_equal(lbl, "rt_gc_oom") or
+                                (
+                                    al_equal(lbl, "rt_sb_stack_err") or
+                                    (
+                                        al_equal(lbl, "rt_sb_cap_err") or
+                                        (
+                                            al_equal(lbl, "rt_sandbox_fuel_err") or
+                                            (al_equal(lbl, "rt_b_error") or al_equal(lbl, "rt_unwind_return"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(lbl)
+        else None
+    )
+
+# Update jump-table register tracking state across one non-terminating AArch64 instruction,
+# matching xa-be-a64-emit-switch-jtbl (`adr-lbl r xjtbl_*` -> `ldr-rx r r idx 1` -> `br r`).
+# local
+def xa_acr_a64_step_jtbl(op, ins, jst):
+    if al_eq(op, sym("adr-lbl")):
+        rd = nth(1, ins)
+        lbl = nth(2, ins)
+        if (stringp(lbl) and al_truthy(xa_acr_a64_starts_with_p(lbl, "xjtbl_"))):
+            return [sym("base"), rd, lbl]
+        else:
+            return None
+    elif al_eq(op, sym("ldr-rx")):
+        rd = nth(1, ins)
+        rn = nth(2, ins)
+        if (pairp(jst) and al_eq(nth(0, jst), sym("base")) and al_num_eq(rn, nth(1, jst))):
+            return [sym("loaded"), rd, nth(2, jst)]
+        else:
+            return None
+    else:
+        return None
+
+# Construct a raw AArch64 machine basic block record:
+# (list bid icnt poll-p tkind targ fall-p lbls-rev).
+# local
+def xa_acr_a64_mk_raw(bid, icnt, poll_p, tkind, targ, fall_p, lbls_rev):
+    return [bid, icnt, poll_p, tkind, targ, fall_p, lbls_rev]
+
+# Partition compiled AArch64 IR into machine basic blocks, splitting immediately after every
+# `(bl "rt_acr_poll")` so every intra-procedural poll-free path is exact.
+# local
+def xa_acr_a64_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc):
+    if (xs is None):
+        if ((icnt > 0) or (not (lbls_rev is None))):
+            return cons(
+                reverse(cons(xa_acr_a64_mk_raw(bid, icnt, None, sym("none"), None, None, lbls_rev), raw_acc)),
+                lbl_map
+            )
+        else:
+            return cons(reverse(raw_acc), lbl_map)
+    else:
+        ins = head(xs)
+        rest = tail(xs)
+        op = (head(ins) if pairp(ins) else None)
+        if al_eq(op, sym("lbl")):
+            lbl = nth(1, ins)
+            if (icnt > 0):
+                blk = xa_acr_a64_mk_raw(bid, icnt, None, sym("fall"), None, True, lbls_rev)
+                nbid = al_wrap((bid + 1))
+                return xa_acr_a64_cfg_split(rest, nbid, 0, None, [lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc))
+            else:
+                return xa_acr_a64_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc)
+        elif al_eq(op, sym("bl")):
+            tgt = nth(1, ins)
+            nic = al_wrap((icnt + 1))
+            if al_equal(tgt, "rt_acr_poll"):
+                blk = xa_acr_a64_mk_raw(bid, nic, True, sym("poll"), None, None, lbls_rev)
+                return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            elif al_truthy(xa_acr_a64_known_trap_p(tgt)):
+                has_brk = (pairp(rest) and (pairp(head(rest)) and al_eq(head(head(rest)), sym("brk"))))
+                rest1 = (tail(rest) if al_truthy(has_brk) else rest)
+                nic1 = (al_wrap((nic + 1)) if al_truthy(has_brk) else nic)
+                blk = xa_acr_a64_mk_raw(bid, nic1, None, sym("trap"), tgt, None, lbls_rev)
+                return xa_acr_a64_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            else:
+                return xa_acr_a64_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc)
+        elif (al_eq(op, sym("bcond")) or
+            al_eq(op, sym("bcond-far")) or
+            al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz-far"))):
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(2, ins), True, lbls_rev)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif (al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz-far"))):
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(3, ins), True, lbls_rev)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif al_eq(op, sym("b")):
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif al_eq(op, sym("ret")):
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("ret"), None, None, lbls_rev)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif al_eq(op, sym("brk")):
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, sym("trap"), "brk", None, lbls_rev)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif al_eq(op, sym("br")):
+            r = nth(1, ins)
+            is_jtbl = (pairp(jst) and (al_eq(nth(0, jst), sym("loaded")) and al_bool(al_num_eq(nth(1, jst), r))))
+            blk = xa_acr_a64_mk_raw(bid, al_wrap((icnt + 1)), None, (sym("jtbl") if al_truthy(is_jtbl) else sym("br-ind")), (nth(2, jst) if al_truthy(is_jtbl) else r), None, lbls_rev)
+            return xa_acr_a64_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        else:
+            return xa_acr_a64_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_a64_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
+
+# True iff any label in lbls starts with prefix pfx.
+# local
+def xa_acr_a64_lbls_has_pfx_p(lbls, pfx):
+    if (lbls is None):
+        return None
+    elif al_truthy(xa_acr_a64_starts_with_p(head(lbls), pfx)):
+        return True
+    else:
+        return xa_acr_a64_lbls_has_pfx_p(tail(lbls), pfx)
+
+# Fallback scanner for jump-table trampoline blocks (xjta_* .. xjtd_*) immediately after a br block.
+# local
+def xa_acr_a64_scan_local_jtbl(raw_vec, i, nb, acc):
+    if (i >= nb):
+        return reverse(acc)
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjta_")):
+            return xa_acr_a64_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
+        elif al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjtd_")):
+            return reverse(cons(i, acc))
+        else:
+            return reverse(acc)
+
+# Fallback scanner collecting all block IDs carrying any xjta_* or xjtd_* label in the function.
+# local
+def xa_acr_a64_all_jtbl_targets(raw_vec, i, nb, acc):
+    if (i >= nb):
+        return reverse(acc)
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if (al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjta_")) or
+            al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjtd_"))):
+            return xa_acr_a64_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
+        else:
+            return xa_acr_a64_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, acc)
+
+# Append block ID dst to succs if not already present.
+# local
+def xa_acr_a64_add_succ(dst, succs):
+    if al_truthy(xa_air_v_in_list_p(dst, succs)):
+        return succs
+    else:
+        return cons(dst, succs)
+
+# Resolve a list of jump-table label names to local block IDs via lbl-map, failing closed if unknown.
+# local
+def xa_acr_a64_resolve_jtbl_lbls(lbls, lbl_map, fn_name, acc):
+    if (lbls is None):
+        return acc
+    else:
+        l = head(lbls)
+        hit = xa_sb_get(l, lbl_map)
+        if (hit is None):
+            raise RuntimeError(xa_cat4("acr-cfg-a64: jump table target not local in ", fn_name, ": ", str(l)))
+        else:
+            return xa_acr_a64_resolve_jtbl_lbls(tail(lbls), lbl_map, fn_name, xa_acr_a64_add_succ(tail(hit), acc))
+
+# Resolve raw AArch64 machine blocks into (list icnt-vec succs-vec ext-vec) for the poll-free CFG.
+# local
+def xa_acr_a64_cfg_resolve(raw_vec, i, nb, lbl_map, jtbl_map, fn_name, ic_acc, sc_acc, ex_acc):
+    if (i >= nb):
+        return [
+            xa_air_list_to_vec(reverse(ic_acc)),
+            xa_air_list_to_vec(reverse(sc_acc)),
+            xa_air_list_to_vec(reverse(ex_acc))
+        ]
+    else:
+        rb = al_at(raw_vec, i)
+        icnt = nth(1, rb)
+        poll_p = nth(2, rb)
+        tkind = nth(3, rb)
+        targ = nth(4, rb)
+        fall_p = nth(5, rb)
+        succs0 = ([al_wrap((i + 1))] if (al_truthy(fall_p) and (al_wrap((i + 1)) < nb)) else None)
+        res = (cons(None, None) if al_truthy(poll_p) else (cons(None, None) if (al_eq(tkind, sym("ret")) or al_eq(tkind, sym("trap")) or al_eq(tkind, sym("none"))) else (cons(succs0, None) if al_eq(tkind, sym("fall")) else ((
+            lambda hit:
+                (cons(xa_acr_a64_add_succ(tail(hit), succs0), None) if (not (hit is None)) else (cons(succs0, None) if al_truthy(xa_acr_a64_known_trap_p(targ)) else raise_err(xa_cat4("acr-cfg-a64: unresolved cond branch in ", fn_name, " -> ", str(targ)))))
+        )(xa_sb_get(targ, lbl_map)) if al_eq(tkind, sym("jcc")) else ((
+            lambda hit:
+                (cons([tail(hit)], None) if (not (hit is None)) else (cons(None, None) if al_truthy(xa_acr_a64_known_trap_p(targ)) else cons(None, targ)))
+        )(xa_sb_get(targ, lbl_map)) if al_eq(tkind, sym("jmp")) else ((
+            lambda jhit:
+                (
+                    (
+                        lambda ts:
+                            (raise_err(("acr-cfg-a64: empty jump table in " + fn_name)) if (ts is None) else cons(ts, None))
+                    )(xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None))
+                    if (not (jhit is None))
+                    else (
+                        lambda t1:
+                            (
+                                lambda ts:
+                                    (
+                                        raise_err(("acr-cfg-a64: unresolved jump table in " + fn_name))
+                                        if (ts is None)
+                                        else cons(ts, None)
+                                    )
+                            )((xa_acr_a64_all_jtbl_targets(raw_vec, 0, nb, None) if (t1 is None) else t1))
+                    )(xa_acr_a64_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, None))
+                )
+        )((None if (jtbl_map is None) else xa_sb_get(targ, jtbl_map))) if al_eq(tkind, sym("jtbl")) else (cons(None, "indirect:br") if al_eq(tkind, sym("br-ind")) else raise_err(("acr-cfg-a64: unexpected terminator in " + fn_name)))))))))
+        return xa_acr_a64_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, jtbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
+
+# Mark all successor block IDs in has-in as having an incoming edge in the poll-free CFG.
+# local
+def xa_acr_a64_mark_succs(succs, has_in):
+    if (succs is None):
+        return has_in
+    else:
+        return xa_acr_a64_mark_succs(tail(succs), xa_sb_put(head(succs), True, has_in))
+
+# Collect in-degree presence map across all blocks in the poll-free CFG.
+# local
+def xa_acr_a64_collect_indeg(raw_vec, succs_v, i, nb, has_in):
+    if (i >= nb):
+        return has_in
+    else:
+        rb = al_at(raw_vec, i)
+        has1 = (
+            xa_sb_put(al_wrap((i + 1)), True, has_in)
+            if (al_truthy(nth(2, rb)) and (al_wrap((i + 1)) < nb))
+            else has_in
+        )
+        return xa_acr_a64_collect_indeg(raw_vec, succs_v, al_wrap((i + 1)), nb, xa_acr_a64_mark_succs(al_at(succs_v, i), has1))
+
+# Collect entry roots (block 0 plus any other non-jtbl block with in-degree 0).
+# local
+def xa_acr_a64_collect_roots(raw_vec, i, nb, has_in, acc):
+    if (i >= nb):
+        return reverse(acc)
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if (al_num_eq(i, 0) or
+            ((not al_truthy(xa_sb_has_p(i, has_in))) and
+                (not (lbls is None)) and
+                (not al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjta_"))) and
+                (not al_truthy(xa_acr_a64_lbls_has_pfx_p(lbls, "xjtd_"))))):
+            return xa_acr_a64_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, cons(i, acc))
+        else:
+            return xa_acr_a64_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, acc)
+
+# Reject any path from an entry root to an external tail-jump without an intervening rt_acr_poll.
+# local
+def xa_acr_a64_check_entry_tail(stk, seen, succs_v, ext_v, fn_name):
+    if (stk is None):
+        return True
+    else:
+        u = head(stk)
+        rest = tail(stk)
+        if al_truthy(xa_sb_has_p(u, seen)):
+            return xa_acr_a64_check_entry_tail(rest, seen, succs_v, ext_v, fn_name)
+        else:
+            ext = al_at(ext_v, u)
+            if (not (ext is None)):
+                raise RuntimeError(xa_cat4("acr-cfg-a64: unpolled external tail-jump in ", fn_name, " -> ", str(ext)))
+            else:
+                return xa_acr_a64_check_entry_tail(xa_append_fast(al_at(succs_v, u), rest), xa_sb_put(u, True, seen), succs_v, ext_v, fn_name)
+
+# Explicit-stack 3-color DFS over the poll-free AArch64 CFG: reject any cycle and record postorder.
+# local
+def xa_acr_a64_dfs_cycles(stk, state, post, succs_v, fn_name):
+    if (stk is None):
+        return cons(state, post)
+    else:
+        top = head(stk)
+        u = head(top)
+        rem = tail(top)
+        if (rem is None):
+            return xa_acr_a64_dfs_cycles(tail(stk), xa_sb_put(u, 2, state), cons(u, post), succs_v, fn_name)
+        else:
+            v = head(rem)
+            stk1 = cons(cons(u, tail(rem)), tail(stk))
+            vhit = xa_sb_get(v, state)
+            if (vhit is None):
+                return xa_acr_a64_dfs_cycles(cons(cons(v, al_at(succs_v, v)), stk1), xa_sb_put(v, 1, state), post, succs_v, fn_name)
+            elif al_num_eq(tail(vhit), 1):
+                raise RuntimeError(xa_cat4("acr-cfg-a64: poll-free cycle detected in ", fn_name, " at block ", str(v)))
+            else:
+                return xa_acr_a64_dfs_cycles(stk1, state, post, succs_v, fn_name)
+
+# Run cycle detection across all machine blocks 0..nb-1, returning reverse-postorder list.
+# local
+def xa_acr_a64_all_cycles(b, nb, state, post, succs_v, fn_name):
+    if (b >= nb):
+        return reverse(post)
+    elif al_truthy(xa_sb_has_p(b, state)):
+        return xa_acr_a64_all_cycles(al_wrap((b + 1)), nb, state, post, succs_v, fn_name)
+    else:
+        r = xa_acr_a64_dfs_cycles([cons(b, al_at(succs_v, b))], xa_sb_put(b, 1, state), post, succs_v, fn_name)
+        return xa_acr_a64_all_cycles(al_wrap((b + 1)), nb, head(r), tail(r), succs_v, fn_name)
+
+# Compute max dp[v] across successor block IDs succs (0 when succs is empty).
+# local
+def xa_acr_a64_max_succ_dp(succs, dp, best):
+    if (succs is None):
+        return best
+    else:
+        v = head(succs)
+        dv = xa_sb_get_val(v, dp)
+        d = (0 if (dv is None) else dv)
+        return xa_acr_a64_max_succ_dp(tail(succs), dp, (d if (d > best) else best))
+
+# Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
+# local
+def xa_acr_a64_longest_path(rtopo, icnt_v, succs_v, dp, best):
+    if (rtopo is None):
+        return best
+    else:
+        u = head(rtopo)
+        du = al_wrap((al_at(icnt_v, u) + xa_acr_a64_max_succ_dp(al_at(succs_v, u), dp, 0)))
+        nbest = (du if (du > best) else best)
+        return xa_acr_a64_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
+
+# Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
+# reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
+def xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, jtbl_map):
+    if (ir_list is None):
+        raise RuntimeError(("acr-cfg-a64: empty IR for " + fn_name))
+    else:
+        sr = xa_acr_a64_cfg_split(ir_list, 0, 0, None, None, {}, None)
+        raw_blks = head(sr)
+        lbl_map = tail(sr)
+        raw_vec = xa_air_list_to_vec(raw_blks)
+        nb = al_len(raw_vec)
+        if (nb <= 0):
+            raise RuntimeError(("acr-cfg-a64: no machine blocks for " + fn_name))
+        else:
+            rr = xa_acr_a64_cfg_resolve(raw_vec, 0, nb, lbl_map, jtbl_map, fn_name, None, None, None)
+            icnt_v = nth(0, rr)
+            succs_v = nth(1, rr)
+            ext_v = nth(2, rr)
+            has_in = xa_acr_a64_collect_indeg(raw_vec, succs_v, 0, nb, {})
+            roots = xa_acr_a64_collect_roots(raw_vec, 0, nb, has_in, None)
+            _e = xa_acr_a64_check_entry_tail(roots, {}, succs_v, ext_v, fn_name)
+            rtopo = xa_acr_a64_all_cycles(0, nb, {}, None, succs_v, fn_name)
+            mx = xa_acr_a64_longest_path(rtopo, icnt_v, succs_v, {}, 0)
+            if (mx > 100000):
+                raise RuntimeError(xa_cat4("acr-cfg-a64: straight-line non-poll bound exceeded in ", fn_name, " max=", str(mx)))
+            else:
+                return cons(True, mx)
+
+# Verify post-RA AArch64 machine CFG of one user function without an external jump-table map.
+def xa_acr_verify_post_ra_cfg_a64(fn_name, ir_list):
+    return xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, None)
+
+# Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
+# to its list of target label strings for exact post-RA AArch64 jump-table CFG verification.
+# local
+def xa_acr_a64_extract_jtbls(cur, stop_tail, tgts, acc):
+    if ((cur is None) or al_eq(cur, stop_tail)):
+        return acc
+    else:
+        it = head(cur)
+        op = (head(it) if pairp(it) else -1)
+        if al_num_eq(op, 47):
+            return xa_acr_a64_extract_jtbls(tail(cur), stop_tail, cons(nth(1, it), tgts), acc)
+        elif (al_num_eq(op, 0) and
+            stringp(nth(1, it)) and
+            al_truthy(xa_acr_a64_starts_with_p(nth(1, it), "xjtbl_"))):
+            return xa_acr_a64_extract_jtbls(tail(cur), stop_tail, None, xa_sb_put(nth(1, it), tgts, acc))
+        else:
+            return xa_acr_a64_extract_jtbls(tail(cur), stop_tail, None, acc)
+
+# Run post-RA AArch64 preemption CFG verification on one compiled user function when preempt-p is truthy.
+# local
+def xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p):
+    if (preempt_p is None):
+        return True
+    else:
+        vr = xa_acr_verify_post_ra_cfg_a64_opts(fname, ir_list, jtbl_map)
+        if (pairp(vr) and al_truthy(head(vr))):
+            return True
+        else:
+            raise RuntimeError(("acr-compile-a64: post-RA AArch64 CFG verification failed in " + fname))
+
+# Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
+# verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
+# local
+def xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, sst):
+    if (funcs is None):
+        return cons(xa_be_a64_stream_finish_chunk(sst), cmod)
+    else:
+        afn = head(funcs)
+        fname = xa_air_fn_name(afn)
+        old_data = xa_cmod_xcmdata(cmod)
+        res = xa_be_a64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, cmod, None, None, target)
+        if al_truthy(xa_air_err_p(res)):
+            raise RuntimeError(tail(res))
+        else:
+            payload = tail(res)
+            ir_list = nth(0, payload)
+            new_cmod = nth(1, payload)
+            jtbl_map = (
+                xa_acr_a64_extract_jtbls(xa_cmod_xcmdata(new_cmod), old_data, None, {})
+                if al_truthy(preempt_p)
+                else None
+            )
+            xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p)
+            return xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst))
+
+# Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks.
+# local
+def xa_acr_a64_compile_user_chunks(funcs, fn_lbl_map, data_map, cmod, preempt_p, target):
+    if (funcs is None):
+        return cons(None, cmod)
+    else:
+        r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None))
+        return cons([head(r)], tail(r))
+
+# Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
+# static ELF64 binary. Runs Stage 1 + ACR audit/rewrite/preempt pass, validates the AArch64 ACR
+# manifest + ASM IR, live-lowers optional Alien-S v2 routines for "aarch64", verifies AIR + ASM
+# call signatures + post-RA AArch64 CFG, tree-shakes stock AArch64 RT, and links packed ELF64.
+# !caps: (!jit !io !try)
+def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
+    s1 = xa_air_m4b_stage1_user(forms, "all", True, True, o2_p)
+    top_fn = nth(0, s1)
+    fn_lbl_map0 = nth(1, s1)
+    cmod0b = nth(2, s1)
+    data_map = nth(3, s1)
+    lmod0 = nth(4, s1)
+    uses_jit_p = nth(5, s1)
+    bclo_refs0 = nth(6, s1)
+    if al_truthy(uses_jit_p):
+        raise RuntimeError("acr-compile-a64: JIT-host compilation is not supported by the ACR runtime")
+    else:
+        pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p)
+        lmod1 = nth(0, pass_res)
+        bclo_refs1 = nth(1, pass_res)
+        fn_lbl_map = xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0)))
+        a64_asm_ir = xa_acr_a64_full_asm_ir()
+        man = xa_acr_a64_manifest(a64_asm_ir)
+        vr = xa_acr_validate_manifest(man)
+        if (not al_truthy(xa_acr_ok_p(vr))):
+            raise RuntimeError(tail(vr))
+        elif (not (xa_acr_man_bridge_map(man) is None)):
+            raise RuntimeError("acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest")
+        else:
+            vv = tail(vr)
+            opt_data = nth(0, vv)
+            opt_rforms = nth(1, vv)
+            opt_sigs = nth(2, vv)
+            opt_lbls = nth(3, vv)
+            data_norm = nth(5, vv)
+            stock_raw = xa_air_rt_full_raw_and_lbl_map()
+            merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw))
+            merged_lbls = xa_acr_merge_map(opt_lbls, nth(3, stock_raw))
+            opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs)
+            opt_fns = xa_air_l_fix_effects_opts(opt_fns0, True)
+            _asm_ok = xa_acr_a64_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man))
+            opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, ["privileged"])
+            ver = xa_air_verify_mod_opts(opt_lmod, True)
+            if (nth(0, ver) is None):
+                raise RuntimeError(("acr-compile-a64: optional AIR verification failed: " + xa_be_a64_join_errs(nth(1, ver))))
+            else:
+                user_lfuncs = xa_air_mod_funcs(lmod1)
+                cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b)
+                f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
+                ra_tgt = xa_air_ra_target_a64()
+                u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt)
+                u_chunks = head(u_pr)
+                cmod0c1 = tail(u_pr)
+                t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt)
+                top_chunks = head(t_pr)
+                cmod0c = tail(t_pr)
+                bclo_tbl = xa_air_rt_bclo_table()
+                bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c))
+                bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None)
+                u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None)
+                u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0)
+                asm_refs = xa_acr_rt_stock_asm_refs()
+                u_refs = (u_refs1 if (asm_refs is None) else xa_append_fast(asm_refs, u_refs1))
+                extra_roots = xa_append_fast(u_refs, xa_be_a64_extra_roots(cmod0c, bclo_flbls, None))
+                rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts("aarch64", None, extra_roots, None)
+                rt_mod = head(rt_pr)
+                rt_fn_lbl_map = tail(rt_pr)
+                bclo_refs3 = xa_be_a64_merge_bclos(bclo_refs2, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c))
+                rt_mod_data = xa_air_mod_data(rt_mod)
+                rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
+                cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c)
+                rt_res = xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(rt_mod), rt_fn_lbl_map, rt_dm, cmod0r, None, None)
+                rt_pl = (raise_err(tail(rt_res)) if al_truthy(xa_air_err_p(rt_res)) else tail(rt_res))
+                rt_chunks = nth(0, rt_pl)
+                cmod1 = xa_be_a64_cmod_reset_code(nth(1, rt_pl))
+                opt_dm = xa_be_a64_build_data_map_loop(opt_data, {})
+                cmod1p = xa_air_preintern_data_loop(opt_data, cmod1)
+                opt_res = xa_be_a64_compile_mod_packed_par(opt_fns, merged_lbls, opt_dm, cmod1p, None, None)
+                opt_pl = (raise_err(tail(opt_res)) if al_truthy(xa_air_err_p(opt_res)) else tail(opt_res))
+                opt_chunks = nth(0, opt_pl)
+                cmod2 = xa_be_a64_cmod_reset_code(nth(1, opt_pl))
+                asm_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(a64_asm_ir, 0, xa_be_a64_stream_new(0, None)))
+                ipr = xa_be_a64_init_program_ir(cmod2, top_fn, fn_lbl_map)
+                modf = head(ipr)
+                init_ir = tail(ipr)
+                bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf))
+                jit_stubs = xa_be_a64_unused_jit_cli_stubs(rt_mod)
+                pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir(), jit_stubs)
+                pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)))
+                init_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(init_ir, 0, xa_be_a64_stream_new(0, None)))
+                code_chunks = cons(
+                    pfx_chunk,
+                    xa_append_fast(
+                        rt_chunks,
+                        xa_append_fast(opt_chunks, cons(asm_chunk, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))))
+                    )
+                )
+                rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, None)
+                acr_data = (
+                    None
+                    if (data_norm is None)
+                    else cons([sym("align8")], xa_be_a64_x86data_to_a64_loop(data_norm, None))
+                )
+                udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
+                data_forms = xa_append_fast(rt_data, xa_append_fast(acr_data, udata))
+                return xa_be_a64_par_merge_packed_opts(code_chunks, data_forms, 0, None)
+
+# Compile user Alien forms with the preemptive AArch64 ACR runtime at -O1 into a packed ELF64.
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_elf_packed(forms):
+    return xa_acr_compile_user_forms_a64(forms, None, True)
+
+# Compile user Alien forms with the preemptive AArch64 ACR runtime at -O2 into a packed ELF64.
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_elf_o2_packed(forms):
+    return xa_acr_compile_user_forms_a64(forms, True, True)
+
+# Compile user Alien forms with the cooperative (no-preempt ablation) AArch64 ACR runtime at -O1.
+# !caps: (!jit !io !try)
+def xa_acr_compile_a64_elf_coop_packed(forms):
+    return xa_acr_compile_user_forms_a64(forms, None, None)
+
+# Assert that xa-acr-verify-post-ra-cfg-a64 rejects a mutant AArch64 IR list fail-closed.
+# local
+# !caps: !try
+def xa_acr_a64_st_expect_cfg_err(label, fn_name, ir):
+    r = xa_try((lambda : xa_acr_verify_post_ra_cfg_a64(fn_name, ir)))
+    if al_eq(al_at(r, 0), sym("ok")):
+        raise RuntimeError(("acr-a64-selftest: expected CFG reject for " + label + ", but passed"))
+    else:
+        return True
+
+# Verify AArch64 ACR manifest, ASM IR legality, "aarch64" Alien-S live-lowering + AIR verification,
+# and positive/negative post-RA AArch64 preemption CFG checks.
+# !caps: (!jit !io !try)
+def xa_acr_selftest_a64():
+    a64_asm_ir = xa_acr_a64_full_asm_ir()
+    man = xa_acr_a64_manifest(a64_asm_ir)
+    vr = xa_acr_validate_manifest(man)
+    if (not al_truthy(xa_acr_ok_p(vr))):
+        raise RuntimeError(("acr-a64-selftest: manifest validation failed: " + tail(vr)))
+    else:
+        vv = tail(vr)
+        opt_data = nth(0, vv)
+        opt_rforms = nth(1, vv)
+        opt_sigs = nth(2, vv)
+        stock_raw = xa_air_rt_full_raw_and_lbl_map()
+        merged_sigs = xa_acr_merge_map(opt_sigs, nth(2, stock_raw))
+        opt_fns0 = xa_air_rt_lower_routines(opt_rforms, "aarch64", merged_sigs)
+        opt_fns = xa_air_l_fix_effects_opts(opt_fns0, True)
+        _asm_ok = xa_acr_a64_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man))
+        opt_lmod = xa_air_mk_mod(xa_acr_man_name(man), opt_data, opt_fns, ["privileged"])
+        ver = xa_air_verify_mod_opts(opt_lmod, True)
+        if (nth(0, ver) is None):
+            raise RuntimeError(("acr-a64-selftest: AIR verify failed: " + xa_be_a64_join_errs(nth(1, ver))))
+        else:
+            pos_ir = [
+                [sym("lbl"), "f_pos"],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("lbl"), ".Lloop"],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("subs-i"), 0, 0, 1],
+                [sym("bcond"), "gt", ".Lloop"],
+                [sym("ret")]
+            ]
+            p_ok = xa_acr_verify_post_ra_cfg_a64("f_pos", pos_ir)
+            _m1 = xa_acr_a64_st_expect_cfg_err("poll-free-loop", "f_bad_loop", [
+                [sym("lbl"), "f_bad_loop"],
+                [sym("bl"), "rt_acr_poll"],
+                [sym("lbl"), ".Lloop"],
+                [sym("subs-i"), 0, 0, 1],
+                [sym("bcond"), "gt", ".Lloop"],
+                [sym("ret")]
+            ])
+            _m2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", [[sym("lbl"), "f_bad_tail"], [sym("b"), "other_fn"]])
+            if (not (pairp(p_ok) and al_truthy(head(p_ok)))):
+                raise RuntimeError("acr-a64-selftest: positive CFG check failed")
+            else:
+                return ("acr-a64-selftest ok (" + str(xa_list_len(opt_fns)) + " aarch64 routines, " + str(xa_list_len(xa_acr_man_asm_roots(man))) + " asm roots, CFG verified)")
+

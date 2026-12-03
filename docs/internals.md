@@ -2,7 +2,7 @@
 
 This document is the engineering reference for Alien's self-hosted compiler, optimization tiers, memory and concurrency runtimes, extended performance measurements, the **Alien-S** unsafe systems dialect, the portable **AIR** backend, and current known issues / open work.
 
-For user-facing documentation, see the [Docs Index](README.md), [Language Guide](language-guide.md), [API & Builtins Reference](api-reference.md), [CLI & Tooling](cli-and-tooling.md), [Verification & Security](verification-and-security.md), and [Benchmarks & Charts](benchmarks.md).
+For user-facing documentation, see the [Docs Index](README.md), [Language Guide](language-guide.md), [Concurrency Guide](concurrency-guide.md), [ACR Reference](ACR.md), [API & Builtins Reference](api-reference.md), [CLI & Tooling](cli-and-tooling.md), [Verification & Security](verification-and-security.md), and [Benchmarks & Charts](benchmarks.md).
 
 ## Table of Contents
 
@@ -22,10 +22,10 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
    - [Scoped `(with-arena ...)`, Shared Binaries & Persistent Collections](#scoped-with-arena--shared-binaries--persistent-collections)
    - [16K Lock-Free SWAR Symbol Table](#16k-lock-free-swar-symbol-table)
    - [Nestable `xa-try` Runtime Internals](#nestable-xa-try-runtime-internals)
-4. [Concurrency Architecture & Future Green-Actor Runtime](#concurrency-architecture--future-green-actor-runtime)
+4. [Concurrency Architecture & Opt-In Green-Actor Runtime (ACR)](#concurrency-architecture--opt-in-green-actor-runtime-acr)
    - [Zero-Copy Borrowed Fork-Join Parallelism](#zero-copy-borrowed-fork-join-parallelism)
    - [Native Linux `clone` Actors & Remote TCP Transport](#native-linux-clone-actors--remote-tcp-transport)
-   - [Future Massive-Concurrency Server Runtime](#future-massive-concurrency-server-runtime)
+   - [Opt-In M:N Green-Actor Runtime (ACR: `--acr`)](#opt-in-mn-green-actor-runtime-acr---acr)
 5. [Additional Measured Performance](#additional-measured-performance)
 6. [Alien-S: Unsafe Systems Dialect (Milestone 1)](#alien-s-unsafe-systems-dialect-milestone-1)
    - [Purpose & Usage](#purpose--usage)
@@ -213,7 +213,7 @@ Outside sandboxes, [`xa-try`](api-reference.md#higher-order-call-parsing-formatt
 
 ---
 
-## Concurrency Architecture & Future Green-Actor Runtime
+## Concurrency Architecture & Opt-In Green-Actor Runtime (ACR)
 
 ### Zero-Copy Borrowed Fork-Join Parallelism
 
@@ -237,11 +237,14 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
 - **Deadlock-free subprocesses**: `pipe2(O_CLOEXEC)` concurrent [`sys-exec`](api-reference.md#os-filesystem--process-syscalls).
 - **Authenticated loopback TCP**: [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) binds `127.0.0.1` by default with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 challenge-response (including packed `f32`/`i32`/`u8-vec` wire tags `16..18`), bounded/recoverable remote decoding (`SO_RCVTIMEO` + depth/cursor/symbol quotas), and sandboxed remote code shipping ([`xa-jit-sandbox`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), caps `none`). See [Verification & Security](verification-and-security.md) for the full transport threat model.
 
-### Future Massive-Concurrency Server Runtime
+<a id="future-massive-concurrency-server-runtime"></a>
+### Opt-In M:N Green-Actor Runtime (ACR: `--acr`)
 
-Alien intentionally ships with lean native OS-thread (`clone`) actors first because massive green-thread concurrency (hundreds of thousands of lightweight processes) is primarily a server-application need rather than a universal requirement for CLI tools, client apps, and scripts. Keeping native execution as the default avoids scheduler, preemption-check, and runtime-footprint overhead where it is not needed.
+Alien keeps lean native OS-thread (`clone`) actors as the default so CLI tools, scripts, and pure fork-join workloads pay zero scheduler or preemption overhead. For massively concurrent server workloads, **ACR (Alien Concurrent Runtime)** has graduated into a **first-party opt-in runtime** invoked via `build/alien --acr` (or `--runtime=acr`, supporting both `--target x86-64-linux` and `--target aarch64-linux`):
 
-An opt-in BEAM-style preemptive green-actor runtime prototype already exists in [`ACR.md`](ACR.md) ([`experiments/acr/`](../experiments/acr/)) with zero stock cost. Because Alien already exposes Erlang-style message-passing concurrency primitives (`spawn`, `send`, `recv`, `recv-timeout`, [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes), `monitor`, `self`) over strictly immutable values, existing actor programs run on it with little or no code rewrite.
+- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime lowering (`src/xa_acr_{driver,x64_switch,a64_switch,links,runtime,dirty_io,reactor,pass,compile,compile_a64}.aln`), and single-file actor-free programs automatically delegate to stock `air-m4b` unless `--no-actor-fastpath` is passed.
+- **Core architecture**: M:N preemptive reduction scheduling (`ALIEN_ACR_BUDGET`, default `2000`; post-RA CFG verifier rejects poll-free loops and unpolled tail-jumps fail-closed), isolated per-actor heaps (`64 KB` initial nursery, `256 KB` guarded stack), zero-syscall context switches (runtime-probed x86-64 `wrgsbase` / AArch64 pinned `x28`), non-blocking `cmpxchg` work-stealing with Dekker idle-worker wakeups, per-worker `(stack, TC)` freelist pooling, `ST_WAITING_IO` (state 5), a bounded dirty I/O thread pool for filesystem builtins, and a dedicated single Linux `epoll` + `eventfd2` reactor OS thread powering all 8 `unix-*` builtins and [`lib/acr_net.aln`](../lib/acr_net.aln) IPv4 TCP sockets, alongside Erlang/OTP-style supervision in [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln).
+- **Documentation & gates**: See the **[ACR Runtime Reference](ACR.md)** for per-TC offsets, compiler pass details, and benchmarks (`make test-acr`, `make test-acr-a64`, `make bench-acr`), and the **[Concurrency Guide](concurrency-guide.md)** for usage patterns and guidance on choosing stock vs. ACR.
 
 ---
 

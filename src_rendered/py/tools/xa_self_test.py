@@ -809,7 +809,7 @@ def xat_first_err(errs):
     else:
         return head(errs)
 
-# Return the canonical 23-module concatenation order for assembling `src/xa_compiler_all.aln`.
+# Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`.
 def xat_compiler_modules():
     return [
         "xa_ir_asm",
@@ -834,7 +834,17 @@ def xat_compiler_modules():
         "xa_be_a64",
         "xa_comp_analysis",
         "xa_comp_expr",
-        "xa_comp_mod"
+        "xa_comp_mod",
+        "xa_acr_driver",
+        "xa_acr_x64_switch",
+        "xa_acr_a64_switch",
+        "xa_acr_links",
+        "xa_acr_runtime",
+        "xa_acr_dirty_io",
+        "xa_acr_reactor",
+        "xa_acr_pass",
+        "xa_acr_compile",
+        "xa_acr_compile_a64"
     ]
 
 # Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`.
@@ -2245,7 +2255,7 @@ def xat_phase0_wave12_selfcheck():
     else:
         return None
 
-# Phase 0: verify 23-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+# Phase 0: verify 33-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -2256,7 +2266,7 @@ def xat_run_phase0(cfg):
     assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None)
     existing = (read_file(all_path) if al_truthy(xat_stat_exists(all_path)) else "")
     if ((not al_equal(existing, "")) and (not al_equal(assembled, existing))):
-        return ("Phase 0: 23-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
+        return ("Phase 0: 33-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
     else:
         raw_forms = xa_std_parse_lisp(assembled)
         has_mac = xat_forms_has_defmacro(raw_forms)
@@ -2324,7 +2334,7 @@ def xat_run_phase0(cfg):
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
-                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "23-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
+                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "33-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
                         return None
 
 # Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).

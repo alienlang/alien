@@ -1,0 +1,243 @@
+#!/usr/bin/env alien-run
+;;; tests/acr/run-acr-a64-tests.aln -- End-to-end AArch64 ACR compilation & QEMU verification suite
+;;; Compiles t01..t07, t09..t13 (plus t02 O2 and --coop starvation ablation) to Linux AArch64 ELF64
+;;; binaries using build/alien-compiler and build/alien, and executes every binary under qemu-aarch64.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln [options]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.cli :as cli)
+(import exp.testkit :as tk)
+
+(type StrList (list str))
+(type Tally (vec i64))
+
+;; Return an initial #(pass fail) counter vector.
+(def- mk-tally () -> Tally
+  (vec 0 0))
+
+;; Increment the pass counter in tally and print a [PASS] status line.
+(def- record-pass ((tly Tally) (msg str)) -> Tally !io
+  (print (cat "[PASS] " msg))
+  (vec (fx+ (at tly 0) 1) (at tly 1)))
+
+;; Increment the fail counter in tally and print a [FAIL] diagnostic line.
+(def- record-fail ((tly Tally) (msg str) (detail str)) -> Tally !io
+  (print (cat "[FAIL] " msg))
+  (if (fx> (len detail) 0)
+    (print (cat "       " detail))
+    nil)
+  (vec (at tly 0) (fx+ (at tly 1) 1)))
+
+;; Return the first executable file path from candidates, or nil if none exist.
+(def- find-first-exec ((cands StrList)) !fs-ro
+  (cond
+    ((null cands) nil)
+    ((and (sh/file-p (car cands)) (sh/exec-p (car cands))) (car cands))
+    (t (find-first-exec (cdr cands)))))
+
+;; Probe standard repo-relative locations for a toolchain binary.
+(def- resolve-tool (explicit (name str)) !fs-ro
+  (if (and (stringp explicit) (fx> (len explicit) 0))
+    explicit
+    (find-first-exec (list (sh/path-join "build" name)))))
+
+;; Truncate verbose command output for concise failure diagnostics.
+(def- short-diag ((out str) (err str)) -> str
+  (let ((joined (s/trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err))))
+    (s/trunc joined 280 "...")))
+
+;; Compile one ACR fixture to a static Linux AArch64 ELF64 binary, returning #(rc out err ms).
+(def- compile-a64-fixture ((acr-comp str) (entry str) (src str) (out-elf str)) (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (res (sh/exec-timeout 120 nil
+                (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf) ""))
+         (t1 (sys-time-ns))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (if (fx= (at res 0) 0)
+      (sh/chmod "0755" out-elf)
+      nil)
+    (vec (at res 0) (at res 1) (at res 2) ms)))
+
+;; Execute a compiled AArch64 ELF64 binary under qemu-aarch64 with env-pairs and argv tail.
+(def- run-a64-bin ((qemu str) (bin str) (extra-args StrList) env-pairs (tsecs i64)) (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (res (sh/exec-timeout tsecs env-pairs (cons qemu (cons bin extra-args)) ""))
+         (t1 (sys-time-ns))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (vec (at res 0) (at res 1) (at res 2) ms)))
+
+;; Compile and run one AArch64 ACR fixture under qemu-aarch64, asserting rc=0 and expected PASS substring.
+(def- run-a64-case ((tly Tally) (acr-comp str) (qemu str) (work-dir str)
+                    (name str) (tier str) (entry str) (extra-args StrList)
+                    env-pairs (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
+         (bin (sh/path-join work-dir (cat name "_" tier "_a64")))
+         (label (cat name " [aarch64 " tier "]"))
+         (cr (compile-a64-fixture acr-comp entry src bin)))
+    (if (not (fx= (at cr 0) 0))
+      (record-fail tly (cat "compile " label)
+        (cat "rc=" (str (at cr 0)) " " (short-diag (at cr 1) (at cr 2))))
+      (let* ((rr (run-a64-bin qemu bin extra-args env-pairs tsecs))
+             (rc (at rr 0))
+             (out (at rr 1))
+             (err (at rr 2))
+             (ms (at rr 3)))
+        (if (and (fx= rc 0) (s/contains out (cat "PASS " name)))
+          (progn
+            (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+            (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))))
+          (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err))))))))
+
+;; Run AArch64 fairness ablation proof on t02 comparing preemptive vs --coop under ALIEN_ACR_WORKERS=1.
+(def- run-a64-fairness-ablation ((tly Tally) (acr-comp str) (qemu str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (let* ((src "tests/acr/t02_cpu_hog_fairness.aln")
+         (bin-pre (sh/path-join work-dir "t02_cpu_hog_fairness_O1_a64"))
+         (bin-coop (sh/path-join work-dir "t02_cpu_hog_fairness_coop_a64"))
+         (cc (compile-a64-fixture acr-comp "xa-acr-compile-a64-elf-coop-packed" src bin-coop)))
+    (if (not (fx= (at cc 0) 0))
+      (record-fail tly "aarch64 fairness ablation: compile t02 --coop"
+        (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
+      (let* ((env1 (list (cons "ALIEN_ACR_WORKERS" "1")))
+             (args (list "--" "200000000"))
+             (r-pre (run-a64-bin qemu bin-pre args env1 30))
+             (r-coop (run-a64-bin qemu bin-coop args env1 15))
+             (pre-ok (and (fx= (at r-pre 0) 0)
+                          (s/contains (at r-pre 1) "PASS t02_cpu_hog_fairness")
+                          (s/contains (at r-pre 1) "hog_still_running=true")))
+             (coop-rc (at r-coop 0))
+             (coop-diag (cat (at r-coop 1) "\n" (at r-coop 2)))
+             (coop-starved (and (not (fx= coop-rc 0))
+                                (fx< coop-rc 128)
+                                (or (fx= coop-rc 124)
+                                    (s/contains coop-diag "CPU hog")
+                                    (s/contains coop-diag "no preemption")
+                                    (s/contains coop-diag "starvation")))))
+        (if (and pre-ok coop-starved)
+          (record-pass tly
+            (cat "t02 fairness ablation [aarch64 W=1]: preemptive PASS in " (str (at r-pre 3))
+                 " ms vs --coop starved (rc=" (str coop-rc) " in " (str (at r-coop 3)) " ms)"))
+          (record-fail tly "t02 fairness ablation [aarch64 W=1]"
+            (cat "pre-rc=" (str (at r-pre 0)) " coop-rc=" (str coop-rc)
+                 " pre-out=" (short-diag (at r-pre 1) (at r-pre 2))
+                 " coop-out=" (short-diag (at r-coop 1) (at r-coop 2)))))))))
+
+;; Run the AArch64 compiler selftest (xa-acr-selftest-a64).
+(def- run-a64-selftest ((tly Tally) (acr-comp str)) -> Tally (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (sr (sh/exec-timeout 90 nil (list acr-comp "--call" "xa-acr-selftest-a64") ""))
+         (t1 (sys-time-ns))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (if (fx= (at sr 0) 0)
+      (record-pass tly (cat "xa-acr-selftest-a64 [" (str ms) " ms] -> " (s/rstrip-nl (at sr 1))))
+      (record-fail tly "xa-acr-selftest-a64"
+        (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
+
+;; Compile and run one module-importing AArch64 ACR fixture (t12, t13) via build/alien --acr --target aarch64-linux --lib-dir lib.
+(def- run-a64-lib-case ((tly Tally) (acr-comp str) (alien-cli str) (name str) (workers str) (tsecs i64) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
+         (label (cat name " [aarch64 O1 via alien --acr --lib-dir lib]"))
+         (t0 (sys-time-ns))
+         (rr (sh/exec-timeout tsecs nil
+               (list alien-cli "--acr" "--target" "aarch64-linux" "--compiler" acr-comp
+                     "--lib-dir" "lib" "--acr-workers" workers "--file" src)
+               ""))
+         (t1 (sys-time-ns))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (rc (at rr 0))
+         (out (at rr 1))
+         (err (at rr 2)))
+    (if (and (fx= rc 0) (s/contains out (cat "PASS " name)))
+      (progn
+        (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
+        (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))))
+      (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err))))))
+
+;; Execute all AArch64 ACR QEMU tests inside work-dir and return 0 iff zero failures occurred.
+(def- run-suite ((opts (map str any)) (work-dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((qemu (get opts "qemu"))
+         (acr-comp (resolve-tool (or (get opts "acr-compiler") (get opts "stock-compiler")) "alien-compiler"))
+         (alien-cli (resolve-tool (get opts "cli") "alien"))
+         (verbose (get opts "verbose")))
+    (cond
+      ((not (sh/exec-p qemu))
+       (progn
+         (print-err (cat "ERROR: qemu-aarch64 is missing or not executable: " qemu))
+         1))
+      ((or (null acr-comp) (not (sh/exec-p acr-comp)))
+       (progn
+         (print-err "ERROR: build/alien-compiler not found (pass --stock-compiler or --acr-compiler)")
+         1))
+      (t
+       (let* ((o1 "xa-acr-compile-a64-elf-packed")
+              (o2 "xa-acr-compile-a64-elf-o2-packed")
+              (w1 (list (cons "ALIEN_ACR_WORKERS" "1")))
+              (w2 (list (cons "ALIEN_ACR_WORKERS" "2")))
+              (w4 (list (cons "ALIEN_ACR_WORKERS" "4")))
+              (t0 (mk-tally))
+              (t1 (run-a64-selftest t0 acr-comp))
+              (t2 (run-a64-case t1 acr-comp qemu work-dir "t01_basic_ping_pong" "O1" o1 nil w2 60 verbose))
+              (t3 (run-a64-case t2 acr-comp qemu work-dir "t01_basic_ping_pong" "O2" o2 nil w2 60 verbose))
+              (t4 (run-a64-case t3 acr-comp qemu work-dir "t02_cpu_hog_fairness" "O1" o1 (list "--" "200000000") w1 60 verbose))
+              (t5 (run-a64-case t4 acr-comp qemu work-dir "t02_cpu_hog_fairness" "O2" o2 (list "--" "200000000") w1 60 verbose))
+              (t6 (run-a64-fairness-ablation t5 acr-comp qemu work-dir))
+              (t7 (run-a64-case t6 acr-comp qemu work-dir "t03_forced_budget1_stress" "O1" o1
+                    (list "--gc-size" "65536") (cons (cons "ALIEN_ACR_BUDGET" "1") w2) 90 verbose))
+              (t8 (run-a64-case t7 acr-comp qemu work-dir "t04_recv_match_timers" "O1" o1 nil w2 60 verbose))
+              (t9 (run-a64-case t8 acr-comp qemu work-dir "t05_monitor_crash_isolation" "O1" o1 nil w2 60 verbose))
+              (t10 (run-a64-case t9 acr-comp qemu work-dir "t06_first_class_bclos" "O1" o1 nil w2 60 verbose))
+              (t11 (run-a64-case t10 acr-comp qemu work-dir "t07_multicore_mn_scale" "O1" o1 (list "--" "200") w4 90 verbose))
+              (t12 (run-a64-case t11 acr-comp qemu work-dir "t09_work_stealing" "O1" o1
+                     (list "--" "5000000" "100") (cons (cons "ALIEN_ACR_WORK_STEAL" "1") w4) 90 verbose))
+              (t13 (run-a64-case t12 acr-comp qemu work-dir "t10_pool_fsgsbase_churn" "O1" o1
+                     (list "--" "2000" "500") w2 90 verbose))
+              (t14 (run-a64-case t13 acr-comp qemu work-dir "t11_dirty_io_nonblocking" "O1" o1
+                     (list "--" "20" "100") w1 90 verbose))
+              (t15 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t14 acr-comp alien-cli "t12_links_supervisor" "2" 90 verbose)
+                     t14))
+              (t16 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t15 acr-comp alien-cli "t13_tcp_epoll_reactor" "2" 90 verbose)
+                     t15)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t16 0))
+                     " FAIL=" (str (at t16 1)) " ==="))
+         (if (fx= (at t16 1) 0) 0 1))))))
+
+;; Build declarative CLI option specs for run-acr-a64-tests.aln.
+(def- cli-specs () -> (list any)
+  (list
+    (list "acr-compiler" 'str nil nil "Override build/alien-compiler ELF path")
+    (list "stock-compiler" 'str nil nil "Path to alien-compiler binary (default: build/alien-compiler)")
+    (list "cli" 'str nil nil "Path to alien CLI binary (default: build/alien)")
+    (list "qemu" 'str nil "/usr/local/bin/qemu-aarch64" "Path to qemu-aarch64 user-mode emulator")
+    (list "work-dir" 'str nil nil "Scratch output directory (auto-created temp dir if omitted)")
+    (list "keep-tmp" 'flag nil nil "Keep auto-created temporary scratch directory on exit")
+    (list "verbose" 'flag "-v" nil "Print extra fixture diagnostics on pass")))
+
+;; CLI entry point parsing flags, managing scratch work-dir lifecycle, and running the AArch64 suite.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((specs (cli-specs))
+         (parsed (cli/parse-args (cli-args) specs)))
+    (cond
+      ((not (cli/ok-p parsed))
+       (print-err (cat "run-acr-a64-tests: " (cdr parsed)))
+       2)
+      ((get (cdr parsed) "help")
+       (print (cli/format-usage "tests/acr/run-acr-a64-tests.aln"
+                "End-to-end AArch64 ACR compilation & QEMU verification suite (t01..t07, t09..t11)." specs))
+       0)
+      (t
+       (let* ((opts (cdr parsed))
+              (explicit-wd (get opts "work-dir"))
+              (auto-wd (or (null explicit-wd) (fx= (len explicit-wd) 0)))
+              (work-dir (if auto-wd (sh/mktemp-dir "alien-acr-a64-tests") explicit-wd)))
+         (if (or (null work-dir) (not (sh/mkdir-p work-dir)))
+           (progn
+             (print-err "ERROR: failed to create scratch work directory")
+             1)
+           (let ((rc (run-suite opts work-dir)))
+             (if (and auto-wd (not (get opts "keep-tmp")))
+               (sh/rm-rf work-dir)
+               (print (cat "[INFO] scratch outputs kept in: " work-dir)))
+             rc)))))))

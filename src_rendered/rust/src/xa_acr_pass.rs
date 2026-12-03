@@ -1,0 +1,1996 @@
+// [Alien pure view (rust) | 63 fns, 0 structs | 3 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Return t iff string s begins with prefix pfx.
+// local
+fn xa_acr_p_starts_with_p(s: Val, pfx: Val) -> Val {
+    if stringp(s) {
+        {
+            let np = pfx.len();
+            (
+                (s.len() >= np) &&
+                ((&s[0..np] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
+            )
+        }
+    } else {
+        None
+    }
+}
+
+/// Return t iff string s ends with suffix sfx.
+// local
+fn xa_acr_p_ends_with_p(s: Val, sfx: Val) -> Val {
+    if stringp(s) {
+        {
+            let ns = s.len();
+            let nx = sfx.len();
+            (
+                (ns >= nx) &&
+                ((&s[al_wrap((ns - nx))..ns] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == sfx)
+            )
+        }
+    } else {
+        None
+    }
+}
+
+/// Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+// local
+fn xa_acr_p_rewrite_link_hook(nm: Val) -> Val {
+    if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_link")) {
+        "rt_acr_link"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_unlink")) {
+        "rt_acr_unlink"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_trap_exit")) {
+        "rt_acr_trap_exit"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_exit_signal")) {
+        "rt_acr_exit_signal"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_epoll_wait_fd")) {
+        "rt_acr_epoll_wait_fd"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_listen")) {
+        "rt_acr_tcp_listen"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_accept")) {
+        "rt_acr_tcp_accept"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_connect")) {
+        "rt_acr_tcp_connect"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_read")) {
+        "rt_acr_tcp_read"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_write")) {
+        "rt_acr_tcp_write"
+    } else if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_close")) {
+        "rt_acr_tcp_close"
+    } else {
+        None
+    }
+}
+
+/// Strip the internal __xa_b_ builtin-alias prefix when present.
+// local
+fn xa_acr_p_strip_b_pfx(nm: Val) -> Val {
+    if (stringp(nm) &&
+        (nm.len() >= 7) &&
+        ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_b_")) {
+        (&nm[7..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        nm
+    }
+}
+
+/// Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
+// local
+fn xa_acr_p_forbidden_rt_p(nm: Val) -> Val {
+    (
+        (nm == "rt_b_node_listen") ||
+        (
+            (nm == "rt_b_node_connect") ||
+            (
+                (nm == "rt_b_xa_jit_call") ||
+                (
+                    (nm == "rt_b_xa_jit_sandbox") ||
+                    (
+                        (nm == "rt_b_xa_jit_sandbox_stats") ||
+                        (
+                            (nm == "rt_b_xa_jit_sandbox_isolated") ||
+                            (
+                                (nm == "rt_b_future") ||
+                                (
+                                    (nm == "rt_b_force") ||
+                                    (
+                                        (nm == "rt_b_pmap") ||
+                                        (
+                                            (nm == "rt_b_pmap_vec") ||
+                                            (
+                                                (nm == "rt_b_pfold") ||
+                                                (
+                                                    (nm == "rt_b_par_run") ||
+                                                    (
+                                                        (nm == "rt_b_proc_spawn") ||
+                                                        (
+                                                            (nm == "rt_b_proc_write") ||
+                                                            (
+                                                                (nm == "rt_b_proc_read_line") ||
+                                                                (
+                                                                    (nm == "rt_b_proc_wait") ||
+                                                                    (
+                                                                        (nm == "rt_b_sys_exec") ||
+                                                                        (
+                                                                            (nm == "rt_b_read_line") ||
+                                                                            (
+                                                                                (nm == "rt_b_mmap_file") ||
+                                                                                (
+                                                                                    (nm == "rt_b_sys_lstat") ||
+                                                                                    ((nm == "rt_b_sys_readlink") || ((nm == "rt_b_sys_getcwd") || (nm == "rt_b_sys_readdir")))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
+// local
+fn xa_acr_p_forbidden_clo_p(lbl: Val) -> Val {
+    (
+        (lbl == "rt_clo_node_listen") ||
+        (
+            (lbl == "rt_clo_node_connect") ||
+            (
+                (lbl == "rt_clo_xa_jit_call") ||
+                (
+                    (lbl == "rt_clo_xa_jit_sandbox") ||
+                    (
+                        (lbl == "rt_clo_xa_jit_sandbox_stats") ||
+                        (
+                            (lbl == "rt_clo_xa_jit_sandbox_isolated") ||
+                            (
+                                (lbl == "rt_clo_future") ||
+                                (
+                                    (lbl == "rt_clo_force") ||
+                                    (
+                                        (lbl == "rt_clo_pmap") ||
+                                        (
+                                            (lbl == "rt_clo_pmap_vec") ||
+                                            (
+                                                (lbl == "rt_clo_pfold") ||
+                                                (
+                                                    (lbl == "rt_clo_par_run") ||
+                                                    (
+                                                        (lbl == "rt_clo_proc_spawn") ||
+                                                        (
+                                                            (lbl == "rt_clo_proc_write") ||
+                                                            (
+                                                                (lbl == "rt_clo_proc_read_line") ||
+                                                                (
+                                                                    (lbl == "rt_clo_proc_wait") ||
+                                                                    (
+                                                                        (lbl == "rt_clo_sys_exec") ||
+                                                                        (
+                                                                            (lbl == "rt_clo_read_line") ||
+                                                                            (
+                                                                                (lbl == "rt_clo_mmap_file") ||
+                                                                                (
+                                                                                    (lbl == "rt_clo_sys_lstat") ||
+                                                                                    (
+                                                                                        (lbl == "rt_clo_sys_readlink") ||
+                                                                                        ((lbl == "rt_clo_sys_getcwd") || (lbl == "rt_clo_sys_readdir"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
+// local
+fn xa_acr_p_forbidden_bare_p(nm: Val) -> Val {
+    (
+        (nm == "node-listen") ||
+        (
+            (nm == "node-connect") ||
+            (
+                (nm == "xa-jit-call") ||
+                (
+                    (nm == "xa-jit-sandbox") ||
+                    (
+                        (nm == "xa-jit-sandbox-stats") ||
+                        (
+                            (nm == "xa-jit-sandbox-isolated") ||
+                            (
+                                (nm == "future") ||
+                                (
+                                    (nm == "__xa_future") ||
+                                    (
+                                        (nm == "force") ||
+                                        (
+                                            (nm == "pmap") ||
+                                            (
+                                                (nm == "pmap-vec") ||
+                                                (
+                                                    (nm == "pfold") ||
+                                                    (
+                                                        (nm == "par-run") ||
+                                                        (
+                                                            (nm == "__xa_par_run") ||
+                                                            (
+                                                                (nm == "proc-spawn") ||
+                                                                (
+                                                                    (nm == "proc-write") ||
+                                                                    (
+                                                                        (nm == "proc-read-line") ||
+                                                                        (
+                                                                            (nm == "proc-wait") ||
+                                                                            (
+                                                                                (nm == "sys-exec") ||
+                                                                                (
+                                                                                    (nm == "read-line") ||
+                                                                                    (
+                                                                                        (nm == "mmap-file") ||
+                                                                                        (
+                                                                                            (nm == "sys-lstat") ||
+                                                                                            ((nm == "sys-readlink") || ((nm == "sys-getcwd") || (nm == "sys-readdir")))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
+// local
+fn xa_acr_p_forbidden_sym_p(nm: Val) -> Val {
+    if stringp(nm) {
+        al_or(xa_acr_p_forbidden_rt_p(nm), || xa_acr_p_forbidden_clo_p(nm))
+    } else {
+        None
+    }
+}
+
+/// Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+// local
+fn xa_acr_p_rewrite_actor_rt(nm: Val) -> Val {
+    if (nm == "rt_b_self") {
+        "rt_acr_self"
+    } else if (nm == "rt_b_spawn") {
+        "rt_acr_spawn"
+    } else if (nm == "rt_b_send") {
+        "rt_acr_send"
+    } else if (nm == "rt_b_recv") {
+        "rt_acr_recv"
+    } else if (nm == "rt_b_recv_timeout") {
+        "rt_acr_recv_timeout"
+    } else if (nm == "rt_b_recv_mbox_raw") {
+        "rt_acr_recv_mbox_raw"
+    } else if (nm == "rt_b_monitor") {
+        "rt_acr_monitor"
+    } else if (nm == "rt_b_read_file") {
+        "rt_acr_io_read_file"
+    } else if (nm == "rt_b_write_file") {
+        "rt_acr_io_write_file"
+    } else if (nm == "rt_b_append_file") {
+        "rt_acr_io_append_file"
+    } else if (nm == "rt_b_bytes_write_file") {
+        "rt_acr_io_bytes_write_file"
+    } else if (nm == "rt_b_sys_stat") {
+        "rt_acr_io_sys_stat"
+    } else if (nm == "rt_b_sys_mkdir") {
+        "rt_acr_io_sys_mkdir"
+    } else if (nm == "rt_b_sys_rename") {
+        "rt_acr_io_sys_rename"
+    } else if (nm == "rt_b_sys_unlink") {
+        "rt_acr_io_sys_unlink"
+    } else if (nm == "rt_b_unix_listen") {
+        "rt_acr_unix_listen"
+    } else if (nm == "rt_b_unix_connect") {
+        "rt_acr_unix_connect"
+    } else if (nm == "rt_b_unix_accept") {
+        "rt_acr_unix_accept"
+    } else if (nm == "rt_b_unix_read_line") {
+        "rt_acr_unix_read_line"
+    } else if (nm == "rt_b_unix_read_line_bounded") {
+        "rt_acr_unix_read_line_bounded"
+    } else if (nm == "rt_b_unix_write") {
+        "rt_acr_unix_write"
+    } else if (nm == "rt_b_unix_write_bounded") {
+        "rt_acr_unix_write_bounded"
+    } else if (nm == "rt_b_unix_close") {
+        "rt_acr_unix_close"
+    } else {
+        None
+    }
+}
+
+/// Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
+// local
+fn xa_acr_p_rewrite_actor_clo(nm: Val) -> Val {
+    let s = xa_acr_p_strip_b_pfx(nm);
+    if ((s == "self") || (s == "rt_b_self") || (s == "rt_clo_self")) {
+        "__acr_b_self"
+    } else if ((s == "spawn") || (s == "rt_b_spawn") || (s == "rt_clo_spawn")) {
+        "__acr_b_spawn"
+    } else if ((s == "send") || (s == "rt_b_send") || (s == "rt_clo_send")) {
+        "__acr_b_send"
+    } else if ((s == "recv") || (s == "rt_b_recv") || (s == "rt_clo_recv")) {
+        "__acr_b_recv"
+    } else if ((s == "recv-timeout") ||
+        (s == "recv_timeout") ||
+        (s == "rt_b_recv_timeout") ||
+        (s == "rt_clo_recv_timeout")) {
+        "__acr_b_recv_timeout"
+    } else if ((s == "__xa_recv_mbox_raw") ||
+        (s == "recv-mbox-raw") ||
+        (s == "recv_mbox_raw") ||
+        (s == "rt_b_recv_mbox_raw") ||
+        (s == "rt_clo_recv_mbox_raw")) {
+        "__acr_b_recv_mbox_raw"
+    } else if ((s == "monitor") || (s == "rt_b_monitor") || (s == "rt_clo_monitor")) {
+        "__acr_b_monitor"
+    } else if ((s == "read-file") ||
+        (s == "read_file") ||
+        (s == "rt_b_read_file") ||
+        (s == "rt_clo_read_file")) {
+        "__acr_b_read_file"
+    } else if ((s == "write-file") ||
+        (s == "write_file") ||
+        (s == "rt_b_write_file") ||
+        (s == "rt_clo_write_file")) {
+        "__acr_b_write_file"
+    } else if ((s == "append-file") ||
+        (s == "append_file") ||
+        (s == "rt_b_append_file") ||
+        (s == "rt_clo_append_file")) {
+        "__acr_b_append_file"
+    } else if ((s == "bytes-write-file") ||
+        (s == "bytes_write_file") ||
+        (s == "rt_b_bytes_write_file") ||
+        (s == "rt_clo_bytes_write_file")) {
+        "__acr_b_bytes_write_file"
+    } else if ((s == "sys-stat") || (s == "sys_stat") || (s == "rt_b_sys_stat") || (s == "rt_clo_sys_stat")) {
+        "__acr_b_sys_stat"
+    } else if ((s == "sys-mkdir") ||
+        (s == "sys_mkdir") ||
+        (s == "rt_b_sys_mkdir") ||
+        (s == "rt_clo_sys_mkdir")) {
+        "__acr_b_sys_mkdir"
+    } else if ((s == "sys-rename") ||
+        (s == "sys_rename") ||
+        (s == "rt_b_sys_rename") ||
+        (s == "rt_clo_sys_rename")) {
+        "__acr_b_sys_rename"
+    } else if ((s == "sys-unlink") ||
+        (s == "sys_unlink") ||
+        (s == "rt_b_sys_unlink") ||
+        (s == "rt_clo_sys_unlink")) {
+        "__acr_b_sys_unlink"
+    } else if ((s == "unix-listen") ||
+        (s == "unix_listen") ||
+        (s == "rt_b_unix_listen") ||
+        (s == "rt_clo_unix_listen")) {
+        "__acr_b_unix_listen"
+    } else if ((s == "unix-connect") ||
+        (s == "unix_connect") ||
+        (s == "rt_b_unix_connect") ||
+        (s == "rt_clo_unix_connect")) {
+        "__acr_b_unix_connect"
+    } else if ((s == "unix-accept") ||
+        (s == "unix_accept") ||
+        (s == "rt_b_unix_accept") ||
+        (s == "rt_clo_unix_accept")) {
+        "__acr_b_unix_accept"
+    } else if ((s == "unix-read-line") ||
+        (s == "unix_read_line") ||
+        (s == "rt_b_unix_read_line") ||
+        (s == "rt_clo_unix_read_line")) {
+        "__acr_b_unix_read_line"
+    } else if ((s == "unix-read-line-bounded") ||
+        (s == "unix_read_line_bounded") ||
+        (s == "rt_b_unix_read_line_bounded") ||
+        (s == "rt_clo_unix_read_line_bounded")) {
+        "__acr_b_unix_read_line_bounded"
+    } else if ((s == "unix-write") ||
+        (s == "unix_write") ||
+        (s == "rt_b_unix_write") ||
+        (s == "rt_clo_unix_write")) {
+        "__acr_b_unix_write"
+    } else if ((s == "unix-write-bounded") ||
+        (s == "unix_write_bounded") ||
+        (s == "rt_b_unix_write_bounded") ||
+        (s == "rt_clo_unix_write_bounded")) {
+        "__acr_b_unix_write_bounded"
+    } else if ((s == "unix-close") ||
+        (s == "unix_close") ||
+        (s == "rt_b_unix_close") ||
+        (s == "rt_clo_unix_close")) {
+        "__acr_b_unix_close"
+    } else {
+        None
+    }
+}
+
+/// Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
+// local
+fn xa_acr_p_actor_stock_clo_p(lbl: Val) -> Val {
+    (
+        (lbl == "rt_clo_self") ||
+        (
+            (lbl == "rt_clo_spawn") ||
+            (
+                (lbl == "rt_clo_send") ||
+                (
+                    (lbl == "rt_clo_recv") ||
+                    (
+                        (lbl == "rt_clo_recv_timeout") ||
+                        (
+                            (lbl == "rt_clo_recv_mbox_raw") ||
+                            (
+                                (lbl == "rt_clo_monitor") ||
+                                (
+                                    (lbl == "rt_clo_read_file") ||
+                                    (
+                                        (lbl == "rt_clo_write_file") ||
+                                        (
+                                            (lbl == "rt_clo_append_file") ||
+                                            (
+                                                (lbl == "rt_clo_bytes_write_file") ||
+                                                (
+                                                    (lbl == "rt_clo_sys_stat") ||
+                                                    (
+                                                        (lbl == "rt_clo_sys_mkdir") ||
+                                                        (
+                                                            (lbl == "rt_clo_sys_rename") ||
+                                                            (
+                                                                (lbl == "rt_clo_sys_unlink") ||
+                                                                (
+                                                                    (lbl == "rt_clo_unix_listen") ||
+                                                                    (
+                                                                        (lbl == "rt_clo_unix_connect") ||
+                                                                        (
+                                                                            (lbl == "rt_clo_unix_accept") ||
+                                                                            (
+                                                                                (lbl == "rt_clo_unix_read_line") ||
+                                                                                (
+                                                                                    (lbl == "rt_clo_unix_read_line_bounded") ||
+                                                                                    (
+                                                                                        (lbl == "rt_clo_unix_write") ||
+                                                                                        ((lbl == "rt_clo_unix_write_bounded") || (lbl == "rt_clo_unix_close"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
+// local
+fn xa_acr_p_forbidden_hclo_p(nm: Val, user_fns: Val) -> Val {
+    if (!stringp(nm)) {
+        None
+    } else {
+        let prefixed_p = xa_acr_p_starts_with_p(nm, "__xa_b_");
+        let shadowed_p = (if (!al_truthy(prefixed_p)) { xa_sb_has_p(nm, user_fns) } else { None });
+        if al_truthy(xa_acr_p_forbidden_sym_p(nm)) {
+            true
+        } else if al_truthy(shadowed_p) {
+            None
+        } else {
+            let subnm = xa_acr_p_strip_b_pfx(nm);
+            let bi = xa_builtin_info(subnm);
+            al_or(
+                xa_acr_p_forbidden_bare_p(subnm),
+                || if (!bi.is_none()) {
+                    al_or(xa_acr_p_forbidden_rt_p(nth(1, bi)), || xa_acr_p_forbidden_clo_p(nth(2, bi)))
+                } else {
+                    None
+                }
+            )
+        }
+    }
+}
+
+/// Push all elements of vector v onto an explicit iterative scan stack.
+// local
+fn xa_acr_p_push_vec(v: Val, i: Val, n: Val, stk: Val) -> Val {
+    if (i >= n) {
+        stk
+    } else {
+        xa_acr_p_push_vec(v, al_wrap((i + 1)), n, cons(al_at(v, i), stk))
+    }
+}
+
+/// Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols.
+// local
+fn xa_acr_p_audit_sexp_stk(stk: Val, where_: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let x = head(stk);
+        let rest = tail(stk);
+        if stringp(x) {
+            if al_truthy(xa_acr_p_forbidden_sym_p(x)) {
+                panic!("{}", xa_cat4("acr-pass: unsupported runtime reference in ", where_, ": ", x));
+            } else {
+                xa_acr_p_audit_sexp_stk(rest, where_)
+            }
+        } else if symbolp(x) {
+            let s = x.to_string();
+            if al_truthy(xa_acr_p_forbidden_sym_p(s)) {
+                panic!("{}", xa_cat4("acr-pass: unsupported runtime reference in ", where_, ": ", s));
+            } else {
+                xa_acr_p_audit_sexp_stk(rest, where_)
+            }
+        } else if pairp(x) {
+            xa_acr_p_audit_sexp_stk(cons(head(x), cons(tail(x), rest)), where_)
+        } else if vecp(x) {
+            xa_acr_p_audit_sexp_stk(xa_acr_p_push_vec(x, 0, x.len(), rest), where_)
+        } else {
+            xa_acr_p_audit_sexp_stk(rest, where_)
+        }
+    }
+}
+
+/// Audit bclo-refs0 for forbidden closures and drop the 7 stock actor rt_clo_* entries.
+// local
+fn xa_acr_p_filter_bclo_refs(refs: Val, acc: Val) -> Val {
+    if refs.is_none() {
+        reverse(acc)
+    } else {
+        let r = head(refs);
+        if al_truthy(xa_acr_p_forbidden_sym_p(r)) {
+            panic!("{}", concat("acr-pass: unsupported builtin closure reference: ", r));
+        } else if al_truthy(xa_acr_p_actor_stock_clo_p(r)) {
+            xa_acr_p_filter_bclo_refs(tail(refs), acc)
+        } else {
+            xa_acr_p_filter_bclo_refs(tail(refs), cons(r, acc))
+        }
+    }
+}
+
+/// Build a membership map of all user-defined AIR-L function names in lmod.
+// local
+fn xa_acr_p_fn_name_set(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        xa_acr_p_fn_name_set(tail(fns), xa_sb_put(xa_air_fn_name(head(fns)), true, acc))
+    }
+}
+
+/// Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
+// local
+fn xa_acr_p_audit_ops_stk(stk: Val, fn_name: Val, opstr: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let a = head(stk);
+        let rest = tail(stk);
+        let tag = xa_air_v_op_tag(a);
+        if al_eq(tag, sym("imm-sym")) {
+            let s = xa_air_v_op_arg1(a).to_string();
+            if al_truthy(xa_acr_p_forbidden_sym_p(s)) {
+                panic!("{}", xa_cat3("acr-pass: unsupported runtime symbol in ", fn_name, xa_cat4(" (", opstr, "): ", s)));
+            } else {
+                xa_acr_p_audit_ops_stk(rest, fn_name, opstr)
+            }
+        } else if al_eq(tag, sym("blk-ref")) {
+            xa_acr_p_audit_ops_stk(xa_append_fast(xa_air_v_op_arg2(a), rest), fn_name, opstr)
+        } else if al_eq(tag, sym("sw-arm")) {
+            let bref = xa_air_v_op_arg2(a);
+            xa_acr_p_audit_ops_stk((if pairp(bref) { cons(bref, rest) } else { rest }), fn_name, opstr)
+        } else {
+            xa_acr_p_audit_ops_stk(rest, fn_name, opstr)
+        }
+    }
+}
+
+/// Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
+// local
+fn xa_acr_p_rw_inst(ins: Val, fn_name: Val, user_fns: Val) -> Val {
+    let op = xa_air_inst_op(ins);
+    let opstr = op.to_string();
+    let args = xa_air_inst_args(ins);
+    if (opstr == "call.rt") {
+        let tgt = xa_air_v_callee_name(args);
+        if al_truthy(xa_acr_p_forbidden_sym_p(tgt)) {
+            panic!("{}", xa_cat4("acr-pass: unsupported runtime call in ", fn_name, ": ", tgt));
+        } else {
+            let rw = xa_acr_p_rewrite_actor_rt(tgt);
+            xa_acr_p_audit_ops_stk((if pairp(args) { tail(args) } else { None }), fn_name, opstr);
+            if rw.is_none() {
+                cons(ins, 0)
+            } else {
+                cons(
+                    xa_air_mk_inst(
+                        xa_air_inst_dsts(ins),
+                        op,
+                        cons(vec![sym("imm-sym"), rw], tail(args)),
+                        xa_air_inst_facts(ins),
+                        xa_air_inst_src(ins),
+                        xa_air_inst_attrs(ins)
+                    ),
+                    1
+                )
+            }
+        }
+    } else if ((opstr == "call") || (opstr == "call.u")) {
+        let tgt = xa_air_v_callee_name(args);
+        xa_acr_p_audit_ops_stk((if pairp(args) { tail(args) } else { None }), fn_name, opstr);
+        let rw = xa_acr_p_rewrite_link_hook(tgt);
+        if rw.is_none() {
+            cons(ins, 0)
+        } else {
+            cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "call.rt",
+                    cons(vec![sym("imm-sym"), rw], tail(args)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                1
+            )
+        }
+    } else if (opstr == "h.clo.new") {
+        let tgt = xa_air_v_callee_name(args);
+        if al_truthy(xa_acr_p_forbidden_hclo_p(tgt, user_fns)) {
+            panic!("{}", xa_cat4("acr-pass: unsupported closure target in ", fn_name, ": ", tgt));
+        } else {
+            let prefixed_p = xa_acr_p_starts_with_p(tgt, "__xa_b_");
+            let shadowed_p = (if (!al_truthy(prefixed_p)) { xa_sb_has_p(tgt, user_fns) } else { None });
+            let rw = (if al_truthy(shadowed_p) { None } else { xa_acr_p_rewrite_actor_clo(tgt) });
+            xa_acr_p_audit_ops_stk((if pairp(args) { tail(args) } else { None }), fn_name, opstr);
+            if rw.is_none() {
+                cons(ins, 0)
+            } else {
+                cons(
+                    xa_air_mk_inst(
+                        xa_air_inst_dsts(ins),
+                        op,
+                        cons(vec![sym("imm-sym"), rw], tail(args)),
+                        xa_air_inst_facts(ins),
+                        xa_air_inst_src(ins),
+                        xa_air_inst_attrs(ins)
+                    ),
+                    1
+                )
+            }
+        }
+    } else if ((opstr == "l.sym.addr") || (opstr == "l.sym-addr")) {
+        let tgt = (if pairp(args) { xa_air_v_op_arg1(head(args)).to_string() } else { "" });
+        if al_truthy(xa_acr_p_forbidden_sym_p(tgt)) {
+            panic!("{}", xa_cat4("acr-pass: unsupported l.sym.addr target in ", fn_name, ": ", tgt));
+        } else {
+            xa_acr_p_audit_ops_stk(args, fn_name, opstr);
+            cons(ins, 0)
+        }
+    } else {
+        xa_acr_p_audit_ops_stk(args, fn_name, opstr);
+        cons(ins, 0)
+    }
+}
+
+/// Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
+// local
+fn xa_acr_p_rw_term(term: Val, fn_name: Val) -> Val {
+    if term.is_none() {
+        cons(None, 0)
+    } else {
+        let op = xa_air_term_op(term);
+        let opstr = op.to_string();
+        let args = xa_air_term_args(term);
+        if (opstr == "tailcall.rt") {
+            let tgt = xa_air_v_callee_name(args);
+            if al_truthy(xa_acr_p_forbidden_sym_p(tgt)) {
+                panic!("{}", xa_cat4("acr-pass: unsupported runtime tailcall in ", fn_name, ": ", tgt));
+            } else {
+                let rw = xa_acr_p_rewrite_actor_rt(tgt);
+                xa_acr_p_audit_ops_stk((if pairp(args) { tail(args) } else { None }), fn_name, opstr);
+                if rw.is_none() {
+                    cons(term, 0)
+                } else {
+                    cons(
+                        xa_air_mk_term(
+                            op,
+                            cons(vec![sym("imm-sym"), rw], tail(args)),
+                            xa_air_term_src(term),
+                            xa_air_term_attrs(term)
+                        ),
+                        1
+                    )
+                }
+            }
+        } else if ((opstr == "tailcall") || (opstr == "tailcall.u")) {
+            let tgt = xa_air_v_callee_name(args);
+            xa_acr_p_audit_ops_stk((if pairp(args) { tail(args) } else { None }), fn_name, opstr);
+            let rw = xa_acr_p_rewrite_link_hook(tgt);
+            if rw.is_none() {
+                cons(term, 0)
+            } else {
+                cons(
+                    xa_air_mk_term(
+                        "tailcall.rt",
+                        cons(vec![sym("imm-sym"), rw], tail(args)),
+                        xa_air_term_src(term),
+                        xa_air_term_attrs(term)
+                    ),
+                    1
+                )
+            }
+        } else {
+            xa_acr_p_audit_ops_stk(args, fn_name, opstr);
+            cons(term, 0)
+        }
+    }
+}
+
+/// Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
+// local
+fn xa_acr_p_rw_insts_loop(insts: Val, i: Val, n: Val, fn_name: Val, user_fns: Val, acc: Val, n_rw: Val) -> Val {
+    if (i >= n) {
+        cons(reverse(acc), n_rw)
+    } else {
+        let r = xa_acr_p_rw_inst(xa_air_v_inst_at(insts, i), fn_name, user_fns);
+        xa_acr_p_rw_insts_loop(insts, al_wrap((i + 1)), n, fn_name, user_fns, cons(head(r), acc), al_wrap((n_rw + tail(r))))
+    }
+}
+
+/// Construct a fresh block-name to block-index map for an AIR-L function.
+// local
+fn xa_acr_p_build_blkidx(blocks: Val, i: Val, nb: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        acc
+    } else {
+        xa_acr_p_build_blkidx(blocks, al_wrap((i + 1)), nb, xa_sb_put(xa_air_blk_name(xa_air_v_blk_at(blocks, i)), i, acc))
+    }
+}
+
+/// Extract deduplicated target block IDs from blk-ref and sw-arm operands.
+// local
+fn xa_acr_p_collect_succ_args(args: Val, blkidx: Val, seen: Val, acc: Val) -> Val {
+    if args.is_none() {
+        cons(seen, acc)
+    } else {
+        let a = head(args);
+        let tag = xa_air_v_op_tag(a);
+        let bname = (if al_eq(tag, sym("blk-ref")) { xa_air_v_op_arg1(a) } else { (if al_eq(tag, sym("sw-arm")) { {
+            let bref = xa_air_v_op_arg2(a);
+            if al_eq(xa_air_v_op_tag(bref), sym("blk-ref")) {
+                xa_air_v_op_arg1(bref)
+            } else {
+                None
+            }
+        } } else { None }) });
+        let bhit = (if bname.is_none() { None } else { xa_sb_get(bname, blkidx) });
+        if (bhit.is_none() || al_truthy(xa_sb_has_p(tail(bhit), seen))) {
+            xa_acr_p_collect_succ_args(tail(args), blkidx, seen, acc)
+        } else {
+            let bid = tail(bhit);
+            xa_acr_p_collect_succ_args(tail(args), blkidx, xa_sb_put(bid, true, seen), cons(bid, acc))
+        }
+    }
+}
+
+/// Scan block instructions for h.catch.enter and h.case outgoing block edges.
+// local
+fn xa_acr_p_collect_succ_insts(insts: Val, i: Val, n: Val, blkidx: Val, seen: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(seen, acc)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let opstr = xa_air_inst_op(ins).to_string();
+        if ((opstr == "h.catch.enter") || (opstr == "h.case")) {
+            let r = xa_acr_p_collect_succ_args(xa_air_inst_args(ins), blkidx, seen, acc);
+            xa_acr_p_collect_succ_insts(insts, al_wrap((i + 1)), n, blkidx, head(r), tail(r))
+        } else {
+            xa_acr_p_collect_succ_insts(insts, al_wrap((i + 1)), n, blkidx, seen, acc)
+        }
+    }
+}
+
+/// Collect deduplicated successor block IDs for one AIR-L basic block.
+// local
+fn xa_acr_p_blk_succs(blk: Val, blkidx: Val) -> Val {
+    let term = xa_air_blk_term(blk);
+    let r0 = if term.is_none() {
+        cons(HashMap::new(), None)
+    } else {
+        xa_acr_p_collect_succ_args(xa_air_term_args(term), blkidx, HashMap::new(), None)
+    };
+    let insts = xa_air_blk_insts(blk);
+    let r1 = xa_acr_p_collect_succ_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, head(r0), tail(r0));
+    reverse(tail(r1))
+}
+
+/// Build a map bid -> successor-bid-list for every block in an AIR-L function.
+// local
+fn xa_acr_p_build_succs_map(blocks: Val, i: Val, nb: Val, blkidx: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        acc
+    } else {
+        xa_acr_p_build_succs_map(blocks, al_wrap((i + 1)), nb, blkidx, xa_sb_put(i, xa_acr_p_blk_succs(xa_air_v_blk_at(blocks, i), blkidx), acc))
+    }
+}
+
+/// Explicit-stack 3-color DFS recording every back-edge target in headers, returning (cons state headers).
+// local
+fn xa_acr_p_find_headers_dfs(stk: Val, state: Val, headers: Val, succs_m: Val) -> Val {
+    if stk.is_none() {
+        cons(state, headers)
+    } else {
+        let top = head(stk);
+        let u = head(top);
+        let rem = tail(top);
+        if rem.is_none() {
+            xa_acr_p_find_headers_dfs(tail(stk), xa_sb_put(u, 2, state), headers, succs_m)
+        } else {
+            let v = head(rem);
+            let stk1 = cons(cons(u, tail(rem)), tail(stk));
+            let vhit = xa_sb_get(v, state);
+            if vhit.is_none() {
+                let vs = xa_sb_get_val(v, succs_m);
+                xa_acr_p_find_headers_dfs(cons(cons(v, vs), stk1), xa_sb_put(v, 1, state), headers, succs_m)
+            } else if (tail(vhit) == 1) {
+                xa_acr_p_find_headers_dfs(stk1, state, xa_sb_put(v, true, headers), succs_m)
+            } else {
+                xa_acr_p_find_headers_dfs(stk1, state, headers, succs_m)
+            }
+        }
+    }
+}
+
+/// Run header discovery across every block 0..nb-1 so catch-handler/unlinked regions are also covered.
+// local
+fn xa_acr_p_find_all_headers(b: Val, nb: Val, state: Val, headers: Val, succs_m: Val) -> Val {
+    if (b >= nb) {
+        headers
+    } else if al_truthy(xa_sb_has_p(b, state)) {
+        xa_acr_p_find_all_headers(al_wrap((b + 1)), nb, state, headers, succs_m)
+    } else {
+        let sb = xa_sb_get_val(b, succs_m);
+        let r = xa_acr_p_find_headers_dfs(vec![cons(b, sb)], xa_sb_put(b, 1, state), headers, succs_m);
+        xa_acr_p_find_all_headers(al_wrap((b + 1)), nb, head(r), tail(r), succs_m)
+    }
+}
+
+/// Fail closed if a cycle-header block carries any raw ptr-typed block parameter.
+// local
+fn xa_acr_p_check_no_ptr_params(params: Val, fn_name: Val, blk_name: Val) -> Val {
+    if params.is_none() {
+        true
+    } else {
+        let pty = xa_air_v_param_type(head(params)).to_string();
+        if (pty == "ptr") {
+            panic!("{}", xa_cat4("acr-pass: cycle header has raw ptr block parameter in ", fn_name, " block ", blk_name));
+        } else {
+            xa_acr_p_check_no_ptr_params(tail(params), fn_name, blk_name)
+        }
+    }
+}
+
+/// Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
+// local
+fn xa_acr_p_mk_poll_inst() -> Val {
+    xa_air_mk_inst(None, "call.rt", vec![vec![sym("imm-sym"), "rt_acr_poll"]], None, None, None)
+}
+
+/// Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
+// local
+fn xa_acr_p_insert_after_clo_self(insts: Val, poll_inst: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse(cons(poll_inst, acc))
+    } else {
+        let ins = head(insts);
+        let opstr = xa_air_inst_op(ins).to_string();
+        if (opstr == "l.clo.self") {
+            xa_acr_p_insert_after_clo_self(tail(insts), poll_inst, cons(ins, acc))
+        } else {
+            xa_rev_prepend(acc, cons(poll_inst, insts))
+        }
+    }
+}
+
+/// Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
+// local
+fn xa_acr_p_proc_blks(blocks: Val, i: Val, nb: Val, fn_name: Val, user_fns: Val, preempt_p: Val, headers: Val, poll_inst: Val, acc: Val, n_rw: Val, n_polls: Val) -> Val {
+    if (i >= nb) {
+        vec![xa_air_list_to_vec(reverse(acc)), n_rw, n_polls]
+    } else {
+        let blk = xa_air_v_blk_at(blocks, i);
+        let bname = xa_air_blk_name(blk);
+        let bparams = xa_air_blk_params(blk);
+        let insts = xa_air_blk_insts(blk);
+        let is_hdr = (if al_truthy(preempt_p) { xa_sb_has_p(i, headers) } else { None });
+        let _ = (if al_truthy(is_hdr) { xa_acr_p_check_no_ptr_params(bparams, fn_name, bname) } else { true });
+        let ir = xa_acr_p_rw_insts_loop(insts, 0, xa_air_v_ninsts(insts), fn_name, user_fns, None, 0);
+        let insts1 = head(ir);
+        let rw_i = tail(ir);
+        let tr = xa_acr_p_rw_term(xa_air_blk_term(blk), fn_name);
+        let term1 = head(tr);
+        let rw_t = tail(tr);
+        let need_poll = (if al_truthy(preempt_p) { (if (i == 0) { true } else { is_hdr }) } else { None });
+        let insts2 = (if (!al_truthy(need_poll)) { insts1 } else { (if (i == 0) { xa_acr_p_insert_after_clo_self(insts1, poll_inst, None) } else { cons(poll_inst, insts1) }) });
+        let nblk = xa_air_mk_blk(i, bname, bparams, xa_air_list_to_vec(insts2), term1, xa_air_blk_attrs(blk));
+        xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (if al_truthy(need_poll) { 1 } else { 0 }))))
+    }
+}
+
+/// Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
+// local
+fn xa_acr_p_proc_fn(fn_: Val, user_fns: Val, preempt_p: Val, poll_inst: Val) -> Val {
+    let fname = xa_air_fn_name(fn_);
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blocks);
+    if (nb <= 0) {
+        vec![fn_, 0, 0]
+    } else {
+        let headers = if al_truthy(preempt_p) {
+            {
+                let blkidx = xa_acr_p_build_blkidx(blocks, 0, nb, HashMap::new());
+                let succs_m = xa_acr_p_build_succs_map(blocks, 0, nb, blkidx, HashMap::new());
+                xa_acr_p_find_all_headers(0, nb, HashMap::new(), HashMap::new(), succs_m)
+            }
+        } else {
+            HashMap::new()
+        };
+        let br = xa_acr_p_proc_blks(blocks, 0, nb, fname, user_fns, preempt_p, headers, poll_inst, None, 0, 0);
+        let nfn = xa_air_opt_rebuild_fn(fn_, nth(0, br));
+        vec![nfn, nth(1, br), nth(2, br)]
+    }
+}
+
+/// Process every function in lmod, accumulating rebuilt functions and rewrite/poll counts.
+// local
+fn xa_acr_p_proc_fns(fns: Val, user_fns: Val, preempt_p: Val, poll_inst: Val, acc: Val, n_fns: Val, n_rw: Val, n_polls: Val) -> Val {
+    if fns.is_none() {
+        vec![reverse(acc), n_fns, n_rw, n_polls]
+    } else {
+        let r = xa_acr_p_proc_fn(head(fns), user_fns, preempt_p, poll_inst);
+        xa_acr_p_proc_fns(tail(fns), user_fns, preempt_p, poll_inst, cons(nth(0, r), acc), al_wrap((n_fns + 1)), al_wrap((n_rw + nth(1, r))), al_wrap((n_polls + nth(2, r))))
+    }
+}
+
+/// Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
+/// insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+pub fn xa_acr_audit_and_rewrite_mod(lmod: Val, cmod0b: Val, bclo_refs0: Val, preempt_p: Val) -> Val {
+    let _d0 = xa_acr_p_audit_sexp_stk(vec![xa_air_mod_data(lmod)], "lmod-data");
+    let _d1 = if cmod0b.is_none() {
+        true
+    } else {
+        xa_acr_p_audit_sexp_stk(vec![xa_cmod_xcmdata(cmod0b)], "cmod-data")
+    };
+    let _d2 = if cmod0b.is_none() {
+        true
+    } else {
+        xa_acr_p_audit_sexp_stk(vec![xa_cmod_xcmquos(cmod0b)], "cmod-quotes")
+    };
+    let bclo_new = xa_acr_p_filter_bclo_refs(bclo_refs0, None);
+    let fns0 = xa_air_mod_funcs(lmod);
+    let user_fns = xa_acr_p_fn_name_set(fns0, HashMap::new());
+    let poll_inst = xa_acr_p_mk_poll_inst();
+    let pr = xa_acr_p_proc_fns(fns0, user_fns, preempt_p, poll_inst, None, 0, 0, 0);
+    let fns1 = xa_air_l_fix_effects_opts(nth(0, pr), None);
+    let lmod_new = xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns1, xa_air_mod_attrs(lmod));
+    let ver = xa_air_verify_mod_opts(lmod_new, None);
+    if (nth(0, ver)).is_none() {
+        panic!("{}", concat("acr-pass: AIR verification failed: ", xa_be_x64_join_errs(nth(1, ver))));
+    } else {
+        vec![lmod_new, bclo_new, vec![nth(1, pr), nth(2, pr), nth(3, pr)]]
+    }
+}
+
+/// Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
+// local
+fn xa_acr_cfg_known_trap_p(lbl: Val) -> Val {
+    if stringp(lbl) {
+        al_or(
+            xa_acr_p_starts_with_p(lbl, "rt_err_"),
+            || al_or(
+                xa_acr_p_starts_with_p(lbl, "rt_prim_oob"),
+                || al_or(
+                    xa_acr_p_starts_with_p(lbl, "rt_tail_guard"),
+                    || (
+                        (lbl == "rt_div_zero") ||
+                        (
+                            (lbl == "rt_fatal_str") ||
+                            (
+                                (lbl == "rt_gc_oom") ||
+                                (
+                                    (lbl == "rt_sb_stack_err") ||
+                                    (
+                                        (lbl == "rt_sb_cap_err") ||
+                                        ((lbl == "rt_sandbox_fuel_err") || ((lbl == "rt_b_error") || (lbl == "rt_unwind_return")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
+/// Update jump-table register tracking state across one non-terminating instruction using a strict
+/// whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
+// local
+fn xa_acr_cfg_step_jtbl(op: Val, ins: Val, jst: Val) -> Val {
+    if (op == 15) {
+        let r = nth(1, ins);
+        let lbl = nth(2, ins);
+        if al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_")) {
+            cons(sym("lea"), r)
+        } else {
+            None
+        }
+    } else if (op == 44) {
+        let dst = nth(1, ins);
+        let base = nth(2, ins);
+        if (pairp(jst) && al_eq(head(jst), sym("lea")) && (tail(jst) == dst) && (tail(jst) == base)) {
+            cons(sym("loaded"), dst)
+        } else {
+            None
+        }
+    } else if (op == 2) {
+        let dst = nth(1, ins);
+        let base = nth(2, ins);
+        if (pairp(jst) && al_eq(head(jst), sym("loaded")) && (base == 5) && (!(tail(jst) == dst))) {
+            jst
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Construct a raw machine basic block record before local-label resolution:
+/// (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
+// local
+fn xa_acr_cfg_mk_raw(bid: Val, icnt: Val, poll_p: Val, tkind: Val, targ: Val, fall_p: Val, lbls_rev: Val) -> Val {
+    vec![bid, icnt, poll_p, tkind, targ, fall_p, lbls_rev]
+}
+
+/// Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
+/// (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+// local
+fn xa_acr_cfg_split(xs: Val, bid: Val, icnt: Val, jst: Val, lbls_rev: Val, lbl_map: Val, raw_acc: Val) -> Val {
+    if xs.is_none() {
+        if ((icnt > 0) || (!lbls_rev.is_none())) {
+            cons(
+                reverse(cons(xa_acr_cfg_mk_raw(bid, icnt, None, sym("none"), None, None, lbls_rev), raw_acc)),
+                lbl_map
+            )
+        } else {
+            cons(reverse(raw_acc), lbl_map)
+        }
+    } else {
+        let ins = head(xs);
+        let rest = tail(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if (op == 0) {
+            let lbl = nth(1, ins);
+            if (icnt > 0) {
+                let blk = xa_acr_cfg_mk_raw(bid, icnt, None, sym("fall"), None, true, lbls_rev);
+                let nbid = al_wrap((bid + 1));
+                xa_acr_cfg_split(rest, nbid, 0, None, vec![lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc))
+            } else {
+                xa_acr_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc)
+            }
+        } else if ((op == 50) || (op == 51)) {
+            xa_acr_cfg_split(rest, bid, icnt, jst, lbls_rev, lbl_map, raw_acc)
+        } else if (op == 9) {
+            let tgt = nth(1, ins);
+            let nic = al_wrap((icnt + 1));
+            if (tgt == "rt_acr_poll") {
+                let blk = xa_acr_cfg_mk_raw(bid, nic, true, sym("poll"), None, None, lbls_rev);
+                xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            } else if al_truthy(xa_acr_cfg_known_trap_p(tgt)) {
+                let has_ud2 = (pairp(rest) && (pairp(head(rest)) && (head(head(rest)) == 75)));
+                let rest1 = (if al_truthy(has_ud2) { tail(rest) } else { rest });
+                let nic1 = (if al_truthy(has_ud2) { al_wrap((nic + 1)) } else { nic });
+                let blk = xa_acr_cfg_mk_raw(bid, nic1, None, sym("trap"), tgt, None, lbls_rev);
+                xa_acr_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            } else {
+                xa_acr_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc)
+            }
+        } else if ((op == 5) || (op == 6)) {
+            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(2, ins), true, lbls_rev);
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        } else if ((op == 7) || (op == 8)) {
+            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev);
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        } else if (op == 21) {
+            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("ret"), None, None, lbls_rev);
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        } else if (op == 60) {
+            let r = nth(1, ins);
+            let is_jtbl = (pairp(jst) && (tail(jst) == r));
+            let blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (if al_truthy(is_jtbl) { sym("jtbl") } else { sym("jmp-r") }), r, None, lbls_rev);
+            xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        } else {
+            xa_acr_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_cfg_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
+        }
+    }
+}
+
+/// True iff any label in lbls starts with pfx.
+// local
+fn xa_acr_cfg_lbls_has_pfx_p(lbls: Val, pfx: Val) -> Val {
+    if lbls.is_none() {
+        None
+    } else if al_truthy(xa_acr_p_starts_with_p(head(lbls), pfx)) {
+        true
+    } else {
+        xa_acr_cfg_lbls_has_pfx_p(tail(lbls), pfx)
+    }
+}
+
+/// Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
+/// contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+// local
+fn xa_acr_cfg_scan_local_jtbl(raw_vec: Val, i: Val, nb: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        reverse(acc)
+    } else {
+        let lbls = nth(6, al_at(raw_vec, i));
+        if al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) {
+            xa_acr_cfg_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
+        } else if al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_")) {
+            reverse(cons(i, acc))
+        } else if al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, ".Lswdr_")) {
+            xa_acr_cfg_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, acc)
+        } else {
+            reverse(acc)
+        }
+    }
+}
+
+/// Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+// local
+fn xa_acr_cfg_all_jtbl_targets(raw_vec: Val, i: Val, nb: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        reverse(acc)
+    } else {
+        let lbls = nth(6, al_at(raw_vec, i));
+        if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) ||
+            al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) {
+            xa_acr_cfg_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
+        } else {
+            xa_acr_cfg_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, acc)
+        }
+    }
+}
+
+/// Append block ID dst to succs if not already present.
+// local
+fn xa_acr_cfg_add_succ(dst: Val, succs: Val) -> Val {
+    if al_truthy(xa_air_v_in_list_p(dst, succs)) {
+        succs
+    } else {
+        cons(dst, succs)
+    }
+}
+
+/// Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
+// local
+fn xa_acr_cfg_resolve(raw_vec: Val, i: Val, nb: Val, lbl_map: Val, fn_name: Val, ic_acc: Val, sc_acc: Val, ex_acc: Val) -> Val {
+    if (i >= nb) {
+        vec![
+            xa_air_list_to_vec(reverse(ic_acc)),
+            xa_air_list_to_vec(reverse(sc_acc)),
+            xa_air_list_to_vec(reverse(ex_acc))
+        ]
+    } else {
+        let rb = al_at(raw_vec, i);
+        let icnt = nth(1, rb);
+        let poll_p = nth(2, rb);
+        let tkind = nth(3, rb);
+        let targ = nth(4, rb);
+        let fall_p = nth(5, rb);
+        let next_bid = al_wrap((i + 1));
+        let s0 = if ((!al_truthy(poll_p)) && al_truthy(fall_p) && (next_bid < nb)) {
+            vec![next_bid]
+        } else {
+            None
+        };
+        let res = (if al_truthy(poll_p) { cons(None, None) } else { (if (al_eq(tkind, sym("jmp")) || al_eq(tkind, sym("jcc"))) { {
+            let hit = xa_sb_get(targ, lbl_map);
+            if (!hit.is_none()) {
+                cons(xa_acr_cfg_add_succ(tail(hit), s0), None)
+            } else if al_truthy(xa_acr_cfg_known_trap_p(targ)) {
+                cons(s0, None)
+            } else {
+                cons(s0, targ)
+            }
+        } } else { (if al_eq(tkind, sym("jtbl")) { {
+            let loc = xa_acr_cfg_scan_local_jtbl(raw_vec, next_bid, nb, None);
+            let tgts = (if (!loc.is_none()) { loc } else { xa_acr_cfg_all_jtbl_targets(raw_vec, 0, nb, None) });
+            if tgts.is_none() {
+                panic!("{}", concat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fn_name));
+            } else {
+                cons(tgts, None)
+            }
+        } } else { (if al_eq(tkind, sym("jmp-r")) { cons(None, concat("jmp-r:", targ.to_string())) } else { cons(s0, None) }) }) }) });
+        xa_acr_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
+    }
+}
+
+/// Mark every target in succs as having at least one incoming CFG edge.
+// local
+fn xa_acr_cfg_mark_succs(succs: Val, has_in: Val) -> Val {
+    if succs.is_none() {
+        has_in
+    } else {
+        xa_acr_cfg_mark_succs(tail(succs), xa_sb_put(head(succs), true, has_in))
+    }
+}
+
+/// Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
+// local
+fn xa_acr_cfg_collect_indeg(raw_vec: Val, succs_v: Val, i: Val, nb: Val, has_in: Val) -> Val {
+    if (i >= nb) {
+        has_in
+    } else {
+        let rb = al_at(raw_vec, i);
+        let poll_p = nth(2, rb);
+        let has1 = xa_acr_cfg_mark_succs(al_at(succs_v, i), has_in);
+        let has2 = if (al_truthy(poll_p) && (al_wrap((i + 1)) < nb)) {
+            xa_sb_put(al_wrap((i + 1)), true, has1)
+        } else {
+            has1
+        };
+        xa_acr_cfg_collect_indeg(raw_vec, succs_v, al_wrap((i + 1)), nb, has2)
+    }
+}
+
+/// Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+// local
+fn xa_acr_cfg_collect_roots(raw_vec: Val, i: Val, nb: Val, has_in: Val, acc: Val) -> Val {
+    if (i >= nb) {
+        reverse(acc)
+    } else {
+        let lbls = nth(6, al_at(raw_vec, i));
+        if ((i == 0) || ((!lbls.is_none()) && (!(al_truthy(xa_sb_has_p(i, has_in)))))) {
+            xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, cons(i, acc))
+        } else {
+            xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, acc)
+        }
+    }
+}
+
+/// Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+// local
+fn xa_acr_cfg_check_jtbl_covered(raw_vec: Val, i: Val, nb: Val, has_in: Val, fn_name: Val) -> Val {
+    if (i >= nb) {
+        true
+    } else {
+        let lbls = nth(6, al_at(raw_vec, i));
+        if ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) ||
+                al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) &&
+            (!(al_truthy(xa_sb_has_p(i, has_in))))) {
+            panic!("{}", xa_cat4("acr-cfg: unclaimed jump-table target in ", fn_name, " at block ", i.to_string()));
+        } else {
+            xa_acr_cfg_check_jtbl_covered(raw_vec, al_wrap((i + 1)), nb, has_in, fn_name)
+        }
+    }
+}
+
+/// Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
+// local
+fn xa_acr_cfg_check_entry_tail(stk: Val, seen: Val, succs_v: Val, ext_v: Val, fn_name: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let u = head(stk);
+        let rest = tail(stk);
+        if al_truthy(xa_sb_has_p(u, seen)) {
+            xa_acr_cfg_check_entry_tail(rest, seen, succs_v, ext_v, fn_name)
+        } else {
+            let ext = al_at(ext_v, u);
+            if (!ext.is_none()) {
+                panic!("{}", xa_cat4("acr-cfg: unpolled external tail-jump in ", fn_name, " -> ", ext));
+            } else {
+                xa_acr_cfg_check_entry_tail(xa_append_fast(al_at(succs_v, u), rest), xa_sb_put(u, true, seen), succs_v, ext_v, fn_name)
+            }
+        }
+    }
+}
+
+/// Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+// local
+fn xa_acr_cfg_dfs_cycles(stk: Val, state: Val, post: Val, succs_v: Val, fn_name: Val) -> Val {
+    if stk.is_none() {
+        cons(state, post)
+    } else {
+        let top = head(stk);
+        let u = head(top);
+        let rem = tail(top);
+        if rem.is_none() {
+            xa_acr_cfg_dfs_cycles(tail(stk), xa_sb_put(u, 2, state), cons(u, post), succs_v, fn_name)
+        } else {
+            let v = head(rem);
+            let stk1 = cons(cons(u, tail(rem)), tail(stk));
+            let vhit = xa_sb_get(v, state);
+            if vhit.is_none() {
+                xa_acr_cfg_dfs_cycles(cons(cons(v, al_at(succs_v, v)), stk1), xa_sb_put(v, 1, state), post, succs_v, fn_name)
+            } else if (tail(vhit) == 1) {
+                panic!("{}", xa_cat4("acr-cfg: poll-free cycle detected in ", fn_name, " at block ", v.to_string()));
+            } else {
+                xa_acr_cfg_dfs_cycles(stk1, state, post, succs_v, fn_name)
+            }
+        }
+    }
+}
+
+/// Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
+// local
+fn xa_acr_cfg_all_cycles(b: Val, nb: Val, state: Val, post: Val, succs_v: Val, fn_name: Val) -> Val {
+    if (b >= nb) {
+        reverse(post)
+    } else if al_truthy(xa_sb_has_p(b, state)) {
+        xa_acr_cfg_all_cycles(al_wrap((b + 1)), nb, state, post, succs_v, fn_name)
+    } else {
+        let r = xa_acr_cfg_dfs_cycles(vec![cons(b, al_at(succs_v, b))], xa_sb_put(b, 1, state), post, succs_v, fn_name);
+        xa_acr_cfg_all_cycles(al_wrap((b + 1)), nb, head(r), tail(r), succs_v, fn_name)
+    }
+}
+
+/// Compute max dp[v] across successor block IDs succs (0 when succs is empty).
+// local
+fn xa_acr_cfg_max_succ_dp(succs: Val, dp: Val, best: Val) -> Val {
+    if succs.is_none() {
+        best
+    } else {
+        let v = head(succs);
+        let dv = xa_sb_get_val(v, dp);
+        let d = (if dv.is_none() { 0 } else { dv });
+        xa_acr_cfg_max_succ_dp(tail(succs), dp, (if (d > best) { d } else { best }))
+    }
+}
+
+/// Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
+// local
+fn xa_acr_cfg_longest_path(rtopo: Val, icnt_v: Val, succs_v: Val, dp: Val, best: Val) -> Val {
+    if rtopo.is_none() {
+        best
+    } else {
+        let u = head(rtopo);
+        let du = al_wrap((al_at(icnt_v, u) + xa_acr_cfg_max_succ_dp(al_at(succs_v, u), dp, 0)));
+        let nbest = (if (du > best) { du } else { best });
+        xa_acr_cfg_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
+    }
+}
+
+/// Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
+/// external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+pub fn xa_acr_verify_post_ra_cfg(fn_name: Val, ir_list: Val) -> Val {
+    let insts = xa_norm_insts(ir_list);
+    if insts.is_none() {
+        panic!("{}", concat("acr-cfg: empty IR for ", fn_name));
+    } else {
+        let sr = xa_acr_cfg_split(insts, 0, 0, None, None, HashMap::new(), None);
+        let raw_blks = head(sr);
+        let lbl_map = tail(sr);
+        let raw_vec = xa_air_list_to_vec(raw_blks);
+        let nb = raw_vec.len();
+        if (nb <= 0) {
+            panic!("{}", concat("acr-cfg: no machine blocks for ", fn_name));
+        } else {
+            let rr = xa_acr_cfg_resolve(raw_vec, 0, nb, lbl_map, fn_name, None, None, None);
+            let icnt_v = nth(0, rr);
+            let succs_v = nth(1, rr);
+            let ext_v = nth(2, rr);
+            let has_in = xa_acr_cfg_collect_indeg(raw_vec, succs_v, 0, nb, HashMap::new());
+            let _jcov = xa_acr_cfg_check_jtbl_covered(raw_vec, 0, nb, has_in, fn_name);
+            let roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, has_in, None);
+            let _e = xa_acr_cfg_check_entry_tail(roots, HashMap::new(), succs_v, ext_v, fn_name);
+            let rtopo = xa_acr_cfg_all_cycles(0, nb, HashMap::new(), None, succs_v, fn_name);
+            let mx = xa_acr_cfg_longest_path(rtopo, icnt_v, succs_v, HashMap::new(), 0);
+            if (mx > 100000) {
+                panic!("{}", xa_cat4("acr-cfg: straight-line non-poll bound exceeded in ", fn_name, " max=", mx.to_string()));
+            } else {
+                cons(true, mx)
+            }
+        }
+    }
+}
+
+/// Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
+// local
+fn xa_acr_st_add_acr_bclos(fm: Val) -> Val {
+    let __th_1 = fm;
+    let __th_2 = xa_sb_put("__acr_b_self", vec!["rt_acr_self", "rt_acr_clo_self", 0], __th_1);
+    let __th_3 = xa_sb_put("__acr_b_spawn", vec!["rt_acr_spawn", "rt_acr_clo_spawn", 2], __th_2);
+    let __th_4 = xa_sb_put("__acr_b_send", vec!["rt_acr_send", "rt_acr_clo_send", 2], __th_3);
+    let __th_5 = xa_sb_put("__acr_b_recv", vec!["rt_acr_recv", "rt_acr_clo_recv", 0], __th_4);
+    let __th_6 = xa_sb_put("__acr_b_recv_timeout", vec!["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1], __th_5);
+    let __th_7 = xa_sb_put(
+        "__acr_b_recv_mbox_raw",
+        vec!["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1],
+        __th_6
+    );
+    xa_sb_put("__acr_b_monitor", vec!["rt_acr_monitor", "rt_acr_clo_monitor", 1], __th_7)
+}
+
+/// Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
+// local
+// !caps: (!jit !io !try)
+fn xa_acr_st_expect_audit_err(label: Val, forms: Val) -> Val {
+    let s1 = xa_air_m4b_stage1_user(forms, "all", true, None, None);
+    let r = xa_try(
+        (|| {
+            xa_acr_audit_and_rewrite_mod(nth(4, s1), nth(2, s1), nth(6, s1), true)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("err")) && al_truthy(xa_acr_p_starts_with_p(al_at(r, 1), "acr-pass:"))) {
+        true
+    } else {
+        panic!("{}", concat("acr-pass-selftest FAILED (expected acr-pass reject for ", concat(label, concat("): ", format_sexp(r)))));
+    }
+}
+
+/// Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
+// local
+// !caps: !try
+fn xa_acr_st_expect_cfg_err(label: Val, fn_name: Val, ir: Val) -> Val {
+    let r = xa_try(
+        (|| {
+            xa_acr_verify_post_ra_cfg(fn_name, ir)
+        })
+    );
+    if (al_eq(al_at(r, 0), sym("err")) && al_truthy(xa_acr_p_starts_with_p(al_at(r, 1), "acr-cfg:"))) {
+        true
+    } else {
+        panic!("{}", concat("acr-pass-selftest FAILED (expected acr-cfg reject for ", concat(label, concat("): ", format_sexp(r)))));
+    }
+}
+
+/// Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions.
+// local
+fn xa_acr_st_scan_insts(insts: Val, i: Val, n: Val, rt_m: Val, clo_m: Val) -> Val {
+    if (i >= n) {
+        cons(rt_m, clo_m)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let tgt = xa_air_v_callee_name(xa_air_inst_args(ins));
+        if (op == "call.rt") {
+            xa_acr_st_scan_insts(insts, al_wrap((i + 1)), n, xa_sb_put(tgt, true, rt_m), clo_m)
+        } else if (op == "h.clo.new") {
+            xa_acr_st_scan_insts(insts, al_wrap((i + 1)), n, rt_m, xa_sb_put(tgt, true, clo_m))
+        } else {
+            xa_acr_st_scan_insts(insts, al_wrap((i + 1)), n, rt_m, clo_m)
+        }
+    }
+}
+
+/// Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function.
+// local
+fn xa_acr_st_scan_blks(blks: Val, i: Val, nb: Val, rt_m: Val, clo_m: Val) -> Val {
+    if (i >= nb) {
+        cons(rt_m, clo_m)
+    } else {
+        let blk = xa_air_v_blk_at(blks, i);
+        let insts = xa_air_blk_insts(blk);
+        let r0 = xa_acr_st_scan_insts(insts, 0, xa_air_v_ninsts(insts), rt_m, clo_m);
+        let tm = xa_air_blk_term(blk);
+        let rt1 = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "tailcall.rt")) {
+            xa_sb_put(xa_air_v_callee_name(xa_air_term_args(tm)), true, head(r0))
+        } else {
+            head(r0)
+        };
+        xa_acr_st_scan_blks(blks, al_wrap((i + 1)), nb, rt1, tail(r0))
+    }
+}
+
+/// Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module.
+// local
+fn xa_acr_st_scan_mod(fns: Val, rt_m: Val, clo_m: Val) -> Val {
+    if fns.is_none() {
+        cons(rt_m, clo_m)
+    } else {
+        let blks = xa_air_fn_blocks(head(fns));
+        let r = xa_acr_st_scan_blks(blks, 0, xa_air_v_nblks(blks), rt_m, clo_m);
+        xa_acr_st_scan_mod(tail(fns), head(r), tail(r))
+    }
+}
+
+/// Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+// local
+fn xa_acr_st_compile_and_verify(fns: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, cnt: Val, max_np: Val) -> Val {
+    if fns.is_none() {
+        cons(cnt, max_np)
+    } else {
+        let fn_ = head(fns);
+        let fname = xa_air_fn_name(fn_);
+        let cr = xa_be_x64_compile_fn(fn_, fn_lbl_map, data_map, cmod, None);
+        if al_truthy(xa_air_err_p(cr)) {
+            panic!("{}", xa_cat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)));
+        } else {
+            let ir = nth(0, tail(cr));
+            let ncmod = nth(1, tail(cr));
+            let vr = xa_acr_verify_post_ra_cfg(fname, ir);
+            if (head(vr).is_none() || (tail(vr) <= 0)) {
+                panic!("{}", concat("acr-pass-selftest: bad CFG verifier result for ", fname));
+            } else {
+                xa_acr_st_compile_and_verify(tail(fns), fn_lbl_map, data_map, ncmod, al_wrap((cnt + 1)), (if (tail(vr) > max_np) { tail(vr) } else { max_np }))
+            }
+        }
+    }
+}
+
+/// Assert that condition cond-p holds, otherwise abort selftest with msg.
+// local
+fn xa_acr_st_assert(cond_p: Val, msg: Val) -> Val {
+    if al_truthy(cond_p) {
+        true
+    } else {
+        panic!("{}", concat("acr-pass-selftest FAILED: ", msg));
+    }
+}
+
+/// Check that no stock actor rt_clo_* label remains in bclo-refs.
+// local
+fn xa_acr_st_no_stock_actor_bclos(refs: Val) -> Val {
+    if refs.is_none() {
+        true
+    } else if al_truthy(xa_acr_p_actor_stock_clo_p(head(refs))) {
+        None
+    } else {
+        xa_acr_st_no_stock_actor_bclos(tail(refs))
+    }
+}
+
+/// Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
+/// poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+// !caps: (!jit !io !try)
+pub fn xa_acr_selftest_pass() -> Val {
+    xa_acr_st_expect_audit_err("pmap", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            vec![sym("xs")],
+            vec![sym("!actors")],
+            vec![sym("pmap"), vec![sym("lambda"), vec![sym("x")], vec![sym("+"), sym("x"), 1]], sym("xs")]
+        ]
+    ]);
+    xa_acr_st_expect_audit_err("node-listen", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            None,
+            vec![sym("!net"), sym("!actors")],
+            vec![sym("node-listen"), 1, 9000]
+        ]
+    ]);
+    xa_acr_st_expect_audit_err("read-line", vec![vec![sym("def"), sym("f"), None, vec![sym("!io")], vec![sym("read-line")]]]);
+    xa_acr_st_expect_audit_err("sys-exec", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            None,
+            vec![sym("!exec")],
+            vec![sym("sys-exec"), vec![sym("list"), "/bin/true"], ""]
+        ]
+    ]);
+    xa_acr_st_expect_audit_err("proc-spawn", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            None,
+            vec![sym("!exec")],
+            vec![sym("proc-spawn"), vec![sym("list"), "/bin/true"]]
+        ]
+    ]);
+    xa_acr_st_expect_audit_err("xa-jit-call", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            None,
+            vec![sym("!jit"), sym("!io"), sym("!try")],
+            vec![
+                sym("xa-jit-call"),
+                vec![sym("quote"), vec![vec![sym("def"), sym("g"), None, 1]]],
+                vec![sym("quote"), sym("g")],
+                None
+            ]
+        ]
+    ]);
+    xa_acr_st_expect_audit_err("hclo-force", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            None,
+            vec![sym("!actors"), sym("!dyn")],
+            vec![sym("let"), vec![vec![sym("g"), sym("force")]], sym("g")]
+        ]
+    ]);
+    xa_acr_st_expect_audit_err("future-macro", vec![vec![sym("def"), sym("f"), None, vec![sym("!actors")], vec![sym("future"), 42]]]);
+    xa_acr_st_expect_audit_err("par-let-macro", vec![
+        vec![
+            sym("def"),
+            sym("f"),
+            None,
+            vec![sym("!actors")],
+            vec![sym("par-let"), vec![vec![sym("a"), 1], vec![sym("b"), 2]], vec![sym("+"), sym("a"), sym("b")]]
+        ]
+    ]);
+    {
+        let s_ok = xa_air_m4b_stage1_user(
+            vec![vec![sym("def"), sym("id"), vec![sym("x")], sym("x")]],
+            "all",
+            true,
+            None,
+            None
+        );
+        let r_bclo = xa_try(
+            (|| {
+                xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), vec!["rt_clo_pmap"], true)
+            })
+        );
+        let bad_lmod = xa_air_mk_mod(
+            "m",
+            vec![vec!["d0", "sym", "rt_b_read_line"]],
+            xa_air_mod_funcs(nth(4, s_ok)),
+            xa_air_mod_attrs(nth(4, s_ok))
+        );
+        let r_data = xa_try(
+            (|| {
+                xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, true)
+            })
+        );
+        xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_pmap not rejected");
+        xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_read_line not rejected");
+    }
+    let forms = vec![
+        vec![
+            sym("def"),
+            sym("spin-sum"),
+            vec![sym("n"), sym("acc")],
+            vec![
+                sym("if"),
+                vec![sym("fx<="), sym("n"), 0],
+                sym("acc"),
+                vec![sym("spin-sum"), vec![sym("fx-"), sym("n"), 1], vec![sym("fx+"), sym("acc"), sym("n")]]
+            ]
+        ],
+        vec![
+            sym("def"),
+            sym("nested-loop"),
+            vec![sym("i"), sym("j"), sym("acc")],
+            vec![
+                sym("if"),
+                vec![sym("fx<="), sym("i"), 0],
+                sym("acc"),
+                vec![
+                    sym("if"),
+                    vec![sym("fx<="), sym("j"), 0],
+                    vec![sym("nested-loop"), vec![sym("fx-"), sym("i"), 1], 5, sym("acc")],
+                    vec![
+                        sym("nested-loop"),
+                        sym("i"),
+                        vec![sym("fx-"), sym("j"), 1],
+                        vec![sym("fx+"), sym("acc"), vec![sym("fx+"), sym("i"), sym("j")]]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("def"),
+            sym("two-switches"),
+            vec![sym("x"), sym("y")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("a"),
+                        vec![
+                            sym("case"),
+                            sym("x"),
+                            vec![0, 10],
+                            vec![1, 20],
+                            vec![2, 30],
+                            vec![3, 40],
+                            vec![4, 50],
+                            vec![5, 60],
+                            vec![sym("else"), 99]
+                        ]
+                    ],
+                    vec![
+                        sym("b"),
+                        vec![
+                            sym("case"),
+                            sym("y"),
+                            vec![0, 1],
+                            vec![1, 2],
+                            vec![2, 3],
+                            vec![3, 4],
+                            vec![4, 5],
+                            vec![5, 6],
+                            vec![sym("else"), 7]
+                        ]
+                    ]
+                ],
+                vec![sym("fx+"), sym("a"), sym("b")]
+            ]
+        ],
+        vec![
+            sym("def"),
+            sym("make-adder"),
+            vec![sym("k")],
+            vec![sym("lambda"), vec![sym("x")], vec![sym("fx+"), sym("x"), sym("k")]]
+        ],
+        vec![
+            sym("def"),
+            sym("ping"),
+            vec![sym("n")],
+            vec![sym("if"), vec![sym("fx<="), sym("n"), 0], 0, vec![sym("pong"), vec![sym("fx-"), sym("n"), 1]]]
+        ],
+        vec![
+            sym("def"),
+            sym("pong"),
+            vec![sym("n")],
+            vec![sym("if"), vec![sym("fx<="), sym("n"), 0], 1, vec![sym("ping"), vec![sym("fx-"), sym("n"), 1]]]
+        ],
+        vec![
+            sym("def"),
+            sym("try-demo"),
+            vec![sym("x")],
+            vec![sym("!try")],
+            vec![
+                sym("xa-try"),
+                vec![
+                    sym("lambda"),
+                    None,
+                    vec![
+                        sym("if"),
+                        vec![sym("fx="), sym("x"), 0],
+                        vec![sym("error"), "boom"],
+                        vec![sym("fx+"), sym("x"), 1]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("def"),
+            sym("actor-demo"),
+            vec![sym("target")],
+            vec![sym("!actors"), sym("!dyn")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("me"), vec![sym("self")]],
+                    vec![
+                        sym("child"),
+                        vec![
+                            sym("spawn"),
+                            vec![sym("lambda"), vec![sym("a"), sym("b")], vec![sym("fx+"), sym("a"), sym("b")]],
+                            vec![sym("list"), 1, 2]
+                        ]
+                    ],
+                    vec![sym("mon"), vec![sym("monitor"), sym("child")]],
+                    vec![sym("t1"), vec![sym("recv-timeout"), 10]],
+                    vec![sym("m1"), vec![sym("recv")]],
+                    vec![
+                        sym("m2"),
+                        vec![
+                            sym("recv-match"),
+                            vec![vec![sym("list"), vec![sym("quote"), sym("ok")], sym("v")], sym("v")],
+                            vec![sym("after"), 5, vec![sym("quote"), sym("to")]]
+                        ]
+                    ],
+                    vec![
+                        sym("clos"),
+                        vec![
+                            sym("list"),
+                            sym("self"),
+                            sym("spawn"),
+                            sym("send"),
+                            sym("recv"),
+                            sym("recv-timeout"),
+                            sym("monitor"),
+                            sym("car")
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("null"), sym("target")],
+                    vec![sym("list"), sym("me"), sym("child"), sym("mon"), sym("t1"), sym("m1"), sym("m2"), sym("clos")],
+                    vec![sym("send"), sym("target"), sym("m2")]
+                ]
+            ]
+        ]
+    ];
+    let s1 = xa_air_m4b_stage1_user(forms, "all", true, None, None);
+    let fn_lbl_map = xa_acr_st_add_acr_bclos(nth(1, s1));
+    let cmod0b = nth(2, s1);
+    let data_map = nth(3, s1);
+    let lmod0 = nth(4, s1);
+    let bclo0 = nth(6, s1);
+    let coop_r = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo0, None);
+    let coop_stats = nth(2, coop_r);
+    let pre_r = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo0, true);
+    let lmod_new = nth(0, pre_r);
+    let bclo_new = nth(1, pre_r);
+    let stats = nth(2, pre_r);
+    let scan = xa_acr_st_scan_mod(xa_air_mod_funcs(lmod_new), HashMap::new(), HashMap::new());
+    let rt_seen = head(scan);
+    let clo_seen = tail(scan);
+    xa_acr_st_assert((nth(2, coop_stats) == 0), "coop mode should insert 0 polls");
+    xa_acr_st_assert((nth(1, coop_stats) > 0), "coop mode should rewrite actor ops");
+    xa_acr_st_assert((nth(0, stats) > 0), "expected non-zero function count");
+    xa_acr_st_assert((nth(1, stats) >= 12), "expected actor call + closure rewrites");
+    xa_acr_st_assert((nth(2, stats) > 0), "expected preemption polls inserted");
+    xa_acr_st_assert(xa_acr_st_no_stock_actor_bclos(bclo_new), "stock actor rt_clo_* leaked into bclo-refs-new");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_self", rt_seen)))), "rt_b_self not rewritten");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_spawn", rt_seen)))), "rt_b_spawn not rewritten");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_send", rt_seen)))), "rt_b_send not rewritten");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_recv", rt_seen)))), "rt_b_recv not rewritten");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_recv_timeout", rt_seen)))), "rt_b_recv_timeout not rewritten");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_recv_mbox_raw", rt_seen)))), "rt_b_recv_mbox_raw not rewritten");
+    xa_acr_st_assert((!(al_truthy(xa_sb_has_p("rt_b_monitor", rt_seen)))), "rt_b_monitor not rewritten");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_self", rt_seen), "missing rt_acr_self");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_spawn", rt_seen), "missing rt_acr_spawn");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_send", rt_seen), "missing rt_acr_send");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv", rt_seen), "missing rt_acr_recv");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv_timeout", rt_seen), "missing rt_acr_recv_timeout");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv_mbox_raw", rt_seen), "missing rt_acr_recv_mbox_raw");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_monitor", rt_seen), "missing rt_acr_monitor");
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_poll", rt_seen), "missing rt_acr_poll");
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_self", clo_seen), "missing __acr_b_self");
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_spawn", clo_seen), "missing __acr_b_spawn");
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_send", clo_seen), "missing __acr_b_send");
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_recv", clo_seen), "missing __acr_b_recv");
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_recv_timeout", clo_seen), "missing __acr_b_recv_timeout");
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_monitor", clo_seen), "missing __acr_b_monitor");
+    let cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(lmod_new), fn_lbl_map, data_map, cmod0b, 0, 0);
+    let s1_o2 = xa_air_m4b_stage1_user(forms, "all", true, None, true);
+    let pre_o2 = xa_acr_audit_and_rewrite_mod(nth(4, s1_o2), nth(2, s1_o2), nth(6, s1_o2), true);
+    let cv_o2 = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, pre_o2)), xa_acr_st_add_acr_bclos(nth(1, s1_o2)), nth(3, s1_o2), nth(2, s1_o2), 0, 0);
+    xa_acr_st_assert((head(cv_o2) > 0), "-O2 compile-and-verify returned 0 funcs");
+    {
+        let ptr_fn = xa_air_opt_rebuild_fn(
+            xa_air_mk_fn(
+                "ptr_hdr_bad",
+                vec![vec!["p", "ptr", None]],
+                vec!["val"],
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
+            xa_air_list_to_vec(
+                vec![
+                    xa_air_mk_blk(
+                        0,
+                        "entry",
+                        vec![vec!["p", "ptr", None]],
+                        vec![],
+                        xa_air_mk_term("jump", vec![vec![sym("blk-ref"), "hdr", vec![vec![sym("var"), "p"]]]], None, None),
+                        None
+                    ),
+                    xa_air_mk_blk(
+                        1,
+                        "hdr",
+                        vec![vec!["q", "ptr", None]],
+                        vec![],
+                        xa_air_mk_term("jump", vec![vec![sym("blk-ref"), "hdr", vec![vec![sym("var"), "q"]]]], None, None),
+                        None
+                    )
+                ]
+            )
+        );
+        let ptr_mod = xa_air_mk_mod("ptr_bad", None, vec![ptr_fn], None);
+        let ptr_r = xa_try(
+            (|| {
+                xa_acr_audit_and_rewrite_mod(ptr_mod, None, None, true)
+            })
+        );
+        xa_acr_st_assert(al_eq(al_at(ptr_r, 0), sym("err")), "cycle header with raw ptr param was not rejected");
+    }
+    xa_acr_st_expect_cfg_err("poll-free-loop-after-entry", "mut_loop", vec![
+        vec![0, "xfn_mut_loop"],
+        vec![18, 5],
+        vec![9, "rt_acr_poll"],
+        vec![0, ".Lhdr"],
+        vec![12, 7, 8],
+        vec![10, 7, 0],
+        vec![5, "ne", ".Lhdr"],
+        vec![19, 5],
+        vec![21]
+    ]);
+    xa_acr_st_expect_cfg_err("poll-free-entry-loop", "mut_entry_loop", vec![vec![0, "xfn_mut_el"], vec![12, 7, 8], vec![5, "ne", "xfn_mut_el"], vec![21]]);
+    xa_acr_st_expect_cfg_err("unpolled-ext-tail-jmp", "mut_tail", vec![vec![0, "xfn_mut_tail"], vec![7, "xfn_other"]]);
+    xa_acr_st_expect_cfg_err("unpolled-indirect-jmp-r", "mut_ind", vec![vec![0, "xfn_mut_ind"], vec![2, 11, 10, 4], vec![60, 11]]);
+    xa_acr_st_expect_cfg_err("spoofed-jtbl-clobbered-reg", "mut_spoof", vec![
+        vec![0, "xfn_mut_spoof"],
+        vec![15, 11, "xjtbl_0"],
+        vec![2, 11, 10, 4],
+        vec![60, 11],
+        vec![0, "xjta_0"],
+        vec![21]
+    ]);
+    xa_acr_st_expect_cfg_err("backedge-lands-after-poll", "mut_after_poll", vec![
+        vec![0, "xfn_mut_ap"],
+        vec![9, "rt_acr_poll"],
+        vec![0, ".Lafter"],
+        vec![11, 7, 8],
+        vec![7, ".Lafter"]
+    ]);
+    concat("acr-pass-selftest ok: funcs=", head(cv).to_string(), " rewrites=", (nth(1, stats)).to_string(), " polls=", (nth(2, stats)).to_string(), " max_nonpoll=", tail(cv).to_string())
+}
+

@@ -1,0 +1,532 @@
+#!/usr/bin/env alien-run
+;;; tests/acr/scheduler-model-test.aln
+;;; Executable deterministic interleaving & invariant test suite for the P0
+;;; scheduler transition model (tests/acr/scheduler-model.aln).
+;;; Scope: P0 model verification only; no production concurrency claims.
+;;;
+;;; Run (O1 default):
+;;;   alien-run --lib-dir tests/acr tests/acr/scheduler-model-test.aln
+;;; Run (O2):
+;;;   alien-run -O2 --lib-dir tests/acr tests/acr/scheduler-model-test.aln
+
+(import scheduler-model :as sm)
+
+;; ---------------------------------------------------------------------------
+;; Minimal Assertion Helpers
+;; ---------------------------------------------------------------------------
+
+;; Return t when needle is a substring of haystack.
+(def- str-contains-at ((hay str) (ndl str) (i i64) (hlen i64) (nlen i64)) -> bool
+  (cond
+    ((fx> (fx+ i nlen) hlen) nil)
+    ((equal (sub hay i (fx+ i nlen)) ndl) t)
+    (t (str-contains-at hay ndl (fx+ i 1) hlen nlen))))
+
+;; Return t when any string in xs contains needle as a substring.
+(def- any-str-contains ((xs (list str)) (needle str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((str-contains-at (car xs) needle 0 (len (car xs)) (len needle)) t)
+    (t (any-str-contains (cdr xs) needle))))
+
+;; Return (t . nil) when cond-ok is true, otherwise (nil . msg).
+(def- assert-true ((cond-ok bool) (msg str)) -> (pair bool any)
+  (if cond-ok (cons t nil) (cons nil msg)))
+
+;; Return (t . nil) when actual equals expected, otherwise (nil . diagnostic).
+(def- assert-eq (actual expected (label str)) -> (pair bool any)
+  (if (equal actual expected)
+    (cons t nil)
+    (cons nil (cat label ": expected " (format-sexp expected)
+                   ", got " (format-sexp actual)))))
+
+;; Return (t . nil) when every assertion result in xs succeeded, else first failure.
+(def- all-ok ((xs (list (pair bool any)))) -> (pair bool any)
+  (cond
+    ((null xs) (cons t nil))
+    ((not (car (car xs))) (car xs))
+    (t (all-ok (cdr xs)))))
+
+;; Run a single named test case, printing PASS/FAIL and returning 1 on pass, 0 on fail.
+(def- run-case ((name str) (res (pair bool any))) -> i64 !io
+  (if (car res)
+    (progn
+      (print (cat "[PASS] " name))
+      1)
+    (progn
+      (print (cat "[FAIL] " name " -> " (str (cdr res))))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Basic wake / park / recv / exit / reap lifecycle
+;; ---------------------------------------------------------------------------
+
+;; Verify full actor lifecycle from spawn through park, wake, consume, exit, and off-stack reap.
+(def- test-wake-park-exit () -> (pair bool any)
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (evs (list
+                (sm/EvSpawn)
+                (sm/EvRun)
+                (sm/EvPreparePark 1 -1)
+                (sm/EvSuspended 1)
+                (sm/EvSend 1 1 'hello)
+                (sm/EvRun)
+                (sm/EvRecvConsume 1)
+                (sm/EvExit 1 'normal)
+                (sm/EvReap)))
+         (tr (sm/run-trace st0 evs))
+         (viols (car tr))
+         (st1 (cdr tr)))
+    (all-ok
+      (list
+        (assert-eq viols nil "invariants")
+        (assert-eq (sm/sched-running st1) 0 "running-cleared")
+        (assert-eq (len (sm/sched-actors st1)) 0 "descriptor-reaped")
+        (assert-eq (has (sm/sched-reaped-ids st1) 1) t "id-retired")
+        (assert-eq (sm/sched-timers st1) nil "timers-clean")
+        (assert-eq (sm/sched-reap-queue st1) nil "reap-queue-empty")
+        (assert-eq (reverse (sm/sched-consumed-log st1)) (list (list 1 'hello)) "consumed")
+        (assert-eq (reverse (sm/sched-exit-log st1)) (list (list 1 'normal)) "exited")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: SEND during Parking (no lost wakeup, no running/parking enqueue)
+;; ---------------------------------------------------------------------------
+
+;; Verify SEND arriving during Parking appends without enqueuing and SUSPENDED wakes immediately.
+(def- test-send-during-parking () -> (pair bool any)
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (r1 (sm/step-event st0 (sm/EvSpawn)))
+         (r2 (sm/step-event (sm/stepres-state r1) (sm/EvRun)))
+         (r3 (sm/step-event (sm/stepres-state r2) (sm/EvPreparePark 1 100)))
+         ;; Interleave SEND while actor 1 is still Parking (owns stack).
+         (r4 (sm/step-event (sm/stepres-state r3) (sm/EvSend 1 1 'ping)))
+         (st-mid (sm/stepres-state r4))
+         (v-mid (sm/check-invariants st-mid))
+         (a-mid (get (sm/sched-actors st-mid) 1))
+         ;; Now commit park on scheduler stack: must see non-empty mailbox and wake immediately.
+         (r5 (sm/step-event st-mid (sm/EvSuspended 1)))
+         (st-post (sm/stepres-state r5))
+         (v-post (sm/check-invariants st-post))
+         (tr-end (sm/run-trace st-post (list (sm/EvRun) (sm/EvRecvConsume 1)))))
+    (all-ok
+      (list
+        (assert-eq v-mid nil "invariants-during-parking")
+        (assert-eq (sm/actor-state-tag (sm/actor-state a-mid)) 'parking "still-parking")
+        (assert-eq (sm/sched-runq st-mid) nil "not-enqueued-while-parking")
+        (assert-eq (sm/stepres-value r5) 'woke-msg "suspended-woke-msg")
+        (assert-eq v-post nil "invariants-after-suspended")
+        (assert-eq (sm/sched-timers st-post) nil "no-timer-armed")
+        (assert-eq (sm/sched-runq st-post) (list 1) "enqueued-once")
+        (assert-eq (car tr-end) nil "invariants-end")
+        (assert-eq (reverse (sm/sched-consumed-log (cdr tr-end)))
+                   (list (list 1 'ping)) "ping-consumed")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: At-most-once enqueue under repeated SEND + WAKE + FIFO mailbox
+;; ---------------------------------------------------------------------------
+
+;; Verify multiple SENDs and WAKEs to a waiting/runnable actor enqueue it at most once.
+(def- test-at-most-once-enqueue () -> (pair bool any)
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (evs (list
+                (sm/EvSpawn)
+                (sm/EvRun)
+                (sm/EvPreparePark 1 50)
+                (sm/EvSuspended 1)
+                (sm/EvSend 1 1 'm1)
+                (sm/EvSend 1 1 'm2)
+                (sm/EvWake 1 1)
+                (sm/EvSend 1 1 'm3)))
+         (tr (sm/run-trace st0 evs))
+         (st1 (cdr tr))
+         (tr2 (sm/run-trace st1 (list (sm/EvRun)
+                                      (sm/EvRecvConsume 1)
+                                      (sm/EvRecvConsume 1)
+                                      (sm/EvRecvConsume 1)))))
+    (all-ok
+      (list
+        (assert-eq (car tr) nil "invariants-before-consume")
+        (assert-eq (sm/sched-runq st1) (list 1) "single-runq-entry")
+        (assert-eq (sm/sched-timers st1) nil "timer-canceled-on-send")
+        (assert-eq (car tr2) nil "invariants-after-consume")
+        (assert-eq (reverse (sm/sched-consumed-log (cdr tr2)))
+                   (list (list 1 'm1) (list 1 'm2) (list 1 'm3)) "fifo-mailbox")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 4: Exact deadline precedence interleavings
+;; ---------------------------------------------------------------------------
+
+;; Verify deterministic precedence when now == deadline under park, send, and timeout races.
+(def- test-exact-deadline-precedence () -> (pair bool any)
+  ;; 4a: Message wins over expired deadline during SUSPENDED.
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (t4a (sm/run-trace st0 (list (sm/EvTick 10)
+                                      (sm/EvSpawn)
+                                      (sm/EvRun)
+                                      (sm/EvPreparePark 1 10)
+                                      (sm/EvSend 1 1 'urgent)
+                                      (sm/EvSuspended 1))))
+         (a4a (get (sm/sched-actors (cdr t4a)) 1))
+         ;; 4b: Empty mailbox + exact deadline during SUSPENDED wakes with timeout immediately.
+         (t4b (sm/run-trace st0 (list (sm/EvTick 10)
+                                      (sm/EvSpawn)
+                                      (sm/EvRun)
+                                      (sm/EvPreparePark 1 10)
+                                      (sm/EvSuspended 1))))
+         (a4b (get (sm/sched-actors (cdr t4b)) 1))
+         ;; 4c: SEND linearizes before TIMEOUT at exact deadline -> TIMEOUT is stale-timer-ignored.
+         (t4c-base (sm/run-trace st0 (list (sm/EvSpawn)
+                                           (sm/EvRun)
+                                           (sm/EvPreparePark 1 20)
+                                           (sm/EvSuspended 1)
+                                           (sm/EvSend 1 1 'first))))
+         (st4c-at20 (sm/stepres-state (sm/step-event (cdr t4c-base) (sm/EvTick 20))))
+         (r4c-to (sm/step-event st4c-at20 (sm/EvTimeout 1 1 20)))
+         ;; 4d: TIMEOUT linearizes before SEND at exact deadline -> SEND does not double-enqueue.
+         (t4d (sm/run-trace st0 (list (sm/EvSpawn)
+                                      (sm/EvRun)
+                                      (sm/EvPreparePark 1 20)
+                                      (sm/EvSuspended 1)
+                                      (sm/EvTick 20)
+                                      (sm/EvSend 1 1 'after-to))))
+         (a4d (get (sm/sched-actors (cdr t4d)) 1)))
+    (all-ok
+      (list
+        (assert-eq (car t4a) nil "4a-invariants")
+        (assert-eq (sm/actor-last-wake a4a) 'msg "4a-msg-wins")
+        (assert-eq (sm/sched-timers (cdr t4a)) nil "4a-no-timer")
+        (assert-eq (car t4b) nil "4b-invariants")
+        (assert-eq (sm/actor-last-wake a4b) 'timeout "4b-timeout-wins")
+        (assert-eq (sm/sched-timers (cdr t4b)) nil "4b-no-timer")
+        (assert-eq (car t4c-base) nil "4c-invariants")
+        (assert-eq (sm/stepres-status r4c-to) 'stale-timer-ignored "4c-timeout-ignored")
+        (assert-eq (sm/check-invariants (sm/stepres-state r4c-to)) nil "4c-post-invariants")
+        (assert-eq (car t4d) nil "4d-invariants")
+        (assert-eq (sm/actor-last-wake a4d) 'timeout "4d-timeout-first")
+        (assert-eq (sm/sched-runq (cdr t4d)) (list 1) "4d-single-enqueue")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Old wait-epoch timer rejection
+;; ---------------------------------------------------------------------------
+
+;; Verify a stale timer from wait-epoch 1 cannot wake an actor waiting in wait-epoch 2.
+(def- test-old-epoch-timer-rejected () -> (pair bool any)
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (tr1 (sm/run-trace st0 (list
+                                  (sm/EvSpawn)
+                                  (sm/EvRun)
+                                  (sm/EvPreparePark 1 10)
+                                  (sm/EvSuspended 1)
+                                  (sm/EvSend 1 1 'wake1)
+                                  (sm/EvRun)
+                                  (sm/EvRecvConsume 1)
+                                  (sm/EvPreparePark 1 50)
+                                  (sm/EvSuspended 1)
+                                  (sm/EvTick 15))))
+         (st1 (cdr tr1))
+         ;; Explicitly attempt stale epoch-1 timeout at now=15.
+         (r-stale (sm/step-event st1 (sm/EvTimeout 1 1 10)))
+         (st2 (sm/stepres-state r-stale))
+         (a2 (get (sm/sched-actors st2) 1))
+         ;; Now advance to 50 so the legitimate epoch-2 timer fires.
+         (tr3 (sm/run-trace st2 (list (sm/EvTick 35))))
+         (a3 (get (sm/sched-actors (cdr tr3)) 1)))
+    (all-ok
+      (list
+        (assert-eq (car tr1) nil "invariants-before-stale")
+        (assert-eq (sm/stepres-status r-stale) 'stale-timer-ignored "stale-epoch-rejected")
+        (assert-eq (sm/check-invariants st2) nil "invariants-after-stale")
+        (assert-eq (sm/actor-state-tag (sm/actor-state a2)) 'waiting "still-waiting-ep2")
+        (assert-eq (sm/actor-wait-epoch a2) 2 "epoch-is-2")
+        (assert-eq (car tr3) nil "invariants-after-ep2-timeout")
+        (assert-eq (sm/actor-state-tag (sm/actor-state a3)) 'runnable "woke-on-ep2")
+        (assert-eq (sm/sched-timers (cdr tr3)) nil "ep2-timer-cleaned")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 6: Sibling FIFO fairness & preemption
+;; ---------------------------------------------------------------------------
+
+;; Verify uniform-priority FIFO dispatch across three siblings under preemption and wake.
+(def- test-sibling-fifo-fairness () -> (pair bool any)
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (evs (list
+                (sm/EvSpawn)
+                (sm/EvSpawn)
+                (sm/EvSpawn)
+                ;; Round 1: 1, 2, 3
+                (sm/EvRun) (sm/EvPreempt 1)
+                (sm/EvRun) (sm/EvPreempt 2)
+                (sm/EvRun) (sm/EvPreempt 3)
+                ;; Round 2: 1, 2 (parks), 3 (wakes 2 -> tail), 1, 3, 2
+                (sm/EvRun) (sm/EvPreempt 1)
+                (sm/EvRun) (sm/EvPreparePark 2 -1) (sm/EvSuspended 2)
+                (sm/EvRun) (sm/EvSend 2 2 'hi-sibling) (sm/EvPreempt 3)
+                (sm/EvRun) (sm/EvPreempt 1)
+                (sm/EvRun) (sm/EvRecvConsume 2) (sm/EvPreempt 2)
+                (sm/EvRun) (sm/EvPreempt 3)))
+         (tr (sm/run-trace st0 evs))
+         (st1 (cdr tr)))
+    (all-ok
+      (list
+        (assert-eq (car tr) nil "invariants")
+        (assert-eq (reverse (sm/sched-dispatch-log st1))
+                   (list 1 2 3 1 2 3 1 2 3) "strict-fifo-order")
+        (assert-eq (reverse (sm/sched-consumed-log st1))
+                   (list (list 2 'hi-sibling)) "sibling-msg-delivered")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 7: Saturated runnable queue does not starve expired timers
+;; ---------------------------------------------------------------------------
+
+;; Verify expired timers are serviced on TICK even when runq is continuously non-empty.
+(def- test-timer-fairness-saturated-runq () -> (pair bool any)
+  (let* ((st0 (sm/make-initial-state (sm/default-config)))
+         (evs (list
+                (sm/EvSpawn)
+                (sm/EvSpawn)
+                (sm/EvSpawn)
+                ;; Actor 1 parks with deadline 10; actors 2 and 3 keep runq saturated.
+                (sm/EvRun) (sm/EvPreparePark 1 10) (sm/EvSuspended 1)
+                (sm/EvRun) (sm/EvPreempt 2)
+                (sm/EvRun) (sm/EvPreempt 3)
+                ;; runq is (2 3) right now; advance clock to 10.
+                (sm/EvTick 10)
+                ;; Drain one full FIFO cycle: 2, 3, then woken 1 must run!
+                (sm/EvRun) (sm/EvPreempt 2)
+                (sm/EvRun) (sm/EvPreempt 3)
+                (sm/EvRun) (sm/EvPreempt 1)))
+         (tr (sm/run-trace st0 evs))
+         (st1 (cdr tr)))
+    (all-ok
+      (list
+        (assert-eq (car tr) nil "invariants")
+        (assert-eq (sm/sched-timers st1) nil "expired-timer-cleared")
+        (assert-eq (reverse (sm/sched-dispatch-log st1))
+                   (list 1 2 3 2 3 1) "actor1-woken-and-dispatched")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 8: Generation, never-reissued IDs, bounded descriptors, no resurrection
+;; ---------------------------------------------------------------------------
+
+;; Verify bounded actor table, off-stack reap reuse of slots without ID reuse, and ID exhaustion.
+(def- test-generation-and-descriptor-cleanup () -> (pair bool any)
+  (let* ((cfg (sm/make-config 2 3 4 4 4 (sm/FaultNone)))
+         (st0 (sm/make-initial-state cfg))
+         (r1 (sm/step-event st0 (sm/EvSpawn)))
+         (r2 (sm/step-event (sm/stepres-state r1) (sm/EvSpawn)))
+         ;; Table is full (2/2).
+         (r-full (sm/step-event (sm/stepres-state r2) (sm/EvSpawn)))
+         ;; Run actor 1 and exit (not yet reaped).
+         (r-run1 (sm/step-event (sm/stepres-state r-full) (sm/EvRun)))
+         (r-exit1 (sm/step-event (sm/stepres-state r-run1) (sm/EvExit 1 'done)))
+         ;; Sending to exited actor 1 or firing timeout on it must fail cleanly.
+         (r-stale-send (sm/step-event (sm/stepres-state r-exit1) (sm/EvSend 1 1 'ghost)))
+         (r-stale-to (sm/step-event (sm/stepres-state r-stale-send) (sm/EvTimeout 1 0 0)))
+         ;; Off-stack reap frees descriptor slot while retiring ID 1 forever.
+         (r-reap1 (sm/step-event (sm/stepres-state r-stale-to) (sm/EvReap)))
+         ;; New spawn succeeds with id=3, gen=3 (never reissues id=1).
+         (r3 (sm/step-event (sm/stepres-state r-reap1) (sm/EvSpawn)))
+         ;; Wrong generation on live actor 3 must be rejected.
+         (r-bad-gen (sm/step-event (sm/stepres-state r3) (sm/EvSend 3 1 'wrong-gen)))
+         (r-bad-wake (sm/step-event (sm/stepres-state r-bad-gen) (sm/EvWake 3 2)))
+         ;; Exit & reap actor 2, then attempt spawn past max-id=3 -> id-exhausted.
+         (tr-exit2 (sm/run-trace (sm/stepres-state r-bad-wake)
+                                 (list (sm/EvRun) (sm/EvExit 2 'done) (sm/EvReap))))
+         (r-exhaust (sm/step-event (cdr tr-exit2) (sm/EvSpawn))))
+    (all-ok
+      (list
+        (assert-eq (sm/stepres-value r1) (cons 1 1) "spawn-1")
+        (assert-eq (sm/stepres-value r2) (cons 2 2) "spawn-2")
+        (assert-eq (sm/stepres-status r-full) 'table-full "bounded-table")
+        (assert-eq (sm/stepres-status r-stale-send) 'stale-pid "exited-send-rejected")
+        (assert-eq (sm/stepres-status r-stale-to) 'stale-timer-exited "exited-timer-rejected")
+        (assert-eq (sm/stepres-value r-reap1) 1 "reaped-1")
+        (assert-eq (sm/stepres-value r3) (cons 3 3) "fresh-id-and-gen")
+        (assert-eq (sm/stepres-status r-bad-gen) 'stale-pid "wrong-gen-send")
+        (assert-eq (sm/stepres-status r-bad-wake) 'stale-pid "wrong-gen-wake")
+        (assert-eq (car tr-exit2) nil "invariants-exit2")
+        (assert-eq (sm/stepres-status r-exhaust) 'id-exhausted "id-exhaustion-no-wrap")
+        (assert-eq (sm/check-invariants (sm/stepres-state r-exhaust)) nil "final-invariants")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 9: Timer cleanup on EXIT, bounded mailbox, and seq+futex sleep check
+;; ---------------------------------------------------------------------------
+
+;; Verify timer cleanup, bounded mailbox rejection, and scheduler sleep-sequence abort/commit.
+(def- test-cleanup-bounds-and-sleep-seq () -> (pair bool any)
+  (let* ((cfg (sm/make-config 4 16 2 4 4 (sm/FaultNone)))
+         (st0 (sm/make-initial-state cfg))
+         ;; Sleep check while idle with matching seq succeeds.
+         (seq0 (sm/sched-seq st0))
+         (r-slp0 (sm/step-event st0 (sm/EvSleepCheck seq0)))
+         ;; Spawn wakes scheduler and increments seq.
+         (r-sp1 (sm/step-event (sm/stepres-state r-slp0) (sm/EvSpawn)))
+         (st-sp1 (sm/stepres-state r-sp1))
+         ;; Mailbox bound (max-mailbox=2): 3rd send fails closed.
+         (r-m1 (sm/step-event st-sp1 (sm/EvSend 1 1 'a)))
+         (r-m2 (sm/step-event (sm/stepres-state r-m1) (sm/EvSend 1 1 'b)))
+         (r-m3 (sm/step-event (sm/stepres-state r-m2) (sm/EvSend 1 1 'c)))
+         ;; Run, drain, park with timer, wake, run, exit -> timer and mailbox cleaned up.
+         (tr-clean (sm/run-trace (sm/stepres-state r-m3)
+                                 (list (sm/EvRun)
+                                       (sm/EvRecvConsume 1)
+                                       (sm/EvRecvConsume 1)
+                                       (sm/EvPreparePark 1 99)
+                                       (sm/EvSuspended 1)
+                                       (sm/EvWake 1 1)
+                                       (sm/EvRun)
+                                       (sm/EvExit 1 'done)
+                                       (sm/EvReap))))
+         (st-idle (cdr tr-clean))
+         ;; Stale observed-seq aborts sleep even when idle.
+         (r-slp-stale (sm/step-event st-idle (sm/EvSleepCheck seq0)))
+         ;; Current observed-seq enters sleep cleanly.
+         (r-slp-ok (sm/step-event (sm/stepres-state r-slp-stale)
+                                  (sm/EvSleepCheck (sm/sched-seq st-idle)))))
+    (all-ok
+      (list
+        (assert-eq (sm/stepres-status r-slp0) 'ok "initial-sleep-ok")
+        (assert-eq (sm/sched-sleeping (sm/stepres-state r-slp0)) t "sleeping-set")
+        (assert-eq (sm/sched-sleeping st-sp1) nil "spawn-clears-sleeping")
+        (assert-eq (sm/stepres-status r-m1) 'ok "mb-1-ok")
+        (assert-eq (sm/stepres-status r-m2) 'ok "mb-2-ok")
+        (assert-eq (sm/stepres-status r-m3) 'mailbox-full "mb-3-bounded")
+        (assert-eq (car tr-clean) nil "clean-trace-invariants")
+        (assert-eq (sm/sched-timers st-idle) nil "timers-cleaned-on-exit")
+        (assert-eq (sm/stepres-status r-slp-stale) 'sleep-aborted "stale-seq-aborts-sleep")
+        (assert-eq (sm/stepres-status r-slp-ok) 'ok "fresh-seq-sleeps")
+        (assert-eq (sm/check-invariants (sm/stepres-state r-slp-ok)) nil "end-invariants")))))
+
+;; ---------------------------------------------------------------------------
+;; Test 10: Deterministic interleaving sweep across 6 wake/park/timeout/exit schedules
+;; ---------------------------------------------------------------------------
+
+;; Run a list of event traces from a fresh default state and verify zero invariant violations
+;; plus full completion (zero live actors, empty runq, and empty reap-queue).
+(def- sweep-schedules ((scheds (list (list sm/Event))) (idx i64)) -> (pair bool any)
+  (if (null scheds)
+    (cons t nil)
+    (let* ((st0 (sm/make-initial-state (sm/default-config)))
+           (tr (sm/run-trace st0 (car scheds)))
+           (stf (cdr tr)))
+      (cond
+        ((not (null (car tr)))
+         (cons nil (cat "schedule-" (str idx) "-viol: " (format-sexp (car tr)))))
+        ((not (and (fx= (len (sm/sched-actors stf)) 0)
+                   (null (sm/sched-runq stf))
+                   (null (sm/sched-reap-queue stf))))
+         (cons nil (cat "schedule-" (str idx) "-incomplete: actors=" (str (len (sm/sched-actors stf))))))
+        (t (sweep-schedules (cdr scheds) (fx+ idx 1)))))))
+
+;; Verify 6 distinct interleavings of two actors racing over park, send, timeout, preempt, exit, reap.
+(def- test-interleaving-sweep () -> (pair bool any)
+  (let ((s1 (list (sm/EvSpawn) (sm/EvSpawn)
+                  (sm/EvRun) (sm/EvPreparePark 1 10) (sm/EvSend 1 1 'x) (sm/EvSuspended 1)
+                  (sm/EvRun) (sm/EvExit 2 'ok) (sm/EvRun) (sm/EvRecvConsume 1) (sm/EvExit 1 'ok)
+                  (sm/EvReap) (sm/EvReap)))
+        (s2 (list (sm/EvSpawn) (sm/EvSpawn)
+                  (sm/EvRun) (sm/EvPreparePark 1 10) (sm/EvSuspended 1)
+                  (sm/EvRun) (sm/EvSend 1 1 'x) (sm/EvPreempt 2)
+                  (sm/EvTick 10) (sm/EvTimeout 1 1 10)
+                  (sm/EvRun) (sm/EvRecvConsume 1) (sm/EvExit 1 'ok)
+                  (sm/EvRun) (sm/EvExit 2 'ok) (sm/EvReap) (sm/EvReap)))
+        (s3 (list (sm/EvSpawn) (sm/EvSpawn)
+                  (sm/EvRun) (sm/EvPreparePark 1 5) (sm/EvSuspended 1)
+                  (sm/EvTick 5) (sm/EvSend 1 1 'late)
+                  (sm/EvRun) (sm/EvExit 2 'ok)
+                  (sm/EvRun) (sm/EvRecvConsume 1) (sm/EvExit 1 'ok)
+                  (sm/EvReap) (sm/EvReap)))
+        (s4 (list (sm/EvSpawn) (sm/EvSpawn)
+                  (sm/EvRun) (sm/EvPreparePark 1 10) (sm/EvSuspended 1)
+                  (sm/EvWake 1 1) (sm/EvWake 1 1) (sm/EvSend 1 1 'after-wake)
+                  (sm/EvRun) (sm/EvPreempt 2)
+                  (sm/EvRun) (sm/EvRecvConsume 1) (sm/EvExit 1 'ok)
+                  (sm/EvReap) (sm/EvRun) (sm/EvExit 2 'ok) (sm/EvReap)))
+        (s5 (list (sm/EvSpawn) (sm/EvSpawn)
+                  (sm/EvRun) (sm/EvPreparePark 1 20) (sm/EvSuspended 1)
+                  (sm/EvRun) (sm/EvPreparePark 2 10) (sm/EvSuspended 2)
+                  (sm/EvSleepCheck 2)
+                  (sm/EvTick 10) (sm/EvRun) (sm/EvSend 1 1 'from2) (sm/EvExit 2 'ok)
+                  (sm/EvTick 10) (sm/EvRun) (sm/EvRecvConsume 1) (sm/EvExit 1 'ok)
+                  (sm/EvReap) (sm/EvReap)))
+        (s6 (list (sm/EvSpawn) (sm/EvSpawn)
+                  (sm/EvRun) (sm/EvPreempt 1)
+                  (sm/EvRun) (sm/EvPreparePark 2 5) (sm/EvTick 5) (sm/EvSuspended 2)
+                  (sm/EvRun) (sm/EvExit 1 'ok) (sm/EvReap)
+                  (sm/EvRun) (sm/EvExit 2 'ok) (sm/EvReap))))
+    (sweep-schedules (list s1 s2 s3 s4 s5 s6) 1)))
+
+;; ---------------------------------------------------------------------------
+;; Test 11: Broken Mutants MUST fail invariant checks
+;; ---------------------------------------------------------------------------
+
+;; Verify FaultLostWakeup, FaultDoubleEnqueue, and FaultStaleTimer are caught by check-invariants.
+(def- test-broken-mutants-caught () -> (pair bool any)
+  (let* (;; Mutant 1: Lost wakeup when SEND arrives during Parking.
+         (cfg-lost (sm/make-config 8 64 16 16 4 (sm/FaultLostWakeup)))
+         (tr-lost (sm/run-trace (sm/make-initial-state cfg-lost)
+                                (list (sm/EvSpawn)
+                                      (sm/EvRun)
+                                      (sm/EvPreparePark 1 100)
+                                      (sm/EvSend 1 1 'lost-msg)
+                                      (sm/EvSuspended 1))))
+         ;; Mutant 2: Double enqueue when two SENDs hit a waiting/runnable actor.
+         (cfg-dup (sm/make-config 8 64 16 16 4 (sm/FaultDoubleEnqueue)))
+         (tr-dup (sm/run-trace (sm/make-initial-state cfg-dup)
+                               (list (sm/EvSpawn)
+                                     (sm/EvRun)
+                                     (sm/EvPreparePark 1 100)
+                                     (sm/EvSuspended 1)
+                                     (sm/EvSend 1 1 'm1)
+                                     (sm/EvSend 1 1 'm2))))
+         ;; Mutant 3: Stale timer retained across wake and firing on new wait epoch.
+         (cfg-stale (sm/make-config 8 64 16 16 4 (sm/FaultStaleTimer)))
+         (tr-stale (sm/run-trace (sm/make-initial-state cfg-stale)
+                                 (list (sm/EvSpawn)
+                                       (sm/EvRun)
+                                       (sm/EvPreparePark 1 10)
+                                       (sm/EvSuspended 1)
+                                       (sm/EvSend 1 1 'wake1))))
+         ;; Continue past the first violation into wait-epoch 2 to prove stale-epoch detection too.
+         (st-s1 (sm/stepres-state (sm/step-event (cdr tr-stale) (sm/EvRun))))
+         (st-s2 (sm/stepres-state (sm/step-event st-s1 (sm/EvRecvConsume 1))))
+         (st-s3 (sm/stepres-state (sm/step-event st-s2 (sm/EvPreparePark 1 50))))
+         (st-s4 (sm/stepres-state (sm/step-event st-s3 (sm/EvSuspended 1))))
+         (viols-ep2 (sm/check-invariants st-s4))
+         (st-s5 (sm/stepres-state (sm/step-event st-s4 (sm/EvTick 10))))
+         (a-s5 (get (sm/sched-actors st-s5) 1)))
+    (all-ok
+      (list
+        (assert-true (any-str-contains (car tr-lost) "lost-wakeup-waiting-with-mailbox")
+                     (cat "mutant-lost-wakeup-not-caught: " (format-sexp (car tr-lost))))
+        (assert-true (any-str-contains (car tr-dup) "duplicate-in-runq")
+                     (cat "mutant-double-enqueue-not-caught: " (format-sexp (car tr-dup))))
+        (assert-true (any-str-contains (car tr-stale) "timer-non-waiting-actor")
+                     (cat "mutant-stale-timer-not-caught: " (format-sexp (car tr-stale))))
+        (assert-true (any-str-contains viols-ep2 "timer-stale-epoch")
+                     (cat "mutant-stale-epoch-not-caught: " (format-sexp viols-ep2)))
+        (assert-eq (sm/actor-state-tag (sm/actor-state a-s5)) 'runnable
+                   "mutant-stale-timer-premature-wake")))))
+
+;; ---------------------------------------------------------------------------
+;; Main Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Execute all P0 scheduler model tests and exit 0 iff all 11 test suites pass.
+(def xa-cli-main () -> i64 !io
+  (print "=== P0 Scheduler Transition Model Test Suite (deterministic, non-concurrent) ===")
+  (let* ((p0 0)
+         (p1 (fx+ p0 (run-case "1. wake-park-exit lifecycle" (test-wake-park-exit))))
+         (p2 (fx+ p1 (run-case "2. send-during-parking (no lost wakeup)" (test-send-during-parking))))
+         (p3 (fx+ p2 (run-case "3. at-most-once enqueue & FIFO mailbox" (test-at-most-once-enqueue))))
+         (p4 (fx+ p3 (run-case "4. exact deadline precedence" (test-exact-deadline-precedence))))
+         (p5 (fx+ p4 (run-case "5. old wait-epoch timer rejected" (test-old-epoch-timer-rejected))))
+         (p6 (fx+ p5 (run-case "6. sibling FIFO fairness & preemption" (test-sibling-fifo-fairness))))
+         (p7 (fx+ p6 (run-case "7. timer fairness under saturated runq" (test-timer-fairness-saturated-runq))))
+         (p8 (fx+ p7 (run-case "8. generation, never-reissued IDs & descriptor cleanup" (test-generation-and-descriptor-cleanup))))
+         (p9 (fx+ p8 (run-case "9. timer cleanup, bounds & sleep-seq predicate" (test-cleanup-bounds-and-sleep-seq))))
+         (p10 (fx+ p9 (run-case "10. deterministic 6-schedule interleaving sweep" (test-interleaving-sweep))))
+         (p11 (fx+ p10 (run-case "11. broken mutants caught (lost-wakeup, double-enqueue, stale-timer)" (test-broken-mutants-caught))))
+         (total 11))
+    (print (cat "SUMMARY: " (str p11) "/" (str total) " passed"))
+    (if (fx= p11 total) 0 1)))
