@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 337 fns, 0 structs | 31 effectful]
-// effects: sys-exec=5
+// [Alien pure view (go) | 364 fns, 0 structs | 49 effectful]
+// effects: sys-exec=5, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -150,6 +150,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
@@ -186,6 +187,8 @@ type XaiIntPairList = []XaiIntPair
 type XaiRslotsMap = map[int64]any
 
 type XaiInstMap = map[int64][]any
+
+type XaiInstVec = []any
 
 type XaiStateMap = map[int64][]any
 
@@ -1771,22 +1774,27 @@ func xavIsTermInstP(ins []any) bool {
 	return alOr((op == 5), func() any { return alOr((op == 6), func() any { return alOr((op == 7), func() any { return alOr((op == 8), func() any { return alOr((op == 21), func() any { return alOr((op == 60), func() any { return alAnd((op == 9), func() any { return xavTrapLabelP(nth(1, ins)) }) }) }) }) }) }) })
 }
 
-// Index a function's instructions by offset, mapping labels and marking basic-block leader indices.
-func xavIndexFnLoop(insts []any, idx int64, imap XaiInstMap, l2i XaiStrIntMap, llist []any, bstarts XaiIntSet) []any {
+// Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
+func xavIndexFnLoop(insts []any, idx int64, l2i XaiStrIntMap, llist []any, bstarts XaiIntSet) []any {
 	if (insts == nil) {
-		return []any{idx, imap, l2i, reverse(llist), bstarts}
+		return []any{idx, l2i, reverse(llist), bstarts}
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
-		imap2 := alPut(imap, idx, ins)
 		bs1 := func() any { if (idx == 0) { return alPut(bstarts, 0, true) }; return bstarts }()
 		isLbl := (op == 0)
 		l2i2 := func() any { if alTruthy(isLbl) { return alPut(l2i, xavLblKey(nth(1, ins)), idx) }; return l2i }()
 		llist2 := func() any { if alTruthy(isLbl) { return alCons(nth(1, ins), llist) }; return llist }()
 		bs2 := func() any { if alTruthy(isLbl) { return alPut(bs1, idx, true) }; return bs1 }()
 		bs3 := func() any { if (alTruthy(xavIsTermInstP(ins)) && (!(alTail(insts) == nil))) { return alPut(bs2, alWrap((idx + 1)), true) }; return bs2 }()
-		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), imap2, l2i2, llist2, bs3)
+		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), l2i2, llist2, bs3)
 	}
+}
+
+// Build O(1) instruction vector, label map, label list, and block-start set for one function.
+func xavIndexFn(insts []any) []any {
+	res := xavIndexFnLoop(insts, 0, map[any]any{}, nil, map[any]any{})
+	return []any{nth(0, res), alApply(vec, insts), nth(1, res), nth(2, res), nth(3, res)}
 }
 
 // Build basic blocks from bstarts over 0..n-1
@@ -1820,12 +1828,12 @@ func xavMapLblsToBlks(ks XaiStrList, l2i XaiStrIntMap, i2b XaiIntIntMap, out Xai
 // Check if jmp-r at last-idx is a case jump-table dispatch:
 // Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
 // Returns jump-table label string or nil
-func xavJtblLabelAt(imap XaiInstMap, startIdx int64, lastIdx int64, dstReg int64) any {
+func xavJtblLabelAt(imap XaiInstVec, startIdx int64, lastIdx int64, dstReg int64) any {
 	if (alWrap((lastIdx - startIdx)) < 2) {
 		return nil
 	} else {
-		i1 := alGet(imap, alWrap((lastIdx - 1)))
-		i2 := alGet(imap, alWrap((lastIdx - 2)))
+		i1 := alAt(imap, alWrap((lastIdx - 1)))
+		i2 := alAt(imap, alWrap((lastIdx - 2)))
 		if ((alHead(i1) == 44) && (nth(1, i1) == dstReg) && (alHead(i2) == 15) && (nth(1, i2) == nth(2, i1)) && stringp(nth(2, i2)) && alTruthy(xavStrContainsP(nth(2, i2), ".Lctbl_"))) {
 			return nth(2, i2)
 		} else {
@@ -1861,12 +1869,12 @@ func xavJtblSuccs(tlbl string, llist []any, l2b XaiStrIntMap) XaiIntList {
 
 // Compute successors of block b: (values succs is-jtbl-p fall-err)
 // Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstMap, llist []any, l2b XaiStrIntMap, fnName string) any {
+func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string) any {
 	br := alGet(bmap, b)
 	s := nth(0, br)
 	e := nth(1, br)
 	lastIdx := alWrap((e - 1))
-	ins := alGet(imap, lastIdx)
+	ins := alAt(imap, lastIdx)
 	op := alHead(ins)
 	hasFall := (alWrap((b + 1)) < nb)
 	fall := func() any { if alTruthy(hasFall) { return []any{alWrap((b + 1))} }; return nil }()
@@ -3063,11 +3071,11 @@ func xavStepInst(ins []any, prevIns any, prevVk int64, prevNfx int64, st []any, 
 
 // Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 // Returns (values ok-p out-st catch-edges err-msg)
-func xavExecBlockLoop(idx int64, end int64, imap XaiInstMap, st []any, fnName string, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevNfx int64) (any, any, any, any) {
+func xavExecBlockLoop(idx int64, end int64, imap XaiInstVec, st []any, fnName string, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevNfx int64) (any, any, any, any) {
 	if (idx >= end) {
 		return true, st, catchEdges, nil
 	} else {
-		ins := alGet(imap, idx)
+		ins := alAt(imap, idx)
 		isLast := (idx == alWrap((end - 1)))
 		curVk := nth(5, st)
 		curNfx := nth(9, st)
@@ -3119,13 +3127,13 @@ func xavPropagateEdges(edges XaiEdgeList, inStates XaiStateMap, wl XaiIntList, f
 //   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
 //   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
 // Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-func xavLegacyFallthroughFxMask(imap XaiInstMap, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) int64 {
+func xavLegacyFallthroughFxMask(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) int64 {
 	i0 := alWrap((e - 1))
 	if (i0 < alWrap((s + 1))) {
 		return 0
 	} else {
-		ins0 := alGet(imap, i0)
-		ins1 := alGet(imap, alWrap((i0 - 1)))
+		ins0 := alAt(imap, i0)
+		ins1 := alAt(imap, alWrap((i0 - 1)))
 		if ((alHead(ins0) == 5) && alEqual(nth(1, ins0), "ne") && alTruthy(func() any {
 	tgt := nth(2, ins0)
 	return alOr(xavTrapLabelP(tgt), func() any { return func() any {
@@ -3136,8 +3144,8 @@ func xavLegacyFallthroughFxMask(imap XaiInstMap, s int64, e int64, l2b XaiStrInt
 			tr := nth(1, ins1)
 			m0 := xavBit(tr)
 			if (alWrap((i0 - 3)) >= s) {
-				ins2 := alGet(imap, alWrap((i0 - 2)))
-				ins3 := alGet(imap, alWrap((i0 - 3)))
+				ins2 := alAt(imap, alWrap((i0 - 2)))
+				ins3 := alAt(imap, alWrap((i0 - 3)))
 				if ((alHead(ins2) == 25) && (nth(1, ins2) == tr) && (alHead(ins3) == 1) && (nth(1, ins3) == tr)) {
 					return (m0 | (xavBit(nth(2, ins2)) | xavBit(nth(2, ins3))))
 				} else {
@@ -3165,7 +3173,7 @@ func xavPairSuccsFx(succs XaiIntList, st []any, fallBlk int64, fxClr int64, acc 
 
 // Worklist fixed-point loop over CFG blocks
 // Returns (values ok-p in-states fn-is-noalloc err-msg)
-func xavCfgWorklist(wl XaiIntList, inStates XaiStateMap, nb int64, bmap XaiIntListMap, imap XaiInstMap, llist []any, l2b XaiStrIntMap, fnName string, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, fnNoalloc bool) (any, any, any, any) {
+func xavCfgWorklist(wl XaiIntList, inStates XaiStateMap, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet, fnNoalloc bool) (any, any, any, any) {
 	if (wl == nil) {
 		return true, inStates, fnNoalloc, nil
 	} else {
@@ -3200,13 +3208,13 @@ func xavCfgWorklist(wl XaiIntList, inStates XaiStateMap, nb int64, bmap XaiIntLi
 // Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 // is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
 // Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
-func xavScanFnSummaryLoop(idx int64, n int64, imap XaiInstMap, l2b XaiStrIntMap, bstarts XaiIntSet, isNoalloc bool, isFramed bool, hasAlloc bool, hasInd bool, callees XaiStrList) []any {
+func xavScanFnSummaryLoop(idx int64, n int64, imap XaiInstVec, l2b XaiStrIntMap, bstarts XaiIntSet, isNoalloc bool, isFramed bool, hasAlloc bool, hasInd bool, callees XaiStrList) []any {
 	if (idx >= n) {
 		return []any{isNoalloc, isFramed, hasAlloc, hasInd, callees}
 	} else {
-		ins := alGet(imap, idx)
+		ins := alAt(imap, idx)
 		op := alHead(ins)
-		prev := func() any { if ((idx > 0) && (!(alHas(bstarts, idx)))) { return alGet(imap, alWrap((idx - 1))) }; return nil }()
+		prev := func() any { if ((idx > 0) && (!(alHas(bstarts, idx)))) { return alAt(imap, alWrap((idx - 1))) }; return nil }()
 		fr2 := func() any { if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) { return true }; return isFramed }()
 		alloc2 := func() any { if ((((op == 11) || (op == 12) || (op == 1) || (op == 14)) && (nth(1, ins) == 12)) || ((op == 9) && alEqual(nth(1, ins), "rt_alloc"))) { return true }; return hasAlloc }()
 		ind2 := func() any {
@@ -3249,11 +3257,11 @@ func xavScanFnSummaryLoop(idx int64, n int64, imap XaiInstMap, l2b XaiStrIntMap,
 }
 
 // Run Analysis 1 on every instruction of a function
-func xavCheckFnBoundsLoop(idx int64, n int64, imap XaiInstMap, fnName string, l2i XaiStrIntMap, fnEntries XaiStrSet) any {
+func xavCheckFnBoundsLoop(idx int64, n int64, imap XaiInstVec, fnName string, l2i XaiStrIntMap, fnEntries XaiStrSet) any {
 	if (idx >= n) {
 		return nil
 	} else {
-		err := xavCheckInstBounds(alGet(imap, idx), fnName, idx, l2i, fnEntries)
+		err := xavCheckInstBounds(alAt(imap, idx), fnName, idx, l2i, fnEntries)
 		if (!(err == nil)) {
 			return err
 		} else {
@@ -3265,7 +3273,7 @@ func xavCheckFnBoundsLoop(idx int64, n int64, imap XaiInstMap, fnName string, l2
 // Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 // Returns (values ok-p summary-or-err inst-count)
 func xavVerifyFn(fnName string, insts []any, fnEntries XaiStrSet, rtTbls []any, fnMvMin XaiStrIntMap, codeLbls XaiStrSet) (any, any, any) {
-	idxed := xavIndexFnLoop(insts, 0, map[any]any{}, map[any]any{}, nil, map[any]any{})
+	idxed := xavIndexFn(insts)
 	n := nth(0, idxed)
 	imap := nth(1, idxed)
 	l2i := nth(2, idxed)
@@ -3383,7 +3391,8 @@ func xavVerifyFnListLoop(fns []any, fnEntries XaiStrSet, rtTbls []any, fnMvMin X
 // Verify an already-parsed IR dump: (xa-ir-dump o2 std-insts user-insts)
 // OR a raw list of instructions ((0 "xfn_...") ...)
 // Returns (values ok-p msg fn-count inst-count)
-func xavVerifyIrForms(forms any) (any, any, any, any) {
+// Verify parsed IR forms using pre-built runtime tables to avoid rebuilding HAMT tables on every file or negative test.
+func xavVerifyIrFormsRt(forms any, rtTbls []any) (any, any, any, any) {
 	if (forms == nil) {
 		return nil, "empty IR input", 0, 0
 	} else {
@@ -3397,7 +3406,6 @@ func xavVerifyIrForms(forms any) (any, any, any, any) {
 		fnEntries := xavCollectFnEntriesLoop(allFns, map[any]any{})
 		codeLbls := xavCollectCodeLblsFns(allFns, map[any]any{})
 		fnMvMin := xavComputeFnMvMin(allFns)
-		rtTbls := xavMakeRtTables()
 		if (allFns == nil) {
 			return nil, "no functions found in IR", 0, 0
 		} else {
@@ -3416,9 +3424,14 @@ func xavVerifyIrForms(forms any) (any, any, any, any) {
 	}
 }
 
-// Read, parse, and verify a dumped IR S-expression file.
+// Verify parsed IR forms (either (xa-ir-dump ...) or raw instruction list) with freshly built runtime tables.
+func xavVerifyIrForms(forms any) any {
+	return xavVerifyIrFormsRt(forms, xavMakeRtTables())
+}
+
+// Read, parse, and verify a dumped IR S-expression file using pre-built runtime tables.
 // !caps: !fs-ro
-func xavVerifyIrFile(irPath string) (any, any, any, any) {
+func xavVerifyIrFileRt(irPath string, rtTbls []any) (any, any, any, any) {
 	if (!alTruthy(xavFileExistsP(irPath))) {
 		return nil, alCat("IR file not found: ", irPath), 0, 0
 	} else {
@@ -3426,22 +3439,34 @@ func xavVerifyIrFile(irPath string) (any, any, any, any) {
 		if (alHead(pres) == nil) {
 			return nil, alCat("IR parse error in ", irPath, ": ", alTail(pres)), 0, 0
 		} else {
-			return xavVerifyIrForms(alTail(pres))
+			return xavVerifyIrFormsRt(alTail(pres), rtTbls)
 		}
 	}
 }
 
-// Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+// Read, parse, and verify a dumped IR S-expression file.
+// !caps: !fs-ro
+func xavVerifyIrFile(irPath string) any {
+	return xavVerifyIrFileRt(irPath, xavMakeRtTables())
+}
+
+// Dump and verify -O1 or -O2 live IR for a .aln source file using pre-built runtime tables.
 // !caps: (!fs-ro !exec)
-func xavVerifyLispOpt(comp string, lispPath string, td string, tag string, o2P bool) (any, any, any, any) {
+func xavVerifyLispOptRt(comp string, lispPath string, td string, tag string, o2P bool, rtTbls []any) (any, any, any, any) {
 	irPath := xavPathJoin(td, alCat(tag, ".ir"))
 	fnName := func() any { if alTruthy(o2P) { return "xa-dump-ir-sexp-o2-to" }; return "xa-dump-ir-sexp-to" }()
 	okD, msgD := xavRunCmd([]any{comp, "--call", fnName, "--aln-file-arg", lispPath, "--arg", irPath}, alCat("dump-ir ", tag))
 	if (okD == nil) {
 		return nil, msgD, 0, 0
 	} else {
-		return xavVerifyIrFile(irPath)
+		return xavVerifyIrFileRt(irPath, rtTbls)
 	}
+}
+
+// Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+// !caps: (!fs-ro !exec)
+func xavVerifyLispOpt(comp string, lispPath string, td string, tag string, o2P bool) any {
+	return xavVerifyLispOptRt(comp, lispPath, td, tag, o2P, xavMakeRtTables())
 }
 
 // Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
@@ -4190,32 +4215,42 @@ func xavDisasmElf(objdump string, elfPath string) any {
 
 // Full Part B encoder cross-checker
 // Returns (values ok-p summary-msg)
-// Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
-// !caps: (!io !fs !exec)
-func xavRunCheckSizesOnly(comp string, td string) (any, any) {
+// Fallback encoder gate returning (values ok msg skip-line) without stdout I/O so workers never interleave output.
+// !caps: (!fs !exec)
+func xavRunCheckSizesOnlyQuiet(comp string, td string) (any, any, any) {
 	pAll := xavPathJoin(td, "enc_all114.ir")
-	print("[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found")
+	skipMsg := "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found"
 	writeFile(pAll, xavFmtIrLoop(xavBuildEncAll114Ir(), nil))
 	okSz, outSz := xavRunCmd([]any{comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", pAll}, "xa-check-enc-sizes")
 	if (okSz == nil) {
-		return nil, outSz
+		return nil, outSz, skipMsg
 	} else {
 		sSz := xavTrim(outSz)
 		if (!(alTruthy(xavStrContainsP(sSz, "OK:")))) {
-			return nil, alCat("xa-check-enc-sizes did not report OK:<N>: ", sSz)
+			return nil, alCat("xa-check-enc-sizes did not report OK:<N>: ", sSz), skipMsg
 		} else {
-			return true, alCat("sizes=", sSz, " elf_vs_gas=SKIPPED(objdump not found)")
+			return true, alCat("sizes=", sSz, " elf_vs_gas=SKIPPED(objdump not found)"), skipMsg
 		}
 	}
 }
 
-// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+// Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
 // !caps: (!io !fs !exec)
-func xavRunCheckEncoder(comp string, td string) any {
+func xavRunCheckSizesOnly(comp string, td string) (any, any) {
+	ok, msg, skipMsg := xavRunCheckSizesOnlyQuiet(comp, td)
+	if (!(skipMsg == nil)) {
+		print(skipMsg)
+	}
+	return ok, msg
+}
+
+// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+// !caps: (!fs !exec)
+func xavRunCheckEncoderQuiet(comp string, td string) (any, any, any) {
 	objdump := xavResolveTool("objdump")
 	gas := xavResolveTool("as")
 	if (objdump == nil) {
-		return xavRunCheckSizesOnly(comp, td)
+		return xavRunCheckSizesOnlyQuiet(comp, td)
 	} else {
 		ir114 := xavBuildEncAll114Ir()
 		ircode := xavBuildEncCodeIr()
@@ -4226,21 +4261,70 @@ func xavRunCheckEncoder(comp string, td string) any {
 		pObj := xavPathJoin(td, "enc_gas.o")
 		writeFile(pAll, xavFmtIrLoop(ir114, nil))
 		writeFile(pCode, xavFmtIrLoop(ircode, nil))
-		return xavBindOk(xavFail2, (okSz(outSz)(xavRunCmd([]any{comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", pAll}, "xa-check-enc-sizes")))(func() any {
-	sSz := xavTrim(outSz)
-	return nil
-}(), guard(xavStrContainsP(sSz, "OK:"), alCat("xa-check-enc-sizes did not report OK:<N>: ", sSz)), okElf(outElf)(xavRunCmd([]any{comp, "--call", "xa-assemble-raw-ir-elf", "--aln-file-arg", pCode, "--out-elf", pElf}, "xa-assemble-raw-ir-elf")), (okDe(elfIns, errDe))(xavDisasmElf(objdump, pElf)), func() any {
-	nElf := xavListLen(elfIns)
-	return nil
-}(), guard((!(nElf == 0)), "ELF disassembly produced 0 instructions")), func() any {
-	if (gas == nil) {
-		print("[SKIP] encoder ELF64-vs-GAS cross-check: as not found")
-		return alValues(true, alCat("sizes=", sSz, " elf_insns=", alStr(nElf), " elf_vs_gas=SKIPPED(as not found)"))
-	} else {
-		return xavBindOk(xavFail2, (okG(_outG)(xavRunCmd([]any{comp, "--call", "xa-emit-raw-ir-gas-to", "--aln-file-arg", pCode, "--arg", pGas}, "xa-emit-raw-ir-gas-to")))(okAs(_outAs)(xavRunCmd([]any{gas, "--64", pGas, "-o", pObj}, "gnu-as")), okDg(outDg)(xavRunCmd([]any{objdump, "-d", "-M", "intel", "--no-show-raw-insn", pObj}, "objdump GAS .o")), (pokG(gasIns, errG))(xavParseObjdump(xavSplitLines(outDg))), (okCmp(cnt, cerr))(xavCmpDisasmLoop(elfIns, gasIns, 0))), alValues(true, alCat("sizes=", sSz, " elf_vs_gas=", alStr(cnt), "/", alStr(cnt), " exact_match=100%")))
+		okSz, outSz := xavRunCmd([]any{comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", pAll}, "xa-check-enc-sizes")
+		if (okSz == nil) {
+			return nil, outSz, nil
+		} else {
+			sSz := xavTrim(outSz)
+			if (!(alTruthy(xavStrContainsP(sSz, "OK:")))) {
+				return nil, alCat("xa-check-enc-sizes did not report OK:<N>: ", sSz), nil
+			} else {
+				okElf, outElf := xavRunCmd([]any{comp, "--call", "xa-assemble-raw-ir-elf", "--aln-file-arg", pCode, "--out-elf", pElf}, "xa-assemble-raw-ir-elf")
+				if (okElf == nil) {
+					return nil, outElf, nil
+				} else {
+					okDe, elfIns, errDe := xavDisasmElf(objdump, pElf)
+					if (okDe == nil) {
+						return nil, errDe, nil
+					} else {
+						nElf := xavListLen(elfIns)
+						if (nElf == 0) {
+							return nil, "ELF disassembly produced 0 instructions", nil
+						} else if (gas == nil) {
+							return true, alCat("sizes=", sSz, " elf_insns=", alStr(nElf), " elf_vs_gas=SKIPPED(as not found)"), "[SKIP] encoder ELF64-vs-GAS cross-check: as not found"
+						} else {
+							okG, outG := xavRunCmd([]any{comp, "--call", "xa-emit-raw-ir-gas-to", "--aln-file-arg", pCode, "--arg", pGas}, "xa-emit-raw-ir-gas-to")
+							if (okG == nil) {
+								return nil, outG, nil
+							} else {
+								okAs, outAs := xavRunCmd([]any{gas, "--64", pGas, "-o", pObj}, "gnu-as")
+								if (okAs == nil) {
+									return nil, outAs, nil
+								} else {
+									okDg, outDg := xavRunCmd([]any{objdump, "-d", "-M", "intel", "--no-show-raw-insn", pObj}, "objdump GAS .o")
+									if (okDg == nil) {
+										return nil, outDg, nil
+									} else {
+										pokG, gasIns, errG := xavParseObjdump(xavSplitLines(outDg))
+										if (pokG == nil) {
+											return nil, errG, nil
+										} else {
+											okCmp, cnt, cerr := xavCmpDisasmLoop(elfIns, gasIns, 0)
+											if (okCmp == nil) {
+												return nil, cerr, nil
+											} else {
+												return true, alCat("sizes=", sSz, " elf_vs_gas=", alStr(cnt), "/", alStr(cnt), " exact_match=100%"), nil
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
-}())
+}
+
+// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+// !caps: (!io !fs !exec)
+func xavRunCheckEncoder(comp string, td string) (any, any) {
+	ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
+	if (!(skipMsg == nil)) {
+		print(skipMsg)
 	}
+	return ok, msg
 }
 
 // Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
@@ -4268,13 +4352,41 @@ func xavRunNegCases(tests XaiNegCaseList, cnt int64, verbose any, failPfx string
 	}
 }
 
+// Run legacy IR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+func xavRunNegTestsRtLoop(tests XaiNegCaseList, rtTbls []any, cnt int64, verbose any, logsRev XaiStrList) (any, any, any, any) {
+	if (tests == nil) {
+		return true, cnt, reverse(logsRev), nil
+	} else {
+		tc := alHead(tests)
+		name := alHead(tc)
+		forms := alTail(tc)
+		ok, msg, _nf, _ni := xavVerifyIrFormsRt(forms, rtTbls)
+		if alTruthy(ok) {
+			return nil, cnt, reverse(logsRev), alCat("negative test FAILED to reject: ", name)
+		} else {
+			nlogs := func() any { if alTruthy(verbose) { return alCons(alCat("  [REJECT OK] ", name, ": ", msg), logsRev) }; return logsRev }()
+			return xavRunNegTestsRtLoop(alTail(tests), rtTbls, alWrap((cnt + 1)), verbose, nlogs)
+		}
+	}
+}
+
+// Print a list of buffered diagnostic lines in canonical order.
+// !caps: !io
+func xavPrintLines(lines XaiStrList) any {
+	if (lines == nil) {
+		return nil
+	} else {
+		print(alHead(lines))
+		return xavPrintLines(alTail(lines))
+	}
+}
+
 // Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
 // !caps: !io
-func xavRunNegTestsLoop(tests XaiNegCaseList, cnt int64, verbose any) any {
-	return xavRunNegCases(tests, cnt, verbose, "negative test FAILED to reject: ", func(forms any) any {
-	ok, msg, _nf, _ni := xavVerifyIrForms(forms)
-	return alCons(ok, msg)
-})
+func xavRunNegTestsLoop(tests XaiNegCaseList, cnt int64, verbose any) (any, any, any) {
+	ok, ncnt, logs, err := xavRunNegTestsRtLoop(tests, xavMakeRtTables(), cnt, verbose, nil)
+	xavPrintLines(logs)
+	return ok, ncnt, err
 }
 
 // Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
@@ -4315,11 +4427,18 @@ func xavRunPosTargetsLoop(targets XaiStrPairList, comp string, td string, totFns
 	}
 }
 
+// Write the rt_cmp_i regression source file into `td` and return its path.
+// !caps: !fs
+func xavWriteCmpIReg(td string) string {
+	lp := alCat(td, "/reg_cmp_i.aln")
+	_w := writeFile(lp, alCat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))
+	return lp
+}
+
 // Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
 // !caps: (!io !fs !exec)
 func xavRunCmpIReg(comp string, td string) (any, any, any, any) {
-	lp := alCat(td, "/reg_cmp_i.aln")
-	_w := writeFile(lp, alCat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))
+	lp := xavWriteCmpIReg(td)
 	ok1, m1, nf1, ni1 := xavVerifyLispOpt(comp, lp, td, "reg_cmp_i_o1", nil)
 	if (ok1 == nil) {
 		return nil, alCat("reg_cmp_i -O1: ", m1), 0, 0
@@ -6473,11 +6592,11 @@ func xavVkClobberMaskLoop(vk int64, mask int64, r int64) int64 {
 }
 
 // Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-func xavAmirExecBlk(idx int64, end int64, imap XaiInstMap, st []any, fnName string, metaNgc any, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64) (any, any, any, any) {
+func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName string, metaNgc any, isJtbl bool, l2b XaiStrIntMap, rtTbls []any, codeLbls XaiStrSet, catchEdges XaiEdgeList, prevIns any, prevVk int64, prevAux int64, prevNfx int64) (any, any, any, any) {
 	if (idx >= end) {
 		return true, st, catchEdges, nil
 	} else {
-		ins := alGet(imap, idx)
+		ins := alAt(imap, idx)
 		isLast := (idx == alWrap((end - 1)))
 		curVk := nth(5, st)
 		curAux := nth(8, st)
@@ -6536,14 +6655,14 @@ func xavAmirMakeEdges[A any, B any](succs []A, st B, acc []struct{ Head A; Tail 
 // Recognize AIR switch jump-table dispatch:
 //   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 // Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
-func xavAmirJtblFindMov(imap XaiInstMap, startIdx int64, curIdx int64, dstReg int64, rem int64) any {
+func xavAmirJtblFindMov(imap XaiInstVec, startIdx int64, curIdx int64, dstReg int64, rem int64) any {
 	if ((curIdx < startIdx) || (rem < 0)) {
 		return nil
 	} else {
-		ins := alGet(imap, curIdx)
+		ins := alAt(imap, curIdx)
 		if ((alHead(ins) == 44) && (nth(1, ins) == dstReg)) {
 			if (curIdx > startIdx) {
-				i2 := alGet(imap, alWrap((curIdx - 1)))
+				i2 := alAt(imap, alWrap((curIdx - 1)))
 				if ((alHead(i2) == 15) && (nth(1, i2) == nth(2, ins)) && stringp(nth(2, i2)) && alTruthy(xavStrStartsWithP(nth(2, i2), "xjtbl_"))) {
 					return nth(2, i2)
 				} else {
@@ -6578,12 +6697,12 @@ func xavAmirCollectXjtaLoop(llist []any, l2b XaiStrIntMap, acc XaiIntList) XaiIn
 }
 
 // Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstMap, llist []any, l2b XaiStrIntMap, fnName string) (any, any, any) {
+func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string) (any, any, any) {
 	br := alGet(bmap, b)
 	s := nth(0, br)
 	e := nth(1, br)
 	lastIdx := alWrap((e - 1))
-	ins := alGet(imap, lastIdx)
+	ins := alAt(imap, lastIdx)
 	op := alHead(ins)
 	if (op == 60) {
 		tlbl := xavAmirJtblFindMov(imap, s, alWrap((lastIdx - 1)), nth(1, ins), 3)
@@ -6606,13 +6725,13 @@ func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstMap, l
 //   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
 //   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 // Requires slow != fall-blk (either a trap label or a distinct local block)!
-func xavAmirFallthroughFxMask(imap XaiInstMap, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) int64 {
+func xavAmirFallthroughFxMask(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64) int64 {
 	i0 := alWrap((e - 1))
 	if (i0 < alWrap((s + 1))) {
 		return 0
 	} else {
-		ins0 := alGet(imap, i0)
-		ins1 := alGet(imap, alWrap((i0 - 1)))
+		ins0 := alAt(imap, i0)
+		ins1 := alAt(imap, alWrap((i0 - 1)))
 		jneOk := alAnd((alHead(ins0) == 5), func() any { return alAnd(alEqual(nth(1, ins0), "ne"), func() any { return func() any {
 	tgt := nth(2, ins0)
 	return alOr(xavTrapLabelP(tgt), func() any { return func() any {
@@ -6626,28 +6745,28 @@ func xavAmirFallthroughFxMask(imap XaiInstMap, s int64, e int64, l2b XaiStrIntMa
 			r := nth(1, ins1)
 			m0 := xavBit(r)
 			if ((alWrap((i0 - 3)) >= s) && alTruthy(func() any {
-	ins2 := alGet(imap, alWrap((i0 - 2)))
-	ins3 := alGet(imap, alWrap((i0 - 3)))
+	ins2 := alAt(imap, alWrap((i0 - 2)))
+	ins3 := alAt(imap, alWrap((i0 - 3)))
 	return ((alHead(ins2) == 25) && (nth(1, ins2) == r) && (alHead(ins3) == 1) && (nth(1, ins3) == r))
 }())) {
-				ins2 := alGet(imap, alWrap((i0 - 2)))
-				ins3 := alGet(imap, alWrap((i0 - 3)))
+				ins2 := alAt(imap, alWrap((i0 - 2)))
+				ins3 := alAt(imap, alWrap((i0 - 3)))
 				return (m0 | (xavBit(nth(2, ins2)) | xavBit(nth(2, ins3))))
 			} else if ((alWrap((i0 - 2)) >= s) && alTruthy(func() any {
-	ins2 := alGet(imap, alWrap((i0 - 2)))
+	ins2 := alAt(imap, alWrap((i0 - 2)))
 	return ((alHead(ins2) == 1) && (nth(1, ins2) == r))
 }())) {
-				return (m0 | xavBit(nth(2, alGet(imap, alWrap((i0 - 2))))))
+				return (m0 | xavBit(nth(2, alAt(imap, alWrap((i0 - 2))))))
 			} else {
 				return m0
 			}
 		} else if ((i0 >= alWrap((s + 2))) && (((alHead(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((alHead(ins1) == 10) && (nth(2, ins1) == 0))) && alTruthy(func() any {
-	ins2 := alGet(imap, alWrap((i0 - 2)))
+	ins2 := alAt(imap, alWrap((i0 - 2)))
 	return ((alHead(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7))
 }())) {
-			tmp := nth(1, alGet(imap, alWrap((i0 - 2))))
+			tmp := nth(1, alAt(imap, alWrap((i0 - 2))))
 			if (alWrap((i0 - 3)) >= s) {
-				ins3 := alGet(imap, alWrap((i0 - 3)))
+				ins3 := alAt(imap, alWrap((i0 - 3)))
 				if ((alHead(ins3) == 1) && (nth(1, ins3) == tmp)) {
 					return xavBit(nth(2, ins3))
 				} else {
@@ -6683,7 +6802,7 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxMask int64,
 }
 
 // Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
-func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstMap, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, steps int64) any {
+func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, steps int64) any {
 	if (wl == nil) {
 		return alValues(true, "OK")
 	} else if (steps <= 0) {
@@ -6745,7 +6864,7 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 			if (!(berr == nil)) {
 				return nil, berr, 0
 			} else {
-				idxRes := xavIndexFnLoop(insts, 0, map[any]any{}, map[any]any{}, nil, map[any]any{})
+				idxRes := xavIndexFn(insts)
 				n := nth(0, idxRes)
 				imap := nth(1, idxRes)
 				l2i := nth(2, idxRes)
@@ -6793,9 +6912,8 @@ func xavAmirVerifyFnsLoop(fents []any, fnEntries XaiStrSet, rtTbls []any, codeLb
 	}
 }
 
-// Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
-// Returns (values ok-p msg air-fns mir-fns mir-insts)
-func xavVerifyAirForm(form any) any {
+// Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+func xavVerifyAirFormRt(form any, rtTbls []any) any {
 	if (!pairp(form)) {
 		return alValues(nil, "AIR dump root must be a list", 0, 0, 0)
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
@@ -6821,7 +6939,6 @@ func xavVerifyAirForm(form any) any {
 				} else {
 					fnEntries := xavAmirCollectEntries(mirFns, map[any]any{})
 					codeLbls := xavAmirCollectCodeLbls(mirFns, map[any]any{})
-					rtTbls := xavMakeRtTables()
 					okM, msgM, mFns, mInsts := func() any { if (mirFns == nil) { return alValues(true, "OK", 0, 0) }; return xavAmirVerifyFnsLoop(mirFns, fnEntries, rtTbls, codeLbls, 0, 0) }()
 					if (okM == nil) {
 						return alValues(nil, alCat("[", alStr(mode), " MIR] ", msgM), alWrap((nfH + nfL)), mFns, mInsts)
@@ -6836,9 +6953,15 @@ func xavVerifyAirForm(form any) any {
 	}
 }
 
-// Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+// Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
+// Returns (values ok-p msg air-fns mir-fns mir-insts)
+func xavVerifyAirForm(form any) any {
+	return xavVerifyAirFormRt(form, xavMakeRtTables())
+}
+
+// Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 // !caps: (!fs-ro !try)
-func xavVerifyAirFile(airPath string) (any, any, any, any, any) {
+func xavVerifyAirFileRt(airPath string, rtTbls []any) (any, any, any, any, any) {
 	if (!alTruthy(xavFileExistsP(airPath))) {
 		return nil, alCat("AIR file not found: ", airPath), 0, 0, 0
 	} else {
@@ -6856,24 +6979,36 @@ func xavVerifyAirFile(airPath string) (any, any, any, any, any) {
 				if (forms == nil) {
 					return nil, alCat("empty AIR file: ", airPath), 0, 0, 0
 				} else {
-					return xavVerifyAirForm(alHead(forms))
+					return xavVerifyAirFormRt(alHead(forms), rtTbls)
 				}
 			}
 		}
 	}
 }
 
-// Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+// Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+// !caps: (!fs-ro !try)
+func xavVerifyAirFile(airPath string) any {
+	return xavVerifyAirFileRt(airPath, xavMakeRtTables())
+}
+
+// Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 // !caps: (!fs-ro !exec !try)
-func xavVerifyLispAir(comp string, lispPath string, td string, tag string, m4bP bool) (any, any, any, any, any) {
+func xavVerifyLispAirRt(comp string, lispPath string, td string, tag string, m4bP bool, rtTbls []any) (any, any, any, any, any) {
 	ap := xavPathJoin(td, alCat(tag, ".airdump"))
 	fnName := func() any { if alTruthy(m4bP) { return "xa-dump-air-m4b-mir-to" }; return "xa-dump-air-mir-to" }()
 	okD, msgD := xavRunCmd([]any{comp, "--call", fnName, "--aln-file-arg", lispPath, "--arg", ap}, alCat("dump-air ", tag))
 	if (okD == nil) {
 		return nil, msgD, 0, 0, 0
 	} else {
-		return xavVerifyAirFile(ap)
+		return xavVerifyAirFileRt(ap, rtTbls)
 	}
+}
+
+// Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+// !caps: (!fs-ro !exec !try)
+func xavVerifyLispAir(comp string, lispPath string, td string, tag string, m4bP bool) any {
+	return xavVerifyLispAirRt(comp, lispPath, td, tag, m4bP, xavMakeRtTables())
 }
 
 // Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
@@ -6888,12 +7023,30 @@ func xavAirNegativeTests() any {
 }
 
 // Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
+// Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+func xavRunAirNegRtLoop(tests XaiNegCaseList, rtTbls []any, cnt int64, verbose any, logsRev XaiStrList) (any, any, any, any) {
+	if (tests == nil) {
+		return true, cnt, reverse(logsRev), nil
+	} else {
+		tc := alHead(tests)
+		name := alHead(tc)
+		form := alTail(tc)
+		ok, msg, _af, _mf, _mi := xavVerifyAirFormRt(form, rtTbls)
+		if alTruthy(ok) {
+			return nil, cnt, reverse(logsRev), alCat("AIR negative test FAILED to reject: ", name)
+		} else {
+			nlogs := func() any { if alTruthy(verbose) { return alCons(alCat("  [REJECT OK] ", name, ": ", msg), logsRev) }; return logsRev }()
+			return xavRunAirNegRtLoop(alTail(tests), rtTbls, alWrap((cnt + 1)), verbose, nlogs)
+		}
+	}
+}
+
+// Run all AIR-H/AIR-L and lowered x86-64 MIR negative fault-injection tests, failing if any faulty case passes.
 // !caps: !io
-func xavRunAirNegLoop(tests XaiNegCaseList, cnt int64, verbose any) any {
-	return xavRunNegCases(tests, cnt, verbose, "AIR negative test FAILED to reject: ", func(form any) any {
-	ok, msg, _af, _mf, _mi := xavVerifyAirForm(form)
-	return alCons(ok, msg)
-})
+func xavRunAirNegLoop(tests XaiNegCaseList, cnt int64, verbose any) (any, any, any) {
+	ok, ncnt, logs, err := xavRunAirNegRtLoop(tests, xavMakeRtTables(), cnt, verbose, nil)
+	xavPrintLines(logs)
+	return ok, ncnt, err
 }
 
 // Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
@@ -6901,65 +7054,363 @@ func xavAirSelfTestTargets() XaiStrPairList {
 	return []any{alCons("hello_pure", "examples/hello_pure.aln"), alCons("multicore_actors", "examples/multicore_actors.aln"), alCons("verif_targets", "bench/verify/verif_targets.aln"), alCons("mini_alien", "bench/mini_alien.aln")}
 }
 
-// Dump and verify every positive self-test target under both `--backend air` and `--backend air-m4b`, totaling verified AIR and MIR counts.
-// !caps: (!io !fs-ro !exec !try)
-func xavRunAirPosLoop(targets XaiStrPairList, comp string, td string, totAf int64, totMf int64, totMi int64, verbose any) (any, any, any, any, any) {
+// Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
+func xavStCrashRes(kind any, msg string) any {
+	if (alEq(kind, alSym("neg-leg")) || alEq(kind, alSym("neg-air"))) {
+		return []any{nil, 0, 0, nil, msg}
+	} else if alEq(kind, alSym("enc")) {
+		return []any{nil, msg, nil}
+	} else {
+		return []any{nil, msg, 0, 0, 0}
+	}
+}
+
+// Execute one parallel self-test work unit (`'leg`, `'air`, `'enc`, `'neg-leg`, or `'neg-air`) using shared runtime tables.
+// !caps: (!fs !exec !try)
+func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
+	kind := alAt(job, 0)
+	if alEq(kind, alSym("leg")) {
+		path := alAt(job, 2)
+		tag := alAt(job, 3)
+		o2P := alAt(job, 4)
+		if (!alTruthy(xavFileExistsP(path))) {
+			return []any{nil, alCat("self-test target missing: ", path), 0, 0}
+		} else {
+			ok, msg, nf, ni := xavVerifyLispOptRt(comp, path, td, tag, o2P, rtTbls)
+			return []any{ok, msg, nf, ni}
+		}
+	} else if alEq(kind, alSym("air")) {
+		path := alAt(job, 2)
+		tag := alAt(job, 3)
+		m4bP := alAt(job, 4)
+		if (!alTruthy(xavFileExistsP(path))) {
+			return []any{nil, alCat("AIR self-test target missing: ", path), 0, 0, 0}
+		} else {
+			ok, msg, af, mf, mi := xavVerifyLispAirRt(comp, path, td, tag, m4bP, rtTbls)
+			return []any{ok, msg, af, mf, mi}
+		}
+	} else if alEq(kind, alSym("enc")) {
+		ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
+		return []any{ok, msg, skipMsg}
+	} else if alEq(kind, alSym("neg-leg")) {
+		negs := xavNegativeTests()
+		ok, ncnt, logs, err := xavRunNegTestsRtLoop(negs, rtTbls, 0, verbose, nil)
+		return []any{ok, ncnt, xavListLen(negs), logs, err}
+	} else if alEq(kind, alSym("neg-air")) {
+		negs := xavAirNegativeTests()
+		ok, ncnt, logs, err := xavRunAirNegRtLoop(negs, rtTbls, 0, verbose, nil)
+		return []any{ok, ncnt, xavListLen(negs), logs, err}
+	} else {
+		return []any{nil, alCat("unknown self-test job kind: ", alStr(kind))}
+	}
+}
+
+// Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
+// !caps: (!fs !exec !try)
+func xavStRunOne(job any, comp string, td string, rtTbls []any, verbose any) any {
+	kind := alAt(job, 0)
+	tr := xaTry(func() any {
+	return xavStRunOneRaw(job, comp, td, rtTbls, verbose)
+})
+	if (vecp(tr) && alEq(alAt(tr, 0), alSym("ok"))) {
+		return alAt(tr, 1)
+	} else {
+		return xavStCrashRes(kind, alCat("verifier exception: ", alStr(alAt(tr, 1))))
+	}
+}
+
+// OS-thread worker actor executing self-test verification jobs until receiving nil, isolating job exceptions via `xa-try`.
+// !caps: (!actors !fs !exec !try)
+func xavStWorker(parent any, comp string, td string, rtTbls []any, verbose any) any {
+	job := recv()
+	if (job == nil) {
+		return nil
+	} else {
+		jkey := alAt(job, 1)
+		res := xavStRunOne(job, comp, td, rtTbls, verbose)
+		send(parent, []any{alSym("xav-ok"), self(), jkey, res})
+		return xavStWorker(parent, comp, td, rtTbls, verbose)
+	}
+}
+
+// Spawn and monitor `n` OS-thread worker actors for parallel verifier self-test execution.
+// !caps: (!actors !fs !exec !try)
+func xavStSpawnWorkers(parent any, comp string, td string, rtTbls []any, verbose any, n int64, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		pid := spawn(xavStWorker, []any{parent, comp, td, rtTbls, verbose})
+		monitor(pid)
+		return xavStSpawnWorkers(parent, comp, td, rtTbls, verbose, alWrap((n - 1)), alCons(pid, acc))
+	}
+}
+
+// Build initial live-worker PID membership set for filtering monitor `down` notices.
+func xavStInitLive(pids any, m any) any {
+	if (pids == nil) {
+		return m
+	} else {
+		return xavStInitLive(alTail(pids), alPut(m, alHead(pids), true))
+	}
+}
+
+// Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
+// !caps: !actors
+func xavStDispatchInit(pids any, jobs any, pend int64, active any) any {
+	if (pids == nil) {
+		return alValues(jobs, pend, active)
+	} else if (jobs == nil) {
+		send(alHead(pids), nil)
+		return xavStDispatchInit(alTail(pids), nil, pend, active)
+	} else {
+		wpid := alHead(pids)
+		job := alHead(jobs)
+		send(wpid, job)
+		return xavStDispatchInit(alTail(pids), alTail(jobs), alWrap((pend + 1)), alPut(active, wpid, job))
+	}
+}
+
+// Mark remaining queued jobs with kind-matched crash failure vectors if all monitored workers die before draining the queue.
+func xavStFailQueued(remJobs any, reason any, resMap any) any {
+	if (remJobs == nil) {
+		return resMap
+	} else {
+		job := alHead(remJobs)
+		kind := alAt(job, 0)
+		jkey := alAt(job, 1)
+		return xavStFailQueued(alTail(remJobs), reason, alPut(resMap, jkey, xavStCrashRes(kind, alCat("verifier worker crashed: ", alStr(reason)))))
+	}
+}
+
+// Coordinator loop collecting worker completions and draining monitored `down` notices until all live workers exit.
+// !caps: !actors
+func xavStPoolLoop(remJobs any, pending int64, alive int64, resMap any, active any, live any) any {
+	if ((pending <= 0) && (alive <= 0)) {
+		return resMap
+	} else {
+		msg := recv()
+		if (pairp(msg) && alEq(alHead(msg), alSym("down")) && alHas(live, nth(1, msg))) {
+			wpid := nth(1, msg)
+			reason := nth(2, msg)
+			job := alGet(active, wpid)
+			nlive := alDel(live, wpid)
+			nalive := alWrap((alive - 1))
+			if (job == nil) {
+				return xavStPoolLoop(remJobs, pending, nalive, resMap, active, nlive)
+			} else {
+				nactive := alDel(active, wpid)
+				kind := alAt(job, 0)
+				jkey := alAt(job, 1)
+				nrmap := alPut(resMap, jkey, xavStCrashRes(kind, alCat("verifier worker crashed: ", alStr(reason))))
+				npend := alWrap((pending - 1))
+				if ((npend <= 0) && pairp(remJobs)) {
+					return xavStPoolLoop(nil, 0, nalive, xavStFailQueued(remJobs, reason, nrmap), nactive, nlive)
+				} else {
+					return xavStPoolLoop(remJobs, npend, nalive, nrmap, nactive, nlive)
+				}
+			}
+		} else if (vecp(msg) && (alLen(msg) == 4) && alEq(alAt(msg, 0), alSym("xav-ok")) && alHas(live, alAt(msg, 1))) {
+			wpid := alAt(msg, 1)
+			jkey := alAt(msg, 2)
+			nrmap := alPut(resMap, jkey, alAt(msg, 3))
+			nactive := func() any { if alHas(active, wpid) { return alDel(active, wpid) }; return active }()
+			if (remJobs == nil) {
+				send(wpid, nil)
+				return xavStPoolLoop(nil, alWrap((pending - 1)), alive, nrmap, nactive, live)
+			} else {
+				njob := alHead(remJobs)
+				send(wpid, njob)
+				return xavStPoolLoop(alTail(remJobs), pending, alive, nrmap, alPut(nactive, wpid, njob), live)
+			}
+		} else {
+			return xavStPoolLoop(remJobs, pending, alive, resMap, active, live)
+		}
+	}
+}
+
+// Execute a list of self-test jobs sequentially into a key-indexed result map (used when `--jobs 1`).
+// !caps: (!fs !exec !try)
+func xavStRunSerial(jobList any, comp string, td string, rtTbls []any, verbose any, resMap any) any {
+	if (jobList == nil) {
+		return resMap
+	} else {
+		job := alHead(jobList)
+		res := xavStRunOne(job, comp, td, rtTbls, verbose)
+		return xavStRunSerial(alTail(jobList), comp, td, rtTbls, verbose, alPut(resMap, alAt(job, 1), res))
+	}
+}
+
+// Run a list of self-test jobs serially (when `jobs <= 1`) or across up to `jobs` monitored worker actors.
+// !caps: (!fs !exec !actors !try)
+func xavStRunPool(jobList any, comp string, td string, rtTbls []any, verbose any, jobs int64) any {
+	nj := xavListLen(jobList)
+	if (nj == 0) {
+		return map[any]any{}
+	} else if (jobs <= 1) {
+		return xavStRunSerial(jobList, comp, td, rtTbls, verbose, map[any]any{})
+	} else {
+		nw := func() any { if (jobs < nj) { return jobs }; return nj }()
+		pids := xavStSpawnWorkers(self(), comp, td, rtTbls, verbose, nw, nil)
+		live0 := xavStInitLive(pids, map[any]any{})
+		rem, pend, active := xavStDispatchInit(pids, jobList, 0, map[any]any{})
+		return xavStPoolLoop(rem, pend, nw, map[any]any{}, active, live0)
+	}
+}
+
+// Aggregate legacy positive target results (-O1 and -O2) from the parallel result map in canonical target order.
+// !caps: !io
+func xavCollectLegPos(targets XaiStrPairList, rmap any, totFns int64, totInsts int64, verbose any) (any, any, any, any) {
+	if (targets == nil) {
+		return true, totFns, totInsts, nil
+	} else {
+		ent := alHead(targets)
+		tag := alHead(ent)
+		path := alTail(ent)
+		r1 := alGet(rmap, alCat("leg:", tag, ":o1"))
+		r2 := alGet(rmap, alCat("leg:", tag, ":o2"))
+		if ((r1 == nil) || (alAt(r1, 0) == nil)) {
+			return nil, totFns, totInsts, alCat(path, " (-O1): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }())
+		} else {
+			if alTruthy(verbose) {
+				print(alCat("  [OK] ", path, " -O1: fns=", alStr(alAt(r1, 2)), " insts=", alStr(alAt(r1, 3))))
+			}
+			if ((r2 == nil) || (alAt(r2, 0) == nil)) {
+				return nil, totFns, totInsts, alCat(path, " (-O2): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }())
+			} else {
+				if alTruthy(verbose) {
+					print(alCat("  [OK] ", path, " -O2: fns=", alStr(alAt(r2, 2)), " insts=", alStr(alAt(r2, 3))))
+				}
+				return xavCollectLegPos(alTail(targets), rmap, alWrap((totFns + alWrap((alAt(r1, 2) + alAt(r2, 2))))), alWrap((totInsts + alWrap((alAt(r1, 3) + alAt(r2, 3))))), verbose)
+			}
+		}
+	}
+}
+
+// Aggregate AIR positive target results (--backend air and air-m4b) from the parallel result map in canonical order.
+// !caps: !io
+func xavCollectAirPos(targets XaiStrPairList, rmap any, totAf int64, totMf int64, totMi int64, verbose any) (any, any, any, any, any) {
 	if (targets == nil) {
 		return true, totAf, totMf, totMi, nil
 	} else {
 		ent := alHead(targets)
 		tag := alHead(ent)
 		path := alTail(ent)
-		if (!alTruthy(xavFileExistsP(path))) {
-			return nil, totAf, totMf, totMi, alCat("AIR self-test target missing: ", path)
+		r1 := alGet(rmap, alCat("air:", tag, ":air"))
+		r2 := alGet(rmap, alCat("air:", tag, ":m4b"))
+		if ((r1 == nil) || (alAt(r1, 0) == nil)) {
+			return nil, totAf, totMf, totMi, alCat(path, " (--backend air): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }())
 		} else {
-			ok1, m1, af1, mf1, mi1 := xavVerifyLispAir(comp, path, td, alCat(tag, "_air"), nil)
-			if (ok1 == nil) {
-				return nil, totAf, totMf, totMi, alCat(path, " (--backend air): ", m1)
+			if alTruthy(verbose) {
+				print(alCat("  [OK] ", path, " --backend air: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
+			}
+			if ((r2 == nil) || (alAt(r2, 0) == nil)) {
+				return nil, totAf, totMf, totMi, alCat(path, " (--backend air-m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }())
 			} else {
 				if alTruthy(verbose) {
-					print(alCat("  [OK] ", path, " --backend air: air_fns=", alStr(af1), " mir_fns=", alStr(mf1), " mir_insts=", alStr(mi1)))
+					print(alCat("  [OK] ", path, " --backend air-m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
 				}
-				ok2, m2, af2, mf2, mi2 := xavVerifyLispAir(comp, path, td, alCat(tag, "_m4b"), true)
-				if (ok2 == nil) {
-					return nil, totAf, totMf, totMi, alCat(path, " (--backend air-m4b): ", m2)
-				} else {
-					if alTruthy(verbose) {
-						print(alCat("  [OK] ", path, " --backend air-m4b: air_fns=", alStr(af2), " mir_fns=", alStr(mf2), " mir_insts=", alStr(mi2)))
-					}
-					return xavRunAirPosLoop(alTail(targets), comp, td, alWrap((totAf + alWrap((af1 + af2)))), alWrap((totMf + alWrap((mf1 + mf2)))), alWrap((totMi + alWrap((mi1 + mi2)))), verbose)
-				}
+				return xavCollectAirPos(alTail(targets), rmap, alWrap((totAf + alWrap((alAt(r1, 2) + alAt(r2, 2))))), alWrap((totMf + alWrap((alAt(r1, 3) + alAt(r2, 3))))), alWrap((totMi + alWrap((alAt(r1, 4) + alAt(r2, 4))))), verbose)
+			}
+		}
+	}
+}
+
+// Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
+// !caps: (!io !fs !exec !actors !try)
+func xavRunAirSuiteJobs(comp string, td string, verbose any, jobs int64) (any, any) {
+	rtTbls := xavMakeRtTables()
+	airJobs := []any{[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil}, []any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true}, []any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil}, []any{alSym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil}, []any{alSym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil}, []any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true}, []any{alSym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true}, []any{alSym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true}, []any{alSym("neg-air"), "neg:air"}}
+	rmap := xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs)
+	okP, af, mf, mi, errP := xavCollectAirPos(xavAirSelfTestTargets(), rmap, 0, 0, 0, verbose)
+	if (okP == nil) {
+		return nil, errP
+	} else {
+		rn := alGet(rmap, "neg:air")
+		if (rn == nil) {
+			return nil, "AIR negative test suite missing worker result"
+		} else {
+			if pairp(alAt(rn, 3)) {
+				xavPrintLines(alAt(rn, 3))
+			}
+			if (alAt(rn, 0) == nil) {
+				return nil, alStr(alAt(rn, 4))
+			} else {
+				return true, alCat("air_targets=4x2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rn, 1)), "/", alStr(alAt(rn, 2)))
 			}
 		}
 	}
 }
 
 // Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
-// !caps: (!io !fs-ro !exec !try)
-func xavRunAirSuite(comp string, td string, verbose any) (any, any) {
-	okP, af, mf, mi, errP := xavRunAirPosLoop(xavAirSelfTestTargets(), comp, td, 0, 0, 0, verbose)
-	if (okP == nil) {
-		return nil, errP
-	} else {
-		negs := xavAirNegativeTests()
-		okN, ncnt, errN := xavRunAirNegLoop(negs, 0, verbose)
-		if (okN == nil) {
-			return nil, errN
-		} else {
-			return true, alCat("air_targets=4x2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(ncnt), "/", alStr(xavListLen(negs)))
-		}
-	}
+// !caps: (!io !fs !exec !actors !try)
+func xavRunAirSuite(comp string, td string, verbose any) any {
+	return xavRunAirSuiteJobs(comp, td, verbose, 8)
 }
 
-// Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, and encoder cross-check.
-// !caps: (!io !fs !exec !try)
-func xavRunSelfTest(comp string, td string, verbose any) any {
-	return xavBindOk(xavFail2, (okPos(totFns0, totInsts0, errPos))(xavRunPosTargetsLoop(xavSelfTestTargets(), comp, td, 0, 0, verbose))((okCi(errCi, ciFns, ciInsts))(xavRunCmpIReg(comp, td), errCi), func() any {
-	totFns := alWrap((totFns0 + ciFns))
-	totInsts := alWrap((totInsts0 + ciInsts))
-	negAll := xavNegativeTests()
-	return nil
-}(), (okNeg(negCnt, errNeg))(xavRunNegTestsLoop(negAll, 0, verbose)), okAir(airMsg)(xavRunAirSuite(comp, td, verbose), alCat("AIR verification failed: ", airMsg)), okEnc(encMsg)(xavRunCheckEncoder(comp, td), alCat("encoder cross-check failed: ", encMsg))), alValues(true, alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(negCnt), "/", alStr(xavListLen(negAll)), " ", airMsg, " ", encMsg)))
+// Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, AIR/MIR suite, and encoder cross-check in parallel LPT order.
+// !caps: (!io !fs !exec !actors !try)
+func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
+	rtTbls := xavMakeRtTables()
+	ciLp := xavWriteCmpIReg(td)
+	allJobs := []any{[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil}, []any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true}, []any{alSym("enc"), "enc"}, []any{alSym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true}, []any{alSym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true}, []any{alSym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil}, []any{alSym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil}, []any{alSym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil}, []any{alSym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil}, []any{alSym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil}, []any{alSym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true}, []any{alSym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true}, []any{alSym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil}, []any{alSym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil}, []any{alSym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true}, []any{alSym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true}, []any{alSym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true}, []any{alSym("leg"), "leg:reg_cmp_i:o2", ciLp, "reg_cmp_i_o2", true}, []any{alSym("leg"), "leg:reg_cmp_i:o1", ciLp, "reg_cmp_i_o1", nil}, []any{alSym("neg-leg"), "neg:leg"}, []any{alSym("neg-air"), "neg:air"}}
+	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
+	okPos, totFns0, totInsts0, errPos := xavCollectLegPos(xavSelfTestTargets(), rmap, 0, 0, verbose)
+	if (okPos == nil) {
+		return nil, errPos
+	} else {
+		rci1 := alGet(rmap, "leg:reg_cmp_i:o1")
+		rci2 := alGet(rmap, "leg:reg_cmp_i:o2")
+		if ((rci1 == nil) || (alAt(rci1, 0) == nil)) {
+			return nil, alCat("reg_cmp_i -O1: ", func() any { if (rci1 == nil) { return "missing worker result" }; return alAt(rci1, 1) }())
+		} else if ((rci2 == nil) || (alAt(rci2, 0) == nil)) {
+			return nil, alCat("reg_cmp_i -O2: ", func() any { if (rci2 == nil) { return "missing worker result" }; return alAt(rci2, 1) }())
+		} else {
+			totFns := alWrap((totFns0 + alWrap((alAt(rci1, 2) + alAt(rci2, 2)))))
+			totInsts := alWrap((totInsts0 + alWrap((alAt(rci1, 3) + alAt(rci2, 3)))))
+			rnLeg := alGet(rmap, "neg:leg")
+			if (rnLeg == nil) {
+				return nil, "legacy negative test suite missing worker result"
+			} else {
+				if pairp(alAt(rnLeg, 3)) {
+					xavPrintLines(alAt(rnLeg, 3))
+				}
+				if (alAt(rnLeg, 0) == nil) {
+					return nil, alStr(alAt(rnLeg, 4))
+				} else {
+					okAp, af, mf, mi, errAp := xavCollectAirPos(xavAirSelfTestTargets(), rmap, 0, 0, 0, verbose)
+					if (okAp == nil) {
+						return nil, alCat("AIR verification failed: ", errAp)
+					} else {
+						rnAir := alGet(rmap, "neg:air")
+						if (rnAir == nil) {
+							return nil, "AIR verification failed: missing negative test worker result"
+						} else {
+							if pairp(alAt(rnAir, 3)) {
+								xavPrintLines(alAt(rnAir, 3))
+							}
+							if (alAt(rnAir, 0) == nil) {
+								return nil, alCat("AIR verification failed: ", alStr(alAt(rnAir, 4)))
+							} else {
+								renc := alGet(rmap, "enc")
+								if (renc == nil) {
+									return nil, "encoder cross-check failed: missing worker result"
+								} else {
+									if stringp(alAt(renc, 2)) {
+										print(alAt(renc, 2))
+									}
+									if (alAt(renc, 0) == nil) {
+										return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
+									} else {
+										return true, alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(alAt(rnLeg, 1)), "/", alStr(alAt(rnLeg, 2)), " ", "air_targets=4x2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " ", alAt(renc, 1))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // Print CLI usage and option descriptions for alien-ir-verify.
@@ -6976,6 +7427,7 @@ func xavPrintHelp() any {
 	print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
 	print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
+	print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")
 	print("  --help, -h          Show this help message")
@@ -7049,9 +7501,24 @@ func xavDefaultCfg() XaiCfgMap {
 	m_8 := alPut(m_7, "check-encoder", nil)
 	m_9 := alPut(m_8, "self-test", nil)
 	m_10 := alPut(m_9, "compiler", nil)
-	m_11 := alPut(m_10, "verbose", nil)
-	m_12 := alPut(m_11, "help", nil)
-	return m_12
+	m_11 := alPut(m_10, "jobs", 8)
+	m_12 := alPut(m_11, "verbose", nil)
+	m_13 := alPut(m_12, "help", nil)
+	return m_13
+}
+
+// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+func xavParsePosIntLoop(s string, i int64, n int64, acc int64) any {
+	if (i >= n) {
+		return acc
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xavParsePosIntLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+		} else {
+			return nil
+		}
+	}
 }
 
 // Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
@@ -7075,6 +7542,18 @@ func xavParseArgsLoop(args XaiStrList, cfg XaiCfgMap) struct{ Head bool; Tail an
 			return xavParseArgsLoop(rem, alPut(cfg, "check-encoder", true))
 		} else if alEqual(a, "--self-test") {
 			return xavParseArgsLoop(rem, alPut(cfg, "self-test", true))
+		} else if alEqual(a, "--jobs") {
+			if (rem == nil) {
+				return alCons(nil, "missing value for --jobs")
+			} else {
+				sv := alHead(rem)
+				jv := func() any { if (alLen(sv) == 0) { return nil }; return xavParsePosIntLoop(sv, 0, alLen(sv), 0) }()
+				if ((jv == nil) || (jv < 1) || (jv > 16)) {
+					return alCons(nil, alCat("invalid --jobs value (expected 1..16): ", sv))
+				} else {
+					return xavParseArgsLoop(alTail(rem), alPut(cfg, "jobs", jv))
+				}
+			}
 		} else if alEqual(a, "--file") {
 			if (rem == nil) {
 				return alCons(nil, "missing value for --file")
@@ -7159,7 +7638,7 @@ func xavRunFileMode(cfg XaiCfgMap, td string, t0 any) int64 {
 }
 
 // Exported CLI entrypoint dispatching --ir-file, --file, --check-encoder, and --self-test modes.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
 	t0 := sysTimeNs()
 	pres := xavParseArgsLoop(alTail(sysArgv()), xavDefaultCfg())
@@ -7196,13 +7675,13 @@ func xaCliMain() any {
 				} else {
 					td := alTail(tdRes)
 					if alTruthy(alGet(cfg, "self-test")) {
-						ok, msg := xavRunSelfTest(comp, td, alGet(cfg, "verbose"))
+						ok, msg := xavRunSelfTest(comp, td, alGet(cfg, "verbose"), alGet(cfg, "jobs"))
 						return xavFinish(td, t0, ok, msg)
 					} else if alTruthy(alGet(cfg, "check-encoder")) {
 						ok, msg := xavRunCheckEncoder(comp, td)
 						return xavFinish(td, t0, ok, msg)
 					} else if (alTruthy(alGet(cfg, "air")) && (alGet(cfg, "file") == nil)) {
-						ok, msg := xavRunAirSuite(comp, td, alGet(cfg, "verbose"))
+						ok, msg := xavRunAirSuiteJobs(comp, td, alGet(cfg, "verbose"), alGet(cfg, "jobs"))
 						return xavFinish(td, t0, ok, msg)
 					} else {
 						return xavRunFileMode(cfg, td, t0)

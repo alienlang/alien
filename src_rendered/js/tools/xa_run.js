@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 68 effectful]
-// effects: sys-exec=21, io=1
+// [Alien pure view (js) | 182 fns, 0 structs | 79 effectful]
+// effects: sys-exec=34, io=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -552,23 +552,6 @@ function xarSplitSlashes(s) {
   }
 }
 
-/** Collapse "." and ".." segments lexically on a split segment list of an absolute path. */
-function xarNormAbsSegsLoop(segs, stk) {
-  if ((segs === null)) {
-    return reverse(stk);
-  } else {
-    const s = head(segs);
-    const rem = tail(segs);
-    if ((al_equal(s, "") || al_equal(s, "."))) {
-      return xarNormAbsSegsLoop(rem, stk);
-    } else if (al_equal(s, "..")) {
-      return xarNormAbsSegsLoop(rem, ((stk === null) ? null : tail(stk)));
-    } else {
-      return xarNormAbsSegsLoop(rem, cons(s, stk));
-    }
-  }
-}
-
 /** Check whether a segment list contains "." or ".." dot-traversal segments. */
 function xarHasDotSegP(segs) {
   if ((segs === null)) {
@@ -733,6 +716,30 @@ function xarSkipSpacesLoop(buf, pos, end, k) {
   }
 }
 
+/** Parse a non-empty unsigned decimal integer in buf[pos..end) (at most 15 digits), returning nil on invalid bytes. */
+function xarParseUintSliceLoop(buf, i, end, acc) {
+  if ((i >= end)) {
+    return acc;
+  } else {
+    const c = al_at(buf, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xarParseUintSliceLoop(buf, al_wrap((i + 1n)), end, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parse an unsigned fixnum decimal integer from buf[pos..end), or return nil if empty, too long, or non-numeric. */
+function xarParseUintSlice(buf, pos, end) {
+  const n = al_wrap((end - pos));
+  if (((n <= 0n) || (n > 15n))) {
+    return null;
+  } else {
+    return xarParseUintSliceLoop(buf, pos, end, 0n);
+  }
+}
+
 /** Test in-place (zero allocations) whether buf[mp-s..mp-e) is a path-boundary prefix of canonical path p. */
 function xarMountPrefixAtP(buf, mpS, mpE, p, plen) {
   const mlen = al_wrap((mpE - mpS));
@@ -749,57 +756,188 @@ function xarMountPrefixAtP(buf, mpS, mpE, p, plen) {
   }
 }
 
-/** Find the filesystem type token immediately following " - " within a single /proc/self/mountinfo line slice. */
-function xarMountinfoFstypeInLine(buf, pos, end) {
+/** Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed. */
+function xarMountinfoTailInLine(buf, pos, end) {
   const dash = xarStrFindLoop(buf, pos, al_wrap((end - 3n)), " - ", 3n);
   if ((dash < 0n)) {
     return null;
   } else {
     const ftS = al_wrap((dash + 3n));
-    const sp = bytesFindByte(buf, ftS, 32n);
-    const ftE = (((sp < 0n) || (sp > end)) ? end : sp);
-    if ((ftE > ftS)) {
-      return al_sub(buf, ftS, ftE);
-    } else {
+    const sp1 = bytesFindByte(buf, ftS, 32n);
+    const ftE = (((sp1 < 0n) || (sp1 > end)) ? end : sp1);
+    if ((ftE <= ftS)) {
       return null;
+    } else {
+      const ft = al_sub(buf, ftS, ftE);
+      const srcS = ((ftE < end) ? al_wrap((ftE + 1n)) : end);
+      const sp2 = ((srcS < end) ? bytesFindByte(buf, srcS, 32n) : -1n);
+      const sbS = (((sp2 >= 0n) && (sp2 < end)) ? al_wrap((sp2 + 1n)) : end);
+      const sbOpts = ((sbS < end) ? al_sub(buf, sbS, end) : "");
+      return cons(ft, sbOpts);
     }
   }
 }
 
-/** Scan raw /proc/self/mountinfo bytes line-by-line with zero allocations for non-matching lines to find the longest mount for p. */
-function xarMountScanLoop(buf, pos, n, p, plen, best, bestLen) {
+/**
+ * Collect all /proc/self/mountinfo entries whose mount point is a path-boundary prefix of p, allocating only for matching lines.
+ * Returns (t . entries) where each entry is #(mid pid mlen opts fstype sb-opts), or (nil . nil) on malformed matching lines.
+ */
+function xarMountCollectLoop(buf, pos, n, p, plen, acc) {
   if ((pos >= n)) {
-    return best;
+    return cons(true, reverse(acc));
   } else {
     const nl = bytesFindByte(buf, pos, 10n);
     const end = ((nl < 0n) ? n : nl);
     const nxt = ((nl < 0n) ? n : al_wrap((nl + 1n)));
     const mpS = xarSkipSpacesLoop(buf, pos, end, 4n);
     if ((mpS < 0n)) {
-      return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen);
+      return xarMountCollectLoop(buf, nxt, n, p, plen, acc);
     } else {
       const mpE = bytesFindByte(buf, mpS, 32n);
       if (((mpE < 0n) || (mpE >= end))) {
-        return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen);
+        return xarMountCollectLoop(buf, nxt, n, p, plen, acc);
+      } else if ((!(al_truthy(xarMountPrefixAtP(buf, mpS, mpE, p, plen))))) {
+        return xarMountCollectLoop(buf, nxt, n, p, plen, acc);
       } else {
-        const mlen = al_wrap((mpE - mpS));
-        if (((mlen >= bestLen) && al_truthy(xarMountPrefixAtP(buf, mpS, mpE, p, plen)))) {
-          const optS = al_wrap((mpE + 1n));
-          const optE0 = bytesFindByte(buf, optS, 32n);
-          const optE = (((optE0 < 0n) || (optE0 > end)) ? end : optE0);
-          const ft = xarMountinfoFstypeInLine(buf, optE, end);
-          if (((ft === null) || (bytesFindByte(buf, mpS, 92n) >= 0n))) {
-            if (((!(ft === null)) && (bytesFindByte(buf, mpS, 92n) >= mpE))) {
-              return xarMountScanLoop(buf, nxt, n, p, plen, [al_sub(buf, optS, optE), ft], mlen);
-            } else {
-              return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen);
-            }
-          } else {
-            return xarMountScanLoop(buf, nxt, n, p, plen, [al_sub(buf, optS, optE), ft], mlen);
-          }
+        const sp0 = bytesFindByte(buf, pos, 32n);
+        const sp1 = (((sp0 >= 0n) && (sp0 < end)) ? bytesFindByte(buf, al_wrap((sp0 + 1n)), 32n) : -1n);
+        const mid = (((sp0 >= 0n) && (sp0 < end)) ? xarParseUintSlice(buf, pos, sp0) : null);
+        const pid = (((sp1 >= 0n) && (sp1 < end)) ? xarParseUintSlice(buf, al_wrap((sp0 + 1n)), sp1) : null);
+        const bs = bytesFindByte(buf, mpS, 92n);
+        const hasBs = (al_bool((bs >= 0n)) && al_bool((bs < mpE)));
+        const optS = al_wrap((mpE + 1n));
+        const optE0 = bytesFindByte(buf, optS, 32n);
+        const optE = (((optE0 < 0n) || (optE0 > end)) ? end : optE0);
+        const tail_2 = xarMountinfoTailInLine(buf, optE, end);
+        if (((mid === null) || (pid === null) || (tail_2 === null) || al_truthy(hasBs))) {
+          return cons(null, null);
         } else {
-          return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen);
+          return xarMountCollectLoop(buf, nxt, n, p, plen, cons([mid, pid, al_wrap((mpE - mpS)), al_sub(buf, optS, optE), head(tail_2), tail(tail_2)], acc));
         }
+      }
+    }
+  }
+}
+
+/** Test whether any collected mount entry has mount ID equal to target-mid. */
+function xarMountHasMidP(cands, targetMid) {
+  if ((cands === null)) {
+    return null;
+  } else if ((al_at(head(cands), 0n) === targetMid)) {
+    return true;
+  } else {
+    return xarMountHasMidP(tail(cands), targetMid);
+  }
+}
+
+/** Find the unique root mount entry (mount point "/" with self-parent or parent outside cands), returning nil if absent or ambiguous. */
+function xarMountFindRootLoop(xs, cands, root) {
+  if ((xs === null)) {
+    return root;
+  } else {
+    const m = head(xs);
+    const mid = al_at(m, 0n);
+    const pid = al_at(m, 1n);
+    const mlen = al_at(m, 2n);
+    if (((mlen === 1n) && ((pid === mid) || (!(al_truthy(xarMountHasMidP(cands, pid))))))) {
+      if ((!(root === null))) {
+        return null;
+      } else {
+        return xarMountFindRootLoop(tail(xs), cands, m);
+      }
+    } else {
+      return xarMountFindRootLoop(tail(xs), cands, root);
+    }
+  }
+}
+
+/** Find a unique stacked over-mount child mounted at the exact same mount point as cur (follow_mount step). */
+function xarMountFindSameChildLoop(xs, curMid, curMlen, hit) {
+  if ((xs === null)) {
+    if ((hit === null)) {
+      return cons(sym("none"), null);
+    } else {
+      return cons(sym("ok"), hit);
+    }
+  } else {
+    const m = head(xs);
+    if (((al_at(m, 1n) === curMid) && (al_at(m, 2n) === curMlen) && (!(al_at(m, 0n) === curMid)))) {
+      if ((!(hit === null))) {
+        return cons(sym("ambig"), null);
+      } else {
+        return xarMountFindSameChildLoop(tail(xs), curMid, curMlen, m);
+      }
+    } else {
+      return xarMountFindSameChildLoop(tail(xs), curMid, curMlen, hit);
+    }
+  }
+}
+
+/** Find the unique direct child of cur at the shallowest strictly deeper prefix of p (matching Linux VFS left-to-right lookup). */
+function xarMountFindShallowChildLoop(xs, curMid, curMlen, best, bestMlen, ambig) {
+  if ((xs === null)) {
+    if (al_truthy(ambig)) {
+      return cons(sym("ambig"), null);
+    } else if ((best === null)) {
+      return cons(sym("none"), null);
+    } else {
+      return cons(sym("ok"), best);
+    }
+  } else {
+    const m = head(xs);
+    const mlen = al_at(m, 2n);
+    if (((al_at(m, 1n) === curMid) && (mlen > curMlen))) {
+      if ((mlen < bestMlen)) {
+        return xarMountFindShallowChildLoop(tail(xs), curMid, curMlen, m, mlen, null);
+      } else if ((mlen === bestMlen)) {
+        return xarMountFindShallowChildLoop(tail(xs), curMid, curMlen, best, bestMlen, true);
+      } else {
+        return xarMountFindShallowChildLoop(tail(xs), curMid, curMlen, best, bestMlen, ambig);
+      }
+    } else {
+      return xarMountFindShallowChildLoop(tail(xs), curMid, curMlen, best, bestMlen, ambig);
+    }
+  }
+}
+
+/** Walk the Linux VFS mount tree from root to the active mount covering p, failing closed on ambiguity or cycles. */
+function xarMountWalkLoop(cur, cands, steps) {
+  if ((steps > 256n)) {
+    return null;
+  } else {
+    const same = xarMountFindSameChildLoop(cands, al_at(cur, 0n), al_at(cur, 2n), null);
+    if (al_eq(head(same), sym("ambig"))) {
+      return null;
+    } else if (al_eq(head(same), sym("ok"))) {
+      return xarMountWalkLoop(tail(same), cands, al_wrap((steps + 1n)));
+    } else {
+      const nxt = xarMountFindShallowChildLoop(cands, al_at(cur, 0n), al_at(cur, 2n), null, 2147483647n, null);
+      if (al_eq(head(nxt), sym("ambig"))) {
+        return null;
+      } else if (al_eq(head(nxt), sym("none"))) {
+        return cur;
+      } else {
+        return xarMountWalkLoop(tail(nxt), cands, al_wrap((steps + 1n)));
+      }
+    }
+  }
+}
+
+/** Resolve the active mountinfo entry #(mid pid mlen opts fstype sb-opts) covering canon-path respecting over-mounts, or nil on error. */
+function xarMountResolve(mntBuf, canonPath) {
+  if (((mntBuf === null) || (!al_truthy(xarAbsPathP(canonPath))) || al_truthy(xarHasBadCtrlP(canonPath)) || al_truthy(xarStrContainsP(canonPath, " ")) || al_truthy(xarStrContainsP(canonPath, "\\")))) {
+    return null;
+  } else {
+    const col = xarMountCollectLoop(mntBuf, 0n, al_len(mntBuf), canonPath, al_len(canonPath), null);
+    if ((head(col) === null)) {
+      return null;
+    } else {
+      const cands = tail(col);
+      const root = xarMountFindRootLoop(cands, cands, null);
+      if ((root === null)) {
+        return null;
+      } else {
+        return xarMountWalkLoop(root, cands, 0n);
       }
     }
   }
@@ -838,32 +976,25 @@ function xarPosixDacFstypeP(ft) {
   return (al_equal(ft, "ext4") || (al_equal(ft, "btrfs") || (al_equal(ft, "xfs") || (al_equal(ft, "tmpfs") || (al_equal(ft, "ext3") || (al_equal(ft, "ext2") || (al_equal(ft, "ramfs") || (al_equal(ft, "zfs") || (al_equal(ft, "f2fs") || (al_equal(ft, "jfs") || (al_equal(ft, "bcachefs") || (al_equal(ft, "reiserfs") || al_equal(ft, "overlay")))))))))))));
 }
 
-/** Return true only when mountinfo confirms path resides on a strict POSIX-DAC local filesystem. */
+/** Return true only when mountinfo confirms path's active mount resides on a strict POSIX-DAC local filesystem. */
 function xarPosixDacMountP(mntBuf, canonPath) {
-  if (((mntBuf === null) || (!al_truthy(xarAbsPathP(canonPath))) || al_truthy(xarStrContainsP(canonPath, " ")) || al_truthy(xarStrContainsP(canonPath, "\\")))) {
+  const hit = xarMountResolve(mntBuf, canonPath);
+  if ((hit === null)) {
     return null;
   } else {
-    const hit = xarMountScanLoop(mntBuf, 0n, al_len(mntBuf), canonPath, al_len(canonPath), null, -1n);
-    if ((hit === null)) {
-      return null;
-    } else {
-      return xarPosixDacFstypeP(al_at(hit, 1n));
-    }
+    return xarPosixDacFstypeP(al_at(hit, 4n));
   }
 }
 
-/** Return true only when mountinfo confirms path's mount does not carry the noexec option. */
+/** Return true only when mountinfo confirms path's active mount does not carry the noexec option. */
 function xarMountExecOkP(mntBuf, canonPath) {
-  if (((mntBuf === null) || (!al_truthy(xarAbsPathP(canonPath))) || al_truthy(xarStrContainsP(canonPath, " ")) || al_truthy(xarStrContainsP(canonPath, "\\")))) {
+  const hit = xarMountResolve(mntBuf, canonPath);
+  if ((hit === null)) {
     return null;
   } else {
-    const hit = xarMountScanLoop(mntBuf, 0n, al_len(mntBuf), canonPath, al_len(canonPath), null, -1n);
-    if ((hit === null)) {
-      return null;
-    } else {
-      const opts = al_at(hit, 0n);
-      return al_bool((!(al_truthy(xarMountHasOptLoop(opts, 0n, al_len(opts), "noexec", 6n)))));
-    }
+    const opts = al_at(hit, 3n);
+    const sbOpts = al_at(hit, 5n);
+    return (al_bool((!(al_truthy(xarMountHasOptLoop(opts, 0n, al_len(opts), "noexec", 6n))))) && al_bool((!(al_truthy(xarMountHasOptLoop(sbOpts, 0n, al_len(sbOpts), "noexec", 6n))))));
   }
 }
 
@@ -940,23 +1071,27 @@ function xarTryGetcwd() {
   }
 }
 
-/** Iteratively resolve path segments from root '/', enforcing intermediate directory existence and following symlinks up to 40 hops. */
-/** @param {string} cur @param {XarStrList} segs @param {bigint} hops @caps !fs-ro @returns {unknown} */
-function xarRealpathLoop(cur, segs, hops) {
+/** Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops. */
+/** @param {string} cur @param {XarStrList} segs @param {bigint} hops @param {boolean} wantDir @caps !fs-ro @returns {unknown} */
+function xarRealpathLoop(cur, segs, hops, wantDir) {
   if ((hops > 40n)) {
     return null;
   } else if ((segs === null)) {
-    return cur;
+    if ((al_truthy(wantDir) && (!al_truthy(xarDirStatP(sysLstat(cur)))))) {
+      return null;
+    } else {
+      return cur;
+    }
   } else {
     const seg = head(segs);
     const rem = tail(segs);
     if ((al_equal(seg, "") || al_equal(seg, "."))) {
-      return xarRealpathLoop(cur, rem, hops);
+      return xarRealpathLoop(cur, rem, hops, wantDir);
     } else if (al_equal(seg, "..")) {
       if ((!al_truthy(xarDirStatP(sysLstat(cur))))) {
         return null;
       } else {
-        return xarRealpathLoop(xarDirname(cur), rem, hops);
+        return xarRealpathLoop(xarDirname(cur), rem, hops, wantDir);
       }
     } else {
       const next = xarPathJoin(cur, seg);
@@ -966,17 +1101,23 @@ function xarRealpathLoop(cur, segs, hops) {
         if (((tgt === null) || (al_len(tgt) === 0n) || al_truthy(xarHasBadCtrlP(tgt)))) {
           return null;
         } else {
+          const ttrail = (al_bool((al_len(tgt) > 1n)) && al_bool((al_at(tgt, al_wrap((al_len(tgt) - 1n))) === 47n)));
+          const nwant = ((rem === null) ? (al_truthy(wantDir) ? wantDir : ttrail) : wantDir);
           const tsegs = xarSplitSlashes(tgt);
           if (al_truthy(xarAbsPathP(tgt))) {
-            return xarRealpathLoop("/", append(tsegs, rem), al_wrap((hops + 1n)));
+            return xarRealpathLoop("/", append(tsegs, rem), al_wrap((hops + 1n)), nwant);
           } else {
-            return xarRealpathLoop(cur, append(tsegs, rem), al_wrap((hops + 1n)));
+            return xarRealpathLoop(cur, append(tsegs, rem), al_wrap((hops + 1n)), nwant);
           }
         }
       } else if ((rem === null)) {
-        return next;
+        if ((al_truthy(wantDir) && (!al_truthy(xarDirStatP(st))))) {
+          return null;
+        } else {
+          return next;
+        }
       } else if (al_truthy(xarDirStatP(st))) {
-        return xarRealpathLoop(next, rem, hops);
+        return xarRealpathLoop(next, rem, hops, wantDir);
       } else {
         return null;
       }
@@ -991,20 +1132,15 @@ function xarRealpath(path) {
     return null;
   } else {
     const wantDir = (al_bool((al_len(path) > 1n)) && al_bool((al_at(path, al_wrap((al_len(path) - 1n))) === 47n)));
-    const res = (al_truthy(xarAbsPathP(path)) ? xarRealpathLoop("/", xarSplitSlashes(path), 0n) : (() => {
-  const cwd = xarTryGetcwd();
-  if ((cwd === null)) {
-    return null;
-  } else {
-    return xarRealpathLoop("/", xarSplitSlashes(xarPathJoin(cwd, path)), 0n);
-  }
-})());
-    if ((res === null)) {
-      return null;
-    } else if ((al_truthy(wantDir) && (!al_truthy(xarDirP(res))))) {
-      return null;
+    if (al_truthy(xarAbsPathP(path))) {
+      return xarRealpathLoop("/", xarSplitSlashes(path), 0n, wantDir);
     } else {
-      return res;
+      const cwd = xarTryGetcwd();
+      if ((cwd === null)) {
+        return null;
+      } else {
+        return xarRealpathLoop("/", xarSplitSlashes(xarPathJoin(cwd, path)), 0n, wantDir);
+      }
     }
   }
 }
@@ -1030,70 +1166,69 @@ function xarLogicalCwd(procEnv) {
   }
 }
 
-/** Walk every prefix component of an absolute path via sys-lstat and return the first symlink component found. */
-/** @param {string} cur @param {XarStrList} segs @caps !fs-ro @returns {unknown} */
-function xarWalkSymlinkSegs(cur, segs) {
+/** Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it. */
+/** @param {XarStrList} segs @param {XarStrList} stk @caps !fs-ro @returns {unknown} */
+function xarWalkAbsSymlinkStack(segs, stk) {
   if ((segs === null)) {
     return null;
   } else {
-    const next = xarPathJoin(cur, head(segs));
-    const st = sysLstat(next);
-    if (al_truthy(xarSymlinkStatP(st))) {
-      return next;
+    const seg = head(segs);
+    const rem = tail(segs);
+    if ((al_equal(seg, "") || al_equal(seg, "."))) {
+      return xarWalkAbsSymlinkStack(rem, stk);
+    } else if (al_equal(seg, "..")) {
+      return xarWalkAbsSymlinkStack(rem, ((stk === null) ? null : tail(stk)));
     } else {
-      return xarWalkSymlinkSegs(next, tail(segs));
+      const next = ((stk === null) ? ("/" + seg) : (head(stk) + "/" + seg));
+      const st = sysLstat(next);
+      if (al_truthy(xarSymlinkStatP(st))) {
+        return next;
+      } else {
+        return xarWalkAbsSymlinkStack(rem, cons(next, stk));
+      }
     }
   }
 }
 
-/** Check both raw and lexically-collapsed prefixes of an absolute path so ghost/../sym traversal cannot evade symlink guards. */
-/** @param {string} absPath @caps !fs-ro @returns {unknown} */
-function xarCheckAbsSymlinkHit(absPath) {
-  const rawSegs = xarSplitSlashes(absPath);
-  const rawHit = xarWalkSymlinkSegs("/", rawSegs);
-  if ((!(rawHit === null))) {
-    return rawHit;
-  } else if (al_truthy(xarHasDotSegP(rawSegs))) {
-    return xarWalkSymlinkSegs("/", xarNormAbsSegsLoop(rawSegs, null));
-  } else {
-    return null;
-  }
-}
-
-/** Collapse "." and ".." segments lexically on a relative path segment list while preserving leading ".." traversals. */
-/** @param {XarStrList} segs @param {XarStrList} stk @returns {XarStrList} */
-function xarNormRelSegsLoop(segs, stk) {
+/** Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it. */
+/** @param {XarStrList} segs @param {unknown} stk @caps !fs-ro @returns {unknown} */
+function xarWalkRelSymlinkStack(segs, stk) {
   if ((segs === null)) {
-    return reverse(stk);
+    return null;
   } else {
-    const s = head(segs);
+    const seg = head(segs);
     const rem = tail(segs);
-    if ((al_equal(s, "") || al_equal(s, "."))) {
-      return xarNormRelSegsLoop(rem, stk);
-    } else if (al_equal(s, "..")) {
-      if (((!(stk === null)) && (!(al_equal(head(stk), ".."))))) {
-        return xarNormRelSegsLoop(rem, tail(stk));
+    if ((al_equal(seg, "") || al_equal(seg, "."))) {
+      return xarWalkRelSymlinkStack(rem, stk);
+    } else if (al_equal(seg, "..")) {
+      if (((!(stk === null)) && (!(al_equal(head(head(stk)), ".."))))) {
+        return xarWalkRelSymlinkStack(rem, tail(stk));
       } else {
-        return xarNormRelSegsLoop(rem, cons("..", stk));
+        const next = ((stk === null) ? ".." : (tail(head(stk)) + "/.."));
+        return xarWalkRelSymlinkStack(rem, cons(cons("..", next), stk));
       }
     } else {
-      return xarNormRelSegsLoop(rem, cons(s, stk));
+      const next = ((stk === null) ? seg : (tail(head(stk)) + "/" + seg));
+      const st = sysLstat(next);
+      if (al_truthy(xarSymlinkStatP(st))) {
+        return next;
+      } else {
+        return xarWalkRelSymlinkStack(rem, cons(cons(seg, next), stk));
+      }
     }
   }
 }
 
-/** Check both raw and lexically-collapsed prefixes of a relative path without prepending $PWD. */
+/** Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards. */
+/** @param {string} absPath @caps !fs-ro @returns {unknown} */
+function xarCheckAbsSymlinkHit(absPath) {
+  return xarWalkAbsSymlinkStack(xarSplitSlashes(absPath), null);
+}
+
+/** Check every incrementally-pushed prefix of a relative path without prepending $PWD. */
 /** @param {string} relPath @caps !fs-ro @returns {unknown} */
 function xarCheckRelSymlinkHit(relPath) {
-  const rawSegs = xarSplitSlashes(relPath);
-  const rawHit = xarWalkSymlinkSegs("", rawSegs);
-  if ((!(rawHit === null))) {
-    return rawHit;
-  } else if (al_truthy(xarHasDotSegP(rawSegs))) {
-    return xarWalkSymlinkSegs("", xarNormRelSegsLoop(rawSegs, null));
-  } else {
-    return null;
-  }
+  return xarWalkRelSymlinkStack(xarSplitSlashes(relPath), null);
 }
 
 /** Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths. */
@@ -1223,9 +1358,9 @@ function xarWhichFirst(names) {
   }
 }
 
-/** Resolve an explicit or auto-discovered helper binary (sibling of self, build/ fallback, or trusted PATH), canonicalizing relative hits. */
-/** @param {unknown} explicit @param {string} selfDir @param {XarStrList} names @param {XarStrList} relFallbacks @param {string} label @param {string} flag @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {XarResult} */
-function xarResolveTool(explicit, selfDir, names, relFallbacks, label, flag, mnts) {
+/** Resolve an explicit or auto-discovered helper binary (sibling of self or trusted PATH; never untrusted CWD). */
+/** @param {unknown} explicit @param {string} selfDir @param {XarStrList} names @param {string} label @param {string} flag @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {XarResult} */
+function xarResolveTool(explicit, selfDir, names, label, flag, mnts) {
   if ((!(explicit === null))) {
     if (((al_len(explicit) === 0n) || al_truthy(xarHasBadCtrlP(explicit)))) {
       return cons(null, (label + " binary path is invalid"));
@@ -1245,22 +1380,17 @@ function xarResolveTool(explicit, selfDir, names, relFallbacks, label, flag, mnt
     if ((!(sib === null))) {
       return cons(true, sib);
     } else {
-      const rel = xarProbeExec(relFallbacks, mnts);
-      if ((!(rel === null))) {
-        return cons(true, rel);
+      const wh = xarWhichFirst(names);
+      if ((!(wh === null))) {
+        return cons(true, wh);
       } else {
-        const wh = xarWhichFirst(names);
-        if ((!(wh === null))) {
-          return cons(true, wh);
-        } else {
-          return cons(null, ("no native " + al_list_head_or(names, label) + " found (pass " + flag + " <path> or run 'make all')"));
-        }
+        return cons(null, ("no native " + al_list_head_or(names, label) + " found (pass " + flag + " <path> or run 'make all')"));
       }
     }
   }
 }
 
-/** Detect the Alien repository root from the runner's build/ parent, CLI's build/ parent, or CWD with Alien markers. */
+/** Detect the Alien repository root strictly from the runner's or CLI's own build/ parent directory (never untrusted CWD). */
 /** @param {string} selfDir @param {string} cliPath @caps (!fs-ro !try) @returns {unknown} */
 function xarDetectRepoRoot(selfDir, cliPath) {
   const selfParent = ((al_truthy(xarAbsPathP(selfDir)) && al_equal(xarBasename(selfDir), "build")) ? xarDirname(selfDir) : null);
@@ -1271,12 +1401,7 @@ function xarDetectRepoRoot(selfDir, cliPath) {
   } else if (((!(cliParent === null)) && al_truthy(xarDirP(cliParent)))) {
     return cliParent;
   } else {
-    const cwd = xarTryGetcwd();
-    if (((!(cwd === null)) && (al_truthy(xarRegularFileP(xarPathJoin(cwd, "src/xa_compiler_all.aln"))) || al_truthy(xarRegularFileP(xarPathJoin(cwd, "lib/macros.aln")))))) {
-      return cwd;
-    } else {
-      return null;
-    }
+    return null;
   }
 }
 
@@ -1345,19 +1470,165 @@ function xarRmTempDir(dir) {
   }
 }
 
-/** Compute stable zero-fork stat fingerprints (canonical-path:size:mtime:mode) for compiler and CLI binaries via sys-stat. */
-/** @param {string} compiler @param {string} cli @caps (!fs-ro !try) @returns {XarResult} */
+/** Decode an ASCII hexadecimal byte ('0'-'9', 'a'-'f', 'A'-'F') into 0..15, or -1 if invalid. */
+/** @param {bigint} c @returns {bigint} */
+function xarHexValCi(c) {
+  if (((c >= 48n) && (c <= 57n))) {
+    return al_wrap((c - 48n));
+  } else if (((c >= 97n) && (c <= 102n))) {
+    return al_wrap((c - 87n));
+  } else if (((c >= 65n) && (c <= 70n))) {
+    return al_wrap((c - 55n));
+  } else {
+    return -1n;
+  }
+}
+
+/** Tail-recursively parse a non-empty hexadecimal unsigned integer string (at most 14 digits), returning nil on invalid bytes. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {unknown} */
+function xarParseHexUintLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const v = xarHexValCi(al_at(s, i));
+    if ((v < 0n)) {
+      return null;
+    } else {
+      return xarParseHexUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc << 4n)) + v)));
+    }
+  }
+}
+
+/** Parse a non-empty ASCII hexadecimal unsigned integer (e.g. stat %f mode), returning nil on malformed input. */
+/** @param {unknown} s @returns {unknown} */
+function xarParseHexUint(s) {
+  const n = (stringp(s) ? al_len(s) : 0n);
+  if (((n === 0n) || (n > 14n))) {
+    return null;
+  } else {
+    return xarParseHexUintLoop(s, 0n, n, 0n);
+  }
+}
+
+/** Tail-recursively split string s on single byte delimiter sep, preserving empty fields. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} sep @param {bigint} start @param {XarStrList} acc @returns {XarStrList} */
+function xarSplitByteLoop(s, i, n, sep, start, acc) {
+  if ((i >= n)) {
+    return reverse(cons(al_sub(s, start, n), acc));
+  } else if ((al_at(s, i) === sep)) {
+    return xarSplitByteLoop(s, al_wrap((i + 1n)), n, sep, al_wrap((i + 1n)), cons(al_sub(s, start, i), acc));
+  } else {
+    return xarSplitByteLoop(s, al_wrap((i + 1n)), n, sep, start, acc);
+  }
+}
+
+/** Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} start @param {XarStrList} acc @returns {XarStrList} */
+function xarSplitLinesLoop(s, i, n, start, acc) {
+  if ((i >= n)) {
+    return reverse(((i > start) ? cons(al_sub(s, start, i), acc) : acc));
+  } else if ((al_at(s, i) === 10n)) {
+    return xarSplitLinesLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(al_sub(s, start, i), acc));
+  } else {
+    return xarSplitLinesLoop(s, al_wrap((i + 1n)), n, start, acc);
+  }
+}
+
+/** Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil. */
+/** @param {string} line @returns {unknown} */
+function xarParseStatRec(line) {
+  const fs = xarSplitByteLoop(line, 0n, al_len(line), 124n, 0n, null);
+  if ((!(al_len(fs) === 10n))) {
+    return null;
+  } else {
+    const modeS = nth(0n, fs);
+    const uidS = nth(1n, fs);
+    const nlinkS = nth(2n, fs);
+    const devS = nth(3n, fs);
+    const inoS = nth(4n, fs);
+    const szS = nth(5n, fs);
+    const mtS = nth(6n, fs);
+    const ctS = nth(7n, fs);
+    const mnsS = nth(8n, fs);
+    const cnsS = nth(9n, fs);
+    const modeI = xarParseHexUint(modeS);
+    if (((modeI === null) || (!al_truthy(xarUintStrP(uidS))) || (!al_truthy(xarUintStrP(nlinkS))) || (!al_truthy(xarUintStrP(devS))) || (!al_truthy(xarUintStrP(inoS))) || (!al_truthy(xarUintStrP(szS))) || (al_len(mtS) === 0n) || (al_len(ctS) === 0n) || (al_len(mnsS) === 0n) || (al_len(cnsS) === 0n))) {
+      return null;
+    } else {
+      return [modeI, uidS, nlinkS, (devS + ":" + inoS + ":" + szS + ":" + mtS + ":" + ctS + ":" + mnsS + ":" + cnsS + ":" + modeS)];
+    }
+  }
+}
+
+/** Parse a list of stat output lines into parsed records, returning nil if any line is malformed. */
+/** @param {XarStrList} lines @param {unknown} acc @returns {unknown} */
+function xarParseStatLinesLoop(lines, acc) {
+  if ((lines === null)) {
+    return reverse(acc);
+  } else {
+    const rec = xarParseStatRec(head(lines));
+    if ((rec === null)) {
+      return null;
+    } else {
+      return xarParseStatLinesLoop(tail(lines), cons(rec, acc));
+    }
+  }
+}
+
+/** Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell). */
+/** @param {boolean} followP @param {XarStrList} paths @caps !exec @returns {XarResult} */
+function xarStatBatch(followP, paths) {
+  const flag = (al_truthy(followP) ? "-Lc" : "-c");
+  const cmd = cons("stat", cons(flag, cons("%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z", cons("--", paths))));
+  const ex = sysExec(cmd, "");
+  const rc = nth(0n, ex);
+  const out = nth(1n, ex);
+  if ((!(rc === 0n))) {
+    return cons(null, "stat failed");
+  } else {
+    const lines = xarSplitLinesLoop(out, 0n, al_len(out), 0n, null);
+    const recs = ((al_len(lines) === al_len(paths)) ? xarParseStatLinesLoop(lines, null) : null);
+    if ((recs === null)) {
+      return cons(null, "unexpected stat output");
+    } else {
+      return cons(true, recs);
+    }
+  }
+}
+
+/** Verify that a stat record is a non-symlink mode-0700 directory owned by uid-str. */
+/** @param {unknown} rec @param {string} uidStr @returns {boolean} */
+function xarStatRecDir0700P(rec, uidStr) {
+  return (al_bool((!(rec === null))) && (al_bool(((al_at(rec, 0n) & 61440n) === 16384n)) && (al_bool(((al_at(rec, 0n) & 4095n) === 448n)) && al_equal(al_at(rec, 1n), uidStr))));
+}
+
+/** Verify that a stat record is a non-symlink regular file with exact permission bits, owner uid-str, and nlink == 1. */
+/** @param {unknown} rec @param {string} uidStr @param {bigint} wantMode @returns {boolean} */
+function xarStatRecRegP(rec, uidStr, wantMode) {
+  return (al_bool((!(rec === null))) && (al_bool(((al_at(rec, 0n) & 61440n) === 32768n)) && (al_bool(((al_at(rec, 0n) & 4095n) === wantMode)) && (al_equal(al_at(rec, 1n), uidStr) && al_equal(al_at(rec, 2n), "1")))));
+}
+
+/** Verify that a stat record is a non-symlink regular file (S_IFREG). */
+/** @param {unknown} rec @returns {boolean} */
+function xarStatRecAnyRegP(rec) {
+  return (al_bool((!(rec === null))) && al_bool(((al_at(rec, 0n) & 61440n) === 32768n)));
+}
+
+/** Compute authoritative stat fingerprints (canonical-path:dev:ino:size:mtime:ctime:mode) for compiler and CLI binaries. */
+/** @param {string} compiler @param {string} cli @caps (!fs-ro !exec !try) @returns {XarResult} */
 function xarStatFingerprint(compiler, cli) {
-  const st1 = sysStat(compiler);
-  const st2 = sysStat(cli);
-  if (((st1 === null) || (st2 === null))) {
+  const rp1 = xarRealpath(compiler);
+  const rp2 = xarRealpath(cli);
+  const p1 = ((!(rp1 === null)) ? rp1 : compiler);
+  const p2 = ((!(rp2 === null)) ? rp2 : cli);
+  const sr = xarStatBatch(true, [compiler, cli]);
+  if ((head(sr) === null)) {
     return cons(null, "failed to stat compiler/CLI binaries for cache fingerprint");
   } else {
-    const rp1 = xarRealpath(compiler);
-    const rp2 = xarRealpath(cli);
-    const p1 = ((!(rp1 === null)) ? rp1 : compiler);
-    const p2 = ((!(rp2 === null)) ? rp2 : cli);
-    return cons(true, (p1 + ":" + String(nth(0n, st1)) + ":" + String(nth(1n, st1)) + ":" + String(nth(2n, st1)) + "\n" + p2 + ":" + String(nth(0n, st2)) + ":" + String(nth(1n, st2)) + ":" + String(nth(2n, st2))));
+    const recs = tail(sr);
+    const r1 = nth(0n, recs);
+    const r2 = nth(1n, recs);
+    return cons(true, (p1 + ":" + al_at(r1, 3n) + "\n" + p2 + ":" + al_at(r2, 3n)));
   }
 }
 
@@ -1777,6 +2048,22 @@ function xarKeyAppendMods(mods, acc) {
   }
 }
 
+/** Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits. */
+/** @param {XarOpts} opts @param {string} rp1 @param {unknown} st1 @param {string} rp2 @param {unknown} st2 @param {string} src @param {readonly XarVecRes[]} mods @returns {string} */
+function xarComputeHintKey(opts, rp1, st1, rp2, st2, src, mods) {
+  const fastFp = (rp1 + ":" + String(nth(0n, st1)) + ":" + String(nth(1n, st1)) + ":" + String(nth(2n, st1)) + "\n" + rp2 + ":" + String(nth(0n, st2)) + ":" + String(nth(1n, st2)) + ":" + String(nth(2n, st2)));
+  const tier = (al_truthy(al_map_get_or(opts, "o2", null)) ? "O2" : "O1");
+  const tc = (al_truthy(al_map_get_or(opts, "no-typecheck", null)) ? "no-tc" : "tc");
+  const caps = al_map_get_or(opts, "caps", null);
+  const capsK = ((caps === null) ? "-" : ("=" + caps));
+  const ccK = (al_truthy(al_map_get_or(opts, "check-contracts", null)) ? "1" : "0");
+  const fastK = (al_truthy(al_map_get_or(opts, "fast", null)) ? "1" : "0");
+  const shakeK = (al_truthy(al_map_get_or(opts, "shake", null)) ? "1" : "0");
+  const hdr = ["alien-run-hint-v1\n", "tier:", String(al_len(tier)), ":", tier, "\n", "tc:", String(al_len(tc)), ":", tc, "\n", "caps:", String(al_len(capsK)), ":", capsK, "\n", "contracts:", String(al_len(ccK)), ":", ccK, "\n", "fast:", String(al_len(fastK)), ":", fastK, "\n", "shake:", String(al_len(shakeK)), ":", shakeK, "\n", "tools:", String(al_len(fastFp)), ":", fastFp, "\n", "script:", String(al_len(src)), ":", src, "\n"];
+  const parts = append(hdr, xarKeyAppendMods(mods, null));
+  return xarSha256Hex(bytesConcat(parts));
+}
+
 /** Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules. */
 /** @param {XarOpts} opts @param {string} toolFp @param {string} src @param {readonly XarVecRes[]} mods @returns {string} */
 function xarComputeCacheKey(opts, toolFp, src, mods) {
@@ -1795,7 +2082,7 @@ function xarComputeCacheKey(opts, toolFp, src, mods) {
 /** Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer. */
 /** @param {string} dir @caps !exec @returns {XarResult} */
 function xarEnsureCacheDirSlow(dir) {
-  const shCmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "[ -n \"$seg\" ] || continue; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "for f in \"$d\"/script-*; do " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"");
+  const shCmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "for f in \"$d\"/script-* \"$d\"/.hint-*; do " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"");
   const ex = sysExec(["/bin/sh", "-c", shCmd, "_", dir], "");
   const rc = nth(0n, ex);
   const out = xarStripOneNl(nth(1n, ex));
@@ -1816,29 +2103,35 @@ function xarEnsureCacheDirSlow(dir) {
   }
 }
 
-/** Check whether a mode-0600 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount. */
-/** @param {string} canonDir @param {XarVecRes} procSt @param {unknown} mnts @caps (!fs-ro !try) @returns {boolean} */
+/** Check whether a mode-0600 nlink=1 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount. */
+/** @param {string} canonDir @param {XarVecRes} procSt @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {boolean} */
 function xarCacheSentinelOkP(canonDir, procSt, mnts) {
   if ((!(al_truthy(al_vec_get_or(procSt, 2n, null)) && al_truthy(xarPosixDacMountP(mnts, canonDir))))) {
     return null;
   } else {
+    const uidStr = al_vec_get_or(procSt, 1n, "");
     const sent = xarPathJoin(canonDir, ".alien-run-v2-owner");
     const st1 = sysLstat(sent);
     if ((!(al_truthy(xarRegStatP(st1)) && ((nth(2n, st1) & 4095n) === 384n)))) {
       return null;
     } else {
-      const sr = xarTryMmapFile(sent);
-      if ((head(sr) === null)) {
+      const bs = xarStatBatch(null, [canonDir, sent]);
+      if (((head(bs) === null) || (!(al_truthy(xarStatRecDir0700P(nth(0n, tail(bs)), uidStr)))) || (!(al_truthy(xarStatRecRegP(nth(1n, tail(bs)), uidStr, 384n)))))) {
         return null;
       } else {
-        const st2 = sysLstat(sent);
-        return (al_equal(st1, st2) && al_equal(xarTrim(tail(sr)), al_vec_get_or(procSt, 1n, "")));
+        const sr = xarTryMmapFile(sent);
+        if ((head(sr) === null)) {
+          return null;
+        } else {
+          const st2 = sysLstat(sent);
+          return (al_equal(st1, st2) && al_equal(xarTrim(tail(sr)), uidStr));
+        }
       }
     }
   }
 }
 
-/** Validate or create a mode-0700 user-owned non-symlink cache directory; warm hits run with zero forks via sys-lstat + sentinel. */
+/** Validate or create a mode-0700 user-owned non-symlink cache directory; verified hits avoid the shell via lstat + direct stat + sentinel. */
 /** @param {unknown} dir @param {unknown} procEnv @param {XarVecRes} procSt @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {XarResult} */
 function xarEnsureCacheDir(dir, procEnv, procSt, mnts) {
   if (((dir === null) || (al_len(dir) === 0n) || al_truthy(xarHasBadCtrlP(dir)))) {
@@ -1915,7 +2208,7 @@ function xarCacheCheckOwnersSlow(cacheDir, entry, sidecar) {
   return al_bool((nth(0n, ex) === 0n));
 }
 
-/** Verify an existing cached binary and its .sha256 sidecar with zero forks on POSIX-DAC mounts via double-lstat + mmap-file + sha256. */
+/** Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity. */
 /** @param {string} cacheDir @param {string} key @param {XarVecRes} procSt @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {unknown} */
 function xarCacheCheck(cacheDir, key, procSt, mnts) {
   const entry = xarPathJoin(cacheDir, ("script-" + key));
@@ -1926,7 +2219,11 @@ function xarCacheCheck(cacheDir, key, procSt, mnts) {
   if ((!(al_truthy(xarDirStatP(stDir)) && ((nth(2n, stDir) & 4095n) === 448n) && al_truthy(xarRegStatP(stBin)) && ((nth(2n, stBin) & 4095n) === 448n) && al_truthy(xarRegStatP(stSha)) && ((nth(2n, stSha) & 4095n) === 384n)))) {
     return null;
   } else {
-    const ownOk = ((al_truthy(al_vec_get_or(procSt, 2n, null)) && al_truthy(xarPosixDacMountP(mnts, cacheDir))) ? true : xarCacheCheckOwnersSlow(cacheDir, entry, sidecar));
+    const ownOk = ((al_truthy(al_vec_get_or(procSt, 2n, null)) && al_truthy(xarPosixDacMountP(mnts, cacheDir))) ? (() => {
+  const uidStr = al_vec_get_or(procSt, 1n, "");
+  const bs = xarStatBatch(null, [cacheDir, entry, sidecar]);
+  return (al_truthy(head(bs)) ? (al_truthy(xarStatRecDir0700P(nth(0n, tail(bs)), uidStr)) ? (al_truthy(xarStatRecRegP(nth(1n, tail(bs)), uidStr, 448n)) ? xarStatRecRegP(nth(2n, tail(bs)), uidStr, 384n) : null) : null) : null);
+})() : xarCacheCheckOwnersSlow(cacheDir, entry, sidecar));
     if ((!al_truthy(ownOk))) {
       return null;
     } else {
@@ -1999,9 +2296,68 @@ function xarEnsureFileMode(path, wantMode, octStr) {
   }
 }
 
-/** Compile script into a private staging directory inside cache-dir and atomically publish sidecar before binary. */
-/** @param {string} cacheDir @param {string} key @param {string} cli @param {string} compiler @param {unknown} libDir @param {XarOpts} opts @param {string} scriptPath @caps (!fs !exec !try) @returns {XarVecRes} */
-function xarCacheCompileStore(cacheDir, key, cli, compiler, libDir, opts, scriptPath) {
+/** Best-effort atomically write a mode-0600 speculative hint file inside stage-dir and rename it into cache-dir. */
+/** @param {string} stageDir @param {string} cacheDir @param {unknown} hintKey @param {string} fullKey @caps (!fs !exec !try) @returns {unknown} */
+function xarPublishHintInStage(stageDir, cacheDir, hintKey, fullKey) {
+  if (((hintKey === null) || (al_len(hintKey) === 0n))) {
+    return null;
+  } else {
+    const stagedHint = xarPathJoin(stageDir, "script.hint");
+    const hintPath = xarPathJoin(cacheDir, (".hint-" + hintKey));
+    const wh = xaTry((() => {
+  return bytesWriteFile((fullKey + "\n"), stagedHint, 384n);
+}));
+    if ((al_eq(al_vec_get_or(wh, 0n, sym("err")), sym("ok")) && al_truthy(xarEnsureFileMode(stagedHint, 384n, "00600")))) {
+      const _r = xaTry((() => {
+  return sysRename(stagedHint, hintPath);
+}));
+      return null;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Best-effort atomically refresh a missing or stale mode-0600 speculative hint file inside cache-dir without forking. */
+/** @param {string} cacheDir @param {unknown} hintKey @param {string} fullKey @caps (!io !fs !try) @returns {unknown} */
+function xarRefreshHintBestEffort(cacheDir, hintKey, fullKey) {
+  if (((hintKey === null) || (al_len(hintKey) === 0n))) {
+    return null;
+  } else {
+    const hintPath = xarPathJoin(cacheDir, (".hint-" + hintKey));
+    const tmpPath = xarPathJoin(cacheDir, (".tmp.hint-" + String(sysTimeNs())));
+    const wh = xaTry((() => {
+  return bytesWriteFile((fullKey + "\n"), tmpPath, 384n);
+}));
+    if (al_eq(al_vec_get_or(wh, 0n, sym("err")), sym("ok"))) {
+      const st = sysLstat(tmpPath);
+      if ((al_truthy(xarRegStatP(st)) && ((nth(2n, st) & 4095n) === 384n))) {
+        const rn = xaTry((() => {
+  return sysRename(tmpPath, hintPath);
+}));
+        if ((al_eq(al_vec_get_or(rn, 0n, sym("err")), sym("ok")) && al_truthy(al_vec_get_or(rn, 1n, null)))) {
+          return null;
+        } else {
+          const _u = xaTry((() => {
+  return sysUnlink(tmpPath);
+}));
+          return null;
+        }
+      } else {
+        const _u = xaTry((() => {
+  return sysUnlink(tmpPath);
+}));
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint. */
+/** @param {string} cacheDir @param {string} key @param {unknown} hintKey @param {string} cli @param {string} compiler @param {unknown} libDir @param {XarOpts} opts @param {string} scriptPath @caps (!fs !exec !try) @returns {XarVecRes} */
+function xarCacheCompileStore(cacheDir, key, hintKey, cli, compiler, libDir, opts, scriptPath) {
   return xarLetOkWith(e([sym("sys-err"), e]), (stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(), (() => {
   const stagedBin = xarPathJoin(stageDir, "script");
   const stagedSha = xarPathJoin(stageDir, "script.sha256");
@@ -2040,6 +2396,7 @@ function xarCacheCompileStore(cacheDir, key, cli, compiler, libDir, opts, script
         xarRmTempDir(stageDir);
         return [sym("sys-err"), "failed to publish cached script binary"];
       } else {
+        xarPublishHintInStage(stageDir, cacheDir, hintKey, key);
         xarRmTempDir(stageDir);
         return [sym("ok"), entry];
       }
@@ -2048,19 +2405,30 @@ function xarCacheCompileStore(cacheDir, key, cli, compiler, libDir, opts, script
 })());
 }
 
-/** Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via /usr/bin/env without an extra fork. */
+/** Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails. */
 /** @param {string} binPath @param {string} scriptPath @param {XarStrList} scriptArgs @caps (!fs-ro !try) @returns {XarStrList} */
 function xarBuildExecArgv(binPath, scriptPath, scriptArgs) {
   const absScript = xarRealpath(scriptPath);
-  if (((!(absScript === null)) && (!al_truthy(xarHasBadCtrlP(absScript))) && al_truthy(xarRegularFileP("/usr/bin/env")))) {
+  const haveScript = (al_bool((!(absScript === null))) && al_bool((!al_truthy(xarHasBadCtrlP(absScript)))));
+  const envBin = (al_truthy(xarRegularFileP("/usr/bin/env")) ? "/usr/bin/env" : (al_truthy(xarRegularFileP("/bin/env")) ? "/bin/env" : null));
+  const hasEq = xarStrContainsP(binPath, "=");
+  if ((al_truthy(haveScript) && (!(envBin === null)))) {
     const envAssign = ("ALIEN_SCRIPT_PATH=" + absScript);
-    if (al_truthy(xarStrContainsP(binPath, "="))) {
-      return cons("/usr/bin/env", cons("--", cons(envAssign, cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(binPath, scriptArgs))))))));
+    if (al_truthy(hasEq)) {
+      return cons(envBin, cons("--", cons(envAssign, cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(binPath, scriptArgs))))))));
     } else {
-      return cons("/usr/bin/env", cons("--", cons(envAssign, cons(binPath, scriptArgs))));
+      return cons(envBin, cons("--", cons(envAssign, cons(binPath, scriptArgs))));
+    }
+  } else if (al_truthy(haveScript)) {
+    return cons("/bin/sh", cons("-c", cons("ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"", cons("_", cons(absScript, cons(binPath, scriptArgs))))));
+  } else if ((!(envBin === null))) {
+    if (al_truthy(hasEq)) {
+      return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(binPath, scriptArgs)))))))));
+    } else {
+      return cons(envBin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(binPath, scriptArgs)))));
     }
   } else {
-    return cons(binPath, scriptArgs);
+    return cons("/bin/sh", cons("-c", cons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", cons("_", cons(binPath, scriptArgs)))));
   }
 }
 
@@ -2109,19 +2477,177 @@ function xarRunNoCache(opts, cli, compiler, libDir) {
 })());
 }
 
+/** Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing. */
+/** @param {unknown} explicit @param {unknown} repoRoot @param {unknown} procEnv @param {XarVecRes} procSt @caps !exec @returns {unknown} */
+function xarPickFastCacheDir(explicit, repoRoot, procEnv, procSt) {
+  if ((!(explicit === null))) {
+    return explicit;
+  } else {
+    const envC = xarGetenv(procEnv, "ALIEN_SCRIPT_CACHE");
+    if (((!(envC === null)) && (al_len(envC) > 0n))) {
+      return envC;
+    } else if ((!(repoRoot === null))) {
+      return xarPathJoin(xarPathJoin(repoRoot, ".build_cache"), "scripts");
+    } else if ((al_truthy(al_vec_get_or(procSt, 0n, null)) && (!(al_vec_get_or(procSt, 1n, null) === null)))) {
+      const tdRaw = xarGetenv(procEnv, "TMPDIR");
+      const td = (((!(tdRaw === null)) && (al_len(tdRaw) > 0n)) ? tdRaw : "/tmp");
+      return (td + "/alien-script-cache-" + al_vec_get_or(procSt, 1n, ""));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Compute the speculative hint key for (opts, compiler, cli, src, mods) using zero-fork sys-lstat on canonical tool paths. */
+/** @param {XarOpts} opts @param {string} compiler @param {string} cli @param {string} src @param {readonly XarVecRes[]} mods @caps (!fs-ro !try) @returns {unknown} */
+function xarMakeHintKey(opts, compiler, cli, src, mods) {
+  const rp1 = xarRealpath(compiler);
+  const rp2 = xarRealpath(cli);
+  if (((rp1 === null) || (rp2 === null))) {
+    return null;
+  } else {
+    const st1 = sysLstat(rp1);
+    const st2 = sysLstat(rp2);
+    if ((al_truthy(xarRegStatP(st1)) && al_truthy(xarRegStatP(st2)))) {
+      return xarComputeHintKey(opts, rp1, st1, rp2, st2, src, mods);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Read an untrusted speculative 64-hex hint key from canon-dir/.hint-<hkey> when it is a small 0600 regular file. */
+/** @param {string} canonDir @param {string} hkey @caps (!fs-ro !try) @returns {unknown} */
+function xarReadValidHintKey(canonDir, hkey) {
+  const hpath = xarPathJoin(canonDir, (".hint-" + hkey));
+  const stH = sysLstat(hpath);
+  if ((!(al_truthy(xarRegStatP(stH)) && ((nth(2n, stH) & 4095n) === 384n) && (nth(0n, stH) <= 128n)))) {
+    return null;
+  } else {
+    const hr = xarTryMmapFile(hpath);
+    if ((head(hr) === null)) {
+      return null;
+    } else {
+      const candKey = xarTrim(tail(hr));
+      if (al_truthy(xarHex64P(candKey))) {
+        return candKey;
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate. */
+/** @param {string} canonDir @param {unknown} stDir0 @param {string} sent @param {unknown} stSent @param {string} rpComp @param {unknown} stC1 @param {string} rpCli @param {unknown} stC2 @param {string} candKey @param {XarOpts} opts @param {string} src @param {readonly XarVecRes[]} mods @param {string} uidStr @caps (!fs-ro !exec !try) @returns {XarTagResult} */
+function xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, src, mods, uidStr) {
+  const entry = xarPathJoin(canonDir, ("script-" + candKey));
+  const sidecar = (entry + ".sha256");
+  const stBin = sysLstat(entry);
+  const stSha = sysLstat(sidecar);
+  if ((!(al_truthy(xarRegStatP(stBin)) && ((nth(2n, stBin) & 4095n) === 448n) && al_truthy(xarRegStatP(stSha)) && ((nth(2n, stSha) & 4095n) === 384n)))) {
+    return cons(sym("miss"), null);
+  } else {
+    const bs = xarStatBatch(null, [canonDir, sent, rpComp, rpCli, entry, sidecar]);
+    if ((head(bs) === null)) {
+      return cons(sym("miss"), null);
+    } else {
+      const recs = tail(bs);
+      const rDir = nth(0n, recs);
+      const rSent = nth(1n, recs);
+      const rComp = nth(2n, recs);
+      const rCli = nth(3n, recs);
+      const rBin = nth(4n, recs);
+      const rSha = nth(5n, recs);
+      if ((!(al_truthy(xarStatRecDir0700P(rDir, uidStr)) && al_truthy(xarStatRecRegP(rSent, uidStr, 384n)) && al_truthy(xarStatRecAnyRegP(rComp)) && al_truthy(xarStatRecAnyRegP(rCli)) && al_truthy(xarStatRecRegP(rBin, uidStr, 448n)) && al_truthy(xarStatRecRegP(rSha, uidStr, 384n))))) {
+        return cons(sym("miss"), null);
+      } else {
+        const toolFp = (rpComp + ":" + al_at(rComp, 3n) + "\n" + rpCli + ":" + al_at(rCli, 3n));
+        const realKey = xarComputeCacheKey(opts, toolFp, src, mods);
+        if ((!(al_equal(realKey, candKey)))) {
+          return cons(sym("miss"), null);
+        } else {
+          const sentR = xarTryMmapFile(sent);
+          const sr = xarTryMmapFile(sidecar);
+          const br = xarTryMmapFile(entry);
+          if ((al_truthy(head(sentR)) && al_equal(stSent, sysLstat(sent)) && al_equal(xarTrim(tail(sentR)), uidStr) && al_truthy(head(sr)) && al_equal(stSha, sysLstat(sidecar)) && al_truthy(xarHex64P(xarTrim(tail(sr)))) && al_truthy(head(br)) && al_equal(stBin, sysLstat(entry)) && al_equal(stC1, sysLstat(rpComp)) && al_equal(stC2, sysLstat(rpCli)) && al_equal(stDir0, sysLstat(canonDir)) && al_equal(xarTrim(tail(sr)), xarSha256Hex(tail(br))))) {
+            return cons(sym("hit"), entry);
+          } else {
+            return cons(sym("miss"), null);
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Attempt a single-stat warm cache hit verifying cache-dir, sentinel (nlink=1), compiler/cli (dev/ino/ctime), entry (nlink=1), sidecar (nlink=1), and SHA-256.
+ * Returns ('hit . bin-path), ('sec . err-msg), or ('miss . nil).
+ */
+/** @param {unknown} rawDir @param {XarOpts} opts @param {string} compiler @param {string} cli @param {string} src @param {readonly XarVecRes[]} mods @param {unknown} procEnv @param {XarVecRes} procSt @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {XarTagResult} */
+function xarTryFastWarmHit(rawDir, opts, compiler, cli, src, mods, procEnv, procSt, mnts) {
+  if (((rawDir === null) || (al_len(rawDir) === 0n) || al_truthy(xarHasBadCtrlP(rawDir)))) {
+    return cons(sym("miss"), null);
+  } else {
+    const shit = xarPathSymlinkHit(rawDir, procEnv);
+    if ((!(shit === null))) {
+      return cons(sym("sec"), ("Security error: refusing symlinked cache directory: " + shit));
+    } else if ((!(al_truthy(al_vec_get_or(procSt, 2n, null))))) {
+      return cons(sym("miss"), null);
+    } else {
+      const uidStr = al_vec_get_or(procSt, 1n, "");
+      const clean = xarStripTrailingSlashes(rawDir, al_len(rawDir));
+      const stDir0 = sysLstat(clean);
+      if ((!(al_truthy(xarDirStatP(stDir0)) && ((nth(2n, stDir0) & 4095n) === 448n)))) {
+        return cons(sym("miss"), null);
+      } else {
+        const canonDir = xarRealpath(clean);
+        if (((canonDir === null) || (!(al_truthy(xarPosixDacMountP(mnts, canonDir)))))) {
+          return cons(sym("miss"), null);
+        } else {
+          const sent = xarPathJoin(canonDir, ".alien-run-v2-owner");
+          const stSent = sysLstat(sent);
+          const rpComp = xarRealpath(compiler);
+          const rpCli = xarRealpath(cli);
+          if (((!(al_truthy(xarRegStatP(stSent)) && ((nth(2n, stSent) & 4095n) === 384n))) || (rpComp === null) || (rpCli === null))) {
+            return cons(sym("miss"), null);
+          } else {
+            const stC1 = sysLstat(rpComp);
+            const stC2 = sysLstat(rpCli);
+            if (((!al_truthy(xarRegStatP(stC1))) || (!al_truthy(xarRegStatP(stC2))))) {
+              return cons(sym("miss"), null);
+            } else {
+              const hkey = xarComputeHintKey(opts, rpComp, stC1, rpCli, stC2, src, mods);
+              const candKey = xarReadValidHintKey(canonDir, hkey);
+              if ((candKey === null)) {
+                return cons(sym("miss"), null);
+              } else {
+                return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, src, mods, uidStr);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it. */
 /** @param {XarOpts} opts @param {string} cli @param {string} compiler @param {unknown} libDir @param {unknown} repoRoot @param {unknown} procEnv @param {XarVecRes} procSt @param {unknown} mnts @caps (!io !fs !exec !try) @returns {bigint} */
 function xarRunCached(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts) {
   const scriptPath = al_map_get_or(opts, "script", "");
   const scriptArgs = al_map_get_or(opts, "script-args", null);
   const buildOnly = al_map_get_or(opts, "build-only", null);
-  return xarLetOkWith(e(xarErr(e, 1n)), (cacheDir(xarResolveCacheDir(al_map_get_or(opts, "cache-dir", null), repoRoot, procEnv, procSt, mnts)))(deps(xarCollectScriptDeps(scriptPath, libDir)), toolFp(xarStatFingerprint(compiler, cli))), (() => {
+  return xarLetOkWith(e(xarErr(e, 1n)), (deps(xarCollectScriptDeps(scriptPath, libDir)))(), (() => {
   const src = al_vec_get_or(deps, 0n, "");
   const mods = al_vec_get_or(deps, 1n, null);
-  const key = xarComputeCacheKey(opts, toolFp, src, mods);
-  const hit = xarCacheCheck(cacheDir, key, procSt, mnts);
-  if ((!(hit === null))) {
-    const binPath = tail(hit);
+  const rawCdir = xarPickFastCacheDir(al_map_get_or(opts, "cache-dir", null), repoRoot, procEnv, procSt);
+  const fast = xarTryFastWarmHit(rawCdir, opts, compiler, cli, src, mods, procEnv, procSt, mnts);
+  if (al_eq(head(fast), sym("sec"))) {
+    return xarErr(tail(fast), 1n);
+  } else if (al_eq(head(fast), sym("hit"))) {
+    const binPath = tail(fast);
     if (al_truthy(buildOnly)) {
       print(binPath);
       return 0n;
@@ -2129,7 +2655,21 @@ function xarRunCached(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mn
       return xarRunCompiled(binPath, scriptPath, scriptArgs);
     }
   } else {
-    const sres = xarCacheCompileStore(cacheDir, key, cli, compiler, libDir, opts, scriptPath);
+    return xarLetOkWith(e(xarErr(e, 1n)), (cacheDir(xarResolveCacheDir(al_map_get_or(opts, "cache-dir", null), repoRoot, procEnv, procSt, mnts)))(toolFp(xarStatFingerprint(compiler, cli))), (() => {
+  const key = xarComputeCacheKey(opts, toolFp, src, mods);
+  const hkey = xarMakeHintKey(opts, compiler, cli, src, mods);
+  const hit = xarCacheCheck(cacheDir, key, procSt, mnts);
+  if ((!(hit === null))) {
+    const binPath = tail(hit);
+    xarRefreshHintBestEffort(cacheDir, hkey, key);
+    if (al_truthy(buildOnly)) {
+      print(binPath);
+      return 0n;
+    } else {
+      return xarRunCompiled(binPath, scriptPath, scriptArgs);
+    }
+  } else {
+    const sres = xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath);
     if (al_eq(al_vec_get_or(sres, 0n, sym("sys-err")), sym("ok"))) {
       const binPath = al_vec_get_or(sres, 1n, "");
       if (al_truthy(buildOnly)) {
@@ -2143,6 +2683,8 @@ function xarRunCached(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mn
     } else {
       return xarErr(al_vec_get_or(sres, 1n, "cache compile error"), 1n);
     }
+  }
+})());
   }
 })());
 }
@@ -2173,9 +2715,9 @@ function xarCapsValidP(s) {
 function xarPrintHelp() {
   print("Usage: alien-run [options] [--] <script.aln> [script-args...]");
   print("Options:");
-  print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib if present)");
-  print("  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or build/alien-compiler)");
-  print("  --cli <path>          Path to alien CLI (default: sibling of alien-run or build/alien)");
+  print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib from runner/CLI build/ parent)");
+  print("  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)");
+  print("  --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)");
   print("  --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)");
   print("  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma list)");
   print("  --check-contracts     Enable runtime requires/ensures contract checks");
@@ -2186,7 +2728,7 @@ function xarPrintHelp() {
   print("  --no-typecheck        Skip offline static type checking for faster script launch");
   print("  -O2, --O2, --o2       Compile script with -O2 optimization");
   print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap");
-  print("  --self-test           Run built-in 14-check self-test suite");
+  print("  --self-test           Run built-in 20-check self-test suite");
   print("  -h, --help            Print usage and exit 0");
   return 0n;
 }
@@ -2377,6 +2919,94 @@ function xarStExecEnvNocache(tmpdir, cmd) {
   return [xarNormRc(nth(0n, ex)), nth(1n, ex), nth(2n, ex), (t1 - t0)];
 }
 
+/** Return t iff string s ends with exact suffix sfx. */
+/** @param {string} s @param {string} sfx @returns {boolean} */
+function xarEndsWithP(s, sfx) {
+  const slen = al_len(s);
+  const flen = al_len(sfx);
+  return ((slen >= flen) ? xarMatchAtLoop(s, al_wrap((slen - flen)), sfx, 0n, flen) : null);
+}
+
+/** Read stat inode:nlink string for path via stat -c '%i:%h' to verify hardlink rejection and inode replacement. */
+/** @param {string} path @caps !exec @returns {string} */
+function xarStInoNlink(path) {
+  const ex = sysExec(["stat", "-c", "%i:%h", "--", path], "");
+  const out = xarTrim(nth(1n, ex));
+  if ((nth(0n, ex) === 0n)) {
+    return out;
+  } else {
+    return "";
+  }
+}
+
+/** Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11). */
+/** @param {string} selfExe @param {string} cli @param {string} compiler @param {XarStrList} base @param {string} work @param {string} cacheDir @param {string} fastScript @param {readonly bigint[]} st0 @caps (!io !fs !exec !try) @returns {readonly bigint[]} */
+function xarStRunAuditChecks(selfExe, cli, compiler, base, work, cacheDir, fastScript, st0) {
+  const mi1 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n");
+  const mi2 = (mi1 + "103 102 0:81 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n");
+  const mi3 = (mi2 + "104 102 0:82 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n");
+  const mi4 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - ext4 /dev/vda2 rw\n" + "102 100 0:80 / /a/parent rw,relatime - fuse fuse rw\n");
+  const mi5 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,relatime - vfat /dev/vda3 rw\n");
+  const ok15 = ((!(al_truthy(xarMountExecOkP(mi1, "/a/parent/sub/comp")))) ? (al_truthy(xarMountExecOkP(mi2, "/a/parent/sub/comp")) ? (al_bool((!(al_truthy(xarMountExecOkP(mi3, "/a/parent/sub/comp"))))) && (al_bool((!(al_truthy(xarPosixDacMountP(mi4, "/a/parent/sub/c"))))) && al_bool((!(al_truthy(xarPosixDacMountP(mi5, "/a/parent/sub/c"))))))) : null) : null);
+  const st15 = xarStRecord(ok15, "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", (al_truthy(ok15) ? "5 over-mount cases verified" : "over-mount bypassed"), st0);
+  const hlCache = xarPathJoin(work, "hl_cache");
+  const hlOther = xarPathJoin(work, "hl_other");
+  const hlScript = xarPathJoin(work, "hl_s.aln");
+  const _mhl = sysMkdir(hlOther);
+  const _whl = writeFile(hlScript, "(def xa-cli-main () !io (print \"hl-ok\") 0)\n");
+  const r160 = xarStExec(append(base, ["--cache-dir", hlCache, "--build-only", hlScript]));
+  const hlBin = xarTrim(al_vec_get_or(r160, 1n, ""));
+  const hlSha = (hlBin + ".sha256");
+  const hlSent = xarPathJoin(hlCache, ".alien-run-v2-owner");
+  const in1 = xarStInoNlink(hlBin);
+  const _l1 = sysExec(["ln", "--", hlBin, xarPathJoin(hlOther, "b1")], "");
+  const _l2 = sysExec(["ln", "--", hlSent, xarPathJoin(hlOther, "s1")], "");
+  const r161 = xarStExec(append(base, ["--cache-dir", hlCache, hlScript]));
+  const in2 = xarStInoNlink(hlBin);
+  const sn2 = xarStInoNlink(hlSent);
+  const _l3 = sysExec(["ln", "--", hlBin, xarPathJoin(hlOther, "b2")], "");
+  const r162 = xarStExec(append(base, ["--cache-dir", hlCache, hlScript]));
+  const in3 = xarStInoNlink(hlBin);
+  const sh3 = xarStInoNlink(hlSha);
+  const _l4 = sysExec(["ln", "--", hlSha, xarPathJoin(hlOther, "h4")], "");
+  const r163 = xarStExec(append(base, ["--cache-dir", hlCache, hlScript]));
+  const sh4 = xarStInoNlink(hlSha);
+  const ok16 = ((al_vec_get_or(r160, 0n, 1n) === 0n) ? ((al_vec_get_or(r161, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r161, 1n, ""), "hl-ok\n") ? ((!(al_equal(in1, in2))) ? (al_truthy(xarEndsWithP(in2, ":1")) ? (al_truthy(xarEndsWithP(sn2, ":1")) ? ((al_vec_get_or(r162, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r162, 1n, ""), "hl-ok\n") ? ((!(al_equal(in2, in3))) ? (al_truthy(xarEndsWithP(in3, ":1")) ? ((al_vec_get_or(r163, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r163, 1n, ""), "hl-ok\n") ? ((!(al_equal(sh3, sh4))) ? xarEndsWithP(sh4, ":1") : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const st16 = xarStRecord(ok16, "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", (al_truthy(ok16) ? "hardlinks rejected & replaced" : (in1 + " -> " + in2 + " -> " + in3 + " / " + sh3 + " -> " + sh4)), st15);
+  const rpFile = xarPathJoin(work, "rp_reg_file");
+  const rpDir = xarPathJoin(work, "rp_real_dir");
+  const rpBad = xarPathJoin(work, "rp_bad_slash");
+  const rpFlink = xarPathJoin(work, "rp_file_link");
+  const rpBadCh = xarPathJoin(work, "rp_bad_chain");
+  const rpGood = xarPathJoin(work, "rp_good_slash");
+  const rpDlink = xarPathJoin(work, "rp_dir_link");
+  const rpGoodCh = xarPathJoin(work, "rp_good_chain");
+  const _wrf = writeFile(rpFile, "x");
+  const _mrd = sysMkdir(rpDir);
+  const _rl1 = sysExec(["ln", "-s", (rpFile + "/"), rpBad], "");
+  const _rl2 = sysExec(["ln", "-s", rpFile, rpFlink], "");
+  const _rl3 = sysExec(["ln", "-s", (rpFlink + "/"), rpBadCh], "");
+  const _rl4 = sysExec(["ln", "-s", (rpDir + "/"), rpGood], "");
+  const _rl5 = sysExec(["ln", "-s", rpDir, rpDlink], "");
+  const _rl6 = sysExec(["ln", "-s", (rpDlink + "/"), rpGoodCh], "");
+  const rpDirC = xarRealpath(rpDir);
+  const ok17 = (al_bool((xarRealpath(rpBad) === null)) && (al_bool((xarRealpath(rpBadCh) === null)) && (al_bool((!(rpDirC === null))) && (al_equal(xarRealpath(rpGood), rpDirC) && al_equal(xarRealpath(rpGoodCh), rpDirC)))));
+  const st17 = xarStRecord(ok17, "17. xar-realpath preserves trailing '/' on symlink targets", (al_truthy(ok17) ? "file/ -> nil, dir/ -> dir" : "trailing-slash mismatch"), st16);
+  const f3Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " + "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " + "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " + "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " + "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " + "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " + "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " + "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " + "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " + "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " + "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " + "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " + "exit 0");
+  const r18 = xarStExec(["/bin/sh", "-c", f3Sh, "_", work, selfExe, cli, compiler, fastScript, cacheDir]);
+  const ok18 = al_bool((al_vec_get_or(r18, 0n, 1n) === 0n));
+  const st18 = xarStRecord(ok18, "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", (al_truthy(ok18) ? "CWD hijack & lib injection blocked" : ("rc=" + String(al_vec_get_or(r18, 0n, -1n)) + " " + al_vec_get_or(r18, 2n, ""))), st17);
+  const f4Sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " + "mkdir -p \"$w/fp/build\"; " + "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " + "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " + "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " + "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " + "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; " + "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " + "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " + "exit 0");
+  const r19 = xarStExec(["/bin/sh", "-c", f4Sh, "_", work, selfExe, cli, compiler]);
+  const ok19 = al_bool((al_vec_get_or(r19, 0n, 1n) === 0n));
+  const st19 = xarStRecord(ok19, "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", (al_truthy(ok19) ? "same-size/mtime swap caused cache miss" : ("rc=" + String(al_vec_get_or(r19, 0n, -1n)))), st18);
+  const f11Sh = ("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; " + "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; " + "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; " + "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); " + "[ \"$out\" = \"UNSET\" ]");
+  const r20 = xarStExec(append(["/bin/sh", "-c", f11Sh, "_", work, cacheDir], base));
+  const ok20 = al_bool((al_vec_get_or(r20, 0n, 1n) === 0n));
+  const st20 = xarStRecord(ok20, "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", (al_truthy(ok20) ? "ALIEN_SCRIPT_PATH=UNSET" : ("rc=" + String(al_vec_get_or(r20, 0n, -1n)) + " " + al_vec_get_or(r20, 2n, ""))), st19);
+  return st20;
+}
+
 /** Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency. */
 /** @param {XarStrList} base @param {string} work @param {string} cacheDir @param {readonly bigint[]} st0 @caps (!io !fs !exec !try) @returns {readonly bigint[]} */
 function xarStRunSafetyAndSpeed(base, work, cacheDir, st0) {
@@ -2416,14 +3046,14 @@ function xarStRunSafetyAndSpeed(base, work, cacheDir, st0) {
   const r13Cold = xarStExec(append(base, ["--cache-dir", cacheDir, fastScript]));
   const r13Warm = xarStExec(append(base, ["--cache-dir", cacheDir, fastScript]));
   const ok13 = (al_bool((al_vec_get_or(r13Sp, 0n, 1n) === 0n)) && (al_bool((!(wantSp === null))) && (al_equal(xarStripOneNl(al_vec_get_or(r13Sp, 1n, "")), wantSp) && (al_bool((al_vec_get_or(r13Cold, 0n, 1n) === 0n)) && (al_equal(al_vec_get_or(r13Cold, 1n, ""), "fast-ok\n") && (al_bool((al_vec_get_or(r13Warm, 0n, 1n) === 0n)) && (al_equal(al_vec_get_or(r13Warm, 1n, ""), "fast-ok\n") && (al_bool((al_vec_get_or(r13Warm, 3n, 0n) < al_vec_get_or(r13Cold, 3n, 0n))) && al_bool((al_vec_get_or(r13Warm, 3n, 0n) < 50000000n))))))))));
-  const st13 = xarStRecord(ok13, "13. zero-fork warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xarFormatMs(al_vec_get_or(r13Cold, 3n, 0n)) + "ms, warm=" + xarFormatMs(al_vec_get_or(r13Warm, 3n, 0n)) + "ms"), st12);
+  const st13 = xarStRecord(ok13, "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xarFormatMs(al_vec_get_or(r13Cold, 3n, 0n)) + "ms, warm=" + xarFormatMs(al_vec_get_or(r13Warm, 3n, 0n)) + "ms"), st12);
   return st13;
 }
 
-/** Execute the 14-check built-in self-test suite in an isolated temporary workspace. */
+/** Execute the 20-check built-in self-test suite in an isolated temporary workspace. */
 /** @param {XarOpts} opts @param {string} selfExe @param {string} selfDir @param {unknown} mnts @caps (!io !fs !exec !try) @returns {bigint} */
 function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
-  return xarLetOkWith(e(xarErr(e, 1n)), (cli(xarResolveTool(al_map_get_or(opts, "cli", null), selfDir, ["alien"], ["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(al_map_get_or(opts, "compiler", null), selfDir, ["alien-compiler", "xa_stage2"], ["build/alien-compiler"], "compiler", "--compiler", mnts)), work(xarMktempDir("alien-run-selftest"))), (() => {
+  return xarLetOkWith(e(xarErr(e, 1n)), (cli(xarResolveTool(al_map_get_or(opts, "cli", null), selfDir, ["alien"], "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(al_map_get_or(opts, "compiler", null), selfDir, ["alien-compiler", "xa_stage2"], "compiler", "--compiler", mnts)), work(xarMktempDir("alien-run-selftest"))), (() => {
   const procEnv = xarLoadProcEnv();
   const gcSize = al_map_get_or(opts, "gc-size", null);
   const cliRp = xarRealpath(cli);
@@ -2512,6 +3142,11 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
   const r9b = xarStExec(append(base, ["--cache-dir", (symCache + " "), argsScript]));
   const r9c = xarStExec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symCache], base, ["--cache-dir", "relcache", argsScript]));
   const r9e = xarStExec(append(base, ["--cache-dir", xarPathJoin(work, "ghost/../sym_cache/sub"), argsScript]));
+  const dangSym = xarPathJoin(work, "dang_sym");
+  const _ds9 = sysExec(["ln", "-s", xarPathJoin(realSymTgt, "nonexistent"), dangSym], "");
+  const r9j = xarStExec(append(base, ["--cache-dir", xarPathJoin(work, "ghost/../sym_cache/.."), argsScript]));
+  const r9k = xarStExec(append(base, ["--cache-dir", xarPathJoin(work, "ghost/../dang_sym/.."), argsScript]));
+  const r9l = xarStExec(append(base, ["--cache-dir", xarPathJoin(work, "ghost/../dang_sym/../sub"), argsScript]));
   const sgidParent = xarPathJoin(work, "sgid_parent");
   const _sg1 = sysMkdir(sgidParent);
   const _sg2 = sysExec(["chmod", "2755", "--", sgidParent], "");
@@ -2524,8 +3159,9 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
   const r9g = xarStExec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symWork], base, ["--lib-dir", "lib", "--cache-dir", cacheDir, "./app.aln"]));
   const r9h = xarStExec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "sym_lib", "--cache-dir", cacheDir, "./app.aln"]));
   const r9i = xarStExec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "ghost/../sym_lib", "--cache-dir", cacheDir, "./app.aln"]));
+  const r9m = xarStExec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", cacheDir, "./app.aln"]));
   const tgtCnt = xarStDirEntryCount(realSymTgt);
-  const ok9 = ((!(al_vec_get_or(r9a, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9a, 2n, ""), "symlink")) ? ((al_vec_get_or(r9b, 0n, 1n) === 0n) ? ((tgtCnt === 0n) ? ((!(al_vec_get_or(r9c, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9c, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9e, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9e, 2n, ""), "symlink")) ? ((al_vec_get_or(r9d, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r9d, 1n, ""), "(\"sgid-ok\")\n") ? ((al_vec_get_or(r9f, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r9f, 1n, ""), "(\"dpwd-ok\")\n") ? ((al_vec_get_or(r9g, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r9g, 1n, ""), "val2=42\n") ? ((!(al_vec_get_or(r9h, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9h, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9i, 0n, 0n) === 0n)) ? xarStrContainsP(al_vec_get_or(r9i, 2n, ""), "symlink") : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const ok9 = ((!(al_vec_get_or(r9a, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9a, 2n, ""), "symlink")) ? ((al_vec_get_or(r9b, 0n, 1n) === 0n) ? ((tgtCnt === 0n) ? ((!(al_vec_get_or(r9c, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9c, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9e, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9e, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9j, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9j, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9k, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9k, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9l, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9l, 2n, ""), "symlink")) ? ((al_vec_get_or(r9d, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r9d, 1n, ""), "(\"sgid-ok\")\n") ? ((al_vec_get_or(r9f, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r9f, 1n, ""), "(\"dpwd-ok\")\n") ? ((al_vec_get_or(r9g, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r9g, 1n, ""), "val2=42\n") ? ((!(al_vec_get_or(r9h, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9h, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9i, 0n, 0n) === 0n)) ? (al_truthy(xarStrContainsP(al_vec_get_or(r9i, 2n, ""), "symlink")) ? ((!(al_vec_get_or(r9m, 0n, 0n) === 0n)) ? xarStrContainsP(al_vec_get_or(r9m, 2n, ""), "symlink") : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const st9 = xarStRecord(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", ("rc=" + String(al_vec_get_or(r9a, 0n, -1n)) + "/" + String(al_vec_get_or(r9c, 0n, -1n)) + "/" + String(al_vec_get_or(r9e, 0n, -1n)) + "/" + String(al_vec_get_or(r9g, 0n, -1n)) + "/" + String(al_vec_get_or(r9h, 0n, -1n)) + "/" + String(al_vec_get_or(r9i, 0n, -1n)) + ", target-entries=" + String(tgtCnt)), st8);
   const st13 = xarStRunSafetyAndSpeed(base, work, cacheDir, st9);
   const r14a = xarStExec(append(base, ["--cache-dir", cacheDir, notcScript]));
@@ -2536,7 +3172,8 @@ function xarRunSelfTest(opts, selfExe, selfDir, mnts) {
   const bin14a = xarStripOneNl(al_vec_get_or(b14a, 1n, ""));
   const bin14b = xarStripOneNl(al_vec_get_or(b14b, 1n, ""));
   const ok14 = ((!(al_vec_get_or(r14a, 0n, 0n) === 0n)) ? (al_truthy(al_or(xarStrContainsP(al_vec_get_or(r14a, 2n, ""), "Type error"), () => xarStrContainsP(al_vec_get_or(r14a, 1n, ""), "Type error"))) ? ((al_vec_get_or(r14b, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r14b, 1n, ""), "2\n") ? ((al_vec_get_or(r14c, 0n, 1n) === 0n) ? (al_equal(al_vec_get_or(r14c, 1n, ""), "2\n") ? ((al_vec_get_or(b14a, 0n, 1n) === 0n) ? ((al_vec_get_or(b14b, 0n, 1n) === 0n) ? (al_truthy(xarRegularFileP(bin14a)) ? (al_truthy(xarRegularFileP(bin14b)) ? al_bool((!(al_equal(bin14a, bin14b)))) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
-  const stFinal = xarStRecord(ok14, "14. --no-typecheck bypass + cache key separation", (al_truthy(ok14) ? "distinct cache keys" : ("rc=" + String(al_vec_get_or(r14a, 0n, -1n)) + "/" + String(al_vec_get_or(r14b, 0n, -1n)) + "/" + String(al_vec_get_or(r14c, 0n, -1n)))), st13);
+  const st14 = xarStRecord(ok14, "14. --no-typecheck bypass + cache key separation", (al_truthy(ok14) ? "distinct cache keys" : ("rc=" + String(al_vec_get_or(r14a, 0n, -1n)) + "/" + String(al_vec_get_or(r14b, 0n, -1n)) + "/" + String(al_vec_get_or(r14c, 0n, -1n)))), st13);
+  const stFinal = xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st14);
   xarRmTempDir(work);
   print(("alien-run self-test: " + String(al_vec_get_or(stFinal, 0n, 0n)) + " passed, " + String(al_vec_get_or(stFinal, 1n, 1n)) + " failed"));
   if ((al_vec_get_or(stFinal, 1n, 1n) === 0n)) {
@@ -2572,7 +3209,7 @@ function xaCliMain() {
     const procEnv = xarLoadProcEnv();
     const procSt = xarLoadProcStatus();
     const mnts = xarLoadMountinfo();
-    return xarLetOkWith(e(xarErr(e, 1n)), (cli(xarResolveTool(al_map_get_or(opts, "cli", null), selfDir, ["alien"], ["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(al_map_get_or(opts, "compiler", null), selfDir, ["alien-compiler", "xa_stage2"], ["build/alien-compiler"], "compiler", "--compiler", mnts))), (() => {
+    return xarLetOkWith(e(xarErr(e, 1n)), (cli(xarResolveTool(al_map_get_or(opts, "cli", null), selfDir, ["alien"], "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(al_map_get_or(opts, "compiler", null), selfDir, ["alien-compiler", "xa_stage2"], "compiler", "--compiler", mnts))), (() => {
   const repoRoot = xarDetectRepoRoot(selfDir, cli);
   return xarLetOkWith(e(xarErr(e, 1n)), (libDir(xarResolveLibDir(al_map_get_or(opts, "lib-dir", null), repoRoot)))(), (() => {
   const envNoCache = al_equal(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1");

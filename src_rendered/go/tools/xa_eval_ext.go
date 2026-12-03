@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 741 fns, 0 structs | 124 effectful]
+// [Alien pure view (go) | 764 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -312,20 +312,29 @@ func xaeToFix61(n any) any {
 // Interpreted closures and builtins are represented as native 0-arg pure closures
 // returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 // all behave with 100% exact parity without tag collisions or escaping effects.
-// Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
-func xaeMakeCloCd(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any) XaeCallable {
-	desc := []any{alSym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs}
+// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
+func xaeCloFlags(reqs any, ens any, decs any, ptypes any, rt any) int64 {
+	f0 := func() any { if ((!(reqs == nil)) || (!(ens == nil)) || (!(decs == nil))) { return 1 }; return 0 }()
+	f1 := func() any { if (!(ptypes == nil)) { return (f0 | 2) }; return f0 }()
+	hasRt := ((!(rt == nil)) && (alEqual(rt, "any") || alEqual(rt, "bool") || (!alTruthy(xaePtTrivialP(rt)))))
+	if alTruthy(hasRt) {
+		return (f1 | 4)
+	} else {
+		return f1
+	}
+}
+
+// Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector.
+func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any) XaeCallable {
+	desc := []any{alSym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, xaeCloFlags(reqs, ens, decs, ptypes, rt)}
 	return func() any {
 	return desc
 }
 }
 
-// Builds an interpreted closure carrying contracts plus parameter/return runtime type guards.
-func xaeMakeCloT(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any) XaeCallable {
-	desc := []any{alSym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt}
-	return func() any {
-	return desc
-}
+// Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
+func xaeMakeCloCd(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any) XaeCallable {
+	return xaeMakeCloT(params, body, lenv, genv, name, reqs, ens, decs, nil, nil)
 }
 
 // Builds an interpreted closure with requires/ensures contracts and no decreases or type guards.
@@ -448,6 +457,11 @@ func xaeGenvArenaDepth(genv []any) int64 {
 	return alAt(genv, 15)
 }
 
+// Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths.
+func xaeGenvHotRedef(genv []any) int64 {
+	return alAt(genv, 16)
+}
+
 // Returns updated evaluator state with a replaced global binding map.
 func xaeGenvWithBindings(genv []any, nb XaeSymMap) []any {
 	return alPut(genv, 0, nb)
@@ -552,9 +566,25 @@ func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 	}
 }
 
-// Inserts or overwrites a top-level symbol binding in the threaded global environment.
+// Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
+func xaeHotBiP(sym AlSym) bool {
+	__xar_case_k := sym
+	switch __xar_case_k {
+	case alSym("="), alSym("-"), alSym("+"), alSym("*"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("cons"), alSym("car"), alSym("cdr"), alSym("list"), alSym("apply"), alSym("funcall"), alSym("null"), alSym("not"), alSym("eq"), alSym("fx+"), alSym("fx-"), alSym("fx="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("f64+"), alSym("f64-"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// Inserts or overwrites a top-level symbol binding in the threaded global environment, invalidating hot-builtin fast paths if needed.
 func xaeEnvDefineGlobal(sym AlSym, val any, genv []any) []any {
-	return xaeGenvWithBindings(genv, alPut(xaeGenvBindings(genv), sym, val))
+	g1 := xaeGenvWithBindings(genv, alPut(xaeGenvBindings(genv), sym, val))
+	if ((xaeGenvHotRedef(g1) == 0) && alTruthy(xaeHotBiP(sym))) {
+		return alPut(g1, 16, 1)
+	} else {
+		return g1
+	}
 }
 
 // Tests whether every element of a proper list satisfies a predicate (tail-recursive).
@@ -1323,7 +1353,7 @@ func xaeParseAtom(s string) any {
 	} else if alTruthy(xaeIsIntStr(s)) {
 		return alInt(s)
 	} else if alTruthy(xaeFlLitP(s)) {
-		return f64(s)
+		return f64_2(s)
 	} else if alEqual(s, ".") {
 		return xaeDotMarker()
 	} else {
@@ -1352,7 +1382,7 @@ func xaeWrapQuotes(val any, qs []int64) any {
 // A bare unescaped "." token is the dotted-pair marker (an f64 NaN: no token can produce one); the quoted tokens |.| and
 // (quote .) are ordinary symbols. A marker that is not the penultimate item of a list turns back into the symbol '.
 func xaeDotMarker() float64 {
-	return (f64(0) / f64(0))
+	return (f64_2(0) / f64_2(0))
 }
 
 // Detects the NaN dotted-pair sentinel produced exclusively by an unescaped bare "." token.
@@ -1832,35 +1862,67 @@ func xaeMaxDepth(genv any) any {
 	}
 }
 
-// Non-tail evaluation: bounds native recursion depth (clean LispError instead of
-// SIGSEGV) and isolates pending typed-return checks of the enclosing tail chain.
+// Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
+func xaeSyncDepth(genv []any, d int64) []any {
+	if (d == xaeGenvDepth(genv)) {
+		return genv
+	} else {
+		return xaeGenvWithDepth(genv, d)
+	}
+}
+
+// Restores original genv slot 8 after a cold helper returns `(values v ng)` from a depth-synced call.
+func xaeUnsyncDepth(genv []any, gSync []any, ng []any) []any {
+	if alEq(ng, gSync) {
+		return genv
+	} else {
+		d0 := xaeGenvDepth(genv)
+		if (d0 == xaeGenvDepth(ng)) {
+			return ng
+		} else {
+			return xaeGenvWithDepth(ng, d0)
+		}
+	}
+}
+
+// Fast non-tail evaluation threading unboxed depth `d` without allocating a genv copy per subexpression.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalNtRaw(expr any, lenv any, genv any) (any, any) {
+func xaeEvalNtRawD(expr any, lenv any, genv any, d int64) any {
 	if pairp(expr) {
-		d := xaeGenvDepth(genv)
 		if (d >= xaeMaxDepth(genv)) {
 			return xaeRaise("Maximum recursion depth exceeded")
 		} else {
-			deeper := xaeGenvWithDepth(genv, alWrap((d + 1)))
-			v, ng := xaeEvalRaw(expr, lenv, deeper)
-			return v, func() any { if alEq(ng, deeper) { return genv }; return xaeGenvWithDepth(ng, d) }()
+			return xaeEvalRawD(expr, lenv, genv, alWrap((d + 1)))
 		}
 	} else {
-		return xaeEvalRaw(expr, lenv, genv)
+		return xaeEvalRawD(expr, lenv, genv, d)
+	}
+}
+
+// Non-tail evaluation: bounds native recursion depth (clean LispError instead of
+// SIGSEGV) and isolates pending typed-return checks of the enclosing tail chain.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalNtRaw(expr any, lenv any, genv any) any {
+	return xaeEvalNtRawD(expr, lenv, genv, xaeGenvDepth(genv))
+}
+
+// Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalNtD(expr any, lenv any, genv any, d int64) any {
+	if symbolp(expr) {
+		return alValues(xaeEnvLookup(expr, lenv, genv), genv)
+	} else if pairp(expr) {
+		v, ng := xaeEvalNtRawD(expr, lenv, genv, d)
+		return alValues(xaeSingle(v), ng)
+	} else {
+		return alValues(expr, genv)
 	}
 }
 
 // Evaluates atoms directly and truncates any multi-value expression result to its first value.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalNt(expr any, lenv any, genv any) any {
-	if symbolp(expr) {
-		return alValues(xaeSingle(xaeEnvLookup(expr, lenv, genv)), genv)
-	} else if pairp(expr) {
-		v, ng := xaeEvalNtRaw(expr, lenv, genv)
-		return alValues(xaeSingle(v), ng)
-	} else {
-		return alValues(expr, genv)
-	}
+	return xaeEvalNtD(expr, lenv, genv, xaeGenvDepth(genv))
 }
 
 // Non-tail closure application from a builtin (pmap, xa-try, ...).
@@ -1870,8 +1932,8 @@ func xaeApplyNt(fn any, args any, genv any) (any, any) {
 	if (d >= xaeMaxDepth(genv)) {
 		return xaeRaise("Maximum recursion depth exceeded")
 	} else {
-		v, ng := xaeApplyTail(fn, args, xaeGenvWithDepth(genv, alWrap((d + 1))))
-		return xaeSingle(v), xaeGenvWithDepth(ng, d)
+		v, ng := xaeApplyTailD(fn, args, genv, alWrap((d + 1)))
+		return xaeSingle(v), ng
 	}
 }
 
@@ -1898,27 +1960,67 @@ func xaeApplyTaskNt(fn any, args any, genv any) (any, any) {
 	}
 }
 
-// Evaluates an implicit progn body sequentially, preserving tail position and multi-values for the last form.
+// Evaluates an implicit progn body sequentially with explicit unboxed depth `d`, preserving tail position on the last form.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalSeq(forms any, lenv any, genv any) any {
+func xaeEvalSeqD(forms any, lenv any, genv any, d int64) any {
 	if (forms == nil) {
 		return alValues(nil, genv)
 	} else if (alTail(forms) == nil) {
-		return xaeEvalRaw(alHead(forms), lenv, genv)
+		return xaeEvalRawD(alHead(forms), lenv, genv, d)
 	} else {
-		_v, ng := xaeEvalNtRaw(alHead(forms), lenv, genv)
-		return xaeEvalSeq(alTail(forms), lenv, ng)
+		_v, ng := xaeEvalNtRawD(alHead(forms), lenv, genv, d)
+		return xaeEvalSeqD(alTail(forms), lenv, ng, d)
 	}
 }
 
-// Evaluates call arguments left-to-right in single-value non-tail context, rejecting improper argument lists.
+// Evaluates an implicit progn body sequentially, preserving tail position and multi-values for the last form.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalArgsLoop(exprs any, lenv any, genv any, acc any) any {
+func xaeEvalSeq(forms any, lenv any, genv any) any {
+	return xaeEvalSeqD(forms, lenv, genv, xaeGenvDepth(genv))
+}
+
+// Evaluates call arguments left-to-right in single-value non-tail context with unboxed depth `d`.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalArgsLoopD(exprs any, lenv any, genv any, d int64, acc any) any {
 	if (exprs == nil) {
 		return alValues(reverse(acc), genv)
 	} else if pairp(exprs) {
-		v, ng := xaeEvalNt(alHead(exprs), lenv, genv)
-		return xaeEvalArgsLoop(alTail(exprs), lenv, ng, alCons(v, acc))
+		v, ng := xaeEvalNtD(alHead(exprs), lenv, genv, d)
+		return xaeEvalArgsLoopD(alTail(exprs), lenv, ng, d, alCons(v, acc))
+	} else {
+		return xaeRaise("Malformed argument list")
+	}
+}
+
+// Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalArgsD(exprs any, lenv any, genv any, d int64) any {
+	if (exprs == nil) {
+		return alValues(nil, genv)
+	} else if pairp(exprs) {
+		a, ng1 := xaeEvalNtD(alHead(exprs), lenv, genv, d)
+		r1 := alTail(exprs)
+		if (r1 == nil) {
+			return alValues([]any{a}, ng1)
+		} else if pairp(r1) {
+			b, ng2 := xaeEvalNtD(alHead(r1), lenv, ng1, d)
+			r2 := alTail(r1)
+			if (r2 == nil) {
+				return alValues([]any{a, b}, ng2)
+			} else if pairp(r2) {
+				c, ng3 := xaeEvalNtD(alHead(r2), lenv, ng2, d)
+				r3 := alTail(r2)
+				if (r3 == nil) {
+					return alValues([]any{a, b, c}, ng3)
+				} else {
+					return xaeEvalArgsLoopD(r3, lenv, ng3, d, []any{c, b, a})
+				}
+			} else {
+				return xaeRaise("Malformed argument list")
+			}
+		} else {
+			return xaeRaise("Malformed argument list")
+		}
 	} else {
 		return xaeRaise("Malformed argument list")
 	}
@@ -1927,27 +2029,7 @@ func xaeEvalArgsLoop(exprs any, lenv any, genv any, acc any) any {
 // Builds short call argument lists directly while preserving left-to-right effects and errors.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalArgs(exprs any, lenv any, genv any) any {
-	if (exprs == nil) {
-		return alValues(nil, genv)
-	} else if pairp(exprs) {
-		a, ng1 := xaeEvalNt(alHead(exprs), lenv, genv)
-		rest := alTail(exprs)
-		if (rest == nil) {
-			return alValues([]any{a}, ng1)
-		} else if pairp(rest) {
-			b, ng2 := xaeEvalNt(alHead(rest), lenv, ng1)
-			more := alTail(rest)
-			if (more == nil) {
-				return alValues([]any{a, b}, ng2)
-			} else {
-				return xaeEvalArgsLoop(more, lenv, ng2, []any{b, a})
-			}
-		} else {
-			return xaeRaise("Malformed argument list")
-		}
-	} else {
-		return xaeRaise("Malformed argument list")
-	}
+	return xaeEvalArgsD(exprs, lenv, genv, xaeGenvDepth(genv))
 }
 
 // Parses a let/let* binding LHS (bare symbol or typed pair), validating any ! uniqueness annotation.
@@ -2076,46 +2158,6 @@ func xaeCaseFloatKeyP(chd any) any {
 	}
 }
 
-// Dispatches case clauses in order with else/t default handling, float-key rejection, and tail-position bodies.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalCaseClauses(key any, cls any, lenv any, genv any) any {
-	if (cls == nil) {
-		return alValues(nil, genv)
-	} else if pairp(cls) {
-		cl := alHead(cls)
-		if (!pairp(cl)) {
-			return xaeRaise("Empty or malformed case clause")
-		} else {
-			chd := alHead(cl)
-			cbody := alTail(cl)
-			hit := func() any {
-	if (alEq(chd, alSym("else")) || alEq(chd, true)) {
-		return true
-	} else if alTruthy(xaeCaseFloatKeyP(chd)) {
-		return xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)")
-	} else if pairp(chd) {
-		return xaeCaseMatchList(key, xaeCaseCheckDatums(chd))
-	} else if (chd == nil) {
-		return nil
-	} else {
-		return alEqual(key, chd)
-	}
-}()
-			if alTruthy(hit) {
-				if (cbody == nil) {
-					return alValues(nil, genv)
-				} else {
-					return xaeEvalSeq(cbody, lenv, genv)
-				}
-			} else {
-				return xaeEvalCaseClauses(key, alTail(cls), lenv, genv)
-			}
-		}
-	} else {
-		return xaeRaise("Malformed case clauses")
-	}
-}
-
 // Recognizes unshadowed t, else, or otherwise cond tests so shadowed variables still evaluate normally.
 func xaeCondDefaultP(tst any, lenv any, genv any) any {
 	if alEq(tst, true) {
@@ -2124,59 +2166,6 @@ func xaeCondDefaultP(tst any, lenv any, genv any) any {
 		return ((xaeLenvFind(tst, lenv) == nil) && (!(alHas(xaeGenvBindings(genv), tst))))
 	} else {
 		return nil
-	}
-}
-
-// Evaluates cond clauses sequentially with single-value test semantics and tail-position body evaluation.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalCondClauses(cls any, lenv any, genv any) any {
-	if (cls == nil) {
-		return alValues(nil, genv)
-	} else if pairp(cls) {
-		cl := alHead(cls)
-		if (!pairp(cl)) {
-			return xaeRaise("Empty cond clause")
-		} else {
-			tst := alHead(cl)
-			body := alTail(cl)
-			if alTruthy(xaeCondDefaultP(tst, lenv, genv)) {
-				if (body == nil) {
-					return alValues(true, genv)
-				} else {
-					return xaeEvalSeq(body, lenv, genv)
-				}
-			} else {
-				cv, ng := xaeEvalNt(tst, lenv, genv)
-				if alTruthy(cv) {
-					if (body == nil) {
-						return alValues(cv, ng)
-					} else {
-						return xaeEvalSeq(body, lenv, ng)
-					}
-				} else {
-					return xaeEvalCondClauses(alTail(cls), lenv, ng)
-				}
-			}
-		}
-	} else {
-		return xaeRaise("Malformed cond clauses")
-	}
-}
-
-// Short-circuiting logical conjunction preserving tail position and multi-values on the final sub-expression.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalAnd(args any, lenv any, genv any) any {
-	if (args == nil) {
-		return alValues(true, genv)
-	} else if (alTail(args) == nil) {
-		return xaeEvalRaw(alHead(args), lenv, genv)
-	} else {
-		v, ng := xaeEvalNt(alHead(args), lenv, genv)
-		if (v == nil) {
-			return alValues(nil, ng)
-		} else {
-			return xaeEvalAnd(alTail(args), lenv, ng)
-		}
 	}
 }
 
@@ -2189,23 +2178,6 @@ func xaeEvalLetBndsHd(hd any, bnds any, lenv any, genv any) (any, any) {
 		return pairs, xaeGenvWithBarrier(ng, b0)
 	} else {
 		return xaeEvalLetBnds(bnds, lenv, genv, nil, map[any]any{}, alStr(hd))
-	}
-}
-
-// Short-circuiting logical disjunction preserving tail position and multi-values on the final sub-expression.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalOr(args any, lenv any, genv any) any {
-	if (args == nil) {
-		return alValues(nil, genv)
-	} else if (alTail(args) == nil) {
-		return xaeEvalRaw(alHead(args), lenv, genv)
-	} else {
-		v, ng := xaeEvalNt(alHead(args), lenv, genv)
-		if alTruthy(v) {
-			return alValues(v, ng)
-		} else {
-			return xaeEvalOr(alTail(args), lenv, ng)
-		}
 	}
 }
 
@@ -2227,17 +2199,23 @@ func xaeEvalCatch(body any, lenv any, genv any) (any, any) {
 	}
 }
 
-// Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit.
+// Evaluates a with-arena body non-tail with explicit depth `d`, enforcing the 64-level nesting limit and restoring depth on exit.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalWithArena(args any, lenv any, genv any) (any, any) {
+func xaeEvalWithArenaD(args any, lenv any, genv any, d int64) (any, any) {
 	ad := xaeGenvArenaDepth(genv)
 	if (ad >= 64) {
 		return xaeRaiseNonl("with-arena nesting depth exceeded")
 	} else {
 		deeper := xaeGenvWithArenaDepth(genv, alWrap((ad + 1)))
-		v, ng := xaeEvalSeq(args, lenv, deeper)
+		v, ng := xaeEvalSeqD(args, lenv, deeper, d)
 		return v, func() any { if alEq(ng, deeper) { return genv }; return xaeGenvWithArenaDepth(ng, ad) }()
 	}
+}
+
+// Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalWithArena(args any, lenv any, genv any) any {
+	return xaeEvalWithArenaD(args, lenv, genv, xaeGenvDepth(genv))
 }
 
 // Binds positional call arguments to parameter names while enforcing exact arity.
@@ -2294,30 +2272,50 @@ func xaeRaiseApplyLimit(fn any) any {
 	}
 }
 
-// Validates the final apply list argument is proper while enforcing the 1030-argument cap incrementally.
-func xaeWalkApplyTail(cur any, cnt any, fn any, largeOk any) any {
+// Validates the final apply list argument is proper, checking the 1030-arg cap lazily only if length reaches 1031.
+func xaeWalkApplyTail(cur any, cnt int64, fn any) any {
 	if (cur == nil) {
 		return cnt
 	} else if pairp(cur) {
 		ncnt := alWrap((cnt + 1))
-		if ((ncnt == 1031) && (!alTruthy(largeOk))) {
-			return xaeRaiseApplyLimit(fn)
+		if (ncnt == 1031) {
+			if alTruthy(xaeLargeApplyBuiltinP(fn)) {
+				return xaeWalkApplyTailUnbounded(alTail(cur), ncnt)
+			} else {
+				return xaeRaiseApplyLimit(fn)
+			}
 		} else {
-			return xaeWalkApplyTail(alTail(cur), ncnt, fn, largeOk)
+			return xaeWalkApplyTail(alTail(cur), ncnt, fn)
 		}
 	} else {
 		return xaeRaise(alCat("apply expects a proper list as its last argument, got ", xaeTypeName(cur)))
 	}
 }
 
-// Flattens apply's prefix arguments with its validated final list into a single argument list.
-func xaeFlattenApplyArgs(fn any, xs any, acc any, npfx any) any {
+// Validates properness of an apply tail list beyond 1030 args for exempt variadic builtins.
+func xaeWalkApplyTailUnbounded(cur any, cnt int64) any {
+	if (cur == nil) {
+		return cnt
+	} else if pairp(cur) {
+		return xaeWalkApplyTailUnbounded(alTail(cur), alWrap((cnt + 1)))
+	} else {
+		return xaeRaise(alCat("apply expects a proper list as its last argument, got ", xaeTypeName(cur)))
+	}
+}
+
+// Flattens apply's prefix arguments with its validated final list, fast-pathing 0 and 1 prefix args.
+func xaeFlattenApplyArgs(fn any, xs any, acc any, npfx int64) any {
 	if (alTail(xs) == nil) {
 		lastL := alHead(xs)
-		largeOk := xaeLargeApplyBuiltinP(fn)
-		_chk0 := func() any { if ((npfx > 1030) && (!alTruthy(largeOk))) { return xaeRaiseApplyLimit(fn) }; return nil }()
-		_tot := xaeWalkApplyTail(lastL, npfx, fn, largeOk)
-		return append(reverse(acc), lastL)
+		_chk0 := func() any { if ((npfx > 1030) && (!alTruthy(xaeLargeApplyBuiltinP(fn)))) { return xaeRaiseApplyLimit(fn) }; return nil }()
+		_tot := func() any { if (npfx > 1030) { return xaeWalkApplyTailUnbounded(lastL, npfx) }; return xaeWalkApplyTail(lastL, npfx, fn) }()
+		if (acc == nil) {
+			return lastL
+		} else if (alTail(acc) == nil) {
+			return alCons(alHead(acc), lastL)
+		} else {
+			return xaeRevAppend(acc, lastL)
+		}
 	} else {
 		return xaeFlattenApplyArgs(fn, alTail(xs), alCons(alHead(xs), acc), alWrap((npfx + 1)))
 	}
@@ -2355,80 +2353,198 @@ func xaeCheckDecreasesList(exprs any, lenv any, genv any, cname any) (any, any) 
 	}
 }
 
-// Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.
+// Fast-path parameter binder for 0, 1, 2, and 3 positional args before falling back to xae-bind-params-loop.
+func xaeBindParamsFast(params XaeSymList, args []any, lenv XaeLenv, fnName any) XaeLenv {
+	if (params == nil) {
+		if (args == nil) {
+			return lenv
+		} else {
+			return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+		}
+	} else if (args == nil) {
+		return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+	} else if (alTail(params) == nil) {
+		if (alTail(args) == nil) {
+			return alCons(alCons(alHead(params), alHead(args)), lenv)
+		} else {
+			return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+		}
+	} else if (alTail(args) == nil) {
+		return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+	} else if (alTail(alTail(params)) == nil) {
+		if (alTail(alTail(args)) == nil) {
+			return alCons(alCons(alHead(alTail(params)), alHead(alTail(args))), alCons(alCons(alHead(params), alHead(args)), lenv))
+		} else {
+			return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+		}
+	} else if (alTail(alTail(args)) == nil) {
+		return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+	} else if (alTail(alTail(alTail(params))) == nil) {
+		if (alTail(alTail(alTail(args))) == nil) {
+			return alCons(alCons(alHead(alTail(alTail(params))), alHead(alTail(alTail(args)))), alCons(alCons(alHead(alTail(params)), alHead(alTail(args))), alCons(alCons(alHead(params), alHead(args)), lenv)))
+		} else {
+			return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+		}
+	} else {
+		return xaeBindParamsLoop(params, args, lenv, fnName, 0)
+	}
+}
+
+// Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeApplyTail(fn any, argVals any, genv any) (any, any) {
-	if ((!alTruthy(functionp(fn))) || alTruthy(xaeFuturep(fn))) {
+func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
+	__xar_case_k := bname
+	switch __xar_case_k {
+	case alSym("="):
+		return alValues(xaeBNumEq(argVals, genv), genv)
+	case alSym("-"):
+		return alValues(xaeBSub(argVals, genv), genv)
+	case alSym("+"):
+		return alValues(xaeBAdd(argVals, genv), genv)
+	case alSym("*"):
+		return alValues(xaeBMul(argVals, genv), genv)
+	case alSym("cons"):
+		return alValues(xaeBCons(argVals, genv), genv)
+	case alSym("car"):
+		return alValues(xaeBCar(argVals, genv), genv)
+	case alSym("cdr"):
+		return alValues(xaeBCdr(argVals, genv), genv)
+	case alSym("list"):
+		return alValues(xaeBList(argVals, genv), genv)
+	case alSym("null"):
+		return alValues(xaeBNull(argVals, genv), genv)
+	case alSym("not"):
+		return alValues(xaeBNot(argVals, genv), genv)
+	case alSym("eq"):
+		return alValues(xaeBEq(argVals, genv), genv)
+	case alSym("<"):
+		return alValues(xaeBLt(argVals, genv), genv)
+	case alSym(">"):
+		return alValues(xaeBGt(argVals, genv), genv)
+	case alSym("<="):
+		return alValues(xaeBLe(argVals, genv), genv)
+	case alSym(">="):
+		return alValues(xaeBGe(argVals, genv), genv)
+	case alSym("fx+"):
+		return alValues(xaeBFxAdd(argVals, genv), genv)
+	case alSym("fx-"):
+		return alValues(xaeBFxSub(argVals, genv), genv)
+	case alSym("fx*"):
+		return alValues(xaeBFxMul(argVals, genv), genv)
+	case alSym("fx="):
+		return alValues(xaeBFxEq(argVals, genv), genv)
+	case alSym("fx<"):
+		return alValues(xaeBFxLt(argVals, genv), genv)
+	case alSym("fx>"):
+		return alValues(xaeBFxGt(argVals, genv), genv)
+	case alSym("fx<="):
+		return alValues(xaeBFxLe(argVals, genv), genv)
+	case alSym("fx>="):
+		return alValues(xaeBFxGe(argVals, genv), genv)
+	case alSym("pairp"):
+		return alValues(xaeBPairp(argVals, genv), genv)
+	case alSym("equal"):
+		return alValues(xaeBEqual(argVals, genv), genv)
+	case alSym("cadr"):
+		return alValues(xaeBCadr(argVals, genv), genv)
+	case alSym("cddr"):
+		return alValues(xaeBCddr(argVals, genv), genv)
+	default:
+		gSync := xaeSyncDepth(genv, d)
+		v, ng := xaeDispatchBuiltin(bname, argVals, gSync)
+		return alValues(v, xaeUnsyncDepth(genv, gSync, ng))
+	}
+}
+
+// Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
+	if (!alTruthy(functionp(fn))) {
 		return xaeRaise("Not callable")
 	} else {
 		desc := fn()
 		kind := alAt(desc, 0)
-		if alEq(kind, alSym("xae-builtin")) {
-			bname := alAt(desc, 1)
-			if alEq(bname, alSym("funcall")) {
-				if (argVals == nil) {
-					return xaeRaiseArityMin("funcall", 1, 0)
-				} else {
-					return xaeApplyTail(alHead(argVals), alTail(argVals), genv)
-				}
-			} else if alEq(bname, alSym("apply")) {
-				if ((argVals == nil) || (alTail(argVals) == nil)) {
-					return xaeRaiseArityMin("apply", 2, xaeProperListLenLoop(argVals, 0))
-				} else {
-					return xaeApplyTail(alHead(argVals), xaeFlattenApplyArgs(alHead(argVals), alTail(argVals), nil, 0), genv)
-				}
-			} else {
-				return xaeDispatchBuiltin(bname, argVals, genv)
-			}
-		} else {
+		if alEq(kind, alSym("xae-clo")) {
 			params := alAt(desc, 1)
 			body := alAt(desc, 2)
 			clenv := alAt(desc, 3)
 			cgenv := alAt(desc, 4)
 			cname := alAt(desc, 5)
-			reqs := alVecGetOr(desc, 6, nil)
-			ens := alVecGetOr(desc, 7, nil)
-			decs := alVecGetOr(desc, 8, nil)
-			ptypes := alVecGetOr(desc, 9, nil)
-			rt := alVecGetOr(desc, 10, nil)
+			flags := alAt(desc, 11)
 			sameEnv := alEq(xaeGenvId(cgenv), xaeGenvId(genv))
-			useGenv := func() any { if alTruthy(sameEnv) { return genv }; return xaeGenvWithArenaDepth(xaeGenvWithNestTry(xaeGenvWithTryDepth(xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, xaeGenvDepth(genv)), xaeGenvBarrier(genv)), xaeGenvTryDepth(genv)), xaeGenvNestTry(genv)), xaeGenvArenaDepth(genv)) }()
-			chkCtr := xaeGenvCtr(useGenv)
-			hasRt := (alEqual(rt, "any") || alEqual(rt, "bool") || (!alTruthy(xaePtTrivialP(rt))))
-			callLenv := xaeBindParams(params, argVals, clenv, cname)
-			if (!(ptypes == nil)) {
-				xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname)
-			}
-			if (((chkCtr == nil) || ((reqs == nil) && (decs == nil) && (ens == nil))) && alTruthy(sameEnv)) {
-				if alTruthy(hasRt) {
-					return xaeEvalSeqRt(body, callLenv, useGenv, rt, cname)
-				} else {
-					return xaeEvalSeq(body, callLenv, useGenv)
-				}
+			if ((flags == 0) && alTruthy(sameEnv)) {
+				return xaeEvalSeqD(body, xaeBindParamsFast(params, argVals, clenv, cname), genv, d)
 			} else {
-				_rq, ng1 := func() any { if ((reqs == nil) || (chkCtr == nil)) { return alValues(true, useGenv) }; return xaeCheckContractList(reqs, callLenv, useGenv, "requires", cname) }()
-				_dc, ng2 := func() any { if ((decs == nil) || (chkCtr == nil)) { return alValues(true, ng1) }; return xaeCheckDecreasesList(decs, callLenv, ng1, cname) }()
-				if ((ens == nil) || (chkCtr == nil)) {
-					if alTruthy(sameEnv) {
-						if alTruthy(hasRt) {
-							return xaeEvalSeqRt(body, callLenv, ng2, rt, cname)
-						} else {
-							return xaeEvalSeq(body, callLenv, ng2)
-						}
+				reqs := alAt(desc, 6)
+				ens := alAt(desc, 7)
+				decs := alAt(desc, 8)
+				ptypes := alAt(desc, 9)
+				rt := alAt(desc, 10)
+				useGenv := func() any { if alTruthy(sameEnv) { return genv }; return xaeGenvWithArenaDepth(xaeGenvWithNestTry(xaeGenvWithTryDepth(xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)), xaeGenvTryDepth(genv)), xaeGenvNestTry(genv)), xaeGenvArenaDepth(genv)) }()
+				chkCtr := xaeGenvCtr(useGenv)
+				hasRt := (!((flags & 4) == 0))
+				callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
+				if (!((flags & 2) == 0)) {
+					xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname)
+				}
+				if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
+					if alTruthy(hasRt) {
+						return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d)
 					} else {
-						res, _ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRt(body, callLenv, ng2, rt, cname) }; return xaeEvalSeq(body, callLenv, ng2) }()
-						return res, genv
+						return xaeEvalSeqD(body, callLenv, useGenv, d)
 					}
 				} else {
-					res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRt(body, callLenv, ng2, rt, cname) }; return xaeEvalSeq(body, callLenv, ng2) }()
-					sres := xaeSingle(res)
-					ensLenv := alCons(alCons(alSym("result"), sres), callLenv)
-					_en, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
-					return res, func() any { if alTruthy(sameEnv) { return ng4 }; return genv }()
+					gSync := xaeSyncDepth(useGenv, d)
+					_rq, ng1 := func() any { if ((reqs == nil) || (chkCtr == nil)) { return alValues(true, gSync) }; return xaeCheckContractList(reqs, callLenv, gSync, "requires", cname) }()
+					_dc, ng2 := func() any { if ((decs == nil) || (chkCtr == nil)) { return alValues(true, ng1) }; return xaeCheckDecreasesList(decs, callLenv, ng1, cname) }()
+					if ((ens == nil) || (chkCtr == nil)) {
+						if alTruthy(sameEnv) {
+							ng2u := xaeUnsyncDepth(genv, gSync, ng2)
+							if alTruthy(hasRt) {
+								return xaeEvalSeqRtD(body, callLenv, ng2u, rt, cname, d)
+							} else {
+								return xaeEvalSeqD(body, callLenv, ng2u, d)
+							}
+						} else {
+							res, _ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
+							return alValues(res, genv)
+						}
+					} else {
+						res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
+						sres := xaeSingle(res)
+						ensLenv := alCons(alCons(alSym("result"), sres), callLenv)
+						_en, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
+						return alValues(res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(genv, gSync, ng4) }; return genv }())
+					}
 				}
 			}
+		} else if alEq(kind, alSym("xae-builtin")) {
+			bname := alAt(desc, 1)
+			if alEq(bname, alSym("funcall")) {
+				if (argVals == nil) {
+					return xaeRaiseArityMin("funcall", 1, 0)
+				} else {
+					return xaeApplyTailD(alHead(argVals), alTail(argVals), genv, d)
+				}
+			} else if alEq(bname, alSym("apply")) {
+				if ((argVals == nil) || (alTail(argVals) == nil)) {
+					return xaeRaiseArityMin("apply", 2, xaeProperListLenLoop(argVals, 0))
+				} else {
+					return xaeApplyTailD(alHead(argVals), xaeFlattenApplyArgs(alHead(argVals), alTail(argVals), nil, 0), genv, d)
+				}
+			} else {
+				return xaeDispatchBuiltinD(bname, argVals, genv, d)
+			}
+		} else {
+			return xaeRaise("Not callable")
 		}
 	}
+}
+
+// Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeApplyTail(fn any, argVals any, genv any) any {
+	return xaeApplyTailD(fn, argVals, genv, xaeGenvDepth(genv))
 }
 
 // Matches a fixed-length (list ...) pattern element-by-element against a runtime list value.
@@ -2753,9 +2869,9 @@ func xaeValidateMatchClauses(cls any, genv any, isAdt any) any {
 	}
 }
 
-// Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees.
+// Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalMatchClauses(scrut any, cls any, lenv any, genv any, isAdt any) any {
+func xaeEvalMatchClausesD(scrut any, cls any, lenv any, genv any, isAdt any, d int64) any {
 	if (cls == nil) {
 		if alTruthy(isAdt) {
 			return xaeRaise("Match failure")
@@ -2772,26 +2888,32 @@ func xaeEvalMatchClauses(scrut any, cls any, lenv any, genv any, isAdt any) any 
 		body := alAt(sc, 3)
 		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), scrut, lenv, genv)
 		if (res == nil) {
-			return xaeEvalMatchClauses(scrut, alTail(cls), lenv, genv, isAdt)
+			return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, genv, isAdt, d)
 		} else if (!alTruthy(hasg)) {
 			if (body == nil) {
 				return alValues(nil, genv)
 			} else {
-				return xaeEvalSeq(body, alTail(res), genv)
+				return xaeEvalSeqD(body, alTail(res), genv, d)
 			}
 		} else {
-			gv, ng := xaeEvalNt(guard, alTail(res), genv)
+			gv, ng := xaeEvalNtD(guard, alTail(res), genv, d)
 			if alTruthy(gv) {
 				if (body == nil) {
 					return alValues(nil, ng)
 				} else {
-					return xaeEvalSeq(body, alTail(res), ng)
+					return xaeEvalSeqD(body, alTail(res), ng, d)
 				}
 			} else {
-				return xaeEvalMatchClauses(scrut, alTail(cls), lenv, ng, isAdt)
+				return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, ng, isAdt, d)
 			}
 		}
 	}
+}
+
+// Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalMatchClauses(scrut any, cls any, lenv any, genv any, isAdt any) any {
+	return xaeEvalMatchClausesD(scrut, cls, lenv, genv, isAdt, xaeGenvDepth(genv))
 }
 
 // Recognizes built-in Alien type names and reserved keywords that cannot be used as generic type parameters.
@@ -4143,30 +4265,31 @@ func xaePtIn[A any](pt A, xs []A) bool {
 	}
 }
 
-// Typed return with tail-call preservation: chk holds (depth . pending-types)
-// of the innermost typed frame.  A typed call evaluated at the same depth is in
-// tail position of that frame (eval-nt bumps the depth for every non-tail
-// evaluation), so it only registers its return type (deduplicated) instead of
-// nesting; typed self-tail loops therefore still run in O(1) stack.
+// Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalSeqRt(body any, lenv any, cgenv any, rt any, cname any) any {
+func xaeEvalSeqRtD(body any, lenv any, cgenv any, rt any, cname any, d int64) any {
 	cur := xaeGenvChk(cgenv)
-	d := xaeGenvDepth(cgenv)
 	if ((!(cur == nil)) && (alHead(cur) == d)) {
 		g1 := func() any { if alTruthy(xaePtIn(rt, alTail(cur))) { return cgenv }; return xaeGenvWithChk(cgenv, alCons(d, alCons(rt, alTail(cur)))) }()
-		return xaeEvalSeq(body, lenv, g1)
+		return xaeEvalSeqD(body, lenv, g1, d)
 	} else if (d >= xaeMaxDepth(cgenv)) {
 		return xaeRaise("Maximum recursion depth exceeded")
 	} else {
 		nd := alWrap((d + 1))
-		g1 := xaeGenvWithChk(xaeGenvWithDepth(cgenv, nd), alCons(nd, []any{rt}))
-		res, ng := xaeEvalSeq(body, lenv, g1)
+		g1 := xaeGenvWithChk(cgenv, alCons(nd, []any{rt}))
+		res, ng := xaeEvalSeqD(body, lenv, g1, nd)
 		pendPair := xaeGenvChk(ng)
 		pend := func() any { if (pairp(pendPair) && (alHead(pendPair) == nd)) { return alTail(pendPair) }; return []any{rt} }()
-		ng1 := xaeGenvWithChk(xaeGenvWithDepth(ng, d), cur)
+		ng1 := func() any { if alEq(ng, g1) { return cgenv }; return xaeGenvWithChk(ng, cur) }()
 		xaeCheckRets(pend, xaeSingle(res), xaeGenvStructs(ng1), cname)
 		return alValues(xaeSingle(res), ng1)
 	}
+}
+
+// Typed return wrapper delegating to xae-eval-seq-rt-d at genv's stored depth.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalSeqRt(body any, lenv any, cgenv any, rt any, cname any) any {
+	return xaeEvalSeqRtD(body, lenv, cgenv, rt, cname, xaeGenvDepth(cgenv))
 }
 
 // Extracts normalized runtime type descriptors for each parameter in a function signature.
@@ -4531,9 +4654,9 @@ func xaeRecvCheckPcls(pcls any, genv any, isAdt any) any {
 	}
 }
 
-// Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
+// Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeRecvMatchFirstArm(pcls any, msg any, lenv any, genv any, isAdt any) (any, any) {
+func xaeRecvMatchFirstArmD(pcls any, msg any, lenv any, genv any, isAdt any, d int64) (any, any) {
 	if (pcls == nil) {
 		return nil, genv
 	} else {
@@ -4544,18 +4667,24 @@ func xaeRecvMatchFirstArm(pcls any, msg any, lenv any, genv any, isAdt any) (any
 		body := alAt(sc, 3)
 		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv)
 		if (res == nil) {
-			return xaeRecvMatchFirstArm(alTail(pcls), msg, lenv, genv, isAdt)
+			return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, genv, isAdt, d)
 		} else if (!alTruthy(hasg)) {
 			return alCons(alTail(res), body), genv
 		} else {
-			gv, ng := xaeEvalNt(guard, alTail(res), genv)
+			gv, ng := xaeEvalNtD(guard, alTail(res), genv, d)
 			if alTruthy(gv) {
 				return alCons(alTail(res), body), ng
 			} else {
-				return xaeRecvMatchFirstArm(alTail(pcls), msg, lenv, ng, isAdt)
+				return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, ng, isAdt, d)
 			}
 		}
 	}
+}
+
+// Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeRecvMatchFirstArm(pcls any, msg any, lenv any, genv any, isAdt any) any {
+	return xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, xaeGenvDepth(genv))
 }
 
 // Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
@@ -4569,22 +4698,22 @@ func xaeRecvStashRestore(q any, skRev any, genv any) any {
 	}
 }
 
-// Scans stashed then newly arriving mailbox messages until an arm matches or the :after deadline expires.
+// Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeRecvMatchLoop(pcls any, isAdt any, deadline any, q any, skRev any, hasAfter any, abody any, lenv any, genv any) (any, any) {
+func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasAfter any, abody any, lenv any, genv any, d int64) (any, any) {
 	if pairp(q) {
 		msg := alHead(q)
 		nq := alTail(q)
-		hit, ng := xaeRecvMatchFirstArm(pcls, msg, lenv, genv, isAdt)
+		hit, ng := xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, d)
 		if alTruthy(hit) {
 			rg := xaeRecvStashRestore(nq, skRev, ng)
 			if (alTail(hit) == nil) {
 				return nil, rg
 			} else {
-				return xaeEvalSeq(alTail(hit), alHead(hit), rg)
+				return xaeEvalSeqD(alTail(hit), alHead(hit), rg, d)
 			}
 		} else {
-			return xaeRecvMatchLoop(pcls, isAdt, deadline, nq, alCons(msg, skRev), hasAfter, abody, lenv, ng)
+			return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq, alCons(msg, skRev), hasAfter, abody, lenv, ng, d)
 		}
 	} else {
 		got, ng1 := xaeRecvMboxUntil(deadline, genv)
@@ -4593,28 +4722,28 @@ func xaeRecvMatchLoop(pcls any, isAdt any, deadline any, q any, skRev any, hasAf
 			if (abody == nil) {
 				return nil, rg
 			} else {
-				return xaeEvalSeq(abody, lenv, rg)
+				return xaeEvalSeqD(abody, lenv, rg, d)
 			}
 		} else {
 			msg := alTail(got)
-			hit, ng2 := xaeRecvMatchFirstArm(pcls, msg, lenv, ng1, isAdt)
+			hit, ng2 := xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, d)
 			if alTruthy(hit) {
 				rg := xaeRecvStashRestore(nil, skRev, ng2)
 				if (alTail(hit) == nil) {
 					return nil, rg
 				} else {
-					return xaeEvalSeq(alTail(hit), alHead(hit), rg)
+					return xaeEvalSeqD(alTail(hit), alHead(hit), rg, d)
 				}
 			} else {
-				return xaeRecvMatchLoop(pcls, isAdt, deadline, nil, alCons(msg, skRev), hasAfter, abody, lenv, ng2)
+				return xaeRecvMatchLoopD(pcls, isAdt, deadline, nil, alCons(msg, skRev), hasAfter, abody, lenv, ng2, d)
 			}
 		}
 	}
 }
 
-// Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
+// Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalRecvMatch(clauses any, lenv any, genv any) any {
+func xaeEvalRecvMatchD(clauses any, lenv any, genv any, d int64) any {
 	parsed := xaeParseRecvClausesLoop(clauses, nil, nil, nil)
 	pcls := alAt(parsed, 0)
 	hasAfter := alAt(parsed, 1)
@@ -4623,7 +4752,7 @@ func xaeEvalRecvMatch(clauses any, lenv any, genv any) any {
 	xaeRecvCheckPcls(pcls, genv, isAdt)
 	ams, ng1 := func() any {
 	if alTruthy(hasAfter) {
-		av, ng0 := xaeEvalNt(alHead(aspec), lenv, genv)
+		av, ng0 := xaeEvalNtD(alHead(aspec), lenv, genv, d)
 		return alValues(xaeExpectInt(av, "recv-match :after"), ng0)
 	} else {
 		return alValues(-1, genv)
@@ -4642,63 +4771,352 @@ func xaeEvalRecvMatch(clauses any, lenv any, genv any) any {
 	abody := func() any { if alTruthy(hasAfter) { return alTail(aspec) }; return nil }()
 	q := xaeGenvStash(ng1)
 	ng2 := xaeGenvWithStash(ng1, nil)
-	return xaeRecvMatchLoop(pcls, isAdt, deadline, q, nil, hasAfter, abody, lenv, ng2)
+	return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, nil, hasAfter, abody, lenv, ng2, d)
 }
 
-// Dispatches all Alien special forms and falls back to symbol lookup plus tail-call application.
+// Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
-	if alEq(hd, alSym("if")) {
+func xaeEvalRecvMatch(clauses any, lenv any, genv any) any {
+	return xaeEvalRecvMatchD(clauses, lenv, genv, xaeGenvDepth(genv))
+}
+
+// Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalCallSlow(hd any, args any, lenv any, genv any, d int64) any {
+	fn := xaeEnvLookup(hd, lenv, genv)
+	argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+	return xaeApplyTailD(fn, argVals, ng1, d)
+}
+
+// Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
+func xaeHotUnshadowedP(hd AlSym, lenv XaeLenv, genv []any) bool {
+	return ((xaeGenvHotRedef(genv) == 0) && (xaeLenvFind(hd, lenv) == nil))
+}
+
+// Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
+	__xar_case_k := hd
+	switch __xar_case_k {
+	case alSym("if"):
 		if ((!pairp(args)) || (!pairp(alTail(args))) || (pairp(alTail(alTail(args))) && (!(alTail(alTail(alTail(args))) == nil)))) {
 			return xaeRaise("Malformed if")
 		} else {
-			cv, ng1 := xaeEvalNt(alHead(args), lenv, genv)
+			cv, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
 			if alTruthy(cv) {
-				return xaeEvalRaw(alHead(alTail(args)), lenv, ng1)
+				return xaeEvalRawD(alHead(alTail(args)), lenv, ng1, d)
 			} else {
 				rest2 := alTail(alTail(args))
 				if pairp(rest2) {
-					return xaeEvalRaw(alHead(rest2), lenv, ng1)
+					return xaeEvalRawD(alHead(rest2), lenv, ng1, d)
 				} else {
 					return alValues(nil, ng1)
 				}
 			}
 		}
-	} else if (alEq(hd, alSym("let")) || alEq(hd, alSym("par-let"))) {
-		if ((!pairp(args)) || (!pairp(alTail(args)))) {
-			return xaeRaise(alCat("Malformed ", alStr(hd)))
+	case alSym("="):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("="), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a == b), ng2)
+			} else {
+				return alValues(xaeBNumEq([]any{a, b}, ng2), ng2)
+			}
 		} else {
-			pairs, ng1 := xaeEvalLetBndsHd(hd, alHead(args), lenv, genv)
-			nlenv := xaeBindPairs(pairs, lenv)
-			return xaeEvalSeq(alTail(args), nlenv, ng1)
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
 		}
-	} else if alEq(hd, alSym("future")) {
-		if (pairp(args) && (alTail(args) == nil)) {
-			fc := xaeGenvFcache(genv)
-			fid := alHead(fc)
-			ng := xaeGenvWithFcache(genv, alCons(alWrap((fid + 1)), alTail(fc)))
-			return alValues(xaeMakeFutureId(fid, xaeMakeClo(nil, []any{alHead(args)}, lenv, genv, "<future>")), ng)
+	case alSym("-"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("-"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a - b), ng2)
+			} else {
+				return alValues(xaeBSub([]any{a, b}, ng2), ng2)
+			}
 		} else {
-			return xaeRaise("future expects 1 arg")
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
 		}
-	} else if alEq(hd, alSym("quote")) {
+	case alSym("+"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("+"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a + b), ng2)
+			} else {
+				return alValues(xaeBAdd([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("*"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("*"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a * b), ng2)
+			} else {
+				return alValues(xaeBMul([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("<"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("<"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a < b), ng2)
+			} else {
+				return alValues(xaeBLt([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym(">"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym(">"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a > b), ng2)
+			} else {
+				return alValues(xaeBGt([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("<="):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("<="), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a <= b), ng2)
+			} else {
+				return alValues(xaeBLe([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym(">="):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym(">="), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && numberp(b)) {
+				return alValues((a >= b), ng2)
+			} else {
+				return alValues(xaeBGe([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("cons"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("cons"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			return alValues(alCons(a, b), ng2)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("car"):
+		if (pairp(args) && (alTail(args) == nil) && alTruthy(xaeHotUnshadowedP(alSym("car"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(xaeSafeCar(a, "car"), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("cdr"):
+		if (pairp(args) && (alTail(args) == nil) && alTruthy(xaeHotUnshadowedP(alSym("cdr"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues(xaeSafeCdr(a, "cdr"), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("list"):
+		if alTruthy(xaeHotUnshadowedP(alSym("list"), lenv, genv)) {
+			return xaeEvalArgsD(args, lenv, genv, d)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("null"), alSym("not"):
+		if (pairp(args) && (alTail(args) == nil) && alTruthy(xaeHotUnshadowedP(hd, lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return alValues((a == nil), ng1)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("eq"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("eq"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			return alValues(alEq(a, b), ng2)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("funcall"):
+		if (pairp(args) && alTruthy(xaeHotUnshadowedP(alSym("funcall"), lenv, genv))) {
+			fn, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			avals, ng2 := xaeEvalArgsD(alTail(args), lenv, ng1, d)
+			return xaeApplyTailD(fn, avals, ng2, d)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("apply"):
+		if (pairp(args) && pairp(alTail(args)) && alTruthy(xaeHotUnshadowedP(alSym("apply"), lenv, genv))) {
+			if (alTail(alTail(args)) == nil) {
+				fn, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+				lastL, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+				_tot := xaeWalkApplyTail(lastL, 0, fn)
+				return xaeApplyTailD(fn, lastL, ng2, d)
+			} else {
+				fn, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+				restVals, ng2 := xaeEvalArgsD(alTail(args), lenv, ng1, d)
+				return xaeApplyTailD(fn, xaeFlattenApplyArgs(fn, restVals, nil, 0), ng2, d)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("f64+"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("f64+"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (f64p(a) && f64p(b)) {
+				return alValues((a + b), ng2)
+			} else {
+				return alValues(xaeBF64Add([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("f64-"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("f64-"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (f64p(a) && f64p(b)) {
+				return alValues((a - b), ng2)
+			} else {
+				return alValues(xaeBF64Sub([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx+"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx+"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues(alWrap((a + b)), ng2)
+			} else {
+				return alValues(xaeBFxAdd([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx-"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx-"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues(alWrap((a - b)), ng2)
+			} else {
+				return alValues(xaeBFxSub([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx="):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx="), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues((a == b), ng2)
+			} else {
+				return alValues(xaeBFxEq([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx<"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx<"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues((a < b), ng2)
+			} else {
+				return alValues(xaeBFxLt([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx>"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx>"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues((a > b), ng2)
+			} else {
+				return alValues(xaeBFxGt([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx<="):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx<="), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues((a <= b), ng2)
+			} else {
+				return alValues(xaeBFxLe([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("fx>="):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && alTruthy(xaeHotUnshadowedP(alSym("fx>="), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (numberp(a) && alTruthy(xaeFix61p(a)) && numberp(b) && alTruthy(xaeFix61p(b))) {
+				return alValues((a >= b), ng2)
+			} else {
+				return alValues(xaeBFxGe([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case alSym("quote"):
 		if (pairp(args) && (alTail(args) == nil)) {
 			return alValues(alHead(args), genv)
 		} else {
 			return xaeRaise("quote expects 1 arg")
 		}
-	} else if alEq(hd, alSym("quasiquote")) {
-		if (pairp(args) && (alTail(args) == nil)) {
-			return xaeEvalQq(alHead(args), 0, lenv, genv)
+	case alSym("let"):
+		if ((!pairp(args)) || (!pairp(alTail(args)))) {
+			return xaeRaise("Malformed let")
 		} else {
-			return xaeRaise("quasiquote expects 1 arg")
+			bnds := alHead(args)
+			if (pairp(bnds) && (alTail(bnds) == nil) && pairp(alHead(bnds)) && symbolp(alHead(alHead(bnds))) && pairp(alTail(alHead(bnds))) && (alTail(alTail(alHead(bnds))) == nil)) {
+				b := alHead(bnds)
+				v, ng1 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+				return xaeEvalSeqD(alTail(args), alCons(alCons(alHead(b), v), lenv), ng1, d)
+			} else {
+				gSync := xaeSyncDepth(genv, d)
+				pairs, ng1 := xaeEvalLetBndsHd(alSym("let"), bnds, lenv, gSync)
+				nlenv := xaeBindPairs(pairs, lenv)
+				return xaeEvalSeqD(alTail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d)
+			}
 		}
-	} else if alEq(hd, alSym("unquote")) {
-		return xaeRaise("unquote (,) outside quasiquote")
-	} else if alEq(hd, alSym("unquote-splicing")) {
-		return xaeRaise("unquote-splicing (,@) outside quasiquote")
-	} else if alEq(hd, alSym("values")) {
-		vals, ng1 := xaeEvalArgs(args, lenv, genv)
+	case alSym("par-let"):
+		if ((!pairp(args)) || (!pairp(alTail(args)))) {
+			return xaeRaise("Malformed par-let")
+		} else {
+			gSync := xaeSyncDepth(genv, d)
+			pairs, ng1 := xaeEvalLetBndsHd(alSym("par-let"), alHead(args), lenv, gSync)
+			nlenv := xaeBindPairs(pairs, lenv)
+			return xaeEvalSeqD(alTail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d)
+		}
+	case alSym("values"):
+		vals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
 		if (vals == nil) {
 			return alValues(nil, ng1)
 		} else if (alTail(vals) == nil) {
@@ -4706,7 +5124,7 @@ func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
 		} else {
 			return alValues(alCons(xaeMvSentinel, vals), ng1)
 		}
-	} else if (alEq(hd, alSym("mv-let")) || alEq(hd, alSym("bind"))) {
+	case alSym("mv-let"), alSym("bind"):
 		if ((!pairp(args)) || (!pairp(alTail(args))) || (!pairp(alTail(alTail(args))))) {
 			return xaeRaise("mv-let requires vars, producer, and body")
 		} else {
@@ -4716,57 +5134,29 @@ func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
 }()
 			prodE := alHead(alTail(args))
 			body := alTail(alTail(args))
-			prod, ng1 := xaeEvalNtRaw(prodE, lenv, genv)
+			prod, ng1 := xaeEvalNtRawD(prodE, lenv, genv, d)
 			mvals := func() any { if alTruthy(xaeMvp(prod)) { return alTail(prod) }; return []any{prod} }()
 			nlenv := xaeBindMvVars(vars, mvals, lenv)
-			return xaeEvalSeq(body, nlenv, ng1)
+			return xaeEvalSeqD(body, nlenv, ng1, d)
 		}
-	} else if alEq(hd, alSym("case")) {
+	case alSym("progn"):
+		return xaeEvalSeqD(args, lenv, genv, d)
+	case alSym("with-arena"):
+		return xaeEvalWithArenaD(args, lenv, genv, d)
+	case alSym("and"):
+		return xaeEvalAndD(args, lenv, genv, d)
+	case alSym("or"):
+		return xaeEvalOrD(args, lenv, genv, d)
+	case alSym("cond"):
+		return xaeEvalCondClausesD(args, lenv, genv, d)
+	case alSym("case"):
 		if (!pairp(args)) {
 			return xaeRaise("case requires a key expression")
 		} else {
-			kv, ng1 := xaeEvalNt(alHead(args), lenv, genv)
-			return xaeEvalCaseClauses(kv, alTail(args), lenv, ng1)
+			kv, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return xaeEvalCaseClausesD(kv, alTail(args), lenv, ng1, d)
 		}
-	} else if alEq(hd, alSym("and")) {
-		return xaeEvalAnd(args, lenv, genv)
-	} else if alEq(hd, alSym("or")) {
-		return xaeEvalOr(args, lenv, genv)
-	} else if alEq(hd, alSym("cond")) {
-		return xaeEvalCondClauses(args, lenv, genv)
-	} else if alEq(hd, alSym("progn")) {
-		return xaeEvalSeq(args, lenv, genv)
-	} else if alEq(hd, alSym("with-arena")) {
-		return xaeEvalWithArena(args, lenv, genv)
-	} else if alEq(hd, alSym("let*")) {
-		if ((!pairp(args)) || (!pairp(alTail(args)))) {
-			return xaeRaise("let* requires bindings and body")
-		} else {
-			nlenv, ng1 := xaeEvalLetstarBnds(alHead(args), lenv, genv)
-			return xaeEvalSeq(alTail(args), nlenv, ng1)
-		}
-	} else if alEq(hd, alSym("->>")) {
-		if ((!pairp(args)) || (!alTruthy(xaeProperListP(args)))) {
-			return xaeRaise("Syntax error: ->> requires at least 1 argument")
-		} else if (alTail(args) == nil) {
-			return xaeEvalRaw(alHead(args), lenv, genv)
-		} else {
-			_chk := xaeThreadValidateSteps(alTail(args))
-			v0, ng1 := xaeEvalNt(alHead(args), lenv, genv)
-			return xaeEvalThreadSteps(alTail(args), v0, lenv, ng1)
-		}
-	} else if (alEq(hd, alSym("defvar")) || alEq(hd, alSym("setq")) || alEq(hd, alSym("while"))) {
-		return xaeRaise(alCat("Pure error: Alien is strictly pure; ", alStr(hd), " is not supported"))
-	} else if alEq(hd, alSym("catch-return")) {
-		return xaeEvalCatch(args, lenv, genv)
-	} else if alEq(hd, alSym("return-val")) {
-		v, ng1 := func() any { if pairp(args) { return xaeEvalRaw(alHead(args), lenv, genv) }; return alValues(nil, genv) }()
-		if alTruthy(xaeGenvBarrier(ng1)) {
-			return xaeRaise("return-val outside catch-return")
-		} else {
-			alReturnVal([]any{xaeRetSentinel, v, ng1})
-		}
-	} else if alEq(hd, alSym("lambda")) {
+	case alSym("lambda"):
 		if ((!pairp(args)) || (!pairp(alTail(args)))) {
 			return xaeRaise("lambda requires params and body")
 		} else {
@@ -4777,7 +5167,60 @@ func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
 			body := alTail(args)
 			return alValues(xaeMakeCloCd(params, body, lenv, genv, "<lambda>", preqs, nil, nil), genv)
 		}
-	} else if (alEq(hd, alSym("defun")) || alEq(hd, alSym("defun-local")) || alEq(hd, alSym("def")) || alEq(hd, alSym("def-"))) {
+	case alSym("let*"):
+		if ((!pairp(args)) || (!pairp(alTail(args)))) {
+			return xaeRaise("let* requires bindings and body")
+		} else {
+			gSync := xaeSyncDepth(genv, d)
+			nlenv, ng1 := xaeEvalLetstarBnds(alHead(args), lenv, gSync)
+			return xaeEvalSeqD(alTail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d)
+		}
+	case alSym("future"):
+		if (pairp(args) && (alTail(args) == nil)) {
+			fc := xaeGenvFcache(genv)
+			fid := alHead(fc)
+			ng := xaeGenvWithFcache(genv, alCons(alWrap((fid + 1)), alTail(fc)))
+			return alValues(xaeMakeFutureId(fid, xaeMakeClo(nil, []any{alHead(args)}, lenv, genv, "<future>")), ng)
+		} else {
+			return xaeRaise("future expects 1 arg")
+		}
+	case alSym("quasiquote"):
+		if (pairp(args) && (alTail(args) == nil)) {
+			gSync := xaeSyncDepth(genv, d)
+			v, ng1 := xaeEvalQq(alHead(args), 0, lenv, gSync)
+			return alValues(v, xaeUnsyncDepth(genv, gSync, ng1))
+		} else {
+			return xaeRaise("quasiquote expects 1 arg")
+		}
+	case alSym("unquote"):
+		return xaeRaise("unquote (,) outside quasiquote")
+	case alSym("unquote-splicing"):
+		return xaeRaise("unquote-splicing (,@) outside quasiquote")
+	case alSym("->>"):
+		if ((!pairp(args)) || (!alTruthy(xaeProperListP(args)))) {
+			return xaeRaise("Syntax error: ->> requires at least 1 argument")
+		} else if (alTail(args) == nil) {
+			return xaeEvalRawD(alHead(args), lenv, genv, d)
+		} else {
+			_chk := xaeThreadValidateSteps(alTail(args))
+			v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			return xaeEvalThreadStepsD(alTail(args), v0, lenv, ng1, d)
+		}
+	case alSym("defvar"), alSym("setq"), alSym("while"):
+		return xaeRaise(alCat("Pure error: Alien is strictly pure; ", alStr(hd), " is not supported"))
+	case alSym("catch-return"):
+		gSync := xaeSyncDepth(genv, d)
+		v, ng1 := xaeEvalCatch(args, lenv, gSync)
+		return alValues(v, xaeUnsyncDepth(genv, gSync, ng1))
+	case alSym("return-val"):
+		gSync := xaeSyncDepth(genv, d)
+		v, ng1 := func() any { if pairp(args) { return xaeEvalRaw(alHead(args), lenv, gSync) }; return alValues(nil, gSync) }()
+		if alTruthy(xaeGenvBarrier(ng1)) {
+			return xaeRaise("return-val outside catch-return")
+		} else {
+			alReturnVal([]any{xaeRetSentinel, v, ng1})
+		}
+	case alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"):
 		if ((!pairp(args)) || (!pairp(alTail(args))) || (!pairp(alTail(alTail(args))))) {
 			return xaeRaise("defun requires name, params, and body")
 		} else {
@@ -4810,40 +5253,158 @@ func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
 			ng := xaeEnvDefineGlobal(fname, clo, genv)
 			return alValues(fname, ng)
 		}
-	} else if alEq(hd, alSym("export")) {
+	case alSym("export"):
 		xaeCheckSymList(args, "export")
 		return alValues(nil, genv)
-	} else if (alEq(hd, alSym("defstruct")) || alEq(hd, alSym("struct"))) {
+	case alSym("defstruct"), alSym("struct"):
 		return xaeEvalDefstruct(args, genv)
-	} else if alEq(hd, alSym("data")) {
+	case alSym("data"):
 		return xaeEvalData(args, genv)
-	} else if alEq(hd, alSym("type")) {
+	case alSym("type"):
 		return xaeEvalType(args, genv)
-	} else if alEq(hd, alSym("match")) {
+	case alSym("match"):
 		if (!pairp(args)) {
 			return xaeRaise("match requires a scrutinee expression")
 		} else {
-			scrut, ng1 := xaeEvalNt(alHead(args), lenv, genv)
+			scrut, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
 			cls := alTail(args)
 			isAdt := xaeIsAdtMatchP(cls, xaeGenvStructs(ng1))
 			xaeValidateMatchClauses(cls, ng1, isAdt)
-			return xaeEvalMatchClauses(scrut, cls, lenv, ng1, isAdt)
+			return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, isAdt, d)
 		}
-	} else if alEq(hd, alSym("recv-match")) {
-		return xaeEvalRecvMatch(args, lenv, genv)
-	} else if alEq(hd, alSym("module")) {
+	case alSym("recv-match"):
+		return xaeEvalRecvMatchD(args, lenv, genv, d)
+	case alSym("module"):
 		return xaeRaise("Module error: module must be at top level")
-	} else if alEq(hd, alSym("import")) {
+	case alSym("import"):
 		return xaeRaise("Module error: import must be at top level")
-	} else if alEq(hd, alSym("__xa_vec_lit")) {
+	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
-	} else if ((alEq(hd, alSym("fxshl")) || alEq(hd, alSym("fxshr"))) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && numberp(alHead(alTail(args))) && (!alTruthy(xaeFix61p(alHead(alTail(args)))))) {
-		return xaeEvalRaw([]any{hd, alHead(args), alMod(alHead(alTail(args)), 64)}, lenv, genv)
-	} else {
-		fn := xaeEnvLookup(hd, lenv, genv)
-		argVals, ng1 := xaeEvalArgs(args, lenv, genv)
-		return xaeApplyTail(fn, argVals, ng1)
+	case alSym("fxshl"), alSym("fxshr"):
+		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && numberp(alHead(alTail(args))) && (!alTruthy(xaeFix61p(alHead(alTail(args)))))) {
+			return xaeEvalRawD([]any{hd, alHead(args), alMod(alHead(alTail(args)), 64)}, lenv, genv, d)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	default:
+		return xaeEvalCallSlow(hd, args, lenv, genv, d)
 	}
+}
+
+// Short-circuiting logical conjunction threading unboxed depth `d` and preserving tail position on the final form.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalAndD(args any, lenv any, genv any, d int64) any {
+	if (args == nil) {
+		return alValues(true, genv)
+	} else if (alTail(args) == nil) {
+		return xaeEvalRawD(alHead(args), lenv, genv, d)
+	} else {
+		v, ng := xaeEvalNtD(alHead(args), lenv, genv, d)
+		if (v == nil) {
+			return alValues(nil, ng)
+		} else {
+			return xaeEvalAndD(alTail(args), lenv, ng, d)
+		}
+	}
+}
+
+// Short-circuiting logical disjunction threading unboxed depth `d` and preserving tail position on the final form.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalOrD(args any, lenv any, genv any, d int64) any {
+	if (args == nil) {
+		return alValues(nil, genv)
+	} else if (alTail(args) == nil) {
+		return xaeEvalRawD(alHead(args), lenv, genv, d)
+	} else {
+		v, ng := xaeEvalNtD(alHead(args), lenv, genv, d)
+		if alTruthy(v) {
+			return alValues(v, ng)
+		} else {
+			return xaeEvalOrD(alTail(args), lenv, ng, d)
+		}
+	}
+}
+
+// Evaluates cond clauses sequentially with explicit unboxed depth `d` and tail-position body evaluation.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalCondClausesD(cls any, lenv any, genv any, d int64) any {
+	if (cls == nil) {
+		return alValues(nil, genv)
+	} else if pairp(cls) {
+		cl := alHead(cls)
+		if (!pairp(cl)) {
+			return xaeRaise("Empty cond clause")
+		} else {
+			tst := alHead(cl)
+			body := alTail(cl)
+			if alTruthy(xaeCondDefaultP(tst, lenv, genv)) {
+				if (body == nil) {
+					return alValues(true, genv)
+				} else {
+					return xaeEvalSeqD(body, lenv, genv, d)
+				}
+			} else {
+				cv, ng := xaeEvalNtD(tst, lenv, genv, d)
+				if alTruthy(cv) {
+					if (body == nil) {
+						return alValues(cv, ng)
+					} else {
+						return xaeEvalSeqD(body, lenv, ng, d)
+					}
+				} else {
+					return xaeEvalCondClausesD(alTail(cls), lenv, ng, d)
+				}
+			}
+		}
+	} else {
+		return xaeRaise("Malformed cond clauses")
+	}
+}
+
+// Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalCaseClausesD(key any, cls any, lenv any, genv any, d int64) any {
+	if (cls == nil) {
+		return alValues(nil, genv)
+	} else if pairp(cls) {
+		cl := alHead(cls)
+		if (!pairp(cl)) {
+			return xaeRaise("Empty or malformed case clause")
+		} else {
+			chd := alHead(cl)
+			cbody := alTail(cl)
+			hit := func() any {
+	if (alEq(chd, alSym("else")) || alEq(chd, true)) {
+		return true
+	} else if alTruthy(xaeCaseFloatKeyP(chd)) {
+		return xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)")
+	} else if pairp(chd) {
+		return xaeCaseMatchList(key, xaeCaseCheckDatums(chd))
+	} else if (chd == nil) {
+		return nil
+	} else {
+		return alEqual(key, chd)
+	}
+}()
+			if alTruthy(hit) {
+				if (cbody == nil) {
+					return alValues(nil, genv)
+				} else {
+					return xaeEvalSeqD(cbody, lenv, genv, d)
+				}
+			} else {
+				return xaeEvalCaseClausesD(key, alTail(cls), lenv, genv, d)
+			}
+		}
+	} else {
+		return xaeRaise("Malformed case clauses")
+	}
+}
+
+// Dispatches all Alien special forms and falls back to symbol lookup plus tail-call application.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
+	return xaeEvalSpecialD(hd, args, lenv, genv, xaeGenvDepth(genv))
 }
 
 // Evaluates quasiquoted vector elements at nesting depth, handling ,@ splicing at depth 0.
@@ -4981,20 +5542,26 @@ func xaeThreadBuildStep(step any, val any) any {
 	}
 }
 
-// Evaluates a ->> pipeline step-by-step while preserving tail position for the final step.
+// Evaluates a ->> pipeline step-by-step with explicit unboxed depth `d`, preserving tail position on the final step.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalThreadSteps(steps any, val any, lenv any, genv any) any {
+func xaeEvalThreadStepsD(steps any, val any, lenv any, genv any, d int64) any {
 	if (alTail(steps) == nil) {
-		return xaeEvalRaw(xaeThreadBuildStep(alHead(steps), val), lenv, genv)
+		return xaeEvalRawD(xaeThreadBuildStep(alHead(steps), val), lenv, genv, d)
 	} else {
-		nv, ng1 := xaeEvalNt(xaeThreadBuildStep(alHead(steps), val), lenv, genv)
-		return xaeEvalThreadSteps(alTail(steps), nv, lenv, ng1)
+		nv, ng1 := xaeEvalNtD(xaeThreadBuildStep(alHead(steps), val), lenv, genv, d)
+		return xaeEvalThreadStepsD(alTail(steps), nv, lenv, ng1, d)
 	}
 }
 
-// Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv.
+// Evaluates a ->> pipeline step-by-step while preserving tail position for the final step.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeEvalRaw(expr any, lenv any, genv any) any {
+func xaeEvalThreadSteps(steps any, val any, lenv any, genv any) any {
+	return xaeEvalThreadStepsD(steps, val, lenv, genv, xaeGenvDepth(genv))
+}
+
+// Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalRawD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
 		return alValues(xaeEnvLookup(expr, lenv, genv), genv)
 	} else if (!pairp(expr)) {
@@ -5003,13 +5570,19 @@ func xaeEvalRaw(expr any, lenv any, genv any) any {
 		hd := alHead(expr)
 		args := alTail(expr)
 		if symbolp(hd) {
-			return xaeEvalSpecial(hd, args, lenv, genv)
+			return xaeEvalSpecialD(hd, args, lenv, genv, d)
 		} else {
-			fn, ng1 := xaeEvalNt(hd, lenv, genv)
-			argVals, ng2 := xaeEvalArgs(args, lenv, ng1)
-			return xaeApplyTail(fn, argVals, ng2)
+			fn, ng1 := xaeEvalNtD(hd, lenv, genv, d)
+			argVals, ng2 := xaeEvalArgsD(args, lenv, ng1, d)
+			return xaeApplyTailD(fn, argVals, ng2, d)
 		}
 	}
+}
+
+// Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalRaw(expr any, lenv any, genv any) any {
+	return xaeEvalRawD(expr, lenv, genv, xaeGenvDepth(genv))
 }
 
 // Top-level single-value expression evaluator in an empty lexical environment.
@@ -11398,7 +11971,7 @@ func init() {
 }
 
 func init() {
-	xaeDefB(xaeBF64VecScale, "f64-vec-scale", f64VecScale, f64vec, f64)
+	xaeDefB(xaeBF64VecScale, "f64-vec-scale", f64VecScale, f64vec, f64_2)
 }
 
 func init() {
@@ -11765,7 +12338,7 @@ func init() {
 func xaeBF64(args any, genv any) any {
 	v := xaeArity1(args, "f64")
 	if (numberp(v) || f64p(v) || stringp(v)) {
-		return f64(v)
+		return f64_2(v)
 	} else {
 		return xaeRaise("Expected integer")
 	}
@@ -11788,7 +12361,7 @@ func init() {
 }
 
 func init() {
-	xaeDefB(xaeBF64Sub, "f64-", f64_2, f64num, f64num)
+	xaeDefB(xaeBF64Sub, "f64-", f64, f64num, f64num)
 }
 
 func init() {
@@ -12633,7 +13206,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 	m0 := map[any]any{}
 	m1 := xaeRegBuiltins(m0, []any{alSym("cons"), alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("caar"), alSym("cdar"), alSym("list"), alSym("null"), alSym("not"), alSym("pairp"), alSym("symbolp"), alSym("stringp"), alSym("numberp"), alSym("functionp"), alSym("eq"), alSym("equal"), alSym("append"), alSym("reverse"), alSym("length"), alSym("nth"), alSym("elt"), alSym("assoc"), alSym("member"), alSym("+"), alSym("-"), alSym("*"), alSym("/"), alSym("mod"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("="), alSym("string-length"), alSym("string-ref"), alSym("substring"), alSym("string-append"), alSym("string-downcase"), alSym("sha256"), alSym("hmac-sha256"), alSym("char-code"), alSym("string-to-symbol"), alSym("symbol-to-string"), alSym("string-to-number"), alSym("number-to-string"), alSym("funcall"), alSym("apply"), alSym("read-file"), alSym("mmap-file"), alSym("write-file"), alSym("append-file"), alSym("read-line"), alSym("cli-args"), alSym("format-sexp"), alSym("format-program"), alSym("parse-lisp"), alSym("print"), alSym("print-err"), alSym("error")})
 	m2 := xaeRegBuiltins(m1, []any{alSym("vec"), alSym("vec-ref"), alSym("vec-set"), alSym("vec-len"), alSym("vecp"), alSym("make-map"), alSym("map-get"), alSym("map-put"), alSym("map-del"), alSym("map-has"), alSym("map-len"), alSym("map-keys"), alSym("mapp"), alSym("bytes-byte"), alSym("bytes-u32"), alSym("bytes-u64"), alSym("bytes-concat"), alSym("bytes-patch-u32"), alSym("bytes-write-file"), alSym("bytes-u32-at"), alSym("bytes-u64-at"), alSym("char-code-at"), alSym("string-eq-at"), alSym("string-find"), alSym("string-join"), alSym("fx+"), alSym("fx-"), alSym("fx*"), alSym("fx/"), alSym("fxmod"), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("fx="), alSym("fxand"), alSym("fxor"), alSym("fxxor"), alSym("fxshl"), alSym("fxshr"), alSym("spawn"), alSym("self"), alSym("pidp"), alSym("make-pid"), alSym("send"), alSym("recv"), alSym("recv-timeout"), alSym("monitor"), alSym("node-listen"), alSym("node-connect"), alSym("xa-jit-call"), alSym("sys-argv"), alSym("sys-stat"), alSym("sys-lstat"), alSym("sys-readlink"), alSym("sys-getcwd"), alSym("sys-mkdir"), alSym("sys-rename"), alSym("sys-unlink"), alSym("sys-time-ns"), alSym("sys-readdir"), alSym("sys-exec"), alSym("proc-spawn"), alSym("proc-write"), alSym("proc-read-line"), alSym("proc-wait"), alSym("pmap"), alSym("pmap-vec"), alSym("pfold"), alSym("force"), alSym("futurep"), alSym("bytes-skip-ws"), alSym("bytes-scan-atom"), alSym("bytes-find-byte"), alSym("bytes-i64-at"), alSym("slice"), alSym("slicep"), alSym("slice-len"), alSym("slice-ref"), alSym("slice-to-string"), alSym("slice-to-symbol"), alSym("slice-eq"), alSym("map-from-pairs"), alSym("map-merge"), alSym("f64-vec-from-list"), alSym("f64-vec-len"), alSym("f64-vec-ref"), alSym("f64-vec-set"), alSym("f64-vec-dot"), alSym("f64-vec-add"), alSym("f64-vec-mul"), alSym("f64-vec-scale"), alSym("f64-vec-sum"), alSym("f64-vecp"), alSym("f64-vec-axpy"), alSym("i64-vec-make"), alSym("i64-vec-from-list"), alSym("i64-vec-len"), alSym("i64-vec-ref"), alSym("i64-vec-set"), alSym("i64-vec-sum"), alSym("i64-vecp"), alSym("f32-vec-make"), alSym("f32-vec-from-list"), alSym("f32-vecp"), alSym("f32-vec-len"), alSym("f32-vec-ref"), alSym("f32-vec-set"), alSym("f32-vec-dot"), alSym("f32-vec-add"), alSym("f32-vec-scale"), alSym("f32-vec-sum"), alSym("i32-vec-make"), alSym("i32-vec-from-list"), alSym("i32-vecp"), alSym("i32-vec-len"), alSym("i32-vec-ref"), alSym("i32-vec-set"), alSym("i32-vec-add"), alSym("i32-vec-dot"), alSym("i32-vec-sum"), alSym("u8-vec-make"), alSym("u8-vec-from-list"), alSym("u8-vecp"), alSym("u8-vec-len"), alSym("u8-vec-ref"), alSym("u8-vec-set"), alSym("u8-vec-find"), alSym("u8-vec-sum"), alSym("f64"), alSym("f64->int"), alSym("f64->str"), alSym("f64p"), alSym("f64+"), alSym("f64-"), alSym("f64*"), alSym("f64/"), alSym("f64sqrt"), alSym("f64<"), alSym("f64>"), alSym("f64="), alSym("pvec-empty"), alSym("pvecp"), alSym("pvec-len"), alSym("pvec-ref"), alSym("pvec-set"), alSym("pvec-push"), alSym("map"), alSym("len"), alSym("at"), alSym("put"), alSym("str"), alSym("sym"), alSym("int"), alSym("cat"), alSym("sub"), alSym("byte"), alSym("xa-try"), alSym("get"), alSym("has"), alSym("del"), alSym("map-get-or"), alSym("get-or"), alSym("vec-get-or"), alSym("pvec-get-or"), alSym("list-head-or"), alSym("try-parse-lisp")})
-	return []any{m2, 0, map[any]any{}, map[any]any{}, isChild, map[any]any{}, nil, alCons(alSym("env-id"), isChild), 0, nil, nil, alCons(0, map[any]any{}), nil, 0, 0, 0}
+	return []any{m2, 0, map[any]any{}, map[any]any{}, isChild, map[any]any{}, nil, alCons(alSym("env-id"), isChild), 0, nil, nil, alCons(0, map[any]any{}), nil, 0, 0, 0, 0}
 }
 
 // Removes a list of keys from a map (used to strip impure builtins from macro environments).
@@ -13012,7 +13585,7 @@ func xaeParityErrorWording() any {
 // Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeTestParity() any {
-	return alAnd(xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", []any{97, 99, nil, 2, 1, 0, 3, 0, []any{2}, []any{1, 3}, []any{1}, nil, 0, 65, 1}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", []any{12, 0, 0, 12, 12, 0, 1, 5, 0, 12, 0, alBigInt("99999999999999999999999"), alBigInt("-123456789012345678901234567890"), 12, 0, -5, 5, 1, 0}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", []any{"1.0", 7, f64("3.0"), true, true, true, nil}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-at", "(at (list 1) 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", []any{alBigInt("13835058042397261827"), alBigInt("9223372036854775808")}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", []any{5, 1, "a", f64("2.0"), nil, []any{1}, 3, "b", 1152921504606846976, f64VecFromList(nil), true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", []any{"evil", 7}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", []any{300000, 1}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", []any{alSym("err"), 100}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", []any{alSym("err"), []any{alSym("ok"), 7}, alSym("err"), alSym("err")}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", []any{true, true, true, 20, 10}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", []any{42, true, 99}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", []any{42}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", []any{1, 42, 3}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", []any{42}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-def-xam", "(def __xam_bad () 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-param-quote", "(defmacro m (quote) 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", []any{nil, nil}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", []any{nil, true, true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", []any{1, nil, 99, 1, nil, 99, 10, 30, -1, -1, -1, -1, 7, 8, -1, -1, -1, 5, -1, 9, []any{alSym("ok"), []any{[]any{alSym("+"), 1, 2}, 3}}, alSym("err")}, xaeMakePureEnv()), func() any { return alAnd(xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", []any{[]any{alSym("err"), "map-get-or: expected map"}, []any{alSym("err"), "map-get-or: expected map"}, []any{alSym("err"), "vec-get-or: expected vec"}, []any{alSym("err"), "vec-get-or: expected integer index"}, []any{alSym("err"), "pvec-get-or: expected pvec"}, []any{alSym("err"), "pvec-get-or: expected integer index"}, []any{alSym("err"), "list-head-or: expected list"}, []any{alSym("err"), "Expected string\n"}, true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", []any{[]any{alSym("ok"), []any{alSym("err"), "inner"}}, []any{alSym("ok"), []any{alSym("ok"), []any{alSym("ok"), 42}}}, []any{alSym("ok"), []any{[]any{alSym("err"), "e1"}, []any{alSym("ok"), 7}}}, []any{alSym("err"), "outer"}, []any{alSym("ok"), []any{alSym("err"), "return-val outside catch-return\n"}}}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", []any{99, 7, 2, alCons("x", 10), true, true, true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", []any{15, 17}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", []any{alSym("ok"), []any{alSym("err"), "inner"}}, xaeMakeEnv()), func() any { return alAnd(xaeParityStateReuse(), func() any { return alAnd(xaeParityErrorWording(), func() any { return xaeParityWave2Typing() }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+	return alAnd(xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", []any{97, 99, nil, 2, 1, 0, 3, 0, []any{2}, []any{1, 3}, []any{1}, nil, 0, 65, 1}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", []any{12, 0, 0, 12, 12, 0, 1, 5, 0, 12, 0, alBigInt("99999999999999999999999"), alBigInt("-123456789012345678901234567890"), 12, 0, -5, 5, 1, 0}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", []any{"1.0", 7, f64_2("3.0"), true, true, true, nil}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-at", "(at (list 1) 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", []any{alBigInt("13835058042397261827"), alBigInt("9223372036854775808")}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", []any{5, 1, "a", f64_2("2.0"), nil, []any{1}, 3, "b", 1152921504606846976, f64VecFromList(nil), true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", []any{"evil", 7}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", []any{300000, 1}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", []any{alSym("err"), 100}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", []any{alSym("err"), []any{alSym("ok"), 7}, alSym("err"), alSym("err")}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", []any{true, true, true, 20, 10}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", []any{42, true, 99}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", []any{42}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", []any{1, 42, 3}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", []any{42}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-def-xam", "(def __xam_bad () 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-param-quote", "(defmacro m (quote) 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", []any{nil, nil}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", []any{nil, true, true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", []any{1, nil, 99, 1, nil, 99, 10, 30, -1, -1, -1, -1, 7, 8, -1, -1, -1, 5, -1, 9, []any{alSym("ok"), []any{[]any{alSym("+"), 1, 2}, 3}}, alSym("err")}, xaeMakePureEnv()), func() any { return alAnd(xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", []any{[]any{alSym("err"), "map-get-or: expected map"}, []any{alSym("err"), "map-get-or: expected map"}, []any{alSym("err"), "vec-get-or: expected vec"}, []any{alSym("err"), "vec-get-or: expected integer index"}, []any{alSym("err"), "pvec-get-or: expected pvec"}, []any{alSym("err"), "pvec-get-or: expected integer index"}, []any{alSym("err"), "list-head-or: expected list"}, []any{alSym("err"), "Expected string\n"}, true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", []any{[]any{alSym("ok"), []any{alSym("err"), "inner"}}, []any{alSym("ok"), []any{alSym("ok"), []any{alSym("ok"), 42}}}, []any{alSym("ok"), []any{[]any{alSym("err"), "e1"}, []any{alSym("ok"), 7}}}, []any{alSym("err"), "outer"}, []any{alSym("ok"), []any{alSym("err"), "return-val outside catch-return\n"}}}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", []any{99, 7, 2, alCons("x", 10), true, true, true}, xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv()), func() any { return alAnd(xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", []any{15, 17}, xaeMakeEnv()), func() any { return alAnd(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", []any{alSym("ok"), []any{alSym("err"), "inner"}}, xaeMakeEnv()), func() any { return alAnd(xaeParityStateReuse(), func() any { return alAnd(xaeParityErrorWording(), func() any { return xaeParityWave2Typing() }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 }
 
 // Verifies Wave 2 Haskell-style typing parity: generic fn tparams, scoped tparams, type aliases, cycles, modules, and fn types.

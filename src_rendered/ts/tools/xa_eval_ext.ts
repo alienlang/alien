@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 741 fns, 0 structs | 124 effectful]
+// [Alien pure view (ts) | 764 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -213,21 +213,30 @@ export function xaeToFix61(n: unknown): unknown {
  * Interpreted closures and builtins are represented as native 0-arg pure closures
  * returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
  * all behave with 100% exact parity without tag collisions or escaping effects.
- * Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
+ * Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
  */
-export function xaeMakeCloCd(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown): XaeCallable {
-  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs];
+export function xaeCloFlags(reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown): bigint {
+  const f0 = (((!(reqs === null)) || (!(ens === null)) || (!(decs === null))) ? 1n : 0n);
+  const f1 = ((!(ptypes === null)) ? (f0 | 2n) : f0);
+  const hasRt = (al_bool((!(rt === null))) && (al_equal(rt, "any") || (al_equal(rt, "bool") || al_bool((!al_truthy(xaePtTrivialP(rt)))))));
+  if (al_truthy(hasRt)) {
+    return (f1 | 4n);
+  } else {
+    return f1;
+  }
+}
+
+/** Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector. */
+export function xaeMakeCloT(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown): XaeCallable {
+  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, xaeCloFlags(reqs, ens, decs, ptypes, rt)];
   return (() => {
   return desc;
 });
 }
 
-/** Builds an interpreted closure carrying contracts plus parameter/return runtime type guards. */
-export function xaeMakeCloT(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown, ptypes: unknown, rt: unknown): XaeCallable {
-  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt];
-  return (() => {
-  return desc;
-});
+/** Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards). */
+export function xaeMakeCloCd(params: unknown, body: unknown, lenv: XaeLenv, genv: readonly unknown[], name: unknown, reqs: unknown, ens: unknown, decs: unknown): XaeCallable {
+  return xaeMakeCloT(params, body, lenv, genv, name, reqs, ens, decs, null, null);
 }
 
 /** Builds an interpreted closure with requires/ensures contracts and no decreases or type guards. */
@@ -352,6 +361,11 @@ export function xaeGenvArenaDepth(genv: readonly unknown[]): bigint {
   return al_at(genv, 15n);
 }
 
+/** Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths. */
+export function xaeGenvHotRedef(genv: readonly unknown[]): bigint {
+  return al_at(genv, 16n);
+}
+
 /** Returns updated evaluator state with a replaced global binding map. */
 export function xaeGenvWithBindings(genv: readonly unknown[], nb: XaeSymMap): readonly unknown[] {
   return mapPut(genv, 0n, nb);
@@ -456,9 +470,53 @@ export function xaeEnvLookup(sym_2: string, lenv: XaeLenv, genv: readonly unknow
   }
 }
 
-/** Inserts or overwrites a top-level symbol binding in the threaded global environment. */
+/** Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d. */
+export function xaeHotBiP(sym_2: string): boolean {
+  switch (sym_2) {
+    case sym("="):
+    case sym("-"):
+    case sym("+"):
+    case sym("*"):
+    case sym("<"):
+    case sym(">"):
+    case sym("<="):
+    case sym(">="):
+    case sym("cons"):
+    case sym("car"):
+    case sym("cdr"):
+    case sym("list"):
+    case sym("apply"):
+    case sym("funcall"):
+    case sym("null"):
+    case sym("not"):
+    case sym("eq"):
+    case sym("fx+"):
+    case sym("fx-"):
+    case sym("fx="):
+    case sym("fx<"):
+    case sym("fx>"):
+    case sym("fx<="):
+    case sym("fx>="):
+    case sym("f64+"):
+    case sym("f64-"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Inserts or overwrites a top-level symbol binding in the threaded global environment, invalidating hot-builtin fast paths if needed. */
 export function xaeEnvDefineGlobal(sym_2: string, val: unknown, genv: readonly unknown[]): readonly unknown[] {
-  return xaeGenvWithBindings(genv, mapPut(xaeGenvBindings(genv), sym_2, val));
+  const g1 = xaeGenvWithBindings(genv, mapPut(xaeGenvBindings(genv), sym_2, val));
+  if (((xaeGenvHotRedef(g1) === 0n) && al_truthy(xaeHotBiP(sym_2)))) {
+    return mapPut(g1, 16n, 1n);
+  } else {
+    return g1;
+  }
 }
 
 /** Tests whether every element of a proper list satisfies a predicate (tail-recursive). */
@@ -1253,7 +1311,7 @@ export function xaeParseAtom(s: string): unknown {
   } else if (al_truthy(xaeIsIntStr(s))) {
     return al_int(s);
   } else if (al_truthy(xaeFlLitP(s))) {
-    return f64(s);
+    return f64_2(s);
   } else if (al_equal(s, ".")) {
     return xaeDotMarker();
   } else {
@@ -1284,7 +1342,7 @@ export function xaeWrapQuotes(val: unknown, qs: readonly bigint[]): unknown {
  * (quote .) are ordinary symbols. A marker that is not the penultimate item of a list turns back into the symbol '.
  */
 export function xaeDotMarker(): number {
-  return (f64(0n) / f64(0n));
+  return (f64_2(0n) / f64_2(0n));
 }
 
 /** Detects the NaN dotted-pair sentinel produced exclusively by an unescaped bare "." token. */
@@ -1791,37 +1849,69 @@ export function xaeMaxDepth(genv: unknown): unknown {
   }
 }
 
+/** Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper. */
+export function xaeSyncDepth(genv: readonly unknown[], d: bigint): readonly unknown[] {
+  if ((d === xaeGenvDepth(genv))) {
+    return genv;
+  } else {
+    return xaeGenvWithDepth(genv, d);
+  }
+}
+
+/** Restores original genv slot 8 after a cold helper returns `(values v ng)` from a depth-synced call. */
+export function xaeUnsyncDepth(genv: readonly unknown[], gSync: readonly unknown[], ng: readonly unknown[]): readonly unknown[] {
+  if (al_eq(ng, gSync)) {
+    return genv;
+  } else {
+    const d0 = xaeGenvDepth(genv);
+    if ((d0 === xaeGenvDepth(ng))) {
+      return ng;
+    } else {
+      return xaeGenvWithDepth(ng, d0);
+    }
+  }
+}
+
+/** Fast non-tail evaluation threading unboxed depth `d` without allocating a genv copy per subexpression. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalNtRawD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if (pairp(expr)) {
+    if ((d >= xaeMaxDepth(genv))) {
+      return xaeRaise("Maximum recursion depth exceeded");
+    } else {
+      return xaeEvalRawD(expr, lenv, genv, al_wrap((d + 1n)));
+    }
+  } else {
+    return xaeEvalRawD(expr, lenv, genv, d);
+  }
+}
+
 /**
  * Non-tail evaluation: bounds native recursion depth (clean LispError instead of
  * SIGSEGV) and isolates pending typed-return checks of the enclosing tail chain.
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalNtRaw(expr: unknown, lenv: unknown, genv: unknown): unknown {
-  if (pairp(expr)) {
-    const d = xaeGenvDepth(genv);
-    if ((d >= xaeMaxDepth(genv))) {
-      return xaeRaise("Maximum recursion depth exceeded");
-    } else {
-      const deeper = xaeGenvWithDepth(genv, al_wrap((d + 1n)));
-      const [v, ng] = xaeEvalRaw(expr, lenv, deeper);
-      return [v, (al_eq(ng, deeper) ? genv : xaeGenvWithDepth(ng, d))];
-    }
+  return xaeEvalNtRawD(expr, lenv, genv, xaeGenvDepth(genv));
+}
+
+/** Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes). */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalNtD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if (symbolp(expr)) {
+    return [xaeEnvLookup(expr, lenv, genv), genv];
+  } else if (pairp(expr)) {
+    const [v, ng] = xaeEvalNtRawD(expr, lenv, genv, d);
+    return [xaeSingle(v), ng];
   } else {
-    return xaeEvalRaw(expr, lenv, genv);
+    return [expr, genv];
   }
 }
 
 /** Evaluates atoms directly and truncates any multi-value expression result to its first value. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalNt(expr: unknown, lenv: unknown, genv: unknown): unknown {
-  if (symbolp(expr)) {
-    return [xaeSingle(xaeEnvLookup(expr, lenv, genv)), genv];
-  } else if (pairp(expr)) {
-    const [v, ng] = xaeEvalNtRaw(expr, lenv, genv);
-    return [xaeSingle(v), ng];
-  } else {
-    return [expr, genv];
-  }
+  return xaeEvalNtD(expr, lenv, genv, xaeGenvDepth(genv));
 }
 
 /** Non-tail closure application from a builtin (pmap, xa-try, ...). */
@@ -1831,8 +1921,8 @@ export function xaeApplyNt(fn: unknown, args: unknown, genv: unknown): unknown {
   if ((d >= xaeMaxDepth(genv))) {
     return xaeRaise("Maximum recursion depth exceeded");
   } else {
-    const [v, ng] = xaeApplyTail(fn, args, xaeGenvWithDepth(genv, al_wrap((d + 1n))));
-    return [xaeSingle(v), xaeGenvWithDepth(ng, d)];
+    const [v, ng] = xaeApplyTailD(fn, args, genv, al_wrap((d + 1n)));
+    return [xaeSingle(v), ng];
   }
 }
 
@@ -1861,27 +1951,67 @@ export function xaeApplyTaskNt(fn: unknown, args: unknown, genv: unknown): unkno
   }
 }
 
-/** Evaluates an implicit progn body sequentially, preserving tail position and multi-values for the last form. */
+/** Evaluates an implicit progn body sequentially with explicit unboxed depth `d`, preserving tail position on the last form. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalSeq(forms: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeEvalSeqD(forms: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if ((forms === null)) {
     return [null, genv];
   } else if ((tail(forms) === null)) {
-    return xaeEvalRaw(head(forms), lenv, genv);
+    return xaeEvalRawD(head(forms), lenv, genv, d);
   } else {
-    const [_v, ng] = xaeEvalNtRaw(head(forms), lenv, genv);
-    return xaeEvalSeq(tail(forms), lenv, ng);
+    const [_v, ng] = xaeEvalNtRawD(head(forms), lenv, genv, d);
+    return xaeEvalSeqD(tail(forms), lenv, ng, d);
   }
 }
 
-/** Evaluates call arguments left-to-right in single-value non-tail context, rejecting improper argument lists. */
+/** Evaluates an implicit progn body sequentially, preserving tail position and multi-values for the last form. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalArgsLoop(exprs: unknown, lenv: unknown, genv: unknown, acc: unknown): unknown {
+export function xaeEvalSeq(forms: unknown, lenv: unknown, genv: unknown): unknown {
+  return xaeEvalSeqD(forms, lenv, genv, xaeGenvDepth(genv));
+}
+
+/** Evaluates call arguments left-to-right in single-value non-tail context with unboxed depth `d`. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalArgsLoopD(exprs: unknown, lenv: unknown, genv: unknown, d: bigint, acc: unknown): unknown {
   if ((exprs === null)) {
     return [reverse(acc), genv];
   } else if (pairp(exprs)) {
-    const [v, ng] = xaeEvalNt(head(exprs), lenv, genv);
-    return xaeEvalArgsLoop(tail(exprs), lenv, ng, cons(v, acc));
+    const [v, ng] = xaeEvalNtD(head(exprs), lenv, genv, d);
+    return xaeEvalArgsLoopD(tail(exprs), lenv, ng, d, cons(v, acc));
+  } else {
+    return xaeRaise("Malformed argument list");
+  }
+}
+
+/** Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalArgsD(exprs: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if ((exprs === null)) {
+    return [null, genv];
+  } else if (pairp(exprs)) {
+    const [a, ng1] = xaeEvalNtD(head(exprs), lenv, genv, d);
+    const r1 = tail(exprs);
+    if ((r1 === null)) {
+      return [[a], ng1];
+    } else if (pairp(r1)) {
+      const [b, ng2] = xaeEvalNtD(head(r1), lenv, ng1, d);
+      const r2 = tail(r1);
+      if ((r2 === null)) {
+        return [[a, b], ng2];
+      } else if (pairp(r2)) {
+        const [c, ng3] = xaeEvalNtD(head(r2), lenv, ng2, d);
+        const r3 = tail(r2);
+        if ((r3 === null)) {
+          return [[a, b, c], ng3];
+        } else {
+          return xaeEvalArgsLoopD(r3, lenv, ng3, d, [c, b, a]);
+        }
+      } else {
+        return xaeRaise("Malformed argument list");
+      }
+    } else {
+      return xaeRaise("Malformed argument list");
+    }
   } else {
     return xaeRaise("Malformed argument list");
   }
@@ -1890,27 +2020,7 @@ export function xaeEvalArgsLoop(exprs: unknown, lenv: unknown, genv: unknown, ac
 /** Builds short call argument lists directly while preserving left-to-right effects and errors. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalArgs(exprs: unknown, lenv: unknown, genv: unknown): unknown {
-  if ((exprs === null)) {
-    return [null, genv];
-  } else if (pairp(exprs)) {
-    const [a, ng1] = xaeEvalNt(head(exprs), lenv, genv);
-    const rest = tail(exprs);
-    if ((rest === null)) {
-      return [[a], ng1];
-    } else if (pairp(rest)) {
-      const [b, ng2] = xaeEvalNt(head(rest), lenv, ng1);
-      const more = tail(rest);
-      if ((more === null)) {
-        return [[a, b], ng2];
-      } else {
-        return xaeEvalArgsLoop(more, lenv, ng2, [b, a]);
-      }
-    } else {
-      return xaeRaise("Malformed argument list");
-    }
-  } else {
-    return xaeRaise("Malformed argument list");
-  }
+  return xaeEvalArgsD(exprs, lenv, genv, xaeGenvDepth(genv));
 }
 
 /** Parses a let/let* binding LHS (bare symbol or typed pair), validating any ! uniqueness annotation. */
@@ -2039,34 +2149,6 @@ export function xaeCaseFloatKeyP(chd: unknown): unknown {
   }
 }
 
-/** Dispatches case clauses in order with else/t default handling, float-key rejection, and tail-position bodies. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalCaseClauses(key: unknown, cls: unknown, lenv: unknown, genv: unknown): unknown {
-  if ((cls === null)) {
-    return [null, genv];
-  } else if (pairp(cls)) {
-    const cl = head(cls);
-    if ((!pairp(cl))) {
-      return xaeRaise("Empty or malformed case clause");
-    } else {
-      const chd = head(cl);
-      const cbody = tail(cl);
-      const hit = ((al_eq(chd, sym("else")) || al_eq(chd, true)) ? true : (al_truthy(xaeCaseFloatKeyP(chd)) ? xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)") : (pairp(chd) ? xaeCaseMatchList(key, xaeCaseCheckDatums(chd)) : ((chd === null) ? null : al_equal(key, chd)))));
-      if (al_truthy(hit)) {
-        if ((cbody === null)) {
-          return [null, genv];
-        } else {
-          return xaeEvalSeq(cbody, lenv, genv);
-        }
-      } else {
-        return xaeEvalCaseClauses(key, tail(cls), lenv, genv);
-      }
-    }
-  } else {
-    return xaeRaise("Malformed case clauses");
-  }
-}
-
 /** Recognizes unshadowed t, else, or otherwise cond tests so shadowed variables still evaluate normally. */
 export function xaeCondDefaultP(tst: unknown, lenv: unknown, genv: unknown): unknown {
   if (al_eq(tst, true)) {
@@ -2075,59 +2157,6 @@ export function xaeCondDefaultP(tst: unknown, lenv: unknown, genv: unknown): unk
     return (al_bool((xaeLenvFind(tst, lenv) === null)) && al_bool((!xaeGenvBindings(genv).has(tst))));
   } else {
     return null;
-  }
-}
-
-/** Evaluates cond clauses sequentially with single-value test semantics and tail-position body evaluation. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalCondClauses(cls: unknown, lenv: unknown, genv: unknown): unknown {
-  if ((cls === null)) {
-    return [null, genv];
-  } else if (pairp(cls)) {
-    const cl = head(cls);
-    if ((!pairp(cl))) {
-      return xaeRaise("Empty cond clause");
-    } else {
-      const tst = head(cl);
-      const body = tail(cl);
-      if (al_truthy(xaeCondDefaultP(tst, lenv, genv))) {
-        if ((body === null)) {
-          return [true, genv];
-        } else {
-          return xaeEvalSeq(body, lenv, genv);
-        }
-      } else {
-        const [cv, ng] = xaeEvalNt(tst, lenv, genv);
-        if (al_truthy(cv)) {
-          if ((body === null)) {
-            return [cv, ng];
-          } else {
-            return xaeEvalSeq(body, lenv, ng);
-          }
-        } else {
-          return xaeEvalCondClauses(tail(cls), lenv, ng);
-        }
-      }
-    }
-  } else {
-    return xaeRaise("Malformed cond clauses");
-  }
-}
-
-/** Short-circuiting logical conjunction preserving tail position and multi-values on the final sub-expression. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalAnd(args: unknown, lenv: unknown, genv: unknown): unknown {
-  if ((args === null)) {
-    return [true, genv];
-  } else if ((tail(args) === null)) {
-    return xaeEvalRaw(head(args), lenv, genv);
-  } else {
-    const [v, ng] = xaeEvalNt(head(args), lenv, genv);
-    if ((v === null)) {
-      return [null, ng];
-    } else {
-      return xaeEvalAnd(tail(args), lenv, ng);
-    }
   }
 }
 
@@ -2140,23 +2169,6 @@ export function xaeEvalLetBndsHd(hd: unknown, bnds: unknown, lenv: unknown, genv
     return [pairs, xaeGenvWithBarrier(ng, b0)];
   } else {
     return xaeEvalLetBnds(bnds, lenv, genv, null, new Map(), String(hd));
-  }
-}
-
-/** Short-circuiting logical disjunction preserving tail position and multi-values on the final sub-expression. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalOr(args: unknown, lenv: unknown, genv: unknown): unknown {
-  if ((args === null)) {
-    return [null, genv];
-  } else if ((tail(args) === null)) {
-    return xaeEvalRaw(head(args), lenv, genv);
-  } else {
-    const [v, ng] = xaeEvalNt(head(args), lenv, genv);
-    if (al_truthy(v)) {
-      return [v, ng];
-    } else {
-      return xaeEvalOr(tail(args), lenv, ng);
-    }
   }
 }
 
@@ -2182,17 +2194,23 @@ export function xaeEvalCatch(body: unknown, lenv: unknown, genv: unknown): unkno
   }
 }
 
-/** Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit. */
+/** Evaluates a with-arena body non-tail with explicit depth `d`, enforcing the 64-level nesting limit and restoring depth on exit. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalWithArena(args: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeEvalWithArenaD(args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   const ad = xaeGenvArenaDepth(genv);
   if ((ad >= 64n)) {
     return xaeRaiseNonl("with-arena nesting depth exceeded");
   } else {
     const deeper = xaeGenvWithArenaDepth(genv, al_wrap((ad + 1n)));
-    const [v, ng] = xaeEvalSeq(args, lenv, deeper);
+    const [v, ng] = xaeEvalSeqD(args, lenv, deeper, d);
     return [v, (al_eq(ng, deeper) ? genv : xaeGenvWithArenaDepth(ng, ad))];
   }
+}
+
+/** Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalWithArena(args: unknown, lenv: unknown, genv: unknown): unknown {
+  return xaeEvalWithArenaD(args, lenv, genv, xaeGenvDepth(genv));
 }
 
 /** Binds positional call arguments to parameter names while enforcing exact arity. */
@@ -2249,30 +2267,50 @@ export function xaeRaiseApplyLimit(fn: unknown): unknown {
   }
 }
 
-/** Validates the final apply list argument is proper while enforcing the 1030-argument cap incrementally. */
-export function xaeWalkApplyTail(cur: unknown, cnt: unknown, fn: unknown, largeOk: unknown): unknown {
+/** Validates the final apply list argument is proper, checking the 1030-arg cap lazily only if length reaches 1031. */
+export function xaeWalkApplyTail(cur: unknown, cnt: bigint, fn: unknown): unknown {
   if ((cur === null)) {
     return cnt;
   } else if (pairp(cur)) {
     const ncnt = al_wrap((cnt + 1n));
-    if (((ncnt === 1031n) && (!al_truthy(largeOk)))) {
-      return xaeRaiseApplyLimit(fn);
+    if ((ncnt === 1031n)) {
+      if (al_truthy(xaeLargeApplyBuiltinP(fn))) {
+        return xaeWalkApplyTailUnbounded(tail(cur), ncnt);
+      } else {
+        return xaeRaiseApplyLimit(fn);
+      }
     } else {
-      return xaeWalkApplyTail(tail(cur), ncnt, fn, largeOk);
+      return xaeWalkApplyTail(tail(cur), ncnt, fn);
     }
   } else {
     return xaeRaise(("apply expects a proper list as its last argument, got " + xaeTypeName(cur)));
   }
 }
 
-/** Flattens apply's prefix arguments with its validated final list into a single argument list. */
-export function xaeFlattenApplyArgs(fn: unknown, xs: unknown, acc: unknown, npfx: unknown): unknown {
+/** Validates properness of an apply tail list beyond 1030 args for exempt variadic builtins. */
+export function xaeWalkApplyTailUnbounded(cur: unknown, cnt: bigint): unknown {
+  if ((cur === null)) {
+    return cnt;
+  } else if (pairp(cur)) {
+    return xaeWalkApplyTailUnbounded(tail(cur), al_wrap((cnt + 1n)));
+  } else {
+    return xaeRaise(("apply expects a proper list as its last argument, got " + xaeTypeName(cur)));
+  }
+}
+
+/** Flattens apply's prefix arguments with its validated final list, fast-pathing 0 and 1 prefix args. */
+export function xaeFlattenApplyArgs(fn: unknown, xs: unknown, acc: unknown, npfx: bigint): unknown {
   if ((tail(xs) === null)) {
     const lastL = head(xs);
-    const largeOk = xaeLargeApplyBuiltinP(fn);
-    const _chk0 = (((npfx > 1030n) && (!al_truthy(largeOk))) ? xaeRaiseApplyLimit(fn) : null);
-    const _tot = xaeWalkApplyTail(lastL, npfx, fn, largeOk);
-    return append(reverse(acc), lastL);
+    const _chk0 = (((npfx > 1030n) && (!al_truthy(xaeLargeApplyBuiltinP(fn)))) ? xaeRaiseApplyLimit(fn) : null);
+    const _tot = ((npfx > 1030n) ? xaeWalkApplyTailUnbounded(lastL, npfx) : xaeWalkApplyTail(lastL, npfx, fn));
+    if ((acc === null)) {
+      return lastL;
+    } else if ((tail(acc) === null)) {
+      return cons(head(acc), lastL);
+    } else {
+      return xaeRevAppend(acc, lastL);
+    }
   } else {
     return xaeFlattenApplyArgs(fn, tail(xs), cons(head(xs), acc), al_wrap((npfx + 1n)));
   }
@@ -2310,80 +2348,253 @@ export function xaeCheckDecreasesList(exprs: unknown, lenv: unknown, genv: unkno
   }
 }
 
-/** Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO. */
+/** Fast-path parameter binder for 0, 1, 2, and 3 positional args before falling back to xae-bind-params-loop. */
+export function xaeBindParamsFast(params: XaeSymList, args: readonly unknown[], lenv: XaeLenv, fnName: unknown): XaeLenv {
+  if ((params === null)) {
+    if ((args === null)) {
+      return lenv;
+    } else {
+      return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+    }
+  } else if ((args === null)) {
+    return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+  } else if ((tail(params) === null)) {
+    if ((tail(args) === null)) {
+      return cons(cons(head(params), head(args)), lenv);
+    } else {
+      return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+    }
+  } else if ((tail(args) === null)) {
+    return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+  } else if ((tail(tail(params)) === null)) {
+    if ((tail(tail(args)) === null)) {
+      return cons(cons(head(tail(params)), head(tail(args))), cons(cons(head(params), head(args)), lenv));
+    } else {
+      return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+    }
+  } else if ((tail(tail(args)) === null)) {
+    return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+  } else if ((tail(tail(tail(params))) === null)) {
+    if ((tail(tail(tail(args))) === null)) {
+      return cons(cons(head(tail(tail(params))), head(tail(tail(args)))), cons(cons(head(tail(params)), head(tail(args))), cons(cons(head(params), head(args)), lenv)));
+    } else {
+      return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+    }
+  } else {
+    return xaeBindParamsLoop(params, args, lenv, fnName, 0n);
+  }
+}
+
+/** Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeApplyTail(fn: unknown, argVals: unknown, genv: unknown): unknown {
-  if (((!al_truthy(functionp(fn))) || al_truthy(xaeFuturep(fn)))) {
+export function xaeDispatchBuiltinD(bname: string, argVals: unknown, genv: unknown, d: bigint): unknown {
+  switch (bname) {
+    case sym("="):
+    {
+      return [xaeBNumEq(argVals, genv), genv];
+    }
+    case sym("-"):
+    {
+      return [xaeBSub(argVals, genv), genv];
+    }
+    case sym("+"):
+    {
+      return [xaeBAdd(argVals, genv), genv];
+    }
+    case sym("*"):
+    {
+      return [xaeBMul(argVals, genv), genv];
+    }
+    case sym("cons"):
+    {
+      return [xaeBCons(argVals, genv), genv];
+    }
+    case sym("car"):
+    {
+      return [xaeBCar(argVals, genv), genv];
+    }
+    case sym("cdr"):
+    {
+      return [xaeBCdr(argVals, genv), genv];
+    }
+    case sym("list"):
+    {
+      return [xaeBList(argVals, genv), genv];
+    }
+    case sym("null"):
+    {
+      return [xaeBNull(argVals, genv), genv];
+    }
+    case sym("not"):
+    {
+      return [xaeBNot(argVals, genv), genv];
+    }
+    case sym("eq"):
+    {
+      return [xaeBEq(argVals, genv), genv];
+    }
+    case sym("<"):
+    {
+      return [xaeBLt(argVals, genv), genv];
+    }
+    case sym(">"):
+    {
+      return [xaeBGt(argVals, genv), genv];
+    }
+    case sym("<="):
+    {
+      return [xaeBLe(argVals, genv), genv];
+    }
+    case sym(">="):
+    {
+      return [xaeBGe(argVals, genv), genv];
+    }
+    case sym("fx+"):
+    {
+      return [xaeBFxAdd(argVals, genv), genv];
+    }
+    case sym("fx-"):
+    {
+      return [xaeBFxSub(argVals, genv), genv];
+    }
+    case sym("fx*"):
+    {
+      return [xaeBFxMul(argVals, genv), genv];
+    }
+    case sym("fx="):
+    {
+      return [xaeBFxEq(argVals, genv), genv];
+    }
+    case sym("fx<"):
+    {
+      return [xaeBFxLt(argVals, genv), genv];
+    }
+    case sym("fx>"):
+    {
+      return [xaeBFxGt(argVals, genv), genv];
+    }
+    case sym("fx<="):
+    {
+      return [xaeBFxLe(argVals, genv), genv];
+    }
+    case sym("fx>="):
+    {
+      return [xaeBFxGe(argVals, genv), genv];
+    }
+    case sym("pairp"):
+    {
+      return [xaeBPairp(argVals, genv), genv];
+    }
+    case sym("equal"):
+    {
+      return [xaeBEqual(argVals, genv), genv];
+    }
+    case sym("cadr"):
+    {
+      return [xaeBCadr(argVals, genv), genv];
+    }
+    case sym("cddr"):
+    {
+      return [xaeBCddr(argVals, genv), genv];
+    }
+    default:
+    {
+      const gSync = xaeSyncDepth(genv, d);
+      const [v, ng] = xaeDispatchBuiltin(bname, argVals, gSync);
+      return [v, xaeUnsyncDepth(genv, gSync, ng)];
+    }
+  }
+}
+
+/** Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeApplyTailD(fn: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
+  if ((!al_truthy(functionp(fn)))) {
     return xaeRaise("Not callable");
   } else {
     const desc = fn();
     const kind = al_at(desc, 0n);
-    if (al_eq(kind, sym("xae-builtin"))) {
-      const bname = al_at(desc, 1n);
-      if (al_eq(bname, sym("funcall"))) {
-        if ((argVals === null)) {
-          return xaeRaiseArityMin("funcall", 1n, 0n);
-        } else {
-          return xaeApplyTail(head(argVals), tail(argVals), genv);
-        }
-      } else if (al_eq(bname, sym("apply"))) {
-        if (((argVals === null) || (tail(argVals) === null))) {
-          return xaeRaiseArityMin("apply", 2n, xaeProperListLenLoop(argVals, 0n));
-        } else {
-          return xaeApplyTail(head(argVals), xaeFlattenApplyArgs(head(argVals), tail(argVals), null, 0n), genv);
-        }
-      } else {
-        return xaeDispatchBuiltin(bname, argVals, genv);
-      }
-    } else {
+    if (al_eq(kind, sym("xae-clo"))) {
       const params = al_at(desc, 1n);
       const body = al_at(desc, 2n);
       const clenv = al_at(desc, 3n);
       const cgenv = al_at(desc, 4n);
       const cname = al_at(desc, 5n);
-      const reqs = al_vec_get_or(desc, 6n, null);
-      const ens = al_vec_get_or(desc, 7n, null);
-      const decs = al_vec_get_or(desc, 8n, null);
-      const ptypes = al_vec_get_or(desc, 9n, null);
-      const rt = al_vec_get_or(desc, 10n, null);
+      const flags = al_at(desc, 11n);
       const sameEnv = al_eq(xaeGenvId(cgenv), xaeGenvId(genv));
-      const useGenv = (al_truthy(sameEnv) ? genv : xaeGenvWithArenaDepth(xaeGenvWithNestTry(xaeGenvWithTryDepth(xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, xaeGenvDepth(genv)), xaeGenvBarrier(genv)), xaeGenvTryDepth(genv)), xaeGenvNestTry(genv)), xaeGenvArenaDepth(genv)));
-      const chkCtr = xaeGenvCtr(useGenv);
-      const hasRt = (al_equal(rt, "any") || (al_equal(rt, "bool") || al_bool((!al_truthy(xaePtTrivialP(rt))))));
-      const callLenv = xaeBindParams(params, argVals, clenv, cname);
-      if ((!(ptypes === null))) {
-        xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname);
-      }
-      if ((((chkCtr === null) || ((reqs === null) && (decs === null) && (ens === null))) && al_truthy(sameEnv))) {
-        if (al_truthy(hasRt)) {
-          return xaeEvalSeqRt(body, callLenv, useGenv, rt, cname);
-        } else {
-          return xaeEvalSeq(body, callLenv, useGenv);
-        }
+      if (((flags === 0n) && al_truthy(sameEnv))) {
+        return xaeEvalSeqD(body, xaeBindParamsFast(params, argVals, clenv, cname), genv, d);
       } else {
-        const [_rq, ng1] = (((reqs === null) || (chkCtr === null)) ? [true, useGenv] : xaeCheckContractList(reqs, callLenv, useGenv, "requires", cname));
-        const [_dc, ng2] = (((decs === null) || (chkCtr === null)) ? [true, ng1] : xaeCheckDecreasesList(decs, callLenv, ng1, cname));
-        if (((ens === null) || (chkCtr === null))) {
-          if (al_truthy(sameEnv)) {
-            if (al_truthy(hasRt)) {
-              return xaeEvalSeqRt(body, callLenv, ng2, rt, cname);
-            } else {
-              return xaeEvalSeq(body, callLenv, ng2);
-            }
+        const reqs = al_at(desc, 6n);
+        const ens = al_at(desc, 7n);
+        const decs = al_at(desc, 8n);
+        const ptypes = al_at(desc, 9n);
+        const rt = al_at(desc, 10n);
+        const useGenv = (al_truthy(sameEnv) ? genv : xaeGenvWithArenaDepth(xaeGenvWithNestTry(xaeGenvWithTryDepth(xaeGenvWithBarrier(xaeGenvWithDepth(cgenv, d), xaeGenvBarrier(genv)), xaeGenvTryDepth(genv)), xaeGenvNestTry(genv)), xaeGenvArenaDepth(genv)));
+        const chkCtr = xaeGenvCtr(useGenv);
+        const hasRt = al_bool((!((flags & 4n) === 0n)));
+        const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
+        if ((!((flags & 2n) === 0n))) {
+          xaeCheckPtypes(ptypes, argVals, xaeGenvStructs(useGenv), cname);
+        }
+        if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
+          if (al_truthy(hasRt)) {
+            return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d);
           } else {
-            const [res, _ng3] = (al_truthy(hasRt) ? xaeEvalSeqRt(body, callLenv, ng2, rt, cname) : xaeEvalSeq(body, callLenv, ng2));
-            return [res, genv];
+            return xaeEvalSeqD(body, callLenv, useGenv, d);
           }
         } else {
-          const [res, ng3] = (al_truthy(hasRt) ? xaeEvalSeqRt(body, callLenv, ng2, rt, cname) : xaeEvalSeq(body, callLenv, ng2));
-          const sres = xaeSingle(res);
-          const ensLenv = cons(cons(sym("result"), sres), callLenv);
-          const [_en, ng4] = xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname);
-          return [res, (al_truthy(sameEnv) ? ng4 : genv)];
+          const gSync = xaeSyncDepth(useGenv, d);
+          const [_rq, ng1] = (((reqs === null) || (chkCtr === null)) ? [true, gSync] : xaeCheckContractList(reqs, callLenv, gSync, "requires", cname));
+          const [_dc, ng2] = (((decs === null) || (chkCtr === null)) ? [true, ng1] : xaeCheckDecreasesList(decs, callLenv, ng1, cname));
+          if (((ens === null) || (chkCtr === null))) {
+            if (al_truthy(sameEnv)) {
+              const ng2u = xaeUnsyncDepth(genv, gSync, ng2);
+              if (al_truthy(hasRt)) {
+                return xaeEvalSeqRtD(body, callLenv, ng2u, rt, cname, d);
+              } else {
+                return xaeEvalSeqD(body, callLenv, ng2u, d);
+              }
+            } else {
+              const [res, _ng3] = (al_truthy(hasRt) ? xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) : xaeEvalSeqD(body, callLenv, ng2, d));
+              return [res, genv];
+            }
+          } else {
+            const [res, ng3] = (al_truthy(hasRt) ? xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) : xaeEvalSeqD(body, callLenv, ng2, d));
+            const sres = xaeSingle(res);
+            const ensLenv = cons(cons(sym("result"), sres), callLenv);
+            const [_en, ng4] = xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname);
+            return [res, (al_truthy(sameEnv) ? xaeUnsyncDepth(genv, gSync, ng4) : genv)];
+          }
         }
       }
+    } else if (al_eq(kind, sym("xae-builtin"))) {
+      const bname = al_at(desc, 1n);
+      if (al_eq(bname, sym("funcall"))) {
+        if ((argVals === null)) {
+          return xaeRaiseArityMin("funcall", 1n, 0n);
+        } else {
+          return xaeApplyTailD(head(argVals), tail(argVals), genv, d);
+        }
+      } else if (al_eq(bname, sym("apply"))) {
+        if (((argVals === null) || (tail(argVals) === null))) {
+          return xaeRaiseArityMin("apply", 2n, xaeProperListLenLoop(argVals, 0n));
+        } else {
+          return xaeApplyTailD(head(argVals), xaeFlattenApplyArgs(head(argVals), tail(argVals), null, 0n), genv, d);
+        }
+      } else {
+        return xaeDispatchBuiltinD(bname, argVals, genv, d);
+      }
+    } else {
+      return xaeRaise("Not callable");
     }
   }
+}
+
+/** Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeApplyTail(fn: unknown, argVals: unknown, genv: unknown): unknown {
+  return xaeApplyTailD(fn, argVals, genv, xaeGenvDepth(genv));
 }
 
 /** Matches a fixed-length (list ...) pattern element-by-element against a runtime list value. */
@@ -2708,9 +2919,9 @@ export function xaeValidateMatchClauses(cls: unknown, genv: unknown, isAdt: unkn
   }
 }
 
-/** Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees. */
+/** Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalMatchClauses(scrut: unknown, cls: unknown, lenv: unknown, genv: unknown, isAdt: unknown): unknown {
+export function xaeEvalMatchClausesD(scrut: unknown, cls: unknown, lenv: unknown, genv: unknown, isAdt: unknown, d: bigint): unknown {
   if ((cls === null)) {
     if (al_truthy(isAdt)) {
       return xaeRaise("Match failure");
@@ -2727,26 +2938,32 @@ export function xaeEvalMatchClauses(scrut: unknown, cls: unknown, lenv: unknown,
     const body = al_at(sc, 3n);
     const res = xaeMatchPat(xaeNormTopPat(pat, isAdt), scrut, lenv, genv);
     if ((res === null)) {
-      return xaeEvalMatchClauses(scrut, tail(cls), lenv, genv, isAdt);
+      return xaeEvalMatchClausesD(scrut, tail(cls), lenv, genv, isAdt, d);
     } else if ((!al_truthy(hasg))) {
       if ((body === null)) {
         return [null, genv];
       } else {
-        return xaeEvalSeq(body, tail(res), genv);
+        return xaeEvalSeqD(body, tail(res), genv, d);
       }
     } else {
-      const [gv, ng] = xaeEvalNt(guard, tail(res), genv);
+      const [gv, ng] = xaeEvalNtD(guard, tail(res), genv, d);
       if (al_truthy(gv)) {
         if ((body === null)) {
           return [null, ng];
         } else {
-          return xaeEvalSeq(body, tail(res), ng);
+          return xaeEvalSeqD(body, tail(res), ng, d);
         }
       } else {
-        return xaeEvalMatchClauses(scrut, tail(cls), lenv, ng, isAdt);
+        return xaeEvalMatchClausesD(scrut, tail(cls), lenv, ng, isAdt, d);
       }
     }
   }
+}
+
+/** Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalMatchClauses(scrut: unknown, cls: unknown, lenv: unknown, genv: unknown, isAdt: unknown): unknown {
+  return xaeEvalMatchClausesD(scrut, cls, lenv, genv, isAdt, xaeGenvDepth(genv));
 }
 
 /** Recognizes built-in Alien type names and reserved keywords that cannot be used as generic type parameters. */
@@ -4102,32 +4319,31 @@ export function xaePtIn<A>(pt: A, xs: readonly A[]): boolean {
   }
 }
 
-/**
- * Typed return with tail-call preservation: chk holds (depth . pending-types)
- * of the innermost typed frame.  A typed call evaluated at the same depth is in
- * tail position of that frame (eval-nt bumps the depth for every non-tail
- * evaluation), so it only registers its return type (deduplicated) instead of
- * nesting; typed self-tail loops therefore still run in O(1) stack.
- */
+/** Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalSeqRt(body: unknown, lenv: unknown, cgenv: unknown, rt: unknown, cname: unknown): unknown {
+export function xaeEvalSeqRtD(body: unknown, lenv: unknown, cgenv: unknown, rt: unknown, cname: unknown, d: bigint): unknown {
   const cur = xaeGenvChk(cgenv);
-  const d = xaeGenvDepth(cgenv);
   if (((!(cur === null)) && (head(cur) === d))) {
     const g1 = (al_truthy(xaePtIn(rt, tail(cur))) ? cgenv : xaeGenvWithChk(cgenv, cons(d, cons(rt, tail(cur)))));
-    return xaeEvalSeq(body, lenv, g1);
+    return xaeEvalSeqD(body, lenv, g1, d);
   } else if ((d >= xaeMaxDepth(cgenv))) {
     return xaeRaise("Maximum recursion depth exceeded");
   } else {
     const nd = al_wrap((d + 1n));
-    const g1 = xaeGenvWithChk(xaeGenvWithDepth(cgenv, nd), cons(nd, [rt]));
-    const [res, ng] = xaeEvalSeq(body, lenv, g1);
+    const g1 = xaeGenvWithChk(cgenv, cons(nd, [rt]));
+    const [res, ng] = xaeEvalSeqD(body, lenv, g1, nd);
     const pendPair = xaeGenvChk(ng);
     const pend = ((pairp(pendPair) && (head(pendPair) === nd)) ? tail(pendPair) : [rt]);
-    const ng1 = xaeGenvWithChk(xaeGenvWithDepth(ng, d), cur);
+    const ng1 = (al_eq(ng, g1) ? cgenv : xaeGenvWithChk(ng, cur));
     xaeCheckRets(pend, xaeSingle(res), xaeGenvStructs(ng1), cname);
     return [xaeSingle(res), ng1];
   }
+}
+
+/** Typed return wrapper delegating to xae-eval-seq-rt-d at genv's stored depth. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalSeqRt(body: unknown, lenv: unknown, cgenv: unknown, rt: unknown, cname: unknown): unknown {
+  return xaeEvalSeqRtD(body, lenv, cgenv, rt, cname, xaeGenvDepth(cgenv));
 }
 
 /** Extracts normalized runtime type descriptors for each parameter in a function signature. */
@@ -4488,9 +4704,9 @@ export function xaeRecvCheckPcls(pcls: unknown, genv: unknown, isAdt: unknown): 
   }
 }
 
-/** Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair. */
+/** Tries recv-match arms and their :when guards against one message using unboxed depth `d`. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeRecvMatchFirstArm(pcls: unknown, msg: unknown, lenv: unknown, genv: unknown, isAdt: unknown): unknown {
+export function xaeRecvMatchFirstArmD(pcls: unknown, msg: unknown, lenv: unknown, genv: unknown, isAdt: unknown, d: bigint): unknown {
   if ((pcls === null)) {
     return [null, genv];
   } else {
@@ -4501,18 +4717,24 @@ export function xaeRecvMatchFirstArm(pcls: unknown, msg: unknown, lenv: unknown,
     const body = al_at(sc, 3n);
     const res = xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv);
     if ((res === null)) {
-      return xaeRecvMatchFirstArm(tail(pcls), msg, lenv, genv, isAdt);
+      return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, genv, isAdt, d);
     } else if ((!al_truthy(hasg))) {
       return [cons(tail(res), body), genv];
     } else {
-      const [gv, ng] = xaeEvalNt(guard, tail(res), genv);
+      const [gv, ng] = xaeEvalNtD(guard, tail(res), genv, d);
       if (al_truthy(gv)) {
         return [cons(tail(res), body), ng];
       } else {
-        return xaeRecvMatchFirstArm(tail(pcls), msg, lenv, ng, isAdt);
+        return xaeRecvMatchFirstArmD(tail(pcls), msg, lenv, ng, isAdt, d);
       }
     }
   }
+}
+
+/** Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeRecvMatchFirstArm(pcls: unknown, msg: unknown, lenv: unknown, genv: unknown, isAdt: unknown): unknown {
+  return xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, xaeGenvDepth(genv));
 }
 
 /** Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order. */
@@ -4526,22 +4748,22 @@ export function xaeRecvStashRestore(q: unknown, skRev: unknown, genv: unknown): 
   }
 }
 
-/** Scans stashed then newly arriving mailbox messages until an arm matches or the :after deadline expires. */
+/** Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeRecvMatchLoop(pcls: unknown, isAdt: unknown, deadline: unknown, q: unknown, skRev: unknown, hasAfter: unknown, abody: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeRecvMatchLoopD(pcls: unknown, isAdt: unknown, deadline: unknown, q: unknown, skRev: unknown, hasAfter: unknown, abody: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (pairp(q)) {
     const msg = head(q);
     const nq = tail(q);
-    const [hit, ng] = xaeRecvMatchFirstArm(pcls, msg, lenv, genv, isAdt);
+    const [hit, ng] = xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, d);
     if (al_truthy(hit)) {
       const rg = xaeRecvStashRestore(nq, skRev, ng);
       if ((tail(hit) === null)) {
         return [null, rg];
       } else {
-        return xaeEvalSeq(tail(hit), head(hit), rg);
+        return xaeEvalSeqD(tail(hit), head(hit), rg, d);
       }
     } else {
-      return xaeRecvMatchLoop(pcls, isAdt, deadline, nq, cons(msg, skRev), hasAfter, abody, lenv, ng);
+      return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq, cons(msg, skRev), hasAfter, abody, lenv, ng, d);
     }
   } else {
     const [got, ng1] = xaeRecvMboxUntil(deadline, genv);
@@ -4550,28 +4772,28 @@ export function xaeRecvMatchLoop(pcls: unknown, isAdt: unknown, deadline: unknow
       if ((abody === null)) {
         return [null, rg];
       } else {
-        return xaeEvalSeq(abody, lenv, rg);
+        return xaeEvalSeqD(abody, lenv, rg, d);
       }
     } else {
       const msg = tail(got);
-      const [hit, ng2] = xaeRecvMatchFirstArm(pcls, msg, lenv, ng1, isAdt);
+      const [hit, ng2] = xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, d);
       if (al_truthy(hit)) {
         const rg = xaeRecvStashRestore(null, skRev, ng2);
         if ((tail(hit) === null)) {
           return [null, rg];
         } else {
-          return xaeEvalSeq(tail(hit), head(hit), rg);
+          return xaeEvalSeqD(tail(hit), head(hit), rg, d);
         }
       } else {
-        return xaeRecvMatchLoop(pcls, isAdt, deadline, null, cons(msg, skRev), hasAfter, abody, lenv, ng2);
+        return xaeRecvMatchLoopD(pcls, isAdt, deadline, null, cons(msg, skRev), hasAfter, abody, lenv, ng2, d);
       }
     }
   }
 }
 
-/** Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts. */
+/** Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalRecvMatch(clauses: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeEvalRecvMatchD(clauses: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   const parsed = xaeParseRecvClausesLoop(clauses, null, null, null);
   const pcls = al_at(parsed, 0n);
   const hasAfter = al_at(parsed, 1n);
@@ -4579,7 +4801,7 @@ export function xaeEvalRecvMatch(clauses: unknown, lenv: unknown, genv: unknown)
   const isAdt = xaeRecvMatchAdtP(pcls, xaeGenvStructs(genv));
   xaeRecvCheckPcls(pcls, genv, isAdt);
   const [ams, ng1] = (al_truthy(hasAfter) ? (() => {
-  const [av, ng0] = xaeEvalNt(head(aspec), lenv, genv);
+  const [av, ng0] = xaeEvalNtD(head(aspec), lenv, genv, d);
   return [xaeExpectInt(av, "recv-match :after"), ng0];
 })() : [-1n, genv]);
   const deadline = ((ams < 0n) ? -1n : ((ams === 0n) ? 0n : (() => {
@@ -4589,208 +4811,754 @@ export function xaeEvalRecvMatch(clauses: unknown, lenv: unknown, genv: unknown)
   const abody = (al_truthy(hasAfter) ? tail(aspec) : null);
   const q = xaeGenvStash(ng1);
   const ng2 = xaeGenvWithStash(ng1, null);
-  return xaeRecvMatchLoop(pcls, isAdt, deadline, q, null, hasAfter, abody, lenv, ng2);
+  return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, null, hasAfter, abody, lenv, ng2, d);
+}
+
+/** Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalRecvMatch(clauses: unknown, lenv: unknown, genv: unknown): unknown {
+  return xaeEvalRecvMatchD(clauses, lenv, genv, xaeGenvDepth(genv));
+}
+
+/** Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity). */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalCallSlow(hd: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  const fn = xaeEnvLookup(hd, lenv, genv);
+  const [argVals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+  return xaeApplyTailD(fn, argVals, ng1, d);
+}
+
+/** Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv. */
+export function xaeHotUnshadowedP(hd: string, lenv: XaeLenv, genv: readonly unknown[]): boolean {
+  return (al_bool((xaeGenvHotRedef(genv) === 0n)) && al_bool((xaeLenvFind(hd, lenv) === null)));
+}
+
+/** Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  switch (hd) {
+    case sym("if"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))) || (pairp(tail(tail(args))) && (!(tail(tail(tail(args))) === null))))) {
+        return xaeRaise("Malformed if");
+      } else {
+        const [cv, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        if (al_truthy(cv)) {
+          return xaeEvalRawD(head(tail(args)), lenv, ng1, d);
+        } else {
+          const rest2 = tail(tail(args));
+          if (pairp(rest2)) {
+            return xaeEvalRawD(head(rest2), lenv, ng1, d);
+          } else {
+            return [null, ng1];
+          }
+        }
+      }
+    }
+    case sym("="):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("="), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [al_bool((a === b)), ng2];
+        } else {
+          return [xaeBNumEq([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("-"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("-"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [(a - b), ng2];
+        } else {
+          return [xaeBSub([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("+"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("+"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [(a + b), ng2];
+        } else {
+          return [xaeBAdd([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("*"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("*"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [(a * b), ng2];
+        } else {
+          return [xaeBMul([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("<"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("<"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [al_bool((a < b)), ng2];
+        } else {
+          return [xaeBLt([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym(">"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym(">"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [al_bool((a > b)), ng2];
+        } else {
+          return [xaeBGt([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("<="):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("<="), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [al_bool((a <= b)), ng2];
+        } else {
+          return [xaeBLe([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym(">="):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym(">="), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && numberp(b))) {
+          return [al_bool((a >= b)), ng2];
+        } else {
+          return [xaeBGe([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("cons"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("cons"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        return [cons(a, b), ng2];
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("car"):
+    {
+      if ((pairp(args) && (tail(args) === null) && al_truthy(xaeHotUnshadowedP(sym("car"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        return [xaeSafeCar(a, "car"), ng1];
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("cdr"):
+    {
+      if ((pairp(args) && (tail(args) === null) && al_truthy(xaeHotUnshadowedP(sym("cdr"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        return [xaeSafeCdr(a, "cdr"), ng1];
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("list"):
+    {
+      if (al_truthy(xaeHotUnshadowedP(sym("list"), lenv, genv))) {
+        return xaeEvalArgsD(args, lenv, genv, d);
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("null"):
+    case sym("not"):
+    {
+      if ((pairp(args) && (tail(args) === null) && al_truthy(xaeHotUnshadowedP(hd, lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        return [al_bool((a === null)), ng1];
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("eq"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("eq"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        return [al_eq(a, b), ng2];
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("funcall"):
+    {
+      if ((pairp(args) && al_truthy(xaeHotUnshadowedP(sym("funcall"), lenv, genv)))) {
+        const [fn, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [avals, ng2] = xaeEvalArgsD(tail(args), lenv, ng1, d);
+        return xaeApplyTailD(fn, avals, ng2, d);
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("apply"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && al_truthy(xaeHotUnshadowedP(sym("apply"), lenv, genv)))) {
+        if ((tail(tail(args)) === null)) {
+          const [fn, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+          const [lastL, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+          const _tot = xaeWalkApplyTail(lastL, 0n, fn);
+          return xaeApplyTailD(fn, lastL, ng2, d);
+        } else {
+          const [fn, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+          const [restVals, ng2] = xaeEvalArgsD(tail(args), lenv, ng1, d);
+          return xaeApplyTailD(fn, xaeFlattenApplyArgs(fn, restVals, null, 0n), ng2, d);
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("f64+"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("f64+"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((f64p(a) && f64p(b))) {
+          return [(a + b), ng2];
+        } else {
+          return [xaeBF64Add([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("f64-"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("f64-"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((f64p(a) && f64p(b))) {
+          return [(a - b), ng2];
+        } else {
+          return [xaeBF64Sub([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx+"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx+"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_wrap((a + b)), ng2];
+        } else {
+          return [xaeBFxAdd([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx-"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx-"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_wrap((a - b)), ng2];
+        } else {
+          return [xaeBFxSub([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx="):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx="), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_bool((a === b)), ng2];
+        } else {
+          return [xaeBFxEq([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx<"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx<"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_bool((a < b)), ng2];
+        } else {
+          return [xaeBFxLt([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx>"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx>"), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_bool((a > b)), ng2];
+        } else {
+          return [xaeBFxGt([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx<="):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx<="), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_bool((a <= b)), ng2];
+        } else {
+          return [xaeBFxLe([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("fx>="):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && al_truthy(xaeHotUnshadowedP(sym("fx>="), lenv, genv)))) {
+        const [a, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [b, ng2] = xaeEvalNtD(head(tail(args)), lenv, ng1, d);
+        if ((numberp(a) && al_truthy(xaeFix61p(a)) && numberp(b) && al_truthy(xaeFix61p(b)))) {
+          return [al_bool((a >= b)), ng2];
+        } else {
+          return [xaeBFxGe([a, b], ng2), ng2];
+        }
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case sym("quote"):
+    {
+      if ((pairp(args) && (tail(args) === null))) {
+        return [head(args), genv];
+      } else {
+        return xaeRaise("quote expects 1 arg");
+      }
+    }
+    case sym("let"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))))) {
+        return xaeRaise("Malformed let");
+      } else {
+        const bnds = head(args);
+        if ((pairp(bnds) && (tail(bnds) === null) && pairp(head(bnds)) && symbolp(head(head(bnds))) && pairp(tail(head(bnds))) && (tail(tail(head(bnds))) === null))) {
+          const b = head(bnds);
+          const [v, ng1] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
+          return xaeEvalSeqD(tail(args), cons(cons(head(b), v), lenv), ng1, d);
+        } else {
+          const gSync = xaeSyncDepth(genv, d);
+          const [pairs, ng1] = xaeEvalLetBndsHd(sym("let"), bnds, lenv, gSync);
+          const nlenv = xaeBindPairs(pairs, lenv);
+          return xaeEvalSeqD(tail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d);
+        }
+      }
+    }
+    case sym("par-let"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))))) {
+        return xaeRaise("Malformed par-let");
+      } else {
+        const gSync = xaeSyncDepth(genv, d);
+        const [pairs, ng1] = xaeEvalLetBndsHd(sym("par-let"), head(args), lenv, gSync);
+        const nlenv = xaeBindPairs(pairs, lenv);
+        return xaeEvalSeqD(tail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d);
+      }
+    }
+    case sym("values"):
+    {
+      const [vals, ng1] = xaeEvalArgsD(args, lenv, genv, d);
+      if ((vals === null)) {
+        return [null, ng1];
+      } else if ((tail(vals) === null)) {
+        return [head(vals), ng1];
+      } else {
+        return [cons(xaeMvSentinel, vals), ng1];
+      }
+    }
+    case sym("mv-let"):
+    case sym("bind"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))) || (!pairp(tail(tail(args)))))) {
+        return xaeRaise("mv-let requires vars, producer, and body");
+      } else {
+        const vars = (() => {
+  xaeRejectTypedBinders(head(args));
+  return xaeStripParamTypes(head(args), "mv-let", xaeGenvStructs(genv), new Map());
+})();
+        const prodE = head(tail(args));
+        const body = tail(tail(args));
+        const [prod, ng1] = xaeEvalNtRawD(prodE, lenv, genv, d);
+        const mvals = (al_truthy(xaeMvp(prod)) ? tail(prod) : [prod]);
+        const nlenv = xaeBindMvVars(vars, mvals, lenv);
+        return xaeEvalSeqD(body, nlenv, ng1, d);
+      }
+    }
+    case sym("progn"):
+    {
+      return xaeEvalSeqD(args, lenv, genv, d);
+    }
+    case sym("with-arena"):
+    {
+      return xaeEvalWithArenaD(args, lenv, genv, d);
+    }
+    case sym("and"):
+    {
+      return xaeEvalAndD(args, lenv, genv, d);
+    }
+    case sym("or"):
+    {
+      return xaeEvalOrD(args, lenv, genv, d);
+    }
+    case sym("cond"):
+    {
+      return xaeEvalCondClausesD(args, lenv, genv, d);
+    }
+    case sym("case"):
+    {
+      if ((!pairp(args))) {
+        return xaeRaise("case requires a key expression");
+      } else {
+        const [kv, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        return xaeEvalCaseClausesD(kv, tail(args), lenv, ng1, d);
+      }
+    }
+    case sym("lambda"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))))) {
+        return xaeRaise("lambda requires params and body");
+      } else {
+        const _tb = xaeRejectTypedBinders(head(args));
+        const pinfo = xaeParseParamsWithReqs(head(args), "lambda", xaeGenvStructs(genv), new Map());
+        const params = head(pinfo);
+        const preqs = tail(pinfo);
+        const body = tail(args);
+        return [xaeMakeCloCd(params, body, lenv, genv, "<lambda>", preqs, null, null), genv];
+      }
+    }
+    case sym("let*"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))))) {
+        return xaeRaise("let* requires bindings and body");
+      } else {
+        const gSync = xaeSyncDepth(genv, d);
+        const [nlenv, ng1] = xaeEvalLetstarBnds(head(args), lenv, gSync);
+        return xaeEvalSeqD(tail(args), nlenv, xaeUnsyncDepth(genv, gSync, ng1), d);
+      }
+    }
+    case sym("future"):
+    {
+      if ((pairp(args) && (tail(args) === null))) {
+        const fc = xaeGenvFcache(genv);
+        const fid = head(fc);
+        const ng = xaeGenvWithFcache(genv, cons(al_wrap((fid + 1n)), tail(fc)));
+        return [xaeMakeFutureId(fid, xaeMakeClo(null, [head(args)], lenv, genv, "<future>")), ng];
+      } else {
+        return xaeRaise("future expects 1 arg");
+      }
+    }
+    case sym("quasiquote"):
+    {
+      if ((pairp(args) && (tail(args) === null))) {
+        const gSync = xaeSyncDepth(genv, d);
+        const [v, ng1] = xaeEvalQq(head(args), 0n, lenv, gSync);
+        return [v, xaeUnsyncDepth(genv, gSync, ng1)];
+      } else {
+        return xaeRaise("quasiquote expects 1 arg");
+      }
+    }
+    case sym("unquote"):
+    {
+      return xaeRaise("unquote (,) outside quasiquote");
+    }
+    case sym("unquote-splicing"):
+    {
+      return xaeRaise("unquote-splicing (,@) outside quasiquote");
+    }
+    case sym("->>"):
+    {
+      if (((!pairp(args)) || (!al_truthy(xaeProperListP(args))))) {
+        return xaeRaise("Syntax error: ->> requires at least 1 argument");
+      } else if ((tail(args) === null)) {
+        return xaeEvalRawD(head(args), lenv, genv, d);
+      } else {
+        const _chk = xaeThreadValidateSteps(tail(args));
+        const [v0, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        return xaeEvalThreadStepsD(tail(args), v0, lenv, ng1, d);
+      }
+    }
+    case sym("defvar"):
+    case sym("setq"):
+    case sym("while"):
+    {
+      return xaeRaise(("Pure error: Alien is strictly pure; " + String(hd) + " is not supported"));
+    }
+    case sym("catch-return"):
+    {
+      const gSync = xaeSyncDepth(genv, d);
+      const [v, ng1] = xaeEvalCatch(args, lenv, gSync);
+      return [v, xaeUnsyncDepth(genv, gSync, ng1)];
+    }
+    case sym("return-val"):
+    {
+      const gSync = xaeSyncDepth(genv, d);
+      const [v, ng1] = (pairp(args) ? xaeEvalRaw(head(args), lenv, gSync) : [null, gSync]);
+      if (al_truthy(xaeGenvBarrier(ng1))) {
+        return xaeRaise("return-val outside catch-return");
+      } else {
+        throw [xaeRetSentinel, v, ng1];
+      }
+    }
+    case sym("defun"):
+    case sym("defun-local"):
+    case sym("def"):
+    case sym("def-"):
+    {
+      if (((!pairp(args)) || (!pairp(tail(args))) || (!pairp(tail(tail(args)))))) {
+        return xaeRaise("defun requires name, params, and body");
+      } else {
+        const hinfo = xaeParseFnHdr(head(args));
+        const fname = al_at(hinfo, 0n);
+        const smap = xaeGenvStructs(genv);
+        const tpset = ((al_at(hinfo, 1n) === null) ? al_map_get_or(smap, sym("__all_tparams"), new Map()) : al_at(hinfo, 2n));
+        const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset);
+        const params = head(pinfo);
+        const preqs = tail(pinfo);
+        const after = tail(tail(args));
+        const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
+        const rawret = (al_truthy(hasRet) ? ((pairp(tail(after)) && pairp(tail(tail(after)))) ? head(tail(after)) : xaeRaise("defun -> requires return type and body")) : null);
+        const rpair = (al_truthy(hasRet) ? xaeSplitRetRefinement(rawret, smap, tpset) : cons(null, null));
+        const _retchk = (al_truthy(hasRet) ? xaeValidateAndExpandType(head(rpair), smap, tpset) : true);
+        const rpred = tail(rpair);
+        const after1 = (al_truthy(hasRet) ? tail(tail(after)) : after);
+        const rem = xaeSplitDefunCap(after1);
+        const cinfo = xaeSplitContractsLoop(rem, null, null, null);
+        const reqs = append(preqs, al_at(cinfo, 0n));
+        const ens0 = al_at(cinfo, 1n);
+        const ens = ((rpred === null) ? ens0 : cons(rpred, ens0));
+        const decs = al_at(cinfo, 2n);
+        const body = al_at(cinfo, 3n);
+        const _bchk = xaeValidateExprsTypes(body, smap, tpset);
+        const _qchk = xaeValidateExprsTypes(reqs, smap, tpset);
+        const _echk = xaeValidateExprsTypes(ens, smap, tpset);
+        const _dchk = xaeValidateExprsTypes(decs, smap, tpset);
+        const clo = xaeMakeCloT(params, body, lenv, genv, String(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)), (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null));
+        const ng = xaeEnvDefineGlobal(fname, clo, genv);
+        return [fname, ng];
+      }
+    }
+    case sym("export"):
+    {
+      xaeCheckSymList(args, "export");
+      return [null, genv];
+    }
+    case sym("defstruct"):
+    case sym("struct"):
+    {
+      return xaeEvalDefstruct(args, genv);
+    }
+    case sym("data"):
+    {
+      return xaeEvalData(args, genv);
+    }
+    case sym("type"):
+    {
+      return xaeEvalType(args, genv);
+    }
+    case sym("match"):
+    {
+      if ((!pairp(args))) {
+        return xaeRaise("match requires a scrutinee expression");
+      } else {
+        const [scrut, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const cls = tail(args);
+        const isAdt = xaeIsAdtMatchP(cls, xaeGenvStructs(ng1));
+        xaeValidateMatchClauses(cls, ng1, isAdt);
+        return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, isAdt, d);
+      }
+    }
+    case sym("recv-match"):
+    {
+      return xaeEvalRecvMatchD(args, lenv, genv, d);
+    }
+    case sym("module"):
+    {
+      return xaeRaise("Module error: module must be at top level");
+    }
+    case sym("import"):
+    {
+      return xaeRaise("Module error: import must be at top level");
+    }
+    case sym("__xa_vec_lit"):
+    {
+      return [vec(...args), genv];
+    }
+    case sym("fxshl"):
+    case sym("fxshr"):
+    {
+      if ((pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && numberp(head(tail(args))) && (!al_truthy(xaeFix61p(head(tail(args))))))) {
+        return xaeEvalRawD([hd, head(args), al_mod(head(tail(args)), 64n)], lenv, genv, d);
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    default:
+    {
+      return xaeEvalCallSlow(hd, args, lenv, genv, d);
+    }
+  }
+}
+
+/** Short-circuiting logical conjunction threading unboxed depth `d` and preserving tail position on the final form. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalAndD(args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if ((args === null)) {
+    return [true, genv];
+  } else if ((tail(args) === null)) {
+    return xaeEvalRawD(head(args), lenv, genv, d);
+  } else {
+    const [v, ng] = xaeEvalNtD(head(args), lenv, genv, d);
+    if ((v === null)) {
+      return [null, ng];
+    } else {
+      return xaeEvalAndD(tail(args), lenv, ng, d);
+    }
+  }
+}
+
+/** Short-circuiting logical disjunction threading unboxed depth `d` and preserving tail position on the final form. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalOrD(args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if ((args === null)) {
+    return [null, genv];
+  } else if ((tail(args) === null)) {
+    return xaeEvalRawD(head(args), lenv, genv, d);
+  } else {
+    const [v, ng] = xaeEvalNtD(head(args), lenv, genv, d);
+    if (al_truthy(v)) {
+      return [v, ng];
+    } else {
+      return xaeEvalOrD(tail(args), lenv, ng, d);
+    }
+  }
+}
+
+/** Evaluates cond clauses sequentially with explicit unboxed depth `d` and tail-position body evaluation. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalCondClausesD(cls: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if ((cls === null)) {
+    return [null, genv];
+  } else if (pairp(cls)) {
+    const cl = head(cls);
+    if ((!pairp(cl))) {
+      return xaeRaise("Empty cond clause");
+    } else {
+      const tst = head(cl);
+      const body = tail(cl);
+      if (al_truthy(xaeCondDefaultP(tst, lenv, genv))) {
+        if ((body === null)) {
+          return [true, genv];
+        } else {
+          return xaeEvalSeqD(body, lenv, genv, d);
+        }
+      } else {
+        const [cv, ng] = xaeEvalNtD(tst, lenv, genv, d);
+        if (al_truthy(cv)) {
+          if ((body === null)) {
+            return [cv, ng];
+          } else {
+            return xaeEvalSeqD(body, lenv, ng, d);
+          }
+        } else {
+          return xaeEvalCondClausesD(tail(cls), lenv, ng, d);
+        }
+      }
+    }
+  } else {
+    return xaeRaise("Malformed cond clauses");
+  }
+}
+
+/** Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalCaseClausesD(key: unknown, cls: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  if ((cls === null)) {
+    return [null, genv];
+  } else if (pairp(cls)) {
+    const cl = head(cls);
+    if ((!pairp(cl))) {
+      return xaeRaise("Empty or malformed case clause");
+    } else {
+      const chd = head(cl);
+      const cbody = tail(cl);
+      const hit = ((al_eq(chd, sym("else")) || al_eq(chd, true)) ? true : (al_truthy(xaeCaseFloatKeyP(chd)) ? xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)") : (pairp(chd) ? xaeCaseMatchList(key, xaeCaseCheckDatums(chd)) : ((chd === null) ? null : al_equal(key, chd)))));
+      if (al_truthy(hit)) {
+        if ((cbody === null)) {
+          return [null, genv];
+        } else {
+          return xaeEvalSeqD(cbody, lenv, genv, d);
+        }
+      } else {
+        return xaeEvalCaseClausesD(key, tail(cls), lenv, genv, d);
+      }
+    }
+  } else {
+    return xaeRaise("Malformed case clauses");
+  }
 }
 
 /** Dispatches all Alien special forms and falls back to symbol lookup plus tail-call application. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalSpecial(hd: unknown, args: unknown, lenv: unknown, genv: unknown): unknown {
-  if (al_eq(hd, sym("if"))) {
-    if (((!pairp(args)) || (!pairp(tail(args))) || (pairp(tail(tail(args))) && (!(tail(tail(tail(args))) === null))))) {
-      return xaeRaise("Malformed if");
-    } else {
-      const [cv, ng1] = xaeEvalNt(head(args), lenv, genv);
-      if (al_truthy(cv)) {
-        return xaeEvalRaw(head(tail(args)), lenv, ng1);
-      } else {
-        const rest2 = tail(tail(args));
-        if (pairp(rest2)) {
-          return xaeEvalRaw(head(rest2), lenv, ng1);
-        } else {
-          return [null, ng1];
-        }
-      }
-    }
-  } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")))) {
-    if (((!pairp(args)) || (!pairp(tail(args))))) {
-      return xaeRaise(("Malformed " + String(hd)));
-    } else {
-      const [pairs, ng1] = xaeEvalLetBndsHd(hd, head(args), lenv, genv);
-      const nlenv = xaeBindPairs(pairs, lenv);
-      return xaeEvalSeq(tail(args), nlenv, ng1);
-    }
-  } else if (al_eq(hd, sym("future"))) {
-    if ((pairp(args) && (tail(args) === null))) {
-      const fc = xaeGenvFcache(genv);
-      const fid = head(fc);
-      const ng = xaeGenvWithFcache(genv, cons(al_wrap((fid + 1n)), tail(fc)));
-      return [xaeMakeFutureId(fid, xaeMakeClo(null, [head(args)], lenv, genv, "<future>")), ng];
-    } else {
-      return xaeRaise("future expects 1 arg");
-    }
-  } else if (al_eq(hd, sym("quote"))) {
-    if ((pairp(args) && (tail(args) === null))) {
-      return [head(args), genv];
-    } else {
-      return xaeRaise("quote expects 1 arg");
-    }
-  } else if (al_eq(hd, sym("quasiquote"))) {
-    if ((pairp(args) && (tail(args) === null))) {
-      return xaeEvalQq(head(args), 0n, lenv, genv);
-    } else {
-      return xaeRaise("quasiquote expects 1 arg");
-    }
-  } else if (al_eq(hd, sym("unquote"))) {
-    return xaeRaise("unquote (,) outside quasiquote");
-  } else if (al_eq(hd, sym("unquote-splicing"))) {
-    return xaeRaise("unquote-splicing (,@) outside quasiquote");
-  } else if (al_eq(hd, sym("values"))) {
-    const [vals, ng1] = xaeEvalArgs(args, lenv, genv);
-    if ((vals === null)) {
-      return [null, ng1];
-    } else if ((tail(vals) === null)) {
-      return [head(vals), ng1];
-    } else {
-      return [cons(xaeMvSentinel, vals), ng1];
-    }
-  } else if ((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind")))) {
-    if (((!pairp(args)) || (!pairp(tail(args))) || (!pairp(tail(tail(args)))))) {
-      return xaeRaise("mv-let requires vars, producer, and body");
-    } else {
-      const vars = (() => {
-  xaeRejectTypedBinders(head(args));
-  return xaeStripParamTypes(head(args), "mv-let", xaeGenvStructs(genv), new Map());
-})();
-      const prodE = head(tail(args));
-      const body = tail(tail(args));
-      const [prod, ng1] = xaeEvalNtRaw(prodE, lenv, genv);
-      const mvals = (al_truthy(xaeMvp(prod)) ? tail(prod) : [prod]);
-      const nlenv = xaeBindMvVars(vars, mvals, lenv);
-      return xaeEvalSeq(body, nlenv, ng1);
-    }
-  } else if (al_eq(hd, sym("case"))) {
-    if ((!pairp(args))) {
-      return xaeRaise("case requires a key expression");
-    } else {
-      const [kv, ng1] = xaeEvalNt(head(args), lenv, genv);
-      return xaeEvalCaseClauses(kv, tail(args), lenv, ng1);
-    }
-  } else if (al_eq(hd, sym("and"))) {
-    return xaeEvalAnd(args, lenv, genv);
-  } else if (al_eq(hd, sym("or"))) {
-    return xaeEvalOr(args, lenv, genv);
-  } else if (al_eq(hd, sym("cond"))) {
-    return xaeEvalCondClauses(args, lenv, genv);
-  } else if (al_eq(hd, sym("progn"))) {
-    return xaeEvalSeq(args, lenv, genv);
-  } else if (al_eq(hd, sym("with-arena"))) {
-    return xaeEvalWithArena(args, lenv, genv);
-  } else if (al_eq(hd, sym("let*"))) {
-    if (((!pairp(args)) || (!pairp(tail(args))))) {
-      return xaeRaise("let* requires bindings and body");
-    } else {
-      const [nlenv, ng1] = xaeEvalLetstarBnds(head(args), lenv, genv);
-      return xaeEvalSeq(tail(args), nlenv, ng1);
-    }
-  } else if (al_eq(hd, sym("->>"))) {
-    if (((!pairp(args)) || (!al_truthy(xaeProperListP(args))))) {
-      return xaeRaise("Syntax error: ->> requires at least 1 argument");
-    } else if ((tail(args) === null)) {
-      return xaeEvalRaw(head(args), lenv, genv);
-    } else {
-      const _chk = xaeThreadValidateSteps(tail(args));
-      const [v0, ng1] = xaeEvalNt(head(args), lenv, genv);
-      return xaeEvalThreadSteps(tail(args), v0, lenv, ng1);
-    }
-  } else if ((al_eq(hd, sym("defvar")) || al_eq(hd, sym("setq")) || al_eq(hd, sym("while")))) {
-    return xaeRaise(("Pure error: Alien is strictly pure; " + String(hd) + " is not supported"));
-  } else if (al_eq(hd, sym("catch-return"))) {
-    return xaeEvalCatch(args, lenv, genv);
-  } else if (al_eq(hd, sym("return-val"))) {
-    const [v, ng1] = (pairp(args) ? xaeEvalRaw(head(args), lenv, genv) : [null, genv]);
-    if (al_truthy(xaeGenvBarrier(ng1))) {
-      return xaeRaise("return-val outside catch-return");
-    } else {
-      throw [xaeRetSentinel, v, ng1];
-    }
-  } else if (al_eq(hd, sym("lambda"))) {
-    if (((!pairp(args)) || (!pairp(tail(args))))) {
-      return xaeRaise("lambda requires params and body");
-    } else {
-      const _tb = xaeRejectTypedBinders(head(args));
-      const pinfo = xaeParseParamsWithReqs(head(args), "lambda", xaeGenvStructs(genv), new Map());
-      const params = head(pinfo);
-      const preqs = tail(pinfo);
-      const body = tail(args);
-      return [xaeMakeCloCd(params, body, lenv, genv, "<lambda>", preqs, null, null), genv];
-    }
-  } else if ((al_eq(hd, sym("defun")) || al_eq(hd, sym("defun-local")) || al_eq(hd, sym("def")) || al_eq(hd, sym("def-")))) {
-    if (((!pairp(args)) || (!pairp(tail(args))) || (!pairp(tail(tail(args)))))) {
-      return xaeRaise("defun requires name, params, and body");
-    } else {
-      const hinfo = xaeParseFnHdr(head(args));
-      const fname = al_at(hinfo, 0n);
-      const smap = xaeGenvStructs(genv);
-      const tpset = ((al_at(hinfo, 1n) === null) ? al_map_get_or(smap, sym("__all_tparams"), new Map()) : al_at(hinfo, 2n));
-      const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset);
-      const params = head(pinfo);
-      const preqs = tail(pinfo);
-      const after = tail(tail(args));
-      const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
-      const rawret = (al_truthy(hasRet) ? ((pairp(tail(after)) && pairp(tail(tail(after)))) ? head(tail(after)) : xaeRaise("defun -> requires return type and body")) : null);
-      const rpair = (al_truthy(hasRet) ? xaeSplitRetRefinement(rawret, smap, tpset) : cons(null, null));
-      const _retchk = (al_truthy(hasRet) ? xaeValidateAndExpandType(head(rpair), smap, tpset) : true);
-      const rpred = tail(rpair);
-      const after1 = (al_truthy(hasRet) ? tail(tail(after)) : after);
-      const rem = xaeSplitDefunCap(after1);
-      const cinfo = xaeSplitContractsLoop(rem, null, null, null);
-      const reqs = append(preqs, al_at(cinfo, 0n));
-      const ens0 = al_at(cinfo, 1n);
-      const ens = ((rpred === null) ? ens0 : cons(rpred, ens0));
-      const decs = al_at(cinfo, 2n);
-      const body = al_at(cinfo, 3n);
-      const _bchk = xaeValidateExprsTypes(body, smap, tpset);
-      const _qchk = xaeValidateExprsTypes(reqs, smap, tpset);
-      const _echk = xaeValidateExprsTypes(ens, smap, tpset);
-      const _dchk = xaeValidateExprsTypes(decs, smap, tpset);
-      const clo = xaeMakeCloT(params, body, lenv, genv, String(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)), (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null));
-      const ng = xaeEnvDefineGlobal(fname, clo, genv);
-      return [fname, ng];
-    }
-  } else if (al_eq(hd, sym("export"))) {
-    xaeCheckSymList(args, "export");
-    return [null, genv];
-  } else if ((al_eq(hd, sym("defstruct")) || al_eq(hd, sym("struct")))) {
-    return xaeEvalDefstruct(args, genv);
-  } else if (al_eq(hd, sym("data"))) {
-    return xaeEvalData(args, genv);
-  } else if (al_eq(hd, sym("type"))) {
-    return xaeEvalType(args, genv);
-  } else if (al_eq(hd, sym("match"))) {
-    if ((!pairp(args))) {
-      return xaeRaise("match requires a scrutinee expression");
-    } else {
-      const [scrut, ng1] = xaeEvalNt(head(args), lenv, genv);
-      const cls = tail(args);
-      const isAdt = xaeIsAdtMatchP(cls, xaeGenvStructs(ng1));
-      xaeValidateMatchClauses(cls, ng1, isAdt);
-      return xaeEvalMatchClauses(scrut, cls, lenv, ng1, isAdt);
-    }
-  } else if (al_eq(hd, sym("recv-match"))) {
-    return xaeEvalRecvMatch(args, lenv, genv);
-  } else if (al_eq(hd, sym("module"))) {
-    return xaeRaise("Module error: module must be at top level");
-  } else if (al_eq(hd, sym("import"))) {
-    return xaeRaise("Module error: import must be at top level");
-  } else if (al_eq(hd, sym("__xa_vec_lit"))) {
-    return [vec(...args), genv];
-  } else if (((al_eq(hd, sym("fxshl")) || al_eq(hd, sym("fxshr"))) && pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null) && numberp(head(tail(args))) && (!al_truthy(xaeFix61p(head(tail(args))))))) {
-    return xaeEvalRaw([hd, head(args), al_mod(head(tail(args)), 64n)], lenv, genv);
-  } else {
-    const fn = xaeEnvLookup(hd, lenv, genv);
-    const [argVals, ng1] = xaeEvalArgs(args, lenv, genv);
-    return xaeApplyTail(fn, argVals, ng1);
-  }
+  return xaeEvalSpecialD(hd, args, lenv, genv, xaeGenvDepth(genv));
 }
 
 /** Evaluates quasiquoted vector elements at nesting depth, handling ,@ splicing at depth 0. */
@@ -4928,20 +5696,26 @@ export function xaeThreadBuildStep(step: unknown, val: unknown): unknown {
   }
 }
 
-/** Evaluates a ->> pipeline step-by-step while preserving tail position for the final step. */
+/** Evaluates a ->> pipeline step-by-step with explicit unboxed depth `d`, preserving tail position on the final step. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalThreadSteps(steps: unknown, val: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeEvalThreadStepsD(steps: unknown, val: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if ((tail(steps) === null)) {
-    return xaeEvalRaw(xaeThreadBuildStep(head(steps), val), lenv, genv);
+    return xaeEvalRawD(xaeThreadBuildStep(head(steps), val), lenv, genv, d);
   } else {
-    const [nv, ng1] = xaeEvalNt(xaeThreadBuildStep(head(steps), val), lenv, genv);
-    return xaeEvalThreadSteps(tail(steps), nv, lenv, ng1);
+    const [nv, ng1] = xaeEvalNtD(xaeThreadBuildStep(head(steps), val), lenv, genv, d);
+    return xaeEvalThreadStepsD(tail(steps), nv, lenv, ng1, d);
   }
 }
 
-/** Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv. */
+/** Evaluates a ->> pipeline step-by-step while preserving tail position for the final step. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
-export function xaeEvalRaw(expr: unknown, lenv: unknown, genv: unknown): unknown {
+export function xaeEvalThreadSteps(steps: unknown, val: unknown, lenv: unknown, genv: unknown): unknown {
+  return xaeEvalThreadStepsD(steps, val, lenv, genv, xaeGenvDepth(genv));
+}
+
+/** Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalRawD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (symbolp(expr)) {
     return [xaeEnvLookup(expr, lenv, genv), genv];
   } else if ((!pairp(expr))) {
@@ -4950,13 +5724,19 @@ export function xaeEvalRaw(expr: unknown, lenv: unknown, genv: unknown): unknown
     const hd = head(expr);
     const args = tail(expr);
     if (symbolp(hd)) {
-      return xaeEvalSpecial(hd, args, lenv, genv);
+      return xaeEvalSpecialD(hd, args, lenv, genv, d);
     } else {
-      const [fn, ng1] = xaeEvalNt(hd, lenv, genv);
-      const [argVals, ng2] = xaeEvalArgs(args, lenv, ng1);
-      return xaeApplyTail(fn, argVals, ng2);
+      const [fn, ng1] = xaeEvalNtD(hd, lenv, genv, d);
+      const [argVals, ng2] = xaeEvalArgsD(args, lenv, ng1, d);
+      return xaeApplyTailD(fn, argVals, ng2, d);
     }
   }
+}
+
+/** Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeEvalRaw(expr: unknown, lenv: unknown, genv: unknown): unknown {
+  return xaeEvalRawD(expr, lenv, genv, xaeGenvDepth(genv));
 }
 
 /** Top-level single-value expression evaluator in an empty lexical environment. */
@@ -11096,7 +11876,7 @@ xaeDefBVeclen2(xaeBF64VecAdd, "f64-vec-add", f64vec, f64VecLen, f64VecAdd);
 
 xaeDefBVeclen2(xaeBF64VecMul, "f64-vec-mul", f64vec, f64VecLen, f64VecMul);
 
-xaeDefB(xaeBF64VecScale, "f64-vec-scale", f64VecScale, f64vec, f64);
+xaeDefB(xaeBF64VecScale, "f64-vec-scale", f64VecScale, f64vec, f64_2);
 
 xaeDefB(xaeBF64VecSum, "f64-vec-sum", f64VecSum, f64vec);
 
@@ -11414,7 +12194,7 @@ xaeDefB(xaeBU8VecSum, "u8-vec-sum", u8VecSum, u8vec);
 export function xaeBF64(args: unknown, genv: unknown): unknown {
   const v = xaeArity1(args, "f64");
   if ((numberp(v) || f64p(v) || stringp(v))) {
-    return f64(v);
+    return f64_2(v);
   } else {
     return xaeRaise("Expected integer");
   }
@@ -11428,7 +12208,7 @@ xaeDefB(xaeBF64p, "f64p", f64p, any);
 
 xaeDefB(xaeBF64Add, "f64+", f64Plus, f64num, f64num);
 
-xaeDefB(xaeBF64Sub, "f64-", f64_2, f64num, f64num);
+xaeDefB(xaeBF64Sub, "f64-", f64, f64num, f64num);
 
 xaeDefB(xaeBF64Mul, "f64*", f64Star, f64num, f64num);
 
@@ -12713,7 +13493,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
   const m0 = new Map();
   const m1 = xaeRegBuiltins(m0, [sym("cons"), sym("car"), sym("cdr"), sym("cadr"), sym("cddr"), sym("caar"), sym("cdar"), sym("list"), sym("null"), sym("not"), sym("pairp"), sym("symbolp"), sym("stringp"), sym("numberp"), sym("functionp"), sym("eq"), sym("equal"), sym("append"), sym("reverse"), sym("length"), sym("nth"), sym("elt"), sym("assoc"), sym("member"), sym("+"), sym("-"), sym("*"), sym("/"), sym("mod"), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("string-length"), sym("string-ref"), sym("substring"), sym("string-append"), sym("string-downcase"), sym("sha256"), sym("hmac-sha256"), sym("char-code"), sym("string-to-symbol"), sym("symbol-to-string"), sym("string-to-number"), sym("number-to-string"), sym("funcall"), sym("apply"), sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("format-sexp"), sym("format-program"), sym("parse-lisp"), sym("print"), sym("print-err"), sym("error")]);
   const m2 = xaeRegBuiltins(m1, [sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("proc-spawn"), sym("proc-write"), sym("proc-read-line"), sym("proc-wait"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del"), sym("map-get-or"), sym("get-or"), sym("vec-get-or"), sym("pvec-get-or"), sym("list-head-or"), sym("try-parse-lisp")]);
-  return [m2, 0n, new Map(), new Map(), isChild, new Map(), null, cons(sym("env-id"), isChild), 0n, null, null, cons(0n, new Map()), null, 0n, 0n, 0n];
+  return [m2, 0n, new Map(), new Map(), isChild, new Map(), null, cons(sym("env-id"), isChild), 0n, null, null, cons(0n, new Map()), null, 0n, 0n, 0n, 0n];
 }
 
 /** Removes a list of keys from a map (used to strip impure builtins from macro environments). */
@@ -13116,7 +13896,7 @@ export function xaeParityErrorWording(): unknown {
 /** Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeTestParity(): unknown {
-  return (al_truthy(xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", [97n, 99n, null, 2n, 1n, 0n, 3n, 0n, [2n], [1n, 3n], [1n], null, 0n, 65n, 1n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", [12n, 0n, 0n, 12n, 12n, 0n, 1n, 5n, 0n, 12n, 0n, 99999999999999999999999n, -123456789012345678901234567890n, 12n, 0n, -5n, 5n, 1n, 0n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", ["1.0", 7n, f64("3.0"), true, true, true, null], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-at", "(at (list 1) 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8n, xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1n, xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", [13835058042397261827n, 9223372036854775808n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [5n, 1n, "a", f64("2.0"), null, [1n], 3n, "b", 1152921504606846976n, f64VecFromList(null), true], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", ["evil", 7n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", [300000n, 1n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000n, xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", [sym("err"), 100n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", [sym("err"), [sym("ok"), 7n], sym("err"), sym("err")], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", [true, true, true, 20n, 10n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", [42n, true, 99n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", [42n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", [1n, 42n, 3n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", [42n], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-def-xam", "(def __xam_bad () 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-param-quote", "(defmacro m (quote) 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", [null, null], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", [null, true, true], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", [1n, null, 99n, 1n, null, 99n, 10n, 30n, -1n, -1n, -1n, -1n, 7n, 8n, -1n, -1n, -1n, 5n, -1n, 9n, [sym("ok"), [[sym("+"), 1n, 2n], 3n]], sym("err")], xaeMakePureEnv())) ? (al_truthy(xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", [[sym("err"), "map-get-or: expected map"], [sym("err"), "map-get-or: expected map"], [sym("err"), "vec-get-or: expected vec"], [sym("err"), "vec-get-or: expected integer index"], [sym("err"), "pvec-get-or: expected pvec"], [sym("err"), "pvec-get-or: expected integer index"], [sym("err"), "list-head-or: expected list"], [sym("err"), "Expected string\n"], true], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", [[sym("ok"), [sym("err"), "inner"]], [sym("ok"), [sym("ok"), [sym("ok"), 42n]]], [sym("ok"), [[sym("err"), "e1"], [sym("ok"), 7n]]], [sym("err"), "outer"], [sym("ok"), [sym("err"), "return-val outside catch-return\n"]]], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", [99n, 7n, 2n, cons("x", 10n), true, true, true], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", [15n, 17n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", [sym("ok"), [sym("err"), "inner"]], xaeMakeEnv())) ? (al_truthy(xaeParityStateReuse()) ? (al_truthy(xaeParityErrorWording()) ? xaeParityWave2Typing() : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  return (al_truthy(xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", [97n, 99n, null, 2n, 1n, 0n, 3n, 0n, [2n], [1n, 3n], [1n], null, 0n, 65n, 1n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", [12n, 0n, 0n, 12n, 12n, 0n, 1n, 5n, 0n, 12n, 0n, 99999999999999999999999n, -123456789012345678901234567890n, 12n, 0n, -5n, 5n, 1n, 0n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", ["1.0", 7n, f64_2("3.0"), true, true, true, null], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-at", "(at (list 1) 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8n, xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1n, xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", [13835058042397261827n, 9223372036854775808n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [5n, 1n, "a", f64_2("2.0"), null, [1n], 3n, "b", 1152921504606846976n, f64VecFromList(null), true], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", ["evil", 7n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", [300000n, 1n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000n, xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", [sym("err"), 100n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", [sym("err"), [sym("ok"), 7n], sym("err"), sym("err")], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", [true, true, true, 20n, 10n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", [42n, true, 99n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", [42n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", [1n, 42n, 3n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", [42n], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-def-xam", "(def __xam_bad () 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-param-quote", "(defmacro m (quote) 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", [null, null], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", [null, true, true], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", [1n, null, 99n, 1n, null, 99n, 10n, 30n, -1n, -1n, -1n, -1n, 7n, 8n, -1n, -1n, -1n, 5n, -1n, 9n, [sym("ok"), [[sym("+"), 1n, 2n], 3n]], sym("err")], xaeMakePureEnv())) ? (al_truthy(xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", [[sym("err"), "map-get-or: expected map"], [sym("err"), "map-get-or: expected map"], [sym("err"), "vec-get-or: expected vec"], [sym("err"), "vec-get-or: expected integer index"], [sym("err"), "pvec-get-or: expected pvec"], [sym("err"), "pvec-get-or: expected integer index"], [sym("err"), "list-head-or: expected list"], [sym("err"), "Expected string\n"], true], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", [[sym("ok"), [sym("err"), "inner"]], [sym("ok"), [sym("ok"), [sym("ok"), 42n]]], [sym("ok"), [[sym("err"), "e1"], [sym("ok"), 7n]]], [sym("err"), "outer"], [sym("ok"), [sym("err"), "return-val outside catch-return\n"]]], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", [99n, 7n, 2n, cons("x", 10n), true, true, true], xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv())) ? (al_truthy(xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", [15n, 17n], xaeMakeEnv())) ? (al_truthy(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", [sym("ok"), [sym("err"), "inner"]], xaeMakeEnv())) ? (al_truthy(xaeParityStateReuse()) ? (al_truthy(xaeParityErrorWording()) ? xaeParityWave2Typing() : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Verifies Wave 2 Haskell-style typing parity: generic fn tparams, scoped tparams, type aliases, cycles, modules, and fn types. */

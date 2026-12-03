@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 337 fns, 0 structs | 31 effectful]
-// effects: sys-exec=5
+// [Alien pure view (rust) | 364 fns, 0 structs | 49 effectful]
+// effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -39,6 +39,8 @@ pub type XaiIntPairList = Vec<XaiIntPair>;
 pub type XaiRslotsMap = HashMap<i64, Val>;
 
 pub type XaiInstMap = HashMap<i64, Vec<Val>>;
+
+pub type XaiInstVec = Vec<Val>;
 
 pub type XaiStateMap = HashMap<i64, Vec<Val>>;
 
@@ -1645,22 +1647,27 @@ pub fn xav_is_term_inst_p(ins: Vec<Val>) -> bool {
     (if (op == 5) { true } else { (if (op == 6) { true } else { (if (op == 7) { true } else { (if (op == 8) { true } else { (if (op == 21) { true } else { (if (op == 60) { true } else { (if (op == 9) { xav_trap_label_p(nth(1, ins)) } else { None }) }) }) }) }) }) })
 }
 
-/// Index a function's instructions by offset, mapping labels and marking basic-block leader indices.
-pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, imap: XaiInstMap, l2i: XaiStrIntMap, llist: Vec<Val>, bstarts: XaiIntSet) -> Vec<Val> {
+/// Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
+pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, l2i: XaiStrIntMap, llist: Vec<Val>, bstarts: XaiIntSet) -> Vec<Val> {
     if insts.is_none() {
-        vec![idx, imap, l2i, reverse(llist), bstarts]
+        vec![idx, l2i, reverse(llist), bstarts]
     } else {
         let ins = head(insts);
         let op = head(ins);
-        let imap2 = map_put(imap, idx, ins);
         let bs1 = (if (idx == 0) { map_put(bstarts, 0, true) } else { bstarts });
         let is_lbl = (op == 0);
         let l2i2 = (if al_truthy(is_lbl) { map_put(l2i, xav_lbl_key(nth(1, ins)), idx) } else { l2i });
         let llist2 = (if al_truthy(is_lbl) { cons(nth(1, ins), llist) } else { llist });
         let bs2 = (if al_truthy(is_lbl) { map_put(bs1, idx, true) } else { bs1 });
         let bs3 = (if (al_truthy(xav_is_term_inst_p(ins)) && (!tail(insts).is_none())) { map_put(bs2, al_wrap((idx + 1)), true) } else { bs2 });
-        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), imap2, l2i2, llist2, bs3)
+        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), l2i2, llist2, bs3)
     }
+}
+
+/// Build O(1) instruction vector, label map, label list, and block-start set for one function.
+pub fn xav_index_fn(insts: Vec<Val>) -> Vec<Val> {
+    let res = xav_index_fn_loop(insts, 0, HashMap::new(), None, HashMap::new());
+    vec![nth(0, res), apply(vec, insts), nth(1, res), nth(2, res), nth(3, res)]
 }
 
 /// Build basic blocks from bstarts over 0..n-1
@@ -1694,12 +1701,12 @@ pub fn xav_map_lbls_to_blks(ks: XaiStrList, l2i: XaiStrIntMap, i2b: XaiIntIntMap
 /// Check if jmp-r at last-idx is a case jump-table dispatch:
 /// Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
 /// Returns jump-table label string or nil
-pub fn xav_jtbl_label_at(imap: XaiInstMap, start_idx: i64, last_idx: i64, dst_reg: i64) -> Val {
+pub fn xav_jtbl_label_at(imap: XaiInstVec, start_idx: i64, last_idx: i64, dst_reg: i64) -> Val {
     if (al_wrap((last_idx - start_idx)) < 2) {
         None
     } else {
-        let i1 = imap.get(al_wrap((last_idx - 1)));
-        let i2 = imap.get(al_wrap((last_idx - 2)));
+        let i1 = al_at(imap, al_wrap((last_idx - 1)));
+        let i2 = al_at(imap, al_wrap((last_idx - 2)));
         if ((head(i1) == 44) && (nth(1, i1) == dst_reg) && (head(i2) == 15) && (nth(1, i2) == nth(2, i1)) && stringp(nth(2, i2)) && al_truthy(xav_str_contains_p(nth(2, i2), ".Lctbl_"))) {
             nth(2, i2)
         } else {
@@ -1735,12 +1742,12 @@ pub fn xav_jtbl_succs(tlbl: String, llist: Vec<Val>, l2b: XaiStrIntMap) -> XaiIn
 
 /// Compute successors of block b: (values succs is-jtbl-p fall-err)
 /// Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
+pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
     let br = bmap.get(b);
     let s = nth(0, br);
     let e = nth(1, br);
     let last_idx = al_wrap((e - 1));
-    let ins = imap.get(last_idx);
+    let ins = al_at(imap, last_idx);
     let op = head(ins);
     let has_fall = (al_wrap((b + 1)) < nb);
     let fall = (if al_truthy(has_fall) { vec![al_wrap((b + 1))] } else { None });
@@ -2856,11 +2863,11 @@ pub fn xav_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, 
 
 /// Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 /// Returns (values ok-p out-st catch-edges err-msg)
-pub fn xav_exec_block_loop(idx: i64, end: i64, imap: XaiInstMap, st: Vec<Val>, fn_name: String, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_nfx: i64) -> Val {
+pub fn xav_exec_block_loop(idx: i64, end: i64, imap: XaiInstVec, st: Vec<Val>, fn_name: String, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_nfx: i64) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else {
-        let ins = imap.get(idx);
+        let ins = al_at(imap, idx);
         let is_last = (idx == al_wrap((end - 1)));
         let cur_vk = nth(5, st);
         let cur_nfx = nth(9, st);
@@ -2908,13 +2915,13 @@ pub fn xav_propagate_edges(edges: XaiEdgeList, in_states: XaiStateMap, wl: XaiIn
 ///   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
 ///   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
 /// Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-pub fn xav_legacy_fallthrough_fx_mask(imap: XaiInstMap, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> i64 {
+pub fn xav_legacy_fallthrough_fx_mask(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> i64 {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
         0
     } else {
-        let ins0 = imap.get(i0);
-        let ins1 = imap.get(al_wrap((i0 - 1)));
+        let ins0 = al_at(imap, i0);
+        let ins1 = al_at(imap, al_wrap((i0 - 1)));
         if ((head(ins0) == 5) && (nth(1, ins0) == "ne") && al_truthy({
     let tgt = nth(2, ins0);
     al_or(xav_trap_label_p(tgt), || {
@@ -2925,8 +2932,8 @@ pub fn xav_legacy_fallthrough_fx_mask(imap: XaiInstMap, s: i64, e: i64, l2b: Xai
             let tr = nth(1, ins1);
             let m0 = xav_bit(tr);
             if (al_wrap((i0 - 3)) >= s) {
-                let ins2 = imap.get(al_wrap((i0 - 2)));
-                let ins3 = imap.get(al_wrap((i0 - 3)));
+                let ins2 = al_at(imap, al_wrap((i0 - 2)));
+                let ins3 = al_at(imap, al_wrap((i0 - 3)));
                 if ((head(ins2) == 25) && (nth(1, ins2) == tr) && (head(ins3) == 1) && (nth(1, ins3) == tr)) {
                     (m0 | (xav_bit(nth(2, ins2)) | xav_bit(nth(2, ins3))))
                 } else {
@@ -2954,7 +2961,7 @@ pub fn xav_pair_succs_fx(succs: XaiIntList, st: Vec<Val>, fall_blk: i64, fx_clr:
 
 /// Worklist fixed-point loop over CFG blocks
 /// Returns (values ok-p in-states fn-is-noalloc err-msg)
-pub fn xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, fn_noalloc: bool) -> Val {
+pub fn xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, fn_noalloc: bool) -> Val {
     if wl.is_none() {
         (true, in_states, fn_noalloc, None)
     } else {
@@ -2989,13 +2996,13 @@ pub fn xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: i64, bmap: X
 /// Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 /// is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
 /// Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
-pub fn xav_scan_fn_summary_loop(idx: i64, n: i64, imap: XaiInstMap, l2b: XaiStrIntMap, bstarts: XaiIntSet, is_noalloc: bool, is_framed: bool, has_alloc: bool, has_ind: bool, callees: XaiStrList) -> Vec<Val> {
+pub fn xav_scan_fn_summary_loop(idx: i64, n: i64, imap: XaiInstVec, l2b: XaiStrIntMap, bstarts: XaiIntSet, is_noalloc: bool, is_framed: bool, has_alloc: bool, has_ind: bool, callees: XaiStrList) -> Vec<Val> {
     if (idx >= n) {
         vec![is_noalloc, is_framed, has_alloc, has_ind, callees]
     } else {
-        let ins = imap.get(idx);
+        let ins = al_at(imap, idx);
         let op = head(ins);
-        let prev = (if ((idx > 0) && (!bstarts.contains_key(idx))) { imap.get(al_wrap((idx - 1))) } else { None });
+        let prev = (if ((idx > 0) && (!bstarts.contains_key(idx))) { al_at(imap, al_wrap((idx - 1))) } else { None });
         let fr2 = (if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) { true } else { is_framed });
         let alloc2 = (if ((((op == 11) || (op == 12) || (op == 1) || (op == 14)) && (nth(1, ins) == 12)) || ((op == 9) && (nth(1, ins) == "rt_alloc"))) { true } else { has_alloc });
         let ind2 = (if (op == 59) { true } else { (if (op == 60) { (if (xav_jtbl_label_at(imap, 0, idx, nth(1, ins))).is_none() { true } else { has_ind }) } else { has_ind }) });
@@ -3022,11 +3029,11 @@ pub fn xav_scan_fn_summary_loop(idx: i64, n: i64, imap: XaiInstMap, l2b: XaiStrI
 }
 
 /// Run Analysis 1 on every instruction of a function
-pub fn xav_check_fn_bounds_loop(idx: i64, n: i64, imap: XaiInstMap, fn_name: String, l2i: XaiStrIntMap, fn_entries: XaiStrSet) -> Val {
+pub fn xav_check_fn_bounds_loop(idx: i64, n: i64, imap: XaiInstVec, fn_name: String, l2i: XaiStrIntMap, fn_entries: XaiStrSet) -> Val {
     if (idx >= n) {
         None
     } else {
-        let err = xav_check_inst_bounds(imap.get(idx), fn_name, idx, l2i, fn_entries);
+        let err = xav_check_inst_bounds(al_at(imap, idx), fn_name, idx, l2i, fn_entries);
         if (!err.is_none()) {
             err
         } else {
@@ -3038,7 +3045,7 @@ pub fn xav_check_fn_bounds_loop(idx: i64, n: i64, imap: XaiInstMap, fn_name: Str
 /// Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 /// Returns (values ok-p summary-or-err inst-count)
 pub fn xav_verify_fn(fn_name: String, insts: Vec<Val>, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet) -> Val {
-    let idxed = xav_index_fn_loop(insts, 0, HashMap::new(), HashMap::new(), None, HashMap::new());
+    let idxed = xav_index_fn(insts);
     let n = nth(0, idxed);
     let imap = nth(1, idxed);
     let l2i = nth(2, idxed);
@@ -3156,7 +3163,8 @@ pub fn xav_verify_fn_list_loop(fns: Vec<Val>, fn_entries: XaiStrSet, rt_tbls: Ve
 /// Verify an already-parsed IR dump: (xa-ir-dump o2 std-insts user-insts)
 /// OR a raw list of instructions ((0 "xfn_...") ...)
 /// Returns (values ok-p msg fn-count inst-count)
-pub fn xav_verify_ir_forms(forms: Val) -> Val {
+/// Verify parsed IR forms using pre-built runtime tables to avoid rebuilding HAMT tables on every file or negative test.
+pub fn xav_verify_ir_forms_rt(forms: Val, rt_tbls: Vec<Val>) -> Val {
     if forms.is_none() {
         (None, "empty IR input", 0, 0)
     } else {
@@ -3170,7 +3178,6 @@ pub fn xav_verify_ir_forms(forms: Val) -> Val {
         let fn_entries = xav_collect_fn_entries_loop(all_fns, HashMap::new());
         let code_lbls = xav_collect_code_lbls_fns(all_fns, HashMap::new());
         let fn_mv_min = xav_compute_fn_mv_min(all_fns);
-        let rt_tbls = xav_make_rt_tables();
         if all_fns.is_none() {
             (None, "no functions found in IR", 0, 0)
         } else {
@@ -3189,9 +3196,14 @@ pub fn xav_verify_ir_forms(forms: Val) -> Val {
     }
 }
 
-/// Read, parse, and verify a dumped IR S-expression file.
+/// Verify parsed IR forms (either (xa-ir-dump ...) or raw instruction list) with freshly built runtime tables.
+pub fn xav_verify_ir_forms(forms: Val) -> Val {
+    xav_verify_ir_forms_rt(forms, xav_make_rt_tables())
+}
+
+/// Read, parse, and verify a dumped IR S-expression file using pre-built runtime tables.
 // !caps: !fs-ro
-pub fn xav_verify_ir_file(ir_path: String) -> Val {
+pub fn xav_verify_ir_file_rt(ir_path: String, rt_tbls: Vec<Val>) -> Val {
     if (!al_truthy(xav_file_exists_p(ir_path))) {
         (None, concat("IR file not found: ", ir_path), 0, 0)
     } else {
@@ -3199,22 +3211,34 @@ pub fn xav_verify_ir_file(ir_path: String) -> Val {
         if head(pres).is_none() {
             (None, concat("IR parse error in ", ir_path, ": ", tail(pres)), 0, 0)
         } else {
-            xav_verify_ir_forms(tail(pres))
+            xav_verify_ir_forms_rt(tail(pres), rt_tbls)
         }
     }
 }
 
-/// Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+/// Read, parse, and verify a dumped IR S-expression file.
+// !caps: !fs-ro
+pub fn xav_verify_ir_file(ir_path: String) -> Val {
+    xav_verify_ir_file_rt(ir_path, xav_make_rt_tables())
+}
+
+/// Dump and verify -O1 or -O2 live IR for a .aln source file using pre-built runtime tables.
 // !caps: (!fs-ro !exec)
-pub fn xav_verify_lisp_opt(comp: String, lisp_path: String, td: String, tag: String, o2_p: bool) -> Val {
+pub fn xav_verify_lisp_opt_rt(comp: String, lisp_path: String, td: String, tag: String, o2_p: bool, rt_tbls: Vec<Val>) -> Val {
     let ir_path = xav_path_join(td, concat(tag, ".ir"));
     let fn_name = (if al_truthy(o2_p) { "xa-dump-ir-sexp-o2-to" } else { "xa-dump-ir-sexp-to" });
     let (ok_d, msg_d) = xav_run_cmd(vec![comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ir_path], concat("dump-ir ", tag));
     if ok_d.is_none() {
         (None, msg_d, 0, 0)
     } else {
-        xav_verify_ir_file(ir_path)
+        xav_verify_ir_file_rt(ir_path, rt_tbls)
     }
+}
+
+/// Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+// !caps: (!fs-ro !exec)
+pub fn xav_verify_lisp_opt(comp: String, lisp_path: String, td: String, tag: String, o2_p: bool) -> Val {
+    xav_verify_lisp_opt_rt(comp, lisp_path, td, tag, o2_p, xav_make_rt_tables())
 }
 
 /// Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
@@ -3959,32 +3983,42 @@ pub fn xav_disasm_elf(objdump: String, elf_path: String) -> Val {
 
 /// Full Part B encoder cross-checker
 /// Returns (values ok-p summary-msg)
-/// Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
-// !caps: (!io !fs !exec)
-pub fn xav_run_check_sizes_only(comp: String, td: String) -> Val {
+/// Fallback encoder gate returning (values ok msg skip-line) without stdout I/O so workers never interleave output.
+// !caps: (!fs !exec)
+pub fn xav_run_check_sizes_only_quiet(comp: String, td: String) -> Val {
     let p_all = xav_path_join(td, "enc_all114.ir");
-    print("[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found");
+    let skip_msg = "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found";
     write_file(p_all, xav_fmt_ir_loop(xav_build_enc_all114_ir(), None));
     let (ok_sz, out_sz) = xav_run_cmd(vec![comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", p_all], "xa-check-enc-sizes");
     if ok_sz.is_none() {
-        (None, out_sz)
+        (None, out_sz, skip_msg)
     } else {
         let s_sz = xav_trim(out_sz);
         if (!(al_truthy(xav_str_contains_p(s_sz, "OK:")))) {
-            (None, concat("xa-check-enc-sizes did not report OK:<N>: ", s_sz))
+            (None, concat("xa-check-enc-sizes did not report OK:<N>: ", s_sz), skip_msg)
         } else {
-            (true, concat("sizes=", s_sz, " elf_vs_gas=SKIPPED(objdump not found)"))
+            (true, concat("sizes=", s_sz, " elf_vs_gas=SKIPPED(objdump not found)"), skip_msg)
         }
     }
 }
 
-/// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+/// Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
 // !caps: (!io !fs !exec)
-pub fn xav_run_check_encoder(comp: String, td: String) -> Val {
+pub fn xav_run_check_sizes_only(comp: String, td: String) -> Val {
+    let (ok, msg, skip_msg) = xav_run_check_sizes_only_quiet(comp, td);
+    if (!skip_msg.is_none()) {
+        print(skip_msg);
+    }
+    (ok, msg)
+}
+
+/// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+// !caps: (!fs !exec)
+pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
     let objdump = xav_resolve_tool("objdump");
     let gas = xav_resolve_tool("as");
     if objdump.is_none() {
-        xav_run_check_sizes_only(comp, td)
+        xav_run_check_sizes_only_quiet(comp, td)
     } else {
         let ir114 = xav_build_enc_all114_ir();
         let ircode = xav_build_enc_code_ir();
@@ -3995,17 +4029,70 @@ pub fn xav_run_check_encoder(comp: String, td: String) -> Val {
         let p_obj = xav_path_join(td, "enc_gas.o");
         write_file(p_all, xav_fmt_ir_loop(ir114, None));
         write_file(p_code, xav_fmt_ir_loop(ircode, None));
-        xav_bind_ok(xav_fail2, (ok_sz(out_sz)(xav_run_cmd(vec![comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", p_all], "xa-check-enc-sizes")))({
-    let s_sz = xav_trim(out_sz);
-    None
-}, guard(xav_str_contains_p(s_sz, "OK:"), concat("xa-check-enc-sizes did not report OK:<N>: ", s_sz)), ok_elf(out_elf)(xav_run_cmd(vec![comp, "--call", "xa-assemble-raw-ir-elf", "--aln-file-arg", p_code, "--out-elf", p_elf], "xa-assemble-raw-ir-elf")), (ok_de(elf_ins, err_de))(xav_disasm_elf(objdump, p_elf)), {
-    let n_elf = xav_list_len(elf_ins);
-    None
-}, guard((!(n_elf == 0)), "ELF disassembly produced 0 instructions")), (if gas.is_none() { {
-    print("[SKIP] encoder ELF64-vs-GAS cross-check: as not found");
-    (true, concat("sizes=", s_sz, " elf_insns=", n_elf.to_string(), " elf_vs_gas=SKIPPED(as not found)"))
-} } else { xav_bind_ok(xav_fail2, (ok_g(_out_g)(xav_run_cmd(vec![comp, "--call", "xa-emit-raw-ir-gas-to", "--aln-file-arg", p_code, "--arg", p_gas], "xa-emit-raw-ir-gas-to")))(ok_as(_out_as)(xav_run_cmd(vec![gas, "--64", p_gas, "-o", p_obj], "gnu-as")), ok_dg(out_dg)(xav_run_cmd(vec![objdump, "-d", "-M", "intel", "--no-show-raw-insn", p_obj], "objdump GAS .o")), (pok_g(gas_ins, err_g))(xav_parse_objdump(xav_split_lines(out_dg))), (ok_cmp(cnt, cerr))(xav_cmp_disasm_loop(elf_ins, gas_ins, 0))), (true, concat("sizes=", s_sz, " elf_vs_gas=", cnt.to_string(), "/", cnt.to_string(), " exact_match=100%"))) }))
+        let (ok_sz, out_sz) = xav_run_cmd(vec![comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", p_all], "xa-check-enc-sizes");
+        if ok_sz.is_none() {
+            (None, out_sz, None)
+        } else {
+            let s_sz = xav_trim(out_sz);
+            if (!(al_truthy(xav_str_contains_p(s_sz, "OK:")))) {
+                (None, concat("xa-check-enc-sizes did not report OK:<N>: ", s_sz), None)
+            } else {
+                let (ok_elf, out_elf) = xav_run_cmd(vec![comp, "--call", "xa-assemble-raw-ir-elf", "--aln-file-arg", p_code, "--out-elf", p_elf], "xa-assemble-raw-ir-elf");
+                if ok_elf.is_none() {
+                    (None, out_elf, None)
+                } else {
+                    let (ok_de, elf_ins, err_de) = xav_disasm_elf(objdump, p_elf);
+                    if ok_de.is_none() {
+                        (None, err_de, None)
+                    } else {
+                        let n_elf = xav_list_len(elf_ins);
+                        if (n_elf == 0) {
+                            (None, "ELF disassembly produced 0 instructions", None)
+                        } else if gas.is_none() {
+                            (true, concat("sizes=", s_sz, " elf_insns=", n_elf.to_string(), " elf_vs_gas=SKIPPED(as not found)"), "[SKIP] encoder ELF64-vs-GAS cross-check: as not found")
+                        } else {
+                            let (ok_g, out_g) = xav_run_cmd(vec![comp, "--call", "xa-emit-raw-ir-gas-to", "--aln-file-arg", p_code, "--arg", p_gas], "xa-emit-raw-ir-gas-to");
+                            if ok_g.is_none() {
+                                (None, out_g, None)
+                            } else {
+                                let (ok_as, out_as) = xav_run_cmd(vec![gas, "--64", p_gas, "-o", p_obj], "gnu-as");
+                                if ok_as.is_none() {
+                                    (None, out_as, None)
+                                } else {
+                                    let (ok_dg, out_dg) = xav_run_cmd(vec![objdump, "-d", "-M", "intel", "--no-show-raw-insn", p_obj], "objdump GAS .o");
+                                    if ok_dg.is_none() {
+                                        (None, out_dg, None)
+                                    } else {
+                                        let (pok_g, gas_ins, err_g) = xav_parse_objdump(xav_split_lines(out_dg));
+                                        if pok_g.is_none() {
+                                            (None, err_g, None)
+                                        } else {
+                                            let (ok_cmp, cnt, cerr) = xav_cmp_disasm_loop(elf_ins, gas_ins, 0);
+                                            if ok_cmp.is_none() {
+                                                (None, cerr, None)
+                                            } else {
+                                                (true, concat("sizes=", s_sz, " elf_vs_gas=", cnt.to_string(), "/", cnt.to_string(), " exact_match=100%"), None)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+// !caps: (!io !fs !exec)
+pub fn xav_run_check_encoder(comp: String, td: String) -> Val {
+    let (ok, msg, skip_msg) = xav_run_check_encoder_quiet(comp, td);
+    if (!skip_msg.is_none()) {
+        print(skip_msg);
+    }
+    (ok, msg)
 }
 
 /// Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
@@ -4033,13 +4120,41 @@ pub fn xav_run_neg_cases(tests: XaiNegCaseList, cnt: i64, verbose: Val, fail_pfx
     }
 }
 
+/// Run legacy IR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+pub fn xav_run_neg_tests_rt_loop(tests: XaiNegCaseList, rt_tbls: Vec<Val>, cnt: i64, verbose: Val, logs_rev: XaiStrList) -> Val {
+    if tests.is_none() {
+        (true, cnt, reverse(logs_rev), None)
+    } else {
+        let tc = head(tests);
+        let name = head(tc);
+        let forms = tail(tc);
+        let (ok, msg, _nf, _ni) = xav_verify_ir_forms_rt(forms, rt_tbls);
+        if al_truthy(ok) {
+            (None, cnt, reverse(logs_rev), concat("negative test FAILED to reject: ", name))
+        } else {
+            let nlogs = (if al_truthy(verbose) { cons(concat("  [REJECT OK] ", name, ": ", msg), logs_rev) } else { logs_rev });
+            xav_run_neg_tests_rt_loop(tail(tests), rt_tbls, al_wrap((cnt + 1)), verbose, nlogs)
+        }
+    }
+}
+
+/// Print a list of buffered diagnostic lines in canonical order.
+// !caps: !io
+pub fn xav_print_lines(lines: XaiStrList) -> Val {
+    if lines.is_none() {
+        None
+    } else {
+        print(head(lines));
+        xav_print_lines(tail(lines))
+    }
+}
+
 /// Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
 // !caps: !io
 pub fn xav_run_neg_tests_loop(tests: XaiNegCaseList, cnt: i64, verbose: Val) -> Val {
-    xav_run_neg_cases(tests, cnt, verbose, "negative test FAILED to reject: ", (|forms| {
-    let (ok, msg, _nf, _ni) = xav_verify_ir_forms(forms);
-    cons(ok, msg)
-}))
+    let (ok, ncnt, logs, err) = xav_run_neg_tests_rt_loop(tests, xav_make_rt_tables(), cnt, verbose, None);
+    xav_print_lines(logs);
+    (ok, ncnt, err)
 }
 
 /// Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
@@ -4080,11 +4195,18 @@ pub fn xav_run_pos_targets_loop(targets: XaiStrPairList, comp: String, td: Strin
     }
 }
 
+/// Write the rt_cmp_i regression source file into `td` and return its path.
+// !caps: !fs
+pub fn xav_write_cmp_i_reg(td: String) -> String {
+    let lp = concat(td, "/reg_cmp_i.aln");
+    let _w = write_file(lp, concat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"));
+    lp
+}
+
 /// Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
 // !caps: (!io !fs !exec)
 pub fn xav_run_cmp_i_reg(comp: String, td: String) -> Val {
-    let lp = concat(td, "/reg_cmp_i.aln");
-    let _w = write_file(lp, concat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"));
+    let lp = xav_write_cmp_i_reg(td);
     let (ok1, m1, nf1, ni1) = xav_verify_lisp_opt(comp, lp, td, "reg_cmp_i_o1", None);
     if ok1.is_none() {
         (None, concat("reg_cmp_i -O1: ", m1), 0, 0)
@@ -6138,11 +6260,11 @@ pub fn xav_vk_clobber_mask_loop(vk: i64, mask: i64, r: i64) -> i64 {
 }
 
 /// Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstMap, st: Vec<Val>, fn_name: String, meta_ngc: Val, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64) -> Val {
+pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: Vec<Val>, fn_name: String, meta_ngc: Val, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else {
-        let ins = imap.get(idx);
+        let ins = al_at(imap, idx);
         let is_last = (idx == al_wrap((end - 1)));
         let cur_vk = nth(5, st);
         let cur_aux = nth(8, st);
@@ -6197,14 +6319,14 @@ pub fn xav_amir_make_edges<A, B>(succs: Vec<A>, st: B, acc: Vec<(A, B)>) -> Vec<
 /// Recognize AIR switch jump-table dispatch:
 ///   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 /// Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
-pub fn xav_amir_jtbl_find_mov(imap: XaiInstMap, start_idx: i64, cur_idx: i64, dst_reg: i64, rem: i64) -> Val {
+pub fn xav_amir_jtbl_find_mov(imap: XaiInstVec, start_idx: i64, cur_idx: i64, dst_reg: i64, rem: i64) -> Val {
     if ((cur_idx < start_idx) || (rem < 0)) {
         None
     } else {
-        let ins = imap.get(cur_idx);
+        let ins = al_at(imap, cur_idx);
         if ((head(ins) == 44) && (nth(1, ins) == dst_reg)) {
             if (cur_idx > start_idx) {
-                let i2 = imap.get(al_wrap((cur_idx - 1)));
+                let i2 = al_at(imap, al_wrap((cur_idx - 1)));
                 if ((head(i2) == 15) && (nth(1, i2) == nth(2, ins)) && stringp(nth(2, i2)) && al_truthy(xav_str_starts_with_p(nth(2, i2), "xjtbl_"))) {
                     nth(2, i2)
                 } else {
@@ -6239,12 +6361,12 @@ pub fn xav_amir_collect_xjta_loop(llist: Vec<Val>, l2b: XaiStrIntMap, acc: XaiIn
 }
 
 /// Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-pub fn xav_amir_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
+pub fn xav_amir_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
     let br = bmap.get(b);
     let s = nth(0, br);
     let e = nth(1, br);
     let last_idx = al_wrap((e - 1));
-    let ins = imap.get(last_idx);
+    let ins = al_at(imap, last_idx);
     let op = head(ins);
     if (op == 60) {
         let tlbl = xav_amir_jtbl_find_mov(imap, s, al_wrap((last_idx - 1)), nth(1, ins), 3);
@@ -6267,13 +6389,13 @@ pub fn xav_amir_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstM
 ///   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
 ///   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 /// Requires slow != fall-blk (either a trap label or a distinct local block)!
-pub fn xav_amir_fallthrough_fx_mask(imap: XaiInstMap, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> i64 {
+pub fn xav_amir_fallthrough_fx_mask(imap: XaiInstVec, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> i64 {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
         0
     } else {
-        let ins0 = imap.get(i0);
-        let ins1 = imap.get(al_wrap((i0 - 1)));
+        let ins0 = al_at(imap, i0);
+        let ins1 = al_at(imap, al_wrap((i0 - 1)));
         let jne_ok = (if (head(ins0) == 5) { (if (nth(1, ins0) == "ne") { {
     let tgt = nth(2, ins0);
     al_or(xav_trap_label_p(tgt), || {
@@ -6287,28 +6409,28 @@ pub fn xav_amir_fallthrough_fx_mask(imap: XaiInstMap, s: i64, e: i64, l2b: XaiSt
             let r = nth(1, ins1);
             let m0 = xav_bit(r);
             if ((al_wrap((i0 - 3)) >= s) && al_truthy({
-    let ins2 = imap.get(al_wrap((i0 - 2)));
-    let ins3 = imap.get(al_wrap((i0 - 3)));
+    let ins2 = al_at(imap, al_wrap((i0 - 2)));
+    let ins3 = al_at(imap, al_wrap((i0 - 3)));
     ((head(ins2) == 25) && ((nth(1, ins2) == r) && ((head(ins3) == 1) && (nth(1, ins3) == r))))
 })) {
-                let ins2 = imap.get(al_wrap((i0 - 2)));
-                let ins3 = imap.get(al_wrap((i0 - 3)));
+                let ins2 = al_at(imap, al_wrap((i0 - 2)));
+                let ins3 = al_at(imap, al_wrap((i0 - 3)));
                 (m0 | (xav_bit(nth(2, ins2)) | xav_bit(nth(2, ins3))))
             } else if ((al_wrap((i0 - 2)) >= s) && al_truthy({
-    let ins2 = imap.get(al_wrap((i0 - 2)));
+    let ins2 = al_at(imap, al_wrap((i0 - 2)));
     ((head(ins2) == 1) && (nth(1, ins2) == r))
 })) {
-                (m0 | xav_bit(nth(2, imap.get(al_wrap((i0 - 2))))))
+                (m0 | xav_bit(nth(2, al_at(imap, al_wrap((i0 - 2))))))
             } else {
                 m0
             }
         } else if ((i0 >= al_wrap((s + 2))) && (((head(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((head(ins1) == 10) && (nth(2, ins1) == 0))) && al_truthy({
-    let ins2 = imap.get(al_wrap((i0 - 2)));
+    let ins2 = al_at(imap, al_wrap((i0 - 2)));
     ((head(ins2) == 31) && ((nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)))
 })) {
-            let tmp = nth(1, imap.get(al_wrap((i0 - 2))));
+            let tmp = nth(1, al_at(imap, al_wrap((i0 - 2))));
             if (al_wrap((i0 - 3)) >= s) {
-                let ins3 = imap.get(al_wrap((i0 - 3)));
+                let ins3 = al_at(imap, al_wrap((i0 - 3)));
                 if ((head(ins3) == 1) && (nth(1, ins3) == tmp)) {
                     xav_bit(nth(2, ins3))
                 } else {
@@ -6340,7 +6462,7 @@ pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: Vec<Val>, fall_blk: i64, fx
 }
 
 /// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
-pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: String, meta_ngc: Val, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, steps: i64) -> Val {
+pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: String, meta_ngc: Val, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, steps: i64) -> Val {
     if wl.is_none() {
         (true, "OK")
     } else if (steps <= 0) {
@@ -6402,7 +6524,7 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, c
             if (!berr.is_none()) {
                 (None, berr, 0)
             } else {
-                let idx_res = xav_index_fn_loop(insts, 0, HashMap::new(), HashMap::new(), None, HashMap::new());
+                let idx_res = xav_index_fn(insts);
                 let n = nth(0, idx_res);
                 let imap = nth(1, idx_res);
                 let l2i = nth(2, idx_res);
@@ -6450,9 +6572,8 @@ pub fn xav_amir_verify_fns_loop(fents: Vec<Val>, fn_entries: XaiStrSet, rt_tbls:
     }
 }
 
-/// Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
-/// Returns (values ok-p msg air-fns mir-fns mir-insts)
-pub fn xav_verify_air_form(form: Val) -> Val {
+/// Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
     if (!pairp(form)) {
         (None, "AIR dump root must be a list", 0, 0, 0)
     } else if (xav_air_id(head(form)) == "air-module") {
@@ -6478,7 +6599,6 @@ pub fn xav_verify_air_form(form: Val) -> Val {
                 } else {
                     let fn_entries = xav_amir_collect_entries(mir_fns, HashMap::new());
                     let code_lbls = xav_amir_collect_code_lbls(mir_fns, HashMap::new());
-                    let rt_tbls = xav_make_rt_tables();
                     let (ok_m, msg_m, m_fns, m_insts) = (if mir_fns.is_none() { (true, "OK", 0, 0) } else { xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls, code_lbls, 0, 0) });
                     if ok_m.is_none() {
                         (None, concat("[", mode.to_string(), " MIR] ", msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)
@@ -6493,9 +6613,15 @@ pub fn xav_verify_air_form(form: Val) -> Val {
     }
 }
 
-/// Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+/// Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
+/// Returns (values ok-p msg air-fns mir-fns mir-insts)
+pub fn xav_verify_air_form(form: Val) -> Val {
+    xav_verify_air_form_rt(form, xav_make_rt_tables())
+}
+
+/// Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 // !caps: (!fs-ro !try)
-pub fn xav_verify_air_file(air_path: String) -> Val {
+pub fn xav_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> Val {
     if (!al_truthy(xav_file_exists_p(air_path))) {
         (None, concat("AIR file not found: ", air_path), 0, 0, 0)
     } else {
@@ -6513,24 +6639,36 @@ pub fn xav_verify_air_file(air_path: String) -> Val {
                 if forms.is_none() {
                     (None, concat("empty AIR file: ", air_path), 0, 0, 0)
                 } else {
-                    xav_verify_air_form(head(forms))
+                    xav_verify_air_form_rt(head(forms), rt_tbls)
                 }
             }
         }
     }
 }
 
-/// Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+/// Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+// !caps: (!fs-ro !try)
+pub fn xav_verify_air_file(air_path: String) -> Val {
+    xav_verify_air_file_rt(air_path, xav_make_rt_tables())
+}
+
+/// Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 // !caps: (!fs-ro !exec !try)
-pub fn xav_verify_lisp_air(comp: String, lisp_path: String, td: String, tag: String, m4b_p: bool) -> Val {
+pub fn xav_verify_lisp_air_rt(comp: String, lisp_path: String, td: String, tag: String, m4b_p: bool, rt_tbls: Vec<Val>) -> Val {
     let ap = xav_path_join(td, concat(tag, ".airdump"));
     let fn_name = (if al_truthy(m4b_p) { "xa-dump-air-m4b-mir-to" } else { "xa-dump-air-mir-to" });
     let (ok_d, msg_d) = xav_run_cmd(vec![comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ap], concat("dump-air ", tag));
     if ok_d.is_none() {
         (None, msg_d, 0, 0, 0)
     } else {
-        xav_verify_air_file(ap)
+        xav_verify_air_file_rt(ap, rt_tbls)
     }
+}
+
+/// Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+// !caps: (!fs-ro !exec !try)
+pub fn xav_verify_lisp_air(comp: String, lisp_path: String, td: String, tag: String, m4b_p: bool) -> Val {
+    xav_verify_lisp_air_rt(comp, lisp_path, td, tag, m4b_p, xav_make_rt_tables())
 }
 
 /// Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
@@ -6542,12 +6680,30 @@ pub fn xav_air_negative_tests() -> Val {
 }
 
 /// Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
+/// Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+pub fn xav_run_air_neg_rt_loop(tests: XaiNegCaseList, rt_tbls: Vec<Val>, cnt: i64, verbose: Val, logs_rev: XaiStrList) -> Val {
+    if tests.is_none() {
+        (true, cnt, reverse(logs_rev), None)
+    } else {
+        let tc = head(tests);
+        let name = head(tc);
+        let form = tail(tc);
+        let (ok, msg, _af, _mf, _mi) = xav_verify_air_form_rt(form, rt_tbls);
+        if al_truthy(ok) {
+            (None, cnt, reverse(logs_rev), concat("AIR negative test FAILED to reject: ", name))
+        } else {
+            let nlogs = (if al_truthy(verbose) { cons(concat("  [REJECT OK] ", name, ": ", msg), logs_rev) } else { logs_rev });
+            xav_run_air_neg_rt_loop(tail(tests), rt_tbls, al_wrap((cnt + 1)), verbose, nlogs)
+        }
+    }
+}
+
+/// Run all AIR-H/AIR-L and lowered x86-64 MIR negative fault-injection tests, failing if any faulty case passes.
 // !caps: !io
 pub fn xav_run_air_neg_loop(tests: XaiNegCaseList, cnt: i64, verbose: Val) -> Val {
-    xav_run_neg_cases(tests, cnt, verbose, "AIR negative test FAILED to reject: ", (|form| {
-    let (ok, msg, _af, _mf, _mi) = xav_verify_air_form(form);
-    cons(ok, msg)
-}))
+    let (ok, ncnt, logs, err) = xav_run_air_neg_rt_loop(tests, xav_make_rt_tables(), cnt, verbose, None);
+    xav_print_lines(logs);
+    (ok, ncnt, err)
 }
 
 /// Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
@@ -6555,65 +6711,363 @@ pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![cons("hello_pure", "examples/hello_pure.aln"), cons("multicore_actors", "examples/multicore_actors.aln"), cons("verif_targets", "bench/verify/verif_targets.aln"), cons("mini_alien", "bench/mini_alien.aln")]
 }
 
-/// Dump and verify every positive self-test target under both `--backend air` and `--backend air-m4b`, totaling verified AIR and MIR counts.
-// !caps: (!io !fs-ro !exec !try)
-pub fn xav_run_air_pos_loop(targets: XaiStrPairList, comp: String, td: String, tot_af: i64, tot_mf: i64, tot_mi: i64, verbose: Val) -> Val {
+/// Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
+pub fn xav_st_crash_res(kind: Val, msg: String) -> Val {
+    if (al_eq(kind, sym("neg-leg")) || al_eq(kind, sym("neg-air"))) {
+        vec![None, 0, 0, None, msg]
+    } else if al_eq(kind, sym("enc")) {
+        vec![None, msg, None]
+    } else {
+        vec![None, msg, 0, 0, 0]
+    }
+}
+
+/// Execute one parallel self-test work unit (`'leg`, `'air`, `'enc`, `'neg-leg`, or `'neg-air`) using shared runtime tables.
+// !caps: (!fs !exec !try)
+pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
+    let kind = al_at(job, 0);
+    if al_eq(kind, sym("leg")) {
+        let path = al_at(job, 2);
+        let tag = al_at(job, 3);
+        let o2_p = al_at(job, 4);
+        if (!al_truthy(xav_file_exists_p(path))) {
+            vec![None, concat("self-test target missing: ", path), 0, 0]
+        } else {
+            let (ok, msg, nf, ni) = xav_verify_lisp_opt_rt(comp, path, td, tag, o2_p, rt_tbls);
+            vec![ok, msg, nf, ni]
+        }
+    } else if al_eq(kind, sym("air")) {
+        let path = al_at(job, 2);
+        let tag = al_at(job, 3);
+        let m4b_p = al_at(job, 4);
+        if (!al_truthy(xav_file_exists_p(path))) {
+            vec![None, concat("AIR self-test target missing: ", path), 0, 0, 0]
+        } else {
+            let (ok, msg, af, mf, mi) = xav_verify_lisp_air_rt(comp, path, td, tag, m4b_p, rt_tbls);
+            vec![ok, msg, af, mf, mi]
+        }
+    } else if al_eq(kind, sym("enc")) {
+        let (ok, msg, skip_msg) = xav_run_check_encoder_quiet(comp, td);
+        vec![ok, msg, skip_msg]
+    } else if al_eq(kind, sym("neg-leg")) {
+        let negs = xav_negative_tests();
+        let (ok, ncnt, logs, err) = xav_run_neg_tests_rt_loop(negs, rt_tbls, 0, verbose, None);
+        vec![ok, ncnt, xav_list_len(negs), logs, err]
+    } else if al_eq(kind, sym("neg-air")) {
+        let negs = xav_air_negative_tests();
+        let (ok, ncnt, logs, err) = xav_run_air_neg_rt_loop(negs, rt_tbls, 0, verbose, None);
+        vec![ok, ncnt, xav_list_len(negs), logs, err]
+    } else {
+        vec![None, concat("unknown self-test job kind: ", kind.to_string())]
+    }
+}
+
+/// Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
+// !caps: (!fs !exec !try)
+pub fn xav_st_run_one(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
+    let kind = al_at(job, 0);
+    let tr = xa_try((|| {
+    xav_st_run_one_raw(job, comp, td, rt_tbls, verbose)
+}));
+    if (vecp(tr) && al_eq(al_at(tr, 0), sym("ok"))) {
+        al_at(tr, 1)
+    } else {
+        xav_st_crash_res(kind, concat("verifier exception: ", (al_at(tr, 1)).to_string()))
+    }
+}
+
+/// OS-thread worker actor executing self-test verification jobs until receiving nil, isolating job exceptions via `xa-try`.
+// !caps: (!actors !fs !exec !try)
+pub fn xav_st_worker(parent: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
+    let job = recv();
+    if job.is_none() {
+        None
+    } else {
+        let jkey = al_at(job, 1);
+        let res = xav_st_run_one(job, comp, td, rt_tbls, verbose);
+        send(parent, vec![sym("xav-ok"), self_(), jkey, res]);
+        xav_st_worker(parent, comp, td, rt_tbls, verbose)
+    }
+}
+
+/// Spawn and monitor `n` OS-thread worker actors for parallel verifier self-test execution.
+// !caps: (!actors !fs !exec !try)
+pub fn xav_st_spawn_workers(parent: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val, n: i64, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        let pid = spawn(xav_st_worker, vec![parent, comp, td, rt_tbls, verbose]);
+        monitor(pid);
+        xav_st_spawn_workers(parent, comp, td, rt_tbls, verbose, al_wrap((n - 1)), cons(pid, acc))
+    }
+}
+
+/// Build initial live-worker PID membership set for filtering monitor `down` notices.
+pub fn xav_st_init_live(pids: Val, m: Val) -> Val {
+    if pids.is_none() {
+        m
+    } else {
+        xav_st_init_live(tail(pids), map_put(m, head(pids), true))
+    }
+}
+
+/// Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
+// !caps: !actors
+pub fn xav_st_dispatch_init(pids: Val, jobs: Val, pend: i64, active: Val) -> Val {
+    if pids.is_none() {
+        (jobs, pend, active)
+    } else if jobs.is_none() {
+        send(head(pids), None);
+        xav_st_dispatch_init(tail(pids), None, pend, active)
+    } else {
+        let wpid = head(pids);
+        let job = head(jobs);
+        send(wpid, job);
+        xav_st_dispatch_init(tail(pids), tail(jobs), al_wrap((pend + 1)), map_put(active, wpid, job))
+    }
+}
+
+/// Mark remaining queued jobs with kind-matched crash failure vectors if all monitored workers die before draining the queue.
+pub fn xav_st_fail_queued(rem_jobs: Val, reason: Val, res_map: Val) -> Val {
+    if rem_jobs.is_none() {
+        res_map
+    } else {
+        let job = head(rem_jobs);
+        let kind = al_at(job, 0);
+        let jkey = al_at(job, 1);
+        xav_st_fail_queued(tail(rem_jobs), reason, map_put(res_map, jkey, xav_st_crash_res(kind, concat("verifier worker crashed: ", reason.to_string()))))
+    }
+}
+
+/// Coordinator loop collecting worker completions and draining monitored `down` notices until all live workers exit.
+// !caps: !actors
+pub fn xav_st_pool_loop(rem_jobs: Val, pending: i64, alive: i64, res_map: Val, active: Val, live: Val) -> Val {
+    if ((pending <= 0) && (alive <= 0)) {
+        res_map
+    } else {
+        let msg = recv();
+        if (pairp(msg) && al_eq(head(msg), sym("down")) && live.contains_key(nth(1, msg))) {
+            let wpid = nth(1, msg);
+            let reason = nth(2, msg);
+            let job = active.get(wpid);
+            let nlive = map_del(live, wpid);
+            let nalive = al_wrap((alive - 1));
+            if job.is_none() {
+                xav_st_pool_loop(rem_jobs, pending, nalive, res_map, active, nlive)
+            } else {
+                let nactive = map_del(active, wpid);
+                let kind = al_at(job, 0);
+                let jkey = al_at(job, 1);
+                let nrmap = map_put(res_map, jkey, xav_st_crash_res(kind, concat("verifier worker crashed: ", reason.to_string())));
+                let npend = al_wrap((pending - 1));
+                if ((npend <= 0) && pairp(rem_jobs)) {
+                    xav_st_pool_loop(None, 0, nalive, xav_st_fail_queued(rem_jobs, reason, nrmap), nactive, nlive)
+                } else {
+                    xav_st_pool_loop(rem_jobs, npend, nalive, nrmap, nactive, nlive)
+                }
+            }
+        } else if (vecp(msg) && (msg.len() == 4) && al_eq(al_at(msg, 0), sym("xav-ok")) && live.contains_key(al_at(msg, 1))) {
+            let wpid = al_at(msg, 1);
+            let jkey = al_at(msg, 2);
+            let nrmap = map_put(res_map, jkey, al_at(msg, 3));
+            let nactive = (if active.contains_key(wpid) { map_del(active, wpid) } else { active });
+            if rem_jobs.is_none() {
+                send(wpid, None);
+                xav_st_pool_loop(None, al_wrap((pending - 1)), alive, nrmap, nactive, live)
+            } else {
+                let njob = head(rem_jobs);
+                send(wpid, njob);
+                xav_st_pool_loop(tail(rem_jobs), pending, alive, nrmap, map_put(nactive, wpid, njob), live)
+            }
+        } else {
+            xav_st_pool_loop(rem_jobs, pending, alive, res_map, active, live)
+        }
+    }
+}
+
+/// Execute a list of self-test jobs sequentially into a key-indexed result map (used when `--jobs 1`).
+// !caps: (!fs !exec !try)
+pub fn xav_st_run_serial(job_list: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val, res_map: Val) -> Val {
+    if job_list.is_none() {
+        res_map
+    } else {
+        let job = head(job_list);
+        let res = xav_st_run_one(job, comp, td, rt_tbls, verbose);
+        xav_st_run_serial(tail(job_list), comp, td, rt_tbls, verbose, map_put(res_map, al_at(job, 1), res))
+    }
+}
+
+/// Run a list of self-test jobs serially (when `jobs <= 1`) or across up to `jobs` monitored worker actors.
+// !caps: (!fs !exec !actors !try)
+pub fn xav_st_run_pool(job_list: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val, jobs: i64) -> Val {
+    let nj = xav_list_len(job_list);
+    if (nj == 0) {
+        HashMap::new()
+    } else if (jobs <= 1) {
+        xav_st_run_serial(job_list, comp, td, rt_tbls, verbose, HashMap::new())
+    } else {
+        let nw = (if (jobs < nj) { jobs } else { nj });
+        let pids = xav_st_spawn_workers(self_(), comp, td, rt_tbls, verbose, nw, None);
+        let live0 = xav_st_init_live(pids, HashMap::new());
+        let (rem, pend, active) = xav_st_dispatch_init(pids, job_list, 0, HashMap::new());
+        xav_st_pool_loop(rem, pend, nw, HashMap::new(), active, live0)
+    }
+}
+
+/// Aggregate legacy positive target results (-O1 and -O2) from the parallel result map in canonical target order.
+// !caps: !io
+pub fn xav_collect_leg_pos(targets: XaiStrPairList, rmap: Val, tot_fns: i64, tot_insts: i64, verbose: Val) -> Val {
+    if targets.is_none() {
+        (true, tot_fns, tot_insts, None)
+    } else {
+        let ent = head(targets);
+        let tag = head(ent);
+        let path = tail(ent);
+        let r1 = rmap.get(concat("leg:", tag, ":o1"));
+        let r2 = rmap.get(concat("leg:", tag, ":o2"));
+        if (r1.is_none() || (al_at(r1, 0)).is_none()) {
+            (None, tot_fns, tot_insts, concat(path, " (-O1): ", (if r1.is_none() { "missing worker result" } else { al_at(r1, 1) })))
+        } else {
+            if al_truthy(verbose) {
+                print(concat("  [OK] ", path, " -O1: fns=", (al_at(r1, 2)).to_string(), " insts=", (al_at(r1, 3)).to_string()));
+            }
+            if (r2.is_none() || (al_at(r2, 0)).is_none()) {
+                (None, tot_fns, tot_insts, concat(path, " (-O2): ", (if r2.is_none() { "missing worker result" } else { al_at(r2, 1) })))
+            } else {
+                if al_truthy(verbose) {
+                    print(concat("  [OK] ", path, " -O2: fns=", (al_at(r2, 2)).to_string(), " insts=", (al_at(r2, 3)).to_string()));
+                }
+                xav_collect_leg_pos(tail(targets), rmap, al_wrap((tot_fns + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((tot_insts + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), verbose)
+            }
+        }
+    }
+}
+
+/// Aggregate AIR positive target results (--backend air and air-m4b) from the parallel result map in canonical order.
+// !caps: !io
+pub fn xav_collect_air_pos(targets: XaiStrPairList, rmap: Val, tot_af: i64, tot_mf: i64, tot_mi: i64, verbose: Val) -> Val {
     if targets.is_none() {
         (true, tot_af, tot_mf, tot_mi, None)
     } else {
         let ent = head(targets);
         let tag = head(ent);
         let path = tail(ent);
-        if (!al_truthy(xav_file_exists_p(path))) {
-            (None, tot_af, tot_mf, tot_mi, concat("AIR self-test target missing: ", path))
+        let r1 = rmap.get(concat("air:", tag, ":air"));
+        let r2 = rmap.get(concat("air:", tag, ":m4b"));
+        if (r1.is_none() || (al_at(r1, 0)).is_none()) {
+            (None, tot_af, tot_mf, tot_mi, concat(path, " (--backend air): ", (if r1.is_none() { "missing worker result" } else { al_at(r1, 1) })))
         } else {
-            let (ok1, m1, af1, mf1, mi1) = xav_verify_lisp_air(comp, path, td, concat(tag, "_air"), None);
-            if ok1.is_none() {
-                (None, tot_af, tot_mf, tot_mi, concat(path, " (--backend air): ", m1))
+            if al_truthy(verbose) {
+                print(concat("  [OK] ", path, " --backend air: air_fns=", (al_at(r1, 2)).to_string(), " mir_fns=", (al_at(r1, 3)).to_string(), " mir_insts=", (al_at(r1, 4)).to_string()));
+            }
+            if (r2.is_none() || (al_at(r2, 0)).is_none()) {
+                (None, tot_af, tot_mf, tot_mi, concat(path, " (--backend air-m4b): ", (if r2.is_none() { "missing worker result" } else { al_at(r2, 1) })))
             } else {
                 if al_truthy(verbose) {
-                    print(concat("  [OK] ", path, " --backend air: air_fns=", af1.to_string(), " mir_fns=", mf1.to_string(), " mir_insts=", mi1.to_string()));
+                    print(concat("  [OK] ", path, " --backend air-m4b: air_fns=", (al_at(r2, 2)).to_string(), " mir_fns=", (al_at(r2, 3)).to_string(), " mir_insts=", (al_at(r2, 4)).to_string()));
                 }
-                let (ok2, m2, af2, mf2, mi2) = xav_verify_lisp_air(comp, path, td, concat(tag, "_m4b"), true);
-                if ok2.is_none() {
-                    (None, tot_af, tot_mf, tot_mi, concat(path, " (--backend air-m4b): ", m2))
-                } else {
-                    if al_truthy(verbose) {
-                        print(concat("  [OK] ", path, " --backend air-m4b: air_fns=", af2.to_string(), " mir_fns=", mf2.to_string(), " mir_insts=", mi2.to_string()));
-                    }
-                    xav_run_air_pos_loop(tail(targets), comp, td, al_wrap((tot_af + al_wrap((af1 + af2)))), al_wrap((tot_mf + al_wrap((mf1 + mf2)))), al_wrap((tot_mi + al_wrap((mi1 + mi2)))), verbose)
-                }
+                xav_collect_air_pos(tail(targets), rmap, al_wrap((tot_af + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((tot_mf + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), al_wrap((tot_mi + al_wrap((al_at(r1, 4) + al_at(r2, 4))))), verbose)
+            }
+        }
+    }
+}
+
+/// Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xav_run_air_suite_jobs(comp: String, td: String, verbose: Val, jobs: i64) -> Val {
+    let rt_tbls = xav_make_rt_tables();
+    let air_jobs = vec![vec![sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None], vec![sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true], vec![sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", None], vec![sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", None], vec![sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", None], vec![sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true], vec![sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true], vec![sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true], vec![sym("neg-air"), "neg:air"]];
+    let rmap = xav_st_run_pool(air_jobs, comp, td, rt_tbls, verbose, jobs);
+    let (ok_p, af, mf, mi, err_p) = xav_collect_air_pos(xav_air_self_test_targets(), rmap, 0, 0, 0, verbose);
+    if ok_p.is_none() {
+        (None, err_p)
+    } else {
+        let rn = rmap.get("neg:air");
+        if rn.is_none() {
+            (None, "AIR negative test suite missing worker result")
+        } else {
+            if pairp(al_at(rn, 3)) {
+                xav_print_lines(al_at(rn, 3));
+            }
+            if (al_at(rn, 0)).is_none() {
+                (None, (al_at(rn, 4)).to_string())
+            } else {
+                (true, concat("air_targets=4x2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", (al_at(rn, 1)).to_string(), "/", (al_at(rn, 2)).to_string()))
             }
         }
     }
 }
 
 /// Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
-// !caps: (!io !fs-ro !exec !try)
+// !caps: (!io !fs !exec !actors !try)
 pub fn xav_run_air_suite(comp: String, td: String, verbose: Val) -> Val {
-    let (ok_p, af, mf, mi, err_p) = xav_run_air_pos_loop(xav_air_self_test_targets(), comp, td, 0, 0, 0, verbose);
-    if ok_p.is_none() {
-        (None, err_p)
-    } else {
-        let negs = xav_air_negative_tests();
-        let (ok_n, ncnt, err_n) = xav_run_air_neg_loop(negs, 0, verbose);
-        if ok_n.is_none() {
-            (None, err_n)
-        } else {
-            (true, concat("air_targets=4x2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", ncnt.to_string(), "/", xav_list_len(negs).to_string()))
-        }
-    }
+    xav_run_air_suite_jobs(comp, td, verbose, 8)
 }
 
-/// Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, and encoder cross-check.
-// !caps: (!io !fs !exec !try)
-pub fn xav_run_self_test(comp: String, td: String, verbose: Val) -> Val {
-    xav_bind_ok(xav_fail2, (ok_pos(tot_fns0, tot_insts0, err_pos))(xav_run_pos_targets_loop(xav_self_test_targets(), comp, td, 0, 0, verbose))((ok_ci(err_ci, ci_fns, ci_insts))(xav_run_cmp_i_reg(comp, td), err_ci), {
-    let tot_fns = al_wrap((tot_fns0 + ci_fns));
-    let tot_insts = al_wrap((tot_insts0 + ci_insts));
-    let neg_all = xav_negative_tests();
-    None
-}, (ok_neg(neg_cnt, err_neg))(xav_run_neg_tests_loop(neg_all, 0, verbose)), ok_air(air_msg)(xav_run_air_suite(comp, td, verbose), concat("AIR verification failed: ", air_msg)), ok_enc(enc_msg)(xav_run_check_encoder(comp, td), concat("encoder cross-check failed: ", enc_msg))), (true, concat("targets=4x2 fns=", tot_fns.to_string(), " insts=", tot_insts.to_string(), " neg_rejected=", neg_cnt.to_string(), "/", xav_list_len(neg_all).to_string(), " ", air_msg, " ", enc_msg)))
+/// Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, AIR/MIR suite, and encoder cross-check in parallel LPT order.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> Val {
+    let rt_tbls = xav_make_rt_tables();
+    let ci_lp = xav_write_cmp_i_reg(td);
+    let all_jobs = vec![vec![sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None], vec![sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true], vec![sym("enc"), "enc"], vec![sym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true], vec![sym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true], vec![sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", None], vec![sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", None], vec![sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", None], vec![sym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", None], vec![sym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", None], vec![sym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true], vec![sym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true], vec![sym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", None], vec![sym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", None], vec![sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true], vec![sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true], vec![sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true], vec![sym("leg"), "leg:reg_cmp_i:o2", ci_lp, "reg_cmp_i_o2", true], vec![sym("leg"), "leg:reg_cmp_i:o1", ci_lp, "reg_cmp_i_o1", None], vec![sym("neg-leg"), "neg:leg"], vec![sym("neg-air"), "neg:air"]];
+    let rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs);
+    let (ok_pos, tot_fns0, tot_insts0, err_pos) = xav_collect_leg_pos(xav_self_test_targets(), rmap, 0, 0, verbose);
+    if ok_pos.is_none() {
+        (None, err_pos)
+    } else {
+        let rci1 = rmap.get("leg:reg_cmp_i:o1");
+        let rci2 = rmap.get("leg:reg_cmp_i:o2");
+        if (rci1.is_none() || (al_at(rci1, 0)).is_none()) {
+            (None, concat("reg_cmp_i -O1: ", (if rci1.is_none() { "missing worker result" } else { al_at(rci1, 1) })))
+        } else if (rci2.is_none() || (al_at(rci2, 0)).is_none()) {
+            (None, concat("reg_cmp_i -O2: ", (if rci2.is_none() { "missing worker result" } else { al_at(rci2, 1) })))
+        } else {
+            let tot_fns = al_wrap((tot_fns0 + al_wrap((al_at(rci1, 2) + al_at(rci2, 2)))));
+            let tot_insts = al_wrap((tot_insts0 + al_wrap((al_at(rci1, 3) + al_at(rci2, 3)))));
+            let rn_leg = rmap.get("neg:leg");
+            if rn_leg.is_none() {
+                (None, "legacy negative test suite missing worker result")
+            } else {
+                if pairp(al_at(rn_leg, 3)) {
+                    xav_print_lines(al_at(rn_leg, 3));
+                }
+                if (al_at(rn_leg, 0)).is_none() {
+                    (None, (al_at(rn_leg, 4)).to_string())
+                } else {
+                    let (ok_ap, af, mf, mi, err_ap) = xav_collect_air_pos(xav_air_self_test_targets(), rmap, 0, 0, 0, verbose);
+                    if ok_ap.is_none() {
+                        (None, concat("AIR verification failed: ", err_ap))
+                    } else {
+                        let rn_air = rmap.get("neg:air");
+                        if rn_air.is_none() {
+                            (None, "AIR verification failed: missing negative test worker result")
+                        } else {
+                            if pairp(al_at(rn_air, 3)) {
+                                xav_print_lines(al_at(rn_air, 3));
+                            }
+                            if (al_at(rn_air, 0)).is_none() {
+                                (None, concat("AIR verification failed: ", (al_at(rn_air, 4)).to_string()))
+                            } else {
+                                let renc = rmap.get("enc");
+                                if renc.is_none() {
+                                    (None, "encoder cross-check failed: missing worker result")
+                                } else {
+                                    if stringp(al_at(renc, 2)) {
+                                        print(al_at(renc, 2));
+                                    }
+                                    if (al_at(renc, 0)).is_none() {
+                                        (None, concat("encoder cross-check failed: ", al_at(renc, 1)))
+                                    } else {
+                                        (true, concat("targets=4x2 fns=", tot_fns.to_string(), " insts=", tot_insts.to_string(), " neg_rejected=", (al_at(rn_leg, 1)).to_string(), "/", (al_at(rn_leg, 2)).to_string(), " ", "air_targets=4x2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " ", al_at(renc, 1)))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Print CLI usage and option descriptions for alien-ir-verify.
@@ -6630,6 +7084,7 @@ pub fn xav_print_help() -> Val {
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
     print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
+    print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --verbose, -v       Print per-target verification details");
     print("  --help, -h          Show this help message");
@@ -6703,9 +7158,24 @@ pub fn xav_default_cfg() -> XaiCfgMap {
     let m_8 = map_put(m_7, "check-encoder", None);
     let m_9 = map_put(m_8, "self-test", None);
     let m_10 = map_put(m_9, "compiler", None);
-    let m_11 = map_put(m_10, "verbose", None);
-    let m_12 = map_put(m_11, "help", None);
-    m_12
+    let m_11 = map_put(m_10, "jobs", 8);
+    let m_12 = map_put(m_11, "verbose", None);
+    let m_13 = map_put(m_12, "help", None);
+    m_13
+}
+
+/// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+pub fn xav_parse_pos_int_loop(s: String, i: i64, n: i64, acc: i64) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xav_parse_pos_int_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        } else {
+            None
+        }
+    }
 }
 
 /// Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
@@ -6729,6 +7199,18 @@ pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
             xav_parse_args_loop(rem, map_put(cfg, "check-encoder", true))
         } else if (a == "--self-test") {
             xav_parse_args_loop(rem, map_put(cfg, "self-test", true))
+        } else if (a == "--jobs") {
+            if rem.is_none() {
+                cons(None, "missing value for --jobs")
+            } else {
+                let sv = head(rem);
+                let jv = (if (sv.len() == 0) { None } else { xav_parse_pos_int_loop(sv, 0, sv.len(), 0) });
+                if (jv.is_none() || (jv < 1) || (jv > 16)) {
+                    cons(None, concat("invalid --jobs value (expected 1..16): ", sv))
+                } else {
+                    xav_parse_args_loop(tail(rem), map_put(cfg, "jobs", jv))
+                }
+            }
         } else if (a == "--file") {
             if rem.is_none() {
                 cons(None, "missing value for --file")
@@ -6813,7 +7295,7 @@ pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
 }
 
 /// Exported CLI entrypoint dispatching --ir-file, --file, --check-encoder, and --self-test modes.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> Val {
     let t0 = sys_time_ns();
     let pres = xav_parse_args_loop(tail(sys_argv()), xav_default_cfg());
@@ -6850,13 +7332,13 @@ pub fn xa_cli_main() -> Val {
                 } else {
                     let td = tail(td_res);
                     if al_truthy(cfg.get("self-test")) {
-                        let (ok, msg) = xav_run_self_test(comp, td, cfg.get("verbose"));
+                        let (ok, msg) = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"));
                         xav_finish(td, t0, ok, msg)
                     } else if al_truthy(cfg.get("check-encoder")) {
                         let (ok, msg) = xav_run_check_encoder(comp, td);
                         xav_finish(td, t0, ok, msg)
                     } else if (al_truthy(cfg.get("air")) && cfg.get("file").is_none()) {
-                        let (ok, msg) = xav_run_air_suite(comp, td, cfg.get("verbose"));
+                        let (ok, msg) = xav_run_air_suite_jobs(comp, td, cfg.get("verbose"), cfg.get("jobs"));
                         xav_finish(td, t0, ok, msg)
                     } else {
                         xav_run_file_mode(cfg, td, t0)

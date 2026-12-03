@@ -2844,12 +2844,10 @@
   (let ((ps (xal-aval-ctor-pats)))
     (xal-decaval-offdiag-loop ps ps nil)))
 
-;; Alien's Minimal Formal Core Prelude (pure Lean 4 Init only, ZERO Mathlib, ZERO sorry, exact DecidableEq)
-(def xal-emit-prelude (mod-name)
+;; Emits the shared Lean 4 core prelude body (AVal, decidable equality, runtime helpers, and map lemmas) with zero sorry.
+(def xal-emit-prelude-body ()
   (bytes-concat
     (list
-      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
-      "namespace " mod-name "\n\n"
       "set_option linter.unusedVariables false\n\n"
       "inductive AVal where\n"
       "  | nil : AVal\n"
@@ -3610,6 +3608,57 @@
       "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n"
       "  | _ => AVal.err \"not-num\"\n"
       "\n")))
+
+;; Alien's Minimal Formal Core Prelude (pure Lean 4 Init only, ZERO Mathlib, ZERO sorry, exact DecidableEq)
+(def xal-emit-prelude (mod-name)
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+      "namespace " mod-name "\n\n"
+      (xal-emit-prelude-body))))
+
+;; Returns the space-separated export list of all 238 AlienPrelude declarations re-exported into each self-test namespace.
+(def xal-emit-prelude-exports ()
+  (bytes-concat
+    (list
+      "AVal decAVal decAValList decAValPairs aUnmodelled aTrue aBool aTruth aIsErr aTruth_aBool "
+      "aAdd aSub aMul aDiv aMod aFxModVal aFxHalf aIsFix aFxWrap aFxAddInt "
+      "aFxSubInt aFxMulInt aFxDivInt aFxModInt aFxAndInt aFxOrInt aFxXorInt aFxShlInt aFxShrInt aFxAdd "
+      "aFxSub aFxMul aFxDiv aFxMod aFxAnd aFxOr aFxXor aFxShl aFxShr aFxShlLit "
+      "aFxShrLit aLt aGt aLe aGe aNumEq aFxLt aFxGt aFxLe aFxGe "
+      "aFxEq aEq aPairListAny aPairListAll aF64ListEq aF32ListEq aValEq aValListEq aMapFwdEq aMapMemEq "
+      "aF64IsNaN aF32IsNaN aF64ListHasNaN aF32ListHasNaN aHasNaN aHasNaNList aHasNaNPairs aEqual aCaseHit aCons "
+      "aCar aListHeadOr aCdr aCadr aCddr aCaar aCdar aList aNull aNot "
+      "aPairp aNumP aSymP aStrP aVecP aI64VecP aF64VecP aF32VecP aI32VecP aU8VecP "
+      "aMapP aKeyEq aMapEmpty aMapGetList aMapGet aMapGetOrList aMapGetOr aMapRemoveList aMapPut aMapHasList "
+      "aMapHas aMapDel aMapLen aKeysDisjoint aMapGetList_remove_ne aMapGetOrList_remove_ne aMapHasList_remove_ne aVecRaw aVecRef aVecGetOr "
+      "aVecSet aVecLen aIn61 aIn64 aGuard aRet61 aI64VecMake aPairListToInts aI64VecFromList aI64VecLen "
+      "aI64VecRef aI64VecSet aSumInts aI64VecSum aI64VecLenTyped aI64VecMakeTyped aI64VecRefTyped aI64VecSetTyped aI64VecLenTyped_set aValToFloat "
+      "aValToF64Bits aF64VecRef aF64VecSet aIntToF32Bits aIntToF32Float aValToF32Bits aI32Wrap aU8Wrap aF32VecMake aPairListToF32Bits "
+      "aF32VecFromList aF32VecLen aF32VecRef aF32VecSet aF32VecAdd aF32VecScale aF32VecDot aF32VecSum aI32VecMake aPairListToI32s "
+      "aI32VecFromList aI32VecLen aI32VecRef aI32VecSet aI32VecAdd aI32VecDot aI32VecSum aU8VecMake aPairListToU8s aU8VecFromList "
+      "aU8VecLen aU8VecRef aU8VecSet aU8FindList aU8VecFind aU8VecSum aI32VecLenTyped aI32VecMakeTyped aI32VecRefTyped aI32VecSetTyped "
+      "aI32VecAddTyped aI32VecDotTyped aI32VecSumTyped aI32VecLenTyped_set aU8VecLenTyped aU8VecMakeTyped aU8VecRefTyped aU8VecSetTyped aU8VecLenTyped_set aU8VecFindTyped "
+      "aF32Cast aF32VecLenTyped aF32VecMakeTyped aF32VecRefTyped aF32VecSetTyped aF32VecLenTyped_set aF32VecAddTyped aF32VecScaleTyped aF32VecLenTyped_scale aF32VecDotTyped "
+      "aF32VecSumTyped aAppend aRevAcc aReverse aLenAcc aLength aNthNat aNth aAssocList aAssoc "
+      "aMemberList aMember aStrLen aStrAppend aFoldSym aSymToStr aStrToSym aNumToStr aSubstring aCharCodeAt "
+      "aLen aAt aPut aEscList aIsQuoteSym aSymBadChar aAllDigits aIntLike aSpanDig aSkipSign "
+      "aFloatTail aFloatFrac aFloatLike aSymNeedsBar aBarEsc aSymRepr aHasUnprintable aHasUnprintableList aPrint aPrintTail "
+      "aPrintItems aPrintItemsTail aStr aSym aSkipWs aDigitsAcc aParseIntChars aInt")))
+
+;; Emits a self-test header importing the precompiled AlienPrelude .olean and re-exporting all prelude names into mod-name.
+(def xal-emit-prelude-import (mod-name)
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"
+      "import AlienPrelude\n\n"
+      "namespace " mod-name "\n\n"
+      "set_option linter.unusedVariables false\n\n"
+      "open AlienPrelude\n"
+      "export AlienPrelude (" (xal-emit-prelude-exports) ")\n"
+      "namespace AVal\n"
+      "export AlienPrelude.AVal (nil int float str sym pair vec i64vec f64vec f32vec i32vec u8vec map err)\n"
+      "end AVal\n\n")))
 
 ;;; ============================================================================
 ;;; Section 6: AST -> Lean 4 Mechanical Translator (AVal + Unboxed Int + Laws)
@@ -11117,8 +11166,8 @@
                         "' calls or references '" (str hit)
                         "' which has requires; add type annotations to the caller so the precondition is checked")))))))
 
-;; Runs call-graph/SCC/fuel analysis and emits the full Lean 4 namespace (prelude, types, defs, specs, laws).
-(def xal-translate-emit (mod-name defuns tdecls-ord laws def-map tenv)
+;; Runs call-graph/SCC/fuel analysis and emits the Lean 4 namespace with either inline prelude or AlienPrelude .olean import.
+(def xal-translate-emit-opts (mod-name defuns tdecls-ord laws def-map tenv use-pre)
   (let* ((cg (xal-build-callgraph-loop defuns def-map (map)))
          (cyc (xal-find-cycles defuns cg))
          (dcnt0 (xal-proper-list-len defuns))
@@ -11131,7 +11180,7 @@
              (wrapf-ord (xal-topo-sort wrapf cg))
              (cg-noself (xal-build-noself-cg-loop mutf cg (map)))
              (mutf-ord (xal-topo-sort mutf cg-noself))
-             (s-pre (xal-emit-prelude mod-name))
+             (s-pre (if use-pre (xal-emit-prelude-import mod-name) (xal-emit-prelude mod-name)))
              (s-types (xal-emit-type-decls-loop tdecls-ord (xal-tenv-smap tenv) (xal-tenv-dmap tenv) nil))
              (nonf-res (xal-emit-nonfuel-defuns-loop nonf-ord nf (map) tenv cg nil)))
         (if (null (at nonf-res 0))
@@ -11161,8 +11210,12 @@
                          (lcnt (xal-count-lines out)))
                     (vec t out dcnt lcnt)))))))))))))
 
-;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and emission.
-(def xal-translate-program (forms0 mod-name)
+;; Runs call-graph/SCC/fuel analysis and emits the standalone Lean 4 namespace with inline prelude.
+(def xal-translate-emit (mod-name defuns tdecls-ord laws def-map tenv)
+  (xal-translate-emit-opts mod-name defuns tdecls-ord laws def-map tenv nil))
+
+;; End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
+(def xal-translate-program-opts (forms0 mod-name use-pre)
   (xal-let-ok-or xal-fail-mv4
       ((mforms (xal-expand-modules forms0))
        (forms (xal-expand-thread-forms mforms))
@@ -11173,8 +11226,12 @@
         (let ((vres (with-arena (xal-translate-validate tdecls defuns laws top-other tenv))))
           (if (null (car vres))
             (values nil (cdr vres) 0 0)
-            (let ((r (xal-translate-emit mod-name defuns (cdr vres) laws def-map tenv)))
+            (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre)))
               (values (at r 0) (at r 1) (at r 2) (at r 3)))))))))
+
+;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
+(def xal-translate-program (forms0 mod-name)
+  (xal-translate-program-opts forms0 mod-name nil))
 
 ;;; ============================================================================
 ;;; Section 7: Lean 4 Binary Resolution & Live Kernel Self-Test (--self-test)
@@ -11193,9 +11250,53 @@
         ((xal-executable-p "/usr/bin/lean") "/usr/bin/lean")
         (t nil)))))
 
+;; Executes the Lean 4 kernel on a generated self-test file with bounded worker threads and optional LEAN_PATH for precompiled AlienPrelude.olean.
+(def xal-st-run-lean-opts (lean-bin tmp-dir path threads use-pre) !exec
+  (let ((tstr (str threads)))
+    (if use-pre
+      (sys-exec (list "/bin/sh" "-c" "LEAN_PATH=\"$1\" exec -- \"$2\" -j \"$3\" \"--root=$4\" \"$5\""
+                      "_" tmp-dir lean-bin tstr tmp-dir path) "")
+      (sys-exec (list lean-bin "-j" tstr (cat "--root=" tmp-dir) path) ""))))
+
 ;; Executes the Lean 4 kernel on a generated self-test file rooted in a private temp directory.
 (def xal-st-run-lean (lean-bin tmp-dir path) !exec
-  (sys-exec (list lean-bin (cat "--root=" tmp-dir) path) ""))
+  (xal-st-run-lean-opts lean-bin tmp-dir path 4 nil))
+
+;; Precompiles the exact shared AlienPrelude body once into tmp-dir/AlienPrelude.olean with zero sorry and zero warnings.
+(def xal-st-build-prelude (lean-bin tmp-dir threads) (!io !fs !exec)
+  (let* ((pre-lean (cat tmp-dir "/AlienPrelude.lean"))
+         (pre-olean (cat tmp-dir "/AlienPrelude.olean"))
+         (src (bytes-concat
+                (list
+                  "-- Precompiled Alien Lean 4 Core Prelude (for --self-test)\n"
+                  "namespace AlienPrelude\n\n"
+                  (xal-emit-prelude-body)
+                  "end AlienPrelude\n")))
+         (_w (write-file pre-lean src))
+         (ex (sys-exec (list lean-bin "-j" (str threads) (cat "--root=" tmp-dir) "-o" pre-olean pre-lean) ""))
+         (rc (nth 0 ex))
+         (out (nth 1 ex))
+         (err (nth 2 ex))
+         (no-sorry (and (not (xal-str-contains-p src "sorry"))
+                        (not (xal-str-contains-p out "sorryAx"))
+                        (not (xal-str-contains-p err "sorryAx"))
+                        (not (xal-str-contains-p out "uses 'sorry'"))
+                        (not (xal-str-contains-p err "uses 'sorry'"))
+                        (not (xal-str-contains-p out "uses `sorry`"))
+                        (not (xal-str-contains-p err "uses `sorry`"))))
+         (no-warn (and (not (xal-str-contains-p out "warning:"))
+                       (not (xal-str-contains-p err "warning:"))))
+         (has-olean (xal-regular-file-p pre-olean))
+         (ok (and (fx= rc 0) no-sorry no-warn has-olean)))
+    (if ok
+      t
+      (progn
+        (print (cat "[FAIL] alien-prelude-olean -- rc=" (str rc)
+                    " olean=" (if has-olean "t" "nil")
+                    " no_sorry=" (if no-sorry "t" "nil")
+                    " no_warn=" (if no-warn "t" "nil")
+                    " err=" err " out=" out))
+        nil))))
 
 ;; Prints a standardized `[PASS]` or `[FAIL]` self-test line with optional diagnostic detail.
 (def xal-st-report (name ok detail) !io
@@ -11340,34 +11441,34 @@
   (and (not (xal-str-contains-p out "warning:"))
        (not (xal-str-contains-p err "warning:"))))
 
-;; Returns a precomputed Lean kernel result from the parallel pool map, or runs Lean serially if absent.
-(def xal-st-get-lean-res (lean-bin tmp-dir res-map key path) !exec
+;; Returns a precomputed Lean kernel result from the parallel pool map, or runs Lean serially with optional precompiled prelude.
+(def xal-st-get-lean-res (lean-bin tmp-dir res-map key path use-pre) !exec
   (if (and (not (null res-map)) (has res-map key))
     (get res-map key)
-    (xal-st-run-lean lean-bin tmp-dir path)))
+    (xal-st-run-lean-opts lean-bin tmp-dir path 4 use-pre)))
 
 ;; Actor worker loop executing queued Lean kernel verification jobs under `xa-try` and replying to the pool coordinator.
-(def xal-st-lean-worker (parent lean-bin tmp-dir) (!actors !exec !try)
+(def xal-st-lean-worker (parent lean-bin tmp-dir threads use-pre) (!actors !exec !try)
   (let ((cont (recv-match
                 (nil nil)
                 (job (let* ((key (car job))
                             (path (cadr job))
-                            (tr (xa-try (lambda () (xal-st-run-lean lean-bin tmp-dir path))))
+                            (tr (xa-try (lambda () (xal-st-run-lean-opts lean-bin tmp-dir path threads use-pre))))
                             (ex (if (and (vecp tr) (eq (at tr 0) 'ok))
                                   (at tr 1)
                                   (list -1 "" (cat "lean worker exception: " (str (at tr 1)))))))
                        (send parent (list (self) key ex))
                        t)))))
-    (if cont (xal-st-lean-worker parent lean-bin tmp-dir) nil)))
+    (if cont (xal-st-lean-worker parent lean-bin tmp-dir threads use-pre) nil)))
 
 ;; Spawns and monitors a fixed pool of Lean kernel worker actors for parallel `--self-test` execution.
-(def xal-st-spawn-lean-workers (parent lean-bin tmp-dir n acc) (!actors !exec !try)
+(def xal-st-spawn-lean-workers (parent lean-bin tmp-dir threads use-pre n acc) (!actors !exec !try)
   (if (fx<= n 0)
     acc
-    (let ((pid (spawn xal-st-lean-worker (list parent lean-bin tmp-dir))))
+    (let ((pid (spawn xal-st-lean-worker (list parent lean-bin tmp-dir threads use-pre))))
       (progn
         (monitor pid)
-        (xal-st-spawn-lean-workers parent lean-bin tmp-dir (fx- n 1) (cons pid acc))))))
+        (xal-st-spawn-lean-workers parent lean-bin tmp-dir threads use-pre (fx- n 1) (cons pid acc))))))
 
 ;; Deals the initial wave of Lean self-test jobs to worker actors, shutting down excess idle workers.
 (def xal-st-dispatch-init (pids jobs pending active) !actors
@@ -11392,45 +11493,57 @@
       (xal-st-fail-queued (cdr rem-jobs) reason
         (put res-map jkey (list -1 "" (cat "lean worker crashed: " (str reason))))))))
 
-;; Coordinator loop collecting Lean worker results, dispatching queued jobs, and handling actor `down` notifications.
-(def xal-st-pool-loop (rem-jobs pending res-map active) !actors
-  (if (fx<= pending 0)
+;; Builds the live-worker PID membership set used to filter monitor `down` notices in xal-st-pool-loop.
+(def xal-st-init-live (pids m)
+  (if (null pids) m (xal-st-init-live (cdr pids) (put m (car pids) t))))
+
+;; Coordinator loop collecting Lean worker results, dispatching queued jobs, and draining monitored actor `down` notices before exit.
+(def xal-st-pool-loop (rem-jobs pending alive res-map active live) !actors
+  (if (and (fx<= pending 0) (fx<= alive 0))
     res-map
     (let ((msg (recv)))
-      (if (and (pairp msg) (eq (car msg) 'down))
-        (let* ((wpid (nth 1 msg))
-               (reason (nth 2 msg))
-               (jkey (get active wpid)))
-          (if (null jkey)
-            (xal-st-pool-loop rem-jobs pending res-map active)
-            (let ((nactive (if (has active wpid) (del active wpid) active))
-                  (nrmap (put res-map jkey (list -1 "" (cat "lean worker crashed: " (str reason)))))
-                  (npend (fx- pending 1)))
-              (if (and (fx<= npend 0) (pairp rem-jobs))
-                (xal-st-pool-loop nil 0 (xal-st-fail-queued rem-jobs reason nrmap) nactive)
-                (xal-st-pool-loop rem-jobs npend nrmap nactive)))))
-        (let* ((wpid (nth 0 msg))
-               (jkey (nth 1 msg))
-               (ex (nth 2 msg))
-               (nactive (if (has active wpid) (del active wpid) active))
-               (nrmap (put res-map jkey ex)))
-          (if (null rem-jobs)
-            (progn
-              (send wpid nil)
-              (xal-st-pool-loop nil (fx- pending 1) nrmap nactive))
-            (let* ((njob (car rem-jobs))
-                   (njkey (car njob)))
-              (send wpid njob)
-              (xal-st-pool-loop (cdr rem-jobs) pending nrmap (put nactive wpid njkey)))))))))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'down))
+         (let ((wpid (nth 1 msg)))
+           (if (not (has live wpid))
+             (xal-st-pool-loop rem-jobs pending alive res-map active live)
+             (let* ((reason (nth 2 msg))
+                    (jkey (get active wpid))
+                    (nlive (del live wpid))
+                    (nalive (fx- alive 1)))
+               (if (null jkey)
+                 (xal-st-pool-loop rem-jobs pending nalive res-map active nlive)
+                 (let ((nactive (if (has active wpid) (del active wpid) active))
+                       (nrmap (put res-map jkey (list -1 "" (cat "lean worker crashed: " (str reason)))))
+                       (npend (fx- pending 1)))
+                   (if (and (fx<= npend 0) (pairp rem-jobs))
+                     (xal-st-pool-loop nil 0 nalive (xal-st-fail-queued rem-jobs reason nrmap) nactive nlive)
+                     (xal-st-pool-loop rem-jobs npend nalive nrmap nactive nlive))))))))
+        ((and (pairp msg) (has live (nth 0 msg)))
+         (let* ((wpid (nth 0 msg))
+                (jkey (nth 1 msg))
+                (ex (nth 2 msg))
+                (nactive (if (has active wpid) (del active wpid) active))
+                (nrmap (put res-map jkey ex)))
+           (if (null rem-jobs)
+             (progn
+               (send wpid nil)
+               (xal-st-pool-loop nil (fx- pending 1) alive nrmap nactive live))
+             (let* ((njob (car rem-jobs))
+                    (njkey (car njob)))
+               (send wpid njob)
+               (xal-st-pool-loop (cdr rem-jobs) pending alive nrmap (put nactive wpid njkey) live)))))
+        (t (xal-st-pool-loop rem-jobs pending alive res-map active live))))))
 
 ;; Runs a batch of Lean kernel check files in parallel across up to `max-jobs` monitored worker actors.
-(def xal-st-run-lean-pool (lean-bin tmp-dir jobs max-jobs) (!actors !exec !try)
+(def xal-st-run-lean-pool (lean-bin tmp-dir jobs max-jobs threads use-pre) (!actors !exec !try)
   (if (null jobs)
     (map)
     (let* ((nw (xal-min2 max-jobs (xal-proper-list-len jobs)))
-           (pids (xal-st-spawn-lean-workers (self) lean-bin tmp-dir nw nil)))
+           (pids (xal-st-spawn-lean-workers (self) lean-bin tmp-dir threads use-pre nw nil))
+           (live0 (xal-st-init-live pids (map))))
       (bind (rem pend active) (xal-st-dispatch-init pids jobs 0 (map))
-        (xal-st-pool-loop rem pend (map) active)))))
+        (xal-st-pool-loop rem pend nw (map) active live0)))))
 
 ;; Gathers all `(key path)` Lean execution jobs from prepared self-test suites tagged `'run`.
 (def xal-st-collect-jobs (preps acc)
@@ -11442,7 +11555,7 @@
         (xal-st-collect-jobs (cdr preps) acc)))))
 
 ;; Prepares the core live-kernel self-test covering maps, pure-Int companions, mutual recursion, and algebraic laws.
-(def xal-st-prep-live (lean-bin tmp-dir) !fs
+(def xal-st-prep-live (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -11465,7 +11578,7 @@
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code dcnt lcnt) (xal-translate-program (cdr pres) "SelfTest")
+        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "SelfTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((lpath (cat tmp-dir "/live.lean"))
@@ -11490,7 +11603,7 @@
                 (vec 'run (list (list "live" lpath)) (vec lpath dcnt lcnt no-sorry-src))))))))))
 
 ;; Evaluates the Lean kernel output of the core live self-test and reports zero-sorry verification status.
-(def xal-st-finish-live (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-live (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "live-lean4-kernel"))
@@ -11501,7 +11614,7 @@
               (dcnt (at st 1))
               (lcnt (at st 2))
               (no-sorry-src (at st 3))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "live" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "live" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
@@ -11516,7 +11629,7 @@
                             " err=" err " out=" out))))))))
 
 ;; Prepares the typed self-test covering structs, `fdiv`/`fmod`, fixnum wrapping, UTF-8 indexing, and map equality.
-(def xal-st-prep-typed (lean-bin tmp-dir) !fs
+(def xal-st-prep-typed (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -11555,7 +11668,7 @@
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code dcnt lcnt) (xal-translate-program (cdr pres) "TypedTest")
+        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "TypedTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((lpath (cat tmp-dir "/typed.lean"))
@@ -11644,7 +11757,7 @@
                      (vec lpath dcnt lcnt has-doc has-struct has-box has-pair no-sorry-src))))))))))
 
 ;; Verifies Lean kernel acceptance, emitted doc/structure signatures, and zero-sorry status for the typed suite.
-(def xal-st-finish-typed (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-typed (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "typed-lean4-kernel"))
@@ -11659,7 +11772,7 @@
               (has-box (at st 5))
               (has-pair (at st 6))
               (no-sorry-src (at st 7))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "typed" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "typed" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
@@ -11677,7 +11790,7 @@
                             " err=" err " out=" out))))))))
 
 ;; Prepares the contract auto-proof self-test covering 11 `requires`/`ensures` theorems over ints, lists, and `i64-vec`.
-(def xal-st-prep-contracts (lean-bin tmp-dir) !fs
+(def xal-st-prep-contracts (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -11731,7 +11844,7 @@
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code dcnt lcnt) (xal-translate-program (cdr pres) "ContractsTest")
+        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "ContractsTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((lpath (cat tmp-dir "/contracts.lean"))
@@ -11772,7 +11885,7 @@
                           has-axioms no-sorry-src))))))))))
 
 ;; Verifies all 11 auto-proved `_spec` theorems pass Lean with zero `sorryAx` and zero warnings.
-(def xal-st-finish-contracts (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-contracts (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "contracts-lean4-auto-proof"))
@@ -11795,7 +11908,7 @@
               (has-listemp (at st 13))
               (has-axioms (at st 14))
               (no-sorry-src (at st 15))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "contracts" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "contracts" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
@@ -11826,7 +11939,7 @@
                   " err=" err " out=" out))))))))
 
 ;; Prepares the inductive ADT self-test verifying `Expr` emission, structural recursion, `t`/`else` wildcards, and `_spec`.
-(def xal-st-prep-adt (lean-bin tmp-dir) !fs
+(def xal-st-prep-adt (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -11854,7 +11967,7 @@
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code dcnt lcnt) (xal-translate-program (cdr pres) "AdtTest")
+        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "AdtTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((lpath (cat tmp-dir "/adt.lean"))
@@ -11882,7 +11995,7 @@
                      (vec lpath dcnt lcnt has-ind has-eval has-spec no-sorry-src))))))))))
 
 ;; Verifies Lean kernel acceptance and zero-sorry proofs for the inductive ADT self-test.
-(def xal-st-finish-adt (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-adt (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "adt-inductive-lean4"))
@@ -11896,7 +12009,7 @@
               (has-eval (at st 4))
               (has-spec (at st 5))
               (no-sorry-src (at st 6))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "adt" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "adt" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
@@ -11914,7 +12027,7 @@
                   " err=" err " out=" out))))))))
 
 ;; Prepares the `decreases` self-test with valid `termination_by`/`fun_induction` proofs plus a non-terminating negative.
-(def xal-st-prep-decreases (lean-bin tmp-dir) !fs
+(def xal-st-prep-decreases (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -11945,10 +12058,10 @@
            (bpres (xal-parse-lisp buggy-src)))
       (if (or (null (car pres)) (null (car bpres)))
         (vec 'done nil (if (null (car pres)) (cdr pres) (cdr bpres)))
-        (bind (ok lean-code dcnt lcnt) (xal-translate-program (cdr pres) "DecTest")
+        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "DecTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
-            (bind (bok blean-code _bdc _blc) (xal-translate-program (cdr bpres) "BuggyTest")
+            (bind (bok blean-code _bdc _blc) (xal-translate-program-opts (cdr bpres) "BuggyTest" use-pre)
               (if (null bok)
                 (vec 'done nil blean-code)
                 (let* ((lpath (cat tmp-dir "/decreases.lean"))
@@ -11975,7 +12088,7 @@
                          (vec lpath bpath dcnt lcnt has-term has-sum has-dbl has-fact no-sorry-src))))))))))))
 
 ;; Verifies that valid `decreases` proofs pass Lean and that the non-terminating negative is rejected by the kernel.
-(def xal-st-finish-decreases (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-decreases (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "recursive-decreases-lean4"))
@@ -11991,11 +12104,11 @@
               (has-dbl (at st 6))
               (has-fact (at st 7))
               (no-sorry-src (at st 8))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
-              (bex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases_invalid" bpath))
+              (bex (xal-st-get-lean-res lean-bin tmp-dir res-map "decreases_invalid" bpath use-pre))
               (brc (nth 0 bex))
               (buggy-rejected (not (fx= brc 0)))
               (no-sorry-ax (xal-st-no-sorry-ax-p out err))
@@ -12014,7 +12127,7 @@
                   " err=" err " out=" out))))))))
 
 ;; Prepares the hardening self-test rejecting unsafe contracts/vectors/shadowing/collisions and proving hygiene positives.
-(def xal-st-prep-hardening (lean-bin tmp-dir) !fs
+(def xal-st-prep-hardening (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((reject-srcs
@@ -12145,7 +12258,7 @@
            (pres (xal-parse-lisp good-src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code dcnt _lcnt) (xal-translate-program (cdr pres) "HardTest")
+        (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "HardTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((lpath (cat tmp-dir "/hardening.lean"))
@@ -12179,7 +12292,7 @@
                      (vec lpath dcnt all-rej rej-cnt has-opt has-bool-true has-res-binder no-sorry-src))))))))))
 
 ;; Evaluates negative rejections and live Lean kernel proofs for the F1–F7/W4 hardening suite.
-(def xal-st-finish-hardening (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-hardening (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "hardening-f1-f7-lean4"))
@@ -12194,7 +12307,7 @@
               (has-bool-true (at st 5))
               (has-res-binder (at st 6))
               (no-sorry-src (at st 7))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "hardening" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "hardening" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
@@ -12211,7 +12324,7 @@
                   " err=" err " out=" out))))))))
 
 ;; Prepares the Sprint 2–4 parity self-test covering modules, capabilities, generics, `:when` guards, and packed vectors.
-(def xal-st-prep-sprint234 (lean-bin tmp-dir) !fs
+(def xal-st-prep-sprint234 (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((reject-srcs
@@ -12384,7 +12497,7 @@
       (if (null (car pres))
         (vec 'done nil (cdr pres))
         (bind (ok lean-code dcnt lcnt)
-          (xal-translate-program (cdr pres) "Sprint234Test")
+          (xal-translate-program-opts (cdr pres) "Sprint234Test" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((lpath (cat tmp-dir "/sprint234.lean"))
@@ -12443,7 +12556,7 @@
                           no-sorry-src))))))))))
 
 ;; Evaluates rejections, capability skipping, generic ADT emission, and zero-warning Lean proofs for Sprint 2–4 parity.
-(def xal-st-finish-sprint234 (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-sprint234 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "sprint234-parity-lean4"))
@@ -12468,7 +12581,7 @@
               (has-when-spec (at st 15))
               (has-arena-spec (at st 16))
               (no-sorry-src (at st 17))
-              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "sprint234" lpath))
+              (ex (xal-st-get-lean-res lean-bin tmp-dir res-map "sprint234" lpath use-pre))
               (rc (nth 0 ex))
               (out (nth 1 ex))
               (err (nth 2 ex))
@@ -12709,7 +12822,7 @@
               (cat "neg_rc=" (str (car nx)) " expected_error_lines=" (str want) " got=" (str got) " neg_out=" nout)))))
 
 ;; Prepares the positive and paired-negative Lean files testing runtime-observed `sym`, `int`, `str`, `sub`, and map-key fidelity.
-(def xal-st-prep-model-fidelity (lean-bin tmp-dir) !fs
+(def xal-st-prep-model-fidelity (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -12731,7 +12844,7 @@
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code _dcnt _lcnt) (xal-translate-program (cdr pres) "FidTest")
+        (bind (ok lean-code _dcnt _lcnt) (xal-translate-program-opts (cdr pres) "FidTest" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((tab (xal-st-fid-table))
@@ -12751,7 +12864,7 @@
                      (vec pos-path neg-path want no-sorry-src))))))))))
 
 ;; Verifies positive fidelity proofs pass Lean and every old wrong assertion is refuted on its exact line.
-(def xal-st-finish-model-fidelity (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-model-fidelity (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "model-fidelity-lean4"))
@@ -12762,8 +12875,8 @@
               (neg-path (at st 1))
               (want (at st 2))
               (no-sorry-src (at st 3))
-              (px (xal-st-get-lean-res lean-bin tmp-dir res-map "fid_pos" pos-path))
-              (nx (xal-st-get-lean-res lean-bin tmp-dir res-map "fid_neg" neg-path))
+              (px (xal-st-get-lean-res lean-bin tmp-dir res-map "fid_pos" pos-path use-pre))
+              (nx (xal-st-get-lean-res lean-bin tmp-dir res-map "fid_neg" neg-path use-pre))
               (nr (xal-st-fid-eval-neg nx want))
               (prc (nth 0 px))
               (pout (nth 1 px))
@@ -12923,7 +13036,7 @@
             (xal-st-sound2-plain-lines (cdr items))))))
 
 ;; Prepares the positive and negative Lean files testing ADT tag opacity, i64 range guards, and literal bigint shifts.
-(def xal-st-prep-soundness2 (lean-bin tmp-dir) !fs
+(def xal-st-prep-soundness2 (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)
     (vec 'skip)
     (let* ((src
@@ -12968,7 +13081,7 @@
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code _dcnt _lcnt) (xal-translate-program (cdr pres) "Fid2")
+        (bind (ok lean-code _dcnt _lcnt) (xal-translate-program-opts (cdr pres) "Fid2" use-pre)
           (if (null ok)
             (vec 'done nil lean-code)
             (let* ((tab (xal-st-sound2-entries))
@@ -12987,7 +13100,7 @@
                      (vec pos-path neg-path want no-sorry-src))))))))))
 
 ;; Evaluates the Lean kernel results for the soundness2 positive proofs and paired negative refutations.
-(def xal-st-finish-soundness2 (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-soundness2 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "soundness-data-i64-lean4"))
@@ -12998,8 +13111,8 @@
               (neg-path (at st 1))
               (want (at st 2))
               (no-sorry-src (at st 3))
-              (px (xal-st-get-lean-res lean-bin tmp-dir res-map "sound2_pos" pos-path))
-              (nx (xal-st-get-lean-res lean-bin tmp-dir res-map "sound2_neg" neg-path))
+              (px (xal-st-get-lean-res lean-bin tmp-dir res-map "sound2_pos" pos-path use-pre))
+              (nx (xal-st-get-lean-res lean-bin tmp-dir res-map "sound2_neg" neg-path use-pre))
               (nr (xal-st-fid-eval-neg nx want))
               (prc (nth 0 px))
               (pout (nth 1 px))
@@ -13013,7 +13126,7 @@
              (cat "pos_rc=" (str prc) " pos_err=" perr " pos_out=" pout " " (at nr 1)))))))))
 
 ;; Prepares offline `->>` rejection checks and a live Lean kernel test verifying `->>` expansion and `cond` semantics.
-(def xal-st-prep-thread (lean-bin tmp-dir) !fs
+(def xal-st-prep-thread (lean-bin tmp-dir use-pre) !fs
   ;; The pure-reject checks (malformed ->> refused, improper-list error, case-quote) need no Lean
   ;; kernel and always run; only the live kernel proof is SKIPped when lean is absent.
   (let* ((bad-ok (xal-st-all-rejected-p
@@ -13059,7 +13172,7 @@
            (t (cdr pres)))))
       ((null lean-bin) (vec 'skip))
       (t
-       (bind (ok lean-code dcnt _lcnt) (xal-translate-program (cdr pres) "ThreadTest")
+       (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "ThreadTest" use-pre)
          (if (null ok)
            (vec 'done nil lean-code)
            (let* ((p (cat tmp-dir "/thread_test.lean"))
@@ -13072,7 +13185,7 @@
                (vec 'run (list (list "thread_test" p)) (vec p dcnt no-sorry-src))))))))))
 
 ;; Evaluates the Lean kernel result for the `->>` thread-last expansion self-test.
-(def xal-st-finish-thread (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-thread (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "thread-last-lean4"))
@@ -13082,7 +13195,7 @@
               (p (at st 0))
               (dcnt (at st 1))
               (no-sorry-src (at st 2))
-              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "thread_test" p))
+              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "thread_test" p use-pre))
               (rc (nth 0 rx))
               (out (nth 1 rx))
               (err (nth 2 rx))
@@ -13177,7 +13290,7 @@
           nil)))))
 
 ;; Prepares offline Wave 2 negative checks and a live Lean 4.36.0 kernel suite for polymorphic defs, type aliases, and fn types.
-(def xal-st-prep-wave2 (lean-bin tmp-dir) !fs
+(def xal-st-prep-wave2 (lean-bin tmp-dir use-pre) !fs
   (let* ((cyc-ok (xal-st-all-rejected-with-p
                    (list "(type A A) (def f ((x i64)) -> i64 x)"
                          "(type A (list A)) (def f ((x i64)) -> i64 x)"
@@ -13338,7 +13451,7 @@
            (t (cdr pres)))))
       ((null lean-bin) (vec 'skip))
       (t
-       (bind (ok lean-code dcnt _lcnt) (xal-translate-program (cdr pres) "Wave2Test")
+       (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "Wave2Test" use-pre)
          (if (null ok)
            (vec 'done nil lean-code)
            (let* ((p (cat tmp-dir "/wave2_test.lean"))
@@ -13369,7 +13482,7 @@
                (vec 'run (list (list "wave2_test" p)) (vec p dcnt no-sorry-src has-specs))))))))))
 
 ;; Evaluates the Lean 4.36.0 kernel result for the Wave 2 Haskell-style typing parity self-test.
-(def xal-st-finish-wave2 (lean-bin tmp-dir prep res-map) (!io !exec)
+(def xal-st-finish-wave2 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
   (let ((tag (at prep 0)))
     (cond
       ((eq tag 'skip) (xal-st-skip "wave2-typing-parity-lean4"))
@@ -13380,7 +13493,7 @@
               (dcnt (at st 1))
               (no-sorry-src (at st 2))
               (has-specs (at st 3))
-              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "wave2_test" p))
+              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "wave2_test" p use-pre))
               (rc (nth 0 rx))
               (out (nth 1 rx))
               (err (nth 2 rx))
@@ -13392,56 +13505,65 @@
              (cat "exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" (str dcnt))
              (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " err=" err " out=" out))))))))
 
-;; Runs all offline and Lean-kernel self-test suites sequentially (used when `--jobs 1` or when Lean is absent).
+;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec)
-  (let* ((k1 (xal-st-purity-reject))
-         (k2 (xal-st-finish-live lean-bin tmp-dir (xal-st-prep-live lean-bin tmp-dir) nil))
-         (k3 (xal-st-finish-typed lean-bin tmp-dir (xal-st-prep-typed lean-bin tmp-dir) nil))
-         (k4 (xal-st-finish-contracts lean-bin tmp-dir (xal-st-prep-contracts lean-bin tmp-dir) nil))
-         (k5 (xal-st-finish-adt lean-bin tmp-dir (xal-st-prep-adt lean-bin tmp-dir) nil))
-         (k6 (xal-st-finish-decreases lean-bin tmp-dir (xal-st-prep-decreases lean-bin tmp-dir) nil))
-         (k7 (xal-st-finish-hardening lean-bin tmp-dir (xal-st-prep-hardening lean-bin tmp-dir) nil))
-         (k8 (xal-st-finish-sprint234 lean-bin tmp-dir (xal-st-prep-sprint234 lean-bin tmp-dir) nil))
-         (k9 (xal-st-finish-model-fidelity lean-bin tmp-dir (xal-st-prep-model-fidelity lean-bin tmp-dir) nil))
-         (k10 (xal-st-reader-parity))
-         (k11 (xal-st-bare-ctor-reject))
-         (k12 (xal-st-finish-soundness2 lean-bin tmp-dir (xal-st-prep-soundness2 lean-bin tmp-dir) nil))
-         (k13 (xal-st-finish-thread lean-bin tmp-dir (xal-st-prep-thread lean-bin tmp-dir) nil))
-         (k14 (xal-st-r5-soundness))
-         (k15 (xal-st-finish-wave2 lean-bin tmp-dir (xal-st-prep-wave2 lean-bin tmp-dir) nil)))
-    (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))
+  (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 4)))
+         (use-pre (and (not (null lean-bin)) pre-ok)))
+    (if (not pre-ok)
+      nil
+      (let* ((k1 (xal-st-purity-reject))
+             (k2 (xal-st-finish-live lean-bin tmp-dir (xal-st-prep-live lean-bin tmp-dir use-pre) nil use-pre))
+             (k3 (xal-st-finish-typed lean-bin tmp-dir (xal-st-prep-typed lean-bin tmp-dir use-pre) nil use-pre))
+             (k4 (xal-st-finish-contracts lean-bin tmp-dir (xal-st-prep-contracts lean-bin tmp-dir use-pre) nil use-pre))
+             (k5 (xal-st-finish-adt lean-bin tmp-dir (xal-st-prep-adt lean-bin tmp-dir use-pre) nil use-pre))
+             (k6 (xal-st-finish-decreases lean-bin tmp-dir (xal-st-prep-decreases lean-bin tmp-dir use-pre) nil use-pre))
+             (k7 (xal-st-finish-hardening lean-bin tmp-dir (xal-st-prep-hardening lean-bin tmp-dir use-pre) nil use-pre))
+             (k8 (xal-st-finish-sprint234 lean-bin tmp-dir (xal-st-prep-sprint234 lean-bin tmp-dir use-pre) nil use-pre))
+             (k9 (xal-st-finish-model-fidelity lean-bin tmp-dir (xal-st-prep-model-fidelity lean-bin tmp-dir use-pre) nil use-pre))
+             (k10 (xal-st-reader-parity))
+             (k11 (xal-st-bare-ctor-reject))
+             (k12 (xal-st-finish-soundness2 lean-bin tmp-dir (xal-st-prep-soundness2 lean-bin tmp-dir use-pre) nil use-pre))
+             (k13 (xal-st-finish-thread lean-bin tmp-dir (xal-st-prep-thread lean-bin tmp-dir use-pre) nil use-pre))
+             (k14 (xal-st-r5-soundness))
+             (k15 (xal-st-finish-wave2 lean-bin tmp-dir (xal-st-prep-wave2 lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))))
 
-;; Prepares all Lean self-test files, verifies them concurrently via the actor worker pool, and reports all suites.
+;; Precompiles AlienPrelude.olean once, prepares all Lean self-test files, verifies them concurrently via bounded-thread workers, and reports in order.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs) (!io !fs !exec !actors !try)
-  (let* ((k1 (xal-st-purity-reject))
-         (p2 (xal-st-prep-live lean-bin tmp-dir))
-         (p3 (xal-st-prep-typed lean-bin tmp-dir))
-         (p4 (xal-st-prep-contracts lean-bin tmp-dir))
-         (p5 (xal-st-prep-adt lean-bin tmp-dir))
-         (p6 (xal-st-prep-decreases lean-bin tmp-dir))
-         (p7 (xal-st-prep-hardening lean-bin tmp-dir))
-         (p8 (xal-st-prep-sprint234 lean-bin tmp-dir))
-         (p9 (xal-st-prep-model-fidelity lean-bin tmp-dir))
-         (p12 (xal-st-prep-soundness2 lean-bin tmp-dir))
-         (p13 (xal-st-prep-thread lean-bin tmp-dir))
-         (p15 (xal-st-prep-wave2 lean-bin tmp-dir))
-         (all-jobs (xal-st-collect-jobs (list p2 p3 p4 p5 p6 p7 p8 p9 p12 p13 p15) nil))
-         (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs))
-         (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map))
-         (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map))
-         (k4 (xal-st-finish-contracts lean-bin tmp-dir p4 res-map))
-         (k5 (xal-st-finish-adt lean-bin tmp-dir p5 res-map))
-         (k6 (xal-st-finish-decreases lean-bin tmp-dir p6 res-map))
-         (k7 (xal-st-finish-hardening lean-bin tmp-dir p7 res-map))
-         (k8 (xal-st-finish-sprint234 lean-bin tmp-dir p8 res-map))
-         (k9 (xal-st-finish-model-fidelity lean-bin tmp-dir p9 res-map))
-         (k10 (xal-st-reader-parity))
-         (k11 (xal-st-bare-ctor-reject))
-         (k12 (xal-st-finish-soundness2 lean-bin tmp-dir p12 res-map))
-         (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map))
-         (k14 (xal-st-r5-soundness))
-         (k15 (xal-st-finish-wave2 lean-bin tmp-dir p15 res-map)))
-    (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))
+  (let* ((pre-ok (xal-st-build-prelude lean-bin tmp-dir 4))
+         (wthreads (if (fx<= njobs 4) 2 1)))
+    (if (not pre-ok)
+      nil
+      (let* ((k1 (xal-st-purity-reject))
+             (p2 (xal-st-prep-live lean-bin tmp-dir t))
+             (p3 (xal-st-prep-typed lean-bin tmp-dir t))
+             (p4 (xal-st-prep-contracts lean-bin tmp-dir t))
+             (p5 (xal-st-prep-adt lean-bin tmp-dir t))
+             (p6 (xal-st-prep-decreases lean-bin tmp-dir t))
+             (p7 (xal-st-prep-hardening lean-bin tmp-dir t))
+             (p8 (xal-st-prep-sprint234 lean-bin tmp-dir t))
+             (p9 (xal-st-prep-model-fidelity lean-bin tmp-dir t))
+             (p12 (xal-st-prep-soundness2 lean-bin tmp-dir t))
+             (p13 (xal-st-prep-thread lean-bin tmp-dir t))
+             (p15 (xal-st-prep-wave2 lean-bin tmp-dir t))
+             ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
+             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p6 p2 p5 p13) nil))
+             (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs wthreads t))
+             (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
+             (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
+             (k4 (xal-st-finish-contracts lean-bin tmp-dir p4 res-map t))
+             (k5 (xal-st-finish-adt lean-bin tmp-dir p5 res-map t))
+             (k6 (xal-st-finish-decreases lean-bin tmp-dir p6 res-map t))
+             (k7 (xal-st-finish-hardening lean-bin tmp-dir p7 res-map t))
+             (k8 (xal-st-finish-sprint234 lean-bin tmp-dir p8 res-map t))
+             (k9 (xal-st-finish-model-fidelity lean-bin tmp-dir p9 res-map t))
+             (k10 (xal-st-reader-parity))
+             (k11 (xal-st-bare-ctor-reject))
+             (k12 (xal-st-finish-soundness2 lean-bin tmp-dir p12 res-map t))
+             (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map t))
+             (k14 (xal-st-r5-soundness))
+             (k15 (xal-st-finish-wave2 lean-bin tmp-dir p15 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15)))))
 
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
