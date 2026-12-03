@@ -4349,13 +4349,13 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 139n:
     case 141n:
     case 143n:
-    case 145n:
     case 148n:
     {
       return al_bool((nth(1n, ins) === reg));
     }
     case 76n:
     case 140n:
+    case 145n:
     {
       return al_bool((nth(2n, ins) === reg));
     }

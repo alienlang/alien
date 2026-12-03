@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 462 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 464 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -155,13 +155,13 @@ export function xaAirLKwFreeP(nm: unknown, env: unknown, fnSigs: unknown): unkno
  *  0: cur-fn            1: cur-arity         2: cur-ret-count     3: fn-sigs
  *  4: data-tbl          5: data-rev          6: next-data-id      7: next-bid
  *  8: used-names        9: loop-hdr-p       10: arena-depth      11: catch-stack
- * 12: req-caps         13: fn-caps          14: ret-guards       15: self-target
- * 16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
- * 20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
- * 24: root-fn
+ *  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
+ *  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
+ *  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
+ *  24: root-fn
  */
 export function xaAirLMkSt(fnSigs: unknown, dataTbl: unknown, dataRev: unknown, nextDataId: unknown): unknown {
-  return [0n, null, null, null, [null, 0n, 1n, fnSigs, dataTbl, dataRev, nextDataId, 0n, new Map(), null, 0n, null, 0n, 0n, null, "entry", null, null, 0n, null, null, null, null, 0n, null, null]];
+  return [0n, null, null, null, [null, 0n, 1n, fnSigs, dataTbl, dataRev, nextDataId, 0n, new Map(), null, 0n, null, 0n, 0n, null, cons("entry", null), null, null, 0n, null, null, null, null, 0n, null, null]];
 }
 
 /** Read the name of the function currently being lowered from cold state. */
@@ -286,7 +286,12 @@ export function xaAirLStRetguards(st: unknown): unknown {
 
 /** Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards). */
 export function xaAirLStSelftgt(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 4n), 15n);
+  return head(al_vec_ref(al_vec_ref(st, 4n), 15n));
+}
+
+/** Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist. */
+export function xaAirLStPguards(st: unknown): unknown {
+  return tail(al_vec_ref(al_vec_ref(st, 4n), 15n));
 }
 
 /** Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls). */
@@ -348,9 +353,9 @@ export function xaAirLStWithCold(st: unknown, ncold: unknown): unknown {
  * Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
  * and lifted lambdas.
  */
-export function xaAirLStResetFn(st: unknown, fname: unknown, arity: unknown, retcnt: unknown, used: unknown, fnCaps: unknown, retGuards: unknown, selfTgt: unknown): unknown {
+export function xaAirLStResetFn(st: unknown, fname: unknown, arity: unknown, retcnt: unknown, used: unknown, fnCaps: unknown, retGuards: unknown, selfTgt: unknown, pguards: unknown): unknown {
   const c = al_vec_ref(st, 4n);
-  return [0n, null, null, null, [fname, arity, retcnt, al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), 0n, used, null, 0n, null, 0n, fnCaps, retGuards, selfTgt, al_vec_ref(c, 16n), al_vec_ref(c, 17n), al_vec_ref(c, 18n), al_vec_ref(c, 19n), al_vec_ref(c, 20n), null, new Map(), 0n, al_vec_ref(c, 24n), null]];
+  return [0n, null, null, null, [fname, arity, retcnt, al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), 0n, used, null, 0n, null, 0n, fnCaps, retGuards, cons(selfTgt, pguards), al_vec_ref(c, 16n), al_vec_ref(c, 17n), al_vec_ref(c, 18n), al_vec_ref(c, 19n), al_vec_ref(c, 20n), null, new Map(), 0n, al_vec_ref(c, 24n), null]];
 }
 
 /** Replace the currently open basic block header and instruction list in the lowering state. */
@@ -458,9 +463,9 @@ export function xaAirLStSetLam(st: unknown, fnSigs: unknown, lamId: unknown, lif
  * Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
  * lambda counters.
  */
-export function xaAirLStMkLam(st: unknown, lamName: unknown, arity: unknown, retcnt: unknown, fnSigs0: unknown, selfTgt: unknown, nlamId: unknown, sq: unknown, root0: unknown, used0: unknown): unknown {
+export function xaAirLStMkLam(st: unknown, lamName: unknown, arity: unknown, retcnt: unknown, fnSigs0: unknown, selfTgt: unknown, pguards: unknown, nlamId: unknown, sq: unknown, root0: unknown, used0: unknown): unknown {
   const c = al_vec_ref(st, 4n);
-  return [0n, null, null, null, [lamName, arity, retcnt, fnSigs0, al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), 0n, used0, null, 0n, null, 0n, al_vec_ref(c, 13n), null, selfTgt, al_vec_ref(c, 16n), null, nlamId, al_vec_ref(c, 19n), sq, null, new Map(), 0n, root0, null]];
+  return [0n, null, null, null, [lamName, arity, retcnt, fnSigs0, al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), 0n, used0, null, 0n, null, 0n, al_vec_ref(c, 13n), null, cons(selfTgt, pguards), al_vec_ref(c, 16n), null, nlamId, al_vec_ref(c, 19n), sq, null, new Map(), 0n, root0, null]];
 }
 
 /**
@@ -2281,6 +2286,21 @@ export function xaAirLApplyRefine(bname: unknown, refInfo: unknown, env: unknown
   }
 }
 
+/**
+ * Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
+ * recursive iterations enforce declared scalar parameter types identically to function entry.
+ */
+export function xaAirLApplyPguardsLoop(vnames: unknown, pguards: unknown, st: unknown, acc: unknown): unknown {
+  if (((vnames === null) || (pguards === null))) {
+    return cons(xaRevPrepend(acc, vnames), st);
+  } else if ((head(pguards) === null)) {
+    return xaAirLApplyPguardsLoop(tail(vnames), tail(pguards), st, cons(head(vnames), acc));
+  } else {
+    const r = xaAirLEmit1("pg", "val", "h.check", [[sym("imm-kind"), head(pguards)], [sym("var"), head(vnames)]], st);
+    return xaAirLApplyPguardsLoop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc));
+  }
+}
+
 /** Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns. */
 export function xaAirLApplyRetguardsLoop(rvars: unknown, rguards: unknown, st: unknown, acc: unknown): unknown {
   if (((rvars === null) || (rguards === null))) {
@@ -2838,9 +2858,12 @@ export function xaAirLFinishArgs(tag: unknown, data: unknown, vnames: unknown, e
     } else if ((retcnt > 8n)) {
       return xaAirLCont([sym("err"), ("air-lower: call exceeds max 8 return values calling " + fname)], kstk, st0);
     } else if ((al_truthy(effTail) && al_equal(fname, xaAirLStFn(st0)) && (xaListLen(vnames) === xaAirLStArity(st0)))) {
-      const __th_1 = st0;
+      const pguards = xaAirLStPguards(st0);
+      const pgr = ((pguards === null) ? cons(vnames, st0) : xaAirLApplyPguardsLoop(vnames, pguards, st0, null));
+      const cvargs = xaAirLMapVars(head(pgr), null);
+      const __th_1 = tail(pgr);
       const __th_2 = xaAirLStSetLoophdr(__th_1);
-      const __th_3 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), selfTgt, vargs]], null, null), __th_2);
+      const __th_3 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), selfTgt, cvargs]], null, null), __th_2);
       return xaAirLCont([sym("term")], kstk, __th_3);
     } else if ((al_truthy(effTail) && (!al_truthy(hasRg)) && (retcnt === xaAirLStRetcnt(st0)))) {
       const st1 = xaAirLCloseBlk(xaAirMkTerm("tailcall", cons([sym("imm-sym"), fname], vargs), null, null), st0);
@@ -3530,7 +3553,7 @@ export function xaAirLLowerLambda(pforms: unknown, body0: unknown, env: unknown,
           const sq = xaAirLScanSetqNames(body);
           const eu = xaAirLSeedParamEnv(params, new Map(), new Map());
           const used0 = tail(eu);
-          const stLam1 = xaAirLStMkLam(st, lamName, xaListLen(params), retcnt, fnSigs0, selfTgt, nlamId, sq, root0, used0);
+          const stLam1 = xaAirLStMkLam(st, lamName, xaListLen(params), retcnt, fnSigs0, selfTgt, (al_truthy(hasPguards) ? pguards : null), nlamId, sq, root0, used0);
           const stEnt0 = xaAirLOpenBlk("entry", params, null, stLam1);
           const capRes = ((caps === null) ? cons(new Map(), stEnt0) : (() => {
   const scr = xaAirLEmit1("sclo", "val", "l.clo.self", null, stEnt0);
@@ -5390,7 +5413,7 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
     const sq = xaAirLScanSetqNames(body);
     const eu0 = xaAirLSeedParamEnv(params, new Map(), new Map());
     const used0 = tail(eu0);
-    const st0 = xaAirLStResetFn(st, fname, xaListLen(params), retcnt, used0, caps, rguards, selfTgt);
+    const st0 = xaAirLStResetFn(st, fname, xaListLen(params), retcnt, used0, caps, rguards, selfTgt, (al_truthy(hasPguards) ? pguards : null));
     const st0a = xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname);
     const stEnt = xaAirLOpenBlk("entry", params, null, st0a);
     const prep = ((!al_truthy(hasPguards)) ? (() => {
