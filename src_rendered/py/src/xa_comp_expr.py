@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 784 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 783 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1968,10 +1968,10 @@ def xa_expr_type_vecref(vexpr, idx, ctx, mod):
     else:
         return 0
 
-# Infer the element type returned by polymorphic `(at container idx)` (fixnum for str/slice/int-vecs, f64 for float-vecs/raw-f64 structs).
+# Infer the element type returned by polymorphic `(at container idx)`, leaving packed i64 reads potentially boxed.
 def xa_expr_type_at(args, ctx, mod):
     ct = xa_expr_type(head(args), ctx, mod)
-    if (al_equal(ct, "str") or al_equal(ct, "slice") or al_equal(ct, "i64-vec") or al_equal(ct, "i32-vec") or al_equal(ct, "u8-vec")):
+    if (al_equal(ct, "str") or al_equal(ct, "slice") or al_equal(ct, "i32-vec") or al_equal(ct, "u8-vec")):
         return 1
     elif (al_equal(ct, "f64-vec") or al_equal(ct, "f32-vec")):
         return "f64"
@@ -2257,7 +2257,7 @@ def xa_expr_fixnum_builtin_p(hname, args, argc, ctx, mod):
         return True
     elif (al_equal(argc, 1) and (al_equal(hname, "map-len") or al_equal(hname, "i64-vec-len") or al_equal(hname, "f32-vec-len") or al_equal(hname, "i32-vec-len") or al_equal(hname, "u8-vec-len") or al_equal(hname, "u8-vec-sum"))):
         return True
-    elif (al_equal(argc, 2) and (al_equal(hname, "char-code-at") or al_equal(hname, "byte") or al_equal(hname, "i64-vec-ref") or al_equal(hname, "i32-vec-ref") or al_equal(hname, "u8-vec-ref"))):
+    elif (al_equal(argc, 2) and (al_equal(hname, "char-code-at") or al_equal(hname, "byte") or al_equal(hname, "i32-vec-ref") or al_equal(hname, "u8-vec-ref"))):
         return True
     elif (al_equal(argc, 2) and al_equal(hname, "at")):
         return al_equal(xa_expr_type_at(args, ctx, mod), 1)
@@ -5632,14 +5632,7 @@ def xa_cg_branch_equal(e1, e2, wanttrue, lbl, ctx, mod):
         return xa_cg_branch_eq_cstr(e2, e1, wanttrue, lbl, ctx, mod)
     else:
         pr = xa_cg_pair_args(e1, e2, ctx, mod)
-        ctx1 = head(pr)
-        m0 = tail(pr)
-        if al_truthy(wanttrue):
-            return xa_cg_branch_equal_true_to(lbl, ctx1, m0)
-        else:
-            lp = xa_cmod_label(".Lk", m0)
-            lok = head(lp)
-            return cons(ctx1, xa_emit(xa_emit(tail(lp), cmp_rr(7, 6)), jcc("e", lok), call("rt_equal_bool"), cmp_ri(0, 0), jcc("e", lbl), label(lok)))
+        return cons(head(pr), xa_emit(tail(pr), call("rt_equal_bool"), cmp_ri(0, 0), jcc(xa_pick_cc("ne", wanttrue), lbl)))
 
 # Emit an inline empty-string equality branch checking string low tag (2) and zero byte length without calling `rt_equal_bool`.
 def xa_cg_branch_eq_str0(expr, wanttrue, lbl, ctx, mod):
@@ -5678,10 +5671,6 @@ def xa_cg_branch_eq_cstr_true_with(slen, c0, lbl, ctx, mod):
     lp = xa_cmod_label(".Lf", mod)
     lfail = head(lp)
     return cons(ctx, xa_emit(xa_emit(tail(lp), cmp_rr(0, 6)), jcc("e", lbl), lea_rm(1, 0, -2), test_ri(1, 7), jcc("ne", lfail), mov_rm(1, 0, 6), cmp_ri(1, slen), jcc("ne", lfail), movzx_rm8(1, 0, 14), cmp_ri(1, c0), jcc("ne", lfail), mov_rr(7, 0), call("rt_equal_bool"), cmp_ri(0, 0), jcc("ne", lbl), label(lfail)))
-
-# Emit the jump-on-true general `(equal a b)` branch with pointer-equality fast path before `rt_equal_bool`.
-def xa_cg_branch_equal_true_to(lbl, ctx, mod):
-    return cons(ctx, xa_emit(mod, cmp_rr(7, 6), jcc("e", lbl), call("rt_equal_bool"), cmp_ri(0, 0), jcc("ne", lbl)))
 
 # Emit a completely inline equality branch against a 1-byte string literal (checking string tag, len == 1, and byte 0).
 def xa_cg_branch_eq_ch1(expr, chcode, wanttrue, lbl, ctx, mod):
@@ -6277,7 +6266,7 @@ def xa_cg_inline_pvecref_over(ty, sub, isi32, slowlbl, args, intail, ctx, mod):
         m10 = xa_emit(m9, sar_ri(1, 3))
         return cons(ctx1, xa_emit((m10 if al_truthy(inb) else xa_emit(m10, mov_rm(2, 7, 3), cmp_rr(1, 2), jcc("ae", lslow))), lea_rm(2, 7, 11), xa_cmod_emit([(120 if al_truthy(isi32) else 40), 0, 2, 1]), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, slowlbl]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
 
-# Emit inline `i64-vec-ref` indexed load with optional BCE bounds-check elision and cold-path fallback.
+# Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 def xa_cg_inline_i64vecref_over(args, intail, ctx, mod):
     vexpr = head(args)
     iexpr = nth(1, args)
@@ -6287,16 +6276,16 @@ def xa_cg_inline_i64vecref_over(args, intail, ctx, mod):
     inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod)
     pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod)
     ctx1 = head(pr)
+    lp = xa_cmod_label(".Ld", tail(pr))
+    ldone = head(lp)
     if (al_truthy(isi64v) and al_truthy(ifix) and al_truthy(inb)):
-        return cons(ctx1, xa_emit(xa_emit(tail(pr), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+        return cons(ctx1, xa_emit(xa_emit(tail(lp), lea_rm(2, 7, 11)), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_finish_tail(intail, ctx1)))
     else:
-        lp1 = xa_cmod_label(".Ls", tail(pr))
+        lp1 = xa_cmod_label(".Ls", tail(lp))
         lslow = head(lp1)
-        lp2 = xa_cmod_label(".Ld", tail(lp1))
-        ldone = head(lp2)
-        m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp2))
+        m7 = xa_cg_i64vec_tag5_chk(isi64v, 7, lslow, tail(lp1))
         m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7)
-        return cons(ctx1, xa_emit((m8 if al_truthy(inb) else xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow))), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
+        return cons(ctx1, xa_emit((m8 if al_truthy(inb) else xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow))), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), xa_cg_raw_i64_box_rax(ldone), xa_cmod_emit_cold([0, lslow]), xa_cmod_emit_cold([9, "rt_b_i64_vec_ref"]), xa_cmod_emit_cold([7, ldone]), xa_finish_tail(intail, ctx1)))
 
 # Worklist verifier proving an integer subexpression compiles call-free without clobbering live XMM scratch registers.
 def xa_f64_safe_fixexpr_loop(wl, ctx, mod):
@@ -7607,7 +7596,7 @@ def xa_cg_inline_eq_imm(expr, imm, intail, ctx, mod):
     __th_3 = xa_finish_tail(intail, ctx1, __th_2)
     return cons(ctx1, __th_3)
 
-# Compile `(equal a b)` inline: reduce to `eq` for immediate/symbol literals, else pointer-eq fast path before `rt_equal_bool`.
+# Reduce `equal` against immediate or symbol literals to `eq`, using structural equality otherwise.
 def xa_cg_inline_equal_over(args, intail, ctx, mod):
     e1 = head(args)
     e2 = nth(1, args)
@@ -7615,16 +7604,9 @@ def xa_cg_inline_equal_over(args, intail, ctx, mod):
         return xa_cg_inline_eq_over(args, intail, ctx, mod)
     else:
         pr = xa_cg_pair_args(e1, e2, ctx, mod)
-        lp = xa_cmod_label(".Ld", tail(pr))
-        ldone = head(lp)
-        m3 = xa_emit(tail(lp), mov_rrip(0, "rt_val_t"))
-        m4 = xa_emit(m3, cmp_rr(7, 6))
-        m5 = xa_emit(m4, jcc("e", ldone))
-        m6 = xa_emit(m5, call("rt_equal_bool"))
-        m7 = xa_emit(m6, cmp_ri(0, 0))
-        m8 = xa_emit_bool_cmov("ne", m7)
-        m9 = xa_emit(m8, label(ldone))
-        return cons(head(pr), xa_finish_tail(intail, head(pr), m9))
+        ctx1 = head(pr)
+        m1 = xa_emit(tail(pr), call("rt_equal_bool"), cmp_ri(0, 0))
+        return cons(ctx1, xa_finish_tail(intail, ctx1, xa_emit_bool_cmov("ne", m1)))
 
 # Compile generic numeric comparison (`<`, `>`, `<=`, `>=`, `=`) with inline fixnum fast path and cold `rt_cmp`/`rt_cmp_i` fallback.
 def xa_cg_inline_cmp(cc, args, intail, ctx, mod):

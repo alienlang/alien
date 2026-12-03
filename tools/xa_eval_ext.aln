@@ -7259,38 +7259,43 @@
     v
     (xae-raise (cat "i64-vec operation expects an i64-vec, got " (xae-type-name v)))))
 
-;; Validates a proper list of 61-bit fixnum integers for i64-vec-from-list.
-(def xae-check-i64-list (xs who)
+;; Checks a packed i64 lane before calling the native builtin, preserving its integer error.
+(def xae-expect-i64-elem (v)
+  (if (xae-fix64p v)
+    v
+    (xae-raise "Expected integer")))
+
+;; Validates a proper list of signed 64-bit integers for i64-vec-from-list.
+(def xae-check-i64-list (xs)
   (cond
     ((null xs) t)
     ((pairp xs)
-     (let ((x (xae-expect-int (car xs) who)))
-       (if (xae-fix61p x)
-         (xae-check-i64-list (cdr xs) who)
-         (xae-raise "Expected integer"))))
+     (progn
+       (xae-expect-i64-elem (car xs))
+       (xae-check-i64-list (cdr xs))))
     (t (xae-raise "Expected pair"))))
 
 (xae-def-b xae-b-i64-vecp "i64-vecp" i64-vecp any)
 (xae-def-b xae-b-i64-vec-len "i64-vec-len" i64-vec-len i64vec)
 
-;; Builtin handler for i64-vec-make enforcing size 0..33554432 and 61-bit fixnum fill value.
+;; Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value.
 (def xae-b-i64-vec-make (args genv)
   (xae-arity2 args "i64-vec-make")
   (let ((n (xae-expect-idx (car args) "i64-vec-make")))
     (if (or (< n 0) (> n 33554432))
       (xae-raise "Vector size out of range (valid sizes are 0 to 33554432 elements)")
-      (let ((fill (xae-expect-idx (cadr args) "i64-vec-make")))
+      (let ((fill (xae-expect-i64-elem (cadr args))))
         (i64-vec-make n fill)))))
 
-;; Builtin handler for i64-vec-from-list checking fixnum list elements before constructing a packed i64-vec.
+;; Builtin handler for i64-vec-from-list checking signed 64-bit elements before constructing a packed i64-vec.
 (def xae-b-i64-vec-from-list (args genv)
   (let ((xs (xae-arity1 args "i64-vec-from-list")))
-    (xae-check-i64-list xs "i64-vec-from-list")
+    (xae-check-i64-list xs)
     (i64-vec-from-list xs)))
 
 (xae-def-b-ref xae-b-i64-vec-ref "i64-vec-ref" i64vec int i64-vec-len i64-vec-ref)
 
-;; Builtin handler for i64-vec-set supporting negative indexing and enforcing 61-bit fixnum index and element values.
+;; Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
 (def xae-b-i64-vec-set (args genv)
   (xae-arity3 args "i64-vec-set")
   (let* ((v (xae-expect-i64vec (car args) "i64-vec-set"))
@@ -7299,7 +7304,7 @@
          (ridx (if (< idx 0) (+ idx n) idx)))
     (if (or (< ridx 0) (>= ridx n))
       (xae-raise "Index out of bounds")
-      (let ((val (xae-expect-idx (nth 2 args) "i64-vec-set")))
+      (let ((val (xae-expect-i64-elem (nth 2 args))))
         (i64-vec-set v ridx val)))))
 
 (xae-def-b xae-b-i64-vec-sum "i64-vec-sum" i64-vec-sum i64vec)
