@@ -787,7 +787,10 @@ xa_asm_forbid_nested_p(S) ->
         true -> nil;
         false ->
             St = string:lowercase(al_str(S)),
-            ((St =:= "xa-asm") orelse (St =:= "xa-emit") orelse (St =:= "xa-cmod-upd") orelse (St =:= "xa-fnctx-upd"))
+            ((St =:= "xa-asm") orelse
+                (St =:= "xa-emit") orelse
+                (St =:= "xa-cmod-upd") orelse
+                (St =:= "xa-fnctx-upd"))
     end.
 
 %% Verify an S-expression operand list is nil-terminated before macro-expanding IR steps.
@@ -812,7 +815,9 @@ xa_asm_step(Op) ->
                 true -> error(("xa-asm: nested macro step not allowed: " ++ al_str(al_car(Op))));
                 false -> Op
             end;
-            false -> case ((is_list(Op) andalso Op =/= []) andalso is_atom(al_car(Op)) andalso al_truthy(xa_asm_proper_list_p(al_cdr(Op)))) of
+            false -> case ((is_list(Op) andalso Op =/= []) andalso
+                is_atom(al_car(Op)) andalso
+                al_truthy(xa_asm_proper_list_p(al_cdr(Op)))) of
                 true -> Mn = string:lowercase(al_str(al_car(Op))),
                 Id = xa_op_id(Mn),
                 Args = al_cdr(Op),
@@ -859,7 +864,9 @@ xa_emit_step(Op) ->
                 true -> error(("xa-emit: nested macro step not allowed: " ++ al_str(al_car(Op))));
                 false -> Op
             end;
-            false -> case ((is_list(Op) andalso Op =/= []) andalso is_atom(al_car(Op)) andalso al_truthy(xa_asm_proper_list_p(al_cdr(Op)))) of
+            false -> case ((is_list(Op) andalso Op =/= []) andalso
+                is_atom(al_car(Op)) andalso
+                al_truthy(xa_asm_proper_list_p(al_cdr(Op)))) of
                 true -> Mn = string:lowercase(al_str(al_car(Op))),
                 Id = xa_op_id(Mn),
                 Args = al_cdr(Op),
@@ -1019,11 +1026,18 @@ xa_sys_sym_name(X) ->
 
 %% Check that an Alien-S numeric literal is a non-float fixnum within the 63-bit signed range.
 xa_sys_int_p(V) ->
-    (is_number(V) andalso (not is_float(V)) andalso (V >= -4611686018427387904) andalso (V =< 4611686018427387903)).
+    (is_number(V) andalso
+        (not is_float(V)) andalso
+        (V >= -4611686018427387904) andalso
+        (V =< 4611686018427387903)).
 
 %% Validate that an Alien-S immediate or displacement fits in a signed 32-bit x86-64 encoding.
 xa_sys_i32_p(V) ->
-    case al_truthy(xa_sys_int_p(V)) of true -> ((V >= -2147483648) andalso (V =< 2147483647)); false -> nil end.
+    case al_truthy(xa_sys_int_p(V)) of
+        true ->
+            ((V >= -2147483648) andalso (V =< 2147483647));
+        false -> nil
+    end.
 
 %% Validate that an Alien-S 64-bit shift count is an integer in 0..63.
 xa_sys_shift_p(V) ->
@@ -1035,7 +1049,10 @@ xa_sys_reg_p(V) ->
 
 %% Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64.
 xa_sys_i64_p(V) ->
-    (is_number(V) andalso (not is_float(V)) andalso (V >= (0 - (2147483648 * 4294967296))) andalso (V < (4294967296 * 4294967296))).
+    (is_number(V) andalso
+        (not is_float(V)) andalso
+        (V >= (0 - (2147483648 * 4294967296))) andalso
+        (V < (4294967296 * 4294967296))).
 
 %% Test whether a string begins with a given prefix without allocating slices when too short.
 % -spec xa_sys_prefix_p(string(), string()) -> boolean().
@@ -1067,7 +1084,15 @@ xa_sys_digits_p(Str1, I) ->
 %% Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
 % -spec xa_sys_gen_name_p(string(), string()) -> boolean().
 xa_sys_gen_name_p(Nm, Pfx) ->
-    case al_truthy(xa_sys_prefix_p(Nm, (Pfx ++ ".L"))) of true -> case (al_len(Nm) > (al_len(Pfx) + 2)) of true -> xa_sys_digits_p(Nm, (al_len(Pfx) + 2)); false -> nil end; false -> nil end.
+    case al_truthy(xa_sys_prefix_p(Nm, (Pfx ++ ".L"))) of
+        true ->
+            case (al_len(Nm) > (al_len(Pfx) + 2)) of
+                true ->
+                    xa_sys_digits_p(Nm, (al_len(Pfx) + 2));
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Look up a local register alias in the Alien-S parameter/reg association list.
 % -spec xa_sys_env_find(list(), string()) -> any().
@@ -1206,11 +1231,35 @@ xa_sys_gen_label(St, N) ->
 %% selftest verifies the registered routines' nogc/fatal externs the same way.
 %% Return the built-in table of runtime routines known to allocate or trigger GC.
 xa_sys_abi_gc_names() ->
-    ["rt_alloc", "rt_alloc_big", "rt_alloc_cell", "rt_alloc_clo", "rt_alloc_large", "rt_alloc_retry", "rt_alloc_slow", "rt_gc", "rt_gc_copy", "rt_gc_chkmin", "rt_gc_major", "rt_gc_msz", "rt_b_cons", "rt_cons_slow"].
+    [
+        "rt_alloc",
+        "rt_alloc_big",
+        "rt_alloc_cell",
+        "rt_alloc_clo",
+        "rt_alloc_large",
+        "rt_alloc_retry",
+        "rt_alloc_slow",
+        "rt_gc",
+        "rt_gc_copy",
+        "rt_gc_chkmin",
+        "rt_gc_major",
+        "rt_gc_msz",
+        "rt_b_cons",
+        "rt_cons_slow"
+    ].
 
 %% Return the built-in table of runtime helpers machine-checked to never reach GC.
 xa_sys_abi_nogc_names() ->
-    ["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_ret_nil", "rt_ret_t"].
+    [
+        "rt_b_car",
+        "rt_b_cdr",
+        "rt_b_cadr",
+        "rt_b_cddr",
+        "rt_b_caar",
+        "rt_b_cdar",
+        "rt_ret_nil",
+        "rt_ret_t"
+    ].
 
 %% Return the axiomatic noreturn fatal error roots (rt_fatal and rt_sb_unwind_cstr).
 xa_sys_abi_fatal_roots() ->
@@ -1218,11 +1267,28 @@ xa_sys_abi_fatal_roots() ->
 
 %% Return built-in error helper routines machine-checked to never return to callers.
 xa_sys_abi_fatal_helpers() ->
-    ["rt_err_pair", "rt_sandbox_fuel_err", "rt_bytes_notstr", "rt_prim_oob", "rt_io_err", "rt_os_notstr", "rt_sandbox_mem_err", "rt_ux_notnum"].
+    [
+        "rt_err_pair",
+        "rt_sandbox_fuel_err",
+        "rt_bytes_notstr",
+        "rt_prim_oob",
+        "rt_io_err",
+        "rt_os_notstr",
+        "rt_sandbox_mem_err",
+        "rt_ux_notnum"
+    ].
 
 %% Heuristically classify any rt_alloc*, rt_gc*, or *_alloc* runtime label as GC-capable.
 xa_sys_gc_by_name_p(Nm) ->
-    case xa_sys_prefix_p(Nm, "rt_alloc") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xa_sys_prefix_p(Nm, "rt_gc") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xa_sys_contains_loop(Nm, "_alloc", 0) end end.
+    case xa_sys_prefix_p(Nm, "rt_alloc") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_sys_prefix_p(Nm, "rt_gc") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xa_sys_contains_loop(Nm, "_alloc", 0)
+            end
+    end.
 
 %% Look up a routine's static GC/nogc/fatal ABI classification from the built-in tables.
 xa_sys_abi_static(Nm) ->
@@ -1430,7 +1496,25 @@ xa_sys_spec(Mn) ->
 xa_sys_spec2(Mn) ->
     case al_truthy(xa_sys_memq(Mn, ["add-ri", "sub-ri", "and-ri", "or-ri", "xor-ri", "cmp-ri", "test-ri"])) of
         true -> "ri";
-        false -> case al_truthy(xa_sys_memq(Mn, ["add-rr", "sub-rr", "and-rr", "or-rr", "xor-rr", "cmp-rr", "test-rr", "imul-rr", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "adc-rr", "sbb-rr"])) of
+        false -> case al_truthy(xa_sys_memq(
+            Mn,
+            [
+                "add-rr",
+                "sub-rr",
+                "and-rr",
+                "or-rr",
+                "xor-rr",
+                "cmp-rr",
+                "test-rr",
+                "imul-rr",
+                "mov-rr32",
+                "popcnt-rr",
+                "bsf-rr",
+                "bsr-rr",
+                "adc-rr",
+                "sbb-rr"
+            ]
+        )) of
             true -> "rr";
             false -> case al_truthy(xa_sys_memq(Mn, ["shl-ri", "shr-ri", "sar-ri"])) of
                 true -> "rs";
@@ -1438,7 +1522,24 @@ xa_sys_spec2(Mn) ->
                     true -> "rri";
                     false -> case (Mn =:= "cmovcc") of
                         true -> "crr";
-                        false -> case al_truthy(xa_sys_memq(Mn, ["neg-r", "not-r", "push", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mul-r", "imul-r", "div-r", "idiv-r", "call-r", "jmp-r"])) of
+                        false -> case al_truthy(xa_sys_memq(
+                            Mn,
+                            [
+                                "neg-r",
+                                "not-r",
+                                "push",
+                                "pop",
+                                "shl-rcl",
+                                "shr-rcl",
+                                "sar-rcl",
+                                "mul-r",
+                                "imul-r",
+                                "div-r",
+                                "idiv-r",
+                                "call-r",
+                                "jmp-r"
+                            ]
+                        )) of
                             true -> "r";
                             false -> case al_truthy(xa_sys_memq(Mn, ["cqo", "syscall", "rep-movsb"])) of
                                 true -> "";
@@ -1500,7 +1601,49 @@ xa_sys_args_bad_at(Spec, Args, I) ->
 
 %% write class: which registers an op writes
 xa_sys_first_write_ops() ->
-    ["mov-rr", "mov-ri", "mov-rm", "movzx-rm8", "lea-rm", "lea-rip", "mov-rrip", "mov-rgs", "add-ri", "add-rr", "sub-ri", "sub-rr", "and-ri", "and-rr", "or-ri", "or-rr", "xor-ri", "xor-rr", "shl-ri", "shr-ri", "sar-ri", "imul-rr", "imul-rri", "neg-r", "not-r", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "mov-rx64", "movzx-rx8", "mov-rx32", "mov-rm32", "ror-ri32", "bswap32", "adc-rr", "sbb-rr"].
+    [
+        "mov-rr",
+        "mov-ri",
+        "mov-rm",
+        "movzx-rm8",
+        "lea-rm",
+        "lea-rip",
+        "mov-rrip",
+        "mov-rgs",
+        "add-ri",
+        "add-rr",
+        "sub-ri",
+        "sub-rr",
+        "and-ri",
+        "and-rr",
+        "or-ri",
+        "or-rr",
+        "xor-ri",
+        "xor-rr",
+        "shl-ri",
+        "shr-ri",
+        "sar-ri",
+        "imul-rr",
+        "imul-rri",
+        "neg-r",
+        "not-r",
+        "pop",
+        "shl-rcl",
+        "shr-rcl",
+        "sar-rcl",
+        "mov-rr32",
+        "popcnt-rr",
+        "bsf-rr",
+        "bsr-rr",
+        "mov-rx64",
+        "movzx-rx8",
+        "mov-rx32",
+        "mov-rm32",
+        "ror-ri32",
+        "bswap32",
+        "adc-rr",
+        "sbb-rr"
+    ].
 
 %% Return the list of hardware register indices (explicit and implicit) modified by an IR instruction.
 xa_sys_writes(Mn, Args) ->
@@ -1630,7 +1773,9 @@ end);
                         end;
                         false -> case ((B =:= 5) andalso al_truthy(al_nth(9, St)) andalso (Off =:= nil orelse Off =:= [])) of
                             true -> (What ++ ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)");
-                            false -> case ((B =:= 5) andalso al_truthy(al_nth(9, St)) andalso (not ((Off =< al_nth(18, St)) andalso (Off >= (0 - al_nth(14, St)))))) of
+                            false -> case ((B =:= 5) andalso
+                                al_truthy(al_nth(9, St)) andalso
+                                (not ((Off =< al_nth(18, St)) andalso (Off >= (0 - al_nth(14, St)))))) of
                                 true -> (What ++ ": rbp offset outside the prologue's local slots (-40 .. -frame)");
                                 false -> nil
                             end
@@ -1643,7 +1788,9 @@ end);
 %% a memory operand based on rbp while no frame exists addresses the CALLER's frame: remember it (a later prologue rejects it)
 xa_sys_note_rbp(Mn, Args, St) ->
     R = xa_sys_memrole(Mn),
-    case ((not (R =:= nil orelse R =:= [])) andalso (al_nth(al_nth(0, R), Args) =:= 5) andalso al_null(al_nth(9, St))) of
+    case ((not (R =:= nil orelse R =:= [])) andalso
+        (al_nth(al_nth(0, R), Args) =:= 5) andalso
+        al_null(al_nth(9, St))) of
         true -> xa_sys_st_set(St, xa_sys_slot_rbpuse(), true);
         false -> St
     end.
@@ -1668,7 +1815,12 @@ xa_sys_compare_op_p(Mn) ->
 xa_sys_copy_scan(Spec, Args, I, Mn, St) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> nil;
-        false -> case ((al_sub(Spec, I, (I + 1)) =:= "r") andalso ((al_car(Args) =:= 4) orelse ((al_car(Args) =:= 5) andalso (al_truthy(al_nth(9, St)) orelse (not (Mn =:= "push"))))) andalso (not (I =:= xa_sys_dest_idx(Mn))) andalso (not (al_truthy(xa_sys_memrole(Mn)) andalso (I =:= al_nth(0, xa_sys_memrole(Mn))))) andalso (not al_truthy(xa_sys_compare_op_p(Mn)))) of
+        false -> case ((al_sub(Spec, I, (I + 1)) =:= "r") andalso
+            ((al_car(Args) =:= 4) orelse
+                ((al_car(Args) =:= 5) andalso (al_truthy(al_nth(9, St)) orelse (not (Mn =:= "push"))))) andalso
+            (not (I =:= xa_sys_dest_idx(Mn))) andalso
+            (not (al_truthy(xa_sys_memrole(Mn)) andalso (I =:= al_nth(0, xa_sys_memrole(Mn))))) andalso
+            (not al_truthy(xa_sys_compare_op_p(Mn)))) of
             true -> true;
             false -> xa_sys_copy_scan(Spec, al_cdr(Args), (I + 1), Mn, St)
         end
@@ -1704,12 +1856,18 @@ xa_sys_emit_op(What, Mn, Args, St) ->
     case (Spec =:= nil orelse Spec =:= []) of
         true -> xa_sys_err(St, (What ++ ": op " ++ Mn ++ " is not supported"));
         false -> case (not (Bad =:= nil orelse Bad =:= [])) of
-            true -> xa_sys_err(St, (What ++ ": operand " ++ al_str(Bad) ++ " of " ++ Mn ++ " is missing, out of range or has the wrong type"));
+            true -> xa_sys_err(
+                St,
+                (What ++ ": operand " ++ al_str(Bad) ++ " of " ++ Mn ++ " is missing, out of range or has the wrong type")
+            );
             false -> case (not al_null(xa_sys_mem_err(What, Mn, Args, St))) of
                 true -> xa_sys_err(St, xa_sys_mem_err(What, Mn, Args, St));
                 false -> case (not al_null(xa_sys_copy_err(What, Mn, Args, St))) of
                     true -> xa_sys_err(St, xa_sys_copy_err(What, Mn, Args, St));
-                    false -> xa_sys_emit(xa_sys_depth_st(Mn, xa_sys_written_all(xa_sys_note_rbp(Mn, Args, St), xa_sys_writes(Mn, Args))), [xa_op_id(Mn) | Args])
+                    false -> xa_sys_emit(
+                        xa_sys_depth_st(Mn, xa_sys_written_all(xa_sys_note_rbp(Mn, Args, St), xa_sys_writes(Mn, Args))),
+                        [xa_op_id(Mn) | Args]
+                    )
                 end
             end
         end
@@ -1720,7 +1878,11 @@ xa_sys_emit_op(What, Mn, Args, St) ->
 xa_sys_need_depth0(St, What) ->
     case (al_nth(15, St) =:= 0) of
         true -> nil;
-        false -> xa_sys_err(St, (What ++ ": needs an empty push stack (control flow must not depend on stack contents)"))
+        false ->
+            xa_sys_err(
+                St,
+                (What ++ ": needs an empty push stack (control flow must not depend on stack contents)")
+            )
     end.
 
 %% Resolve a register or local-alias token against the current Alien-S state environment.
@@ -1744,7 +1906,9 @@ xa_sys_h_set_mem(D, Mn, E, St) ->
 xa_sys_h_set_idx(D, Mn, E, St) ->
     B = xa_sys_r(al_nth(1, E), St),
     I = xa_sys_r(al_nth(2, E), St),
-    case ((xa_list_len(E) =:= 3) andalso (not (B =:= nil orelse B =:= [])) andalso (not (I =:= nil orelse I =:= []))) of
+    case ((xa_list_len(E) =:= 3) andalso
+        (not (B =:= nil orelse B =:= [])) andalso
+        (not (I =:= nil orelse I =:= []))) of
         true -> xa_sys_emit_op(xa_sys_head(E), Mn, [D, B, I], St);
         false -> xa_sys_err(St, (xa_sys_head(E) ++ ": expected (" ++ xa_sys_head(E) ++ " <base reg> <index reg>)"))
     end.
@@ -1827,7 +1991,10 @@ xa_sys_h_set(F, St) ->
 xa_sys_h_store(Mn, F, St) ->
     P = xa_sys_r(al_nth(1, F), St),
     V = xa_sys_r(al_nth(3, F), St),
-    case (not ((xa_list_len(F) =:= 4) andalso (not (P =:= nil orelse P =:= [])) andalso is_number(al_nth(2, F)) andalso (not (V =:= nil orelse V =:= [])))) of
+    case (not ((xa_list_len(F) =:= 4) andalso
+        (not (P =:= nil orelse P =:= [])) andalso
+        is_number(al_nth(2, F)) andalso
+        (not (V =:= nil orelse V =:= [])))) of
         true -> xa_sys_err(St, (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <reg> <int offset> <reg>)"));
         false -> case (not al_truthy(xa_sys_i32_p(al_nth(2, F)))) of
             true -> xa_sys_err(St, (xa_sys_head(F) ++ ": displacement is not a 32-bit integer"));
@@ -1840,15 +2007,24 @@ xa_sys_h_store_idx(Mn, F, St) ->
     B = xa_sys_r(al_nth(1, F), St),
     I = xa_sys_r(al_nth(2, F), St),
     V = xa_sys_r(al_nth(3, F), St),
-    case ((xa_list_len(F) =:= 4) andalso (not (B =:= nil orelse B =:= [])) andalso (not (I =:= nil orelse I =:= [])) andalso (not (V =:= nil orelse V =:= []))) of
+    case ((xa_list_len(F) =:= 4) andalso
+        (not (B =:= nil orelse B =:= [])) andalso
+        (not (I =:= nil orelse I =:= [])) andalso
+        (not (V =:= nil orelse V =:= []))) of
         true -> xa_sys_emit_op(xa_sys_head(F), Mn, [B, I, V], St);
-        false -> xa_sys_err(St, (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <base reg> <index reg> <reg>)"))
+        false ->
+            xa_sys_err(
+                St,
+                (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <base reg> <index reg> <reg>)")
+            )
     end.
 
 %% Validate and lower a GS-segment TLS store (tls-store <disp32> <reg>).
 xa_sys_h_tls_store(F, St) ->
     V = xa_sys_r(al_nth(2, F), St),
-    case ((xa_list_len(F) =:= 3) andalso al_truthy(xa_sys_i32_p(al_nth(1, F))) andalso (not (V =:= nil orelse V =:= []))) of
+    case ((xa_list_len(F) =:= 3) andalso
+        al_truthy(xa_sys_i32_p(al_nth(1, F))) andalso
+        (not (V =:= nil orelse V =:= []))) of
         true -> xa_sys_emit_op("tls-store", "mov-gsr", [al_nth(1, F), V], St);
         false -> xa_sys_err(St, "tls-store: expected (tls-store <32-bit integer offset> <reg>)")
     end.
@@ -1860,7 +2036,10 @@ xa_sys_h_arith(MnRr, MnRi, Write, F, St) ->
     Rx = xa_sys_r(X, St),
     What = MnRr,
     case ((not (xa_list_len(F) =:= 3)) orelse (D =:= nil orelse D =:= [])) of
-        true -> xa_sys_err(St, (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <reg> <reg|int>) with a valid register"));
+        true -> xa_sys_err(
+            St,
+            (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <reg> <reg|int>) with a valid register")
+        );
         false -> case is_number(X) of
             true -> case al_truthy(xa_sys_i32_p(X)) of
                 true -> xa_sys_emit_op(What, MnRi, [D, X], St);
@@ -1919,7 +2098,10 @@ xa_sys_h_mul3(F, St) ->
     D = xa_sys_r(al_nth(1, F), St),
     Sr = xa_sys_r(al_nth(2, F), St),
     X = al_nth(3, F),
-    case ((xa_list_len(F) =:= 4) andalso (not (D =:= nil orelse D =:= [])) andalso (not (Sr =:= nil orelse Sr =:= [])) andalso al_truthy(xa_sys_i32_p(X))) of
+    case ((xa_list_len(F) =:= 4) andalso
+        (not (D =:= nil orelse D =:= [])) andalso
+        (not (Sr =:= nil orelse Sr =:= [])) andalso
+        al_truthy(xa_sys_i32_p(X))) of
         true -> xa_sys_emit_op("mul3", "imul-rri", [D, Sr, X], St);
         false -> xa_sys_err(St, "mul3: expected (mul3 <reg> <reg> <32-bit integer>)")
     end.
@@ -1943,7 +2125,9 @@ xa_sys_h_reg0(Mn, F, St) ->
 xa_sys_h_reg2(Mn, F, St) ->
     D = xa_sys_r(al_nth(1, F), St),
     S = xa_sys_r(al_nth(2, F), St),
-    case ((xa_list_len(F) =:= 3) andalso (not (D =:= nil orelse D =:= [])) andalso (not (S =:= nil orelse S =:= []))) of
+    case ((xa_list_len(F) =:= 3) andalso
+        (not (D =:= nil orelse D =:= [])) andalso
+        (not (S =:= nil orelse S =:= []))) of
         true -> xa_sys_emit_op(xa_sys_head(F), Mn, [D, S], St);
         false -> xa_sys_err(St, (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <reg> <reg>)"))
     end.
@@ -1953,7 +2137,11 @@ xa_sys_h_cmov(F, St) ->
     Cc = xa_sys_cc(xa_sys_sym_name(al_nth(1, F))),
     D = xa_sys_r(al_nth(2, F), St),
     S = xa_sys_r(al_nth(3, F), St),
-    case ((xa_list_len(F) =:= 4) andalso (not (Cc =:= nil orelse Cc =:= [])) andalso (not (xa_sys_sym_name(al_nth(1, F)) =:= "ovf")) andalso (not (D =:= nil orelse D =:= [])) andalso (not (S =:= nil orelse S =:= []))) of
+    case ((xa_list_len(F) =:= 4) andalso
+        (not (Cc =:= nil orelse Cc =:= [])) andalso
+        (not (xa_sys_sym_name(al_nth(1, F)) =:= "ovf")) andalso
+        (not (D =:= nil orelse D =:= [])) andalso
+        (not (S =:= nil orelse S =:= []))) of
         true -> xa_sys_emit_op("cmov", "cmovcc", [Cc, D, S], St);
         false -> xa_sys_err(St, "cmov: expected (cmov <cc> <reg> <reg>)")
     end.
@@ -1979,16 +2167,26 @@ xa_sys_flag_fatal_p(F) ->
 %% machine-checked fatal ABI entries this claim is NOT verified. It is the only indirect jump allowed in a frame.
 xa_sys_h_indirect(Mn, F, St) ->
     R = xa_sys_r(al_nth(1, F), St),
-    case (not ((not (R =:= nil orelse R =:= [])) andalso ((xa_list_len(F) =:= 2) orelse al_truthy(xa_sys_flag_nogc_p(F, 3)) orelse ((Mn =:= "jmp-r") andalso al_truthy(xa_sys_flag_fatal_p(F)))))) of
+    case (not ((not (R =:= nil orelse R =:= [])) andalso
+        ((xa_list_len(F) =:= 2) orelse
+            al_truthy(xa_sys_flag_nogc_p(F, 3)) orelse
+            ((Mn =:= "jmp-r") andalso al_truthy(xa_sys_flag_fatal_p(F)))))) of
         true -> xa_sys_err(St, (xa_sys_head(F) ++ ": expected (" ++ xa_sys_head(F) ++ " <reg> [nogc])"));
-        false -> case ((Mn =:= "jmp-r") andalso al_truthy(al_nth(9, St)) andalso (not al_truthy(xa_sys_flag_fatal_p(F)))) of
+        false -> case ((Mn =:= "jmp-r") andalso
+            al_truthy(al_nth(9, St)) andalso
+            (not al_truthy(xa_sys_flag_fatal_p(F)))) of
             true -> xa_sys_err(St, "jump-r in a routine with a prologue (use (epilogue) first, or (jump-r r fatal))");
             false -> case ((Mn =:= "jmp-r") andalso (not al_null(xa_sys_need_depth0(St, "jump-r")))) of
                 true -> xa_sys_need_depth0(St, "jump-r");
-                false -> St2 = xa_sys_emit_op(xa_sys_head(F), Mn, [R], case (al_truthy(xa_sys_flag_nogc_p(F, 3)) orelse al_truthy(xa_sys_flag_fatal_p(F))) of
-    true -> St;
-    false -> xa_sys_check_gc(St, "gc", ("(" ++ xa_sys_head(F) ++ " ...) indirect target"))
-end),
+                false -> St2 = xa_sys_emit_op(
+                    xa_sys_head(F),
+                    Mn,
+                    [R],
+                    case (al_truthy(xa_sys_flag_nogc_p(F, 3)) orelse al_truthy(xa_sys_flag_fatal_p(F))) of
+                        true -> St;
+                        false -> xa_sys_check_gc(St, "gc", ("(" ++ xa_sys_head(F) ++ " ...) indirect target"))
+                    end
+                ),
                 case (Mn =:= "jmp-r") of
                     true -> xa_sys_dead(St2);
                     false -> St2
@@ -2001,7 +2199,13 @@ end),
 %% a jump to ANY non-local target (an external routine, the routine's own name, an entry alias) from a prologued
 %% routine would leave or restart the frame without the epilogue
 xa_sys_leaves_frame_p(X, St) ->
-    case al_truthy(al_nth(9, St)) of true -> (is_list(X) andalso (not al_truthy(xa_sys_local_p(X, St))) andalso (not (xa_sys_abi_of(X, St) =:= "fatal"))); false -> nil end.
+    case al_truthy(al_nth(9, St)) of
+        true ->
+            (is_list(X) andalso
+                (not al_truthy(xa_sys_local_p(X, St))) andalso
+                (not (xa_sys_abi_of(X, St) =:= "fatal")));
+        false -> nil
+    end.
 
 %% Mark subsequent straight-line Alien-S statements unreachable until the next label or entry.
 xa_sys_dead(St) ->
@@ -2115,7 +2319,10 @@ xa_sys_h_epilogue_tail(F, St) ->
             false -> case (not (al_nth(18, St) =:= -40)) of
                 true -> xa_sys_err(St1, "epilogue-tail after frame-enter (use frame-leave)");
                 false -> case al_truthy(xa_sys_local_p(O, St)) of
-                    true -> xa_sys_err(St1, "epilogue-tail: the target must be outside the routine (frame code after the pop would run without a frame)");
+                    true -> xa_sys_err(
+                        St1,
+                        "epilogue-tail: the target must be outside the routine (frame code after the pop would run without a frame)"
+                    );
                     false -> case (not al_null(xa_sys_need_depth0(St1, "epilogue-tail"))) of
                         true -> xa_sys_need_depth0(St1, "epilogue-tail");
                         false -> xa_sys_dead(xa_sys_emit(xa_sys_emit(xa_sys_st_set(St1, 13, true), [epinr]), xa_sys_op1("jmp", O)))
@@ -2167,7 +2374,12 @@ xa_sys_label_depth(St, L) ->
     case (E =:= nil orelse E =:= []) of
         true -> case al_truthy(al_nth(16, St)) of
             true -> xa_sys_st_set(St, xa_sys_slot_ldepth(), [[L, al_nth(15, St)] | al_nth(xa_sys_slot_ldepth(), St)]);
-            false -> xa_sys_st_set(xa_sys_st_set(St, 15, 0), xa_sys_slot_ldepth(), [[L, 0] | al_nth(xa_sys_slot_ldepth(), St)])
+            false ->
+                xa_sys_st_set(
+                    xa_sys_st_set(St, 15, 0),
+                    xa_sys_slot_ldepth(),
+                    [[L, 0] | al_nth(xa_sys_slot_ldepth(), St)]
+                )
         end;
         false -> case (not al_truthy(al_nth(16, St))) of
             true -> xa_sys_st_set(St, 15, al_nth(1, E));
@@ -2192,7 +2404,11 @@ xa_sys_h_label(F, St) ->
                     true -> xa_sys_err(St, ("label: duplicate label " ++ L));
                     false -> St2 = xa_sys_label_depth(St, L),
                     case al_null(al_nth(2, St2)) of
-                        true -> xa_sys_emit(xa_sys_st_set(xa_sys_st_set(St2, 8, [L | al_nth(8, St2)]), 16, true), xa_sys_op1("label", L));
+                        true ->
+                            xa_sys_emit(
+                                xa_sys_st_set(xa_sys_st_set(St2, 8, [L | al_nth(8, St2)]), 16, true),
+                                xa_sys_op1("label", L)
+                            );
                         false -> St2
                     end
                 end
@@ -2208,7 +2424,10 @@ xa_sys_h_entry(F, St) ->
         false -> case (al_len(L) =:= 0) of
             true -> xa_sys_err(St, "entry: the name may not be empty");
             false -> case al_truthy(al_nth(9, St)) of
-                true -> xa_sys_err(St, "entry after a prologue is rejected (an alias would enter the frame code without a frame)");
+                true -> xa_sys_err(
+                    St,
+                    "entry after a prologue is rejected (an alias would enter the frame code without a frame)"
+                );
                 false -> case al_truthy(xa_sys_contains_loop(L, ".", 0)) of
                     true -> xa_sys_err(St, "entry: a global entry name may not contain '.'");
                     false -> case al_truthy(xa_sys_memq(L, al_nth(8, St))) of
@@ -2238,7 +2457,8 @@ xa_sys_step_names_local_p(Args, Nm) ->
 xa_sys_local_jump_before_p(Steps, Nm) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> nil;
-        false -> case (al_pairp(al_car(Steps)) andalso al_truthy(xa_sys_step_names_local_p(al_cdr(al_car(Steps)), Nm))) of
+        false -> case (al_pairp(al_car(Steps)) andalso
+            al_truthy(xa_sys_step_names_local_p(al_cdr(al_car(Steps)), Nm))) of
             true -> true;
             false -> xa_sys_local_jump_before_p(al_cdr(Steps), Nm)
         end
@@ -2255,22 +2475,37 @@ xa_sys_h_prologue(F, St) ->
             false -> case (not al_null(al_nth(9, St))) of
                 true -> xa_sys_err(St, "prologue must appear once (and not after frame-enter)");
                 false -> case (not al_null(al_cdr(al_nth(8, St)))) of
-                    true -> xa_sys_err(St, "prologue: no label or entry may precede it (frameless code before the prologue must be straight-line)");
+                    true -> xa_sys_err(
+                        St,
+                        "prologue: no label or entry may precede it (frameless code before the prologue must be straight-line)"
+                    );
                     false -> case (not (al_nth(15, St) =:= 0)) of
                         true -> xa_sys_err(St, "prologue: needs an empty push stack");
                         false -> case al_truthy(xa_sys_local_jump_before_p(al_nth(0, St), al_nth(10, St))) of
-                            true -> xa_sys_err(St, "prologue: a jump, call or address-of a local label before the prologue could skip it");
+                            true -> xa_sys_err(
+                                St,
+                                "prologue: a jump, call or address-of a local label before the prologue could skip it"
+                            );
                             false -> case (not al_null(xa_sys_clobber_bad(al_nth(4, St), St))) of
-                                true -> xa_sys_err(St, "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)");
+                                true -> xa_sys_err(
+                                    St,
+                                    "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)"
+                                );
                                 false -> case (not al_null(al_nth(xa_sys_slot_cframe(), St))) of
                                     true -> xa_sys_err(St, "prologue: incompatible with (caller-frame ...)");
                                     false -> case al_truthy(al_nth(xa_sys_slot_rbpuse(), St)) of
-                                        true -> xa_sys_err(St, "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)");
+                                        true -> xa_sys_err(
+                                            St,
+                                            "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)"
+                                        );
                                         false -> case ((N < 3) orelse (N > 4096)) of
                                             true -> xa_sys_err(St, "prologue: nslots must be in 3..4096");
                                             false -> case ((Raw < 0) orelse (Raw > 1048576) orelse (not (al_mod(Raw, 8) =:= 0))) of
                                                 true -> xa_sys_err(St, "prologue: rawbytes must be a multiple of 8 in 0..1048576");
-                                                false -> xa_sys_emit(xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(St, 9, true), 14, ((8 * (N + 1)) + Raw)), 18, -40), [pro, N, Raw])
+                                                false -> xa_sys_emit(
+                                                    xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(St, 9, true), 14, ((8 * (N + 1)) + Raw)), 18, -40),
+                                                    [pro, N, Raw]
+                                                )
                                             end
                                         end
                                     end
@@ -2295,7 +2530,16 @@ xa_sys_h_frame_enter(F, St) ->
                 true -> xa_sys_err(St, "frame-enter: incompatible with (caller-frame ...)");
                 false -> case ((N < 8) orelse (N > 1048576) orelse (not (al_mod(N, 8) =:= 0))) of
                     true -> xa_sys_err(St, "frame-enter: bytes must be a multiple of 8 in 8..1048576");
-                    false -> xa_sys_emit(xa_sys_emit(xa_sys_emit(xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(St, 9, true), 14, N), 18, -8), xa_sys_op1("push", 5)), xa_sys_op2("mov-rr", 5, 4)), xa_sys_op2("sub-ri", 4, N))
+                    false -> xa_sys_emit(
+                        xa_sys_emit(
+                            xa_sys_emit(
+                                xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(St, 9, true), 14, N), 18, -8),
+                                xa_sys_op1("push", 5)
+                            ),
+                            xa_sys_op2("mov-rr", 5, 4)
+                        ),
+                        xa_sys_op2("sub-ri", 4, N)
+                    )
                 end
             end
         end
@@ -2309,7 +2553,15 @@ xa_sys_h_frame_leave(F, St) ->
             true -> xa_sys_err(St, "frame-leave without a frame-enter");
             false -> case (not al_null(xa_sys_need_depth0(St, "frame-leave"))) of
                 true -> xa_sys_need_depth0(St, "frame-leave");
-                false -> xa_sys_dead(xa_sys_emit(xa_sys_emit(xa_sys_emit(xa_sys_st_set(St, 13, true), xa_sys_op2("mov-rr", 4, 5)), xa_sys_op1("pop", 5)), xa_sys_op0("ret")))
+                false -> xa_sys_dead(
+                    xa_sys_emit(
+                        xa_sys_emit(
+                            xa_sys_emit(xa_sys_st_set(St, 13, true), xa_sys_op2("mov-rr", 4, 5)),
+                            xa_sys_op1("pop", 5)
+                        ),
+                        xa_sys_op0("ret")
+                    )
+                )
             end
         end
     end.
@@ -2319,7 +2571,9 @@ xa_sys_h_frame_leave(F, St) ->
 xa_sys_h_alloca(F, St) ->
     N = al_nth(1, F),
     D = xa_sys_r(al_nth(2, F), St),
-    case (not ((xa_list_len(F) =:= 3) andalso al_truthy(xa_sys_int_p(N)) andalso (not (D =:= nil orelse D =:= [])))) of
+    case (not ((xa_list_len(F) =:= 3) andalso
+        al_truthy(xa_sys_int_p(N)) andalso
+        (not (D =:= nil orelse D =:= [])))) of
         true -> xa_sys_err(St, "alloca: expected (alloca <bytes> <reg>)");
         false -> case al_null(al_nth(9, St)) of
             true -> xa_sys_err(St, "alloca: only inside a frame (prologue / frame-enter)");
@@ -2327,7 +2581,10 @@ xa_sys_h_alloca(F, St) ->
                 true -> xa_sys_err(St, "alloca: the destination may not be rsp/rbp");
                 false -> case ((N < 8) orelse (N > 1048576) orelse (not (al_mod(N, 8) =:= 0))) of
                     true -> xa_sys_err(St, "alloca: bytes must be a multiple of 8 in 8..1048576");
-                    false -> xa_sys_emit(xa_sys_emit(xa_sys_written(St, D), xa_sys_op2("sub-ri", 4, N)), xa_sys_op2("mov-rr", D, 4))
+                    false -> xa_sys_emit(
+                        xa_sys_emit(xa_sys_written(St, D), xa_sys_op2("sub-ri", 4, N)),
+                        xa_sys_op2("mov-rr", D, 4)
+                    )
                 end
             end
         end
@@ -2350,7 +2607,11 @@ xa_sys_h_falls_into(F, St) ->
 xa_sys_h_reg(F, St) ->
     Nm = xa_sys_sym_name(al_nth(1, F)),
     R = xa_sys_r(al_nth(2, F), St),
-    case ((xa_list_len(F) =:= 3) andalso (not (Nm =:= nil orelse Nm =:= [])) andalso al_null(xa_sys_reg_num(Nm)) andalso (not (R =:= nil orelse R =:= [])) andalso al_null(xa_sys_env_find(al_nth(3, St), Nm))) of
+    case ((xa_list_len(F) =:= 3) andalso
+        (not (Nm =:= nil orelse Nm =:= [])) andalso
+        al_null(xa_sys_reg_num(Nm)) andalso
+        (not (R =:= nil orelse R =:= [])) andalso
+        al_null(xa_sys_env_find(al_nth(3, St), Nm))) of
         true -> xa_sys_st_set(St, 3, [[Nm, R] | al_nth(3, St)]);
         false -> xa_sys_err(St, "reg: expected (reg <new-name> <register>)")
     end.
@@ -2361,7 +2622,9 @@ xa_sys_h_extern(F, St) ->
     G = xa_sys_sym_name(al_nth(2, F)),
     case (not (al_nth(17, St) =:= 0)) of
         true -> xa_sys_err(St, "extern: only valid at the top level of a routine (not inside if/while/loop)");
-        false -> case (not ((xa_list_len(F) =:= 3) andalso is_list(al_nth(1, F)) andalso al_truthy(xa_sys_memq(G, ["gc", "nogc", "fatal"])))) of
+        false -> case (not ((xa_list_len(F) =:= 3) andalso
+            is_list(al_nth(1, F)) andalso
+            al_truthy(xa_sys_memq(G, ["gc", "nogc", "fatal"])))) of
             true -> xa_sys_err(St, "extern: expected (extern \"name\" gc|nogc|fatal)");
             false -> case (not al_null(xa_sys_abi_static(al_nth(1, F)))) of
                 true -> xa_sys_err(St, ("extern: " ++ al_nth(1, F) ++ " already has a known ABI"));
@@ -2389,7 +2652,10 @@ xa_sys_h_raw(F, St) ->
     case (Mn =:= nil orelse Mn =:= []) of
         true -> xa_sys_err(St, "raw: expected (raw (<ir-op> operand...))");
         false -> case (al_null(xa_sys_spec(Mn)) orelse (Mn =:= "call-r") orelse (Mn =:= "jmp-r")) of
-            true -> xa_sys_err(St, ("raw: op " ++ Mn ++ " is not allowed (control flow, labels and ops the checker cannot analyse are rejected)"));
+            true -> xa_sys_err(
+                St,
+                ("raw: op " ++ Mn ++ " is not allowed (control flow, labels and ops the checker cannot analyse are rejected)")
+            );
             false -> xa_sys_emit_op("raw", Mn, al_cdr(R), St)
         end
     end.
@@ -2409,7 +2675,9 @@ xa_sys_jcc_inv(C, L, St) ->
 
 %% Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf.
 xa_sys_cond_ok_p(C) ->
-    ((xa_list_len(C) =:= 3) andalso (not al_null(xa_sys_cc(xa_sys_head(C)))) andalso (not (xa_sys_head(C) =:= "ovf"))).
+    ((xa_list_len(C) =:= 3) andalso
+        (not al_null(xa_sys_cc(xa_sys_head(C)))) andalso
+        (not (xa_sys_head(C) =:= "ovf"))).
 
 %% Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri.
 xa_sys_emit_cond(C, St) ->
@@ -2423,7 +2691,10 @@ xa_sys_if_shape_ok_p(F) ->
     Th = al_nth(2, F),
     El = al_nth(3, F),
     N = xa_list_len(F),
-    ((N >= 3) andalso (N =< 4) andalso (xa_sys_head(Th) =:= "then") andalso ((N =:= 3) orelse (xa_sys_head(El) =:= "else"))).
+    ((N >= 3) andalso
+        (N =< 4) andalso
+        (xa_sys_head(Th) =:= "then") andalso
+        ((N =:= 3) orelse (xa_sys_head(El) =:= "else"))).
 
 %% merge the two arms of an if: unreachable arms do not contribute a depth
 xa_sys_if_merge(St, R1, D1, R2, D2, D0) ->
@@ -2459,19 +2730,31 @@ xa_sys_h_if(F, St0) ->
             HasElse = (xa_list_len(F) =:= 4),
             St1 = xa_sys_st_set(St0, 1, (N + 2)),
             St2 = xa_sys_emit_cond(C, St1),
-            St3 = xa_sys_jcc_inv(C, case al_truthy(HasElse) of
-    true -> Lelse;
-    false -> Lend
-end, St2),
+            St3 = xa_sys_jcc_inv(
+                C,
+                case al_truthy(HasElse) of
+                    true -> Lelse;
+                    false -> Lend
+                end,
+                St2
+            ),
             St4 = xa_sys_arm(al_cdr(al_nth(2, F)), St3),
             case al_truthy(HasElse) of
                 true ->
                     R1 = al_nth(16, St4),
                     D1 = al_nth(15, St4),
-                    St5 = xa_sys_st_set(xa_sys_st_set(case al_truthy(R1) of
-    true -> xa_sys_jmp_to(Lend, St4);
-    false -> St4
-end, 15, D0), 16, true),
+                    St5 = xa_sys_st_set(
+                        xa_sys_st_set(
+                            case al_truthy(R1) of
+                                true -> xa_sys_jmp_to(Lend, St4);
+                                false -> St4
+                            end,
+                            15,
+                            D0
+                        ),
+                        16,
+                        true
+                    ),
                     St6 = xa_sys_lbl_at(Lelse, St5),
                     St7 = xa_sys_arm(al_cdr(al_nth(3, F)), St6),
                     xa_sys_if_merge(xa_sys_lbl_at(Lend, St7), R1, D1, al_nth(16, St7), al_nth(15, St7), D0);
@@ -2492,7 +2775,11 @@ xa_sys_loop_upd_loop(Xs, I, V, K, Acc) ->
 
 %% Update one field of the innermost active loop descriptor on the Alien-S loop stack.
 xa_sys_loop_upd(St, I, V) ->
-    xa_sys_st_set(St, 6, [xa_sys_loop_upd_loop(al_car(al_nth(6, St)), I, V, 0, nil) | al_cdr(al_nth(6, St))]).
+    xa_sys_st_set(
+        St,
+        6,
+        [xa_sys_loop_upd_loop(al_car(al_nth(6, St)), I, V, 0, nil) | al_cdr(al_nth(6, St))]
+    ).
 
 %% leave a loop: the body end (if reachable) must be balanced; the state after the loop is its exit state
 xa_sys_pop_loop(St, Kind) ->
@@ -2506,10 +2793,14 @@ xa_sys_pop_loop(St, Kind) ->
     case (Kind =:= "while") of
         true -> xa_sys_st_set(xa_sys_st_set(St2, 16, true), 15, Entry);
         false ->
-            xa_sys_st_set(xa_sys_st_set(St2, 16, al_nth(4, Top)), 15, case al_truthy(al_nth(4, Top)) of
-    true -> al_nth(3, Top);
-    false -> Entry
-end)
+            xa_sys_st_set(
+                xa_sys_st_set(St2, 16, al_nth(4, Top)),
+                15,
+                case al_truthy(al_nth(4, Top)) of
+                    true -> al_nth(3, Top);
+                    false -> Entry
+                end
+            )
     end.
 
 %% Lower structured Alien-S (while (cc A B) ...) with balanced push-depth checking.
@@ -2571,7 +2862,10 @@ xa_sys_h_break_if(F, St) ->
         false -> case al_null(al_nth(6, St)) of
             true -> xa_sys_err(St, "break-if: outside of a loop");
             false -> St1 = xa_sys_note_exit(St, "break-if"),
-            xa_sys_emit(xa_sys_emit_cond(al_nth(1, F), St1), xa_sys_op2("jcc", xa_sys_cc(xa_sys_head(al_nth(1, F))), al_nth(0, al_car(al_nth(6, St)))))
+            xa_sys_emit(
+                xa_sys_emit_cond(al_nth(1, F), St1),
+                xa_sys_op2("jcc", xa_sys_cc(xa_sys_head(al_nth(1, F))), al_nth(0, al_car(al_nth(6, St))))
+            )
         end
     end.
 
@@ -2787,10 +3081,13 @@ xa_sys_form_d(H, F, St) ->
                         true -> xa_sys_h_break(1, F, St);
                         false -> case (H =:= "break-if") of
                             true -> xa_sys_h_break_if(F, St);
-                            false -> xa_sys_err(St, ("unknown Alien-S op: " ++ case (H =:= nil orelse H =:= []) of
-    true -> "?";
-    false -> H
-end))
+                            false -> xa_sys_err(
+                                St,
+                                ("unknown Alien-S op: " ++ case (H =:= nil orelse H =:= []) of
+                                    true -> "?";
+                                    false -> H
+                                end)
+                            )
                         end
                     end
                 end
@@ -2804,7 +3101,10 @@ xa_sys_form(F, St) ->
     case (H =:= nil orelse H =:= []) of
         true -> xa_sys_err(St, "bad statement: expected (op args...)");
         false -> case (al_null(al_nth(16, St)) andalso (not (H =:= "label")) andalso (not (H =:= "entry"))) of
-            true -> xa_sys_err(St, "unreachable statement after a terminator (ret/jump/tail-call/epilogue/break/continue/fatal call)");
+            true -> xa_sys_err(
+                St,
+                "unreachable statement after a terminator (ret/jump/tail-call/epilogue/break/continue/fatal call)"
+            );
             false -> xa_sys_form_a(H, F, St)
         end
     end.
@@ -2891,7 +3191,8 @@ xa_sys_attrs(Fs, St) ->
     case (H =:= "may-gc") of
         true -> xa_sys_attrs(al_cdr(Fs), xa_sys_st_set(St, 5, true));
         false -> case (H =:= "result") of
-            true -> case ((xa_list_len(al_car(Fs)) =:= 2) andalso (not al_null(xa_sys_reg_num(xa_sys_sym_name(al_nth(1, al_car(Fs))))))) of
+            true -> case ((xa_list_len(al_car(Fs)) =:= 2) andalso
+                (not al_null(xa_sys_reg_num(xa_sys_sym_name(al_nth(1, al_car(Fs))))))) of
                 true -> xa_sys_attrs(al_cdr(Fs), St);
                 false -> ["result: bad register name"]
             end;
@@ -2931,7 +3232,10 @@ xa_sys_attrs(Fs, St) ->
 xa_sys_clobber_bad(Ws, St) ->
     case (Ws =:= nil orelse Ws =:= []) of
         true -> nil;
-        false -> case (al_truthy(xa_sys_callee_saved_p(al_car(Ws))) andalso (not al_truthy(xa_sys_memq(al_car(Ws), al_nth(11, St)))) andalso (not (al_truthy(al_nth(9, St)) andalso ((al_car(Ws) =:= 3) orelse (al_car(Ws) =:= 14) orelse (al_car(Ws) =:= 15))))) of
+        false -> case (al_truthy(xa_sys_callee_saved_p(al_car(Ws))) andalso
+            (not al_truthy(xa_sys_memq(al_car(Ws), al_nth(11, St)))) andalso
+            (not (al_truthy(al_nth(9, St)) andalso
+                ((al_car(Ws) =:= 3) orelse (al_car(Ws) =:= 14) orelse (al_car(Ws) =:= 15))))) of
             true -> al_car(Ws);
             false -> xa_sys_clobber_bad(al_cdr(Ws), St)
         end
@@ -2962,7 +3266,10 @@ xa_sys_finish(St) ->
                     false -> case (not (al_nth(15, St) =:= 0)) of
                         true -> ["err", "unbalanced push/pop at the end of the routine"];
                         false -> case al_truthy(al_nth(16, St)) of
-                            true -> ["err", "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"];
+                            true -> [
+                                "err",
+                                "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"
+                            ];
                             false -> ["ok", lists:reverse(al_nth(0, St))]
                         end
                     end
@@ -2983,15 +3290,43 @@ xa_sys_run(NameOp, AttrsRes) ->
 
 %% Reject empty routine names or names containing '.' which would confuse local-label prefixing.
 xa_sys_name_bad_p(Nm) ->
-    case xa_sys_contains_loop(Nm, ".", 0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (al_len(Nm) =:= 0) end.
+    case xa_sys_contains_loop(Nm, ".", 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (al_len(Nm) =:= 0)
+    end.
 
 %% (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 %% the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
 xa_sys_st0(NameOp, Env) ->
-    [nil, 0, nil, case is_list(Env) of
-    true -> nil;
-    false -> Env
-end, nil, nil, nil, nil, nil, nil, NameOp, nil, nil, nil, nil, 0, true, 0, nil, nil, nil, nil, nil].
+    [
+        nil,
+        0,
+        nil,
+        case is_list(Env) of
+            true -> nil;
+            false -> Env
+        end,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        NameOp,
+        nil,
+        nil,
+        nil,
+        nil,
+        0,
+        true,
+        0,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil
+    ].
 
 %% Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
 xa_sys_compile(Name, Params, Forms) ->
@@ -3139,7 +3474,16 @@ xa_slot_off(Slot) ->
 %% Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
 %% self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
 xa_rt_data_bclo(Clbl, Flbl, Arity, Acc) ->
-    xa_asm(Acc, align8(), label(Clbl), quad_data(10272), quad_label(Flbl), quad_data(Arity), quad_data(0), quad_data(7)).
+    xa_asm(
+        Acc,
+        align8(),
+        label(Clbl),
+        quad_data(10272),
+        quad_label(Flbl),
+        quad_data(Arity),
+        quad_data(0),
+        quad_data(7)
+    ).
 
 %% Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
 xa_rt_act_emit_u32s_onto(Xs, Acc) ->
@@ -3154,7 +3498,72 @@ xa_rt_act_emit_u32s_onto(Xs, Acc) ->
 
 %% Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
 xa_rt_act_sha_k_list() ->
-    [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298].
+    [
+        1116352408,
+        1899447441,
+        3049323471,
+        3921009573,
+        961987163,
+        1508970993,
+        2453635748,
+        2870763221,
+        3624381080,
+        310598401,
+        607225278,
+        1426881987,
+        1925078388,
+        2162078206,
+        2614888103,
+        3248222580,
+        3835390401,
+        4022224774,
+        264347078,
+        604807628,
+        770255983,
+        1249150122,
+        1555081692,
+        1996064986,
+        2554220882,
+        2821834349,
+        2952996808,
+        3210313671,
+        3336571891,
+        3584528711,
+        113926993,
+        338241895,
+        666307205,
+        773529912,
+        1294757372,
+        1396182291,
+        1695183700,
+        1986661051,
+        2177026350,
+        2456956037,
+        2730485921,
+        2820302411,
+        3259730800,
+        3345764771,
+        3516065817,
+        3600352804,
+        4094571909,
+        275423344,
+        430227734,
+        506948616,
+        659060556,
+        883997877,
+        958139571,
+        1322822218,
+        1537002063,
+        1747873779,
+        1955562222,
+        2024104815,
+        2227730452,
+        2361852424,
+        2428436474,
+        2756734187,
+        3204031479,
+        3329325298
+    ].
 
 %% Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
 %% Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
@@ -3702,9 +4111,16 @@ xa_peep_emit(Ins, Acc) ->
                         end
                     end
                 end;
-                2 -> case ((Op1 =:= 3) andalso (al_nth(1, Prev) =:= 5) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(2, Prev) =:= al_nth(3, Ins))) of
+                2 -> case ((Op1 =:= 3) andalso
+                    (al_nth(1, Prev) =:= 5) andalso
+                    (al_nth(2, Ins) =:= 5) andalso
+                    (al_nth(2, Prev) =:= al_nth(3, Ins))) of
                     true -> xa_peep_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc);
-                    false -> case ((Op1 =:= 2) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
+                    false -> case ((Op1 =:= 2) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso
+                        (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso
+                        (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
                         true -> Acc;
                         false -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
                         case (Fw =:= nil orelse Fw =:= []) of
@@ -3725,17 +4141,26 @@ xa_peep_emit(Ins, Acc) ->
                     true -> xa_peep_fold_pp(al_nth(1, Prev), al_nth(1, Ins), al_cdr(Acc));
                     false -> [Ins | Acc]
                 end;
-                79 -> case ((Op1 =:= 79) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))) of
+                79 -> case ((Op1 =:= 79) andalso
+                    (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                    (al_nth(2, Prev) =:= al_nth(2, Ins))) of
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
-                80 -> case (((Op1 =:= 79) andalso (al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse ((Op1 =:= 80) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)))) of
+                80 -> case (((Op1 =:= 79) andalso
+                        (al_nth(1, Prev) =:= al_nth(2, Ins)) andalso
+                        (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse
+                    ((Op1 =:= 80) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        (al_nth(2, Prev) =:= al_nth(2, Ins)))) of
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
                 94 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 94) andalso (((al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))))) of
+                    false -> case ((Op1 =:= 94) andalso
+                        (((al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse
+                            ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))))) of
                         true -> Acc;
                         false -> [Ins | Acc]
                     end
@@ -4048,7 +4473,11 @@ xa_peep_eflags_safe_next_p(Ins) ->
 %% instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
 xa_peep_dead_zero_alu_p(Ins, NextIns) ->
     Op = al_car(Ins),
-    case ((Op =:= 11) orelse (Op =:= 12) orelse (Op =:= 32) orelse (Op =:= 33)) of true -> case (al_nth(2, Ins) =:= 0) of true -> xa_peep_eflags_safe_next_p(NextIns); false -> nil end; false -> nil end.
+    case ((Op =:= 11) orelse (Op =:= 12) orelse (Op =:= 32) orelse (Op =:= 33)) of
+        true ->
+            case (al_nth(2, Ins) =:= 0) of true -> xa_peep_eflags_safe_next_p(NextIns); false -> nil end;
+        false -> nil
+    end.
 
 %% Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
 xa_peep_next_real_ins(Xs) ->
@@ -4057,9 +4486,9 @@ xa_peep_next_real_ins(Xs) ->
         false -> case al_truthy(xa_peep_nop_p(al_car(Xs))) of
             true -> xa_peep_next_real_ins(al_cdr(Xs));
             false -> case al_truthy(begin
-    Op = al_car(al_car(Xs)),
-    ((Op =:= 50) orelse (Op =:= 51))
-end) of
+                Op = al_car(al_car(Xs)),
+                ((Op =:= 50) orelse (Op =:= 51))
+            end) of
                 true -> xa_peep_next_real_ins(al_cdr(Xs));
                 false -> al_car(Xs)
             end
@@ -4073,9 +4502,14 @@ xa_peep_o2_emit_mov(Prev, Ins, Acc, NextIns) ->
         true -> xa_peep_o2_fold_movmov(Prev, Ins, Acc, NextIns);
         false -> case (Op1 =:= 14) of
             true -> xa_peep_o2_fold_lea(Prev, Ins, 1, Acc, NextIns);
-            false -> case ((Op1 =:= 4) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
+            false -> case ((Op1 =:= 4) andalso
+                (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
                 true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
-                false -> case ((Op1 =:= 2) andalso (al_nth(2, Prev) =:= 5) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
+                false -> case ((Op1 =:= 2) andalso
+                    (al_nth(2, Prev) =:= 5) andalso
+                    (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                    (not (al_nth(2, Ins) =:= al_nth(1, Ins)))) of
                     true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
                     false -> [Ins | Acc]
                 end
@@ -4106,7 +4540,9 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                         Rb = al_nth(2, Prev2),
                         I1 = al_nth(1, Ins),
                         I2 = al_nth(2, Ins),
-                        case ((((I1 =:= Rb) andalso (I2 =:= Ra)) orelse ((I1 =:= Ra) andalso (I2 =:= Rb))) andalso al_null(xa_peep_op_modifies_reg_p(Prev, Ra)) andalso al_null(xa_peep_op_modifies_reg_p(Prev, Rb))) of
+                        case ((((I1 =:= Rb) andalso (I2 =:= Ra)) orelse ((I1 =:= Ra) andalso (I2 =:= Rb))) andalso
+                            al_null(xa_peep_op_modifies_reg_p(Prev, Ra)) andalso
+                            al_null(xa_peep_op_modifies_reg_p(Prev, Rb))) of
                             true -> Acc;
                             false -> xa_peep_o2_emit_mov(Prev, Ins, Acc, NextIns)
                         end;
@@ -4120,9 +4556,16 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                     end;
                     false -> case (Op1 =:= 14) of
                         true -> xa_peep_o2_fold_lea(Prev, Ins, 2, Acc, NextIns);
-                        false -> case ((Op1 =:= 3) andalso (al_nth(1, Prev) =:= 5) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(2, Prev) =:= al_nth(3, Ins))) of
+                        false -> case ((Op1 =:= 3) andalso
+                            (al_nth(1, Prev) =:= 5) andalso
+                            (al_nth(2, Ins) =:= 5) andalso
+                            (al_nth(2, Prev) =:= al_nth(3, Ins))) of
                             true -> xa_peep_o2_fold_storeload(al_nth(3, Prev), al_nth(1, Ins), Acc, NextIns);
-                            false -> case ((Op1 =:= 2) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
+                            false -> case ((Op1 =:= 2) andalso
+                                (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                                (al_nth(2, Prev) =:= al_nth(2, Ins)) andalso
+                                (al_nth(3, Prev) =:= al_nth(3, Ins)) andalso
+                                (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
                                 true -> Acc;
                                 false -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
                                 case (Fw =:= nil orelse Fw =:= []) of
@@ -4133,9 +4576,17 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                         end
                     end
                 end;
-                3 -> case ((Op1 =:= 2) andalso (al_nth(2, Prev) =:= 5) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(1, Prev) =:= al_nth(3, Ins)) andalso (al_nth(3, Prev) =:= al_nth(2, Ins)) andalso (not (al_nth(1, Prev) =:= 5))) of
+                3 -> case ((Op1 =:= 2) andalso
+                    (al_nth(2, Prev) =:= 5) andalso
+                    (al_nth(1, Ins) =:= 5) andalso
+                    (al_nth(1, Prev) =:= al_nth(3, Ins)) andalso
+                    (al_nth(3, Prev) =:= al_nth(2, Ins)) andalso
+                    (not (al_nth(1, Prev) =:= 5))) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 3) andalso (al_nth(1, Prev) =:= 5) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))) of
+                    false -> case ((Op1 =:= 3) andalso
+                        (al_nth(1, Prev) =:= 5) andalso
+                        (al_nth(1, Ins) =:= 5) andalso
+                        (al_nth(2, Prev) =:= al_nth(2, Ins))) of
                         true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
                         false -> [Ins | Acc]
                     end
@@ -4158,7 +4609,9 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                 end;
                 11 -> case al_truthy(xa_peep_dead_zero_alu_p(Ins, NextIns)) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 11) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 11) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
                         true -> Sum = (al_nth(2, Prev) + al_nth(2, Ins)),
                         case (Sum =:= 0) of
                             true -> al_cdr(Acc);
@@ -4172,7 +4625,9 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                 end;
                 12 -> case al_truthy(xa_peep_dead_zero_alu_p(Ins, NextIns)) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 12) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 12) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
                         true -> Sum_1 = (al_nth(2, Prev) + al_nth(2, Ins)),
                         case (Sum_1 =:= 0) of
                             true -> al_cdr(Acc);
@@ -4210,7 +4665,9 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                 end;
                 34 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 34) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 34) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
                         true -> K1 = al_nth(2, Prev),
                         K2 = al_nth(2, Ins),
                         Sum_2 = (K1 + K2),
@@ -4223,7 +4680,9 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                 end;
                 36 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> case ((Op1 =:= 36) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
+                    false -> case ((Op1 =:= 36) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        al_truthy(xa_peep_eflags_safe_next_p(NextIns))) of
                         true -> K1_1 = al_nth(2, Prev),
                         K2_1 = al_nth(2, Ins),
                         Sum_3 = (K1_1 + K2_1),
@@ -4242,15 +4701,24 @@ xa_peep_o2_emit(Ins, Acc, NextIns) ->
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
-                79 -> case ((Op1 =:= 79) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))) of
+                79 -> case ((Op1 =:= 79) andalso
+                    (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                    (al_nth(2, Prev) =:= al_nth(2, Ins))) of
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
-                80 -> case (((Op1 =:= 79) andalso (al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse ((Op1 =:= 80) andalso (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins)))) of
+                80 -> case (((Op1 =:= 79) andalso
+                        (al_nth(1, Prev) =:= al_nth(2, Ins)) andalso
+                        (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse
+                    ((Op1 =:= 80) andalso
+                        (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
+                        (al_nth(2, Prev) =:= al_nth(2, Ins)))) of
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
-                94 -> case ((Op1 =:= 94) andalso (((al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))))) of
+                94 -> case ((Op1 =:= 94) andalso
+                    (((al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse
+                        ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))))) of
                     true -> Acc;
                     false -> [Ins | Acc]
                 end;
@@ -4264,7 +4732,9 @@ xa_peep_o2_emit_lbl(Ins, Acc, NextIns) ->
     Prev = al_car(Acc),
     case al_truthy(xa_o2_branch_to_p(Prev, Lbl)) of
         true -> xa_peep_o2_emit(Ins, al_cdr(Acc), NextIns);
-        false -> case ((al_car(Prev) =:= 51) andalso (not al_null(al_cdr(Acc))) andalso al_truthy(xa_o2_branch_to_p(al_car(al_cdr(Acc)), Lbl))) of
+        false -> case ((al_car(Prev) =:= 51) andalso
+            (not al_null(al_cdr(Acc))) andalso
+            al_truthy(xa_o2_branch_to_p(al_car(al_cdr(Acc)), Lbl))) of
             true -> xa_peep_o2_emit(Ins, [Prev | al_cdr(al_cdr(Acc))], NextIns);
             false -> [Ins | Acc]
         end
@@ -4288,7 +4758,10 @@ xa_peep_o2_emit_copy3(Prev, Ins, Acc, NextIns) ->
         true ->
             Prev2 = al_car(al_cdr(Acc)),
             Op2a = al_car(Prev2),
-            case (al_truthy(xa_peep_o2_copy3_src_p(Op2a)) andalso (al_nth(2, Prev) =:= al_nth(1, Prev2)) andalso (not (al_nth(1, Prev) =:= al_nth(2, Prev))) andalso al_truthy(xa_o2_overwrites_reg_p(Ins, al_nth(1, Prev2)))) of
+            case (al_truthy(xa_peep_o2_copy3_src_p(Op2a)) andalso
+                (al_nth(2, Prev) =:= al_nth(1, Prev2)) andalso
+                (not (al_nth(1, Prev) =:= al_nth(2, Prev))) andalso
+                al_truthy(xa_o2_overwrites_reg_p(Ins, al_nth(1, Prev2)))) of
                 true ->
                     Rc = al_nth(1, Prev),
                     case ((Op2a =:= 1) andalso (Rc =:= al_nth(2, Prev2))) of
@@ -4354,22 +4827,56 @@ xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
             case al_truthy(Dead) of
                 true -> case (Op0 =:= 0) of
                     true -> A1 = xa_peep_o2_emit(I0, Acc, NextIns),
-                    xa_peep_o2_loop(R1, A1, Ftbl, nil, case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not ((I0 =:= Orig) andalso (is_list(A1) andalso A1 =/= []) andalso (al_car(A1) =:= Orig) andalso (al_cdr(A1) =:= Acc))) end);
+                    xa_peep_o2_loop(
+                        R1,
+                        A1,
+                        Ftbl,
+                        nil,
+                        case Chg of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not ((I0 =:= Orig) andalso
+                            (is_list(A1) andalso A1 =/= []) andalso
+                            (al_car(A1) =:= Orig) andalso
+                            (al_cdr(A1) =:= Acc)))
+                        end
+                    );
                     false -> case al_truthy(xa_o2_pseudo_p(Op0)) of
                         true -> A1_1 = xa_peep_o2_emit(I0, Acc, NextIns),
-                        xa_peep_o2_loop(R1, A1_1, Ftbl, true, case Chg of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> (not ((I0 =:= Orig) andalso (is_list(A1_1) andalso A1_1 =/= []) andalso (al_car(A1_1) =:= Orig) andalso (al_cdr(A1_1) =:= Acc))) end);
+                        xa_peep_o2_loop(
+                            R1,
+                            A1_1,
+                            Ftbl,
+                            true,
+                            case Chg of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    (not ((I0 =:= Orig) andalso
+                                (is_list(A1_1) andalso A1_1 =/= []) andalso
+                                (al_car(A1_1) =:= Orig) andalso
+                                (al_cdr(A1_1) =:= Acc)))
+                            end
+                        );
                         false -> xa_peep_o2_loop(R1, Acc, Ftbl, true, true)
                     end
                 end;
                 false -> case al_truthy(xa_peep_nop_p(I0)) of
                     true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
-                    false -> Ti = case ((not (Ftbl =:= nil orelse Ftbl =:= [])) andalso ((Op0 =:= 7) orelse (Op0 =:= 8) orelse (Op0 =:= 5) orelse (Op0 =:= 6))) of
+                    false -> Ti = case ((not (Ftbl =:= nil orelse Ftbl =:= [])) andalso
+                        ((Op0 =:= 7) orelse (Op0 =:= 8) orelse (Op0 =:= 5) orelse (Op0 =:= 6))) of
                         true -> xa_o2_thread_inst(I0, Ftbl);
                         false -> I0
                     end,
                     Top = al_car(Ti),
                     A1_2 = xa_peep_o2_emit(Ti, Acc, NextIns),
-                    Nchg = case Chg of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> (not ((Ti =:= Orig) andalso (is_list(A1_2) andalso A1_2 =/= []) andalso (al_car(A1_2) =:= Orig) andalso (al_cdr(A1_2) =:= Acc))) end,
+                    Nchg = case Chg of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            (not ((Ti =:= Orig) andalso
+    (is_list(A1_2) andalso A1_2 =/= []) andalso
+    (al_car(A1_2) =:= Orig) andalso
+    (al_cdr(A1_2) =:= Acc)))
+                    end,
                     xa_peep_o2_loop(R1, A1_2, Ftbl, xa_o2_term_p(Top), Nchg)
                 end
             end
@@ -4411,31 +4918,51 @@ xa_gcd_hibit(M, I) ->
 xa_gcd_memop(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 38 -> [al_nth(2, Ins), al_nth(3, Ins), case Op of
-    2 -> 8;
-    135 -> 4;
-    143 -> 2;
-    _ -> 1
-end, 0];
-        AlCase_2 when AlCase_2 =:= 81; AlCase_2 =:= 95; AlCase_2 =:= 97; AlCase_2 =:= 106; AlCase_2 =:= 111; AlCase_2 =:= 114; AlCase_2 =:= 121; AlCase_2 =:= 126; AlCase_2 =:= 127; AlCase_2 =:= 134; AlCase_2 =:= 171 -> [al_nth(2, Ins), al_nth(3, Ins), case Op of
-    AlCase_3 when AlCase_3 =:= 106; AlCase_3 =:= 121; AlCase_3 =:= 127 -> 32;
-    AlCase_4 when AlCase_4 =:= 81; AlCase_4 =:= 97; AlCase_4 =:= 134; AlCase_4 =:= 171 -> 16;
-    AlCase_5 when AlCase_5 =:= 114; AlCase_5 =:= 126 -> 4;
-    _ -> 8
-end, 0];
+        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 38 -> [
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            case Op of
+                2 -> 8;
+                135 -> 4;
+                143 -> 2;
+                _ -> 1
+            end,
+            0
+        ];
+        AlCase_2 when AlCase_2 =:= 81; AlCase_2 =:= 95; AlCase_2 =:= 97; AlCase_2 =:= 106; AlCase_2 =:= 111; AlCase_2 =:= 114; AlCase_2 =:= 121; AlCase_2 =:= 126; AlCase_2 =:= 127; AlCase_2 =:= 134; AlCase_2 =:= 171 -> [
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            case Op of
+                AlCase_3 when AlCase_3 =:= 106; AlCase_3 =:= 121; AlCase_3 =:= 127 -> 32;
+                AlCase_4 when AlCase_4 =:= 81; AlCase_4 =:= 97; AlCase_4 =:= 134; AlCase_4 =:= 171 -> 16;
+                AlCase_5 when AlCase_5 =:= 114; AlCase_5 =:= 126 -> 4;
+                _ -> 8
+            end,
+            0
+        ];
         3 -> [al_nth(1, Ins), al_nth(2, Ins), 8, 1];
-        142 -> [al_nth(1, Ins), al_nth(2, Ins), 8, case ((al_nth(3, Ins) =:= 7) orelse ((al_nth(3, Ins) band 7) =:= 0)) of
-    true -> 1;
-    false -> 2
-end];
-        AlCase_6 when AlCase_6 =:= 39; AlCase_6 =:= 136; AlCase_6 =:= 144; AlCase_6 =:= 96; AlCase_6 =:= 98; AlCase_6 =:= 107; AlCase_6 =:= 115; AlCase_6 =:= 122; AlCase_6 =:= 128; AlCase_6 =:= 151 -> [al_nth(1, Ins), al_nth(2, Ins), case Op of
-    39 -> 1;
-    144 -> 2;
-    AlCase_7 when AlCase_7 =:= 136; AlCase_7 =:= 115 -> 4;
-    96 -> 8;
-    AlCase_8 when AlCase_8 =:= 98; AlCase_8 =:= 151 -> 16;
-    _ -> 32
-end, 2];
+        142 -> [
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            8,
+            case ((al_nth(3, Ins) =:= 7) orelse ((al_nth(3, Ins) band 7) =:= 0)) of
+                true -> 1;
+                false -> 2
+            end
+        ];
+        AlCase_6 when AlCase_6 =:= 39; AlCase_6 =:= 136; AlCase_6 =:= 144; AlCase_6 =:= 96; AlCase_6 =:= 98; AlCase_6 =:= 107; AlCase_6 =:= 115; AlCase_6 =:= 122; AlCase_6 =:= 128; AlCase_6 =:= 151 -> [
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            case Op of
+                39 -> 1;
+                144 -> 2;
+                AlCase_7 when AlCase_7 =:= 136; AlCase_7 =:= 115 -> 4;
+                96 -> 8;
+                AlCase_8 when AlCase_8 =:= 98; AlCase_8 =:= 151 -> 16;
+                _ -> 32
+            end,
+            2
+        ];
         AlCase_9 when AlCase_9 =:= 72; AlCase_9 =:= 73; AlCase_9 =:= 74 -> [al_nth(1, Ins), al_nth(2, Ins), 8, 3];
         14 -> [al_nth(2, Ins), al_nth(3, Ins), 0, 4];
         AlCase_10 when AlCase_10 =:= 40; AlCase_10 =:= 42; AlCase_10 =:= 44; AlCase_10 =:= 120; AlCase_10 =:= 148 -> [al_nth(2, Ins), nil, nil, 5];
@@ -4499,9 +5026,12 @@ xa_gcd_window_ok_p(Ins, Regs) ->
     Op = al_car(Ins),
     case Op of
         AlCase_1 when AlCase_1 =:= 4; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 70 -> (not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs)));
-        1 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso (not al_truthy(xa_sys_memq(al_nth(2, Ins), Regs))));
-        AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso (not al_truthy(xa_sys_memq(al_nth(2, Ins), Regs))));
-        3 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso (not al_truthy(xa_sys_memq(al_nth(3, Ins), Regs))));
+        1 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso
+            (not al_truthy(xa_sys_memq(al_nth(2, Ins), Regs))));
+        AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso
+            (not al_truthy(xa_sys_memq(al_nth(2, Ins), Regs))));
+        3 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso
+            (not al_truthy(xa_sys_memq(al_nth(3, Ins), Regs))));
         142 -> (not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs)));
         _ -> nil
     end.
@@ -4517,10 +5047,14 @@ xa_gcd_jtables(Ds, Cur, Acc) ->
         false -> case (al_car(al_car(Ds)) =:= 0) of
             true -> xa_gcd_jtables(al_cdr(Ds), al_nth(1, al_car(Ds)), Acc);
             false -> case ((al_car(al_car(Ds)) =:= 47) andalso (not (Cur =:= nil orelse Cur =:= []))) of
-                true -> xa_gcd_jtables(al_cdr(Ds), Cur, al_put(Acc, Cur, [al_nth(1, al_car(Ds)) | case maps:is_key(Cur, Acc) of
-    true -> maps:get(Cur, Acc, nil);
-    false -> nil
-end]));
+                true -> xa_gcd_jtables(
+                    al_cdr(Ds),
+                    Cur,
+                    al_put(Acc, Cur, [al_nth(1, al_car(Ds)) | case maps:is_key(Cur, Acc) of
+                        true -> maps:get(Cur, Acc, nil);
+                        false -> nil
+                    end])
+                );
                 false -> xa_gcd_jtables(al_cdr(Ds), nil, Acc)
             end
         end
@@ -4543,7 +5077,14 @@ xa_gcd_label_ids(Xs, Chunks, K, Ids, Leas, Jr) ->
             false -> xa_gcd_label_ids(al_car(Chunks), al_cdr(Chunks), K, Ids, Leas, Jr)
         end;
         false -> case (al_car(al_car(Xs)) =:= 0) of
-            true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, al_wrap((K + 1)), al_put(Ids, al_car(al_cdr(al_car(Xs))), K), Leas, Jr);
+            true -> xa_gcd_label_ids(
+                al_cdr(Xs),
+                Chunks,
+                al_wrap((K + 1)),
+                al_put(Ids, al_car(al_cdr(al_car(Xs))), K),
+                Leas,
+                Jr
+            );
             false -> case (al_car(al_car(Xs)) =:= 15) of
                 true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, [al_car(al_cdr(al_cdr(al_car(Xs)))) | Leas], Jr);
                 false -> case (al_car(al_car(Xs)) =:= 60) of
@@ -4558,7 +5099,8 @@ xa_gcd_label_ids(Xs, Chunks, K, Ids, Leas, Jr) ->
 xa_gcd_local_ids(Ls, Ids, Acc) ->
     case (Ls =:= nil orelse Ls =:= []) of
         true -> Acc;
-        false -> case (maps:is_key(al_car(Ls), Ids) andalso (not al_truthy(xa_sys_memq(maps:get(al_car(Ls), Ids, nil), Acc)))) of
+        false -> case (maps:is_key(al_car(Ls), Ids) andalso
+            (not al_truthy(xa_sys_memq(maps:get(al_car(Ls), Ids, nil), Acc)))) of
             true -> xa_gcd_local_ids(al_cdr(Ls), Ids, [maps:get(al_car(Ls), Ids, nil) | Acc]);
             false -> xa_gcd_local_ids(al_cdr(Ls), Ids, Acc)
         end
@@ -4570,7 +5112,19 @@ xa_gcd_jt_touch_p(Ins, Rb) ->
     Op = al_car(Ins),
     Rp = xa_gcd_regpos(Op),
     Mo = xa_gcd_memop(Ins),
-    case xa_sys_memq(Op, [0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Rp =:= unk) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xa_gcd_reg_at_p(Ins, Rp, Rb) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> ((not (Mo =:= nil orelse Mo =:= [])) andalso (al_car(Mo) =:= Rb)) end end end.
+    case xa_sys_memq(Op, [0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (Rp =:= unk) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_gcd_reg_at_p(Ins, Rp, Rb) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            ((not (Mo =:= nil orelse Mo =:= [])) andalso (al_car(Mo) =:= Rb))
+                    end
+            end
+    end.
 
 %% True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
 xa_gcd_jt_gap_ok_p(Xs, Jins, Rb, K) ->
@@ -4593,7 +5147,27 @@ xa_gcd_jt_match_p(Tail, Jins) ->
         true -> al_car(al_cdr(Tail));
         false -> nil
     end,
-    case (is_list(Ld) andalso Ld =/= []) of true -> case (al_car(Lea) =:= 15) of true -> case (al_car(Ld) =:= 44) of true -> case (al_nth(2, Ld) =:= al_nth(1, Lea)) of true -> case (al_nth(1, Ld) =:= al_nth(1, Jins)) of true -> xa_gcd_jt_gap_ok_p(al_cdr(al_cdr(Tail)), Jins, al_nth(1, Jins), 2); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case (is_list(Ld) andalso Ld =/= []) of
+        true ->
+            case (al_car(Lea) =:= 15) of
+                true ->
+                    case (al_car(Ld) =:= 44) of
+                        true ->
+                            case (al_nth(2, Ld) =:= al_nth(1, Lea)) of
+                                true ->
+                                    case (al_nth(1, Ld) =:= al_nth(1, Jins)) of
+                                        true ->
+                                            xa_gcd_jt_gap_ok_p(al_cdr(al_cdr(Tail)), Jins, al_nth(1, Jins), 2);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Ids of a jump table's targets, or 'all when a target is not a label of this function.
 xa_gcd_table_ids(Ls, Ids, Acc) ->
@@ -4635,11 +5209,17 @@ xa_gcd_fwd_rbp(Ins, I, Mo, Gen, Kill, St) ->
                             true -> [(Gen bor (M band (Kill bxor -1))), Kill, St];
                             false -> case ((Knd =:= 1) andalso ((al_nth(1, Mo) band 7) =:= 0) andalso (M =:= (M band al_wrap((0 - M))))) of
                                 true -> [Gen, (Kill bor M), St];
-                                false -> case ((Knd =:= 4) andalso al_truthy(xa_gcd_scratch_reg_p(al_nth(1, Ins))) andalso (not al_truthy(xa_sys_memq(al_nth(1, Ins), Pregs)))) of
-                                    true -> [Gen, Kill, al_put(al_put(case (Pregs =:= nil orelse Pregs =:= []) of
-    true -> al_put(St, 11, I);
-    false -> St
-end, 5, [al_nth(1, Ins) | Pregs]), 6, (al_at(St, 6) bor xa_gcd_lowmask(xa_gcd_hibit(M, 0))))];
+                                false -> case ((Knd =:= 4) andalso
+                                    al_truthy(xa_gcd_scratch_reg_p(al_nth(1, Ins))) andalso
+                                    (not al_truthy(xa_sys_memq(al_nth(1, Ins), Pregs)))) of
+                                    true -> [
+                                        Gen,
+                                        Kill,
+                                        al_put(al_put(case (Pregs =:= nil orelse Pregs =:= []) of
+                                            true -> al_put(St, 11, I);
+                                            false -> St
+                                        end, 5, [al_nth(1, Ins) | Pregs]), 6, (al_at(St, 6) bor xa_gcd_lowmask(xa_gcd_hibit(M, 0))))
+                                    ];
                                     false -> bail
                                 end
                             end
@@ -4658,7 +5238,8 @@ xa_gcd_fwd_mem(Ins, I, Gen, Kill, St) ->
         true -> bail;
         false -> case al_truthy(xa_gcd_reg_at_p(Ins, Rp, 5)) of
             true -> bail;
-            false -> case ((not (Pregs =:= nil orelse Pregs =:= [])) andalso (not al_truthy(xa_gcd_window_ok_p(Ins, Pregs)))) of
+            false -> case ((not (Pregs =:= nil orelse Pregs =:= [])) andalso
+                (not al_truthy(xa_gcd_window_ok_p(Ins, Pregs)))) of
                 true -> bail;
                 false -> case (al_car(Ins) =:= 15) of
                     true -> [Gen, Kill, al_put(St, 7, al_nth(2, Ins))];
@@ -4687,7 +5268,14 @@ xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St) ->
     case (R =:= bail) of
         true -> bail;
         false -> case (al_car(al_car(Xs)) =:= 15) of
-            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), al_nth(0, R), al_nth(1, R), Evs, al_put(al_nth(2, R), 8, Xs));
+            true -> xa_gcd_fwd(
+                al_cdr(Xs),
+                al_wrap((I + 1)),
+                al_nth(0, R),
+                al_nth(1, R),
+                Evs,
+                al_put(al_nth(2, R), 8, Xs)
+            );
             false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), al_nth(0, R), al_nth(1, R), Evs, al_nth(2, R))
         end
     end.
@@ -4697,10 +5285,17 @@ xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St) ->
     case (not al_null(al_at(St, 5))) of
         true -> bail;
         false ->
-            xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)], case al_truthy(al_at(St, 4)) of
-    true -> al_put(St, 4, nil);
-    false -> St
-end)
+            xa_gcd_fwd(
+                al_cdr(Xs),
+                al_wrap((I + 1)),
+                0,
+                0,
+                [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)],
+                case al_truthy(al_at(St, 4)) of
+                    true -> al_put(St, 4, nil);
+                    false -> St
+                end
+            )
     end.
 
 %% Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
@@ -4725,12 +5320,17 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                     true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
                     false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                 end;
-                AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 163 -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (al_car(al_cdr(al_cdr(Ins))) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 163 -> case ((al_car(al_cdr(Ins)) =:= 5) orelse
+                    (al_car(al_cdr(al_cdr(Ins))) =:= 5) orelse
+                    (not al_null(al_at(St, 5)))) of
                     true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
                     false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                 end;
                 2 -> B = al_car(al_cdr(al_cdr(Ins))),
-                case ((B =:= 5) andalso al_null(al_at(St, 5)) andalso (not al_truthy(al_at(St, 4))) andalso (not (al_car(al_cdr(Ins)) =:= 5))) of
+                case ((B =:= 5) andalso
+                    al_null(al_at(St, 5)) andalso
+                    (not al_truthy(al_at(St, 4))) andalso
+                    (not (al_car(al_cdr(Ins)) =:= 5))) of
                     true -> M = xa_gcd_range_mask(al_nth(3, Ins), 8, al_at(St, 2)),
                     case (M =:= 0) of
                         true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St);
@@ -4739,13 +5339,19 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             false -> bail
                         end
                     end;
-                    false -> case ((B =:= 5) orelse (B =:= 4) orelse (al_car(al_cdr(Ins)) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                    false -> case ((B =:= 5) orelse
+                        (B =:= 4) orelse
+                        (al_car(al_cdr(Ins)) =:= 5) orelse
+                        (not al_null(al_at(St, 5)))) of
                         true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
                         false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                     end
                 end;
                 3 -> B_1 = al_car(al_cdr(Ins)),
-                case ((B_1 =:= 5) andalso al_null(al_at(St, 5)) andalso (not al_truthy(al_at(St, 4))) andalso (not (al_nth(3, Ins) =:= 5))) of
+                case ((B_1 =:= 5) andalso
+                    al_null(al_at(St, 5)) andalso
+                    (not al_truthy(al_at(St, 4))) andalso
+                    (not (al_nth(3, Ins) =:= 5))) of
                     true -> M_1 = xa_gcd_range_mask(al_nth(2, Ins), 8, al_at(St, 2)),
                     case (M_1 =:= 0) of
                         true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St);
@@ -4754,22 +5360,47 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             false -> bail
                         end
                     end;
-                    false -> case ((B_1 =:= 5) orelse (B_1 =:= 4) orelse (al_nth(3, Ins) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                    false -> case ((B_1 =:= 5) orelse
+                        (B_1 =:= 4) orelse
+                        (al_nth(3, Ins) =:= 5) orelse
+                        (not al_null(al_at(St, 5)))) of
                         true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
                         false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                     end
                 end;
                 0 -> case (al_truthy(al_at(St, 4)) orelse (not al_null(al_at(St, 5)))) of
                     true -> bail;
-                    false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([1, maps:get(al_car(al_cdr(Ins)), al_at(St, 0), nil), I]) | xa_gcd_flush(Gen, Kill, Evs)], St)
+                    false ->
+                        xa_gcd_fwd(
+                            al_cdr(Xs),
+                            al_wrap((I + 1)),
+                            0,
+                            0,
+                            [al_vec([1, maps:get(al_car(al_cdr(Ins)), al_at(St, 0), nil), I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            St
+                        )
                 end;
                 AlCase_3 when AlCase_3 =:= 5; AlCase_3 =:= 6 -> Id = maps:get(al_nth(2, Ins), al_at(St, 0), nil),
                 case (al_truthy(al_at(St, 4)) orelse (not al_null(al_at(St, 5)))) of
                     true -> bail;
                     false -> case (not (Id =:= nil orelse Id =:= [])) of
-                        true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([2, Id, I]) | xa_gcd_flush(Gen, Kill, Evs)], St);
+                        true -> xa_gcd_fwd(
+                            al_cdr(Xs),
+                            al_wrap((I + 1)),
+                            0,
+                            0,
+                            [al_vec([2, Id, I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            St
+                        );
                         false -> case al_truthy(al_at(St, 1)) of
-                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([7, I, 0]) | xa_gcd_flush(Gen, Kill, Evs)], St);
+                            true -> xa_gcd_fwd(
+                                al_cdr(Xs),
+                                al_wrap((I + 1)),
+                                0,
+                                0,
+                                [al_vec([7, I, 0]) | xa_gcd_flush(Gen, Kill, Evs)],
+                                St
+                            );
                             false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                         end
                     end
@@ -4780,10 +5411,25 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                     false -> case (not (Id_1 =:= nil orelse Id_1 =:= [])) of
                         true -> case al_truthy(al_at(St, 4)) of
                             true -> bail;
-                            false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([3, Id_1, I]) | xa_gcd_flush(Gen, Kill, Evs)], St)
+                            false ->
+                                xa_gcd_fwd(
+                                    al_cdr(Xs),
+                                    al_wrap((I + 1)),
+                                    0,
+                                    0,
+                                    [al_vec([3, Id_1, I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                                    St
+                                )
                         end;
                         false -> case (al_truthy(al_at(St, 1)) andalso (not al_truthy(al_at(St, 4)))) of
-                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([4]) | [al_vec([7, I, 1]) | xa_gcd_flush(Gen, Kill, Evs)]], St);
+                            true -> xa_gcd_fwd(
+                                al_cdr(Xs),
+                                al_wrap((I + 1)),
+                                0,
+                                0,
+                                [al_vec([4]) | [al_vec([7, I, 1]) | xa_gcd_flush(Gen, Kill, Evs)]],
+                                St
+                            );
                             false -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St)
                         end
                     end
@@ -4794,11 +5440,21 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                         true -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St);
                         false -> Tl = al_at(St, 7),
                         Jt = al_at(St, 10),
-                        Tids = case ((not (Tl =:= nil orelse Tl =:= [])) andalso al_pairp(al_at(St, 8)) andalso maps:is_key(Tl, Jt) andalso al_truthy(xa_gcd_jt_match_p(al_at(St, 8), Ins))) of
+                        Tids = case ((not (Tl =:= nil orelse Tl =:= [])) andalso
+                            al_pairp(al_at(St, 8)) andalso
+                            maps:is_key(Tl, Jt) andalso
+                            al_truthy(xa_gcd_jt_match_p(al_at(St, 8), Ins))) of
                             true -> xa_gcd_table_ids(maps:get(Tl, Jt, nil), al_at(St, 0), nil);
                             false -> all
                         end,
-                        xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([5, Tids, I]) | xa_gcd_flush(Gen, Kill, Evs)], St)
+                        xa_gcd_fwd(
+                            al_cdr(Xs),
+                            al_wrap((I + 1)),
+                            0,
+                            0,
+                            [al_vec([5, Tids, I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            St
+                        )
                     end
                 end;
                 AlCase_5 when AlCase_5 =:= 9; AlCase_5 =:= 59 -> case al_truthy(al_at(St, 4)) of
@@ -4809,13 +5465,26 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             true -> 2;
                             false -> 1
                         end,
-                        xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([6, I, al_at(St, 6), Sp, case al_null(al_at(St, 5)) of
-    true -> I;
-    false -> al_at(St, 11)
-end]) | xa_gcd_flush(Gen, Kill, Evs)], case al_null(al_at(St, 5)) of
-    true -> St;
-    false -> al_put(al_put(St, 5, nil), 6, 0)
-end)
+                        xa_gcd_fwd(
+                            al_cdr(Xs),
+                            al_wrap((I + 1)),
+                            0,
+                            0,
+                            [al_vec([
+                                6,
+                                I,
+                                al_at(St, 6),
+                                Sp,
+                                case al_null(al_at(St, 5)) of
+                                    true -> I;
+                                    false -> al_at(St, 11)
+                                end
+                            ]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            case al_null(al_at(St, 5)) of
+                                true -> St;
+                                false -> al_put(al_put(St, 5, nil), 6, 0)
+                            end
+                        )
                     end
                 end;
                 21 -> case al_truthy(al_at(St, 4)) of
@@ -4829,9 +5498,19 @@ end)
                 1 -> case ((al_car(al_cdr(Ins)) =:= 4) andalso (al_car(al_cdr(al_cdr(Ins))) =:= 5)) of
                     true -> case (al_truthy(al_at(St, 4)) orelse (not al_null(al_at(St, 5)))) of
                         true -> bail;
-                        false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)], al_put(St, 4, true))
+                        false ->
+                            xa_gcd_fwd(
+                                al_cdr(Xs),
+                                al_wrap((I + 1)),
+                                0,
+                                0,
+                                [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)],
+                                al_put(St, 4, true)
+                            )
                     end;
-                    false -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (al_car(al_cdr(al_cdr(Ins))) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                    false -> case ((al_car(al_cdr(Ins)) =:= 5) orelse
+                        (al_car(al_cdr(al_cdr(Ins))) =:= 5) orelse
+                        (not al_null(al_at(St, 5)))) of
                         true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
                         false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
                     end
@@ -4889,30 +5568,58 @@ xa_gcd_bwd(Evs, Live, K, Cur, Recs, Bs) ->
             case Tag of
                 0 -> xa_gcd_bwd(al_cdr(Evs), (al_at(E, 1) bor (Live band (al_at(E, 2) bxor -1))), K, Cur, Recs, Bs);
                 1 -> Id = al_at(E, 1),
-                xa_gcd_bwd(al_cdr(Evs), Live, Id, [Live | Cur], Recs, case (al_truthy(al_at(Bs, 3)) orelse (Live =:= al_at(al_at(Bs, 0), Id))) of
-    true -> Bs;
-    false -> al_put(Bs, 3, true)
-end);
+                xa_gcd_bwd(
+                    al_cdr(Evs),
+                    Live,
+                    Id,
+                    [Live | Cur],
+                    Recs,
+                    case (al_truthy(al_at(Bs, 3)) orelse (Live =:= al_at(al_at(Bs, 0), Id))) of
+                        true -> Bs;
+                        false -> al_put(Bs, 3, true)
+                    end
+                );
                 AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 3 -> V = xa_gcd_lv(al_at(E, 1), K, Cur, al_at(Bs, 0)),
-                xa_gcd_bwd(al_cdr(Evs), (case (Tag =:= 2) of
-    true -> Live;
-    false -> 0
-end bor case (V < 0) of
-    true -> al_wrap((-1 - V));
-    false -> V
-end), K, Cur, Recs, case ((V < 0) andalso (not al_truthy(al_at(Bs, 4)))) of
-    true -> al_put(Bs, 4, true);
-    false -> Bs
-end);
+                xa_gcd_bwd(
+                    al_cdr(Evs),
+                    (case (Tag =:= 2) of
+                        true -> Live;
+                        false -> 0
+                    end bor case (V < 0) of
+                        true -> al_wrap((-1 - V));
+                        false -> V
+                    end),
+                    K,
+                    Cur,
+                    Recs,
+                    case ((V < 0) andalso (not al_truthy(al_at(Bs, 4)))) of
+                        true -> al_put(Bs, 4, true);
+                        false -> Bs
+                    end
+                );
                 4 -> xa_gcd_bwd(al_cdr(Evs), 0, K, Cur, Recs, Bs);
-                5 -> U = xa_gcd_lv_union(case (al_at(E, 1) =:= all) of
-    true -> xa_gcd_iota(al_at(Bs, 2), nil);
-    false -> al_at(E, 1)
-end, K, Cur, al_at(Bs, 0), 0, nil),
-                xa_gcd_bwd(al_cdr(Evs), al_car(U), K, Cur, Recs, case (al_truthy(al_cdr(U)) andalso (not al_truthy(al_at(Bs, 4)))) of
-    true -> al_put(Bs, 4, true);
-    false -> Bs
-end);
+                5 -> U = xa_gcd_lv_union(
+                    case (al_at(E, 1) =:= all) of
+                        true -> xa_gcd_iota(al_at(Bs, 2), nil);
+                        false -> al_at(E, 1)
+                    end,
+                    K,
+                    Cur,
+                    al_at(Bs, 0),
+                    0,
+                    nil
+                ),
+                xa_gcd_bwd(
+                    al_cdr(Evs),
+                    al_car(U),
+                    K,
+                    Cur,
+                    Recs,
+                    case (al_truthy(al_cdr(U)) andalso (not al_truthy(al_at(Bs, 4)))) of
+                        true -> al_put(Bs, 4, true);
+                        false -> Bs
+                    end
+                );
                 6 -> Hu = case al_null(al_at(Bs, 1)) of
                     true -> [0];
                     false -> xa_gcd_lv_union(al_at(Bs, 1), K, Cur, al_at(Bs, 0), 0, nil)
@@ -4922,10 +5629,17 @@ end);
                     true -> al_put(Bs, 4, true);
                     false -> Bs
                 end,
-                xa_gcd_bwd(al_cdr(Evs), La, K, Cur, case (al_at(E, 3) =:= 1) of
-    true -> [al_vec([al_at(E, 1), La, K, al_at(E, 4)]) | Recs];
-    false -> Recs
-end, Bs1);
+                xa_gcd_bwd(
+                    al_cdr(Evs),
+                    La,
+                    K,
+                    Cur,
+                    case (al_at(E, 3) =:= 1) of
+                        true -> [al_vec([al_at(E, 1), La, K, al_at(E, 4)]) | Recs];
+                        false -> Recs
+                    end,
+                    Bs1
+                );
                 7 -> Hu_1 = xa_gcd_lv_union(al_at(Bs, 1), K, Cur, al_at(Bs, 0), 0, nil),
                 La_1 = (case (al_at(E, 2) =:= 0) of
     true -> Live;
@@ -4981,7 +5695,14 @@ xa_gcd_decide(Recs, L, Rg, Base, Acc) ->
             end,
             case (L1 >= Nd) of
                 true -> xa_gcd_decide(al_cdr(Recs), L1, al_at(Rc, 2), Base, Acc);
-                false -> xa_gcd_decide(al_cdr(Recs), Nd, al_at(Rc, 2), Base, [[al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(Base)) bxor -1)), Nd] | Acc])
+                false ->
+                    xa_gcd_decide(
+                        al_cdr(Recs),
+                        Nd,
+                        al_at(Rc, 2),
+                        Base,
+                        [[al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(Base)) bxor -1)), Nd] | Acc]
+                    )
             end
     end.
 
@@ -4990,7 +5711,11 @@ xa_gcd_emit_fills(M, I, Acc) ->
     case (M =:= 0) of
         true -> Acc;
         false -> case ((M band 1) =:= 1) of
-            true -> xa_gcd_emit_fills((M bsr 1), al_wrap((I + 1)), [[142, 5, al_wrap((-16 - al_wrap((8 * I)))), 7] | Acc]);
+            true -> xa_gcd_emit_fills(
+                (M bsr 1),
+                al_wrap((I + 1)),
+                [[142, 5, al_wrap((-16 - al_wrap((8 * I)))), 7] | Acc]
+            );
             false -> xa_gcd_emit_fills((M bsr 1), al_wrap((I + 1)), Acc)
         end
     end.
@@ -5011,10 +5736,15 @@ xa_gcd_min_back(Ts, Pos, I, Acc) ->
         true -> Acc;
         false ->
             Q = al_at(Pos, al_car(Ts)),
-            xa_gcd_min_back(al_cdr(Ts), Pos, I, case ((Q =< I) andalso ((Acc < 0) orelse (Q < Acc))) of
-    true -> Q;
-    false -> Acc
-end)
+            xa_gcd_min_back(
+                al_cdr(Ts),
+                Pos,
+                I,
+                case ((Q =< I) andalso ((Acc < 0) orelse (Q < Acc))) of
+                    true -> Q;
+                    false -> Acc
+                end
+            )
     end.
 
 %% Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
@@ -5030,24 +5760,35 @@ xa_gcd_back_edges(Evs, Pos, Hids, All, Acc) ->
                     true -> al_at(Pos, al_at(E, 1));
                     false -> -1
                 end;
-                5 -> xa_gcd_min_back(case (al_at(E, 1) =:= all) of
-    true -> All;
-    false -> al_at(E, 1)
-end, Pos, al_at(E, 2), -1);
+                5 -> xa_gcd_min_back(
+                    case (al_at(E, 1) =:= all) of
+                        true -> All;
+                        false -> al_at(E, 1)
+                    end,
+                    Pos,
+                    al_at(E, 2),
+                    -1
+                );
                 AlCase_2 when AlCase_2 =:= 6; AlCase_2 =:= 7 -> case (Hids =:= nil orelse Hids =:= []) of
                     true -> -1;
                     false -> xa_gcd_min_back(Hids, Pos, al_at(E, 1), -1)
                 end;
                 _ -> -1
             end,
-            xa_gcd_back_edges(al_cdr(Evs), Pos, Hids, All, case (B < 0) of
-    true -> Acc;
-    false ->
-        [[B | case (Tag >= 6) of
-    true -> al_at(E, 1);
-    false -> al_at(E, 2)
-end] | Acc]
-end)
+            xa_gcd_back_edges(
+                al_cdr(Evs),
+                Pos,
+                Hids,
+                All,
+                case (B < 0) of
+                    true -> Acc;
+                    false ->
+                        [[B | case (Tag >= 6) of
+                    true -> al_at(E, 1);
+                    false -> al_at(E, 2)
+                end] | Acc]
+                end
+            )
     end.
 
 %% True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
@@ -5072,10 +5813,19 @@ xa_gcd_loop_floor(Recs, Cold, Ivs, Pos, M) ->
             Rc = al_car(Recs),
             H = xa_gcd_hibit(al_at(Rc, 1), 0),
             K = al_at(Rc, 2),
-            xa_gcd_loop_floor(al_cdr(Recs), Cold, Ivs, Pos, case ((H > M) andalso (al_at(Rc, 0) < Cold) andalso (K > 0) andalso al_truthy(xa_gcd_loop_head_p(al_at(Pos, al_wrap((K - 1))), Ivs, Cold))) of
-    true -> H;
-    false -> M
-end)
+            xa_gcd_loop_floor(
+                al_cdr(Recs),
+                Cold,
+                Ivs,
+                Pos,
+                case ((H > M) andalso
+                    (al_at(Rc, 0) < Cold) andalso
+                    (K > 0) andalso
+                    al_truthy(xa_gcd_loop_head_p(al_at(Pos, al_wrap((K - 1))), Ivs, Cold))) of
+                    true -> H;
+                    false -> M
+                end
+            )
     end.
 
 %% True when some GC safepoint record needs more than M slots.
@@ -5100,7 +5850,13 @@ xa_gcd_rewrite(Xs, Chunks, I, Plan, Acc) ->
             true -> xa_gcd_rewrite(nil, Chunks, I, Plan, xa_rev_prepend(Xs, Acc));
             false -> case (I =:= al_car(al_car(Plan))) of
                 true -> P = al_car(Plan),
-                xa_gcd_rewrite(al_cdr(Xs), Chunks, al_wrap((I + 1)), al_cdr(Plan), [al_car(Xs) | [[142, 5, -8, al_nth(2, P)] | xa_gcd_emit_fills(al_nth(1, P), 0, Acc)]]);
+                xa_gcd_rewrite(
+                    al_cdr(Xs),
+                    Chunks,
+                    al_wrap((I + 1)),
+                    al_cdr(Plan),
+                    [al_car(Xs) | [[142, 5, -8, al_nth(2, P)] | xa_gcd_emit_fills(al_nth(1, P), 0, Acc)]]
+                );
                 false -> xa_gcd_rewrite(al_cdr(Xs), Chunks, al_wrap((I + 1)), Plan, [al_car(Xs) | Acc])
             end
         end
@@ -5136,10 +5892,23 @@ xa_gcd_run(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold) ->
                 true -> xa_gcd_jtables(xa_gcd_new_data(Dnew, Dold, nil), nil, #{});
                 false -> #{}
             end,
-            St0 = al_vec([Ids, (not (Hids =:= nil orelse Hids =:= [])), Ns, case (Nogc =:= nil orelse Nogc =:= []) of
-    true -> #{};
-    false -> Nogc
-end, nil, nil, 0, nil, nil, al_cdr(Chunks), Jt, 0]),
+            St0 = al_vec([
+                Ids,
+                (not (Hids =:= nil orelse Hids =:= [])),
+                Ns,
+                case (Nogc =:= nil orelse Nogc =:= []) of
+                    true -> #{};
+                    false -> Nogc
+                end,
+                nil,
+                nil,
+                0,
+                nil,
+                nil,
+                al_cdr(Chunks),
+                Jt,
+                0
+            ]),
             Fw = xa_gcd_fwd(al_car(Chunks), 0, 0, 0, nil, St0),
             case ((Fw =:= bail) orelse (not (al_nth(3, Lp) =:= al_len(Ids)))) of
                 true -> nil;
@@ -5151,12 +5920,23 @@ end, nil, nil, 0, nil, nil, al_cdr(Chunks), Jt, 0]),
                         false -> case (not al_truthy(xa_gcd_needs_above_p(al_cdr(Sol), Base))) of
                             true -> Base;
                             false -> Pos = al_apply(vec, xa_gcd_label_pos(al_car(Fw), nil)),
-                            xa_gcd_loop_floor(al_cdr(Sol), Cold, xa_gcd_back_edges(al_car(Fw), Pos, Hids, xa_gcd_iota(Nl, nil), nil), Pos, Base)
+                            xa_gcd_loop_floor(
+                                al_cdr(Sol),
+                                Cold,
+                                xa_gcd_back_edges(al_car(Fw), Pos, Hids, xa_gcd_iota(Nl, nil), nil),
+                                Pos,
+                                Base
+                            )
                         end
                     end,
                     case (Fl >= Ns) of
                         true -> nil;
-                        false -> [((xa_gcd_lowmask(Fl) bor al_car(Sol)) band (xa_gcd_lowmask(Base) bxor -1)), xa_gcd_decide(al_cdr(Sol), Fl, -1, Fl, nil), Fl]
+                        false ->
+                            [
+                                ((xa_gcd_lowmask(Fl) bor al_car(Sol)) band (xa_gcd_lowmask(Base) bxor -1)),
+                                xa_gcd_decide(al_cdr(Sol), Fl, -1, Fl, nil),
+                                Fl
+                            ]
                     end
             end
     end.
@@ -5262,20 +6042,77 @@ xa_gas_inst(Ins) ->
         AlCase_3 when AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36 -> xa_gas_alu_line(("  " ++ xa_gas_alu_op(Op)), xa_reg_name(al_nth(1, Ins)), al_str(al_nth(2, Ins)));
         14 -> xa_gas_learm(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         15 -> xa_cat5("  lea ", xa_reg_name(al_nth(1, Ins)), ", [rip + ", xa_gas_lbl(al_nth(2, Ins)), "]\n");
-        16 -> xa_cat5("  mov ", xa_reg_name(al_nth(1, Ins)), ", qword ptr [rip + ", xa_gas_lbl(al_nth(2, Ins)), "]\n");
-        17 -> xa_cat5("  mov qword ptr [rip + ", xa_gas_lbl(al_nth(1, Ins)), "], ", xa_reg_name(al_nth(2, Ins)), "\n");
+        16 -> xa_cat5(
+            "  mov ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", qword ptr [rip + ",
+            xa_gas_lbl(al_nth(2, Ins)),
+            "]\n"
+        );
+        17 -> xa_cat5(
+            "  mov qword ptr [rip + ",
+            xa_gas_lbl(al_nth(1, Ins)),
+            "], ",
+            xa_reg_name(al_nth(2, Ins)),
+            "\n"
+        );
         18 -> xa_cat3("  push ", xa_reg_name(al_nth(1, Ins)), "\n");
         19 -> xa_cat3("  pop ", xa_reg_name(al_nth(1, Ins)), "\n");
         20 -> xa_cat3("  push ", al_str(al_nth(1, Ins)), "\n");
         21 -> "  ret\n";
         38 -> xa_gas_movzxrm(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         39 -> xa_gas_mr("  mov byte ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_reg8_name(al_nth(3, Ins)));
-        40 -> xa_gas_rx_disp("  movzx ", xa_reg_name(al_nth(1, Ins)), ", byte ptr ", al_nth(2, Ins), al_nth(3, Ins), 1, xa_idx_disp(Ins));
-        41 -> xa_gas_xr_disp("  mov byte ptr ", al_nth(1, Ins), al_nth(2, Ins), 1, xa_idx_disp(Ins), xa_reg8_name(al_nth(3, Ins)));
-        42 -> xa_gas_rx_disp("  mov ", xa_reg32_name(al_nth(1, Ins)), ", dword ptr ", al_nth(2, Ins), al_nth(3, Ins), 4, xa_idx_disp(Ins));
-        43 -> xa_gas_xr_disp("  mov dword ptr ", al_nth(1, Ins), al_nth(2, Ins), 4, xa_idx_disp(Ins), xa_reg32_name(al_nth(3, Ins)));
-        44 -> xa_gas_rx_disp("  mov ", xa_reg_name(al_nth(1, Ins)), ", qword ptr ", al_nth(2, Ins), al_nth(3, Ins), 8, xa_idx_disp(Ins));
-        45 -> xa_gas_xr_disp("  mov qword ptr ", al_nth(1, Ins), al_nth(2, Ins), 8, xa_idx_disp(Ins), xa_reg_name(al_nth(3, Ins)));
+        40 -> xa_gas_rx_disp(
+            "  movzx ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", byte ptr ",
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            1,
+            xa_idx_disp(Ins)
+        );
+        41 -> xa_gas_xr_disp(
+            "  mov byte ptr ",
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            1,
+            xa_idx_disp(Ins),
+            xa_reg8_name(al_nth(3, Ins))
+        );
+        42 -> xa_gas_rx_disp(
+            "  mov ",
+            xa_reg32_name(al_nth(1, Ins)),
+            ", dword ptr ",
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            4,
+            xa_idx_disp(Ins)
+        );
+        43 -> xa_gas_xr_disp(
+            "  mov dword ptr ",
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            4,
+            xa_idx_disp(Ins),
+            xa_reg32_name(al_nth(3, Ins))
+        );
+        44 -> xa_gas_rx_disp(
+            "  mov ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", qword ptr ",
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            8,
+            xa_idx_disp(Ins)
+        );
+        45 -> xa_gas_xr_disp(
+            "  mov qword ptr ",
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            8,
+            xa_idx_disp(Ins),
+            xa_reg_name(al_nth(3, Ins))
+        );
         46 -> xa_cat3("  .quad ", al_str(al_nth(1, Ins)), "\n");
         47 -> xa_cat3("  .quad ", xa_gas_lbl(al_nth(1, Ins)), "\n");
         48 -> xa_gas_ascii(al_nth(1, Ins));
@@ -5287,8 +6124,20 @@ xa_gas_inst(Ins) ->
         54 -> "  rep movsb\n";
         55 -> "  rep movsq\n";
         56 -> xa_cat5("  mov ", xa_reg32_name(al_nth(1, Ins)), ", ", xa_reg32_name(al_nth(2, Ins)), "\n");
-        135 -> xa_cat5("  mov ", xa_reg32_name(al_nth(1, Ins)), ", dword ptr ", xa_gas_mem(al_nth(2, Ins), al_nth(3, Ins)), "\n");
-        136 -> xa_cat5("  mov dword ptr ", xa_gas_mem(al_nth(1, Ins), al_nth(2, Ins)), ", ", xa_reg32_name(al_nth(3, Ins)), "\n");
+        135 -> xa_cat5(
+            "  mov ",
+            xa_reg32_name(al_nth(1, Ins)),
+            ", dword ptr ",
+            xa_gas_mem(al_nth(2, Ins), al_nth(3, Ins)),
+            "\n"
+        );
+        136 -> xa_cat5(
+            "  mov dword ptr ",
+            xa_gas_mem(al_nth(1, Ins), al_nth(2, Ins)),
+            ", ",
+            xa_reg32_name(al_nth(3, Ins)),
+            "\n"
+        );
         137 -> xa_cat5("  ror ", xa_reg32_name(al_nth(1, Ins)), ", ", al_str(al_nth(2, Ins)), "\n");
         138 -> xa_cat3("  bswap ", xa_reg32_name(al_nth(1, Ins)), "\n");
         57 -> xa_cat3("  shl ", xa_reg_name(al_nth(1, Ins)), ", cl\n");
@@ -5310,8 +6159,20 @@ xa_gas_inst(Ins) ->
         73 -> xa_gas_mr("  lock xchg qword ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_reg_name(al_nth(3, Ins)));
         74 -> xa_gas_mr("  lock cmpxchg qword ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_reg_name(al_nth(3, Ins)));
         75 -> "  pause\n";
-        76 -> xa_cat5("  cmov", al_nth(1, Ins), " ", xa_reg_name(al_nth(2, Ins)), xa_cat3(", ", xa_reg_name(al_nth(3, Ins)), "\n"));
-        77 -> xa_cat5("  imul ", xa_reg_name(al_nth(1, Ins)), ", ", xa_reg_name(al_nth(2, Ins)), xa_cat3(", ", al_str(al_nth(3, Ins)), "\n"));
+        76 -> xa_cat5(
+            "  cmov",
+            al_nth(1, Ins),
+            " ",
+            xa_reg_name(al_nth(2, Ins)),
+            xa_cat3(", ", xa_reg_name(al_nth(3, Ins)), "\n")
+        );
+        77 -> xa_cat5(
+            "  imul ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", ",
+            xa_reg_name(al_nth(2, Ins)),
+            xa_cat3(", ", al_str(al_nth(3, Ins)), "\n")
+        );
         78 -> xa_cat5("  bsf ", xa_reg_name(al_nth(1, Ins)), ", ", xa_reg_name(al_nth(2, Ins)), "\n");
         139 -> xa_cat5("  bsr ", xa_reg_name(al_nth(1, Ins)), ", ", xa_reg_name(al_nth(2, Ins)), "\n");
         79 -> xa_cat5("  movq ", xa_xmm_name(al_nth(1, Ins)), ", ", xa_reg_name(al_nth(2, Ins)), "\n");
@@ -5347,7 +6208,13 @@ xa_gas_inst(Ins) ->
         109 -> xa_gas_yyy("  vmulpd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         110 -> xa_gas_yyy("  vfmadd231pd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         111 -> xa_gas_ym("  vbroadcastsd ", "qword ptr ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        112 -> xa_cat5("  vextractf128 ", xa_xmm_name(al_nth(1, Ins)), ", ", xa_ymm_name(al_nth(2, Ins)), xa_cat3(", ", al_str(al_nth(3, Ins)), "\n"));
+        112 -> xa_cat5(
+            "  vextractf128 ",
+            xa_xmm_name(al_nth(1, Ins)),
+            ", ",
+            xa_ymm_name(al_nth(2, Ins)),
+            xa_cat3(", ", al_str(al_nth(3, Ins)), "\n")
+        );
         113 -> xa_gas_yyy("  vpxor ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         114 -> xa_gas_xm("  movss ", "dword ptr ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         115 -> xa_gas_mr("  movss dword ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_xmm_name(al_nth(3, Ins)));
@@ -5355,7 +6222,15 @@ xa_gas_inst(Ins) ->
         117 -> xa_gas_xx("  cvtsd2ss ", al_nth(1, Ins), al_nth(2, Ins));
         118 -> xa_gas_xx("  addss ", al_nth(1, Ins), al_nth(2, Ins));
         119 -> xa_gas_xx("  mulss ", al_nth(1, Ins), al_nth(2, Ins));
-        120 -> xa_gas_rx_disp("  movsxd ", xa_reg_name(al_nth(1, Ins)), ", dword ptr ", al_nth(2, Ins), al_nth(3, Ins), 4, xa_idx_disp(Ins));
+        120 -> xa_gas_rx_disp(
+            "  movsxd ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", dword ptr ",
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            4,
+            xa_idx_disp(Ins)
+        );
         121 -> xa_gas_ym("  vmovups ", "ymmword ptr ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         134 -> xa_gas_ym("  vcvtps2pd ", "xmmword ptr ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         122 -> xa_gas_mr("  vmovups ymmword ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_ymm_name(al_nth(3, Ins)));
@@ -5373,19 +6248,49 @@ xa_gas_inst(Ins) ->
         140 -> xa_cat5("  set", al_nth(1, Ins), " ", xa_reg8_name(al_nth(2, Ins)), "\n");
         141 -> xa_cat5("  movzx ", xa_reg32_name(al_nth(1, Ins)), ", ", xa_reg8_name(al_nth(1, Ins)), "\n");
         142 -> xa_gas_mr("  mov qword ptr ", al_nth(1, Ins), al_nth(2, Ins), al_str(al_nth(3, Ins)));
-        143 -> xa_cat5("  movsx ", xa_reg_name(al_nth(1, Ins)), ", word ptr ", xa_gas_mem(al_nth(2, Ins), al_nth(3, Ins)), "\n");
+        143 -> xa_cat5(
+            "  movsx ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", word ptr ",
+            xa_gas_mem(al_nth(2, Ins), al_nth(3, Ins)),
+            "\n"
+        );
         144 -> xa_gas_mr("  mov word ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_reg16_name(al_nth(3, Ins)));
         145 -> xa_gas_movsx_rr(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        148 -> xa_cat5("  lea ", xa_reg_name(al_nth(1, Ins)), ", ", xa_gas_idxmem_disp(al_nth(2, Ins), al_nth(3, Ins), al_wrap((1 bsl al_nth(4, Ins))), al_nth(5, Ins)), "\n");
+        148 -> xa_cat5(
+            "  lea ",
+            xa_reg_name(al_nth(1, Ins)),
+            ", ",
+            xa_gas_idxmem_disp(al_nth(2, Ins), al_nth(3, Ins), al_wrap((1 bsl al_nth(4, Ins))), al_nth(5, Ins)),
+            "\n"
+        );
         150 -> xa_cat5("  mov qword ptr gs:[", al_str(al_nth(1, Ins)), "], ", al_str(al_nth(2, Ins)), "\n");
         151 -> xa_gas_mr("  movdqu xmmword ptr ", al_nth(1, Ins), al_nth(2, Ins), xa_xmm_name(al_nth(3, Ins)));
         152 -> xa_gas_xx("  movdqa ", al_nth(1, Ins), al_nth(2, Ins));
         153 -> xa_gas_xx("  punpckhqdq ", al_nth(1, Ins), al_nth(2, Ins));
         154 -> xa_gas_xx("  paddd ", al_nth(1, Ins), al_nth(2, Ins));
-        155 -> xa_cat5("  pshufd ", xa_xmm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), xa_cat3(", ", al_str(al_nth(3, Ins)), "\n"));
+        155 -> xa_cat5(
+            "  pshufd ",
+            xa_xmm_name(al_nth(1, Ins)),
+            ", ",
+            xa_xmm_name(al_nth(2, Ins)),
+            xa_cat3(", ", al_str(al_nth(3, Ins)), "\n")
+        );
         156 -> xa_gas_xx("  pshufb ", al_nth(1, Ins), al_nth(2, Ins));
-        157 -> xa_cat5("  palignr ", xa_xmm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), xa_cat3(", ", al_str(al_nth(3, Ins)), "\n"));
-        158 -> xa_cat5("  sha256rnds2 ", xa_xmm_name(al_nth(1, Ins)), ", ", xa_xmm_name(al_nth(2, Ins)), ", xmm0\n");
+        157 -> xa_cat5(
+            "  palignr ",
+            xa_xmm_name(al_nth(1, Ins)),
+            ", ",
+            xa_xmm_name(al_nth(2, Ins)),
+            xa_cat3(", ", al_str(al_nth(3, Ins)), "\n")
+        );
+        158 -> xa_cat5(
+            "  sha256rnds2 ",
+            xa_xmm_name(al_nth(1, Ins)),
+            ", ",
+            xa_xmm_name(al_nth(2, Ins)),
+            ", xmm0\n"
+        );
         159 -> xa_gas_xx("  sha256msg1 ", al_nth(1, Ins), al_nth(2, Ins));
         160 -> xa_gas_xx("  sha256msg2 ", al_nth(1, Ins), al_nth(2, Ins));
         161 -> xa_gas_xxx("  vfmadd231sd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
@@ -5404,7 +6309,11 @@ xa_gas_inst(Ins) ->
         174 -> xa_gas_yyy("  vpor ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         175 -> xa_gas_yyy("  vfmadd213pd ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
         176 -> xa_gas_yyy("  vfmadd213ps ", al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins));
-        _ -> xa_gas_alu_line(("  " ++ xa_gas_alu_op(Op)), xa_reg_name(al_nth(1, Ins)), xa_reg_name(al_nth(2, Ins)))
+        _ -> xa_gas_alu_line(
+            ("  " ++ xa_gas_alu_op(Op)),
+            xa_reg_name(al_nth(1, Ins)),
+            xa_reg_name(al_nth(2, Ins))
+        )
     end.
 
 %% Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -5901,11 +6810,56 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
         38 -> xa_enc_movzx_mem_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         39 -> xa_enc_memop_raw(0, 136, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         40 -> xa_enc_movzx_idx_disp_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), xa_idx_disp(Ins), Acc);
-        41 -> xa_enc_idxop_disp_raw(0, 136, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 0, xa_idx_disp(Ins), Acc);
-        42 -> xa_enc_idxop_disp_raw(0, 139, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 2, xa_idx_disp(Ins), Acc);
-        43 -> xa_enc_idxop_disp_raw(0, 137, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 2, xa_idx_disp(Ins), Acc);
-        44 -> xa_enc_idxop_disp_raw(1, 139, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 3, xa_idx_disp(Ins), Acc);
-        45 -> xa_enc_idxop_disp_raw(1, 137, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), 3, xa_idx_disp(Ins), Acc);
+        41 -> xa_enc_idxop_disp_raw(
+            0,
+            136,
+            al_nth(3, Ins),
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            0,
+            xa_idx_disp(Ins),
+            Acc
+        );
+        42 -> xa_enc_idxop_disp_raw(
+            0,
+            139,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            2,
+            xa_idx_disp(Ins),
+            Acc
+        );
+        43 -> xa_enc_idxop_disp_raw(
+            0,
+            137,
+            al_nth(3, Ins),
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            2,
+            xa_idx_disp(Ins),
+            Acc
+        );
+        44 -> xa_enc_idxop_disp_raw(
+            1,
+            139,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            3,
+            xa_idx_disp(Ins),
+            Acc
+        );
+        45 -> xa_enc_idxop_disp_raw(
+            1,
+            137,
+            al_nth(3, Ins),
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            3,
+            xa_idx_disp(Ins),
+            Acc
+        );
         46 -> xa_push_u64_raw(al_nth(1, Ins), Acc);
         47 -> xa_push_u64_raw(xa_lookup_label(al_nth(1, Ins), Lbls), Acc);
         48 -> xa_push_ascii_raw(al_nth(1, Ins), Acc);
@@ -5975,7 +6929,16 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
         117 -> xa_enc_xx_raw(242, 90, al_nth(1, Ins), al_nth(2, Ins), Acc);
         118 -> xa_enc_xx_raw(243, 88, al_nth(1, Ins), al_nth(2, Ins), Acc);
         119 -> xa_enc_xx_raw(243, 89, al_nth(1, Ins), al_nth(2, Ins), Acc);
-        120 -> xa_enc_idxop_disp_raw(1, 99, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), 2, xa_idx_disp(Ins), Acc);
+        120 -> xa_enc_idxop_disp_raw(
+            1,
+            99,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            2,
+            xa_idx_disp(Ins),
+            Acc
+        );
         121 -> xa_enc_vex_ymem_pp_raw(1, 0, 16, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         134 -> xa_enc_vex_ymem_pp_raw(1, 0, 90, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         122 -> xa_enc_vex_ymem_pp_raw(1, 0, 17, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
@@ -5996,7 +6959,16 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
         143 -> xa_enc_movsx_rm16_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         144 -> xa_enc_mov_mr16_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         145 -> xa_enc_movsx_rr_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
-        148 -> xa_enc_idxop_disp_raw(1, 141, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), al_nth(4, Ins), al_nth(5, Ins), Acc);
+        148 -> xa_enc_idxop_disp_raw(
+            1,
+            141,
+            al_nth(1, Ins),
+            al_nth(2, Ins),
+            al_nth(3, Ins),
+            al_nth(4, Ins),
+            al_nth(5, Ins),
+            Acc
+        );
         150 -> xa_enc_mov_gsi64_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
         151 -> xa_enc_pfx_xmem_raw(243, 127, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         152 -> xa_enc_xx_raw(102, 111, al_nth(1, Ins), al_nth(2, Ins), Acc);
@@ -6784,14 +7756,32 @@ xa_pass2_raw_loop(Insts, Pos, Vbase, Lbls, Acc) ->
             Op = al_car(Ins),
             case Op of
                 0 -> xa_pass2_raw_loop(al_cdr(Insts), Pos, Vbase, Lbls, Acc);
-                46 -> xa_pass2_raw_loop(al_cdr(Insts), al_wrap((Pos + 8)), Vbase, Lbls, xa_push_u64_raw(al_nth(1, Ins), Acc));
-                47 -> xa_pass2_raw_loop(al_cdr(Insts), al_wrap((Pos + 8)), Vbase, Lbls, xa_push_u64_raw(xa_lookup_label(al_nth(1, Ins), Lbls), Acc));
+                46 -> xa_pass2_raw_loop(
+                    al_cdr(Insts),
+                    al_wrap((Pos + 8)),
+                    Vbase,
+                    Lbls,
+                    xa_push_u64_raw(al_nth(1, Ins), Acc)
+                );
+                47 -> xa_pass2_raw_loop(
+                    al_cdr(Insts),
+                    al_wrap((Pos + 8)),
+                    Vbase,
+                    Lbls,
+                    xa_push_u64_raw(xa_lookup_label(al_nth(1, Ins), Lbls), Acc)
+                );
                 48 -> S = al_nth(1, Ins),
                 xa_pass2_raw_loop(al_cdr(Insts), al_wrap((Pos + al_len(S))), Vbase, Lbls, xa_push_ascii_raw(S, Acc));
                 49 -> N = al_nth(1, Ins),
                 xa_pass2_raw_loop(al_cdr(Insts), al_wrap((Pos + N)), Vbase, Lbls, xa_push_zeros_raw(N, Acc));
                 50 -> Pad = xa_align8_pad(Pos),
-                xa_pass2_raw_loop(al_cdr(Insts), al_wrap((Pos + Pad)), Vbase, Lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((Vbase + Pos))), Acc));
+                xa_pass2_raw_loop(
+                    al_cdr(Insts),
+                    al_wrap((Pos + Pad)),
+                    Vbase,
+                    Lbls,
+                    xa_push_zeros_raw(xa_align8_pad(al_wrap((Vbase + Pos))), Acc)
+                );
                 _ -> Sz = xa_inst_size(Ins, Pos),
                 Va = al_wrap((Vbase + Pos)),
                 Nacc = xa_enc_inst_raw(Ins, Va, Lbls, Acc),
@@ -6885,7 +7875,14 @@ xa_pass1_align_loop(Insts, Pos, Vbase, Acnt, Tbl) ->
             Ins = al_car(Insts),
             Op = al_car(Ins),
             case (Op =:= 0) of
-                true -> xa_pass1_align_loop(al_cdr(Insts), Pos, Vbase, Acnt, xa_lbl_put(al_nth(1, Ins), [al_wrap((Vbase + Pos)) | Acnt], Tbl));
+                true ->
+                    xa_pass1_align_loop(
+                        al_cdr(Insts),
+                        Pos,
+                        Vbase,
+                        Acnt,
+                        xa_lbl_put(al_nth(1, Ins), [al_wrap((Vbase + Pos)) | Acnt], Tbl)
+                    );
                 false ->
                     Sz = xa_inst_size(Ins, Pos),
                     case ((Op =:= 51) orelse (Op =:= 50)) of
@@ -6919,18 +7916,54 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
             Ins = al_car(Insts),
             Op = al_car(Ins),
             case (Op =:= 0) of
-                true -> xa_relax_pass1_loop(al_cdr(Insts), Oldp, Newp, Vbase, Acnt, Tbla, xa_lbl_put(al_nth(1, Ins), al_wrap((Vbase + Newp)), Tbl1), [Ins | Acc]);
+                true -> xa_relax_pass1_loop(
+                    al_cdr(Insts),
+                    Oldp,
+                    Newp,
+                    Vbase,
+                    Acnt,
+                    Tbla,
+                    xa_lbl_put(al_nth(1, Ins), al_wrap((Vbase + Newp)), Tbl1),
+                    [Ins | Acc]
+                );
                 false -> case (Op =:= 51) of
                     true -> xa_relax_p1_align16(Ins, al_cdr(Insts), Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc);
                     false -> case (Op =:= 50) of
                         true -> xa_relax_p1_align8(Ins, al_cdr(Insts), Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc);
                         false -> Va = al_wrap((Vbase + Oldp)),
                         case ((Op =:= 5) andalso al_truthy(xa_can_short_br_p(al_nth(2, Ins), Va, Acnt, Tbla))) of
-                            true -> xa_relax_pass1_loop(al_cdr(Insts), al_wrap((Oldp + 6)), al_wrap((Newp + 2)), Vbase, Acnt, Tbla, Tbl1, [[6, al_nth(1, Ins), al_nth(2, Ins)] | Acc]);
+                            true -> xa_relax_pass1_loop(
+                                al_cdr(Insts),
+                                al_wrap((Oldp + 6)),
+                                al_wrap((Newp + 2)),
+                                Vbase,
+                                Acnt,
+                                Tbla,
+                                Tbl1,
+                                [[6, al_nth(1, Ins), al_nth(2, Ins)] | Acc]
+                            );
                             false -> case ((Op =:= 7) andalso al_truthy(xa_can_short_br_p(al_nth(1, Ins), Va, Acnt, Tbla))) of
-                                true -> xa_relax_pass1_loop(al_cdr(Insts), al_wrap((Oldp + 5)), al_wrap((Newp + 2)), Vbase, Acnt, Tbla, Tbl1, [[8, al_nth(1, Ins)] | Acc]);
+                                true -> xa_relax_pass1_loop(
+                                    al_cdr(Insts),
+                                    al_wrap((Oldp + 5)),
+                                    al_wrap((Newp + 2)),
+                                    Vbase,
+                                    Acnt,
+                                    Tbla,
+                                    Tbl1,
+                                    [[8, al_nth(1, Ins)] | Acc]
+                                );
                                 false -> Sz = xa_inst_size(Ins, Oldp),
-                                xa_relax_pass1_loop(al_cdr(Insts), al_wrap((Oldp + Sz)), al_wrap((Newp + Sz)), Vbase, Acnt, Tbla, Tbl1, [Ins | Acc])
+                                xa_relax_pass1_loop(
+                                    al_cdr(Insts),
+                                    al_wrap((Oldp + Sz)),
+                                    al_wrap((Newp + Sz)),
+                                    Vbase,
+                                    Acnt,
+                                    Tbla,
+                                    Tbl1,
+                                    [Ins | Acc]
+                                )
                             end
                         end
                     end
@@ -6942,13 +7975,31 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
 xa_relax_p1_align16(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     Osz = xa_align16_pad(Oldp),
     Nsz = xa_align16_pad(Newp),
-    xa_relax_pass1_loop(Rem, al_wrap((Oldp + Osz)), al_wrap((Newp + Nsz)), Vbase, al_wrap((Acnt + 1)), Tbla, Tbl1, [Ins | Acc]).
+    xa_relax_pass1_loop(
+        Rem,
+        al_wrap((Oldp + Osz)),
+        al_wrap((Newp + Nsz)),
+        Vbase,
+        al_wrap((Acnt + 1)),
+        Tbla,
+        Tbl1,
+        [Ins | Acc]
+    ).
 
 %% Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
 xa_relax_p1_align8(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     Osz = xa_align8_pad(Oldp),
     Nsz = xa_align8_pad(Newp),
-    xa_relax_pass1_loop(Rem, al_wrap((Oldp + Osz)), al_wrap((Newp + Nsz)), Vbase, al_wrap((Acnt + 1)), Tbla, Tbl1, [Ins | Acc]).
+    xa_relax_pass1_loop(
+        Rem,
+        al_wrap((Oldp + Osz)),
+        al_wrap((Newp + Nsz)),
+        Vbase,
+        al_wrap((Acnt + 1)),
+        Tbla,
+        Tbl1,
+        [Ins | Acc]
+    ).
 
 %% Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
 xa_relax_code_chunk(Insts, Startpos, Vbase, Seedtbl) ->
@@ -7192,48 +8243,219 @@ xa_stream_pass1_align_fn(Insts, Pos, Vbase, Acnt, Run, Evts, Nlbls, Hasbr) ->
             Op = al_car(Ins),
             case Op of
                 0 -> Lbl = al_car(al_cdr(Ins)),
-                xa_stream_pass1_align_fn(Rest, Pos, Vbase, Acnt, 0, [[0, Run, Pos, Acnt, Lbl] | Evts], al_wrap((Nlbls + 1)), Hasbr);
-                1 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), Vbase, Acnt, al_wrap((Run + 3)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Acnt,
+                    0,
+                    [[0, Run, Pos, Acnt, Lbl] | Evts],
+                    al_wrap((Nlbls + 1)),
+                    Hasbr
+                );
+                1 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 3)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 3)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1 = al_cdr(Ins),
                 T2 = al_cdr(T1),
                 Sz = al_wrap((2 + xa_mem_tail_len(al_car(T2), al_car(al_cdr(T2))))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz)), Vbase, Acnt, al_wrap((Run + Sz)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + Sz)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + Sz)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 39 -> T1_1 = al_cdr(Ins),
                 Sz_1 = al_wrap((2 + xa_mem_tail_len(al_car(T1_1), al_car(al_cdr(T1_1))))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_1)), Vbase, Acnt, al_wrap((Run + Sz_1)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + Sz_1)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + Sz_1)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 4 -> T1_2 = al_cdr(Ins),
                 Sz_2 = xa_movri_size(al_car(T1_2), al_car(al_cdr(T1_2))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_2)), Vbase, Acnt, al_wrap((Run + Sz_2)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + Sz_2)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + Sz_2)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 5 -> Lbl_1 = al_car(al_cdr(al_cdr(Ins))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 6)), Vbase, Acnt, 0, [[5, Run, Pos, Acnt, Lbl_1] | Evts], Nlbls, true);
-                AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 2)), Vbase, Acnt, al_wrap((Run + 2)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 6)),
+                    Vbase,
+                    Acnt,
+                    0,
+                    [[5, Run, Pos, Acnt, Lbl_1] | Evts],
+                    Nlbls,
+                    true
+                );
+                AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 2)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 2)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 7 -> Lbl_2 = al_car(al_cdr(Ins)),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), Vbase, Acnt, 0, [[7, Run, Pos, Acnt, Lbl_2] | Evts], Nlbls, true);
-                AlCase_4 when AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), Vbase, Acnt, al_wrap((Run + 5)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 5)),
+                    Vbase,
+                    Acnt,
+                    0,
+                    [[7, Run, Pos, Acnt, Lbl_2] | Evts],
+                    Nlbls,
+                    true
+                );
+                AlCase_4 when AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 5)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 5)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33 -> Imm = al_car(al_cdr(al_cdr(Ins))),
                 Sz_3 = case ((Imm >= -128) andalso (Imm =< 127)) of
                     true -> 4;
                     false -> 7
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_3)), Vbase, Acnt, al_wrap((Run + Sz_3)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + Sz_3)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + Sz_3)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 13 -> T1_3 = al_cdr(Ins),
                 Sz_4 = xa_testri_size(al_car(T1_3), al_car(al_cdr(T1_3))),
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_4)), Vbase, Acnt, al_wrap((Run + Sz_4)), Evts, Nlbls, Hasbr);
-                AlCase_6 when AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 17 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 7)), Vbase, Acnt, al_wrap((Run + 7)), Evts, Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + Sz_4)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + Sz_4)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
+                AlCase_6 when AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 17 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 7)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 7)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
                 AlCase_7 when AlCase_7 =:= 18; AlCase_7 =:= 19 -> Sz_5 = case (al_car(al_cdr(Ins)) >= 8) of
                     true -> 2;
                     false -> 1
                 end,
-                xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_5)), Vbase, Acnt, al_wrap((Run + Sz_5)), Evts, Nlbls, Hasbr);
-                21 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 1)), Vbase, Acnt, al_wrap((Run + 1)), Evts, Nlbls, Hasbr);
-                AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 23; AlCase_8 =:= 24; AlCase_8 =:= 25; AlCase_8 =:= 26; AlCase_8 =:= 27; AlCase_8 =:= 28; AlCase_8 =:= 29; AlCase_8 =:= 30 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), Vbase, Acnt, al_wrap((Run + 3)), Evts, Nlbls, Hasbr);
-                AlCase_9 when AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 37; AlCase_9 =:= 76; AlCase_9 =:= 78; AlCase_9 =:= 139 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 4)), Vbase, Acnt, al_wrap((Run + 4)), Evts, Nlbls, Hasbr);
-                51 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + xa_align16_pad(Pos))), Vbase, al_wrap((Acnt + 1)), 0, [[51, Run] | Evts], Nlbls, Hasbr);
-                50 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + xa_align8_pad(Pos))), Vbase, al_wrap((Acnt + 1)), 0, [[50, Run] | Evts], Nlbls, Hasbr);
+                xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + Sz_5)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + Sz_5)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
+                21 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 1)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 1)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
+                AlCase_8 when AlCase_8 =:= 22; AlCase_8 =:= 23; AlCase_8 =:= 24; AlCase_8 =:= 25; AlCase_8 =:= 26; AlCase_8 =:= 27; AlCase_8 =:= 28; AlCase_8 =:= 29; AlCase_8 =:= 30 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 3)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 3)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
+                AlCase_9 when AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 37; AlCase_9 =:= 76; AlCase_9 =:= 78; AlCase_9 =:= 139 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + 4)),
+                    Vbase,
+                    Acnt,
+                    al_wrap((Run + 4)),
+                    Evts,
+                    Nlbls,
+                    Hasbr
+                );
+                51 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + xa_align16_pad(Pos))),
+                    Vbase,
+                    al_wrap((Acnt + 1)),
+                    0,
+                    [[51, Run] | Evts],
+                    Nlbls,
+                    Hasbr
+                );
+                50 -> xa_stream_pass1_align_fn(
+                    Rest,
+                    al_wrap((Pos + xa_align8_pad(Pos))),
+                    Vbase,
+                    al_wrap((Acnt + 1)),
+                    0,
+                    [[50, Run] | Evts],
+                    Nlbls,
+                    Hasbr
+                );
                 _ -> case is_number(Op) of
                     true ->
                         Sz_6 = xa_inst_size(Ins, Pos),
-                        xa_stream_pass1_align_fn(Rest, al_wrap((Pos + Sz_6)), Vbase, Acnt, al_wrap((Run + Sz_6)), Evts, Nlbls, Hasbr);
+                        xa_stream_pass1_align_fn(
+                            Rest,
+                            al_wrap((Pos + Sz_6)),
+                            Vbase,
+                            Acnt,
+                            al_wrap((Run + Sz_6)),
+                            Evts,
+                            Nlbls,
+                            Hasbr
+                        );
                     false -> nil
                 end
             end
@@ -7289,15 +8511,27 @@ xa_apply_evts_nobr(Fevts, Vbase, Usemap, Gtbl, Ltbl) ->
                     Addr = al_wrap((Vbase + Pos)),
                     case is_number(Lbl) of
                         true ->
-                            xa_apply_evts_nobr(al_cdr(Fevts), Vbase, Usemap, Gtbl, case al_truthy(Usemap) of
-    true -> al_put(Ltbl, Lbl, Addr);
-    false -> [[Lbl | Addr] | Ltbl]
-end);
+                            xa_apply_evts_nobr(
+                                al_cdr(Fevts),
+                                Vbase,
+                                Usemap,
+                                Gtbl,
+                                case al_truthy(Usemap) of
+                                    true -> al_put(Ltbl, Lbl, Addr);
+                                    false -> [[Lbl | Addr] | Ltbl]
+                                end
+                            );
                         false ->
-                            xa_apply_evts_nobr(al_cdr(Fevts), Vbase, Usemap, al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
-    true -> #{};
-    false -> Gtbl
-end, Lbl, Addr), Ltbl)
+                            xa_apply_evts_nobr(
+                                al_cdr(Fevts),
+                                Vbase,
+                                Usemap,
+                                al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
+                                    true -> #{};
+                                    false -> Gtbl
+                                end, Lbl, Addr),
+                                Ltbl
+                            )
                     end;
                 false -> xa_apply_evts_nobr(al_cdr(Fevts), Vbase, Usemap, Gtbl, Ltbl)
             end
@@ -7323,15 +8557,33 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
                 Addr = al_wrap((Vbase + P0)),
                 case is_number(Lbl) of
                     true ->
-                        xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, Gtbl, case al_truthy(Usemap) of
-    true -> al_put(Ltbl, Lbl, Addr);
-    false -> [[Lbl | Addr] | Ltbl]
-end, Brflags);
+                        xa_relax_fn_events(
+                            Rest,
+                            P0,
+                            Vbase,
+                            Tbla,
+                            Usemap,
+                            Gtbl,
+                            case al_truthy(Usemap) of
+                                true -> al_put(Ltbl, Lbl, Addr);
+                                false -> [[Lbl | Addr] | Ltbl]
+                            end,
+                            Brflags
+                        );
                     false ->
-                        xa_relax_fn_events(Rest, P0, Vbase, Tbla, Usemap, al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
-    true -> #{};
-    false -> Gtbl
-end, Lbl, Addr), Ltbl, Brflags)
+                        xa_relax_fn_events(
+                            Rest,
+                            P0,
+                            Vbase,
+                            Tbla,
+                            Usemap,
+                            al_put(case (Gtbl =:= nil orelse Gtbl =:= []) of
+                                true -> #{};
+                                false -> Gtbl
+                            end, Lbl, Addr),
+                            Ltbl,
+                            Brflags
+                        )
                 end;
                 5 -> R2 = al_cdr(R1),
                 Oldp = al_car(R2),
@@ -7351,8 +8603,26 @@ end, Lbl, Addr), Ltbl, Brflags)
                     true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
                     false -> xa_relax_fn_events(Rest, al_wrap((P0 + 5)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
                 end;
-                51 -> xa_relax_fn_events(Rest, al_wrap((P0 + xa_align16_pad(P0))), Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags);
-                _ -> xa_relax_fn_events(Rest, al_wrap((P0 + xa_align8_pad(P0))), Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags)
+                51 -> xa_relax_fn_events(
+                    Rest,
+                    al_wrap((P0 + xa_align16_pad(P0))),
+                    Vbase,
+                    Tbla,
+                    Usemap,
+                    Gtbl,
+                    Ltbl,
+                    Brflags
+                );
+                _ -> xa_relax_fn_events(
+                    Rest,
+                    al_wrap((P0 + xa_align8_pad(P0))),
+                    Vbase,
+                    Tbla,
+                    Usemap,
+                    Gtbl,
+                    Ltbl,
+                    Brflags
+                )
             end
     end.
 
@@ -7361,50 +8631,105 @@ xa_stream_fn_enc_inst(Ins, Vaddr, Gtbl, Ltbl, Acc) ->
     Op = al_car(Ins),
     case Op of
         7 -> Lbl = al_nth(1, Ins),
-        xa_stream_enc_rel5(233, Lbl, Vaddr, case is_number(Lbl) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_stream_enc_rel5(
+            233,
+            Lbl,
+            Vaddr,
+            case is_number(Lbl) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         9 -> Lbl_1 = al_nth(1, Ins),
-        xa_stream_enc_rel5(232, Lbl_1, Vaddr, case is_number(Lbl_1) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_stream_enc_rel5(
+            232,
+            Lbl_1,
+            Vaddr,
+            case is_number(Lbl_1) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         5 -> Lbl_2 = al_nth(2, Ins),
-        xa_stream_enc_jcc(al_nth(1, Ins), Lbl_2, Vaddr, case is_number(Lbl_2) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_stream_enc_jcc(
+            al_nth(1, Ins),
+            Lbl_2,
+            Vaddr,
+            case is_number(Lbl_2) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         15 -> Lbl_3 = al_nth(2, Ins),
-        xa_stream_enc_ripop(141, al_nth(1, Ins), Lbl_3, Vaddr, case is_number(Lbl_3) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_stream_enc_ripop(
+            141,
+            al_nth(1, Ins),
+            Lbl_3,
+            Vaddr,
+            case is_number(Lbl_3) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         16 -> Lbl_4 = al_nth(2, Ins),
-        xa_stream_enc_ripop(139, al_nth(1, Ins), Lbl_4, Vaddr, case is_number(Lbl_4) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_stream_enc_ripop(
+            139,
+            al_nth(1, Ins),
+            Lbl_4,
+            Vaddr,
+            case is_number(Lbl_4) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         17 -> Lbl_5 = al_nth(1, Ins),
-        xa_stream_enc_ripop(137, al_nth(2, Ins), Lbl_5, Vaddr, case is_number(Lbl_5) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_stream_enc_ripop(
+            137,
+            al_nth(2, Ins),
+            Lbl_5,
+            Vaddr,
+            case is_number(Lbl_5) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         6 -> Lbl_6 = al_nth(2, Ins),
-        xa_enc_jccs_raw(al_nth(1, Ins), Lbl_6, Vaddr, case is_number(Lbl_6) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_enc_jccs_raw(
+            al_nth(1, Ins),
+            Lbl_6,
+            Vaddr,
+            case is_number(Lbl_6) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         8 -> Lbl_7 = al_nth(1, Ins),
-        xa_enc_jmps_raw_to(Lbl_7, Vaddr, case is_number(Lbl_7) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_enc_jmps_raw_to(
+            Lbl_7,
+            Vaddr,
+            case is_number(Lbl_7) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         47 -> Lbl_8 = al_nth(1, Ins),
-        xa_enc_inst_raw(Ins, Vaddr, case is_number(Lbl_8) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc);
+        xa_enc_inst_raw(
+            Ins,
+            Vaddr,
+            case is_number(Lbl_8) of
+                true -> Ltbl;
+                false -> Gtbl
+            end,
+            Acc
+        );
         _ -> xa_enc_inst_raw(Ins, Vaddr, Gtbl, Acc)
     end.
 
@@ -7417,19 +8742,73 @@ xa_stream_fn_p2_memop(W, Opc, R, Base, Disp, Rest, Pos, Vbase, Gtbl, Ltbl, Brfla
     Hassib = (Bl =:= 4),
     case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
         true -> case al_truthy(Hassib) of
-            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(Rex, Opc, xa_modrm(0, Rl, Bl), 36) | Acc]);
-            false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3(Rex, Opc, xa_modrm(0, Rl, Bl)) | Acc])
+            true ->
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 4)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    [xa_pk4(Rex, Opc, xa_modrm(0, Rl, Bl), 36) | Acc]
+                );
+            false ->
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 3)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    [xa_pk3(Rex, Opc, xa_modrm(0, Rl, Bl)) | Acc]
+                )
         end;
         false -> case ((Disp >= -128) andalso (Disp =< 127)) of
             true -> case al_truthy(Hassib) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk5(Rex, Opc, xa_modrm(1, Rl, Bl), 36, Disp) | Acc]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(Rex, Opc, xa_modrm(1, Rl, Bl), Disp) | Acc])
+                true ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 5)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk5(Rex, Opc, xa_modrm(1, Rl, Bl), 36, Disp) | Acc]
+                    );
+                false ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 4)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk4(Rex, Opc, xa_modrm(1, Rl, Bl), Disp) | Acc]
+                    )
             end;
             false -> D32 = xa_chk_i32(Disp, "mem32"),
             Mrm = xa_modrm(2, Rl, Bl),
             case al_truthy(Hassib) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 8)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk1_u32(36, D32) | [xa_pk3(Rex, Opc, Mrm) | Acc]]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, Opc, Mrm, D32) | Acc])
+                true ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 8)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk1_u32(36, D32) | [xa_pk3(Rex, Opc, Mrm) | Acc]]
+                    );
+                false ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 7)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk3_u32(Rex, Opc, Mrm, D32) | Acc]
+                    )
             end
         end
     end.
@@ -7442,14 +8821,50 @@ xa_stream_fn_p2_movri(Dst, Imm, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
         true ->
             Opb = al_wrap((184 + Dlo)),
             case (Hi =:= 1) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 6)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk2_u32(65, Opb, Imm) | Acc]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk1_u32(Opb, Imm) | Acc])
+                true ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 6)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk2_u32(65, Opb, Imm) | Acc]
+                    );
+                false ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 5)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk1_u32(Opb, Imm) | Acc]
+                    )
             end;
         false ->
             Rex = xa_rex_b(Hi),
             case al_truthy(xa_i32_fits(Imm)) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, 199, xa_modrm(3, 0, Dlo), Imm) | Acc]);
-                false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 10)), Vbase, Gtbl, Ltbl, Brflags, xa_push_u64_raw(Imm, [xa_pk2(Rex, al_wrap((184 + Dlo))) | Acc]))
+                true ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 7)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk3_u32(Rex, 199, xa_modrm(3, 0, Dlo), Imm) | Acc]
+                    );
+                false ->
+                    xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 10)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        xa_push_u64_raw(Imm, [xa_pk2(Rex, al_wrap((184 + Dlo))) | Acc])
+                    )
             end
     end.
 
@@ -7458,8 +8873,26 @@ xa_stream_fn_p2_aluri(Op, Dst, Imm, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) 
     Rex = xa_rex_b(xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_alu_ri_ext(Op), xa_reg_lo(Dst)),
     case ((Imm >= -128) andalso (Imm =< 127)) of
-        true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(Rex, 131, Mrm, Imm) | Acc]);
-        false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, 129, Mrm, xa_chk_i32(Imm, "alu-ri")) | Acc])
+        true ->
+            xa_stream_fn_pass2_loop(
+                Rest,
+                al_wrap((Pos + 4)),
+                Vbase,
+                Gtbl,
+                Ltbl,
+                Brflags,
+                [xa_pk4(Rex, 131, Mrm, Imm) | Acc]
+            );
+        false ->
+            xa_stream_fn_pass2_loop(
+                Rest,
+                al_wrap((Pos + 7)),
+                Vbase,
+                Gtbl,
+                Ltbl,
+                Brflags,
+                [xa_pk3_u32(Rex, 129, Mrm, xa_chk_i32(Imm, "alu-ri")) | Acc]
+            )
     end.
 
 %% Pass-2 fast-path encoder for `test reg, imm` using compact `0xA8`/`0xF6` forms for `[0,127]` or 7-byte `0xF7` `imm32`,
@@ -7468,19 +8901,59 @@ xa_stream_fn_p2_testri(Dst, Imm, Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
     case ((Imm >= 0) andalso (Imm =< 127)) of
         true ->
             case (Dst =:= 0) of
-                true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk2(168, Imm) | Acc]);
+                true -> xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 2)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    [xa_pk2(168, Imm) | Acc]
+                );
                 false -> case (Dst =< 3) of
-                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3(246, xa_modrm(3, 0, Dst), Imm) | Acc]);
+                    true -> xa_stream_fn_pass2_loop(
+                        Rest,
+                        al_wrap((Pos + 3)),
+                        Vbase,
+                        Gtbl,
+                        Ltbl,
+                        Brflags,
+                        [xa_pk3(246, xa_modrm(3, 0, Dst), Imm) | Acc]
+                    );
                     false -> case (Dst =< 7) of
-                        true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(64, 246, xa_modrm(3, 0, Dst), Imm) | Acc]);
-                        false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(Dst)), Imm) | Acc])
+                        true -> xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Pos + 4)),
+                            Vbase,
+                            Gtbl,
+                            Ltbl,
+                            Brflags,
+                            [xa_pk4(64, 246, xa_modrm(3, 0, Dst), Imm) | Acc]
+                        );
+                        false -> xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Pos + 4)),
+                            Vbase,
+                            Gtbl,
+                            Ltbl,
+                            Brflags,
+                            [xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(Dst)), Imm) | Acc]
+                        )
                     end
                 end
             end;
         false ->
             Rex = xa_rex_b(xa_reg_hi(Dst)),
             Mrm = xa_modrm(3, 0, xa_reg_lo(Dst)),
-            xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk3_u32(Rex, 247, Mrm, xa_chk_i32(Imm, "test-ri")) | Acc])
+            xa_stream_fn_pass2_loop(
+                Rest,
+                al_wrap((Pos + 7)),
+                Vbase,
+                Gtbl,
+                Ltbl,
+                Brflags,
+                [xa_pk3_u32(Rex, 247, Mrm, xa_chk_i32(Imm, "test-ri")) | Acc]
+            )
     end.
 
 %% Tail-recursively encode one function's relaxed IR using separate global and function-local label maps.
@@ -7494,15 +8967,59 @@ xa_stream_fn_pass2_loop(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
             case Op of
                 0 -> xa_stream_fn_pass2_loop(Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
                 1 -> T1 = al_cdr(Ins),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_movrr_raw(al_car(T1), al_car(al_cdr(T1)), Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 3)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_movrr_raw(al_car(T1), al_car(al_cdr(T1)), Acc)
+                );
                 2 -> T1_1 = al_cdr(Ins),
                 T2 = al_cdr(T1_1),
-                xa_stream_fn_p2_memop(1, 139, al_car(T1_1), al_car(T2), al_car(al_cdr(T2)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_memop(
+                    1,
+                    139,
+                    al_car(T1_1),
+                    al_car(T2),
+                    al_car(al_cdr(T2)),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 3 -> T1_2 = al_cdr(Ins),
                 T2_1 = al_cdr(T1_2),
-                xa_stream_fn_p2_memop(1, 137, al_car(al_cdr(T2_1)), al_car(T1_2), al_car(T2_1), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_memop(
+                    1,
+                    137,
+                    al_car(al_cdr(T2_1)),
+                    al_car(T1_2),
+                    al_car(T2_1),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 4 -> T1_3 = al_cdr(Ins),
-                xa_stream_fn_p2_movri(al_car(T1_3), al_car(al_cdr(T1_3)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_movri(
+                    al_car(T1_3),
+                    al_car(al_cdr(T1_3)),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 5 -> T1_4 = al_cdr(Ins),
                 Cc = al_car(T1_4),
                 Lbl = al_car(al_cdr(T1_4)),
@@ -7513,23 +9030,65 @@ xa_stream_fn_pass2_loop(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
                 end,
                 case al_truthy(Issh) of
                     true ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Nbr, xa_enc_jccs_raw(Cc, Lbl, al_wrap((Vbase + Pos)), case is_number(Lbl) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                        xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Pos + 2)),
+                            Vbase,
+                            Gtbl,
+                            Ltbl,
+                            Nbr,
+                            xa_enc_jccs_raw(
+                                Cc,
+                                Lbl,
+                                al_wrap((Vbase + Pos)),
+                                case is_number(Lbl) of
+                                    true -> Ltbl;
+                                    false -> Gtbl
+                                end,
+                                Acc
+                            )
+                        );
                     false ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 6)), Vbase, Gtbl, Ltbl, Nbr, xa_stream_enc_jcc(Cc, Lbl, al_wrap((Vbase + Pos)), case is_number(Lbl) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc))
+                        xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Pos + 6)),
+                            Vbase,
+                            Gtbl,
+                            Ltbl,
+                            Nbr,
+                            xa_stream_enc_jcc(
+                                Cc,
+                                Lbl,
+                                al_wrap((Vbase + Pos)),
+                                case is_number(Lbl) of
+                                    true -> Ltbl;
+                                    false -> Gtbl
+                                end,
+                                Acc
+                            )
+                        )
                 end;
                 6 -> T1_5 = al_cdr(Ins),
                 Cc_1 = al_car(T1_5),
                 Lbl_1 = al_car(al_cdr(T1_5)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_jccs_raw(Cc_1, Lbl_1, al_wrap((Vbase + Pos)), case is_number(Lbl_1) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 2)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_jccs_raw(
+                        Cc_1,
+                        Lbl_1,
+                        al_wrap((Vbase + Pos)),
+                        case is_number(Lbl_1) of
+                            true -> Ltbl;
+                            false -> Gtbl
+                        end,
+                        Acc
+                    )
+                );
                 7 -> Lbl_2 = al_car(al_cdr(Ins)),
                 Issh_1 = case (is_list(Brflags) andalso Brflags =/= []) of true -> al_car(Brflags); false -> nil end,
                 Nbr_1 = case (is_list(Brflags) andalso Brflags =/= []) of
@@ -7538,67 +9097,253 @@ end, Acc));
                 end,
                 case al_truthy(Issh_1) of
                     true ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Nbr_1, xa_enc_jmps_raw_to(Lbl_2, al_wrap((Vbase + Pos)), case is_number(Lbl_2) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                        xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Pos + 2)),
+                            Vbase,
+                            Gtbl,
+                            Ltbl,
+                            Nbr_1,
+                            xa_enc_jmps_raw_to(
+                                Lbl_2,
+                                al_wrap((Vbase + Pos)),
+                                case is_number(Lbl_2) of
+                                    true -> Ltbl;
+                                    false -> Gtbl
+                                end,
+                                Acc
+                            )
+                        );
                     false ->
-                        xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Nbr_1, xa_stream_enc_rel5(233, Lbl_2, al_wrap((Vbase + Pos)), case is_number(Lbl_2) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc))
+                        xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Pos + 5)),
+                            Vbase,
+                            Gtbl,
+                            Ltbl,
+                            Nbr_1,
+                            xa_stream_enc_rel5(
+                                233,
+                                Lbl_2,
+                                al_wrap((Vbase + Pos)),
+                                case is_number(Lbl_2) of
+                                    true -> Ltbl;
+                                    false -> Gtbl
+                                end,
+                                Acc
+                            )
+                        )
                 end;
                 8 -> Lbl_3 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 2)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_jmps_raw_to(Lbl_3, al_wrap((Vbase + Pos)), case is_number(Lbl_3) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 2)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_jmps_raw_to(
+                        Lbl_3,
+                        al_wrap((Vbase + Pos)),
+                        case is_number(Lbl_3) of
+                            true -> Ltbl;
+                            false -> Gtbl
+                        end,
+                        Acc
+                    )
+                );
                 9 -> Lbl_4 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 5)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_rel5(232, Lbl_4, al_wrap((Vbase + Pos)), case is_number(Lbl_4) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 5)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_stream_enc_rel5(
+                        232,
+                        Lbl_4,
+                        al_wrap((Vbase + Pos)),
+                        case is_number(Lbl_4) of
+                            true -> Ltbl;
+                            false -> Gtbl
+                        end,
+                        Acc
+                    )
+                );
                 AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33 -> T1_6 = al_cdr(Ins),
-                xa_stream_fn_p2_aluri(Op, al_car(T1_6), al_car(al_cdr(T1_6)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_aluri(
+                    Op,
+                    al_car(T1_6),
+                    al_car(al_cdr(T1_6)),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 13 -> T1_7 = al_cdr(Ins),
-                xa_stream_fn_p2_testri(al_car(T1_7), al_car(al_cdr(T1_7)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_testri(
+                    al_car(T1_7),
+                    al_car(al_cdr(T1_7)),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 14 -> T1_8 = al_cdr(Ins),
                 T2_2 = al_cdr(T1_8),
-                xa_stream_fn_p2_memop(1, 141, al_car(T1_8), al_car(T2_2), al_car(al_cdr(T2_2)), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_memop(
+                    1,
+                    141,
+                    al_car(T1_8),
+                    al_car(T2_2),
+                    al_car(al_cdr(T2_2)),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 15 -> T1_9 = al_cdr(Ins),
                 R = al_car(T1_9),
                 Lbl_5 = al_car(al_cdr(T1_9)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(141, R, Lbl_5, al_wrap((Vbase + Pos)), case is_number(Lbl_5) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 7)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_stream_enc_ripop(
+                        141,
+                        R,
+                        Lbl_5,
+                        al_wrap((Vbase + Pos)),
+                        case is_number(Lbl_5) of
+                            true -> Ltbl;
+                            false -> Gtbl
+                        end,
+                        Acc
+                    )
+                );
                 16 -> T1_10 = al_cdr(Ins),
                 R_1 = al_car(T1_10),
                 Lbl_6 = al_car(al_cdr(T1_10)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(139, R_1, Lbl_6, al_wrap((Vbase + Pos)), case is_number(Lbl_6) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 7)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_stream_enc_ripop(
+                        139,
+                        R_1,
+                        Lbl_6,
+                        al_wrap((Vbase + Pos)),
+                        case is_number(Lbl_6) of
+                            true -> Ltbl;
+                            false -> Gtbl
+                        end,
+                        Acc
+                    )
+                );
                 17 -> T1_11 = al_cdr(Ins),
                 Lbl_7 = al_car(T1_11),
                 R_2 = al_car(al_cdr(T1_11)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 7)), Vbase, Gtbl, Ltbl, Brflags, xa_stream_enc_ripop(137, R_2, Lbl_7, al_wrap((Vbase + Pos)), case is_number(Lbl_7) of
-    true -> Ltbl;
-    false -> Gtbl
-end, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 7)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_stream_enc_ripop(
+                        137,
+                        R_2,
+                        Lbl_7,
+                        al_wrap((Vbase + Pos)),
+                        case is_number(Lbl_7) of
+                            true -> Ltbl;
+                            false -> Gtbl
+                        end,
+                        Acc
+                    )
+                );
                 18 -> R_3 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + al_wrap((1 + xa_reg_hi(R_3))))), Vbase, Gtbl, Ltbl, Brflags, xa_enc_pushpop_raw(80, R_3, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + al_wrap((1 + xa_reg_hi(R_3))))),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_pushpop_raw(80, R_3, Acc)
+                );
                 19 -> R_4 = al_car(al_cdr(Ins)),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + al_wrap((1 + xa_reg_hi(R_4))))), Vbase, Gtbl, Ltbl, Brflags, xa_enc_pushpop_raw(88, R_4, Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + al_wrap((1 + xa_reg_hi(R_4))))),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_pushpop_raw(88, R_4, Acc)
+                );
                 21 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 1)), Vbase, Gtbl, Ltbl, Brflags, [xa_pk1(195) | Acc]);
-                AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 3)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_alurr_raw(Ins, Op, Acc));
+                AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30 -> xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 3)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_alurr_raw(Ins, Op, Acc)
+                );
                 AlCase_3 when AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36 -> T1_12 = al_cdr(Ins),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_shiftr_raw(Op, al_car(T1_12), al_car(al_cdr(T1_12)), Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 4)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_shiftr_raw(Op, al_car(T1_12), al_car(al_cdr(T1_12)), Acc)
+                );
                 37 -> T1_13 = al_cdr(Ins),
-                xa_stream_fn_pass2_loop(Rest, al_wrap((Pos + 4)), Vbase, Gtbl, Ltbl, Brflags, xa_enc_imulrr_raw(al_car(T1_13), al_car(al_cdr(T1_13)), Acc));
+                xa_stream_fn_pass2_loop(
+                    Rest,
+                    al_wrap((Pos + 4)),
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    xa_enc_imulrr_raw(al_car(T1_13), al_car(al_cdr(T1_13)), Acc)
+                );
                 39 -> T1_14 = al_cdr(Ins),
                 T2_3 = al_cdr(T1_14),
-                xa_stream_fn_p2_memop(0, 136, al_car(al_cdr(T2_3)), al_car(T1_14), al_car(T2_3), Rest, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc);
+                xa_stream_fn_p2_memop(
+                    0,
+                    136,
+                    al_car(al_cdr(T2_3)),
+                    al_car(T1_14),
+                    al_car(T2_3),
+                    Rest,
+                    Pos,
+                    Vbase,
+                    Gtbl,
+                    Ltbl,
+                    Brflags,
+                    Acc
+                );
                 _ -> Sz = xa_inst_size(Ins, Pos),
                 Va = al_wrap((Vbase + Pos)),
                 Nacc = xa_stream_fn_enc_inst(Ins, Va, Gtbl, Ltbl, Acc),
@@ -7623,10 +9368,16 @@ xa_stream_add_fn_ir_norm(Ninsts, Pos, Vbase, Gtbl, Acc) ->
                 false -> case (Hasbr =:= nil orelse Hasbr =:= []) of
                     true -> Fevts = lists:reverse(Evts),
                     Usemap = (Nlbls > 8),
-                    Tp = xa_apply_evts_nobr(Fevts, Vbase, Usemap, Gtbl, case al_truthy(Usemap) of
-    true -> #{};
-    false -> nil
-end),
+                    Tp = xa_apply_evts_nobr(
+                        Fevts,
+                        Vbase,
+                        Usemap,
+                        Gtbl,
+                        case al_truthy(Usemap) of
+                            true -> #{};
+                            false -> nil
+                        end
+                    ),
                     Gtbl1 = al_car(Tp),
                     Ltbl1 = al_cdr(Tp),
                     Nacc = xa_stream_fn_pass2_loop(Ninsts, Pos, Vbase, Gtbl1, Ltbl1, nil, Acc),
@@ -7637,10 +9388,19 @@ end),
                         true -> xa_build_tbla_map(Fevts_1, #{});
                         false -> xa_build_tbla_alist(Fevts_1, nil)
                     end,
-                    Rel = xa_relax_fn_events(Fevts_1, Pos, Vbase, Tbla, Usemap_1, Gtbl, case al_truthy(Usemap_1) of
-    true -> #{};
-    false -> nil
-end, nil),
+                    Rel = xa_relax_fn_events(
+                        Fevts_1,
+                        Pos,
+                        Vbase,
+                        Tbla,
+                        Usemap_1,
+                        Gtbl,
+                        case al_truthy(Usemap_1) of
+                            true -> #{};
+                            false -> nil
+                        end,
+                        nil
+                    ),
                     Newpos = al_wrap((al_car(Rel) + Tailrun)),
                     Gtbl1_1 = al_nth(1, Rel),
                     Ltbl1_1 = al_nth(2, Rel),
@@ -7745,7 +9505,13 @@ xa_stream_resolve_par_loop(Revacc, Tbl, ResVec, Vidx, Out) ->
                 Pk = xa_pk_u32(Rel),
                 xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, [Pk | Out]);
                 false -> case (is_tuple(El) andalso element(1, El) =:= al_vec) of
-                    true -> xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, al_wrap((Vidx + 1)), [al_at(ResVec, Vidx) | Out]);
+                    true -> xa_stream_resolve_par_loop(
+                        al_cdr(Revacc),
+                        Tbl,
+                        ResVec,
+                        al_wrap((Vidx + 1)),
+                        [al_at(ResVec, Vidx) | Out]
+                    );
                     false -> xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, [El | Out])
                 end
             end
@@ -7805,10 +9571,14 @@ xa_stream_finish_elf_opts(Sst, Rtdata, Udata, Bsssize, NoteDesc) ->
     R5 = xa_pass2_raw_loop(Unorm, Rtdsz, Datavaddr, Tbl3, R5a),
     Bodychunks = xa_stream_resolve_all(R5, Tbl3),
     NoteP = (not (NoteDesc =:= nil orelse NoteDesc =:= [])),
-    H0 = xa_push_elf_ehdr_phnum_raw(Entry, case al_truthy(NoteP) of
-    true -> 3;
-    false -> 2
-end, nil),
+    H0 = xa_push_elf_ehdr_phnum_raw(
+        Entry,
+        case al_truthy(NoteP) of
+            true -> 3;
+            false -> 2
+        end,
+        nil
+    ),
     H1 = xa_push_elf_phdr_raw(5, 0, Vbase, Codeend, Codeend, H0),
     H2 = xa_push_elf_phdr_raw(6, Dataoff, Datavaddr, Datasz, Dmemsz, H1),
     H3 = case al_truthy(NoteP) of

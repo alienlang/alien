@@ -139,7 +139,8 @@ def xa_air_m4b_tmpl_run(lut, s, i, j, acc):
         else:
             nb = (al_wrap((nc * 3)) >> 2)
             w = xa_air_m4b_tmpl_wpart(lut, s, i, j, 0, 0)
-            if (al_num_eq(nb, (al_wrap((al_wrap((nc - 1)) * 3)) >> 2)) or (w >= al_wrap((1 << (al_wrap((nb * 8)) & 63))))):
+            if (al_num_eq(nb, (al_wrap((al_wrap((nc - 1)) * 3)) >> 2)) or
+                (w >= al_wrap((1 << (al_wrap((nb * 8)) & 63))))):
                 return xa_air_m4b_tmpl_corrupt()
             else:
                 return cons((al_wrap((nb << 56)) | w), acc)
@@ -197,7 +198,14 @@ def xa_air_m4b_tmpl_index(text):
         else:
             dict_2 = xa_air_list_to_vec(xa_air_m4b_tmpl_words(text, 0, e1, None))
             recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, {}, {})
-            return [text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), head(recs), lut, tail(recs)]
+            return [
+                text,
+                dict_2,
+                xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None),
+                head(recs),
+                lut,
+                tail(recs)
+            ]
 
 # Return the offset of the record to link for a routine into module `mod`: its -O2 variant when the module compiles
 # at -O2 and the routine has one, else its plain record; nil when the routine has no template.
@@ -379,7 +387,12 @@ def xa_air_m4b_tmpl_link(index, start, mod, sst, sdefs):
     if (gap < 0):
         return xa_air_m4b_tmpl_corrupt()
     else:
-        return [xa_air_m4b_cmod_set_id(m1, al_wrap((xa_cmod_xcmid(m1) + gap))), [head(code), nth(1, df), tail(code)], nth(2, df), tail(bc)]
+        return [
+            xa_air_m4b_cmod_set_id(m1, al_wrap((xa_cmod_xcmid(m1) + gap))),
+            [head(code), nth(1, df), tail(code)],
+            nth(2, df),
+            tail(bc)
+        ]
 
 # BEGIN GENERATED AIR-M4B RUNTIME
 # Regenerate with make air-m4b-templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.

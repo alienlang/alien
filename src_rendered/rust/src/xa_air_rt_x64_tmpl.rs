@@ -80,9 +80,9 @@ pub fn xa_air_m4b_tmpl_digits_p(s: Val, i: Val, j: Val) -> Val {
     if (i >= j) {
         true
     } else if al_truthy({
-    let c = al_at(s, i);
-    ((c >= 48) && (c <= 57))
-}) {
+        let c = al_at(s, i);
+        ((c >= 48) && (c <= 57))
+    }) {
         xa_air_m4b_tmpl_digits_p(s, al_wrap((i + 1)), j)
     } else {
         None
@@ -153,7 +153,8 @@ pub fn xa_air_m4b_tmpl_run(lut: Val, s: Val, i: Val, j: Val, acc: Val) -> Val {
         } else {
             let nb = (al_wrap((nc * 3)) >> 2);
             let w = xa_air_m4b_tmpl_wpart(lut, s, i, j, 0, 0);
-            if ((nb == (al_wrap((al_wrap((nc - 1)) * 3)) >> 2)) || (w >= al_wrap((1 << (al_wrap((nb * 8)) & 63))))) {
+            if ((nb == (al_wrap((al_wrap((nc - 1)) * 3)) >> 2)) ||
+                (w >= al_wrap((1 << (al_wrap((nb * 8)) & 63))))) {
                 xa_air_m4b_tmpl_corrupt()
             } else {
                 cons((al_wrap((nb << 56)) | w), acc)
@@ -224,7 +225,14 @@ pub fn xa_air_m4b_tmpl_index(text: Val) -> Val {
         } else {
             let dict_2 = xa_air_list_to_vec(xa_air_m4b_tmpl_words(text, 0, e1, None));
             let recs = xa_air_m4b_tmpl_records(lut, text, al_wrap((e2 + 1)), n, dict_2, HashMap::new(), HashMap::new());
-            vec![text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), head(recs), lut, tail(recs)]
+            vec![
+                text,
+                dict_2,
+                xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None),
+                head(recs),
+                lut,
+                tail(recs)
+            ]
         }
     }
 }
@@ -288,7 +296,10 @@ pub fn xa_air_m4b_tmpl_event(lut: Val, s: Val, c: Val, colon: Val, j: Val, dict_
         let r = xa_cmod_intern_str(xa_air_m4b_tmpl_bytes(lut, s, al_wrap((colon + 1)), j), mod_);
         vec!["xstr_", head(r), tail(r)]
     } else if (c == 39) {
-        let r = xa_cmod_add_quote(f64((&s[al_wrap((colon + 1))..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), mod_);
+        let r = xa_cmod_add_quote(
+            f64((&s[al_wrap((colon + 1))..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            mod_
+        );
         vec!["xq_", head(r), tail(r)]
     } else if (al_wrap((j - colon)) == 3) {
         let r = xa_cmod_next_id(mod_);
@@ -308,7 +319,11 @@ pub fn xa_air_m4b_tmpl_events(lut: Val, s: Val, i: Val, end: Val, dict_2: Val, n
     } else {
         let j = xa_air_m4b_tmpl_tok_end(s, i, end);
         let colon = string_find(s, ":", i);
-        let id = (if ((colon < 0) || (colon > j)) { -1 } else { xa_air_m4b_tmpl_num(s, al_wrap((i + 1)), colon) });
+        let id = if ((colon < 0) || (colon > j)) {
+            -1
+        } else {
+            xa_air_m4b_tmpl_num(s, al_wrap((i + 1)), colon)
+        };
         if (id < next_id) {
             xa_air_m4b_tmpl_corrupt()
         } else {
@@ -439,7 +454,12 @@ pub fn xa_air_m4b_tmpl_link(index: Val, start: Val, mod_: Val, sst: Val, sdefs: 
     if (gap < 0) {
         xa_air_m4b_tmpl_corrupt()
     } else {
-        vec![xa_air_m4b_cmod_set_id(m1, al_wrap((xa_cmod_xcmid(m1) + gap))), vec![head(code), nth(1, df), tail(code)], nth(2, df), tail(bc)]
+        vec![
+            xa_air_m4b_cmod_set_id(m1, al_wrap((xa_cmod_xcmid(m1) + gap))),
+            vec![head(code), nth(1, df), tail(code)],
+            nth(2, df),
+            tail(bc)
+        ]
     }
 }
 

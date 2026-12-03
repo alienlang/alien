@@ -91,7 +91,11 @@ def demo():
     e = _to_(3, 4, dbl)
     f = doto([1, 2], car(), cdr())
     g = let_ok(x(parse_positive(7))(y(parse_positive((x + 3)))), cons(sym("ok"), (y * 2)))
-    h = cond_let(v(lookup_pos(scores, "beta"), (v + 100)), v(lookup_pos(scores, "alpha"), (v + 5)), else_(0))
+    h = cond_let(
+        v(lookup_pos(scores, "beta"), (v + 100)),
+        v(lookup_pos(scores, "alpha"), (v + 5)),
+        else_(0)
+    )
     i = some_to_(scores, lookup_pos("alpha"), safe_half, inc)
     j = some_to_(scores, lookup_pos("beta"), safe_half, inc)
     k = as_to_(3, n, (n + 7), (n * 2), (100 - n))
@@ -100,6 +104,25 @@ def demo():
     nt = score_val(make_score(42))
     lr = let_result(x(check_pos_res(7))(y(check_pos_res((x + 3)))), result.ok((y * 2)))
     ls = let_some((x(lookup_pos_opt(scores, "alpha")))(y(result.some(5))), result.some((x + y)))
-    dw = do_with(result.option_and_then, (x(lookup_pos_opt(scores, "alpha")))(_(result.some(0)), y(result.some(2))), result.some((x * y)))
-    return [sym("macros-ok"), [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d], [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h], [sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m], [sym("newtype"), nt, sym("let-result"), result.result_unwrap_or(lr, 0), sym("let-some"), result.option_unwrap_or(ls, 0), sym("do-with"), result.option_unwrap_or(dw, 0)]]
+    dw = do_with(
+        result.option_and_then,
+        (x(lookup_pos_opt(scores, "alpha")))(_(result.some(0)), y(result.some(2))),
+        result.some((x * y))
+    )
+    return [
+        sym("macros-ok"),
+        [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
+        [sym("thread"), e, sym("doto"), f, sym("let-ok"), g, sym("cond-let"), h],
+        [sym("some-ok"), i, sym("some-nil"), j, sym("as"), k, sym("cond"), l, sym("and-let"), m],
+        [
+            sym("newtype"),
+            nt,
+            sym("let-result"),
+            result.result_unwrap_or(lr, 0),
+            sym("let-some"),
+            result.option_unwrap_or(ls, 0),
+            sym("do-with"),
+            result.option_unwrap_or(dw, 0)
+        ]
+    ]
 

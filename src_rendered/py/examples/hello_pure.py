@@ -168,8 +168,59 @@ def demo():
     opt_miss = AdtCore__None()
     defaults: ScoreMap = {"fallback": 7}
     fallback = default_score(defaults, "fallback")
-    arena_res = (lambda m0: (lambda m1: (lambda orig_cnt: (lambda m2: (lambda s_score: (lambda s_none: (lambda cnt, id, sq: [orig_cnt, cnt, id, sq, s_score, s_none])(*(stats(m2, "agent-42"))))(adt_core__unwrap_or(opt_miss, fallback)))(adt_core__score_result(opt_hit)))(map_del(m1, "agent-0")))(al_len(m1)))(build_unique_index(0, 100, m0)))({})
+    arena_res = (
+        lambda m0:
+            (
+                lambda m1:
+                    (
+                        lambda orig_cnt:
+                            (
+                                lambda m2:
+                                    (
+                                        lambda s_score:
+                                            (
+                                                lambda s_none:
+                                                    (lambda cnt, id, sq: [orig_cnt, cnt, id, sq, s_score, s_none])(*(stats(m2, "agent-42")))
+                                            )(adt_core__unwrap_or(opt_miss, fallback))
+                                    )(adt_core__score_result(opt_hit))
+                            )(map_del(m1, "agent-0"))
+                    )(al_len(m1))
+            )(build_unique_index(0, 100, m0))
+    )({})
     hdr = bytes_concat(["ALIN", bytes_u32(1), bytes_u64(42)])
     simd = simd_summary()
-    return [sym("pure-ok"), [sym("orig-len"), nth(0, arena_res), sym("after-del"), nth(1, arena_res), sym("id"), nth(2, arena_res), sym("sq"), nth(3, arena_res)], [sym("adt-score"), nth(4, arena_res), sym("adt-none"), nth(5, arena_res)], [sym("simd-f32-dot"), nth(0, simd), sym("i32-sum"), nth(1, simd), sym("u8-find"), nth(2, simd), sym("u8-sum"), nth(3, simd)], [sym("bytes-len"), al_len(hdr), sym("magic"), al_sub(hdr, 0, 4), sym("ver"), bytes_u32_at(hdr, 4), sym("val"), bytes_u64_at(hdr, 8)]]
+    return [
+        sym("pure-ok"),
+        [
+            sym("orig-len"),
+            nth(0, arena_res),
+            sym("after-del"),
+            nth(1, arena_res),
+            sym("id"),
+            nth(2, arena_res),
+            sym("sq"),
+            nth(3, arena_res)
+        ],
+        [sym("adt-score"), nth(4, arena_res), sym("adt-none"), nth(5, arena_res)],
+        [
+            sym("simd-f32-dot"),
+            nth(0, simd),
+            sym("i32-sum"),
+            nth(1, simd),
+            sym("u8-find"),
+            nth(2, simd),
+            sym("u8-sum"),
+            nth(3, simd)
+        ],
+        [
+            sym("bytes-len"),
+            al_len(hdr),
+            sym("magic"),
+            al_sub(hdr, 0, 4),
+            sym("ver"),
+            bytes_u32_at(hdr, 4),
+            sym("val"),
+            bytes_u64_at(hdr, 8)
+        ]
+    ]
 

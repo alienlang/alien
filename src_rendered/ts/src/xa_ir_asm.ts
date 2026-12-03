@@ -789,7 +789,10 @@ export function xaAsmForbidNestedP(s: unknown): unknown {
     return null;
   } else {
     const st = stringDowncase(String(s));
-    return (al_equal(st, "xa-asm") || (al_equal(st, "xa-emit") || (al_equal(st, "xa-cmod-upd") || al_equal(st, "xa-fnctx-upd"))));
+    return (
+      al_equal(st, "xa-asm") ||
+      (al_equal(st, "xa-emit") || (al_equal(st, "xa-cmod-upd") || al_equal(st, "xa-fnctx-upd")))
+    );
   }
 }
 
@@ -1021,7 +1024,13 @@ export function xaSysSymName(x: unknown): unknown {
 
 /** Check that an Alien-S numeric literal is a non-float fixnum within the 63-bit signed range. */
 export function xaSysIntP(v: unknown): unknown {
-  return (numberp(v) && (al_bool((!f64p(v))) && (al_bool((v >= -4611686018427387904n)) && al_bool((v <= 4611686018427387903n)))));
+  return (
+    numberp(v) &&
+    (
+      al_bool((!f64p(v))) &&
+      (al_bool((v >= -4611686018427387904n)) && al_bool((v <= 4611686018427387903n)))
+    )
+  );
 }
 
 /** Validate that an Alien-S immediate or displacement fits in a signed 32-bit x86-64 encoding. */
@@ -1041,7 +1050,16 @@ export function xaSysRegP(v: unknown): unknown {
 
 /** Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64. */
 export function xaSysI64P(v: unknown): unknown {
-  return (numberp(v) && (al_bool((!f64p(v))) && (al_bool((v >= (0n - (2147483648n * 4294967296n)))) && al_bool((v < (4294967296n * 4294967296n))))));
+  return (
+    numberp(v) &&
+    (
+      al_bool((!f64p(v))) &&
+      (
+        al_bool((v >= (0n - (2147483648n * 4294967296n)))) &&
+        al_bool((v < (4294967296n * 4294967296n)))
+      )
+    )
+  );
 }
 
 /** Test whether a string begins with a given prefix without allocating slices when too short. */
@@ -1073,7 +1091,11 @@ export function xaSysDigitsP(str1: string, i: bigint): boolean {
 
 /** Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide. */
 export function xaSysGenNameP(nm: string, pfx: string): boolean {
-  return (al_truthy(xaSysPrefixP(nm, (pfx + ".L"))) ? ((al_len(nm) > (al_len(pfx) + 2n)) ? xaSysDigitsP(nm, (al_len(pfx) + 2n)) : null) : null);
+  return (
+    al_truthy(xaSysPrefixP(nm, (pfx + ".L")))
+      ? ((al_len(nm) > (al_len(pfx) + 2n)) ? xaSysDigitsP(nm, (al_len(pfx) + 2n)) : null)
+      : null
+  );
 }
 
 /** Look up a local register alias in the Alien-S parameter/reg association list. */
@@ -1240,12 +1262,36 @@ export function xaSysGenLabel(st: unknown, n: unknown): unknown {
  * Return the built-in table of runtime routines known to allocate or trigger GC.
  */
 export function xaSysAbiGcNames(): unknown {
-  return ["rt_alloc", "rt_alloc_big", "rt_alloc_cell", "rt_alloc_clo", "rt_alloc_large", "rt_alloc_retry", "rt_alloc_slow", "rt_gc", "rt_gc_copy", "rt_gc_chkmin", "rt_gc_major", "rt_gc_msz", "rt_b_cons", "rt_cons_slow"];
+  return [
+    "rt_alloc",
+    "rt_alloc_big",
+    "rt_alloc_cell",
+    "rt_alloc_clo",
+    "rt_alloc_large",
+    "rt_alloc_retry",
+    "rt_alloc_slow",
+    "rt_gc",
+    "rt_gc_copy",
+    "rt_gc_chkmin",
+    "rt_gc_major",
+    "rt_gc_msz",
+    "rt_b_cons",
+    "rt_cons_slow"
+  ];
 }
 
 /** Return the built-in table of runtime helpers machine-checked to never reach GC. */
 export function xaSysAbiNogcNames(): unknown {
-  return ["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_ret_nil", "rt_ret_t"];
+  return [
+    "rt_b_car",
+    "rt_b_cdr",
+    "rt_b_cadr",
+    "rt_b_cddr",
+    "rt_b_caar",
+    "rt_b_cdar",
+    "rt_ret_nil",
+    "rt_ret_t"
+  ];
 }
 
 /** Return the axiomatic noreturn fatal error roots (rt_fatal and rt_sb_unwind_cstr). */
@@ -1255,12 +1301,24 @@ export function xaSysAbiFatalRoots(): unknown {
 
 /** Return built-in error helper routines machine-checked to never return to callers. */
 export function xaSysAbiFatalHelpers(): unknown {
-  return ["rt_err_pair", "rt_sandbox_fuel_err", "rt_bytes_notstr", "rt_prim_oob", "rt_io_err", "rt_os_notstr", "rt_sandbox_mem_err", "rt_ux_notnum"];
+  return [
+    "rt_err_pair",
+    "rt_sandbox_fuel_err",
+    "rt_bytes_notstr",
+    "rt_prim_oob",
+    "rt_io_err",
+    "rt_os_notstr",
+    "rt_sandbox_mem_err",
+    "rt_ux_notnum"
+  ];
 }
 
 /** Heuristically classify any rt_alloc*, rt_gc*, or *_alloc* runtime label as GC-capable. */
 export function xaSysGcByNameP(nm: unknown): unknown {
-  return al_or(xaSysPrefixP(nm, "rt_alloc"), () => al_or(xaSysPrefixP(nm, "rt_gc"), () => xaSysContainsLoop(nm, "_alloc", 0n)));
+  return al_or(
+    xaSysPrefixP(nm, "rt_alloc"),
+    () => al_or(xaSysPrefixP(nm, "rt_gc"), () => xaSysContainsLoop(nm, "_alloc", 0n))
+  );
 }
 
 /** Look up a routine's static GC/nogc/fatal ABI classification from the built-in tables. */
@@ -1451,7 +1509,22 @@ export function xaSysSpec(mn: unknown): unknown {
 export function xaSysSpec2(mn: unknown): unknown {
   if (al_truthy(xaSysMemq(mn, ["add-ri", "sub-ri", "and-ri", "or-ri", "xor-ri", "cmp-ri", "test-ri"]))) {
     return "ri";
-  } else if (al_truthy(xaSysMemq(mn, ["add-rr", "sub-rr", "and-rr", "or-rr", "xor-rr", "cmp-rr", "test-rr", "imul-rr", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "adc-rr", "sbb-rr"]))) {
+  } else if (al_truthy(xaSysMemq(mn, [
+    "add-rr",
+    "sub-rr",
+    "and-rr",
+    "or-rr",
+    "xor-rr",
+    "cmp-rr",
+    "test-rr",
+    "imul-rr",
+    "mov-rr32",
+    "popcnt-rr",
+    "bsf-rr",
+    "bsr-rr",
+    "adc-rr",
+    "sbb-rr"
+  ]))) {
     return "rr";
   } else if (al_truthy(xaSysMemq(mn, ["shl-ri", "shr-ri", "sar-ri"]))) {
     return "rs";
@@ -1459,7 +1532,21 @@ export function xaSysSpec2(mn: unknown): unknown {
     return "rri";
   } else if (al_equal(mn, "cmovcc")) {
     return "crr";
-  } else if (al_truthy(xaSysMemq(mn, ["neg-r", "not-r", "push", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mul-r", "imul-r", "div-r", "idiv-r", "call-r", "jmp-r"]))) {
+  } else if (al_truthy(xaSysMemq(mn, [
+    "neg-r",
+    "not-r",
+    "push",
+    "pop",
+    "shl-rcl",
+    "shr-rcl",
+    "sar-rcl",
+    "mul-r",
+    "imul-r",
+    "div-r",
+    "idiv-r",
+    "call-r",
+    "jmp-r"
+  ]))) {
     return "r";
   } else if (al_truthy(xaSysMemq(mn, ["cqo", "syscall", "rep-movsb"]))) {
     return "";
@@ -1512,7 +1599,49 @@ export function xaSysArgsBadAt(spec: unknown, args: unknown, i: unknown): unknow
 
 /** write class: which registers an op writes */
 export function xaSysFirstWriteOps(): unknown {
-  return ["mov-rr", "mov-ri", "mov-rm", "movzx-rm8", "lea-rm", "lea-rip", "mov-rrip", "mov-rgs", "add-ri", "add-rr", "sub-ri", "sub-rr", "and-ri", "and-rr", "or-ri", "or-rr", "xor-ri", "xor-rr", "shl-ri", "shr-ri", "sar-ri", "imul-rr", "imul-rri", "neg-r", "not-r", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "mov-rx64", "movzx-rx8", "mov-rx32", "mov-rm32", "ror-ri32", "bswap32", "adc-rr", "sbb-rr"];
+  return [
+    "mov-rr",
+    "mov-ri",
+    "mov-rm",
+    "movzx-rm8",
+    "lea-rm",
+    "lea-rip",
+    "mov-rrip",
+    "mov-rgs",
+    "add-ri",
+    "add-rr",
+    "sub-ri",
+    "sub-rr",
+    "and-ri",
+    "and-rr",
+    "or-ri",
+    "or-rr",
+    "xor-ri",
+    "xor-rr",
+    "shl-ri",
+    "shr-ri",
+    "sar-ri",
+    "imul-rr",
+    "imul-rri",
+    "neg-r",
+    "not-r",
+    "pop",
+    "shl-rcl",
+    "shr-rcl",
+    "sar-rcl",
+    "mov-rr32",
+    "popcnt-rr",
+    "bsf-rr",
+    "bsr-rr",
+    "mov-rx64",
+    "movzx-rx8",
+    "mov-rx32",
+    "mov-rm32",
+    "ror-ri32",
+    "bswap32",
+    "adc-rr",
+    "sbb-rr"
+  ];
 }
 
 /** Return the list of hardware register indices (explicit and implicit) modified by an IR instruction. */
@@ -1612,17 +1741,27 @@ export function xaSysMemErr(what: unknown, mn: unknown, args: unknown, st: unkno
     } else if ((al_equal(b, 5n) && (nth(9n, st) === null) && (al_equal(k, "store") || al_equal(k, "lea")))) {
       const cf = nth(xaSysSlotCframe(), st);
       if ((cf === null)) {
-        return (what + (al_equal(k, "lea") ? ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)" : ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)"));
+        return (what + (
+          al_equal(k, "lea")
+            ? ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)"
+            : ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)"
+        ));
       } else if ((off === null)) {
         return (what + ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)");
       } else if ((!((off >= head(cf)) && (off <= tail(cf))))) {
-        return (what + (al_equal(k, "lea") ? ": rbp lea offset outside the declared caller-frame window" : ": rbp store offset outside the declared caller-frame window"));
+        return (what + (
+          al_equal(k, "lea")
+            ? ": rbp lea offset outside the declared caller-frame window"
+            : ": rbp store offset outside the declared caller-frame window"
+        ));
       } else {
         return null;
       }
     } else if ((al_equal(b, 5n) && al_truthy(nth(9n, st)) && (off === null))) {
       return (what + ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)");
-    } else if ((al_equal(b, 5n) && al_truthy(nth(9n, st)) && (!((off <= nth(18n, st)) && (off >= (0n - nth(14n, st))))))) {
+    } else if ((al_equal(b, 5n) &&
+      al_truthy(nth(9n, st)) &&
+      (!((off <= nth(18n, st)) && (off >= (0n - nth(14n, st))))))) {
       return (what + ": rbp offset outside the prologue's local slots (-40 .. -frame)");
     } else {
       return null;
@@ -1664,7 +1803,12 @@ export function xaSysCompareOpP(mn: unknown): unknown {
 export function xaSysCopyScan(spec: unknown, args: unknown, i: unknown, mn: unknown, st: unknown): unknown {
   if ((args === null)) {
     return null;
-  } else if ((al_equal(al_sub(spec, i, (i + 1n)), "r") && (al_equal(head(args), 4n) || (al_equal(head(args), 5n) && (al_truthy(nth(9n, st)) || (!(al_equal(mn, "push")))))) && (!(al_equal(i, xaSysDestIdx(mn)))) && (!(al_truthy(xaSysMemrole(mn)) && al_equal(i, nth(0n, xaSysMemrole(mn))))) && (!al_truthy(xaSysCompareOpP(mn))))) {
+  } else if ((al_equal(al_sub(spec, i, (i + 1n)), "r") &&
+    (al_equal(head(args), 4n) ||
+      (al_equal(head(args), 5n) && (al_truthy(nth(9n, st)) || (!(al_equal(mn, "push")))))) &&
+    (!(al_equal(i, xaSysDestIdx(mn)))) &&
+    (!(al_truthy(xaSysMemrole(mn)) && al_equal(i, nth(0n, xaSysMemrole(mn))))) &&
+    (!al_truthy(xaSysCompareOpP(mn))))) {
     return true;
   } else {
     return xaSysCopyScan(spec, tail(args), (i + 1n), mn, st);
@@ -1972,7 +2116,11 @@ export function xaSysHCmov(f: unknown, st: unknown): unknown {
   const cc = xaSysCc(xaSysSymName(nth(1n, f)));
   const d = xaSysR(nth(2n, f), st);
   const s = xaSysR(nth(3n, f), st);
-  if ((al_equal(xaListLen(f), 4n) && (!(cc === null)) && (!(al_equal(xaSysSymName(nth(1n, f)), "ovf"))) && (!(d === null)) && (!(s === null)))) {
+  if ((al_equal(xaListLen(f), 4n) &&
+    (!(cc === null)) &&
+    (!(al_equal(xaSysSymName(nth(1n, f)), "ovf"))) &&
+    (!(d === null)) &&
+    (!(s === null)))) {
     return xaSysEmitOp("cmov", "cmovcc", [cc, d, s], st);
   } else {
     return xaSysErr(st, "cmov: expected (cmov <cc> <reg> <reg>)");
@@ -2008,14 +2156,21 @@ export function xaSysFlagFatalP(f: unknown): unknown {
  */
 export function xaSysHIndirect(mn: unknown, f: unknown, st: unknown): unknown {
   const r = xaSysR(nth(1n, f), st);
-  if ((!((!(r === null)) && (al_equal(xaListLen(f), 2n) || al_truthy(xaSysFlagNogcP(f, 3n)) || (al_equal(mn, "jmp-r") && al_truthy(xaSysFlagFatalP(f))))))) {
+  if ((!((!(r === null)) &&
+    (al_equal(xaListLen(f), 2n) ||
+      al_truthy(xaSysFlagNogcP(f, 3n)) ||
+      (al_equal(mn, "jmp-r") && al_truthy(xaSysFlagFatalP(f))))))) {
     return xaSysErr(st, (xaSysHead(f) + ": expected (" + xaSysHead(f) + " <reg> [nogc])"));
   } else if ((al_equal(mn, "jmp-r") && al_truthy(nth(9n, st)) && (!al_truthy(xaSysFlagFatalP(f))))) {
     return xaSysErr(st, "jump-r in a routine with a prologue (use (epilogue) first, or (jump-r r fatal))");
   } else if ((al_equal(mn, "jmp-r") && (!(xaSysNeedDepth0(st, "jump-r") === null)))) {
     return xaSysNeedDepth0(st, "jump-r");
   } else {
-    const st2 = xaSysEmitOp(xaSysHead(f), mn, [r], ((al_truthy(xaSysFlagNogcP(f, 3n)) || al_truthy(xaSysFlagFatalP(f))) ? st : xaSysCheckGc(st, "gc", ("(" + xaSysHead(f) + " ...) indirect target"))));
+    const st2 = xaSysEmitOp(xaSysHead(f), mn, [r], (
+      (al_truthy(xaSysFlagNogcP(f, 3n)) || al_truthy(xaSysFlagFatalP(f)))
+        ? st
+        : xaSysCheckGc(st, "gc", ("(" + xaSysHead(f) + " ...) indirect target"))
+    ));
     if (al_equal(mn, "jmp-r")) {
       return xaSysDead(st2);
     } else {
@@ -2030,7 +2185,17 @@ export function xaSysHIndirect(mn: unknown, f: unknown, st: unknown): unknown {
  * routine would leave or restart the frame without the epilogue
  */
 export function xaSysLeavesFrameP(x: unknown, st: unknown): unknown {
-  return (al_truthy(nth(9n, st)) ? (stringp(x) && (al_bool((!(al_truthy(xaSysLocalP(x, st))))) && al_bool((!(al_equal(xaSysAbiOf(x, st), "fatal")))))) : null);
+  return (
+    al_truthy(nth(9n, st))
+      ? (
+        stringp(x) &&
+        (
+          al_bool((!(al_truthy(xaSysLocalP(x, st))))) &&
+          al_bool((!(al_equal(xaSysAbiOf(x, st), "fatal"))))
+        )
+      )
+      : null
+  );
 }
 
 /** Mark subsequent straight-line Alien-S statements unreachable until the next label or entry. */
@@ -2042,7 +2207,11 @@ export function xaSysDead(st: unknown): unknown {
 export function xaSysHCall(mn: unknown, f: unknown, st: unknown): unknown {
   const st0 = xaSysTargetSt(nth(1n, f), st);
   const o = xaSysTargetOp(nth(1n, f));
-  const st1 = ((al_equal(mn, "jmp") && (!(o === null)) && al_equal(xaListLen(f), 2n)) ? xaSysJumpDepth(st0, o, xaSysHead(f)) : st0);
+  const st1 = (
+    (al_equal(mn, "jmp") && (!(o === null)) && al_equal(xaListLen(f), 2n))
+      ? xaSysJumpDepth(st0, o, xaSysHead(f))
+      : st0
+  );
   if (((!(al_equal(xaListLen(f), 2n))) || (o === null))) {
     return xaSysErr(st1, (xaSysHead(f) + ": expected (" + xaSysHead(f) + " <target>)"));
   } else if ((!(nth(2n, st1) === null))) {
@@ -2374,7 +2543,11 @@ export function xaSysHFallsInto(f: unknown, st: unknown): unknown {
 export function xaSysHReg(f: unknown, st: unknown): unknown {
   const nm = xaSysSymName(nth(1n, f));
   const r = xaSysR(nth(2n, f), st);
-  if ((al_equal(xaListLen(f), 3n) && (!(nm === null)) && (xaSysRegNum(nm) === null) && (!(r === null)) && (xaSysEnvFind(nth(3n, st), nm) === null))) {
+  if ((al_equal(xaListLen(f), 3n) &&
+    (!(nm === null)) &&
+    (xaSysRegNum(nm) === null) &&
+    (!(r === null)) &&
+    (xaSysEnvFind(nth(3n, st), nm) === null))) {
     return xaSysStSet(st, 3n, cons([nm, r], nth(3n, st)));
   } else {
     return xaSysErr(st, "reg: expected (reg <new-name> <register>)");
@@ -2389,7 +2562,9 @@ export function xaSysHExtern(f: unknown, st: unknown): unknown {
   const g = xaSysSymName(nth(2n, f));
   if ((!(al_equal(nth(17n, st), 0n)))) {
     return xaSysErr(st, "extern: only valid at the top level of a routine (not inside if/while/loop)");
-  } else if ((!(al_equal(xaListLen(f), 3n) && stringp(nth(1n, f)) && al_truthy(xaSysMemq(g, ["gc", "nogc", "fatal"]))))) {
+  } else if ((!(al_equal(xaListLen(f), 3n) &&
+    stringp(nth(1n, f)) &&
+    al_truthy(xaSysMemq(g, ["gc", "nogc", "fatal"]))))) {
     return xaSysErr(st, "extern: expected (extern \"name\" gc|nogc|fatal)");
   } else if ((!(xaSysAbiStatic(nth(1n, f)) === null))) {
     return xaSysErr(st, ("extern: " + nth(1n, f) + " already has a known ABI"));
@@ -2437,7 +2612,10 @@ export function xaSysJccInv(c: unknown, l: unknown, st: unknown): unknown {
 
 /** Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf. */
 export function xaSysCondOkP(c: unknown): unknown {
-  return (al_equal(xaListLen(c), 3n) && (al_bool((!(xaSysCc(xaSysHead(c)) === null))) && al_bool((!(al_equal(xaSysHead(c), "ovf"))))));
+  return (
+    al_equal(xaListLen(c), 3n) &&
+    (al_bool((!(xaSysCc(xaSysHead(c)) === null))) && al_bool((!(al_equal(xaSysHead(c), "ovf")))))
+  );
 }
 
 /** Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri. */
@@ -2454,7 +2632,13 @@ export function xaSysIfShapeOkP(f: unknown): unknown {
   const th = nth(2n, f);
   const el = nth(3n, f);
   const n = xaListLen(f);
-  return (al_bool((n >= 3n)) && (al_bool((n <= 4n)) && (al_equal(xaSysHead(th), "then") && (al_equal(n, 3n) || al_equal(xaSysHead(el), "else")))));
+  return (
+    al_bool((n >= 3n)) &&
+    (
+      al_bool((n <= 4n)) &&
+      (al_equal(xaSysHead(th), "then") && (al_equal(n, 3n) || al_equal(xaSysHead(el), "else")))
+    )
+  );
 }
 
 /** merge the two arms of an if: unreachable arms do not contribute a depth */
@@ -2531,7 +2715,11 @@ export function xaSysLoopUpd(st: unknown, i: unknown, v: unknown): unknown {
 export function xaSysPopLoop(st: unknown, kind: unknown): unknown {
   const top = head(nth(6n, st));
   const entry = nth(2n, top);
-  const st1 = ((al_truthy(nth(16n, st)) && (!(al_equal(nth(15n, st), entry)))) ? xaSysErr(st, "loop body leaves a net push/pop") : st);
+  const st1 = (
+    (al_truthy(nth(16n, st)) && (!(al_equal(nth(15n, st), entry))))
+      ? xaSysErr(st, "loop body leaves a net push/pop")
+      : st
+  );
   const st2 = xaSysStSet(st1, 6n, tail(nth(6n, st1)));
   if (al_equal(kind, "while")) {
     return xaSysStSet(xaSysStSet(st2, 16n, true), 15n, entry);
@@ -2843,7 +3031,10 @@ export function xaSysRegList(xs: unknown, acc: unknown): unknown {
 
 /** Identify x86-64 callee-saved / runtime-pinned registers (rbx, rsp, rbp, r12-r15). */
 export function xaSysCalleeSavedP(r: unknown): unknown {
-  return (al_equal(r, 3n) || (al_equal(r, 4n) || (al_equal(r, 5n) || (al_bool((r >= 12n)) && al_bool((r <= 15n))))));
+  return (
+    al_equal(r, 3n) ||
+    (al_equal(r, 4n) || (al_equal(r, 5n) || (al_bool((r >= 12n)) && al_bool((r <= 15n)))))
+  );
 }
 
 /** Detect whether a (clobbers ...) register list mistakenly names caller-saved registers. */
@@ -2863,7 +3054,8 @@ export function xaSysAttrs(fs: unknown, st: unknown): unknown {
   if (al_equal(h, "may-gc")) {
     return xaSysAttrs(tail(fs), xaSysStSet(st, 5n, true));
   } else if (al_equal(h, "result")) {
-    if ((al_equal(xaListLen(head(fs)), 2n) && (!(xaSysRegNum(xaSysSymName(nth(1n, head(fs)))) === null)))) {
+    if ((al_equal(xaListLen(head(fs)), 2n) &&
+      (!(xaSysRegNum(xaSysSymName(nth(1n, head(fs)))) === null)))) {
       return xaSysAttrs(tail(fs), st);
     } else {
       return cons("result: bad register name", null);
@@ -2902,7 +3094,10 @@ export function xaSysAttrs(fs: unknown, st: unknown): unknown {
 export function xaSysClobberBad(ws: unknown, st: unknown): unknown {
   if ((ws === null)) {
     return null;
-  } else if ((al_truthy(xaSysCalleeSavedP(head(ws))) && (!(al_truthy(xaSysMemq(head(ws), nth(11n, st))))) && (!(al_truthy(nth(9n, st)) && (al_equal(head(ws), 3n) || al_equal(head(ws), 14n) || al_equal(head(ws), 15n)))))) {
+  } else if ((al_truthy(xaSysCalleeSavedP(head(ws))) &&
+    (!(al_truthy(xaSysMemq(head(ws), nth(11n, st))))) &&
+    (!(al_truthy(nth(9n, st)) &&
+      (al_equal(head(ws), 3n) || al_equal(head(ws), 14n) || al_equal(head(ws), 15n)))))) {
     return head(ws);
   } else {
     return xaSysClobberBad(tail(ws), st);
@@ -2935,7 +3130,10 @@ export function xaSysFinish(st: unknown): unknown {
   } else if ((!(al_equal(nth(15n, st), 0n)))) {
     return ["err", "unbalanced push/pop at the end of the routine"];
   } else if (al_truthy(nth(16n, st))) {
-    return ["err", "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"];
+    return [
+      "err",
+      "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"
+    ];
   } else {
     return ["ok", reverse(nth(0n, st))];
   }
@@ -2962,7 +3160,31 @@ export function xaSysNameBadP(nm: unknown): unknown {
  * the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
  */
 export function xaSysSt0(nameOp: unknown, env: unknown): unknown {
-  return [null, 0n, null, (stringp(env) ? null : env), null, null, null, null, null, null, nameOp, null, null, null, null, 0n, true, 0n, null, null, null, null, null];
+  return [
+    null,
+    0n,
+    null,
+    (stringp(env) ? null : env),
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    nameOp,
+    null,
+    null,
+    null,
+    null,
+    0n,
+    true,
+    0n,
+    null,
+    null,
+    null,
+    null,
+    null
+  ];
 }
 
 /** Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators. */
@@ -3148,7 +3370,72 @@ export function xaRtActEmitU32sOnto(xs: unknown, acc: unknown): unknown {
 
 /** Return the 64 FIPS 180-4 SHA-256 round constants K[0..63]. */
 export function xaRtActShaKList(): unknown {
-  return [1116352408n, 1899447441n, 3049323471n, 3921009573n, 961987163n, 1508970993n, 2453635748n, 2870763221n, 3624381080n, 310598401n, 607225278n, 1426881987n, 1925078388n, 2162078206n, 2614888103n, 3248222580n, 3835390401n, 4022224774n, 264347078n, 604807628n, 770255983n, 1249150122n, 1555081692n, 1996064986n, 2554220882n, 2821834349n, 2952996808n, 3210313671n, 3336571891n, 3584528711n, 113926993n, 338241895n, 666307205n, 773529912n, 1294757372n, 1396182291n, 1695183700n, 1986661051n, 2177026350n, 2456956037n, 2730485921n, 2820302411n, 3259730800n, 3345764771n, 3516065817n, 3600352804n, 4094571909n, 275423344n, 430227734n, 506948616n, 659060556n, 883997877n, 958139571n, 1322822218n, 1537002063n, 1747873779n, 1955562222n, 2024104815n, 2227730452n, 2361852424n, 2428436474n, 2756734187n, 3204031479n, 3329325298n];
+  return [
+    1116352408n,
+    1899447441n,
+    3049323471n,
+    3921009573n,
+    961987163n,
+    1508970993n,
+    2453635748n,
+    2870763221n,
+    3624381080n,
+    310598401n,
+    607225278n,
+    1426881987n,
+    1925078388n,
+    2162078206n,
+    2614888103n,
+    3248222580n,
+    3835390401n,
+    4022224774n,
+    264347078n,
+    604807628n,
+    770255983n,
+    1249150122n,
+    1555081692n,
+    1996064986n,
+    2554220882n,
+    2821834349n,
+    2952996808n,
+    3210313671n,
+    3336571891n,
+    3584528711n,
+    113926993n,
+    338241895n,
+    666307205n,
+    773529912n,
+    1294757372n,
+    1396182291n,
+    1695183700n,
+    1986661051n,
+    2177026350n,
+    2456956037n,
+    2730485921n,
+    2820302411n,
+    3259730800n,
+    3345764771n,
+    3516065817n,
+    3600352804n,
+    4094571909n,
+    275423344n,
+    430227734n,
+    506948616n,
+    659060556n,
+    883997877n,
+    958139571n,
+    1322822218n,
+    1537002063n,
+    1747873779n,
+    1955562222n,
+    2024104815n,
+    2227730452n,
+    2361852424n,
+    2428436474n,
+    2756734187n,
+    3204031479n,
+    3329325298n
+  ];
 }
 
 /**
@@ -3162,7 +3449,11 @@ export function xaRtActEmitShaniGroupOnto(g: unknown, acc: unknown): unknown {
   const koff = (g * 16n);
   const a1 = ((g < 4n) ? xaAsm(acc, movdquXm(m0, 6n, koff), pshufbXx(m0, 8n)) : acc);
   const a2 = xaAsm(a1, movdquXm(0n, 8n, koff), padddXx(0n, m0), sha256rnds2Xx(2n, 1n));
-  const a3 = (((g >= 3n) && (g <= 14n)) ? xaAsm(a2, movdqaXx(7n, m0), palignrXxi(7n, m3, 4n), padddXx(m1, 7n), sha256msg2Xx(m1, m0)) : a2);
+  const a3 = (
+    ((g >= 3n) && (g <= 14n))
+      ? xaAsm(a2, movdqaXx(7n, m0), palignrXxi(7n, m3, 4n), padddXx(m1, 7n), sha256msg2Xx(m1, m0))
+      : a2
+  );
   const a4 = xaAsm(a3, pshufdXxi(0n, 0n, 14n), sha256rnds2Xx(1n, 2n));
   if (((g >= 1n) && (g <= 12n))) {
     return xaAsm(a4, sha256msg1Xx(m3, m0));
@@ -3940,9 +4231,16 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
       }
       case 2n:
       {
-        if (((op1 === 3n) && (nth(1n, prev) === 5n) && (nth(2n, ins) === 5n) && (nth(2n, prev) === nth(3n, ins)))) {
+        if (((op1 === 3n) &&
+          (nth(1n, prev) === 5n) &&
+          (nth(2n, ins) === 5n) &&
+          (nth(2n, prev) === nth(3n, ins)))) {
           return xaPeepFoldStoreload(nth(3n, prev), nth(1n, ins), acc);
-        } else if (((op1 === 2n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)) && (nth(3n, prev) === nth(3n, ins)) && (!(nth(1n, prev) === nth(2n, prev))))) {
+        } else if (((op1 === 2n) &&
+          (nth(1n, prev) === nth(1n, ins)) &&
+          (nth(2n, prev) === nth(2n, ins)) &&
+          (nth(3n, prev) === nth(3n, ins)) &&
+          (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
           const fw = xaPeepFwdStoreload2(ins, acc);
@@ -3989,7 +4287,8 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
       }
       case 80n:
       {
-        if ((((op1 === 79n) && (nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) || ((op1 === 80n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins))))) {
+        if ((((op1 === 79n) && (nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) ||
+          ((op1 === 80n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins))))) {
           return acc;
         } else {
           return cons(ins, acc);
@@ -3999,7 +4298,9 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
       {
         if ((nth(1n, ins) === nth(2n, ins))) {
           return acc;
-        } else if (((op1 === 94n) && (((nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) || ((nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)))))) {
+        } else if (((op1 === 94n) &&
+          (((nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) ||
+            ((nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)))))) {
           return acc;
         } else {
           return cons(ins, acc);
@@ -4139,7 +4440,10 @@ export function xaO2PseudoP(op: unknown): unknown {
 
 /** Identify unconditional control-flow terminators (jmp, jmp-s, ret, jmp-r) that start dead-code regions at O2. */
 export function xaO2TermP(op: unknown): unknown {
-  return (al_bool((op === 7n)) || (al_bool((op === 8n)) || (al_bool((op === 21n)) || al_bool((op === 60n)))));
+  return (
+    al_bool((op === 7n)) ||
+    (al_bool((op === 8n)) || (al_bool((op === 21n)) || al_bool((op === 60n))))
+  );
 }
 
 /** Test whether an instruction is a direct jmp or jcc targeting a specific label. */
@@ -4604,7 +4908,11 @@ export function xaPeepEflagsSafeNextP(ins: unknown): unknown {
  */
 export function xaPeepDeadZeroAluP(ins: unknown, nextIns: unknown): unknown {
   const op = head(ins);
-  return (((op === 11n) || (op === 12n) || (op === 32n) || (op === 33n)) ? (al_equal(nth(2n, ins), 0n) ? xaPeepEflagsSafeNextP(nextIns) : null) : null);
+  return (
+    ((op === 11n) || (op === 12n) || (op === 32n) || (op === 33n))
+      ? (al_equal(nth(2n, ins), 0n) ? xaPeepEflagsSafeNextP(nextIns) : null)
+      : null
+  );
 }
 
 /** Scan lookahead instruction stream skipping nops and align directives to find the next real instruction. */
@@ -4614,9 +4922,9 @@ export function xaPeepNextRealIns(xs: unknown): unknown {
   } else if (al_truthy(xaPeepNopP(head(xs)))) {
     return xaPeepNextRealIns(tail(xs));
   } else if (al_truthy((() => {
-  const op = head(head(xs));
-  return (al_bool((op === 50n)) || al_bool((op === 51n)));
-})())) {
+    const op = head(head(xs));
+    return (al_bool((op === 50n)) || al_bool((op === 51n)));
+  })())) {
     return xaPeepNextRealIns(tail(xs));
   } else {
     return head(xs);
@@ -4632,7 +4940,10 @@ export function xaPeepO2EmitMov(prev: unknown, ins: unknown, acc: unknown, nextI
     return xaPeepO2FoldLea(prev, ins, 1n, acc, nextIns);
   } else if (((op1 === 4n) && (nth(1n, prev) === nth(1n, ins)) && (!(nth(2n, ins) === nth(1n, ins))))) {
     return xaPeepO2Emit(ins, tail(acc), nextIns);
-  } else if (((op1 === 2n) && (nth(2n, prev) === 5n) && (nth(1n, prev) === nth(1n, ins)) && (!(nth(2n, ins) === nth(1n, ins))))) {
+  } else if (((op1 === 2n) &&
+    (nth(2n, prev) === 5n) &&
+    (nth(1n, prev) === nth(1n, ins)) &&
+    (!(nth(2n, ins) === nth(1n, ins))))) {
     return xaPeepO2Emit(ins, tail(acc), nextIns);
   } else {
     return cons(ins, acc);
@@ -4669,7 +4980,9 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
           const rb = nth(2n, prev2);
           const i1 = nth(1n, ins);
           const i2 = nth(2n, ins);
-          if (((((i1 === rb) && (i2 === ra)) || ((i1 === ra) && (i2 === rb))) && (xaPeepOpModifiesRegP(prev, ra) === null) && (xaPeepOpModifiesRegP(prev, rb) === null))) {
+          if (((((i1 === rb) && (i2 === ra)) || ((i1 === ra) && (i2 === rb))) &&
+            (xaPeepOpModifiesRegP(prev, ra) === null) &&
+            (xaPeepOpModifiesRegP(prev, rb) === null))) {
             return acc;
           } else {
             return xaPeepO2EmitMov(prev, ins, acc, nextIns);
@@ -4688,9 +5001,16 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
           }
         } else if ((op1 === 14n)) {
           return xaPeepO2FoldLea(prev, ins, 2n, acc, nextIns);
-        } else if (((op1 === 3n) && (nth(1n, prev) === 5n) && (nth(2n, ins) === 5n) && (nth(2n, prev) === nth(3n, ins)))) {
+        } else if (((op1 === 3n) &&
+          (nth(1n, prev) === 5n) &&
+          (nth(2n, ins) === 5n) &&
+          (nth(2n, prev) === nth(3n, ins)))) {
           return xaPeepO2FoldStoreload(nth(3n, prev), nth(1n, ins), acc, nextIns);
-        } else if (((op1 === 2n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)) && (nth(3n, prev) === nth(3n, ins)) && (!(nth(1n, prev) === nth(2n, prev))))) {
+        } else if (((op1 === 2n) &&
+          (nth(1n, prev) === nth(1n, ins)) &&
+          (nth(2n, prev) === nth(2n, ins)) &&
+          (nth(3n, prev) === nth(3n, ins)) &&
+          (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
           const fw = xaPeepFwdStoreload2(ins, acc);
@@ -4703,9 +5023,17 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       }
       case 3n:
       {
-        if (((op1 === 2n) && (nth(2n, prev) === 5n) && (nth(1n, ins) === 5n) && (nth(1n, prev) === nth(3n, ins)) && (nth(3n, prev) === nth(2n, ins)) && (!(nth(1n, prev) === 5n)))) {
+        if (((op1 === 2n) &&
+          (nth(2n, prev) === 5n) &&
+          (nth(1n, ins) === 5n) &&
+          (nth(1n, prev) === nth(3n, ins)) &&
+          (nth(3n, prev) === nth(2n, ins)) &&
+          (!(nth(1n, prev) === 5n)))) {
           return acc;
-        } else if (((op1 === 3n) && (nth(1n, prev) === 5n) && (nth(1n, ins) === 5n) && (nth(2n, prev) === nth(2n, ins)))) {
+        } else if (((op1 === 3n) &&
+          (nth(1n, prev) === 5n) &&
+          (nth(1n, ins) === 5n) &&
+          (nth(2n, prev) === nth(2n, ins)))) {
           return xaPeepO2Emit(ins, tail(acc), nextIns);
         } else {
           return cons(ins, acc);
@@ -4863,7 +5191,8 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       }
       case 80n:
       {
-        if ((((op1 === 79n) && (nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) || ((op1 === 80n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins))))) {
+        if ((((op1 === 79n) && (nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) ||
+          ((op1 === 80n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins))))) {
           return acc;
         } else {
           return cons(ins, acc);
@@ -4871,7 +5200,9 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       }
       case 94n:
       {
-        if (((op1 === 94n) && (((nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) || ((nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)))))) {
+        if (((op1 === 94n) &&
+          (((nth(1n, prev) === nth(2n, ins)) && (nth(2n, prev) === nth(1n, ins))) ||
+            ((nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)))))) {
           return acc;
         } else {
           return cons(ins, acc);
@@ -4891,7 +5222,9 @@ export function xaPeepO2EmitLbl(ins: unknown, acc: unknown, nextIns: unknown): u
   const prev = head(acc);
   if (al_truthy(xaO2BranchToP(prev, lbl))) {
     return xaPeepO2Emit(ins, tail(acc), nextIns);
-  } else if (((head(prev) === 51n) && (!(tail(acc) === null)) && al_truthy(xaO2BranchToP(head(tail(acc)), lbl)))) {
+  } else if (((head(prev) === 51n) &&
+    (!(tail(acc) === null)) &&
+    al_truthy(xaO2BranchToP(head(tail(acc)), lbl)))) {
     return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))), nextIns);
   } else {
     return cons(ins, acc);
@@ -4900,7 +5233,13 @@ export function xaPeepO2EmitLbl(ins: unknown, acc: unknown, nextIns: unknown): u
 
 /** Identify single-destination producer ops (mov/lea/mov-rrip) eligible for O2 3-instruction copy retargeting. */
 export function xaPeepO2Copy3SrcP(op: unknown): unknown {
-  return (al_bool((op === 1n)) || (al_bool((op === 2n)) || (al_bool((op === 14n)) || (al_bool((op === 4n)) || al_bool((op === 16n))))));
+  return (
+    al_bool((op === 1n)) ||
+    (
+      al_bool((op === 2n)) ||
+      (al_bool((op === 14n)) || (al_bool((op === 4n)) || al_bool((op === 16n))))
+    )
+  );
 }
 
 /** Retarget a producer instruction directly to the final destination register in O2 copy3 folding. */
@@ -4918,7 +5257,10 @@ export function xaPeepO2EmitCopy3(prev: unknown, ins: unknown, acc: unknown, nex
   if (((!(tail(acc) === null)) && (head(prev) === 1n))) {
     const prev2 = head(tail(acc));
     const op2a = head(prev2);
-    if ((al_truthy(xaPeepO2Copy3SrcP(op2a)) && (nth(2n, prev) === nth(1n, prev2)) && (!(nth(1n, prev) === nth(2n, prev))) && al_truthy(xaO2OverwritesRegP(ins, nth(1n, prev2))))) {
+    if ((al_truthy(xaPeepO2Copy3SrcP(op2a)) &&
+      (nth(2n, prev) === nth(1n, prev2)) &&
+      (!(nth(1n, prev) === nth(2n, prev))) &&
+      al_truthy(xaO2OverwritesRegP(ins, nth(1n, prev2))))) {
       const rc = nth(1n, prev);
       if (((op2a === 1n) && (rc === nth(2n, prev2)))) {
         return xaPeepO2Emit(ins, tail(tail(acc)), nextIns);
@@ -4994,20 +5336,36 @@ export function xaPeepO2Loop(xs: unknown, acc: unknown, ftbl: unknown, dead: unk
     if (al_truthy(dead)) {
       if ((op0 === 0n)) {
         const a1 = xaPeepO2Emit(i0, acc, nextIns);
-        return xaPeepO2Loop(r1, a1, ftbl, null, (al_truthy(chg) ? chg : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))));
+        return xaPeepO2Loop(r1, a1, ftbl, null, (
+          al_truthy(chg)
+            ? chg
+            : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+        ));
       } else if (al_truthy(xaO2PseudoP(op0))) {
         const a1 = xaPeepO2Emit(i0, acc, nextIns);
-        return xaPeepO2Loop(r1, a1, ftbl, true, (al_truthy(chg) ? chg : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))));
+        return xaPeepO2Loop(r1, a1, ftbl, true, (
+          al_truthy(chg)
+            ? chg
+            : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+        ));
       } else {
         return xaPeepO2Loop(r1, acc, ftbl, true, true);
       }
     } else if (al_truthy(xaPeepNopP(i0))) {
       return xaPeepO2Loop(r1, acc, ftbl, null, true);
     } else {
-      const ti = (((!(ftbl === null)) && ((op0 === 7n) || (op0 === 8n) || (op0 === 5n) || (op0 === 6n))) ? xaO2ThreadInst(i0, ftbl) : i0);
+      const ti = (
+        ((!(ftbl === null)) && ((op0 === 7n) || (op0 === 8n) || (op0 === 5n) || (op0 === 6n)))
+          ? xaO2ThreadInst(i0, ftbl)
+          : i0
+      );
       const top = head(ti);
       const a1 = xaPeepO2Emit(ti, acc, nextIns);
-      const nchg = (al_truthy(chg) ? chg : al_bool((!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))));
+      const nchg = (
+        al_truthy(chg)
+          ? chg
+          : al_bool((!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+      );
       return xaPeepO2Loop(r1, a1, ftbl, xaO2TermP(top), nchg);
     }
   }
@@ -5064,26 +5422,31 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 143n:
     case 38n:
     {
-      return [nth(2n, ins), nth(3n, ins), (() => {
-  switch (op) {
-    case 2n:
-    {
-      return 8n;
-    }
-    case 135n:
-    {
-      return 4n;
-    }
-    case 143n:
-    {
-      return 2n;
-    }
-    default:
-    {
-      return 1n;
-    }
-  }
-})(), 0n];
+      return [
+        nth(2n, ins),
+        nth(3n, ins),
+        (() => {
+          switch (op) {
+            case 2n:
+            {
+              return 8n;
+            }
+            case 135n:
+            {
+              return 4n;
+            }
+            case 143n:
+            {
+              return 2n;
+            }
+            default:
+            {
+              return 1n;
+            }
+          }
+        })(),
+        0n
+      ];
     }
     case 81n:
     case 95n:
@@ -5097,32 +5460,37 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 134n:
     case 171n:
     {
-      return [nth(2n, ins), nth(3n, ins), (() => {
-  switch (op) {
-    case 106n:
-    case 121n:
-    case 127n:
-    {
-      return 32n;
-    }
-    case 81n:
-    case 97n:
-    case 134n:
-    case 171n:
-    {
-      return 16n;
-    }
-    case 114n:
-    case 126n:
-    {
-      return 4n;
-    }
-    default:
-    {
-      return 8n;
-    }
-  }
-})(), 0n];
+      return [
+        nth(2n, ins),
+        nth(3n, ins),
+        (() => {
+          switch (op) {
+            case 106n:
+            case 121n:
+            case 127n:
+            {
+              return 32n;
+            }
+            case 81n:
+            case 97n:
+            case 134n:
+            case 171n:
+            {
+              return 16n;
+            }
+            case 114n:
+            case 126n:
+            {
+              return 4n;
+            }
+            default:
+            {
+              return 8n;
+            }
+          }
+        })(),
+        0n
+      ];
     }
     case 3n:
     {
@@ -5130,7 +5498,12 @@ export function xaGcdMemop(ins: unknown): unknown {
     }
     case 142n:
     {
-      return [nth(1n, ins), nth(2n, ins), 8n, ((al_equal(nth(3n, ins), 7n) || ((nth(3n, ins) & 7n) === 0n)) ? 1n : 2n)];
+      return [
+        nth(1n, ins),
+        nth(2n, ins),
+        8n,
+        ((al_equal(nth(3n, ins), 7n) || ((nth(3n, ins) & 7n) === 0n)) ? 1n : 2n)
+      ];
     }
     case 39n:
     case 136n:
@@ -5143,36 +5516,41 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 128n:
     case 151n:
     {
-      return [nth(1n, ins), nth(2n, ins), (() => {
-  switch (op) {
-    case 39n:
-    {
-      return 1n;
-    }
-    case 144n:
-    {
-      return 2n;
-    }
-    case 136n:
-    case 115n:
-    {
-      return 4n;
-    }
-    case 96n:
-    {
-      return 8n;
-    }
-    case 98n:
-    case 151n:
-    {
-      return 16n;
-    }
-    default:
-    {
-      return 32n;
-    }
-  }
-})(), 2n];
+      return [
+        nth(1n, ins),
+        nth(2n, ins),
+        (() => {
+          switch (op) {
+            case 39n:
+            {
+              return 1n;
+            }
+            case 144n:
+            {
+              return 2n;
+            }
+            case 136n:
+            case 115n:
+            {
+              return 4n;
+            }
+            case 96n:
+            {
+              return 8n;
+            }
+            case 98n:
+            case 151n:
+            {
+              return 16n;
+            }
+            default:
+            {
+              return 32n;
+            }
+          }
+        })(),
+        2n
+      ];
     }
     case 72n:
     case 73n:
@@ -5468,16 +5846,25 @@ export function xaGcdWindowOkP(ins: unknown, regs: unknown): unknown {
     }
     case 1n:
     {
-      return (al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) && al_bool((!(al_truthy(xaSysMemq(nth(2n, ins), regs))))));
+      return (
+        al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) &&
+        al_bool((!(al_truthy(xaSysMemq(nth(2n, ins), regs)))))
+      );
     }
     case 2n:
     case 14n:
     {
-      return (al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) && al_bool((!(al_truthy(xaSysMemq(nth(2n, ins), regs))))));
+      return (
+        al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) &&
+        al_bool((!(al_truthy(xaSysMemq(nth(2n, ins), regs)))))
+      );
     }
     case 3n:
     {
-      return (al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) && al_bool((!(al_truthy(xaSysMemq(nth(3n, ins), regs))))));
+      return (
+        al_bool((!(al_truthy(xaSysMemq(nth(1n, ins), regs))))) &&
+        al_bool((!(al_truthy(xaSysMemq(nth(3n, ins), regs)))))
+      );
     }
     case 142n:
     {
@@ -5559,7 +5946,14 @@ export function xaGcdJtTouchP(ins: unknown, rb: unknown): unknown {
   const op = head(ins);
   const rp = xaGcdRegpos(op);
   const mo = xaGcdMemop(ins);
-  return al_or(xaSysMemq(op, [0n, 5n, 6n, 7n, 8n, 9n, 21n, 46n, 47n, 48n, 49n, 59n, 60n]), () => (al_eq(rp, sym("unk")) ? true : al_or(xaGcdRegAtP(ins, rp, rb), () => (al_bool((!(mo === null))) && al_equal(head(mo), rb)))));
+  return al_or(
+    xaSysMemq(op, [0n, 5n, 6n, 7n, 8n, 9n, 21n, 46n, 47n, 48n, 49n, 59n, 60n]),
+    () => (
+      al_eq(rp, sym("unk"))
+        ? true
+        : al_or(xaGcdRegAtP(ins, rp, rb), () => (al_bool((!(mo === null))) && al_equal(head(mo), rb)))
+    )
+  );
 }
 
 /** True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb. */
@@ -5582,7 +5976,27 @@ export function xaGcdJtGapOkP(xs: unknown, jins: unknown, rb: unknown, k: unknow
 export function xaGcdJtMatchP(tail_2: unknown, jins: unknown): unknown {
   const lea = head(tail_2);
   const ld = (pairp(tail(tail_2)) ? head(tail(tail_2)) : null);
-  return (pairp(ld) ? (al_eq(head(lea), 15n) ? (al_eq(head(ld), 44n) ? (al_equal(nth(2n, ld), nth(1n, lea)) ? (al_equal(nth(1n, ld), nth(1n, jins)) ? xaGcdJtGapOkP(tail(tail(tail_2)), jins, nth(1n, jins), 2n) : null) : null) : null) : null) : null);
+  return (
+    pairp(ld)
+      ? (
+        al_eq(head(lea), 15n)
+          ? (
+            al_eq(head(ld), 44n)
+              ? (
+                al_equal(nth(2n, ld), nth(1n, lea))
+                  ? (
+                    al_equal(nth(1n, ld), nth(1n, jins))
+                      ? xaGcdJtGapOkP(tail(tail(tail_2)), jins, nth(1n, jins), 2n)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Ids of a jump table's targets, or 'all when a target is not a label of this function. */
@@ -5629,8 +6043,14 @@ export function xaGcdFwdRbp(ins: unknown, i: unknown, mo: unknown, gen: unknown,
     return [(gen | (m & (kill ^ -1n))), kill, st];
   } else if (((knd === 1n) && ((nth(1n, mo) & 7n) === 0n) && (m === (m & al_wrap((0n - m)))))) {
     return [gen, (kill | m), st];
-  } else if (((knd === 4n) && al_truthy(xaGcdScratchRegP(nth(1n, ins))) && (!(al_truthy(xaSysMemq(nth(1n, ins), pregs)))))) {
-    return [gen, kill, mapPut(mapPut(((pregs === null) ? mapPut(st, 11n, i) : st), 5n, cons(nth(1n, ins), pregs)), 6n, (al_vec_ref(st, 6n) | xaGcdLowmask(xaGcdHibit(m, 0n))))];
+  } else if (((knd === 4n) &&
+    al_truthy(xaGcdScratchRegP(nth(1n, ins))) &&
+    (!(al_truthy(xaSysMemq(nth(1n, ins), pregs)))))) {
+    return [
+      gen,
+      kill,
+      mapPut(mapPut(((pregs === null) ? mapPut(st, 11n, i) : st), 5n, cons(nth(1n, ins), pregs)), 6n, (al_vec_ref(st, 6n) | xaGcdLowmask(xaGcdHibit(m, 0n))))
+    ];
   } else {
     return sym("bail");
   }
@@ -5755,7 +6175,9 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 139n:
       case 163n:
       {
-        if ((al_eq(head(tail(ins)), 5n) || al_eq(head(tail(tail(ins))), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+        if ((al_eq(head(tail(ins)), 5n) ||
+          al_eq(head(tail(tail(ins))), 5n) ||
+          (!(al_vec_ref(st, 5n) === null)))) {
           return xaGcdFwdGen(xs, i, gen, kill, evs, st);
         } else {
           return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
@@ -5764,7 +6186,10 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 2n:
       {
         const b = head(tail(tail(ins)));
-        if ((al_eq(b, 5n) && (al_vec_ref(st, 5n) === null) && (!(al_truthy(al_vec_ref(st, 4n)))) && (!(al_eq(head(tail(ins)), 5n))))) {
+        if ((al_eq(b, 5n) &&
+          (al_vec_ref(st, 5n) === null) &&
+          (!(al_truthy(al_vec_ref(st, 4n)))) &&
+          (!(al_eq(head(tail(ins)), 5n))))) {
           const m = xaGcdRangeMask(nth(3n, ins), 8n, al_vec_ref(st, 2n));
           if ((m === 0n)) {
             return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
@@ -5782,7 +6207,10 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
       case 3n:
       {
         const b = head(tail(ins));
-        if ((al_eq(b, 5n) && (al_vec_ref(st, 5n) === null) && (!(al_truthy(al_vec_ref(st, 4n)))) && (!(al_eq(nth(3n, ins), 5n))))) {
+        if ((al_eq(b, 5n) &&
+          (al_vec_ref(st, 5n) === null) &&
+          (!(al_truthy(al_vec_ref(st, 4n)))) &&
+          (!(al_eq(nth(3n, ins), 5n))))) {
           const m = xaGcdRangeMask(nth(2n, ins), 8n, al_vec_ref(st, 2n));
           if ((m === 0n)) {
             return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
@@ -5846,7 +6274,14 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
         } else {
           const tl = al_vec_ref(st, 7n);
           const jt = al_vec_ref(st, 10n);
-          const tids = (((!(tl === null)) && pairp(al_vec_ref(st, 8n)) && jt.has(tl) && al_truthy(xaGcdJtMatchP(al_vec_ref(st, 8n), ins))) ? xaGcdTableIds(jt.get(tl), al_vec_ref(st, 0n), null) : sym("all"));
+          const tids = (
+            ((!(tl === null)) &&
+              pairp(al_vec_ref(st, 8n)) &&
+              jt.has(tl) &&
+              al_truthy(xaGcdJtMatchP(al_vec_ref(st, 8n), ins)))
+              ? xaGcdTableIds(jt.get(tl), al_vec_ref(st, 0n), null)
+              : sym("all")
+          );
           return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([5n, tids, i], xaGcdFlush(gen, kill, evs)), st);
         }
       }
@@ -5859,7 +6294,10 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
           return sym("bail");
         } else {
           const sp = ((al_eq(op, 9n) && (al_vec_ref(st, 3n)).has(head(tail(ins)))) ? 2n : 1n);
-          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([6n, i, al_vec_ref(st, 6n), sp, ((al_vec_ref(st, 5n) === null) ? i : al_vec_ref(st, 11n))], xaGcdFlush(gen, kill, evs)), ((al_vec_ref(st, 5n) === null) ? st : mapPut(mapPut(st, 5n, null), 6n, 0n)));
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons(
+            [6n, i, al_vec_ref(st, 6n), sp, ((al_vec_ref(st, 5n) === null) ? i : al_vec_ref(st, 11n))],
+            xaGcdFlush(gen, kill, evs)
+          ), ((al_vec_ref(st, 5n) === null) ? st : mapPut(mapPut(st, 5n, null), 6n, 0n)));
         }
       }
       case 21n:
@@ -5889,7 +6327,9 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
           } else {
             return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([4n], xaGcdFlush(gen, kill, evs)), mapPut(st, 4n, true));
           }
-        } else if ((al_eq(head(tail(ins)), 5n) || al_eq(head(tail(tail(ins))), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
+        } else if ((al_eq(head(tail(ins)), 5n) ||
+          al_eq(head(tail(tail(ins))), 5n) ||
+          (!(al_vec_ref(st, 5n) === null)))) {
           return xaGcdFwdGen(xs, i, gen, kill, evs, st);
         } else {
           return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
@@ -5971,7 +6411,11 @@ export function xaGcdBwd(evs: unknown, live: unknown, k: unknown, cur: unknown, 
       case 1n:
       {
         const id = al_vec_ref(e, 1n);
-        return xaGcdBwd(tail(evs), live, id, cons(live, cur), recs, ((al_truthy(al_vec_ref(bs, 3n)) || (live === al_vec_ref(al_vec_ref(bs, 0n), id))) ? bs : mapPut(bs, 3n, true)));
+        return xaGcdBwd(tail(evs), live, id, cons(live, cur), recs, (
+          (al_truthy(al_vec_ref(bs, 3n)) || (live === al_vec_ref(al_vec_ref(bs, 0n), id)))
+            ? bs
+            : mapPut(bs, 3n, true)
+        ));
       }
       case 2n:
       case 3n:
@@ -5990,10 +6434,18 @@ export function xaGcdBwd(evs: unknown, live: unknown, k: unknown, cur: unknown, 
       }
       case 6n:
       {
-        const hu = ((al_vec_ref(bs, 1n) === null) ? cons(0n, null) : xaGcdLvUnion(al_vec_ref(bs, 1n), k, cur, al_vec_ref(bs, 0n), 0n, null));
+        const hu = (
+          (al_vec_ref(bs, 1n) === null)
+            ? cons(0n, null)
+            : xaGcdLvUnion(al_vec_ref(bs, 1n), k, cur, al_vec_ref(bs, 0n), 0n, null)
+        );
         const la = ((live | al_vec_ref(e, 2n)) | head(hu));
         const bs1 = ((al_truthy(tail(hu)) && (!(al_truthy(al_vec_ref(bs, 4n))))) ? mapPut(bs, 4n, true) : bs);
-        return xaGcdBwd(tail(evs), la, k, cur, (al_eq(al_vec_ref(e, 3n), 1n) ? cons([al_vec_ref(e, 1n), la, k, al_vec_ref(e, 4n)], recs) : recs), bs1);
+        return xaGcdBwd(tail(evs), la, k, cur, (
+          al_eq(al_vec_ref(e, 3n), 1n)
+            ? cons([al_vec_ref(e, 1n), la, k, al_vec_ref(e, 4n)], recs)
+            : recs
+        ), bs1);
       }
       case 7n:
       {
@@ -6100,35 +6552,35 @@ export function xaGcdBackEdges(evs: unknown, pos: unknown, hids: unknown, all: u
     const e = head(evs);
     const tag = al_vec_ref(e, 0n);
     const b = (() => {
-  switch (tag) {
-    case 2n:
-    case 3n:
-    {
-      if ((al_vec_ref(pos, al_vec_ref(e, 1n)) <= al_vec_ref(e, 2n))) {
-        return al_vec_ref(pos, al_vec_ref(e, 1n));
-      } else {
-        return -1n;
+      switch (tag) {
+        case 2n:
+        case 3n:
+        {
+          if ((al_vec_ref(pos, al_vec_ref(e, 1n)) <= al_vec_ref(e, 2n))) {
+            return al_vec_ref(pos, al_vec_ref(e, 1n));
+          } else {
+            return -1n;
+          }
+        }
+        case 5n:
+        {
+          return xaGcdMinBack((al_eq(al_vec_ref(e, 1n), sym("all")) ? all : al_vec_ref(e, 1n)), pos, al_vec_ref(e, 2n), -1n);
+        }
+        case 6n:
+        case 7n:
+        {
+          if ((hids === null)) {
+            return -1n;
+          } else {
+            return xaGcdMinBack(hids, pos, al_vec_ref(e, 1n), -1n);
+          }
+        }
+        default:
+        {
+          return -1n;
+        }
       }
-    }
-    case 5n:
-    {
-      return xaGcdMinBack((al_eq(al_vec_ref(e, 1n), sym("all")) ? all : al_vec_ref(e, 1n)), pos, al_vec_ref(e, 2n), -1n);
-    }
-    case 6n:
-    case 7n:
-    {
-      if ((hids === null)) {
-        return -1n;
-      } else {
-        return xaGcdMinBack(hids, pos, al_vec_ref(e, 1n), -1n);
-      }
-    }
-    default:
-    {
-      return -1n;
-    }
-  }
-})();
+    })();
     return xaGcdBackEdges(tail(evs), pos, hids, all, ((b < 0n) ? acc : cons(cons(b, ((tag >= 6n) ? al_vec_ref(e, 1n) : al_vec_ref(e, 2n))), acc)));
   }
 }
@@ -6160,7 +6612,14 @@ export function xaGcdLoopFloor(recs: unknown, cold: unknown, ivs: unknown, pos: 
     const rc = head(recs);
     const h = xaGcdHibit(al_vec_ref(rc, 1n), 0n);
     const k = al_vec_ref(rc, 2n);
-    return xaGcdLoopFloor(tail(recs), cold, ivs, pos, (((h > m) && (al_vec_ref(rc, 0n) < cold) && (k > 0n) && al_truthy(xaGcdLoopHeadP(al_vec_ref(pos, al_wrap((k - 1n))), ivs, cold))) ? h : m));
+    return xaGcdLoopFloor(tail(recs), cold, ivs, pos, (
+      ((h > m) &&
+        (al_vec_ref(rc, 0n) < cold) &&
+        (k > 0n) &&
+        al_truthy(xaGcdLoopHeadP(al_vec_ref(pos, al_wrap((k - 1n))), ivs, cold)))
+        ? h
+        : m
+    ));
   }
 }
 
@@ -6226,8 +6685,25 @@ export function xaGcdRun(chunks: unknown, ns: unknown, base: unknown, dnew: unkn
     const lp = xaGcdLabelIds(head(chunks), tail(chunks), 0n, new Map(), null, null);
     const ids = head(lp);
     const hids = xaGcdLocalIds(nth(1n, lp), ids, null);
-    const jt = (al_truthy(nth(2n, lp)) ? xaGcdJtables(xaGcdNewData(dnew, dold, null), null, new Map()) : new Map());
-    const st0 = [ids, al_bool((!(hids === null))), ns, ((nogc === null) ? new Map() : nogc), null, null, 0n, null, null, tail(chunks), jt, 0n];
+    const jt = (
+      al_truthy(nth(2n, lp))
+        ? xaGcdJtables(xaGcdNewData(dnew, dold, null), null, new Map())
+        : new Map()
+    );
+    const st0 = [
+      ids,
+      al_bool((!(hids === null))),
+      ns,
+      ((nogc === null) ? new Map() : nogc),
+      null,
+      null,
+      0n,
+      null,
+      null,
+      tail(chunks),
+      jt,
+      0n
+    ];
     const fw = xaGcdFwd(head(chunks), 0n, 0n, 0n, null, st0);
     if ((al_eq(fw, sym("bail")) || (!(nth(3n, lp) === al_len(ids))))) {
       return null;
@@ -6235,13 +6711,17 @@ export function xaGcdRun(chunks: unknown, ns: unknown, base: unknown, dnew: unkn
       const nl = al_len(ids);
       const sol = xaGcdSolve(head(fw), nl, hids, vec(...(xaGcdZeros(nl, null))), 0n);
       const fl = ((sol === null) ? ns : ((!(al_truthy(xaGcdNeedsAboveP(tail(sol), base)))) ? base : (() => {
-  const pos = vec(...(xaGcdLabelPos(head(fw), null)));
-  return xaGcdLoopFloor(tail(sol), cold, xaGcdBackEdges(head(fw), pos, hids, xaGcdIota(nl, null), null), pos, base);
-})()));
+        const pos = vec(...(xaGcdLabelPos(head(fw), null)));
+        return xaGcdLoopFloor(tail(sol), cold, xaGcdBackEdges(head(fw), pos, hids, xaGcdIota(nl, null), null), pos, base);
+      })()));
       if ((fl >= ns)) {
         return null;
       } else {
-        return [((xaGcdLowmask(fl) | head(sol)) & (xaGcdLowmask(base) ^ -1n)), xaGcdDecide(tail(sol), fl, -1n, fl, null), fl];
+        return [
+          ((xaGcdLowmask(fl) | head(sol)) & (xaGcdLowmask(base) ^ -1n)),
+          xaGcdDecide(tail(sol), fl, -1n, fl, null),
+          fl
+        ];
       }
     }
   }
@@ -8758,7 +9238,11 @@ export function xaEncPfxXmemRaw(pfx: unknown, opc2: unknown, xmm: unknown, base:
   const bhi = xaRegHi(b);
   const xlo = xaRegLo(x);
   const blo = xaRegLo(b);
-  const a1 = (((xhi === 1n) || (bhi === 1n)) ? cons(xaPk4(pfx, xaRex(0n, xhi, 0n, bhi), 15n, opc2), acc) : cons(xaPk3(pfx, 15n, opc2), acc));
+  const a1 = (
+    ((xhi === 1n) || (bhi === 1n))
+      ? cons(xaPk4(pfx, xaRex(0n, xhi, 0n, bhi), 15n, opc2), acc)
+      : cons(xaPk3(pfx, 15n, opc2), acc)
+  );
   return xaEncMemTailRaw(xlo, blo, disp, a1);
 }
 
@@ -9204,7 +9688,11 @@ export function xaEncIdxopDispRaw(w: unknown, opc: unknown, r: unknown, base: un
   if (al_equal(idx, 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
   } else {
-    const _sc = (((sc >= 0n) && (sc <= 3n)) ? sc : (() => { throw new Error(("Invalid SIB scale log2: " + String(sc))); })());
+    const _sc = (
+      ((sc >= 0n) && (sc <= 3n))
+        ? sc
+        : (() => { throw new Error(("Invalid SIB scale log2: " + String(sc))); })()
+    );
     const rex = xaRex(w, xaRegHi(r), xaRegHi(idx), xaRegHi(base));
     const rl = xaRegLo(r);
     const bl = xaRegLo(base);
@@ -9280,7 +9768,11 @@ export function xaEncMovMr16Raw(base: unknown, disp: unknown, rs: unknown, acc: 
   const r = xaChkReg16(rs, "mov-mr16");
   const rhi = xaRegHi(r);
   const bhi = xaRegHi(b);
-  const a1 = (((rhi === 1n) || (bhi === 1n)) ? cons(xaPk3(102n, xaRex(0n, rhi, 0n, bhi), 137n), acc) : cons(xaPk2(102n, 137n), acc));
+  const a1 = (
+    ((rhi === 1n) || (bhi === 1n))
+      ? cons(xaPk3(102n, xaRex(0n, rhi, 0n, bhi), 137n), acc)
+      : cons(xaPk2(102n, 137n), acc)
+  );
   return xaEncMemTailRaw(xaRegLo(r), xaRegLo(b), disp, a1);
 }
 
