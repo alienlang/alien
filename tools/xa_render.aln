@@ -1211,18 +1211,28 @@
     (values t (sub s 1 (len s)))
     (values nil s)))
 
-;; Return true when a type symbol carries Alien's leading `!` linear/unique ownership sigil.
+;; Return true when a type symbol or parameterized unique container carries Alien's leading `!` linear/unique ownership sigil.
 (def xar-ty-is-unique-p (ty)
-  (and (symbolp ty)
-       (let ((s (str ty)))
-         (and (fx> (len s) 1) (fx= (at s 0) 33)))))
+  (cond
+    ((symbolp ty)
+     (let ((s (str ty)))
+       (and (fx> (len s) 1) (fx= (at s 0) 33))))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (and isb (xar-str-eq2 hn "vec" "map"))))
+    (t nil)))
 
-;; Strip a leading `!` from a unique type symbol to recover its underlying base type symbol.
+;; Strip a leading `!` from a unique type symbol or parameterized unique container to recover its underlying base type.
 (def xar-ty-unique-base (ty)
-  (if (xar-ty-is-unique-p ty)
-    (let ((s (str ty)))
-      (sym (slice s 1 (len s))))
-    ty))
+  (cond
+    ((not (xar-ty-is-unique-p ty)) ty)
+    ((symbolp ty)
+     (let ((s (str ty)))
+       (sym (slice s 1 (len s)))))
+    ((and (pairp ty) (symbolp (car ty)))
+     (let ((s (str (car ty))))
+       (cons (sym (slice s 1 (len s))) (cdr ty))))
+    (t ty)))
 
 ;; Extract lowercased generic type parameter names from a parameterized type header.
 (def xar-tparam-strs (xs acc)
@@ -1340,11 +1350,16 @@
              (xar-has-zero-type-in-ctx-p nm stbl mod-ctx)))))
     ((and (pairp ty) (xar-proper-list-p ty)
           (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t)))
-     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+     (bind (isb hn) (xar-strip-bang (string-downcase (str (car ty))))
        (let* ((args (cdr ty))
               (n (xar-proper-list-len args)))
          (cond
-           ((xar-str-eq2 hn "list" "vec")
+           ((and isb (equal hn "vec"))
+            (and (fx= n 1) (xar-is-type-expr-ctx-p (car args) stbl tpset mod-ctx)))
+           ((and isb (equal hn "map"))
+            (and (fx= n 2) (xar-is-type-expr-list-ctx-p args stbl tpset mod-ctx)))
+           (isb nil)
+           ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
             (and (fx= n 1) (xar-is-type-expr-ctx-p (car args) stbl tpset mod-ctx)))
            ((xar-str-eq2 hn "map" "pair")
             (and (fx= n 2) (xar-is-type-expr-list-ctx-p args stbl tpset mod-ctx)))
@@ -1458,61 +1473,62 @@
              ((null env) (xar-lookup-pascal raw-sym stbl kw))
              (t (xar-lookup-pascal-in raw-sym env stbl kw lang))))))
       ((and (pairp ty) (symbolp (car ty)))
-       (let* ((hn (string-downcase (str (car ty))))
-              (args (cdr ty)))
-         (cond
-           ((xar-str-eq2 hn "list" "vec")
-            (let ((elem (if (pairp args) (xar-render-type-in (car args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl))))
-              (xar-lang-case lang
-                (cat "list[" elem "]")
-                (if (xar-str-contains-p elem "=>")
-                  (cat "readonly (" elem ")[]")
-                  (cat "readonly " elem "[]"))
-                (cat "Vec<" elem ">"))))
-           ((equal hn "map")
-            (let* ((kt (if (pairp args) (xar-render-type-in (car args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl)))
-                   (vt (if (and (pairp args) (pairp (cdr args))) (xar-render-type-in (cadr args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl))))
-              (xar-lang-case lang
-                (cat "dict[" kt ", " vt "]")
-                (cat "ReadonlyMap<" kt ", " vt ">")
-                (cat "HashMap<" kt ", " vt ">"))))
-           ((equal hn "pair")
-            (let* ((at (if (pairp args) (xar-render-type-in (car args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl)))
-                   (bt (if (and (pairp args) (pairp (cdr args))) (xar-render-type-in (cadr args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl))))
-              (xar-lang-case lang
-                (cat "tuple[" at ", " bt "]")
-                (cat "[" at ", " bt "]")
-                (cat "(" at ", " bt ")"))))
-           ((equal hn "values")
-            (let ((ts (xar-render-type-list-in args lang kw env stbl nil)))
-              (xar-lang-case lang
-                (if (null ts) "tuple[()]" (cat "tuple[" (string-join ts ", ") "]"))
-                (cat "[" (string-join ts ", ") "]")
-                (cat "(" (string-join ts ", ") ")"))))
-           ((equal hn "fn")
-            (let* ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
-                         (xar-render-type-list-in (car args) lang kw env stbl nil)
-                         nil))
-                   (rt (if (and (pairp args) (pairp (cdr args)))
-                         (xar-render-type-in (cadr args) lang kw env stbl)
-                         (xar-render-type-in 'any lang kw env stbl))))
-              (xar-lang-case lang
-                (cat "Callable[[" (string-join ps ", ") "], " rt "]")
-                (cat "((" (xar-ts-fn-args-loop ps 0 nil) ") => " rt ")")
-                (cat "impl Fn(" (string-join ps ", ") ") -> " rt))))
-           ((equal hn "struct")
-            (if (and (pairp args) (null (cdr args)))
-              (xar-render-type-in (car args) lang kw env stbl)
-              (xar-render-type-in 'any lang kw env stbl)))
-           (t
-            (let* ((cname (if (null env)
-                            (xar-lookup-pascal (str (car ty)) stbl kw)
-                            (xar-lookup-pascal-in (str (car ty)) env stbl kw lang)))
-                   (ts (xar-render-type-list-in args lang kw env stbl nil)))
-              (cond
-                ((null ts) cname)
-                ((equal lang "py") (cat cname "[" (string-join ts ", ") "]"))
-                (t (cat cname "<" (string-join ts ", ") ">"))))))))
+       (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+         (let ((args (cdr ty)))
+           (cond
+             ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
+              (let ((elem (if (pairp args) (xar-render-type-in (car args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl))))
+                (xar-lang-case lang
+                  (cat "list[" elem "]")
+                  (if (or (xar-str-contains-p elem "=>")
+                          (and (fx>= (len elem) 9) (equal (sub elem 0 9) "readonly ")))
+                    (cat "readonly (" elem ")[]")
+                    (cat "readonly " elem "[]"))
+                  (cat "Vec<" elem ">"))))
+             ((equal hn "map")
+              (let* ((kt (if (pairp args) (xar-render-type-in (car args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl)))
+                     (vt (if (and (pairp args) (pairp (cdr args))) (xar-render-type-in (cadr args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl))))
+                (xar-lang-case lang
+                  (cat "dict[" kt ", " vt "]")
+                  (cat "ReadonlyMap<" kt ", " vt ">")
+                  (cat "HashMap<" kt ", " vt ">"))))
+             ((equal hn "pair")
+              (let* ((at (if (pairp args) (xar-render-type-in (car args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl)))
+                     (bt (if (and (pairp args) (pairp (cdr args))) (xar-render-type-in (cadr args) lang kw env stbl) (xar-render-type-in 'any lang kw env stbl))))
+                (xar-lang-case lang
+                  (cat "tuple[" at ", " bt "]")
+                  (cat "[" at ", " bt "]")
+                  (cat "(" at ", " bt ")"))))
+             ((equal hn "values")
+              (let ((ts (xar-render-type-list-in args lang kw env stbl nil)))
+                (xar-lang-case lang
+                  (if (null ts) "tuple[()]" (cat "tuple[" (string-join ts ", ") "]"))
+                  (cat "[" (string-join ts ", ") "]")
+                  (cat "(" (string-join ts ", ") ")"))))
+             ((xar-str-eq2 hn "fn" "function")
+              (let* ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
+                           (xar-render-type-list-in (car args) lang kw env stbl nil)
+                           nil))
+                     (rt (if (and (pairp args) (pairp (cdr args)))
+                           (xar-render-type-in (cadr args) lang kw env stbl)
+                           (xar-render-type-in 'any lang kw env stbl))))
+                (xar-lang-case lang
+                  (cat "Callable[[" (string-join ps ", ") "], " rt "]")
+                  (cat "((" (xar-ts-fn-args-loop ps 0 nil) ") => " rt ")")
+                  (cat "impl Fn(" (string-join ps ", ") ") -> " rt))))
+             ((equal hn "struct")
+              (if (and (pairp args) (null (cdr args)))
+                (xar-render-type-in (car args) lang kw env stbl)
+                (xar-render-type-in 'any lang kw env stbl)))
+             (t
+              (let* ((cname (if (null env)
+                              (xar-lookup-pascal (str (car ty)) stbl kw)
+                              (xar-lookup-pascal-in (str (car ty)) env stbl kw lang)))
+                     (ts (xar-render-type-list-in args lang kw env stbl nil)))
+                (cond
+                  ((null ts) cname)
+                  ((equal lang "py") (cat cname "[" (string-join ts ", ") "]"))
+                  (t (cat cname "<" (string-join ts ", ") ">")))))))))
       (t (xar-render-type-in 'any lang kw env stbl)))))
 
 ;; Translate an Alien type expression into target syntax without an active module scope.
@@ -2586,6 +2602,7 @@
 ;; and identifier reservation.
 (def xar-helper-names ()
   (list "al_truthy" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
+        "al_map_get_or" "al_vec_get_or" "al_list_head_or"
         "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "sym"))
 
 ;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
@@ -2628,6 +2645,21 @@
            "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n") "")
     (if (has used "al_vec_ref")
       "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n" "")
+    (if (has used "al_map_get_or")
+      (cat "def al_map_get_or(m, k, d):  # preserves nil values when key is present\n"
+           "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n"
+           "    return m[k] if k in m else d\n") "")
+    (if (has used "al_vec_get_or")
+      (cat "def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n"
+           "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n"
+           "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n"
+           "    k = i + len(v) if i < 0 else i\n"
+           "    return v[k] if 0 <= k < len(v) else d\n") "")
+    (if (has used "al_list_head_or")
+      (cat "def al_list_head_or(xs, d):  # head of list or default when empty\n"
+           "    if xs is None: return d\n"
+           "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n"
+           "    return d if len(xs) == 0 else xs[0]\n") "")
     (if (has used "al_wrap")
       "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n" "")))
 
@@ -2665,7 +2697,7 @@
              "  }\n"
              "  return Uint8Array.from(out);\n"
              "}\n") "")
-      (if (or (has used "al_idx") (has used "al_at") (has used "al_sub") (has used "al_vec_ref"))
+      (if (or (has used "al_idx") (has used "al_at") (has used "al_sub") (has used "al_vec_ref") (has used "al_vec_get_or"))
         (cat "function al_idx(i" a ")" (if ts ": number" "") " { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien\n"
              "  if (typeof i !== \"bigint\") throw new TypeError(\"index must be an integer\");\n"
              "  return Number(i);\n"
@@ -2692,6 +2724,24 @@
              "  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);\n"
              "  if (k < 0 || k >= v.length) throw new Error(\"Index out of bounds\");\n"
              "  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt\n"
+             "}\n") "")
+      (if (has used "al_map_get_or")
+        (cat "function al_map_get_or(m" a ", k" a ", d" a ")" r " { // preserves nil values when key is present\n"
+             "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n"
+             "  return m.has(k) ? m.get(k) : d;\n"
+             "}\n") "")
+      (if (has used "al_vec_get_or")
+        (cat "function al_vec_get_or(v" a ", i" a ", d" a ")" r " { // negative i counts from the end; out of range returns default\n"
+             "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n"
+             "  const idx = al_idx(i);\n"
+             "  const k = idx < 0 ? v.length + idx : idx;\n"
+             "  return (k >= 0 && k < v.length) ? v[k] : d;\n"
+             "}\n") "")
+      (if (has used "al_list_head_or")
+        (cat "function al_list_head_or(xs" a ", d" a ")" r " { // head of list or default\n"
+             "  if (xs === null || xs === undefined) return d;\n"
+             "  if (!Array.isArray(xs)) throw new TypeError(\"list-head-or: expected list\");\n"
+             "  return xs.length === 0 ? d : xs[0];\n"
              "}\n") "")
       (if (has used "al_int")
         (cat "function al_int(x" a ")" r " { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n"
@@ -2724,10 +2774,12 @@
 (def xar-prelude-rust (used)
   (cat
     (if (or (has used "al_truthy") (has used "al_or") (has used "al_eq")
-            (has used "al_equal") (has used "al_at") (has used "al_vec_ref"))
+            (has used "al_equal") (has used "al_at") (has used "al_vec_ref")
+            (has used "al_map_get_or") (has used "al_vec_get_or") (has used "al_list_head_or"))
       (cat "// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n"
            "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n"
-           "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n") "")
+           "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n"
+           "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n") "")
     (if (has used "al_div")
       (cat "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n") "")
     (if (has used "al_mod")
@@ -2752,7 +2804,7 @@
       ""
       (let* ((nset (xar-list-to-set names))
              (used0 (if (has nset "al_or") (put nset "al_truthy" t) nset))
-             (used (if (or (has used0 "al_at") (has used0 "al_sub") (has used0 "al_vec_ref"))
+             (used (if (or (has used0 "al_at") (has used0 "al_sub") (has used0 "al_vec_ref") (has used0 "al_vec_get_or"))
                      (put used0 "al_idx" t)
                      used0))
              (cmt (if (equal lang "py") "# " "// "))
@@ -3409,6 +3461,15 @@
        (let ((m (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
              (k (xar-render-expr (cadr args) env stbl lang)))
          (cat m ".get(" k ")")))
+      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3))
+       (let ((vals (xar-render-expr-list args env stbl lang nil)))
+         (cat "al_map_get_or(" (string-join vals ", ") ")")))
+      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3))
+       (let ((vals (xar-render-expr-list args env stbl lang nil)))
+         (cat "al_vec_get_or(" (string-join vals ", ") ")")))
+      ((and (equal hn "list-head-or") (fx= n 2))
+       (let ((vals (xar-render-expr-list args env stbl lang nil)))
+         (cat "al_list_head_or(" (string-join vals ", ") ")")))
       ((and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
        (let ((m (xar-render-expr (car args) env stbl lang))
              (k (xar-render-expr (cadr args) env stbl lang)))
@@ -6172,6 +6233,7 @@
     ((equal hn "string-append") 'cat)
     ((equal hn "substring") 'sub)
     ((equal hn "map-get") 'get)
+    ((equal hn "map-get-or") 'get-or)
     ((equal hn "map-has") 'has)
     ((equal hn "map-del") 'del)
     (t nil)))
@@ -6441,11 +6503,10 @@
 (def xar-compact-expr (expr bound)
   (xar-compact-expr-ctx expr bound nil nil))
 
-;; Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
-;; and recurse into modules and expressions.
-(def xar-compact-top-form-ctx (f stbl mod-ctx)
+;; Canonicalize one top-level declaration or expression while respecting top-level shadowed names in `top-bound`.
+(def xar-compact-top-form-bound (f stbl mod-ctx top-bound)
   (if (not (and (pairp f) (symbolp (car f)) (xar-proper-list-p f)))
-    (xar-compact-expr-ctx f (map) stbl mod-ctx)
+    (xar-compact-expr-ctx f top-bound stbl mod-ctx)
     (let* ((hn (str (car f)))
            (flen (xar-proper-list-len f)))
       (cond
@@ -6459,7 +6520,7 @@
                 (fname (cadr f))
                 (params (car (cddr f)))
                 (rest (cdr (cddr f)))
-                (bound (xar-compact-bind-params params (map)))
+                (bound (xar-compact-bind-params params top-bound))
                 (params2 (xar-compact-params-list-ctx params bound stbl mod-ctx nil))
                 (rest2 (xar-compact-ret-rest-ctx rest bound stbl mod-ctx)))
            (cons nhd (cons fname (cons params2 rest2)))))
@@ -6473,23 +6534,33 @@
         ((xar-str-eq2 hn "export" "import") f)
         ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
          (let ((mpfx (string-downcase (str (cadr f)))))
-           (cons 'module (cons (cadr f) (xar-compact-forms-ctx (cddr f) stbl (xar-mod-ctx-empty mpfx) nil)))))
-        (t (xar-compact-expr-ctx f (map) stbl mod-ctx))))))
+           (cons 'module (cons (cadr f) (xar-compact-forms-bound (cddr f) stbl (xar-mod-ctx-empty mpfx) top-bound nil)))))
+        (t (xar-compact-expr-ctx f top-bound stbl mod-ctx))))))
+
+;; Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
+;; and recurse into modules and expressions.
+(def xar-compact-top-form-ctx (f stbl mod-ctx)
+  (xar-compact-top-form-bound f stbl mod-ctx (map)))
 
 ;; Convenience wrapper canonicalizing a single top-level form without symbol-table or module context.
 (def xar-compact-top-form (f)
   (xar-compact-top-form-ctx f nil nil))
 
-;; Canonicalize a sequence of top-level forms while propagating `(import ...)` context for
-;; return-refinement disambiguation.
-(def xar-compact-forms-ctx (forms stbl mod-ctx acc)
+;; Canonicalize a sequence of top-level forms with pre-collected top-level shadow bindings.
+(def xar-compact-forms-bound (forms stbl mod-ctx top-bound acc)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
            (mctx2 (if (and (pairp f) (symbolp (car f)) (equal (str (car f)) "import"))
                     (xar-mod-ctx-apply-import mod-ctx f stbl)
                     mod-ctx)))
-      (xar-compact-forms-ctx (cdr forms) stbl mctx2 (cons (xar-compact-top-form-ctx f stbl mod-ctx) acc)))))
+      (xar-compact-forms-bound (cdr forms) stbl mctx2 top-bound
+        (cons (xar-compact-top-form-bound f stbl mod-ctx top-bound) acc)))))
+
+;; Canonicalize a sequence of top-level forms while propagating `(import ...)` context for
+;; return-refinement disambiguation.
+(def xar-compact-forms-ctx (forms stbl mod-ctx acc)
+  (xar-compact-forms-bound forms stbl mod-ctx (xar-cs-collect-topfns forms) acc))
 
 ;; Convenience wrapper canonicalizing a form list without symbol-table or module context.
 (def xar-compact-forms (forms acc)
@@ -6840,12 +6911,55 @@
     ((equal hn "string-append") "cat")
     ((equal hn "substring") "sub")
     ((equal hn "map-get") "get")
+    ((equal hn "map-get-or") "get-or")
     ((equal hn "map-has") "has")
     ((equal hn "map-del") "del")
     (t nil)))
 
 ;; Collect top-level and inline-module user function names so the source rewriter never renames
 ;; shadowed builtins.
+;; Record generated struct accessor (`S-field`) and updater (`S-with-field`) names in the top-level shadow map.
+(def xar-cs-add-struct-fields (sn fnames acc)
+  (if (null fnames)
+    acc
+    (let ((fn (string-downcase (str (car fnames)))))
+      (xar-cs-add-struct-fields sn (cdr fnames)
+        (put (put acc (cat sn "-" fn) t) (cat sn "-with-" fn) t)))))
+
+;; Record generated data variant field accessor (`V-field`) names in the top-level shadow map.
+(def xar-cs-add-data-fields (vn fnames acc)
+  (if (null fnames)
+    acc
+    (let ((fn (string-downcase (str (car fnames)))))
+      (xar-cs-add-data-fields vn (cdr fnames)
+        (put acc (cat vn "-" fn) t)))))
+
+;; Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
+(def xar-cs-add-data-variants (vs acc)
+  (if (null vs)
+    acc
+    (let ((v (car vs)))
+      (cond
+        ((symbolp v)
+         (let ((vn (string-downcase (str v))))
+           (xar-cs-add-data-variants (cdr vs)
+             (put (put acc vn t) (cat vn "-p") t))))
+        ((and (pairp v) (symbolp (car v)))
+         (let* ((vn (string-downcase (str (car v))))
+                (a1 (put (put acc vn t) (cat vn "-p") t))
+                (a2 (xar-cs-add-data-fields vn (xar-field-names-loop (cdr v) nil) a1)))
+           (xar-cs-add-data-variants (cdr vs) a2)))
+        (t (xar-cs-add-data-variants (cdr vs) acc))))))
+
+;; Record a list of imported symbol names in the top-level shadow map.
+(def xar-cs-add-sym-list (syms acc)
+  (if (not (pairp syms))
+    acc
+    (let ((s (car syms)))
+      (xar-cs-add-sym-list (cdr syms)
+        (if (symbolp s) (put acc (string-downcase (str s)) t) acc)))))
+
+;; Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 (def xar-cs-collect-topfns-loop (forms acc)
   (if (null forms)
     acc
@@ -6854,9 +6968,34 @@
       (if (and (pairp f) (symbolp (car f)))
         (cond
           ((and (or (eq (car f) 'defun) (eq (car f) 'def)
-                    (eq (car f) 'defun-local) (eq (car f) 'def-))
+                    (eq (car f) 'defun-local) (eq (car f) 'def-)
+                    (eq (car f) 'defmacro))
                 (pairp (cdr f)) (symbolp (cadr f)))
-           (xar-cs-collect-topfns-loop rem (put acc (str (cadr f)) t)))
+           (xar-cs-collect-topfns-loop rem (put acc (string-downcase (str (cadr f))) t)))
+          ((and (or (eq (car f) 'struct) (eq (car f) 'defstruct))
+                (pairp (cdr f)))
+           (bind (_ssym sraw _tps) (xar-split-type-hdr (cadr f))
+             (if (fx= (len sraw) 0)
+               (xar-cs-collect-topfns-loop rem acc)
+               (let* ((sn (string-downcase sraw))
+                      (a1 (put (put acc (cat "make-" sn) t) (cat sn "-p") t))
+                      (fnames (xar-field-names-loop (xar-struct-fields f nil) nil))
+                      (a2 (xar-cs-add-struct-fields sn fnames a1)))
+                 (xar-cs-collect-topfns-loop rem a2)))))
+          ((and (eq (car f) 'data) (pairp (cdr f)))
+           (bind (_dsym draw _tps) (xar-split-type-hdr (cadr f))
+             (if (fx= (len draw) 0)
+               (xar-cs-collect-topfns-loop rem acc)
+               (let* ((dn (string-downcase draw))
+                      (a1 (put acc (cat dn "-p") t))
+                      (a2 (xar-cs-add-data-variants (cddr f) a1)))
+                 (xar-cs-collect-topfns-loop rem a2)))))
+          ((and (eq (car f) 'import) (pairp (cdr f)))
+           (bind (has-al _alias has-on onlys) (xar-parse-import-opts (cddr f) nil nil nil nil)
+             (let ((a1 (if (and (not has-al) has-on (pairp onlys))
+                         (xar-cs-add-sym-list onlys acc)
+                         acc)))
+               (xar-cs-collect-topfns-loop rem a1))))
           ((and (eq (car f) 'module) (pairp (cdr f)) (pairp (cddr f)))
            (xar-cs-collect-topfns-loop rem (xar-cs-collect-topfns-loop (cddr f) acc)))
           (t (xar-cs-collect-topfns-loop rem acc)))
@@ -7328,9 +7467,9 @@
 ;; List all `al*` runtime helper functions that the selective Go prelude can emit on demand.
 (def xar-go-helper-names ()
   (list "alSym" "alTruthy" "alAnd" "alOr" "alEq" "alEqual" "alDiv" "alMod" "alWrap"
-        "alAt" "alVecRef" "alLen" "alSub" "alInt" "alStr" "alCat"
-        "alCons" "alHead" "alTail" "alIsPair" "alIsVec" "alList"
-        "alGet" "alPut" "alHas" "alDel" "alApply" "alAssert"
+        "alAt" "alVecRef" "alVecGetOr" "alLen" "alSub" "alInt" "alStr" "alCat"
+        "alCons" "alHead" "alListHeadOr" "alTail" "alIsPair" "alIsVec" "alList"
+        "alGet" "alMapGetOr" "alPut" "alHas" "alDel" "alApply" "alAssert"
         "alBigInt" "alNaN" "alInf" "alCatchReturn" "alReturnVal"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
@@ -7777,43 +7916,43 @@
            ((equal nm "pair") "AlPair")
            (t (xar-go-lookup-pascal raw-sym env stbl kw))))))
     ((and (pairp ty) (symbolp (car ty)))
-     (let* ((hn (string-downcase (str (car ty))))
-            (args (cdr ty)))
-       (cond
-         ((xar-str-eq2 hn "list" "vec")
-          (let ((elem (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any")))
-            (cat "[]" elem)))
-         ((equal hn "map")
-          (let ((kt (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any"))
-                (vt (if (and (pairp args) (pairp (cdr args))) (xar-go-render-type-tp (cadr args) kw env stbl tpset) "any")))
-            (cat "map[" kt "]" vt)))
-         ((equal hn "pair")
-          (let ((at (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any"))
-                (bt (if (and (pairp args) (pairp (cdr args))) (xar-go-render-type-tp (cadr args) kw env stbl tpset) "any")))
-            (cat "struct{ Head " at "; Tail " bt " }")))
-         ((equal hn "values")
-          ;; In nested value-type position Go has no tuple type; use []any.
-          "[]any")
-         ((xar-str-eq2 hn "fn" "function")
-          (let* ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
-                       (xar-go-render-type-list (car args) kw env stbl tpset nil)
-                       nil))
-                 (rt (if (and (pairp args) (pairp (cdr args)))
-                       (xar-go-render-ret-type-tp (cadr args) kw env stbl tpset)
-                       "any")))
-            (if (fx= (len rt) 0)
-              (cat "func(" (string-join ps ", ") ")")
-              (cat "func(" (string-join ps ", ") ") " rt))))
-         ((equal hn "struct")
-          (if (and (pairp args) (null (cdr args)))
-            (xar-go-render-type-tp (car args) kw env stbl tpset)
-            "any"))
-         (t
-          (let* ((cname (xar-go-lookup-pascal (str (car ty)) env stbl kw))
-                 (ts (xar-go-render-type-list args kw env stbl tpset nil)))
-            (if (null ts)
-              cname
-              (cat cname "[" (string-join ts ", ") "]")))))))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (let ((args (cdr ty)))
+         (cond
+           ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
+            (let ((elem (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any")))
+              (cat "[]" elem)))
+           ((equal hn "map")
+            (let ((kt (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any"))
+                  (vt (if (and (pairp args) (pairp (cdr args))) (xar-go-render-type-tp (cadr args) kw env stbl tpset) "any")))
+              (cat "map[" kt "]" vt)))
+           ((equal hn "pair")
+            (let ((at (if (pairp args) (xar-go-render-type-tp (car args) kw env stbl tpset) "any"))
+                  (bt (if (and (pairp args) (pairp (cdr args))) (xar-go-render-type-tp (cadr args) kw env stbl tpset) "any")))
+              (cat "struct{ Head " at "; Tail " bt " }")))
+           ((equal hn "values")
+            ;; In nested value-type position Go has no tuple type; use []any.
+            "[]any")
+           ((xar-str-eq2 hn "fn" "function")
+            (let* ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
+                         (xar-go-render-type-list (car args) kw env stbl tpset nil)
+                         nil))
+                   (rt (if (and (pairp args) (pairp (cdr args)))
+                         (xar-go-render-ret-type-tp (cadr args) kw env stbl tpset)
+                         "any")))
+              (if (fx= (len rt) 0)
+                (cat "func(" (string-join ps ", ") ")")
+                (cat "func(" (string-join ps ", ") ") " rt))))
+           ((equal hn "struct")
+            (if (and (pairp args) (null (cdr args)))
+              (xar-go-render-type-tp (car args) kw env stbl tpset)
+              "any"))
+           (t
+            (let* ((cname (xar-go-lookup-pascal (str (car ty)) env stbl kw))
+                   (ts (xar-go-render-type-list args kw env stbl tpset nil)))
+              (if (null ts)
+                cname
+                (cat cname "[" (string-join ts ", ") "]"))))))))
     (t "any")))
 
 ;; Translate an Alien type expression into Go syntax without active generic type parameters.
@@ -8214,6 +8353,12 @@
        (cat "alVecRef(" (xar-go-render-expr (car args) env stbl) ", " (xar-go-render-expr (cadr args) env stbl) ")"))
       ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
        (cat "alGet(" (xar-go-render-expr (car args) env stbl) ", " (xar-go-render-expr (cadr args) env stbl) ")"))
+      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3))
+       (cat "alMapGetOr(" (string-join (xar-go-render-expr-list args env stbl nil) ", ") ")"))
+      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3))
+       (cat "alVecGetOr(" (string-join (xar-go-render-expr-list args env stbl nil) ", ") ")"))
+      ((and (equal hn "list-head-or") (fx= n 2))
+       (cat "alListHeadOr(" (xar-go-render-expr (car args) env stbl) ", " (xar-go-render-expr (cadr args) env stbl) ")"))
       ((and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
        (cat "alHas(" (xar-go-render-expr (car args) env stbl) ", " (xar-go-render-expr (cadr args) env stbl) ")"))
       ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3))
@@ -9324,6 +9469,29 @@
            "}\n") "")
     (if (has used "alVecRef")
       "func alVecRef(v any, i int64) any { return alAt(v, i) }\n" "")
+    (if (has used "alVecGetOr")
+      (cat "func alVecGetOr(v any, i any, d any) any {\n"
+           "\txs, ok := v.([]any)\n"
+           "\tif !ok {\n"
+           "\t\tpanic(\"vec-get-or: expected vec\")\n"
+           "\t}\n"
+           "\tvar idx int64\n"
+           "\tswitch iv := i.(type) {\n"
+           "\tcase int64:\n"
+           "\t\tidx = iv\n"
+           "\tcase int:\n"
+           "\t\tidx = int64(iv)\n"
+           "\tdefault:\n"
+           "\t\tpanic(\"vec-get-or: expected integer index\")\n"
+           "\t}\n"
+           "\tif idx < 0 {\n"
+           "\t\tidx += int64(len(xs))\n"
+           "\t}\n"
+           "\tif idx < 0 || idx >= int64(len(xs)) {\n"
+           "\t\treturn d\n"
+           "\t}\n"
+           "\treturn xs[idx]\n"
+           "}\n") "")
     (if (has used "alLen")
       (cat "func alLen(v any) int64 {\n"
            "\tswitch x := v.(type) {\n"
@@ -9367,6 +9535,23 @@
       "func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n" "")
     (if (has used "alHead")
       "func alHead(x any) any { return x.(AlPair).Head }\n" "")
+    (if (has used "alListHeadOr")
+      (cat "func alListHeadOr(xs any, d any) any {\n"
+           "\tif xs == nil {\n"
+           "\t\treturn d\n"
+           "\t}\n"
+           "\tswitch v := xs.(type) {\n"
+           "\tcase AlPair:\n"
+           "\t\treturn v.Head\n"
+           "\tcase []any:\n"
+           "\t\tif len(v) == 0 {\n"
+           "\t\t\treturn d\n"
+           "\t\t}\n"
+           "\t\treturn v[0]\n"
+           "\tdefault:\n"
+           "\t\tpanic(\"list-head-or: expected list\")\n"
+           "\t}\n"
+           "}\n") "")
     (if (has used "alTail")
       "func alTail(x any) any { return x.(AlPair).Tail }\n" "")
     (if (has used "alIsPair")
@@ -9377,6 +9562,17 @@
       "func alList(xs ...any) []any { return xs }\n" "")
     (if (has used "alGet")
       "func alGet(m map[any]any, k any) any { return m[k] }\n" "")
+    (if (has used "alMapGetOr")
+      (cat "func alMapGetOr(m any, k any, d any) any {\n"
+           "\tmp, ok := m.(map[any]any)\n"
+           "\tif !ok {\n"
+           "\t\tpanic(\"map-get-or: expected map\")\n"
+           "\t}\n"
+           "\tif v, found := mp[k]; found {\n"
+           "\t\treturn v\n"
+           "\t}\n"
+           "\treturn d\n"
+           "}\n") "")
     (if (has used "alPut")
       (cat "func alPut(m any, k, v any) any {\n"
            "\tif mp, ok := m.(map[any]any); ok {\n"
@@ -9442,7 +9638,7 @@
          (u2b (if (has u2 "alEqual") (put u2 "alEq" t) u2))
          (u3 (if (xar-str-contains-p body "AlSym") (put u2b "AlSym" t) u2b))
          (u4 (if (xar-str-contains-p body "AlPid") (put u3 "AlPid" t) u3))
-         (u5 (if (xar-str-contains-p body "AlPair") (put u4 "AlPair" t) u4)))
+         (u5 (if (or (xar-str-contains-p body "AlPair") (has u4 "alListHeadOr")) (put u4 "AlPair" t) u4)))
     (if (fx= (len (map-keys u5)) 0)
       ""
       (cat "// Alien semantics helpers used below\n" (xar-go-prelude-code u5) "\n"))))
@@ -9527,7 +9723,8 @@
 ;; Reserved helper names emitted by this renderer
 (def xar-erl-helper-names ()
   (list "al_truthy" "al_assert" "al_div" "al_mod" "al_wrap" "al_equal" "al_eq"
-        "al_vec" "al_at" "al_put" "al_len" "al_sub" "al_nth" "al_car" "al_cdr"
+        "al_vec" "al_at" "al_map_get_or" "al_vec_get_or" "al_list_head_or" "al_try_parse_lisp"
+        "al_put" "al_len" "al_sub" "al_nth" "al_car" "al_cdr"
         "al_str" "al_int" "al_f64" "al_sym" "al_vec_sum" "al_apply" "al_future"
         "al_force" "al_try" "al_while" "al_pairp" "al_null" "al_vecp" "al_futurep"
         "al_toplevel"))
@@ -9956,38 +10153,38 @@
            ((and (not (null tpset)) (has tpset nm)) (xar-erl-var-base nm))
            (t (cat (xar-erl-atom-ident nm kw) "()")))))
       ((and (pairp ty) (symbolp (car ty)))
-       (let* ((hn (string-downcase (str (car ty))))
-              (args (cdr ty)))
-         (cond
-           ((xar-str-eq2 hn "list" "vec")
-            (let ((el (if (pairp args) (xar-erl-render-type (car args) env stbl tpset) "any()")))
-              (cat "list(" el ")")))
-           ((equal hn "map")
-            (let ((kt (if (pairp args) (xar-erl-render-type (car args) env stbl tpset) "any()"))
-                  (vt (if (and (pairp args) (pairp (cdr args))) (xar-erl-render-type (cadr args) env stbl tpset) "any()")))
-              (cat "#{" kt " => " vt "}")))
-           ((equal hn "pair")
-            (let ((at (if (pairp args) (xar-erl-render-type (car args) env stbl tpset) "any()"))
-                  (bt (if (and (pairp args) (pairp (cdr args))) (xar-erl-render-type (cadr args) env stbl tpset) "any()")))
-              (cat "{" at ", " bt "}")))
-           ((equal hn "values")
-            (let ((ts (xar-erl-render-type-list args env stbl tpset nil)))
-              (if (null ts) "{values}" (cat "{values, " (string-join ts ", ") "}"))))
-           ((xar-str-eq2 hn "fn" "function")
-            (let ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
-                        (xar-erl-render-type-list (car args) env stbl tpset nil)
-                        nil))
-                  (rt (if (and (pairp args) (pairp (cdr args)))
-                        (xar-erl-render-type (cadr args) env stbl tpset)
-                        "any()")))
-              (cat "fun((" (string-join ps ", ") ") -> " rt ")")))
-           ((equal hn "struct")
-            (if (and (pairp args) (null (cdr args)))
-              (xar-erl-render-type (car args) env stbl tpset)
-              "any()"))
-           (t
-            (let ((ts (xar-erl-render-type-list args env stbl tpset nil)))
-              (cat (xar-erl-atom-ident hn kw) "(" (string-join ts ", ") ")"))))))
+       (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+         (let ((args (cdr ty)))
+           (cond
+             ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
+              (let ((el (if (pairp args) (xar-erl-render-type (car args) env stbl tpset) "any()")))
+                (cat "list(" el ")")))
+             ((equal hn "map")
+              (let ((kt (if (pairp args) (xar-erl-render-type (car args) env stbl tpset) "any()"))
+                    (vt (if (and (pairp args) (pairp (cdr args))) (xar-erl-render-type (cadr args) env stbl tpset) "any()")))
+                (cat "#{" kt " => " vt "}")))
+             ((equal hn "pair")
+              (let ((at (if (pairp args) (xar-erl-render-type (car args) env stbl tpset) "any()"))
+                    (bt (if (and (pairp args) (pairp (cdr args))) (xar-erl-render-type (cadr args) env stbl tpset) "any()")))
+                (cat "{" at ", " bt "}")))
+             ((equal hn "values")
+              (let ((ts (xar-erl-render-type-list args env stbl tpset nil)))
+                (if (null ts) "{values}" (cat "{values, " (string-join ts ", ") "}"))))
+             ((xar-str-eq2 hn "fn" "function")
+              (let ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
+                          (xar-erl-render-type-list (car args) env stbl tpset nil)
+                          nil))
+                    (rt (if (and (pairp args) (pairp (cdr args)))
+                          (xar-erl-render-type (cadr args) env stbl tpset)
+                          "any()")))
+                (cat "fun((" (string-join ps ", ") ") -> " rt ")")))
+             ((equal hn "struct")
+              (if (and (pairp args) (null (cdr args)))
+                (xar-erl-render-type (car args) env stbl tpset)
+                "any()"))
+             (t
+              (let ((ts (xar-erl-render-type-list args env stbl tpset nil)))
+                (cat (xar-erl-atom-ident hn kw) "(" (string-join ts ", ") ")")))))))
       (t "any()"))))
 
 ;; ---- Prescan functions, exports, defvars ----
@@ -11265,6 +11462,18 @@
        (bind (m u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (k u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
            (values (cat "maps:get(" k ", " m ", nil)") u2))))
+      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3))
+       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
+         (values (cat "al_map_get_or(" (string-join avals ", ") ")") u1)))
+      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3))
+       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
+         (values (cat "al_vec_get_or(" (string-join avals ", ") ")") u1)))
+      ((and (equal hn "list-head-or") (fx= n 2))
+       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
+         (values (cat "al_list_head_or(" (string-join avals ", ") ")") u1)))
+      ((and (equal hn "try-parse-lisp") (fx= n 1))
+       (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
+         (values (cat "al_try_parse_lisp(" a0 ")") u1)))
       ((and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
        (bind (m u1) (xar-erl-expr (car args) env stbl nil 0)
          (bind (k u2) (xar-erl-expr (cadr args) (xar-erl-env-with-used env u1) stbl nil 0)
@@ -11691,6 +11900,30 @@
                "    Len = length(L),\n"
                "    K = case I < 0 of true -> Len + I; false -> I end,\n"
                "    lists:nth(K + 1, L).\n\n") "")
+        (if (has used "al_map_get_or")
+          (cat "al_map_get_or(M, K, D) when is_map(M) ->\n"
+               "    case maps:find(K, M) of\n"
+               "        {ok, V} -> V;\n"
+               "        error -> D\n"
+               "    end;\n"
+               "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n") "")
+        (if (has used "al_vec_get_or")
+          (cat "al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n"
+               "    Len = length(L),\n"
+               "    K = case I < 0 of true -> Len + I; false -> I end,\n"
+               "    case K >= 0 andalso K < Len of\n"
+               "        true -> lists:nth(K + 1, L);\n"
+               "        false -> D\n"
+               "    end;\n"
+               "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n") "")
+        (if (has used "al_list_head_or")
+          (cat "al_list_head_or(nil, D) -> D;\n"
+               "al_list_head_or([], D) -> D;\n"
+               "al_list_head_or([H | _], _) -> H;\n"
+               "al_list_head_or(_, _) -> erlang:error(badarg).\n\n") "")
+        (if (has used "al_try_parse_lisp")
+          (cat "al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n"
+               "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n") "")
         (if (has used "al_put")
           (cat "al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n"
                "al_put({al_vec, L}, I, V) ->\n"
@@ -13588,7 +13821,136 @@
                              " unused=" (str ok-no-unused-helpers) " docs=" (str ok-docs)
                              " counts=" (str ok-counts))))))))))))))
 
-;; Dispatch one numbered self-test case (1..20) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Verify that both AST-level and source-preserving compact renderers keep `map-get-or` un-renamed when `get-or` is shadowed.
+(def xar-st-compact-shadow-kept-p (src) !try
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      nil
+      (let ((forms (cdr pres)))
+        (bind (cmp _a _b _c _d) (xar-render-compact forms "" nil)
+          (bind (cs _e _f _g _h) (xar-render-compact-src src forms nil)
+            (and (xar-str-contains-p cmp "(map-get-or m")
+                 (xar-str-contains-p cs "(map-get-or m"))))))))
+
+;; Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
+;; container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
+;; and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
+(def xar-st-containers-and-helpers (td) (!io !fs !exec !try)
+  (let* ((src (cat
+                "(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n"
+                "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n"
+                "  (let* (((u (!vec i64)) v)\n"
+                "         (a (map-get-or m \"a\" 99))\n"
+                "         (b (get-or m \"nilk\" 99))\n"
+                "         (c (map-get-or m \"missing\" 7))\n"
+                "         (d (vec-get-or u -1 -1))\n"
+                "         (e (vec-get-or u 9 -5))\n"
+                "         (f (pvec-get-or p 0 -2))\n"
+                "         (g (pvec-get-or p -9 -3))\n"
+                "         (h (list-head-or xs 11))\n"
+                "         (k (list-head-or nil 13)))\n"
+                "    (list a b c d e f g h k)))\n"
+                "(def parse-demo ((s str)) (try-parse-lisp s))\n"
+                "(def run-demo ()\n"
+                "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "containers-and-helpers" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (bind (py _a1 _b1 _c1 _d1) (xar-render-program forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
+            (bind (ts _a3 _b3 _c3 _d3) (xar-render-program forms "ts" nil)
+              (bind (rs _a4 _b4 _c4 _d4) (xar-render-program forms "rust" nil)
+                (bind (go-out _a5 _b5 _c5 _d5) (xar-render-program forms "go" nil)
+                  (bind (erl-out _a6 _b6 _c6 _d6) (xar-render-program forms "erl" nil)
+                    (bind (cmp _a7 _b7 _c7 _d7) (xar-render-compact forms "" nil)
+                      (let* ((gp (xar-path-join td "ct_helpers.go"))
+                             (ep (xar-path-join td "alien_mod.erl")))
+                        (write-file gp go-out)
+                        (write-file ep erl-out)
+                        (bind (go-fmt-ok go-fmt-err) (xar-validate-go gp)
+                          (bind (erlc-ok erlc-err) (xar-validate-erl ep td)
+                            (xar-safe-unlink gp)
+                            (xar-safe-unlink ep)
+                            (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
+                            (let* ((pyb (xar-which-cached "python3" td))
+                                   (nodeb (xar-which-cached "node" td))
+                                   (py-want "1,None,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok")
+                                   (js-want "1,null,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok")
+                                   (py-drv (cat py
+                                                "\ndef _chk(fn):\n"
+                                                "    try:\n"
+                                                "        fn()\n"
+                                                "        return 'bad'\n"
+                                                "    except TypeError:\n"
+                                                "        return 'ok'\n"
+                                                "print(\",\".join(map(str, run_demo()))"
+                                                " + '|' + _chk(lambda: al_vec_get_or([10,20], 5.5, -1))"
+                                                " + '|' + _chk(lambda: al_vec_get_or([10,20], True, -1))"
+                                                " + '|' + _chk(lambda: al_vec_get_or('hello', 0, -1))"
+                                                " + '|' + _chk(lambda: al_map_get_or([0, 20], 0, 99))"
+                                                " + '|' + _chk(lambda: al_list_head_or('abc', -1))"
+                                                " + '|' + _chk(lambda: al_list_head_or(42, -1)))\n"))
+                                   (js-drv (cat js
+                                                "\nfunction _chk(fn) { try { fn(); return 'bad'; } catch (e) { return e instanceof TypeError ? 'ok' : 'bad:' + e; } }\n"
+                                                "console.log(runDemo().map(String).join(',')"
+                                                " + '|' + _chk(() => al_vec_get_or([10n, 20n], 5.5, -1n))"
+                                                " + '|' + _chk(() => al_vec_get_or([10n, 20n], true, -1n))"
+                                                " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))"
+                                                " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))"
+                                                " + '|' + _chk(() => al_list_head_or('abc', -1n))"
+                                                " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n"))
+                                   (pr (if (equal pyb "")
+                                         (progn (xar-skip "python3" "containers-and-helpers python" (cat td "/x")) (list 0 py-want ""))
+                                         (sys-exec (list pyb "-") py-drv)))
+                                   (jr (if (equal nodeb "")
+                                         (progn (xar-skip "node" "containers-and-helpers node" (cat td "/x")) (list 0 js-want ""))
+                                         (sys-exec (list nodeb "-") js-drv)))
+                                   (py-ok (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)
+                                               (xar-has-all py "pv: list[int]" "uv: list[str]" "um: dict[str, int]"
+                                                               "pr: tuple[str, int]" "u: list[int] = v  # !unique"
+                                                               "try_parse_lisp(s)")))
+                                   (js-ok (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)
+                                               (xar-str-contains-p js "tryParseLisp(s)")))
+                                   (ts-ok (xar-has-all ts "pv: readonly bigint[]" "uv: readonly string[]"
+                                                          "um: ReadonlyMap<string, bigint>" "pr: [string, bigint]"
+                                                          "nested: readonly (readonly bigint[])[]"
+                                                          "const u: readonly bigint[] = v; // !unique"
+                                                          "al_map_get_or" "al_vec_get_or" "al_list_head_or"))
+                                   (rs-ok (xar-has-all rs "pv: Vec<i64>" "uv: Vec<String>"
+                                                          "um: HashMap<String, i64>" "pr: (String, i64)"
+                                                          "let u: Vec<i64> = v; // !unique"
+                                                          "try_parse_lisp(s)"))
+                                   (go-ok (and go-fmt-ok
+                                               (xar-has-all go-out "Pv []int64" "Uv []string" "Um map[string]int64"
+                                                                   "Nested [][]int64" "alMapGetOr(" "alVecGetOr("
+                                                                   "alListHeadOr(" "tryParseLisp(s)")))
+                                   (erl-ok (and erlc-ok
+                                                (xar-has-all erl-out "list(integer())" "#{string() => integer()}"
+                                                                     "al_map_get_or(" "al_vec_get_or("
+                                                                     "al_list_head_or(" "al_try_parse_lisp(S)")))
+                                   (cmp-re (xar-parse-lisp cmp))
+                                   (sh-ok (and (xar-st-compact-shadow-kept-p "(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n")
+                                               (xar-st-compact-shadow-kept-p "(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n")
+                                               (xar-st-compact-shadow-kept-p "(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n")
+                                               (xar-st-compact-shadow-kept-p "(import ext :only (get-or))\n(def f (m) (map-get-or m \"a\" 1))\n")))
+                                   (cmp-ok (and (not (null (car cmp-re)))
+                                                (xar-has-all cmp "(pvec i64)" "(!vec i64)" "(!map str i64)"
+                                                                 "(get-or m" "(vec-get-or u" "(pvec-get-or p"
+                                                                 "(list-head-or xs" "(try-parse-lisp s)")
+                                                sh-ok))
+                                   (ok (and py-ok js-ok ts-ok rs-ok go-ok erl-ok cmp-ok)))
+                              (xar-st-report "containers-and-helpers" ok
+                                (if ok
+                                  "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
+                                  (cat "py=" (str py-ok) ":" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
+                                       " js=" (str js-ok) ":" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
+                                       " ts=" (str ts-ok) " rs=" (str rs-ok)
+                                       " go=" (str go-ok) ":" go-fmt-err
+                                       " erl=" (str erl-ok) ":" erlc-err
+                                       " cmp=" (str cmp-ok) " sh=" (str sh-ok)))))))))))))))))))
+
+;; Dispatch one numbered self-test case (1..24) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -13614,6 +13976,7 @@
     (21 (xar-st-docblocks td))
     (22 (xar-st-go td))
     (23 (xar-st-erl td))
+    (24 (xar-st-containers-and-helpers td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -13714,11 +14077,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
-             (order (list 15 6 10 12 16 21 22 3 2 20 14 8 9 4 19 1 7 13 17 18 23 5 11))
+             (order (list 15 6 10 12 16 21 22 24 3 2 20 14 8 9 4 19 1 7 13 17 18 23 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 23 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 24 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -13878,8 +14241,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 23))
-                (xar-err (cat "invalid --st-case index (expected 1..23): " sidx)))
+               ((or (fx< idx 1) (fx> idx 24))
+                (xar-err (cat "invalid --st-case index (expected 1..24): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t
