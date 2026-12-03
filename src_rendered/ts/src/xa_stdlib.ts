@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1377,9 +1377,9 @@ export function xaStdKrTail(v: unknown): unknown {
   const s = formatSexp(v);
   const c = al_at(s, 0n);
   const n = al_len(s);
-  if (al_equal(c, 34n)) {
+  if ((c === 34n)) {
     return 8n;
-  } else if (al_equal(c, 35n)) {
+  } else if ((c === 35n)) {
     if (al_truthy(xaStdF64vNameP(s))) {
       return 11n;
     } else if (((n >= 10n) && al_equal(al_sub(s, 0n, 10n), "#<f32-vec:"))) {
@@ -1398,10 +1398,10 @@ export function xaStdKrTail(v: unknown): unknown {
 
 /** Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering. */
 export function xaStdKr(v: unknown): unknown {
-  if (numberp(v)) {
-    return 0n;
-  } else if (stringp(v)) {
+  if (stringp(v)) {
     return 2n;
+  } else if (numberp(v)) {
+    return 0n;
   } else if (symbolp(v)) {
     return 3n;
   } else if ((v === null)) {
@@ -1459,32 +1459,65 @@ export function xaStdCmpF64(a: unknown, b: unknown): unknown {
   }
 }
 
-/** Tail-recursive unsigned bytewise lexicographical comparison over two strings. */
-export function xaStdCmpStrLoop(a: unknown, b: unknown, i: unknown, n: unknown, m: unknown): unknown {
-  if ((i >= n)) {
-    if ((i >= m)) {
-      return 0n;
-    } else {
-      return -1n;
-    }
-  } else if ((i >= m)) {
-    return 1n;
+/** Tail-recursive unsigned bytewise comparison over [i, lim), returning -1, 1, or 0 on tie. */
+export function xaStdCmpStrLoop(a: unknown, b: unknown, i: unknown, lim: unknown): unknown {
+  if ((i >= lim)) {
+    return 0n;
   } else {
-    const x = al_at(a, i);
-    const y = al_at(b, i);
-    if ((x < y)) {
+    const d = al_wrap((al_at(a, i) - al_at(b, i)));
+    if ((d === 0n)) {
+      return xaStdCmpStrLoop(a, b, al_wrap((i + 1n)), lim);
+    } else if ((d < 0n)) {
       return -1n;
-    } else if ((x > y)) {
-      return 1n;
     } else {
-      return xaStdCmpStrLoop(a, b, (i + 1n), n, m);
+      return 1n;
     }
   }
 }
 
-/** Unsigned bytewise three-way string comparator. */
+/** Stage-0 prefix comparator stub delegating to bytewise xa-std-cmp-str-loop (embedded stdlib uses bytes-u32-at). */
+export function xaStdCmpStrU32(a: unknown, b: unknown, i: unknown, lim: unknown): unknown {
+  return xaStdCmpStrLoop(a, b, i, lim);
+}
+
+/** Unsigned bytewise three-way string comparator with eq and byte-0 fast paths. */
 export function xaStdCmpStr(a: unknown, b: unknown): unknown {
-  return xaStdCmpStrLoop(a, b, 0n, al_len(a), al_len(b));
+  if (al_eq(a, b)) {
+    return 0n;
+  } else {
+    const na = al_len(a);
+    const nb = al_len(b);
+    if ((na > 0n)) {
+      if ((nb > 0n)) {
+        const d0 = al_wrap((al_at(a, 0n) - al_at(b, 0n)));
+        if ((d0 === 0n)) {
+          const lim = ((na < nb) ? na : nb);
+          const c = ((lim >= 5n) ? xaStdCmpStrU32(a, b, 1n, lim) : xaStdCmpStrLoop(a, b, 1n, lim));
+          if ((c === 0n)) {
+            if ((na < nb)) {
+              return -1n;
+            } else if ((na > nb)) {
+              return 1n;
+            } else {
+              return 0n;
+            }
+          } else {
+            return c;
+          }
+        } else if ((d0 < 0n)) {
+          return -1n;
+        } else {
+          return 1n;
+        }
+      } else {
+        return 1n;
+      }
+    } else if ((nb === 0n)) {
+      return 0n;
+    } else {
+      return -1n;
+    }
+  }
 }
 
 /** Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec). */
@@ -1492,11 +1525,11 @@ export function xaStdPkLoop(r: unknown, a: unknown, b: unknown, i: unknown, n: u
   if ((i >= n)) {
     return 0n;
   } else {
-    const va = (al_equal(r, 9n) ? al_vec_ref(a, i) : al_at(a, i));
-    const vb = (al_equal(r, 9n) ? al_vec_ref(b, i) : al_at(b, i));
+    const va = ((r === 9n) ? al_vec_ref(a, i) : al_at(a, i));
+    const vb = ((r === 9n) ? al_vec_ref(b, i) : al_at(b, i));
     const c = xaStdCmpNum(va, vb);
-    if (al_equal(c, 0n)) {
-      return xaStdPkLoop(r, a, b, (i + 1n), n);
+    if ((c === 0n)) {
+      return xaStdPkLoop(r, a, b, al_wrap((i + 1n)), n);
     } else {
       return c;
     }
@@ -1505,8 +1538,8 @@ export function xaStdPkLoop(r: unknown, a: unknown, b: unknown, i: unknown, n: u
 
 /** Compares packed integer vectors by length first, then element-wise. */
 export function xaStdPkCmp(r: unknown, a: unknown, b: unknown): unknown {
-  const la = (al_equal(r, 9n) ? al_len(a) : al_len(a));
-  const lb = (al_equal(r, 9n) ? al_len(b) : al_len(b));
+  const la = ((r === 9n) ? al_len(a) : al_len(a));
+  const lb = ((r === 9n) ? al_len(b) : al_len(b));
   if ((la < lb)) {
     return -1n;
   } else if ((la > lb)) {
@@ -1518,14 +1551,14 @@ export function xaStdPkCmp(r: unknown, a: unknown, b: unknown): unknown {
 
 /** Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil). */
 export function xaStdAtomCmp(r: unknown, a: unknown, b: unknown): unknown {
-  if (al_equal(r, 0n)) {
-    return xaStdCmpNum(a, b);
-  } else if (al_equal(r, 1n)) {
-    return xaStdCmpF64(a, b);
-  } else if (al_equal(r, 2n)) {
+  if ((r === 2n)) {
     return xaStdCmpStr(a, b);
-  } else if (al_equal(r, 3n)) {
+  } else if ((r === 0n)) {
+    return xaStdCmpNum(a, b);
+  } else if ((r === 3n)) {
     return xaStdCmpStr(String(a), String(b));
+  } else if ((r === 1n)) {
+    return xaStdCmpF64(a, b);
   } else {
     return 0n;
   }
@@ -1536,7 +1569,7 @@ export function xaStdPushElems(a: unknown, b: unknown, i: unknown, acc: unknown)
   if ((i < 0n)) {
     return acc;
   } else {
-    return xaStdPushElems(a, b, (i - 1n), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc));
+    return xaStdPushElems(a, b, al_wrap((i - 1n)), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc));
   }
 }
 
@@ -1556,7 +1589,7 @@ export function xaStdKcmpVec(a: unknown, b: unknown, la: unknown, lb: unknown, r
   } else if ((la > lb)) {
     return 1n;
   } else {
-    return xaStdKcmpLoop(xaStdPushElems(a, b, (la - 1n), rest));
+    return xaStdKcmpLoop(xaStdPushElems(a, b, al_wrap((la - 1n)), rest));
   }
 }
 
@@ -1580,11 +1613,11 @@ export function xaStdFvLoop(r: unknown, a: unknown, b: unknown, i: unknown, n: u
   if ((i >= n)) {
     return 0n;
   } else {
-    const va = (al_equal(r, 11n) ? f64VecRef(a, i) : al_at(a, i));
-    const vb = (al_equal(r, 11n) ? f64VecRef(b, i) : al_at(b, i));
+    const va = ((r === 11n) ? f64VecRef(a, i) : al_at(a, i));
+    const vb = ((r === 11n) ? f64VecRef(b, i) : al_at(b, i));
     const c = xaStdCmpF64(va, vb);
-    if (al_equal(c, 0n)) {
-      return xaStdFvLoop(r, a, b, (i + 1n), n);
+    if ((c === 0n)) {
+      return xaStdFvLoop(r, a, b, al_wrap((i + 1n)), n);
     } else {
       return c;
     }
@@ -1593,8 +1626,8 @@ export function xaStdFvLoop(r: unknown, a: unknown, b: unknown, i: unknown, n: u
 
 /** Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64. */
 export function xaStdFvCmp(r: unknown, a: unknown, b: unknown): unknown {
-  const la = (al_equal(r, 11n) ? f64VecLen(a) : al_len(a));
-  const lb = (al_equal(r, 11n) ? f64VecLen(b) : al_len(b));
+  const la = ((r === 11n) ? f64VecLen(a) : al_len(a));
+  const lb = ((r === 11n) ? f64VecLen(b) : al_len(b));
   if ((la < lb)) {
     return -1n;
   } else if ((la > lb)) {
@@ -1606,8 +1639,8 @@ export function xaStdFvCmp(r: unknown, a: unknown, b: unknown): unknown {
 
 /** Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties. */
 export function xaStdKcmpRaw(r: unknown, a: unknown, b: unknown, rest: unknown): unknown {
-  const c = ((al_equal(r, 9n) || al_equal(r, 13n) || al_equal(r, 14n)) ? xaStdPkCmp(r, a, b) : ((al_equal(r, 11n) || al_equal(r, 12n)) ? xaStdFvCmp(r, a, b) : xaStdCmpStr(String(a), String(b))));
-  if (al_equal(c, 0n)) {
+  const c = (((r === 9n) || (r === 13n) || (r === 14n)) ? xaStdPkCmp(r, a, b) : (((r === 11n) || (r === 12n)) ? xaStdFvCmp(r, a, b) : xaStdCmpStr(String(a), String(b))));
+  if ((c === 0n)) {
     return xaStdKcmpLoop(rest);
   } else {
     return c;
@@ -1616,11 +1649,11 @@ export function xaStdKcmpRaw(r: unknown, a: unknown, b: unknown, rest: unknown):
 
 /** Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw. */
 export function xaStdKcmpStep(r: unknown, a: unknown, b: unknown, rest: unknown): unknown {
-  if (al_equal(r, 5n)) {
+  if ((r === 5n)) {
     return xaStdKcmpLoop(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rest)));
-  } else if (al_equal(r, 6n)) {
+  } else if ((r === 6n)) {
     return xaStdKcmpVec(a, b, al_len(a), al_len(b), rest);
-  } else if (al_equal(r, 7n)) {
+  } else if ((r === 7n)) {
     return xaStdKcmpMap(a, b, rest);
   } else {
     return xaStdKcmpRaw(r, a, b, rest);
@@ -1635,21 +1668,30 @@ export function xaStdKcmpLoop(stk: unknown): unknown {
     const pr = head(stk);
     const a = head(pr);
     const b = tail(pr);
-    const ra = xaStdKr(a);
-    const rb = xaStdKr(b);
-    if ((ra < rb)) {
-      return -1n;
-    } else if ((ra > rb)) {
-      return 1n;
-    } else if ((ra < 5n)) {
-      const c = xaStdAtomCmp(ra, a, b);
-      if (al_equal(c, 0n)) {
+    if ((stringp(a) && stringp(b))) {
+      const c = xaStdCmpStr(a, b);
+      if ((c === 0n)) {
         return xaStdKcmpLoop(tail(stk));
       } else {
         return c;
       }
     } else {
-      return xaStdKcmpStep(ra, a, b, tail(stk));
+      const ra = xaStdKr(a);
+      const rb = xaStdKr(b);
+      if ((ra < rb)) {
+        return -1n;
+      } else if ((ra > rb)) {
+        return 1n;
+      } else if ((ra < 5n)) {
+        const c = xaStdAtomCmp(ra, a, b);
+        if ((c === 0n)) {
+          return xaStdKcmpLoop(tail(stk));
+        } else {
+          return c;
+        }
+      } else {
+        return xaStdKcmpStep(ra, a, b, tail(stk));
+      }
     }
   }
 }
@@ -1660,26 +1702,26 @@ export function xaStdKcmpLoop(stk: unknown): unknown {
  */
 export function xaStdDeco(k: unknown): unknown {
   const r = xaStdKr(k);
-  return cons(r, cons((al_equal(r, 3n) ? String(k) : (al_equal(r, 8n) ? String(k) : (al_equal(r, 10n) ? String(k) : k))), k));
+  return cons(r, cons(((r === 3n) ? String(k) : ((r === 8n) ? String(k) : ((r === 10n) ? String(k) : k))), k));
 }
 
 /** Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop. */
 export function xaStdDcmpAux(r: unknown, x: unknown, y: unknown): unknown {
   const a = head(tail(x));
   const b = head(tail(y));
-  if (al_equal(r, 0n)) {
+  if ((r === 2n)) {
+    return xaStdCmpStr(a, b);
+  } else if ((r === 0n)) {
     return xaStdCmpNum(a, b);
-  } else if (al_equal(r, 2n)) {
+  } else if ((r === 3n)) {
     return xaStdCmpStr(a, b);
-  } else if (al_equal(r, 1n)) {
+  } else if ((r === 1n)) {
     return xaStdCmpF64(a, b);
-  } else if (al_equal(r, 4n)) {
+  } else if ((r === 4n)) {
     return 0n;
-  } else if (al_equal(r, 3n)) {
+  } else if ((r === 8n)) {
     return xaStdCmpStr(a, b);
-  } else if (al_equal(r, 8n)) {
-    return xaStdCmpStr(a, b);
-  } else if (al_equal(r, 10n)) {
+  } else if ((r === 10n)) {
     return xaStdCmpStr(a, b);
   } else {
     return xaStdKcmpLoop([cons(tail(tail(x)), tail(tail(y)))]);
@@ -1718,7 +1760,14 @@ export function xaStdMsMerge(a: unknown, b: unknown, acc: unknown, dir: unknown)
     return xaStdMsRevOnto(b, acc);
   } else if ((b === null)) {
     return xaStdMsRevOnto(a, acc);
-  } else if (((xaStdDcmp(head(a), head(b)) * dir) <= 0n)) {
+  } else if (al_truthy((() => {
+  const c = xaStdDcmp(head(a), head(b));
+  if ((dir === 1n)) {
+    return al_bool((c <= 0n));
+  } else {
+    return al_bool((c >= 0n));
+  }
+})())) {
     return xaStdMsMerge(tail(a), b, cons(head(a), acc), dir);
   } else {
     return xaStdMsMerge(a, tail(b), cons(head(b), acc), dir);
@@ -1748,9 +1797,9 @@ export function xaStdUndecoRev(xs: unknown, acc: unknown): unknown {
 /** Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order. */
 export function xaStdMsLoop(runs: unknown, dir: unknown): unknown {
   if ((tail(runs) === null)) {
-    return xaStdUndecoRev((al_equal(dir, 1n) ? reverse(head(runs)) : head(runs)), null);
+    return xaStdUndecoRev(((dir === 1n) ? reverse(head(runs)) : head(runs)), null);
   } else {
-    return xaStdMsLoop(xaStdMsPass(runs, dir, null), (0n - dir));
+    return xaStdMsLoop(xaStdMsPass(runs, dir, null), al_wrap((0n - dir)));
   }
 }
 
@@ -1763,14 +1812,281 @@ export function xaStdMsSingles(ks: unknown, acc: unknown): unknown {
   }
 }
 
+/** Tests whether every key in ks is a string so map-keys can use the undecorated string fast path. */
+export function xaStdAllStrP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if (stringp(head(xs))) {
+    return xaStdAllStrP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Sorts a 2-key list directly with zero allocations when already ordered and no decoration overhead. */
+export function xaStdSort2(a: unknown, b: unknown, ks: unknown): unknown {
+  if ((stringp(a) && stringp(b))) {
+    if ((xaStdCmpStr(a, b) <= 0n)) {
+      return ks;
+    } else {
+      return cons(b, cons(a, null));
+    }
+  } else if ((numberp(a) && numberp(b))) {
+    if ((a <= b)) {
+      return ks;
+    } else {
+      return cons(b, cons(a, null));
+    }
+  } else if ((xaStdKcmpLoop(cons(cons(a, b), null)) <= 0n)) {
+    return ks;
+  } else {
+    return cons(b, cons(a, null));
+  }
+}
+
+/** Sorts 3 string keys ascending with 2-3 comparisons; returns ks unallocated when already sorted. */
+export function xaStdSort3Str(a: unknown, b: unknown, c: unknown, ks: unknown): unknown {
+  if ((xaStdCmpStr(a, b) <= 0n)) {
+    if ((xaStdCmpStr(b, c) <= 0n)) {
+      return ks;
+    } else if ((xaStdCmpStr(a, c) <= 0n)) {
+      return cons(a, cons(c, cons(b, null)));
+    } else {
+      return cons(c, cons(a, cons(b, null)));
+    }
+  } else if ((xaStdCmpStr(a, c) <= 0n)) {
+    return cons(b, cons(a, cons(c, null)));
+  } else if ((xaStdCmpStr(b, c) <= 0n)) {
+    return cons(b, cons(c, cons(a, null)));
+  } else {
+    return cons(c, cons(b, cons(a, null)));
+  }
+}
+
+/** Sorts 3 string keys descending into 3 cons cells for zero-reverse merge in the 7-key fast path. */
+export function xaStdSort3StrDesc(a: unknown, b: unknown, c: unknown): unknown {
+  if ((xaStdCmpStr(a, b) <= 0n)) {
+    if ((xaStdCmpStr(b, c) <= 0n)) {
+      return cons(c, cons(b, cons(a, null)));
+    } else if ((xaStdCmpStr(a, c) <= 0n)) {
+      return cons(b, cons(c, cons(a, null)));
+    } else {
+      return cons(b, cons(a, cons(c, null)));
+    }
+  } else if ((xaStdCmpStr(a, c) <= 0n)) {
+    return cons(c, cons(a, cons(b, null)));
+  } else if ((xaStdCmpStr(b, c) <= 0n)) {
+    return cons(a, cons(c, cons(b, null)));
+  } else {
+    return cons(a, cons(b, cons(c, null)));
+  }
+}
+
+/** Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells. */
+export function xaStdSort4Str(a: unknown, b: unknown, c: unknown, d: unknown): unknown {
+  const ab = al_bool((xaStdCmpStr(a, b) <= 0n));
+  const lo1 = (al_truthy(ab) ? a : b);
+  const hi1 = (al_truthy(ab) ? b : a);
+  const cd = al_bool((xaStdCmpStr(c, d) <= 0n));
+  const lo2 = (al_truthy(cd) ? c : d);
+  const hi2 = (al_truthy(cd) ? d : c);
+  if ((xaStdCmpStr(lo1, lo2) <= 0n)) {
+    if ((xaStdCmpStr(hi1, lo2) <= 0n)) {
+      return cons(lo1, cons(hi1, cons(lo2, cons(hi2, null))));
+    } else if ((xaStdCmpStr(hi1, hi2) <= 0n)) {
+      return cons(lo1, cons(lo2, cons(hi1, cons(hi2, null))));
+    } else {
+      return cons(lo1, cons(lo2, cons(hi2, cons(hi1, null))));
+    }
+  } else if ((xaStdCmpStr(hi2, lo1) <= 0n)) {
+    return cons(lo2, cons(hi2, cons(lo1, cons(hi1, null))));
+  } else if ((xaStdCmpStr(hi2, hi1) <= 0n)) {
+    return cons(lo2, cons(lo1, cons(hi2, cons(hi1, null))));
+  } else {
+    return cons(lo2, cons(lo1, cons(hi1, cons(hi2, null))));
+  }
+}
+
+/** Sorts 4 string keys descending so merging two descending runs yields ascending order with zero reverse. */
+export function xaStdSort4StrDesc(a: unknown, b: unknown, c: unknown, d: unknown): unknown {
+  const ab = al_bool((xaStdCmpStr(a, b) <= 0n));
+  const lo1 = (al_truthy(ab) ? a : b);
+  const hi1 = (al_truthy(ab) ? b : a);
+  const cd = al_bool((xaStdCmpStr(c, d) <= 0n));
+  const lo2 = (al_truthy(cd) ? c : d);
+  const hi2 = (al_truthy(cd) ? d : c);
+  if ((xaStdCmpStr(lo1, lo2) <= 0n)) {
+    if ((xaStdCmpStr(hi1, lo2) <= 0n)) {
+      return cons(hi2, cons(lo2, cons(hi1, cons(lo1, null))));
+    } else if ((xaStdCmpStr(hi1, hi2) <= 0n)) {
+      return cons(hi2, cons(hi1, cons(lo2, cons(lo1, null))));
+    } else {
+      return cons(hi1, cons(hi2, cons(lo2, cons(lo1, null))));
+    }
+  } else if ((xaStdCmpStr(hi2, lo1) <= 0n)) {
+    return cons(hi1, cons(lo1, cons(hi2, cons(lo2, null))));
+  } else if ((xaStdCmpStr(hi2, hi1) <= 0n)) {
+    return cons(hi1, cons(hi2, cons(lo1, cons(lo2, null))));
+  } else {
+    return cons(hi2, cons(hi1, cons(lo1, cons(lo2, null))));
+  }
+}
+
+/** Merges two ascending string runs into one descending run onto acc without decoration. */
+export function xaStdSmsMergeAsc(a: unknown, b: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return xaStdMsRevOnto(b, acc);
+  } else if ((b === null)) {
+    return xaStdMsRevOnto(a, acc);
+  } else if ((xaStdCmpStr(head(a), head(b)) <= 0n)) {
+    return xaStdSmsMergeAsc(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaStdSmsMergeAsc(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Merges two descending string runs into one ascending run onto acc without decoration or final reverse. */
+export function xaStdSmsMergeDesc(a: unknown, b: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return xaStdMsRevOnto(b, acc);
+  } else if ((b === null)) {
+    return xaStdMsRevOnto(a, acc);
+  } else if ((xaStdCmpStr(head(a), head(b)) >= 0n)) {
+    return xaStdSmsMergeDesc(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaStdSmsMergeDesc(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Merges adjacent pairs of ascending string runs into descending runs in one bottom-up pass. */
+export function xaStdSmsPassAsc(runs: unknown, acc: unknown): unknown {
+  if ((runs === null)) {
+    return acc;
+  } else if ((tail(runs) === null)) {
+    return cons(reverse(head(runs)), acc);
+  } else {
+    return xaStdSmsPassAsc(tail(tail(runs)), cons(xaStdSmsMergeAsc(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Merges adjacent pairs of descending string runs into ascending runs in one bottom-up pass. */
+export function xaStdSmsPassDesc(runs: unknown, acc: unknown): unknown {
+  if ((runs === null)) {
+    return acc;
+  } else if ((tail(runs) === null)) {
+    return cons(reverse(head(runs)), acc);
+  } else {
+    return xaStdSmsPassDesc(tail(tail(runs)), cons(xaStdSmsMergeDesc(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Alternates ascending and descending undecorated string merge passes until one ascending run remains. */
+export function xaStdSmsLoop(runs: unknown, asc: unknown): unknown {
+  if ((tail(runs) === null)) {
+    if (al_truthy(asc)) {
+      return head(runs);
+    } else {
+      return reverse(head(runs));
+    }
+  } else if (al_truthy(asc)) {
+    return xaStdSmsLoop(xaStdSmsPassAsc(runs, null), null);
+  } else {
+    return xaStdSmsLoop(xaStdSmsPassDesc(runs, null), true);
+  }
+}
+
+/** Chunks a string key list into pre-sorted ascending 4-element runs to skip the first two merge passes. */
+export function xaStdSmsRuns4(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const a = head(ks);
+    const t1 = tail(ks);
+    if ((t1 === null)) {
+      return cons(ks, acc);
+    } else {
+      const b = head(t1);
+      const t2 = tail(t1);
+      if ((t2 === null)) {
+        return cons(((xaStdCmpStr(a, b) <= 0n) ? ks : cons(b, cons(a, null))), acc);
+      } else {
+        const c = head(t2);
+        const t3 = tail(t2);
+        if ((t3 === null)) {
+          return cons(xaStdSort3Str(a, b, c, ks), acc);
+        } else {
+          return xaStdSmsRuns4(tail(t3), cons(xaStdSort4Str(a, b, c, head(t3)), acc));
+        }
+      }
+    }
+  }
+}
+
+/** Sorts an all-string key list of length >= 5 using zero-reverse 2-run merge for 5..8 keys and 4-run merge sort above. */
+export function xaStdSortStrKeys(a: unknown, b: unknown, c: unknown, d: unknown, r4: unknown): unknown {
+  const e = head(r4);
+  const t5 = tail(r4);
+  if ((t5 === null)) {
+    return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), r4, null);
+  } else {
+    const f = head(t5);
+    const t6 = tail(t5);
+    if ((t6 === null)) {
+      return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), ((xaStdCmpStr(e, f) >= 0n) ? r4 : cons(f, cons(e, null))), null);
+    } else {
+      const g = head(t6);
+      const t7 = tail(t6);
+      if ((t7 === null)) {
+        return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), xaStdSort3StrDesc(e, f, g), null);
+      } else if ((tail(t7) === null)) {
+        return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), xaStdSort4StrDesc(e, f, g, head(t7)), null);
+      } else {
+        return xaStdSmsLoop(xaStdSmsRuns4(r4, cons(xaStdSort4Str(a, b, c, d), null)), true);
+      }
+    }
+  }
+}
+
 /** Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order. */
 export function xaStdSortKeys(ks: unknown): unknown {
   if ((ks === null)) {
     return null;
-  } else if ((tail(ks) === null)) {
-    return ks;
   } else {
-    return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+    const t1 = tail(ks);
+    if ((t1 === null)) {
+      return ks;
+    } else {
+      const a = head(ks);
+      const b = head(t1);
+      const t2 = tail(t1);
+      if ((t2 === null)) {
+        return xaStdSort2(a, b, ks);
+      } else {
+        const c = head(t2);
+        const t3 = tail(t2);
+        if ((t3 === null)) {
+          if ((stringp(a) && stringp(b) && stringp(c))) {
+            return xaStdSort3Str(a, b, c, ks);
+          } else {
+            return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+          }
+        } else {
+          const d = head(t3);
+          const t4 = tail(t3);
+          if ((t4 === null)) {
+            if ((stringp(a) && stringp(b) && stringp(c) && stringp(d))) {
+              return xaStdSort4Str(a, b, c, d);
+            } else {
+              return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+            }
+          } else if ((stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xaStdAllStrP(t4)))) {
+            return xaStdSortStrKeys(a, b, c, d, t4);
+          } else {
+            return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+          }
+        }
+      }
+    }
   }
 }
 

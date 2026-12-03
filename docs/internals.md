@@ -61,8 +61,8 @@ The compiler source is organized into **22 modular `.aln` files** listed in `COM
 | | `src/xa_rt_num.aln` | 2,602 | Exact 61-bit fixnum + base-2^32 BigInt engine + unchecked `fx*` & bitwise ops |
 | | `src/xa_rt_prims.aln` | 16,902 | Pairs, bulk lists/reverse, structural `equal`/hash, flat vectors, persistent 32-way HAMT maps, SSE2/L1-LUT byte scanners, zero-copy slices, packed vectors, builtin descriptors, and pre-lowered Alien-S region (`xa-sys-lowered-*`) |
 | | `src/xa_rt_actors.aln` | 9,674 | Native `clone` actors, lock-free MPSC mailboxes, `futex` blocking, binary codec, zero-copy `>= 4 KB` binaries & authenticated loopback TCP |
-| **Embedded Standard Library** | `src/xa_stdlib.aln` | 1,147 | 100% tail-recursive Lisp parser (`parse-lisp`), `format-sexp`, 88-column `format-program`, canonical `map-keys` merge sort (`xa-std-sort-keys`), persistent `pvec-*` |
-| | `src/xa_stdlib_embed.aln` | 291 | Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking |
+| **Embedded Standard Library** | `src/xa_stdlib.aln` | 1,375 | 100% tail-recursive Lisp parser (`parse-lisp`), `format-sexp`, 88-column `format-program`, canonical `map-keys` sort (`xa-std-sort-keys` with tiny-list and undecorated 4-run string merge fast paths), persistent `pvec-*` |
+| | `src/xa_stdlib_embed.aln` | 375 | Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking (with `bytes-u32-at` 4-byte prefix skip in `xa-std-cmp-str-u32`) |
 | **Portable AIR Core & Lowering** | `src/xa_air.aln` | 8,125 | Target-neutral AIR-H / AIR-L data structures, op tables, verifier, parser & canonical printer |
 | | `src/xa_air_lower.aln` | 8,202 | AST -> AIR-H lowering (`xa-air-l-*` / `xa-air-lower-*`) |
 | **Portable AIR Runtime (Alien-S v2)** | `src/xa_air_rt.aln` | 5,897 | Alien-S v2 privileged IR compiler & core portable runtime (M4a) |

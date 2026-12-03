@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_tok_loop/4, xa_std_tok_comment/4, xa_std_tok_str/4, xa_std_tok_bar/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/1, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_attach/5, xa_std_parse_end/2, xa_std_parse_loop/4, xa_std_parse_rparen/4, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/5, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_sort_keys/1]).
+-export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_tok_loop/4, xa_std_tok_comment/4, xa_std_tok_str/4, xa_std_tok_bar/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/1, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_attach/5, xa_std_parse_end/2, xa_std_parse_loop/4, xa_std_parse_rparen/4, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/4, xa_std_cmp_str_u32/4, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_all_str_p/1, xa_std_sort2/3, xa_std_sort3_str/4, xa_std_sort3_str_desc/3, xa_std_sort4_str/4, xa_std_sort4_str_desc/4, xa_std_sms_merge_asc/3, xa_std_sms_merge_desc/3, xa_std_sms_pass_asc/2, xa_std_sms_pass_desc/2, xa_std_sms_loop/2, xa_std_sms_runs4/2, xa_std_sort_str_keys/5, xa_std_sort_keys/1]).
 
 %% Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 xa_std_lparen() ->
@@ -1292,10 +1292,10 @@ xa_std_kr_tail(V) ->
 
 %% Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
 xa_std_kr(V) ->
-    case is_number(V) of
-        true -> 0;
-        false -> case is_list(V) of
-            true -> 2;
+    case is_list(V) of
+        true -> 2;
+        false -> case is_number(V) of
+            true -> 0;
             false -> case is_atom(V) of
                 true -> 3;
                 false -> case (V =:= nil orelse V =:= []) of
@@ -1359,30 +1359,69 @@ xa_std_cmp_f64(A, B) ->
         end
     end.
 
-%% Tail-recursive unsigned bytewise lexicographical comparison over two strings.
-xa_std_cmp_str_loop(A, B, I, N, M) ->
-    case (I >= N) of
-        true -> case (I >= M) of
-            true -> 0;
-            false -> -1
-        end;
-        false -> case (I >= M) of
-            true -> 1;
-            false -> X = al_at(A, I),
-            Y = al_at(B, I),
-            case (X < Y) of
-                true -> -1;
-                false -> case (X > Y) of
-                    true -> 1;
-                    false -> xa_std_cmp_str_loop(A, B, (I + 1), N, M)
+%% Tail-recursive unsigned bytewise comparison over [i, lim), returning -1, 1, or 0 on tie.
+xa_std_cmp_str_loop(A, B, I, Lim) ->
+    case (I >= Lim) of
+        true -> 0;
+        false ->
+            D = al_wrap((al_at(A, I) - al_at(B, I))),
+            case (D =:= 0) of
+                true -> xa_std_cmp_str_loop(A, B, al_wrap((I + 1)), Lim);
+                false -> case (D < 0) of
+                    true -> -1;
+                    false -> 1
                 end
             end
-        end
     end.
 
-%% Unsigned bytewise three-way string comparator.
+%% Stage-0 prefix comparator stub delegating to bytewise xa-std-cmp-str-loop (embedded stdlib uses bytes-u32-at).
+xa_std_cmp_str_u32(A, B, I, Lim) ->
+    xa_std_cmp_str_loop(A, B, I, Lim).
+
+%% Unsigned bytewise three-way string comparator with eq and byte-0 fast paths.
 xa_std_cmp_str(A, B) ->
-    xa_std_cmp_str_loop(A, B, 0, al_len(A), al_len(B)).
+    case (A =:= B) of
+        true -> 0;
+        false ->
+            Na = al_len(A),
+            Nb = al_len(B),
+            case (Na > 0) of
+                true -> case (Nb > 0) of
+                    true ->
+                        D0 = al_wrap((al_at(A, 0) - al_at(B, 0))),
+                        case (D0 =:= 0) of
+                            true -> Lim = case (Na < Nb) of
+                                true -> Na;
+                                false -> Nb
+                            end,
+                            C = case (Lim >= 5) of
+                                true -> xa_std_cmp_str_u32(A, B, 1, Lim);
+                                false -> xa_std_cmp_str_loop(A, B, 1, Lim)
+                            end,
+                            case (C =:= 0) of
+                                true ->
+                                    case (Na < Nb) of
+                                        true -> -1;
+                                        false -> case (Na > Nb) of
+                                            true -> 1;
+                                            false -> 0
+                                        end
+                                    end;
+                                false -> C
+                            end;
+                            false -> case (D0 < 0) of
+                                true -> -1;
+                                false -> 1
+                            end
+                        end;
+                    false -> 1
+                end;
+                false -> case (Nb =:= 0) of
+                    true -> 0;
+                    false -> -1
+                end
+            end
+    end.
 
 %% Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
 xa_std_pk_loop(R, A, B, I, N) ->
@@ -1399,7 +1438,7 @@ xa_std_pk_loop(R, A, B, I, N) ->
             end,
             C = xa_std_cmp_num(Va, Vb),
             case (C =:= 0) of
-                true -> xa_std_pk_loop(R, A, B, (I + 1), N);
+                true -> xa_std_pk_loop(R, A, B, al_wrap((I + 1)), N);
                 false -> C
             end
     end.
@@ -1424,14 +1463,14 @@ xa_std_pk_cmp(R, A, B) ->
 
 %% Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 xa_std_atom_cmp(R, A, B) ->
-    case (R =:= 0) of
-        true -> xa_std_cmp_num(A, B);
-        false -> case (R =:= 1) of
-            true -> xa_std_cmp_f64(A, B);
-            false -> case (R =:= 2) of
-                true -> xa_std_cmp_str(A, B);
-                false -> case (R =:= 3) of
-                    true -> xa_std_cmp_str(al_str(A), al_str(B));
+    case (R =:= 2) of
+        true -> xa_std_cmp_str(A, B);
+        false -> case (R =:= 0) of
+            true -> xa_std_cmp_num(A, B);
+            false -> case (R =:= 3) of
+                true -> xa_std_cmp_str(al_str(A), al_str(B));
+                false -> case (R =:= 1) of
+                    true -> xa_std_cmp_f64(A, B);
                     false -> 0
                 end
             end
@@ -1442,7 +1481,7 @@ xa_std_atom_cmp(R, A, B) ->
 xa_std_push_elems(A, B, I, Acc) ->
     case (I < 0) of
         true -> Acc;
-        false -> xa_std_push_elems(A, B, (I - 1), [[al_at(A, I) | al_at(B, I)] | Acc])
+        false -> xa_std_push_elems(A, B, al_wrap((I - 1)), [[al_at(A, I) | al_at(B, I)] | Acc])
     end.
 
 %% Collects map values aligned with its sorted key list for canonical map-to-map comparison.
@@ -1458,7 +1497,7 @@ xa_std_kcmp_vec(A, B, La, Lb, Rest) ->
         true -> -1;
         false -> case (La > Lb) of
             true -> 1;
-            false -> xa_std_kcmp_loop(xa_std_push_elems(A, B, (La - 1), Rest))
+            false -> xa_std_kcmp_loop(xa_std_push_elems(A, B, al_wrap((La - 1)), Rest))
         end
     end.
 
@@ -1491,7 +1530,7 @@ xa_std_fv_loop(R, A, B, I, N) ->
             end,
             C = xa_std_cmp_f64(Va, Vb),
             case (C =:= 0) of
-                true -> xa_std_fv_loop(R, A, B, (I + 1), N);
+                true -> xa_std_fv_loop(R, A, B, al_wrap((I + 1)), N);
                 false -> C
             end
     end.
@@ -1549,21 +1588,30 @@ xa_std_kcmp_loop(Stk) ->
             Pr = al_car(Stk),
             A = al_car(Pr),
             B = al_cdr(Pr),
-            Ra = xa_std_kr(A),
-            Rb = xa_std_kr(B),
-            case (Ra < Rb) of
-                true -> -1;
-                false -> case (Ra > Rb) of
-                    true -> 1;
-                    false -> case (Ra < 5) of
-                        true -> C = xa_std_atom_cmp(Ra, A, B),
-                        case (C =:= 0) of
-                            true -> xa_std_kcmp_loop(al_cdr(Stk));
-                            false -> C
-                        end;
-                        false -> xa_std_kcmp_step(Ra, A, B, al_cdr(Stk))
+            case (is_list(A) andalso is_list(B)) of
+                true ->
+                    C = xa_std_cmp_str(A, B),
+                    case (C =:= 0) of
+                        true -> xa_std_kcmp_loop(al_cdr(Stk));
+                        false -> C
+                    end;
+                false ->
+                    Ra = xa_std_kr(A),
+                    Rb = xa_std_kr(B),
+                    case (Ra < Rb) of
+                        true -> -1;
+                        false -> case (Ra > Rb) of
+                            true -> 1;
+                            false -> case (Ra < 5) of
+                                true -> C_1 = xa_std_atom_cmp(Ra, A, B),
+                                case (C_1 =:= 0) of
+                                    true -> xa_std_kcmp_loop(al_cdr(Stk));
+                                    false -> C_1
+                                end;
+                                false -> xa_std_kcmp_step(Ra, A, B, al_cdr(Stk))
+                            end
+                        end
                     end
-                end
             end
     end.
 
@@ -1586,16 +1634,16 @@ end | K]].
 xa_std_dcmp_aux(R, X, Y) ->
     A = al_car(al_cdr(X)),
     B = al_car(al_cdr(Y)),
-    case (R =:= 0) of
-        true -> xa_std_cmp_num(A, B);
-        false -> case (R =:= 2) of
-            true -> xa_std_cmp_str(A, B);
-            false -> case (R =:= 1) of
-                true -> xa_std_cmp_f64(A, B);
-                false -> case (R =:= 4) of
-                    true -> 0;
-                    false -> case (R =:= 3) of
-                        true -> xa_std_cmp_str(A, B);
+    case (R =:= 2) of
+        true -> xa_std_cmp_str(A, B);
+        false -> case (R =:= 0) of
+            true -> xa_std_cmp_num(A, B);
+            false -> case (R =:= 3) of
+                true -> xa_std_cmp_str(A, B);
+                false -> case (R =:= 1) of
+                    true -> xa_std_cmp_f64(A, B);
+                    false -> case (R =:= 4) of
+                        true -> 0;
                         false -> case (R =:= 8) of
                             true -> xa_std_cmp_str(A, B);
                             false -> case (R =:= 10) of
@@ -1636,7 +1684,13 @@ xa_std_ms_merge(A, B, Acc, Dir) ->
         true -> xa_std_ms_rev_onto(B, Acc);
         false -> case (B =:= nil orelse B =:= []) of
             true -> xa_std_ms_rev_onto(A, Acc);
-            false -> case ((xa_std_dcmp(al_car(A), al_car(B)) * Dir) =< 0) of
+            false -> case al_truthy(begin
+    C = xa_std_dcmp(al_car(A), al_car(B)),
+    case (Dir =:= 1) of
+        true -> (C =< 0);
+        false -> (C >= 0)
+    end
+end) of
                 true -> xa_std_ms_merge(al_cdr(A), B, [al_car(A) | Acc], Dir);
                 false -> xa_std_ms_merge(A, al_cdr(B), [al_car(B) | Acc], Dir)
             end
@@ -1668,7 +1722,7 @@ xa_std_ms_loop(Runs, Dir) ->
     true -> lists:reverse(al_car(Runs));
     false -> al_car(Runs)
 end, nil);
-        false -> xa_std_ms_loop(xa_std_ms_pass(Runs, Dir, nil), (0 - Dir))
+        false -> xa_std_ms_loop(xa_std_ms_pass(Runs, Dir, nil), al_wrap((0 - Dir)))
     end.
 
 %% Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
@@ -1678,14 +1732,302 @@ xa_std_ms_singles(Ks, Acc) ->
         false -> xa_std_ms_singles(al_cdr(Ks), [[xa_std_deco(al_car(Ks))] | Acc])
     end.
 
+%% Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
+xa_std_all_str_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case is_list(al_car(Xs)) of
+            true -> xa_std_all_str_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Sorts a 2-key list directly with zero allocations when already ordered and no decoration overhead.
+xa_std_sort2(A, B, Ks) ->
+    case (is_list(A) andalso is_list(B)) of
+        true -> case (xa_std_cmp_str(A, B) =< 0) of
+            true -> Ks;
+            false -> [B | [A]]
+        end;
+        false -> case (is_number(A) andalso is_number(B)) of
+            true -> case (A =< B) of
+                true -> Ks;
+                false -> [B | [A]]
+            end;
+            false -> case (xa_std_kcmp_loop([[A | B]]) =< 0) of
+                true -> Ks;
+                false -> [B | [A]]
+            end
+        end
+    end.
+
+%% Sorts 3 string keys ascending with 2-3 comparisons; returns ks unallocated when already sorted.
+xa_std_sort3_str(A, B, C, Ks) ->
+    case (xa_std_cmp_str(A, B) =< 0) of
+        true -> case (xa_std_cmp_str(B, C) =< 0) of
+            true -> Ks;
+            false -> case (xa_std_cmp_str(A, C) =< 0) of
+                true -> [A | [C | [B]]];
+                false -> [C | [A | [B]]]
+            end
+        end;
+        false -> case (xa_std_cmp_str(A, C) =< 0) of
+            true -> [B | [A | [C]]];
+            false -> case (xa_std_cmp_str(B, C) =< 0) of
+                true -> [B | [C | [A]]];
+                false -> [C | [B | [A]]]
+            end
+        end
+    end.
+
+%% Sorts 3 string keys descending into 3 cons cells for zero-reverse merge in the 7-key fast path.
+xa_std_sort3_str_desc(A, B, C) ->
+    case (xa_std_cmp_str(A, B) =< 0) of
+        true -> case (xa_std_cmp_str(B, C) =< 0) of
+            true -> [C | [B | [A]]];
+            false -> case (xa_std_cmp_str(A, C) =< 0) of
+                true -> [B | [C | [A]]];
+                false -> [B | [A | [C]]]
+            end
+        end;
+        false -> case (xa_std_cmp_str(A, C) =< 0) of
+            true -> [C | [A | [B]]];
+            false -> case (xa_std_cmp_str(B, C) =< 0) of
+                true -> [A | [C | [B]]];
+                false -> [A | [B | [C]]]
+            end
+        end
+    end.
+
+%% Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells.
+xa_std_sort4_str(A, B, C, D) ->
+    Ab = (xa_std_cmp_str(A, B) =< 0),
+    Lo1 = case al_truthy(Ab) of
+        true -> A;
+        false -> B
+    end,
+    Hi1 = case al_truthy(Ab) of
+        true -> B;
+        false -> A
+    end,
+    Cd = (xa_std_cmp_str(C, D) =< 0),
+    Lo2 = case al_truthy(Cd) of
+        true -> C;
+        false -> D
+    end,
+    Hi2 = case al_truthy(Cd) of
+        true -> D;
+        false -> C
+    end,
+    case (xa_std_cmp_str(Lo1, Lo2) =< 0) of
+        true -> case (xa_std_cmp_str(Hi1, Lo2) =< 0) of
+            true -> [Lo1 | [Hi1 | [Lo2 | [Hi2]]]];
+            false -> case (xa_std_cmp_str(Hi1, Hi2) =< 0) of
+                true -> [Lo1 | [Lo2 | [Hi1 | [Hi2]]]];
+                false -> [Lo1 | [Lo2 | [Hi2 | [Hi1]]]]
+            end
+        end;
+        false -> case (xa_std_cmp_str(Hi2, Lo1) =< 0) of
+            true -> [Lo2 | [Hi2 | [Lo1 | [Hi1]]]];
+            false -> case (xa_std_cmp_str(Hi2, Hi1) =< 0) of
+                true -> [Lo2 | [Lo1 | [Hi2 | [Hi1]]]];
+                false -> [Lo2 | [Lo1 | [Hi1 | [Hi2]]]]
+            end
+        end
+    end.
+
+%% Sorts 4 string keys descending so merging two descending runs yields ascending order with zero reverse.
+xa_std_sort4_str_desc(A, B, C, D) ->
+    Ab = (xa_std_cmp_str(A, B) =< 0),
+    Lo1 = case al_truthy(Ab) of
+        true -> A;
+        false -> B
+    end,
+    Hi1 = case al_truthy(Ab) of
+        true -> B;
+        false -> A
+    end,
+    Cd = (xa_std_cmp_str(C, D) =< 0),
+    Lo2 = case al_truthy(Cd) of
+        true -> C;
+        false -> D
+    end,
+    Hi2 = case al_truthy(Cd) of
+        true -> D;
+        false -> C
+    end,
+    case (xa_std_cmp_str(Lo1, Lo2) =< 0) of
+        true -> case (xa_std_cmp_str(Hi1, Lo2) =< 0) of
+            true -> [Hi2 | [Lo2 | [Hi1 | [Lo1]]]];
+            false -> case (xa_std_cmp_str(Hi1, Hi2) =< 0) of
+                true -> [Hi2 | [Hi1 | [Lo2 | [Lo1]]]];
+                false -> [Hi1 | [Hi2 | [Lo2 | [Lo1]]]]
+            end
+        end;
+        false -> case (xa_std_cmp_str(Hi2, Lo1) =< 0) of
+            true -> [Hi1 | [Lo1 | [Hi2 | [Lo2]]]];
+            false -> case (xa_std_cmp_str(Hi2, Hi1) =< 0) of
+                true -> [Hi1 | [Hi2 | [Lo1 | [Lo2]]]];
+                false -> [Hi2 | [Hi1 | [Lo1 | [Lo2]]]]
+            end
+        end
+    end.
+
+%% Merges two ascending string runs into one descending run onto acc without decoration.
+xa_std_sms_merge_asc(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_std_ms_rev_onto(B, Acc);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_std_ms_rev_onto(A, Acc);
+            false -> case (xa_std_cmp_str(al_car(A), al_car(B)) =< 0) of
+                true -> xa_std_sms_merge_asc(al_cdr(A), B, [al_car(A) | Acc]);
+                false -> xa_std_sms_merge_asc(A, al_cdr(B), [al_car(B) | Acc])
+            end
+        end
+    end.
+
+%% Merges two descending string runs into one ascending run onto acc without decoration or final reverse.
+xa_std_sms_merge_desc(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_std_ms_rev_onto(B, Acc);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_std_ms_rev_onto(A, Acc);
+            false -> case (xa_std_cmp_str(al_car(A), al_car(B)) >= 0) of
+                true -> xa_std_sms_merge_desc(al_cdr(A), B, [al_car(A) | Acc]);
+                false -> xa_std_sms_merge_desc(A, al_cdr(B), [al_car(B) | Acc])
+            end
+        end
+    end.
+
+%% Merges adjacent pairs of ascending string runs into descending runs in one bottom-up pass.
+xa_std_sms_pass_asc(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> Acc;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> [lists:reverse(al_car(Runs)) | Acc];
+            false -> xa_std_sms_pass_asc(al_cdr(al_cdr(Runs)), [xa_std_sms_merge_asc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc])
+        end
+    end.
+
+%% Merges adjacent pairs of descending string runs into ascending runs in one bottom-up pass.
+xa_std_sms_pass_desc(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> Acc;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> [lists:reverse(al_car(Runs)) | Acc];
+            false -> xa_std_sms_pass_desc(al_cdr(al_cdr(Runs)), [xa_std_sms_merge_desc(al_car(Runs), al_car(al_cdr(Runs)), nil) | Acc])
+        end
+    end.
+
+%% Alternates ascending and descending undecorated string merge passes until one ascending run remains.
+xa_std_sms_loop(Runs, Asc) ->
+    case al_null(al_cdr(Runs)) of
+        true -> case al_truthy(Asc) of
+            true -> al_car(Runs);
+            false -> lists:reverse(al_car(Runs))
+        end;
+        false -> case al_truthy(Asc) of
+            true -> xa_std_sms_loop(xa_std_sms_pass_asc(Runs, nil), nil);
+            false -> xa_std_sms_loop(xa_std_sms_pass_desc(Runs, nil), true)
+        end
+    end.
+
+%% Chunks a string key list into pre-sorted ascending 4-element runs to skip the first two merge passes.
+xa_std_sms_runs4(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Ks),
+            T1 = al_cdr(Ks),
+            case (T1 =:= nil orelse T1 =:= []) of
+                true -> [Ks | Acc];
+                false ->
+                    B = al_car(T1),
+                    T2 = al_cdr(T1),
+                    case (T2 =:= nil orelse T2 =:= []) of
+                        true ->
+                            [case (xa_std_cmp_str(A, B) =< 0) of
+    true -> Ks;
+    false -> [B | [A]]
+end | Acc];
+                        false ->
+                            C = al_car(T2),
+                            T3 = al_cdr(T2),
+                            case (T3 =:= nil orelse T3 =:= []) of
+                                true -> [xa_std_sort3_str(A, B, C, Ks) | Acc];
+                                false -> xa_std_sms_runs4(al_cdr(T3), [xa_std_sort4_str(A, B, C, al_car(T3)) | Acc])
+                            end
+                    end
+            end
+    end.
+
+%% Sorts an all-string key list of length >= 5 using zero-reverse 2-run merge for 5..8 keys and 4-run merge sort above.
+xa_std_sort_str_keys(A, B, C, D, R4) ->
+    E = al_car(R4),
+    T5 = al_cdr(R4),
+    case (T5 =:= nil orelse T5 =:= []) of
+        true -> xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), R4, nil);
+        false ->
+            F = al_car(T5),
+            T6 = al_cdr(T5),
+            case (T6 =:= nil orelse T6 =:= []) of
+                true ->
+                    xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), case (xa_std_cmp_str(E, F) >= 0) of
+    true -> R4;
+    false -> [F | [E]]
+end, nil);
+                false ->
+                    G = al_car(T6),
+                    T7 = al_cdr(T6),
+                    case (T7 =:= nil orelse T7 =:= []) of
+                        true -> xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), xa_std_sort3_str_desc(E, F, G), nil);
+                        false -> case al_null(al_cdr(T7)) of
+                            true -> xa_std_sms_merge_desc(xa_std_sort4_str_desc(A, B, C, D), xa_std_sort4_str_desc(E, F, G, al_car(T7)), nil);
+                            false -> xa_std_sms_loop(xa_std_sms_runs4(R4, [xa_std_sort4_str(A, B, C, D)]), true)
+                        end
+                    end
+            end
+    end.
+
 %% Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 xa_std_sort_keys(Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
-        false -> case al_null(al_cdr(Ks)) of
-            true -> Ks;
-            false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
-        end
+        false ->
+            T1 = al_cdr(Ks),
+            case (T1 =:= nil orelse T1 =:= []) of
+                true -> Ks;
+                false ->
+                    A = al_car(Ks),
+                    B = al_car(T1),
+                    T2 = al_cdr(T1),
+                    case (T2 =:= nil orelse T2 =:= []) of
+                        true -> xa_std_sort2(A, B, Ks);
+                        false ->
+                            C = al_car(T2),
+                            T3 = al_cdr(T2),
+                            case (T3 =:= nil orelse T3 =:= []) of
+                                true ->
+                                    case (is_list(A) andalso is_list(B) andalso is_list(C)) of
+                                        true -> xa_std_sort3_str(A, B, C, Ks);
+                                        false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
+                                    end;
+                                false ->
+                                    D = al_car(T3),
+                                    T4 = al_cdr(T3),
+                                    case (T4 =:= nil orelse T4 =:= []) of
+                                        true -> case (is_list(A) andalso is_list(B) andalso is_list(C) andalso is_list(D)) of
+                                            true -> xa_std_sort4_str(A, B, C, D);
+                                            false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
+                                        end;
+                                        false -> case (is_list(A) andalso is_list(B) andalso is_list(C) andalso is_list(D) andalso al_truthy(xa_std_all_str_p(T4))) of
+                                            true -> xa_std_sort_str_keys(A, B, C, D, T4);
+                                            false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
+                                        end
+                                    end
+                            end
+                    end
+            end
     end.
 
 %% Alien semantics helpers

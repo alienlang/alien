@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1424,9 +1424,9 @@ func xaStdKrTail(v any) any {
 	s := formatSexp(v)
 	c := alAt(s, 0)
 	n := alLen(s)
-	if alEqual(c, 34) {
+	if (c == 34) {
 		return 8
-	} else if alEqual(c, 35) {
+	} else if (c == 35) {
 		if alTruthy(xaStdF64vNameP(s)) {
 			return 11
 		} else if ((n >= 10) && alEqual(alSub(s, 0, 10), "#<f32-vec:")) {
@@ -1445,10 +1445,10 @@ func xaStdKrTail(v any) any {
 
 // Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
 func xaStdKr(v any) any {
-	if numberp(v) {
-		return 0
-	} else if stringp(v) {
+	if stringp(v) {
 		return 2
+	} else if numberp(v) {
+		return 0
 	} else if symbolp(v) {
 		return 3
 	} else if (v == nil) {
@@ -1506,32 +1506,65 @@ func xaStdCmpF64(a any, b any) any {
 	}
 }
 
-// Tail-recursive unsigned bytewise lexicographical comparison over two strings.
-func xaStdCmpStrLoop(a any, b any, i any, n any, m any) any {
-	if (i >= n) {
-		if (i >= m) {
-			return 0
-		} else {
-			return -1
-		}
-	} else if (i >= m) {
-		return 1
+// Tail-recursive unsigned bytewise comparison over [i, lim), returning -1, 1, or 0 on tie.
+func xaStdCmpStrLoop(a any, b any, i any, lim any) any {
+	if (i >= lim) {
+		return 0
 	} else {
-		x := alAt(a, i)
-		y := alAt(b, i)
-		if (x < y) {
+		d := alWrap((alAt(a, i) - alAt(b, i)))
+		if (d == 0) {
+			return xaStdCmpStrLoop(a, b, alWrap((i + 1)), lim)
+		} else if (d < 0) {
 			return -1
-		} else if (x > y) {
-			return 1
 		} else {
-			return xaStdCmpStrLoop(a, b, (i + 1), n, m)
+			return 1
 		}
 	}
 }
 
-// Unsigned bytewise three-way string comparator.
+// Stage-0 prefix comparator stub delegating to bytewise xa-std-cmp-str-loop (embedded stdlib uses bytes-u32-at).
+func xaStdCmpStrU32(a any, b any, i any, lim any) any {
+	return xaStdCmpStrLoop(a, b, i, lim)
+}
+
+// Unsigned bytewise three-way string comparator with eq and byte-0 fast paths.
 func xaStdCmpStr(a any, b any) any {
-	return xaStdCmpStrLoop(a, b, 0, alLen(a), alLen(b))
+	if alEq(a, b) {
+		return 0
+	} else {
+		na := alLen(a)
+		nb := alLen(b)
+		if (na > 0) {
+			if (nb > 0) {
+				d0 := alWrap((alAt(a, 0) - alAt(b, 0)))
+				if (d0 == 0) {
+					lim := func() any { if (na < nb) { return na }; return nb }()
+					c := func() any { if (lim >= 5) { return xaStdCmpStrU32(a, b, 1, lim) }; return xaStdCmpStrLoop(a, b, 1, lim) }()
+					if (c == 0) {
+						if (na < nb) {
+							return -1
+						} else if (na > nb) {
+							return 1
+						} else {
+							return 0
+						}
+					} else {
+						return c
+					}
+				} else if (d0 < 0) {
+					return -1
+				} else {
+					return 1
+				}
+			} else {
+				return 1
+			}
+		} else if (nb == 0) {
+			return 0
+		} else {
+			return -1
+		}
+	}
 }
 
 // Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
@@ -1539,11 +1572,11 @@ func xaStdPkLoop(r any, a any, b any, i any, n any) any {
 	if (i >= n) {
 		return 0
 	} else {
-		va := func() any { if alEqual(r, 9) { return alVecRef(a, i) }; return alAt(a, i) }()
-		vb := func() any { if alEqual(r, 9) { return alVecRef(b, i) }; return alAt(b, i) }()
+		va := func() any { if (r == 9) { return alVecRef(a, i) }; return alAt(a, i) }()
+		vb := func() any { if (r == 9) { return alVecRef(b, i) }; return alAt(b, i) }()
 		c := xaStdCmpNum(va, vb)
-		if alEqual(c, 0) {
-			return xaStdPkLoop(r, a, b, (i + 1), n)
+		if (c == 0) {
+			return xaStdPkLoop(r, a, b, alWrap((i + 1)), n)
 		} else {
 			return c
 		}
@@ -1552,8 +1585,8 @@ func xaStdPkLoop(r any, a any, b any, i any, n any) any {
 
 // Compares packed integer vectors by length first, then element-wise.
 func xaStdPkCmp(r any, a any, b any) any {
-	la := func() any { if alEqual(r, 9) { return alLen(a) }; return alLen(a) }()
-	lb := func() any { if alEqual(r, 9) { return alLen(b) }; return alLen(b) }()
+	la := func() any { if (r == 9) { return alLen(a) }; return alLen(a) }()
+	lb := func() any { if (r == 9) { return alLen(b) }; return alLen(b) }()
 	if (la < lb) {
 		return -1
 	} else if (la > lb) {
@@ -1565,14 +1598,14 @@ func xaStdPkCmp(r any, a any, b any) any {
 
 // Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 func xaStdAtomCmp(r any, a any, b any) any {
-	if alEqual(r, 0) {
-		return xaStdCmpNum(a, b)
-	} else if alEqual(r, 1) {
-		return xaStdCmpF64(a, b)
-	} else if alEqual(r, 2) {
+	if (r == 2) {
 		return xaStdCmpStr(a, b)
-	} else if alEqual(r, 3) {
+	} else if (r == 0) {
+		return xaStdCmpNum(a, b)
+	} else if (r == 3) {
 		return xaStdCmpStr(alStr(a), alStr(b))
+	} else if (r == 1) {
+		return xaStdCmpF64(a, b)
 	} else {
 		return 0
 	}
@@ -1583,7 +1616,7 @@ func xaStdPushElems(a any, b any, i any, acc any) any {
 	if (i < 0) {
 		return acc
 	} else {
-		return xaStdPushElems(a, b, (i - 1), alCons(alCons(alVecRef(a, i), alVecRef(b, i)), acc))
+		return xaStdPushElems(a, b, alWrap((i - 1)), alCons(alCons(alVecRef(a, i), alVecRef(b, i)), acc))
 	}
 }
 
@@ -1603,7 +1636,7 @@ func xaStdKcmpVec(a any, b any, la any, lb any, rest any) any {
 	} else if (la > lb) {
 		return 1
 	} else {
-		return xaStdKcmpLoop(xaStdPushElems(a, b, (la - 1), rest))
+		return xaStdKcmpLoop(xaStdPushElems(a, b, alWrap((la - 1)), rest))
 	}
 }
 
@@ -1627,11 +1660,11 @@ func xaStdFvLoop(r any, a any, b any, i any, n any) any {
 	if (i >= n) {
 		return 0
 	} else {
-		va := func() any { if alEqual(r, 11) { return f64VecRef(a, i) }; return alAt(a, i) }()
-		vb := func() any { if alEqual(r, 11) { return f64VecRef(b, i) }; return alAt(b, i) }()
+		va := func() any { if (r == 11) { return f64VecRef(a, i) }; return alAt(a, i) }()
+		vb := func() any { if (r == 11) { return f64VecRef(b, i) }; return alAt(b, i) }()
 		c := xaStdCmpF64(va, vb)
-		if alEqual(c, 0) {
-			return xaStdFvLoop(r, a, b, (i + 1), n)
+		if (c == 0) {
+			return xaStdFvLoop(r, a, b, alWrap((i + 1)), n)
 		} else {
 			return c
 		}
@@ -1640,8 +1673,8 @@ func xaStdFvLoop(r any, a any, b any, i any, n any) any {
 
 // Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 func xaStdFvCmp(r any, a any, b any) any {
-	la := func() any { if alEqual(r, 11) { return f64VecLen(a) }; return alLen(a) }()
-	lb := func() any { if alEqual(r, 11) { return f64VecLen(b) }; return alLen(b) }()
+	la := func() any { if (r == 11) { return f64VecLen(a) }; return alLen(a) }()
+	lb := func() any { if (r == 11) { return f64VecLen(b) }; return alLen(b) }()
 	if (la < lb) {
 		return -1
 	} else if (la > lb) {
@@ -1654,15 +1687,15 @@ func xaStdFvCmp(r any, a any, b any) any {
 // Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
 func xaStdKcmpRaw(r any, a any, b any, rest any) any {
 	c := func() any {
-	if (alEqual(r, 9) || alEqual(r, 13) || alEqual(r, 14)) {
+	if ((r == 9) || (r == 13) || (r == 14)) {
 		return xaStdPkCmp(r, a, b)
-	} else if (alEqual(r, 11) || alEqual(r, 12)) {
+	} else if ((r == 11) || (r == 12)) {
 		return xaStdFvCmp(r, a, b)
 	} else {
 		return xaStdCmpStr(alStr(a), alStr(b))
 	}
 }()
-	if alEqual(c, 0) {
+	if (c == 0) {
 		return xaStdKcmpLoop(rest)
 	} else {
 		return c
@@ -1671,11 +1704,11 @@ func xaStdKcmpRaw(r any, a any, b any, rest any) any {
 
 // Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
 func xaStdKcmpStep(r any, a any, b any, rest any) any {
-	if alEqual(r, 5) {
+	if (r == 5) {
 		return xaStdKcmpLoop(alCons(alCons(alHead(a), alHead(b)), alCons(alCons(alTail(a), alTail(b)), rest)))
-	} else if alEqual(r, 6) {
+	} else if (r == 6) {
 		return xaStdKcmpVec(a, b, alLen(a), alLen(b), rest)
-	} else if alEqual(r, 7) {
+	} else if (r == 7) {
 		return xaStdKcmpMap(a, b, rest)
 	} else {
 		return xaStdKcmpRaw(r, a, b, rest)
@@ -1690,21 +1723,30 @@ func xaStdKcmpLoop(stk any) any {
 		pr := alHead(stk)
 		a := alHead(pr)
 		b := alTail(pr)
-		ra := xaStdKr(a)
-		rb := xaStdKr(b)
-		if (ra < rb) {
-			return -1
-		} else if (ra > rb) {
-			return 1
-		} else if (ra < 5) {
-			c := xaStdAtomCmp(ra, a, b)
-			if alEqual(c, 0) {
+		if (stringp(a) && stringp(b)) {
+			c := xaStdCmpStr(a, b)
+			if (c == 0) {
 				return xaStdKcmpLoop(alTail(stk))
 			} else {
 				return c
 			}
 		} else {
-			return xaStdKcmpStep(ra, a, b, alTail(stk))
+			ra := xaStdKr(a)
+			rb := xaStdKr(b)
+			if (ra < rb) {
+				return -1
+			} else if (ra > rb) {
+				return 1
+			} else if (ra < 5) {
+				c := xaStdAtomCmp(ra, a, b)
+				if (c == 0) {
+					return xaStdKcmpLoop(alTail(stk))
+				} else {
+					return c
+				}
+			} else {
+				return xaStdKcmpStep(ra, a, b, alTail(stk))
+			}
 		}
 	}
 }
@@ -1714,11 +1756,11 @@ func xaStdKcmpLoop(stk any) any {
 func xaStdDeco(k any) any {
 	r := xaStdKr(k)
 	return alCons(r, alCons(func() any {
-	if alEqual(r, 3) {
+	if (r == 3) {
 		return alStr(k)
-	} else if alEqual(r, 8) {
+	} else if (r == 8) {
 		return alStr(k)
-	} else if alEqual(r, 10) {
+	} else if (r == 10) {
 		return alStr(k)
 	} else {
 		return k
@@ -1730,19 +1772,19 @@ func xaStdDeco(k any) any {
 func xaStdDcmpAux(r any, x any, y any) any {
 	a := alHead(alTail(x))
 	b := alHead(alTail(y))
-	if alEqual(r, 0) {
+	if (r == 2) {
+		return xaStdCmpStr(a, b)
+	} else if (r == 0) {
 		return xaStdCmpNum(a, b)
-	} else if alEqual(r, 2) {
+	} else if (r == 3) {
 		return xaStdCmpStr(a, b)
-	} else if alEqual(r, 1) {
+	} else if (r == 1) {
 		return xaStdCmpF64(a, b)
-	} else if alEqual(r, 4) {
+	} else if (r == 4) {
 		return 0
-	} else if alEqual(r, 3) {
+	} else if (r == 8) {
 		return xaStdCmpStr(a, b)
-	} else if alEqual(r, 8) {
-		return xaStdCmpStr(a, b)
-	} else if alEqual(r, 10) {
+	} else if (r == 10) {
 		return xaStdCmpStr(a, b)
 	} else {
 		return xaStdKcmpLoop([]any{alCons(alTail(alTail(x)), alTail(alTail(y)))})
@@ -1779,7 +1821,14 @@ func xaStdMsMerge(a any, b any, acc any, dir any) any {
 		return xaStdMsRevOnto(b, acc)
 	} else if (b == nil) {
 		return xaStdMsRevOnto(a, acc)
-	} else if ((xaStdDcmp(alHead(a), alHead(b)) * dir) <= 0) {
+	} else if alTruthy(func() any {
+	c := xaStdDcmp(alHead(a), alHead(b))
+	if (dir == 1) {
+		return (c <= 0)
+	} else {
+		return (c >= 0)
+	}
+}()) {
 		return xaStdMsMerge(alTail(a), b, alCons(alHead(a), acc), dir)
 	} else {
 		return xaStdMsMerge(a, alTail(b), alCons(alHead(b), acc), dir)
@@ -1809,9 +1858,9 @@ func xaStdUndecoRev(xs any, acc any) any {
 // Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
 func xaStdMsLoop(runs any, dir any) any {
 	if (alTail(runs) == nil) {
-		return xaStdUndecoRev(func() any { if alEqual(dir, 1) { return reverse(alHead(runs)) }; return alHead(runs) }(), nil)
+		return xaStdUndecoRev(func() any { if (dir == 1) { return reverse(alHead(runs)) }; return alHead(runs) }(), nil)
 	} else {
-		return xaStdMsLoop(xaStdMsPass(runs, dir, nil), (0 - dir))
+		return xaStdMsLoop(xaStdMsPass(runs, dir, nil), alWrap((0 - dir)))
 	}
 }
 
@@ -1824,14 +1873,281 @@ func xaStdMsSingles(ks any, acc any) any {
 	}
 }
 
+// Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
+func xaStdAllStrP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if stringp(alHead(xs)) {
+		return xaStdAllStrP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Sorts a 2-key list directly with zero allocations when already ordered and no decoration overhead.
+func xaStdSort2(a any, b any, ks any) any {
+	if (stringp(a) && stringp(b)) {
+		if (xaStdCmpStr(a, b) <= 0) {
+			return ks
+		} else {
+			return alCons(b, alCons(a, nil))
+		}
+	} else if (numberp(a) && numberp(b)) {
+		if (a <= b) {
+			return ks
+		} else {
+			return alCons(b, alCons(a, nil))
+		}
+	} else if (xaStdKcmpLoop(alCons(alCons(a, b), nil)) <= 0) {
+		return ks
+	} else {
+		return alCons(b, alCons(a, nil))
+	}
+}
+
+// Sorts 3 string keys ascending with 2-3 comparisons; returns ks unallocated when already sorted.
+func xaStdSort3Str(a any, b any, c any, ks any) any {
+	if (xaStdCmpStr(a, b) <= 0) {
+		if (xaStdCmpStr(b, c) <= 0) {
+			return ks
+		} else if (xaStdCmpStr(a, c) <= 0) {
+			return alCons(a, alCons(c, alCons(b, nil)))
+		} else {
+			return alCons(c, alCons(a, alCons(b, nil)))
+		}
+	} else if (xaStdCmpStr(a, c) <= 0) {
+		return alCons(b, alCons(a, alCons(c, nil)))
+	} else if (xaStdCmpStr(b, c) <= 0) {
+		return alCons(b, alCons(c, alCons(a, nil)))
+	} else {
+		return alCons(c, alCons(b, alCons(a, nil)))
+	}
+}
+
+// Sorts 3 string keys descending into 3 cons cells for zero-reverse merge in the 7-key fast path.
+func xaStdSort3StrDesc(a any, b any, c any) any {
+	if (xaStdCmpStr(a, b) <= 0) {
+		if (xaStdCmpStr(b, c) <= 0) {
+			return alCons(c, alCons(b, alCons(a, nil)))
+		} else if (xaStdCmpStr(a, c) <= 0) {
+			return alCons(b, alCons(c, alCons(a, nil)))
+		} else {
+			return alCons(b, alCons(a, alCons(c, nil)))
+		}
+	} else if (xaStdCmpStr(a, c) <= 0) {
+		return alCons(c, alCons(a, alCons(b, nil)))
+	} else if (xaStdCmpStr(b, c) <= 0) {
+		return alCons(a, alCons(c, alCons(b, nil)))
+	} else {
+		return alCons(a, alCons(b, alCons(c, nil)))
+	}
+}
+
+// Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells.
+func xaStdSort4Str(a any, b any, c any, d any) any {
+	ab := (xaStdCmpStr(a, b) <= 0)
+	lo1 := func() any { if alTruthy(ab) { return a }; return b }()
+	hi1 := func() any { if alTruthy(ab) { return b }; return a }()
+	cd := (xaStdCmpStr(c, d) <= 0)
+	lo2 := func() any { if alTruthy(cd) { return c }; return d }()
+	hi2 := func() any { if alTruthy(cd) { return d }; return c }()
+	if (xaStdCmpStr(lo1, lo2) <= 0) {
+		if (xaStdCmpStr(hi1, lo2) <= 0) {
+			return alCons(lo1, alCons(hi1, alCons(lo2, alCons(hi2, nil))))
+		} else if (xaStdCmpStr(hi1, hi2) <= 0) {
+			return alCons(lo1, alCons(lo2, alCons(hi1, alCons(hi2, nil))))
+		} else {
+			return alCons(lo1, alCons(lo2, alCons(hi2, alCons(hi1, nil))))
+		}
+	} else if (xaStdCmpStr(hi2, lo1) <= 0) {
+		return alCons(lo2, alCons(hi2, alCons(lo1, alCons(hi1, nil))))
+	} else if (xaStdCmpStr(hi2, hi1) <= 0) {
+		return alCons(lo2, alCons(lo1, alCons(hi2, alCons(hi1, nil))))
+	} else {
+		return alCons(lo2, alCons(lo1, alCons(hi1, alCons(hi2, nil))))
+	}
+}
+
+// Sorts 4 string keys descending so merging two descending runs yields ascending order with zero reverse.
+func xaStdSort4StrDesc(a any, b any, c any, d any) any {
+	ab := (xaStdCmpStr(a, b) <= 0)
+	lo1 := func() any { if alTruthy(ab) { return a }; return b }()
+	hi1 := func() any { if alTruthy(ab) { return b }; return a }()
+	cd := (xaStdCmpStr(c, d) <= 0)
+	lo2 := func() any { if alTruthy(cd) { return c }; return d }()
+	hi2 := func() any { if alTruthy(cd) { return d }; return c }()
+	if (xaStdCmpStr(lo1, lo2) <= 0) {
+		if (xaStdCmpStr(hi1, lo2) <= 0) {
+			return alCons(hi2, alCons(lo2, alCons(hi1, alCons(lo1, nil))))
+		} else if (xaStdCmpStr(hi1, hi2) <= 0) {
+			return alCons(hi2, alCons(hi1, alCons(lo2, alCons(lo1, nil))))
+		} else {
+			return alCons(hi1, alCons(hi2, alCons(lo2, alCons(lo1, nil))))
+		}
+	} else if (xaStdCmpStr(hi2, lo1) <= 0) {
+		return alCons(hi1, alCons(lo1, alCons(hi2, alCons(lo2, nil))))
+	} else if (xaStdCmpStr(hi2, hi1) <= 0) {
+		return alCons(hi1, alCons(hi2, alCons(lo1, alCons(lo2, nil))))
+	} else {
+		return alCons(hi2, alCons(hi1, alCons(lo1, alCons(lo2, nil))))
+	}
+}
+
+// Merges two ascending string runs into one descending run onto acc without decoration.
+func xaStdSmsMergeAsc(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaStdMsRevOnto(b, acc)
+	} else if (b == nil) {
+		return xaStdMsRevOnto(a, acc)
+	} else if (xaStdCmpStr(alHead(a), alHead(b)) <= 0) {
+		return xaStdSmsMergeAsc(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaStdSmsMergeAsc(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Merges two descending string runs into one ascending run onto acc without decoration or final reverse.
+func xaStdSmsMergeDesc(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaStdMsRevOnto(b, acc)
+	} else if (b == nil) {
+		return xaStdMsRevOnto(a, acc)
+	} else if (xaStdCmpStr(alHead(a), alHead(b)) >= 0) {
+		return xaStdSmsMergeDesc(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaStdSmsMergeDesc(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Merges adjacent pairs of ascending string runs into descending runs in one bottom-up pass.
+func xaStdSmsPassAsc(runs any, acc any) any {
+	if (runs == nil) {
+		return acc
+	} else if (alTail(runs) == nil) {
+		return alCons(reverse(alHead(runs)), acc)
+	} else {
+		return xaStdSmsPassAsc(alTail(alTail(runs)), alCons(xaStdSmsMergeAsc(alHead(runs), alHead(alTail(runs)), nil), acc))
+	}
+}
+
+// Merges adjacent pairs of descending string runs into ascending runs in one bottom-up pass.
+func xaStdSmsPassDesc(runs any, acc any) any {
+	if (runs == nil) {
+		return acc
+	} else if (alTail(runs) == nil) {
+		return alCons(reverse(alHead(runs)), acc)
+	} else {
+		return xaStdSmsPassDesc(alTail(alTail(runs)), alCons(xaStdSmsMergeDesc(alHead(runs), alHead(alTail(runs)), nil), acc))
+	}
+}
+
+// Alternates ascending and descending undecorated string merge passes until one ascending run remains.
+func xaStdSmsLoop(runs any, asc any) any {
+	if (alTail(runs) == nil) {
+		if alTruthy(asc) {
+			return alHead(runs)
+		} else {
+			return reverse(alHead(runs))
+		}
+	} else if alTruthy(asc) {
+		return xaStdSmsLoop(xaStdSmsPassAsc(runs, nil), nil)
+	} else {
+		return xaStdSmsLoop(xaStdSmsPassDesc(runs, nil), true)
+	}
+}
+
+// Chunks a string key list into pre-sorted ascending 4-element runs to skip the first two merge passes.
+func xaStdSmsRuns4(ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		a := alHead(ks)
+		t1 := alTail(ks)
+		if (t1 == nil) {
+			return alCons(ks, acc)
+		} else {
+			b := alHead(t1)
+			t2 := alTail(t1)
+			if (t2 == nil) {
+				return alCons(func() any { if (xaStdCmpStr(a, b) <= 0) { return ks }; return alCons(b, alCons(a, nil)) }(), acc)
+			} else {
+				c := alHead(t2)
+				t3 := alTail(t2)
+				if (t3 == nil) {
+					return alCons(xaStdSort3Str(a, b, c, ks), acc)
+				} else {
+					return xaStdSmsRuns4(alTail(t3), alCons(xaStdSort4Str(a, b, c, alHead(t3)), acc))
+				}
+			}
+		}
+	}
+}
+
+// Sorts an all-string key list of length >= 5 using zero-reverse 2-run merge for 5..8 keys and 4-run merge sort above.
+func xaStdSortStrKeys(a any, b any, c any, d any, r4 any) any {
+	e := alHead(r4)
+	t5 := alTail(r4)
+	if (t5 == nil) {
+		return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), r4, nil)
+	} else {
+		f := alHead(t5)
+		t6 := alTail(t5)
+		if (t6 == nil) {
+			return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), func() any { if (xaStdCmpStr(e, f) >= 0) { return r4 }; return alCons(f, alCons(e, nil)) }(), nil)
+		} else {
+			g := alHead(t6)
+			t7 := alTail(t6)
+			if (t7 == nil) {
+				return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), xaStdSort3StrDesc(e, f, g), nil)
+			} else if (alTail(t7) == nil) {
+				return xaStdSmsMergeDesc(xaStdSort4StrDesc(a, b, c, d), xaStdSort4StrDesc(e, f, g, alHead(t7)), nil)
+			} else {
+				return xaStdSmsLoop(xaStdSmsRuns4(r4, alCons(xaStdSort4Str(a, b, c, d), nil)), true)
+			}
+		}
+	}
+}
+
 // Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 func xaStdSortKeys(ks any) any {
 	if (ks == nil) {
 		return nil
-	} else if (alTail(ks) == nil) {
-		return ks
 	} else {
-		return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+		t1 := alTail(ks)
+		if (t1 == nil) {
+			return ks
+		} else {
+			a := alHead(ks)
+			b := alHead(t1)
+			t2 := alTail(t1)
+			if (t2 == nil) {
+				return xaStdSort2(a, b, ks)
+			} else {
+				c := alHead(t2)
+				t3 := alTail(t2)
+				if (t3 == nil) {
+					if (stringp(a) && stringp(b) && stringp(c)) {
+						return xaStdSort3Str(a, b, c, ks)
+					} else {
+						return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+					}
+				} else {
+					d := alHead(t3)
+					t4 := alTail(t3)
+					if (t4 == nil) {
+						if (stringp(a) && stringp(b) && stringp(c) && stringp(d)) {
+							return xaStdSort4Str(a, b, c, d)
+						} else {
+							return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+						}
+					} else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && alTruthy(xaStdAllStrP(t4))) {
+						return xaStdSortStrKeys(a, b, c, d, t4)
+					} else {
+						return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+					}
+				}
+			}
+		}
 	}
 }
 
