@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 376 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 383 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2175,7 +2175,7 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
         let dr = xa_air_ra_iv_extend_defs(defs, uses, ipos, def_rid, sp1, fm1, tied_m, arena_m);
         let sp2 = nth(0, dr);
         let fm2 = nth(1, dr);
-        let tm2 = nth(2, dr);
+        let tm2 = xa_air_ra_iv_copy_hint(xa_air_ra_minst_op(mi), uses, defs, nth(2, dr));
         let am2 = nth(3, dr);
         let astk_next = (if al_truthy(aenter_p) { {
     let rid0 = xa_sb_get_val(xa_air_ra_arena_id_key(bid, i), id_map);
@@ -2187,6 +2187,27 @@ pub fn xa_air_ra_iv_walk_insts(minsts: Val, i: Val, n: Val, blk_start: Val, bid:
         let clob_acc1 = (if clobs.is_none() { clob_acc } else { cons(cons(ipos, clobs), clob_acc) });
         let ae_acc1 = (if al_truthy(aexit_p) { cons(vec![ipos, xa_air_ra_liv_opnds_vids(defs, None), closing_rid], ae_acc) } else { ae_acc });
         xa_air_ra_iv_walk_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, astk_next, sp2, fm2, tm2, am2, flag_open1, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1)
+    }
+}
+
+/// Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
+pub fn xa_air_ra_copy_op_p(op: Val) -> Val {
+    ((op == "l.i64.to.ptr") || ((op == "l.ptr.to.i64") || ((op == "l.val.bits") || (op == "l.val.from.i64"))))
+}
+
+/// Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
+/// register, which linear scan can reuse when the source's interval ends at this instruction (no move).
+pub fn xa_air_ra_iv_copy_hint(op: Val, uses: Val, defs: Val, tied_m: Val) -> Val {
+    if (pairp(defs) && tail(defs).is_none() && pairp(uses) && tail(uses).is_none() && al_truthy(xa_air_ra_copy_op_p(op))) {
+        let dv = xa_air_ra_opnd_vid(head(defs));
+        let uv = xa_air_ra_opnd_vid(head(uses));
+        if (numberp(dv) && numberp(uv) && (uv >= 0) && (!(al_truthy(xa_sb_has_p(dv, tied_m))))) {
+            xa_sb_put(dv, uv, tied_m)
+        } else {
+            tied_m
+        }
+    } else {
+        tied_m
     }
 }
 
@@ -3349,7 +3370,76 @@ pub fn xa_air_ra_ls_find_evict_cand(cands: Val, s: Val, e: Val, iv_w: Val, activ
     }
 }
 
-/// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+/// Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
+/// (`nth` past the end of a 10-field interval yields nil).
+pub fn xa_air_ra_iv_pref(iv: Val) -> Val {
+    nth(10, iv)
+}
+
+/// Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
+pub fn xa_air_ra_vid_rep(vregs: Val, vid: Val) -> Val {
+    if (numberp(vid) && (vid >= 0) && (vid < vregs.len())) {
+        let vr = al_vec_ref(vregs, vid);
+        if (xa_air_ra_vreg_id(vr) == vid) {
+            xa_air_ra_vreg_rep(vr)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
+/// argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
+/// A parameter whose representation is unknown stops the mapping (no guesses past it).
+pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, gidx: Val, fidx: Val, m: Val) -> Val {
+    if params.is_none() {
+        m
+    } else {
+        let vid = head(params);
+        let rep = xa_air_ra_vid_rep(vregs, vid);
+        if rep.is_none() {
+            m
+        } else {
+            let rk = xa_air_ra_rep_kind(rep);
+            let fp_p = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+            let args = xa_air_ra_tgt_args(target);
+            let reg = (if al_truthy(fp_p) { (if (fidx < 8) { nth(fidx, xa_air_ra_tgt_fp(target)) } else { None }) } else { (if (gidx < xa_list_len(args)) { nth(gidx, args) } else { None }) });
+            xa_air_ra_param_prefs(tail(params), vregs, target, (if al_truthy(fp_p) { gidx } else { al_wrap((gidx + 1)) }), (if al_truthy(fp_p) { al_wrap((fidx + 1)) } else { fidx }), (if reg.is_none() { m } else { xa_sb_put(vid, reg, m) }))
+        }
+    }
+}
+
+/// Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+/// up to the last annotated interval (left counts the preferences still to place).
+pub fn xa_air_ra_add_prefs(ivs: Val, pref_m: Val, left: Val, acc: Val) -> Val {
+    if (ivs.is_none() || (left <= 0)) {
+        xa_rev_prepend(acc, ivs)
+    } else {
+        let p = xa_sb_get_val(xa_air_ra_iv_vid(head(ivs)), pref_m);
+        if p.is_none() {
+            xa_air_ra_add_prefs(tail(ivs), pref_m, left, cons(head(ivs), acc))
+        } else {
+            xa_air_ra_add_prefs(tail(ivs), pref_m, al_wrap((left - 1)), cons(xa_append_fast(head(ivs), vec![p]), acc))
+        }
+    }
+}
+
+/// Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
+    let blks = xa_air_ra_mfn_blks(mfn);
+    let params = (if (blks.len() > 0) { xa_air_ra_mblk_params(blks[0]) } else { None });
+    let pref_m = (if params.is_none() { None } else { xa_air_ra_param_prefs(params, xa_air_ra_mfn_vregs(mfn), target, 0, 0, HashMap::new()) });
+    if (pref_m.is_none() || (pref_m.len() == 0)) {
+        ivs
+    } else {
+        xa_air_ra_add_prefs(ivs, pref_m, pref_m.len(), None)
+    }
+}
+
+/// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
+/// free regs, and density eviction.
 pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, allow_raw_root_p: Val, weight_m: Val, st: Val) -> Val {
     let s = xa_air_ra_iv_start(iv);
     let e = xa_air_ra_iv_end(iv);
@@ -3397,6 +3487,11 @@ pub fn xa_air_ra_ls_step(iv: Val, target: Val, clob_map: Val, allow_gc_p: Val, a
     (if stringp(tloc) { (if al_truthy(xa_air_ra_in_list_p(tloc, cands)) { (if al_truthy(xa_air_ra_reg_free_at_p(tloc, s, active_regs)) { (!(al_truthy(xa_air_ra_reg_clobbered_p(tloc, s, e, clob_map)))) } else { None }) } else { None }) } else { None })
 })) {
         xa_air_ra_ls_assign_reg(iv, xa_sb_get_val(tied, loc_map), st)
+    } else if al_truthy({
+    let p = xa_air_ra_iv_pref(iv);
+    (if (!p.is_none()) { (if al_truthy(xa_air_ra_in_list_p(p, cands)) { (if al_truthy(xa_air_ra_reg_free_at_p(p, s, active_regs)) { (!(al_truthy(xa_air_ra_reg_clobbered_p(p, s, e, clob_map)))) } else { None }) } else { None }) } else { None })
+}) {
+        xa_air_ra_ls_assign_reg(iv, xa_air_ra_iv_pref(iv), st)
     } else {
         let reg = xa_air_ra_pick_free_reg(cands, s, e, active_regs, clob_map);
         if (!reg.is_none()) {
@@ -3924,7 +4019,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let order = vec![0];
         let empty_v = xa_air_list_to_vec(vec![None]);
         let ivinfo = xa_air_ra_build_intervals_core(mfn, order, empty_v, empty_v, true);
-        let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
+        let ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target);
         let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
         let clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo));
         let allow_gc_p = ((!xa_air_ra_mfn_has_safepoint(mfn).is_none()) || (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()));
@@ -3941,7 +4036,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             let live_in = nth(0, liv);
             let live_out = nth(1, liv);
             let ivinfo = xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, None);
-            let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
+            let ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target);
             let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
             let clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo));
             let allow_gc_p = ((!xa_air_ra_mfn_has_safepoint(mfn).is_none()) || ((!xa_air_ra_mfn_has_catch(mfn).is_none()) || (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none())));

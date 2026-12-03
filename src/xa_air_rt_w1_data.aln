@@ -688,34 +688,60 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
-;; `lim = min(len a, len b)` and `i = 0, +1 < lim` prove `0 <= i < len` for both `at-unchecked` reads.
+;; Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
+;; one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
+;; (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
+;; is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
 (def xa-air-rt-w1d-cmp-bytes-routine ()
   (xa-air-rt-s-expand
     '(def rt_w1d_cmp_bytes ((a (slice u8)) (b (slice u8))) -> i64
        (let* ((la i64 (len a))
               (lb i64 (len b))
               (lim i64 (if (< la lb) la lb))
+              (tie i64 (if (< la lb) -1 (if (> la lb) 1 0)))
               (i i64 0))
+         (if (>= lim 8)
+           (let* ((last i64 (- lim 8)))
+             (while (< i last)
+               (if (!= (load-u64 a i) (load-u64 b i)) (break))
+               (set! i (+ i 8)))
+             (if (> i last) (set! i last))
+             (let* ((wa i64 (load-u64 a i))
+                    (wb i64 (load-u64 b i))
+                    (x i64 (bit-xor wa wb)))
+               (if (!= x 0)
+                 ;; Flag each nonzero byte of x exactly (bit 8k+7), keep the lowest flag f, and compare both words
+                 ;; unsigned under m = bits [0, 8k+8): equal lower bytes leave byte k, the first difference, to decide.
+                 (let* ((low7 i64 9187201950435737471)
+                        (y i64 (bit-and (bit-or (+ (bit-and x low7) low7) x) (bit-xor low7 -1)))
+                        (f i64 (bit-and y (- 0 y)))
+                        (m i64 (- (shl f 1) 1)))
+                   (return (if (u< (bit-and wa m) (bit-and wb m)) -1 1)))))
+             (return tie)))
          (while (< i lim)
-           (let* ((ca i64 (at-unchecked a i))
-                  (cb i64 (at-unchecked b i)))
-             (if (< ca cb) (return -1))
-             (if (> ca cb) (return 1)))
+           (let* ((ca i64 (at a i))
+                  (cb i64 (at b i)))
+             (if (!= ca cb) (return (if (< ca cb) -1 1))))
            (set! i (+ i 1)))
-         (return (if (< la lb) -1 (if (> la lb) 1 0)))))))
+         (return tie)))))
 
 ;; Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-;; `(!= la lb)` + `(< i la)` with `i = 0, +1` proves `0 <= i < (len a), (len b)` for both `at-unchecked` reads.
+;; Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
+;; shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
 (def xa-air-rt-w1d-eq-bytes-raw-routine ()
   (xa-air-rt-s-expand
     '(def rt_w1d_eq_bytes_raw ((a (slice u8)) (b (slice u8))) -> i64
-       (let* ((la i64 (len a))
-              (lb i64 (len b))
+       (let* ((n i64 (len a))
               (i i64 0))
-         (if (!= la lb) (return 0))
-         (while (< i la)
-           (if (!= (at-unchecked a i) (at-unchecked b i))
-             (return 0))
+         (if (!= n (len b)) (return 0))
+         (if (>= n 8)
+           (let* ((last i64 (- n 8)))
+             (while (< i last)
+               (if (!= (load-u64 a i) (load-u64 b i)) (return 0))
+               (set! i (+ i 8)))
+             (return (if (= (load-u64 a last) (load-u64 b last)) 1 0))))
+         (while (< i n)
+           (if (!= (at a i) (at b i)) (return 0))
            (set! i (+ i 1)))
          (return 1)))))
 
@@ -2571,15 +2597,27 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Typed Alien-S raw byte-scan leaf (`rt_w1d_find_byte_raw`, flattened slice + start + target -> i64, noguard).
-;; Clamping `i = max(0, start)` + `(< i (len bytes))` proves `0 <= i < (len bytes)` for `at-unchecked`.
+;; Scans from `max(0, start)` 8 bytes at a time (SWAR zero-byte test of `word xor target*0x01..01`: borrows
+;; only mark lanes above a match, so the lowest marked lane is the first match), then byte by byte; a target
+;; outside 0..255 can never match a byte, so it returns -1 at once. All reads are checked and proven in bounds.
 (def xa-air-rt-w1d-find-byte-raw-routine ()
   (xa-air-rt-s-expand
     '(def rt_w1d_find_byte_raw ((bytes (slice u8)) (start i64) (target i64)) -> i64
        (let* ((n i64 (len bytes))
               (i i64 (if (< start 0) 0 start)))
+         (if (u> target 255) (return -1))
+         (if (>= n 8)
+           (let* ((last i64 (- n 8))
+                  (ones i64 72340172838076673)
+                  (highs i64 -9187201950435737472)
+                  (pat i64 (* target ones)))
+             (while (<= i last)
+               (let* ((x i64 (bit-xor (load-u64 bytes i) pat))
+                      (hit i64 (bit-and (bit-and (- x ones) (bit-xor x -1)) highs)))
+                 (if (!= hit 0) (return (+ i (shr (ctz hit) 3)))))
+               (set! i (+ i 8)))))
          (while (< i n)
-           (if (= (at-unchecked bytes i) target)
-             (return i))
+           (if (= (at bytes i) target) (return i))
            (set! i (+ i 1)))
          (return -1)))))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 376 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 383 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2270,7 +2270,7 @@ export function xaAirRaIvWalkInsts(minsts: unknown, i: unknown, n: unknown, blkS
     const dr = xaAirRaIvExtendDefs(defs, uses, ipos, defRid, sp1, fm1, tiedM, arenaM);
     const sp2 = nth(0n, dr);
     const fm2 = nth(1n, dr);
-    const tm2 = nth(2n, dr);
+    const tm2 = xaAirRaIvCopyHint(xaAirRaMinstOp(mi), uses, defs, nth(2n, dr));
     const am2 = nth(3n, dr);
     const astkNext = (al_truthy(aenterP) ? (() => {
   const rid0 = xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap);
@@ -2282,6 +2282,29 @@ export function xaAirRaIvWalkInsts(minsts: unknown, i: unknown, n: unknown, blkS
     const clobAcc1 = ((clobs === null) ? clobAcc : cons(cons(ipos, clobs), clobAcc));
     const aeAcc1 = (al_truthy(aexitP) ? cons([ipos, xaAirRaLivOpndsVids(defs, null), closingRid], aeAcc) : aeAcc);
     return xaAirRaIvWalkInsts(minsts, al_wrap((i + 1n)), n, blkStart, bid, idMap, astkNext, sp2, fm2, tm2, am2, flagOpen1, frAcc1, spAcc1, callAcc1, clobAcc1, aeAcc1, fclobAcc1);
+  }
+}
+
+/** Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing). */
+export function xaAirRaCopyOpP(op: unknown): unknown {
+  return (al_equal(op, "l.i64.to.ptr") || (al_equal(op, "l.ptr.to.i64") || (al_equal(op, "l.val.bits") || al_equal(op, "l.val.from.i64"))));
+}
+
+/**
+ * Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
+ * register, which linear scan can reuse when the source's interval ends at this instruction (no move).
+ */
+export function xaAirRaIvCopyHint(op: unknown, uses: unknown, defs: unknown, tiedM: unknown): unknown {
+  if ((pairp(defs) && (tail(defs) === null) && pairp(uses) && (tail(uses) === null) && al_truthy(xaAirRaCopyOpP(op)))) {
+    const dv = xaAirRaOpndVid(head(defs));
+    const uv = xaAirRaOpndVid(head(uses));
+    if ((numberp(dv) && numberp(uv) && (uv >= 0n) && (!(al_truthy(xaSbHasP(dv, tiedM)))))) {
+      return xaSbPut(dv, uv, tiedM);
+    } else {
+      return tiedM;
+    }
+  } else {
+    return tiedM;
   }
 }
 
@@ -3462,7 +3485,84 @@ export function xaAirRaLsFindEvictCand(cands: unknown, s: unknown, e: unknown, i
   }
 }
 
-/** Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction. */
+/**
+ * Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
+ * (`nth` past the end of a 10-field interval yields nil).
+ */
+export function xaAirRaIvPref(iv: unknown): unknown {
+  return nth(10n, iv);
+}
+
+/** Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees. */
+export function xaAirRaVidRep(vregs: unknown, vid: unknown): unknown {
+  if ((numberp(vid) && (vid >= 0n) && (vid < al_len(vregs)))) {
+    const vr = al_vec_ref(vregs, vid);
+    if ((xaAirRaVregId(vr) === vid)) {
+      return xaAirRaVregRep(vr);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
+ * argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
+ * A parameter whose representation is unknown stops the mapping (no guesses past it).
+ */
+export function xaAirRaParamPrefs(params: unknown, vregs: unknown, target: unknown, gidx: unknown, fidx: unknown, m: unknown): unknown {
+  if ((params === null)) {
+    return m;
+  } else {
+    const vid = head(params);
+    const rep = xaAirRaVidRep(vregs, vid);
+    if ((rep === null)) {
+      return m;
+    } else {
+      const rk = xaAirRaRepKind(rep);
+      const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+      const args = xaAirRaTgtArgs(target);
+      const reg = (al_truthy(fpP) ? ((fidx < 8n) ? nth(fidx, xaAirRaTgtFp(target)) : null) : ((gidx < xaListLen(args)) ? nth(gidx, args) : null));
+      return xaAirRaParamPrefs(tail(params), vregs, target, (al_truthy(fpP) ? gidx : al_wrap((gidx + 1n))), (al_truthy(fpP) ? al_wrap((fidx + 1n)) : fidx), ((reg === null) ? m : xaSbPut(vid, reg, m)));
+    }
+  }
+}
+
+/**
+ * Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+ * up to the last annotated interval (left counts the preferences still to place).
+ */
+export function xaAirRaAddPrefs(ivs: unknown, prefM: unknown, left: unknown, acc: unknown): unknown {
+  if (((ivs === null) || (left <= 0n))) {
+    return xaRevPrepend(acc, ivs);
+  } else {
+    const p = xaSbGetVal(xaAirRaIvVid(head(ivs)), prefM);
+    if ((p === null)) {
+      return xaAirRaAddPrefs(tail(ivs), prefM, left, cons(head(ivs), acc));
+    } else {
+      return xaAirRaAddPrefs(tail(ivs), prefM, al_wrap((left - 1n)), cons(xaAppendFast(head(ivs), [p]), acc));
+    }
+  }
+}
+
+/** Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free. */
+export function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unknown): unknown {
+  const blks = xaAirRaMfnBlks(mfn);
+  const params = ((al_len(blks) > 0n) ? xaAirRaMblkParams(al_vec_ref(blks, 0n)) : null);
+  const prefM = ((params === null) ? null : xaAirRaParamPrefs(params, xaAirRaMfnVregs(mfn), target, 0n, 0n, new Map()));
+  if (((prefM === null) || (al_len(prefM) === 0n))) {
+    return ivs;
+  } else {
+    return xaAirRaAddPrefs(ivs, prefM, al_len(prefM), null);
+  }
+}
+
+/**
+ * Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
+ * free regs, and density eviction.
+ */
 export function xaAirRaLsStep(iv: unknown, target: unknown, clobMap: unknown, allowGcP: unknown, allowRawRootP: unknown, weightM: unknown, st: unknown): unknown {
   const s = xaAirRaIvStart(iv);
   const e = xaAirRaIvEnd(iv);
@@ -3510,6 +3610,11 @@ export function xaAirRaLsStep(iv: unknown, target: unknown, clobMap: unknown, al
   return (stringp(tloc) ? (al_truthy(xaAirRaInListP(tloc, cands)) ? (al_truthy(xaAirRaRegFreeAtP(tloc, s, activeRegs)) ? al_bool((!(al_truthy(xaAirRaRegClobberedP(tloc, s, e, clobMap))))) : null) : null) : null);
 })()))) {
     return xaAirRaLsAssignReg(iv, xaSbGetVal(tied, locMap), st);
+  } else if (al_truthy((() => {
+  const p = xaAirRaIvPref(iv);
+  return ((!(p === null)) ? (al_truthy(xaAirRaInListP(p, cands)) ? (al_truthy(xaAirRaRegFreeAtP(p, s, activeRegs)) ? al_bool((!(al_truthy(xaAirRaRegClobberedP(p, s, e, clobMap))))) : null) : null) : null);
+})())) {
+    return xaAirRaLsAssignReg(iv, xaAirRaIvPref(iv), st);
   } else {
     const reg = xaAirRaPickFreeReg(cands, s, e, activeRegs, clobMap);
     if ((!(reg === null))) {
@@ -4043,7 +4148,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
     const order = [0n];
     const emptyV = xaAirListToVec([null]);
     const ivinfo = xaAirRaBuildIntervalsCore(mfn, order, emptyV, emptyV, true);
-    const ivs = xaAirRaIvinfoIvs(ivinfo);
+    const ivs = xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target);
     const sortedIvs = xaAirRaSort(ivs, sym("iv-start"));
     const clobMap = xaAirRaBuildClobMap(target, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCalls(ivinfo), xaAirRaIvinfoClobbers(ivinfo));
     const allowGcP = (al_bool((!(xaAirRaMfnHasSafepoint(mfn) === null))) || al_bool((!(xaAirRaIvinfoSafepoints(ivinfo) === null))));
@@ -4060,7 +4165,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
       const liveIn = nth(0n, liv);
       const liveOut = nth(1n, liv);
       const ivinfo = xaAirRaBuildIntervalsCore(mfn, order, liveIn, liveOut, null);
-      const ivs = xaAirRaIvinfoIvs(ivinfo);
+      const ivs = xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target);
       const sortedIvs = xaAirRaSort(ivs, sym("iv-start"));
       const clobMap = xaAirRaBuildClobMap(target, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCalls(ivinfo), xaAirRaIvinfoClobbers(ivinfo));
       const allowGcP = (al_bool((!(xaAirRaMfnHasSafepoint(mfn) === null))) || (al_bool((!(xaAirRaMfnHasCatch(mfn) === null))) || al_bool((!(xaAirRaIvinfoSafepoints(ivinfo) === null)))));

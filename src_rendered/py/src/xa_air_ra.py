@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 376 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 383 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1822,7 +1822,7 @@ def xa_air_ra_iv_walk_insts(minsts, i, n, blk_start, bid, id_map, astk, spans, f
         dr = xa_air_ra_iv_extend_defs(defs, uses, ipos, def_rid, sp1, fm1, tied_m, arena_m)
         sp2 = nth(0, dr)
         fm2 = nth(1, dr)
-        tm2 = nth(2, dr)
+        tm2 = xa_air_ra_iv_copy_hint(xa_air_ra_minst_op(mi), uses, defs, nth(2, dr))
         am2 = nth(3, dr)
         astk_next = ((lambda rid0: (lambda rid: cons(rid, astk_after_exit))((1 if (rid0 is None) else rid0)))(xa_sb_get_val(xa_air_ra_arena_id_key(bid, i), id_map)) if al_truthy(aenter_p) else astk_after_exit)
         sp_acc1 = (cons(ipos, sp_acc) if al_truthy(sp_p) else sp_acc)
@@ -1830,6 +1830,23 @@ def xa_air_ra_iv_walk_insts(minsts, i, n, blk_start, bid, id_map, astk, spans, f
         clob_acc1 = (clob_acc if (clobs is None) else cons(cons(ipos, clobs), clob_acc))
         ae_acc1 = (cons([ipos, xa_air_ra_liv_opnds_vids(defs, None), closing_rid], ae_acc) if al_truthy(aexit_p) else ae_acc)
         return xa_air_ra_iv_walk_insts(minsts, al_wrap((i + 1)), n, blk_start, bid, id_map, astk_next, sp2, fm2, tm2, am2, flag_open1, fr_acc1, sp_acc1, call_acc1, clob_acc1, ae_acc1, fclob_acc1)
+
+# Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
+def xa_air_ra_copy_op_p(op):
+    return (al_equal(op, "l.i64.to.ptr") or (al_equal(op, "l.ptr.to.i64") or (al_equal(op, "l.val.bits") or al_equal(op, "l.val.from.i64"))))
+
+# Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
+# register, which linear scan can reuse when the source's interval ends at this instruction (no move).
+def xa_air_ra_iv_copy_hint(op, uses, defs, tied_m):
+    if (pairp(defs) and (tail(defs) is None) and pairp(uses) and (tail(uses) is None) and al_truthy(xa_air_ra_copy_op_p(op))):
+        dv = xa_air_ra_opnd_vid(head(defs))
+        uv = xa_air_ra_opnd_vid(head(uses))
+        if (numberp(dv) and numberp(uv) and (uv >= 0) and (not al_truthy(xa_sb_has_p(dv, tied_m)))):
+            return xa_sb_put(dv, uv, tied_m)
+        else:
+            return tied_m
+    else:
+        return tied_m
 
 # Walks blocks in RPO order to assign linear positions and accumulate span starts and instruction metadata.
 def xa_air_ra_iv_walk_blks(ord, blks, live_in, live_out, id_map, arena_in, cur_pos, spans, fixed_m, tied_m, arena_m, fr_acc, sp_acc, call_acc, clob_acc, ae_acc, fclob_acc, blk_spans):
@@ -2787,7 +2804,64 @@ def xa_air_ra_ls_find_evict_cand(cands, s, e, iv_w, active_regs, clob_map, weigh
         else:
             return xa_air_ra_ls_find_evict_cand(tail(cands), s, e, iv_w, active_regs, clob_map, weight_m, best_preg, best_w, best_end)
 
-# Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+# Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
+# (`nth` past the end of a 10-field interval yields nil).
+def xa_air_ra_iv_pref(iv):
+    return nth(10, iv)
+
+# Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
+def xa_air_ra_vid_rep(vregs, vid):
+    if (numberp(vid) and (vid >= 0) and (vid < al_len(vregs))):
+        vr = al_vec_ref(vregs, vid)
+        if al_num_eq(xa_air_ra_vreg_id(vr), vid):
+            return xa_air_ra_vreg_rep(vr)
+        else:
+            return None
+    else:
+        return None
+
+# Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
+# argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
+# A parameter whose representation is unknown stops the mapping (no guesses past it).
+def xa_air_ra_param_prefs(params, vregs, target, gidx, fidx, m):
+    if (params is None):
+        return m
+    else:
+        vid = head(params)
+        rep = xa_air_ra_vid_rep(vregs, vid)
+        if (rep is None):
+            return m
+        else:
+            rk = xa_air_ra_rep_kind(rep)
+            fp_p = (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd")))
+            args = xa_air_ra_tgt_args(target)
+            reg = ((nth(fidx, xa_air_ra_tgt_fp(target)) if (fidx < 8) else None) if al_truthy(fp_p) else (nth(gidx, args) if (gidx < xa_list_len(args)) else None))
+            return xa_air_ra_param_prefs(tail(params), vregs, target, (gidx if al_truthy(fp_p) else al_wrap((gidx + 1))), (al_wrap((fidx + 1)) if al_truthy(fp_p) else fidx), (m if (reg is None) else xa_sb_put(vid, reg, m)))
+
+# Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+# up to the last annotated interval (left counts the preferences still to place).
+def xa_air_ra_add_prefs(ivs, pref_m, left, acc):
+    if ((ivs is None) or (left <= 0)):
+        return xa_rev_prepend(acc, ivs)
+    else:
+        p = xa_sb_get_val(xa_air_ra_iv_vid(head(ivs)), pref_m)
+        if (p is None):
+            return xa_air_ra_add_prefs(tail(ivs), pref_m, left, cons(head(ivs), acc))
+        else:
+            return xa_air_ra_add_prefs(tail(ivs), pref_m, al_wrap((left - 1)), cons(xa_append_fast(head(ivs), [p]), acc))
+
+# Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+def xa_air_ra_prefer_entry_params(ivs, mfn, target):
+    blks = xa_air_ra_mfn_blks(mfn)
+    params = (xa_air_ra_mblk_params(blks[0]) if (al_len(blks) > 0) else None)
+    pref_m = (None if (params is None) else xa_air_ra_param_prefs(params, xa_air_ra_mfn_vregs(mfn), target, 0, 0, {}))
+    if ((pref_m is None) or al_num_eq(al_len(pref_m), 0)):
+        return ivs
+    else:
+        return xa_air_ra_add_prefs(ivs, pref_m, al_len(pref_m), None)
+
+# Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
+# free regs, and density eviction.
 def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, st):
     s = xa_air_ra_iv_start(iv)
     e = xa_air_ra_iv_end(iv)
@@ -2823,6 +2897,8 @@ def xa_air_ra_ls_step(iv, target, clob_map, allow_gc_p, allow_raw_root_p, weight
                     return xa_air_ra_ls_spill_iv(iv, allow_gc_p, st)
     elif ((not (tied is None)) and al_truthy((lambda tloc: (((al_bool((not al_truthy(xa_air_ra_reg_clobbered_p(tloc, s, e, clob_map)))) if al_truthy(xa_air_ra_reg_free_at_p(tloc, s, active_regs)) else None) if al_truthy(xa_air_ra_in_list_p(tloc, cands)) else None) if stringp(tloc) else None))(xa_sb_get_val(tied, loc_map)))):
         return xa_air_ra_ls_assign_reg(iv, xa_sb_get_val(tied, loc_map), st)
+    elif al_truthy((lambda p: (((al_bool((not al_truthy(xa_air_ra_reg_clobbered_p(p, s, e, clob_map)))) if al_truthy(xa_air_ra_reg_free_at_p(p, s, active_regs)) else None) if al_truthy(xa_air_ra_in_list_p(p, cands)) else None) if (not (p is None)) else None))(xa_air_ra_iv_pref(iv))):
+        return xa_air_ra_ls_assign_reg(iv, xa_air_ra_iv_pref(iv), st)
     else:
         reg = xa_air_ra_pick_free_reg(cands, s, e, active_regs, clob_map)
         if (not (reg is None)):
@@ -3243,7 +3319,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
         order = [0]
         empty_v = xa_air_list_to_vec([None])
         ivinfo = xa_air_ra_build_intervals_core(mfn, order, empty_v, empty_v, True)
-        ivs = xa_air_ra_ivinfo_ivs(ivinfo)
+        ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target)
         sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
         clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo))
         allow_gc_p = (al_bool((not (xa_air_ra_mfn_has_safepoint(mfn) is None))) or al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))))
@@ -3260,7 +3336,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             live_in = nth(0, liv)
             live_out = nth(1, liv)
             ivinfo = xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, None)
-            ivs = xa_air_ra_ivinfo_ivs(ivinfo)
+            ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target)
             sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
             clob_map = xa_air_ra_build_clob_map(target, xa_air_ra_ivinfo_safepoints(ivinfo), xa_air_ra_ivinfo_calls(ivinfo), xa_air_ra_ivinfo_clobbers(ivinfo))
             allow_gc_p = (al_bool((not (xa_air_ra_mfn_has_safepoint(mfn) is None))) or (al_bool((not (xa_air_ra_mfn_has_catch(mfn) is None))) or al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None)))))

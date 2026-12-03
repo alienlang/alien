@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 376 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 383 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2347,7 +2347,7 @@ func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap a
 		dr := xaAirRaIvExtendDefs(defs, uses, ipos, defRid, sp1, fm1, tiedM, arenaM)
 		sp2 := nth(0, dr)
 		fm2 := nth(1, dr)
-		tm2 := nth(2, dr)
+		tm2 := xaAirRaIvCopyHint(xaAirRaMinstOp(mi), uses, defs, nth(2, dr))
 		am2 := nth(3, dr)
 		astkNext := func() any {
 	if alTruthy(aenterP) {
@@ -2363,6 +2363,27 @@ func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap a
 		clobAcc1 := func() any { if (clobs == nil) { return clobAcc }; return alCons(alCons(ipos, clobs), clobAcc) }()
 		aeAcc1 := func() any { if alTruthy(aexitP) { return alCons([]any{ipos, xaAirRaLivOpndsVids(defs, nil), closingRid}, aeAcc) }; return aeAcc }()
 		return xaAirRaIvWalkInsts(minsts, alWrap((i + 1)), n, blkStart, bid, idMap, astkNext, sp2, fm2, tm2, am2, flagOpen1, frAcc1, spAcc1, callAcc1, clobAcc1, aeAcc1, fclobAcc1)
+	}
+}
+
+// Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
+func xaAirRaCopyOpP(op any) any {
+	return (alEqual(op, "l.i64.to.ptr") || alEqual(op, "l.ptr.to.i64") || alEqual(op, "l.val.bits") || alEqual(op, "l.val.from.i64"))
+}
+
+// Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
+// register, which linear scan can reuse when the source's interval ends at this instruction (no move).
+func xaAirRaIvCopyHint(op any, uses any, defs any, tiedM any) any {
+	if (pairp(defs) && (alTail(defs) == nil) && pairp(uses) && (alTail(uses) == nil) && alTruthy(xaAirRaCopyOpP(op))) {
+		dv := xaAirRaOpndVid(alHead(defs))
+		uv := xaAirRaOpndVid(alHead(uses))
+		if (numberp(dv) && numberp(uv) && (uv >= 0) && (!(alTruthy(xaSbHasP(dv, tiedM))))) {
+			return xaSbPut(dv, uv, tiedM)
+		} else {
+			return tiedM
+		}
+	} else {
+		return tiedM
 	}
 }
 
@@ -3535,7 +3556,88 @@ func xaAirRaLsFindEvictCand(cands any, s any, e any, ivW any, activeRegs any, cl
 	}
 }
 
-// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+// Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
+// (`nth` past the end of a 10-field interval yields nil).
+func xaAirRaIvPref(iv any) any {
+	return nth(10, iv)
+}
+
+// Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
+func xaAirRaVidRep(vregs any, vid any) any {
+	if (numberp(vid) && (vid >= 0) && (vid < alLen(vregs))) {
+		vr := alVecRef(vregs, vid)
+		if (xaAirRaVregId(vr) == vid) {
+			return xaAirRaVregRep(vr)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
+// argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
+// A parameter whose representation is unknown stops the mapping (no guesses past it).
+func xaAirRaParamPrefs(params any, vregs any, target any, gidx any, fidx any, m any) any {
+	if (params == nil) {
+		return m
+	} else {
+		vid := alHead(params)
+		rep := xaAirRaVidRep(vregs, vid)
+		if (rep == nil) {
+			return m
+		} else {
+			rk := xaAirRaRepKind(rep)
+			fpP := (alEq(rk, alSym("fp")) || alEq(rk, alSym("simd")))
+			args := xaAirRaTgtArgs(target)
+			reg := func() any {
+	if alTruthy(fpP) {
+		if (fidx < 8) {
+			return nth(fidx, xaAirRaTgtFp(target))
+		} else {
+			return nil
+		}
+	} else if (gidx < xaListLen(args)) {
+		return nth(gidx, args)
+	} else {
+		return nil
+	}
+}()
+			return xaAirRaParamPrefs(alTail(params), vregs, target, func() any { if alTruthy(fpP) { return gidx }; return alWrap((gidx + 1)) }(), func() any { if alTruthy(fpP) { return alWrap((fidx + 1)) }; return fidx }(), func() any { if (reg == nil) { return m }; return xaSbPut(vid, reg, m) }())
+		}
+	}
+}
+
+// Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+// up to the last annotated interval (left counts the preferences still to place).
+func xaAirRaAddPrefs(ivs any, prefM any, left any, acc any) any {
+	if ((ivs == nil) || (left <= 0)) {
+		return xaRevPrepend(acc, ivs)
+	} else {
+		p := xaSbGetVal(xaAirRaIvVid(alHead(ivs)), prefM)
+		if (p == nil) {
+			return xaAirRaAddPrefs(alTail(ivs), prefM, left, alCons(alHead(ivs), acc))
+		} else {
+			return xaAirRaAddPrefs(alTail(ivs), prefM, alWrap((left - 1)), alCons(xaAppendFast(alHead(ivs), []any{p}), acc))
+		}
+	}
+}
+
+// Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+func xaAirRaPreferEntryParams(ivs any, mfn any, target any) any {
+	blks := xaAirRaMfnBlks(mfn)
+	params := func() any { if (alLen(blks) > 0) { return xaAirRaMblkParams(alVecRef(blks, 0)) }; return nil }()
+	prefM := func() any { if (params == nil) { return nil }; return xaAirRaParamPrefs(params, xaAirRaMfnVregs(mfn), target, 0, 0, map[any]any{}) }()
+	if ((prefM == nil) || (alLen(prefM) == 0)) {
+		return ivs
+	} else {
+		return xaAirRaAddPrefs(ivs, prefM, alLen(prefM), nil)
+	}
+}
+
+// Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
+// free regs, and density eviction.
 func xaAirRaLsStep(iv any, target any, clobMap any, allowGcP any, allowRawRootP any, weightM any, st any) any {
 	s := xaAirRaIvStart(iv)
 	e := xaAirRaIvEnd(iv)
@@ -3583,6 +3685,11 @@ func xaAirRaLsStep(iv any, target any, clobMap any, allowGcP any, allowRawRootP 
 	return alAnd(stringp(tloc), func() any { return alAnd(xaAirRaInListP(tloc, cands), func() any { return alAnd(xaAirRaRegFreeAtP(tloc, s, activeRegs), func() any { return (!(alTruthy(xaAirRaRegClobberedP(tloc, s, e, clobMap)))) }) }) })
 }())) {
 		return xaAirRaLsAssignReg(iv, xaSbGetVal(tied, locMap), st)
+	} else if alTruthy(func() any {
+	p := xaAirRaIvPref(iv)
+	return alAnd((!(p == nil)), func() any { return alAnd(xaAirRaInListP(p, cands), func() any { return alAnd(xaAirRaRegFreeAtP(p, s, activeRegs), func() any { return (!(alTruthy(xaAirRaRegClobberedP(p, s, e, clobMap)))) }) }) })
+}()) {
+		return xaAirRaLsAssignReg(iv, xaAirRaIvPref(iv), st)
 	} else {
 		reg := xaAirRaPickFreeReg(cands, s, e, activeRegs, clobMap)
 		if (!(reg == nil)) {
@@ -4124,7 +4231,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 		order := []any{0}
 		emptyV := xaAirListToVec([]any{nil})
 		ivinfo := xaAirRaBuildIntervalsCore(mfn, order, emptyV, emptyV, true)
-		ivs := xaAirRaIvinfoIvs(ivinfo)
+		ivs := xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target)
 		sortedIvs := xaAirRaSort(ivs, alSym("iv-start"))
 		clobMap := xaAirRaBuildClobMap(target, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCalls(ivinfo), xaAirRaIvinfoClobbers(ivinfo))
 		allowGcP := ((!(xaAirRaMfnHasSafepoint(mfn) == nil)) || (!(xaAirRaIvinfoSafepoints(ivinfo) == nil)))
@@ -4141,7 +4248,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 			liveIn := nth(0, liv)
 			liveOut := nth(1, liv)
 			ivinfo := xaAirRaBuildIntervalsCore(mfn, order, liveIn, liveOut, nil)
-			ivs := xaAirRaIvinfoIvs(ivinfo)
+			ivs := xaAirRaPreferEntryParams(xaAirRaIvinfoIvs(ivinfo), mfn, target)
 			sortedIvs := xaAirRaSort(ivs, alSym("iv-start"))
 			clobMap := xaAirRaBuildClobMap(target, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCalls(ivinfo), xaAirRaIvinfoClobbers(ivinfo))
 			allowGcP := ((!(xaAirRaMfnHasSafepoint(mfn) == nil)) || (!(xaAirRaMfnHasCatch(mfn) == nil)) || (!(xaAirRaIvinfoSafepoints(ivinfo) == nil)))

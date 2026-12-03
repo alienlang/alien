@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 287 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -608,9 +608,796 @@ pub fn xa_air_rt_s_params(ps: Val, env: Val, abi_rev: Val, ptr_rev: Val) -> Val 
     }
 }
 
+/// Atom naming the constant zero in bounds facts.
+pub fn xa_air_rt_s_zero() -> Val {
+    "xa-s-zero"
+}
+
+/// Returns true if k is an integer with |k| < 2^31, the only constants bounds facts carry.
+pub fn xa_air_rt_s_small_p(k: Val) -> Val {
+    (numberp(k) && ((!f64p(k)) && ((k >= -2147483648) && (k <= 2147483647))))
+}
+
+/// Records fact a - b <= c, dropping trivial or oversized facts and keeping only the tightest c per (a, b).
+pub fn xa_air_rt_s_fact_add(fs: Val, a: Val, b: Val, c: Val) -> Val {
+    if (!al_truthy(xa_air_rt_s_small_p(c))) {
+        fs
+    } else if ((a == b) && (c >= 0)) {
+        fs
+    } else {
+        xa_air_rt_s_fact_add_loop(fs, fs, a, b, c, None)
+    }
+}
+
+/// Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
+pub fn xa_air_rt_s_fact_add_loop(fs: Val, xs: Val, a: Val, b: Val, c: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(vec![a, b, c], fs)
+    } else if ((nth(0, head(xs)) == a) && (nth(1, head(xs)) == b)) {
+        if (nth(2, head(xs)) <= c) {
+            fs
+        } else {
+            xa_rev_prepend(acc, cons(vec![a, b, c], tail(xs)))
+        }
+    } else {
+        xa_air_rt_s_fact_add_loop(fs, tail(xs), a, b, c, cons(head(xs), acc))
+    }
+}
+
+/// Records every fact of xs into fs.
+pub fn xa_air_rt_s_fact_add_all(fs: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_fact_add_all(xa_air_rt_s_fact_add(fs, nth(0, head(xs)), nth(1, head(xs)), nth(2, head(xs))), tail(xs))
+    }
+}
+
+/// One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
+pub fn xa_air_rt_s_relax(cs: Val, dist: Val, changed: Val) -> Val {
+    if cs.is_none() {
+        cons(changed, dist)
+    } else {
+        let c = head(cs);
+        let db = xa_sb_get_val(nth(1, c), dist);
+        if db.is_none() {
+            xa_air_rt_s_relax(tail(cs), dist, changed)
+        } else {
+            let nd = (db + nth(2, c));
+            let da = xa_sb_get_val(nth(0, c), dist);
+            if (da.is_none() || (nd < da)) {
+                xa_air_rt_s_relax(tail(cs), xa_sb_put(nth(0, c), nd, dist), true)
+            } else {
+                xa_air_rt_s_relax(tail(cs), dist, changed)
+            }
+        }
+    }
+}
+
+/// Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts).
+pub fn xa_air_rt_s_dists_loop(fs: Val, dist: Val, rounds: Val) -> Val {
+    let r = xa_air_rt_s_relax(fs, dist, None);
+    if head(r).is_none() {
+        tail(r)
+    } else if (rounds <= 0) {
+        None
+    } else {
+        xa_air_rt_s_dists_loop(fs, tail(r), al_wrap((rounds - 1)))
+    }
+}
+
+/// Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
+pub fn xa_air_rt_s_dists(fs: Val, src: Val) -> Val {
+    xa_air_rt_s_dists_loop(fs, xa_sb_put(src, 0, HashMap::new()), xa_list_len(fs))
+}
+
+/// Returns the tightest derivable c with a - b <= c, or nil when unbounded or contradictory.
+pub fn xa_air_rt_s_bound(fs: Val, a: Val, b: Val) -> Val {
+    if (a == b) {
+        0
+    } else {
+        let d = xa_air_rt_s_dists(fs, b);
+        if d.is_none() {
+            None
+        } else {
+            xa_sb_get_val(a, d)
+        }
+    }
+}
+
+/// Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search).
+pub fn xa_air_rt_s_direct_p(fs: Val, a: Val, b: Val, c: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if ((nth(0, head(fs)) == a) && (nth(1, head(fs)) == b) && (nth(2, head(fs)) <= c)) {
+        true
+    } else {
+        xa_air_rt_s_direct_p(tail(fs), a, b, c)
+    }
+}
+
+/// Returns true if a - b <= c follows from fs.
+pub fn xa_air_rt_s_prove(fs: Val, a: Val, b: Val, c: Val) -> Val {
+    if al_truthy(xa_air_rt_s_direct_p(fs, a, b, c)) {
+        true
+    } else {
+        let k = xa_air_rt_s_bound(fs, a, b);
+        ((!k.is_none()) && (k <= c))
+    }
+}
+
+/// Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
+pub fn xa_air_rt_s_rev(fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        xa_air_rt_s_rev(tail(fs), cons(vec![nth(1, head(fs)), nth(0, head(fs)), nth(2, head(fs))], acc))
+    }
+}
+
+/// Collects the distinct atoms mentioned by fs onto acc.
+pub fn xa_air_rt_s_atoms(fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        let a = nth(0, head(fs));
+        let b = nth(1, head(fs));
+        let acc1 = (if al_truthy(xa_air_rt_in_list_p(a, acc)) { acc } else { cons(a, acc) });
+        xa_air_rt_s_atoms(tail(fs), (if al_truthy(xa_air_rt_in_list_p(b, acc1)) { acc1 } else { cons(b, acc1) }))
+    }
+}
+
+/// Adds edge (atom src 0) for every atom, giving one source that reaches the whole fact graph.
+pub fn xa_air_rt_s_src_edges(atoms: Val, src: Val, acc: Val) -> Val {
+    if atoms.is_none() {
+        acc
+    } else {
+        xa_air_rt_s_src_edges(tail(atoms), src, cons(vec![head(atoms), src, 0], acc))
+    }
+}
+
+/// Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
+pub fn xa_air_rt_s_feasible_p(fs: Val) -> Val {
+    (!(xa_air_rt_s_dists(xa_air_rt_s_src_edges(xa_air_rt_s_atoms(fs, None), "xa-s-src", fs), "xa-s-src")).is_none())
+}
+
+/// Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
+/// (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
+/// contradiction without mentioning x.
+pub fn xa_air_rt_s_split(fs: Val, x: Val, ins: Val, outs: Val, rest: Val) -> Val {
+    if fs.is_none() {
+        vec![ins, outs, rest]
+    } else if ((nth(0, head(fs)) == x) && (nth(1, head(fs)) == x)) {
+        xa_air_rt_s_split(tail(fs), x, ins, outs, cons(vec![xa_air_rt_s_zero(), xa_air_rt_s_zero(), nth(2, head(fs))], rest))
+    } else if (nth(1, head(fs)) == x) {
+        xa_air_rt_s_split(tail(fs), x, cons(head(fs), ins), outs, rest)
+    } else if (nth(0, head(fs)) == x) {
+        xa_air_rt_s_split(tail(fs), x, ins, cons(head(fs), outs), rest)
+    } else {
+        xa_air_rt_s_split(tail(fs), x, ins, outs, cons(head(fs), rest))
+    }
+}
+
+/// Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2.
+pub fn xa_air_rt_s_elim_pair(in_: Val, outs: Val, fs: Val) -> Val {
+    if outs.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_elim_pair(in_, tail(outs), xa_air_rt_s_fact_add(fs, nth(0, in_), nth(1, head(outs)), (nth(2, in_) + nth(2, head(outs)))))
+    }
+}
+
+/// Combines every (u x c1) fact with every (x v c2) fact.
+pub fn xa_air_rt_s_elim_ins(ins: Val, outs: Val, fs: Val) -> Val {
+    if ins.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_elim_ins(tail(ins), outs, xa_air_rt_s_elim_pair(head(ins), outs, fs))
+    }
+}
+
+/// Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination).
+pub fn xa_air_rt_s_elim(fs: Val, x: Val) -> Val {
+    let sp = xa_air_rt_s_split(fs, x, None, None, None);
+    xa_air_rt_s_elim_ins(nth(0, sp), nth(1, sp), nth(2, sp))
+}
+
+/// Eliminates every atom named in xs.
+pub fn xa_air_rt_s_elim_all(fs: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_elim_all(xa_air_rt_s_elim(fs, head(xs)), tail(xs))
+    }
+}
+
+/// Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
+/// (x x c) is unchanged by the shift.
+pub fn xa_air_rt_s_shift(fs: Val, x: Val, k: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        let f = head(fs);
+        let a = nth(0, f);
+        let b = nth(1, f);
+        let c = nth(2, f);
+        xa_air_rt_s_shift(tail(fs), x, k, (if ((a == x) && (b == x)) { xa_air_rt_s_fact_add(acc, a, b, c) } else { (if (a == x) { xa_air_rt_s_fact_add(acc, a, b, (c + k)) } else { (if (b == x) { xa_air_rt_s_fact_add(acc, a, b, (c - k)) } else { xa_air_rt_s_fact_add(acc, a, b, c) }) }) }))
+    }
+}
+
+/// Returns the larger of two bounds.
+pub fn xa_air_rt_s_max(a: Val, b: Val) -> Val {
+    if (a > b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Adds the join of both paths' bounds of each a - src (a in atoms) to acc.
+pub fn xa_air_rt_s_join_dst(atoms: Val, src: Val, d1: Val, d2: Val, acc: Val) -> Val {
+    if atoms.is_none() {
+        acc
+    } else {
+        let a = head(atoms);
+        let e1 = (if (d1.is_none() || (a == src)) { None } else { xa_sb_get_val(a, d1) });
+        let e2 = (if (d2.is_none() || (a == src)) { None } else { xa_sb_get_val(a, d2) });
+        xa_air_rt_s_join_dst(tail(atoms), src, d1, d2, (if (e1.is_none() || e2.is_none()) { acc } else { xa_air_rt_s_fact_add(acc, a, src, xa_air_rt_s_max(e1, e2)) }))
+    }
+}
+
+/// Adds joined bounds for every source atom in srcs.
+pub fn xa_air_rt_s_join_src(srcs: Val, atoms: Val, f1: Val, f2: Val, acc: Val) -> Val {
+    if srcs.is_none() {
+        acc
+    } else {
+        let b = head(srcs);
+        xa_air_rt_s_join_src(tail(srcs), atoms, f1, f2, xa_air_rt_s_join_dst(atoms, b, xa_air_rt_s_dists(f1, b), xa_air_rt_s_dists(f2, b), acc))
+    }
+}
+
+/// Keeps the atoms of xs that also occur in ys.
+pub fn xa_air_rt_s_common(xs: Val, ys: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if al_truthy(xa_air_rt_in_list_p(head(xs), ys)) {
+        xa_air_rt_s_common(tail(xs), ys, cons(head(xs), acc))
+    } else {
+        xa_air_rt_s_common(tail(xs), ys, acc)
+    }
+}
+
+/// Facts holding after either of two paths: every bound derivable on both, at the weaker constant
+/// (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
+pub fn xa_air_rt_s_join(f1: Val, f2: Val) -> Val {
+    if (f1 == f2) {
+        f1
+    } else if (!al_truthy(xa_air_rt_s_feasible_p(f1))) {
+        f2
+    } else if (!al_truthy(xa_air_rt_s_feasible_p(f2))) {
+        f1
+    } else {
+        let atoms = xa_air_rt_s_common(xa_air_rt_s_atoms(f1, None), xa_air_rt_s_atoms(f2, None), None);
+        xa_air_rt_s_join_src(atoms, atoms, f1, f2, None)
+    }
+}
+
+/// Joins a list of break-point fact sets into fs.
+pub fn xa_air_rt_s_join_all(fss: Val, fs: Val) -> Val {
+    if fss.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_join_all(tail(fss), xa_air_rt_s_join(head(fss), fs))
+    }
+}
+
+/// Returns true if the source expression x mentions any symbol in names.
+pub fn xa_air_rt_s_mentions_p(stk: Val, names: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else if symbolp(head(stk)) {
+        if al_truthy(xa_air_rt_in_list_p(head(stk), names)) {
+            true
+        } else {
+            xa_air_rt_s_mentions_p(tail(stk), names)
+        }
+    } else if pairp(head(stk)) {
+        xa_air_rt_s_mentions_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), names)
+    } else {
+        xa_air_rt_s_mentions_p(tail(stk), names)
+    }
+}
+
+/// Collects the names assigned by set! anywhere in a statement worklist (conservatively ignoring shadowing).
+pub fn xa_air_rt_s_assigned(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if (!pairp(head(stk))) {
+        xa_air_rt_s_assigned(tail(stk), acc)
+    } else if (al_eq(head(head(stk)), sym("set!")) && pairp(tail(head(stk))) && symbolp(nth(1, head(stk)))) {
+        let nm = symbol_to_string(nth(1, head(stk)));
+        xa_air_rt_s_assigned(tail(stk), (if al_truthy(xa_air_rt_in_list_p(nm, acc)) { acc } else { cons(nm, acc) }))
+    } else {
+        xa_air_rt_s_assigned(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+    }
+}
+
+/// Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
+/// Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
+/// e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
+pub fn xa_air_rt_s_room_p(fs: Val, p: Val, k: Val) -> Val {
+    if ((p == xa_air_rt_s_zero()) || (k == 0)) {
+        true
+    } else if (k > 0) {
+        xa_air_rt_s_room_keys(xa_air_rt_s_atoms(fs, None), xa_air_rt_s_dists(xa_air_rt_s_rev(fs, None), p), p, (0 - k), (9223372036854775807 - k))
+    } else {
+        xa_air_rt_s_room_keys(xa_air_rt_s_atoms(fs, None), xa_air_rt_s_dists(fs, p), p, k, (bigint("9223372036854775808") + k))
+    }
+}
+
+/// Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim.
+pub fn xa_air_rt_s_room_keys(ks: Val, d: Val, p: Val, lim: Val, zcap: Val) -> Val {
+    if (ks.is_none() || d.is_none()) {
+        None
+    } else {
+        let e = (if (head(ks) == p) { None } else { xa_sb_get_val(head(ks), d) });
+        if e.is_none() {
+            xa_air_rt_s_room_keys(tail(ks), d, p, lim, zcap)
+        } else if (head(ks) == xa_air_rt_s_zero()) {
+            if (e <= zcap) {
+                true
+            } else {
+                xa_air_rt_s_room_keys(tail(ks), d, p, lim, zcap)
+            }
+        } else if (e <= lim) {
+            true
+        } else {
+            xa_air_rt_s_room_keys(tail(ks), d, p, lim, zcap)
+        }
+    }
+}
+
+/// Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
+pub fn xa_air_rt_s_syms(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if symbolp(head(stk)) {
+        xa_air_rt_s_syms(tail(stk), (if (head(stk).is_none() || al_truthy(xa_air_rt_in_list_p(head(stk), acc))) { acc } else { cons(head(stk), acc) }))
+    } else if pairp(head(stk)) {
+        xa_air_rt_s_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+    } else {
+        xa_air_rt_s_syms(tail(stk), acc)
+    }
+}
+
+/// Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
+/// at, at-unchecked or load-u64 yield loaded data, so neither their slice nor their index symbols count.
+pub fn xa_air_rt_s_flow_syms(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else if symbolp(head(stk)) {
+        xa_air_rt_s_flow_syms(tail(stk), (if (head(stk).is_none() || al_truthy(xa_air_rt_in_list_p(head(stk), acc))) { acc } else { cons(head(stk), acc) }))
+    } else if (pairp(head(stk)) && al_truthy(xa_air_rt_in_list_p(head(head(stk)), vec![sym("at"), sym("at-unchecked"), sym("load-u64")]))) {
+        xa_air_rt_s_flow_syms(tail(stk), acc)
+    } else if pairp(head(stk)) {
+        xa_air_rt_s_flow_syms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc)
+    } else {
+        xa_air_rt_s_flow_syms(tail(stk), acc)
+    }
+}
+
+/// Collects the symbols a value can be a linear alias of: locals and slices of (len s) reached through +, -
+/// and the arms of an if-expression (other operators and loads cannot alias an index for the prover).
+pub fn xa_air_rt_s_value_syms(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        if symbolp(x) {
+            xa_air_rt_s_value_syms(tail(stk), (if (x.is_none() || al_truthy(xa_air_rt_in_list_p(x, acc))) { acc } else { cons(x, acc) }))
+        } else if (al_truthy(xa_air_rt_s_form_p(x, 2)) && al_eq(head(x), sym("len"))) {
+            xa_air_rt_s_value_syms(cons(nth(1, x), tail(stk)), acc)
+        } else if (al_truthy(xa_air_rt_s_form_p(x, 3)) && (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-")))) {
+            xa_air_rt_s_value_syms(cons(nth(1, x), cons(nth(2, x), tail(stk))), acc)
+        } else if (al_truthy(xa_air_rt_s_form_p(x, 4)) && al_eq(head(x), sym("if"))) {
+            xa_air_rt_s_value_syms(cons(nth(2, x), cons(nth(3, x), tail(stk))), acc)
+        } else {
+            xa_air_rt_s_value_syms(tail(stk), acc)
+        }
+    }
+}
+
+/// Adds the symbols of xs missing from rel; returns (changed . rel).
+pub fn xa_air_rt_s_rel_add(xs: Val, rel: Val, changed: Val) -> Val {
+    if xs.is_none() {
+        cons(changed, rel)
+    } else if al_truthy(xa_air_rt_in_list_p(head(xs), rel)) {
+        xa_air_rt_s_rel_add(tail(xs), rel, changed)
+    } else {
+        xa_air_rt_s_rel_add(tail(xs), cons(head(xs), rel), true)
+    }
+}
+
+/// Returns true if any symbol of xs is in rel.
+pub fn xa_air_rt_s_rel_any_p(xs: Val, rel: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if al_truthy(xa_air_rt_in_list_p(head(xs), rel)) {
+        true
+    } else {
+        xa_air_rt_s_rel_any_p(tail(xs), rel)
+    }
+}
+
+/// Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
+/// e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
+pub fn xa_air_rt_s_rel_flow(x: Val, e: Val, rel: Val, changed: Val) -> Val {
+    let xs = xa_air_rt_s_value_syms(vec![e], None);
+    if al_truthy(xa_air_rt_in_list_p(x, rel)) {
+        xa_air_rt_s_rel_add(xs, rel, changed)
+    } else if al_truthy(xa_air_rt_s_rel_any_p(xs, rel)) {
+        xa_air_rt_s_rel_add(vec![x], rel, changed)
+    } else {
+        cons(changed, rel)
+    }
+}
+
+/// Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
+pub fn xa_air_rt_s_rel_binds(bs: Val, rel: Val, changed: Val) -> Val {
+    if (!pairp(bs)) {
+        cons(changed, rel)
+    } else if (al_truthy(xa_air_rt_s_form_p(head(bs), 3)) && symbolp(head(head(bs)))) {
+        let r = xa_air_rt_s_rel_flow(head(head(bs)), nth(2, head(bs)), rel, changed);
+        xa_air_rt_s_rel_binds(tail(bs), tail(r), head(r))
+    } else {
+        xa_air_rt_s_rel_binds(tail(bs), rel, changed)
+    }
+}
+
+/// One relevance pass over a worklist of source forms: index operands of at/load-u64/put! are relevant; relevance
+/// flows both ways across assignments and bindings and to every symbol of a comparison that mentions a relevant
+/// one. Returns (changed . rel).
+pub fn xa_air_rt_s_rel_pass(stk: Val, rel: Val, changed: Val) -> Val {
+    if stk.is_none() {
+        cons(changed, rel)
+    } else {
+        let f = head(stk);
+        if (!(pairp(f) && al_truthy(xa_air_proper_list_p(f)))) {
+            xa_air_rt_s_rel_pass(tail(stk), rel, changed)
+        } else {
+            let op = head(f);
+            let n = xa_list_len(f);
+            let r = (if ((al_eq(op, sym("at")) || al_eq(op, sym("load-u64")) || al_eq(op, sym("put!"))) && (n >= 3)) { xa_air_rt_s_rel_add(xa_air_rt_s_syms(vec![nth(2, f)], None), rel, changed) } else { (if (al_eq(op, sym("set!")) && (n == 3) && symbolp(nth(1, f))) { xa_air_rt_s_rel_flow(nth(1, f), nth(2, f), rel, changed) } else { (if ((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2)) { xa_air_rt_s_rel_binds(nth(1, f), rel, changed) } else { (if ((n == 3) && al_truthy(xa_air_rt_in_list_p(op, vec![sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("!="), sym("u<"), sym("u<="), sym("u>"), sym("u>=")]))) { {
+    let xs = xa_air_rt_s_flow_syms(tail(f), None);
+    if al_truthy(xa_air_rt_s_rel_any_p(xs, rel)) {
+        xa_air_rt_s_rel_add(xs, rel, changed)
+    } else {
+        cons(changed, rel)
+    }
+} } else { cons(changed, rel) }) }) }) });
+            xa_air_rt_s_rel_pass(xa_append_fast((if pairp(op) { f } else { tail(f) }), tail(stk)), tail(r), head(r))
+        }
+    }
+}
+
+/// Repeats relevance passes over the body until no symbol is added.
+pub fn xa_air_rt_s_rel_fix(body: Val, rel: Val) -> Val {
+    let r = xa_air_rt_s_rel_pass(body, rel, None);
+    if al_truthy(head(r)) {
+        xa_air_rt_s_rel_fix(body, tail(r))
+    } else {
+        tail(r)
+    }
+}
+
+/// Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
+/// parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
+/// the fact graph small and only ever loses precision.
+pub fn xa_air_rt_s_relevant(body: Val, seeds: Val) -> Val {
+    xa_air_rt_s_rel_map(xa_air_rt_s_rel_fix(body, seeds), HashMap::new())
+}
+
+/// Symbols of the slice parameters in a typed parameter list (the relevance seeds).
+pub fn xa_air_rt_s_slice_syms(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        acc
+    } else if (al_truthy(xa_air_rt_s_form_p(head(ps), 2)) && pairp(nth(1, head(ps))) && symbolp(head(head(ps)))) {
+        xa_air_rt_s_slice_syms(tail(ps), cons(head(head(ps)), acc))
+    } else {
+        xa_air_rt_s_slice_syms(tail(ps), acc)
+    }
+}
+
+/// Converts a symbol list into a name-string set.
+pub fn xa_air_rt_s_rel_map(syms: Val, m: Val) -> Val {
+    if syms.is_none() {
+        m
+    } else {
+        xa_air_rt_s_rel_map(tail(syms), xa_sb_put(symbol_to_string(head(syms)), true, m))
+    }
+}
+
+/// Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known).
+pub fn xa_air_rt_s_rel_p(a: Val, env: Val) -> Val {
+    let rel = xa_sb_get_val("xa-s-rel", env);
+    (if rel.is_none() { true } else { (if (a == xa_air_rt_s_zero()) { true } else { (if ((a.len() >= 9) && ((&a[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-len-")) { true } else { xa_sb_has_p(a, rel) }) }) })
+}
+
+/// Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
+pub fn xa_air_rt_s_small_lit(x: Val) -> Val {
+    if (numberp(x) && (!f64p(x)) && al_truthy(xa_air_rt_s_small_p(x))) {
+        x
+    } else {
+        None
+    }
+}
+
+/// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal.
+pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
+    if (!xa_air_rt_s_small_lit(x).is_none()) {
+        cons(xa_air_rt_s_zero(), x)
+    } else if symbolp(x) {
+        let e = (if x.is_none() { None } else { xa_sb_get(symbol_to_string(x), env) });
+        if ((!e.is_none()) && al_eq(tail(e), sym("i64"))) {
+            cons(symbol_to_string(x), 0)
+        } else {
+            None
+        }
+    } else if (al_truthy(xa_air_rt_s_form_p(x, 2)) && al_eq(head(x), sym("len")) && symbolp(nth(1, x))) {
+        let e = (if (nth(1, x)).is_none() { None } else { xa_sb_get(symbol_to_string(nth(1, x)), env) });
+        if ((!e.is_none()) && pairp(tail(e))) {
+            cons(symbol_to_string(nth(1, tail(e))), 0)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
+/// Returns (innermost-term . constants innermost-first).
+pub fn xa_air_rt_s_lin_peel(x: Val, ks: Val) -> Val {
+    if (al_truthy(xa_air_rt_s_form_p(x, 3)) && (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-")))) {
+        let kr = xa_air_rt_s_small_lit(nth(2, x));
+        let kl = (if al_eq(head(x), sym("+")) { xa_air_rt_s_small_lit(nth(1, x)) } else { None });
+        if (!kr.is_none()) {
+            xa_air_rt_s_lin_peel(nth(1, x), cons((if al_eq(head(x), sym("+")) { kr } else { (0 - kr) }), ks))
+        } else if (!kl.is_none()) {
+            xa_air_rt_s_lin_peel(nth(2, x), cons(kl, ks))
+        } else {
+            cons(x, ks)
+        }
+    } else {
+        cons(x, ks)
+    }
+}
+
+/// Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
+pub fn xa_air_rt_s_lin_sum(fs: Val, p: Val, k: Val, ks: Val) -> Val {
+    if ks.is_none() {
+        cons(p, k)
+    } else {
+        let k1 = (k + head(ks));
+        if (al_truthy(xa_air_rt_s_small_p(k1)) && al_truthy(xa_air_rt_s_room_p(fs, p, k1))) {
+            xa_air_rt_s_lin_sum(fs, p, k1, tail(ks))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
+pub fn xa_air_rt_s_lin(x: Val, env: Val, fs: Val) -> Val {
+    let pk = xa_air_rt_s_lin_peel(x, None);
+    let base = xa_air_rt_s_lin_atom(head(pk), env);
+    if base.is_none() {
+        None
+    } else {
+        xa_air_rt_s_lin_sum(fs, head(base), tail(base), tail(pk))
+    }
+}
+
+/// Records lin(a) - lin(b) <= c when both sides are linear terms.
+pub fn xa_air_rt_s_fact_lin(fs: Val, la: Val, lb: Val, c: Val) -> Val {
+    if (la.is_none() || lb.is_none()) {
+        fs
+    } else {
+        xa_air_rt_s_fact_add(fs, head(la), head(lb), ((c - tail(la)) + tail(lb)))
+    }
+}
+
+/// Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
+pub fn xa_air_rt_s_rel_lin(x: Val, env: Val, fs: Val) -> Val {
+    let l = xa_air_rt_s_lin(x, env, fs);
+    if ((!l.is_none()) && al_truthy(xa_air_rt_s_rel_p(head(l), env))) {
+        l
+    } else {
+        None
+    }
+}
+
+/// Returns true if linear term l is provably >= 0.
+pub fn xa_air_rt_s_nonneg_p(fs: Val, l: Val) -> Val {
+    (if (!l.is_none()) { xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), head(l), tail(l)) } else { None })
+}
+
+/// Adds the facts implied by comparison `(op a b)` evaluating to pol.
+pub fn xa_air_rt_s_cmp_facts(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Val) -> Val {
+    if al_eq(op, sym(">")) {
+        xa_air_rt_s_cmp_facts_lin(sym("<"), b, a, pol, env, fs)
+    } else if al_eq(op, sym(">=")) {
+        xa_air_rt_s_cmp_facts_lin(sym("<="), b, a, pol, env, fs)
+    } else if al_eq(op, sym("u>")) {
+        xa_air_rt_s_cmp_facts_lin(sym("u<"), b, a, pol, env, fs)
+    } else if al_eq(op, sym("u>=")) {
+        xa_air_rt_s_cmp_facts_lin(sym("u<="), b, a, pol, env, fs)
+    } else {
+        xa_air_rt_s_cmp_facts_lin(op, a, b, pol, env, fs)
+    }
+}
+
+/// Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
+pub fn xa_air_rt_s_cmp_facts_lin(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Val) -> Val {
+    let la = xa_air_rt_s_rel_lin(a, env, fs);
+    let lb = xa_air_rt_s_rel_lin(b, env, fs);
+    let z = cons(xa_air_rt_s_zero(), 0);
+    if al_eq(op, sym("<")) {
+        if al_truthy(pol) {
+            xa_air_rt_s_fact_lin(fs, la, lb, -1)
+        } else {
+            xa_air_rt_s_fact_lin(fs, lb, la, 0)
+        }
+    } else if al_eq(op, sym("<=")) {
+        if al_truthy(pol) {
+            xa_air_rt_s_fact_lin(fs, la, lb, 0)
+        } else {
+            xa_air_rt_s_fact_lin(fs, lb, la, -1)
+        }
+    } else if ((al_eq(op, sym("=")) && al_truthy(pol)) || (al_eq(op, sym("!=")) && (!al_truthy(pol)))) {
+        xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs, la, lb, 0), lb, la, 0)
+    } else if (al_eq(op, sym("u<")) || al_eq(op, sym("u<="))) {
+        let strict = (if al_eq(op, sym("u<")) { -1 } else { 0 });
+        if (al_truthy(pol) && al_truthy(xa_air_rt_s_nonneg_p(fs, lb))) {
+            xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs, z, la, 0), la, lb, strict)
+        } else if ((!al_truthy(pol)) && al_truthy(xa_air_rt_s_nonneg_p(fs, la)) && al_truthy(xa_air_rt_s_nonneg_p(fs, lb))) {
+            xa_air_rt_s_fact_lin(fs, lb, la, (-1 - strict))
+        } else {
+            fs
+        }
+    } else {
+        fs
+    }
+}
+
+/// Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
+pub fn xa_air_rt_s_cond_facts(c: Val, pol: Val, env: Val, fs: Val) -> Val {
+    if (!(pairp(c) && al_truthy(xa_air_proper_list_p(c)))) {
+        fs
+    } else {
+        let op = head(c);
+        let n = xa_list_len(c);
+        if (al_eq(op, sym("not")) && (n == 2)) {
+            xa_air_rt_s_cond_facts(nth(1, c), (!al_truthy(pol)), env, fs)
+        } else if al_eq(op, sym("and")) {
+            if al_truthy(pol) {
+                xa_air_rt_s_conj_facts(tail(c), true, env, fs)
+            } else {
+                fs
+            }
+        } else if al_eq(op, sym("or")) {
+            if al_truthy(pol) {
+                fs
+            } else {
+                xa_air_rt_s_conj_facts(tail(c), None, env, fs)
+            }
+        } else if ((n == 3) && al_truthy(xa_air_rt_in_list_p(op, vec![sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("!="), sym("u<"), sym("u<="), sym("u>"), sym("u>=")]))) {
+            xa_air_rt_s_cmp_facts(op, nth(1, c), nth(2, c), pol, env, fs)
+        } else {
+            fs
+        }
+    }
+}
+
+/// Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order.
+pub fn xa_air_rt_s_conj_facts(cs: Val, pol: Val, env: Val, fs: Val) -> Val {
+    if cs.is_none() {
+        fs
+    } else {
+        xa_air_rt_s_conj_facts(tail(cs), pol, env, xa_air_rt_s_cond_facts(head(cs), pol, env, fs))
+    }
+}
+
+/// Facts after local x takes the value of an if-expression: the join of both arms under their conditions.
+pub fn xa_air_rt_s_assign_if(fs: Val, x: Val, e: Val, env: Val) -> Val {
+    xa_air_rt_s_join(xa_air_rt_s_assign(xa_air_rt_s_cond_facts(nth(1, e), true, env, fs), x, nth(2, e), env), xa_air_rt_s_assign(xa_air_rt_s_cond_facts(nth(1, e), None, env, fs), x, nth(3, e), env))
+}
+
+/// Facts after local x takes the value of source expression e (if-expressions join both arms);
+/// a local that cannot matter to a bounds proof just loses its facts.
+pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
+    if (!(al_truthy(xa_air_rt_s_rel_p(x, env)))) {
+        xa_air_rt_s_elim(fs, x)
+    } else if (al_truthy(xa_air_rt_s_form_p(e, 4)) && al_eq(head(e), sym("if"))) {
+        xa_air_rt_s_assign_if(fs, x, e, env)
+    } else {
+        xa_air_rt_s_assign_lin(fs, x, xa_air_rt_s_rel_lin(e, env, fs))
+    }
+}
+
+/// Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
+pub fn xa_air_rt_s_assign_lin(fs: Val, x: Val, l: Val) -> Val {
+    if l.is_none() {
+        xa_air_rt_s_elim(fs, x)
+    } else if (head(l) == x) {
+        xa_air_rt_s_shift(fs, x, tail(l), None)
+    } else {
+        let fs1 = xa_air_rt_s_elim(fs, x);
+        xa_air_rt_s_fact_add(xa_air_rt_s_fact_add(fs1, x, head(l), tail(l)), head(l), x, (0 - tail(l)))
+    }
+}
+
+/// Chooses which index checks a w-byte access at source index idx must keep: both, neg, end, or none.
+pub fn xa_air_rt_s_check_mode(idx: Val, sl: Val, w: Val, env: Val, fs: Val) -> Val {
+    let l = xa_air_rt_s_lin(idx, env, fs);
+    let lo = xa_air_rt_s_nonneg_p(fs, l);
+    let hi = (if (!l.is_none()) { xa_air_rt_s_prove(fs, head(l), symbol_to_string(nth(1, sl)), (0 - (tail(l) + w))) } else { None });
+    if (al_truthy(lo) && al_truthy(hi)) {
+        sym("none")
+    } else if al_truthy(lo) {
+        sym("end")
+    } else if al_truthy(hi) {
+        sym("neg")
+    } else {
+        sym("both")
+    }
+}
+
+/// Keeps the facts of cands that still follow from fs.
+pub fn xa_air_rt_s_provable(fs: Val, cands: Val, acc: Val) -> Val {
+    if cands.is_none() {
+        reverse(acc)
+    } else {
+        let c = head(cands);
+        xa_air_rt_s_provable(fs, tail(cands), (if al_truthy(xa_air_rt_s_prove(fs, nth(0, c), nth(1, c), nth(2, c))) { cons(c, acc) } else { acc }))
+    }
+}
+
+/// Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
+pub fn xa_air_rt_s_cands_ys(ys: Val, x: Val, dfw: Val, dbw: Val, assigned: Val, acc: Val) -> Val {
+    if ys.is_none() {
+        acc
+    } else {
+        let y = head(ys);
+        let ef = (if (dfw.is_none() || al_truthy(xa_air_rt_in_list_p(y, assigned))) { None } else { xa_sb_get_val(y, dfw) });
+        let eb = (if (dbw.is_none() || al_truthy(xa_air_rt_in_list_p(y, assigned))) { None } else { xa_sb_get_val(y, dbw) });
+        let acc1 = (if ef.is_none() { acc } else { xa_air_rt_s_fact_add(acc, y, x, ef) });
+        xa_air_rt_s_cands_ys(tail(ys), x, dfw, dbw, assigned, (if eb.is_none() { acc1 } else { xa_air_rt_s_fact_add(acc1, x, y, eb) }))
+    }
+}
+
+/// Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
+pub fn xa_air_rt_s_loop_cands(xs: Val, fs: Val, assigned: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        let x = head(xs);
+        xa_air_rt_s_loop_cands(tail(xs), fs, assigned, xa_air_rt_s_cands_ys(xa_air_rt_s_atoms(fs, None), x, xa_air_rt_s_dists(fs, x), xa_air_rt_s_dists(xa_air_rt_s_rev(fs, None), x), assigned, acc))
+    }
+}
+
+/// Drops facts about names from the break-point fact sets recorded since old (they leave a let scope).
+pub fn xa_air_rt_s_brk_elim(brk: Val, old: Val, names: Val, acc: Val) -> Val {
+    if (al_eq(brk, old) || (!pairp(brk))) {
+        xa_rev_prepend(acc, brk)
+    } else {
+        xa_air_rt_s_brk_elim(tail(brk), old, names, cons(xa_air_rt_s_elim_all(head(brk), names), acc))
+    }
+}
+
 /// Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
-pub fn xa_air_rt_s_expr(x: Val, want: Val, env: Val) -> Val {
-    let typed = xa_air_rt_s_expr_type(x, env);
+pub fn xa_air_rt_s_expr(x: Val, want: Val, env: Val, fs: Val) -> Val {
+    let typed = xa_air_rt_s_expr_type(x, env, fs);
     let actual = head(typed);
     if al_eq(actual, want) {
         tail(typed)
@@ -619,8 +1406,18 @@ pub fn xa_air_rt_s_expr(x: Val, want: Val, env: Val) -> Val {
     }
 }
 
+/// Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
+pub fn xa_air_rt_s_bool_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let e = xa_air_rt_s_expr(head(xs), sym("bool"), env, fs);
+        xa_air_rt_s_bool_args(tail(xs), pol, env, xa_air_rt_s_cond_facts(head(xs), pol, env, fs), cons(e, acc))
+    }
+}
+
 /// Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
-pub fn xa_air_rt_s_expr_type(x: Val, env: Val) -> Val {
+pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
     if (numberp(x) && (!f64p(x))) {
         if ((x < -9223372036854775808) || (x > 9223372036854775807)) {
             panic!("{}", "Alien-S: i64 literal out of range");
@@ -637,23 +1434,39 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val) -> Val {
         let op = head(x);
         if (al_eq(op, sym("len")) && al_truthy(xa_air_rt_s_form_p(x, 2))) {
             cons(sym("i64"), nth(1, xa_air_rt_s_slice(nth(1, x), env)))
-        } else if ((al_eq(op, sym("at")) || al_eq(op, sym("at-unchecked"))) && al_truthy(xa_air_rt_s_form_p(x, 3))) {
+        } else if (al_eq(op, sym("at")) && al_truthy(xa_air_rt_s_form_p(x, 3))) {
             let sl = xa_air_rt_s_slice(nth(1, x), env);
-            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
-            cons(sym("i64"), (if al_eq(op, sym("at")) { vec![sym("xa-s-byte-at"), head(sl), nth(1, sl), idx] } else { vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), head(sl), idx]] }))
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs);
+            cons(sym("i64"), (if al_eq(mode, sym("none")) { vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), head(sl), idx]] } else { vec![sym("xa-s-byte-at"), mode, head(sl), nth(1, sl), idx] }))
+        } else if (al_eq(op, sym("at-unchecked")) && al_truthy(xa_air_rt_s_form_p(x, 3))) {
+            let sl = xa_air_rt_s_slice(nth(1, x), env);
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+            cons(sym("i64"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), head(sl), idx]])
+        } else if (al_eq(op, sym("load-u64")) && al_truthy(xa_air_rt_s_form_p(x, 3))) {
+            let sl = xa_air_rt_s_slice(nth(1, x), env);
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 8, env, fs);
+            cons(sym("i64"), (if al_eq(mode, sym("none")) { vec![sym("load"), sym("i64"), head(sl), idx] } else { vec![sym("xa-s-load-u64"), mode, head(sl), nth(1, sl), idx] }))
+        } else if (al_eq(op, sym("ctz")) && al_truthy(xa_air_rt_s_form_p(x, 2))) {
+            cons(sym("i64"), vec![sym("ctz"), xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs)])
         } else if (al_eq(op, sym("if")) && al_truthy(xa_air_rt_s_form_p(x, 4))) {
-            let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env);
-            let a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
-            let b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env);
+            let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs);
+            let a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), true, env, fs));
+            let b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), None, env, fs));
             cons(sym("i64"), vec![sym("if"), c, a, b])
+        } else if ((al_eq(op, sym("and")) || al_eq(op, sym("or"))) && (xa_list_len(x) >= 2)) {
+            cons(sym("bool"), cons(op, xa_air_rt_s_bool_args(tail(x), al_eq(op, sym("and")), env, fs, None)))
+        } else if (al_eq(op, sym("not")) && al_truthy(xa_air_rt_s_form_p(x, 2))) {
+            cons(sym("bool"), vec![sym("not"), xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs)])
         } else if (al_truthy(xa_air_rt_s_form_p(x, 3)) && al_truthy(xa_air_rt_s_binop_p(op))) {
             let math = xa_air_rt_in_list_p(op, vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")]);
-            let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env);
-            let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs);
+            let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
             cons((if al_truthy(math) { sym("i64") } else { sym("bool") }), vec![xa_air_rt_s_binop_target(op), a, b])
         } else if (al_truthy(xa_air_rt_s_form_p(x, 3)) && al_truthy(xa_air_rt_s_shift_p(op))) {
-            let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env);
-            let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs);
+            let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
             cons(sym("i64"), vec![op, a, xa_air_rt_s_shift_cnt(b)])
         } else {
             panic!("{}", "Alien-S: unsupported expression or wrong operand count");
@@ -663,9 +1476,9 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val) -> Val {
     }
 }
 
-/// Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator.
+/// Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
 pub fn xa_air_rt_s_binop_p(op: Val) -> Val {
-    xa_air_rt_in_list_p(op, vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">=")])
+    xa_air_rt_in_list_p(op, vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">="), sym("u<"), sym("u<="), sym("u>"), sym("u>=")])
 }
 
 /// Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
@@ -697,78 +1510,129 @@ pub fn xa_air_rt_s_shift_cnt(b: Val) -> Val {
     }
 }
 
-/// Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env).
-pub fn xa_air_rt_s_bindings(bs: Val, env: Val, acc: Val) -> Val {
+/// Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
+pub fn xa_air_rt_s_bindings(bs: Val, env: Val, fs: Val, acc: Val, names: Val) -> Val {
     if bs.is_none() {
-        cons(reverse(acc), env)
+        vec![reverse(acc), env, fs, names]
     } else {
         let b = head(bs);
         let valid = (if (al_truthy(xa_air_rt_s_form_p(b, 3)) && al_eq(nth(1, b), sym("i64"))) { true } else { panic!("{}", "Alien-S: expected (name i64 initializer)") });
         let nm = xa_air_rt_s_name(head(b));
-        let init = xa_air_rt_s_expr(nth(2, b), sym("i64"), env);
-        xa_air_rt_s_bindings(tail(bs), xa_sb_put(nm, sym("i64"), env), cons(vec![head(b), sym("i64"), init], acc))
+        let init = xa_air_rt_s_expr(nth(2, b), sym("i64"), env, fs);
+        xa_air_rt_s_bindings(tail(bs), xa_sb_put(nm, sym("i64"), env), xa_air_rt_s_assign(fs, nm, nth(2, b), env), cons(vec![head(b), sym("i64"), init], acc), cons(nm, names))
     }
 }
 
 /// Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
-pub fn xa_air_rt_s_let_bindings(bs: Val, outer_env: Val, body_env: Val, seen: Val, acc: Val) -> Val {
+/// Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
+/// Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
+pub fn xa_air_rt_s_let_bindings(bs: Val, outer_env: Val, body_env: Val, fs0: Val, fs: Val, seen: Val, acc: Val, syms: Val) -> Val {
     if bs.is_none() {
-        cons(reverse(acc), body_env)
+        vec![reverse(acc), body_env, fs, xa_air_rt_s_sym_names(syms, None)]
     } else {
         let b = head(bs);
         let valid = (if (al_truthy(xa_air_rt_s_form_p(b, 3)) && al_eq(nth(1, b), sym("i64"))) { true } else { panic!("{}", "Alien-S: expected (name i64 initializer)") });
         let nm = xa_air_rt_s_name(head(b));
         let dup = (if (xa_sb_get(nm, seen)).is_none() { true } else { panic!("{}", concat("Alien-S: duplicate let binding ", nm)) });
-        let init = xa_air_rt_s_expr(nth(2, b), sym("i64"), outer_env);
-        xa_air_rt_s_let_bindings(tail(bs), outer_env, xa_sb_put(nm, sym("i64"), body_env), xa_sb_put(nm, true, seen), cons(vec![head(b), sym("i64"), init], acc))
+        let init = xa_air_rt_s_expr(nth(2, b), sym("i64"), outer_env, fs0);
+        let fs1 = (if al_truthy(xa_air_rt_s_mentions_p(vec![nth(2, b)], syms)) { xa_air_rt_s_elim(fs, nm) } else { xa_air_rt_s_assign(fs, nm, nth(2, b), outer_env) });
+        xa_air_rt_s_let_bindings(tail(bs), outer_env, xa_sb_put(nm, sym("i64"), body_env), fs0, fs1, xa_sb_put(nm, true, seen), cons(vec![head(b), sym("i64"), init], acc), cons(head(b), syms))
     }
 }
 
-/// Expands a list of typed Alien-S statements in order under env.
-pub fn xa_air_rt_s_stmts(xs: Val, env: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        reverse(acc)
+/// Converts bound symbols to their name strings.
+pub fn xa_air_rt_s_sym_names(syms: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        acc
     } else {
-        let s = xa_air_rt_s_stmt(head(xs), env);
-        xa_air_rt_s_stmts(tail(xs), env, cons(s, acc))
+        xa_air_rt_s_sym_names(tail(syms), cons(symbol_to_string(head(syms)), acc))
     }
 }
 
-/// Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form.
-pub fn xa_air_rt_s_stmt(x: Val, env: Val) -> Val {
+/// Expands statements in order, threading facts; returns (stmts facts exits brk).
+/// After a statement that never falls through, the rest is unreachable and keeps the earlier facts.
+pub fn xa_air_rt_s_stmts(xs: Val, env: Val, fs: Val, brk: Val, acc: Val, exits: Val) -> Val {
+    if xs.is_none() {
+        vec![reverse(acc), fs, exits, brk]
+    } else {
+        let r = xa_air_rt_s_stmt(head(xs), env, fs, brk);
+        xa_air_rt_s_stmts(tail(xs), env, (if al_truthy(nth(2, r)) { fs } else { nth(1, r) }), nth(3, r), cons(nth(0, r), acc), (if al_truthy(exits) { exits } else { nth(2, r) }))
+    }
+}
+
+/// Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
+pub fn xa_air_rt_s_scope(head_2: Val, b: Val, body: Val, brk: Val) -> Val {
+    let r = xa_air_rt_s_stmts(body, nth(1, b), nth(2, b), brk, None, None);
+    let names = nth(3, b);
+    vec![cons(head_2, cons(nth(0, b), nth(0, r))), xa_air_rt_s_elim_all(nth(1, r), names), nth(2, r), xa_air_rt_s_brk_elim(nth(3, r), brk, names, None)]
+}
+
+/// Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt.
+pub fn xa_air_rt_s_arm(x: Val, env: Val, fs: Val, brk: Val) -> Val {
+    let r = xa_air_rt_s_stmts(vec![x], env, fs, brk, None, None);
+    vec![head(nth(0, r)), nth(1, r), nth(2, r), nth(3, r)]
+}
+
+/// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+pub fn xa_air_rt_s_while_fix(x: Val, env: Val, base: Val, cands: Val, brk: Val) -> Val {
+    let head_2 = xa_air_rt_s_fact_add_all(base, cands);
+    let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, head_2);
+    let r = xa_air_rt_s_stmts(tail(tail(x)), env, xa_air_rt_s_cond_facts(nth(1, x), true, env, head_2), None, None, None);
+    let kept = (if al_truthy(nth(2, r)) { cands } else { xa_air_rt_s_provable(nth(1, r), cands, None) });
+    if (xa_list_len(kept) < xa_list_len(cands)) {
+        xa_air_rt_s_while_fix(x, env, base, kept, brk)
+    } else {
+        vec![cons(sym("while"), cons(c, nth(0, r))), xa_air_rt_s_join_all(nth(3, r), xa_air_rt_s_cond_facts(nth(1, x), None, env, head_2)), None, brk]
+    }
+}
+
+/// Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
+/// of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
+pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
     if (!(pairp(x) && al_truthy(xa_air_proper_list_p(x)))) {
         panic!("{}", "Alien-S: expected a statement");
     } else {
         let op = head(x);
         let n = xa_list_len(x);
         if (al_eq(op, sym("return")) && (n == 2)) {
-            vec![sym("ret"), xa_air_rt_s_expr(nth(1, x), sym("i64"), env)]
+            vec![vec![sym("ret"), xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs)], fs, true, brk]
         } else if (al_eq(op, sym("set!")) && (n == 3)) {
             let v = nth(1, x);
             if al_eq(xa_air_rt_s_binding(v, env), sym("i64")) {
-                vec![sym("set!"), v, xa_air_rt_s_expr(nth(2, x), sym("i64"), env)]
+                vec![vec![sym("set!"), v, xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs)], xa_air_rt_s_assign(fs, symbol_to_string(v), nth(2, x), env), None, brk]
             } else {
                 panic!("{}", "Alien-S: slice parameters cannot be assigned");
             }
         } else if (al_eq(op, sym("put!")) && (n == 4)) {
             let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
-            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
-            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env);
-            vec![sym("xa-s-byte-put"), head(sl), nth(1, sl), idx, val]
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
+            let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 1, env, fs);
+            vec![vec![sym("xa-s-byte-put"), mode, head(sl), nth(1, sl), idx, val], fs, None, brk]
+        } else if (al_eq(op, sym("break")) && (n == 1)) {
+            if al_eq(brk, sym("none")) {
+                panic!("{}", "Alien-S: break outside while");
+            } else {
+                vec![vec![sym("break")], fs, true, cons(fs, brk)]
+            }
         } else if (al_eq(op, sym("let")) && (n >= 3) && al_truthy(xa_air_proper_list_p(nth(1, x)))) {
-            let b = xa_air_rt_s_let_bindings(nth(1, x), env, env, HashMap::new(), None);
-            cons(sym("let"), cons(head(b), xa_air_rt_s_stmts(tail(tail(x)), tail(b), None)))
+            xa_air_rt_s_scope(sym("let"), xa_air_rt_s_let_bindings(nth(1, x), env, env, fs, fs, HashMap::new(), None, None), tail(tail(x)), brk)
         } else if (al_eq(op, sym("let*")) && (n >= 3) && al_truthy(xa_air_proper_list_p(nth(1, x)))) {
-            let b = xa_air_rt_s_bindings(nth(1, x), env, None);
-            cons(sym("let*"), cons(head(b), xa_air_rt_s_stmts(tail(tail(x)), tail(b), None)))
+            xa_air_rt_s_scope(sym("let*"), xa_air_rt_s_bindings(nth(1, x), env, fs, None, None), tail(tail(x)), brk)
         } else if (al_eq(op, sym("if")) && ((n == 3) || (n == 4))) {
-            let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env);
-            let arms = xa_air_rt_s_stmts(tail(tail(x)), env, None);
-            cons(sym("if"), cons(c, arms))
+            let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs);
+            let rt = xa_air_rt_s_arm(nth(2, x), env, xa_air_rt_s_cond_facts(nth(1, x), true, env, fs), brk);
+            let fe = xa_air_rt_s_cond_facts(nth(1, x), None, env, fs);
+            let re = (if (n == 4) { xa_air_rt_s_arm(nth(3, x), env, fe, nth(3, rt)) } else { vec![None, fe, None, nth(3, rt)] });
+            let ext = nth(2, rt);
+            let exe = nth(2, re);
+            vec![(if (n == 4) { vec![sym("if"), c, nth(0, rt), nth(0, re)] } else { vec![sym("if"), c, nth(0, rt)] }), (if (al_truthy(ext) && al_truthy(exe)) { fs } else { (if al_truthy(ext) { nth(1, re) } else { (if al_truthy(exe) { nth(1, rt) } else { xa_air_rt_s_join(nth(1, rt), nth(1, re)) }) }) }), (if al_truthy(ext) { exe } else { None }), nth(3, re)]
         } else if (al_eq(op, sym("while")) && (n >= 3)) {
-            cons(sym("while"), cons(xa_air_rt_s_expr(nth(1, x), sym("bool"), env), xa_air_rt_s_stmts(tail(tail(x)), env, None)))
+            let assigned = xa_air_rt_s_assigned(tail(tail(x)), None);
+            xa_air_rt_s_while_fix(x, env, xa_air_rt_s_elim_all(fs, assigned), xa_air_rt_s_loop_cands(assigned, fs, assigned, None), brk)
         } else if al_eq(op, sym("progn")) {
-            cons(sym("progn"), xa_air_rt_s_stmts(tail(x), env, None))
+            let r = xa_air_rt_s_stmts(tail(x), env, fs, brk, None, None);
+            vec![cons(sym("progn"), nth(0, r)), nth(1, r), nth(2, r), nth(3, r)]
         } else {
             panic!("{}", "Alien-S: unsupported statement or wrong operand count");
         }
@@ -782,7 +1646,9 @@ pub fn xa_air_rt_s_expand(form: Val) -> Val {
     } else {
         let name = xa_air_rt_s_name(nth(1, form));
         let p = xa_air_rt_s_params(nth(2, form), HashMap::new(), None, None);
-        let body = xa_air_rt_s_stmts(tail(tail(tail(tail(tail(form))))), nth(0, p), None);
+        let src = tail(tail(tail(tail(tail(form)))));
+        let env = xa_sb_put("xa-s-rel", xa_air_rt_s_relevant(src, xa_air_rt_s_slice_syms(nth(2, form), None)), nth(0, p));
+        let body = nth(0, xa_air_rt_s_stmts(src, env, None, sym("none"), None, None));
         let ptrs = nth(2, p);
         let stmts = (if ptrs.is_none() { body } else { vec![cons(sym("let"), cons(ptrs, body))] });
         append(vec![sym("routine"), name, nth(1, p), sym("->"), vec![sym("i64")], vec![sym("attrs"), sym("noguard")]], stmts)
@@ -1344,50 +2210,87 @@ pub fn xa_air_rt_apply_unop(hd: Val, pair_op: Val, st: Val) -> Val {
     }
 }
 
-/// Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
-/// (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
-pub fn xa_air_rt_s_byte_at(ptr: Val, len_2: Val, idx: Val, st: Val) -> Val {
-    let neg = xa_air_rt_emit1("neg_", "b1", "l.lt", vec![idx, vec![sym("imm-i"), 0]], st);
-    let err = xa_air_rt_fresh_blk("soob_", tail(neg));
-    let upper = xa_air_rt_fresh_blk("supper_", tail(err));
-    let ok = xa_air_rt_fresh_blk("sat_", tail(upper));
-    let err_ref = vec![sym("blk-ref"), head(err), None];
-    let neg_br = xa_air_mk_term("br", vec![head(head(neg)), err_ref, vec![sym("blk-ref"), head(upper), None]], None, None);
-    let st1 = xa_air_rt_close_blk(neg_br, tail(ok));
-    let st2 = xa_air_rt_open_blk(head(upper), None, None, st1);
-    let end = xa_air_rt_emit1("end_", "b1", "l.ge", vec![idx, len_2], st2);
-    let end_br = xa_air_mk_term("br", vec![head(head(end)), err_ref, vec![sym("blk-ref"), head(ok), None]], None, None);
-    let st3 = xa_air_rt_close_blk(end_br, tail(end));
-    let st4 = xa_air_rt_open_blk(head(err), None, vec!["cold"], st3);
-    let st5 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), st4);
-    let st6 = xa_air_rt_open_blk(head(ok), None, None, st5);
-    let byte = xa_air_rt_emit1("ld_", "i8", "l.load", vec![vec![sym("imm-type"), "i8"], ptr, idx], st6);
+/// Emits `opc a b` (true means out of bounds) in the open block and closes it with a branch to err-ref
+/// or a fresh continuation block; returns (continuation-block . st) with the continuation still unopened.
+pub fn xa_air_rt_s_guard(opc: Val, a: Val, b: Val, err_ref: Val, st: Val) -> Val {
+    let c = xa_air_rt_emit1("ck_", "b1", opc, vec![a, b], st);
+    let nx = xa_air_rt_fresh_blk("sck_", tail(c));
+    let br = xa_air_mk_term("br", vec![head(head(c)), err_ref, vec![sym("blk-ref"), head(nx), None]], None, None);
+    cons(head(nx), xa_air_rt_close_blk(br, tail(nx)))
+}
+
+/// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+/// Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
+pub fn xa_air_rt_s_guards_loop(specs: Val, tmp: Val, err_ref: Val, nxt: Val, st: Val) -> Val {
+    if specs.is_none() {
+        cons(nxt, st)
+    } else {
+        let st1 = (if nxt.is_none() { st } else { xa_air_rt_open_blk(nxt, None, None, st) });
+        let sp = head(specs);
+        if (head(sp) == "sub8") {
+            let r = xa_air_rt_emit1("lm_", "i64", "l.sub", vec![nth(1, sp), vec![sym("imm-i"), 8]], st1);
+            xa_air_rt_s_guards_loop(tail(specs), head(head(r)), err_ref, None, tail(r))
+        } else {
+            let g = xa_air_rt_s_guard(head(sp), nth(1, sp), (if al_eq(nth(2, sp), sym("tmp")) { tmp } else { nth(2, sp) }), err_ref, st1);
+            xa_air_rt_s_guards_loop(tail(specs), tmp, err_ref, head(g), tail(g))
+        }
+    }
+}
+
+/// Emits typed Alien-S bounds guards (ending in a guard), one shared cold `trap bounds` block, and
+/// opens the in-bounds continuation block.
+pub fn xa_air_rt_s_guarded(specs: Val, st: Val) -> Val {
+    let chk = (if specs.is_none() { panic!("{}", "xa-air-rt: checked access without guards") } else { true });
+    let err = xa_air_rt_fresh_blk("soob_", st);
+    let r = xa_air_rt_s_guards_loop(specs, None, vec![sym("blk-ref"), head(err), None], None, tail(err));
+    let st1 = xa_air_rt_open_blk(head(err), None, vec!["cold"], tail(r));
+    let st2 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), st1);
+    xa_air_rt_open_blk(head(r), None, None, st2)
+}
+
+/// Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+/// "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
+/// rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
+/// traps and then idx u> len - 8 rejects both negative and too-large idx.
+pub fn xa_air_rt_s_idx_specs(mode: Val, len_2: Val, idx: Val, w: Val) -> Val {
+    let neg = vec!["l.lt", idx, vec![sym("imm-i"), 0]];
+    let has_end = ((mode == "both") || (mode == "end"));
+    if (!(al_truthy(has_end) || (mode == "neg") || (mode == "none"))) {
+        panic!("{}", concat("xa-air-rt: unknown typed Alien-S check mode ", mode.to_string()));
+    } else if ((w == 8) && al_truthy(has_end)) {
+        vec![vec!["l.lt", len_2, vec![sym("imm-i"), 8]], vec!["sub8", len_2], vec!["l.ugt", idx, sym("tmp")]]
+    } else if (mode == "none") {
+        None
+    } else if (w == 8) {
+        vec![neg]
+    } else if (mode == "both") {
+        vec![neg, vec!["l.ge", idx, len_2]]
+    } else if (mode == "end") {
+        vec![vec!["l.ge", idx, len_2]]
+    } else {
+        vec![neg]
+    }
+}
+
+/// Checked byte read for typed Alien-S `at`: emits the index guards mode requires, then zero-extends the byte.
+pub fn xa_air_rt_s_byte_at(mode: Val, ptr: Val, len_2: Val, idx: Val, st: Val) -> Val {
+    let st1 = xa_air_rt_s_guarded(xa_air_rt_s_idx_specs(mode, len_2, idx, 1), st);
+    let byte = xa_air_rt_emit1("ld_", "i8", "l.load", vec![vec![sym("imm-type"), "i8"], ptr, idx], st1);
     xa_air_rt_emit1("cv_", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], head(head(byte))], tail(byte))
 }
 
-/// Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
-/// or value outside 0..255 (unsigned > 255) before truncating and storing i8.
-pub fn xa_air_rt_s_byte_put(ptr: Val, len_2: Val, idx: Val, val: Val, st: Val) -> Val {
-    let neg = xa_air_rt_emit1("neg_", "b1", "l.lt", vec![idx, vec![sym("imm-i"), 0]], st);
-    let err = xa_air_rt_fresh_blk("soob_", tail(neg));
-    let upper = xa_air_rt_fresh_blk("supper_", tail(err));
-    let rng = xa_air_rt_fresh_blk("srng_", tail(upper));
-    let ok = xa_air_rt_fresh_blk("sput_", tail(rng));
-    let err_ref = vec![sym("blk-ref"), head(err), None];
-    let neg_br = xa_air_mk_term("br", vec![head(head(neg)), err_ref, vec![sym("blk-ref"), head(upper), None]], None, None);
-    let st1 = xa_air_rt_close_blk(neg_br, tail(ok));
-    let st2 = xa_air_rt_open_blk(head(upper), None, None, st1);
-    let end = xa_air_rt_emit1("end_", "b1", "l.ge", vec![idx, len_2], st2);
-    let end_br = xa_air_mk_term("br", vec![head(head(end)), err_ref, vec![sym("blk-ref"), head(rng), None]], None, None);
-    let st3 = xa_air_rt_close_blk(end_br, tail(end));
-    let st4 = xa_air_rt_open_blk(head(rng), None, None, st3);
-    let badv = xa_air_rt_emit1("rng_", "b1", "l.ugt", vec![val, vec![sym("imm-i"), 255]], st4);
-    let rng_br = xa_air_mk_term("br", vec![head(head(badv)), err_ref, vec![sym("blk-ref"), head(ok), None]], None, None);
-    let st5 = xa_air_rt_close_blk(rng_br, tail(badv));
-    let st6 = xa_air_rt_open_blk(head(err), None, vec!["cold"], st5);
-    let st7 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), st6);
-    let st8 = xa_air_rt_open_blk(head(ok), None, None, st7);
-    let bval = xa_air_rt_emit1("cv_", "i8", "l.trunc", vec![vec![sym("imm-type"), "i8"], val], st8);
+/// Checked little-endian 8-byte read for typed Alien-S `load-u64` (unaligned; both targets are little-endian).
+pub fn xa_air_rt_s_load_u64(mode: Val, ptr: Val, len_2: Val, idx: Val, st: Val) -> Val {
+    let st1 = xa_air_rt_s_guarded(xa_air_rt_s_idx_specs(mode, len_2, idx, 8), st);
+    xa_air_rt_emit1("ld_", "i64", "l.load", vec![vec![sym("imm-type"), "i64"], ptr, idx], st1)
+}
+
+/// Checked byte store for typed Alien-S `put!`: the index guards mode requires, then a value guard
+/// (unsigned val > 255) before truncating and storing i8.
+pub fn xa_air_rt_s_byte_put(mode: Val, ptr: Val, len_2: Val, idx: Val, val: Val, st: Val) -> Val {
+    let specs = xa_append_fast(xa_air_rt_s_idx_specs(mode, len_2, idx, 1), vec![vec!["l.ugt", val, vec![sym("imm-i"), 255]]]);
+    let st1 = xa_air_rt_s_guarded(specs, st);
+    let bval = xa_air_rt_emit1("cv_", "i8", "l.trunc", vec![vec![sym("imm-type"), "i8"], val], st1);
     xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval))
 }
 
@@ -1419,7 +2322,9 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
     } else if (kind == sym("fma")) {
         xa_air_rt_emit1("fm_", extra, "l.fma", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("s-byte-at")) {
-        xa_air_rt_s_byte_at(head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
+        xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
+    } else if (kind == sym("s-load-u64")) {
+        xa_air_rt_s_load_u64(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("load")) {
         xa_air_rt_emit1("ld_", extra, "l.load", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
     } else if (kind == sym("load-acq")) {
@@ -1472,7 +2377,7 @@ pub fn xa_air_rt_collect_ops(vals: Val, acc: Val) -> Val {
 /// Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> Val {
     if (kind == sym("s-byte-put")) {
-        xa_air_rt_s_byte_put(head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
+        xa_air_rt_s_byte_put(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
     } else if (kind == sym("store")) {
         xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("store-rel")) {
@@ -2067,7 +2972,9 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
                 xa_air_rt_step_cond(ce, then_b, None, else_b, None, cons(vec![sym("k-if-expr-enter"), te, ee, pre_sids, pre_vals, then_b, else_b], kstk), tail(bre))
             }
         } else if (hd == "xa-s-byte-at") {
-            xa_air_rt_eval_args(sym("s-byte-at"), None, tail(form), None, kstk, st)
+            xa_air_rt_eval_args(sym("s-byte-at"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+        } else if (hd == "xa-s-load-u64") {
+            xa_air_rt_eval_args(sym("s-load-u64"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), None, kstk, st)
         } else if (hd == "load") {
             let mty = xa_air_rt_parse_ty(nth(1, form));
             let fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form));
@@ -2239,7 +3146,7 @@ pub fn xa_air_rt_step_stmt(form: Val, kstk: Val, st: Val) -> Val {
         } else if (hd == "tailcall-clo") {
             xa_air_rt_eval_args(sym("tailcall-clo"), None, tail(form), true, kstk, st)
         } else if (hd == "xa-s-byte-put") {
-            xa_air_rt_eval_args(sym("s-byte-put"), None, tail(form), true, kstk, st)
+            xa_air_rt_eval_args(sym("s-byte-put"), xa_air_rt_kw_str(nth(1, form)), tail(tail(form)), true, kstk, st)
         } else if (hd == "store") {
             let mty = xa_air_rt_parse_ty(nth(1, form));
             let fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form));
@@ -3077,8 +3984,8 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc))
             } else if ((hd == "sdiv") || (hd == "udiv") || (hd == "srem") || (hd == "urem")) {
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
-            } else if ((hd == "xa-s-byte-at") || (hd == "xa-s-byte-put")) {
-                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
+            } else if ((hd == "xa-s-byte-at") || (hd == "xa-s-load-u64") || (hd == "xa-s-byte-put")) {
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
             } else if (hd == "trap") {
                 let kind = xa_air_rt_kw_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons((if (kind == "user") { "rt_b_error" } else { xa_air_rt_trap_label(kind) }), acc))
