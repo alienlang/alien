@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 481 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 482 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -932,9 +932,13 @@ def xa_sys_slot_ldepth():
 def xa_sys_slot_rbpuse():
     return 21
 
-# Expected tuple length (22) of the Alien-S compile state vector, verified by selftest.
-def xa_sys_state_size():
+# Named index (22) recording an explicit (caller-frame lo hi) window for frameless rbp stores.
+def xa_sys_slot_cframe():
     return 22
+
+# Expected tuple length (23) of the Alien-S compile state vector, verified by selftest.
+def xa_sys_state_size():
+    return 23
 
 # Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
 def xa_sys_st_set_loop(xs, i, v, k, acc):
@@ -1313,7 +1317,7 @@ def xa_sys_memrole(mn):
         return None
 
 # index of a register operand whose VALUE is copied into another register / pushed
-# Enforce Alien-S memory safety rules: forbid rsp stores/lea and out-of-window or indexed rbp accesses.
+# Enforce Alien-S memory safety rules: forbid rsp stores/lea, frameless rbp stores/lea (unless caller-frame bounded), and out-of-window or indexed rbp accesses.
 def xa_sys_mem_err(what, mn, args, st):
     r = xa_sys_memrole(mn)
     if (r is None):
@@ -1326,6 +1330,16 @@ def xa_sys_mem_err(what, mn, args, st):
             return (what + ": stores through rsp are rejected (the return address lives there)")
         elif (al_equal(b, 4) and al_equal(k, "lea")):
             return (what + ": lea of rsp is rejected (stack aliasing)")
+        elif (al_equal(b, 5) and (nth(9, st) is None) and (al_equal(k, "store") or al_equal(k, "lea"))):
+            cf = nth(xa_sys_slot_cframe(), st)
+            if (cf is None):
+                return (what + (": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)" if al_equal(k, "lea") else ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)"))
+            elif (off is None):
+                return (what + ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)")
+            elif (not ((off >= head(cf)) and (off <= tail(cf)))):
+                return (what + (": rbp lea offset outside the declared caller-frame window" if al_equal(k, "lea") else ": rbp store offset outside the declared caller-frame window"))
+            else:
+                return None
         elif (al_equal(b, 5) and al_truthy(nth(9, st)) and (off is None)):
             return (what + ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)")
         elif (al_equal(b, 5) and al_truthy(nth(9, st)) and (not ((off <= nth(18, st)) and (off >= (0 - nth(14, st)))))):
@@ -1354,13 +1368,13 @@ def xa_sys_dest_idx(mn):
 def xa_sys_compare_op_p(mn):
     return xa_sys_memq(mn, ["cmp-ri", "cmp-rr", "test-ri", "test-rr"])
 
-# STRUCTURAL rule: rsp (and rbp in a prologued routine) may appear as a register operand only as the destination,
-# as a memory base (the memory checks above then apply) or in a compare; every other read of it is rejected, so no
-# op can copy or combine it into another register (this covers imul-rri, mul/div, cmov, push, call-r, ...).
+# STRUCTURAL rule: rsp and rbp may appear as a register operand only as the destination,
+# as a memory base (the memory checks above then apply), in a compare, or (for frameless rbp) in push;
+# every other read is rejected so no op can copy or combine it into another register.
 def xa_sys_copy_scan(spec, args, i, mn, st):
     if (args is None):
         return None
-    elif (al_equal(al_sub(spec, i, (i + 1)), "r") and (al_equal(head(args), 4) or (al_equal(head(args), 5) and al_truthy(nth(9, st)))) and (not al_equal(i, xa_sys_dest_idx(mn))) and (not (al_truthy(xa_sys_memrole(mn)) and al_equal(i, nth(0, xa_sys_memrole(mn))))) and (not al_truthy(xa_sys_compare_op_p(mn)))):
+    elif (al_equal(al_sub(spec, i, (i + 1)), "r") and (al_equal(head(args), 4) or (al_equal(head(args), 5) and (al_truthy(nth(9, st)) or (not al_equal(mn, "push"))))) and (not al_equal(i, xa_sys_dest_idx(mn))) and (not (al_truthy(xa_sys_memrole(mn)) and al_equal(i, nth(0, xa_sys_memrole(mn))))) and (not al_truthy(xa_sys_compare_op_p(mn)))):
         return True
     else:
         return xa_sys_copy_scan(spec, tail(args), (i + 1), mn, st)
@@ -1882,6 +1896,8 @@ def xa_sys_h_prologue(f, st):
         return xa_sys_err(st, "prologue: a jump, call or address-of a local label before the prologue could skip it")
     elif (not (xa_sys_clobber_bad(nth(4, st), st) is None)):
         return xa_sys_err(st, "prologue: the frameless prefix writes a callee-saved register without (clobbers ...) (the prologue would save the modified value)")
+    elif (not (nth(xa_sys_slot_cframe(), st) is None)):
+        return xa_sys_err(st, "prologue: incompatible with (caller-frame ...)")
     elif al_truthy(nth(xa_sys_slot_rbpuse(), st)):
         return xa_sys_err(st, "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)")
     elif ((n < 3) or (n > 4096)):
@@ -1899,6 +1915,8 @@ def xa_sys_h_frame_enter(f, st):
         return xa_sys_err(st, "frame-enter: expected (frame-enter <bytes>)")
     elif (not al_equal(xa_list_len(nth(0, st)), 1)):
         return xa_sys_err(st, "frame-enter must be the first statement (and appear once)")
+    elif (not (nth(xa_sys_slot_cframe(), st) is None)):
+        return xa_sys_err(st, "frame-enter: incompatible with (caller-frame ...)")
     elif ((n < 8) or (n > 1048576) or (not al_equal((n % 8), 0))):
         return xa_sys_err(st, "frame-enter: bytes must be a multiple of 8 in 8..1048576")
     else:
@@ -2384,6 +2402,20 @@ def xa_sys_attrs(fs, st):
             return cons("clobbers: caller-saved registers are always writable; list only rbx rsp rbp r12-r15", None)
         else:
             return xa_sys_attrs(tail(fs), xa_sys_st_set(st, 11, xa_sys_revapp(rs, nth(11, st))))
+    elif al_equal(h, "caller-frame"):
+        if (not al_equal(xa_list_len(head(fs)), 3)):
+            return cons("caller-frame: expected (caller-frame <lo> <hi>)", None)
+        else:
+            lo = nth(1, head(fs))
+            hi = nth(2, head(fs))
+            if (not (al_truthy(xa_sys_int_p(lo)) and al_truthy(xa_sys_int_p(hi)))):
+                return cons("caller-frame: expected (caller-frame <lo> <hi>)", None)
+            elif ((lo < -1048576) or (hi > -40) or (lo > hi)):
+                return cons("caller-frame: window must satisfy -1048576 <= lo <= hi <= -40", None)
+            elif (not (nth(xa_sys_slot_cframe(), st) is None)):
+                return cons("caller-frame: duplicate declaration", None)
+            else:
+                return xa_sys_attrs(tail(fs), xa_sys_st_set(st, xa_sys_slot_cframe(), cons(lo, hi)))
     else:
         return [st, fs]
 
@@ -2440,7 +2472,7 @@ def xa_sys_name_bad_p(nm):
 # (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 # the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
 def xa_sys_st0(name_op, env):
-    return [None, 0, None, (None if stringp(env) else env), None, None, None, None, None, None, name_op, None, None, None, None, 0, True, 0, None, None, None, None]
+    return [None, 0, None, (None if stringp(env) else env), None, None, None, None, None, None, name_op, None, None, None, None, 0, True, 0, None, None, None, None, None]
 
 # Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
 def xa_sys_compile(name, params, forms):

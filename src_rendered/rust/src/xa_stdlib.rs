@@ -1083,14 +1083,14 @@ pub fn xa_std_f64_scan_digits(s: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+/// Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow.
 pub fn xa_std_f64_exp_val(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
         let c = al_at(s, i);
         if ((c >= 48) && (c <= 57)) {
-            xa_std_f64_exp_val(s, (i + 1), n, (if (acc > 1000000) { acc } else { ((acc * 10) + (c - 48)) }))
+            xa_std_f64_exp_val(s, (i + 1), n, (if (acc > 100000000000000) { acc } else { ((acc * 10) + (c - 48)) }))
         } else {
             acc
         }

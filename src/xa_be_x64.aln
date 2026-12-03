@@ -1318,6 +1318,38 @@
       (xa-be-x64-emit (list 15 reg lbl))
       (xa-be-x64-emit (list 11 reg 5)))))
 
+;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+(def xa-be-x64-emit-raw-str-data (lbl payload cm)
+  (let ((n (len payload)))
+    (->> cm
+      (xa-cmod-emit-data (list 50))
+      (xa-cmod-emit-data (list 0 lbl))
+      (xa-cmod-emit-data (list 48 payload))
+      (xa-cmod-emit-data (list 49 (fx- (xa-be-x64-align-up (fx+ n 1) 8) n))))))
+
+;; Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-x64-load-const-reg and laid
+;; out from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+(def xa-be-x64-raw-str-align-ok-p (n)
+  (if (fx< n 0)
+    t
+    (let* ((dm (xa-sb-put "rs" (list "raw" (sub "0123456789abcdefghijklmnopqrstuvwxyz" 0 n)) (map)))
+           (st (xa-be-x64-load-const-reg (list 'imm-data "rs") 0 nil dm (list nil nil (xa-cmod-new))))
+           (items (reverse (xa-cmod-xcmdata (nth 2 st))))
+           (p1 (xa-pass1-loop items 3 0 nil))
+           (li (nth 1 items)))
+      (if (and (fx= (car li) 0)
+               (fx= (xa-lookup-label (nth 1 li) (cdr p1)) 8)
+               (fx= (car p1) (fx+ 8 (xa-be-x64-align-up (fx+ n 1) 8))))
+        (xa-be-x64-raw-str-align-ok-p (fx- n 1))
+        nil))))
+
+;; Self-test helper: an xa-rt-data-bclo static closure record laid out from an odd offset must self-align to 8 (its
+;; tagged value is address + 4) and span exactly 40 bytes.
+(def xa-be-x64-bclo-align-ok-p ()
+  (let ((p1 (xa-pass1-loop (reverse (xa-rt-data-bclo "c" "f" 1 nil)) 3 0 nil)))
+    (and (fx= (xa-lookup-label "c" (cdr p1)) 8) (fx= (car p1) 48))))
+
 ;; Pack a list of byte values little-endian into 64-bit data words in the module data section.
 (def xa-be-x64-emit-byte-list-data (xs cm)
   (if (null xs)
@@ -1460,12 +1492,7 @@
                    (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
                           (lbl (car lp))
                           (st1 (cdr lp))
-                          (pad (fx- (xa-be-x64-align-up (len payload) 8) (len payload)))
-                          (cm1 (->> (nth 2 st1)
-                                 (xa-cmod-emit-data (list 50))
-                                 (xa-cmod-emit-data (list 0 lbl))
-                                 (xa-cmod-emit-data (list 48 payload))
-                                 (xa-cmod-emit-data (list 49 (if (fx> pad 0) pad 1))))))
+                          (cm1 (xa-be-x64-emit-raw-str-data lbl payload (nth 2 st1))))
                      (xa-be-x64-emit (list 15 reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
                   ((or (pairp payload) (vecp payload))
                    (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
@@ -9309,7 +9336,10 @@
                       bi-and-ok
                       bi-bj-ok
                       (xa-be-x64-ir-has-exact-op-p fl-peep (list 28 0 0))))
-         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok)))
+         ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
+         ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").
+         (raw-ok (and (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
+         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok raw-ok)))
     (if all-ok
       (xa-air-ok
         (list 'abi abi-ok
@@ -9330,6 +9360,7 @@
               'r3 r3-ok
               'r4e r4e-ok
               'r5 r5-ok
+              'raw-data raw-ok
               'n-funcs (if full-ok (xa-list-len (nth 0 (cdr res-full))) 0)))
       (xa-air-err
         (list 'abi
@@ -9415,4 +9446,5 @@
                    'frameless (list (not (xa-be-x64-ir-has-op-p r3-load-ir 18))
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
-          'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok))))))
+          'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok)
+          'raw-data raw-ok)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 794 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 795 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2377,14 +2377,28 @@ func xaExprTypeQval(qv any) any {
 	}
 }
 
-// Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity matches.
-func xaExprTypeVec(args any, mod any) any {
+// Verify every field argument of a candidate `(vec '__struct_foo ...)` statically matches its declared field type.
+func xaExprTypeVecFieldsOk(es any, st any, idx any, nf any, ctx any, mod any) any {
+	if ((es == nil) || (idx > nf)) {
+		return true
+	} else {
+		ft := xaTypStructFieldType(st, idx, mod)
+		if ((ft == nil) || alEqual(ft, 0) || alEqual(ft, "bool") || alEqual(xaExprType(alHead(es), ctx, mod), ft)) {
+			return xaExprTypeVecFieldsOk(alTail(es), st, (idx + 1), nf, ctx, mod)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Recognize `(vec '__struct_foo ...)` struct constructors and infer their concrete `struct:foo` type when arity and field types match.
+func xaExprTypeVec(args any, ctx any, mod any) any {
 	if (pairp(args) && pairp(alHead(args)) && symbolp(alHead(alHead(args))) && alEqual(alStr(alHead(alHead(args))), "quote") && pairp(alTail(alHead(args))) && (alTail(alTail(alHead(args))) == nil) && symbolp(nth(1, alHead(args)))) {
 		qs := stringDowncase(alStr(nth(1, alHead(args))))
 		if ((alLen(qs) >= 10) && alEqual(alSub(qs, 0, 9), "__struct_")) {
 			st := alCat("struct:", alSub(qs, 9, alLen(qs)))
 			nf := xaTypStructNf(st, mod)
-			if (numberp(nf) && alEqual(xaListLen(args), (nf + 1)) && (xaRawF64StructP(st, mod) == nil) && (xaRawI64StructP(st, mod) == nil)) {
+			if (numberp(nf) && alEqual(xaListLen(args), (nf + 1)) && (xaRawF64StructP(st, mod) == nil) && (xaRawI64StructP(st, mod) == nil) && alTruthy(xaExprTypeVecFieldsOk(alTail(args), st, 1, nf, ctx, mod))) {
 				return st
 			} else {
 				return "vec"
@@ -2607,7 +2621,7 @@ func xaExprTypeCall(hname any, args any, ctx any, mod any) any {
 				return "list"
 			} else if alEqual(hname_2, "vec") {
 				if (argc >= 1) {
-					return xaExprTypeVec(args, mod)
+					return xaExprTypeVec(args, ctx, mod)
 				} else {
 					return "vec"
 				}
@@ -2707,6 +2721,8 @@ func xaExprTypeCond(cls any, ctx any, mod any) any {
 func xaExprType(expr any, ctx any, mod any) any {
 	if (expr == nil) {
 		return 0
+	} else if f64p(expr) {
+		return "f64"
 	} else if numberp(expr) {
 		if alTruthy(xaFixnumFits(expr)) {
 			return 1

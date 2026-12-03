@@ -282,7 +282,7 @@ func xaRtEmitF64ParseDigitsOnto(acc any) any {
 
 // Record the significand width once, then parse the optional scientific-notation exponent into r11.
 func xaRtEmitF64ParseExpOnto(acc any) any {
-	return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRi(10, 16), jcc("l", "rt_f64p_width_done"), orRi(9, 2), label("rt_f64p_width_done"), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 101), jcc("e", "rt_f64p_exp_go"), cmpRi(0, 69), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1, 1), movRi(10, 0), movRi(2, 0), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 45), jcc("ne", "rt_f64p_eplus"), movRi(10, 1), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0, 43), jcc("ne", "rt_f64p_eloop"), addRi(1, 1), label("rt_f64p_eloop"), cmpRr(1, 6), jcc("ge", "rt_f64p_edone"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_edone"), cmpRi(2, 10000), jcc("ge", "rt_f64p_enxt"), imulRri(2, 2, 10), addRr(2, 0), label("rt_f64p_enxt"), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10, 0), jcc("e", "rt_f64p_eadd"), negR(2), label("rt_f64p_eadd"), addRr(11, 2), xaRtEmitF64ParseBuildOnto)
+	return xaAsm(acc, label("rt_f64p_chk_exp"), cmpRi(10, 16), jcc("l", "rt_f64p_width_done"), orRi(9, 2), label("rt_f64p_width_done"), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 101), jcc("e", "rt_f64p_exp_go"), cmpRi(0, 69), jcc("ne", "rt_f64p_build"), label("rt_f64p_exp_go"), addRi(1, 1), movRi(10, 0), movRi(2, 0), cmpRr(1, 6), jcc("ge", "rt_f64p_build"), movzxRx8(0, 7, 1), cmpRi(0, 45), jcc("ne", "rt_f64p_eplus"), movRi(10, 1), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_eplus"), cmpRi(0, 43), jcc("ne", "rt_f64p_eloop"), addRi(1, 1), label("rt_f64p_eloop"), cmpRr(1, 6), jcc("ge", "rt_f64p_edone"), movzxRx8(0, 7, 1), subRi(0, 48), cmpRi(0, 9), jcc("a", "rt_f64p_edone"), cmpRi(2, 10000), jcc("l", "rt_f64p_eacc"), orRi(9, 2), jmp("rt_f64p_enxt"), label("rt_f64p_eacc"), imulRri(2, 2, 10), addRr(2, 0), label("rt_f64p_enxt"), addRi(1, 1), jmp("rt_f64p_eloop"), label("rt_f64p_edone"), cmpRi(10, 0), jcc("e", "rt_f64p_eadd"), negR(2), label("rt_f64p_eadd"), addRr(11, 2), xaRtEmitF64ParseBuildOnto)
 }
 
 // Convert parsed decimal mantissa/exponent via fast exact double scaling (or route to Eisel-Lemire/bignum slow path) and apply sign.
@@ -371,7 +371,7 @@ func xaRtEmitF64OpsOnto(acc any) any {
 
 // Generate a tagged-integer range-checked converter (fixnum fast path + BigInt slow path) for packed typed vectors.
 func xaRtEmitValToIntRangeOnto(flbl any, slow_lbl any, chk_lbl any, lo any, hi any, msg any, acc any) any {
-	return xaAsm(acc, label(flbl), testRi(7, 7), jcc("ne", slow_lbl), movRr(0, 7), sarRi(0, 3), label(chk_lbl), cmpRi(0, lo), jcc("l", alCat(flbl, "_rng")), cmpRi(0, hi), jcc("g", alCat(flbl, "_rng")), ret(), label(alCat(flbl, "_rng")), leaRip(7, msg), jmp("rt_fatal"), label(slow_lbl), push(3), call("rt_val_to_i64"), pop(3), jmp(chk_lbl))
+	return xaAsm(acc, label(flbl), testRi(7, 7), jcc("ne", slow_lbl), movRr(0, 7), sarRi(0, 3), label(chk_lbl), cmpRi(0, lo), jcc("l", alCat(flbl, "_rng")), cmpRi(0, hi), jcc("g", alCat(flbl, "_rng")), ret(), label(alCat(flbl, "_rng")), leaRip(7, msg), jmp("rt_fatal"), label(slow_lbl), movRr(0, 7), andRi(0, 7), cmpRi(0, 6), jcc("e", alCat(flbl, "_rng")), jmp("rt_err_not_num"))
 }
 
 // Emits packed f32 conversion, jamming lost integer bits into an odd f64 significand before narrowing.
