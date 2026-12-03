@@ -8538,7 +8538,7 @@ function xaStaticTypeKind(ty, mod) {
     return "raw-f64-struct";
   } else if (al_truthy(xaRawI64StructP(ty, mod))) {
     return "raw-i64-struct";
-  } else if ((al_truthy(xaAdtTypeP(ty, mod)) || numberp(xaTypStructNf(ty, mod)) || ((al_len(ty) >= 7n) && al_equal(al_sub(ty, 0n, 7n), "struct:")))) {
+  } else if ((al_truthy(xaAdtTypeP(ty, mod)) || numberp(xaTypStructNf(ty, mod)))) {
     return "vec";
   } else {
     return null;

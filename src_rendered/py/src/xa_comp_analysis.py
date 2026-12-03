@@ -18882,12 +18882,12 @@ def xa_o2_funs_pure_raw_p(fname, funs, fncaps, globs, tfn):
                     return (numberp(tail(xhit)) and al_equal(tail(xhit), 0))
 
 # Verifies an inferred argument type satisfies a callee parameter type without risking a runtime type trap.
-def xa_o2_tf_typ_match_p(arg, atyp, pt):
+def xa_o2_tf_typ_match_p(arg, atyp, pt, stypes):
     if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")):
         return True
     elif al_equal(atyp, pt):
         return True
-    elif (al_equal(pt, "vec") and al_truthy(xa_typ_is_struct_p(atyp))):
+    elif (al_equal(pt, "vec") and al_truthy(xa_typ_is_struct_p(atyp)) and (not (xa_typ_stypes_rec(atyp, stypes) is None))):
         return True
     else:
         return (al_equal(pt, "list") and (al_equal(atyp, "pair") or al_bool((arg is None))))
@@ -19165,7 +19165,7 @@ def xa_o2_tf_args_match_p(args, ptypes, sfenv, lex, tenv, tstate, totalset, glob
         pt = (0 if (ptypes is None) else head(ptypes))
         rpt = (None if (ptypes is None) else tail(ptypes))
         a0 = head(args)
-        ok = (True if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")) else (xa_o2_strict_fixnum_p(a0, sfenv, lex, tenv, tstate, totalset, globs) if al_equal(pt, 1) else xa_o2_tf_typ_match_p(a0, xa_typ_infer_val(a0, tenv, tstate), pt)))
+        ok = (True if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")) else (xa_o2_strict_fixnum_p(a0, sfenv, lex, tenv, tstate, totalset, globs) if al_equal(pt, 1) else xa_o2_tf_typ_match_p(a0, xa_typ_infer_val(a0, tenv, tstate), pt, nth(2, tstate))))
         if al_truthy(ok):
             return xa_o2_tf_args_match_p(tail(args), rpt, sfenv, lex, tenv, tstate, totalset, globs)
         else:
@@ -25634,7 +25634,7 @@ def xa_o2_f64abi_gpr_arg_ok_p(arg, pt, kenv, tenv, ftypes, stypes, funs, fn):
     else:
         at = xa_o2_f64abi_expr_typ(arg, tenv, ftypes, stypes, funs, fn)
         if al_equal(pt, "vec"):
-            return (True if al_equal(at, "vec") else xa_typ_is_struct_p(at))
+            return (True if al_equal(at, "vec") else (al_bool((not (xa_typ_stypes_rec(at, stypes) is None))) if al_truthy(xa_typ_is_struct_p(at)) else None))
         elif al_equal(pt, "list"):
             return (al_equal(at, "list") or (al_equal(at, "pair") or (al_bool((arg is None)) or (pairp(arg) and (symbolp(head(arg)) and (al_equal(str(head(arg)), "quote") and al_bool((nth(1, arg) is None))))))))
         else:

@@ -193,33 +193,34 @@ pub fn xa_rt_emit_sandbox_data_onto(acc: Val) -> Val {
     let __th_10 = xa_rt_data_cstr("rt_msg_clo_jit", "Cannot return closure from JIT/sandbox\n", __th_9);
     let __th_11 = xa_rt_data_cstr("rt_msg_bad_ret", "return-val outside catch-return\n", __th_10);
     let __th_12 = xa_rt_data_cstr("rt_msg_clo_str", "#<fn>", __th_11);
-    let __th_13 = xa_rt_data_cstr("rt_msg_task_enc_err", "Task runtime/encoding error", __th_12);
-    let __th_14 = xa_rt_data_cstr("rt_msg_fut_enc_err", "Future runtime/encoding error", __th_13);
-    let __th_15 = xa_rt_data_cstr("rt_msg_sb_ext_fut", "Sandbox error: cannot force external pending future", __th_14);
-    let __th_16 = xa_rt_data_cstr("rt_msg_not_fut", "Expected future\n", __th_15);
-    let __th_17 = xa_rt_data_cstr("rt_msg_fut_str", "#<future>", __th_16);
-    let __th_18 = xa_rt_data_cstr("rt_msg_obj_str", "#<obj>", __th_17);
-    let __th_19 = xa_rt_data_cstr("rt_msg_depth", "Maximum recursion depth exceeded\n", __th_18);
-    let __th_20 = xa_rt_data_cstr("rt_msg_catch_depth", "Catch-return nesting depth exceeded", __th_19);
-    let __th_21 = xa_rt_data_cstr("rt_msg_arena_depth", "with-arena nesting depth exceeded", __th_20);
-    let __th_22 = xa_rt_data_cstr("rt_msg_sb_mmap", "mmap-file not allowed in sandbox", __th_21);
-    let __th_23 = xa_rt_emit_vcf_data_onto(__th_22);
-    let __th_24 = xa_rt_data_cstr("rt_msg_sb_stack", "Sandbox stack limit exceeded", __th_23);
-    let __th_25 = xa_rt_data_cstr("rt_msg_stack_overflow", "Stack overflow\n", __th_24);
-    let __th_26 = xa_rt_data_cstr("rt_msg_mmf_notreg", "mmap-file: not a regular file\n", __th_25);
-    let __th_27 = xa_rt_data_cstr("rt_msg_rf_toolarge", "read-file: input exceeds the 67108864-byte limit for non-regular or unsized files\n", __th_26);
-    let __th_28 = xa_rt_data_cstr("rt_msg_sb_cap", "Capability violation", __th_27);
-    let __th_29 = xa_rt_data_cstr("rt_msg_bad_try", "xa-try expects a 0-arg function\n", __th_28);
-    let __th_30 = xa_rt_data_cstr("rt_msg_ellipsis", "...", __th_29);
-    let __th_31 = xa_rt_data_cstr("rt_msg_sb_lim", "Sandbox invalid limits", __th_30);
-    let __th_32 = xa_rt_data_cstr("rt_msg_unbound", "Unbound variable\n", __th_31);
-    let __th_33 = xa_rt_data_cstr("rt_msg_sexec_post", "' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)\n", __th_32);
-    let __th_34 = xa_rt_data_cstr("rt_msg_sexec_post2", "'\n", __th_33);
-    let __th_35 = xa_rt_data_cstr("rt_msg_sexec_pre", "sys-exec: cannot execute '", __th_34);
-    let __th_36 = xa_rt_data_cstr("rt_msg_pspawn_pre", "proc-spawn: cannot execute '", __th_35);
-    let __th_37 = xa_rt_data_cstr("rt_msg_rl_toolarge", "read-line exceeded 16 MiB limit\n", __th_36);
-    let __th_38 = xa_rt_data_cstr("rt_msg_proc_handle", "proc: invalid or closed handle\n", __th_37);
-    xa_rt_data_cstr("rt_msg_proc_full", "proc-spawn: process table full\n", __th_38)
+    let __th_13 = xa_rt_data_cstr("rt_msg_xfer_big", "Task value too large to transfer between threads (over 512 MiB)\n", __th_12);
+    let __th_14 = xa_rt_data_cstr("rt_msg_xfer_cell", "Task value holds a mutable cell and cannot be transferred between threads\n", __th_13);
+    let __th_15 = xa_rt_data_cstr("rt_msg_xfer_bad", "Task value has a corrupt object header\n", __th_14);
+    let __th_16 = xa_rt_data_cstr("rt_msg_sb_ext_fut", "Sandbox error: cannot force external pending future", __th_15);
+    let __th_17 = xa_rt_data_cstr("rt_msg_not_fut", "Expected future\n", __th_16);
+    let __th_18 = xa_rt_data_cstr("rt_msg_fut_str", "#<future>", __th_17);
+    let __th_19 = xa_rt_data_cstr("rt_msg_obj_str", "#<obj>", __th_18);
+    let __th_20 = xa_rt_data_cstr("rt_msg_depth", "Maximum recursion depth exceeded\n", __th_19);
+    let __th_21 = xa_rt_data_cstr("rt_msg_catch_depth", "Catch-return nesting depth exceeded", __th_20);
+    let __th_22 = xa_rt_data_cstr("rt_msg_arena_depth", "with-arena nesting depth exceeded", __th_21);
+    let __th_23 = xa_rt_data_cstr("rt_msg_sb_mmap", "mmap-file not allowed in sandbox", __th_22);
+    let __th_24 = xa_rt_emit_vcf_data_onto(__th_23);
+    let __th_25 = xa_rt_data_cstr("rt_msg_sb_stack", "Sandbox stack limit exceeded", __th_24);
+    let __th_26 = xa_rt_data_cstr("rt_msg_stack_overflow", "Stack overflow\n", __th_25);
+    let __th_27 = xa_rt_data_cstr("rt_msg_mmf_notreg", "mmap-file: not a regular file\n", __th_26);
+    let __th_28 = xa_rt_data_cstr("rt_msg_rf_toolarge", "read-file: input exceeds the 67108864-byte limit for non-regular or unsized files\n", __th_27);
+    let __th_29 = xa_rt_data_cstr("rt_msg_sb_cap", "Capability violation", __th_28);
+    let __th_30 = xa_rt_data_cstr("rt_msg_bad_try", "xa-try expects a 0-arg function\n", __th_29);
+    let __th_31 = xa_rt_data_cstr("rt_msg_ellipsis", "...", __th_30);
+    let __th_32 = xa_rt_data_cstr("rt_msg_sb_lim", "Sandbox invalid limits", __th_31);
+    let __th_33 = xa_rt_data_cstr("rt_msg_unbound", "Unbound variable\n", __th_32);
+    let __th_34 = xa_rt_data_cstr("rt_msg_sexec_post", "' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)\n", __th_33);
+    let __th_35 = xa_rt_data_cstr("rt_msg_sexec_post2", "'\n", __th_34);
+    let __th_36 = xa_rt_data_cstr("rt_msg_sexec_pre", "sys-exec: cannot execute '", __th_35);
+    let __th_37 = xa_rt_data_cstr("rt_msg_pspawn_pre", "proc-spawn: cannot execute '", __th_36);
+    let __th_38 = xa_rt_data_cstr("rt_msg_rl_toolarge", "read-line exceeded 16 MiB limit\n", __th_37);
+    let __th_39 = xa_rt_data_cstr("rt_msg_proc_handle", "proc: invalid or closed handle\n", __th_38);
+    xa_rt_data_cstr("rt_msg_proc_full", "proc-spawn: process table full\n", __th_39)
 }
 
 /// Emit runtime error-trampoline labels (type/unbound/bad-ret/depth) and rt_check_no_nul rejecting embedded NUL bytes in OS paths.
@@ -1308,7 +1309,8 @@ pub fn xa_rt_emit_alloc_slow_onto(acc: Val) -> Val {
 ///   [69632..69639]  jev_ht_ptr (raw mmap pointer for rt_jit_evacuate_val memo table, 0 when inactive)
 ///   [69640..69647]  jev_ht_bytes (raw mmap byte size for jev_ht_ptr, 0 when inactive)
 ///   [69648..69655]  jev_vals_vec (GC-rooted val vector for jev memo entries, 7=nil when inactive)
-///   [69656..73727]  reserved
+///   [69656..69663]  xfer_unwind_img (task-value image rt_fatal frees when it unwinds out of an unpack, 0 when none)
+///   [69664..73727]  reserved
 /// The error scratch and the sort-keys pointer used to sit INSIDE the catch-return table (60416..61471, 61472), so a
 /// catch-return nest deeper than ~1616 had its records overwritten by error-message bytes (segfault / jump to message
 /// bytes). The sort-keys pointer now lives in the spare words of the actor-hook slot (inside the old 64 KiB core, which
@@ -1332,7 +1334,7 @@ pub fn xa_rt_tls_sortkeys_off() -> Val {
 
 /// Compile-time assertion proving all fixed, call-arg, catch-return, arena, scratch, overflow, and jev TLS regions are non-overlapping within 73728 bytes.
 pub fn xa_rt_tls_layout_ok() -> Val {
-    (((512 + 8192) <= 8704) && (((8704 + (32 * 1709)) <= 63392) && (((63392 + 8) <= xa_rt_tls_sortkeys_off()) && (((xa_rt_tls_sortkeys_off() + 8) <= 63424) && (((63424 + (64 * 32)) <= 65472) && ((65536 <= xa_rt_tls_errbuf_off()) && (((xa_rt_tls_errbuf_off() + 1024) <= xa_rt_tls_efw_off()) && (((xa_rt_tls_efw_off() + 64) <= 66624) && (((66624 + (32 * 94)) <= 69632) && ((69632 + 24) <= 73728))))))))))
+    (((512 + 8192) <= 8704) && (((8704 + (32 * 1709)) <= 63392) && (((63392 + 8) <= xa_rt_tls_sortkeys_off()) && (((xa_rt_tls_sortkeys_off() + 8) <= 63424) && (((63424 + (64 * 32)) <= 65472) && ((65536 <= xa_rt_tls_errbuf_off()) && (((xa_rt_tls_errbuf_off() + 1024) <= xa_rt_tls_efw_off()) && (((xa_rt_tls_efw_off() + 64) <= 66624) && (((66624 + (32 * 94)) <= 69632) && (((69632 + 24) <= 69656) && ((69656 + 8) <= 73728)))))))))))
 }
 
 /// Return the verified per-thread TLS mmap size (73728 bytes), failing compilation if TLS regions overlap.
@@ -1346,7 +1348,7 @@ pub fn xa_rt_tls_size() -> Val {
 
 /// Emit rt_fatal entry: clean up jev memo table and redirect to sandbox/try unwind (TLS[320]!=0) or actor crash hook (TLS[63392]!=0).
 pub fn xa_rt_emit_fatal_entry_onto(acc: Val) -> Val {
-    xa_asm(acc, label("rt_fatal"), call("rt_jev_memo_end"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("ne", "rt_sb_unwind_cstr"), mov_rgs(0, 63392), cmp_ri(0, 0), jcc("ne", "rt_actor_catch"))
+    xa_asm(acc, label("rt_fatal"), call("rt_jev_memo_end"), call("rt_xfer_unwind_end"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("ne", "rt_sb_unwind_cstr"), mov_rgs(0, 63392), cmp_ri(0, 0), jcc("ne", "rt_actor_catch"))
 }
 
 /// Emit rt_b_error entry: route user (error ...) calls to sandbox/try unwind or actor crash handler before normal stderr exit.

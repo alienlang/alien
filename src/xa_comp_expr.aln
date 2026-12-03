@@ -7662,8 +7662,7 @@
     ((xa-raw-f64-struct-p ty mod) "raw-f64-struct")
     ((xa-raw-i64-struct-p ty mod) "raw-i64-struct")
     ((or (xa-adt-type-p ty mod)
-       (numberp (xa-typ-struct-nf ty mod))
-       (and (>= (len ty) 7) (equal (sub ty 0 7) "struct:")))
+       (numberp (xa-typ-struct-nf ty mod)))
      "vec")
     (t nil)))
 

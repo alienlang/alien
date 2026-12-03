@@ -8466,7 +8466,7 @@ pub fn xa_static_type_kind(ty: Val, mod_: Val) -> Val {
         "raw-f64-struct"
     } else if al_truthy(xa_raw_i64_struct_p(ty, mod_)) {
         "raw-i64-struct"
-    } else if (al_truthy(xa_adt_type_p(ty, mod_)) || numberp(xa_typ_struct_nf(ty, mod_)) || ((ty.len() >= 7) && ((&ty[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:"))) {
+    } else if (al_truthy(xa_adt_type_p(ty, mod_)) || numberp(xa_typ_struct_nf(ty, mod_))) {
         "vec"
     } else {
         None

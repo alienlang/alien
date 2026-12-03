@@ -18063,11 +18063,14 @@
                   (and (numberp (cdr xhit)) (equal (cdr xhit) 0))))))))))))
 
 ;; Verifies an inferred argument type satisfies a callee parameter type without risking a runtime type trap.
-(def xa-o2-tf-typ-match-p (arg atyp pt)
+(def xa-o2-tf-typ-match-p (arg atyp pt stypes)
   (cond
     ((or (null pt) (equal pt 0) (equal pt "bool")) t)
     ((equal atyp pt) t)
-    ((and (equal pt "vec") (xa-typ-is-struct-p atyp)) t)
+    ((and (equal pt "vec")
+       (xa-typ-is-struct-p atyp)
+       (not (null (xa-typ-stypes-rec atyp stypes))))
+     t)
     (t (and (equal pt "list") (or (equal atyp "pair") (null arg))))))
 
 ;; Checks whether a type denotes a non-generic 1–6 field all-`i64` raw struct (whose fields can hold full
@@ -18361,7 +18364,7 @@
                ((equal pt 1)
                 (xa-o2-strict-fixnum-p a0 sfenv lex tenv tstate totalset globs))
                (t
-                (xa-o2-tf-typ-match-p a0 (xa-typ-infer-val a0 tenv tstate) pt)))))
+                (xa-o2-tf-typ-match-p a0 (xa-typ-infer-val a0 tenv tstate) pt (nth 2 tstate))))))
       (if ok (xa-o2-tf-args-match-p (cdr args) rpt sfenv lex tenv tstate totalset globs) nil))))
 
 ;; Fixnum arithmetic, comparison, and bitwise ops that are trap-free when every operand is proven a strict
@@ -24877,7 +24880,9 @@
     (t
      (let ((at (xa-o2-f64abi-expr-typ arg tenv ftypes stypes funs fn)))
        (cond
-         ((equal pt "vec") (or (equal at "vec") (xa-typ-is-struct-p at)))
+         ((equal pt "vec")
+          (or (equal at "vec")
+            (and (xa-typ-is-struct-p at) (not (null (xa-typ-stypes-rec at stypes))))))
          ((equal pt "list")
           (or (equal at "list")
             (equal at "pair")

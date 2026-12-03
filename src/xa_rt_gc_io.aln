@@ -262,8 +262,9 @@
       "Cannot return closure from JIT/sandbox\n")
     (xa-rt-data-cstr "rt_msg_bad_ret" "return-val outside catch-return\n")
     (xa-rt-data-cstr "rt_msg_clo_str" "#<fn>")
-    (xa-rt-data-cstr "rt_msg_task_enc_err" "Task runtime/encoding error")
-    (xa-rt-data-cstr "rt_msg_fut_enc_err" "Future runtime/encoding error")
+    (xa-rt-data-cstr "rt_msg_xfer_big" "Task value too large to transfer between threads (over 512 MiB)\n")
+    (xa-rt-data-cstr "rt_msg_xfer_cell" "Task value holds a mutable cell and cannot be transferred between threads\n")
+    (xa-rt-data-cstr "rt_msg_xfer_bad" "Task value has a corrupt object header\n")
     (xa-rt-data-cstr "rt_msg_sb_ext_fut"
       "Sandbox error: cannot force external pending future")
     (xa-rt-data-cstr "rt_msg_not_fut" "Expected future\n")
@@ -9982,7 +9983,8 @@
 ;;   [69632..69639]  jev_ht_ptr (raw mmap pointer for rt_jit_evacuate_val memo table, 0 when inactive)
 ;;   [69640..69647]  jev_ht_bytes (raw mmap byte size for jev_ht_ptr, 0 when inactive)
 ;;   [69648..69655]  jev_vals_vec (GC-rooted val vector for jev memo entries, 7=nil when inactive)
-;;   [69656..73727]  reserved
+;;   [69656..69663]  xfer_unwind_img (task-value image rt_fatal frees when it unwinds out of an unpack, 0 when none)
+;;   [69664..73727]  reserved
 ;; The error scratch and the sort-keys pointer used to sit INSIDE the catch-return table (60416..61471, 61472), so a
 ;; catch-return nest deeper than ~1616 had its records overwritten by error-message bytes (segfault / jump to message
 ;; bytes). The sort-keys pointer now lives in the spare words of the actor-hook slot (inside the old 64 KiB core, which
@@ -10006,7 +10008,8 @@
        (<= (+ (xa-rt-tls-errbuf-off) 1024) (xa-rt-tls-efw-off))
        (<= (+ (xa-rt-tls-efw-off) 64) 66624)
        (<= (+ 66624 (* 32 94)) 69632)
-       (<= (+ 69632 24) 73728)))
+       (<= (+ 69632 24) 69656)
+       (<= (+ 69656 8) 73728)))
 ;; Return the verified per-thread TLS mmap size (73728 bytes), failing compilation if TLS regions overlap.
 (def xa-rt-tls-size ()
   (if (xa-rt-tls-layout-ok) 73728 (error "Compiler error: TLS layout areas overlap")))
@@ -10016,6 +10019,7 @@
   (xa-asm acc
     (label "rt_fatal")
     (call "rt_jev_memo_end")
+    (call "rt_xfer_unwind_end")
     (mov-rgs 0 320)
     (cmp-ri 0 0)
     (jcc "ne" "rt_sb_unwind_cstr")
