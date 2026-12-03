@@ -2792,12 +2792,14 @@
 (def xa-air-v-type-is-p (ty name)
   (and (not (null ty)) (equal (str ty) name)))
 
+;; Checks whether a static data kind represents a tagged heap `val` constant.
 (def xa-air-v-data-kind-val-p (kind)
   (or (equal kind "string") (equal kind "bytes") (equal kind "symbol")
       (equal kind "bigint") (equal kind "u8-vec") (equal kind "i32-vec")
       (equal kind "i64-vec") (equal kind "pair") (equal kind "vec")
       (equal kind "map")))
 
+;; Checks whether an operand evaluates to a tagged `val`, resolving `imm-data` via the module data-kind map.
 (def xa-air-v-op-is-val-p (op valtbl data-map)
   (if (eq (xa-air-v-op-tag op) 'imm-data)
     (let ((kind (xa-sb-get-val (xa-air-v-op-arg1 op) data-map)))
@@ -3577,6 +3579,7 @@
       (t e0))))
 
 ;; Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
+;; Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
 (def xa-air-v-check-tc-op (opstr args dsts valtbl priv-p fn-name blk-name src errs)
   (if (not (or (equal opstr "l.tc.load") (equal opstr "l.tc.store")))
     errs
@@ -3592,7 +3595,9 @@
         (let* ((scanned-p (nth 1 sinfo))
                (qwords (xa-air-tc-slot-qwords sname))
                (nrem (xa-list-len rem))
-               (ep (if (and (null priv-p) (null (xa-air-tc-slot-public-p sname)))
+               (read-sandbox-p (and (equal sname "sandbox") (equal opstr "l.tc.load") (fx= nrem 1)
+                                    (pairp dsts) (xa-air-v-type-is-p (xa-air-v-dst-type (car dsts)) "i64")))
+               (ep (if (and (null priv-p) (null (xa-air-tc-slot-public-p sname)) (null read-sandbox-p))
                      (xa-air-v-push-err errs fn-name blk-name src
                        (cat "l.tc.load/store on privileged TC slot requires privileged module: " sname))
                      errs)))
@@ -6451,10 +6456,12 @@
       (= kind 152) (= kind 168) (= kind 176) (= kind 184) (= kind 200) (= kind 216)
       (= kind 232) (= kind 248)))
 
+;; Identifies heap object header kinds that contain at least one GC-traced `val` field.
 (def xa-air-v-hdr-kind-has-val-p (kind)
   (or (= kind 8) (= kind 24) (= kind 32) (= kind 40) (= kind 104)
       (= kind 120) (= kind 152) (= kind 168) (= kind 176) (= kind 200) (= kind 232)))
 
+;; Validates that an allocation byte size satisfies the exact or minimum size rule for a heap header kind.
 (def xa-air-v-hdr-kind-size-ok-p (kind sz)
   (cond
     ((= kind 8) (= sz 24))
@@ -6468,12 +6475,15 @@
      (>= sz 16))
     (t nil)))
 
+;; Identifies internal runtime header kinds whose allocation is restricted to privileged modules.
 (def xa-air-v-hdr-kind-priv-alloc-p (kind)
   (or (= kind 24) (= kind 32) (= kind 168) (= kind 176) (= kind 200) (= kind 232)))
 
+;; Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.
 (def xa-air-v-hdr-kind-no-fill-p (kind)
   (or (xa-air-v-hdr-kind-priv-alloc-p kind) (= kind 120) (= kind 152)))
 
+;; Checks whether a byte range `[off, off + width)` overlaps any GC-traced `val` field for a header kind and size.
 (def xa-air-v-hdr-range-hits-val-p (kind hsz off width)
   (let ((end (+ off width)))
     (cond
@@ -6485,6 +6495,7 @@
       ((or (= kind 104) (= kind 232)) (and (< off hsz) (> end 16)))
       (t nil))))
 
+;; Extracts the destination base-pointer operand from bulk, indexed, vector, or atomic write ops, or nil.
 (def xa-air-v-write-base-op (opstr args)
   (cond
     ((or (equal opstr "l.memset") (equal opstr "l.memcpy"))
@@ -6680,6 +6691,7 @@
            (t
             (cons st errs))))))))
 
+;; Steps through one block tracking untagged `l.alloc` pointers and checking pre-`l.tag` init and safepoint safety.
 (def xa-air-v-step-alloc-insts (insts i n rstk untagged valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name errs)
   (if (fx>= i n)
     (list rstk untagged errs)
@@ -7524,6 +7536,7 @@
                  e3)))
       (xa-air-v-build-data-map-opts (cdr data-list) (xa-sb-put lbl kind data-map) priv-p e4))))
 
+;; Builds the module static-data kind map with privileged data kinds enabled by default.
 (def xa-air-v-build-data-map (data-list data-map errs)
   (xa-air-v-build-data-map-opts data-list data-map t errs))
 
@@ -7667,6 +7680,7 @@
                      (cons (cat tag ": expected reject, got pass") errs))))))
       (xa-air-m4a-check-reject-all (cdr cases) priv-opt e1))))
 
+;; Self-test helper asserting that every positive AIR test case parses and passes verification cleanly.
 (def xa-air-m4a-check-pass-all (cases priv-opt errs)
   (if (null cases)
     errs
@@ -7798,6 +7812,8 @@
              (list "unpriv-entry" "(air-module m (func f ((n i64)) -> (i64) (attrs (effects) (entry \"bad\") (caps)) (block entry ((n i64)) (ret n))))")
              (list "unpriv-entry-upper" "(air-module m (func f ((n i64)) -> (i64) (attrs (effects) (\"ENTRY\" \"foo\") (caps)) (block entry ((n i64)) (ret n))))")
              (list "unpriv-tc-caps-mask" "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store caps-mask n) (ret n))))")
+             (list "unpriv-tc-sandbox-store" "(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store sandbox n) (ret n))))")
+             (list "unpriv-tc-sandbox-index" "(air-module m (func f ((n i64)) -> (i64) (attrs (effects read) (caps)) (block entry ((n i64)) (= (r i64) (l.tc.load sandbox n)) (ret r))))")
              (list "unpriv-tc-neg-idx" "(air-module m (func f ((v val)) -> (val) (attrs (effects write) (caps)) (block entry ((v val)) (l.tc.store extra-args (i -2) v) (ret v))))")
              (list "unpriv-tc-oob-idx" "(air-module m (func f () -> (val) (attrs (effects read) (caps)) (block entry () (= (v val) (l.tc.load extra-args (i 1024))) (ret v))))")
              (list "unpriv-tc-dyn-idx" "(air-module m (func f ((dyn_i i64)) -> (val) (attrs (effects read) (caps)) (block entry ((dyn_i i64)) (= (v val) (l.tc.load extra-args dyn_i)) (ret v))))")

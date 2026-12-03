@@ -44,7 +44,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make all` | Builds `build/alien-compiler` (Stage-2 == Stage-3 fixed point), all 14 native tools (`build/alien*`), and incrementally re-renders any changed `.aln` source files into `src_rendered/` (pass `NO_RENDER=1` to skip rendering). |
 | `make render-src` | Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding `xa_compiler_all.aln`, `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into `src_rendered/{py,js,ts,rust,go,erlang}/` via `./scripts/render-src.aln` (`RENDER_JOBS=4` default). |
 | `make compiler` | Builds `build/alien-compiler` from `src/xa_compiler_all.aln`, verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point. |
-| `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`). |
+| `make compiler-fast` | Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. |
 | `make tools` | Builds all 14 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`. |
 | `make assemble` | Re-assembles `src/xa_compiler_all.aln` from the modular `src/xa_*.aln` compiler files (`~14 ms`). Run after editing any compiler module. |
 | `make test` | Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-exp` (`lib/exp/`), `alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`, Alien-S, AIR, and legacy call-graph self-tests via `build/alien-runner`. Auto-generates a random `ALIEN_NODE_COOKIE` for TCP actor phases. |
@@ -132,7 +132,7 @@ build/alien-test --phases 0,1,8,19 --jobs 8 --regress-dir tests/regress
 | `--only <N>` | Run only phase `N` (`0..23`); any other value exits `2`. |
 | `--phases <LIST>` | Run a specific list of phases. |
 | `--jobs <N>` | Parallel worker count (`1..16`). |
-| `--work-dir <ABS>` | Absolute working/scratch directory path. |
+| `--work-dir <ABS>` | Parent for a private per-run scratch directory. The runner removes its own scratch, not this directory or existing files in it. |
 
 > **Phase 6 (actors/TCP):** Requires `ALIEN_NODE_COOKIE` (16..256 bytes) in the environment. `make test` and `build/alien-runner` generate one automatically; invoke standalone runs with `ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') build/alien-test`.
 >

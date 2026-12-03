@@ -66,19 +66,25 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Backend AArch64 type aliases (Wave 1+2 parameterized containers). */
+/** List of AArch64 register names, labels, or symbol strings. */
 /** @typedef {readonly string[]} XaBeA64StrList */
 
+/** List of 64-bit integer register IDs, offsets, or immediates for AArch64 codegen. */
 /** @typedef {readonly bigint[]} XaBeA64I64List */
 
+/** Pair of 64-bit integers representing AArch64 offsets, bounds, or register pairs. */
 /** @typedef {[bigint, bigint]} XaBeA64I64Pair */
 
+/** Map from integer vreg or slot indices to 64-bit stack frame offsets. */
 /** @typedef {ReadonlyMap<bigint, bigint>} XaBeA64SlotMap */
 
+/** Association list pairing physical register names with saved stack offsets. */
 /** @typedef {readonly [string, bigint][]} XaBeA64RegOffList */
 
+/** List of integer register-ID pairs used for AArch64 `stp`/`ldp` pair grouping. */
 /** @typedef {readonly [bigint, bigint][]} XaBeA64RegPairList */
 
+/** Generic association list mapping keys of type `k` to values of type `v`. */
 /** @template K, V @typedef {readonly [K, V][]} XaBeA64Alist */
 
 /**
@@ -2897,6 +2903,7 @@ function xaBeA64PeepAlDelSlotOff(off, al, acc) {
   }
 }
 
+/** Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string). */
 function xaBeA64PeepLocalLblP(lbl) {
   return (
     numberp(lbl) ||
@@ -2910,6 +2917,7 @@ function xaBeA64PeepLocalLblP(lbl) {
   );
 }
 
+/** Collect the set of all labels referenced by branches, address loads, or jump-table entries in an AArch64 IR list. */
 function xaBeA64PeepCountRefs(xs, refM) {
   if ((xs === null)) {
     return refM;
@@ -3376,6 +3384,7 @@ function xaBeA64PeepStoreRxInfo(op) {
   }
 }
 
+/** Map an AArch64 integer load opcode to its width/signedness kind symbol (`x`/`w`/`sw`/`h`/`sh`/`b`/`sb`), or nil. */
 function xaBeA64PeepLoadWk(op) {
   switch (op) {
     case sym("ldr-x"):
@@ -3420,6 +3429,7 @@ function xaBeA64PeepLoadWk(op) {
   }
 }
 
+/** Fold `add-i`/`sub-i rd, base, imm` into an immediately following load from `[rd + off]` into `rd`, or nil. */
 function xaBeA64PeepFoldAddLoad(ins, ins1) {
   const op = head(ins);
   const rd = nth(1n, ins);
@@ -7400,6 +7410,7 @@ function xaBeA64ScanBlkFrame(insts, i, n, mx, hc) {
   }
 }
 
+/** Scan all blocks and terminators to find max call-staging need and whether the function requires a call frame. */
 function xaBeA64ScanFnFrame(blks, i, n, mx, hc) {
   if ((i >= n)) {
     return cons(mx, hc);
@@ -8359,6 +8370,7 @@ function xaBeA64MoveOpToXloc(dstXloc, op, locMap, vmap, fr, boxIntP, dataMap, st
   }
 }
 
+/** Classify an AIR-L opcode's fixed AArch64 input register constraint family (0 none, 1 memcpy/memset, 2 l.sys). */
 function xaBeA64MirUseKind(opstr) {
   const n = al_len(opstr);
   if (((n < 5n) || (!(al_at(opstr, 0n) === 108n)))) {
@@ -8402,6 +8414,7 @@ function xaBeA64MirMkUseCfg(opstr, target, fixedCallP, retP) {
   return [ukind, argRegs, tfp, fixedCallP, nTargs];
 }
 
+/** Fast path translating AIR operand uses with no fixed-register constraints into `'any`/`'fp` MIR use descriptors. */
 function xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, acc) {
   if ((rawArgs === null)) {
     return reverse(acc);
@@ -8487,6 +8500,7 @@ function xaBeA64MirBuildDefsLoop(dvids, idx, vrepM, sysP, trets, nTrets, tfp, ca
   }
 }
 
+/** Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers. */
 function xaBeA64MirBuildDefs(dvids, idx, vrepM, opstr, target, callP, retP, gidx, fidx, acc) {
   const callOrRet = (al_truthy(callP) ? callP : retP);
   const sysP = (al_bool((!al_truthy(callOrRet))) && al_equal(opstr, "l.sys"));
@@ -8680,6 +8694,7 @@ function xaBeA64MirInstsLoop(insts, i, n, vmap, vrepM, target, allCallerClobs, a
   }
 }
 
+/** Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask. */
 function xaBeA64MirInstsRev(insts, i, n, vmap, vrepM, target, allCallerClobs, acc, fmask) {
   if ((i >= n)) {
     return cons(acc, fmask);
@@ -9513,6 +9528,7 @@ function xaBeA64EmitAluOvfCore(opKind, dRes, dFlag, matFlagP, opA, opB, locMap, 
   }
 }
 
+/** Reverse an AArch64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown. */
 function xaBeA64SwapCc(cc) {
   if (al_equal(cc, "eq")) {
     return "eq";
@@ -9539,6 +9555,7 @@ function xaBeA64SwapCc(cc) {
   }
 }
 
+/** Emit integer comparison into NZCV flags, swapping operands to fold a 12-bit LHS immediate, returning `(eff-cc . st)`. */
 function xaBeA64EmitCmpFlagsCc(cc0, forbid, opA0, opB0, locMap, vmap, fr, dataMap, st) {
   const aImm0 = (al_eq(xaAirVOpTag(opA0), sym("imm-i")) ? xaAirVOpArg1(opA0) : null);
   const swapCc = (
@@ -9927,6 +9944,7 @@ function xaBeA64EmitLoadEx(dstXloc, args, dty, atomP, zextP, locMap, vmap, fr, d
   }
 }
 
+/** Lower `l.load*` without forced zero-extension via `xa-be-a64-emit-load-ex`. */
 function xaBeA64EmitLoad(dstXloc, args, dty, atomP, locMap, vmap, fr, dataMap, st) {
   return xaBeA64EmitLoadEx(dstXloc, args, dty, atomP, null, locMap, vmap, fr, dataMap, st);
 }
@@ -10286,6 +10304,7 @@ function xaBeA64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap
   }
 }
 
+/** Lower indexed `l.loadx` without forced zero-extension via `xa-be-a64-emit-loadx-ex`. */
 function xaBeA64EmitLoadx(dstXloc, args, dty, locMap, vmap, fr, dataMap, st) {
   return xaBeA64EmitLoadxEx(dstXloc, args, dty, null, locMap, vmap, fr, dataMap, st);
 }
@@ -14655,6 +14674,7 @@ function xaBeA64BrefVarCountLoop(cname, ops, acc) {
   }
 }
 
+/** Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter. */
 function xaBeA64BrefSubstSafeLoop(cname, bparams, ops) {
   if (((bparams === null) || (ops === null))) {
     return true;
@@ -14667,6 +14687,7 @@ function xaBeA64BrefSubstSafeLoop(cname, bparams, ops) {
   }
 }
 
+/** Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block. */
 function xaBeA64BrefSubstSafeP(cname, bref, airFn, bmap) {
   const bname = xaAirVOpArg1(bref);
   const bargs = xaAirVOpArg2(bref);
@@ -14679,6 +14700,7 @@ function xaBeA64BrefSubstSafeP(cname, bref, airFn, bmap) {
   }
 }
 
+/** Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`. */
 function xaBeA64BrefSubstArgs(cname, immVal, ops, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -14695,6 +14717,7 @@ function xaBeA64BrefSubstArgs(cname, immVal, ops, acc) {
   }
 }
 
+/** Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments. */
 function xaBeA64BrefSubst(cname, immVal, bref) {
   const bargs = xaAirVOpArg2(bref);
   if ((bargs === null)) {
@@ -14704,6 +14727,7 @@ function xaBeA64BrefSubst(cname, immVal, bref) {
   }
 }
 
+/** Verify that condition variable `cname` is consumed only by this `br` (plus type-safe edge-arg uses that can be substituted). */
 function xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) {
   const uc = useCntM.get(cname);
   const tbref = nth(1n, targs);
@@ -14734,6 +14758,7 @@ function xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP
   );
 }
 
+/** Pattern-match `l.and x, (1 << bit)` + `l.eq`/`l.ne 0|mask` + `br` for fusion into AArch64 `tbz`/`tbnz`, or nil. */
 function xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, airFn, bmap, fromBjoinP) {
   if (((ni < 2n) || (term === null) || (!(al_equal(String(xaAirTermOp(term)), "br"))))) {
     return null;
@@ -14825,6 +14850,7 @@ function xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, airFn, bmap, fromBjoinP) 
   }
 }
 
+/** Match a `tbz`/`tbnz`-fusible bit test and branch without edge-argument substitution context. */
 function xaBeA64MatchTbzBr(insts, ni, term, useCntM) {
   return xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, null, null, null);
 }
@@ -14970,6 +14996,7 @@ function xaBeA64MatchTstBrEx(insts, ni, term, useCntM, ctx, airFn, fromBjoinP) {
   }
 }
 
+/** Match a `tst-bm`/`tst-r`-fusible mask test and branch without edge-argument substitution context. */
 function xaBeA64MatchTstBr(insts, ni, term, useCntM, ctx) {
   return xaBeA64MatchTstBrEx(insts, ni, term, useCntM, ctx, null, null);
 }
@@ -15065,6 +15092,7 @@ function xaBeA64FusibleBrPEx(insts, ni, term, useCntM, airFn, bmap, fromBjoinP) 
   }
 }
 
+/** Check whether a block's `br` is fusible with the preceding compare/ovf instruction without edge-arg substitution. */
 function xaBeA64FusibleBrP(insts, ni, term, useCntM) {
   return xaBeA64FusibleBrPEx(insts, ni, term, useCntM, null, null, null);
 }
@@ -15434,6 +15462,7 @@ function xaBeA64EmitHandlerEntry(blk, ctx, st) {
   }
 }
 
+/** Detect a single-parameter boolean-join block that immediately branches on its parameter, returning `(tbref fbref)` or nil. */
 function xaBeA64BoolJoinInfo(blk, bid, useCntM) {
   if ((bid === 0n)) {
     return null;
@@ -15551,6 +15580,7 @@ function xaBeA64BoolJoinInfo(blk, bid, useCntM) {
   }
 }
 
+/** Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading. */
 function xaBeA64BuildBoolJoins(blks, i, n, useCntM, m) {
   if ((i >= n)) {
     return m;
@@ -15561,6 +15591,7 @@ function xaBeA64BuildBoolJoins(blks, i, n, useCntM, m) {
   }
 }
 
+/** Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps. */
 function xaBeA64ResolveBref(bref, bjoinM, hops) {
   if (((hops <= 0n) || (bjoinM === null))) {
     return bref;
@@ -15577,6 +15608,7 @@ function xaBeA64ResolveBref(bref, bjoinM, hops) {
   }
 }
 
+/** Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg). */
 function xaBeA64NormTermBjoin(term, bjoinM) {
   if (((term === null) || (bjoinM === null) || (!(al_equal(String(xaAirTermOp(term)), "jump"))))) {
     return term;
@@ -15605,6 +15637,7 @@ function xaBeA64NormTermBjoin(term, bjoinM) {
   }
 }
 
+/** Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load. */
 function xaBeA64FusibleLoadZextP(ins0, ins1, useCntM) {
   const op1 = String(xaAirInstOp(ins1));
   if ((!(al_equal(op1, "l.zext")))) {
@@ -16229,6 +16262,7 @@ function xaBeA64PartitionColdOrderEx(ord, blks, bjoinM, hotAcc, coldAcc) {
   }
 }
 
+/** Partition RA block order with cold blocks deferred and no boolean-join cold overrides. */
 function xaBeA64PartitionColdOrder(ord, blks, hotAcc, coldAcc) {
   return xaBeA64PartitionColdOrderEx(ord, blks, null, hotAcc, coldAcc);
 }
@@ -17301,6 +17335,7 @@ function xaBeA64BlkHasFpGetP(insts, i, n) {
   }
 }
 
+/** Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds. */
 function xaBeA64FnHasJtblOrFpP(blks, i, n, hasSw, hasFp) {
   if ((i >= n)) {
     return cons(hasSw, hasFp);
@@ -17318,6 +17353,7 @@ function xaBeA64FnHasJtblOrFpP(blks, i, n, hasSw, hasFp) {
   }
 }
 
+/** Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets). */
 function xaBeA64InsFpBelowP(ins, limit) {
   if ((!pairp(ins))) {
     return null;
@@ -17386,6 +17422,7 @@ function xaBeA64InsFpBelowP(ins, limit) {
   }
 }
 
+/** Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`. */
 function xaBeA64IrUsesFpBelowP(ir, limit) {
   if ((ir === null)) {
     return null;
@@ -17396,6 +17433,7 @@ function xaBeA64IrUsesFpBelowP(ir, limit) {
   }
 }
 
+/** Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label. */
 function xaBeA64PatchPrologueSubSp(xs, oldTot, newTot, seenFp, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -17424,6 +17462,7 @@ function xaBeA64PatchPrologueSubSp(xs, oldTot, newTot, seenFp, acc) {
   }
 }
 
+/** Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced. */
 function xaBeA64TrimFrame(irList, fr) {
   const posProf = xaBeA64FrPosAfterProf(fr);
   const oldTot = xaBeA64FrTotBelow(fr);
@@ -17513,6 +17552,7 @@ function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVid
   return cons(irList, nth(2n, st3));
 }
 
+/** Emit an AArch64 function body via `xa-be-a64-emit-fn-body-ex` with boolean-join jump threading disabled. */
 function xaBeA64EmitFnBody(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, emitOrd, cmod1) {
   return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, null, emitOrd, cmod1);
 }
@@ -18136,7 +18176,7 @@ function xaBeA64RtBcloDataLoop(refs, bcloTbl, seen, acc) {
 function xaBeA64RtDataStrs() {
   return reverse(
     xaBeA64FlattenIrs([
-      xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"),
+      xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
       xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
       xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
       xaBeA64RtCstrData("a64_fl_sbworker", "--sandbox-worker"),

@@ -110,19 +110,25 @@ func alPut(m any, k, v any) any {
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
-// Backend AArch64 type aliases (Wave 1+2 parameterized containers).
+// List of AArch64 register names, labels, or symbol strings.
 type XaBeA64StrList = []string
 
+// List of 64-bit integer register IDs, offsets, or immediates for AArch64 codegen.
 type XaBeA64I64List = []int64
 
+// Pair of 64-bit integers representing AArch64 offsets, bounds, or register pairs.
 type XaBeA64I64Pair = struct{ Head int64; Tail int64 }
 
+// Map from integer vreg or slot indices to 64-bit stack frame offsets.
 type XaBeA64SlotMap = map[int64]int64
 
+// Association list pairing physical register names with saved stack offsets.
 type XaBeA64RegOffList = []struct{ Head string; Tail int64 }
 
+// List of integer register-ID pairs used for AArch64 `stp`/`ldp` pair grouping.
 type XaBeA64RegPairList = []struct{ Head int64; Tail int64 }
 
+// Generic association list mapping keys of type `k` to values of type `v`.
 type XaBeA64Alist[K any, V any] = []struct{ Head K; Tail V }
 
 // Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -2214,11 +2220,13 @@ func xaBeA64PeepAlDelSlotOff[V any](off int64, al XaBeA64Alist[int64, V], acc Xa
 	}
 }
 
+// Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string).
 func xaBeA64PeepLocalLblP(lbl any) any {
 	return (numberp(lbl) ||
 		(stringp(lbl) && (alLen(lbl) >= 2) && (alAt(lbl, 0) == 46) && (alAt(lbl, 1) == 76)))
 }
 
+// Collect the set of all labels referenced by branches, address loads, or jump-table entries in an AArch64 IR list.
 func xaBeA64PeepCountRefs(xs any, refM any) any {
 	if (xs == nil) {
 		return refM
@@ -2553,6 +2561,7 @@ func xaBeA64PeepStoreRxInfo(op any) any {
 	}
 }
 
+// Map an AArch64 integer load opcode to its width/signedness kind symbol (`x`/`w`/`sw`/`h`/`sh`/`b`/`sb`), or nil.
 func xaBeA64PeepLoadWk(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
@@ -2575,6 +2584,7 @@ func xaBeA64PeepLoadWk(op any) any {
 	}
 }
 
+// Fold `add-i`/`sub-i rd, base, imm` into an immediately following load from `[rd + off]` into `rd`, or nil.
 func xaBeA64PeepFoldAddLoad(ins any, ins1 any) any {
 	op := alHead(ins)
 	rd := nth(1, ins)
@@ -5482,6 +5492,7 @@ func xaBeA64ScanBlkFrame(insts any, i any, n any, mx any, hc any) any {
 	}
 }
 
+// Scan all blocks and terminators to find max call-staging need and whether the function requires a call frame.
 func xaBeA64ScanFnFrame(blks any, i any, n any, mx any, hc any) any {
 	if (i >= n) {
 		return alCons(mx, hc)
@@ -6434,6 +6445,7 @@ func xaBeA64MoveOpToXloc(dstXloc any, op any, locMap any, vmap any, fr any, boxI
 	}
 }
 
+// Classify an AIR-L opcode's fixed AArch64 input register constraint family (0 none, 1 memcpy/memset, 2 l.sys).
 func xaBeA64MirUseKind(opstr any) any {
 	n := alLen(opstr)
 	if ((n < 5) || (!(alAt(opstr, 0) == 108))) {
@@ -6468,6 +6480,7 @@ func xaBeA64MirMkUseCfg(opstr any, target any, fixedCallP any, retP any) any {
 	return []any{ukind, argRegs, tfp, fixedCallP, nTargs}
 }
 
+// Fast path translating AIR operand uses with no fixed-register constraints into `'any`/`'fp` MIR use descriptors.
 func xaBeA64MirAddUsesNofixed(rawArgs any, vmap any, vrepM any, acc any) any {
 	if (rawArgs == nil) {
 		return reverse(acc)
@@ -6583,6 +6596,7 @@ func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any,
 	}
 }
 
+// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
 func xaBeA64MirBuildDefs(dvids any, idx any, vrepM any, opstr any, target any, callP any, retP any, gidx any, fidx any, acc any) any {
 	callOrRet := alOr(callP, func() any { return retP })
 	sysP := ((!alTruthy(callOrRet)) && alEqual(opstr, "l.sys"))
@@ -6805,6 +6819,7 @@ func xaBeA64MirInstsLoop(insts any, i any, n any, vmap any, vrepM any, target an
 	}
 }
 
+// Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
 func xaBeA64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any, allCallerClobs any, acc any, fmask any) any {
 	if (i >= n) {
 		return alCons(acc, fmask)
@@ -7656,6 +7671,7 @@ func xaBeA64EmitAluOvfCore(opKind any, dRes any, dFlag any, matFlagP any, opA an
 	}
 }
 
+// Reverse an AArch64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown.
 func xaBeA64SwapCc(cc any) any {
 	if alEqual(cc, "eq") {
 		return "eq"
@@ -7682,6 +7698,7 @@ func xaBeA64SwapCc(cc any) any {
 	}
 }
 
+// Emit integer comparison into NZCV flags, swapping operands to fold a 12-bit LHS immediate, returning `(eff-cc . st)`.
 func xaBeA64EmitCmpFlagsCc(cc0 any, forbid any, opA0 any, opB0 any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	aImm0 := func() any { if alEq(xaAirVOpTag(opA0), alSym("imm-i")) { return xaAirVOpArg1(opA0) }; return nil }()
 	swapCc := func() any {
@@ -8151,6 +8168,7 @@ func xaBeA64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 	}
 }
 
+// Lower `l.load*` without forced zero-extension via `xa-be-a64-emit-load-ex`.
 func xaBeA64EmitLoad(dstXloc any, args any, dty any, atomP any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	return xaBeA64EmitLoadEx(dstXloc, args, dty, atomP, nil, locMap, vmap, fr, dataMap, st)
 }
@@ -8574,6 +8592,7 @@ func xaBeA64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 	}
 }
 
+// Lower indexed `l.loadx` without forced zero-extension via `xa-be-a64-emit-loadx-ex`.
 func xaBeA64EmitLoadx(dstXloc any, args any, dty any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	return xaBeA64EmitLoadxEx(dstXloc, args, dty, nil, locMap, vmap, fr, dataMap, st)
 }
@@ -13050,6 +13069,7 @@ func xaBeA64BrefVarCountLoop(cname any, ops any, acc any) any {
 	}
 }
 
+// Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter.
 func xaBeA64BrefSubstSafeLoop(cname any, bparams any, ops any) any {
 	if ((bparams == nil) || (ops == nil)) {
 		return true
@@ -13062,6 +13082,7 @@ func xaBeA64BrefSubstSafeLoop(cname any, bparams any, ops any) any {
 	}
 }
 
+// Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block.
 func xaBeA64BrefSubstSafeP(cname any, bref any, airFn any, bmap any) any {
 	bname := xaAirVOpArg1(bref)
 	bargs := xaAirVOpArg2(bref)
@@ -13074,6 +13095,7 @@ func xaBeA64BrefSubstSafeP(cname any, bref any, airFn any, bmap any) any {
 	}
 }
 
+// Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`.
 func xaBeA64BrefSubstArgs(cname any, immVal any, ops any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -13083,6 +13105,7 @@ func xaBeA64BrefSubstArgs(cname any, immVal any, ops any, acc any) any {
 	}
 }
 
+// Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 func xaBeA64BrefSubst(cname any, immVal any, bref any) any {
 	bargs := xaAirVOpArg2(bref)
 	if (bargs == nil) {
@@ -13092,6 +13115,7 @@ func xaBeA64BrefSubst(cname any, immVal any, bref any) any {
 	}
 }
 
+// Verify that condition variable `cname` is consumed only by this `br` (plus type-safe edge-arg uses that can be substituted).
 func xaBeA64BrCondOnlyInTermP(cname any, targs any, useCntM any, airFn any, bmap any, fromBjoinP any) any {
 	uc := alGet(useCntM, cname)
 	tbref := nth(1, targs)
@@ -13127,6 +13151,7 @@ func xaBeA64BrCondOnlyInTermP(cname any, targs any, useCntM any, airFn any, bmap
 	)
 }
 
+// Pattern-match `l.and x, (1 << bit)` + `l.eq`/`l.ne 0|mask` + `br` for fusion into AArch64 `tbz`/`tbnz`, or nil.
 func xaBeA64MatchTbzBrEx(insts any, ni any, term any, useCntM any, airFn any, bmap any, fromBjoinP any) any {
 	if ((ni < 2) || (term == nil) || (!(alEqual(alStr(xaAirTermOp(term)), "br")))) {
 		return nil
@@ -13223,6 +13248,7 @@ func xaBeA64MatchTbzBrEx(insts any, ni any, term any, useCntM any, airFn any, bm
 	}
 }
 
+// Match a `tbz`/`tbnz`-fusible bit test and branch without edge-argument substitution context.
 func xaBeA64MatchTbzBr(insts any, ni any, term any, useCntM any) any {
 	return xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, nil, nil, nil)
 }
@@ -13353,6 +13379,7 @@ func xaBeA64MatchTstBrEx(insts any, ni any, term any, useCntM any, ctx any, airF
 	}
 }
 
+// Match a `tst-bm`/`tst-r`-fusible mask test and branch without edge-argument substitution context.
 func xaBeA64MatchTstBr(insts any, ni any, term any, useCntM any, ctx any) any {
 	return xaBeA64MatchTstBrEx(insts, ni, term, useCntM, ctx, nil, nil)
 }
@@ -13441,6 +13468,7 @@ func xaBeA64FusibleBrPEx(insts any, ni any, term any, useCntM any, airFn any, bm
 	}
 }
 
+// Check whether a block's `br` is fusible with the preceding compare/ovf instruction without edge-arg substitution.
 func xaBeA64FusibleBrP(insts any, ni any, term any, useCntM any) any {
 	return xaBeA64FusibleBrPEx(insts, ni, term, useCntM, nil, nil, nil)
 }
@@ -13798,6 +13826,7 @@ func xaBeA64EmitHandlerEntry(blk any, ctx any, st any) any {
 	}
 }
 
+// Detect a single-parameter boolean-join block that immediately branches on its parameter, returning `(tbref fbref)` or nil.
 func xaBeA64BoolJoinInfo(blk any, bid any, useCntM any) any {
 	if (bid == 0) {
 		return nil
@@ -13898,6 +13927,7 @@ func xaBeA64BoolJoinInfo(blk any, bid any, useCntM any) any {
 	}
 }
 
+// Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
 func xaBeA64BuildBoolJoins(blks any, i any, n any, useCntM any, m any) any {
 	if (i >= n) {
 		return m
@@ -13908,6 +13938,7 @@ func xaBeA64BuildBoolJoins(blks any, i any, n any, useCntM any, m any) any {
 	}
 }
 
+// Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 func xaBeA64ResolveBref(bref any, bjoinM any, hops any) any {
 	if ((hops <= 0) || (bjoinM == nil)) {
 		return bref
@@ -13924,6 +13955,7 @@ func xaBeA64ResolveBref(bref any, bjoinM any, hops any) any {
 	}
 }
 
+// Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 func xaBeA64NormTermBjoin(term any, bjoinM any) any {
 	if ((term == nil) || (bjoinM == nil) || (!(alEqual(alStr(xaAirTermOp(term)), "jump")))) {
 		return term
@@ -13956,6 +13988,7 @@ func xaBeA64NormTermBjoin(term any, bjoinM any) any {
 	}
 }
 
+// Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
 func xaBeA64FusibleLoadZextP(ins0 any, ins1 any, useCntM any) any {
 	op1 := alStr(xaAirInstOp(ins1))
 	if (!(alEqual(op1, "l.zext"))) {
@@ -14632,6 +14665,7 @@ func xaBeA64PartitionColdOrderEx(ord any, blks any, bjoinM any, hotAcc any, cold
 	}
 }
 
+// Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 func xaBeA64PartitionColdOrder(ord any, blks any, hotAcc any, coldAcc any) any {
 	return xaBeA64PartitionColdOrderEx(ord, blks, nil, hotAcc, coldAcc)
 }
@@ -15364,6 +15398,7 @@ func xaBeA64BlkHasFpGetP(insts any, i any, n any) any {
 	}
 }
 
+// Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds.
 func xaBeA64FnHasJtblOrFpP(blks any, i any, n any, hasSw any, hasFp any) any {
 	if (i >= n) {
 		return alCons(hasSw, hasFp)
@@ -15377,6 +15412,7 @@ func xaBeA64FnHasJtblOrFpP(blks any, i any, n any, hasSw any, hasFp any) any {
 	}
 }
 
+// Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
 func xaBeA64InsFpBelowP(ins any, limit any) any {
 	if (!pairp(ins)) {
 		return nil
@@ -15437,6 +15473,7 @@ func xaBeA64InsFpBelowP(ins any, limit any) any {
 	}
 }
 
+// Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
 func xaBeA64IrUsesFpBelowP(ir any, limit any) any {
 	if (ir == nil) {
 		return nil
@@ -15447,6 +15484,7 @@ func xaBeA64IrUsesFpBelowP(ir any, limit any) any {
 	}
 }
 
+// Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label.
 func xaBeA64PatchPrologueSubSp(xs any, oldTot any, newTot any, seenFp any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -15476,6 +15514,7 @@ func xaBeA64PatchPrologueSubSp(xs any, oldTot any, newTot any, seenFp any, acc a
 	}
 }
 
+// Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
 func xaBeA64TrimFrame(irList any, fr any) any {
 	posProf := xaBeA64FrPosAfterProf(fr)
 	oldTot := xaBeA64FrTotBelow(fr)
@@ -15578,6 +15617,7 @@ func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, ta
 	return alCons(irList, nth(2, st3))
 }
 
+// Emit an AArch64 function body via `xa-be-a64-emit-fn-body-ex` with boolean-join jump threading disabled.
 func xaBeA64EmitFnBody(airLFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, fnLblMap any, dataMap any, blkLblMap any, bmap any, useCntM any, emitOrd any, cmod1 any) any {
 	return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, nil, emitOrd, cmod1)
 }
@@ -16181,7 +16221,7 @@ func xaBeA64RtBcloDataLoop(refs any, bcloTbl any, seen any, acc any) any {
 func xaBeA64RtDataStrs() any {
 	return reverse(
 		xaBeA64FlattenIrs([]any{
-			xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"),
+			xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
 			xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
 			xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
 			xaBeA64RtCstrData("a64_fl_sbworker", "--sandbox-worker"),

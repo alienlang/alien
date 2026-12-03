@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Dispatch over fixnum extrema, multiword integers and a miss.
+(def dispatch (x)
+  (case x
+    (1152921504606846975 'maxfix)
+    (-1152921504606846976 'minfix)
+    (9223372036854775808 'posbig)
+    (-9223372036854775808 'negbig)
+    (else 'miss)))
+
+;; Look up independently created numerically equal keys through the map hash and equality.
+(def main ()
+  (let* ((p (+ 9223372036854775807 1))
+         (n (- 0 p))
+         (m (put (put (put (map) 9223372036854775808 'p) -9223372036854775808 'n) 1152921504606846975 'f)))
+    (list (dispatch 1152921504606846975) (dispatch -1152921504606846976)
+          (dispatch p) (dispatch n) (dispatch (+ p 1))
+          (get m p) (get m n) (get m (- 1152921504606846976 1))
+          (has m n) (has m (+ p 1)))))

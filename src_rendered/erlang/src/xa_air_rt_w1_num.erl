@@ -1745,6 +1745,11 @@ xa_air_rt_w1n_routines() ->
                         [sb, i64, [load, i64, ['i64->ptr', ['-', wb, 6]], 8]]
                     ],
                     ['if', ['!=', sa, sb], [ret, sa]],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        ['call-void', "rt_w1n_sb_charge", ['+', [shr, [load, i64, ['i64->ptr', ['-', wa, 6]], 16], 6], 1]]
+                    ],
                     ['if', ['>=', sa, 0], [tailcall, "rt_big_cmp_abs", a, b]],
                     [ret, ['-', 0, [call, "rt_big_cmp_abs", a, b]]]
                 ]

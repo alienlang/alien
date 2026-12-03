@@ -14,12 +14,25 @@
           norm-rc exec-cmd exec-env exec-in-dir exec-timeout
           exec-timed exec-timed-rss exec-ulimit-v run-parallel)
 
+  ;; List of strings for command argvs, paths, and directory entries.
   (type StrList (list str))
+
+  ;; Map of environment variable names to string values.
   (type EnvMap (map str str))
+
+  ;; List of spawned worker actor PIDs.
   (type PidList (list pid))
+
+  ;; Membership map tracking currently alive worker actor PIDs.
   (type LiveWorkers (map pid bool))
+
+  ;; Map from active worker PIDs to their currently executing job descriptors.
   (type ActiveJobs (map pid vec))
+
+  ;; Map from integer job indices to completed execution result vectors.
   (type ResultMap (map i64 vec))
+
+  ;; Subprocess execution result vector carrying status code, stdout, and stderr.
   (type ExecRes (vec any))
 
   ;; -------------------------------------------------------------------------

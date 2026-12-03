@@ -2671,6 +2671,19 @@ function xaAirRtW1nRoutines() {
                     [sym("sb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 6n]], 8n]]
                   ],
                   [sym("if"), [sym("!="), sym("sa"), sym("sb")], [sym("ret"), sym("sa")]],
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                    [
+                      sym("call-void"),
+                      "rt_w1n_sb_charge",
+                      [
+                        sym("+"),
+                        [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 6n]], 16n], 6n],
+                        1n
+                      ]
+                    ]
+                  ],
                   [sym("if"), [sym(">="), sym("sa"), 0n], [sym("tailcall"), "rt_big_cmp_abs", sym("a"), sym("b")]],
                   [sym("ret"), [sym("-"), 0n, [sym("call"), "rt_big_cmp_abs", sym("a"), sym("b")]]]
                 ]

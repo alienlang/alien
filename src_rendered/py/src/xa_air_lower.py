@@ -3896,6 +3896,11 @@ def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv,
             return xa_air_err("Too many call arguments (max 1030)")
         else:
             return xa_air_ok([sym("call-fn"), [fn_name, retcnt, fcaps, in_tail, want_mv, nth(3, sig), nth(4, sig)]])
+    elif (al_equal(fn_name, "t") or al_equal(fn_name, "nil")):
+        if (argc > 1030):
+            return xa_air_err("Too many call arguments (max 1030)")
+        else:
+            return xa_air_ok([sym("call-clo-sym"), [in_tail, want_mv]])
     else:
         return xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
 
@@ -12267,8 +12272,8 @@ def xa_air_h2l_equal_str_words(x_op, s, off, n, cv, jblk, src, st):
         er = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(mr)], [sym("imm-i"), xa_air_h2l_str_word(s, off, 0, n, 1, 0)]], tail(mr))
         return xa_air_h2l_equal_str_words(x_op, s, al_wrap((off + 8)), n, head(er), jblk, src, tail(er))
 
-# Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1); every
-# other case takes a cold `rt_b_bytes_skip_ws` call, so results and errors are unchanged.
+# Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1).
+# In sandbox mode 2 use the cold runtime call even at a token boundary; it accounts for fuel as well as scanning.
 def xa_air_h2l_emit_skip_ws(s_op, i_op, known_str, known_fix, dst, st):
     src = xa_air_h2l_st_src(st)
     i_nm = xa_air_v_op_arg1(i_op)
@@ -12276,8 +12281,19 @@ def xa_air_h2l_emit_skip_ws(s_op, i_op, known_str, known_fix, dst, st):
     sblk = head(brs)
     brj = xa_air_h2l_fresh_blk(tail(brs))
     jblk = head(brj)
+    brf = xa_air_h2l_fresh_blk(tail(brj))
+    fblk = head(brf)
+    sbr = xa_air_h2l_emit_fresh("i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], tail(brf))
+    scr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(sbr)], [sym("imm-i"), 2]], tail(sbr))
+    stf = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(fblk, None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(scr), sblk, None, fblk, None, src), __th_1))
+    )(tail(scr))
     st1 = (
-        tail(brj)
+        stf
         if al_truthy(known_str)
         else (
             lambda brn:
@@ -12297,7 +12313,7 @@ def xa_air_h2l_emit_skip_ws(s_op, i_op, known_str, known_fix, dst, st):
                                 )(xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(tr)], [sym("imm-i"), 2]], tail(tr)))
                         )(xa_air_h2l_emit_fresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr)))
                 )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [s_op], tail(brn)))
-        )(xa_air_h2l_fresh_blk(tail(brj)))
+        )(xa_air_h2l_fresh_blk(stf))
     )
     wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", [i_op], st1)
     wi_op = [sym("var"), head(wir)]

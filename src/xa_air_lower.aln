@@ -2939,6 +2939,11 @@
           (xa-air-err "Too many call arguments (max 1030)"))
          (t
           (xa-air-ok (list 'call-fn (list fn-name retcnt fcaps in-tail want-mv (nth 3 sig) (nth 4 sig))))))))
+    ;; 2b. Unshadowed boolean/nil constants evaluate as values and trap at runtime with "Not callable"
+    ((or (equal fn-name "t") (equal fn-name "nil"))
+     (if (fx> argc 1030)
+       (xa-air-err "Too many call arguments (max 1030)")
+       (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
     ;; 3. Builtins & primitives LAST
     (t (xa-air-l-plan-builtin-opts fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok))))
 
@@ -9886,8 +9891,8 @@
                  (list (list 'var (car mr)) (list 'imm-i (xa-air-h2l-str-word s off 0 n 1 0))) (cdr mr))))
       (xa-air-h2l-equal-str-words x-op s (fx+ off 8) n (car er) jblk src (cdr er)))))
 
-;; Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1); every
-;; other case takes a cold `rt_b_bytes_skip_ws` call, so results and errors are unchanged.
+;; Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1).
+;; In sandbox mode 2 use the cold runtime call even at a token boundary; it accounts for fuel as well as scanning.
 (def xa-air-h2l-emit-skip-ws (s-op i-op known-str known-fix dst st)
   (let* ((src (xa-air-h2l-st-src st))
          (i-nm (xa-air-v-op-arg1 i-op))
@@ -9895,9 +9900,16 @@
          (sblk (car brs))
          (brj (xa-air-h2l-fresh-blk (cdr brs)))
          (jblk (car brj))
+         (brf (xa-air-h2l-fresh-blk (cdr brj)))
+         (fblk (car brf))
+         (sbr (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr brf)))
+         (scr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car sbr)) (list 'imm-i 2)) (cdr sbr)))
+         (stf (->> (cdr scr)
+                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car scr) sblk nil fblk nil src))
+                (xa-air-h2l-open-blk fblk nil nil)))
          (st1 (if known-str
-                (cdr brj)
-                (let* ((brn (xa-air-h2l-fresh-blk (cdr brj)))
+                stf
+                (let* ((brn (xa-air-h2l-fresh-blk stf))
                        (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list s-op) (cdr brn)))
                        (tr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
                        (cr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tr)) (list 'imm-i 2)) (cdr tr))))

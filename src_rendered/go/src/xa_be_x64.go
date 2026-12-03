@@ -109,17 +109,22 @@ func alPut(m any, k, v any) any {
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
-// Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+// List of x86-64 register names, labels, or symbol strings.
 type XaBeX64StrList = []string
 
+// List of 64-bit integer register IDs, offsets, or immediates for x86-64 codegen.
 type XaBeX64I64List = []int64
 
+// Pair of 64-bit integers representing x86-64 offsets, bounds, or register pairs.
 type XaBeX64I64Pair = struct{ Head int64; Tail int64 }
 
+// Map from integer vreg or slot indices to 64-bit stack frame offsets.
 type XaBeX64SlotMap = map[int64]int64
 
+// Association list pairing physical register names with saved stack offsets.
 type XaBeX64RegOffList = []struct{ Head string; Tail int64 }
 
+// Generic association list mapping keys of type `k` to values of type `v`.
 type XaBeX64Alist[K any, V any] = []struct{ Head K; Tail V }
 
 // Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -2738,6 +2743,7 @@ func xaBeX64MoveOpToXloc(dstXloc any, op any, locMap any, vmap any, fr any, boxI
 	}
 }
 
+// Classify an AIR-L opcode's fixed x86-64 input register constraint family (0 none, 1 div/mulh, 2 shift, 3 cas, 4 memcpy, 5 sys).
 func xaBeX64MirUseKind(opstr any) any {
 	n := alLen(opstr)
 	if ((n < 4) || (!(alAt(opstr, 0) == 108))) {
@@ -3376,6 +3382,7 @@ func xaBeX64MirInstsLoop(insts any, i any, n any, vmap any, vrepM any, target an
 	}
 }
 
+// Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
 func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any, allCallerClobs any, acc any, fmask any) any {
 	if (i >= n) {
 		return alCons(acc, fmask)
@@ -3951,6 +3958,7 @@ func xaBeX64MulLeaSc(imm any) any {
 	}
 }
 
+// Count trailing zero bits of a positive integer to compute log2 for power-of-two shift lowering, or -1 if non-power-of-two.
 func xaBeX64Pow2ShiftLoop(n any, sh any) any {
 	if (n == 1) {
 		return sh
@@ -3961,6 +3969,7 @@ func xaBeX64Pow2ShiftLoop(n any, sh any) any {
 	}
 }
 
+// Return log2(imm) when `imm >= 2` is an exact power of two for shift strength reduction, or -1 otherwise.
 func xaBeX64Pow2Shift(imm any) any {
 	if ((imm >= 2) && ((imm & alWrap((imm - 1))) == 0)) {
 		return xaBeX64Pow2ShiftLoop(imm, 0)
@@ -3969,6 +3978,7 @@ func xaBeX64Pow2Shift(imm any) any {
 	}
 }
 
+// Return true if an AIR type string is a 64-bit GPR-wide value (`i64`, `val`, or `ptr`).
 func xaBeX64W64P(dty any) any {
 	return (alEqual(dty, "i64") || alEqual(dty, "val") || alEqual(dty, "ptr"))
 }
@@ -4195,6 +4205,7 @@ func xaBeX64Test0Cc(cc any) any {
 	}
 }
 
+// Reverse an x86-64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown.
 func xaBeX64SwapCc(cc any) any {
 	if alEqual(cc, "e") {
 		return "e"
@@ -4800,6 +4811,7 @@ func xaBeX64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 	}
 }
 
+// Lower `l.load*` without forced zero-extension via `xa-be-x64-emit-load-ex`.
 func xaBeX64EmitLoad(dstXloc any, args any, dty any, atomP any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	return xaBeX64EmitLoadEx(dstXloc, args, dty, atomP, nil, locMap, vmap, fr, dataMap, st)
 }
@@ -5262,6 +5274,7 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 	}
 }
 
+// Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 func xaBeX64EmitLoadx(dstXloc any, args any, dty any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	return xaBeX64EmitLoadxEx(dstXloc, args, dty, nil, locMap, vmap, fr, dataMap, st)
 }
@@ -5463,6 +5476,7 @@ func xaBeX64EmitCspRestoresCold(saves any, fr any, st any) any {
 	}
 }
 
+// Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 func xaBeX64EmitAllocHdr(rDst any, hdr any, st any) any {
 	if alTruthy(xaBeX64I32Fits(hdr)) {
 		return xaBeX64Emit([]any{142, rDst, 0, hdr}, st)
@@ -6896,6 +6910,7 @@ func xaBeX64EmitTcLoad(dstXloc any, args any, d0Ty any, locMap any, vmap any, fr
 	}
 }
 
+// Emit a direct store into thread-context slot `[gs:off]` from a GPR, XMM register, i32 immediate, or materialized operand.
 func xaBeX64EmitTcStoreDirect(off any, opV any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vVarP := alEq(xaAirVOpTag(opV), alSym("var"))
 	vxloc := func() any { if alTruthy(vVarP) { return xaBeX64VregLoc(xaAirVOpArg1(opV), locMap, vmap, fr) }; return nil }()
@@ -11104,6 +11119,7 @@ func xaBeX64CountFnUsesBlks(blks any, i any, n any, m any) any {
 	}
 }
 
+// Count occurrences of variable `cname` in a block-reference argument list.
 func xaBeX64BrefVarCountLoop(cname any, ops any, acc any) any {
 	if (ops == nil) {
 		return acc
@@ -11113,6 +11129,7 @@ func xaBeX64BrefVarCountLoop(cname any, ops any, acc any) any {
 	}
 }
 
+// Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter.
 func xaBeX64BrefSubstSafeLoop(cname any, bparams any, ops any) any {
 	if ((bparams == nil) || (ops == nil)) {
 		return true
@@ -11125,6 +11142,7 @@ func xaBeX64BrefSubstSafeLoop(cname any, bparams any, ops any) any {
 	}
 }
 
+// Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block.
 func xaBeX64BrefSubstSafeP(cname any, bref any, airFn any, bmap any) any {
 	bname := xaAirVOpArg1(bref)
 	bargs := xaAirVOpArg2(bref)
@@ -11137,6 +11155,7 @@ func xaBeX64BrefSubstSafeP(cname any, bref any, airFn any, bmap any) any {
 	}
 }
 
+// Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`.
 func xaBeX64BrefSubstArgs(cname any, immVal any, ops any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -11146,6 +11165,7 @@ func xaBeX64BrefSubstArgs(cname any, immVal any, ops any, acc any) any {
 	}
 }
 
+// Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 func xaBeX64BrefSubst(cname any, immVal any, bref any) any {
 	bargs := xaAirVOpArg2(bref)
 	if (bargs == nil) {
@@ -11330,6 +11350,7 @@ func xaBeX64FusibleBrP(insts any, ni any, term any, useCntM any) any {
 	}
 }
 
+// Lower a fused `l.and` + `l.eq`/`l.ne 0` + `br` sequence directly into x86-64 `test` and conditional jump.
 func xaBeX64LowerFusedAndBr(bid any, prevIns any, lastIns any, term any, nextBid any, airFn any, ctx any, st any) any {
 	targs := xaAirTermArgs(term)
 	cname := xaAirVOpArg1(alHead(targs))
@@ -12316,6 +12337,7 @@ func xaBeX64BoolJoinInfo(blk any, bid any, useCntM any) any {
 	}
 }
 
+// Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
 func xaBeX64BuildBoolJoins(blks any, i any, n any, useCntM any, m any) any {
 	if (i >= n) {
 		return m
@@ -12326,6 +12348,7 @@ func xaBeX64BuildBoolJoins(blks any, i any, n any, useCntM any, m any) any {
 	}
 }
 
+// Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 func xaBeX64ResolveBref(bref any, bjoinM any, hops any) any {
 	if ((hops <= 0) || (bjoinM == nil)) {
 		return bref
@@ -12342,6 +12365,7 @@ func xaBeX64ResolveBref(bref any, bjoinM any, hops any) any {
 	}
 }
 
+// Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 func xaBeX64NormTermBjoin(term any, bjoinM any) any {
 	if ((term == nil) ||
 		(bjoinM == nil) ||
@@ -12494,6 +12518,7 @@ func xaBeX64PartitionColdOrderEx(ord any, blks any, bjoinM any, hotAcc any, cold
 	}
 }
 
+// Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 func xaBeX64PartitionColdOrder(ord any, blks any, hotAcc any, coldAcc any) any {
 	return xaBeX64PartitionColdOrderEx(ord, blks, nil, hotAcc, coldAcc)
 }
@@ -13064,6 +13089,7 @@ func xaBeX64PeepAlGet(k any, al any) any {
 	}
 }
 
+// Remove all register-copy cache entries involving GPR `r` as either destination or source.
 func xaBeX64PeepAlDelCopy(r any, al any, acc any) any {
 	if (al == nil) {
 		return acc
@@ -13077,6 +13103,7 @@ func xaBeX64PeepAlDelCopy(r any, al any, acc any) any {
 	}
 }
 
+// Remove all cached `and`-mask facts involving GPR `r` as either result or input register.
 func xaBeX64PeepAlDelAnd(r any, al any, acc any) any {
 	if (al == nil) {
 		return acc
@@ -13090,6 +13117,7 @@ func xaBeX64PeepAlDelAnd(r any, al any, acc any) any {
 	}
 }
 
+// Invalidate stack-slot cache entries whose cached value currently resides in GPR `r`.
 func xaBeX64PeepAlDelSlotReg(r any, al any, acc any) any {
 	if (al == nil) {
 		return acc
@@ -13103,6 +13131,7 @@ func xaBeX64PeepAlDelSlotReg(r any, al any, acc any) any {
 	}
 }
 
+// Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot.
 func xaBeX64PeepAlDelSlotOff(off any, al any, acc any) any {
 	if (al == nil) {
 		return acc
@@ -13129,6 +13158,7 @@ func xaBeX64PeepSkipUnrefLbls(xs any, refM any) any {
 	}
 }
 
+// Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string).
 func xaBeX64PeepLocalLblP(lbl any) any {
 	return (numberp(lbl) ||
 		(stringp(lbl) && (alLen(lbl) >= 2) && (alAt(lbl, 0) == 46) && (alAt(lbl, 1) == 76)))
@@ -13487,6 +13517,7 @@ func xaBeX64PeepTrimAccLbl(acc any, lbl any) any {
 	}
 }
 
+// Return true if an x86-64 IR opcode defines only the single destination GPR at operand 1.
 func xaBeX64PeepSingleGprDefP(op any) any {
 	return ((op == 1) ||
 		(op == 2) ||
@@ -13538,10 +13569,12 @@ func xaBeX64PeepSingleGprDefP(op any) any {
 		(op == 148))
 }
 
+// Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result.
 func xaBeX64PeepLogicOpP(op any) any {
 	return ((op == 25) || (op == 26) || (op == 27) || (op == 31) || (op == 32) || (op == 33))
 }
 
+// Return true if an x86-64 IR opcode is an `add`/`sub` reg or imm op that sets flags on its result.
 func xaBeX64PeepAddsubOpP(op any) any {
 	return ((op == 11) || (op == 12) || (op == 23) || (op == 24))
 }
@@ -14362,6 +14395,7 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 	return xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, nil, lastFlags, nil, nil, acc)
 }
 
+// Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds.
 func xaBeX64FnHasJtblOrFpP(blks any, i any, n any, hasSw any, hasFp any) any {
 	if (i >= n) {
 		return alCons(hasSw, hasFp)
@@ -14379,6 +14413,7 @@ func xaBeX64FnHasJtblOrFpP(blks any, i any, n any, hasSw any, hasFp any) any {
 	}
 }
 
+// Return true if any instruction in a block is `l.fp.get`, which may alias stack slots via raw frame pointers.
 func xaBeX64BlkHasFpGetP(insts any, i any, n any) any {
 	if (i >= n) {
 		return nil
@@ -15478,6 +15513,7 @@ func xaBeX64InsRbpBelowP(ins any, limit any) any {
 	}
 }
 
+// Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
 func xaBeX64IrUsesRbpBelowP(ir any, limit any) any {
 	if (ir == nil) {
 		return nil
@@ -15488,6 +15524,7 @@ func xaBeX64IrUsesRbpBelowP(ir any, limit any) any {
 	}
 }
 
+// Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
 func xaBeX64PatchPrologueSub(xs any, oldSub any, newSub any, seenPro any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -15508,6 +15545,7 @@ func xaBeX64PatchPrologueSub(xs any, oldSub any, newSub any, seenPro any, acc an
 	}
 }
 
+// Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
 func xaBeX64TrimFrame(irList any, fr any) any {
 	posProf := xaBeX64FrPosAfterProf(fr)
 	topUsed := xaBeX64FrTopUsed(fr)
@@ -15713,6 +15751,7 @@ func xaBeX64GcdSetCount(xs any, k any, c any, acc any) any {
 	}
 }
 
+// Emit a function body via `xa-be-x64-emit-fn-body-ex` with boolean-join jump threading disabled.
 func xaBeX64EmitFnBody(airLFn any, raRes any, locMap any, vmap any, fr any, fnLblMap any, dataMap any, fnLbl any, entryAliases any, noguardP any, blkLblMap any, bmap any, useCntM any, emitOrd any, target any, cloSelfVids any, cmod1 any) any {
 	return xaBeX64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMap, fnLbl, entryAliases, noguardP, blkLblMap, bmap, useCntM, nil, emitOrd, target, cloSelfVids, cmod1)
 }
@@ -15777,6 +15816,7 @@ func xaBeX64CompileFnRa(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP
 	}
 }
 
+// Compile one AIR-L function to x86-64 IR using the default x86-64 RA target descriptor and caller-chosen check flags.
 func xaBeX64CompileFnOpts(airLFn any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any) any {
 	return xaBeX64CompileFnWithTgt(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetX64())
 }

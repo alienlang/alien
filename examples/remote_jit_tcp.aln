@@ -19,11 +19,19 @@
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
 ;;;        build/ex_remote_jit --call demo --args '("build/alien-compiler")'
 
+;; TCP port number used for local loopback actor node communication.
 (type Port i64)
+
+;; Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
 (type AstWorkItem (pair any i64))
+
+;; Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 (type AstWorkStack (list AstWorkItem))
+
+;; Symbol-keyed map holding untrusted remote request arguments.
 (type PayloadMap (map sym any))
 
+;; Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
 (data JitMsg
   (JitReq (reply-pid pid) (reply-port Port) (code (list any)) (fn-name str) (payload PayloadMap))
   (JitResp (tag sym) (worker pid) (ans any))

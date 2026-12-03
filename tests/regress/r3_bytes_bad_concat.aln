@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Concatenation rejects an improper list rather than returning a prefix.
+(def main () (bytes-concat (cons "a" 5)))

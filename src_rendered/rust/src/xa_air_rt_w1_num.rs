@@ -3034,6 +3034,23 @@ pub fn xa_air_rt_w1n_routines() -> Val {
                                     vec![sym("if"), vec![sym("!="), sym("sa"), sym("sb")], vec![sym("ret"), sym("sa")]],
                                     vec![
                                         sym("if"),
+                                        vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                                        vec![
+                                            sym("call-void"),
+                                            "rt_w1n_sb_charge",
+                                            vec![
+                                                sym("+"),
+                                                vec![
+                                                    sym("shr"),
+                                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wa"), 6]], 16],
+                                                    6
+                                                ],
+                                                1
+                                            ]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("if"),
                                         vec![sym(">="), sym("sa"), 0],
                                         vec![sym("tailcall"), "rt_big_cmp_abs", sym("a"), sym("b")]
                                     ],

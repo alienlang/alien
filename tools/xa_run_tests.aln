@@ -1048,30 +1048,32 @@
           res)))))
 
 ;; Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
-(def xrt-ex-remote-jit (repo-root need-cd script-path) (!fs-ro !exec)
-  (let* ((env0 (list (cons "PATH" script-path)))
+(def xrt-ex-remote-jit (repo-root need-cd script-path work) (!fs-ro !exec)
+  (let* ((bin (sh/path-join work "ex_remote_jit"))
+         (env0 (list (cons "PATH" script-path)))
          (r1 (xrt-exec-in-repo repo-root need-cd env0
-               (list "build/alien" "--file" "examples/remote_jit_tcp.aln" "--out-elf" "build/ex_remote_jit"))))
+               (list "build/alien" "--file" "examples/remote_jit_tcp.aln" "--out-elf" bin))))
     (if (not (fx= (at r1 0) 0))
       r1
       (let* ((ck (sh/rand-hex 24))
              (r2 (xrt-exec-in-repo repo-root need-cd
                    (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" ck))
-                   (list "build/ex_remote_jit" "--call" "demo" "--args" "(\"build/alien-compiler\")"))))
+                   (list bin "--call" "demo" "--args" "(\"build/alien-compiler\")"))))
         (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
 
 ;; Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
-(def xrt-ex-remote-jit-m4b (repo-root need-cd script-path) (!fs-ro !exec)
+(def xrt-ex-remote-jit-m4b (repo-root need-cd script-path work) (!fs-ro !exec)
   (let* ((want "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))")
+         (bin (sh/path-join work "ex_remote_jit_m4b"))
          (env0 (list (cons "PATH" script-path)))
          (r1 (xrt-exec-in-repo repo-root need-cd env0
                (list "build/alien" "--backend" "air-m4b" "--file" "examples/remote_jit_tcp.aln"
-                     "--out-elf" "build/ex_remote_jit_m4b"))))
+                     "--out-elf" bin))))
     (if (not (fx= (at r1 0) 0))
       r1
       (let* ((r2 (xrt-exec-in-repo repo-root need-cd
                    (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
-                   (list "build/ex_remote_jit_m4b" "--call" "demo" "--args" "(\"build/alien-compiler\")")))
+                   (list bin "--call" "demo" "--args" "(\"build/alien-compiler\")")))
              (out2 (s/rstrip-nl (at r2 1)))
              (base-out (xrt-combine-output (at r1 1) (cat out2 "\n")))
              (base-err (xrt-combine-output (at r1 2) (at r2 2))))
@@ -1099,8 +1101,8 @@
                          (vec (at r3 0) (xrt-combine-output base-out (at r3 1)) (xrt-combine-output base-err (at r3 2))))
                        (let* ((r4 (xrt-exec-in-repo repo-root need-cd
                                     (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
-                                    (list "build/ex_remote_jit_m4b" "--call" "demo"
-                                          "--args" (cat "(\"" m4b-comp "\")"))))
+                                    (list bin "--call" "demo"
+                                          "--args" (format-sexp (list m4b-comp)))))
                               (out4 (s/rstrip-nl (at r4 1)))
                               (err4 (xrt-combine-output (xrt-combine-output base-err (at r3 2)) (at r4 2))))
                          (progn
@@ -1113,15 +1115,16 @@
                              (t (vec 0 base-out err4)))))))))))))))))
 
 ;; Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
-(def xrt-ex-tcp-actors (repo-root need-cd script-path) (!fs-ro !exec)
-  (let* ((env0 (list (cons "PATH" script-path)))
+(def xrt-ex-tcp-actors (repo-root need-cd script-path work) (!fs-ro !exec)
+  (let* ((bin (sh/path-join work "ex_tcp_actors"))
+         (env0 (list (cons "PATH" script-path)))
          (r1 (xrt-exec-in-repo repo-root need-cd env0
-               (list "build/alien" "--file" "examples/tcp_actors.aln" "--out-elf" "build/ex_tcp_actors"))))
+               (list "build/alien" "--file" "examples/tcp_actors.aln" "--out-elf" bin))))
     (if (not (fx= (at r1 0) 0))
       r1
       (let ((r2 (xrt-exec-in-repo repo-root need-cd
                   (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
-                  (list "build/ex_tcp_actors" "--call" "demo"))))
+                  (list bin "--call" "demo"))))
         (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
 
 ;;; ============================================================================
@@ -1174,11 +1177,11 @@
                 ((eq kind 'tcp-check)
                  (xrt-tcp-check (at pay 0) (at pay 1) (at pay 2) (at pay 3) (at pay 4)))
                 ((eq kind 'ex-remote-jit)
-                 (xrt-ex-remote-jit (at pay 0) (at pay 1) (at pay 2)))
+                 (xrt-ex-remote-jit (at pay 0) (at pay 1) (at pay 2) (at pay 3)))
                 ((eq kind 'ex-remote-jit-m4b)
-                 (xrt-ex-remote-jit-m4b (at pay 0) (at pay 1) (at pay 2)))
+                 (xrt-ex-remote-jit-m4b (at pay 0) (at pay 1) (at pay 2) (at pay 3)))
                 ((eq kind 'ex-tcp-actors)
-                 (xrt-ex-tcp-actors (at pay 0) (at pay 1) (at pay 2)))
+                 (xrt-ex-tcp-actors (at pay 0) (at pay 1) (at pay 2) (at pay 3)))
                 (t (vec 1 "" (cat "alien-runner: unknown job kind: " (str kind))))))
          (t1 (sys-time-ns))
          (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
@@ -1401,7 +1404,7 @@
                          "bench/verify/audit_verif.aln"
                          "bench/verify/run_verify.aln"))
          (script-fs (list "scripts/render-src.aln" "scripts/update-bench-docs.aln"))
-         (test-fs (list "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
+         (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/alien_s_gen_fresh.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
                         "tests/run_air_selftest.aln" "tests/run_air_m1_selftest.aln"
@@ -1521,6 +1524,8 @@
       (xrt-cmd-job "alien-s-lowered-native-vs-vm" ""
         (xrt-sh-script "tests/alien_s_gen_lowered.sh" (list "--check"))
         env-s wd nil)
+      (xrt-cmd-job "tooling-harness-check" ""
+        (xrt-aln-script repo "tests/tooling_harness_check.aln" nil) env-s wd nil)
       (xrt-cmd-job "alien-s-gen-fresh-after-one-run" ""
         (xrt-aln-script repo "tests/alien_s_gen_fresh.aln" nil) env-s wd nil)
       (xrt-mk-job 'temp-cmd "node-auth-negative" ""
@@ -1589,8 +1594,8 @@
           (sh/rm-rf test-config)
           st2)))))
 
-;; Run all six showcase examples serially, returning updated runner state.
-(def xrt-do-examples-body (st cfg) (!io !fs !exec !try)
+;; Build and execute the six showcase jobs inside a caller-owned private run directory.
+(def xrt-run-examples-work (st cfg work) (!io !fs !exec !try)
   (let* ((repo (get cfg "repo"))
          (need-cd (get cfg "need-cd"))
          (wd (if need-cd repo nil))
@@ -1604,10 +1609,21 @@
                    env-s wd nil)
                  (xrt-cmd-job "example: multicore_actors.aln" ""
                    (list "build/alien" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
-                 (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path))
-                 (xrt-mk-job 'ex-remote-jit-m4b "example: remote_jit_tcp.aln (air-m4b)" "" (vec repo need-cd script-path))
-                 (xrt-mk-job 'ex-tcp-actors "example: tcp_actors.aln" "" (vec repo need-cd script-path)))))
+                 (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path work))
+                 (xrt-mk-job 'ex-remote-jit-m4b "example: remote_jit_tcp.aln (air-m4b)" "" (vec repo need-cd script-path work))
+                 (xrt-mk-job 'ex-tcp-actors "example: tcp_actors.aln" "" (vec repo need-cd script-path work)))))
     (xrt-run-serial-list st jobs)))
+
+
+;; Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
+(def xrt-do-examples-body (st cfg) (!io !fs !exec !try)
+  (let ((work (sh/mktemp-dir "alien-examples")))
+    (if (null work)
+      (xrt-record-step st "examples workspace" "failed to create temp dir" 1 "" "")
+      (let ((out (xrt-run-examples-work st cfg work)))
+        (if (sh/rm-rf work)
+          out
+          (xrt-record-step out "examples workspace" (cat "could not clean " work) 1 "" ""))))))
 
 ;; Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.
 (def xrt-dec-num-str-p (txt)

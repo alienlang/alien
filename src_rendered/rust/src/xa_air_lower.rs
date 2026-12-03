@@ -4353,6 +4353,12 @@ pub fn xa_air_l_plan_call_opts(fn_name: Val, argc: Val, args: Val, env: Val, fn_
         } else {
             xa_air_ok(vec![sym("call-fn"), vec![fn_name, retcnt, fcaps, in_tail, want_mv, nth(3, sig), nth(4, sig)]])
         }
+    } else if ((fn_name == "t") || (fn_name == "nil")) {
+        if (argc > 1030) {
+            xa_air_err("Too many call arguments (max 1030)")
+        } else {
+            xa_air_ok(vec![sym("call-clo-sym"), vec![in_tail, want_mv]])
+        }
     } else {
         xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
     }
@@ -13613,8 +13619,8 @@ pub fn xa_air_h2l_equal_str_words(x_op: Val, s: Val, off: Val, n: Val, cv: Val, 
     }
 }
 
-/// Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1); every
-/// other case takes a cold `rt_b_bytes_skip_ws` call, so results and errors are unchanged.
+/// Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1).
+/// In sandbox mode 2 use the cold runtime call even at a token boundary; it accounts for fuel as well as scanning.
 pub fn xa_air_h2l_emit_skip_ws(s_op: Val, i_op: Val, known_str: Val, known_fix: Val, dst: Val, st: Val) -> Val {
     let src = xa_air_h2l_st_src(st);
     let i_nm = xa_air_v_op_arg1(i_op);
@@ -13622,11 +13628,20 @@ pub fn xa_air_h2l_emit_skip_ws(s_op: Val, i_op: Val, known_str: Val, known_fix: 
     let sblk = head(brs);
     let brj = xa_air_h2l_fresh_blk(tail(brs));
     let jblk = head(brj);
+    let brf = xa_air_h2l_fresh_blk(tail(brj));
+    let fblk = head(brf);
+    let sbr = xa_air_h2l_emit_fresh("i64", "l.tc.load", vec![vec![sym("imm-type"), "i64"], vec![sym("imm-sym"), "sandbox"]], tail(brf));
+    let scr = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), head(sbr)], vec![sym("imm-i"), 2]], tail(sbr));
+    let stf = {
+        let __th_1 = tail(scr);
+        let __th_2 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(scr), sblk, None, fblk, None, src), __th_1);
+        xa_air_h2l_open_blk(fblk, None, None, __th_2)
+    };
     let st1 = if al_truthy(known_str) {
-        tail(brj)
+        stf
     } else {
         {
-            let brn = xa_air_h2l_fresh_blk(tail(brj));
+            let brn = xa_air_h2l_fresh_blk(stf);
             let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![s_op], tail(brn));
             let tr = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), head(wr)], vec![sym("imm-i"), 7]], tail(wr));
             let cr = xa_air_h2l_emit_fresh("b1", "l.eq", vec![vec![sym("var"), head(tr)], vec![sym("imm-i"), 2]], tail(tr));

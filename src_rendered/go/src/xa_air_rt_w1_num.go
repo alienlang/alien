@@ -3628,6 +3628,28 @@ func xaAirRtW1nRoutines() any {
 							},
 							[]any{
 								alSym("if"),
+								[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+								[]any{
+									alSym("call-void"),
+									"rt_w1n_sb_charge",
+									[]any{
+										alSym("+"),
+										[]any{
+											alSym("shr"),
+											[]any{
+												alSym("load"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("wa"), 6}},
+												16,
+											},
+											6,
+										},
+										1,
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
 								[]any{alSym(">="), alSym("sa"), 0},
 								[]any{alSym("tailcall"), "rt_big_cmp_abs", alSym("a"), alSym("b")},
 							},

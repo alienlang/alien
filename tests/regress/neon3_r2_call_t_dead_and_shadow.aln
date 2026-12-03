@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Dead-branch unshadowed `(t 1)` compiles cleanly and shadowed `t` remains callable across ELF, AIR, and alien-eval.
+(def main () -> i64
+  (+ (if nil (t 1) 42)
+     (let ((t (lambda (x) (+ x 1)))) (t 1))))

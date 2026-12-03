@@ -6,12 +6,22 @@
 ;;; 0. Pure Stage-0 Helpers
 ;;; ============================================================================
 
-;; Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+;; List of x86-64 register names, labels, or symbol strings.
 (type xa-be-x64-str-list (list str))
+
+;; List of 64-bit integer register IDs, offsets, or immediates for x86-64 codegen.
 (type xa-be-x64-i64-list (list i64))
+
+;; Pair of 64-bit integers representing x86-64 offsets, bounds, or register pairs.
 (type xa-be-x64-i64-pair (pair i64 i64))
+
+;; Map from integer vreg or slot indices to 64-bit stack frame offsets.
 (type xa-be-x64-slot-map (map i64 i64))
+
+;; Association list pairing physical register names with saved stack offsets.
 (type xa-be-x64-reg-off-list (list (pair str i64)))
+
+;; Generic association list mapping keys of type `k` to values of type `v`.
 (type (xa-be-x64-alist k v) (list (pair k v)))
 
 ;; Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -1739,6 +1749,7 @@
 ;;; 4. x64 MIR Builder (xa-be-x64-build-mir)
 ;;; ============================================================================
 
+;; Classify an AIR-L opcode's fixed x86-64 input register constraint family (0 none, 1 div/mulh, 2 shift, 3 cas, 4 memcpy, 5 sys).
 (def xa-be-x64-mir-use-kind (opstr)
   (let ((n (len opstr)))
     (if (or (fx< n 4) (not (fx= (at opstr 0) 108)))
@@ -2120,6 +2131,7 @@
       insts (fx+ i 1) n vmap vrep-m target all-caller-clobs
       (cons (xa-be-x64-mir-inst (xa-air-v-inst-at insts i) vmap vrep-m target all-caller-clobs) acc))))
 
+;; Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
 (def xa-be-x64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs acc fmask)
   (if (fx>= i n)
     (cons acc fmask)
@@ -2593,17 +2605,20 @@
     ((fx= imm 9) 3)
     (t 0)))
 
+;; Count trailing zero bits of a positive integer to compute log2 for power-of-two shift lowering, or -1 if non-power-of-two.
 (def xa-be-x64-pow2-shift-loop (n sh)
   (cond
     ((fx= n 1) sh)
     ((fx= (fxand n 1) 1) -1)
     (t (xa-be-x64-pow2-shift-loop (fxshr n 1) (fx+ sh 1)))))
 
+;; Return log2(imm) when `imm >= 2` is an exact power of two for shift strength reduction, or -1 otherwise.
 (def xa-be-x64-pow2-shift (imm)
   (if (and (fx>= imm 2) (fx= (fxand imm (fx- imm 1)) 0))
     (xa-be-x64-pow2-shift-loop imm 0)
     -1))
 
+;; Return true if an AIR type string is a 64-bit GPR-wide value (`i64`, `val`, or `ptr`).
 (def xa-be-x64-w64-p (dty)
   (or (equal dty "i64") (equal dty "val") (equal dty "ptr")))
 
@@ -2785,6 +2800,7 @@
     ((equal cc "ge") "ns")
     (t nil)))
 
+;; Reverse an x86-64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown.
 (def xa-be-x64-swap-cc (cc)
   (cond
     ((equal cc "e") "e") ((equal cc "ne") "ne")
@@ -3248,6 +3264,7 @@
                      (t (xa-be-x64-load-from-mem dst-xloc mty areg disp fr st1)))))
          (if use-t0 (xa-be-x64-emit (list 2 areg 5 tmp0) st2) st2))))))
 
+;; Lower `l.load*` without forced zero-extension via `xa-be-x64-emit-load-ex`.
 (def xa-be-x64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
   (xa-be-x64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
 
@@ -3605,6 +3622,7 @@
                      (t (xa-be-x64-load-from-mem dst-xloc mty areg 0 fr st1)))))
          (if use-t0 (xa-be-x64-emit (list 2 areg 5 tmp0) st2) st2))))))
 
+;; Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 (def xa-be-x64-emit-loadx (dst-xloc args dty loc-map vmap fr data-map st)
   (xa-be-x64-emit-loadx-ex dst-xloc args dty nil loc-map vmap fr data-map st))
 
@@ -3759,6 +3777,7 @@
       (xa-be-x64-emit-csp-restores-cold (cdr saves) fr
         (if (xa-air-ra-gc-slot-p (nth 1 sv)) (xa-be-x64-emit-cold (list 142 5 (cdr sx) 7) st1) st1)))))
 
+;; Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 (def xa-be-x64-emit-alloc-hdr (r-dst hdr st)
   (if (xa-be-x64-i32-fits hdr)
     (xa-be-x64-emit (list 142 r-dst 0 hdr) st)
@@ -4911,6 +4930,7 @@
           (xa-be-x64-load-from-mem dst-xloc mty areg off fr)
           (xa-be-x64-emit (list 2 areg 5 tmp0)))))))
 
+;; Emit a direct store into thread-context slot `[gs:off]` from a GPR, XMM register, i32 immediate, or materialized operand.
 (def xa-be-x64-emit-tc-store-direct (off op-v loc-map vmap fr data-map st)
   (let* ((v-var-p (eq (xa-air-v-op-tag op-v) 'var))
          (vxloc (if v-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-v) loc-map vmap fr) nil))
@@ -8025,6 +8045,7 @@
            (m2 (if (null tm) m1 (xa-be-x64-count-ops-wl (xa-air-term-args tm) m1))))
       (xa-be-x64-count-fn-uses-blks blks (fx+ i 1) n m2))))
 
+;; Count occurrences of variable `cname` in a block-reference argument list.
 (def xa-be-x64-bref-var-count-loop (cname ops acc)
   (if (null ops)
     acc
@@ -8034,6 +8055,7 @@
           (fx+ acc 1)
           acc)))))
 
+;; Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter.
 (def xa-be-x64-bref-subst-safe-loop (cname bparams ops)
   (cond
     ((or (null bparams) (null ops)) t)
@@ -8043,6 +8065,7 @@
      nil)
     (t (xa-be-x64-bref-subst-safe-loop cname (cdr bparams) (cdr ops)))))
 
+;; Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block.
 (def xa-be-x64-bref-subst-safe-p (cname bref air-fn bmap)
   (let* ((bname (xa-air-v-op-arg1 bref))
          (bargs (xa-air-v-op-arg2 bref)))
@@ -8052,6 +8075,7 @@
              (dblk (xa-air-v-blk-at (xa-air-fn-blocks air-fn) dst-bid)))
         (xa-be-x64-bref-subst-safe-loop cname (xa-air-blk-params dblk) bargs)))))
 
+;; Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`.
 (def xa-be-x64-bref-subst-args (cname imm-val ops acc)
   (if (null ops)
     (reverse acc)
@@ -8062,6 +8086,7 @@
                 op)
               acc)))))
 
+;; Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 (def xa-be-x64-bref-subst (cname imm-val bref)
   (let ((bargs (xa-air-v-op-arg2 bref)))
     (if (null bargs)
@@ -8196,6 +8221,7 @@
                       (equal (xa-air-v-dst-name (nth 1 ldsts)) cname)))
                 (t nil)))))))))
 
+;; Lower a fused `l.and` + `l.eq`/`l.ne 0` + `br` sequence directly into x86-64 `test` and conditional jump.
 (def xa-be-x64-lower-fused-and-br (bid prev-ins last-ins term next-bid air-fn ctx st)
   (let* ((targs (xa-air-term-args term))
          (cname (xa-air-v-op-arg1 (car targs)))
@@ -8965,6 +8991,7 @@
                          (t nil))))
                     (t nil)))))))))))
 
+;; Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
 (def xa-be-x64-build-bool-joins (blks i n use-cnt-m m)
   (if (fx>= i n)
     m
@@ -8973,6 +9000,7 @@
       (xa-be-x64-build-bool-joins blks (fx+ i 1) n use-cnt-m
         (if (null info) m (put m (xa-air-blk-name blk) info))))))
 
+;; Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 (def xa-be-x64-resolve-bref (bref bjoin-m hops)
   (if (or (fx<= hops 0) (null bjoin-m))
     bref
@@ -8984,6 +9012,7 @@
           (xa-be-x64-resolve-bref nxt bjoin-m (fx- hops 1)))
         bref))))
 
+;; Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 (def xa-be-x64-norm-term-bjoin (term bjoin-m)
   (if (or (null term) (null bjoin-m)
           (let ((top (xa-air-term-op term)))
@@ -9077,6 +9106,7 @@
         (xa-be-x64-partition-cold-order-ex (cdr ord) blks bjoin-m hot-acc (cons bid cold-acc))
         (xa-be-x64-partition-cold-order-ex (cdr ord) blks bjoin-m (cons bid hot-acc) cold-acc)))))
 
+;; Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 (def xa-be-x64-partition-cold-order (ord blks hot-acc cold-acc)
   (xa-be-x64-partition-cold-order-ex ord blks nil hot-acc cold-acc))
 
@@ -9386,6 +9416,7 @@
     ((fx= (car (car al)) k) (cdr (car al)))
     (t (xa-be-x64-peep-al-get k (cdr al)))))
 
+;; Remove all register-copy cache entries involving GPR `r` as either destination or source.
 (def xa-be-x64-peep-al-del-copy (r al acc)
   (if (null al)
     acc
@@ -9394,6 +9425,7 @@
         (xa-be-x64-peep-al-del-copy r (cdr al) acc)
         (xa-be-x64-peep-al-del-copy r (cdr al) (cons p acc))))))
 
+;; Remove all cached `and`-mask facts involving GPR `r` as either result or input register.
 (def xa-be-x64-peep-al-del-and (r al acc)
   (if (null al)
     acc
@@ -9402,6 +9434,7 @@
         (xa-be-x64-peep-al-del-and r (cdr al) acc)
         (xa-be-x64-peep-al-del-and r (cdr al) (cons p acc))))))
 
+;; Invalidate stack-slot cache entries whose cached value currently resides in GPR `r`.
 (def xa-be-x64-peep-al-del-slot-reg (r al acc)
   (if (null al)
     acc
@@ -9410,6 +9443,7 @@
         (xa-be-x64-peep-al-del-slot-reg r (cdr al) acc)
         (xa-be-x64-peep-al-del-slot-reg r (cdr al) (cons p acc))))))
 
+;; Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot.
 (def xa-be-x64-peep-al-del-slot-off (off al acc)
   (if (null al)
     acc
@@ -9427,6 +9461,7 @@
     (xa-be-x64-peep-skip-unref-lbls (cdr xs) ref-m)
     xs))
 
+;; Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string).
 (def xa-be-x64-peep-local-lbl-p (lbl)
   (or (numberp lbl)
       (and (stringp lbl) (fx>= (len lbl) 2) (fx= (at lbl 0) 46) (fx= (at lbl 1) 76))))
@@ -9663,6 +9698,7 @@
                (cdr (cdr acc))))
         (t acc)))))
 
+;; Return true if an x86-64 IR opcode defines only the single destination GPR at operand 1.
 (def xa-be-x64-peep-single-gpr-def-p (op)
   (or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14)
       (fx= op 15) (fx= op 16) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
@@ -9673,9 +9709,11 @@
       (fx= op 80) (fx= op 84) (fx= op 93) (fx= op 120) (fx= op 132) (fx= op 135)
       (fx= op 137) (fx= op 138) (fx= op 139) (fx= op 141) (fx= op 143) (fx= op 148)))
 
+;; Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result.
 (def xa-be-x64-peep-logic-op-p (op)
   (or (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31) (fx= op 32) (fx= op 33)))
 
+;; Return true if an x86-64 IR opcode is an `add`/`sub` reg or imm op that sets flags on its result.
 (def xa-be-x64-peep-addsub-op-p (op)
   (or (fx= op 11) (fx= op 12) (fx= op 23) (fx= op 24)))
 
@@ -10218,6 +10256,7 @@
 (def xa-be-x64-peep-run (xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m last-flags acc)
   (xa-be-x64-peep-run-ex xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m nil last-flags nil nil acc))
 
+;; Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds.
 (def xa-be-x64-fn-has-jtbl-or-fp-p (blks i n has-sw has-fp)
   (if (fx>= i n)
     (cons has-sw has-fp)
@@ -10227,6 +10266,7 @@
            (fp1 (or has-fp (xa-be-x64-blk-has-fp-get-p (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk))))))
       (xa-be-x64-fn-has-jtbl-or-fp-p blks (fx+ i 1) n sw1 fp1))))
 
+;; Return true if any instruction in a block is `l.fp.get`, which may alias stack slots via raw frame pointers.
 (def xa-be-x64-blk-has-fp-get-p (insts i n)
   (cond
     ((fx>= i n) nil)
@@ -10945,12 +10985,14 @@
            (and (equal (nth 1 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) limit))))
         (t nil)))))
 
+;; Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
 (def xa-be-x64-ir-uses-rbp-below-p (ir limit)
   (cond
     ((null ir) nil)
     ((xa-be-x64-ins-rbp-below-p (car ir) limit) t)
     (t (xa-be-x64-ir-uses-rbp-below-p (cdr ir) limit))))
 
+;; Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
 (def xa-be-x64-patch-prologue-sub (xs old-sub new-sub seen-pro acc)
   (if (null xs)
     (reverse acc)
@@ -10969,6 +11011,7 @@
            (or seen-pro (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4)))
            (cons ins acc)))))))
 
+;; Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
 (def xa-be-x64-trim-frame (ir-list fr)
   (let ((pos-prof (xa-be-x64-fr-pos-after-prof fr))
         (top-used (xa-be-x64-fr-top-used fr)))
@@ -11096,6 +11139,7 @@
     ((equal (car xs) (list 20 k)) (xa-rev-prepend acc (cons (list 20 c) (cdr xs))))
     (t (xa-be-x64-gcd-set-count (cdr xs) k c (cons (car xs) acc)))))
 
+;; Emit a function body via `xa-be-x64-emit-fn-body-ex` with boolean-join jump threading disabled.
 (def xa-be-x64-emit-fn-body (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m emit-ord target clo-self-vids cmod1)
   (xa-be-x64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m nil emit-ord target clo-self-vids cmod1))
 
@@ -11171,6 +11215,7 @@
                   new-cmod
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
 
+;; Compile one AIR-L function to x86-64 IR using the default x86-64 RA target descriptor and caller-chosen check flags.
 (def xa-be-x64-compile-fn-opts (air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p)
   (xa-be-x64-compile-fn-with-tgt air-l-fn fn-lbl-map data-map cmod fast-ra-p check-p (xa-air-ra-target-x64)))
 

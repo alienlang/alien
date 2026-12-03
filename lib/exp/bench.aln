@@ -9,8 +9,13 @@
           fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
           time-cmd-reps run-ab-bench)
 
+  ;; List of strings for command arguments and formatted summary rows.
   (type StrList (list str))
+
+  ;; List of floating-point timing samples in milliseconds.
   (type F64List (list f64))
+
+  ;; Benchmark result tuple vector carrying summary statistics and samples.
   (type BenchVec (vec any))
 
   ;; -------------------------------------------------------------------------

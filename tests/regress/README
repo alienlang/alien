@@ -47,3 +47,12 @@ and a missing alien-eval binary (it is part of the toolchain). Each executed
 case/mode is printed as "regress NAME [MODE] ok".
 Run with a different directory via: alien-test --regress-dir DIR
 No external tools (no python, gcc, as, ld, objdump, lean) are needed.
+
+Numeric and binary string differential suite:
+  PATH="$PWD/build:$PATH" ./tests/run_numeric_bytes_parity.aln
+
+This also runs the r3 numeric/bytes fixtures with the O2 binary at 64 KiB and
+interprets both compiler-emitted AIR levels. The file I/O check uses private
+scratch, verifies exact bytes and permissions on native backends and alien-eval,
+and expects a capability trap from alien-air-eval, which cannot write host files.
+AArch64 execution requires qemu-aarch64; the script explicitly skips it if absent.

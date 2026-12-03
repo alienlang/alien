@@ -4392,6 +4392,12 @@ export function xaAirLPlanCallOpts(fnName: unknown, argc: unknown, args: unknown
     } else {
       return xaAirOk([sym("call-fn"), [fnName, retcnt, fcaps, inTail, wantMv, nth(3n, sig), nth(4n, sig)]]);
     }
+  } else if ((al_equal(fnName, "t") || al_equal(fnName, "nil"))) {
+    if ((argc > 1030n)) {
+      return xaAirErr("Too many call arguments (max 1030)");
+    } else {
+      return xaAirOk([sym("call-clo-sym"), [inTail, wantMv]]);
+    }
   } else {
     return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk);
   }
@@ -13753,8 +13759,8 @@ export function xaAirH2lEqualStrWords(xOp: unknown, s: unknown, off: unknown, n:
 }
 
 /**
- * Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1); every
- * other case takes a cold `rt_b_bytes_skip_ws` call, so results and errors are unchanged.
+ * Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1).
+ * In sandbox mode 2 use the cold runtime call even at a token boundary; it accounts for fuel as well as scanning.
  */
 export function xaAirH2lEmitSkipWs(sOp: unknown, iOp: unknown, knownStr: unknown, knownFix: unknown, dst: unknown, st: unknown): unknown {
   const src = xaAirH2lStSrc(st);
@@ -13763,11 +13769,20 @@ export function xaAirH2lEmitSkipWs(sOp: unknown, iOp: unknown, knownStr: unknown
   const sblk = head(brs);
   const brj = xaAirH2lFreshBlk(tail(brs));
   const jblk = head(brj);
+  const brf = xaAirH2lFreshBlk(tail(brj));
+  const fblk = head(brf);
+  const sbr = xaAirH2lEmitFresh("i64", "l.tc.load", [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]], tail(brf));
+  const scr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(sbr)], [sym("imm-i"), 2n]], tail(sbr));
+  const stf = (() => {
+    const __th_1 = tail(scr);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(scr), sblk, null, fblk, null, src), __th_1);
+    return xaAirH2lOpenBlk(fblk, null, null, __th_2);
+  })();
   const st1 = (
     al_truthy(knownStr)
-      ? tail(brj)
+      ? stf
       : (() => {
-        const brn = xaAirH2lFreshBlk(tail(brj));
+        const brn = xaAirH2lFreshBlk(stf);
         const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [sOp], tail(brn));
         const tr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
         const cr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(tr)], [sym("imm-i"), 2n]], tail(tr));

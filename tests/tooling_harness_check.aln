@@ -1,0 +1,103 @@
+#!/usr/bin/env alien-run
+;;; Regression coverage for build and developer CLI failures, using only private fixtures.
+
+(import exp.sh :as sh)
+(import exp.str :as s)
+
+;; Preserve both diagnostics when a command returns an unexpected result.
+(def- tr-expect (r rc fragment label) !io
+  (let ((text (cat (at r 1) "\n" (at r 2))))
+    (if (and (fx= (at r 0) rc) (s/contains text fragment))
+      0
+      (progn (print-err (cat "[FAIL] " label ": rc=" (str (at r 0)) "\n" text)) 1))))
+
+;; Ignore dot entries while checking that the per-run directory was removed.
+(def- tr-only-sentinel-p (entries)
+  (cond
+    ((null entries) t)
+    ((member (car entries) '("." ".." "sentinel")) (tr-only-sentinel-p (cdr entries)))
+    (t nil)))
+
+;; Exercise malformed flags and ensure a caller-owned scratch directory is never removed.
+(def- tr-clauses (root work runner) (!io !fs !exec)
+  (let* ((render (sh/path-join root "scripts/render-src.aln"))
+         (docs (sh/path-join root "scripts/update-bench-docs.aln"))
+         (selftest (sh/path-join root "build/alien-test"))
+         (empty (sh/path-join work "empty cwd"))
+         (parent (sh/path-join work "existing work"))
+         (sentinel (sh/path-join parent "sentinel"))
+         (out (sh/path-join work "unused output"))
+         (cache (sh/path-join work "unused stamps")))
+    (sys-mkdir empty)
+    (sys-mkdir parent)
+    (write-file sentinel "caller data")
+    (let* ((r1 (sh/exec-in-dir empty nil
+                 (list runner render "--out-dir" "--help" "--stamp-dir" cache
+                       "--render-bin" (sh/path-join root "build/alien-render")) ""))
+           (r2 (sh/exec-in-dir empty nil
+                 (list runner render "--render-bin" (sh/path-join root "build/alien-render")
+                       "--out-dir" out "--stamp-dir" cache) ""))
+           (r3 (sh/exec-cmd (list runner docs "--root" root "--check"
+                                 "--verify-results" (sh/path-join work "missing file.json")) ""))
+           (r4 (sh/exec-cmd (list selftest "--regress-dir" "--help") ""))
+           (r5 (sh/exec-cmd (list selftest "--only" "23" "--jobs" "1" "--work-dir" parent
+                                 "--regress-dir" sentinel) ""))
+           (r6 (sh/exec-cmd (list selftest "--phases" "3,1" "--jobs" "1" "--work-dir" parent) ""))
+           (fails (+ (tr-expect r1 1 "missing value for --out-dir" "render rejects swallowed flag")
+                     (tr-expect r2 1 "no renderable sources found" "render fails outside checkout")
+                     (tr-expect r3 1 "verification results not found" "explicit benchmark input is required")
+                     (tr-expect r4 2 "missing value for --regress-dir" "alien-test rejects swallowed flag")
+                     (tr-expect r5 1 "is not a corpus directory" "alien-test diagnoses file as corpus")
+                     (tr-expect r6 0 "SKIPPED-PHASES=0" "phase dependency is ordered"))))
+      (+ fails
+         (if (and (sh/file-p sentinel) (equal (read-file sentinel) "caller data")
+                  (tr-only-sentinel-p (sys-readdir parent))
+                  (null (sys-lstat out)) (null (sys-lstat cache))
+                  (null (sys-lstat (sh/path-join empty "--help"))))
+           0
+           (progn (print-err "[FAIL] invalid render wrote output, or self-test did not preserve/clean scratch") 1))))))
+
+;; Build a tiny disposable checkout to check shell/Makefile failure and quoting paths without compiling.
+(def- tr-build (root work) (!io !exec)
+  (let* ((cmd (string-join
+                (list "set -eu; root=$1; work=$2; cd \"$work\""
+                      "mkdir src tests build 'compiler path'; cp \"$root/Makefile\" ."
+                      "cp \"$root/tests/alien_s_gen_lowered.sh\" tests/; : > tests/alien_s_selftest.aln"
+                      "mods=$(sed -n 's/^COMPILER_MODULES := \\$(addprefix src\\/xa_,\\(.*\\))$/\\1/p' Makefile)"
+                      "test -n \"$mods\"; for m in $mods; do printf '; stub\\n' > \"src/xa_$m\"; done"
+                      "printf '%s\\n' ';; ==== BEGIN GENERATED' sentinel ';; ==== END GENERATED' > src/xa_rt_prims.aln"
+                      "cp src/xa_rt_prims.aln expected"
+                      "if sh tests/alien_s_gen_lowered.sh --vm /bin/false; then echo 'failed VM accepted'; exit 1; fi"
+                      "cmp expected src/xa_rt_prims.aln"
+                      "if ! command -v make >/dev/null; then echo '[SKIP] tooling Makefile checks: make not found'; exit 0; fi"
+                      "mkdir tools; : > tools/xa_run.aln; : > 'compiler path/compiler'"
+                      "env -u MAKEFLAGS -u MFLAGS make -n 'COMPILER=compiler path/compiler' build/alien-run > plan"
+                      "grep -F '\"compiler path/compiler\" --call' plan"
+                      "mkdir -p lib/exp; for f in str cli sh testkit; do : > lib/exp/$f.aln; done"
+                      "for f in xa_cli xa_self_test xa_xao_linker xa_eval_ext xa_air_eval xa_opt xa_lean xa_verify xa_render xa_fuzz xa_ir_verify xa_fmt xa_run_tests; do : > tools/$f.aln; done"
+                      "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=0 all render-src > plan"
+                      "test \"$(grep -c '/scripts/render-src.aln' plan)\" = 1"
+                      "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=1 all > plan"
+                      "if grep -q '/scripts/render-src.aln' plan; then exit 1; fi"
+                      "echo 'tooling build fixtures OK'")
+                "\n"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" root work) "")))
+    (if (fx= (at r 0) 0)
+      (progn
+        (if (s/contains (at r 1) "[SKIP]") (print (s/rstrip-nl (at r 1))) nil)
+        0)
+      (tr-expect r 0 "tooling build fixtures OK" "tooling build fixtures"))))
+
+;; Execute fast CLI/build regressions from the checkout, cleaning the private fixtures on completion.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((root (sys-getcwd))
+         (work (sh/mktemp-dir "alien-tooling"))
+         (runner (sh/path-join root "build/alien-run")))
+    (if (null work)
+      (progn (print-err "[FAIL] could not allocate tooling self-test scratch") 1)
+      (let ((fails (+ (tr-clauses root work runner) (tr-build root work))))
+        (cond
+          ((not (sh/rm-rf work))
+           (progn (print-err (cat "[FAIL] could not remove " work)) 1))
+          ((fx= fails 0) (progn (print "tooling CLI/build regressions OK") 0))
+          (t 1))))))

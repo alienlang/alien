@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A shift on a BigInt value (not a BigInt literal shift count) must trap.
+(def main () (fxshl (+ 1152921504606846975 1) 1))

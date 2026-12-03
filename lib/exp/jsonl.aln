@@ -8,8 +8,13 @@
           encode-line
           encode-lines)
 
+  ;; Ordered list of raw or encoded JSONL line strings.
   (type LineList (list str))
+
+  ;; Ordered list of decoded JSON values from a JSONL stream.
   (type ValueList (list any))
+
+  ;; Tagged JSONL parse result: `(t . values)` on success, `(nil . err-msg)` on failure.
   (type ParseResult (pair bool any))
 
   ;; Finds the trimmed end of a nonblank line without scanning back past its first content byte.

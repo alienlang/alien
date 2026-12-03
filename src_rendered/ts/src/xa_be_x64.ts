@@ -58,17 +58,22 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Backend x86-64 type aliases (Wave 1+2 parameterized containers). */
+/** List of x86-64 register names, labels, or symbol strings. */
 export type XaBeX64StrList = readonly string[];
 
+/** List of 64-bit integer register IDs, offsets, or immediates for x86-64 codegen. */
 export type XaBeX64I64List = readonly bigint[];
 
+/** Pair of 64-bit integers representing x86-64 offsets, bounds, or register pairs. */
 export type XaBeX64I64Pair = [bigint, bigint];
 
+/** Map from integer vreg or slot indices to 64-bit stack frame offsets. */
 export type XaBeX64SlotMap = ReadonlyMap<bigint, bigint>;
 
+/** Association list pairing physical register names with saved stack offsets. */
 export type XaBeX64RegOffList = readonly [string, bigint][];
 
+/** Generic association list mapping keys of type `k` to values of type `v`. */
 export type XaBeX64Alist<K, V> = readonly [K, V][];
 
 /**
@@ -3098,6 +3103,7 @@ export function xaBeX64MoveOpToXloc(dstXloc: unknown, op: unknown, locMap: unkno
   }
 }
 
+/** Classify an AIR-L opcode's fixed x86-64 input register constraint family (0 none, 1 div/mulh, 2 shift, 3 cas, 4 memcpy, 5 sys). */
 export function xaBeX64MirUseKind(opstr: unknown): unknown {
   const n = al_len(opstr);
   if (((n < 4n) || (!(al_at(opstr, 0n) === 108n)))) {
@@ -3657,6 +3663,7 @@ export function xaBeX64MirInstsLoop(insts: unknown, i: unknown, n: unknown, vmap
   }
 }
 
+/** Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask. */
 export function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap: unknown, vrepM: unknown, target: unknown, allCallerClobs: unknown, acc: unknown, fmask: unknown): unknown {
   if ((i >= n)) {
     return cons(acc, fmask);
@@ -4261,6 +4268,7 @@ export function xaBeX64MulLeaSc(imm: unknown): unknown {
   }
 }
 
+/** Count trailing zero bits of a positive integer to compute log2 for power-of-two shift lowering, or -1 if non-power-of-two. */
 export function xaBeX64Pow2ShiftLoop(n: unknown, sh: unknown): unknown {
   if ((n === 1n)) {
     return sh;
@@ -4271,6 +4279,7 @@ export function xaBeX64Pow2ShiftLoop(n: unknown, sh: unknown): unknown {
   }
 }
 
+/** Return log2(imm) when `imm >= 2` is an exact power of two for shift strength reduction, or -1 otherwise. */
 export function xaBeX64Pow2Shift(imm: unknown): unknown {
   if (((imm >= 2n) && ((imm & al_wrap((imm - 1n))) === 0n))) {
     return xaBeX64Pow2ShiftLoop(imm, 0n);
@@ -4279,6 +4288,7 @@ export function xaBeX64Pow2Shift(imm: unknown): unknown {
   }
 }
 
+/** Return true if an AIR type string is a 64-bit GPR-wide value (`i64`, `val`, or `ptr`). */
 export function xaBeX64W64P(dty: unknown): unknown {
   return (al_equal(dty, "i64") || (al_equal(dty, "val") || al_equal(dty, "ptr")));
 }
@@ -4498,6 +4508,7 @@ export function xaBeX64Test0Cc(cc: unknown): unknown {
   }
 }
 
+/** Reverse an x86-64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown. */
 export function xaBeX64SwapCc(cc: unknown): unknown {
   if (al_equal(cc, "e")) {
     return "e";
@@ -5088,6 +5099,7 @@ export function xaBeX64EmitLoadEx(dstXloc: unknown, args: unknown, dty: unknown,
   }
 }
 
+/** Lower `l.load*` without forced zero-extension via `xa-be-x64-emit-load-ex`. */
 export function xaBeX64EmitLoad(dstXloc: unknown, args: unknown, dty: unknown, atomP: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   return xaBeX64EmitLoadEx(dstXloc, args, dty, atomP, null, locMap, vmap, fr, dataMap, st);
 }
@@ -5494,6 +5506,7 @@ export function xaBeX64EmitLoadxEx(dstXloc: unknown, args: unknown, dty: unknown
   }
 }
 
+/** Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`. */
 export function xaBeX64EmitLoadx(dstXloc: unknown, args: unknown, dty: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   return xaBeX64EmitLoadxEx(dstXloc, args, dty, null, locMap, vmap, fr, dataMap, st);
 }
@@ -5707,6 +5720,7 @@ export function xaBeX64EmitCspRestoresCold(saves: unknown, fr: unknown, st: unkn
   }
 }
 
+/** Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32. */
 export function xaBeX64EmitAllocHdr(rDst: unknown, hdr: unknown, st: unknown): unknown {
   if (al_truthy(xaBeX64I32Fits(hdr))) {
     return xaBeX64Emit([142n, rDst, 0n, hdr], st);
@@ -7226,6 +7240,7 @@ export function xaBeX64EmitTcLoad(dstXloc: unknown, args: unknown, d0Ty: unknown
   }
 }
 
+/** Emit a direct store into thread-context slot `[gs:off]` from a GPR, XMM register, i32 immediate, or materialized operand. */
 export function xaBeX64EmitTcStoreDirect(off: unknown, opV: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const vVarP = al_eq(xaAirVOpTag(opV), sym("var"));
   const vxloc = (al_truthy(vVarP) ? xaBeX64VregLoc(xaAirVOpArg1(opV), locMap, vmap, fr) : null);
@@ -11375,6 +11390,7 @@ export function xaBeX64CountFnUsesBlks(blks: unknown, i: unknown, n: unknown, m:
   }
 }
 
+/** Count occurrences of variable `cname` in a block-reference argument list. */
 export function xaBeX64BrefVarCountLoop(cname: unknown, ops: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return acc;
@@ -11388,6 +11404,7 @@ export function xaBeX64BrefVarCountLoop(cname: unknown, ops: unknown, acc: unkno
   }
 }
 
+/** Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter. */
 export function xaBeX64BrefSubstSafeLoop(cname: unknown, bparams: unknown, ops: unknown): unknown {
   if (((bparams === null) || (ops === null))) {
     return true;
@@ -11400,6 +11417,7 @@ export function xaBeX64BrefSubstSafeLoop(cname: unknown, bparams: unknown, ops: 
   }
 }
 
+/** Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block. */
 export function xaBeX64BrefSubstSafeP(cname: unknown, bref: unknown, airFn: unknown, bmap: unknown): unknown {
   const bname = xaAirVOpArg1(bref);
   const bargs = xaAirVOpArg2(bref);
@@ -11412,6 +11430,7 @@ export function xaBeX64BrefSubstSafeP(cname: unknown, bref: unknown, airFn: unkn
   }
 }
 
+/** Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`. */
 export function xaBeX64BrefSubstArgs(cname: unknown, immVal: unknown, ops: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return reverse(acc);
@@ -11428,6 +11447,7 @@ export function xaBeX64BrefSubstArgs(cname: unknown, immVal: unknown, ops: unkno
   }
 }
 
+/** Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments. */
 export function xaBeX64BrefSubst(cname: unknown, immVal: unknown, bref: unknown): unknown {
   const bargs = xaAirVOpArg2(bref);
   if ((bargs === null)) {
@@ -11609,6 +11629,7 @@ export function xaBeX64FusibleBrP(insts: unknown, ni: unknown, term: unknown, us
   }
 }
 
+/** Lower a fused `l.and` + `l.eq`/`l.ne 0` + `br` sequence directly into x86-64 `test` and conditional jump. */
 export function xaBeX64LowerFusedAndBr(bid: unknown, prevIns: unknown, lastIns: unknown, term: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
   const targs = xaAirTermArgs(term);
   const cname = xaAirVOpArg1(head(targs));
@@ -12627,6 +12648,7 @@ export function xaBeX64BoolJoinInfo(blk: unknown, bid: unknown, useCntM: unknown
   }
 }
 
+/** Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading. */
 export function xaBeX64BuildBoolJoins(blks: unknown, i: unknown, n: unknown, useCntM: unknown, m: unknown): unknown {
   if ((i >= n)) {
     return m;
@@ -12637,6 +12659,7 @@ export function xaBeX64BuildBoolJoins(blks: unknown, i: unknown, n: unknown, use
   }
 }
 
+/** Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps. */
 export function xaBeX64ResolveBref(bref: unknown, bjoinM: unknown, hops: unknown): unknown {
   if (((hops <= 0n) || (bjoinM === null))) {
     return bref;
@@ -12653,6 +12676,7 @@ export function xaBeX64ResolveBref(bref: unknown, bjoinM: unknown, hops: unknown
   }
 }
 
+/** Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg). */
 export function xaBeX64NormTermBjoin(term: unknown, bjoinM: unknown): unknown {
   if (((term === null) ||
     (bjoinM === null) ||
@@ -12769,6 +12793,7 @@ export function xaBeX64PartitionColdOrderEx(ord: unknown, blks: unknown, bjoinM:
   }
 }
 
+/** Partition RA block order with cold blocks deferred and no boolean-join cold overrides. */
 export function xaBeX64PartitionColdOrder(ord: unknown, blks: unknown, hotAcc: unknown, coldAcc: unknown): unknown {
   return xaBeX64PartitionColdOrderEx(ord, blks, null, hotAcc, coldAcc);
 }
@@ -13371,6 +13396,7 @@ export function xaBeX64PeepAlGet(k: unknown, al: unknown): unknown {
   }
 }
 
+/** Remove all register-copy cache entries involving GPR `r` as either destination or source. */
 export function xaBeX64PeepAlDelCopy(r: unknown, al: unknown, acc: unknown): unknown {
   if ((al === null)) {
     return acc;
@@ -13384,6 +13410,7 @@ export function xaBeX64PeepAlDelCopy(r: unknown, al: unknown, acc: unknown): unk
   }
 }
 
+/** Remove all cached `and`-mask facts involving GPR `r` as either result or input register. */
 export function xaBeX64PeepAlDelAnd(r: unknown, al: unknown, acc: unknown): unknown {
   if ((al === null)) {
     return acc;
@@ -13397,6 +13424,7 @@ export function xaBeX64PeepAlDelAnd(r: unknown, al: unknown, acc: unknown): unkn
   }
 }
 
+/** Invalidate stack-slot cache entries whose cached value currently resides in GPR `r`. */
 export function xaBeX64PeepAlDelSlotReg(r: unknown, al: unknown, acc: unknown): unknown {
   if ((al === null)) {
     return acc;
@@ -13410,6 +13438,7 @@ export function xaBeX64PeepAlDelSlotReg(r: unknown, al: unknown, acc: unknown): 
   }
 }
 
+/** Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot. */
 export function xaBeX64PeepAlDelSlotOff(off: unknown, al: unknown, acc: unknown): unknown {
   if ((al === null)) {
     return acc;
@@ -13438,6 +13467,7 @@ export function xaBeX64PeepSkipUnrefLbls(xs: unknown, refM: unknown): unknown {
   }
 }
 
+/** Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string). */
 export function xaBeX64PeepLocalLblP(lbl: unknown): unknown {
   return (
     numberp(lbl) ||
@@ -13966,6 +13996,7 @@ export function xaBeX64PeepTrimAccLbl(acc: unknown, lbl: unknown): unknown {
   }
 }
 
+/** Return true if an x86-64 IR opcode defines only the single destination GPR at operand 1. */
 export function xaBeX64PeepSingleGprDefP(op: unknown): unknown {
   return (
     al_bool((op === 1n)) ||
@@ -14105,6 +14136,7 @@ export function xaBeX64PeepSingleGprDefP(op: unknown): unknown {
   );
 }
 
+/** Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result. */
 export function xaBeX64PeepLogicOpP(op: unknown): unknown {
   return (
     al_bool((op === 25n)) ||
@@ -14118,6 +14150,7 @@ export function xaBeX64PeepLogicOpP(op: unknown): unknown {
   );
 }
 
+/** Return true if an x86-64 IR opcode is an `add`/`sub` reg or imm op that sets flags on its result. */
 export function xaBeX64PeepAddsubOpP(op: unknown): unknown {
   return (
     al_bool((op === 11n)) ||
@@ -15008,6 +15041,7 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
   return xaBeX64PeepRunEx(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, lastFlags, null, null, acc);
 }
 
+/** Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds. */
 export function xaBeX64FnHasJtblOrFpP(blks: unknown, i: unknown, n: unknown, hasSw: unknown, hasFp: unknown): unknown {
   if ((i >= n)) {
     return cons(hasSw, hasFp);
@@ -15028,6 +15062,7 @@ export function xaBeX64FnHasJtblOrFpP(blks: unknown, i: unknown, n: unknown, has
   }
 }
 
+/** Return true if any instruction in a block is `l.fp.get`, which may alias stack slots via raw frame pointers. */
 export function xaBeX64BlkHasFpGetP(insts: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return null;
@@ -16710,6 +16745,7 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
   }
 }
 
+/** Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`. */
 export function xaBeX64IrUsesRbpBelowP(ir: unknown, limit: unknown): unknown {
   if ((ir === null)) {
     return null;
@@ -16720,6 +16756,7 @@ export function xaBeX64IrUsesRbpBelowP(ir: unknown, limit: unknown): unknown {
   }
 }
 
+/** Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label. */
 export function xaBeX64PatchPrologueSub(xs: unknown, oldSub: unknown, newSub: unknown, seenPro: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
@@ -16744,6 +16781,7 @@ export function xaBeX64PatchPrologueSub(xs: unknown, oldSub: unknown, newSub: un
   }
 }
 
+/** Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced. */
 export function xaBeX64TrimFrame(irList: unknown, fr: unknown): unknown {
   const posProf = xaBeX64FrPosAfterProf(fr);
   const topUsed = xaBeX64FrTopUsed(fr);
@@ -16976,6 +17014,7 @@ export function xaBeX64GcdSetCount(xs: unknown, k: unknown, c: unknown, acc: unk
   }
 }
 
+/** Emit a function body via `xa-be-x64-emit-fn-body-ex` with boolean-join jump threading disabled. */
 export function xaBeX64EmitFnBody(airLFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, fnLblMap: unknown, dataMap: unknown, fnLbl: unknown, entryAliases: unknown, noguardP: unknown, blkLblMap: unknown, bmap: unknown, useCntM: unknown, emitOrd: unknown, target: unknown, cloSelfVids: unknown, cmod1: unknown): unknown {
   return xaBeX64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMap, fnLbl, entryAliases, noguardP, blkLblMap, bmap, useCntM, null, emitOrd, target, cloSelfVids, cmod1);
 }
@@ -17064,6 +17103,7 @@ export function xaBeX64CompileFnRa(airLFn: unknown, fnLblMap: unknown, dataMap: 
   }
 }
 
+/** Compile one AIR-L function to x86-64 IR using the default x86-64 RA target descriptor and caller-chosen check flags. */
 export function xaBeX64CompileFnOpts(airLFn: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown): unknown {
   return xaBeX64CompileFnWithTgt(airLFn, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetX64());
 }

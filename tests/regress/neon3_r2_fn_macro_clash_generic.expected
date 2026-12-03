@@ -1,0 +1,1 @@
+COMPILE-ERROR: Name defined as both a function and a macro: foo
