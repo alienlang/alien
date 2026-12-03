@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 623 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 620 fns, 0 structs | 23 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -307,75 +307,22 @@ function xanFormatMs(dtNs) {
   return (String(whole) + "." + String(frac));
 }
 
-/** Byte-by-byte equality loop backing prefix and substring matching. */
-/** @param {string} hay @param {bigint} pos @param {string} needle @param {bigint} j @param {bigint} nlen @returns {boolean} */
-function xanMatchAtLoop(hay, pos, needle, j, nlen) {
-  if ((j >= nlen)) {
-    return true;
-  } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
-    return xanMatchAtLoop(hay, pos, needle, al_wrap((j + 1n)), nlen);
-  } else {
-    return null;
-  }
-}
-
-/** Return true if string begins with the literal prefix. */
+/** Recognize a literal byte prefix without an interpreted per-byte loop. */
 /** @param {string} s @param {string} pfx @returns {boolean} */
 function xanStrStartsWithP(s, pfx) {
-  const slen = al_len(s);
-  const plen = al_len(pfx);
-  if ((slen < plen)) {
-    return null;
-  } else {
-    return xanMatchAtLoop(s, 0n, pfx, 0n, plen);
-  }
+  return stringEqAt(s, 0n, pfx);
 }
 
-/** Scan haystack offsets for a literal needle substring. */
-/** @param {string} hay @param {bigint} pos @param {bigint} maxpos @param {string} needle @param {bigint} nlen @returns {boolean} */
-function xanStrContainsLoop(hay, pos, maxpos, needle, nlen) {
-  if ((pos > maxpos)) {
-    return null;
-  } else if (al_truthy(xanMatchAtLoop(hay, pos, needle, 0n, nlen))) {
-    return true;
-  } else {
-    return xanStrContainsLoop(hay, al_wrap((pos + 1n)), maxpos, needle, nlen);
-  }
-}
-
-/** Return true if haystack contains the literal substring. */
+/** Return true if a literal byte substring is present. */
 /** @param {string} hay @param {string} needle @returns {boolean} */
 function xanStrContainsP(hay, needle) {
-  const hlen = al_len(hay);
-  const nlen = al_len(needle);
-  if ((nlen === 0n)) {
-    return true;
-  } else if ((hlen < nlen)) {
-    return null;
-  } else {
-    return xanStrContainsLoop(hay, 0n, al_wrap((hlen - nlen)), needle, nlen);
-  }
+  return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
-/** Accumulate strings interleaved with a separator into a byte buffer. */
-/** @param {XanStrList} items @param {string} sep @param {boolean} first @param {XanStrList} acc @returns {string} */
-function xanJoinLoop(items, sep, first, acc) {
-  if ((items === null)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const acc1 = (al_truthy(first) ? acc : cons(sep, acc));
-    return xanJoinLoop(tail(items), sep, null, cons(head(items), acc1));
-  }
-}
-
-/** Concatenate a list of strings with a separator. */
+/** Join fragments without allocating a second list for separators. */
 /** @param {XanStrList} items @param {string} sep @returns {string} */
 function xanJoin(items, sep) {
-  if ((items === null)) {
-    return "";
-  } else {
-    return xanJoinLoop(items, sep, true, null);
-  }
+  return stringJoin(items, sep);
 }
 
 /** Escape quotes, backslashes, and control characters for --json diagnostic output. */
@@ -5027,9 +4974,25 @@ function xanLinAdd(l1, l2) {
   return cons((head(l1) + head(l2)), xanLinMergeCoeffs(tail(l1), tail(l2), null));
 }
 
-/** Negate a canonical linear form (multiplying constant and all coefficients by -1). */
+/** Negate ordered exact nonzero coefficients, sharing the last result cell with the final list. */
+function xanLinNegCoeffs(cs, acc) {
+  if ((cs === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(cs);
+    const neg = cons(head(p), (0n - tail(p)));
+    const rem = tail(cs);
+    if ((rem === null)) {
+      return xanRevAppend(acc, [neg]);
+    } else {
+      return xanLinNegCoeffs(rem, cons(neg, acc));
+    }
+  }
+}
+
+/** Negate a canonical linear form directly: exact negation cannot introduce zero coefficients. */
 function xanLinNeg(l) {
-  return xanLinScale(l, -1n);
+  return cons((0n - head(l)), xanLinNegCoeffs(tail(l), null));
 }
 
 /** Subtract two canonical linear forms (l1 - l2) in exact BigInt arithmetic. */
@@ -5063,16 +5026,21 @@ function xanLinCoeff(cs, v) {
   }
 }
 
-/** Compute the GCD across all variable coefficients of a linear inequality for Chvatal-Gomory tightening. */
+/** Return the gcd across sparse coefficients, stopping at a unit coefficient. */
 function xanLinCoeffsGcd(cs, g) {
   if ((cs === null)) {
     return g;
   } else {
-    const ng = xanGcd(g, tail(head(cs)));
-    if ((ng === 1n)) {
+    const c = tail(head(cs));
+    if ((al_eq(c, 1n) || al_eq(c, -1n))) {
       return 1n;
     } else {
-      return xanLinCoeffsGcd(tail(cs), ng);
+      const ng = xanGcd(g, c);
+      if ((ng === 1n)) {
+        return 1n;
+      } else {
+        return xanLinCoeffsGcd(tail(cs), ng);
+      }
     }
   }
 }
@@ -6501,16 +6469,6 @@ function xanSGcdNormLoop(act, bank, bn, srev, outAct) {
         return xanSGcdNormLoop(tail(act), bank, bn, srev, cons(item, outAct));
       }
     }
-  }
-}
-
-/** Negate every variable coefficient in a sparse linear combination while preserving variable order. */
-function xanLinNegCoeffs(cs, acc) {
-  if ((cs === null)) {
-    return reverse(acc);
-  } else {
-    const p = head(cs);
-    return xanLinNegCoeffs(tail(cs), cons(cons(head(p), (0n - tail(p))), acc));
   }
 }
 

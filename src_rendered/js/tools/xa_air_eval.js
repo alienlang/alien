@@ -3310,10 +3310,10 @@ function xaireParseBlkRef(form) {
   }
 }
 
-/** Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands. */
+/** Parse `(blk name ...)` specially; avoid walking other operand lists twice. */
 /** @param {unknown} form @returns {XaaeParseRes} */
 function xaireParseOperand(form) {
-  if ((pairp(form) && al_truthy(xaireProperListP(form)) && (xaireListLen(form) >= 2n) && al_equal(xaireIdentStr(head(form)), "blk"))) {
+  if ((pairp(form) && pairp(tail(form)) && al_equal(xaireIdentStr(head(form)), "blk") && al_truthy(xaireProperListP(tail(form))))) {
     return xaireParseBlkRef(tail(form));
   } else {
     return xaireParseSimpleOp(form);
@@ -3491,17 +3491,17 @@ function xaireParseSwArm(arm) {
   }
 }
 
-/** Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence. */
-/** @param {XaaeAnyList} xs @param {XaaeAnyList} acc @returns {XaaeParseRes} */
-function xaireParseSwArms(xs, acc) {
+/** Parses switch arms in order and accumulates their flattened keys in reverse for a single final reversal. */
+/** @param {XaaeAnyList} xs @param {XaaeAnyList} revArms @returns {XaaeParseRes} */
+function xaireParseSwArms(xs, revArms) {
   if ((xs === null)) {
-    return xaireOk(acc);
+    return xaireOk(reverse(revArms));
   } else {
     const ar = xaireParseSwArm(head(xs));
     if (al_truthy(xaireErrP(ar))) {
       return ar;
     } else {
-      return xaireParseSwArms(tail(xs), xaireAppend(acc, tail(ar)));
+      return xaireParseSwArms(tail(xs), xaireRevAppend(tail(ar), revArms));
     }
   }
 }
@@ -4402,148 +4402,151 @@ function xaireParseModule(src) {
   }
 }
 
+/** Engine state is private to the interpreter; AIR values never observe this representation. */
+/** @typedef {readonly unknown[]} XaaeState */
+
 /** Reads slot 0 of engine state: the currently executing function record. */
-/** @param {XaaeAnyList} st @returns {XaaeAnyList} */
+/** @param {XaaeState} st @returns {XaaeAnyList} */
 function xaireStFn(st) {
-  return nth(0n, st);
+  return al_vec_ref(st, 0n);
 }
 
 /** Reads slot 1 of engine state: the currently executing basic block record. */
-/** @param {XaaeAnyList} st @returns {XaaeAnyList} */
+/** @param {XaaeState} st @returns {XaaeAnyList} */
 function xaireStBlk(st) {
-  return nth(1n, st);
+  return al_vec_ref(st, 1n);
 }
 
 /** Reads slot 2 of engine state: the instruction index within the current block. */
-/** @param {XaaeAnyList} st @returns {bigint} */
+/** @param {XaaeState} st @returns {bigint} */
 function xaireStPc(st) {
-  return nth(2n, st);
+  return al_vec_ref(st, 2n);
 }
 
 /** Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables). */
-/** @param {XaaeAnyList} st @returns {XaaeEnvMap} */
+/** @param {XaaeState} st @returns {XaaeEnvMap} */
 function xaireStEnv(st) {
-  return nth(3n, st);
+  return al_vec_ref(st, 3n);
 }
 
 /** Reads slot 4 of engine state: the explicit call-return frame stack. */
-/** @param {XaaeAnyList} st @returns {XaaeAnyList} */
+/** @param {XaaeState} st @returns {XaaeAnyList} */
 function xaireStCstk(st) {
-  return nth(4n, st);
+  return al_vec_ref(st, 4n);
 }
 
 /** Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack. */
-/** @param {XaaeAnyList} st @returns {XaaeAnyList} */
+/** @param {XaaeState} st @returns {XaaeAnyList} */
 function xaireStKstk(st) {
-  return nth(5n, st);
+  return al_vec_ref(st, 5n);
 }
 
 /** Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs. */
-/** @param {XaaeAnyList} st @returns {XaaeArenaStack} */
+/** @param {XaaeState} st @returns {XaaeArenaStack} */
 function xaireStAstk(st) {
-  return nth(6n, st);
+  return al_vec_ref(st, 6n);
 }
 
 /** Reads slot 7 of engine state: the next monotonic arena generation counter. */
-/** @param {XaaeAnyList} st @returns {bigint} */
+/** @param {XaaeState} st @returns {bigint} */
 function xaireStNgen(st) {
-  return nth(7n, st);
+  return al_vec_ref(st, 7n);
 }
 
 /** Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection. */
-/** @param {XaaeAnyList} st @returns {XaaeGenSet} */
+/** @param {XaaeState} st @returns {XaaeGenSet} */
 function xaireStDgen(st) {
-  return nth(8n, st);
+  return al_vec_ref(st, 8n);
 }
 
 /** Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations. */
-/** @param {XaaeAnyList} st @returns {XaaeIntMap} */
+/** @param {XaaeState} st @returns {XaaeIntMap} */
 function xaireStAgen(st) {
-  return nth(9n, st);
+  return al_vec_ref(st, 9n);
 }
 
 /** Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words. */
-/** @param {XaaeAnyList} st @returns {XaaeMemMap} */
+/** @param {XaaeState} st @returns {XaaeMemMap} */
 function xaireStMem(st) {
-  return nth(10n, st);
+  return al_vec_ref(st, 10n);
 }
 
 /** Reads slot 11 of engine state: the virtual heap bump pointer. */
-/** @param {XaaeAnyList} st */
+/** @param {XaaeState} st */
 function xaireStHp(st) {
-  return nth(11n, st);
+  return al_vec_ref(st, 11n);
 }
 
 /** Reads slot 12 of engine state: the simulated Thread Context slot map. */
-/** @param {XaaeAnyList} st @returns {XaaeMemMap} */
+/** @param {XaaeState} st @returns {XaaeMemMap} */
 function xaireStTc(st) {
-  return nth(12n, st);
+  return al_vec_ref(st, 12n);
 }
 
 /** Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`. */
-/** @param {XaaeAnyList} st */
+/** @param {XaaeState} st */
 function xaireStFuel(st) {
-  return nth(13n, st);
+  return al_vec_ref(st, 13n);
 }
 
 /** Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`. */
-/** @param {XaaeAnyList} st */
+/** @param {XaaeState} st */
 function xaireStCyc(st) {
-  return nth(14n, st);
+  return al_vec_ref(st, 14n);
 }
 
 /** Reads slot 15 of engine state: the module `(data ...)` label-to-value map. */
-/** @param {XaaeAnyList} st @returns {XaaeStrMap} */
+/** @param {XaaeState} st @returns {XaaeStrMap} */
 function xaireStData(st) {
-  return nth(15n, st);
+  return al_vec_ref(st, 15n);
 }
 
 /** Reads slot 16 of engine state: the module function-name-to-record map. */
-/** @param {XaaeAnyList} st @returns {XaaeStrMap} */
+/** @param {XaaeState} st @returns {XaaeStrMap} */
 function xaireStFmap(st) {
-  return nth(16n, st);
+  return al_vec_ref(st, 16n);
 }
 
 /** Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle. */
-/** @param {XaaeAnyList} st @returns {boolean} */
+/** @param {XaaeState} st @returns {boolean} */
 function xaireStChkf(st) {
-  return nth(17n, st);
+  return al_vec_ref(st, 17n);
 }
 
 /** Reads slot 18 of engine state: the next monotonic call frame id counter. */
-/** @param {XaaeAnyList} st @returns {bigint} */
+/** @param {XaaeState} st @returns {bigint} */
 function xaireStNfid(st) {
-  return nth(18n, st);
+  return al_vec_ref(st, 18n);
 }
 
 /** Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO. */
-/** @param {XaaeAnyList} st @returns {bigint} */
+/** @param {XaaeState} st @returns {bigint} */
 function xaireStCfid(st) {
-  return nth(19n, st);
+  return al_vec_ref(st, 19n);
 }
 
 /** Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation. */
-/** @param {XaaeAnyList} st @returns {XaaeIntMap} */
+/** @param {XaaeState} st @returns {XaaeIntMap} */
 function xaireStAsize(st) {
-  return nth(20n, st);
+  return al_vec_ref(st, 20n);
 }
 
 /** Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`. */
-/** @param {XaaeAnyList} st */
+/** @param {XaaeState} st */
 function xaireStCurClo(st) {
-  return nth(21n, st);
+  return al_vec_ref(st, 21n);
 }
 
 /** Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1. */
-/** @param {XaaeAnyList} st @param {XaaeAnyList} fn @param {XaaeAnyList} blk @param {bigint} pc @param {XaaeEnvMap} env @returns {XaaeAnyList} */
+/** @param {XaaeState} st @param {XaaeAnyList} fn @param {XaaeAnyList} blk @param {bigint} pc @param {XaaeEnvMap} env @returns {XaaeState} */
 function xaireStWithPc(st, fn, blk, pc, env) {
-  return [fn, blk, pc, env, nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)];
+  return [fn, blk, pc, env, al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), al_vec_ref(st, 9n), al_vec_ref(st, 10n), al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), al_vec_ref(st, 15n), al_vec_ref(st, 16n), al_vec_ref(st, 17n), al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)];
 }
 
 /** Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost. */
-/** @param {XaaeAnyList} st @param {bigint} pc @param {XaaeEnvMap} env @param {XaaeIntMap} agen @param {XaaeMemMap} mem @param {unknown} hp @param {XaaeMemMap} tc @param {unknown} fuelCost @param {XaaeIntMap} asize @returns {XaaeAnyList} */
+/** @param {XaaeState} st @param {bigint} pc @param {XaaeEnvMap} env @param {XaaeIntMap} agen @param {XaaeMemMap} mem @param {unknown} hp @param {XaaeMemMap} tc @param {unknown} fuelCost @param {XaaeIntMap} asize @returns {XaaeState} */
 function xaireStWithMem(st, pc, env, agen, mem, hp, tc, fuelCost, asize) {
-  return [nth(0n, st), nth(1n, st), pc, env, nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), agen, mem, hp, tc, (nth(13n, st) - fuelCost), (nth(14n, st) + fuelCost), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), asize, nth(21n, st)];
+  return [al_vec_ref(st, 0n), al_vec_ref(st, 1n), pc, env, al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), agen, mem, hp, tc, (al_vec_ref(st, 13n) - fuelCost), (al_vec_ref(st, 14n) + fuelCost), al_vec_ref(st, 15n), al_vec_ref(st, 16n), al_vec_ref(st, 17n), al_vec_ref(st, 18n), al_vec_ref(st, 19n), asize, al_vec_ref(st, 21n)];
 }
 
 /** Unwraps an integer/pointer operand or returns a `type` trap naming the instruction. */
@@ -4574,8 +4577,9 @@ function xaireEvalOp(op, env, modData, valtypes) {
   const tag = head(op);
   if (al_eq(tag, sym("var"))) {
     const nm = nth(1n, op);
-    if (env.has(nm)) {
-      return [true, env.get(nm)];
+    const v = env.get(nm);
+    if ((al_truthy(v) || env.has(nm))) {
+      return [true, v];
     } else {
       return [null, [sym("trap"), "user", ("undefined SSA variable: " + nm)]];
     }
@@ -4713,7 +4717,7 @@ function xaireBindDstsLoop(dsts, vals, env, facts, chkFacts, deadGens, mem, ctx)
 }
 
 /** Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control. */
-/** @param {XaaeAnyList} st @param {XaaeAnyList} fn @param {string} bname @param {XaaeAnyList} edgeArgOps */
+/** @param {XaaeState} st @param {XaaeAnyList} fn @param {string} bname @param {XaaeAnyList} edgeArgOps */
 function xaireJumpToBlk(st, fn, bname, edgeArgOps) {
   const blkMap = nth(4n, fn);
   const tblk = blkMap.get(bname);
@@ -5298,7 +5302,7 @@ function xairePackedApply(f, args, astk) {
 }
 
 /** Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures. */
-/** @param {string} rname @param {XaaeAnyList} vals @param {XaaeAnyList} st @caps !try */
+/** @param {string} rname @param {XaaeAnyList} vals @param {XaaeState} st @caps !try */
 function xaireCallPackedRt(rname, spec, vals, st) {
   const argc = head(spec);
   const f = tail(spec);
@@ -5331,7 +5335,7 @@ function xaireCallPackedRt(rname, spec, vals, st) {
 }
 
 /** Runtime routine fallback for call.rt / tailcall.rt */
-/** @param {string} rname @param {XaaeAnyList} vals @param {XaaeAnyList} st @caps !try */
+/** @param {string} rname @param {XaaeAnyList} vals @param {XaaeState} st @caps !try */
 function xaireCallRt(rname, vals, st) {
   const astk = xaireStAstk(st);
   const dgen = xaireStDgen(st);
@@ -6916,7 +6920,7 @@ function xaireCasEqP(mty, cur, expv) {
 }
 
 /** Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops. */
-/** @param {XaaeAnyList} inst @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} inst @param {XaaeState} st */
 function xaireEvalLMem(inst, st) {
   const op = nth(2n, inst);
   const args = nth(3n, inst);
@@ -7486,7 +7490,7 @@ function xaireAllocFillLoop(mem, base, off, limit, v) {
  * Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
  * `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
  */
-/** @param {XaaeAnyList} inst @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} inst @param {XaaeState} st */
 function xaireEvalSimd(inst, st) {
   const op = nth(2n, inst);
   const args = nth(3n, inst);
@@ -7572,7 +7576,7 @@ function xaireEvalSimd(inst, st) {
               return [null, eff1];
             } else {
               const nm = xaireSimdStoreLoop(mem, eff, ety, xaireTypeBytes(ety), elems, 0n);
-              return [true, xaireStWithMem(st, al_wrap((pc + 1n)), env, agen, nm, nth(11n, st), nth(12n, st), 1n, nth(20n, st))];
+              return [true, xaireStWithMem(st, al_wrap((pc + 1n)), env, agen, nm, al_vec_ref(st, 11n), al_vec_ref(st, 12n), 1n, al_vec_ref(st, 20n))];
             }
           }
         }
@@ -7879,7 +7883,7 @@ function xaireVarResultsP(attrs) {
 }
 
 /** Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees). */
-/** @param {XaaeAnyList} calleeFn @param {XaaeAnyList} st @returns {boolean} */
+/** @param {XaaeAnyList} calleeFn @param {XaaeState} st @returns {boolean} */
 function xaireCallFillsResultsP(calleeFn, st) {
   const ins = al_vec_ref(nth(3n, xaireStBlk(st)), xaireStPc(st));
   const op = nth(2n, ins);
@@ -7942,7 +7946,7 @@ function xairePushTailRg(rg, st) {
   const fr = head(cstk);
   return cons([nth(0n, fr), nth(1n, fr), nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr), nth(6n, fr), nth(7n, fr), xaireRgAdd(rg, nth(8n, fr))], tail(cstk));
 })())));
-    return [nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), ncstk, nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), nth(13n, st), nth(14n, st), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)];
+    return [al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), al_vec_ref(st, 3n), ncstk, al_vec_ref(st, 5n), al_vec_ref(st, 6n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), al_vec_ref(st, 9n), al_vec_ref(st, 10n), al_vec_ref(st, 11n), al_vec_ref(st, 12n), al_vec_ref(st, 13n), al_vec_ref(st, 14n), al_vec_ref(st, 15n), al_vec_ref(st, 16n), al_vec_ref(st, 17n), al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)];
   }
 }
 
@@ -7983,7 +7987,7 @@ function xaireApplyFrameRgs(rgs, rvals, dgen, mem) {
  * Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
  * on tail calls and trapping if a tail call occurs inside an active catch or arena region.
  */
-/** @param {XaaeAnyList} calleeFn @param {XaaeAnyList} argVals @param {unknown} cloV @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} calleeFn @param {XaaeAnyList} argVals @param {unknown} cloV @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st */
 function xaireExecCallClo(calleeFn, argVals, cloV, dsts, isTail, st) {
   const cfid = xaireStCfid(st);
   const kstk = xaireStKstk(st);
@@ -8003,24 +8007,24 @@ function xaireExecCallClo(calleeFn, argVals, cloV, dsts, isTail, st) {
       if ((ok2 === null)) {
         return [null, env2];
       } else if (al_truthy(isTail)) {
-        return [true, [calleeFn, eblk, 0n, env2, nth(4n, st), kstk, astk, nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), cfid, nth(20n, st), cloV]];
+        return [true, [calleeFn, eblk, 0n, env2, al_vec_ref(st, 4n), kstk, astk, al_vec_ref(st, 7n), al_vec_ref(st, 8n), al_vec_ref(st, 9n), al_vec_ref(st, 10n), al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), al_vec_ref(st, 15n), al_vec_ref(st, 16n), al_vec_ref(st, 17n), al_vec_ref(st, 18n), cfid, al_vec_ref(st, 20n), cloV]];
       } else {
-        const nfid = nth(18n, st);
+        const nfid = al_vec_ref(st, 18n);
         const retFrame = [xaireStFn(st), xaireStBlk(st), al_wrap((xaireStPc(st) + 1n)), xaireStEnv(st), dsts, cfid, xaireStCurClo(st), xaireCallFillsResultsP(calleeFn, st), null];
-        return [true, [calleeFn, eblk, 0n, env2, cons(retFrame, nth(4n, st)), kstk, astk, nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), nth(15n, st), nth(16n, st), nth(17n, st), (nfid + 1n), nfid, nth(20n, st), cloV]];
+        return [true, [calleeFn, eblk, 0n, env2, cons(retFrame, al_vec_ref(st, 4n)), kstk, astk, al_vec_ref(st, 7n), al_vec_ref(st, 8n), al_vec_ref(st, 9n), al_vec_ref(st, 10n), al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), al_vec_ref(st, 15n), al_vec_ref(st, 16n), al_vec_ref(st, 17n), (nfid + 1n), nfid, al_vec_ref(st, 20n), cloV]];
       }
     }
   }
 }
 
 /** Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`. */
-/** @param {XaaeAnyList} calleeFn @param {XaaeAnyList} argVals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} calleeFn @param {XaaeAnyList} argVals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st */
 function xaireExecCall(calleeFn, argVals, dsts, isTail, st) {
   return xaireExecCallClo(calleeFn, argVals, null, dsts, isTail, st);
 }
 
 /** Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines. */
-/** @param {string} rname @param {unknown} acc @param {XaaeAnyList} rest @param {XaaeAnyList} st @caps !try */
+/** @param {string} rname @param {unknown} acc @param {XaaeAnyList} rest @param {XaaeState} st @caps !try */
 function xaireFoldRtBinop(rname, acc, rest, st) {
   if ((rest === null)) {
     return [true, [acc]];
@@ -8046,7 +8050,7 @@ function xairePackedBuiltinLabel(name, i, acc) {
 }
 
 /** Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`. */
-/** @param {string} bname @param {XaaeAnyList} vals @param {XaaeAnyList} st @caps !try */
+/** @param {string} bname @param {XaaeAnyList} vals @param {XaaeState} st @caps !try */
 function xaireCallBuiltinVals(bname, vals, st) {
   const dgen = xaireStDgen(st);
   const astk = xaireStAstk(st);
@@ -8250,9 +8254,9 @@ function xaireSaveCallResultCount(dsts, rvals, env) {
 }
 
 /** Returns engine state with its Thread Context slot map replaced, preserving all other fields. */
-/** @param {XaaeAnyList} st @param {XaaeMemMap} ntc @returns {XaaeAnyList} */
+/** @param {XaaeState} st @param {XaaeMemMap} ntc @returns {XaaeState} */
 function xaireStWithTc(st, ntc) {
-  return [nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), ntc, nth(13n, st), nth(14n, st), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)];
+  return [al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), al_vec_ref(st, 9n), al_vec_ref(st, 10n), al_vec_ref(st, 11n), ntc, al_vec_ref(st, 13n), al_vec_ref(st, 14n), al_vec_ref(st, 15n), al_vec_ref(st, 16n), al_vec_ref(st, 17n), al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)];
 }
 
 /** Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones. */
@@ -8303,13 +8307,13 @@ function xaireFindTryFrame(cstk) {
 }
 
 /** Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates. */
-/** @param {XaaeAnyList} tf @param {XaaeAnyList} outerCstk @param {XaaeArenaStack} nastk @param {XaaeGenSet} ndgen @param {XaaeAnyList} st @returns {XaaeAnyList} */
+/** @param {XaaeAnyList} tf @param {XaaeAnyList} outerCstk @param {XaaeArenaStack} nastk @param {XaaeGenSet} ndgen @param {XaaeState} st @returns {XaaeState} */
 function xaireRestoreTrySt(tf, outerCstk, nastk, ndgen, st) {
   return [nth(1n, tf), nth(2n, tf), nth(3n, tf), nth(4n, tf), outerCstk, nth(10n, tf), nastk, xaireStNgen(st), ndgen, xaireStAgen(st), xaireStMem(st), xaireStHp(st), xaireStTc(st), xaireStFuel(st), xaireStCyc(st), xaireStData(st), xaireStFmap(st), xaireStChkf(st), xaireStNfid(st), nth(5n, tf), xaireStAsize(st), nth(6n, tf)];
 }
 
 /** Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation. */
-/** @param {XaaeAnyList} trapRes @param {XaaeAnyList} tf @param {XaaeAnyList} outerCstk @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} trapRes @param {XaaeAnyList} tf @param {XaaeAnyList} outerCstk @param {XaaeState} st */
 function xaireUnwindTrapFrame(trapRes, tf, outerCstk, st) {
   const ua = xaireUnwindArenasTo(xaireStAstk(st), nth(11n, tf), xaireStDgen(st));
   const nastk = head(ua);
@@ -8320,7 +8324,7 @@ function xaireUnwindTrapFrame(trapRes, tf, outerCstk, st) {
 }
 
 /** Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps. */
-/** @param {XaaeAnyList} res @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} res @param {XaaeState} st */
 function xaireUnwindTrap(res, st) {
   if ((pairp(res) && al_eq(head(res), sym("trap")) && (!(al_equal(nth(1n, res), "fuel"))))) {
     const [tf, outerCstk] = xaireFindTryFrame(xaireStCstk(st));
@@ -8338,7 +8342,7 @@ function xaireUnwindTrap(res, st) {
  * Delivers runtime/builtin return values to the current call's destinations, or directly
  * to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
  */
-/** @param {XaaeAnyList} rvals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeAnyList} st */
+/** @param {XaaeAnyList} rvals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st */
 function xaireReturnRvals(rvals, dsts, isTail, st) {
   const fn = xaireStFn(st);
   const blk = xaireStBlk(st);
@@ -8395,7 +8399,7 @@ function xaireReturnRvals(rvals, dsts, isTail, st) {
         if ((ok2 === null)) {
           return xaireUnwindTrap(nenv, st);
         } else {
-          return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1n), (xaireStCyc(st) + 1n), xaireStData(st), xaireStFmap(st), chkf, nth(18n, st), rfid, xaireStAsize(st), rclo]];
+          return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1n), (xaireStCyc(st) + 1n), xaireStData(st), xaireStFmap(st), chkf, al_vec_ref(st, 18n), rfid, xaireStAsize(st), rclo]];
         }
       }
     }
@@ -8403,7 +8407,7 @@ function xaireReturnRvals(rvals, dsts, isTail, st) {
 }
 
 /** Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`. */
-/** @param {XaaeAnyList} vals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeAnyList} st @caps !io */
+/** @param {XaaeAnyList} vals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st @caps !io */
 function xaireExecWriteStdout(vals, dsts, isTail, st) {
   if ((!(xaireListLen(vals) === 1n))) {
     return [null, [sym("trap"), "arity", "rt_b_write_stdout expects 1 arg"]];
@@ -8431,7 +8435,7 @@ function xaireExecWriteStdout(vals, dsts, isTail, st) {
 }
 
 /** Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk. */
-/** @param {XaaeAnyList} vals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeAnyList} st @caps (!io !try) */
+/** @param {XaaeAnyList} vals @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st @caps (!io !try) */
 function xaireExecXaTry(vals, dsts, isTail, st) {
   if ((!(xaireListLen(vals) === 1n))) {
     return [null, [sym("trap"), "arity", "rt_b_xa_try expects 1 arg"]];
@@ -8462,7 +8466,7 @@ function xaireExecXaTry(vals, dsts, isTail, st) {
  * Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
  * arity) or to `__xa_b_*` builtin routines.
  */
-/** @param {unknown} cloV @param {XaaeAnyList} callArgs @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeAnyList} st @caps (!io !try) */
+/** @param {unknown} cloV @param {XaaeAnyList} callArgs @param {XaaeAnyList} dsts @param {boolean} isTail @param {XaaeState} st @caps (!io !try) */
 function xaireExecCloCall(cloV, callArgs, dsts, isTail, st) {
   const [ok, dc] = xaireDeref(cloV, xaireStDgen(st));
   if ((ok === null)) {
@@ -8540,7 +8544,7 @@ function xaireFlattenApplyArgs(args, dgen, mem, acc) {
 }
 
 /** Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap. */
-/** @param {XaaeAnyList} inst @param {XaaeAnyList} st @caps (!io !try) */
+/** @param {XaaeAnyList} inst @param {XaaeState} st @caps (!io !try) */
 function xaireExecInst(inst, st) {
   const dsts = nth(1n, inst);
   const op = nth(2n, inst);
@@ -9302,7 +9306,7 @@ function xaireExecInst(inst, st) {
         const nenv = xaireSaveResultCount(env, sym("xaire-catch-results"), hname, null);
         const cf = [xaireStCfid(st), fn, hname, nenv, xaireListLen(astk), hargs, xaireStCurClo(st)];
         const nkstk = cons(cf, xaireStKstk(st));
-        return [true, [fn, blk, al_wrap((pc + 1n)), nenv, nth(4n, st), nkstk, astk, ngen, dgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)]];
+        return [true, [fn, blk, al_wrap((pc + 1n)), nenv, al_vec_ref(st, 4n), nkstk, astk, ngen, dgen, al_vec_ref(st, 9n), mem, al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), mdata, fmap, chkf, al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)]];
       }
     }
   } else if (al_equal(op, "h.catch.exit")) {
@@ -9318,13 +9322,13 @@ function xaireExecInst(inst, st) {
         if ((ok2 === null)) {
           return [null, nenv];
         } else {
-          return [true, [fn, blk, al_wrap((pc + 1n)), xaireSaveResultCount(nenv, sym("xaire-catch-results"), nth(2n, head(kstk)), xaireResultCountAttr(nth(6n, inst), args, env)), nth(4n, st), tail(kstk), astk, ngen, dgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)]];
+          return [true, [fn, blk, al_wrap((pc + 1n)), xaireSaveResultCount(nenv, sym("xaire-catch-results"), nth(2n, head(kstk)), xaireResultCountAttr(nth(6n, inst), args, env)), al_vec_ref(st, 4n), tail(kstk), astk, ngen, dgen, al_vec_ref(st, 9n), mem, al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), mdata, fmap, chkf, al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)]];
         }
       }
     }
   } else if (al_equal(op, "h.arena.enter")) {
     const nastk = cons(cons(ngen, xaireStCfid(st)), astk);
-    return [true, [fn, blk, al_wrap((pc + 1n)), env, nth(4n, st), nth(5n, st), nastk, (ngen + 1n), dgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)]];
+    return [true, [fn, blk, al_wrap((pc + 1n)), env, al_vec_ref(st, 4n), al_vec_ref(st, 5n), nastk, (ngen + 1n), dgen, al_vec_ref(st, 9n), mem, al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), mdata, fmap, chkf, al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)]];
   } else if (al_equal(op, "h.arena.exit")) {
     if (((astk === null) || (!(tail(head(astk)) === xaireStCfid(st))))) {
       return [null, [sym("trap"), "user", "h.arena.exit without active arena in current frame"]];
@@ -9354,7 +9358,7 @@ function xaireExecInst(inst, st) {
           if ((ok2 === null)) {
             return [null, nenv];
           } else {
-            return [true, [fn, blk, al_wrap((pc + 1n)), nenv, nth(4n, st), nth(5n, st), restAstk, ngen, ndgen, nagen, nmem, nhp, nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), nth(19n, st), nasize, nth(21n, st)]];
+            return [true, [fn, blk, al_wrap((pc + 1n)), nenv, al_vec_ref(st, 4n), al_vec_ref(st, 5n), restAstk, ngen, ndgen, nagen, nmem, nhp, al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), mdata, fmap, chkf, al_vec_ref(st, 18n), al_vec_ref(st, 19n), nasize, al_vec_ref(st, 21n)]];
           }
         }
       }
@@ -9383,7 +9387,7 @@ function xaireExecInst(inst, st) {
       if ((nf < 0n)) {
         return [null, [sym("trap"), "fuel", "h.fuel exhausted"]];
       } else {
-        return [true, [fn, blk, al_wrap((pc + 1n)), env, nth(4n, st), nth(5n, st), astk, ngen, dgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), nf, (nth(14n, st) + cost), mdata, fmap, chkf, nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)]];
+        return [true, [fn, blk, al_wrap((pc + 1n)), env, al_vec_ref(st, 4n), al_vec_ref(st, 5n), astk, ngen, dgen, al_vec_ref(st, 9n), mem, al_vec_ref(st, 11n), al_vec_ref(st, 12n), nf, (al_vec_ref(st, 14n) + cost), mdata, fmap, chkf, al_vec_ref(st, 18n), al_vec_ref(st, 19n), al_vec_ref(st, 20n), al_vec_ref(st, 21n)]];
       }
     }
   } else if (al_equal(op, "h.case")) {
@@ -10201,7 +10205,7 @@ function xaireRetResultCount(attrs, env) {
  * Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
  * `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
  */
-/** @param {XaaeAnyList} term @param {XaaeAnyList} st @caps (!io !try) */
+/** @param {XaaeAnyList} term @param {XaaeState} st @caps (!io !try) */
 function xaireExecTerm(term, st) {
   const op = nth(1n, term);
   const args = nth(2n, term);
@@ -10298,7 +10302,7 @@ function xaireExecTerm(term, st) {
             if ((ok2 === null)) {
               return [null, nenv];
             } else {
-              return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7n, st), ndgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), rfid, nth(20n, st), rclo]];
+              return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, al_vec_ref(st, 7n), ndgen, al_vec_ref(st, 9n), mem, al_vec_ref(st, 11n), al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), mdata, fmap, chkf, al_vec_ref(st, 18n), rfid, al_vec_ref(st, 20n), rclo]];
             }
           }
         }
@@ -10433,7 +10437,7 @@ function xaireExecTerm(term, st) {
             if ((ok2 === null)) {
               return [null, nenv];
             } else {
-              return [true, [targetFn, hblk, 0n, nenv, ncstk, nkstk, nastk, nth(7n, st), ndgen, nagen, nmem, nhp, nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), targetFid, nasize, sclo]];
+              return [true, [targetFn, hblk, 0n, nenv, ncstk, nkstk, nastk, al_vec_ref(st, 7n), ndgen, nagen, nmem, nhp, al_vec_ref(st, 12n), (al_vec_ref(st, 13n) - 1n), (al_vec_ref(st, 14n) + 1n), mdata, fmap, chkf, al_vec_ref(st, 18n), targetFid, nasize, sclo]];
             }
           }
         }
@@ -10520,7 +10524,7 @@ function xaireFmtTrapVals(vals, dgen, mem, acc) {
 }
 
 /** Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding. */
-/** @param {XaaeAnyList} st @caps (!io !try) */
+/** @param {XaaeState} st @caps (!io !try) */
 function xaireStepLoop(st) {
   if ((xaireStFuel(st) <= 0n)) {
     return [[sym("trap"), "fuel", "fuel limit exhausted"], xaireStTc(st)];

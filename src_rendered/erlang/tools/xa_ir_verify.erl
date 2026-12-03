@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 403 fns, 0 structs | 57 effectful]
+% [Alien pure view (erlang) | 399 fns, 0 structs | 57 effectful]
 % effects: sys-exec=5, spawn=1
 -module(alien_mod).
--export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_taint_store_loop/5, xav_taint_store_range/4, xav_uninit_range_loop/4, xav_uninit_below_window/5, xav_uninit_read_p/3, xav_hi/1, xav_hi_set/2, xav_rslots_bad_loop/5, xav_rslots_bad_p/4, xav_count_store/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_fx_guard_edge/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_write_n20_reg/1, xav_write_n22_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_make_edges_fx/8, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/3, xav_collect_air_reg_n22/5, xav_run_air_suite_jobs/4, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_left/3, xav_rslots_merge_right/3, xav_rslots_merge/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_taint_store_loop/5, xav_taint_store_range/4, xav_uninit_range_loop/4, xav_uninit_below_window/5, xav_uninit_read_p/3, xav_hi/1, xav_hi_set/2, xav_rslots_bad_loop/5, xav_rslots_bad_p/4, xav_count_store/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_fx_guard_edge/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_write_n20_reg/1, xav_write_n22_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/7, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_make_edges_fx/8, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/3, xav_collect_air_reg_n22/5, xav_run_air_suite_jobs/4, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_blk_meta_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_inst_vec/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -295,36 +295,16 @@ xav_trunc(S, Maxn) ->
         false -> al_sub(S, 0, Maxn)
     end.
 
-%% Byte-by-byte equality loop backing prefix and suffix predicates.
-% -spec xav_match_at_loop(string(), integer(), string(), integer(), integer()) -> boolean().
-xav_match_at_loop(Hay, Pos, Needle, J, Nlen) ->
-    case (J >= Nlen) of
-        true -> true;
-        false -> case (al_at(Hay, al_wrap((Pos + J))) =:= al_at(Needle, J)) of
-            true -> xav_match_at_loop(Hay, Pos, Needle, al_wrap((J + 1)), Nlen);
-            false -> nil
-        end
-    end.
-
-%% Return true if string starts with the given literal prefix.
+%% Match a literal prefix without an interpreted per-byte loop.
 % -spec xav_str_starts_with_p(string(), string()) -> boolean().
 xav_str_starts_with_p(S, Pfx) ->
-    Slen = al_len(S),
-    Plen = al_len(Pfx),
-    case (Slen < Plen) of
-        true -> nil;
-        false -> xav_match_at_loop(S, 0, Pfx, 0, Plen)
-    end.
+    string_eq_at(S, 0, Pfx).
 
-%% Return true if string ends with the given literal suffix.
+%% Match a literal suffix, rejecting shorter strings before computing the offset.
 % -spec xav_str_ends_with_p(string(), string()) -> boolean().
 xav_str_ends_with_p(S, Sfx) ->
-    Slen = al_len(S),
-    Xlen = al_len(Sfx),
-    case (Slen < Xlen) of
-        true -> nil;
-        false -> xav_match_at_loop(S, al_wrap((Slen - Xlen)), Sfx, 0, Xlen)
-    end.
+    Start = al_wrap((al_len(S) - al_len(Sfx))),
+    case (Start >= 0) of true -> string_eq_at(S, Start, Sfx); false -> nil end.
 
 %% Return true if haystack contains the literal substring.
 % -spec xav_str_contains_p(string(), string()) -> boolean().
@@ -547,45 +527,29 @@ xav_map_union_keys(Ks, Src, Dst) ->
 end)
     end.
 
-%% Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
-% -spec xav_map_union(#{K => V}, #{K => V}) -> #{K => V}.
+%% Union the P1 sets, retaining either input unchanged when they already agree.
+% -spec xav_map_union(xai_str_set(), xai_str_set()) -> xai_str_set().
 xav_map_union(A, B) ->
-    case (al_len(A) =:= 0) of
-        true -> B;
-        false -> case (al_len(B) =:= 0) of
-            true -> A;
-            false -> case (al_len(A) < al_len(B)) of
-                true -> xav_map_union_keys(maps:keys(A), A, B);
-                false -> xav_map_union_keys(maps:keys(B), B, A)
+    case (A =:= B) of
+        true -> A;
+        false -> case (al_len(A) =:= 0) of
+            true -> B;
+            false -> case (al_len(B) =:= 0) of
+                true -> A;
+                false -> case (al_len(A) < al_len(B)) of
+                    true -> xav_map_union_keys(maps:keys(A), A, B);
+                    false -> xav_map_union_keys(maps:keys(B), B, A)
+                end
             end
         end
     end.
 
-%% Check that every key in a list exists in the comparison map.
-% -spec xav_map_keys_eq_loop(list(K), #{K => V}) -> boolean().
-xav_map_keys_eq_loop(Ks, B) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false -> case maps:is_key(al_car(Ks), B) of
-            true -> xav_map_keys_eq_loop(al_cdr(Ks), B);
-            false -> nil
-        end
-    end.
-
-%% Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
-% -spec xav_set_eq_p(#{K => V}, #{K => V}) -> boolean().
+%% Compare boolean sets without materializing and sorting their keys.
+% -spec xav_set_eq_p(#{K => boolean()}, #{K => boolean()}) -> boolean().
 xav_set_eq_p(A, B) ->
-    La = al_len(A),
-    Lb = al_len(B),
-    case (not (La =:= Lb)) of
-        true -> nil;
-        false -> case (La =:= 0) of
-            true -> true;
-            false -> xav_map_keys_eq_loop(maps:keys(A), B)
-        end
-    end.
+    (A =:= B).
 
-%% rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit)
+%% Join stack-slot taints. An allocation pointer survives only when both paths agree.
 xav_rslots_merge_val(Va, Vb) ->
     case ((Va =:= true) orelse (Vb =:= true)) of
         true -> true;
@@ -604,52 +568,42 @@ xav_rslots_merge_val(Va, Vb) ->
         end
     end.
 
-%% Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
-% -spec xav_rslots_merge_keys(xai_int_list(), xai_rslots_map(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
-xav_rslots_merge_keys(Ks, A, B, Acc) ->
+%% Update only left-hand slots whose taint changes in the join.
+% -spec xav_rslots_merge_left(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
+xav_rslots_merge_left(Ks, A, B) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> A;
+        false ->
+            K = al_car(Ks),
+            Old = maps:get(K, A, nil),
+            V = xav_rslots_merge_val(Old, maps:get(K, B, nil)),
+            xav_rslots_merge_left(al_cdr(Ks), case (V =:= Old) of
+    true -> A;
+    false -> al_put(A, K, V)
+end, B)
+    end.
+
+%% Add right-only slots, demoting allocation pointers that lack left-hand proof.
+% -spec xav_rslots_merge_right(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
+xav_rslots_merge_right(Ks, Acc, B) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
             K = al_car(Ks),
-            V = xav_rslots_merge_val(maps:get(K, A, nil), maps:get(K, B, nil)),
-            xav_rslots_merge_keys(al_cdr(Ks), A, B, case (V =:= nil orelse V =:= []) of
+            xav_rslots_merge_right(al_cdr(Ks), case maps:is_key(K, Acc) of
     true -> Acc;
-    false -> al_put(Acc, K, V)
-end)
+    false -> al_put(Acc, K, xav_rslots_merge_val(nil, maps:get(K, B, nil)))
+end, B)
     end.
 
-%% Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+%% Reuse an equal slot map, or update a persistent input only at changed slots.
 % -spec xav_rslots_merge(xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_merge(A, B) ->
-    case (al_len(A) =:= 0) of
-        true -> xav_rslots_merge_keys(maps:keys(B), A, B, #{});
-        false -> case (al_len(B) =:= 0) of
-            true -> xav_rslots_merge_keys(maps:keys(A), A, B, #{});
-            false -> xav_rslots_merge_keys(maps:keys(B), A, B, xav_rslots_merge_keys(maps:keys(A), A, B, #{}))
-        end
-    end.
-
-%% Compare rslots lattice tags for every offset key in `ks` across two maps.
-% -spec xav_rslots_eq_loop(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> boolean().
-xav_rslots_eq_loop(Ks, A, B) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false -> case (maps:get(al_car(Ks), A, nil) =:= maps:get(al_car(Ks), B, nil)) of
-            true -> xav_rslots_eq_loop(al_cdr(Ks), A, B);
-            false -> nil
-        end
-    end.
-
-%% Test exact equality of two raw-slot taint maps for fixed-point convergence.
-% -spec xav_rslots_eq_p(xai_rslots_map(), xai_rslots_map()) -> boolean().
-xav_rslots_eq_p(A, B) ->
-    La = al_len(A),
-    Lb = al_len(B),
-    case (not (La =:= Lb)) of
-        true -> nil;
-        false -> case (La =:= 0) of
-            true -> true;
-            false -> xav_rslots_eq_loop(maps:keys(A), A, B)
+    case (A =:= B) of
+        true -> A;
+        false -> case (al_len(A) < al_len(B)) of
+            true -> xav_rslots_merge(B, A);
+            false -> xav_rslots_merge_right(maps:keys(B), xav_rslots_merge_left(maps:keys(A), A, B), B)
         end
     end.
 
@@ -1806,30 +1760,22 @@ xav_vk_join1(A, B) ->
         end
     end.
 
-%% Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
-% -spec xav_vk_join_loop(integer(), integer(), integer(), integer()) -> integer().
-xav_vk_join_loop(V1, V2, R, Acc) ->
-    case (R >= 16) of
-        true -> Acc;
-        false ->
-            A = xav_vk_get(V1, R),
-            B = xav_vk_get(V2, R),
-            J = xav_vk_join1(A, B),
-            xav_vk_join_loop(V1, V2, al_wrap((R + 1)), (Acc bor al_wrap((J bsl al_wrap((R bsl 1))))))
-    end.
-
-%% Join two packed 16-GPR value-kind words, short-circuiting when equal.
+%% Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+%% the original high bit is the low rank bit. Select the right lane only when its rank is larger.
 % -spec xav_vk_join(integer(), integer()) -> integer().
 xav_vk_join(V1, V2) ->
-    case (V1 =:= V2) of
-        true -> V1;
-        false -> xav_vk_join_loop(V1, V2, 0, 0)
-    end.
+    Diff = (V1 bxor V2),
+    HiDiff = (Diff band 1431655765),
+    RightHiWins = (V1 band HiDiff),
+    RightLoWins = ((V2 bsr 1) band (Diff bsr 1)),
+    Right = (RightHiWins bor (RightLoWins band (1431655765 bxor HiDiff))),
+    Lanes = (Right bor al_wrap((Right bsl 1))),
+    (V1 bxor (Lanes band Diff)).
 
 %% Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
 % -spec xav_state_eq_p(list(), list()) -> boolean().
 xav_state_eq_p(S1, S2) ->
-    case (al_nth(0, S1) =:= al_nth(0, S2)) of true -> case (al_nth(1, S1) =:= al_nth(1, S2)) of true -> case (al_nth(2, S1) =:= al_nth(2, S2)) of true -> case (al_nth(3, S1) =:= al_nth(3, S2)) of true -> case (al_nth(4, S1) =:= al_nth(4, S2)) of true -> case (al_nth(5, S1) =:= al_nth(5, S2)) of true -> case (al_nth(7, S1) =:= al_nth(7, S2)) of true -> case (al_nth(8, S1) =:= al_nth(8, S2)) of true -> case (al_nth(9, S1) =:= al_nth(9, S2)) of true -> xav_rslots_eq_p(al_nth(6, S1), al_nth(6, S2)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    ((al_nth(0, S1) =:= al_nth(0, S2)) andalso (al_nth(1, S1) =:= al_nth(1, S2)) andalso (al_nth(2, S1) =:= al_nth(2, S2)) andalso (al_nth(3, S1) =:= al_nth(3, S2)) andalso (al_nth(4, S1) =:= al_nth(4, S2)) andalso (al_nth(5, S1) =:= al_nth(5, S2)) andalso (al_nth(7, S1) =:= al_nth(7, S2)) andalso (al_nth(8, S1) =:= al_nth(8, S2)) andalso (al_nth(9, S1) =:= al_nth(9, S2)) andalso (al_nth(6, S1) =:= al_nth(6, S2))).
 
 %% Merge two abstract states at a CFG join point.
 %% Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
@@ -5306,25 +5252,28 @@ xav_air_reach_loop(Wl, SuccsM, Seen) ->
             end
     end.
 
-%% Iterative Dominator Computation on Reachable Blocks (map-set intersection)
-% -spec xav_air_map_inter_keys(list(K), #{K => V}, #{K => boolean()}) -> #{K => boolean()}.
-xav_air_map_inter_keys(Ks, B, Acc) ->
+%% Remove keys absent from the other dominator set, reusing unchanged trie nodes.
+% -spec xav_air_inter_keys(xai_int_list(), xai_int_set(), xai_int_set()) -> xai_int_set().
+xav_air_inter_keys(Ks, B, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
             Key = al_car(Ks),
-            xav_air_map_inter_keys(al_cdr(Ks), B, case maps:is_key(Key, B) of
-    true -> al_put(Acc, Key, true);
-    false -> Acc
+            xav_air_inter_keys(al_cdr(Ks), B, case maps:is_key(Key, B) of
+    true -> Acc;
+    false -> maps:remove(Key, Acc)
 end)
     end.
 
-%% Compute the set intersection of two maps by key, iterating over the smaller map for speed.
-% -spec xav_air_map_inter(#{K => V}, #{K => V}) -> #{K => boolean()}.
+%% Intersect the smaller dominator set with the larger one without rebuilding it.
+% -spec xav_air_map_inter(xai_int_set(), xai_int_set()) -> xai_int_set().
 xav_air_map_inter(A, B) ->
-    case (al_len(A) =< al_len(B)) of
-        true -> xav_air_map_inter_keys(maps:keys(A), B, #{});
-        false -> xav_air_map_inter_keys(maps:keys(B), A, #{})
+    case (A =:= B) of
+        true -> A;
+        false -> case (al_len(A) =< al_len(B)) of
+            true -> xav_air_inter_keys(maps:keys(A), B, A);
+            false -> xav_air_inter_keys(maps:keys(B), A, B)
+        end
     end.
 
 %% Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
@@ -6432,7 +6381,7 @@ xav_amir_soffs_eq_p(A, B) ->
 %% Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
 % -spec xav_amir_st_eq_p(list(), list()) -> boolean().
 xav_amir_st_eq_p(S1, S2) ->
-    case (al_nth(0, S1) =:= al_nth(0, S2)) of true -> case (al_nth(1, S1) =:= al_nth(1, S2)) of true -> case (al_nth(2, S1) =:= al_nth(2, S2)) of true -> case (al_nth(3, S1) =:= al_nth(3, S2)) of true -> case (al_nth(4, S1) =:= al_nth(4, S2)) of true -> case (al_nth(5, S1) =:= al_nth(5, S2)) of true -> case (al_nth(8, S1) =:= al_nth(8, S2)) of true -> case (al_nth(9, S1) =:= al_nth(9, S2)) of true -> case al_truthy(xav_rslots_eq_p(al_nth(6, S1), al_nth(6, S2))) of true -> xav_amir_soffs_eq_p(al_nth(7, S1), al_nth(7, S2)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+    case (al_nth(0, S1) =:= al_nth(0, S2)) of true -> case (al_nth(1, S1) =:= al_nth(1, S2)) of true -> case (al_nth(2, S1) =:= al_nth(2, S2)) of true -> case (al_nth(3, S1) =:= al_nth(3, S2)) of true -> case (al_nth(4, S1) =:= al_nth(4, S2)) of true -> case (al_nth(5, S1) =:= al_nth(5, S2)) of true -> case (al_nth(8, S1) =:= al_nth(8, S2)) of true -> case (al_nth(9, S1) =:= al_nth(9, S2)) of true -> case (al_nth(6, S1) =:= al_nth(6, S2)) of true -> xav_amir_soffs_eq_p(al_nth(7, S1), al_nth(7, S2)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
 
 %% Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
 % -spec xav_amir_st_merge(list(), list(), string(), integer()) -> any().

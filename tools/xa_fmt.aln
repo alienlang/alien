@@ -261,8 +261,11 @@
 ;; [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
 ;; `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
 ;; Scan past a contiguous ASCII digit run for reader-exact number classification.
-(def xaf-digits-end (s i n)
-  (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57)) (xaf-digits-end s (fx+ i 1) n) i))
+(def xaf-digits-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (xaf-digits-end s (fx+ i 1) n) i))))
 
 ;; Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
 (def xaf-exp-end (s i n)
@@ -325,27 +328,26 @@
       (if (null hd) nil (xaf-sym-low (xaf-item-node hd))))
     nil))
 
-;; Scan to the matching unescaped closing quote or bar of a string or |symbol| literal.
-(def xaf-skip-lit-loop (src i n term)
-  (let ((hit (bytes-find-byte src i term)))
-    (if (fx< hit 0)
-      (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|"))
-      (let ((bs (bytes-find-byte src i 92)))
-        (cond
-          ((or (fx< bs 0) (fx> bs hit)) (values t (fx+ hit 1)))
-          ((fx>= (fx+ bs 1) n)
-           (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
-          (t (xaf-skip-lit-loop src (fx+ bs 2) n term)))))))
-
-;; Advance to the first delimiter byte terminating a plain atom token.
-(def xaf-scan-atom-end (src i n)
-  (bytes-scan-atom src i))
+;; Scan an escaped string or |symbol| in one pass, carrying the last line start.
+(def xaf-skip-lit-loop ((src str) (i i64) (n i64) (term i64) (ls i64))
+  (if (fx>= i n)
+    (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|") ls)
+    (let* ((c (byte src i))
+           (next (fx+ i 1)))
+      (cond
+        ((fx= c term) (values t next ls))
+        ((fx= c 92)
+         (if (fx>= next n)
+           (xaf-skip-lit-loop src n n term ls)
+           (let ((after (fx+ next 1)))
+             (xaf-skip-lit-loop src after n term (if (fx= (byte src next) 10) after ls)))))
+        (t (xaf-skip-lit-loop src next n term (if (fx= c 10) next ls)))))))
 
 ;; Consume horizontal whitespace and an optional trailing `;` comment on the same line.
-(def xaf-scan-eol-cmt (src i n)
+(def xaf-scan-eol-cmt ((src str) (i i64) (n i64))
   (if (fx>= i n)
     (values "" i)
-    (let ((c (at src i)))
+    (let ((c (byte src i)))
       (cond
         ((or (fx= c 32) (fx= c 9) (fx= c 13))
          (xaf-scan-eol-cmt src (fx+ i 1) n))
@@ -358,17 +360,21 @@
 
 ;; Advance past leading trivia, also tracking current line-start offset ls in O(1).
 ;; Collect leading comments and blank-line separators preceding the next token.
-(def xaf-scan-trivia-loop (src i n nls ls acc)
+(def xaf-scan-trivia-loop ((src str) (i i64) (n i64) (nls i64) (ls i64) acc)
   (if (fx>= i n)
     (values (reverse acc) i ls)
-    (let ((c (at src i)))
+    (let ((c (byte src i)))
       (cond
         ((or (fx= c 32) (fx= c 9) (fx= c 13))
          (xaf-scan-trivia-loop src (fx+ i 1) n nls ls acc))
         ((fx= c 10)
-         (let ((n2 (fx+ nls 1)))
-           (xaf-scan-trivia-loop src (fx+ i 1) n n2 (fx+ i 1)
-             (if (fx= n2 2) (cons (cons 'blank 1) acc) acc))))
+         ;; Keep the latest line start and emit a blank marker exactly when the count reaches two.
+         (let* ((next (bytes-skip-ws src (fx+ i 1)))
+                (last (xaf-find-last-nl src (fx- next 1)))
+                (blank (or (fx> nls 0) (fx> last i)))
+                (n2 (if blank 2 1)))
+           (xaf-scan-trivia-loop src next n n2 (fx+ last 1)
+             (if (and blank (fx< nls 2)) (cons (cons 'blank 1) acc) acc))))
         ((fx= c 59)
          (let* ((nl (bytes-find-byte src i 10))
                 (end (if (fx< nl 0) n nl))
@@ -378,15 +384,8 @@
            (xaf-scan-trivia-loop src nxt n 1 ls2 (cons (cons 'cmt txt) acc))))
         (t (values (reverse acc) i ls))))))
 
-;; Advance the line-start byte offset across a scanned string or `|symbol|` literal so column tracking stays accurate after multiline tokens.
-(def xaf-lit-next-ls (src p end-p ls)
-  (let ((nl (bytes-find-byte src p 10)))
-    (if (or (fx< nl 0) (fx>= nl end-p))
-      ls
-      (fx+ (xaf-find-last-nl src (fx- end-p 1)) 1))))
-
-;; Unwind pending quote wrappers around a parsed node and append the item to the active container.
-(def xaf-attach-node (src node pos end-pos fstk qstk)
+;; Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
+(def xaf-attach-node ((src str) node (end-pos i64) fstk qstk pending-triv)
   (if (and (pairp qstk) (pairp (car qstk)))
     (let* ((qf (car (car qstk)))
            (qrem (cdr (car qstk)))
@@ -397,14 +396,13 @@
            (it-triv (at qf 4))
            (inner-it (xaf-mk-item it-triv node ""))
            (qnode (vec 'quote qstr inner-it qstart end-pos qcol)))
-      (xaf-attach-node src qnode pos end-pos fstk (cons qrem (cdr qstk))))
+      (xaf-attach-node src qnode end-pos fstk (cons qrem (cdr qstk)) pending-triv))
     (bind (eol nxt) (xaf-scan-eol-cmt src end-pos (len src))
       (let* ((fr (car fstk))
              (ds (at fr 5)))
         (if (fx= ds 2)
           (values nil "Expected ')' after dotted pair tail" fstk qstk)
-          (let* ((pending-triv (at fr 4))
-                 (item (xaf-mk-item pending-triv node eol))
+          (let* ((item (xaf-mk-item pending-triv node eol))
                  (nds (if (fx= ds 1) 2 ds))
                  (nfr (vec (at fr 0) (cons item (at fr 1)) (at fr 2) (at fr 3) nil nds)))
             (values t nxt (cons nfr (cdr fstk)) qstk)))))))
@@ -438,18 +436,18 @@
     (values t (reverse ritems) nil)))
 
 ;; Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-(def xaf-parse-loop (src i n ls fstk qstk)
+(def xaf-parse-loop ((src str) (i i64) (n i64) (ls i64) fstk qstk)
   (bind (triv p ls1) (xaf-scan-trivia-loop src i n 0 ls nil)
     (if (fx>= p n)
       (if (or (not (null (cdr fstk))) (and (pairp qstk) (pairp (car qstk))))
         (values nil "Unclosed '(' or '#(' or dangling quote" nil)
         (let ((top (car fstk)))
           (values t (reverse (at top 1)) triv)))
-      (let ((c (at src p)))
+      (let ((c (byte src p)))
         (cond
           ((or (fx= c 39) (fx= c 96) (fx= c 44))
            ;; Quote ', Quasiquote `, Unquote ,, Unquote-splicing ,@
-           (let* ((is-spl (and (fx= c 44) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 64)))
+           (let* ((is-spl (and (fx= c 44) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 64)))
                   (qstr (cond
                           ((fx= c 39) "'")
                           ((fx= c 96) "`")
@@ -469,7 +467,7 @@
              (xaf-parse-loop src nxt-p n ls1
                (if has-q fstk (cons nfr (cdr fstk)))
                (cons nq-top (cdr qstk)))))
-          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (at src (fx+ p 1)) 40))
+          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte src (fx+ p 1)) 40))
            ;; Vector literal #(
            (let* ((col (fx- p ls1))
                   (fr (car fstk))
@@ -509,7 +507,7 @@
                  (if (xaf-dot-penult-p ritems)
                    (values nil "Dotted pair syntax not allowed inside vector literal" nil)
                    (let ((nd (vec 'vec (reverse ritems) triv st end-p col)))
-                     (bind (ok nxt nf nq) (xaf-attach-node src nd p end-p (cdr fstk) (cdr qstk))
+                     (bind (ok nxt nf nq) (xaf-attach-node src nd end-p (cdr fstk) (cdr qstk) (at (cadr fstk) 4))
                        (if (null ok)
                          (values nil nxt nil)
                          (xaf-parse-loop src nxt n ls1 nf nq)))))
@@ -519,17 +517,16 @@
                      (let ((nd (if tail-it
                                  (vec 'dot items tail-it triv st end-p col)
                                  (vec 'list items triv st end-p col))))
-                       (bind (ok2 nxt nf nq) (xaf-attach-node src nd p end-p (cdr fstk) (cdr qstk))
+                       (bind (ok2 nxt nf nq) (xaf-attach-node src nd end-p (cdr fstk) (cdr qstk) (at (cadr fstk) 4))
                          (if (null ok2)
                            (values nil nxt nil)
                            (xaf-parse-loop src nxt n ls1 nf nq))))))))))
           ((or (fx= c 34) (fx= c 124))
            ;; String literal "..." or |symbol| token (only at a token start, like parse-lisp's tokenizer)
-           (bind (ok end-p) (xaf-skip-lit-loop src (fx+ p 1) n c)
+           (bind (ok end-p ls2) (xaf-skip-lit-loop src (fx+ p 1) n c ls1)
              (if (null ok)
                (values nil end-p nil)
                (let* ((col (fx- p ls1))
-                      (ls2 (xaf-lit-next-ls src p end-p ls1))
                       (raw (sub src p end-p))
                       (nd (vec 'atom raw (if (fx= c 34) raw (xaf-bar-low raw)) p end-p col (not (fx= c 34))))
                       (fr (car fstk))
@@ -539,8 +536,8 @@
                                       (qf2 (vec (at qf 0) (at qf 1) (at qf 2) (at qf 3) triv)))
                                  (cons (cons qf2 (cdr (car qstk))) (cdr qstk)))
                                qstk))
-                      (nfr (if has-q fr (vec (at fr 0) (at fr 1) (at fr 2) (at fr 3) triv (at fr 5)))))
-                 (bind (ok2 nxt nf nq) (xaf-attach-node src nd p end-p (cons nfr (cdr fstk)) nqstk)
+                      (pending-triv (if has-q (at fr 4) triv)))
+                 (bind (ok2 nxt nf nq) (xaf-attach-node src nd end-p fstk nqstk pending-triv)
                    (if (null ok2)
                      (values nil nxt nil)
                      (xaf-parse-loop src nxt n ls2 nf nq)))))))
@@ -559,8 +556,8 @@
                                   (qf2 (vec (at qf 0) (at qf 1) (at qf 2) (at qf 3) triv)))
                              (cons (cons qf2 (cdr (car qstk))) (cdr qstk)))
                            qstk))
-                  (nfr (if has-q fr (vec (at fr 0) (at fr 1) (at fr 2) (at fr 3) triv (at fr 5)))))
-             (bind (ok2 nxt nf nq) (xaf-attach-node src nd p end-p (cons nfr (cdr fstk)) nqstk)
+                  (pending-triv (if has-q (at fr 4) triv)))
+             (bind (ok2 nxt nf nq) (xaf-attach-node src nd end-p fstk nqstk pending-triv)
                (if (null ok2)
                  (values nil nxt nil)
                  (xaf-parse-loop src nxt n ls1 nf nq))))))))))
@@ -4294,14 +4291,21 @@
                              (xaf-emit-close (cat "(" hd-s "\n" (xaf-emit-lines-loop src args (fx+ col 2) nil)) trail (fx+ col 2)))))))))))))
           (t ""))))))
 
-;; Render top-level CST items with their leading trivia separated by trailing newlines.
+;; Render top-level CST items as fragments for a single final join with the shebang and trailing trivia.
 (def xaf-emit-top-loop (src items acc)
   (if (null items)
-    (bytes-concat (reverse acc))
+    acc
     (let* ((it (car items))
            (tr (xaf-emit-triv (xaf-item-triv it) 0 nil))
            (bs (xaf-emit-item-body src it 0)))
-      (xaf-emit-top-loop src (cdr items) (cons (cat tr bs "\n") acc)))))
+      (xaf-emit-top-loop src (cdr items) (cons "\n" (cons bs (cons tr acc)))))))
+
+;; Join formatted fragments once before checking the output against the compiler reader.
+(def xaf-emit-checked ((src str) (sb-pfx str) items trail)
+  (let* ((gitems (xaf-guard-lead-shebang sb-pfx items))
+         (body (xaf-emit-top-loop src gitems (list sb-pfx)))
+         (out (bytes-concat (reverse (cons (xaf-emit-triv trail 0 nil) body)))))
+    (xaf-checked-out sb-pfx out)))
 
 ;; The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
 ;; rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
@@ -4355,19 +4359,11 @@
               (bind (chg items2) (xaf-xform-scope-items items b1 flags mmods mexports aconf nil nil)
                 (if (not chg)
                   (values t nil src)
-                  (let ((gitems (xaf-guard-lead-shebang sb-pfx items2)))
-                    (xaf-checked-out sb-pfx
-                      (cat sb-pfx
-                           (xaf-emit-top-loop src gitems nil)
-                           (xaf-emit-triv trail 0 nil)))))))
+                  (xaf-emit-checked src sb-pfx items2 trail))))
             (bind (chg items2) (xaf-xform-decl-items items b0 flags nil nil)
               (if (not chg)
                 (values t nil src)
-                (let ((gitems (xaf-guard-lead-shebang sb-pfx items2)))
-                  (xaf-checked-out sb-pfx
-                    (cat sb-pfx
-                         (xaf-emit-top-loop src gitems nil)
-                         (xaf-emit-triv trail 0 nil))))))))))))
+                (xaf-emit-checked src sb-pfx items2 trail)))))))))
 
 ;; Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
 (def xaf-checked-out ((sb-pfx str) (out str))

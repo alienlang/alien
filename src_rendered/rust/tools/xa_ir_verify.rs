@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 403 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 399 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -305,37 +305,15 @@ pub fn xav_trunc(s: String, maxn: i64) -> String {
     }
 }
 
-/// Byte-by-byte equality loop backing prefix and suffix predicates.
-pub fn xav_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i64) -> bool {
-    if (j >= nlen) {
-        true
-    } else if (al_at(hay, al_wrap((pos + j))) == al_at(needle, j)) {
-        xav_match_at_loop(hay, pos, needle, al_wrap((j + 1)), nlen)
-    } else {
-        None
-    }
-}
-
-/// Return true if string starts with the given literal prefix.
+/// Match a literal prefix without an interpreted per-byte loop.
 pub fn xav_str_starts_with_p(s: String, pfx: String) -> bool {
-    let slen = s.len();
-    let plen = pfx.len();
-    if (slen < plen) {
-        None
-    } else {
-        xav_match_at_loop(s, 0, pfx, 0, plen)
-    }
+    string_eq_at(s, 0, pfx)
 }
 
-/// Return true if string ends with the given literal suffix.
+/// Match a literal suffix, rejecting shorter strings before computing the offset.
 pub fn xav_str_ends_with_p(s: String, sfx: String) -> bool {
-    let slen = s.len();
-    let xlen = sfx.len();
-    if (slen < xlen) {
-        None
-    } else {
-        xav_match_at_loop(s, al_wrap((slen - xlen)), sfx, 0, xlen)
-    }
+    let start = al_wrap((s.len() - sfx.len()));
+    (if (start >= 0) { string_eq_at(s, start, sfx) } else { None })
 }
 
 /// Return true if haystack contains the literal substring.
@@ -559,9 +537,11 @@ pub fn xav_map_union_keys<K, V>(ks: Vec<K>, src: HashMap<K, V>, dst: HashMap<K, 
     }
 }
 
-/// Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
-pub fn xav_map_union<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> HashMap<K, V> {
-    if (a.len() == 0) {
+/// Union the P1 sets, retaining either input unchanged when they already agree.
+pub fn xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet {
+    if al_eq(a, b) {
+        a
+    } else if (a.len() == 0) {
         b
     } else if (b.len() == 0) {
         a
@@ -572,31 +552,12 @@ pub fn xav_map_union<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> HashMap<K, V> 
     }
 }
 
-/// Check that every key in a list exists in the comparison map.
-pub fn xav_map_keys_eq_loop<K, V>(ks: Vec<K>, b: HashMap<K, V>) -> bool {
-    if ks.is_none() {
-        true
-    } else if b.contains_key(head(ks)) {
-        xav_map_keys_eq_loop(tail(ks), b)
-    } else {
-        None
-    }
+/// Compare boolean sets without materializing and sorting their keys.
+pub fn xav_set_eq_p<K>(a: HashMap<K, bool>, b: HashMap<K, bool>) -> bool {
+    (a == b)
 }
 
-/// Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
-pub fn xav_set_eq_p<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> bool {
-    let la = a.len();
-    let lb = b.len();
-    if (!(la == lb)) {
-        None
-    } else if (la == 0) {
-        true
-    } else {
-        xav_map_keys_eq_loop(map_keys(a), b)
-    }
-}
-
-/// rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit)
+/// Join stack-slot taints. An allocation pointer survives only when both paths agree.
 pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
     if (al_eq(va, true) || al_eq(vb, true)) {
         true
@@ -613,49 +574,36 @@ pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
     }
 }
 
-/// Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
-pub fn xav_rslots_merge_keys(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap, acc: XaiRslotsMap) -> XaiRslotsMap {
+/// Update only left-hand slots whose taint changes in the join.
+pub fn xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
+    if ks.is_none() {
+        a
+    } else {
+        let k = head(ks);
+        let old = a.get(k);
+        let v = xav_rslots_merge_val(old, b.get(k));
+        xav_rslots_merge_left(tail(ks), (if al_eq(v, old) { a } else { map_put(a, k, v) }), b)
+    }
+}
+
+/// Add right-only slots, demoting allocation pointers that lack left-hand proof.
+pub fn xav_rslots_merge_right(ks: XaiIntList, acc: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
     if ks.is_none() {
         acc
     } else {
         let k = head(ks);
-        let v = xav_rslots_merge_val(a.get(k), b.get(k));
-        xav_rslots_merge_keys(tail(ks), a, b, (if v.is_none() { acc } else { map_put(acc, k, v) }))
+        xav_rslots_merge_right(tail(ks), (if acc.contains_key(k) { acc } else { map_put(acc, k, xav_rslots_merge_val(None, b.get(k))) }), b)
     }
 }
 
-/// Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+/// Reuse an equal slot map, or update a persistent input only at changed slots.
 pub fn xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
-    if (a.len() == 0) {
-        xav_rslots_merge_keys(map_keys(b), a, b, HashMap::new())
-    } else if (b.len() == 0) {
-        xav_rslots_merge_keys(map_keys(a), a, b, HashMap::new())
+    if (a == b) {
+        a
+    } else if (a.len() < b.len()) {
+        xav_rslots_merge(b, a)
     } else {
-        xav_rslots_merge_keys(map_keys(b), a, b, xav_rslots_merge_keys(map_keys(a), a, b, HashMap::new()))
-    }
-}
-
-/// Compare rslots lattice tags for every offset key in `ks` across two maps.
-pub fn xav_rslots_eq_loop(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> bool {
-    if ks.is_none() {
-        true
-    } else if al_eq(a.get(head(ks)), b.get(head(ks))) {
-        xav_rslots_eq_loop(tail(ks), a, b)
-    } else {
-        None
-    }
-}
-
-/// Test exact equality of two raw-slot taint maps for fixed-point convergence.
-pub fn xav_rslots_eq_p(a: XaiRslotsMap, b: XaiRslotsMap) -> bool {
-    let la = a.len();
-    let lb = b.len();
-    if (!(la == lb)) {
-        None
-    } else if (la == 0) {
-        true
-    } else {
-        xav_rslots_eq_loop(map_keys(a), a, b)
+        xav_rslots_merge_right(map_keys(b), xav_rslots_merge_left(map_keys(a), a, b), b)
     }
 }
 
@@ -1884,30 +1832,21 @@ pub fn xav_vk_join1(a: i64, b: i64) -> i64 {
     }
 }
 
-/// Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
-pub fn xav_vk_join_loop(v1: i64, v2: i64, r: i64, acc: i64) -> i64 {
-    if (r >= 16) {
-        acc
-    } else {
-        let a = xav_vk_get(v1, r);
-        let b = xav_vk_get(v2, r);
-        let j = xav_vk_join1(a, b);
-        xav_vk_join_loop(v1, v2, al_wrap((r + 1)), (acc | al_wrap((j << (al_wrap((r << 1)) & 63)))))
-    }
-}
-
-/// Join two packed 16-GPR value-kind words, short-circuiting when equal.
+/// Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+/// the original high bit is the low rank bit. Select the right lane only when its rank is larger.
 pub fn xav_vk_join(v1: i64, v2: i64) -> i64 {
-    if (v1 == v2) {
-        v1
-    } else {
-        xav_vk_join_loop(v1, v2, 0, 0)
-    }
+    let diff = (v1 ^ v2);
+    let hi_diff = (diff & 1431655765);
+    let right_hi_wins = (v1 & hi_diff);
+    let right_lo_wins = ((v2 >> 1) & (diff >> 1));
+    let right = (right_hi_wins | (right_lo_wins & (1431655765 ^ hi_diff)));
+    let lanes = (right | al_wrap((right << 1)));
+    (v1 ^ (lanes & diff))
 }
 
 /// Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
 pub fn xav_state_eq_p(s1: Vec<Val>, s2: Vec<Val>) -> bool {
-    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(7, s1) == nth(7, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { xav_rslots_eq_p(nth(6, s1), nth(6, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    ((nth(0, s1) == nth(0, s2)) && ((nth(1, s1) == nth(1, s2)) && ((nth(2, s1) == nth(2, s2)) && ((nth(3, s1) == nth(3, s2)) && ((nth(4, s1) == nth(4, s2)) && ((nth(5, s1) == nth(5, s2)) && ((nth(7, s1) == nth(7, s2)) && ((nth(8, s1) == nth(8, s2)) && ((nth(9, s1) == nth(9, s2)) && (nth(6, s1) == nth(6, s2)))))))))))
 }
 
 /// Merge two abstract states at a CFG join point.
@@ -5198,22 +5137,24 @@ pub fn xav_air_reach_loop(wl: XaiIntList, succs_m: XaiIntListMap, seen: XaiIntSe
     }
 }
 
-/// Iterative Dominator Computation on Reachable Blocks (map-set intersection)
-pub fn xav_air_map_inter_keys<K, V>(ks: Vec<K>, b: HashMap<K, V>, acc: HashMap<K, bool>) -> HashMap<K, bool> {
+/// Remove keys absent from the other dominator set, reusing unchanged trie nodes.
+pub fn xav_air_inter_keys(ks: XaiIntList, b: XaiIntSet, acc: XaiIntSet) -> XaiIntSet {
     if ks.is_none() {
         acc
     } else {
         let key = head(ks);
-        xav_air_map_inter_keys(tail(ks), b, (if b.contains_key(key) { map_put(acc, key, true) } else { acc }))
+        xav_air_inter_keys(tail(ks), b, (if b.contains_key(key) { acc } else { map_del(acc, key) }))
     }
 }
 
-/// Compute the set intersection of two maps by key, iterating over the smaller map for speed.
-pub fn xav_air_map_inter<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> HashMap<K, bool> {
-    if (a.len() <= b.len()) {
-        xav_air_map_inter_keys(map_keys(a), b, HashMap::new())
+/// Intersect the smaller dominator set with the larger one without rebuilding it.
+pub fn xav_air_map_inter(a: XaiIntSet, b: XaiIntSet) -> XaiIntSet {
+    if al_eq(a, b) {
+        a
+    } else if (a.len() <= b.len()) {
+        xav_air_inter_keys(map_keys(a), b, a)
     } else {
-        xav_air_map_inter_keys(map_keys(b), a, HashMap::new())
+        xav_air_inter_keys(map_keys(b), a, b)
     }
 }
 
@@ -6268,7 +6209,7 @@ pub fn xav_amir_soffs_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool {
 
 /// Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
 pub fn xav_amir_st_eq_p(s1: Vec<Val>, s2: Vec<Val>) -> bool {
-    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { (if al_truthy(xav_rslots_eq_p(nth(6, s1), nth(6, s2))) { xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { (if (nth(6, s1) == nth(6, s2)) { xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 403 fns, 0 structs | 20 effectful]
+# [Alien pure view (python) | 402 fns, 0 structs | 20 effectful]
 # effects: sys-exec=17, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -360,11 +360,15 @@ def xaf_is_sym_node(nd):
 # [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
 # `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
 # Scan past a contiguous ASCII digit run for reader-exact number classification.
-def xaf_digits_end(s, i, n):
-    if ((i < n) and (al_at(s, i) >= 48) and (al_at(s, i) <= 57)):
-        return xaf_digits_end(s, al_wrap((i + 1)), n)
-    else:
+def xaf_digits_end(s: str, i: int, n: int) -> int:
+    if (i >= n):
         return i
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xaf_digits_end(s, al_wrap((i + 1)), n)
+        else:
+            return i
 
 # Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
 def xaf_exp_end(s, i, n):
@@ -443,26 +447,26 @@ def xaf_list_head_low(nd: list[Any]):
     else:
         return None
 
-# Scan to the matching unescaped closing quote or bar of a string or |symbol| literal.
-def xaf_skip_lit_loop(src, i, n, term):
-    hit = bytes_find_byte(src, i, term)
-    if (hit < 0):
-        return (None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"))
+# Scan an escaped string or |symbol| in one pass, carrying the last line start.
+def xaf_skip_lit_loop(src: str, i: int, n: int, term: int, ls: int):
+    if (i >= n):
+        return (None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"), ls)
     else:
-        bs = bytes_find_byte(src, i, 92)
-        if ((bs < 0) or (bs > hit)):
-            return (True, al_wrap((hit + 1)))
-        elif (al_wrap((bs + 1)) >= n):
-            return (None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"))
+        c = al_at(src, i)
+        next = al_wrap((i + 1))
+        if al_num_eq(c, term):
+            return (True, next, ls)
+        elif al_num_eq(c, 92):
+            if (next >= n):
+                return xaf_skip_lit_loop(src, n, n, term, ls)
+            else:
+                after = al_wrap((next + 1))
+                return xaf_skip_lit_loop(src, after, n, term, (after if al_num_eq(al_at(src, next), 10) else ls))
         else:
-            return xaf_skip_lit_loop(src, al_wrap((bs + 2)), n, term)
-
-# Advance to the first delimiter byte terminating a plain atom token.
-def xaf_scan_atom_end(src, i, n):
-    return bytes_scan_atom(src, i)
+            return xaf_skip_lit_loop(src, next, n, term, (next if al_num_eq(c, 10) else ls))
 
 # Consume horizontal whitespace and an optional trailing `;` comment on the same line.
-def xaf_scan_eol_cmt(src, i, n):
+def xaf_scan_eol_cmt(src: str, i: int, n: int):
     if (i >= n):
         return ("", i)
     else:
@@ -479,7 +483,7 @@ def xaf_scan_eol_cmt(src, i, n):
 
 # Advance past leading trivia, also tracking current line-start offset ls in O(1).
 # Collect leading comments and blank-line separators preceding the next token.
-def xaf_scan_trivia_loop(src, i, n, nls, ls, acc):
+def xaf_scan_trivia_loop(src: str, i: int, n: int, nls: int, ls: int, acc):
     if (i >= n):
         return (reverse(acc), i, ls)
     else:
@@ -487,8 +491,11 @@ def xaf_scan_trivia_loop(src, i, n, nls, ls, acc):
         if (al_num_eq(c, 32) or al_num_eq(c, 9) or al_num_eq(c, 13)):
             return xaf_scan_trivia_loop(src, al_wrap((i + 1)), n, nls, ls, acc)
         elif al_num_eq(c, 10):
-            n2 = al_wrap((nls + 1))
-            return xaf_scan_trivia_loop(src, al_wrap((i + 1)), n, n2, al_wrap((i + 1)), (cons(cons(sym("blank"), 1), acc) if al_num_eq(n2, 2) else acc))
+            next = bytes_skip_ws(src, al_wrap((i + 1)))
+            last = xaf_find_last_nl(src, al_wrap((next - 1)))
+            blank = (al_bool((nls > 0)) or al_bool((last > i)))
+            n2 = (2 if al_truthy(blank) else 1)
+            return xaf_scan_trivia_loop(src, next, n, n2, al_wrap((last + 1)), (cons(cons(sym("blank"), 1), acc) if (al_truthy(blank) and (nls < 2)) else acc))
         elif al_num_eq(c, 59):
             nl = bytes_find_byte(src, i, 10)
             end = (n if (nl < 0) else nl)
@@ -499,16 +506,8 @@ def xaf_scan_trivia_loop(src, i, n, nls, ls, acc):
         else:
             return (reverse(acc), i, ls)
 
-# Advance the line-start byte offset across a scanned string or `|symbol|` literal so column tracking stays accurate after multiline tokens.
-def xaf_lit_next_ls(src, p, end_p, ls):
-    nl = bytes_find_byte(src, p, 10)
-    if ((nl < 0) or (nl >= end_p)):
-        return ls
-    else:
-        return al_wrap((xaf_find_last_nl(src, al_wrap((end_p - 1))) + 1))
-
-# Unwind pending quote wrappers around a parsed node and append the item to the active container.
-def xaf_attach_node(src, node, pos, end_pos, fstk, qstk):
+# Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
+def xaf_attach_node(src: str, node, end_pos: int, fstk, qstk, pending_triv):
     if (pairp(qstk) and pairp(head(qstk))):
         qf = head(head(qstk))
         qrem = tail(head(qstk))
@@ -519,7 +518,7 @@ def xaf_attach_node(src, node, pos, end_pos, fstk, qstk):
         it_triv = al_at(qf, 4)
         inner_it = xaf_mk_item(it_triv, node, "")
         qnode = [sym("quote"), qstr, inner_it, qstart, end_pos, qcol]
-        return xaf_attach_node(src, qnode, pos, end_pos, fstk, cons(qrem, tail(qstk)))
+        return xaf_attach_node(src, qnode, end_pos, fstk, cons(qrem, tail(qstk)), pending_triv)
     else:
         eol, nxt = xaf_scan_eol_cmt(src, end_pos, al_len(src))
         fr = head(fstk)
@@ -527,7 +526,6 @@ def xaf_attach_node(src, node, pos, end_pos, fstk, qstk):
         if al_num_eq(ds, 2):
             return (None, "Expected ')' after dotted pair tail", fstk, qstk)
         else:
-            pending_triv = al_at(fr, 4)
             item = xaf_mk_item(pending_triv, node, eol)
             nds = (2 if al_num_eq(ds, 1) else ds)
             nfr = [al_at(fr, 0), cons(item, al_at(fr, 1)), al_at(fr, 2), al_at(fr, 3), None, nds]
@@ -560,7 +558,7 @@ def xaf_close_list_items(ritems):
         return (True, reverse(ritems), None)
 
 # Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-def xaf_parse_loop(src, i, n, ls, fstk, qstk):
+def xaf_parse_loop(src: str, i: int, n: int, ls: int, fstk, qstk):
     triv, p, ls1 = xaf_scan_trivia_loop(src, i, n, 0, ls, None)
     if (p >= n):
         if ((not (tail(fstk) is None)) or (pairp(qstk) and pairp(head(qstk)))):
@@ -611,7 +609,7 @@ def xaf_parse_loop(src, i, n, ls, fstk, qstk):
                         return (None, "Dotted pair syntax not allowed inside vector literal", None)
                     else:
                         nd = [sym("vec"), reverse(ritems), triv, st, end_p, col]
-                        ok, nxt, nf, nq = xaf_attach_node(src, nd, p, end_p, tail(fstk), tail(qstk))
+                        ok, nxt, nf, nq = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4))
                         if (ok is None):
                             return (None, nxt, None)
                         else:
@@ -622,25 +620,24 @@ def xaf_parse_loop(src, i, n, ls, fstk, qstk):
                         return (None, items, None)
                     else:
                         nd = ([sym("dot"), items, tail_it, triv, st, end_p, col] if al_truthy(tail_it) else [sym("list"), items, triv, st, end_p, col])
-                        ok2, nxt, nf, nq = xaf_attach_node(src, nd, p, end_p, tail(fstk), tail(qstk))
+                        ok2, nxt, nf, nq = xaf_attach_node(src, nd, end_p, tail(fstk), tail(qstk), al_at(head(tail(fstk)), 4))
                         if (ok2 is None):
                             return (None, nxt, None)
                         else:
                             return xaf_parse_loop(src, nxt, n, ls1, nf, nq)
         elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
-            ok, end_p = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c)
+            ok, end_p, ls2 = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, ls1)
             if (ok is None):
                 return (None, end_p, None)
             else:
                 col = al_wrap((p - ls1))
-                ls2 = xaf_lit_next_ls(src, p, end_p, ls1)
                 raw = al_sub(src, p, end_p)
                 nd = [sym("atom"), raw, (raw if al_num_eq(c, 34) else xaf_bar_low(raw)), p, end_p, col, al_bool((not al_num_eq(c, 34)))]
                 fr = head(fstk)
                 has_q = (pairp(qstk) and pairp(head(qstk)))
                 nqstk = ((lambda qf: (lambda qf2: cons(cons(qf2, tail(head(qstk))), tail(qstk)))([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv]))(head(head(qstk))) if al_truthy(has_q) else qstk)
-                nfr = (fr if al_truthy(has_q) else [al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)])
-                ok2, nxt, nf, nq = xaf_attach_node(src, nd, p, end_p, cons(nfr, tail(fstk)), nqstk)
+                pending_triv = (al_at(fr, 4) if al_truthy(has_q) else triv)
+                ok2, nxt, nf, nq = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv)
                 if (ok2 is None):
                     return (None, nxt, None)
                 else:
@@ -654,8 +651,8 @@ def xaf_parse_loop(src, i, n, ls, fstk, qstk):
             fr = head(fstk)
             has_q = (pairp(qstk) and pairp(head(qstk)))
             nqstk = ((lambda qf: (lambda qf2: cons(cons(qf2, tail(head(qstk))), tail(qstk)))([al_at(qf, 0), al_at(qf, 1), al_at(qf, 2), al_at(qf, 3), triv]))(head(head(qstk))) if al_truthy(has_q) else qstk)
-            nfr = (fr if al_truthy(has_q) else [al_at(fr, 0), al_at(fr, 1), al_at(fr, 2), al_at(fr, 3), triv, al_at(fr, 5)])
-            ok2, nxt, nf, nq = xaf_attach_node(src, nd, p, end_p, cons(nfr, tail(fstk)), nqstk)
+            pending_triv = (al_at(fr, 4) if al_truthy(has_q) else triv)
+            ok2, nxt, nf, nq = xaf_attach_node(src, nd, end_p, fstk, nqstk, pending_triv)
             if (ok2 is None):
                 return (None, nxt, None)
             else:
@@ -4067,15 +4064,22 @@ def xaf_emit_node(src, nd, col):
         else:
             return ""
 
-# Render top-level CST items with their leading trivia separated by trailing newlines.
+# Render top-level CST items as fragments for a single final join with the shebang and trailing trivia.
 def xaf_emit_top_loop(src, items, acc):
     if (items is None):
-        return bytes_concat(reverse(acc))
+        return acc
     else:
         it = head(items)
         tr = xaf_emit_triv(xaf_item_triv(it), 0, None)
         bs = xaf_emit_item_body(src, it, 0)
-        return xaf_emit_top_loop(src, tail(items), cons((tr + bs + "\n"), acc))
+        return xaf_emit_top_loop(src, tail(items), cons("\n", cons(bs, cons(tr, acc))))
+
+# Join formatted fragments once before checking the output against the compiler reader.
+def xaf_emit_checked(src: str, sb_pfx: str, items, trail):
+    gitems = xaf_guard_lead_shebang(sb_pfx, items)
+    body = xaf_emit_top_loop(src, gitems, [sb_pfx])
+    out = bytes_concat(reverse(cons(xaf_emit_triv(trail, 0, None), body)))
+    return xaf_checked_out(sb_pfx, out)
 
 # The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
 # rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
@@ -4133,15 +4137,13 @@ def xaf_format_checked(src: str, flags: list[Any]):
             if (not al_truthy(chg)):
                 return (True, None, src)
             else:
-                gitems = xaf_guard_lead_shebang(sb_pfx, items2)
-                return xaf_checked_out(sb_pfx, (sb_pfx + xaf_emit_top_loop(src, gitems, None) + xaf_emit_triv(trail, 0, None)))
+                return xaf_emit_checked(src, sb_pfx, items2, trail)
         else:
             chg, items2 = xaf_xform_decl_items(items, b0, flags, None, None)
             if (not al_truthy(chg)):
                 return (True, None, src)
             else:
-                gitems = xaf_guard_lead_shebang(sb_pfx, items2)
-                return xaf_checked_out(sb_pfx, (sb_pfx + xaf_emit_top_loop(src, gitems, None) + xaf_emit_triv(trail, 0, None)))
+                return xaf_emit_checked(src, sb_pfx, items2, trail)
 
 # Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
 def xaf_checked_out(sb_pfx: str, out: str):

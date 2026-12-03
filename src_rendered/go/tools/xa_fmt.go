@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 403 fns, 0 structs | 20 effectful]
+// [Alien pure view (go) | 402 fns, 0 structs | 20 effectful]
 // effects: sys-exec=17, pmap=2
 package alien
 
@@ -530,11 +530,16 @@ func xafIsSymNode(nd any) any {
 // [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
 // `.5`, `1e`, `1abc`, `0x1f`, `-`) is a symbol.
 // Scan past a contiguous ASCII digit run for reader-exact number classification.
-func xafDigitsEnd(s any, i any, n any) any {
-	if ((i < n) && (alAt(s, i) >= 48) && (alAt(s, i) <= 57)) {
-		return xafDigitsEnd(s, alWrap((i + 1)), n)
-	} else {
+func xafDigitsEnd(s string, i int64, n int64) int64 {
+	if (i >= n) {
 		return i
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xafDigitsEnd(s, alWrap((i + 1)), n)
+		} else {
+			return i
+		}
 	}
 }
 
@@ -642,30 +647,30 @@ func xafListHeadLow(nd []any) any {
 	}
 }
 
-// Scan to the matching unescaped closing quote or bar of a string or |symbol| literal.
-func xafSkipLitLoop(src any, i any, n any, term any) (any, any) {
-	hit := bytesFindByte(src, i, term)
-	if (hit < 0) {
-		return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
+// Scan an escaped string or |symbol| in one pass, carrying the last line start.
+func xafSkipLitLoop(src string, i int64, n int64, term int64, ls int64) (any, any, any) {
+	if (i >= n) {
+		return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }(), ls
 	} else {
-		bs := bytesFindByte(src, i, 92)
-		if ((bs < 0) || (bs > hit)) {
-			return true, alWrap((hit + 1))
-		} else if (alWrap((bs + 1)) >= n) {
-			return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
+		c := alAt(src, i)
+		next := alWrap((i + 1))
+		if (c == term) {
+			return true, next, ls
+		} else if (c == 92) {
+			if (next >= n) {
+				return xafSkipLitLoop(src, n, n, term, ls)
+			} else {
+				after := alWrap((next + 1))
+				return xafSkipLitLoop(src, after, n, term, func() any { if (alAt(src, next) == 10) { return after }; return ls }())
+			}
 		} else {
-			return xafSkipLitLoop(src, alWrap((bs + 2)), n, term)
+			return xafSkipLitLoop(src, next, n, term, func() any { if (c == 10) { return next }; return ls }())
 		}
 	}
 }
 
-// Advance to the first delimiter byte terminating a plain atom token.
-func xafScanAtomEnd(src any, i any, n any) any {
-	return bytesScanAtom(src, i)
-}
-
 // Consume horizontal whitespace and an optional trailing `;` comment on the same line.
-func xafScanEolCmt(src any, i any, n any) (any, any) {
+func xafScanEolCmt(src string, i int64, n int64) (any, any) {
 	if (i >= n) {
 		return "", i
 	} else {
@@ -685,7 +690,7 @@ func xafScanEolCmt(src any, i any, n any) (any, any) {
 
 // Advance past leading trivia, also tracking current line-start offset ls in O(1).
 // Collect leading comments and blank-line separators preceding the next token.
-func xafScanTriviaLoop(src any, i any, n any, nls any, ls any, acc any) (any, any, any) {
+func xafScanTriviaLoop(src string, i int64, n int64, nls int64, ls int64, acc any) (any, any, any) {
 	if (i >= n) {
 		return reverse(acc), i, ls
 	} else {
@@ -693,8 +698,11 @@ func xafScanTriviaLoop(src any, i any, n any, nls any, ls any, acc any) (any, an
 		if ((c == 32) || (c == 9) || (c == 13)) {
 			return xafScanTriviaLoop(src, alWrap((i + 1)), n, nls, ls, acc)
 		} else if (c == 10) {
-			n2 := alWrap((nls + 1))
-			return xafScanTriviaLoop(src, alWrap((i + 1)), n, n2, alWrap((i + 1)), func() any { if (n2 == 2) { return alCons(alCons(alSym("blank"), 1), acc) }; return acc }())
+			next := bytesSkipWs(src, alWrap((i + 1)))
+			last := xafFindLastNl(src, alWrap((next - 1)))
+			blank := ((nls > 0) || (last > i))
+			n2 := func() any { if alTruthy(blank) { return 2 }; return 1 }()
+			return xafScanTriviaLoop(src, next, n, n2, alWrap((last + 1)), func() any { if (alTruthy(blank) && (nls < 2)) { return alCons(alCons(alSym("blank"), 1), acc) }; return acc }())
 		} else if (c == 59) {
 			nl := bytesFindByte(src, i, 10)
 			end := func() any { if (nl < 0) { return n }; return nl }()
@@ -708,18 +716,8 @@ func xafScanTriviaLoop(src any, i any, n any, nls any, ls any, acc any) (any, an
 	}
 }
 
-// Advance the line-start byte offset across a scanned string or `|symbol|` literal so column tracking stays accurate after multiline tokens.
-func xafLitNextLs(src any, p any, endP any, ls any) any {
-	nl := bytesFindByte(src, p, 10)
-	if ((nl < 0) || (nl >= endP)) {
-		return ls
-	} else {
-		return alWrap((xafFindLastNl(src, alWrap((endP - 1))) + 1))
-	}
-}
-
-// Unwind pending quote wrappers around a parsed node and append the item to the active container.
-func xafAttachNode(src any, node any, pos any, endPos any, fstk any, qstk any) (any, any, any, any) {
+// Attach a complete node, carrying leaf trivia directly instead of copying the parent frame.
+func xafAttachNode(src string, node any, endPos int64, fstk any, qstk any, pendingTriv any) (any, any, any, any) {
 	if (pairp(qstk) && pairp(alHead(qstk))) {
 		qf := alHead(alHead(qstk))
 		qrem := alTail(alHead(qstk))
@@ -730,7 +728,7 @@ func xafAttachNode(src any, node any, pos any, endPos any, fstk any, qstk any) (
 		itTriv := alAt(qf, 4)
 		innerIt := xafMkItem(itTriv, node, "")
 		qnode := []any{alSym("quote"), qstr, innerIt, qstart, endPos, qcol}
-		return xafAttachNode(src, qnode, pos, endPos, fstk, alCons(qrem, alTail(qstk)))
+		return xafAttachNode(src, qnode, endPos, fstk, alCons(qrem, alTail(qstk)), pendingTriv)
 	} else {
 		eol, nxt := xafScanEolCmt(src, endPos, alLen(src))
 		fr := alHead(fstk)
@@ -738,7 +736,6 @@ func xafAttachNode(src any, node any, pos any, endPos any, fstk any, qstk any) (
 		if (ds == 2) {
 			return nil, "Expected ')' after dotted pair tail", fstk, qstk
 		} else {
-			pendingTriv := alAt(fr, 4)
 			item := xafMkItem(pendingTriv, node, eol)
 			nds := func() any { if (ds == 1) { return 2 }; return ds }()
 			nfr := []any{alAt(fr, 0), alCons(item, alAt(fr, 1)), alAt(fr, 2), alAt(fr, 3), nil, nds}
@@ -779,7 +776,7 @@ func xafCloseListItems(ritems any) (any, any, any) {
 }
 
 // Explicit-stack CST parser mirroring parse-lisp while preserving spans, comments, and blanks.
-func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, any) {
+func xafParseLoop(src string, i int64, n int64, ls int64, fstk any, qstk any) (any, any, any) {
 	triv, p, ls1 := xafScanTriviaLoop(src, i, n, 0, ls, nil)
 	if (p >= n) {
 		if ((!(alTail(fstk) == nil)) || (pairp(qstk) && pairp(alHead(qstk)))) {
@@ -866,7 +863,7 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 						return nil, "Dotted pair syntax not allowed inside vector literal", nil
 					} else {
 						nd := []any{alSym("vec"), reverse(ritems), triv, st, endP, col}
-						ok, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alTail(fstk), alTail(qstk))
+						ok, nxt, nf, nq := xafAttachNode(src, nd, endP, alTail(fstk), alTail(qstk), alAt(alHead(alTail(fstk)), 4))
 						if (ok == nil) {
 							return nil, nxt, nil
 						} else {
@@ -879,7 +876,7 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 						return nil, items, nil
 					} else {
 						nd := func() any { if alTruthy(tailIt) { return []any{alSym("dot"), items, tailIt, triv, st, endP, col} }; return []any{alSym("list"), items, triv, st, endP, col} }()
-						ok2, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alTail(fstk), alTail(qstk))
+						ok2, nxt, nf, nq := xafAttachNode(src, nd, endP, alTail(fstk), alTail(qstk), alAt(alHead(alTail(fstk)), 4))
 						if (ok2 == nil) {
 							return nil, nxt, nil
 						} else {
@@ -889,12 +886,11 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 				}
 			}
 		} else if ((c == 34) || (c == 124)) {
-			ok, endP := xafSkipLitLoop(src, alWrap((p + 1)), n, c)
+			ok, endP, ls2 := xafSkipLitLoop(src, alWrap((p + 1)), n, c, ls1)
 			if (ok == nil) {
 				return nil, endP, nil
 			} else {
 				col := alWrap((p - ls1))
-				ls2 := xafLitNextLs(src, p, endP, ls1)
 				raw := alSub(src, p, endP)
 				nd := []any{alSym("atom"), raw, func() any { if (c == 34) { return raw }; return xafBarLow(raw) }(), p, endP, col, (!(c == 34))}
 				fr := alHead(fstk)
@@ -908,8 +904,8 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 		return qstk
 	}
 }()
-				nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
-				ok2, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alCons(nfr, alTail(fstk)), nqstk)
+				pendingTriv := func() any { if alTruthy(hasQ) { return alAt(fr, 4) }; return triv }()
+				ok2, nxt, nf, nq := xafAttachNode(src, nd, endP, fstk, nqstk, pendingTriv)
 				if (ok2 == nil) {
 					return nil, nxt, nil
 				} else {
@@ -933,8 +929,8 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 		return qstk
 	}
 }()
-			nfr := func() any { if alTruthy(hasQ) { return fr }; return []any{alAt(fr, 0), alAt(fr, 1), alAt(fr, 2), alAt(fr, 3), triv, alAt(fr, 5)} }()
-			ok2, nxt, nf, nq := xafAttachNode(src, nd, p, endP, alCons(nfr, alTail(fstk)), nqstk)
+			pendingTriv := func() any { if alTruthy(hasQ) { return alAt(fr, 4) }; return triv }()
+			ok2, nxt, nf, nq := xafAttachNode(src, nd, endP, fstk, nqstk, pendingTriv)
 			if (ok2 == nil) {
 				return nil, nxt, nil
 			} else {
@@ -5107,16 +5103,24 @@ func xafEmitNode(src any, nd any, col any) any {
 	}
 }
 
-// Render top-level CST items with their leading trivia separated by trailing newlines.
+// Render top-level CST items as fragments for a single final join with the shebang and trailing trivia.
 func xafEmitTopLoop(src any, items any, acc any) any {
 	if (items == nil) {
-		return bytesConcat(reverse(acc))
+		return acc
 	} else {
 		it := alHead(items)
 		tr := xafEmitTriv(xafItemTriv(it), 0, nil)
 		bs := xafEmitItemBody(src, it, 0)
-		return xafEmitTopLoop(src, alTail(items), alCons(alCat(tr, bs, "\n"), acc))
+		return xafEmitTopLoop(src, alTail(items), alCons("\n", alCons(bs, alCons(tr, acc))))
 	}
+}
+
+// Join formatted fragments once before checking the output against the compiler reader.
+func xafEmitChecked(src string, sbPfx string, items any, trail any) any {
+	gitems := xafGuardLeadShebang(sbPfx, items)
+	body := xafEmitTopLoop(src, gitems, []any{sbPfx})
+	out := bytesConcat(reverse(alCons(xafEmitTriv(trail, 0, nil), body)))
+	return xafCheckedOut(sbPfx, out)
 }
 
 // The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
@@ -5186,16 +5190,14 @@ func xafFormatChecked(src string, flags []any) (any, any, any) {
 			if (!alTruthy(chg)) {
 				return true, nil, src
 			} else {
-				gitems := xafGuardLeadShebang(sbPfx, items2)
-				return xafCheckedOut(sbPfx, alCat(sbPfx, xafEmitTopLoop(src, gitems, nil), xafEmitTriv(trail, 0, nil)))
+				return xafEmitChecked(src, sbPfx, items2, trail)
 			}
 		} else {
 			chg, items2 := xafXformDeclItems(items, b0, flags, nil, nil)
 			if (!alTruthy(chg)) {
 				return true, nil, src
 			} else {
-				gitems := xafGuardLeadShebang(sbPfx, items2)
-				return xafCheckedOut(sbPfx, alCat(sbPfx, xafEmitTopLoop(src, gitems, nil), xafEmitTriv(trail, 0, nil)))
+				return xafEmitChecked(src, sbPfx, items2, trail)
 			}
 		}
 	}

@@ -268,53 +268,17 @@
       (let ((nls (xal-count-lines-loop s 0 n 0)))
         (if (fx= (at s (fx- n 1)) 10) nls (fx+ nls 1))))))
 
-;; Verifies byte-for-byte equality of a needle against a haystack starting at a given offset.
-(def xal-match-at-loop ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
-  (cond
-    ((fx>= j nlen) t)
-    ((fx= (at hay (fx+ pos j)) (at needle j))
-     (xal-match-at-loop hay pos needle (fx+ j 1) nlen))
-    (t nil)))
-
-;; Scans haystack positions up to maxpos looking for a literal substring match.
-(def xal-str-contains-loop ((hay str) (pos i64) (maxpos i64) (needle str) (nlen i64) (b0 i64)) -> bool
-  (if (fx> pos maxpos)
-    nil
-    (let ((hit (bytes-find-byte hay pos b0)))
-      (cond
-        ((or (fx< hit 0) (fx> hit maxpos)) nil)
-        ((xal-match-at-loop hay hit needle 1 nlen) t)
-        (t (xal-str-contains-loop hay (fx+ hit 1) maxpos needle nlen b0))))))
-
-;; Reports whether a string contains a literal substring without regex overhead.
+;; Reports whether a string contains a literal byte substring.
 (def xal-str-contains-p ((hay str) (needle str)) -> bool
-  (let ((hlen (len hay))
-        (nlen (len needle)))
-    (cond
-      ((fx= nlen 0) t)
-      ((fx< hlen nlen) nil)
-      (t (xal-str-contains-loop hay 0 (fx- hlen nlen) needle nlen (at needle 0))))))
+  (fx>= (string-find hay needle 0) 0))
 
 ;; Reports whether a string starts with a given literal byte prefix.
 (def xal-str-starts-with-p ((s str) (pfx str)) -> bool
-  (let ((slen (len s))
-        (plen (len pfx)))
-    (if (fx< slen plen)
-      nil
-      (xal-match-at-loop s 0 pfx 0 plen))))
+  (string-eq-at s 0 pfx))
 
-;; Tail-recursively interleaves separator strings into an accumulator for linear-time joining.
-(def xal-join-loop ((items xal-StrList) (sep str) (first bool) (acc xal-StrList)) -> str
-  (if (null items)
-    (bytes-concat (reverse acc))
-    (let ((acc1 (if first acc (cons sep acc))))
-      (xal-join-loop (cdr items) sep nil (cons (car items) acc1)))))
-
-;; Joins a list of strings with a separator string using a single final bytes-concat.
+;; Joins Lean source fragments in one allocation without building an interleaved list.
 (def xal-join ((items xal-StrList) (sep str)) -> str
-  (if (null items)
-    ""
-    (xal-join-loop items sep t nil)))
+  (string-join items sep))
 
 ;; Walks a vector backwards to construct its element list in original order.
 (def (xal-vec-to-list-loop a) ((v (vec a)) (i i64) (acc (list a))) -> (list a)
@@ -2813,26 +2777,32 @@
         ".vec _" ".i64vec _" ".f64vec _" ".f32vec _" ".i32vec _" ".u8vec _"
         ".map _" ".err _"))
 
-;; Emits `isFalse` disequality cases pairing one `AVal` constructor against every distinct constructor.
+;; Prebuild the two fixed fragments of each disequality clause, sharing them across the matrix.
+(def xal-decaval-fragments (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xal-decaval-fragments (cdr ps)
+        (cons (cons (cat "  | " p ", ") (cat p " => isFalse (by intro h; cases h)\n")) acc)))))
+
+;; Emit the off-diagonal clauses in constructor order, omitting the shared diagonal entry.
 (def xal-decaval-offdiag-inner (p1 all acc)
   (if (null all)
     acc
     (let ((p2 (car all)))
-      (if (equal p1 p2)
-        (xal-decaval-offdiag-inner p1 (cdr all) acc)
-        (xal-decaval-offdiag-inner p1 (cdr all)
-          (cons (cat "  | " p1 ", " p2 " => isFalse (by intro h; cases h)\n") acc))))))
+      (xal-decaval-offdiag-inner p1 (cdr all)
+        (if (eq p1 p2) acc (cons (cdr p2) (cons (car p1) acc)))))))
 
-;; Iterates over all `AVal` constructors to build the complete off-diagonal matrix for `DecidableEq AVal`.
+;; Assemble the complete matrix in one final join to keep Lean branch order stable.
 (def xal-decaval-offdiag-loop (ps all acc)
   (if (null ps)
     (bytes-concat (reverse acc))
     (xal-decaval-offdiag-loop (cdr ps) all
       (xal-decaval-offdiag-inner (car ps) all acc))))
 
-;; Generates all pairwise distinct constructor cases of `decAVal` so `DecidableEq AVal` has zero catch-all overlap.
+;; Generate every distinct constructor case so `DecidableEq AVal` needs no overlapping catch-all.
 (def xal-emit-decaval-offdiag ()
-  (let ((ps (xal-aval-ctor-pats)))
+  (let ((ps (xal-decaval-fragments (xal-aval-ctor-pats) nil)))
     (xal-decaval-offdiag-loop ps ps nil)))
 
 ;; Emits the shared Lean 4 core prelude body (AVal, decidable equality, runtime helpers, and map lemmas) with zero sorry.
@@ -4769,22 +4739,22 @@
 (def xal-type-to-lean-top (ty smap dmap)
   (xal-type-to-lean-inner ty nil smap dmap t))
 
-;; Recursively checks whether a Lean type derived from an Alien type expression supports `DecidableEq` (no floats).
-(def xal-type-decidable-eq-p-with (ty tpset smap dmap depth)
+;; Check Lean `DecidableEq` eligibility, threading the memo through recursive declarations.
+(def xal-type-decidable-eq-memo (ty tpset smap dmap depth memo)
   (cond
-    ((fx<= depth 0) t)
-    ((null ty) t)
+    ((fx<= depth 0) (values t memo))
+    ((null ty) (values t memo))
     ((symbolp ty)
      (if (and (not (null tpset)) (not (null (member ty tpset))))
-       t
+       (values t memo)
        (let ((s (xal-unbang-type-str ty)))
          (cond
-           ((or (equal s "f64") (equal s "float") (equal s "f32-vec") (equal s "f64-vec")) nil)
+           ((or (equal s "f64") (equal s "float") (equal s "f32-vec") (equal s "f64-vec")) (values nil memo))
            ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (at (get smap ty) 4)))
-            (xal-all-decidable-eq-p-with (at (get smap ty) 2) nil smap dmap (fx- depth 1)))
+            (xal-decl-decidable-eq-memo 'struct (get smap ty) smap dmap (fx- depth 1) memo))
            ((and (not (null dmap)) (has dmap ty) (null (at (get dmap ty) 2)))
-            (xal-data-decidable-eq-p-with (at (get dmap ty) 1) nil smap dmap (fx- depth 1)))
-           (t t)))))
+            (xal-decl-decidable-eq-memo 'data (get dmap ty) smap dmap (fx- depth 1) memo))
+           (t (values t memo))))))
     ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)))
      (let ((hd (car ty))
            (targs (cdr ty))
@@ -4792,36 +4762,50 @@
            (hs (xal-unbang-type-str (car ty))))
        (cond
          ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
-          (xal-type-decidable-eq-p-with (car targs) tpset smap dmap (fx- depth 1)))
+          (xal-type-decidable-eq-memo (car targs) tpset smap dmap (fx- depth 1) memo))
          ((or (and (or (equal hs "vec") (equal hs "pvec")) (fx= tlen 1))
               (and (or (equal hs "map") (equal hs "pair")) (fx= tlen 2)))
-          t)
+          (values t memo))
          ((and (not (null smap)) (has smap hd) (at (get smap hd) 3)
                (fx= tlen (xal-proper-list-len (at (get smap hd) 4))))
-          (and (xal-all-decidable-eq-p-with (at (get smap hd) 2) (at (get smap hd) 4) smap dmap (fx- depth 1))
-               (xal-all-decidable-eq-p-with targs tpset smap dmap (fx- depth 1))))
+          (bind (ok next) (xal-decl-decidable-eq-memo 'struct (get smap hd) smap dmap (fx- depth 1) memo)
+            (if ok
+              (xal-all-decidable-eq-memo targs tpset smap dmap (fx- depth 1) next)
+              (values nil next))))
          ((and (not (null dmap)) (has dmap hd)
                (fx= tlen (xal-proper-list-len (at (get dmap hd) 2))))
-          (and (xal-data-decidable-eq-p-with (at (get dmap hd) 1) (at (get dmap hd) 2) smap dmap (fx- depth 1))
-               (xal-all-decidable-eq-p-with targs tpset smap dmap (fx- depth 1))))
-         (t t))))
-    (t t)))
+          (bind (ok next) (xal-decl-decidable-eq-memo 'data (get dmap hd) smap dmap (fx- depth 1) memo)
+            (if ok
+              (xal-all-decidable-eq-memo targs tpset smap dmap (fx- depth 1) next)
+              (values nil next))))
+         (t (values t memo)))))
+    (t (values t memo))))
 
-;; Checks whether a monomorphic Alien type expression can safely derive Lean's `DecidableEq`.
-(def xal-type-decidable-eq-p (ty smap dmap depth)
-  (xal-type-decidable-eq-p-with ty nil smap dmap depth))
+;; Cache completed declaration checks only. Remaining depth preserves the original cycle cutoff.
+;; Fields use the declaration's own type parameters; caller type arguments are checked separately.
+(def xal-decl-decidable-eq-memo (tag rec smap dmap depth memo)
+  (let* ((key (list tag (at rec 0) depth))
+         (hit (get memo key)))
+    (if (null hit)
+      (bind (ok next)
+        (if (eq tag 'struct)
+          (xal-all-decidable-eq-memo (at rec 2) (at rec 4) smap dmap depth memo)
+          (xal-data-decidable-eq-memo (at rec 1) (at rec 2) smap dmap depth memo))
+        (values ok (put next key (if ok 'yes 'no))))
+      (values (eq hit 'yes) memo))))
 
-;; Verifies `DecidableEq` eligibility across every field type of a struct or variant.
+;; Check every field in order, keeping memo entries from earlier siblings.
+(def xal-all-decidable-eq-memo (ftypes tpset smap dmap depth memo)
+  (if (null ftypes)
+    (values t memo)
+    (bind (ok next) (xal-type-decidable-eq-memo (car ftypes) tpset smap dmap depth memo)
+      (if ok
+        (xal-all-decidable-eq-memo (cdr ftypes) tpset smap dmap depth next)
+        (values nil next)))))
+
+;; Check equality eligibility for the fields of a struct using a fresh memo.
 (def xal-all-decidable-eq-p-with (ftypes tpset smap dmap depth)
-  (cond
-    ((null ftypes) t)
-    ((xal-type-decidable-eq-p-with (car ftypes) tpset smap dmap depth)
-     (xal-all-decidable-eq-p-with (cdr ftypes) tpset smap dmap depth))
-    (t nil)))
-
-;; Monomorphic wrapper checking `DecidableEq` eligibility across a list of field types.
-(def xal-all-decidable-eq-p (ftypes smap dmap depth)
-  (xal-all-decidable-eq-p-with ftypes nil smap dmap depth))
+  (bind (ok _memo) (xal-all-decidable-eq-memo ftypes tpset smap dmap depth (map)) ok))
 
 ;; Checks whether all instantiated type-argument kinds support faithful structural `DecidableEq` (excluding bool/float).
 (def xal-kind-list-decidable-eq-p (ks smap dmap)
@@ -5033,17 +5017,18 @@
                    (cat "  | " vn " " (xal-join pstrs " ") " : " tret-str "\n"))))
       (xal-data-variant-lines tret-str (cdr vs) tpset smap dmap (cons line acc)))))
 
-;; Checks whether all variants of a `data` declaration are free of floats so `DecidableEq` can be derived.
-(def xal-data-decidable-eq-p-with (vs tpset smap dmap depth)
-  (cond
-    ((null vs) t)
-    ((xal-all-decidable-eq-p-with (at (car vs) 2) tpset smap dmap depth)
-     (xal-data-decidable-eq-p-with (cdr vs) tpset smap dmap depth))
-    (t nil)))
+;; Check all variants, sharing completed type checks across their fields.
+(def xal-data-decidable-eq-memo (vs tpset smap dmap depth memo)
+  (if (null vs)
+    (values t memo)
+    (bind (ok next) (xal-all-decidable-eq-memo (at (car vs) 2) tpset smap dmap depth memo)
+      (if ok
+        (xal-data-decidable-eq-memo (cdr vs) tpset smap dmap depth next)
+        (values nil next)))))
 
-;; Monomorphic wrapper checking whether a `data` declaration can derive `DecidableEq`.
-(def xal-data-decidable-eq-p (vs smap dmap depth)
-  (xal-data-decidable-eq-p-with vs nil smap dmap depth))
+;; Check equality eligibility for an inductive type using a fresh memo.
+(def xal-data-decidable-eq-p-with (vs tpset smap dmap depth)
+  (bind (ok _memo) (xal-data-decidable-eq-memo vs tpset smap dmap depth (map)) ok))
 
 ;; Emits a Lean `inductive` declaration (with `Repr` and optional `DecidableEq`) for an Alien `data` type.
 (def xal-emit-data (darec smap dmap)

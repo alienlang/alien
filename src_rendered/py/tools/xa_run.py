@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 81 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 81 effectful]
 # effects: sys-exec=34, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -232,7 +232,7 @@ def xar_hex64_p(s: Any) -> bool:
 def xar_bad_ctrl_byte_p(cc: int) -> bool:
     return (al_bool((cc < 32)) or al_bool(al_num_eq(cc, 127)))
 
-# Tail-recursively scan a string for disallowed ASCII control bytes.
+# Reject ASCII control bytes without going through generic sequence indexing.
 def xar_has_bad_ctrl_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return None
@@ -267,15 +267,6 @@ def xar_uint_str_p(s: Any) -> bool:
 def xar_ws_byte_p(cc: int) -> bool:
     return (al_bool(al_num_eq(cc, 32)) or (al_bool(al_num_eq(cc, 9)) or (al_bool(al_num_eq(cc, 10)) or al_bool(al_num_eq(cc, 13)))))
 
-# Advance past leading ASCII whitespace to find the first non-blank index.
-def xar_trim_left(s: str, i: int, n: int) -> int:
-    if (i >= n):
-        return i
-    elif al_truthy(xar_ws_byte_p(al_at(s, i))):
-        return xar_trim_left(s, al_wrap((i + 1)), n)
-    else:
-        return i
-
 # Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
 def xar_trim_right(s: str, lo: int, hi: int) -> int:
     if (hi <= lo):
@@ -291,7 +282,7 @@ def xar_trim(s: Any) -> str:
         return ""
     else:
         n = al_len(s)
-        lo = xar_trim_left(s, 0, n)
+        lo = bytes_skip_ws(s, 0)
         hi = xar_trim_right(s, lo, n)
         return al_sub(s, lo, hi)
 
@@ -373,28 +364,9 @@ def xar_match_at_loop(hay: str, pos: int, needle: str, j: int, nlen: int) -> boo
     else:
         return None
 
-# Linearly scan haystack positions for the first occurrence of needle.
-def xar_str_find_loop(hay: str, pos: int, maxpos: int, needle: str, nlen: int) -> int:
-    if (pos > maxpos):
-        return -1
-    elif al_truthy(xar_match_at_loop(hay, pos, needle, 0, nlen)):
-        return pos
-    else:
-        return xar_str_find_loop(hay, al_wrap((pos + 1)), maxpos, needle, nlen)
-
 # Return true if needle occurs anywhere inside haystack.
 def xar_str_contains_p(hay: Any, needle: Any) -> bool:
-    if ((hay is None) or (needle is None)):
-        return None
-    else:
-        hlen = al_len(hay)
-        nlen = al_len(needle)
-        if al_num_eq(nlen, 0):
-            return True
-        elif (nlen > hlen):
-            return None
-        else:
-            return al_bool((xar_str_find_loop(hay, 0, al_wrap((hlen - nlen)), needle, nlen) >= 0))
+    return (al_bool((not (hay is None))) and (al_bool((not (needle is None))) and al_bool((string_find(hay, needle, 0) >= 0))))
 
 # Test list membership by structural equality.
 def xar_str_list_contains_p[A](xs: list[A], target: A) -> bool:
@@ -420,21 +392,25 @@ def xar_lc_first(msg: Any) -> Any:
     else:
         return msg
 
-# Tail-recursively split a path string on '/' into non-empty path segments.
-def xar_split_slashes_loop(s, i, n, start, acc):
-    if (i >= n):
-        return reverse((cons(al_sub(s, start, i), acc) if (i > start) else acc))
-    elif al_num_eq(al_at(s, i), 47):
-        return xar_split_slashes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (cons(al_sub(s, start, i), acc) if (i > start) else acc))
+# Split a path into non-empty segments without allocating for repeated slashes.
+def xar_split_slashes_loop(s: str, start: int, n: int, acc: XarStrList) -> XarStrList:
+    if (start >= n):
+        return reverse(acc)
     else:
-        return xar_split_slashes_loop(s, al_wrap((i + 1)), n, start, acc)
+        hit = bytes_find_byte(s, start, 47)
+        if (hit < 0):
+            return reverse(cons(al_sub(s, start, n), acc))
+        elif al_num_eq(hit, start):
+            return xar_split_slashes_loop(s, al_wrap((start + 1)), n, acc)
+        else:
+            return xar_split_slashes_loop(s, al_wrap((hit + 1)), n, cons(al_sub(s, start, hit), acc))
 
 # Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments.
 def xar_split_slashes(s):
-    if ((s is None) or al_num_eq(al_len(s), 0)):
+    if (s is None):
         return None
     else:
-        return xar_split_slashes_loop(s, 0, al_len(s), 0, None)
+        return xar_split_slashes_loop(s, 0, al_len(s), None)
 
 # Check whether a segment list contains "." or ".." dot-traversal segments.
 def xar_has_dot_seg_p(segs):
@@ -482,7 +458,7 @@ def xar_proc_env_find_loop(buf, pos, n, name, nlen):
         nul = bytes_find_byte(buf, pos, 0)
         end = (n if (nul < 0) else nul)
         elen = al_wrap((end - pos))
-        if ((elen > nlen) and al_num_eq(al_at(buf, al_wrap((pos + nlen))), 61) and al_truthy(xar_match_at_loop(buf, pos, name, 0, nlen))):
+        if ((elen > nlen) and al_num_eq(al_at(buf, al_wrap((pos + nlen))), 61) and al_truthy(string_eq_at(buf, pos, name))):
             return cons(True, al_sub(buf, al_wrap((pos + al_wrap((nlen + 1)))), end))
         else:
             return xar_proc_env_find_loop(buf, al_wrap((end + 1)), n, name, nlen)
@@ -602,10 +578,11 @@ def xar_mount_prefix_at_p(buf, mp_s, mp_e, p, plen):
     else:
         return (xar_match_at_loop(buf, mp_s, p, 0, mlen) if al_num_eq(al_at(p, mlen), 47) else None)
 
-# Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed.
-def xar_mountinfo_tail_in_line(buf, pos, end):
-    dash = xar_str_find_loop(buf, pos, al_wrap((end - 3)), " - ", 3)
-    if (dash < 0):
+# Locate the first matching mountinfo separator without accepting any hit past this line.
+# Extract (fstype . super-options) from the same line, or return nil if malformed.
+def xar_mountinfo_tail_in_line(buf: str, pos: int, end: int):
+    dash = string_find(buf, " - ", pos)
+    if ((dash < 0) or (dash > al_wrap((end - 3)))):
         return None
     else:
         ft_s = al_wrap((dash + 3))
@@ -1244,27 +1221,20 @@ def xar_parse_hex_uint(s: Any) -> Any:
     else:
         return xar_parse_hex_uint_loop(s, 0, n, 0)
 
-# Tail-recursively split string s on single byte delimiter sep, preserving empty fields.
-def xar_split_byte_loop(s: str, i: int, n: int, sep: int, start: int, acc: XarStrList) -> XarStrList:
-    if (i >= n):
-        return reverse(cons(al_sub(s, start, n), acc))
-    elif al_num_eq(al_at(s, i), sep):
-        return xar_split_byte_loop(s, al_wrap((i + 1)), n, sep, al_wrap((i + 1)), cons(al_sub(s, start, i), acc))
+# Split on a single byte, preserving empty fields (or omitting the last empty field for lines).
+def xar_split_byte_loop(s: str, start: int, n: int, sep: int, omit_final_empty: bool, acc: XarStrList) -> XarStrList:
+    if (start >= n):
+        return reverse((acc if al_truthy(omit_final_empty) else cons("", acc)))
     else:
-        return xar_split_byte_loop(s, al_wrap((i + 1)), n, sep, start, acc)
-
-# Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF.
-def xar_split_lines_loop(s: str, i: int, n: int, start: int, acc: XarStrList) -> XarStrList:
-    if (i >= n):
-        return reverse((cons(al_sub(s, start, i), acc) if (i > start) else acc))
-    elif al_num_eq(al_at(s, i), 10):
-        return xar_split_lines_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(al_sub(s, start, i), acc))
-    else:
-        return xar_split_lines_loop(s, al_wrap((i + 1)), n, start, acc)
+        hit = bytes_find_byte(s, start, sep)
+        if (hit < 0):
+            return reverse(cons(al_sub(s, start, n), acc))
+        else:
+            return xar_split_byte_loop(s, al_wrap((hit + 1)), n, sep, omit_final_empty, cons(al_sub(s, start, hit), acc))
 
 # Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
 def xar_parse_stat_rec(line: str) -> Any:
-    fs = xar_split_byte_loop(line, 0, al_len(line), 124, 0, None)
+    fs = xar_split_byte_loop(line, 0, al_len(line), 124, None, None)
     if (not al_num_eq(al_len(fs), 10)):
         return None
     else:
@@ -1306,7 +1276,7 @@ def xar_stat_batch(follow_p: bool, paths: XarStrList) -> XarResult:
     if (not al_num_eq(rc, 0)):
         return cons(None, "stat failed")
     else:
-        lines = xar_split_lines_loop(out, 0, al_len(out), 0, None)
+        lines = xar_split_byte_loop(out, 0, al_len(out), 10, True, None)
         recs = (xar_parse_stat_lines_loop(lines, None) if al_num_eq(al_len(lines), al_len(paths)) else None)
         if (recs is None):
             return cons(None, "unexpected stat output")

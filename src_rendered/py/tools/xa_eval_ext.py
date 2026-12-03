@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 774 fns, 0 structs | 138 effectful]
+# [Alien pure view (python) | 775 fns, 0 structs | 138 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -345,29 +345,37 @@ def xae_genv_with_nest_try(genv: list[Any], nt: int) -> list[Any]:
 def xae_genv_with_arena_depth(genv: list[Any], nad: int) -> list[Any]:
     return map_put(genv, 15, nad)
 
-# Searches a lexical association list for a binding entry by pointer-equal key.
+# Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
 def xae_lenv_find[K, V](sym_2: K, lenv: list[tuple[K, V]]) -> Any:
     if (lenv is None):
         return None
     else:
         ent = head(lenv)
+        rest = tail(lenv)
         if al_eq(head(ent), sym_2):
             return ent
+        elif (rest is None):
+            return None
         else:
-            return xae_lenv_find(sym_2, tail(lenv))
+            next = head(rest)
+            if al_eq(head(next), sym_2):
+                return next
+            else:
+                return xae_lenv_find(sym_2, tail(rest))
 
-# Resolves lexical bindings first and uses one HAMT lookup for non-nil globals.
+# Private missing-binding marker keeps bound nil distinct from an absent global.
+def xae_unbound_sentinel():
+    return None
+
+# Resolves lexical bindings first and tests absence with one global HAMT lookup.
 def xae_env_lookup(sym_2: str, lenv: XaeLenv, genv: list[Any]):
     ent = xae_lenv_find(sym_2, lenv)
     if al_truthy(ent):
         return tail(ent)
     else:
-        bm = xae_genv_bindings(genv)
-        v = bm.get(sym_2)
-        if al_truthy(v):
+        v = al_map_get_or(xae_genv_bindings(genv), sym_2, xae_unbound_sentinel)
+        if (not al_eq(v, xae_unbound_sentinel)):
             return v
-        elif (sym_2 in bm):
-            return None
         elif al_eq(sym_2, True):
             return True
         else:
@@ -1459,8 +1467,11 @@ def xae_eval_nt_d(expr, lenv, genv, d: int):
     if symbolp(expr):
         return (xae_env_lookup(expr, lenv, genv), genv)
     elif pairp(expr):
-        v, ng = xae_eval_nt_raw_d(expr, lenv, genv, d)
-        return (xae_single(v), ng)
+        if (d >= xae_max_depth(genv)):
+            return xae_raise("Maximum recursion depth exceeded")
+        else:
+            v, ng = xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)))
+            return (xae_single(v), ng)
     else:
         return (expr, genv)
 
@@ -1590,13 +1601,12 @@ def xae_eval_let_bnds(bnds, lenv, genv, acc, seen, who):
     else:
         return xae_raise(("Malformed " + who + " bindings list"))
 
-# Prepends evaluated (key . value) binding pairs onto an association list.
+# Prepends evaluated binding pairs in order, reusing the immutable entries.
 def xae_bind_pairs[K, V](pairs: list[tuple[K, V]], lenv: list[tuple[K, V]]) -> list[tuple[K, V]]:
     if (pairs is None):
         return lenv
     else:
-        p = head(pairs)
-        return xae_bind_pairs(tail(pairs), cons(cons(head(p), tail(p)), lenv))
+        return xae_bind_pairs(tail(pairs), cons(head(pairs), lenv))
 
 # Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -1909,6 +1919,18 @@ def xae_dispatch_builtin_d(bname: str, arg_vals, genv, d: int):
         return (xae_b_cadr(arg_vals, genv), genv)
     elif al_equal(__xar_case_k, sym("cddr")):
         return (xae_b_cddr(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("mod")):
+        return (xae_b_mod(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("get")) or al_equal(__xar_case_k, sym("map-get")):
+        return (xae_b_map_get(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("put")):
+        return (xae_b_put(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("map-put")):
+        return (xae_b_map_put(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("numberp")):
+        return (xae_b_numberp(arg_vals, genv), genv)
+    elif al_equal(__xar_case_k, sym("symbolp")):
+        return (xae_b_symbolp(arg_vals, genv), genv)
     else:
         g_sync = xae_sync_depth(genv, d)
         v, ng = xae_dispatch_builtin(bname, arg_vals, g_sync)
