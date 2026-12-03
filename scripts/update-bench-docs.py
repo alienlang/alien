@@ -1719,11 +1719,7 @@ def build_highlights_speed(results: dict[str, Any]) -> str:
             "([full benchmarks](#benchmarks-at-a-glance))."
         )
 
-    return (
-        f"- **Fast Agent Loop, Native Speed & Concurrency**: {comp_sentence} {ss_sentence} "
-        "Pure-by-default semantics also unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, "
-        "and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport."
-    )
+    return f"- **Fast Agent Loop & Native Speed**: {comp_sentence} {ss_sentence}"
 
 
 def build_highlights_tokens(results: dict[str, Any]) -> str:
