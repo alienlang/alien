@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's **222 public runtime builtins**, **6 embedded stdlib `pvec-*` operations**, and **12 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln). All builtins and public stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*`, which are never permitted inside a sandbox).
+Complete reference for Alien's **222 public runtime builtins**, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), and the standard **`Option`/`Result` libraries** (`lib/result.aln`, `lib/result_io.aln`). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -13,6 +13,7 @@ Complete reference for Alien's **222 public runtime builtins**, **6 embedded std
   - [Flat Vectors (`#(...)`, `vec*`)](#flat-vectors--vec)
   - [Persistent 32-Way HAMT Maps (`map*`)](#persistent-32-way-hamt-maps-map)
   - [Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)](#persistent-32-way-vectors-pvec--embedded-stdlib)
+  - [Safe Container Lookups & Pure Parse (Embedded Stdlib — `6`)](#safe-container-lookups--pure-parse-embedded-stdlib--6)
   - [Zero-Copy Slices (`slice*`)](#zero-copy-slices-slice)
   - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
@@ -27,8 +28,9 @@ Complete reference for Alien's **222 public runtime builtins**, **6 embedded std
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
 - [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-20--xa-write-elf-raw)
-- [11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)](#11-standard-pure-macro-library-libmacrosaln--12-macros)
-- [12. Opt-in Experimental Package Tier (`lib/exp/`)](#12-opt-in-experimental-package-tier-libexp)
+- [11. Standard Pure Macro Library (`lib/macros.aln` — `16` Macros)](#11-standard-pure-macro-library-libmacrosaln--16-macros)
+- [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
+- [13. Opt-in Experimental Package Tier (`lib/exp/`)](#13-opt-in-experimental-package-tier-libexp)
 
 ---
 
@@ -46,7 +48,7 @@ Functions in Alien are **pure by default**. Any builtin tagged with a capability
 | `!exec` | Subprocess execution (`sys-exec`) (`--caps exec`) |
 | `!actors` | OS-thread actors, mailboxes, monitoring, and `pmap` (`--caps actors`) |
 | `!jit` | Live W^X JIT and sandboxes (`xa-jit-*`; requires embedded compiler / `--jit-aln`; never grantable inside a sandbox) |
-| `!try` | Runtime error trapping (`xa-try`; independent of `jit`; disallowed inside sandboxes or nested `xa-try`) |
+| `!try` | Nestable runtime error trapping (`xa-try`; independent of `!jit`; disallowed inside sandboxes with `"xa-try is not available inside a sandbox"`) |
 
 ---
 
@@ -57,8 +59,8 @@ These **12** 1-token defaults are statically specialized when operand types are 
 | Op | Signature | Cap | Supported Types & Behavior |
 |---|---|---|---|
 | `len` | `(len x)` | `pure` | Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`). |
-| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`/`vec-ref`. |
-| `put` | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On an affine unique `!T` handle, compiles to zero-branch in-place `rt_fbip_*` mutation. |
+| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`/`vec-ref`. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`). |
+| `put` | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On an affine unique `!T` handle, compiles to zero-branch in-place `rt_fbip_*` mutation. Statically rejected on `(pvec T)` (use `pvec-set`). |
 | `str` | `(str x)` | `pure` | Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string. |
 | `sym` | `(sym x)` | `pure` | Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding). |
 | `int` | `(int x)` | `pure` | Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer. |
@@ -151,7 +153,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 |---|---|---|---|
 | `funcall` | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper tail call when in tail position of an unannotated function; see [Tail Calls](language-guide.md#tail-calls). |
 | `apply` | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `string-append`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
-| `parse-lisp` | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. |
+| `parse-lisp` | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib--6). |
 | `format-sexp` | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
 | `format-program` | `(format-program forms)` | `pure` | Pretty-print a list of top-level S-expression forms into formatted Alien source. |
 | `read-file` | `(read-file path)` | `!fs-ro` | Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`). |
@@ -162,7 +164,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `print-err` | `(print-err x ...)` | `!io` | Print formatted value(s) to stderr. |
 | `cli-args` | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
 | `error` | `(error msg ...)` | `pure` | Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). |
-| `xa-try` | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, catching `LispError` traps. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` or nested `xa-try`. |
+| `xa-try` | `(xa-try thunk)` | `!try` | Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError`. **Nestable** across all compiled backends (legacy x86-64, AIR x86-64 `air-m4b`, AIR AArch64) and `alien-eval`, isolating `catch-return` barriers, `with-arena` frames, and `xa-jit-call` arenas while preserving actor selective-receive stashes (`recv-match`) across unwinds. Independent of `!jit`; **disallowed** inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`). |
 
 ---
 
@@ -174,8 +176,8 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 |---|---|---|---|
 | `#(...)` | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements). |
 | `vec` | `(vec x ...)` | `pure` | Construct a flat vector from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
-| `vec-ref` | `(vec-ref v i)` | `pure` | Element at index `i` (supports negative indices from end). |
-| `vec-set` | `(vec-set v i val)` | `pure` | Return copy of `v` with index `i` replaced by `val` (in-place FBIP on `!vec` or `-O2` proven unique). |
+| `vec-ref` | `(vec-ref v i)` | `pure` | Element at index `i` (supports negative indices from end; statically rejected on `(pvec T)`). |
+| `vec-set` | `(vec-set v i val)` | `pure` | Return copy of `v` with index `i` replaced by `val` (in-place FBIP on `!vec` or `-O2` proven unique; statically rejected on `(pvec T)`). |
 | `vec-len` | `(vec-len v)` | `pure` | Number of elements in flat vector `v`. |
 | `vecp` | `(vecp x)` | `pure` | `t` iff `x` is a flat vector. |
 
@@ -199,16 +201,29 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 ### Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)
 
-Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` structural sharing and immunity to user builtin shadowing.
+Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` structural sharing and immunity to user builtin shadowing. `pvec` / `(pvec T)` is a first-class type distinct from `vec` (runtime guards verify the 5-element `'__pvec` tag; `vec-ref`, `at`, `vec-set`, and `put` are statically rejected on `(pvec T)`).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `pvec-empty` | `(pvec-empty)` | `pure` | Return an empty persistent 32-way vector. |
+| `pvec-empty` | `(pvec-empty)` | `pure` | Return an empty persistent 32-way vector (`(pvec a)`). |
 | `pvecp` | `(pvecp x)` | `pure` | `t` iff `x` is a `pvec`. |
-| `pvec-len` | `(pvec-len pv)` | `pure` | Number of elements in `pv`. |
-| `pvec-ref` | `(pvec-ref pv i)` | `pure` | Read element at 0-based index `i`. |
-| `pvec-set` | `(pvec-set pv i val)` | `pure` | Return new `pvec` with index `i` updated to `val`. |
-| `pvec-push` | `(pvec-push pv val)` | `pure` | Return new `pvec` with `val` appended at the end. |
+| `pvec-len` | `(pvec-len pv)` | `pure` | Number of elements in `pv` (`(pvec a) -> i64`). |
+| `pvec-ref` | `(pvec-ref pv i)` | `pure` | Read element at 0-based index `i` (`(pvec a) i64 -> a`). |
+| `pvec-set` | `(pvec-set pv i val)` | `pure` | Return new `pvec` with index `i` updated to `val` (`(pvec a) i64 a -> (pvec a)`). |
+| `pvec-push` | `(pvec-push pv val)` | `pure` | Return new `pvec` with `val` appended at the end (`(pvec a) a -> (pvec a)`). |
+
+### Safe Container Lookups & Pure Parse (Embedded Stdlib — `6`)
+
+Together with the 6 `pvec-*` operations above, these **6** embedded public stdlib helpers bring the embedded public stdlib to **12 functions** available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with zero imports and `--caps none`.
+
+| Op | Signature | Cap | Polymorphic Type & Semantics |
+|---|---|---|---|
+| `map-get-or` | `(map-get-or m k default)` | `pure` | `(map k v) k v -> v`. Checks `(map-has m k)` so present `nil` values are preserved instead of returning `default`. Raises `map-get-or: expected map` on non-map input. **Uniqueness**: borrows `!map` arg 0 without consuming ownership; arg 2 `default` is consumed. |
+| `get-or` | `(get-or m k default)` | `pure` | `(map k v) k v -> v`. Concise alias for `map-get-or` with identical `map-has` preservation and arg-0 `!map` borrow semantics. |
+| `vec-get-or` | `(vec-get-or v i default)` | `pure` | `(vec a) i64 a -> a`. Safe flat-vector lookup supporting negative indices (`-1` = last) and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `vec-get-or: expected vec` or `vec-get-or: expected integer index` on invalid types. **Uniqueness**: borrows `!vec` arg 0 without consuming ownership; arg 2 `default` is consumed. |
+| `pvec-get-or` | `(pvec-get-or pv i default)` | `pure` | `(pvec a) i64 a -> a`. Safe persistent-vector lookup supporting negative and arbitrary-precision BigInt indices; returns `default` when out of bounds (preserving present `nil` elements). Raises `pvec-get-or: expected pvec` or `pvec-get-or: expected integer index` on invalid types. |
+| `list-head-or` | `(list-head-or xs default)` | `pure` | `(list a) a -> a`. Returns `(car xs)` on any pair (preserving `nil` cars and supporting dotted pairs), `default` on `nil`, and raises `list-head-or: expected list` on non-list values. |
+| `try-parse-lisp` | `(try-parse-lisp src)` | `pure` | `str -> vec`. Pure non-trapping S-expression parser returning `#(ok forms)` or `#(err msg)` with **byte-identical error text** to `parse-lisp` (`Unexpected ')'`, `Unclosed '(' or '#(' or dangling quote`, `Dangling quote before ')'`, `Dotted pair syntax not allowed inside vector literal`, `Unterminated string literal`, `Unterminated \|symbol\|`). Raises `Expected string` on non-string input. |
 
 ### Zero-Copy Slices (`slice*`)
 
@@ -428,7 +443,7 @@ See [Language Guide — Pure Concurrency & Erlang-Style Actors](language-guide.m
 
 ## 9. Live W^X JIT & Hardened Sandboxes (`4`)
 
-All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compiler (e.g., running under `--jit-aln` or a binary compiled with the JIT runtime). Inside any sandbox, `xa-jit-call`, nested `xa-jit-sandbox*`, and `xa-try` are unconditionally refused, and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parameters. For Tier 1 W^X and Tier 2 `seccomp-bpf` guarantees, see [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
+All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compiler (e.g., running under `--jit-aln` or a binary compiled with the JIT runtime). Inside any sandbox, `xa-jit-call`, nested `xa-jit-sandbox*`, and `xa-try` (`"xa-try is not available inside a sandbox"`) are unconditionally refused, and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parameters. For Tier 1 W^X and Tier 2 `seccomp-bpf` guarantees, see [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -476,13 +491,13 @@ Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval
 
 ---
 
-## 11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)
+## 11. Standard Pure Macro Library (`lib/macros.aln` — `16` Macros)
 
-[`lib/macros.aln`](../lib/macros.aln) provides 12 pure, hygienic control-flow and threading macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
+[`lib/macros.aln`](../lib/macros.aln) provides 16 pure, hygienic control-flow, threading, error-propagation, nominal-typing, and monadic-composition macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
 
 ```lisp
-(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, ...
-(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), etc.
+(import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-result, newtype, do-with, ...
+(import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/newtype ...), (m/do-with ...), etc.
 ```
 
 Compile with `--lib-dir lib`:
@@ -505,10 +520,63 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 | `as->` | `(as-> expr name form1 form2 ...)` | Binds `name` to `expr`, then sequentially rebinds `name` to each `form` (allowing `name` in any argument position) and returns the final value. |
 | `cond->` | `(cond-> expr test1 step1 test2 step2 ...)` | Evaluates `expr` once, then for each `test`/`step` pair threads the running value first into `step` only if `test` is non-`nil`. Requires an even number of test/step arguments. |
 | `and-let*` | `(and-let* ((v1 e1) (v2 e2) ...) body...)` | SRFI-2 short-circuiting sequential `let*`: evaluates each binding left to right and returns `nil` immediately if any is `nil`. If all are truthy: evaluates `body...` if non-empty, returns the last bound value if `body` is empty, or returns `t` if both bindings and body are empty. |
+| `let-result` | `(let-result [(OkCtor ErrCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Result` ADTs. Defaults to `result/Ok` and `result/Err` (from `lib/result.aln`), or accepts an explicit leading `(OkCtor ErrCtor)` pair for custom/module-local `Result` types. Short-circuits and re-wraps `(ErrCtor e)` on error; requires a non-empty `body`. |
+| `let-some` | `(let-some [(SomeCtor NoneCtor)] ((v1 e1) ...) body...)` | Hygienic short-circuiting sequential binder over `Option` ADTs. Defaults to `result/Some` and `result/None` (from `lib/result.aln`), or accepts an explicit leading `(SomeCtor NoneCtor)` pair for custom/module-local `Option` types. Short-circuits and re-emits `(NoneCtor)` on absence; requires a non-empty `body`. |
+| `newtype` | `(newtype Name BaseType [field])` or `(newtype (Name tp...) BaseType [field])` | Top-level macro expanding to a single-field nominal `(struct ... ((field BaseType)))` (default field `val`; unboxed `RAW_I64_STRUCT`/`RAW_F64_STRUCT` for `i64`/`f64`). Rejects field name `p` (collision with `<name>-p`), `_`, and invalid/duplicate type params. Inside `(module ...)`, write `(struct ...)` directly. |
+| `do-with` | `(do-with bind-fn ((v1 e1) ...) body...)` | Haskell-style generic `do`-notation over any binary `bind-fn` (`option-and-then`, `result-and-then`, custom monads). Right-folds bindings into `(bind-fn e (lambda (v) ...))`, maps `_` discards to fresh gensyms, calls unshadowed symbol `bind-fn` directly, and hoists non-symbol or shadowed `bind-fn` expressions into a single-evaluation temp (including on empty bindings). Requires a non-empty `body`. |
 
 ---
 
-## 12. Opt-in Experimental Package Tier (`lib/exp/`)
+## 12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)
+
+Standard typed error-handling modules imported with `--lib-dir lib`. Effectful wrappers are split into `lib/result_io.aln` so pure callers importing `lib/result.aln` remain 100% `--caps none` and sandbox compatible.
+
+```lisp
+(import result)             ; pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt, from-try, parse-lisp-result
+(import result_io)          ; effectful: try-result, try-read-file, try-mmap-file, try-write-file, try-sys-exec
+```
+
+### `result` (`lib/result.aln` — Pure, `--caps none`)
+
+**Algebraic Data Types & Generated Operations (`15` exports)**:
+
+- `(data (Option a) (None) (Some (val a)))` — exports `Option`, `None`, `Some`, `option-p`, `none-p`, `some-p`, `some-val`.
+- `(data (Result ok err) (Ok (val ok)) (Err (err err)))` — exports `Result`, `Ok`, `Err`, `result-p`, `ok-p`, `err-p`, `ok-val`, `err-err`.
+
+**Combinators, Safe Container Lookups & Pure Wrappers (`16` exports)**:
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `option-unwrap-or` | `(option-unwrap-or (o (Option a)) (default a)) -> a` | `pure` | Return the `Some` payload or `default` on `None`. |
+| `option-map` | `(option-map (o (Option a)) f) -> (Option any)` | `pure` | Apply pure unary `f` to a `Some` payload; preserve `None`. |
+| `option-and-then` | `(option-and-then (o (Option a)) f) -> (Option any)` | `pure` | Chain an `Option`-returning step over `Some`; short-circuit on `None`. |
+| `option-or` | `(option-or (o (Option a)) (alt (Option a))) -> (Option a)` | `pure` | Return `o` if `Some`, otherwise `alt`. |
+| `result-unwrap-or` | `(result-unwrap-or (r (Result ok err)) (default ok)) -> ok` | `pure` | Return the `Ok` payload or `default` on `Err`. |
+| `result-map` | `(result-map (r (Result ok err)) f) -> (Result any err)` | `pure` | Apply pure unary `f` to an `Ok` payload; re-wrap `Err` unchanged. |
+| `result-map-err` | `(result-map-err (r (Result ok err)) f) -> (Result ok any)` | `pure` | Apply pure unary `f` to an `Err` payload; re-wrap `Ok` unchanged. |
+| `result-and-then` | `(result-and-then (r (Result ok err)) f) -> (Result any err)` | `pure` | Chain a `Result`-returning step over `Ok`; short-circuit and re-wrap `Err`. |
+| `result-to-option` | `(result-to-option (r (Result ok err))) -> (Option ok)` | `pure` | Convert `(Ok v)` to `(Some v)` and `(Err _)` to `(None)`. |
+| `option-to-result` | `(option-to-result (o (Option a)) (e err)) -> (Result a err)` | `pure` | Convert `(Some v)` to `(Ok v)` and `(None)` to `(Err e)`. |
+| `map-get-opt` | `(map-get-opt (m map) key) -> (Option any)` | `pure` | Safe map lookup returning `(Some val)` when `(map-has m key)` (even if `val` is `nil`), else `(None)`. |
+| `vec-get-opt` | `(vec-get-opt (v vec) i) -> (Option any)` | `pure` | Safe flat-vector lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-integer index. |
+| `pvec-get-opt` | `(pvec-get-opt pv i) -> (Option any)` | `pure` | Safe `pvec` lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-`pvec` or non-integer index. |
+| `list-head-opt` | `(list-head-opt xs) -> (Option any)` | `pure` | Returns `(Some (car xs))` on pairs (preserving `nil` car), `(None)` on `nil`, errors on non-lists. |
+| `from-try` | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
+| `parse-lisp-result` | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
+
+### `result_io` (`lib/result_io.aln` — Effectful `!try` / `!fs` / `!exec`)
+
+| Op | Signature | Cap | Description |
+|---|---|---|---|
+| `try-result` *(macro)* | `(try-result thunk)` | `!try` *(+ thunk caps)* | Expands directly to `(from-try (xa-try thunk))` so inline effectful lambdas check against the caller's capabilities without creating escaping effectful closures. |
+| `try-read-file` | `(try-read-file (path str)) -> (Result str str)` | `!fs-ro !try` | Read file contents into `(Ok text)` or `(Err msg)` on I/O failure. |
+| `try-mmap-file` | `(try-mmap-file (path str)) -> (Result str str)` | `!fs-ro !try` | Memory-map a file read-only into `(Ok text)` or `(Err msg)` on failure. |
+| `try-write-file` | `(try-write-file (path str) (data str)) -> (Result bool str)` | `!fs-rw !try` | Write string `data` to `path`, returning `(Ok t)` or `(Err msg)` on I/O failure. |
+| `try-sys-exec` | `(try-sys-exec (argv list) (stdin-str str)) -> (Result list str)` | `!exec !try` | Run external command, returning `(Ok (exit-code stdout stderr))` or `(Err msg)` on spawn/argument failure. |
+
+---
+
+## 13. Opt-in Experimental Package Tier (`lib/exp/`)
 
 The [`lib/exp/`](../lib/exp/README.md) directory provides an **opt-in experimental package tier** (designed for practical application needs such as JSON interchange, path sandboxing, and structured logging).
 
