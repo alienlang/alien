@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 467 fns, 0 structs | 116 effectful]
+# [Alien pure view (python) | 475 fns, 0 structs | 123 effectful]
 # effects: sys-exec=21, spawn=5, pmap=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2118,17 +2118,20 @@ def xal_scan_loop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, to
                 nhst = (hst if (al_num_eq(hst, 4) or al_num_eq(hst, 7) or al_num_eq(hst, 8) or al_num_eq(hst, 11)) else 0)
                 return xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
         elif (al_num_eq(c, 39) or al_num_eq(c, 96) or al_num_eq(c, 44)):
-            ni = (al_wrap((i + 2)) if (al_num_eq(c, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)) else al_wrap((i + 1)))
+            is_spl = (al_bool(al_num_eq(c, 44)) and (al_bool((al_wrap((i + 1)) < n)) and al_bool(al_num_eq(al_at(s, al_wrap((i + 1))), 64))))
+            ni = (al_wrap((i + 2)) if al_truthy(is_spl) else al_wrap((i + 1)))
+            nrefs: dict[Any, Any] = (map_put(refs, "xa-std-proper-list-p", True) if al_truthy(is_spl) else refs)  # !unique
+            mst_s = ((map_put(mst, 13, map_put(al_at(mst, 13), "xa-std-proper-list-p", True)) if al_truthy(in_mod) else map_put(mst, 12, map_put(al_at(mst, 12), "xa-std-proper-list-p", True))) if al_truthy(is_spl) else mst)
             if al_num_eq(depth, bdepth):
-                return xal_scan_loop(s, ni, n, depth, (al_bool(al_num_eq(c, 39)) or al_bool(al_num_eq(c, 96))), 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+                return xal_scan_loop(s, ni, n, depth, (al_bool(al_num_eq(c, 39)) or al_bool(al_num_eq(c, 96))), 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_s)
             elif al_truthy(xal_scan_in_hdr_p(hst)):
-                d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (al_at(mst, 10) if al_num_eq(hst, 14) else 0), mst, defuns, ldefuns, top_ord)
-                return xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+                d2, ld2, to2, nmst = xal_rec_form_def(hkind, hname, pc, al_at(mst_s, 7), (al_at(mst_s, 10) if al_num_eq(hst, 14) else 0), mst_s, defuns, ldefuns, top_ord)
+                return xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
             else:
-                nmst0 = (xal_push_decl_tok(mst, al_sub(s, i, ni)) if (al_num_eq(hst, 8) or al_num_eq(hst, 7)) else mst)
+                nmst0 = (xal_push_decl_tok(mst_s, al_sub(s, i, ni)) if (al_num_eq(hst, 8) or al_num_eq(hst, 7)) else mst_s)
                 nmst = (map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) if (al_num_eq(hst, 4) and al_num_eq(depth, al_wrap((bdepth + 3)))) else nmst0)
                 nhst = (hst if (al_num_eq(hst, 4) or al_num_eq(hst, 7) or al_num_eq(hst, 8) or al_num_eq(hst, 11)) else 0)
-                return xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+                return xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
         elif al_num_eq(c, 40):
             if al_num_eq(depth, bdepth):
                 if al_truthy(tq):
@@ -2181,8 +2184,11 @@ def xal_scan_loop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, to
             is_sym = (al_bool((not al_truthy(is_dot))) and al_bool((not al_truthy(is_int))))
             raw_tok = ((xal_bar_name(al_sub(s, i, e)) if al_num_eq(c, 124) else al_sub(s, i, e)) if (al_truthy(is_sym) or (not al_num_eq(hst, 0))) else "")
             tok = (string_downcase(raw_tok) if al_truthy(has_up) else raw_tok)
-            nrefs: dict[Any, Any] = (map_put(refs, tok, True) if al_truthy(is_sym) else refs)  # !unique
-            mst_tr = ((map_put(mst, 13, map_put(al_at(mst, 13), tok, True)) if al_truthy(in_mod) else map_put(mst, 12, map_put(al_at(mst, 12), tok, True))) if al_truthy(is_sym) else mst)
+            is_uspl = (al_equal(tok, "unquote-splicing") if al_truthy(is_sym) else None)
+            nrefs0: dict[Any, Any] = (map_put(refs, tok, True) if al_truthy(is_sym) else refs)  # !unique
+            nrefs: dict[Any, Any] = (map_put(nrefs0, "xa-std-proper-list-p", True) if al_truthy(is_uspl) else nrefs0)  # !unique
+            mst_tr0 = ((map_put(mst, 13, map_put(al_at(mst, 13), tok, True)) if al_truthy(in_mod) else map_put(mst, 12, map_put(al_at(mst, 12), tok, True))) if al_truthy(is_sym) else mst)
+            mst_tr = ((map_put(mst_tr0, 13, map_put(al_at(mst_tr0, 13), "xa-std-proper-list-p", True)) if al_truthy(in_mod) else map_put(mst_tr0, 12, map_put(al_at(mst_tr0, 12), "xa-std-proper-list-p", True))) if al_truthy(is_uspl) else mst_tr0)
             if al_num_eq(depth, bdepth):
                 return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
             elif al_num_eq(hst, 1):
@@ -2444,13 +2450,13 @@ def xal_load_sig_cache(key, cache_path):
             return xal_dec_sig_entries(buf, 8, al_len(buf), cnt, {})
 
 # Format externs alist
-# Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
+# Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
 def xal_fmt_extern_items(xs, acc):
     if (xs is None):
         return reverse(acc)
     else:
         e = head(xs)
-        nm = head(e)
+        nm = format_sexp(head(e))
         v = tail(e)
         item = ((lambda ar, rest: (bytes_concat(["(", nm, " ", str(ar), " ", str(head(rest)), " . ", str(tail(rest)), ")"]) if pairp(rest) else bytes_concat(["(", nm, " ", str(ar), " . ", str(rest), ")"])))(head(v), tail(v)) if pairp(v) else bytes_concat(["(", nm, " . ", str(v), ")"]))
         return xal_fmt_extern_items(tail(xs), cons(item, acc))
@@ -3536,25 +3542,44 @@ def xal_collect_all_uexp(iobjs, mp: dict[Any, Any]) -> dict[Any, Any]:
         ulen = al_len(ue)
         return xal_collect_all_uexp(tail(iobjs), (mp if al_num_eq(ulen, 0) else xal_collect_all_uexp_bin(ue, 0, ulen, oi, mp)))
 
-# Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
-def xal_strip_uniq_suffix(s):
+# Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
+def xal_opt_strip_u(s):
     n = al_len(s)
     if ((n >= 3) and al_truthy(string_eq_at(s, al_wrap((n - 2)), "$u"))):
         return al_sub(s, 0, al_wrap((n - 2)))
     else:
-        return s
+        return None
 
-# Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification.
+# Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks.
 def xal_parse_rel_sym(sym_2):
     n = al_len(sym_2)
     if ((n >= 5) and al_truthy(string_eq_at(sym_2, 0, "xfn:"))):
-        return cons(sym("fn"), string_downcase(xal_strip_uniq_suffix(al_sub(sym_2, 4, n))))
+        raw = string_downcase(al_sub(sym_2, 4, n))
+        return [sym("fn"), raw, xal_opt_strip_u(raw)]
     elif ((n >= 7) and al_truthy(string_eq_at(sym_2, 0, "xa_fn_"))):
-        return cons(sym("fn"), string_downcase(xal_strip_uniq_suffix(al_sub(sym_2, 6, n))))
+        raw = string_downcase(al_sub(sym_2, 6, n))
+        return [sym("fn"), raw, xal_opt_strip_u(raw)]
     elif ((n >= 6) and al_truthy(string_eq_at(sym_2, 0, "xclo:"))):
-        return cons(sym("clo"), string_downcase(xal_strip_uniq_suffix(al_sub(sym_2, 5, n))))
+        return [sym("clo"), string_downcase(al_sub(sym_2, 5, n)), None]
     elif ((n >= 8) and al_truthy(string_eq_at(sym_2, 0, "xa_clo_"))):
-        return cons(sym("clo"), string_downcase(xal_strip_uniq_suffix(al_sub(sym_2, 7, n))))
+        return [sym("clo"), string_downcase(al_sub(sym_2, 7, n)), None]
+    else:
+        return None
+
+# Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
+def xal_check_one_uniq(kind, fn, oi, obj_uchk, all_uexp):
+    exp = all_uexp.get(fn)
+    if (exp is None):
+        return None
+    elif al_eq(kind, sym("clo")):
+        return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2")
+    elif (not al_num_eq(head(exp), oi)):
+        want = tail(exp)
+        got = obj_uchk.get(fn)
+        if (al_truthy(got) and al_num_eq(got, want)):
+            return None
+        else:
+            return ("Link error: cross-unit !unique contract mismatch for " + fn)
     else:
         return None
 
@@ -3568,22 +3593,18 @@ def xal_check_obj_uniq_rels(rbin, pos, n, oi, obj_uchk, all_uexp):
         if (parsed is None):
             return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
         else:
-            kind = head(parsed)
-            fn = tail(parsed)
-            exp = all_uexp.get(fn)
-            if (exp is None):
-                return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
-            elif al_eq(kind, sym("clo")):
-                return ("Link error: !unique function " + fn + " cannot escape as closure across .xao2")
-            elif (not al_num_eq(head(exp), oi)):
-                want = tail(exp)
-                got = obj_uchk.get(fn)
-                if (al_truthy(got) and al_num_eq(got, want)):
-                    return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
-                else:
-                    return ("Link error: cross-unit !unique contract mismatch for " + fn)
+            kind = al_at(parsed, 0)
+            raw = al_at(parsed, 1)
+            alt = al_at(parsed, 2)
+            e1 = xal_check_one_uniq(kind, raw, oi, obj_uchk, all_uexp)
+            if al_truthy(e1):
+                return e1
             else:
-                return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+                e2 = (xal_check_one_uniq(kind, alt, oi, obj_uchk, all_uexp) if al_truthy(alt) else None)
+                if al_truthy(e2):
+                    return e2
+                else:
+                    return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
 
 # Verify !unique contract consistency for every object's external relocations.
 def xal_verify_uniq_links_loop(iobjs, all_uexp):
@@ -3630,6 +3651,39 @@ def xal_collect_cap_info(iobjs, all_cexp: dict[Any, Any], any_ee, any_pic):
         npic = (any_pic if al_truthy(any_pic) else al_at(obj, 21))
         return xal_collect_cap_info(tail(iobjs), nce, nee, npic)
 
+# Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules.
+def xal_check_one_cap(kind, fn, oi, obj_ee, obj_cchk, all_cexp):
+    exp = all_cexp.get(fn)
+    if (exp is None):
+        return None
+    else:
+        owner = head(exp)
+        cmask = tail(exp)
+        if al_eq(kind, sym("clo")):
+            if al_num_eq(owner, oi):
+                if ((cmask > 0) and (not al_truthy(obj_ee))):
+                    return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn")
+                else:
+                    return None
+            else:
+                got = obj_cchk.get(fn)
+                if (cmask > 0):
+                    if (al_truthy(obj_ee) and al_equal(got, cmask)):
+                        return None
+                    else:
+                        return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn")
+                elif al_equal(got, cmask):
+                    return None
+                else:
+                    return ("Link error: cross-unit capability mismatch for " + fn)
+        elif (not al_num_eq(owner, oi)):
+            if al_equal(obj_cchk.get(fn), cmask):
+                return None
+            else:
+                return ("Link error: cross-unit capability mismatch for " + fn)
+        else:
+            return None
+
 # Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
 def xal_check_obj_cap_rels(rbin, pos, n, oi, obj_ee, obj_cchk, all_cexp):
     if (pos >= n):
@@ -3640,36 +3694,16 @@ def xal_check_obj_cap_rels(rbin, pos, n, oi, obj_ee, obj_cchk, all_cexp):
         if (parsed is None):
             return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
         else:
-            kind = head(parsed)
-            fn = tail(parsed)
-            exp = all_cexp.get(fn)
-            if (exp is None):
-                return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+            kind = al_at(parsed, 0)
+            raw = al_at(parsed, 1)
+            alt = al_at(parsed, 2)
+            e1 = xal_check_one_cap(kind, raw, oi, obj_ee, obj_cchk, all_cexp)
+            if al_truthy(e1):
+                return e1
             else:
-                owner = head(exp)
-                cmask = tail(exp)
-                if al_eq(kind, sym("clo")):
-                    if al_num_eq(owner, oi):
-                        if ((cmask > 0) and (not al_truthy(obj_ee))):
-                            return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn")
-                        else:
-                            return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                    else:
-                        got = obj_cchk.get(fn)
-                        if (cmask > 0):
-                            if (al_truthy(obj_ee) and al_equal(got, cmask)):
-                                return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                            else:
-                                return ("Link error: effectful function " + fn + " cannot escape as closure across .xao2 without !dyn")
-                        elif al_equal(got, cmask):
-                            return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                        else:
-                            return ("Link error: cross-unit capability mismatch for " + fn)
-                elif (not al_num_eq(owner, oi)):
-                    if al_equal(obj_cchk.get(fn), cmask):
-                        return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                    else:
-                        return ("Link error: cross-unit capability mismatch for " + fn)
+                e2 = (xal_check_one_cap(kind, alt, oi, obj_ee, obj_cchk, all_cexp) if al_truthy(alt) else None)
+                if al_truthy(e2):
+                    return e2
                 else:
                     return xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
 
@@ -4484,9 +4518,9 @@ def xal_load_xao2_seq(key, paths, verified_raws, acc):
 def xal_plan_file_name():
     return "_plan_v2.bin"
 
-# Return the default x86-64 binary signature cache filename (_sigs_v6.bin).
+# Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
 def xal_sig_file_name():
-    return "_sigs_v6.bin"
+    return "_sigs_v7.bin"
 
 # Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 def xal_plan_file_name_for(target):
@@ -4498,9 +4532,9 @@ def xal_plan_file_name_for(target):
 # Return the target-qualified binary signature cache filename for the active target architecture.
 def xal_sig_file_name_for(target):
     if ((target is None) or al_equal(target, "x86_64-linux")):
-        return "_sigs_v6.bin"
+        return "_sigs_v7.bin"
     else:
-        return ("_sigs_v6_" + target + ".bin")
+        return ("_sigs_v7_" + target + ".bin")
 
 # Derive the compiler coherence key by SHA-256 hashing the format tag, target, and exact compiler binary bytes.
 def xal_compiler_cache_key(target, comp_bytes):
@@ -4843,16 +4877,76 @@ def xal_xif_line_end(text, pos, n):
     else:
         return nl
 
-# Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names.
+# Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes.
 def xal_xif_split_sp(s, i, n, start, acc):
     if (i >= n):
-        return reverse((cons(al_sub(s, start, n), acc) if (start < n) else acc))
+        if (start < n):
+            u = xal_unesc_slice(s, start, n)
+            if (u is None):
+                return (None, "Malformed interface trigger line")
+            else:
+                return (reverse(cons(u, acc)), None)
+        else:
+            return (reverse(acc), None)
     elif al_num_eq(al_at(s, i), 32):
-        return xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (cons(al_sub(s, start, i), acc) if (start < i) else acc))
+        if (start < i):
+            u = xal_unesc_slice(s, start, i)
+            if (u is None):
+                return (None, "Malformed interface trigger line")
+            else:
+                return xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(u, acc))
+        else:
+            return xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), acc)
     else:
         return xal_xif_split_sp(s, al_wrap((i + 1)), n, start, acc)
 
+# Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF.
+def xal_xif_unesc_line_loop(s, i, b, start, acc):
+    if (i >= b):
+        return bytes_concat(reverse(cons(al_sub(s, start, b), acc)))
+    elif (al_num_eq(al_at(s, i), 10) or al_num_eq(al_at(s, i), 13)):
+        return None
+    elif (not al_num_eq(al_at(s, i), 92)):
+        return xal_xif_unesc_line_loop(s, al_wrap((i + 1)), b, start, acc)
+    elif (al_wrap((i + 1)) >= b):
+        return None
+    else:
+        c = al_at(s, al_wrap((i + 1)))
+        rep = ("\\" if al_num_eq(c, 92) else ("\n" if al_num_eq(c, 110) else ("\r" if al_num_eq(c, 114) else None)))
+        if (rep is None):
+            return None
+        else:
+            return xal_xif_unesc_line_loop(s, al_wrap((i + 2)), b, al_wrap((i + 2)), cons(rep, cons(al_sub(s, start, i), acc)))
+
+# Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed.
+def xal_xif_unesc_line(s, a, b):
+    if (a >= b):
+        return None
+    else:
+        return xal_xif_unesc_line_loop(s, a, b, a, None)
+
+# Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+# !caps: !try
+def xal_xif_valid_meta_p(m):
+    r = xa_try((lambda : parse_lisp(m)))
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return None
+    else:
+        fs = al_at(r, 1)
+        return (((lambda f: (((lambda h: (al_equal(h, "__xa_struct_meta") or al_equal(h, "__xa_data_meta")))(string_downcase(str(head(f)))) if symbolp(head(f)) else None) if pairp(f) else None))(head(fs)) if (tail(fs) is None) else None) if pairp(fs) else None)
+
+# Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+# !caps: !try
+def xal_xif_valid_stub_p(name, stub):
+    r = xa_try((lambda : parse_lisp(stub)))
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return None
+    else:
+        fs = al_at(r, 1)
+        return (((lambda f: ((((pairp(tail(f)) and (symbolp(nth(1, f)) and (pairp(tail(tail(f))) and al_equal(string_downcase(str(nth(1, f))), string_downcase(name))))) if al_truthy((lambda h: (al_equal(h, "def") or al_equal(h, "defun")))(string_downcase(str(head(f))))) else None) if symbolp(head(f)) else None) if pairp(f) else None))(head(fs)) if (tail(fs) is None) else None) if pairp(fs) else None)
+
 # S line body "name arity stub": returns (vec name arity stub-text) or nil
+# !caps: !try
 def xal_xif_parse_sig(body):
     n = al_len(body)
     s1 = string_find(body, " ", 0)
@@ -4865,10 +4959,19 @@ def xal_xif_parse_sig(body):
         elif (not al_truthy(xal_is_int_slice(body, al_wrap((s1 + 1)), s2))):
             return None
         else:
-            ar, ok = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2)
-            return [al_sub(body, 0, s1), ar, al_sub(body, al_wrap((s2 + 1)), n)]
+            nm = xal_unesc_slice(body, 0, s1)
+            stub = xal_xif_unesc_line(body, al_wrap((s2 + 1)), n)
+            if ((nm is None) or (stub is None)):
+                return None
+            else:
+                ar, ok = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2)
+                if (al_truthy(ok) and (ar >= 0) and al_truthy(xal_xif_valid_stub_p(nm, stub))):
+                    return [nm, ar, stub]
+                else:
+                    return None
 
 # Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
+# !caps: !try
 def xal_xif_parse_loop(text, pos, n, trigs, metas, sigs):
     if (pos >= n):
         return ([trigs, reverse(metas), reverse(sigs)], None)
@@ -4881,9 +4984,17 @@ def xal_xif_parse_loop(text, pos, n, trigs, metas, sigs):
             c = al_at(text, pos)
             if ((al_wrap((e - pos)) > 1) and al_num_eq(al_at(text, al_wrap((pos + 1))), 32)):
                 if al_num_eq(c, 84):
-                    return xal_xif_parse_loop(text, nxt, n, xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None), metas, sigs)
+                    ts, terr = xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None)
+                    if al_truthy(terr):
+                        return (None, terr)
+                    else:
+                        return xal_xif_parse_loop(text, nxt, n, ts, metas, sigs)
                 elif al_num_eq(c, 77):
-                    return xal_xif_parse_loop(text, nxt, n, trigs, cons(al_sub(text, al_wrap((pos + 2)), e), metas), sigs)
+                    m = xal_xif_unesc_line(text, al_wrap((pos + 2)), e)
+                    if (al_truthy(m) and al_truthy(xal_xif_valid_meta_p(m))):
+                        return xal_xif_parse_loop(text, nxt, n, trigs, cons(m, metas), sigs)
+                    else:
+                        return (None, "Malformed interface metadata line")
                 elif al_num_eq(c, 83):
                     sg = xal_xif_parse_sig(al_sub(text, al_wrap((pos + 2)), e))
                     if al_truthy(sg):
@@ -4898,6 +5009,7 @@ def xal_xif_parse_loop(text, pos, n, trigs, metas, sigs):
                 return (None, "Unknown interface line")
 
 # Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+# !caps: !try
 def xal_xif_parse(text):
     if (not al_truthy(string_eq_at(text, 0, "XIF1\n"))):
         return (None, "Invalid interface header")
@@ -4906,7 +5018,7 @@ def xal_xif_parse(text):
 
 # Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 def xal_xif_path(cache_dir, comp_key, h16):
-    return xal_path_join(cache_dir, ("xif_" + xal_hash16_multi([comp_key, "xif2", h16]) + ".xif"))
+    return xal_path_join(cache_dir, ("xif_" + xal_hash16_multi([comp_key, "xif3", h16]) + ".xif"))
 
 # Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
 # !caps: (!fs-ro !try)
@@ -4958,12 +5070,27 @@ def xal_ensure_ifaces(orig_paths, paths, hashes, sizes, comp_key, cache_dir, com
 # defining the same name with different layouts would silently share the type
 # tag and confuse every cross-module accessor. Modules that only USE a type
 # carry no meta for it, so they are unaffected.
+# Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
+def xal_xif_meta_name_loop(m, i, n, start, acc):
+    if (i >= n):
+        return None
+    elif al_num_eq(al_at(m, i), 34):
+        return bytes_concat(reverse(cons(al_sub(m, start, i), acc)))
+    elif al_num_eq(al_at(m, i), 92):
+        if (al_wrap((i + 1)) >= n):
+            return None
+        else:
+            c = al_at(m, al_wrap((i + 1)))
+            rep = ("\n" if al_num_eq(c, 110) else ("\t" if al_num_eq(c, 116) else ("\r" if al_num_eq(c, 114) else ("\"" if al_num_eq(c, 34) else ("\\" if al_num_eq(c, 92) else al_sub(m, al_wrap((i + 1)), al_wrap((i + 2))))))))
+            return xal_xif_meta_name_loop(m, al_wrap((i + 2)), n, al_wrap((i + 2)), cons(rep, cons(al_sub(m, start, i), acc)))
+    else:
+        return xal_xif_meta_name_loop(m, al_wrap((i + 1)), n, start, acc)
+
 # Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
 def xal_xif_meta_name(m):
     q1 = string_find(m, "\"", 0)
-    q2 = (string_find(m, "\"", al_wrap((q1 + 1))) if (q1 >= 0) else -1)
-    if ((q1 >= 0) and (q2 > q1)):
-        return al_sub(m, al_wrap((q1 + 1)), q2)
+    if (q1 >= 0):
+        return xal_xif_meta_name_loop(m, al_wrap((q1 + 1)), al_len(m), al_wrap((q1 + 1)), None)
     else:
         return None
 
@@ -5093,13 +5220,13 @@ def xal_xif_meta_items_one(metas, acc):
     else:
         return xal_xif_meta_items_one(tail(metas), cons(("(xif-meta " + head(metas) + ")\n"), acc))
 
-# Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries.
+# Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
 def xal_xif_sig_items(names, smap, acc):
     if (names is None):
         return acc
     else:
         r = smap.get(head(names))
-        return xal_xif_sig_items(tail(names), smap, cons(bytes_concat(["(xif-sig \"", head(names), "\" ", str(al_at(r, 1)), " ", al_at(r, 2), ")\n"]), acc))
+        return xal_xif_sig_items(tail(names), smap, cons(bytes_concat(["(xif-sig ", format_sexp(head(names)), " ", str(al_at(r, 1)), " ", al_at(r, 2), ")\n"]), acc))
 
 # Pair each fixnum unit index with a dummy value so xal-sort-by-car-fx can sort indices.
 def xal_xif_pairs(xs, acc):
@@ -5423,7 +5550,7 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
         selfrec = (al_at(ictx, 0)).get(idx)
         exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), {}), None))
         ext_bytes = (xal_format_externs(exts) + xal_xif_text_for(idx, cbin, ibin, ictx))
-        key_parts = ([compiler_key, "xif2", obj_id, src_h16, ext_bytes] if al_num_eq(al_len(global_decls_h16), 0) else [compiler_key, "xif2", obj_id, src_h16, ext_bytes, global_decls_h16])
+        key_parts = ([compiler_key, "xif3", obj_id, src_h16, ext_bytes] if al_num_eq(al_len(global_decls_h16), 0) else [compiler_key, "xif3", obj_id, src_h16, ext_bytes, global_decls_h16])
         key16 = xal_hash16_multi(key_parts)
         raw_stem = xal_strip_ext(xal_path_basename(orig_path))
         stem = xal_safe_stem(raw_stem, ("eng" + str(idx)))
@@ -5831,8 +5958,12 @@ def xal_run_self_test_sigs():
         return "Self-test failed: comment or string leaked into referenced_syms"
     elif ("quoted-fn" in df):
         return "Self-test failed: quoted-fn wrongly recorded as defun"
-    elif (not al_equal(ext_str, "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")):
+    elif (not al_equal(ext_str, "((\"ext-fn\" . 1) (\"mut\" 1 . 1) (\"log1\" 1 0 . 1) (\"um\" 2 1 . 257))\n")):
         return ("Self-test failed: bad format-externs: " + ext_str)
+    elif al_truthy((lambda evil_nm: (lambda evil_ext: (lambda parsed_e: al_bool((not (pairp(parsed_e) and (tail(parsed_e) is None) and pairp(head(parsed_e)) and (tail(head(parsed_e)) is None) and al_equal(head(head(head(parsed_e))), evil_nm) and al_num_eq(tail(head(head(parsed_e))), 0)))))(parse_lisp(evil_ext)))(xal_format_externs([cons(evil_nm, 0)])))("z . 0)) ((xif-sig \"id-vec\" 1 (def id-vec (v) -> !vec nil))) ;")):
+        return "Self-test failed: xal-format-externs did not neutralize symbol injection"
+    elif (not ("xa-std-proper-list-p" in al_at(xal_scan_sigs("(def f (xs) `(1 ,@xs))\n"), 3))):
+        return "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref"
     elif (not al_truthy(xal_is_int_slice("99999999999999999999", 0, 20))):
         return "Self-test failed: BigInt token should scan as integer"
     else:
@@ -5909,28 +6040,39 @@ def xal_run_self_test_sigs():
                                 return "Self-test failed: XSG7 decl signature mismatch"
                             elif ((not al_equal(umap_u.get("mut"), 1)) or ("mut" in umap_s) or al_equal(al_at(sum_u, 7), al_at(sum_s, 7)) or (not al_equal(umap_m.get("mfn"), 10)) or (not al_equal(umap_mod.get("um/mu"), 1)) or ("um/hu" in umap_mod)):
                                 return "Self-test failed: !unique umask extraction or hash invalidation"
-                            elif ((not al_equal(ext_u, "((mut 1 . 1))\n")) or (not al_equal(ext_s, "((mut . 1))\n"))):
+                            elif ((not al_equal(ext_u, "((\"mut\" 1 . 1))\n")) or (not al_equal(ext_s, "((\"mut\" . 1))\n"))):
                                 return ("Self-test failed: !unique externs formatting: " + ext_u + " / " + ext_s)
                             elif (("cfn" in cpm_c0) or (not al_equal(cpm_c1.get("cfn"), 1)) or al_equal(al_at(sum_c0, 7), al_at(sum_c1, 7)) or (not al_equal(cpm_c2.get("cret"), 258)) or (not al_equal(cpm_c3.get("cnil"), 129)) or (not al_equal(cpm_cm.get("cm/cpub"), 16)) or ("cm/chid" in cpm_cm) or (not al_equal(al_at(ccache1.get("c.aln"), 9), al_at(sum_c1, 9)))):
                                 return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip"
                             else:
                                 return None
 
-# Interface (XIF1) protocol: trigger/meta/sig lines parse, bad input is rejected
+# Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
+# !caps: !try
 def xal_run_self_test_xif():
-    txt = bytes_concat(["XIF1\n", "T pt make-pt mod:m\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"])
+    txt = bytes_concat(["XIF1\n", "T pt make-pt mod:m a\\sb\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n", "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"])
     rec, err = xal_xif_parse(txt)
     if al_truthy(err):
         return ("Self-test failed: interface parse: " + err)
-    elif (not (al_equal(al_at(rec, 0), ["pt", "make-pt", "mod:m"]) and al_num_eq(xal_list_len(al_at(rec, 1)), 1) and al_equal(head(al_at(rec, 1)), "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") and al_num_eq(xal_list_len(al_at(rec, 2)), 1) and al_equal(al_at(head(al_at(rec, 2)), 0), "make-pt") and al_num_eq(al_at(head(al_at(rec, 2)), 1), 1) and al_equal(al_at(head(al_at(rec, 2)), 2), "(def make-pt ((x any)) -> pt nil)"))):
+    elif (not (al_equal(al_at(rec, 0), ["pt", "make-pt", "mod:m", "a b"]) and al_num_eq(xal_list_len(al_at(rec, 1)), 1) and al_equal(head(al_at(rec, 1)), "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") and al_num_eq(xal_list_len(al_at(rec, 2)), 2) and al_equal(al_at(head(al_at(rec, 2)), 0), "make-pt") and al_num_eq(al_at(head(al_at(rec, 2)), 1), 1) and al_equal(al_at(head(al_at(rec, 2)), 2), "(def make-pt ((x any)) -> pt nil)") and al_equal(al_at(head(tail(al_at(rec, 2))), 0), "a \"b") and al_equal(xal_xif_meta_name("(__xa_struct_meta \"p\\\"t\" 1)"), "p\"t"))):
         return "Self-test failed: bad interface record"
     else:
-        _r2, e2 = xal_xif_parse("XIF0\n")
-        _r3, e3 = xal_xif_parse("XIF1\nS broken\n")
-        if (al_truthy(e2) and al_truthy(e3)):
-            return None
+        smap = map_put({}, "a \"b", [0, 1, "(def |a \"b| ((x i64)) -> i64 nil)"])
+        sits = xal_xif_sig_items(["a \"b"], smap, None)
+        parsed_s = parse_lisp(head(sits))
+        if (not (pairp(parsed_s) and (tail(parsed_s) is None) and al_equal(nth(1, head(parsed_s)), "a \"b"))):
+            return "Self-test failed: xal-xif-sig-items did not escape quote in name"
         else:
-            return "Self-test failed: malformed interface accepted"
+            _r2, e2 = xal_xif_parse("XIF0\n")
+            _r3, e3 = xal_xif_parse("XIF1\nS broken\n")
+            _r4, e4 = xal_xif_parse("XIF1\nS f 1 (def g (x) nil)\n")
+            _r5, e5 = xal_xif_parse("XIF1\nS f 1 (def f (x) nil) (def h () nil)\n")
+            _r6, e6 = xal_xif_parse("XIF1\nM (def bogus () 1)\n")
+            _r7, e7 = xal_xif_parse("XIF1\nT bad\\q\n")
+            if (al_truthy(e2) and al_truthy(e3) and al_truthy(e4) and al_truthy(e5) and al_truthy(e6) and al_truthy(e7)):
+                return None
+            else:
+                return "Self-test failed: malformed interface accepted"
 
 # Self-test suite verifying cross-unit !unique contract enforcement, closure-escape rejection, and defmacro prescan edge cases.
 # !caps: (!fs !exec !actors !try)
@@ -5998,7 +6140,50 @@ def xal_st_uniq_link_checks():
                     elif al_truthy(xal_may_have_defmacro_p("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")):
                         return "Self-test failed: defmacro detector false positive on |...|"
                     else:
-                        return None
+                        return xal_st_dollar_u_checks()
+
+# Verify functions literally named '*$u' cannot bypass cross-unit !unique or capability verification.
+# !caps: (!fs !exec !actors !try)
+def xal_st_dollar_u_checks():
+    qu1, eu1 = xal_st_cap_roundtrip("XAO1 o_du1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:mut$u 0\nTEXT_DEF xfn:mut$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_EXPORT mut$u 1\nEND\n")
+    qu2m, eu2m = xal_st_cap_roundtrip("XAO1 o_du2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+    qu2u, eu2u = xal_st_cap_roundtrip("XAO1 o_du2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+    qu2c, eu2c = xal_st_cap_roundtrip("XAO1 o_du2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+    qu2k, eu2k = xal_st_cap_roundtrip("XAO1 o_du2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut$u 1\nEND\n")
+    qc1, ec1 = xal_st_cap_roundtrip("XAO1 o_dc1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:evil$u 0\nTEXT_DEF xfn:evil$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT evil$u 17\nEND\n")
+    qc2m, ec2m = xal_st_cap_roundtrip("XAO1 o_dc2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+    qc2u, ec2u = xal_st_cap_roundtrip("XAO1 o_dc2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
+    qc2c, ec2c = xal_st_cap_roundtrip("XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n")
+    qc2k, ec2k = xal_st_cap_roundtrip("XAO1 o_dc2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n")
+    if (al_truthy(eu1) or al_truthy(eu2m) or al_truthy(eu2u) or al_truthy(eu2c) or al_truthy(eu2k) or al_truthy(ec1) or al_truthy(ec2m) or al_truthy(ec2u) or al_truthy(ec2c) or al_truthy(ec2k)):
+        return "Self-test failed: XAO round-trip error in $u-suffix security test"
+    else:
+        um = xal_verify_uniq_links(xal_idx_list([qu1, qu2m], 0, None))
+        uu = xal_verify_uniq_links(xal_idx_list([qu1, qu2u], 0, None))
+        uc = xal_verify_uniq_links(xal_idx_list([qu1, qu2c], 0, None))
+        uk = xal_verify_uniq_links(xal_idx_list([qu1, qu2k], 0, None))
+        cm = xal_verify_cap_links(xal_idx_list([qc1, qc2m], 0, None))
+        cu = xal_verify_cap_links(xal_idx_list([qc1, qc2u], 0, None))
+        cc = xal_verify_cap_links(xal_idx_list([qc1, qc2c], 0, None))
+        ck = xal_verify_cap_links(xal_idx_list([qc1, qc2k], 0, None))
+        if (not al_equal(um, "Link error: cross-unit !unique contract mismatch for mut$u")):
+            return ("Self-test failed: *$u checked uniq bypass not caught: " + (um if al_truthy(um) else "nil"))
+        elif (not al_equal(uu, "Link error: cross-unit !unique contract mismatch for mut$u")):
+            return ("Self-test failed: *$u unchecked uniq bypass not caught: " + (uu if al_truthy(uu) else "nil"))
+        elif (not al_equal(uc, "Link error: !unique function mut$u cannot escape as closure across .xao2")):
+            return ("Self-test failed: *$u closure uniq bypass not caught: " + (uc if al_truthy(uc) else "nil"))
+        elif al_truthy(uk):
+            return ("Self-test failed: valid *$u UNIQ_CHECKED rejected: " + uk)
+        elif (not al_equal(cm, "Link error: cross-unit capability mismatch for evil$u")):
+            return ("Self-test failed: *$u checked cap bypass not caught: " + (cm if al_truthy(cm) else "nil"))
+        elif (not al_equal(cu, "Link error: cross-unit capability mismatch for evil$u")):
+            return ("Self-test failed: *$u unchecked cap bypass not caught: " + (cu if al_truthy(cu) else "nil"))
+        elif (not al_equal(cc, "Link error: effectful function evil$u cannot escape as closure across .xao2 without !dyn")):
+            return ("Self-test failed: *$u closure cap bypass not caught: " + (cc if al_truthy(cc) else "nil"))
+        elif al_truthy(ck):
+            return ("Self-test failed: valid *$u CAP_CHECKED rejected: " + ck)
+        else:
+            return None
 
 # Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
 def xal_st_cap_roundtrip(raw):

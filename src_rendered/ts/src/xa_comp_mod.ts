@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 733 fns, 0 structs | 104 effectful]
+// [Alien pure view (ts) | 741 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2400,14 +2400,14 @@ export function xaBuildUserData(mod: unknown): unknown {
   const d9 = xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b);
   const d10 = xaAsm(d9, label("xa_exports_table"));
   const expnames = xaExportNamesFor(mod);
-  const d11 = xaEmitDataExportsBody(expnames, mod, d10);
-  const d12 = xaEmitExportsBtblTermOnto(d11);
-  const __th_1 = d12;
-  const __th_2 = xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_1);
-  const __th_3 = xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_2);
-  const __th_4 = xaEmitExportsTermOnto(__th_3);
-  const __th_5 = xaEmitDataProfTable(mod, __th_4);
-  return reverse(__th_5);
+  const __th_1 = d10;
+  const __th_2 = xaEmitDataExportsBody(expnames, mod, __th_1);
+  const __th_3 = xaEmitExportsBtblTermOnto(__th_2);
+  const __th_4 = xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_3);
+  const __th_5 = xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_4);
+  const __th_6 = xaEmitExportsTermOnto(__th_5);
+  const __th_7 = xaEmitDataProfTable(mod, __th_6);
+  return reverse(__th_7);
 }
 
 /** Pre-emit and relax the shared runtime code and data prefix once at virtual base `0x400000` for fast repeated compiles. */
@@ -4492,7 +4492,8 @@ export function xaCompileXaoCoreFmt(forms0: unknown, objid: unknown, extalist: u
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const ifm = xaXifPickItemMetas(ifitems, null);
   const mod0m = xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e));
-  const mod1 = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod1a = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod1 = ((!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null)) ? mod1a : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
   const mod1s = (al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) ? mod1s0 : xaCheckFnCapsMod(mod1s0, null));
@@ -4573,27 +4574,104 @@ export function xaCompileStdlibXao6(): unknown {
   return xaCompileXao6Core(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
+/** Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair. */
+export function xaXaoChkExtalist(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    throw new Error("Malformed XAO externs list");
+  } else {
+    const e = head(xs);
+    if ((!pairp(e))) {
+      throw new Error("Malformed XAO externs entry");
+    } else {
+      const k = head(e);
+      const v = tail(e);
+      const kok = ((symbolp(k) && al_bool((!(k === null)))) || stringp(k));
+      const vok = (numberp(v) ? true : ((pairp(v) && numberp(head(v))) ? (() => {
+  const r = tail(v);
+  return (numberp(r) || (pairp(r) && (numberp(head(r)) && numberp(tail(r)))));
+})() : null));
+      if ((al_truthy(kok) && al_truthy(vok))) {
+        return xaXaoChkExtalist(tail(xs));
+      } else {
+        throw new Error("Malformed XAO externs entry");
+      }
+    }
+  }
+}
+
+/** Validate that every XAO interface item is a well-formed `(xif-meta ...)` or `(xif-sig ...)` tuple. */
+export function xaXaoChkIfitems(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    throw new Error("Malformed XAO interface items");
+  } else {
+    const it = head(xs);
+    if (al_truthy(xaXifItemKindP(it, "xif-meta"))) {
+      if ((pairp(tail(it)) && (tail(tail(it)) === null) && al_truthy((() => {
+  const m = nth(1n, it);
+  return (pairp(m) ? (symbolp(head(m)) ? (() => {
+  const mh = stringDowncase(String(head(m)));
+  return (al_equal(mh, "__xa_struct_meta") || al_equal(mh, "__xa_data_meta"));
+})() : null) : null);
+})()))) {
+        return xaXaoChkIfitems(tail(xs));
+      } else {
+        throw new Error("Malformed XAO interface meta item");
+      }
+    } else if (al_truthy(xaXifItemKindP(it, "xif-sig"))) {
+      if ((pairp(tail(it)) && pairp(tail(tail(it))) && pairp(tail(tail(tail(it)))) && (tail(tail(tail(tail(it)))) === null) && stringp(nth(1n, it)) && numberp(nth(2n, it)) && al_truthy((() => {
+  const st = nth(3n, it);
+  return (pairp(st) ? (symbolp(head(st)) ? (al_truthy((() => {
+  const sh = stringDowncase(String(head(st)));
+  return (al_equal(sh, "def") || al_equal(sh, "defun"));
+})()) ? (pairp(tail(st)) && (symbolp(nth(1n, st)) && (pairp(tail(tail(st))) && al_equal(stringDowncase(String(nth(1n, st))), stringDowncase(nth(1n, it)))))) : null) : null) : null);
+})()))) {
+        return xaXaoChkIfitems(tail(xs));
+      } else {
+        throw new Error("Malformed XAO interface sig item");
+      }
+    } else {
+      throw new Error("Unknown XAO interface item");
+    }
+  }
+}
+
+/** Validate and unpack `(externs-alist [interface-items])`, failing closed on trailing forms or malformed items. */
+export function xaXaoUnpackExtforms(extforms: unknown): unknown {
+  if ((extforms === null)) {
+    return cons(null, null);
+  } else if ((!pairp(extforms))) {
+    throw new Error("Malformed XAO extforms");
+  } else if ((tail(extforms) === null)) {
+    const _ok = xaXaoChkExtalist(head(extforms));
+    return cons(head(extforms), null);
+  } else if ((pairp(tail(extforms)) && (tail(tail(extforms)) === null))) {
+    const _ok1 = xaXaoChkExtalist(head(extforms));
+    const _ok2 = xaXaoChkIfitems(head(tail(extforms)));
+    return cons(head(extforms), head(tail(extforms)));
+  } else {
+    throw new Error("Malformed XAO extforms: unexpected trailing forms");
+  }
+}
+
 /**
  * extforms: (externs-alist [interface-items]). interface-items are the sibling
  * modules' struct/data metas and extern signatures (see xa-xao-iface).
  */
 /** @caps !jit */
 export function xaCompileXao(forms: unknown, objid: unknown, extforms: unknown): unknown {
-  if ((extforms === null)) {
-    return xaCompileXaoCore(forms, objid, null, null, null);
-  } else {
-    return xaCompileXaoCore(forms, objid, head(extforms), null, (pairp(tail(extforms)) ? head(tail(extforms)) : null));
-  }
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXaoCore(forms, objid, head(u), null, tail(u));
 }
 
 /** Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object. */
 /** @caps !jit */
 export function xaCompileXao6(forms: unknown, objid: unknown, extforms: unknown): unknown {
-  if ((extforms === null)) {
-    return xaCompileXao6Core(forms, objid, null, null, null);
-  } else {
-    return xaCompileXao6Core(forms, objid, head(extforms), null, (pairp(tail(extforms)) ? head(tail(extforms)) : null));
-  }
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXao6Core(forms, objid, head(u), null, tail(u));
 }
 
 /** Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines. */
@@ -4732,7 +4810,8 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const ifm = xaXifPickItemMetas(ifitems, null);
   const mod0m = xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e));
-  const mod1 = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod1a = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod1 = ((!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null)) ? mod1a : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
   const mod1s = (al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) ? mod1s0 : xaCheckFnCapsMod(mod1s0, null));
@@ -4859,21 +4938,15 @@ export function xaCompileStdlibXao6A64(): unknown {
 /** Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object. */
 /** @caps !jit */
 export function xaCompileXaoA64(forms: unknown, objid: unknown, extforms: unknown): unknown {
-  if ((extforms === null)) {
-    return xaCompileXaoA64Core(forms, objid, null, null, null);
-  } else {
-    return xaCompileXaoA64Core(forms, objid, head(extforms), null, (pairp(tail(extforms)) ? head(tail(extforms)) : null));
-  }
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXaoA64Core(forms, objid, head(u), null, tail(u));
 }
 
 /** Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object. */
 /** @caps !jit */
 export function xaCompileXao6A64(forms: unknown, objid: unknown, extforms: unknown): unknown {
-  if ((extforms === null)) {
-    return xaCompileXao6A64Core(forms, objid, null, null, null);
-  } else {
-    return xaCompileXao6A64Core(forms, objid, head(extforms), null, (pairp(tail(extforms)) ? head(tail(extforms)) : null));
-  }
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXao6A64Core(forms, objid, head(u), null, tail(u));
 }
 
 /** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
@@ -4916,6 +4989,38 @@ export function xaXifStripParams(ps: unknown, acc: unknown): unknown {
   }
 }
 
+/** Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing. */
+export function xaXifEscLineRep(c: unknown): unknown {
+  if (al_equal(c, 92n)) {
+    return "\\\\";
+  } else if (al_equal(c, 10n)) {
+    return "\\n";
+  } else if (al_equal(c, 13n)) {
+    return "\\r";
+  } else {
+    return null;
+  }
+}
+
+/** Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload. */
+export function xaXifEscLineLoop(s: unknown, i: unknown, n: unknown, start: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaJoinRev(cons(al_sub(s, start, n), acc));
+  } else {
+    const r = xaXifEscLineRep(al_at(s, i));
+    if ((r === null)) {
+      return xaXifEscLineLoop(s, (i + 1n), n, start, acc);
+    } else {
+      return xaXifEscLineLoop(s, (i + 1n), n, (i + 1n), cons(r, cons(al_sub(s, start, i), acc)));
+    }
+  }
+}
+
+/** Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing. */
+export function xaXifEscLine(s: unknown): unknown {
+  return xaXifEscLineLoop(s, 0n, al_len(s), 0n, null);
+}
+
 /** Format a typed, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line. */
 export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unknown {
   const fname = stringDowncase(String(nth(1n, f)));
@@ -4930,7 +5035,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
   if ((al_truthy(isgen) || al_truthy(nth(2n, pr)) || (!(al_equal(rtype, 0n))) || al_truthy(tail(pu)) || (!(runiq === null)))) {
     const sp = xaXifStripParams(params, null);
     const stub = (al_truthy(head(sig)) ? [sym("def"), nth(1n, f), sp, sym("->"), rawret, null] : [sym("def"), nth(1n, f), sp, null]);
-    return xaCat5("S ", fname, " ", String(xaListLen(params)), (" " + String(stub) + "\n"));
+    return xaCat5("S ", xaXaoEsc(fname), " ", String(xaListLen(params)), (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n"));
   } else {
     return null;
   }
@@ -5028,16 +5133,16 @@ export function xaXifMetaLines(metas: unknown, acc: unknown): unknown {
   if ((metas === null)) {
     return acc;
   } else {
-    return xaXifMetaLines(tail(metas), cons(("M " + String(head(metas)) + "\n"), acc));
+    return xaXifMetaLines(tail(metas), cons(("M " + xaXifEscLine(xaStdFormatSexp(head(metas))) + "\n"), acc));
   }
 }
 
-/** Prepend space-separated trigger names onto an accumulator for building the XIF1 `T` line. */
+/** Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line. */
 export function xaXifJoinNames(ns: unknown, acc: unknown): unknown {
   if ((ns === null)) {
     return acc;
   } else {
-    return xaXifJoinNames(tail(ns), cons((" " + head(ns)), acc));
+    return xaXifJoinNames(tail(ns), cons((" " + xaXaoEsc(head(ns))), acc));
   }
 }
 
@@ -6612,6 +6717,41 @@ export function xaUmacMaxMgLoop(stk: unknown, best: unknown): unknown {
   }
 }
 
+/** Collect unique `__mg_<id>_*` symbol names across an AST so cross-wave/batch hygiene checks detect derived collisions. */
+export function xaUmacMgUniqLoop(stk: unknown, seen: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      const s = stringDowncase(String(x));
+      const n = al_len(s);
+      const v = (((n > 6n) && al_equal(al_sub(s, 0n, 5n), "__mg_")) ? xaUmacParseMgIdLoop(s, 5n, n, 0n) : -1n);
+      if (((v >= 0n) && (xaAvlGet(s, seen) === null))) {
+        return xaUmacMgUniqLoop(rem, xaAvlPut(s, true, seen), cons(s, acc));
+      } else {
+        return xaUmacMgUniqLoop(rem, seen, acc);
+      }
+    } else if (pairp(x)) {
+      return xaUmacMgUniqLoop(cons(head(x), cons(tail(x), rem)), seen, acc);
+    } else if (vecp(x)) {
+      return xaUmacMgUniqLoop(xaUmacPushVec(x, 0n, al_len(x), rem), seen, acc);
+    } else {
+      return xaUmacMgUniqLoop(rem, seen, acc);
+    }
+  }
+}
+
+/** Insert a list of string keys into an AVL set for deduplicating gensym seed lists across batches. */
+export function xaUmacListToAvl(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaUmacListToAvl(tail(xs), xaAvlPut(head(xs), true, acc));
+  }
+}
+
 /** Collect all literal `__mg_<id>_*` symbol names embedded inside a `defmacro` body so hygiene checks allow them. */
 export function xaUmacMgIdsLoop(stk: unknown, acc: unknown): unknown {
   if ((stk === null)) {
@@ -7285,8 +7425,8 @@ export function xaUmacWalkerSrc(): unknown {
   const __th_8 = cons("(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n", __th_7);
   const __th_9 = cons("(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n", __th_8);
   const __th_10 = cons("(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n", __th_9);
-  const __th_11 = cons("(def __xam_chk_out_l (stk args mid am hn) (if (null stk) t (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (if (or (< id 0) (= id mid)) (__xam_chk_out_l rem args mid am hn) (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (if (or (map-has am2 s) (__xam_derived s am2 7 (len s))) (__xam_chk_out_l rem args mid am2 hn) (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))) (t (__xam_chk_out_l rem args mid am hn))))) ((pairp x) (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) \"__xa_vec_lit\")) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn)) (t (__xam_chk_out_l rem args mid am hn))))))\n", __th_10);
-  const __th_12 = cons("(def __xam_chk_out (ex args mid hn) (let ((_ok (__xam_chk_out_l (list ex) args mid 0 hn))) ex))\n", __th_11);
+  const __th_11 = cons("(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) \"__xa_vec_lit\")) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n", __th_10);
+  const __th_12 = cons("(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n", __th_11);
   const __th_13 = cons("(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n", __th_12);
   const __th_14 = cons("(def __xam_has_mac (x) (__xam_has_loop (list x)))\n", __th_13);
   const __th_15 = cons("(def __xam_bind_one (p lex) (let ((s (if (pairp p) (car p) p))) (if (and (symbolp s) (not (null s))) (let ((sn (string-downcase (str s)))) (if (equal sn \"&rest\") lex (map-put lex sn t))) lex)))\n", __th_14);
@@ -7303,9 +7443,9 @@ export function xaUmacWalkerSrc(): unknown {
   const __th_26 = cons("(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n", __th_25);
   const __th_27 = cons("(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n", __th_26);
   const __th_28 = cons("(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n", __th_27);
-  const __th_29 = cons("(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= tot 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((ex (__xam_chk_out (__xam_call hn args mid) args mid hn))) (__xam_ev ex lex (fx+ step 1) (+ mid 1) (fx+ tot 1) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n", __th_28);
+  const __th_29 = cons("(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n", __th_28);
   const __th_30 = cons("(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n", __th_29);
-  const __th_31 = cons("(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= tot 200000) (error \"Macro expansion count limit exceeded\")) (t (__xam_exp_top_mac (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f)))) (fx+ step 1) (+ mid 1) (fx+ tot 1)))) (list f mid tot)))\n", __th_30);
+  const __th_31 = cons("(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n", __th_30);
   const __th_32 = cons("(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n", __th_31);
   const __th_33 = cons("(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n", __th_32);
   const __th_34 = cons("(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n", __th_33);
@@ -7313,8 +7453,8 @@ export function xaUmacWalkerSrc(): unknown {
   const __th_36 = cons("(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (symbolp t0) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"struct\")) nil) ((or (equal ts \"list\") (equal ts \"vec\")) (or (__xam_has_res_l (list p0)) (not (__xam_tctor_p p0)))) (t t))) t)) nil))\n", __th_35);
   const __th_37 = cons("(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n", __th_36);
   const __th_38 = cons("(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n", __th_37);
-  const __th_39 = cons("(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid tot) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n", __th_38);
-  return cons("(def __xam_expand_batch (pairs start-id start-tot) (__xam_expand_batch_l pairs start-id start-tot nil))\n", __th_39);
+  const __th_39 = cons("(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n", __th_38);
+  return cons("(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n", __th_39);
 })());
 }
 
@@ -7489,7 +7629,7 @@ export function xaUmacAllow(stk: unknown, rset: unknown): unknown {
 
 /** Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel. */
 /** @caps !jit */
-export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown, curTot: unknown, amap: unknown, firstP: unknown, bsize: unknown, left: unknown, rset: unknown): unknown {
+export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown, curTot: unknown, amap: unknown, firstP: unknown, bsize: unknown, left: unknown, rset: unknown, seedMgs: unknown): unknown {
   if (((work === null) && (firstP === null))) {
     return cons(true, [amap, curId, curTot, left]);
   } else {
@@ -7507,7 +7647,7 @@ export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown
 })();
     const blim = (xaUmacBatchFuel() + allow);
     const cap = ((avail < blim) ? avail : blim);
-    const res = ((cap <= 0n) ? [sym("err"), "Macro expansion step budget exceeded", 0n, 0n] : xaJitSandboxStats(bundle, "__xam_expand_batch", [chunk, curId, curTot], "none", 67108864n, cap));
+    const res = ((cap <= 0n) ? [sym("err"), "Macro expansion step budget exceeded", 0n, 0n] : xaJitSandboxStats(bundle, "__xam_expand_batch", [chunk, curId, curTot, seedMgs], "none", 67108864n, cap));
     const used = ((vecp(res) && (al_len(res) > 2n) && numberp(al_at(res, 2n))) ? al_at(res, 2n) : 0n);
     const left2 = (avail - used);
     if ((!(al_equal(al_at(res, 0n), sym("ok"))))) {
@@ -7515,7 +7655,7 @@ export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown
       const emsg = ((al_truthy(xaUmacFuelErrP(emsg0)) && (avail < blim)) ? "Macro expansion step budget exceeded" : emsg0);
       const clen = xaListLen(chunk);
       if (((clen > 1n) && al_truthy(xaUmacIsOomErrP(emsg)))) {
-        return xaUmacExecBatches(bundle, work, curId, curTot, amap, firstP, al_div(clen, 2n), left2, rset);
+        return xaUmacExecBatches(bundle, work, curId, curTot, amap, firstP, al_div(clen, 2n), left2, rset, seedMgs);
       } else {
         return cons(null, emsg);
       }
@@ -7525,7 +7665,8 @@ export function xaUmacExecBatches(bundle: unknown, work: unknown, curId: unknown
       const nid = nth(1n, out);
       const ntot = nth(2n, out);
       const amap2 = xaUmacPutBatch(pairs, amap);
-      return xaUmacExecBatches(bundle, rem, nid, ntot, amap2, null, bsize, left2, rset);
+      const seed2 = ((rem === null) ? seedMgs : xaUmacMgUniqLoop([pairs], xaUmacListToAvl(seedMgs, null), seedMgs));
+      return xaUmacExecBatches(bundle, rem, nid, ntot, amap2, null, bsize, left2, rset, seed2);
     }
   }
 }
@@ -7816,7 +7957,8 @@ export function xaUmacRunPassH(forms: unknown, startId: unknown, passNum: unknow
       const skel = nth(1n, pinfo);
       const work = nth(2n, pinfo);
       const hset2 = xaUmacRecordPrivHelpers(nth(4n, pinfo), hset);
-      const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, nth(3n, pinfo));
+      const smgs = xaUmacMgUniqLoop([forms], null, null);
+      const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, nth(3n, pinfo), smgs);
       if ((head(bres) === null)) {
         return bres;
       } else {
@@ -7878,7 +8020,8 @@ export function xaUmacRunPassTryH(forms: unknown, startId: unknown, passNum: unk
         const skel = nth(1n, pinfo);
         const work = nth(2n, pinfo);
         const hset2 = xaUmacRecordPrivHelpers(nth(4n, pinfo), hset);
-        const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, nth(3n, pinfo));
+        const smgs = xaUmacMgUniqLoop([forms], null, null);
+        const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, nth(3n, pinfo), smgs);
         if ((head(bres) === null)) {
           return bres;
         } else {
@@ -8711,7 +8854,8 @@ export function xaXaoRunBaseWaves(forms: unknown, baseMset: unknown, startId: un
       const bundle = xaAppendFast(helpers, xaAppendFast(macFns, walker));
       const rset = xaUmacReadySet(ready, null);
       const part = xaUmacPartition(forms, rset, 0n, null, null);
-      const bres = xaUmacExecBatches(bundle, tail(part), startId, 0n, null, true, 512n, left, rset);
+      const smgs = xaUmacMgUniqLoop([forms], null, null);
+      const bres = xaUmacExecBatches(bundle, tail(part), startId, 0n, null, true, 512n, left, rset, smgs);
       if ((head(bres) === null)) {
         return bres;
       } else {

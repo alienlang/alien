@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 467 fns, 0 structs | 116 effectful]
+// [Alien pure view (rust) | 475 fns, 0 structs | 123 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2547,17 +2547,20 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
                 xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
             }
         } else if ((c == 39) || (c == 96) || (c == 44)) {
-            let ni = (if ((c == 44) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)) { al_wrap((i + 2)) } else { al_wrap((i + 1)) });
+            let is_spl = ((c == 44) && ((al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 64)));
+            let ni = (if al_truthy(is_spl) { al_wrap((i + 2)) } else { al_wrap((i + 1)) });
+            let nrefs: HashMap<Val, Val> = (if al_truthy(is_spl) { map_put(refs, "xa-std-proper-list-p", true) } else { refs }); // !unique
+            let mst_s = (if al_truthy(is_spl) { (if al_truthy(in_mod) { map_put(mst, 13, map_put(al_at(mst, 13), "xa-std-proper-list-p", true)) } else { map_put(mst, 12, map_put(al_at(mst, 12), "xa-std-proper-list-p", true)) }) } else { mst });
             if (depth == bdepth) {
-                xal_scan_loop(s, ni, n, depth, ((c == 39) || (c == 96)), 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+                xal_scan_loop(s, ni, n, depth, ((c == 39) || (c == 96)), 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_s)
             } else if al_truthy(xal_scan_in_hdr_p(hst)) {
-                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), (if (hst == 14) { al_at(mst, 10) } else { 0 }), mst, defuns, ldefuns, top_ord);
-                xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst_s, 7), (if (hst == 14) { al_at(mst_s, 10) } else { 0 }), mst_s, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, ni, n, depth, None, 0, 0, "", 0, d2, ld2, to2, nrefs, nmst)
             } else {
-                let nmst0 = (if ((hst == 8) || (hst == 7)) { xal_push_decl_tok(mst, (&s[i..ni] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { mst });
+                let nmst0 = (if ((hst == 8) || (hst == 7)) { xal_push_decl_tok(mst_s, (&s[i..ni] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { mst_s });
                 let nmst = (if ((hst == 4) && (depth == al_wrap((bdepth + 3)))) { map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) } else { nmst0 });
                 let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
-                xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+                xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
             }
         } else if (c == 40) {
             if (depth == bdepth) {
@@ -2614,8 +2617,11 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
             let is_sym = ((!al_truthy(is_dot)) && (!al_truthy(is_int)));
             let raw_tok = (if (al_truthy(is_sym) || (!(hst == 0))) { (if (c == 124) { xal_bar_name((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { (&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) } else { "" });
             let tok = (if al_truthy(has_up) { string_downcase(raw_tok) } else { raw_tok });
-            let nrefs: HashMap<Val, Val> = (if al_truthy(is_sym) { map_put(refs, tok, true) } else { refs }); // !unique
-            let mst_tr = (if al_truthy(is_sym) { (if al_truthy(in_mod) { map_put(mst, 13, map_put(al_at(mst, 13), tok, true)) } else { map_put(mst, 12, map_put(al_at(mst, 12), tok, true)) }) } else { mst });
+            let is_uspl = (if al_truthy(is_sym) { (tok == "unquote-splicing") } else { None });
+            let nrefs0: HashMap<Val, Val> = (if al_truthy(is_sym) { map_put(refs, tok, true) } else { refs }); // !unique
+            let nrefs: HashMap<Val, Val> = (if al_truthy(is_uspl) { map_put(nrefs0, "xa-std-proper-list-p", true) } else { nrefs0 }); // !unique
+            let mst_tr0 = (if al_truthy(is_sym) { (if al_truthy(in_mod) { map_put(mst, 13, map_put(al_at(mst, 13), tok, true)) } else { map_put(mst, 12, map_put(al_at(mst, 12), tok, true)) }) } else { mst });
+            let mst_tr = (if al_truthy(is_uspl) { (if al_truthy(in_mod) { map_put(mst_tr0, 13, map_put(al_at(mst_tr0, 13), "xa-std-proper-list-p", true)) } else { map_put(mst_tr0, 12, map_put(al_at(mst_tr0, 12), "xa-std-proper-list-p", true)) }) } else { mst_tr0 });
             if (depth == bdepth) {
                 xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
             } else if (hst == 1) {
@@ -2927,13 +2933,13 @@ pub fn xal_load_sig_cache(key: Val, cache_path: Val) -> Val {
 }
 
 /// Format externs alist
-/// Format extern signature alist entries (arity plus optional uniqueness and capability masks) as S-expression strings.
+/// Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
 pub fn xal_fmt_extern_items(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
         let e = head(xs);
-        let nm = head(e);
+        let nm = format_sexp(head(e));
         let v = tail(e);
         let item = (if pairp(v) { {
     let ar = head(v);
@@ -4264,27 +4270,49 @@ pub fn xal_collect_all_uexp(iobjs: Val, mp: HashMap<Val, Val>) -> HashMap<Val, V
     }
 }
 
-/// Strip the trailing '$u' uniqueness specialization suffix from a mangled symbol name.
-pub fn xal_strip_uniq_suffix(s: Val) -> Val {
+/// Return the base name without a trailing '$u' unchecked-entry suffix, or nil if absent.
+pub fn xal_opt_strip_u(s: Val) -> Val {
     let n = s.len();
     if ((n >= 3) && al_truthy(string_eq_at(s, al_wrap((n - 2)), "$u"))) {
         (&s[0..al_wrap((n - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
-        s
+        None
     }
 }
 
-/// Classify a relocation symbol as ('fn . name) or ('clo . name) for cross-unit !unique and capability verification.
+/// Classify a relocation symbol as #(kind raw stripped-or-nil); closures never strip '$u' so '*$u' names cannot evade checks.
 pub fn xal_parse_rel_sym(sym_2: Val) -> Val {
     let n = sym_2.len();
     if ((n >= 5) && al_truthy(string_eq_at(sym_2, 0, "xfn:"))) {
-        cons(sym("fn"), string_downcase(xal_strip_uniq_suffix((&sym_2[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+        let raw = string_downcase((&sym_2[4..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        vec![sym("fn"), raw, xal_opt_strip_u(raw)]
     } else if ((n >= 7) && al_truthy(string_eq_at(sym_2, 0, "xa_fn_"))) {
-        cons(sym("fn"), string_downcase(xal_strip_uniq_suffix((&sym_2[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+        let raw = string_downcase((&sym_2[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        vec![sym("fn"), raw, xal_opt_strip_u(raw)]
     } else if ((n >= 6) && al_truthy(string_eq_at(sym_2, 0, "xclo:"))) {
-        cons(sym("clo"), string_downcase(xal_strip_uniq_suffix((&sym_2[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+        vec![sym("clo"), string_downcase((&sym_2[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), None]
     } else if ((n >= 8) && al_truthy(string_eq_at(sym_2, 0, "xa_clo_"))) {
-        cons(sym("clo"), string_downcase(xal_strip_uniq_suffix((&sym_2[7..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))
+        vec![sym("clo"), string_downcase((&sym_2[7..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), None]
+    } else {
+        None
+    }
+}
+
+/// Verify one candidate function name against global UNIQ_EXPORT masks and the caller's UNIQ_CHECKED set.
+pub fn xal_check_one_uniq(kind: Val, fn_: Val, oi: Val, obj_uchk: Val, all_uexp: Val) -> Val {
+    let exp = all_uexp.get(fn_);
+    if exp.is_none() {
+        None
+    } else if al_eq(kind, sym("clo")) {
+        concat("Link error: !unique function ", fn_, " cannot escape as closure across .xao2")
+    } else if (!(head(exp) == oi)) {
+        let want = tail(exp);
+        let got = obj_uchk.get(fn_);
+        if (al_truthy(got) && (got == want)) {
+            None
+        } else {
+            concat("Link error: cross-unit !unique contract mismatch for ", fn_)
+        }
     } else {
         None
     }
@@ -4300,23 +4328,19 @@ pub fn xal_check_obj_uniq_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_uchk: V
         if parsed.is_none() {
             xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
         } else {
-            let kind = head(parsed);
-            let fn_ = tail(parsed);
-            let exp = all_uexp.get(fn_);
-            if exp.is_none() {
-                xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
-            } else if al_eq(kind, sym("clo")) {
-                concat("Link error: !unique function ", fn_, " cannot escape as closure across .xao2")
-            } else if (!(head(exp) == oi)) {
-                let want = tail(exp);
-                let got = obj_uchk.get(fn_);
-                if (al_truthy(got) && (got == want)) {
-                    xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
-                } else {
-                    concat("Link error: cross-unit !unique contract mismatch for ", fn_)
-                }
+            let kind = al_at(parsed, 0);
+            let raw = al_at(parsed, 1);
+            let alt = al_at(parsed, 2);
+            let e1 = xal_check_one_uniq(kind, raw, oi, obj_uchk, all_uexp);
+            if al_truthy(e1) {
+                e1
             } else {
-                xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+                let e2 = (if al_truthy(alt) { xal_check_one_uniq(kind, alt, oi, obj_uchk, all_uexp) } else { None });
+                if al_truthy(e2) {
+                    e2
+                } else {
+                    xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp)
+                }
             }
         }
     }
@@ -4377,6 +4401,47 @@ pub fn xal_collect_cap_info(iobjs: Val, all_cexp: HashMap<Val, Val>, any_ee: Val
     }
 }
 
+/// Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules.
+pub fn xal_check_one_cap(kind: Val, fn_: Val, oi: Val, obj_ee: Val, obj_cchk: Val, all_cexp: Val) -> Val {
+    let exp = all_cexp.get(fn_);
+    if exp.is_none() {
+        None
+    } else {
+        let owner = head(exp);
+        let cmask = tail(exp);
+        if al_eq(kind, sym("clo")) {
+            if (owner == oi) {
+                if ((cmask > 0) && (!al_truthy(obj_ee))) {
+                    concat("Link error: effectful function ", fn_, " cannot escape as closure across .xao2 without !dyn")
+                } else {
+                    None
+                }
+            } else {
+                let got = obj_cchk.get(fn_);
+                if (cmask > 0) {
+                    if (al_truthy(obj_ee) && (got == cmask)) {
+                        None
+                    } else {
+                        concat("Link error: effectful function ", fn_, " cannot escape as closure across .xao2 without !dyn")
+                    }
+                } else if (got == cmask) {
+                    None
+                } else {
+                    concat("Link error: cross-unit capability mismatch for ", fn_)
+                }
+            }
+        } else if (!(owner == oi)) {
+            if (obj_cchk.get(fn_) == cmask) {
+                None
+            } else {
+                concat("Link error: cross-unit capability mismatch for ", fn_)
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// Verify cross-unit capability masks and reject effectful closure escapes without !dyn.
 pub fn xal_check_obj_cap_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_ee: Val, obj_cchk: Val, all_cexp: Val) -> Val {
     if (pos >= n) {
@@ -4387,41 +4452,16 @@ pub fn xal_check_obj_cap_rels(rbin: Val, pos: Val, n: Val, oi: Val, obj_ee: Val,
         if parsed.is_none() {
             xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
         } else {
-            let kind = head(parsed);
-            let fn_ = tail(parsed);
-            let exp = all_cexp.get(fn_);
-            if exp.is_none() {
-                xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
+            let kind = al_at(parsed, 0);
+            let raw = al_at(parsed, 1);
+            let alt = al_at(parsed, 2);
+            let e1 = xal_check_one_cap(kind, raw, oi, obj_ee, obj_cchk, all_cexp);
+            if al_truthy(e1) {
+                e1
             } else {
-                let owner = head(exp);
-                let cmask = tail(exp);
-                if al_eq(kind, sym("clo")) {
-                    if (owner == oi) {
-                        if ((cmask > 0) && (!al_truthy(obj_ee))) {
-                            concat("Link error: effectful function ", fn_, " cannot escape as closure across .xao2 without !dyn")
-                        } else {
-                            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                        }
-                    } else {
-                        let got = obj_cchk.get(fn_);
-                        if (cmask > 0) {
-                            if (al_truthy(obj_ee) && (got == cmask)) {
-                                xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                            } else {
-                                concat("Link error: effectful function ", fn_, " cannot escape as closure across .xao2 without !dyn")
-                            }
-                        } else if (got == cmask) {
-                            xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                        } else {
-                            concat("Link error: cross-unit capability mismatch for ", fn_)
-                        }
-                    }
-                } else if (!(owner == oi)) {
-                    if (obj_cchk.get(fn_) == cmask) {
-                        xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
-                    } else {
-                        concat("Link error: cross-unit capability mismatch for ", fn_)
-                    }
+                let e2 = (if al_truthy(alt) { xal_check_one_cap(kind, alt, oi, obj_ee, obj_cchk, all_cexp) } else { None });
+                if al_truthy(e2) {
+                    e2
                 } else {
                     xal_check_obj_cap_rels(rbin, npos, n, oi, obj_ee, obj_cchk, all_cexp)
                 }
@@ -5441,9 +5481,9 @@ pub fn xal_plan_file_name() -> Val {
     "_plan_v2.bin"
 }
 
-/// Return the default x86-64 binary signature cache filename (_sigs_v6.bin).
+/// Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
 pub fn xal_sig_file_name() -> Val {
-    "_sigs_v6.bin"
+    "_sigs_v7.bin"
 }
 
 /// Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
@@ -5458,9 +5498,9 @@ pub fn xal_plan_file_name_for(target: Val) -> Val {
 /// Return the target-qualified binary signature cache filename for the active target architecture.
 pub fn xal_sig_file_name_for(target: Val) -> Val {
     if (target.is_none() || (target == "x86_64-linux")) {
-        "_sigs_v6.bin"
+        "_sigs_v7.bin"
     } else {
-        concat("_sigs_v6_", target, ".bin")
+        concat("_sigs_v7_", target, ".bin")
     }
 }
 
@@ -5892,18 +5932,107 @@ pub fn xal_xif_line_end(text: Val, pos: Val, n: Val) -> Val {
     }
 }
 
-/// Split an XIF1 'T' trigger line on ASCII spaces into a list of trigger symbol names.
+/// Split an XIF1 'T' trigger line on ASCII spaces and unescape each token, failing closed on malformed escapes.
 pub fn xal_xif_split_sp(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
     if (i >= n) {
-        reverse((if (start < n) { cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
+        if (start < n) {
+            let u = xal_unesc_slice(s, start, n);
+            if u.is_none() {
+                (None, "Malformed interface trigger line")
+            } else {
+                (reverse(cons(u, acc)), None)
+            }
+        } else {
+            (reverse(acc), None)
+        }
     } else if (al_at(s, i) == 32) {
-        xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (if (start < i) { cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
+        if (start < i) {
+            let u = xal_unesc_slice(s, start, i);
+            if u.is_none() {
+                (None, "Malformed interface trigger line")
+            } else {
+                xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(u, acc))
+            }
+        } else {
+            xal_xif_split_sp(s, al_wrap((i + 1)), n, al_wrap((i + 1)), acc)
+        }
     } else {
         xal_xif_split_sp(s, al_wrap((i + 1)), n, start, acc)
     }
 }
 
+/// Reverse single-line XIF1 payload escapes (\\, \n, \r) on s[a,b), returning nil on malformed escapes or raw CR/LF.
+pub fn xal_xif_unesc_line_loop(s: Val, i: Val, b: Val, start: Val, acc: Val) -> Val {
+    if (i >= b) {
+        bytes_concat(reverse(cons((&s[start..b] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+    } else if ((al_at(s, i) == 10) || (al_at(s, i) == 13)) {
+        None
+    } else if (!(al_at(s, i) == 92)) {
+        xal_xif_unesc_line_loop(s, al_wrap((i + 1)), b, start, acc)
+    } else if (al_wrap((i + 1)) >= b) {
+        None
+    } else {
+        let c = al_at(s, al_wrap((i + 1)));
+        let rep = (if (c == 92) { "\\" } else { (if (c == 110) { "\n" } else { (if (c == 114) { "\r" } else { None }) }) });
+        if rep.is_none() {
+            None
+        } else {
+            xal_xif_unesc_line_loop(s, al_wrap((i + 2)), b, al_wrap((i + 2)), cons(rep, cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+        }
+    }
+}
+
+/// Decode an escaped XIF1 'M' or 'S' payload slice, returning nil if framing escapes are malformed.
+pub fn xal_xif_unesc_line(s: Val, a: Val, b: Val) -> Val {
+    if (a >= b) {
+        None
+    } else {
+        xal_xif_unesc_line_loop(s, a, b, a, None)
+    }
+}
+
+/// Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+// !caps: !try
+pub fn xal_xif_valid_meta_p(m: Val) -> Val {
+    let r = xa_try((|| {
+    parse_lisp(m)
+}));
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        None
+    } else {
+        let fs = al_at(r, 1);
+        (if pairp(fs) { (if tail(fs).is_none() { {
+    let f = head(fs);
+    (if pairp(f) { (if symbolp(head(f)) { {
+    let h = string_downcase(head(f).to_string());
+    ((h == "__xa_struct_meta") || (h == "__xa_data_meta"))
+} } else { None }) } else { None })
+} } else { None }) } else { None })
+    }
+}
+
+/// Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+// !caps: !try
+pub fn xal_xif_valid_stub_p(name: Val, stub: Val) -> Val {
+    let r = xa_try((|| {
+    parse_lisp(stub)
+}));
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        None
+    } else {
+        let fs = al_at(r, 1);
+        (if pairp(fs) { (if tail(fs).is_none() { {
+    let f = head(fs);
+    (if pairp(f) { (if symbolp(head(f)) { (if al_truthy({
+    let h = string_downcase(head(f).to_string());
+    ((h == "def") || (h == "defun"))
+}) { (pairp(tail(f)) && (symbolp(nth(1, f)) && (pairp(tail(tail(f))) && (string_downcase((nth(1, f)).to_string()) == string_downcase(name))))) } else { None }) } else { None }) } else { None })
+} } else { None }) } else { None })
+    }
+}
+
 /// S line body "name arity stub": returns (vec name arity stub-text) or nil
+// !caps: !try
 pub fn xal_xif_parse_sig(body: Val) -> Val {
     let n = body.len();
     let s1 = string_find(body, " ", 0);
@@ -5916,13 +6045,24 @@ pub fn xal_xif_parse_sig(body: Val) -> Val {
         } else if (!(al_truthy(xal_is_int_slice(body, al_wrap((s1 + 1)), s2)))) {
             None
         } else {
-            let (ar, ok) = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2);
-            vec![(&body[0..s1] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ar, (&body[al_wrap((s2 + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]
+            let nm = xal_unesc_slice(body, 0, s1);
+            let stub = xal_xif_unesc_line(body, al_wrap((s2 + 1)), n);
+            if (nm.is_none() || stub.is_none()) {
+                None
+            } else {
+                let (ar, ok) = xal_parse_int_slice(body, al_wrap((s1 + 1)), s2);
+                if (al_truthy(ok) && (ar >= 0) && al_truthy(xal_xif_valid_stub_p(nm, stub))) {
+                    vec![nm, ar, stub]
+                } else {
+                    None
+                }
+            }
         }
     }
 }
 
 /// Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
+// !caps: !try
 pub fn xal_xif_parse_loop(text: Val, pos: Val, n: Val, trigs: Val, metas: Val, sigs: Val) -> Val {
     if (pos >= n) {
         (vec![trigs, reverse(metas), reverse(sigs)], None)
@@ -5935,9 +6075,19 @@ pub fn xal_xif_parse_loop(text: Val, pos: Val, n: Val, trigs: Val, metas: Val, s
             let c = al_at(text, pos);
             if ((al_wrap((e - pos)) > 1) && (al_at(text, al_wrap((pos + 1))) == 32)) {
                 if (c == 84) {
-                    xal_xif_parse_loop(text, nxt, n, xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None), metas, sigs)
+                    let (ts, terr) = xal_xif_split_sp(text, al_wrap((pos + 2)), e, al_wrap((pos + 2)), None);
+                    if al_truthy(terr) {
+                        (None, terr)
+                    } else {
+                        xal_xif_parse_loop(text, nxt, n, ts, metas, sigs)
+                    }
                 } else if (c == 77) {
-                    xal_xif_parse_loop(text, nxt, n, trigs, cons((&text[al_wrap((pos + 2))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), metas), sigs)
+                    let m = xal_xif_unesc_line(text, al_wrap((pos + 2)), e);
+                    if (al_truthy(m) && al_truthy(xal_xif_valid_meta_p(m))) {
+                        xal_xif_parse_loop(text, nxt, n, trigs, cons(m, metas), sigs)
+                    } else {
+                        (None, "Malformed interface metadata line")
+                    }
                 } else if (c == 83) {
                     let sg = xal_xif_parse_sig((&text[al_wrap((pos + 2))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                     if al_truthy(sg) {
@@ -5958,6 +6108,7 @@ pub fn xal_xif_parse_loop(text: Val, pos: Val, n: Val, trigs: Val, metas: Val, s
 }
 
 /// Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+// !caps: !try
 pub fn xal_xif_parse(text: Val) -> Val {
     if (!(al_truthy(string_eq_at(text, 0, "XIF1\n")))) {
         (None, "Invalid interface header")
@@ -5968,7 +6119,7 @@ pub fn xal_xif_parse(text: Val) -> Val {
 
 /// Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 pub fn xal_xif_path(cache_dir: Val, comp_key: Val, h16: Val) -> Val {
-    xal_path_join(cache_dir, concat("xif_", xal_hash16_multi(vec![comp_key, "xif2", h16]), ".xif"))
+    xal_path_join(cache_dir, concat("xif_", xal_hash16_multi(vec![comp_key, "xif3", h16]), ".xif"))
 }
 
 /// Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
@@ -6031,12 +6182,30 @@ pub fn xal_ensure_ifaces(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, c
 /// defining the same name with different layouts would silently share the type
 /// tag and confuse every cross-module accessor. Modules that only USE a type
 /// carry no meta for it, so they are unaffected.
+/// Unescape the first double-quoted string literal in an XIF1 'M' metadata S-expression.
+pub fn xal_xif_meta_name_loop(m: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if (al_at(m, i) == 34) {
+        bytes_concat(reverse(cons((&m[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+    } else if (al_at(m, i) == 92) {
+        if (al_wrap((i + 1)) >= n) {
+            None
+        } else {
+            let c = al_at(m, al_wrap((i + 1)));
+            let rep = (if (c == 110) { "\n" } else { (if (c == 116) { "\t" } else { (if (c == 114) { "\r" } else { (if (c == 34) { "\"" } else { (if (c == 92) { "\\" } else { (&m[al_wrap((i + 1))..al_wrap((i + 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) }) }) }) });
+            xal_xif_meta_name_loop(m, al_wrap((i + 2)), n, al_wrap((i + 2)), cons(rep, cons((&m[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
+        }
+    } else {
+        xal_xif_meta_name_loop(m, al_wrap((i + 1)), n, start, acc)
+    }
+}
+
 /// Extract the double-quoted struct/data type name from an XIF1 'M' metadata S-expression.
 pub fn xal_xif_meta_name(m: Val) -> Val {
     let q1 = string_find(m, "\"", 0);
-    let q2 = (if (q1 >= 0) { string_find(m, "\"", al_wrap((q1 + 1))) } else { -1 });
-    if ((q1 >= 0) && (q2 > q1)) {
-        (&m[al_wrap((q1 + 1))..q2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    if (q1 >= 0) {
+        xal_xif_meta_name_loop(m, al_wrap((q1 + 1)), m.len(), al_wrap((q1 + 1)), None)
     } else {
         None
     }
@@ -6200,13 +6369,13 @@ pub fn xal_xif_meta_items_one(metas: Val, acc: Val) -> Val {
     }
 }
 
-/// Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries.
+/// Format sorted referenced sibling signatures into '(xif-sig "<name>" <arity> <stub>)' entries with escaped string literals.
 pub fn xal_xif_sig_items(names: Val, smap: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
         let r = smap.get(head(names));
-        xal_xif_sig_items(tail(names), smap, cons(bytes_concat(vec!["(xif-sig \"", head(names), "\" ", (al_at(r, 1)).to_string(), " ", al_at(r, 2), ")\n"]), acc))
+        xal_xif_sig_items(tail(names), smap, cons(bytes_concat(vec!["(xif-sig ", format_sexp(head(names)), " ", (al_at(r, 1)).to_string(), " ", al_at(r, 2), ")\n"]), acc))
     }
 }
 
@@ -6601,7 +6770,7 @@ pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, 
         let selfrec = (al_at(ictx, 0)).get(idx);
         let exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), HashMap::new()), None));
         let ext_bytes = concat(xal_format_externs(exts), xal_xif_text_for(idx, cbin, ibin, ictx));
-        let key_parts = (if (global_decls_h16.len() == 0) { vec![compiler_key, "xif2", obj_id, src_h16, ext_bytes] } else { vec![compiler_key, "xif2", obj_id, src_h16, ext_bytes, global_decls_h16] });
+        let key_parts = (if (global_decls_h16.len() == 0) { vec![compiler_key, "xif3", obj_id, src_h16, ext_bytes] } else { vec![compiler_key, "xif3", obj_id, src_h16, ext_bytes, global_decls_h16] });
         let key16 = xal_hash16_multi(key_parts);
         let raw_stem = xal_strip_ext(xal_path_basename(orig_path));
         let stem = xal_safe_stem(raw_stem, concat("eng", idx.to_string()));
@@ -7071,8 +7240,17 @@ pub fn xal_run_self_test_sigs() -> Val {
         "Self-test failed: comment or string leaked into referenced_syms"
     } else if df.contains_key("quoted-fn") {
         "Self-test failed: quoted-fn wrongly recorded as defun"
-    } else if (!(ext_str == "((ext-fn . 1) (mut 1 . 1) (log1 1 0 . 1) (um 2 1 . 257))\n")) {
+    } else if (!(ext_str == "((\"ext-fn\" . 1) (\"mut\" 1 . 1) (\"log1\" 1 0 . 1) (\"um\" 2 1 . 257))\n")) {
         concat("Self-test failed: bad format-externs: ", ext_str)
+    } else if al_truthy({
+    let evil_nm = "z . 0)) ((xif-sig \"id-vec\" 1 (def id-vec (v) -> !vec nil))) ;";
+    let evil_ext = xal_format_externs(vec![cons(evil_nm, 0)]);
+    let parsed_e = parse_lisp(evil_ext);
+    (!(pairp(parsed_e) && tail(parsed_e).is_none() && pairp(head(parsed_e)) && tail(head(parsed_e)).is_none() && (head(head(head(parsed_e))) == evil_nm) && (tail(head(head(parsed_e))) == 0)))
+}) {
+        "Self-test failed: xal-format-externs did not neutralize symbol injection"
+    } else if (!(al_at(xal_scan_sigs("(def f (xs) `(1 ,@xs))\n"), 3)).contains_key("xa-std-proper-list-p")) {
+        "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref"
     } else if (!(al_truthy(xal_is_int_slice("99999999999999999999", 0, 20)))) {
         "Self-test failed: BigInt token should scan as integer"
     } else {
@@ -7149,7 +7327,7 @@ pub fn xal_run_self_test_sigs() -> Val {
                                 "Self-test failed: XSG7 decl signature mismatch"
                             } else if ((!(umap_u.get("mut") == 1)) || umap_s.contains_key("mut") || (al_at(sum_u, 7) == al_at(sum_s, 7)) || (!(umap_m.get("mfn") == 10)) || (!(umap_mod.get("um/mu") == 1)) || umap_mod.contains_key("um/hu")) {
                                 "Self-test failed: !unique umask extraction or hash invalidation"
-                            } else if ((!(ext_u == "((mut 1 . 1))\n")) || (!(ext_s == "((mut . 1))\n"))) {
+                            } else if ((!(ext_u == "((\"mut\" 1 . 1))\n")) || (!(ext_s == "((\"mut\" . 1))\n"))) {
                                 concat("Self-test failed: !unique externs formatting: ", ext_u, " / ", ext_s)
                             } else if (cpm_c0.contains_key("cfn") || (!(cpm_c1.get("cfn") == 1)) || (al_at(sum_c0, 7) == al_at(sum_c1, 7)) || (!(cpm_c2.get("cret") == 258)) || (!(cpm_c3.get("cnil") == 129)) || (!(cpm_cm.get("cm/cpub") == 16)) || cpm_cm.contains_key("cm/chid") || (!(al_at(ccache1.get("c.aln"), 9) == al_at(sum_c1, 9)))) {
                                 "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip"
@@ -7164,21 +7342,33 @@ pub fn xal_run_self_test_sigs() -> Val {
     }
 }
 
-/// Interface (XIF1) protocol: trigger/meta/sig lines parse, bad input is rejected
+/// Interface (XIF1) protocol: trigger/meta/sig lines parse, escaped weird names round-trip, bad input is rejected
+// !caps: !try
 pub fn xal_run_self_test_xif() -> Val {
-    let txt = bytes_concat(vec!["XIF1\n", "T pt make-pt mod:m\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n"]);
+    let txt = bytes_concat(vec!["XIF1\n", "T pt make-pt mod:m a\\sb\n", "M (__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)\n", "S make-pt 1 (def make-pt ((x any)) -> pt nil)\n", "S a\\s\"b 1 (def |a \"b| ((x i64)) -> i64 nil)\n"]);
     let (rec, err) = xal_xif_parse(txt);
     if al_truthy(err) {
         concat("Self-test failed: interface parse: ", err)
-    } else if (!((al_at(rec, 0) == vec!["pt", "make-pt", "mod:m"]) && (xal_list_len(al_at(rec, 1)) == 1) && (head(al_at(rec, 1)) == "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") && (xal_list_len(al_at(rec, 2)) == 1) && (al_at(head(al_at(rec, 2)), 0) == "make-pt") && (al_at(head(al_at(rec, 2)), 1) == 1) && (al_at(head(al_at(rec, 2)), 2) == "(def make-pt ((x any)) -> pt nil)"))) {
+    } else if (!((al_at(rec, 0) == vec!["pt", "make-pt", "mod:m", "a b"]) && (xal_list_len(al_at(rec, 1)) == 1) && (head(al_at(rec, 1)) == "(__xa_struct_meta \"pt\" 1 (0) 0 (any) nil)") && (xal_list_len(al_at(rec, 2)) == 2) && (al_at(head(al_at(rec, 2)), 0) == "make-pt") && (al_at(head(al_at(rec, 2)), 1) == 1) && (al_at(head(al_at(rec, 2)), 2) == "(def make-pt ((x any)) -> pt nil)") && (al_at(head(tail(al_at(rec, 2))), 0) == "a \"b") && (xal_xif_meta_name("(__xa_struct_meta \"p\\\"t\" 1)") == "p\"t"))) {
         "Self-test failed: bad interface record"
     } else {
-        let (_r2, e2) = xal_xif_parse("XIF0\n");
-        let (_r3, e3) = xal_xif_parse("XIF1\nS broken\n");
-        if (al_truthy(e2) && al_truthy(e3)) {
-            None
+        let smap = map_put(HashMap::new(), "a \"b", vec![0, 1, "(def |a \"b| ((x i64)) -> i64 nil)"]);
+        let sits = xal_xif_sig_items(vec!["a \"b"], smap, None);
+        let parsed_s = parse_lisp(head(sits));
+        if (!(pairp(parsed_s) && tail(parsed_s).is_none() && (nth(1, head(parsed_s)) == "a \"b"))) {
+            "Self-test failed: xal-xif-sig-items did not escape quote in name"
         } else {
-            "Self-test failed: malformed interface accepted"
+            let (_r2, e2) = xal_xif_parse("XIF0\n");
+            let (_r3, e3) = xal_xif_parse("XIF1\nS broken\n");
+            let (_r4, e4) = xal_xif_parse("XIF1\nS f 1 (def g (x) nil)\n");
+            let (_r5, e5) = xal_xif_parse("XIF1\nS f 1 (def f (x) nil) (def h () nil)\n");
+            let (_r6, e6) = xal_xif_parse("XIF1\nM (def bogus () 1)\n");
+            let (_r7, e7) = xal_xif_parse("XIF1\nT bad\\q\n");
+            if (al_truthy(e2) && al_truthy(e3) && al_truthy(e4) && al_truthy(e5) && al_truthy(e6) && al_truthy(e7)) {
+                None
+            } else {
+                "Self-test failed: malformed interface accepted"
+            }
         }
     }
 }
@@ -7249,10 +7439,56 @@ pub fn xal_st_uniq_link_checks() -> Val {
                     } else if al_truthy(xal_may_have_defmacro_p("(def |f| () 1e999)\n(def |a\\|defmacro| () 1)")) {
                         "Self-test failed: defmacro detector false positive on |...|"
                     } else {
-                        None
+                        xal_st_dollar_u_checks()
                     }
                 }
             }
+        }
+    }
+}
+
+/// Verify functions literally named '*$u' cannot bypass cross-unit !unique or capability verification.
+// !caps: (!fs !exec !actors !try)
+pub fn xal_st_dollar_u_checks() -> Val {
+    let (qu1, eu1) = xal_st_cap_roundtrip("XAO1 o_du1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:mut$u 0\nTEXT_DEF xfn:mut$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_EXPORT mut$u 1\nEND\n");
+    let (qu2m, eu2m) = xal_st_cap_roundtrip("XAO1 o_du2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+    let (qu2u, eu2u) = xal_st_cap_roundtrip("XAO1 o_du2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+    let (qu2c, eu2c) = xal_st_cap_roundtrip("XAO1 o_du2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+    let (qu2k, eu2k) = xal_st_cap_roundtrip("XAO1 o_du2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:mut$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nUNIQ_CHECKED mut$u 1\nEND\n");
+    let (qc1, ec1) = xal_st_cap_roundtrip("XAO1 o_dc1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:evil$u 0\nTEXT_DEF xfn:evil$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT evil$u 17\nEND\n");
+    let (qc2m, ec2m) = xal_st_cap_roundtrip("XAO1 o_dc2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+    let (qc2u, ec2u) = xal_st_cap_roundtrip("XAO1 o_dc2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n");
+    let (qc2c, ec2c) = xal_st_cap_roundtrip("XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n");
+    let (qc2k, ec2k) = xal_st_cap_roundtrip("XAO1 o_dc2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n");
+    if (al_truthy(eu1) || al_truthy(eu2m) || al_truthy(eu2u) || al_truthy(eu2c) || al_truthy(eu2k) || al_truthy(ec1) || al_truthy(ec2m) || al_truthy(ec2u) || al_truthy(ec2c) || al_truthy(ec2k)) {
+        "Self-test failed: XAO round-trip error in $u-suffix security test"
+    } else {
+        let um = xal_verify_uniq_links(xal_idx_list(vec![qu1, qu2m], 0, None));
+        let uu = xal_verify_uniq_links(xal_idx_list(vec![qu1, qu2u], 0, None));
+        let uc = xal_verify_uniq_links(xal_idx_list(vec![qu1, qu2c], 0, None));
+        let uk = xal_verify_uniq_links(xal_idx_list(vec![qu1, qu2k], 0, None));
+        let cm = xal_verify_cap_links(xal_idx_list(vec![qc1, qc2m], 0, None));
+        let cu = xal_verify_cap_links(xal_idx_list(vec![qc1, qc2u], 0, None));
+        let cc = xal_verify_cap_links(xal_idx_list(vec![qc1, qc2c], 0, None));
+        let ck = xal_verify_cap_links(xal_idx_list(vec![qc1, qc2k], 0, None));
+        if (!(um == "Link error: cross-unit !unique contract mismatch for mut$u")) {
+            concat("Self-test failed: *$u checked uniq bypass not caught: ", (if al_truthy(um) { um } else { "nil" }))
+        } else if (!(uu == "Link error: cross-unit !unique contract mismatch for mut$u")) {
+            concat("Self-test failed: *$u unchecked uniq bypass not caught: ", (if al_truthy(uu) { uu } else { "nil" }))
+        } else if (!(uc == "Link error: !unique function mut$u cannot escape as closure across .xao2")) {
+            concat("Self-test failed: *$u closure uniq bypass not caught: ", (if al_truthy(uc) { uc } else { "nil" }))
+        } else if al_truthy(uk) {
+            concat("Self-test failed: valid *$u UNIQ_CHECKED rejected: ", uk)
+        } else if (!(cm == "Link error: cross-unit capability mismatch for evil$u")) {
+            concat("Self-test failed: *$u checked cap bypass not caught: ", (if al_truthy(cm) { cm } else { "nil" }))
+        } else if (!(cu == "Link error: cross-unit capability mismatch for evil$u")) {
+            concat("Self-test failed: *$u unchecked cap bypass not caught: ", (if al_truthy(cu) { cu } else { "nil" }))
+        } else if (!(cc == "Link error: effectful function evil$u cannot escape as closure across .xao2 without !dyn")) {
+            concat("Self-test failed: *$u closure cap bypass not caught: ", (if al_truthy(cc) { cc } else { "nil" }))
+        } else if al_truthy(ck) {
+            concat("Self-test failed: valid *$u CAP_CHECKED rejected: ", ck)
+        } else {
+            None
         }
     }
 }

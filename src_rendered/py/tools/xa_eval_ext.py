@@ -6505,10 +6505,10 @@ def xae_mac_derived_p(s, am, i, n):
     else:
         return xae_mac_derived_p(s, am, al_wrap((i + 1)), n)
 
-# Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged __mg_ gensyms.
-def xae_mac_chk_out_loop(stk, args, mid, am, dids):
+# Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+def xae_mac_chk_out_loop(stk, args, mid, am, dids, gm):
     if (stk is None):
-        return True
+        return gm
     else:
         x = head(stk)
         rem = tail(stk)
@@ -6518,25 +6518,29 @@ def xae_mac_chk_out_loop(stk, args, mid, am, dids):
                 return xae_raise(("Macro output cannot emit internal symbol " + str(x)))
             elif ((al_len(s) >= 7) and al_equal(al_sub(s, 0, 5), "__mg_")):
                 id = xae_mac_mgid_loop(s, 5, al_len(s), 0)
-                if ((id < 0) or al_num_eq(id, mid)):
-                    return xae_mac_chk_out_loop(rem, args, mid, am, dids)
+                if (id < 0):
+                    return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                elif al_num_eq(id, mid):
+                    return xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid))
                 else:
                     am2 = (xae_mac_ids_put(dids, xae_mac_mg_collect([args], {})) if numberp(am) else am)
-                    if ((s in am2) or al_truthy(xae_mac_derived_p(s, am2, 7, al_len(s)))):
-                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids)
+                    if (s in am2):
+                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm)
+                    elif (al_truthy(xae_mac_derived_p(s, am2, 7, al_len(s))) and al_truthy((lambda ow: (al_bool((ow is None)) or al_equal(ow, mid)))(gm.get(s)))):
+                        return xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid))
                     else:
                         return xae_raise(("Macro output cannot emit reserved gensym symbol " + str(x)))
             else:
-                return xae_mac_chk_out_loop(rem, args, mid, am, dids)
+                return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
         elif pairp(x):
             if (symbolp(head(x)) and al_equal(string_downcase(str(head(x))), "__xa_vec_lit")):
-                return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids)
+                return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             else:
-                return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids)
+                return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)
         elif vecp(x):
-            return xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), args, mid, am, dids)
+            return xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((al_len(x) - 1)), rem), args, mid, am, dids, gm)
         else:
-            return xae_mac_chk_out_loop(rem, args, mid, am, dids)
+            return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
 
 # Verifies user source code contains no forbidden __xam_ internal macro symbols.
 def xae_mac_chk_no_xam(stk):
@@ -6878,9 +6882,9 @@ def xae_mac_bind_args(fixed, rest_sym, args, lenv, mname):
     else:
         return xae_mac_bind_args(tail(fixed), rest_sym, tail(args), cons(cons(head(fixed), head(args)), lenv), mname)
 
-# Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output.
+# Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_mac_apply(mrec, args, mid, menv):
+def xae_mac_apply(mrec, args, mid, menv, gm):
     mname = al_at(mrec, 0)
     fixed = al_at(mrec, 1)
     rest_sym = al_at(mrec, 2)
@@ -6891,8 +6895,8 @@ def xae_mac_apply(mrec, args, mid, menv):
     _arity = (True if (nargs < 0) else (xae_raise(("Macro " + mname + " expects " + str(nfix) + " arg(s)")) if ((rest_sym is None) and (not al_num_eq(nargs, nfix))) else (xae_raise(("Macro " + mname + " expects at least " + str(nfix) + " arg(s)")) if ((not (rest_sym is None)) and (nargs < nfix)) else True)))
     lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname)
     res, _ng = xae_eval_nt(body, lenv, menv)
-    xae_mac_chk_out_loop([res], args, mid, 0, (al_at(mrec, 4) if (al_len(mrec) > 4) else None))
-    return res
+    gm2 = xae_mac_chk_out_loop([res], args, mid, 0, (al_at(mrec, 4) if (al_len(mrec) > 4) else None), gm)
+    return (res, gm2)
 
 # Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -7107,11 +7111,11 @@ def xae_mac_exp_expr(expr, mmap, lex, step, mid, tot, menv):
             elif ((hn in mmap) and (not (hn in lex))):
                 if (step >= 256):
                     return xae_raise(("Macro expansion depth limit exceeded in " + hn))
-                elif (tot >= 200000):
+                elif (head(tot) >= 200000):
                     return xae_raise("Macro expansion count limit exceeded")
                 else:
-                    ex = xae_mac_apply(mmap.get(hn), args, mid, menv)
-                    return xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), al_wrap((tot + 1)), menv)
+                    ex, gm2 = xae_mac_apply(mmap.get(hn), args, mid, menv, tail(tot))
+                    return xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
             else:
                 na, m1, t1 = xae_mac_exp_list(args, mmap, lex, mid, tot, menv, None)
                 return (cons(hd, na), m1, t1)
@@ -7125,10 +7129,11 @@ def xae_mac_exp_top_mac(f, mmap, step, mid, tot, menv):
             return xae_raise(("Malformed macro call in " + hn))
         elif (step >= 256):
             return xae_raise(("Macro expansion depth limit exceeded in " + hn))
-        elif (tot >= 200000):
+        elif (head(tot) >= 200000):
             return xae_raise("Macro expansion count limit exceeded")
         else:
-            return xae_mac_exp_top_mac(xae_mac_apply(mmap.get(hn), tail(f), mid, menv), mmap, al_wrap((step + 1)), (mid + 1), al_wrap((tot + 1)), menv)
+            ex, gm2 = xae_mac_apply(mmap.get(hn), tail(f), mid, menv, tail(tot))
+            return xae_mac_exp_top_mac(ex, mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
     else:
         return (f, mid, tot)
 
@@ -7323,7 +7328,7 @@ def xae_mac_run_waves(forms, start_id, pass_num):
         if al_num_eq(al_len(mmap), 0):
             return xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         else:
-            nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, 0, menv, None)
+            nforms, nid, _tot = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect([forms], {})), menv, None)
             return xae_mac_run_waves(nforms, nid, al_wrap((pass_num + 1)))
 
 # Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.

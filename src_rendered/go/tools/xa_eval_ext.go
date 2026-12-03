@@ -8269,10 +8269,10 @@ func xaeMacDerivedP(s any, am any, i any, n any) any {
 	}
 }
 
-// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged __mg_ gensyms.
-func xaeMacChkOutLoop(stk any, args any, mid any, am any, dids any) any {
+// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+func xaeMacChkOutLoop(stk any, args any, mid any, am any, dids any, gm any) any {
 	if (stk == nil) {
-		return true
+		return gm
 	} else {
 		x := alHead(stk)
 		rem := alTail(stk)
@@ -8282,29 +8282,36 @@ func xaeMacChkOutLoop(stk any, args any, mid any, am any, dids any) any {
 				return xaeRaise(alCat("Macro output cannot emit internal symbol ", alStr(x)))
 			} else if ((alLen(s) >= 7) && alEqual(alSub(s, 0, 5), "__mg_")) {
 				id := xaeMacMgidLoop(s, 5, alLen(s), 0)
-				if ((id < 0) || (id == mid)) {
-					return xaeMacChkOutLoop(rem, args, mid, am, dids)
+				if (id < 0) {
+					return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
+				} else if (id == mid) {
+					return xaeMacChkOutLoop(rem, args, mid, am, dids, alPut(gm, s, mid))
 				} else {
 					am2 := func() any { if numberp(am) { return xaeMacIdsPut(dids, xaeMacMgCollect([]any{args}, map[any]any{})) }; return am }()
-					if (alHas(am2, s) || alTruthy(xaeMacDerivedP(s, am2, 7, alLen(s)))) {
-						return xaeMacChkOutLoop(rem, args, mid, am2, dids)
+					if alHas(am2, s) {
+						return xaeMacChkOutLoop(rem, args, mid, am2, dids, gm)
+					} else if (alTruthy(xaeMacDerivedP(s, am2, 7, alLen(s))) && alTruthy(func() any {
+	ow := alGet(gm, s)
+	return ((ow == nil) || alEqual(ow, mid))
+}())) {
+						return xaeMacChkOutLoop(rem, args, mid, am2, dids, alPut(gm, s, mid))
 					} else {
 						return xaeRaise(alCat("Macro output cannot emit reserved gensym symbol ", alStr(x)))
 					}
 				}
 			} else {
-				return xaeMacChkOutLoop(rem, args, mid, am, dids)
+				return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
 			}
 		} else if pairp(x) {
 			if (symbolp(alHead(x)) && alEqual(stringDowncase(alStr(alHead(x))), "__xa_vec_lit")) {
-				return xaeMacChkOutLoop(alCons(alTail(x), rem), args, mid, am, dids)
+				return xaeMacChkOutLoop(alCons(alTail(x), rem), args, mid, am, dids, gm)
 			} else {
-				return xaeMacChkOutLoop(alCons(alHead(x), alCons(alTail(x), rem)), args, mid, am, dids)
+				return xaeMacChkOutLoop(alCons(alHead(x), alCons(alTail(x), rem)), args, mid, am, dids, gm)
 			}
 		} else if vecp(x) {
-			return xaeMacChkOutLoop(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), args, mid, am, dids)
+			return xaeMacChkOutLoop(xaePushVecWork(x, alWrap((alLen(x) - 1)), rem), args, mid, am, dids, gm)
 		} else {
-			return xaeMacChkOutLoop(rem, args, mid, am, dids)
+			return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
 		}
 	}
 }
@@ -8726,9 +8733,9 @@ func xaeMacBindArgs(fixed any, restSym any, args any, lenv any, mname any) any {
 	}
 }
 
-// Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output.
+// Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeMacApply(mrec any, args any, mid any, menv any) any {
+func xaeMacApply(mrec any, args any, mid any, menv any, gm any) (any, any) {
 	mname := alAt(mrec, 0)
 	fixed := alAt(mrec, 1)
 	restSym := alAt(mrec, 2)
@@ -8749,8 +8756,8 @@ func xaeMacApply(mrec any, args any, mid any, menv any) any {
 }()
 	lenv := xaeMacBindArgs(fixed, restSym, args, lenv0, mname)
 	res, _ng := xaeEvalNt(body, lenv, menv)
-	xaeMacChkOutLoop([]any{res}, args, mid, 0, func() any { if (alLen(mrec) > 4) { return alAt(mrec, 4) }; return nil }())
-	return res
+	gm2 := xaeMacChkOutLoop([]any{res}, args, mid, 0, func() any { if (alLen(mrec) > 4) { return alAt(mrec, 4) }; return nil }(), gm)
+	return res, gm2
 }
 
 // Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
@@ -9005,11 +9012,11 @@ func xaeMacExpExpr(expr any, mmap any, lex any, step any, mid any, tot any, menv
 			} else if (alHas(mmap, hn) && (!(alHas(lex, hn)))) {
 				if (step >= 256) {
 					return xaeRaise(alCat("Macro expansion depth limit exceeded in ", hn))
-				} else if (tot >= 200000) {
+				} else if (alHead(tot) >= 200000) {
 					return xaeRaise("Macro expansion count limit exceeded")
 				} else {
-					ex := xaeMacApply(alGet(mmap, hn), args, mid, menv)
-					return xaeMacExpExpr(ex, mmap, lex, alWrap((step + 1)), (mid + 1), alWrap((tot + 1)), menv)
+					ex, gm2 := xaeMacApply(alGet(mmap, hn), args, mid, menv, alTail(tot))
+					return xaeMacExpExpr(ex, mmap, lex, alWrap((step + 1)), (mid + 1), alCons(alWrap((alHead(tot) + 1)), gm2), menv)
 				}
 			} else {
 				na, m1, t1 := xaeMacExpList(args, mmap, lex, mid, tot, menv, nil)
@@ -9028,10 +9035,11 @@ func xaeMacExpTopMac(f any, mmap any, step any, mid any, tot any, menv any) (any
 			return xaeRaise(alCat("Malformed macro call in ", hn))
 		} else if (step >= 256) {
 			return xaeRaise(alCat("Macro expansion depth limit exceeded in ", hn))
-		} else if (tot >= 200000) {
+		} else if (alHead(tot) >= 200000) {
 			return xaeRaise("Macro expansion count limit exceeded")
 		} else {
-			return xaeMacExpTopMac(xaeMacApply(alGet(mmap, hn), alTail(f), mid, menv), mmap, alWrap((step + 1)), (mid + 1), alWrap((tot + 1)), menv)
+			ex, gm2 := xaeMacApply(alGet(mmap, hn), alTail(f), mid, menv, alTail(tot))
+			return xaeMacExpTopMac(ex, mmap, alWrap((step + 1)), (mid + 1), alCons(alWrap((alHead(tot) + 1)), gm2), menv)
 		}
 	} else {
 		return f, mid, tot
@@ -9266,7 +9274,7 @@ func xaeMacRunWaves(forms any, startId any, passNum any) any {
 		if (alLen(mmap) == 0) {
 			return xaeRaise("Macro dependency cycle: no defmacro can expand without another active defmacro")
 		} else {
-			nforms, nid, _tot := xaeMacExpTopLoop(forms, mmap, startId, 0, menv, nil)
+			nforms, nid, _tot := xaeMacExpTopLoop(forms, mmap, startId, alCons(0, xaeMacMgCollect([]any{forms}, map[any]any{})), menv, nil)
 			return xaeMacRunWaves(nforms, nid, alWrap((passNum + 1)))
 		}
 	}
