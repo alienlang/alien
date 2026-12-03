@@ -1674,6 +1674,14 @@ def xa_air_l_rt_builtin(hn):
         return [0, -1, "rt_b_print_err", "io"]
     elif al_equal(hn, "read-line"):
         return [0, 0, "rt_b_read_line", "io"]
+    elif al_equal(hn, "proc-spawn"):
+        return [1, 1, "rt_b_proc_spawn", "exec"]
+    elif al_equal(hn, "proc-write"):
+        return [2, 2, "rt_b_proc_write", "exec"]
+    elif al_equal(hn, "proc-read-line"):
+        return [1, 1, "rt_b_proc_read_line", "exec"]
+    elif al_equal(hn, "proc-wait"):
+        return [1, 1, "rt_b_proc_wait", "exec"]
     elif al_equal(hn, "sys-argv"):
         return [0, 0, "rt_b_sys_argv", "io"]
     elif al_equal(hn, "cli-args"):

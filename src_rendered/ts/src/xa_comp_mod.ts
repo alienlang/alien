@@ -11301,17 +11301,19 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_46 = xaRtDataQ("rt_hs_next", 0n, __th_45);
   const __th_47 = xaRtDataQ("rt_ux_fd_lock", 0n, __th_46);
   const __th_48 = xaRtDataQ("rt_ux_fd_generation", 0n, __th_47);
-  const __th_49 = xaRtDataQ("rt_opt_sbworker", 0n, __th_48);
-  const __th_50 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_49);
-  const __th_51 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_50);
-  const __th_52 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_51);
-  const __th_53 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_52);
-  const __th_54 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_53);
-  const __th_55 = xaRtDataQ("m4b_opt_bench", 0n, __th_54);
-  const __th_56 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_55);
-  const __th_57 = xaRtDataQ("m4b_opt_raw", 0n, __th_56);
-  const __th_58 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_57);
-  return xaRtDataQ("rt_has_sha_ni", 0n, __th_58);
+  const __th_49 = xaRtDataQ("rt_proc_lock", 0n, __th_48);
+  const __th_50 = xaRtDataQ("rt_proc_generation", 0n, __th_49);
+  const __th_51 = xaRtDataQ("rt_opt_sbworker", 0n, __th_50);
+  const __th_52 = xaRtDataQ("m4b_opt_call_cstr", 0n, __th_51);
+  const __th_53 = xaRtDataQ("m4b_opt_out_cstr", 0n, __th_52);
+  const __th_54 = xaRtDataQ("m4b_opt_outelf_cstr", 0n, __th_53);
+  const __th_55 = xaRtDataQ("m4b_opt_outelfhex_cstr", 0n, __th_54);
+  const __th_56 = xaRtDataQ("m4b_opt_jit_cstr", 0n, __th_55);
+  const __th_57 = xaRtDataQ("m4b_opt_bench", 0n, __th_56);
+  const __th_58 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_57);
+  const __th_59 = xaRtDataQ("m4b_opt_raw", 0n, __th_58);
+  const __th_60 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_59);
+  return xaRtDataQ("rt_has_sha_ni", 0n, __th_60);
 }
 
 /** Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b. */
@@ -11408,7 +11410,7 @@ export function xaAirM4bCollectDataLbls(xs: unknown, tbl: unknown): unknown {
 
 /** Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab. */
 export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown {
-  const __th_1 = xaAsm(null, align8(), label("rt_static_roots_start"), label("rt_val_t"), quadData(7n), label("rt_val_empty_str"), quadData(7n), label("rt_user_cli_list"), quadData(7n), label("rt_cli_call_args"), quadData(7n), label("rt_static_roots_end"), label("rt_str_empty"), quadData(6160n), quadData(0n), quadData(0n), label("m4b_bench_ts0"), zeroBytes(16n), label("m4b_bench_ts1"), zeroBytes(16n), label("rt_sym_buckets"), zeroBytes(32768n), label("rt_actor_buckets"), zeroBytes(8192n), label("rt_pool_l0_inline_job"), zeroBytes(2112n), label("rt_pool_l1_inline_job"), zeroBytes(320n), label("rt_peer_buckets"), zeroBytes(2048n), label("rt_conn_pend"), zeroBytes(2048n), label("rt_hs_slots"), zeroBytes(256n), label("rt_unix_fd_tab"), zeroBytes(32768n), align8(), label("m4b_shani_shuf"), xaRtActEmitU32sOnto([66051n, 67438087n, 134810123n, 202182159n]), label("m4b_shani_k32"), xaRtActEmitU32sOnto(xaRtActShaKList()), align8());
+  const __th_1 = xaAsm(null, align8(), label("rt_static_roots_start"), label("rt_val_t"), quadData(7n), label("rt_val_empty_str"), quadData(7n), label("rt_user_cli_list"), quadData(7n), label("rt_cli_call_args"), quadData(7n), label("rt_static_roots_end"), label("rt_str_empty"), quadData(6160n), quadData(0n), quadData(0n), label("m4b_bench_ts0"), zeroBytes(16n), label("m4b_bench_ts1"), zeroBytes(16n), label("rt_sym_buckets"), zeroBytes(32768n), label("rt_actor_buckets"), zeroBytes(8192n), label("rt_pool_l0_inline_job"), zeroBytes(2112n), label("rt_pool_l1_inline_job"), zeroBytes(320n), label("rt_peer_buckets"), zeroBytes(2048n), label("rt_conn_pend"), zeroBytes(2048n), label("rt_hs_slots"), zeroBytes(256n), label("rt_unix_fd_tab"), zeroBytes(32768n), label("rt_proc_tab"), zeroBytes(2048n), align8(), label("m4b_shani_shuf"), xaRtActEmitU32sOnto([66051n, 67438087n, 134810123n, 202182159n]), label("m4b_shani_k32"), xaRtActEmitU32sOnto(xaRtActShaKList()), align8());
   const __th_2 = xaAirM4bRtDataScalars(__th_1);
   const __th_3 = xaAirM4bRtDataCstrs(__th_2);
   const __th_4 = xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3);

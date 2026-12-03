@@ -9202,17 +9202,19 @@ def xa_air_m4b_rt_data_scalars(acc):
     __th_46 = xa_rt_data_q("rt_hs_next", 0, __th_45)
     __th_47 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_46)
     __th_48 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_47)
-    __th_49 = xa_rt_data_q("rt_opt_sbworker", 0, __th_48)
-    __th_50 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_49)
-    __th_51 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_50)
-    __th_52 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_51)
-    __th_53 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_52)
-    __th_54 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_53)
-    __th_55 = xa_rt_data_q("m4b_opt_bench", 0, __th_54)
-    __th_56 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_55)
-    __th_57 = xa_rt_data_q("m4b_opt_raw", 0, __th_56)
-    __th_58 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_57)
-    return xa_rt_data_q("rt_has_sha_ni", 0, __th_58)
+    __th_49 = xa_rt_data_q("rt_proc_lock", 0, __th_48)
+    __th_50 = xa_rt_data_q("rt_proc_generation", 0, __th_49)
+    __th_51 = xa_rt_data_q("rt_opt_sbworker", 0, __th_50)
+    __th_52 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_51)
+    __th_53 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_52)
+    __th_54 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_53)
+    __th_55 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_54)
+    __th_56 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_55)
+    __th_57 = xa_rt_data_q("m4b_opt_bench", 0, __th_56)
+    __th_58 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_57)
+    __th_59 = xa_rt_data_q("m4b_opt_raw", 0, __th_58)
+    __th_60 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_59)
+    return xa_rt_data_q("rt_has_sha_ni", 0, __th_60)
 
 # Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 def xa_air_m4b_rt_data_cstrs(acc):
@@ -9297,7 +9299,7 @@ def xa_air_m4b_collect_data_lbls(xs, tbl):
 
 # Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
-    __th_1 = xa_asm(None, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(32768), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8())
+    __th_1 = xa_asm(None, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(32768), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), label("rt_proc_tab"), zero_bytes(2048), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8())
     __th_2 = xa_air_m4b_rt_data_scalars(__th_1)
     __th_3 = xa_air_m4b_rt_data_cstrs(__th_2)
     __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3)
