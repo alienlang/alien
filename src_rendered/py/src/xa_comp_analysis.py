@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1571 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1578 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11775,6 +11775,46 @@ def xa_typ_vec_tag_type_in(args, stypes):
     else:
         return "vec"
 
+# Sound constructor recognizer verifying arity and boxed-vs-raw heap subtag match when `sound-p` is non-nil.
+def xa_typ_vec_tag_type_in_op(hn, args, stypes, sound_p):
+    if (sound_p is None):
+        return xa_typ_vec_tag_type_in(args, stypes)
+    else:
+        st = xa_typ_vec_tag_type(args)
+        if (not al_equal(st, "vec")):
+            rec = xa_typ_stypes_rec(st, stypes)
+            if ((rec is None) or (head(rec) < 0) or (not al_equal(xa_list_len(args), (head(rec) + 1)))):
+                return "vec"
+            else:
+                nf = head(rec)
+                ftypes = tail(rec)
+                isgen = xa_typ_stypes_generic_p(st, stypes)
+                israwf64 = (((xa_typ_all_f64_fields_p(ftypes) if (nf <= 6) else None) if (nf >= 1) else None) if (isgen is None) else None)
+                israwi64 = (None if al_truthy(israwf64) else (((xa_typ_all_i64_fields_p(ftypes) if (nf <= 6) else None) if (nf >= 1) else None) if (isgen is None) else None))
+                if al_equal(hn, "__xa_raw_f64_struct"):
+                    if al_truthy(israwf64):
+                        return st
+                    else:
+                        return "vec"
+                elif al_equal(hn, "__xa_raw_i64_struct"):
+                    if al_truthy(israwi64):
+                        return st
+                    else:
+                        return "vec"
+                else:
+                    if (al_truthy(israwf64) or al_truthy(israwi64)):
+                        return "vec"
+                    else:
+                        return st
+        elif (al_equal(hn, "vec") and pairp(args) and numberp(head(args))):
+            hit = xa_sb_get_val(("datatag:" + str(head(args))), stypes)
+            if (hit is None):
+                return "vec"
+            else:
+                return hit
+        else:
+            return "vec"
+
 # Looks up a struct or ADT record in `stypes`, normalizing bare names with the `"struct:"` prefix.
 def xa_typ_stypes_rec(sname, stypes):
     if (stypes is None):
@@ -11831,30 +11871,30 @@ def xa_typ_fn_is_raw_i64_p(hn, funs):
     else:
         return xa_typ_body_is_raw_i64_ref_p(nth(3, frec))
 
-# Returns a struct field's gradual type, conservatively widening raw-i64 struct fields to `0` during
-# return-type inference.
+# Returns a struct field's gradual type. Under sound/inference modes (`(nth 4 state)` non-nil), only
+# unforgeable raw-f64 structs guarantee their field type (`"f64"`); boxed and raw-i64 structs widen to `0`.
 def xa_typ_st_field_for(sname, idx, state):
     ft = xa_typ_st_field(sname, idx, nth(2, state))
-    if (al_truthy(nth(4, state)) and al_equal(ft, 1)):
-        rec = xa_typ_stypes_rec(sname, nth(2, state))
-        if ((not (rec is None)) and (head(rec) >= 1) and (head(rec) <= 6) and al_truthy(xa_typ_all_i64_fields_p(tail(rec)))):
-            return 0
-        else:
-            return ft
-    else:
+    if (nth(4, state) is None):
         return ft
+    else:
+        rec = xa_typ_stypes_rec(sname, nth(2, state))
+        if ((not (rec is None)) and (xa_typ_stypes_generic_p(sname, nth(2, state)) is None) and (head(rec) >= 1) and (head(rec) <= 6) and al_truthy(xa_typ_all_f64_fields_p(tail(rec))) and al_equal(ft, "f64")):
+            return "f64"
+        else:
+            return 0
 
-# Looks up a callee's gradual return type (widening raw-i64 accessors in infer mode and treating direct
-# self-calls as `"__err__"` bottom).
+# Looks up a callee's gradual return type (widening raw-i64 accessors in infer/sound mode and treating
+# direct self-calls as `"__err__"` bottom in return-inference mode).
 def xa_typ_eval_fn_ret(hn, kstk, state):
     fhit = xa_sb_get_val(hn, nth(1, state))
     rt = (0 if (fhit is None) else tail(fhit))
     if (not al_equal(rt, 0)):
-        if (al_truthy(nth(4, state)) and al_equal(rt, 1) and al_truthy(xa_typ_fn_is_raw_i64_p(hn, nth(5, state)))):
+        if ((not (nth(4, state) is None)) and al_equal(rt, 1) and al_truthy(xa_typ_fn_is_raw_i64_p(hn, nth(5, state)))):
             return xa_typ_cont(0, kstk, state)
         else:
             return xa_typ_cont(rt, kstk, state)
-    elif (al_truthy(nth(4, state)) and al_equal(hn, head(state))):
+    elif (al_eq(nth(4, state), True) and al_equal(hn, head(state))):
         return xa_typ_cont("__err__", kstk, state)
     else:
         return xa_typ_cont(0, kstk, state)
@@ -11882,7 +11922,7 @@ def xa_typ_eval_call(hn0, args, env, kstk, state):
         elif al_equal(hn, "list"):
             return xa_typ_cont(("list" if (argc > 0) else 0), kstk, state)
         elif (al_equal(hn, "vec") or al_equal(hn, "__xa_raw_f64_struct") or al_equal(hn, "__xa_raw_i64_struct")):
-            return xa_typ_cont(xa_typ_vec_tag_type_in(args, nth(2, state)), kstk, state)
+            return xa_typ_cont(xa_typ_vec_tag_type_in_op(hn, args, nth(2, state), nth(4, state)), kstk, state)
         elif al_equal(hn, "__xa_raw_f64_ref"):
             return xa_typ_cont("f64", kstk, state)
         elif al_equal(hn, "__xa_raw_i64_ref"):
@@ -16436,7 +16476,7 @@ def xa_o2_tf_pure_in_p(expr, lex, tenv, sfenv, mset, ctxinfo):
         globs = xa_nth_safe(7, ctxinfo)
         ftypes = (None if (typtbl is None) else head(typtbl))
         stypes = (None if (typtbl is None) else head(tail(typtbl)))
-        tstate = [curfn, ftypes, stypes, mset, None, funs]
+        tstate = [curfn, ftypes, stypes, mset, sym("sound"), funs]
         return xa_o2_tf_loop([[expr, lex, tenv, sfenv]], totalset, tstate, funs, ftypes, stypes, globs, mset)
 
 # Dominating Pure-Call & Pure-Read Common Subexpression Elimination (-O2 CSE)
@@ -17168,7 +17208,7 @@ def xa_o2_rw_infer_typ(expr, tenv, mset, ctxinfo):
     typtbl = nth(3, ctxinfo)
     ftypes = (None if (typtbl is None) else head(typtbl))
     stypes = (None if (typtbl is None) else head(tail(typtbl)))
-    return xa_typ_infer_val(expr, tenv, [nth(0, ctxinfo), ftypes, stypes, mset, None, nth(1, ctxinfo)])
+    return xa_typ_infer_val(expr, tenv, [nth(0, ctxinfo), ftypes, stypes, mset, sym("sound"), nth(1, ctxinfo)])
 
 # Verifies every field expression of a raw-f64/raw-i64 struct has the exact required element type before
 # SRA eliminates its tag check.
@@ -17543,8 +17583,32 @@ def xa_o2_rw_strict_fixnum_p(expr, sfenv, shad, tenv, mset, ctxinfo):
     globs = xa_nth_safe(7, ctxinfo)
     ftypes = (None if (typtbl is None) else head(typtbl))
     stypes = (None if (typtbl is None) else head(tail(typtbl)))
-    tstate = [curfn, ftypes, stypes, mset, None, funs]
+    tstate = [curfn, ftypes, stypes, mset, sym("sound"), funs]
     return xa_o2_strict_fixnum_p(expr, sfenv, shad, tenv, tstate, totalset, globs)
+
+# Evaluates sound gradual types for each element of a `(vec ...)` constructor expression.
+def xa_o2_rw_elem_types_loop(xs, tenv, mset, ctxinfo, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_o2_rw_elem_types_loop(tail(xs), tenv, mset, ctxinfo, cons(xa_o2_rw_infer_typ(head(xs), tenv, mset, ctxinfo), acc))
+
+# Returns the list of sound element types when `rhs` is an unshadowed `(vec ...)` constructor, else nil.
+def xa_o2_rw_vec_elem_types(rhs, shad, tenv, mset, ctxinfo):
+    if (pairp(rhs) and symbolp(head(rhs)) and al_equal(str(head(rhs)), "vec") and (xa_o2_shadowed_p("vec", shad) is None) and pairp(tail(rhs))):
+        return xa_o2_rw_elem_types_loop(tail(rhs), tenv, mset, ctxinfo, None)
+    else:
+        return None
+
+# Extends `cvenv` across parallel `let` bindings with sound `(vec ...)` element types for unmutated, non-duplicate bindings.
+def xa_o2_rw_bind_let_cvenv(rbnds, allb, oshad, otenv, ocv, mset, ctxinfo, acc):
+    if (rbnds is None):
+        return acc
+    else:
+        b = head(rbnds)
+        bnm = str(xa_mac_bnd_var(b))
+        cv = (None if ((not (xa_sb_has_p(bnm, mset) is None)) or (xa_o2_bce_count_bnd(allb, bnm, 0) > 1)) else xa_o2_rw_vec_elem_types(nth(1, b), oshad, otenv, mset, ctxinfo))
+        return xa_o2_rw_bind_let_cvenv(tail(rbnds), allb, oshad, otenv, ocv, mset, ctxinfo, xa_avl_put(bnm, cv, acc))
 
 # Extends `tenv` across parallel `let` bindings with inferred types of unmutated RHSs.
 def xa_o2_rw_bind_let_tenv(rbnds, otenv, mset, ctxinfo, acc):
@@ -17711,68 +17775,69 @@ def xa_o2_simplify_let(hd, bnds, body, mset, globs, shad, otenv, osf, ctxinfo):
         return xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)
 
 # Explicit-stack list driver for `-O2` bottom-up AST simplification and constructor expansion.
-def xa_o2_rw_list(xs, shad, tenv, sfenv, kstk, mset, globs, ctxinfo):
+def xa_o2_rw_list(xs, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo):
     if (xs is None):
         return xa_o2_rw_cont(None, kstk, mset, globs, ctxinfo)
     else:
-        return xa_o2_rw_eval(head(xs), shad, tenv, sfenv, cons([0, None, tail(xs), shad, tenv, sfenv], kstk), mset, globs, ctxinfo)
+        return xa_o2_rw_eval(head(xs), shad, tenv, sfenv, cvenv, cons([0, None, tail(xs), shad, tenv, sfenv, cvenv], kstk), mset, globs, ctxinfo)
 
 # Explicit-stack rewriter simplifying `case` clause bodies while preserving key datums.
-def xa_o2_rw_clauses(cls, shad, tenv, sfenv, kstk, mset, globs, ctxinfo):
+def xa_o2_rw_clauses(cls, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo):
     if (cls is None):
         return xa_o2_rw_cont(None, kstk, mset, globs, ctxinfo)
     else:
         cl0 = head(cls)
-        return xa_o2_rw_list(tail(cl0), shad, tenv, sfenv, cons([4, None, tail(cls), head(cl0), shad, tenv, sfenv], kstk), mset, globs, ctxinfo)
+        return xa_o2_rw_list(tail(cl0), shad, tenv, sfenv, cvenv, cons([4, None, tail(cls), head(cl0), shad, tenv, sfenv, cvenv], kstk), mset, globs, ctxinfo)
 
-# Explicit-stack `-O2` rewriter evaluating `let`/`let*` RHSs and threading updated `shad`, `tenv`, and `sfenv`.
-def xa_o2_rw_let(hd, args, shad, tenv, sfenv, kstk, mset, globs, ctxinfo):
+# Explicit-stack `-O2` rewriter evaluating `let`/`let*` RHSs and threading updated `shad`, `tenv`, `sfenv`, and `cvenv`.
+def xa_o2_rw_let(hd, args, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo):
     bnds = head(args)
     body = tail(args)
     if (bnds is None):
-        return xa_o2_rw_list(body, shad, tenv, sfenv, cons([9, hd, None, shad, tenv, sfenv, None, None], kstk), mset, globs, ctxinfo)
+        return xa_o2_rw_list(body, shad, tenv, sfenv, cvenv, cons([9, hd, None, shad, tenv, sfenv, None, None], kstk), mset, globs, ctxinfo)
     else:
         b0 = head(bnds)
         isstar = al_equal(str(hd), "let*")
-        return xa_o2_rw_eval(nth(1, b0), shad, tenv, sfenv, cons([2, hd, None, tail(bnds), body, head(b0), shad, isstar, shad, tenv, tenv, sfenv, sfenv, None], kstk), mset, globs, ctxinfo)
+        return xa_o2_rw_eval(nth(1, b0), shad, tenv, sfenv, cvenv, cons([2, hd, None, tail(bnds), body, head(b0), shad, isstar, shad, tenv, tenv, sfenv, sfenv, cvenv, cvenv, None], kstk), mset, globs, ctxinfo)
 
 # Explicit-stack `-O2` rewriter simplifying every test and body expression of a `cond` form.
-def xa_o2_rw_cond(hd, args, shad, tenv, sfenv, kstk, mset, globs, ctxinfo):
+def xa_o2_rw_cond(hd, args, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo):
     if (args is None):
         return xa_o2_rw_cont([hd], kstk, mset, globs, ctxinfo)
     else:
-        return xa_o2_rw_list(head(args), shad, tenv, sfenv, cons([3, None, tail(args), shad, tenv, sfenv], kstk), mset, globs, ctxinfo)
+        return xa_o2_rw_list(head(args), shad, tenv, sfenv, cvenv, cons([3, None, tail(args), shad, tenv, sfenv, cvenv], kstk), mset, globs, ctxinfo)
 
 # Core explicit-stack `-O2` bottom-up AST rewriter dispatching special forms, shadowing, and simplification.
-def xa_o2_rw_eval(expr, shad, tenv, sfenv, kstk, mset, globs, ctxinfo):
+def xa_o2_rw_eval(expr, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo):
     if (pairp(expr) is None):
         return xa_o2_rw_cont(expr, kstk, mset, globs, ctxinfo)
     else:
         hd = head(expr)
         args = tail(expr)
         if (symbolp(hd) is None):
-            return xa_o2_rw_list(expr, shad, tenv, sfenv, kstk, mset, globs, ctxinfo)
+            return xa_o2_rw_list(expr, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo)
         else:
             hn = str(hd)
             if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return xa_o2_rw_cont(expr, kstk, mset, globs, ctxinfo)
             elif (al_equal(hn, "let") or al_equal(hn, "let*")):
-                return xa_o2_rw_let(hd, args, shad, tenv, sfenv, kstk, mset, globs, ctxinfo)
+                return xa_o2_rw_let(hd, args, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo)
             elif al_equal(hn, "cond"):
-                return xa_o2_rw_cond(hd, args, shad, tenv, sfenv, kstk, mset, globs, ctxinfo)
+                return xa_o2_rw_cond(hd, args, shad, tenv, sfenv, cvenv, kstk, mset, globs, ctxinfo)
             elif al_equal(hn, "mv-let"):
-                return xa_o2_rw_eval(nth(1, args), shad, tenv, sfenv, cons([6, head(args), tail(tail(args)), xa_sym_set_add_list(head(args), shad), xa_typ_env_shadow(head(args), tenv), xa_o2_sfenv_shadow(head(args), sfenv)], kstk), mset, globs, ctxinfo)
+                return xa_o2_rw_eval(nth(1, args), shad, tenv, sfenv, cvenv, cons([6, head(args), tail(tail(args)), xa_sym_set_add_list(head(args), shad), xa_typ_env_shadow(head(args), tenv), xa_o2_sfenv_shadow(head(args), sfenv), xa_o2_sfenv_shadow(head(args), cvenv)], kstk), mset, globs, ctxinfo)
             elif al_equal(hn, "lambda"):
                 nshad = xa_sym_set_add_list(head(args), shad)
                 ntenv = xa_typ_env_shadow(head(args), tenv)
                 nsf = xa_o2_sfenv_shadow(head(args), sfenv)
-                return xa_o2_rw_list(tail(args), nshad, ntenv, nsf, cons([1, [hd, head(args)]], kstk), mset, globs, ctxinfo)
+                ncv = xa_o2_sfenv_shadow(head(args), cvenv)
+                return xa_o2_rw_list(tail(args), nshad, ntenv, nsf, ncv, cons([1, [hd, head(args)]], kstk), mset, globs, ctxinfo)
             elif al_equal(hn, "__xa_setq"):
-                return xa_o2_rw_list(tail(args), shad, tenv, sfenv, cons([1, [hd, head(args)]], kstk), mset, globs, ctxinfo)
+                return xa_o2_rw_list(tail(args), shad, tenv, sfenv, cvenv, cons([1, [hd, head(args)]], kstk), mset, globs, ctxinfo)
             elif al_equal(hn, "case"):
-                return xa_o2_rw_eval(head(args), shad, tenv, sfenv, cons([5, hd, tail(args), shad, tenv, sfenv], kstk), mset, globs, ctxinfo)
+                return xa_o2_rw_eval(head(args), shad, tenv, sfenv, cvenv, cons([5, hd, tail(args), shad, tenv, sfenv, cvenv], kstk), mset, globs, ctxinfo)
             else:
-                return xa_o2_rw_list(args, shad, tenv, sfenv, cons([8, hd, shad, tenv], kstk), mset, globs, ctxinfo)
+                return xa_o2_rw_list(args, shad, tenv, sfenv, cvenv, cons([8, hd, shad, tenv, cvenv], kstk), mset, globs, ctxinfo)
 
 # Continuation handler for `xa-o2-rw-eval` applying call simplification, ctor expansion, `let`/`mv-let`/`case` folding.
 def xa_o2_rw_cont(val, kstk, mset, globs, ctxinfo):
@@ -17788,7 +17853,7 @@ def xa_o2_rw_cont(val, kstk, mset, globs, ctxinfo):
             if (todo is None):
                 return xa_o2_rw_cont(reverse(ndone), rem, mset, globs, ctxinfo)
             else:
-                return xa_o2_rw_eval(head(todo), nth(3, fr), nth(4, fr), nth(5, fr), cons([0, ndone, tail(todo), nth(3, fr), nth(4, fr), nth(5, fr)], rem), mset, globs, ctxinfo)
+                return xa_o2_rw_eval(head(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), cons([0, ndone, tail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)], rem), mset, globs, ctxinfo)
         elif al_equal(kind, 1):
             return xa_o2_rw_cont(xa_append_fast(nth(1, fr), val), rem, mset, globs, ctxinfo)
         elif al_equal(kind, 2):
@@ -17804,28 +17869,32 @@ def xa_o2_rw_cont(val, kstk, mset, globs, ctxinfo):
             otenv = nth(10, fr)
             csf = nth(11, fr)
             osf = nth(12, fr)
-            renvs = nth(13, fr)
+            ccv = nth(13, fr)
+            ocv = nth(14, fr)
+            renvs = nth(15, fr)
             nrenvs = (cons([cshad, ctenv, csf], renvs) if al_truthy(isstar) else renvs)
             bnm = str(xa_mac_bnd_var([vsym, None]))
             nshad = (xa_avl_put(bnm, True, cshad) if al_truthy(isstar) else cshad)
             ntenv = ((lambda bt: xa_avl_put(bnm, bt, ctenv))((0 if (not (xa_sb_has_p(bnm, mset) is None)) else xa_o2_rw_infer_typ(val, ctenv, mset, ctxinfo))) if al_truthy(isstar) else ctenv)
             nsf = ((lambda bs: xa_avl_put(bnm, (True if al_truthy(bs) else None), csf))((None if (not (xa_sb_has_p(bnm, mset) is None)) else xa_o2_rw_strict_fixnum_p(val, csf, cshad, ctenv, mset, ctxinfo))) if al_truthy(isstar) else csf)
+            ncv = ((lambda bv: xa_avl_put(bnm, bv, ccv))((None if (not (xa_sb_has_p(bnm, mset) is None)) else xa_o2_rw_vec_elem_types(val, cshad, ctenv, mset, ctxinfo))) if al_truthy(isstar) else ccv)
             if (btodo is None):
                 rbnds = (None if al_truthy(isstar) else reverse(ndone))
                 fshad = (nshad if al_truthy(isstar) else xa_sym_set_add_list(xa_o2_let_bnd_names(rbnds, None), cshad))
                 ftenv = (ntenv if al_truthy(isstar) else xa_o2_rw_bind_let_tenv(rbnds, otenv, mset, ctxinfo, otenv))
                 fsf = (nsf if al_truthy(isstar) else xa_o2_rw_bind_let_sfenv(rbnds, rbnds, oshad, otenv, osf, mset, ctxinfo, osf))
-                return xa_o2_rw_list(body, fshad, ftenv, fsf, cons([9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs], rem), mset, globs, ctxinfo)
+                fcv = (ncv if al_truthy(isstar) else xa_o2_rw_bind_let_cvenv(rbnds, rbnds, oshad, otenv, ocv, mset, ctxinfo, ocv))
+                return xa_o2_rw_list(body, fshad, ftenv, fsf, fcv, cons([9, hd, rbnds, oshad, otenv, osf, ndone, nrenvs], rem), mset, globs, ctxinfo)
             else:
                 bn = head(btodo)
-                return xa_o2_rw_eval(nth(1, bn), nshad, ntenv, nsf, cons([2, hd, ndone, tail(btodo), body, head(bn), nshad, isstar, oshad, ntenv, otenv, nsf, osf, nrenvs], rem), mset, globs, ctxinfo)
+                return xa_o2_rw_eval(nth(1, bn), nshad, ntenv, nsf, ncv, cons([2, hd, ndone, tail(btodo), body, head(bn), nshad, isstar, oshad, ntenv, otenv, nsf, osf, ncv, ocv, nrenvs], rem), mset, globs, ctxinfo)
         elif al_equal(kind, 3):
             ndone = cons(val, nth(1, fr))
             todo = nth(2, fr)
             if (todo is None):
                 return xa_o2_rw_cont(cons(sym("cond"), reverse(ndone)), rem, mset, globs, ctxinfo)
             else:
-                return xa_o2_rw_list(head(todo), nth(3, fr), nth(4, fr), nth(5, fr), cons([3, ndone, tail(todo), nth(3, fr), nth(4, fr), nth(5, fr)], rem), mset, globs, ctxinfo)
+                return xa_o2_rw_list(head(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), cons([3, ndone, tail(todo), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)], rem), mset, globs, ctxinfo)
         elif al_equal(kind, 4):
             ncl = cons(nth(3, fr), val)
             ndone = cons(ncl, nth(1, fr))
@@ -17834,16 +17903,16 @@ def xa_o2_rw_cont(val, kstk, mset, globs, ctxinfo):
                 return xa_o2_rw_cont(reverse(ndone), rem, mset, globs, ctxinfo)
             else:
                 nxt = head(todo)
-                return xa_o2_rw_list(tail(nxt), nth(4, fr), nth(5, fr), nth(6, fr), cons([4, ndone, tail(todo), head(nxt), nth(4, fr), nth(5, fr), nth(6, fr)], rem), mset, globs, ctxinfo)
+                return xa_o2_rw_list(tail(nxt), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), cons([4, ndone, tail(todo), head(nxt), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr)], rem), mset, globs, ctxinfo)
         elif al_equal(kind, 5):
-            return xa_o2_rw_clauses(nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), cons([10, nth(1, fr), val, nth(3, fr)], rem), mset, globs, ctxinfo)
+            return xa_o2_rw_clauses(nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), cons([10, nth(1, fr), val, nth(3, fr)], rem), mset, globs, ctxinfo)
         elif al_equal(kind, 6):
-            return xa_o2_rw_list(nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), cons([7, nth(1, fr), val], rem), mset, globs, ctxinfo)
+            return xa_o2_rw_list(nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), cons([7, nth(1, fr), val], rem), mset, globs, ctxinfo)
         elif al_equal(kind, 7):
             return xa_o2_rw_cont(xa_o2_simplify_mvlet(nth(1, fr), nth(2, fr), val), rem, mset, globs, ctxinfo)
         elif al_equal(kind, 8):
             c1 = xa_o2_simplify_call(nth(1, fr), val, nth(2, fr))
-            exp = (xa_o2_try_expand_ctor_call(str(nth(1, fr)), val, nth(2, fr), ctxinfo, nth(3, fr), mset) if (pairp(c1) and al_eq(head(c1), nth(1, fr))) else None)
+            exp = (xa_o2_try_expand_ctor_call(str(nth(1, fr)), val, nth(2, fr), ctxinfo, nth(3, fr), nth(4, fr), mset) if (pairp(c1) and al_eq(head(c1), nth(1, fr))) else None)
             return xa_o2_rw_cont((c1 if (exp is None) else tail(exp)), rem, mset, globs, ctxinfo)
         elif al_equal(kind, 9):
             return xa_o2_rw_cont(xa_o2_simplify_let_with(nth(1, fr), nth(2, fr), nth(6, fr), nth(7, fr), val, mset, globs, nth(3, fr), nth(4, fr), nth(5, fr), ctxinfo), rem, mset, globs, ctxinfo)
@@ -17926,7 +17995,7 @@ def xa_o2_ctor_arg_match_p(arg, pt, tenv, mset, curfn, ftypes, stypes, funs):
     if ((pt is None) or al_equal(pt, 0) or al_equal(pt, "bool")):
         return True
     else:
-        atyp = xa_typ_eval(arg, tenv, None, [curfn, ftypes, stypes, mset, None, funs])
+        atyp = xa_typ_eval(arg, tenv, None, [curfn, ftypes, stypes, mset, sym("sound"), funs])
         return al_equal(atyp, pt)
 
 # Verifies every call argument satisfies `xa-o2-ctor-arg-match-p` so inlining skips no required parameter type check.
@@ -18016,7 +18085,8 @@ def xa_o2_pred_body_p(b0, pname, shad):
 def xa_o2_ctor_local_immut_sym_p(a, tenv, mset):
     return (symbolp(a) and (al_bool((not (xa_sb_has_p(str(a), tenv) is None))) and al_bool((xa_sb_has_p(str(a), mset) is None))))
 
-# Confirms an expanded constructor/accessor expression statically preserves its declared return type.
+# Confirms an expanded constructor/accessor expression statically preserves its declared return type
+# under sound type evaluation (never trusting unchecked boxed-struct fields).
 def xa_o2_ctor_ret_ok_p(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs):
     if ((rtype is None) or al_equal(rtype, 0) or al_equal(rtype, "bool")):
         return True
@@ -18024,11 +18094,28 @@ def xa_o2_ctor_ret_ok_p(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs)
         return True
     else:
         cenv = xa_typ_env_bind_params(params, ptypes, None)
-        return al_equal(xa_typ_eval(b0, cenv, None, [hn, ftypes, stypes, None, None, funs]), rtype)
+        return al_equal(xa_typ_eval(b0, cenv, None, [hn, ftypes, stypes, None, sym("sound"), funs]), rtype)
+
+# Checks whether an accessor's field at `idx` is statically proven to satisfy its declared return type
+# `rtype`, via a trivial return type, an unmutated local constructed via `(vec ...)`, or a direct `(vec ...)`.
+def xa_o2_ctor_field_proven_p(arg, idx, rtype, shad, tenv, cvenv, mset, curfn, ftypes, stypes, funs):
+    if ((rtype is None) or al_equal(rtype, 0) or al_equal(rtype, "bool")):
+        return True
+    elif symbolp(arg):
+        if (not (xa_sb_has_p(str(arg), mset) is None)):
+            return None
+        else:
+            ets = xa_sb_get_val(str(arg), cvenv)
+            return (al_bool((not (ets is None))) and (al_bool((idx >= 0)) and (al_bool((idx < xa_list_len(ets))) and al_equal(nth(idx, ets), rtype))))
+    elif (pairp(arg) and symbolp(head(arg)) and al_equal(str(head(arg)), "vec") and (xa_o2_shadowed_p("vec", shad) is None)):
+        elems = tail(arg)
+        return (al_bool((idx >= 0)) and (al_bool((idx < xa_list_len(elems))) and al_equal(xa_typ_eval(nth(idx, elems), tenv, None, [curfn, ftypes, stypes, mset, sym("sound"), funs]), rtype)))
+    else:
+        return None
 
 # Hygienically expands direct calls to generated struct/ADT constructors, accessors, and predicates so
-# `-O2` SRA/CSE can optimize them.
-def xa_o2_try_expand_ctor_call(hn, args, shad, ctxinfo, tenv, mset):
+# `-O2` SRA/CSE can optimize them without dropping required field return guards on forged boxed structs/ADTs.
+def xa_o2_try_expand_ctor_call(hn, args, shad, ctxinfo, tenv, cvenv, mset):
     curfn = nth(0, ctxinfo)
     funs = nth(1, ctxinfo)
     tfn = nth(2, ctxinfo)
@@ -18058,9 +18145,9 @@ def xa_o2_try_expand_ctor_call(hn, args, shad, ctxinfo, tenv, mset):
                     rtype = (0 if (fthit is None) else tail(fthit))
                     if ((al_equal(bh, "vec") or al_equal(bh, "__xa_raw_f64_struct") or al_equal(bh, "__xa_raw_i64_struct")) and (not (fthit is None)) and al_equal(xa_list_len(ptypes), arity) and al_truthy(xa_o2_ctor_direct_elems_p(tail(b0), params, 0)) and al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, [bh], shad, tenv)) and al_truthy(xa_o2_ctor_args_ok_p(args, ptypes, tenv, mset, curfn, ftypes, stypes, funs)) and al_truthy(xa_o2_ctor_ret_ok_p(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs))):
                         return cons(sym("expanded"), xa_o2_ctor_subst_eval(b0, params, args, None))
-                    elif (al_equal(arity, 1) and (not (fthit is None)) and al_equal(xa_list_len(ptypes), 1) and al_truthy(xa_o2_ctor_local_immut_sym_p(head(args), tenv, mset)) and al_truthy(xa_o2_adt_acc_body_p(b0, str(head(params)), shad)) and al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"], shad, tenv)) and al_truthy(xa_o2_ctor_arg_match_p(head(args), head(ptypes), tenv, mset, curfn, ftypes, stypes, funs))):
+                    elif (al_equal(arity, 1) and (not (fthit is None)) and al_equal(xa_list_len(ptypes), 1) and al_truthy(xa_o2_ctor_local_immut_sym_p(head(args), tenv, mset)) and al_truthy(xa_o2_adt_acc_body_p(b0, str(head(params)), shad)) and al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, ["if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"], shad, tenv)) and al_truthy(xa_o2_ctor_arg_match_p(head(args), head(ptypes), tenv, mset, curfn, ftypes, stypes, funs)) and al_truthy(xa_o2_ctor_field_proven_p(head(args), nth(2, nth(2, b0)), rtype, shad, tenv, cvenv, mset, curfn, ftypes, stypes, funs))):
                         return cons(sym("expanded"), xa_o2_ctor_subst_eval(b0, params, args, None))
-                    elif (al_equal(arity, 1) and (not (fthit is None)) and al_equal(xa_list_len(ptypes), 1) and al_equal(xa_list_len(tail(b0)), 2) and (al_equal(bh, "vec-ref") or al_equal(bh, "__xa_raw_f64_ref") or al_equal(bh, "__xa_raw_i64_ref")) and al_truthy(xa_o2_is_var_p(nth(1, b0), str(head(params)))) and numberp(nth(2, b0)) and (nth(2, b0) >= 1) and al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, [bh], shad, tenv)) and al_truthy(xa_o2_ctor_arg_match_p(head(args), head(ptypes), tenv, mset, curfn, ftypes, stypes, funs)) and al_truthy(xa_o2_ctor_ret_ok_p(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs))):
+                    elif (al_equal(arity, 1) and (not (fthit is None)) and al_equal(xa_list_len(ptypes), 1) and al_equal(xa_list_len(tail(b0)), 2) and (al_equal(bh, "vec-ref") or al_equal(bh, "__xa_raw_f64_ref") or al_equal(bh, "__xa_raw_i64_ref")) and al_truthy(xa_o2_is_var_p(nth(1, b0), str(head(params)))) and numberp(nth(2, b0)) and (nth(2, b0) >= 1) and al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, [bh], shad, tenv)) and al_truthy(xa_o2_ctor_arg_match_p(head(args), head(ptypes), tenv, mset, curfn, ftypes, stypes, funs)) and (al_truthy(xa_o2_ctor_ret_ok_p(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs)) or (al_equal(bh, "vec-ref") and al_truthy(xa_o2_ctor_field_proven_p(head(args), nth(2, b0), rtype, shad, tenv, cvenv, mset, curfn, ftypes, stypes, funs))))):
                         return cons(sym("expanded"), [head(b0), head(args), nth(2, b0)])
                     elif (al_equal(arity, 1) and ((fthit is None) or al_equal(xa_list_len(ptypes), 1)) and al_truthy(xa_o2_ctor_local_immut_sym_p(head(args), tenv, mset)) and al_truthy(xa_o2_pred_body_p(b0, str(head(params)), shad)) and al_truthy(xa_o2_ctor_body_hygienic_p(b0, params, ["and", "if", "vecp", "fx=", "vec-len", "eq", "vec-ref"], shad, tenv)) and al_truthy(xa_o2_ctor_arg_match_p(head(args), (0 if (ptypes is None) else head(ptypes)), tenv, mset, curfn, ftypes, stypes, funs))):
                         return cons(sym("expanded"), xa_o2_ctor_subst_eval(b0, params, args, None))
@@ -18070,7 +18157,7 @@ def xa_o2_try_expand_ctor_call(hn, args, shad, ctxinfo, tenv, mset):
 # Iterates `-O2` AST rewriting on one function body up to 5 rounds with precomputed parameter shadow set `pseed`, returning `(body . changed-p)`.
 def xa_o2_rw_fixpt_pseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, iter, chg):
     nshad = xa_o2_bshad_loop(body, pseed)
-    nbody = xa_o2_rw_list(body, nshad, tenv0, sfenv0, None, mset, globs, ctxinfo)
+    nbody = xa_o2_rw_list(body, nshad, tenv0, sfenv0, None, None, mset, globs, ctxinfo)
     if al_equal(nbody, body):
         return cons(nbody, chg)
     elif (iter >= 4):
@@ -18196,9 +18283,9 @@ def xa_o2_lin_let(args, tail_2, active, shad, rem):
         bnds = head(args)
         lbody = tail(args)
         nshad = xa_sym_set_add_list(xa_o2_let_bnd_names(bnds, None), shad)
-        ahit = xa_o2_lin_find_cdr_alias(bnds, active, shad, 0)
+        ahit = (xa_o2_lin_find_cdr_alias(bnds, active, shad, 0) if al_truthy(active) else None)
         if (ahit is None):
-            isshad = xa_o2_bnd_names_has_p(bnds, active)
+            isshad = (xa_o2_bnd_names_has_p(bnds, active) if al_truthy(active) else None)
             nact = (None if al_truthy(isshad) else active)
             s1 = xa_o2_lin_push_seq(lbody, tail_2, nact, nshad, rem)
             return cons(True, xa_o2_lin_push_all_nontail(xa_o2_collect_rhss(bnds, None), active, shad, s1))
@@ -18233,13 +18320,13 @@ def xa_o2_lin_letstar(args, tail_2, active, shad, rem):
                 rest = tail(bnds)
                 rscope = (lbody if (rest is None) else [cons(sym("let*"), cons(rest, lbody))])
                 nshad = xa_avl_put(v0, True, shad)
-                if ((xa_sb_has_p("cdr", shad) is None) and al_truthy(xa_o2_is_cdr_of_p(rhs0, active))):
+                if (al_truthy(active) and (xa_sb_has_p("cdr", shad) is None) and al_truthy(xa_o2_is_cdr_of_p(rhs0, active))):
                     if ((not al_equal(v0, active)) and al_truthy(xa_exprs_use_var_p(rscope, active))):
                         return None
                     else:
                         return cons(True, xa_o2_lin_push_seq(rscope, tail_2, v0, nshad, rem))
                 else:
-                    nact = (None if al_equal(v0, active) else active)
+                    nact = (None if (al_truthy(active) and al_equal(v0, active)) else active)
                     s1 = xa_o2_lin_push_seq(rscope, tail_2, nact, nshad, rem)
                     return cons(True, cons([rhs0, None, active, shad], s1))
 
@@ -18283,10 +18370,8 @@ def xa_o2_lin_loop(stk, fname, arity, k, has_reuse):
         tail_2 = nth(1, it)
         active = nth(2, it)
         shad = nth(3, it)
-        if (active is None):
-            return xa_o2_lin_loop(rem, fname, arity, k, has_reuse)
-        elif symbolp(expr):
-            if al_equal(str(expr), active):
+        if symbolp(expr):
+            if (al_truthy(active) and al_equal(str(expr), active)):
                 return None
             else:
                 return xa_o2_lin_loop(rem, fname, arity, k, has_reuse)
@@ -18299,15 +18384,15 @@ def xa_o2_lin_loop(stk, fname, arity, k, has_reuse):
                 return xa_o2_lin_loop(xa_o2_lin_push_all_nontail(expr, active, shad, rem), fname, arity, k, has_reuse)
             else:
                 hn = str(hd)
-                if al_equal(hn, active):
+                if (al_truthy(active) and al_equal(hn, active)):
                     return None
                 elif (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                     return xa_o2_lin_loop(rem, fname, arity, k, has_reuse)
                 elif al_equal(hn, "with-arena"):
-                    if al_truthy(xa_exprs_use_var_p(args, active)):
+                    if (al_truthy(active) and al_truthy(xa_exprs_use_var_p(args, active))):
                         return None
                     else:
-                        return xa_o2_lin_loop(rem, fname, arity, k, has_reuse)
+                        return xa_o2_lin_loop(xa_o2_lin_push_all_nontail(args, None, shad, rem), fname, arity, k, has_reuse)
                 elif al_equal(hn, "__xa_uniq"):
                     return xa_o2_lin_loop((cons([nth(1, args), tail_2, active, shad], rem) if pairp(tail(args)) else rem), fname, arity, k, has_reuse)
                 elif al_equal(hn, "if"):
@@ -18346,28 +18431,29 @@ def xa_o2_lin_loop(stk, fname, arity, k, has_reuse):
                         return None
                     else:
                         vars = head(args)
-                        nact = (None if al_truthy(xa_euv_sym_in_list_p(vars, active)) else active)
+                        nact = (None if (al_truthy(active) and al_truthy(xa_euv_sym_in_list_p(vars, active))) else active)
                         nshad = xa_sym_set_add_list(vars, shad)
                         s1 = xa_o2_lin_push_seq(tail(tail(args)), tail_2, nact, nshad, rem)
                         return xa_o2_lin_loop(cons([nth(1, args), None, active, shad], s1), fname, arity, k, has_reuse)
                 elif al_equal(hn, "lambda"):
                     if ((pairp(args) is None) or (xa_o2_sc_all_syms_p(head(args)) is None)):
                         return None
-                    elif ((not al_truthy(xa_euv_sym_in_list_p(head(args), active))) and al_truthy(xa_exprs_use_var_p(tail(args), active))):
+                    elif (al_truthy(active) and (not al_truthy(xa_euv_sym_in_list_p(head(args), active))) and al_truthy(xa_exprs_use_var_p(tail(args), active))):
                         return None
                     else:
-                        return xa_o2_lin_loop(rem, fname, arity, k, has_reuse)
+                        nshad = xa_sym_set_add_list(head(args), shad)
+                        return xa_o2_lin_loop(xa_o2_lin_push_all_nontail(tail(args), None, nshad, rem), fname, arity, k, has_reuse)
                 elif al_equal(hn, "__xa_setq"):
                     if ((pairp(args) is None) or (symbolp(head(args)) is None) or (pairp(tail(args)) is None)):
                         return None
-                    elif al_equal(str(head(args)), active):
+                    elif (al_truthy(active) and al_equal(str(head(args)), active)):
                         return None
                     else:
                         return xa_o2_lin_loop(cons([nth(1, args), None, active, shad], rem), fname, arity, k, has_reuse)
-                elif al_truthy(xa_o2_lin_safe_read_p(hn, args, active, shad)):
+                elif (al_truthy(active) and al_truthy(xa_o2_lin_safe_read_p(hn, args, active, shad))):
                     return xa_o2_lin_loop(rem, fname, arity, k, has_reuse)
                 elif (al_equal(hn, fname) and (xa_sb_has_p(hn, shad) is None)):
-                    if ((tail_2 is None) or (not al_equal(xa_list_len(args), arity))):
+                    if ((tail_2 is None) or (active is None) or (not al_equal(xa_list_len(args), arity))):
                         return None
                     else:
                         akres = xa_o2_lin_self_arg_k(nth(k, args), active, shad)
@@ -18874,7 +18960,7 @@ def xa_o2_vlin_loop(stk, fname, arity, k, funs, has_reuse):
                     if (al_truthy(active) and al_truthy(xa_exprs_use_var_p(args, active))):
                         return None
                     else:
-                        return xa_o2_vlin_loop(rem, fname, arity, k, funs, has_reuse)
+                        return xa_o2_vlin_loop(xa_o2_vlin_push_nontail(args, None, shad, rem), fname, arity, k, funs, has_reuse)
                 elif al_equal(hn, "__xa_uniq"):
                     return xa_o2_vlin_loop((cons([nth(1, args), tail_2, active, shad], rem) if pairp(tail(args)) else rem), fname, arity, k, funs, has_reuse)
                 elif al_equal(hn, "if"):
@@ -19022,9 +19108,25 @@ def xa_o2_vlin_merge_ext(args, flags, shad, mod, acc):
         else:
             return xa_o2_vlin_merge_ext(tail(args), tail(flags), shad, mod, cons(0, acc))
 
+# Intersects self-call arguments against flat-vector FBIP flags, accepting fresh vectors or unshadowed
+# parameter pass-through/in-place updates.
+def xa_o2_vlin_merge_self(args, params, flags, shad, lshad, mod, acc):
+    if (flags is None):
+        return reverse(acc)
+    else:
+        flg = head(flags)
+        a0 = head(args)
+        pn = str(head(params))
+        if al_equal(flg, 0):
+            return xa_o2_vlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0, acc))
+        elif (al_truthy(xa_o2_fresh_vec_p(a0, shad, mod)) or ((xa_sb_has_p(pn, lshad) is None) and (not (xa_o2_vlin_self_arg_k(a0, pn, shad, xa_cmod_xcmfuns(mod)) is None)))):
+            return xa_o2_vlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(1, acc))
+        else:
+            return xa_o2_vlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0, acc))
+
 # Records a direct call site against the flat-vector FBIP table, marking escape on arity mismatch and
-# skipping self-calls.
-def xa_o2_vlin_record_call(hname, args, curfn, shad, mod, tbl):
+# validating both external and self-calls.
+def xa_o2_vlin_record_call(hname, args, curfn, shad, lshad, mod, tbl):
     hit = xa_sb_get(hname, tbl)
     if (hit is None):
         return tbl
@@ -19037,12 +19139,13 @@ def xa_o2_vlin_record_call(hname, args, curfn, shad, mod, tbl):
             if (not al_equal(xa_list_len(args), nth(1, frec))):
                 return xa_fp_mark_escape(hname, tbl)
             elif al_equal(hname, curfn):
-                return tbl
+                nflags = xa_o2_vlin_merge_self(args, nth(2, frec), nth(2, ent), shad, lshad, mod, None)
+                return xa_sb_put(hname, [nth(0, ent), 0, nflags], tbl)
             else:
                 nflags = xa_o2_vlin_merge_ext(args, nth(2, ent), shad, mod, None)
                 return xa_sb_put(hname, [1, 0, nflags], tbl)
 
-# Explicit-stack call-site and escape scanner verifying all external callers pass fresh vectors to
+# Explicit-stack call-site and escape scanner verifying all callers pass fresh or linear vectors to
 # flat-vector FBIP callees.
 def xa_o2_vlin_scan_loop(stk, curfn, mod, tbl):
     if (stk is None):
@@ -19050,8 +19153,9 @@ def xa_o2_vlin_scan_loop(stk, curfn, mod, tbl):
     else:
         top = head(stk)
         rem = tail(stk)
-        expr = head(top)
-        shad = tail(top)
+        expr = nth(0, top)
+        shad = nth(1, top)
+        lshad = nth(2, top)
         if symbolp(expr):
             nm = str(expr)
             if (xa_sb_has_p(nm, shad) is None):
@@ -19064,45 +19168,49 @@ def xa_o2_vlin_scan_loop(stk, curfn, mod, tbl):
             hd = head(expr)
             args = tail(expr)
             if (symbolp(hd) is None):
-                return xa_o2_vlin_scan_loop(xa_push_exprs_with(shad, rem, expr), curfn, mod, tbl)
+                return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(expr, shad, lshad, rem), curfn, mod, tbl)
             else:
                 __xar_case_k = hd
                 if al_equal(__xar_case_k, sym("quote")):
                     return xa_o2_vlin_scan_loop(rem, curfn, mod, tbl)
                 elif al_equal(__xar_case_k, sym("case")):
-                    return xa_o2_vlin_scan_loop(cons(cons(head(args), shad), xa_push_case_clauses(tail(args), shad, rem)), curfn, mod, tbl)
+                    return xa_o2_vlin_scan_loop(cons([head(args), shad, lshad], xa_o2_rlin_push_case3(tail(args), shad, lshad, rem)), curfn, mod, tbl)
                 elif al_equal(__xar_case_k, sym("let")):
                     bnds = head(args)
-                    s1 = xa_push_let_rhss(bnds, shad, rem)
-                    nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad)
-                    return xa_o2_vlin_scan_loop(xa_push_exprs_with(nshad, s1, tail(args)), curfn, mod, tbl)
+                    s1 = xa_o2_rlin_push_rhss3(bnds, shad, lshad, rem)
+                    bnames = xa_o2_let_bnd_names(bnds, None)
+                    nshad = xa_sym_set_add_list(bnames, shad)
+                    nlshad = xa_sym_set_add_list(bnames, lshad)
+                    return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tail(args), nshad, nlshad, s1), curfn, mod, tbl)
                 elif al_equal(__xar_case_k, sym("let*")):
-                    res = xa_o2_ord_push_letstar(head(args), shad, rem)
-                    return xa_o2_vlin_scan_loop(xa_push_exprs_with(head(res), tail(res), tail(args)), curfn, mod, tbl)
+                    res = xa_o2_rlin_scan_letstar(head(args), shad, lshad, rem)
+                    return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tail(args), nth(0, res), nth(1, res), nth(2, res)), curfn, mod, tbl)
                 elif al_equal(__xar_case_k, sym("mv-let")):
-                    s1 = cons(cons(nth(1, args), shad), rem)
+                    s1 = cons([nth(1, args), shad, lshad], rem)
                     nshad = xa_sym_set_add_list(head(args), shad)
-                    return xa_o2_vlin_scan_loop(xa_push_exprs_with(nshad, s1, tail(tail(args))), curfn, mod, tbl)
+                    nlshad = xa_sym_set_add_list(head(args), lshad)
+                    return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tail(tail(args)), nshad, nlshad, s1), curfn, mod, tbl)
                 elif al_equal(__xar_case_k, sym("lambda")):
                     nshad = xa_sym_set_add_list(head(args), shad)
-                    return xa_o2_vlin_scan_loop(xa_push_exprs_with(nshad, rem, tail(args)), curfn, mod, tbl)
+                    nlshad = xa_sym_set_add_list(head(args), lshad)
+                    return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tail(args), nshad, nlshad, rem), curfn, mod, tbl)
                 elif al_equal(__xar_case_k, sym("cond")):
-                    return xa_o2_vlin_scan_loop(xa_push_cond_clauses(args, shad, rem), curfn, mod, tbl)
+                    return xa_o2_vlin_scan_loop(xa_o2_rlin_push_cond3(args, shad, lshad, rem), curfn, mod, tbl)
                 else:
                     hn = str(hd)
                     if ((al_len(hn) > 0) and al_num_eq(al_at(hn, 0), 95)):
                         if al_equal(hn, "__xa_vec_lit"):
                             return xa_o2_vlin_scan_loop(rem, curfn, mod, tbl)
                         elif al_equal(hn, "__xa_setq"):
-                            return xa_o2_vlin_scan_loop(cons(cons(nth(1, args), shad), rem), curfn, mod, tbl)
+                            return xa_o2_vlin_scan_loop(cons([nth(1, args), shad, lshad], rem), curfn, mod, tbl)
                         else:
-                            tbl2 = (xa_o2_vlin_record_call(hn, args, curfn, shad, mod, tbl) if (xa_sb_has_p(hn, shad) is None) else tbl)
-                            return xa_o2_vlin_scan_loop(xa_push_exprs_with(shad, rem, args), curfn, mod, tbl2)
+                            tbl2 = (xa_o2_vlin_record_call(hn, args, curfn, shad, lshad, mod, tbl) if (xa_sb_has_p(hn, shad) is None) else tbl)
+                            return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(args, shad, lshad, rem), curfn, mod, tbl2)
                     else:
-                        tbl2 = (xa_o2_vlin_record_call(hn, args, curfn, shad, mod, tbl) if (xa_sb_has_p(hn, shad) is None) else tbl)
-                        return xa_o2_vlin_scan_loop(xa_push_exprs_with(shad, rem, args), curfn, mod, tbl2)
+                        tbl2 = (xa_o2_vlin_record_call(hn, args, curfn, shad, lshad, mod, tbl) if (xa_sb_has_p(hn, shad) is None) else tbl)
+                        return xa_o2_vlin_scan_loop(xa_o2_rlin_push3(args, shad, lshad, rem), curfn, mod, tbl2)
 
-# Scans every function body in the module to validate external callers of flat-vector FBIP candidates.
+# Scans every function body in the module to validate callers of flat-vector FBIP candidates.
 def xa_o2_vlin_scan_defuns(names, mod, tbl):
     if (names is None):
         return tbl
@@ -19114,7 +19222,7 @@ def xa_o2_vlin_scan_defuns(names, mod, tbl):
             return xa_o2_vlin_scan_defuns(tail(names), mod, tbl)
         else:
             shad0 = xa_sym_set_add_list(nth(2, frec), None)
-            stk0 = xa_push_exprs_with(shad0, None, body)
+            stk0 = xa_o2_rlin_push3(body, shad0, None, None)
             tbl2 = xa_o2_vlin_scan_loop(stk0, fn, mod, tbl)
             return xa_o2_vlin_scan_defuns(tail(names), mod, tbl2)
 
@@ -19199,7 +19307,7 @@ def xa_o2_compute_vlintbl(mod, out):
         return out
     else:
         tbl1 = xa_o2_vlin_scan_defuns(names, mod, cand)
-        tstk = xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod))
+        tstk = xa_o2_rlin_push3(xa_cmod_xcmtops(mod), None, None, None)
         tbl2 = xa_o2_vlin_scan_loop(tstk, "", mod, tbl1)
         return xa_o2_vlin_finalize(names, xa_cmod_xcmfuns(mod), tbl2, out)
 
@@ -19362,7 +19470,7 @@ def xa_o2_mlin_loop(stk, fname, arity, k, funs, has_reuse):
                     if (al_truthy(active) and al_truthy(xa_exprs_use_var_p(args, active))):
                         return None
                     else:
-                        return xa_o2_mlin_loop(rem, fname, arity, k, funs, has_reuse)
+                        return xa_o2_mlin_loop(xa_o2_mlin_push_nontail(args, None, shad, canread, rem), fname, arity, k, funs, has_reuse)
                 elif al_equal(hn, "__xa_uniq"):
                     return xa_o2_mlin_loop((cons([nth(1, args), tail_2, active, shad, canread], rem) if pairp(tail(args)) else rem), fname, arity, k, funs, has_reuse)
                 elif al_equal(hn, "if"):
@@ -19515,8 +19623,25 @@ def xa_o2_mlin_merge_ext(args, flags, shad, mod, acc):
         else:
             return xa_o2_mlin_merge_ext(tail(args), tail(flags), shad, mod, cons(0, acc))
 
-# Records a direct call site against the HAMT map FBIP table, marking escape on arity mismatch and skipping self-calls.
-def xa_o2_mlin_record_call(hname, args, curfn, shad, mod, tbl):
+# Intersects self-call arguments against HAMT map FBIP flags, accepting fresh maps or unshadowed
+# parameter pass-through/`map-put`/`put` updates.
+def xa_o2_mlin_merge_self(args, params, flags, shad, lshad, mod, acc):
+    if (flags is None):
+        return reverse(acc)
+    else:
+        flg = head(flags)
+        a0 = head(args)
+        pn = str(head(params))
+        if al_equal(flg, 0):
+            return xa_o2_mlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0, acc))
+        elif (al_truthy(xa_o2_fresh_map_p(a0, shad, mod)) or ((xa_sb_has_p(pn, lshad) is None) and (not (xa_o2_mlin_self_arg_k(a0, pn, shad, xa_cmod_xcmfuns(mod)) is None)))):
+            return xa_o2_mlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(1, acc))
+        else:
+            return xa_o2_mlin_merge_self(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0, acc))
+
+# Records a direct call site against the HAMT map FBIP table, marking escape on arity mismatch and
+# validating both external and self-calls.
+def xa_o2_mlin_record_call(hname, args, curfn, shad, lshad, mod, tbl):
     hit = xa_sb_get(hname, tbl)
     if (hit is None):
         return tbl
@@ -19529,20 +19654,22 @@ def xa_o2_mlin_record_call(hname, args, curfn, shad, mod, tbl):
             if (not al_equal(xa_list_len(args), nth(1, frec))):
                 return xa_fp_mark_escape(hname, tbl)
             elif al_equal(hname, curfn):
-                return tbl
+                nflags = xa_o2_mlin_merge_self(args, nth(2, frec), nth(2, ent), shad, lshad, mod, None)
+                return xa_sb_put(hname, [nth(0, ent), 0, nflags], tbl)
             else:
                 nflags = xa_o2_mlin_merge_ext(args, nth(2, ent), shad, mod, None)
                 return xa_sb_put(hname, [1, 0, nflags], tbl)
 
-# Explicit-stack call-site and escape scanner verifying all external callers pass fresh maps to HAMT map FBIP callees.
+# Explicit-stack call-site and escape scanner verifying all callers pass fresh or linear maps to HAMT map FBIP callees.
 def xa_o2_mlin_scan_loop(stk, curfn, mod, tbl):
     if (stk is None):
         return tbl
     else:
         top = head(stk)
         rem = tail(stk)
-        expr = head(top)
-        shad = tail(top)
+        expr = nth(0, top)
+        shad = nth(1, top)
+        lshad = nth(2, top)
         if symbolp(expr):
             nm = str(expr)
             if (xa_sb_has_p(nm, shad) is None):
@@ -19555,37 +19682,41 @@ def xa_o2_mlin_scan_loop(stk, curfn, mod, tbl):
             hd = head(expr)
             args = tail(expr)
             if (symbolp(hd) is None):
-                return xa_o2_mlin_scan_loop(xa_push_exprs_with(shad, rem, expr), curfn, mod, tbl)
+                return xa_o2_mlin_scan_loop(xa_o2_rlin_push3(expr, shad, lshad, rem), curfn, mod, tbl)
             else:
                 hn = str(hd)
                 if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                     return xa_o2_mlin_scan_loop(rem, curfn, mod, tbl)
                 elif al_equal(hn, "case"):
-                    return xa_o2_mlin_scan_loop(cons(cons(head(args), shad), xa_push_case_clauses(tail(args), shad, rem)), curfn, mod, tbl)
+                    return xa_o2_mlin_scan_loop(cons([head(args), shad, lshad], xa_o2_rlin_push_case3(tail(args), shad, lshad, rem)), curfn, mod, tbl)
                 elif al_equal(hn, "let"):
                     bnds = head(args)
-                    s1 = xa_push_let_rhss(bnds, shad, rem)
-                    nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad)
-                    return xa_o2_mlin_scan_loop(xa_push_exprs_with(nshad, s1, tail(args)), curfn, mod, tbl)
+                    s1 = xa_o2_rlin_push_rhss3(bnds, shad, lshad, rem)
+                    bnames = xa_o2_let_bnd_names(bnds, None)
+                    nshad = xa_sym_set_add_list(bnames, shad)
+                    nlshad = xa_sym_set_add_list(bnames, lshad)
+                    return xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tail(args), nshad, nlshad, s1), curfn, mod, tbl)
                 elif al_equal(hn, "let*"):
-                    res = xa_o2_ord_push_letstar(head(args), shad, rem)
-                    return xa_o2_mlin_scan_loop(xa_push_exprs_with(head(res), tail(res), tail(args)), curfn, mod, tbl)
+                    res = xa_o2_rlin_scan_letstar(head(args), shad, lshad, rem)
+                    return xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tail(args), nth(0, res), nth(1, res), nth(2, res)), curfn, mod, tbl)
                 elif al_equal(hn, "mv-let"):
-                    s1 = cons(cons(nth(1, args), shad), rem)
+                    s1 = cons([nth(1, args), shad, lshad], rem)
                     nshad = xa_sym_set_add_list(head(args), shad)
-                    return xa_o2_mlin_scan_loop(xa_push_exprs_with(nshad, s1, tail(tail(args))), curfn, mod, tbl)
+                    nlshad = xa_sym_set_add_list(head(args), lshad)
+                    return xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tail(tail(args)), nshad, nlshad, s1), curfn, mod, tbl)
                 elif al_equal(hn, "lambda"):
                     nshad = xa_sym_set_add_list(head(args), shad)
-                    return xa_o2_mlin_scan_loop(xa_push_exprs_with(nshad, rem, tail(args)), curfn, mod, tbl)
+                    nlshad = xa_sym_set_add_list(head(args), lshad)
+                    return xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tail(args), nshad, nlshad, rem), curfn, mod, tbl)
                 elif al_equal(hn, "cond"):
-                    return xa_o2_mlin_scan_loop(xa_push_cond_clauses(args, shad, rem), curfn, mod, tbl)
+                    return xa_o2_mlin_scan_loop(xa_o2_rlin_push_cond3(args, shad, lshad, rem), curfn, mod, tbl)
                 elif al_equal(hn, "__xa_setq"):
-                    return xa_o2_mlin_scan_loop(cons(cons(nth(1, args), shad), rem), curfn, mod, tbl)
+                    return xa_o2_mlin_scan_loop(cons([nth(1, args), shad, lshad], rem), curfn, mod, tbl)
                 else:
-                    tbl2 = (xa_o2_mlin_record_call(hn, args, curfn, shad, mod, tbl) if (xa_sb_has_p(hn, shad) is None) else tbl)
-                    return xa_o2_mlin_scan_loop(xa_push_exprs_with(shad, rem, args), curfn, mod, tbl2)
+                    tbl2 = (xa_o2_mlin_record_call(hn, args, curfn, shad, lshad, mod, tbl) if (xa_sb_has_p(hn, shad) is None) else tbl)
+                    return xa_o2_mlin_scan_loop(xa_o2_rlin_push3(args, shad, lshad, rem), curfn, mod, tbl2)
 
-# Scans every function body in the module to validate external callers of HAMT map FBIP candidates.
+# Scans every function body in the module to validate callers of HAMT map FBIP candidates.
 def xa_o2_mlin_scan_defuns(names, mod, tbl):
     if (names is None):
         return tbl
@@ -19597,7 +19728,7 @@ def xa_o2_mlin_scan_defuns(names, mod, tbl):
             return xa_o2_mlin_scan_defuns(tail(names), mod, tbl)
         else:
             shad0 = xa_sym_set_add_list(nth(2, frec), None)
-            stk0 = xa_push_exprs_with(shad0, None, body)
+            stk0 = xa_o2_rlin_push3(body, shad0, None, None)
             tbl2 = xa_o2_mlin_scan_loop(stk0, fn, mod, tbl)
             return xa_o2_mlin_scan_defuns(tail(names), mod, tbl2)
 
@@ -19633,7 +19764,7 @@ def xa_o2_compute_mlintbl(mod, out):
         return out
     else:
         tbl1 = xa_o2_mlin_scan_defuns(names, mod, cand)
-        tstk = xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod))
+        tstk = xa_o2_rlin_push3(xa_cmod_xcmtops(mod), None, None, None)
         tbl2 = xa_o2_mlin_scan_loop(tstk, "", mod, tbl1)
         return xa_o2_mlin_finalize(names, xa_cmod_xcmfuns(mod), tbl2, out)
 
@@ -20402,7 +20533,7 @@ def xa_o2_total_seed_cands_with(names, funs, fncaps, globs, tfn, ftypes, stypes,
                     ptypes = (None if (fhit is None) else head(fhit))
                     rtype = (0 if (fhit is None) else tail(fhit))
                     tenv0 = xa_typ_env_bind_params(params, ptypes, None)
-                    retok = (True if ((rtype is None) or al_equal(rtype, 0) or al_equal(rtype, "bool")) else al_equal(xa_typ_infer_val(xa_typ_last_expr(body), tenv0, [fn, ftypes, stypes, nth(2, mres), None, funs]), rtype))
+                    retok = (True if ((rtype is None) or al_equal(rtype, 0) or al_equal(rtype, "bool")) else al_equal(xa_typ_infer_val(xa_typ_last_expr(body), tenv0, [fn, ftypes, stypes, nth(2, mres), sym("sound"), funs]), rtype))
                     if (retok is None):
                         return xa_o2_total_seed_cands_with(tail(names), funs, fncaps, globs, tfn, ftypes, stypes, mres_tbl, acc)
                     else:
@@ -20428,7 +20559,7 @@ def xa_o2_total_round_step(todo, curset, funs, ftypes, stypes, globs, nextset, r
         tenv0 = nth(3, it)
         sfenv0 = nth(4, it)
         rtype = nth(5, it)
-        tstate = [fn, ftypes, stypes, None, None, funs]
+        tstate = [fn, ftypes, stypes, None, sym("sound"), funs]
         if (al_truthy(xa_o2_tf_loop(xa_o2_tf_push_xs(body, lex0, tenv0, sfenv0, None), curset, tstate, funs, ftypes, stypes, globs, None)) and ((not al_equal(rtype, 1)) or al_truthy(xa_o2_strict_fixnum_p(xa_typ_last_expr(body), sfenv0, lex0, tenv0, tstate, curset, globs)))):
             return xa_o2_total_round_step(tail(todo), curset, funs, ftypes, stypes, globs, xa_sb_put(fn, True, nextset), remcands, True)
         else:
@@ -21531,7 +21662,7 @@ def xa_o2_bce_scan_defuns_with(names, mode, funs, globs, ftypes, stypes, finfo, 
             fi = xa_sb_get_val(fn, finfo)
             mset = (nth(2, fi) if (not (fi is None)) else (nth(2, xa_sb_get_val(fn, mres_tbl)) if (not (xa_sb_get_val(fn, mres_tbl) is None)) else nth(2, xa_analyze_fn_body_with(params, body))))
             benv0 = xa_o2_bce_fn_benv0(fn, funs, ftypes, tbl, finfo)
-            tstate = [fn, ftypes, stypes, mset, None, funs]
+            tstate = [fn, ftypes, stypes, mset, sym("sound"), funs]
             ntbl = xa_o2_bce_scan_loop(xa_o2_bce_push_list(body, benv0, None, None), fn, mode, tstate, funs, globs, mset, finfo, tbl)
             return xa_o2_bce_scan_defuns_with(tail(names), mode, funs, globs, ftypes, stypes, finfo, mres_tbl, ntbl)
 
@@ -21547,7 +21678,7 @@ def xa_o2_bce_run_pass_with(names, tops, mode, funs, globs, ftypes, stypes, finf
     else:
         tmset = xa_typ_scan_mset_loop(tops, None)
         benv0 = xa_o2_bce_env_mk(None, None, None, None, None, None)
-        tstate = ["", ftypes, stypes, tmset, None, funs]
+        tstate = ["", ftypes, stypes, tmset, sym("sound"), funs]
         return xa_o2_bce_scan_loop(xa_o2_bce_push_list(tops, benv0, None, None), "", mode, tstate, funs, globs, tmset, finfo, t1)
 
 # Executes one full BCE analysis sweep across all module functions and top-level forms.
@@ -21728,8 +21859,8 @@ def xa_o2_compute_lintbl_mres(mod, reuse, noalloc0, totaltbl0, fseed, hasraw, mr
     mcand = nth(2, seeds)
     rcand = nth(3, seeds)
     ctbl = (None if (ccand is None) else (lambda t1: (lambda t2: xa_o2_lin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_lin_scan_loop(xa_push_exprs_with(None, None, tops), "", mod, t1))))(xa_o2_lin_scan_defuns(names, mod, ccand)))
-    vtbl = (None if (vcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_vlin_scan_loop(xa_push_exprs_with(None, None, tops), "", mod, t1))))(xa_o2_vlin_scan_defuns(names, mod, vcand)))
-    mtbl = (None if (mcand is None) else (lambda t1: (lambda t2: xa_o2_mlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_mlin_scan_loop(xa_push_exprs_with(None, None, tops), "", mod, t1))))(xa_o2_mlin_scan_defuns(names, mod, mcand)))
+    vtbl = (None if (vcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_vlin_scan_defuns(names, mod, vcand)))
+    mtbl = (None if (mcand is None) else (lambda t1: (lambda t2: xa_o2_mlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_mlin_scan_defuns(names, mod, mcand)))
     rtbl = (None if (rcand is None) else (lambda t1: (lambda t2: xa_o2_vlin_finalize(names, funs, t2, None))((t1 if ((tops is None) or (xa_o2_body_mentions_tbl_loop(tops, t1) is None)) else xa_o2_rlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod, t1))))(xa_o2_rlin_scan_defuns(names, mod, rcand)))
     noalloc = (noalloc0 if al_truthy(reuse) else xa_o2_compute_noalloc_with(mod, hasraw, mres_tbl))
     totaltbl = (totaltbl0 if al_truthy(reuse) else xa_o2_compute_totaltbl_with(mod, mres_tbl))
@@ -22407,7 +22538,7 @@ def xa_o2_f64abi_raw_acc_fn_info(hn, funs, ftypes, stypes):
 
 # Infers an expression's gradual type during `$f64` dual-entry ABI verification.
 def xa_o2_f64abi_expr_typ(expr, tenv, ftypes, stypes, funs, fn):
-    return xa_typ_eval(expr, tenv, None, [fn, ftypes, stypes, None, None, funs])
+    return xa_typ_eval(expr, tenv, None, [fn, ftypes, stypes, None, sym("sound"), funs])
 
 # Verifies an expression evaluates to a tagged fixnum in a GPR during `$f64` ABI checking.
 def xa_o2_f64abi_fixexpr_p(expr, kenv, tenv, ftypes, stypes, funs, fn):
