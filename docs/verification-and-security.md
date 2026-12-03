@@ -7,6 +7,9 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 ## Table of Contents
 
 - [Why Formal Verification (and Why Lean 4)?](#why-formal-verification-and-why-lean-4)
+  - [How Auto-Extracted Verification Catches Bugs (Example Workflows)](#how-auto-extracted-verification-catches-bugs-example-workflows)
+  - [Beyond Rust: What Alien Proves That a Borrow Checker Cannot](#beyond-rust-what-alien-proves-that-a-borrow-checker-cannot)
+  - [Real Extracted Theorems in This Repository](#real-extracted-theorems-in-this-repository)
 1. [Contracts & Inline Refinements](#1-contracts--inline-refinements)
 2. [Mechanized Lean 4 Extraction & `alien --verify`](#2-mechanized-lean-4-extraction--alien---verify)
 3. [Zero-Dependency Native Certifying Verifier (`--verify-native` / `alien-verify`)](#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify)
@@ -46,6 +49,83 @@ Alien removes that overhead by construction:
 - **Strictly immutable & pure by default**: A pure Alien function behaves directly like a mathematical function, with no mutable globals or hidden side effects.
 - **Managed GC & exact integers**: No raw pointer arithmetic, no manual `malloc`/`free`, and no signed `int64_t` overflow undefined behavior.
 - **1-to-1 mechanical extraction**: `alien-lean` translates unmodified pure Alien code straight into Lean 4 in `~3.5 ms`. On the Workload 5 benchmark, verifying the same 7 theorems takes **5.09x less handwritten proof code** (`101` vs `514` LOC) and **53x fewer manual preconditions** (`1` vs `53`) than C11.
+
+### How Auto-Extracted Verification Catches Bugs (Example Workflows)
+
+A fair question from any engineer seeing automatic Lean extraction is: *"If the Lean code and theorems are generated automatically from my Alien file, wouldn't a buggy code change just change the generated theorem too?"*
+
+No, because Alien separates the **specification** (what must hold) from the **implementation** (how it is computed) in two complementary workflows:
+
+#### Workflow 1: Contract-Guarded Refactoring (Zero Handwritten Lean)
+
+Suppose an engineer or AI agent maintains a billing helper whose contract guarantees the remaining balance stays in `[0, balance]` for every non-negative input (`bench/verify/contracts_demo.aln`):
+
+```lisp
+;; Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
+(def debit-safe ((balance i64 (>= balance 0)) (spend i64 (>= spend 0)))
+    -> (i64 (and (>= result 0) (<= result balance)))
+  (if (> spend balance) 0 (- balance spend)))
+```
+
+Running `alien --verify-native` (~150 ms) or `alien --verify` (Lean 4) automatically generates and proves [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L971) with zero handwritten Lean.
+
+Now suppose an agent simplifies or refactors the body and accidentally drops the overdraft guard:
+
+```lisp
+;; Same contract on the signature, buggy body:
+(def debit-safe ((balance i64 (>= balance 0)) (spend i64 (>= spend 0)))
+    -> (i64 (and (>= result 0) (<= result balance)))
+  (- balance spend))
+```
+
+Ordinary unit tests with normal inputs like `(debit-safe 100 30) => 70` and `(debit-safe 50 50) => 0` still **pass**. Because the contract on the signature did not change, the generated theorem still demands `0 <= result <= balance` for **all** `balance >= 0` and `spend >= 0`, so both verifiers immediately catch the bug:
+
+```bash
+# Fast zero-dependency native verifier (~170 ms)
+build/alien --file debit_bug.aln --verify-native --json
+# => {"ok":false,"stage":"verify-native","fn":"debit-safe","error":"alien-verify: error: Verification failed: could not prove ensures in debit-safe","rc":1,...}
+
+# Lean 4 kernel check
+build/alien --file debit_bug.aln --verify --json
+# => {"ok":false,"stage":"verify",...,"error":".../verify.lean:921:61: error: unsolved goals","rc":1,...}
+```
+
+In code review and CI, a reviewer only needs to verify that the one-line contract signature was not weakened rather than auditing every branch of a complex body refactor.
+
+#### Workflow 2: Separate Locked Spec Files (High-Assurance Code)
+
+For critical subsystems (parsers, compilers, authorization checks, financial ledgers), keep the theorems in a **separate `.lean` file** (protected by CODEOWNERS or CI rules) that imports the auto-extracted definitions. This is how Alien itself verifies [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln):
+
+1. An agent freely rewrites or optimizes the Alien implementation (`verif_targets.aln`).
+2. `build/alien-lean` mechanically re-extracts the body into [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) in `~3.5 ms`.
+3. Lean 4 checks the untouched spec file [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) against the new extracted definitions.
+
+Even if an agent completely changes an algorithm or introduces a subtle bug on one rare AST shape, the external theorem file cannot be silently weakened by editing `.aln` code, and Lean rejects the change.
+
+### Beyond Rust: What Alien Proves That a Borrow Checker Cannot
+
+Rust is widely respected for compile-time safety, and its borrow checker genuinely prevents use-after-free and data races in safe code. However, memory safety is only the floor, not functional correctness:
+
+| Safety Guarantee | Rust (Borrow Checker) | Alien (`--verify-native` / `--verify`) |
+|---|---|---|
+| Memory safety without `unsafe` | Proven in safe subset (`mini_alien.rs` still needed 2 `unsafe` blocks, 9 FFI sites, 123 `mut` bindings, 10 `RefCell`s: **145** static hazards) | Guaranteed by strict immutability + managed GC (**0** static hazards in `mini_alien.aln`) |
+| Pure-by-default effect isolation | No (any `fn` can perform I/O, mutate statics/interior state, or call FFI) | Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`) |
+| Array / vector bounds without runtime panics | Runtime bounds checks panic on out-of-bounds access | Provable in-bounds indexing via `requires` / refinements (`set_len_spec`, `ref_set_same_spec`) with zero runtime panic |
+| Arbitrary postconditions & business invariants | Runtime `assert!` / `debug_assert!` or unit tests only | Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`) |
+| Termination of recursive functions | Not checked (infinite loops compile) | Kernel-checked via `(decreases ...)` (`countdown_spec`) |
+| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 `AlienOptCert` certificates |
+| Direct 1-to-1 Lean 4 extraction | Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling | Built into the compiler (`~1–3.5 ms`, zero Mathlib) |
+
+### Real Extracted Theorems in This Repository
+
+Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorryAx`:
+
+| Artifact | Source `.aln` | Lean 4 File | Auto-Proved / Checked Scope |
+|---|---|---|---|
+| **Auto-extracted "freebie" contract proofs** *(0 lines handwritten Lean)* | [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln) | [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) | **13/13** auto-discharged `theorem *_spec` proofs (`unwrap_positive_spec`, `score_result_spec`, `clamp_spec`, `debit_safe_spec`, `abs_val_spec`, `max2_spec`, `half_nonneg_spec`, `list_empty_len_spec`, `make_len_spec`, `set_len_spec`, `ref_set_same_spec`, `list_nonneg_spec`, `countdown_spec`); also passes `--verify-native` in `~150 ms` (`97` VCs, `71` kernel certs). |
+| **Mechanically extracted compiler/evaluator targets** | [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) | [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) + [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) | **8** universal theorems (`opt_factor_sound`, `opt_cancel_sound`, `env_get_put_same`, `env_get_put_other`, `pure_audit_rejects_defvar`, `pure_audit_rejects_setq`, `list_rev_acc_spec`, `list_rev_involutive`) directly over extracted Alien code (`101` LOC / `1` hypothesis vs C11's `514` LOC / `53` hypotheses in [`c_model_proofs.lean`](../bench/verify/c_model_proofs.lean)). |
+| **Built-in self-test auto-proofs** | [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln) | Live kernel checks on every `make test` | **14** auto-discharged Lean 4 contract/`decreases` theorems (`alien-lean --self-test`) + **75** contract specs & **7** algebraic laws across **525+** VCs (`alien-verify --self-test` in `~200 ms`, rejecting `197/197` fail-closed & `23/23` forged-certificate cases). |
+| **Core Security & Runtime Suites** (`make verify`) | Compiler, runtime, optimizer & macro modules | [`alien_security_invariants.lean`](../bench/verify/alien_security_invariants.lean) (140), [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) (156, 53/53 laws), [`alien_macro_proofs.lean`](../bench/verify/alien_macro_proofs.lean) (86), [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (52), [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (45), [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (25) | **504** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` Invariant 9, 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene. |
 
 ### How Tests and Verification Work Together
 
