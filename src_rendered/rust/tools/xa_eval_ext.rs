@@ -5125,7 +5125,9 @@ pub fn xae_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, on
         } else {
             let ks = string_downcase(kw.to_string());
             if (ks == ":as") {
-                if ((!alias.is_none()) || (!pairp(tail(opts))) || (!symbolp(head(tail(opts))))) {
+                if (!alias.is_none()) {
+                    xae_raise(concat("Module error: duplicate :as option in import of ", tname))
+                } else if ((!pairp(tail(opts))) || (!symbolp(head(tail(opts))))) {
                     xae_raise(concat("Module error: invalid :as option in import of ", tname))
                 } else {
                     let al = string_downcase(head(tail(opts)).to_string());

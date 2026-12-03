@@ -2998,7 +2998,7 @@ def xa_air_l_emit_raw_f64_struct(tag_q, vnames, st):
     __th_2 = xa_air_l_store_raw_fields("f64", p, uvars, 0, __th_1)
     return xa_air_l_emit1("rfs", "val", "l.tag", [[sym("var"), p], [sym("imm-i"), 5]], __th_2)
 
-# Emit inline fixnum-shift fast paths plus bignum `rt_val_to_i64` / `trap i64` slow paths to unbox
+# Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
 # raw-i64-struct fields.
 def xa_air_l_unbox_i64_loop(vnames, st, acc):
     if (vnames is None):
@@ -3024,7 +3024,7 @@ def xa_air_l_unbox_i64_loop(vnames, st, acc):
         st4b = xa_air_l_open_blk(head(bt), None, ["cold"], st4a)
         st4c = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "i64"], [sym("var"), v]], None, None), st4b)
         st4d = xa_air_l_open_blk(head(bb), None, ["cold"], st4c)
-        rsr = xa_air_l_emit1("irs", "i64", "call.rt", [[sym("imm-sym"), "rt_val_to_i64"], [sym("var"), v]], st4d)
+        rsr = xa_air_l_emit1("irs", "i64", "call.rt", [[sym("imm-sym"), "rt_val_to_raw_i64"], [sym("var"), v]], st4d)
         st5 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), head(bd), [[sym("var"), head(rsr)]]]], None, None), tail(rsr))
         rvr = xa_air_l_fresh_val("iru_", st5)
         st6 = xa_air_l_open_blk(head(bd), [[head(rvr), "i64", None]], None, tail(rvr))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 788 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 784 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8735,7 +8735,7 @@ pub fn xa_cg_raw_f64_ref(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
-/// Unbox rax into a raw 64-bit integer field at `[r10+off]` via inline fixnum shift or cold `rt_val_to_i64` for bignums.
+/// Unbox rax into a raw 64-bit integer field via inline fixnum shift or checked bignum conversion.
 pub fn xa_cg_raw_i64_unbox_rax(isfix: Val, off: Val, mod_: Val) -> Val {
     if al_truthy(isfix) {
         let m1 = xa_emit(mod_, sar_ri(0, 3));
@@ -8745,7 +8745,7 @@ pub fn xa_cg_raw_i64_unbox_rax(isfix: Val, off: Val, mod_: Val) -> Val {
         let lslow = head(lp1);
         let lp2 = xa_cmod_label(".Li64s", tail(lp1));
         let lstore = head(lp2);
-        xa_emit(xa_emit(tail(lp2), test_ri(0, 7)), jcc("ne", lslow), sar_ri(0, 3), label(lstore), mov_mr(10, off, 0), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![9, "rt_val_to_i64"]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![7, lstore]))
+        xa_emit(xa_emit(tail(lp2), test_ri(0, 7)), jcc("ne", lslow), sar_ri(0, 3), label(lstore), mov_mr(10, off, 0), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![18, 10]), xa_cmod_emit_cold(vec![9, "rt_val_to_raw_i64"]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![19, 10]), xa_cmod_emit_cold(vec![7, lstore]))
     }
 }
 
@@ -11627,7 +11627,7 @@ pub fn xa_licm_arg_inv_or_lit_p(a: Val, invset: Val, shad: Val, ctx: Val) -> Val
         true
     } else if (numberp(a) && al_truthy(xa_fixnum_fits(a))) {
         true
-    } else if (a.is_none() || al_eq(a, true) || stringp(a)) {
+    } else if (a.is_none() || stringp(a)) {
         true
     } else if symbolp(a) {
         let nm = a.to_string();
@@ -11745,8 +11745,8 @@ pub fn xa_licm_call_args_match_ptypes_p(args: Val, ptypes: Val, shad: Val, ctx: 
     }
 }
 
-/// Determine if a pure, non-allocating user call with invariant/literal args is safe to hoist to a loop preheader, returning its type.
-pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val, uncondok: Val) -> Val {
+/// Return the type of a scalar, total, non-allocating call whose arguments are safe to hoist.
+pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val) -> Val {
     if (al_truthy(has_cfext) || al_truthy(has_xmm) || al_truthy(xa_cmod_sandbox_p(mod_)) || (!xa_cmod_xcmprof(mod_).is_none()) || al_truthy(xa_trace_active_p(mod_))) {
         None
     } else if ((hn == xa_fnctx_xfcfn(ctx)) || (!(xa_avl_get(hn, shad)).is_none()) || (!(xa_lex_lookup(hn, xa_fnctx_xfcenv(ctx))).is_none())) {
@@ -11763,7 +11763,7 @@ pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: V
                 None
             } else if (xa_licm_args_inv_or_lit_p(args, invset, shad, ctx)).is_none() {
                 None
-            } else if (if al_truthy(uncondok) { uncondok } else { (if al_truthy(xa_o2_fn_total_p(hn, mod_)) { xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod_), shad, ctx, mod_) } else { None }) }).is_none() {
+            } else if ((xa_o2_fn_total_p(hn, mod_)).is_none() || (xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod_), shad, ctx, mod_)).is_none() || (xa_o2_callee_single_ret_p(hn, mod_)).is_none()) {
                 None
             } else if al_truthy(xa_fn_returns_raw_i64_p(hn, mod_)) {
                 None
@@ -11781,34 +11781,8 @@ pub fn xa_licm_pure_call_type(hn: Val, args: Val, invset: Val, shad: Val, ctx: V
     }
 }
 
-/// Determine if an unconditional container read (`map-get`, `vec-ref`, `i32/u8-vec-ref`, `at`) on invariant args is hoistable into a GPR.
-pub fn xa_licm_pure_read_type(expr: Val, hn: Val, args: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val, uncondok: Val) -> Val {
-    if (uncondok.is_none() || al_truthy(has_cfext) || al_truthy(has_xmm) || (!(xa_avl_get(hn, shad)).is_none()) || (xa_unshadowed_builtin_p(hn, ctx, mod_)).is_none() || (!(xa_list_len(args) == 2))) {
-        None
-    } else {
-        let a0 = head(args);
-        let a1 = nth(1, args);
-        if (xa_licm_inv_param_p(a0, invset, shad, ctx)).is_none() {
-            None
-        } else {
-            let pt = xa_expr_type(a0, ctx, mod_);
-            let ok = (if ((hn == "map-get") || (hn == "get")) { (if (pt == "map") { xa_licm_arg_inv_or_lit_p(a1, invset, shad, ctx) } else { None }) } else { (if ((numberp(a1) && al_truthy(xa_fixnum_fits(a1))) || al_truthy(xa_licm_inv_param_p(a1, invset, shad, ctx))) { (if ((hn == "i32-vec-ref") || (hn == "u8-vec-ref")) { true } else { (if (hn == "vec-ref") { al_or(xa_boxed_vec_type_p(pt, mod_), || (xa_o2_mod_has_raw_struct_p(mod_).is_none() && ((pt == "vec") || (pt == 0)))) } else { (if (hn == "at") { al_or(xa_boxed_vec_type_p(pt, mod_), || (((pt == "vec") && xa_o2_mod_has_raw_struct_p(mod_).is_none()) || ((pt == "i32-vec") || (pt == "u8-vec")))) } else { None }) }) }) } else { None }) });
-            if al_truthy(ok) {
-                let et = xa_expr_type(expr, ctx, mod_);
-                if et.is_none() {
-                    0
-                } else {
-                    et
-                }
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, pure call, or read).
-pub fn xa_licm_gpr_cand_type(expr: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val, uncondok: Val) -> Val {
+/// Classify an expression as a hoistable GPR LICM candidate (length, invariant fixnum expr, struct field read, or pure call).
+pub fn xa_licm_gpr_cand_type(expr: Val, invset: Val, shad: Val, ctx: Val, mod_: Val, has_cfext: Val, has_xmm: Val) -> Val {
     if (pairp(expr).is_none() || symbolp(head(expr)).is_none()) {
         None
     } else {
@@ -11821,28 +11795,23 @@ pub fn xa_licm_gpr_cand_type(expr: Val, invset: Val, shad: Val, ctx: Val, mod_: 
         } else if al_truthy(xa_licm_gpr_struct_ref_ok_p(hn, args, invset, shad, ctx, mod_)) {
             xa_expr_type(expr, ctx, mod_)
         } else {
-            let pct = xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod_, has_cfext, has_xmm, uncondok);
-            if (!pct.is_none()) {
-                pct
-            } else {
-                xa_licm_pure_read_type(expr, hn, args, invset, shad, ctx, mod_, has_cfext, has_xmm, uncondok)
-            }
+            xa_licm_pure_call_type(hn, args, invset, shad, ctx, mod_, has_cfext, has_xmm)
         }
     }
 }
 
 /// Push a reversed list of expressions onto the LICM collection worklist preserving left-to-right execution order.
-pub fn xa_licm_push_seq_rev(rxs: Val, shad: Val, uncond: Val, stk: Val) -> Val {
+pub fn xa_licm_push_seq_rev(rxs: Val, shad: Val, stk: Val) -> Val {
     if rxs.is_none() {
         stk
     } else {
-        xa_licm_push_seq_rev(tail(rxs), shad, uncond, cons(vec![head(rxs), shad, uncond], stk))
+        xa_licm_push_seq_rev(tail(rxs), shad, cons(cons(head(rxs), shad), stk))
     }
 }
 
-/// Push a sequence of expressions onto the LICM worklist in evaluation order with shared shadow set and unconditionality flag.
-pub fn xa_licm_push_seq(xs: Val, shad: Val, uncond: Val, stk: Val) -> Val {
-    xa_licm_push_seq_rev(reverse(xs), shad, uncond, stk)
+/// Push a sequence of expressions onto the LICM worklist with shared lexical shadowing.
+pub fn xa_licm_push_seq(xs: Val, shad: Val, stk: Val) -> Val {
+    xa_licm_push_seq_rev(reverse(xs), shad, stk)
 }
 
 /// Collect parallel `let` RHS expressions in reverse order for pushing onto the LICM worklist.
@@ -11875,222 +11844,98 @@ pub fn xa_licm_letstar_rev(bnds: Val, shad: Val, acc: Val) -> Val {
     }
 }
 
-/// Push `(expr . shad)` pairs onto the LICM worklist with the given unconditionality flag.
-pub fn xa_licm_push_pairs(ps: Val, uncond: Val, stk: Val) -> Val {
+/// Push `(expr . shad)` pairs onto the LICM worklist in evaluation order.
+pub fn xa_licm_push_pairs(ps: Val, stk: Val) -> Val {
     if ps.is_none() {
         stk
     } else {
         let p = head(ps);
-        xa_licm_push_pairs(tail(ps), uncond, cons(vec![head(p), tail(p), uncond], stk))
+        xa_licm_push_pairs(tail(ps), cons(p, stk))
     }
 }
 
-/// Push `case` clause bodies onto the LICM worklist marked conditional (`uncond = nil`).
+/// Push `case` clause bodies onto the LICM worklist.
 pub fn xa_licm_push_case_rev(rcls: Val, shad: Val, stk: Val) -> Val {
     if rcls.is_none() {
         stk
     } else {
         let cl = head(rcls);
-        let ns = (if pairp(cl) { xa_licm_push_seq(tail(cl), shad, None, stk) } else { stk });
+        let ns = (if pairp(cl) { xa_licm_push_seq(tail(cl), shad, stk) } else { stk });
         xa_licm_push_case_rev(tail(rcls), shad, ns)
     }
 }
 
-/// Push `cond` clause expressions onto the LICM worklist marked conditional (`uncond = nil`).
+/// Push `cond` clause expressions onto the LICM worklist.
 pub fn xa_licm_push_cond_rev(rcls: Val, shad: Val, stk: Val) -> Val {
     if rcls.is_none() {
         stk
     } else {
         let cl = head(rcls);
-        let ns = (if pairp(cl) { xa_licm_push_seq(cl, shad, None, stk) } else { stk });
+        let ns = (if pairp(cl) { xa_licm_push_seq(cl, shad, stk) } else { stk });
         xa_licm_push_cond_rev(tail(rcls), shad, ns)
     }
 }
 
-/// Verify all arguments in a list are verified fixnum literals or fixnum-typed unshadowed locals.
-pub fn xa_licm_all_fixnum_args_p(args: Val, shad: Val, ctx: Val, mod_: Val) -> Val {
-    if args.is_none() {
-        true
-    } else if al_truthy(xa_licm_verified_fixnum_arg_p(head(args), shad, ctx)) {
-        xa_licm_all_fixnum_args_p(tail(args), shad, ctx, mod_)
-    } else {
-        None
-    }
-}
-
-/// Recognize wrapping `fx*` arithmetic, comparison, and bitwise builtins that never trap once operands are fixnums.
-pub fn xa_licm_trapfree_fxbi_p(hn: Val, argc: Val) -> Val {
-    if ((argc == 1) && (hn == "fx-")) {
-        true
-    } else {
-        ((argc == 2) && ((hn == "fx+") || ((hn == "fx-") || ((hn == "fx*") || ((hn == "fx<") || ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "fx=") || ((hn == "fxand") || ((hn == "fxor") || (hn == "fxxor"))))))))))))
-    }
-}
-
-/// Check whether a call cannot trap or exit early so subsequent statements remain unconditionally executed for LICM.
-pub fn xa_licm_trapfree_call_p(hn: Val, args: Val, shad: Val, ctx: Val, mod_: Val) -> Val {
-    if (!(xa_avl_get(hn, shad)).is_none()) {
-        None
-    } else if (!(xa_lex_lookup(hn, xa_fnctx_xfcenv(ctx))).is_none()) {
-        None
-    } else {
-        let argc = xa_list_len(args);
-        if al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_)) {
-            if (((argc == 2) && ((hn == "eq") || (hn == "equal"))) || ((argc == 1) && ((hn == "null") || (hn == "not") || (hn == "pairp") || (hn == "symbolp") || (hn == "stringp") || (hn == "numberp") || (hn == "vecp") || (hn == "mapp") || (hn == "slicep") || (hn == "f64p") || (hn == "functionp") || (hn == "futurep")))) {
-                true
-            } else {
-                (if al_truthy(xa_licm_trapfree_fxbi_p(hn, argc)) { xa_licm_all_fixnum_args_p(args, shad, ctx, mod_) } else { None })
-            }
-        } else {
-            let frec = xa_sb_get_val(hn, xa_cmod_xcmfuns(mod_));
-            if frec.is_none() {
-                None
-            } else {
-                (if (argc == nth(1, frec)) { (if al_truthy(xa_o2_fn_total_p(hn, mod_)) { xa_licm_call_args_match_ptypes_p(args, xa_typ_fn_params(hn, mod_), shad, ctx, mod_) } else { None }) } else { None })
-            }
-        }
-    }
-}
-
-/// Push a `'barrier` sentinel onto the LICM worklist to clear `uncondok` after any potentially trapping or branching form.
-pub fn xa_licm_push_barrier(uncondok: Val, rem: Val) -> Val {
-    if al_truthy(uncondok) {
-        cons(sym("barrier"), rem)
-    } else {
+/// Descend through expression positions while preserving lexical scopes and excluding syntax data.
+pub fn xa_licm_push_form(hn: Val, args: Val, shad: Val, rem: Val) -> Val {
+    if ((hn == "quote") || (hn == "__xa_vec_lit")) {
         rem
+    } else if (hn == "let") {
+        let bnds = head(args);
+        let nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad);
+        let s1 = xa_licm_push_seq(tail(args), nshad, rem);
+        xa_licm_push_seq_rev(xa_licm_let_rhss_rev(bnds, None), shad, s1)
+    } else if (hn == "let*") {
+        let res = xa_licm_letstar_rev(head(args), shad, None);
+        xa_licm_push_pairs(tail(res), xa_licm_push_seq(tail(args), head(res), rem))
+    } else if (hn == "mv-let") {
+        let nshad = xa_sym_set_add_list(head(args), shad);
+        let s1 = xa_licm_push_seq(tail(tail(args)), nshad, rem);
+        cons(cons(nth(1, args), shad), s1)
+    } else if (hn == "lambda") {
+        let nshad = xa_sym_set_add_list(xa_param_names_list(head(args), None), shad);
+        xa_licm_push_seq(tail(args), nshad, rem)
+    } else if (hn == "case") {
+        cons(cons(head(args), shad), xa_licm_push_case_rev(reverse(tail(args)), shad, rem))
+    } else if (hn == "cond") {
+        xa_licm_push_cond_rev(reverse(args), shad, rem)
+    } else if ((hn == "__xa_uniq") || (hn == "__xa_setq")) {
+        if pairp(tail(args)) {
+            cons(cons(nth(1, args), shad), rem)
+        } else {
+            rem
+        }
+    } else {
+        xa_licm_push_seq(args, shad, rem)
     }
 }
 
-/// Traverse a self-TCO function body in execution order, harvesting up to 4 `f64` XMM and 6 GPR loop-invariant candidates.
-pub fn xa_licm_collect_loop(stk: Val, invset: Val, ctx: Val, mod_: Val, has_xmm: Val, has_cfext: Val, nf64: Val, ngpr: Val, uncondok: Val, cands: Val) -> Val {
+/// Collect trap-free, single-value expressions for the self-TCO preheader.
+pub fn xa_licm_collect_loop(stk: Val, invset: Val, ctx: Val, mod_: Val, has_xmm: Val, has_cfext: Val, nf64: Val, ngpr: Val, cands: Val) -> Val {
     if (stk.is_none() || ((has_xmm.is_none() || (nf64 >= 4)) && (ngpr >= 6))) {
         reverse(cands)
     } else {
-        let top = head(stk);
+        let expr = head(head(stk));
+        let shad = tail(head(stk));
         let rem = tail(stk);
-        if al_eq(top, sym("barrier")) {
-            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, None, cands)
-        } else {
-            let expr = nth(0, top);
-            let shad = nth(1, top);
-            let uncond = nth(2, top);
-            let effun = (if al_truthy(uncond) { uncondok } else { None });
-            if pairp(expr).is_none() {
-                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
+        if pairp(expr).is_none() {
+            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+        } else if symbolp(head(expr)).is_none() {
+            xa_licm_collect_loop(xa_licm_push_seq(expr, shad, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+        } else if (al_truthy(has_xmm) && (nf64 < 4) && al_truthy(xa_licm_hoistable_p(expr, invset, shad, ctx, mod_))) {
+            if al_truthy(xa_licm_cand_has_p(expr, cands)) {
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
             } else {
-                let hd = head(expr);
-                let args = tail(expr);
-                if symbolp(hd).is_none() {
-                    xa_licm_collect_loop(xa_licm_push_seq(expr, shad, effun, xa_licm_push_barrier(uncondok, rem)), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                } else {
-                    let hn = hd.to_string();
-                    if ((hn == "quote") || (hn == "__xa_vec_lit")) {
-                        xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "let") {
-                        if (pairp(args) && pairp(tail(args))) {
-                            let bnds = head(args);
-                            let nshad = xa_sym_set_add_list(xa_let_bind_names(bnds, None), shad);
-                            let s1 = xa_licm_push_seq(tail(args), nshad, effun, rem);
-                            let s2 = xa_licm_push_seq_rev(xa_licm_let_rhss_rev(bnds, None), shad, effun, s1);
-                            xa_licm_collect_loop(s2, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "let*") {
-                        if (pairp(args) && pairp(tail(args))) {
-                            let res = xa_licm_letstar_rev(head(args), shad, None);
-                            let s1 = xa_licm_push_seq(tail(args), head(res), effun, rem);
-                            xa_licm_collect_loop(xa_licm_push_pairs(tail(res), effun, s1), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "mv-let") {
-                        if (pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
-                            let nshad = xa_sym_set_add_list(head(args), shad);
-                            let s1 = xa_licm_push_seq(tail(tail(args)), nshad, effun, rem);
-                            xa_licm_collect_loop(cons(vec![nth(1, args), shad, effun], s1), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "lambda") {
-                        if pairp(args) {
-                            let nshad = xa_sym_set_add_list(head(args), shad);
-                            xa_licm_collect_loop(xa_licm_push_seq(tail(args), nshad, None, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "if") {
-                        let argc = xa_list_len(args);
-                        if ((argc < 2) || (argc > 3)) {
-                            xa_licm_collect_loop(xa_licm_push_barrier(uncondok, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let s0 = xa_licm_push_barrier(uncondok, rem);
-                            let s1 = (if (argc == 3) { cons(vec![nth(2, args), shad, None], s0) } else { s0 });
-                            let s2 = cons(vec![nth(1, args), shad, None], s1);
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s2), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "case") {
-                        if pairp(args) {
-                            let s0 = xa_licm_push_case_rev(reverse(tail(args)), shad, xa_licm_push_barrier(uncondok, rem));
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s0), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "cond") {
-                        if args.is_none() {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let cl0 = head(args);
-                            let s0 = xa_licm_push_cond_rev(reverse(tail(args)), shad, xa_licm_push_barrier(uncondok, rem));
-                            let s1 = (if pairp(cl0) { cons(vec![head(cl0), shad, effun], xa_licm_push_seq(tail(cl0), shad, None, s0)) } else { s0 });
-                            xa_licm_collect_loop(s1, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if ((hn == "and") || (hn == "or")) {
-                        if args.is_none() {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let s0 = xa_licm_push_seq(tail(args), shad, None, xa_licm_push_barrier(uncondok, rem));
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s0), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (hn == "progn") {
-                        xa_licm_collect_loop(xa_licm_push_seq(args, shad, effun, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "with-arena") {
-                        xa_licm_collect_loop(xa_licm_push_seq(args, shad, None, xa_licm_push_barrier(uncondok, rem)), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "__xa_uniq") {
-                        xa_licm_collect_loop((if pairp(tail(args)) { cons(vec![nth(1, args), shad, effun], rem) } else { rem }), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                    } else if (hn == "__xa_setq") {
-                        if (pairp(args) && pairp(tail(args))) {
-                            xa_licm_collect_loop(cons(vec![nth(1, args), shad, effun], rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if ((hn == "catch-return") || (hn == "__xa_while")) {
-                        if args.is_none() {
-                            xa_licm_collect_loop(xa_licm_push_barrier(uncondok, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            let s0 = xa_licm_push_seq(tail(args), shad, None, xa_licm_push_barrier(uncondok, rem));
-                            xa_licm_collect_loop(cons(vec![head(args), shad, effun], s0), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    } else if (al_truthy(has_xmm) && (nf64 < 4) && al_truthy(xa_licm_hoistable_p(expr, invset, shad, ctx, mod_))) {
-                        if al_truthy(xa_licm_cand_has_p(expr, cands)) {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        } else {
-                            xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, (nf64 + 1), ngpr, uncondok, cons(vec![expr, 3, 0, "f64"], cands))
-                        }
-                    } else {
-                        let gty = (if (ngpr < 6) { xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod_, has_cfext, has_xmm, effun) } else { None });
-                        if gty.is_none().is_none() {
-                            if al_truthy(xa_licm_cand_has_p(expr, cands)) {
-                                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                            } else {
-                                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, (ngpr + 1), uncondok, cons(vec![expr, 1, 0, gty], cands))
-                            }
-                        } else {
-                            let rem1 = (if al_truthy(xa_licm_trapfree_call_p(hn, args, shad, ctx, mod_)) { rem } else { xa_licm_push_barrier(uncondok, rem) });
-                            xa_licm_collect_loop(xa_licm_push_seq(args, shad, effun, rem1), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, uncondok, cands)
-                        }
-                    }
-                }
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, (nf64 + 1), ngpr, cons(vec![expr, 3, 0, "f64"], cands))
+            }
+        } else {
+            let gty = (if (ngpr < 6) { xa_licm_gpr_cand_type(expr, invset, shad, ctx, mod_, has_cfext, has_xmm) } else { None });
+            if gty.is_none() {
+                xa_licm_collect_loop(xa_licm_push_form(head(expr).to_string(), tail(expr), shad, rem), invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+            } else if al_truthy(xa_licm_cand_has_p(expr, cands)) {
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, ngpr, cands)
+            } else {
+                xa_licm_collect_loop(rem, invset, ctx, mod_, has_xmm, has_cfext, nf64, (ngpr + 1), cons(vec![expr, 1, 0, gty], cands))
             }
         }
     }
@@ -12101,7 +11946,7 @@ pub fn xa_licm_collect_cands(body: Val, invset: Val, ctx: Val, mod_: Val) -> Val
     let parlocs = xa_fnctx_xfcparlocs(ctx);
     let has_xmm = xa_parlocs_has_kind3_p(parlocs);
     let has_cfext = xa_parlocs_has_ext_nonleaf_p(parlocs, None, None);
-    xa_licm_collect_loop(xa_licm_push_seq(body, None, true, None), invset, ctx, mod_, has_xmm, has_cfext, 0, 0, true, None)
+    xa_licm_collect_loop(xa_licm_push_seq(body, None, None), invset, ctx, mod_, has_xmm, has_cfext, 0, 0, None)
 }
 
 /// Verify no symbol occurring inside a candidate expression is shadowed at a substitution site.

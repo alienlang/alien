@@ -836,6 +836,19 @@
     (cons nil (cat "missing value for " flag))
     (xac-parse-args-loop (cdr rest) (put opts key (car rest)))))
 
+;; Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments.
+(def xac-validate-args (raw) !try
+  (if (null raw)
+    (cons t nil)
+    (let* ((parsed (xac-parse-lisp raw))
+           (forms (cdr parsed)))
+      (cond
+        ((null (car parsed)) (cons nil (cat "invalid --args: " forms)))
+        ((null forms) (cons t nil))
+        ((and (pairp forms) (null (cdr forms)) (fx>= (xac-proper-list-len-loop (car forms) 0) 0))
+         (cons t raw))
+        (t (cons nil "invalid --args: expected exactly one proper list"))))))
+
 ;; Consume and validate a non-negative decimal integer flag argument and continue parsing.
 (def xac-take-uint (flag rest opts key)
   (if (null rest)
@@ -1708,53 +1721,6 @@
       ((not (null (get opts "trace"))) (cat mode " does not support --trace"))
       (t nil))))
 
-;; State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form.
-(def xac-scan-sjit-args (s i n depth in-str esc closed)
-  (if (fx>= i n)
-    (and (not in-str) (not esc) (fx= depth 0) closed)
-    (let ((cc (at s i)))
-      (cond
-        (in-str
-         (cond
-           (esc (xac-scan-sjit-args s (fx+ i 1) n depth t nil closed))
-           ((fx= cc 92) (xac-scan-sjit-args s (fx+ i 1) n depth t t closed))
-           ((fx= cc 34) (xac-scan-sjit-args s (fx+ i 1) n depth nil nil closed))
-           (t (xac-scan-sjit-args s (fx+ i 1) n depth t nil closed))))
-        ((or (fx= cc 10) (fx= cc 13))
-         nil)
-        ((fx= cc 59)
-         (and (fx= depth 0) closed))
-        ((fx= cc 34)
-         (if closed nil (xac-scan-sjit-args s (fx+ i 1) n depth t nil nil)))
-        ((fx= cc 40)
-         (if closed nil (xac-scan-sjit-args s (fx+ i 1) n (fx+ depth 1) nil nil nil)))
-        ((fx= cc 41)
-         (if (fx<= depth 0)
-           nil
-           (let ((nd (fx- depth 1)))
-             (xac-scan-sjit-args s (fx+ i 1) n nd nil nil (fx= nd 0)))))
-        ((or (fx= cc 32) (fx= cc 9))
-         (xac-scan-sjit-args s (fx+ i 1) n depth nil nil closed))
-        (t
-         (if closed nil (xac-scan-sjit-args s (fx+ i 1) n depth nil nil nil)))))))
-
-;; Validate and trim --args input before embedding it in a sandboxed JIT driver invocation.
-(def xac-validate-sjit-args (args-raw)
-  (if (null args-raw)
-    (cons t nil)
-    (let* ((tr (xac-trim args-raw))
-           (n (len tr)))
-      (cond
-        ((fx= n 0) (cons t nil))
-        ((or (xac-str-contains-p tr "\n")
-             (xac-str-contains-p tr "\r"))
-         (cons nil "invalid --args: newlines are not allowed"))
-        ((not (fx= (at tr 0) 40))
-         (cons nil "invalid --args: expected parenthesized list starting with '('"))
-        ((xac-scan-sjit-args tr 0 n 0 nil nil nil) (cons t tr))
-        (t
-         (cons nil "invalid --args: unbalanced parentheses, strings, comments, or trailing forms"))))))
-
 ;; Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 (def xac-sjit-args-expr (farg-snap has-lfarg)
   (let* ((e0 "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))")
@@ -1798,11 +1764,14 @@
     (let* ((input-path (xac-path-join tmp-dir "input.aln"))
            (driver-path (xac-path-join tmp-dir "driver.aln"))
            (src (nth 0 io-pack))
-           (args-trim (nth 1 io-pack))
+           (args-src (nth 1 io-pack))
+           (args-body (if args-src
+                        (let ((sb (xac-skip-shebang args-src (len args-src))))
+                          (if (fx> sb 0) (sub args-src sb (len args-src)) args-src))
+                        nil))
            (farg-data (nth 2 io-pack))
            (lfarg-data (nth 3 io-pack))
-           (has-args (and (not (null args-trim)) (fx> (len args-trim) 0)))
-           (wrapped-args (if has-args (cat "((" args-trim "\n))") "((nil))"))
+           (wrapped-args (if args-body (cat "((" args-body "\n))") "((nil))"))
            (has-farg (not (null farg-data)))
            (has-lfarg (not (null lfarg-data)))
            (farg-snap (if has-farg (xac-path-join tmp-dir "file_arg.dat") nil))
@@ -1852,7 +1821,7 @@
           nrc)))))
 
 ;; Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-(def xac-do-jit-sandboxed (opts self-dir safe-jit t0) (!io !fs !exec)
+(def xac-do-jit-sandboxed (opts self-dir safe-jit t0) (!io !fs !exec !try)
   (let* ((caps-raw (get opts "caps"))
          (caps-str (if (null caps-raw) "none" caps-raw))
          (mb-raw (get opts "max-bytes"))
@@ -1865,7 +1834,6 @@
          (fn-name (if (null run-raw) "main" run-raw))
          (jit-path (get opts "jit-aln"))
          (args-raw (get opts "args"))
-         (args-res (xac-validate-sjit-args args-raw))
          (farg (get opts "file-arg"))
          (lfarg (get opts "aln-file-arg")))
     (cond
@@ -1887,8 +1855,6 @@
        (xac-err-opts opts "jit" "unsafe control character or empty function name in safe-jit input" 1 t0))
       ((and (not (null args-raw)) (> (len args-raw) 1048576))
        (xac-err-opts opts "jit" "--args exceeds 1048576 byte limit" 1 t0))
-      ((null (car args-res))
-       (xac-err-opts opts "jit" (cdr args-res) 1 t0))
       ((not (xac-regular-file-p jit-path))
        (xac-err-opts opts "jit" (cat "JIT input file not found: " jit-path) 1 t0))
       ((> (xac-file-size jit-path) 1048576)
@@ -1899,7 +1865,8 @@
        (xac-err-opts opts "jit" (cat "--aln-file-arg missing or exceeds 1048576 byte limit: " lfarg) 1 t0))
       (t
        (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
-         ((compiler (xac-resolve-compiler opts self-dir)))
+         ((args-src (xac-validate-args args-raw))
+          (compiler (xac-resolve-compiler opts self-dir)))
          (let* ((src (read-file jit-path))
                 (farg-data (if (null farg) nil (read-file farg)))
                 (lfarg-data (if (null lfarg) nil (read-file lfarg))))
@@ -1912,7 +1879,7 @@
               (xac-err-opts opts "jit" (cat "--aln-file-arg exceeds 1048576 byte limit: " lfarg) 1 t0))
              (t
               (xac-sjit-run-driver opts compiler jit-path
-                (list src (cdr args-res) farg-data lfarg-data)
+                (list src args-src farg-data lfarg-data)
                 fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
 
 ;; Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
@@ -5679,6 +5646,14 @@
          (imp-ok (and (xac-may-have-import-p "(def a () '|\"|) (import m)")
                       (xac-may-have-import-p "(def a () '|;|) (IMPORT m)")
                       (not (xac-may-have-import-p "(def a () 1)"))))
+         (args-ok (and (car (xac-validate-args ""))
+                       (car (xac-validate-args "  "))
+                       (car (xac-validate-args "; comment"))
+                       (car (xac-validate-args "()"))
+                       (car (xac-validate-args "(|a b| 2.5) ; comment"))
+                       (null (car (xac-validate-args "(42) (43)")))
+                       (null (car (xac-validate-args "(42) tail")))
+                       (null (car (xac-validate-args "(42 . 43)")))))
          (cp (xac-rc-corpus-path))
          (e2 (if (null cp) nil (xac-rc-check (read-file cp))))
          (e3 (if (and (xac-rc-must-parse-p) (xac-rc-form-count-ok-p)) nil "agreed reader syntax or whitespace bytes not accepted"))
@@ -5701,7 +5676,8 @@
       (print (cat (if (null e3) "[PASS] " "[FAIL] ") "reader-agreed-syntax" (if (null e3) "" (cat ": " e3))))
       (print (cat (if imp-ok "[PASS] " "[FAIL] ") "import-prescan sees import after |...| tokens"))
       (print (cat (if b-ok "[PASS] " "[FAIL] ") "bundle-concat strips per-file byte-0 shebangs safely"))
-      (if (and (null e1) (null e2) (null e3) imp-ok b-ok) 0 1))))
+      (print (cat (if args-ok "[PASS] " "[FAIL] ") "--args accepts one proper list"))
+      (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok) 0 1))))
 
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () (!io !fs !net !exec !try)
@@ -5721,7 +5697,8 @@
        (xac-let-ok-with (e (if (xac-list-contains-p args "--json")
                              (xac-emit-json-err "cli" e 1 t0)
                              (xac-err e)))
-         ((opts0 (xac-parse-args-loop args (xac-default-opts))))
+         ((opts0 (xac-parse-args-loop args (xac-default-opts)))
+          (_args (xac-validate-args (get opts0 "args"))))
          (let ((pre-err
                  (cond
                    ((get opts0 "help") nil)

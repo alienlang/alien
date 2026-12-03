@@ -7164,7 +7164,8 @@
     xa-rt-emit-map-del-onto
     xa-rt-emit-map-extra-onto))
 
-;; Emits rt_val_to_i64 and rt_val_to_u64 unboxing fixnums or 1..2-limb BigInts with signed/unsigned range checks.
+;; Emits the common signed, unsigned, and raw-struct integer unboxer.
+;; r10 selects the signed/unsigned bound and the diagnostic for raw-struct overflow.
 (def xa-rt-emit-val-to-num-onto (acc)
   (xa-asm acc
     (label "rt_val_to_i64")
@@ -7175,6 +7176,15 @@
     (ret)
     (label "rt_v2i_big")
     (mov-ri 10 0)
+    (jmp "rt_v2n_big")
+    (label "rt_val_to_raw_i64")
+    (test-ri 7 7)
+    (jcc "ne" "rt_v2raw_big")
+    (mov-rr 0 7)
+    (sar-ri 0 3)
+    (ret)
+    (label "rt_v2raw_big")
+    (mov-ri 10 2)
     (jmp "rt_v2n_big")
     (label "rt_val_to_u64")
     (test-ri 7 7)
@@ -7193,7 +7203,7 @@
     (jcc "ne" "rt_v2u_err")
     (mov-rm 1 7 10)
     (cmp-ri 1 2)
-    (jcc "a" "rt_prim_oob")
+    (jcc "a" "rt_v2n_ovf")
     (mov-ri 0 0)
     (cmp-ri 1 0)
     (jcc "le" "rt_v2n_sign")
@@ -7210,21 +7220,25 @@
     (mov-rm 1 7 2)
     (cmp-ri 1 0)
     (jcc "l" "rt_v2n_neg")
-    (cmp-ri 10 0)
-    (jcc "ne" "rt_v2u_ret")
+    (cmp-ri 10 1)
+    (jcc "e" "rt_v2u_ret")
     (test-rr 0 0)
-    (jcc "s" "rt_prim_oob")
+    (jcc "s" "rt_v2n_ovf")
     (ret)
     (label "rt_v2n_neg")
-    (cmp-ri 10 0)
-    (jcc "ne" "rt_prim_oob")
+    (cmp-ri 10 1)
+    (jcc "e" "rt_v2n_ovf")
     (mov-ri 2 1)
     (shl-ri 2 63)
     (cmp-rr 0 2)
-    (jcc "a" "rt_prim_oob")
+    (jcc "a" "rt_v2n_ovf")
     (neg-r 0)
     (label "rt_v2u_ret")
     (ret)
+    (label "rt_v2n_ovf")
+    (cmp-ri 10 2)
+    (jcc "e" "rt_err_i64raw_ovf")
+    (jmp "rt_prim_oob")
     (label "rt_v2u_err")
     (lea-rip 7 "rt_msg_not_num")
     (jmp "rt_fatal")))
@@ -10460,7 +10474,7 @@
     "rt_rem_slot" "rt_memcpy_fast" "rt_alloc_clo" "rt_call_clo"
     "rt_unwind_return" "rt_intern_buf" "rt_cstr_to_num" "rt_add2" "rt_sub2"
     "rt_mul2" "rt_div2" "rt_mod2" "rt_neg" "rt_cmp" "rt_cmp_i" "rt_equal_bool"
-    "rt_str_append2" "rt_parse_lisp" "rt_parse_lisp_val" "rt_val_to_i64"
+    "rt_str_append2" "rt_parse_lisp" "rt_parse_lisp_val" "rt_val_to_i64" "rt_val_to_raw_i64"
     "rt_i64_to_val" "rt_f64_box_slow" "rt_map_get_str_range" "rt_str_range_eq"
     "rt_str_range_to_sym" "rt_b_write_elf_raw" "rt_clo_write_elf_raw"
     "rt_err_type"

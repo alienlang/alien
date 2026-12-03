@@ -3500,7 +3500,7 @@ pub fn xa_air_l_emit_raw_f64_struct(tag_q: Val, vnames: Val, st: Val) -> Val {
     xa_air_l_emit1("rfs", "val", "l.tag", vec![vec![sym("var"), p], vec![sym("imm-i"), 5]], __th_2)
 }
 
-/// Emit inline fixnum-shift fast paths plus bignum `rt_val_to_i64` / `trap i64` slow paths to unbox
+/// Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
 /// raw-i64-struct fields.
 pub fn xa_air_l_unbox_i64_loop(vnames: Val, st: Val, acc: Val) -> Val {
     if vnames.is_none() {
@@ -3526,7 +3526,7 @@ pub fn xa_air_l_unbox_i64_loop(vnames: Val, st: Val, acc: Val) -> Val {
         let st4b = xa_air_l_open_blk(head(bt), None, vec!["cold"], st4a);
         let st4c = xa_air_l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "i64"], vec![sym("var"), v]], None, None), st4b);
         let st4d = xa_air_l_open_blk(head(bb), None, vec!["cold"], st4c);
-        let rsr = xa_air_l_emit1("irs", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_val_to_i64"], vec![sym("var"), v]], st4d);
+        let rsr = xa_air_l_emit1("irs", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_val_to_raw_i64"], vec![sym("var"), v]], st4d);
         let st5 = xa_air_l_close_blk(xa_air_mk_term("jump", vec![vec![sym("blk-ref"), head(bd), vec![vec![sym("var"), head(rsr)]]]], None, None), tail(rsr));
         let rvr = xa_air_l_fresh_val("iru_", st5);
         let st6 = xa_air_l_open_blk(head(bd), vec![vec![head(rvr), "i64", None]], None, tail(rvr));

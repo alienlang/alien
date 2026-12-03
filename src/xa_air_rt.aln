@@ -3295,6 +3295,11 @@
         (if (!= (and w 7) 0) (progn (call-void "rt_err_not_num") (ret 0)))
         (ret (sar w 3))))
 
+    ;; M4a only represents fixnums; the W1 runtime replaces this entry for BigInts.
+    (routine "rt_val_to_raw_i64" ((x val)) -> (i64)
+      (attrs noguard)
+      (tailcall "rt_val_to_i64" x))
+
     (routine "rt_i64_to_val" ((x i64)) -> (val)
       (attrs noguard)
       (let ((s i64 (shl x 3)))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 368 fns, 0 structs | 146 effectful]
+# [Alien pure view (python) | 367 fns, 0 structs | 147 effectful]
 # effects: sys-exec=63, io=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -912,6 +912,23 @@ def xac_take_str(flag, rest, opts, key):
     else:
         return xac_parse_args_loop(tail(rest), map_put(opts, key, head(rest)))
 
+# Validates one proper argument list, preserving its spelling and treating whitespace or comments as no arguments.
+# !caps: !try
+def xac_validate_args(raw):
+    if (raw is None):
+        return cons(True, None)
+    else:
+        parsed = xac_parse_lisp(raw)
+        forms = tail(parsed)
+        if (head(parsed) is None):
+            return cons(None, ("invalid --args: " + forms))
+        elif (forms is None):
+            return cons(True, None)
+        elif (pairp(forms) and (tail(forms) is None) and (xac_proper_list_len_loop(head(forms), 0) >= 0)):
+            return cons(True, raw)
+        else:
+            return cons(None, "invalid --args: expected exactly one proper list")
+
 # Consume and validate a non-negative decimal integer flag argument and continue parsing.
 def xac_take_uint(flag, rest, opts, key):
     if (rest is None):
@@ -1550,67 +1567,6 @@ def xac_unsupported_xao_flags_err(opts, mode):
     else:
         return None
 
-# State-machine validator ensuring --args for sandboxed JIT is a single balanced, single-line parenthesized form.
-def xac_scan_sjit_args(s, i, n, depth, in_str, esc, closed):
-    if (i >= n):
-        return (((closed if al_num_eq(depth, 0) else None) if (not al_truthy(esc)) else None) if (not al_truthy(in_str)) else None)
-    else:
-        cc = al_at(s, i)
-        if al_truthy(in_str):
-            if al_truthy(esc):
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, True, None, closed)
-            elif al_num_eq(cc, 92):
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, True, True, closed)
-            elif al_num_eq(cc, 34):
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, None, None, closed)
-            else:
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, True, None, closed)
-        elif (al_num_eq(cc, 10) or al_num_eq(cc, 13)):
-            return None
-        elif al_num_eq(cc, 59):
-            return (closed if al_num_eq(depth, 0) else None)
-        elif al_num_eq(cc, 34):
-            if al_truthy(closed):
-                return None
-            else:
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, True, None, None)
-        elif al_num_eq(cc, 40):
-            if al_truthy(closed):
-                return None
-            else:
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, None, None)
-        elif al_num_eq(cc, 41):
-            if (depth <= 0):
-                return None
-            else:
-                nd = al_wrap((depth - 1))
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, nd, None, None, al_bool(al_num_eq(nd, 0)))
-        elif (al_num_eq(cc, 32) or al_num_eq(cc, 9)):
-            return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, None, None, closed)
-        else:
-            if al_truthy(closed):
-                return None
-            else:
-                return xac_scan_sjit_args(s, al_wrap((i + 1)), n, depth, None, None, None)
-
-# Validate and trim --args input before embedding it in a sandboxed JIT driver invocation.
-def xac_validate_sjit_args(args_raw):
-    if (args_raw is None):
-        return cons(True, None)
-    else:
-        tr = xac_trim(args_raw)
-        n = al_len(tr)
-        if al_num_eq(n, 0):
-            return cons(True, None)
-        elif (al_truthy(xac_str_contains_p(tr, "\n")) or al_truthy(xac_str_contains_p(tr, "\r"))):
-            return cons(None, "invalid --args: newlines are not allowed")
-        elif (not al_num_eq(al_at(tr, 0), 40)):
-            return cons(None, "invalid --args: expected parenthesized list starting with '('")
-        elif al_truthy(xac_scan_sjit_args(tr, 0, n, 0, None, None, None)):
-            return cons(True, tr)
-        else:
-            return cons(None, "invalid --args: unbalanced parentheses, strings, comments, or trailing forms")
-
 # Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
 def xac_sjit_args_expr(farg_snap, has_lfarg):
     e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))"
@@ -1630,10 +1586,10 @@ def xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_
 # Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver, and format output.
 # !caps: (!io !fs !exec)
 def xac_sjit_run_driver(opts, compiler, jit_path, io_pack, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0):
-    return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), tmp_dir(xac_mktemp_dir("xa_cli_sjit"))(), (lambda input_path: (lambda driver_path: (lambda src: (lambda args_trim: (lambda farg_data: (lambda lfarg_data: (lambda has_args: (lambda wrapped_args: (lambda has_farg: (lambda has_lfarg: (lambda farg_snap: (lambda lfarg_snap: (lambda _w1: (lambda _w1b: (lambda _w1c: (lambda drv: (lambda _w3: (lambda in_flag: (lambda r0: (lambda r0b: (lambda r1: (lambda r2: (lambda r3: (lambda gcsz_s: (lambda r4: (lambda cmd: (lambda ex: (lambda _rm: (lambda rc: (lambda out: (lambda err: (lambda nrc: (lambda mode_s: (((print(bytes_concat(["{\"ok\":true,\"stage\":\"jit\",\"mode\":", xac_json_str(mode_s), ",\"file\":", xac_json_str(jit_path), ",\"fn\":", xac_json_str(fn_name), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err_fn("jit", xac_pick_err_msg(out, err, "JIT sandbox execution failed"), fn_name, nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))(("safe-jit" if al_truthy(safe_jit) else "sandbox")))(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(xac_rm_temp_dir(tmp_dir)))(sys_exec(cmd, "")))(reverse(r4)))((xac_push_opt_kv(r3, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r3)))(opts.get("gc-size")))(xac_push_opt_flag(r2, "--gc-stats", opts.get("gc-stats"))))(xac_push_opt_flag(r1, "--format-program", opts.get("format-program"))))(xac_push_opt_flag(r0b, "--raw", opts.get("raw"))))((xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) if al_truthy(has_lfarg) else r0)))(reverse([compiler, "--jit-aln", driver_path, "--call", "xac-safe-jit-run", in_flag, input_path, "--args", wrapped_args])))(("--file-arg" if al_truthy(safe_jit) else "--aln-file-arg")))(write_file(driver_path, drv)))(xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit)))((write_file(lfarg_snap, lfarg_data) if al_truthy(has_lfarg) else None)))((write_file(farg_snap, farg_data) if al_truthy(has_farg) else None)))(write_file(input_path, src)))((xac_path_join(tmp_dir, "aln_file_arg.aln") if al_truthy(has_lfarg) else None)))((xac_path_join(tmp_dir, "file_arg.dat") if al_truthy(has_farg) else None)))(al_bool((not (lfarg_data is None)))))(al_bool((not (farg_data is None)))))((("((" + args_trim + "\n))") if al_truthy(has_args) else "((nil))")))((al_bool((not (args_trim is None))) and al_bool((al_len(args_trim) > 0)))))(nth(3, io_pack)))(nth(2, io_pack)))(nth(1, io_pack)))(nth(0, io_pack)))(xac_path_join(tmp_dir, "driver.aln")))(xac_path_join(tmp_dir, "input.aln")))
+    return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), tmp_dir(xac_mktemp_dir("xa_cli_sjit"))(), (lambda input_path: (lambda driver_path: (lambda src: (lambda args_src: (lambda args_body: (lambda farg_data: (lambda lfarg_data: (lambda wrapped_args: (lambda has_farg: (lambda has_lfarg: (lambda farg_snap: (lambda lfarg_snap: (lambda _w1: (lambda _w1b: (lambda _w1c: (lambda drv: (lambda _w3: (lambda in_flag: (lambda r0: (lambda r0b: (lambda r1: (lambda r2: (lambda r3: (lambda gcsz_s: (lambda r4: (lambda cmd: (lambda ex: (lambda _rm: (lambda rc: (lambda out: (lambda err: (lambda nrc: (lambda mode_s: (((print(bytes_concat(["{\"ok\":true,\"stage\":\"jit\",\"mode\":", xac_json_str(mode_s), ",\"file\":", xac_json_str(jit_path), ",\"fn\":", xac_json_str(fn_name), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err_fn("jit", xac_pick_err_msg(out, err, "JIT sandbox execution failed"), fn_name, nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))(("safe-jit" if al_truthy(safe_jit) else "sandbox")))(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(xac_rm_temp_dir(tmp_dir)))(sys_exec(cmd, "")))(reverse(r4)))((xac_push_opt_kv(r3, "--gc-size", gcsz_s) if al_truthy(xac_pos_uint_str(gcsz_s)) else r3)))(opts.get("gc-size")))(xac_push_opt_flag(r2, "--gc-stats", opts.get("gc-stats"))))(xac_push_opt_flag(r1, "--format-program", opts.get("format-program"))))(xac_push_opt_flag(r0b, "--raw", opts.get("raw"))))((xac_push_opt_kv(r0, "--aln-file-arg", lfarg_snap) if al_truthy(has_lfarg) else r0)))(reverse([compiler, "--jit-aln", driver_path, "--call", "xac-safe-jit-run", in_flag, input_path, "--args", wrapped_args])))(("--file-arg" if al_truthy(safe_jit) else "--aln-file-arg")))(write_file(driver_path, drv)))(xac_sjit_driver_src(farg_snap, has_lfarg, fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit)))((write_file(lfarg_snap, lfarg_data) if al_truthy(has_lfarg) else None)))((write_file(farg_snap, farg_data) if al_truthy(has_farg) else None)))(write_file(input_path, src)))((xac_path_join(tmp_dir, "aln_file_arg.aln") if al_truthy(has_lfarg) else None)))((xac_path_join(tmp_dir, "file_arg.dat") if al_truthy(has_farg) else None)))(al_bool((not (lfarg_data is None)))))(al_bool((not (farg_data is None)))))((("((" + args_body + "\n))") if al_truthy(args_body) else "((nil))")))(nth(3, io_pack)))(nth(2, io_pack)))(((lambda sb: (al_sub(args_src, sb, al_len(args_src)) if (sb > 0) else args_src))(xac_skip_shebang(args_src, al_len(args_src))) if al_truthy(args_src) else None)))(nth(1, io_pack)))(nth(0, io_pack)))(xac_path_join(tmp_dir, "driver.aln")))(xac_path_join(tmp_dir, "input.aln")))
 
 # Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0):
     caps_raw = opts.get("caps")
     caps_str = ("none" if (caps_raw is None) else caps_raw)
@@ -1647,7 +1603,6 @@ def xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0):
     fn_name = ("main" if (run_raw is None) else run_raw)
     jit_path = opts.get("jit-aln")
     args_raw = opts.get("args")
-    args_res = xac_validate_sjit_args(args_raw)
     farg = opts.get("file-arg")
     lfarg = opts.get("aln-file-arg")
     if al_truthy(opts.get("check-contracts")):
@@ -1660,8 +1615,6 @@ def xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0):
         return xac_err_opts(opts, "jit", "unsafe control character or empty function name in safe-jit input", 1, t0)
     elif ((not (args_raw is None)) and (al_len(args_raw) > 1048576)):
         return xac_err_opts(opts, "jit", "--args exceeds 1048576 byte limit", 1, t0)
-    elif (head(args_res) is None):
-        return xac_err_opts(opts, "jit", tail(args_res), 1, t0)
     elif (not al_truthy(xac_regular_file_p(jit_path))):
         return xac_err_opts(opts, "jit", ("JIT input file not found: " + jit_path), 1, t0)
     elif (xac_file_size(jit_path) > 1048576):
@@ -1671,7 +1624,7 @@ def xac_do_jit_sandboxed(opts, self_dir, safe_jit, t0):
     elif ((not (lfarg is None)) and ((not al_truthy(xac_regular_file_p(lfarg))) or (xac_file_size(lfarg) > 1048576))):
         return xac_err_opts(opts, "jit", ("--aln-file-arg missing or exceeds 1048576 byte limit: " + lfarg), 1, t0)
     else:
-        return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(), (lambda src: (lambda farg_data: (lambda lfarg_data: (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, compiler, jit_path, [src, tail(args_res), farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)))))((None if (lfarg is None) else read_file(lfarg))))((None if (farg is None) else read_file(farg))))(read_file(jit_path)))
+        return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(compiler(xac_resolve_compiler(opts, self_dir))), (lambda src: (lambda farg_data: (lambda lfarg_data: (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, compiler, jit_path, [src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)))))((None if (lfarg is None) else read_file(lfarg))))((None if (farg is None) else read_file(farg))))(read_file(jit_path)))
 
 # Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
 # !caps: (!io !fs !exec !try)
@@ -4424,6 +4377,7 @@ def xac_rc_corpus_path():
 def xac_reader_self_test():
     e1 = xac_rc_check_all(xac_rc_snippets(), 0)
     imp_ok = ((al_bool((not al_truthy(xac_may_have_import_p("(def a () 1)")))) if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) else None) if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) else None)
+    args_ok = ((((((al_bool((head(xac_validate_args("(42) (43)")) is None)) and (al_bool((head(xac_validate_args("(42) tail")) is None)) and al_bool((head(xac_validate_args("(42 . 43)")) is None)))) if al_truthy(head(xac_validate_args("(|a b| 2.5) ; comment"))) else None) if al_truthy(head(xac_validate_args("()"))) else None) if al_truthy(head(xac_validate_args("; comment"))) else None) if al_truthy(head(xac_validate_args("  "))) else None) if al_truthy(head(xac_validate_args(""))) else None)
     cp = xac_rc_corpus_path()
     e2 = (None if (cp is None) else xac_rc_check(read_file(cp)))
     e3 = (None if (al_truthy(xac_rc_must_parse_p()) and al_truthy(xac_rc_form_count_ok_p())) else "agreed reader syntax or whitespace bytes not accepted")
@@ -4436,7 +4390,8 @@ def xac_reader_self_test():
     print((("[PASS] " if (e3 is None) else "[FAIL] ") + "reader-agreed-syntax" + ("" if (e3 is None) else (": " + e3))))
     print((("[PASS] " if al_truthy(imp_ok) else "[FAIL] ") + "import-prescan sees import after |...| tokens"))
     print((("[PASS] " if al_truthy(b_ok) else "[FAIL] ") + "bundle-concat strips per-file byte-0 shebangs safely"))
-    if ((e1 is None) and (e2 is None) and (e3 is None) and al_truthy(imp_ok) and al_truthy(b_ok)):
+    print((("[PASS] " if al_truthy(args_ok) else "[FAIL] ") + "--args accepts one proper list"))
+    if ((e1 is None) and (e2 is None) and (e3 is None) and al_truthy(imp_ok) and al_truthy(b_ok) and al_truthy(args_ok)):
         return 0
     else:
         return 1
@@ -4458,5 +4413,5 @@ def xa_cli_main():
     elif (args is None):
         return xac_err("no arguments given (use --help for usage)")
     else:
-        return xac_let_ok_with(e((xac_emit_json_err("cli", e, 1, t0) if al_truthy(xac_list_contains_p(args, "--json")) else xac_err(e))), (opts0(xac_parse_args_loop(args, xac_default_opts())))(), (lambda pre_err: (xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0) if (not (pre_err is None)) else (lambda mres: ((lambda rc: (xac_rm_temp_dir(tail(tail(mres))), rc)[-1])(xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0)) if (head(mres) is None) else (lambda rc: (xac_rm_temp_dir(tail(tail(mres))), rc)[-1])(xac_dispatch(head(tail(mres)), self_dir, t0))))(xac_mat_keys((["file-arg", "aln-file-arg", "jit-aln"] if al_truthy(opts0.get("fmt-in-place")) else ["file", "file-arg", "aln-file-arg", "jit-aln"]), opts0, None))))((None if al_truthy(opts0.get("help")) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and (opts0.get("verify") is None) and (opts0.get("verify-native") is None)) else ((lambda ce: (None if (ce is None) else cons("verify-native", ce)))(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((lambda ce: (None if (ce is None) else cons("expand-macros", ce)))(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((lambda ce: (None if (ce is None) else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)))(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None)))))))))
+        return xac_let_ok_with(e((xac_emit_json_err("cli", e, 1, t0) if al_truthy(xac_list_contains_p(args, "--json")) else xac_err(e))), (opts0(xac_parse_args_loop(args, xac_default_opts())))(_args(xac_validate_args(opts0.get("args")))), (lambda pre_err: (xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0) if (not (pre_err is None)) else (lambda mres: ((lambda rc: (xac_rm_temp_dir(tail(tail(mres))), rc)[-1])(xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0)) if (head(mres) is None) else (lambda rc: (xac_rm_temp_dir(tail(tail(mres))), rc)[-1])(xac_dispatch(head(tail(mres)), self_dir, t0))))(xac_mat_keys((["file-arg", "aln-file-arg", "jit-aln"] if al_truthy(opts0.get("fmt-in-place")) else ["file", "file-arg", "aln-file-arg", "jit-aln"]), opts0, None))))((None if al_truthy(opts0.get("help")) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and (opts0.get("verify") is None) and (opts0.get("verify-native") is None)) else ((lambda ce: (None if (ce is None) else cons("verify-native", ce)))(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((lambda ce: (None if (ce is None) else cons("expand-macros", ce)))(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((lambda ce: (None if (ce is None) else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)))(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None)))))))))
 

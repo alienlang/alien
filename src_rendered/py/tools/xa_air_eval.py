@@ -3964,19 +3964,19 @@ def xaire_call_rt(rname, vals, st):
                 return (True, [xaire_mk_f64(fv)])
         else:
             return (None, [sym("trap"), "arity", "rt_f64_unbox expects 1 arg"])
-    elif al_equal(rname, "rt_val_to_i64"):
+    elif (al_equal(rname, "rt_val_to_i64") or al_equal(rname, "rt_val_to_raw_i64")):
         if al_num_eq(xaire_list_len(vals), 1):
             okd, dv = xaire_deref(nth(0, vals), dgen)
             if (okd is None):
                 return (None, dv)
             elif (not numberp(dv)):
-                return (None, [sym("trap"), "type", "rt_val_to_i64 expects integer"])
+                return (None, [sym("trap"), "type", (rname + " expects integer")])
             elif ((dv < -9223372036854775808) or (dv > 9223372036854775807)):
-                return (None, [sym("trap"), "overflow", "rt_val_to_i64 integer out of i64 range"])
+                return (None, [sym("trap"), "overflow", ("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)" if al_equal(rname, "rt_val_to_raw_i64") else "rt_val_to_i64 integer out of i64 range")])
             else:
                 return (True, [xaire_mk_i64(dv)])
         else:
-            return (None, [sym("trap"), "arity", "rt_val_to_i64 expects 1 arg"])
+            return (None, [sym("trap"), "arity", (rname + " expects 1 arg")])
     elif al_equal(rname, "rt_i64_to_val"):
         if al_num_eq(xaire_list_len(vals), 1):
             iv = xaire_unwrap_int(nth(0, vals))
@@ -7921,15 +7921,10 @@ def xaire_parse_cli_args_str(s):
             fs = tail(pr)
             if (fs is None):
                 return xaire_ok(None)
-            elif ((tail(fs) is None) and ((head(fs) is None) or pairp(head(fs)))):
-                if al_truthy(xaire_proper_list_p(head(fs))):
-                    return xaire_ok(head(fs))
-                else:
-                    return xaire_err("improper list in --args")
-            elif al_truthy(xaire_proper_list_p(fs)):
-                return xaire_ok(fs)
+            elif ((tail(fs) is None) and al_truthy(xaire_proper_list_p(head(fs)))):
+                return xaire_ok(head(fs))
             else:
-                return xaire_err("improper list in --args")
+                return xaire_err("invalid --args: expected exactly one proper list")
 
 # Prints a CLI usage error to stderr and returns exit code 2.
 # !caps: !io

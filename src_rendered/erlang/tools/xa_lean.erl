@@ -10579,14 +10579,16 @@ xal_mod_parse_imp_opts(Opts, Tname, Expmap, Alias, Onlyset, Hasonly) ->
                 false ->
                     Ks = string:lowercase(al_str(Kw)),
                     case (Ks =:= ":as") of
-                        true -> case ((not (Alias =:= nil orelse Alias =:= [])) orelse (not al_pairp(al_cdr(Opts))) orelse (not is_atom(al_car(al_cdr(Opts)))) orelse al_null(al_car(al_cdr(Opts))) orelse (al_car(al_cdr(Opts)) =:= true)) of
-                            true -> [nil | ("Module error: invalid :as option in import of " ++ Tname)];
-                            false ->
-                                Al = string:lowercase(al_str(al_car(al_cdr(Opts)))),
+                        true -> case (not (Alias =:= nil orelse Alias =:= [])) of
+                            true -> [nil | ("Module error: duplicate :as option in import of " ++ Tname)];
+                            false -> case ((not al_pairp(al_cdr(Opts))) orelse (not is_atom(al_car(al_cdr(Opts)))) orelse al_null(al_car(al_cdr(Opts))) orelse (al_car(al_cdr(Opts)) =:= true)) of
+                                true -> [nil | ("Module error: invalid :as option in import of " ++ Tname)];
+                                false -> Al = string:lowercase(al_str(al_car(al_cdr(Opts)))),
                                 case (not al_truthy(xal_mod_valid_seg_p(Al))) of
                                     true -> [nil | ("Module error: invalid import alias " ++ al_str(al_car(al_cdr(Opts))))];
                                     false -> xal_mod_parse_imp_opts(al_cdr(al_cdr(Opts)), Tname, Expmap, Al, Onlyset, Hasonly)
                                 end
+                            end
                         end;
                         false -> case (Ks =:= ":only") of
                             true -> case (al_truthy(Hasonly) orelse (not al_pairp(al_cdr(Opts))) orelse (not al_truthy(xal_proper_list_p(al_car(al_cdr(Opts)))))) of

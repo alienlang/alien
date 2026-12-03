@@ -10384,7 +10384,9 @@ pub fn xal_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, on
         } else {
             let ks = string_downcase(kw.to_string());
             if (ks == ":as") {
-                if ((!alias.is_none()) || (!pairp(tail(opts))) || (!symbolp(head(tail(opts)))) || head(tail(opts)).is_none() || al_eq(head(tail(opts)), true)) {
+                if (!alias.is_none()) {
+                    cons(None, concat("Module error: duplicate :as option in import of ", tname))
+                } else if ((!pairp(tail(opts))) || (!symbolp(head(tail(opts)))) || head(tail(opts)).is_none() || al_eq(head(tail(opts)), true)) {
                     cons(None, concat("Module error: invalid :as option in import of ", tname))
                 } else {
                     let al = string_downcase(head(tail(opts)).to_string());

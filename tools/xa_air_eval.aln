@@ -3402,16 +3402,19 @@
          (bind (okf fv) (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)
            (if (null okf) (values nil fv) (values t (list (xaire-mk-f64 fv)))))
          (values nil (list 'trap "arity" "rt_f64_unbox expects 1 arg"))))
-      ((equal rname "rt_val_to_i64")
+      ((or (equal rname "rt_val_to_i64") (equal rname "rt_val_to_raw_i64"))
        (if (= (xaire-list-len vals) 1)
          (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
            (cond
              ((null okd) (values nil dv))
-             ((not (numberp dv)) (values nil (list 'trap "type" "rt_val_to_i64 expects integer")))
+             ((not (numberp dv)) (values nil (list 'trap "type" (cat rname " expects integer"))))
              ((or (< dv -9223372036854775808) (> dv 9223372036854775807))
-              (values nil (list 'trap "overflow" "rt_val_to_i64 integer out of i64 range")))
+              (values nil (list 'trap "overflow"
+                (if (equal rname "rt_val_to_raw_i64")
+                  "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)"
+                  "rt_val_to_i64 integer out of i64 range"))))
              (t (values t (list (xaire-mk-i64 dv))))))
-         (values nil (list 'trap "arity" "rt_val_to_i64 expects 1 arg"))))
+         (values nil (list 'trap "arity" (cat rname " expects 1 arg")))))
       ((equal rname "rt_i64_to_val")
        (if (= (xaire-list-len vals) 1)
          (let ((iv (xaire-unwrap-int (nth 0 vals))))
@@ -7742,12 +7745,8 @@
         (let ((fs (cdr pr)))
           (cond
             ((null fs) (xaire-ok nil))
-            ((and (null (cdr fs)) (or (null (car fs)) (pairp (car fs))))
-             (if (xaire-proper-list-p (car fs))
-               (xaire-ok (car fs))
-               (xaire-err "improper list in --args")))
-            ((xaire-proper-list-p fs) (xaire-ok fs))
-            (t (xaire-err "improper list in --args"))))))))
+            ((and (null (cdr fs)) (xaire-proper-list-p (car fs))) (xaire-ok (car fs)))
+            (t (xaire-err "invalid --args: expected exactly one proper list"))))))))
 
 ;; Prints a CLI usage error to stderr and returns exit code 2.
 (def xaire-usage-err (msg) !io

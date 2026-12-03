@@ -2947,7 +2947,7 @@
       (xa-air-l-store-raw-fields "f64" p uvars 0)
       (xa-air-l-emit1 "rfs" "val" "l.tag" (list (list 'var p) (list 'imm-i 5))))))
 
-;; Emit inline fixnum-shift fast paths plus bignum `rt_val_to_i64` / `trap i64` slow paths to unbox
+;; Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
 ;; raw-i64-struct fields.
 (def xa-air-l-unbox-i64-loop (vnames st acc)
   (if (null vnames)
@@ -2970,7 +2970,7 @@
            (st3 (xa-air-l-close-blk
                   (xa-air-mk-term "jump" (list (list 'blk-ref (car bd) (list (list 'var (car rfr))))) nil nil)
                   (cdr rfr)))
-           ;; not a fixnum: a bignum goes through rt_val_to_i64 (64-bit range check), anything else is the typed-i64
+           ;; not a fixnum: a bignum goes through rt_val_to_raw_i64 (64-bit range check), anything else is the typed-i64
            ;; guard failure ("Type error: expected i64, got <type>") like the legacy struct constructors
            (st4 (xa-air-l-open-blk (car bs) nil (list "cold") st3))
            (is6 (xa-air-l-emit1 "ib6" "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 6)) st4))
@@ -2982,7 +2982,7 @@
                    (xa-air-mk-term "trap" (list (list 'imm-sym "i64") (list 'var v)) nil nil)
                    st4b))
            (st4d (xa-air-l-open-blk (car bb) nil (list "cold") st4c))
-           (rsr (xa-air-l-emit1 "irs" "i64" "call.rt" (list (list 'imm-sym "rt_val_to_i64") (list 'var v)) st4d))
+           (rsr (xa-air-l-emit1 "irs" "i64" "call.rt" (list (list 'imm-sym "rt_val_to_raw_i64") (list 'var v)) st4d))
            (st5 (xa-air-l-close-blk
                   (xa-air-mk-term "jump" (list (list 'blk-ref (car bd) (list (list 'var (car rsr))))) nil nil)
                   (cdr rsr)))

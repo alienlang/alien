@@ -3661,7 +3661,7 @@ func xaAirLEmitRawF64Struct(tagQ any, vnames any, st any) any {
 	return xaAirLEmit1("rfs", "val", "l.tag", []any{[]any{alSym("var"), p}, []any{alSym("imm-i"), 5}}, __th_2)
 }
 
-// Emit inline fixnum-shift fast paths plus bignum `rt_val_to_i64` / `trap i64` slow paths to unbox
+// Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
 // raw-i64-struct fields.
 func xaAirLUnboxI64Loop(vnames any, st any, acc any) any {
 	if (vnames == nil) {
@@ -3687,7 +3687,7 @@ func xaAirLUnboxI64Loop(vnames any, st any, acc any) any {
 		st4b := xaAirLOpenBlk(alHead(bt), nil, []any{"cold"}, st4a)
 		st4c := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "i64"}, []any{alSym("var"), v}}, nil, nil), st4b)
 		st4d := xaAirLOpenBlk(alHead(bb), nil, []any{"cold"}, st4c)
-		rsr := xaAirLEmit1("irs", "i64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_val_to_i64"}, []any{alSym("var"), v}}, st4d)
+		rsr := xaAirLEmit1("irs", "i64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_val_to_raw_i64"}, []any{alSym("var"), v}}, st4d)
 		st5 := xaAirLCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), alHead(bd), []any{[]any{alSym("var"), alHead(rsr)}}}}, nil, nil), alTail(rsr))
 		rvr := xaAirLFreshVal("iru_", st5)
 		st6 := xaAirLOpenBlk(alHead(bd), []any{[]any{alHead(rvr), "i64", nil}}, nil, alTail(rvr))
