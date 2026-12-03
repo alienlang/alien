@@ -21,7 +21,7 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 Alien supports both **block contract clauses** and **inline parameter/return refinements** directly on function definitions:
 
 - **Block clauses**: `requires` (precondition), `ensures` (postcondition), and `decreases` (termination measure).
-- **Inline refinements**: `(x i64 (> x 0)) -> (i64 (>= result 0))` — attaches predicates directly to typed parameters and return types.
+- **Inline refinements**: `(x i64 (> x 0)) -> (i64 (>= result 0))` attaches predicates directly to typed parameters and return types.
 
 ### Runtime & Static Semantics
 
@@ -73,7 +73,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - **String-to-int parsing**: `int` and `string-to-number` match the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
 3. **Kernel-opaque `aUnmodelled` constant**:
-   - Results the Lean model cannot faithfully represent — specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes) or the printed form of a float — evaluate to the kernel-opaque constant **`aUnmodelled`**.
+   - Results the Lean model cannot faithfully represent, specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes) or the printed form of a float, evaluate to the kernel-opaque constant **`aUnmodelled`**.
    - No Lean theorem can prove or refute a concrete value for `aUnmodelled`.
    - Compiled `#eval` of an `aUnmodelled` value yields the `Inhabited` default `nil`, which **must not be read as the program result**.
    - The differential fuzzer (`alien-fuzz --lean-oracle`) only generates integer/ADT programs, so its `decide`-based oracle never reaches `aUnmodelled`; a hand-written oracle theorem touching `aUnmodelled` simply fails to prove.
@@ -83,7 +83,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **`f64-vecp` and all `f64-vec` operations** (fail closed as `"unmodeled op"` because the Lean 4 model has no `f64-vec` constructor).
    - Programs whose result depends on **`eq` of two BigInts or heap values** (`eq` on heap objects is implementation-defined pointer identity; use `equal` instead).
-   - **Functions used as bare values** — call a zero-argument function explicitly with `(f)`.
+   - **Functions used as bare values**: Call a zero-argument function explicitly with `(f)`.
 5. **Map, `assoc`, and `member` key rules**:
    - Accepted when key comparison can be modeled faithfully: literal integers, quoted symbols, strings, and small maps composed of these values.
    - For an arbitrary parameter, a `symbolp` or `stringp` check in the condition of an `if` establishes the key type inside its true branch.
@@ -285,5 +285,5 @@ Before copying the distributed JIT pattern in [`examples/remote_jit_tcp.aln`](..
 
 1. **No post-handshake encryption or MAC**: Frames *after* the initial challenge-response are **neither encrypted nor MACed**, so an on-path network attacker can read or hijack the stream. Keep TCP actors on **loopback (`127.0.0.1`)** or wrap cross-host traffic in **SSH or WireGuard**.
 2. **No port channel binding**: On multi-user hosts, a local user who pre-squats a predictable port could relay an authenticated conversation. Random ports from `/dev/urandom` reduce pre-squatting risk; loopback/tunnel isolation is the real defense.
-3. **Never feed remote code to `xa-jit-call`**: Even an authenticated peer's code is untrusted. Always execute remote ASTs inside **`(xa-jit-sandbox ...)`** with capabilities **`"none"`** and strict `max-bytes` / `max-steps` limits — and **never grant `"net"`** to sandboxed remote code (otherwise `node-connect` turns the host process into an HMAC oracle for any peer it dials).
+3. **Never feed remote code to `xa-jit-call`**: Even an authenticated peer's code is untrusted. Always execute remote ASTs inside **`(xa-jit-sandbox ...)`** with capabilities **`"none"`** and strict `max-bytes` / `max-steps` limits, and **never grant `"net"`** to sandboxed remote code (otherwise `node-connect` turns the host process into an HMAC oracle for any peer it dials).
 4. **Validate message shapes before execution**: Always validate incoming message structure, AST node count, nesting depth, and string lengths before dispatching (as `valid-req-fields-p` in `examples/remote_jit_tcp.aln` does), dropping malformed messages rather than crashing the listener.

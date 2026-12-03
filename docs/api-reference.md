@@ -12,7 +12,7 @@ Complete reference for Alien's **222 public runtime builtins**, **6 embedded std
 - [3. Immutable Collections](#3-immutable-collections)
   - [Flat Vectors (`#(...)`, `vec*`)](#flat-vectors--vec)
   - [Persistent 32-Way HAMT Maps (`map*`)](#persistent-32-way-hamt-maps-map)
-  - [Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)](#persistent-32-way-vectors-pvec--embedded-stdlib)
+  - [Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)](#persistent-32-way-vectors-pvec-embedded-stdlib)
   - [Zero-Copy Slices (`slice*`)](#zero-copy-slices-slice)
   - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
@@ -27,7 +27,7 @@ Complete reference for Alien's **222 public runtime builtins**, **6 embedded std
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
 - [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-20--xa-write-elf-raw)
-- [11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)](#11-standard-pure-macro-library-libmacrosaln--12-macros)
+- [11. Standard Pure Macro Library (`lib/macros.aln`, `12` Macros)](#11-standard-pure-macro-library-libmacrosaln-12-macros)
 - [12. Opt-in Experimental Package Tier (`lib/exp/`)](#12-opt-in-experimental-package-tier-libexp)
 
 ---
@@ -71,7 +71,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 **Arithmetic & comparison overloading on `f64`**:
 - `+`, `-`, `*` (2+ operands), binary `/`, `<`, `>`, and `=` overload directly to unboxed SSE2 (`f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=`) when operands are statically typed `f64`, and also accept boxed `f64` operands dynamically at runtime with identical IEEE semantics.
-- Mixing integers and `f64` raises `Expected integer`; `<=`, `>=`, and unary `-` are not defined on `f64` (see [Language Guide — Numeric & Vector Semantics](language-guide.md#numeric--vector-semantics)).
+- Mixing integers and `f64` raises `Expected integer`; `<=`, `>=`, and unary `-` are not defined on `f64` (see [Language Guide: Numeric & Vector Semantics](language-guide.md#numeric--vector-semantics)).
 
 ---
 
@@ -197,7 +197,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 | `map-merge` | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
 | `mapp` | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
 
-### Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)
+### Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)
 
 Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` structural sharing and immunity to user builtin shadowing.
 
@@ -394,7 +394,7 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 ## 8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)
 
-See [Language Guide — Pure Concurrency & Erlang-Style Actors](language-guide.md#pure-concurrency--erlang-style-actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
+See [Language Guide: Pure Concurrency & Erlang-Style Actors](language-guide.md#pure-concurrency--erlang-style-actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
 
 ### Zero-Capability Pure Concurrency
 
@@ -432,7 +432,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `xa-jit-call` | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here — use `xa-jit-sandbox*`. |
+| `xa-jit-call` | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead. |
 | `xa-jit-sandbox` | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
 | `xa-jit-sandbox-stats` | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
 | `xa-jit-sandbox-isolated` | `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])` | `!jit` | Tier 2 hardened sandbox: wraps Tier 1 inside a `fork`ed subprocess with `RLIMIT_*`, strict 35-instruction `seccomp-bpf` filter, and optional `timeout-ms` wall-clock cap. |
@@ -455,7 +455,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 | `sys-mkdir` | `(sys-mkdir path)` | `!fs` | Create directory `path`. |
 | `sys-rename` | `(sys-rename old new)` | `!fs` | Atomically rename `old` to `new`. |
 | `sys-unlink` | `(sys-unlink path)` | `!fs` | Remove file `path`. |
-| `sys-exec` | `(sys-exec argv-list stdin-str)` | `!exec` | Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` — never CWD or `$PATH`. Failed `execve` exits `127` with a diagnostic on stderr. |
+| `sys-exec` | `(sys-exec argv-list stdin-str)` | `!exec` | Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` (never CWD or `$PATH`). Failed `execve` exits `127` with a diagnostic on stderr. |
 | `mmap-file` | `(mmap-file path)` | `!fs-ro` | GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`. |
 | `xa-write-elf-raw` | `(xa-write-elf-raw path bytes)` | `!fs` | Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`). |
 
@@ -476,7 +476,7 @@ Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval
 
 ---
 
-## 11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)
+## 11. Standard Pure Macro Library (`lib/macros.aln`, `12` Macros)
 
 [`lib/macros.aln`](../lib/macros.aln) provides 12 pure, hygienic control-flow and threading macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
 
