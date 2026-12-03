@@ -270,6 +270,93 @@
       (assert-equal "content parity" batch-content inc-content)
       (assert-equal "tool calls parity" batch-tcs inc-tcs))))
 
+;; Feeds a list of SSE lines through sse-feed-line and flushes at EOF to test streaming parity.
+(def- feed-sse-lines-loop (lines st acc)
+  (if (null lines)
+    (let* ((flushed (sse/sse-flush st))
+           (ev (cdr flushed)))
+      (reverse (if (null ev) acc (cons ev acc))))
+    (let* ((step (sse/sse-feed-line st (car lines)))
+           (next-st (car step))
+           (ev (cdr step))
+           (next-acc (if (null ev) acc (cons ev acc))))
+      (feed-sse-lines-loop (cdr lines) next-st next-acc))))
+
+;; Tests line-1 BOM streaming-vs-batch parity, double-BOM stripping only once, and line-2 BOM preservation.
+(def test-sse-bom-parity ()
+  (let* ((bom (bytes-concat (list (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+         ;; 1. Single BOM on line 1: stripped identically in streaming (sse-feed-line) and batch (parse-events)
+         (lines1 (list (cat bom "data: hello\r\n") "\r\n" "data: world\n" "\n"))
+         (batch1 (sse/parse-events (string-join lines1 "")))
+         (stream1 (feed-sse-lines-loop lines1 (sse/sse-state-init) nil))
+         ;; 2. Double BOM on line 1: only 1 BOM is stripped, so remaining BOM+data is an unknown field
+         (lines2 (list (cat bom bom "data: hidden\n") "\n" "data: visible\n" "\n"))
+         (batch2 (sse/parse-events (string-join lines2 "")))
+         (stream2 (feed-sse-lines-loop lines2 (sse/sse-state-init) nil))
+         ;; 3. Line-2 BOM after a blank line 1 (exercising sse-flush preserving seen-line)
+         (lines3 (list "\n" (cat bom "data: line2-ignored\n") "data: kept\n" "\n"))
+         (batch3 (sse/parse-events (string-join lines3 "")))
+         (stream3 (feed-sse-lines-loop lines3 (sse/sse-state-init) nil))
+         ;; 4. Line-2 BOM after a data line 1
+         (lines4 (list "data: first\n" (cat bom "data: second-ignored\n") "\n"))
+         (batch4 (sse/parse-events (string-join lines4 "")))
+         (stream4 (feed-sse-lines-loop lines4 (sse/sse-state-init) nil)))
+    (assert-equal "bom line1 stream==batch" batch1 stream1)
+    (assert-equal "bom line1 count" 2 (len stream1))
+    (assert-equal "bom line1 e0" "hello" (get (at stream1 0) "data"))
+    (assert-equal "bom line1 e1" "world" (get (at stream1 1) "data"))
+
+    (assert-equal "double-bom stream==batch" batch2 stream2)
+    (assert-equal "double-bom only 1 stripped" 1 (len stream2))
+    (assert-equal "double-bom visible event" "visible" (get (at stream2 0) "data"))
+
+    (assert-equal "line2-bom after blank stream==batch" batch3 stream3)
+    (assert-equal "line2-bom after blank count" 1 (len stream3))
+    (assert-equal "line2-bom after blank kept" "kept" (get (at stream3 0) "data"))
+
+    (assert-equal "line2-bom after data stream==batch" batch4 stream4)
+    (assert-equal "line2-bom after data count" 1 (len stream4))
+    (assert-equal "line2-bom after data val" "first" (get (at stream4 0) "data"))))
+
+;; Tests post-[DONE] no-op guard for duplicate [DONE], trailing deltas, and trailing non-JSON.
+(def test-sse-post-done-noop ()
+  ;; Batch mode: duplicate [DONE], trailing content/tool-call delta, and trailing non-JSON all ignored
+  (let* ((raw (cat "data: {\"choices\":[{\"delta\":{\"content\":\"done-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                   "data: [DONE]\n\n"
+                   "data: [DONE]\n\n"
+                   "data: {\"choices\":[{\"delta\":{\"content\":\"EXTRA\",\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"length\"}]}\n\n"
+                   "data: not valid json at all {{{\n\n"))
+         (res (sse/parse-openai-stream raw)))
+    (assert-true "post-done batch ok" (car res))
+    (assert-equal "post-done batch content unchanged" "done-ok" (car (cdr res)))
+    (assert-equal "post-done batch tool calls unchanged" nil (car (cdr (cdr res)))))
+
+  ;; Streaming mode: accumulate-openai-event returns (cons t (list state "")) with state unchanged
+  (let* ((s0 (sse/openai-state-init))
+         (r1 (sse/accumulate-openai-event s0 "{\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"))
+         (s1 (car (cdr r1)))
+         (r2 (sse/accumulate-openai-event s1 "[DONE]"))
+         (s2 (car (cdr r2)))
+         (r-dup (sse/accumulate-openai-event s2 "[DONE]"))
+         (r-delta (sse/accumulate-openai-event s2 "{\"choices\":[{\"delta\":{\"content\":\"extra\"},\"finish_reason\":\"length\"}]}"))
+         (r-garbage (sse/accumulate-openai-event s2 "not-json!!!")))
+    (assert-true "stream s1 ok" (car r1))
+    (assert-true "stream done ok" (car r2))
+    (assert-true "stream done flag" (sse/openai-done-p s2))
+
+    (assert-true "stream dup [DONE] ok" (car r-dup))
+    (assert-equal "stream dup [DONE] empty delta" "" (car (cdr (cdr r-dup))))
+    (assert-equal "stream dup [DONE] state unchanged" s2 (car (cdr r-dup)))
+
+    (assert-true "stream post-done delta ok" (car r-delta))
+    (assert-equal "stream post-done delta empty" "" (car (cdr (cdr r-delta))))
+    (assert-equal "stream post-done content unchanged" "ok" (sse/openai-state-content (car (cdr r-delta))))
+    (assert-equal "stream post-done finish_reason unchanged" "stop" (sse/openai-finish-reason (car (cdr r-delta))))
+
+    (assert-true "stream post-done non-json ok" (car r-garbage))
+    (assert-equal "stream post-done non-json empty" "" (car (cdr (cdr r-garbage))))
+    (assert-equal "stream post-done non-json state unchanged" s2 (car (cdr r-garbage)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 3. exp.jsonrpc — JSON-RPC 2.0 tests
 ;; ---------------------------------------------------------------------------
@@ -507,6 +594,8 @@
     (test-sse-openai-tool-calls)
     (test-sse-openai-errors)
     (test-sse-incremental-parity)
+    (test-sse-bom-parity)
+    (test-sse-post-done-noop)
     (test-jsonrpc-error-codes)
     (test-jsonrpc-valid-id-p)
     (test-jsonrpc-roundtrips)
