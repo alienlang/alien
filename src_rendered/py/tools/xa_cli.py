@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 384 fns, 0 structs | 153 effectful]
-# effects: sys-exec=55, io=2
+# [Alien pure view (python) | 396 fns, 0 structs | 160 effectful]
+# effects: sys-exec=57, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -277,6 +277,26 @@ def xac_has_bad_ctrl_p(s: Any) -> bool:
         return None
     else:
         return xac_has_bad_ctrl_loop(s, 0, al_len(s))
+
+# Identify any ASCII control byte (NUL..US including tab/LF/CR, plus DEL) forbidden in filesystem paths.
+def xac_bad_path_ctrl_byte_p(cc: int) -> bool:
+    return (al_bool((cc < 32)) or al_bool(al_num_eq(cc, 127)))
+
+# Tail-recursively scan a path string for disallowed ASCII control bytes (including tab/LF/CR).
+def xac_has_bad_path_ctrl_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy(xac_bad_path_ctrl_byte_p(al_at(s, i))):
+        return True
+    else:
+        return xac_has_bad_path_ctrl_loop(s, al_wrap((i + 1)), n)
+
+# Return true if a filesystem path contains any ASCII control byte (NUL..US or DEL).
+def xac_has_bad_path_ctrl_p(s: Any) -> bool:
+    if (s is None):
+        return None
+    else:
+        return xac_has_bad_path_ctrl_loop(s, 0, al_len(s))
 
 # Map a special byte to its Alien string literal escape sequence, dropping raw control bytes.
 def xac_lisp_esc_char(cc: int) -> str:
@@ -756,7 +776,7 @@ def xac_realpath_loop(cur: str, segs: XacStrList, hops: int, allow_missing: bool
                 return None
 
 # Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xac_realpath_core(path: Any, allow_missing: bool) -> Any:
     if ((path is None) or al_num_eq(al_len(path), 0) or al_truthy(xac_has_bad_ctrl_p(path))):
         return None
@@ -769,12 +789,12 @@ def xac_realpath_core(path: Any, allow_missing: bool) -> Any:
             return xac_realpath_loop("/", xac_split_path_segs(abs_p), 0, allow_missing, trail)
 
 # Canonical absolute path of PATH (symlinks resolved, matching readlink -f) or nil.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xac_realpath(path: Any) -> Any:
     return xac_realpath_core(path, None)
 
 # Canonical absolute path of PATH allowing missing components (matching readlink -m) or nil.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xac_realpath_missing(path: Any) -> Any:
     return xac_realpath_core(path, True)
 
@@ -835,7 +855,7 @@ def xac_which_first(names: XacStrList) -> Any:
 # Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
 # !caps: !exec
 def xac_mktemp_dir(pfx: str) -> XacResult[str]:
-    ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx], "")
+    ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf %s \"$d\"", "_", pfx], "")
     rc = nth(0, ex)
     out = xac_trim(nth(1, ex))
     if (al_num_eq(rc, 0) and (al_len(out) > 0)):
@@ -860,14 +880,18 @@ def xac_explicit_path(p: Any) -> Any:
     else:
         return ("./" + p)
 
-# Verify that the current user has execute permission on path, fast-pathing mode 0111 (u+x, g+x, o+x) via sys-stat.
+# Verify via kernel eaccess (test -x) that the current user can execute path, respecting noexec mounts and POSIX ACLs.
 # !caps: (!fs-ro !exec)
 def xac_exec_ok_p(path: str) -> bool:
     st = sys_stat(path)
-    if ((not (st is None)) and (not al_truthy(nth(3, st))) and al_num_eq((nth(2, st) & 73), 73)):
-        return True
+    if ((st is None) or al_truthy(nth(3, st)) or (not al_num_eq((nth(2, st) & 61440), 32768)) or al_num_eq((nth(2, st) & 73), 0)):
+        return None
     else:
-        return al_bool(al_num_eq(nth(0, sys_exec(["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")), 0))
+        rc = nth(0, sys_exec(["test", "-x", path], ""))
+        if al_num_eq(rc, 127):
+            return al_bool(al_num_eq(nth(0, sys_exec(["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")), 0))
+        else:
+            return al_bool(al_num_eq(rc, 0))
 
 # Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
 # !caps: (!fs-ro !exec)
@@ -1451,14 +1475,23 @@ def xac_do_assemble(dir: str, opts: XacOpts, emit_ok: bool, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "assemble", e, 1, t0)), (parts(xac_read_modules_loop(dir, xac_compiler_modules(), True, None)))(), (lambda prog: (lambda out_path: (lambda script: (lambda run: (xac_err_opts(opts, "assemble", "failed to publish assembled compiler source", 1, t0) if (not al_num_eq(head(run), 0)) else (((lambda t1: (lambda ms: (print(bytes_concat(["{\"ok\":true,\"stage\":\"assemble\",\"out\":", xac_json_str(out_path), ",\"bytes\":", str(al_len(prog)), ",\"ms\":", ms, "}"])) if al_truthy(opts.get("json")) else print(("Assembled " + str(al_len(xac_compiler_modules())) + " modules -> " + out_path + " (" + str(al_len(prog)) + " B) in " + ms + " ms"))))(xac_format_ms((t1 - t0))))(sys_time_ns()) if al_truthy(emit_ok) else None), 0)[-1]))(sys_exec(["/bin/sh", "-c", script, "_", dir, out_path], prog)))(("set -eu; PATH=/usr/bin:/bin; t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); " + "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod 644 -- \"$t\"; " + "mv -fT -- \"$t\" \"$2\"")))(xac_path_join(dir, "xa_compiler_all.aln")))(bytes_concat(parts)))
 
 # Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult[str]:
     d = opts.get("daemon-dir")
-    if ((not (d is None)) and (al_num_eq(al_len(d), 0) or al_truthy(xac_has_bad_ctrl_p(d)))):
+    xdg = (xac_getenv("XDG_RUNTIME_DIR") if (d is None) else None)
+    xdg_ne = (al_bool((not (xdg is None))) and al_bool((al_len(xdg) > 0)))
+    if ((not (d is None)) and (al_num_eq(al_len(d), 0) or al_truthy(xac_has_bad_path_ctrl_p(d)))):
         return cons(None, "invalid --daemon-dir path")
+    elif ((not (d is None)) and (not (xac_path_symlink_hit(d) is None))):
+        return cons(None, ("Security error: refusing symlinked --daemon-dir path: " + xac_path_symlink_hit(d)))
+    elif (al_truthy(xdg_ne) and al_truthy(xac_has_bad_path_ctrl_p(xdg))):
+        return cons(None, "invalid XDG_RUNTIME_DIR path")
+    elif (al_truthy(xdg_ne) and (not (xac_path_symlink_hit(xdg) is None))):
+        return cons(None, ("Security error: refusing symlinked daemon runtime directory: " + xac_path_symlink_hit(xdg)))
     else:
+        sh_pfx = ("chk_pfx() { p=\"$1\"; " + "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; " + "chk_pfx \"$d\" || exit 1; ")
         sh_def = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\""
-        sh_chk = ("if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p \"$d\") || exit 1; fi; chmod 700 \"$d\" || exit 1; printf %s \"$d\"" if al_truthy(create_p) else "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\")\" = 700 ] || exit 1; fi; printf %s \"$d\"")
+        sh_chk = ((sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") if al_truthy(create_p) else (sh_pfx + "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\""))
         ex = (sys_exec(["/bin/sh", "-c", (sh_def + "; " + sh_chk)], "") if (d is None) else sys_exec(["/bin/sh", "-c", ("PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " + sh_chk), "_", d], ""))
         rc = nth(0, ex)
         out = nth(1, ex)
@@ -1630,7 +1663,7 @@ def xac_daemon_start_locked(ddir: str, sock: str, pidfile: str, compiler: str, f
         return cons(None, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
 
 # Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_daemon_start(opts: XacOpts, self_dir: str, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "daemon-start", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(ddir(xac_resolve_daemon_dir(opts, True))), (lambda fingerprint: (lambda sock: (lambda pidfile: (lambda lockdir: (xac_err_opts(opts, "daemon-start", ("daemon socket path is " + str(al_len(sock)) + " bytes, over the 107-byte AF_UNIX sun_path limit: " + sock + " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR"), 1, t0) if (al_len(sock) > 107) else (xac_err_opts(opts, "daemon-start", "could not fingerprint compiler", 1, t0) if (fingerprint is None) else (xac_err_opts(opts, "daemon-start", "timeout waiting for daemon start lock", 1, t0) if (not al_truthy(xac_acquire_start_lock(lockdir, 100))) else (lambda res: (xac_release_start_lock(lockdir), (xac_emit_daemon_start_ok(opts, xac_read_trusted_pid(pidfile), sock, ddir, t0) if al_truthy(head(res)) else xac_err_opts(opts, "daemon-start", tail(res), 1, t0)))[-1])(xac_daemon_start_locked(ddir, sock, pidfile, compiler, fingerprint))))))(xac_path_join(ddir, "start.lock")))(xac_path_join(ddir, "daemon.pid")))(xac_path_join(ddir, "alien.sock")))(xac_compiler_fingerprint(compiler)))
 
@@ -1658,12 +1691,12 @@ def xac_daemon_stop_locked(ddir: str, sock: str, pidfile: str) -> XacResult[Any]
             return cons(None, "daemon did not stop before the RPC deadline")
 
 # Handle --daemon-stop: lock the daemon directory, shut down the managed daemon cleanly, and report result.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_daemon_stop(opts: XacOpts, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "daemon-stop", e, 1, t0)), (ddir(xac_resolve_daemon_dir(opts, None)))(), (lambda sock: (lambda pidfile: (lambda lockdir: (lambda locked: (lambda res: (lambda ms: ((xac_release_start_lock(lockdir) if al_truthy(locked) else None), (xac_err_opts(opts, "daemon-stop", tail(res), 1, t0) if (head(res) is None) else ((print(bytes_concat(["{\"ok\":true,\"stage\":\"daemon-stop\",\"dir\":", xac_json_str(ddir), ",\"ms\":", ms, "}"])) if al_truthy(opts.get("json")) else print(("Daemon stopped (dir=" + ddir + ") in " + ms + " ms"))), 0)[-1]))[-1])(xac_format_ms((sys_time_ns() - t0))))((xac_daemon_stop_locked(ddir, sock, pidfile) if al_truthy(locked) else (cons(True, None) if (sys_stat(ddir) is None) else cons(None, "timeout waiting for daemon start lock")))))((xac_acquire_start_lock(lockdir, 100) if al_truthy(sys_stat(ddir)) else None)))(xac_path_join(ddir, "start.lock")))(xac_path_join(ddir, "daemon.pid")))(xac_path_join(ddir, "alien.sock")))
 
 # Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status.
-# !caps: (!io !fs !net !exec)
+# !caps: (!io !fs !net !exec !try)
 def xac_do_daemon_status(opts: XacOpts, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "daemon-status", e, 1, t0)), (ddir(xac_resolve_daemon_dir(opts, None)))(), (lambda sock: (lambda sock_st: (xac_err_opts(opts, "daemon-status", "untrusted daemon socket ownership or symlink", 1, t0) if al_equal(sock_st, "untrusted") else (lambda r: (lambda running: ((print(bytes_concat(["{\"ok\":true,\"stage\":\"daemon-status\",\"running\":", ("true" if al_truthy(running) else "false"), ",\"sock\":", xac_json_str(sock), ",\"dir\":", xac_json_str(ddir), "}"])) if al_truthy(opts.get("json")) else (print(("Daemon running (sock=" + sock + ", dir=" + ddir + ")")) if al_truthy(running) else print(("Daemon stopped (dir=" + ddir + ")")))), 0)[-1])((al_equal(tail(r), "PONG") if al_truthy(head(r)) else None)))((xac_ux_rpc_control(sock, "(ping)") if al_equal(sock_st, "ok") else cons(None, "missing")))))(xac_check_daemon_sock(ddir, sock)))(xac_path_join(ddir, "alien.sock")))
 
@@ -1689,7 +1722,7 @@ def xac_in_git_work_tree_p() -> bool:
     return al_bool(al_num_eq(nth(0, ex), 0))
 
 # Handle --setup-git-diff: configure diff.alien.textconv with a canonical render path and safely update .gitattributes.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_setup_git_diff(opts: XacOpts, self_dir: str, t0: int) -> int:
     return xac_let_ok_with(e(xac_err_opts(opts, "setup-git-diff", e, 1, t0)), (render_bin0(xac_resolve_render_bin(opts, self_dir)))(), (lambda render_bin: (lambda lang: (lambda textconv: (lambda attr_line: (lambda dry: (xac_err_opts(opts, "setup-git-diff", ("refusing to store a non-absolute render path in git config: " + render_bin0), 1, t0) if ((render_bin is None) or (not al_truthy(xac_abs_path_p(render_bin)))) else (xac_err_opts(opts, "setup-git-diff", ".gitattributes is a symlink or not a regular file; refusing to modify it", 1, t0) if al_truthy(xac_gitattributes_unsafe_p()) else (xac_err_opts(opts, "setup-git-diff", "not inside a git work tree (run --setup-git-diff from within a git repository); nothing was written", 1, t0) if ((not al_truthy(dry)) and (not al_truthy(xac_in_git_work_tree_p()))) else ((lambda ms: ((print(bytes_concat(["{\"ok\":true,\"stage\":\"setup-git-diff\",\"dry_run\":true,\"lang\":", xac_json_str(lang), ",\"config_key\":\"diff.alien.textconv\"", ",\"textconv\":", xac_json_str(textconv), ",\"attr\":", xac_json_str(attr_line), ",\"ms\":", ms, "}"])) if al_truthy(opts.get("json")) else (print(("Would run: git config diff.alien.textconv \"" + textconv + "\"")), print(("Would ensure .gitattributes contains: " + attr_line)))[-1]), 0)[-1])(xac_format_ms((sys_time_ns() - t0))) if al_truthy(dry) else (lambda ga: (xac_err_opts(opts, "setup-git-diff", xac_pick_err_msg(nth(1, ga), nth(2, ga), "failed to update .gitattributes"), 1, t0) if (not al_num_eq(nth(0, ga), 0)) else (lambda ex: (lambda rc: (lambda out: (lambda err: (xac_err_opts(opts, "setup-git-diff", xac_pick_err_msg(out, err, "git config diff.alien.textconv failed"), xac_norm_rc(rc), t0) if (not al_num_eq(rc, 0)) else (lambda ms: ((print(bytes_concat(["{\"ok\":true,\"stage\":\"setup-git-diff\",\"dry_run\":false,\"lang\":", xac_json_str(lang), ",\"config_key\":\"diff.alien.textconv\"", ",\"textconv\":", xac_json_str(textconv), ",\"attr\":", xac_json_str(attr_line), ",\"ms\":", ms, "}"])) if al_truthy(opts.get("json")) else (print(("Configured git diff.alien.textconv -> " + textconv)), print(("Ensured .gitattributes contains: " + attr_line)))[-1]), 0)[-1])(xac_format_ms((sys_time_ns() - t0)))))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(["git", "config", "diff.alien.textconv", textconv], ""))))(xac_ensure_gitattributes(attr_line)))))))(al_bool((not (opts.get("dry-run") is None)))))("*.aln diff=alien"))((xac_sh_quote(render_bin) + " --lang " + xac_sh_quote(lang) + " --file")))(opts.get("setup-git-diff")))(xac_realpath(render_bin0)))
 
@@ -1781,7 +1814,7 @@ def xac_do_jit_sandboxed(opts: XacOpts, self_dir: str, safe_jit: bool, t0: int) 
         return xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), args_src(xac_validate_args(args_raw))(compiler(xac_resolve_compiler(opts, self_dir))), (lambda src: (lambda farg_data: (lambda lfarg_data: (xac_err_opts(opts, "jit", ("JIT input file exceeds 1048576 byte limit: " + jit_path), 1, t0) if (al_len(src) > 1048576) else (xac_err_opts(opts, "jit", ("--file-arg exceeds 1048576 byte limit: " + farg), 1, t0) if ((not (farg_data is None)) and (al_len(farg_data) > 1048576)) else (xac_err_opts(opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " + lfarg), 1, t0) if ((not (lfarg_data is None)) and (al_len(lfarg_data) > 1048576)) else xac_sjit_run_driver(opts, compiler, jit_path, [src, args_src, farg_data, lfarg_data], fn_name, caps_str, max_bytes, max_steps, timeout_ms, safe_jit, t0)))))((None if (lfarg is None) else read_file(lfarg))))((None if (farg is None) else read_file(farg))))(read_file(jit_path)))
 
 # Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_jit(opts: XacOpts, self_dir: str, t0: int) -> int:
     safe_jit = al_bool((not (opts.get("safe-jit") is None)))
     sandbox = al_bool((not (opts.get("sandbox") is None)))
@@ -1888,13 +1921,20 @@ def xac_emit_build_fail(opts: XacOpts, out: str, err: str, rc: int, fallback: st
         return nrc
 
 # Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0: int, emit_ok: bool) -> int:
     sec_err = xac_unsupported_xao_flags_err(opts, "--xao-cache")
+    xao_dir = opts.get("xao-cache")
+    bad_xao = ((True if al_num_eq(al_len(xao_dir), 0) else xac_has_bad_path_ctrl_p(xao_dir)) if (not (xao_dir is None)) else None)
+    xao_hit = (None if ((not (sec_err is None)) or (xao_dir is None) or al_truthy(bad_xao)) else xac_path_symlink_hit(xao_dir))
     if (not (sec_err is None)):
         return xac_err_opts(opts, "compile", sec_err, 1, t0)
+    elif al_truthy(bad_xao):
+        return xac_err_opts(opts, "compile", "invalid --xao-cache path", 1, t0)
+    elif (not (xao_hit is None)):
+        return xac_err_opts(opts, "compile", ("Security error: refusing symlinked --xao-cache path: " + xao_hit), 1, t0)
     else:
-        return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (linker(xac_resolve_xao_linker(opts, self_dir)))(), (xac_err_opts(opts, "compile", "output aliases the XAO linker", 1, t0) if al_truthy(xac_output_alias_p(bin_path, linker)) else (lambda man_opt: xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (tmp_dir((xac_mktemp_dir("xa_cli_man") if (man_opt is None) else cons(True, None))))(), (lambda tmp_man: (lambda man_path: (((lambda xfiles: (lambda mtxt: write_file(tmp_man, mtxt))(((opts.get("file") + "\n") if (xfiles is None) else (string_join(xfiles, "\n") + "\n"))))(opts.get("xao-files")) if (not (tmp_man is None)) else None), (lambda workers_s: (lambda r0: (lambda r1: (lambda r2: (lambda cmd: (lambda ex: (lambda rc: (lambda out: (lambda err: (xac_rm_temp_dir(tmp_dir), (xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0) if (not al_num_eq(rc, 0)) else ((xac_emit_json_err("compile", xac_pick_err_msg(out, err, ("xao linker produced no output: " + bin_path)), 1, t0) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), xac_err(("xao linker produced no output: " + bin_path)))[-1]) if (not al_truthy(xac_regular_file_p(bin_path))) else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1])))[-1])(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(cmd, "")))(reverse(r2)))((xac_push_opt_kv(r1, "--target", "aarch64-linux") if al_truthy(xac_a64_target_p(opts)) else r1)))((xac_push_opt_kv(r0, "--workers", workers_s) if al_truthy(xac_pos_uint_str(workers_s)) else r0)))(reverse([linker, "--manifest", man_path, "--out-elf", bin_path, "--compiler", compiler, "--cache-dir", opts.get("xao-cache")])))(opts.get("workers")))[-1])((tmp_man if (man_opt is None) else man_opt)))((xac_path_join(tmp_dir, "tmp.manifest") if (man_opt is None) else None))))(opts.get("manifest"))))
+        return xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (linker(xac_resolve_xao_linker(opts, self_dir)))(), (xac_err_opts(opts, "compile", "output aliases the XAO linker", 1, t0) if al_truthy(xac_output_alias_p(bin_path, linker)) else (lambda man_opt: xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (tmp_dir((xac_mktemp_dir("xa_cli_man") if (man_opt is None) else cons(True, None))))(), (lambda tmp_man: (lambda man_path: (((lambda xfiles: (lambda mtxt: write_file(tmp_man, mtxt))(((opts.get("file") + "\n") if (xfiles is None) else (string_join(xfiles, "\n") + "\n"))))(opts.get("xao-files")) if (not (tmp_man is None)) else None), (lambda workers_s: (lambda r0: (lambda r1: (lambda r2: (lambda cmd: (lambda ex: (lambda rc: (lambda out: (lambda err: (xac_rm_temp_dir(tmp_dir), (xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0) if (not al_num_eq(rc, 0)) else ((xac_emit_json_err("compile", xac_pick_err_msg(out, err, ("xao linker produced no output: " + bin_path)), 1, t0) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), xac_err(("xao linker produced no output: " + bin_path)))[-1]) if (not al_truthy(xac_regular_file_p(bin_path))) else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1])))[-1])(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(cmd, "")))(reverse(r2)))((xac_push_opt_kv(r1, "--target", "aarch64-linux") if al_truthy(xac_a64_target_p(opts)) else r1)))((xac_push_opt_kv(r0, "--workers", workers_s) if al_truthy(xac_pos_uint_str(workers_s)) else r0)))(reverse([linker, "--manifest", man_path, "--out-elf", bin_path, "--compiler", compiler, "--cache-dir", xao_dir])))(opts.get("workers")))[-1])((tmp_man if (man_opt is None) else man_opt)))((xac_path_join(tmp_dir, "tmp.manifest") if (man_opt is None) else None))))(opts.get("manifest"))))
 
 # Serialize caps, shake, optional profile, packed, O2, contract-check, and trace flags as an S-expression arg list.
 def xac_elf_args_str(opts: XacOpts, with_prof: bool) -> str:
@@ -1979,12 +2019,12 @@ def xac_build_elf(opts: XacOpts, compiler: str, bin_path: str, t0: int, emit_ok:
 def xac_fast_eligible_p(opts: XacOpts) -> bool:
     return (al_bool((not (opts.get("fast") is None))) and (al_bool((not al_truthy(xac_a64_target_p(opts)))) and (al_equal(opts.get("backend"), "elf") and (al_bool((opts.get("emit-air") is None)) and (al_bool((opts.get("emit-air-l") is None)) and (al_bool((opts.get("xao-cache") is None)) and (al_bool((opts.get("gc-size") is None)) and al_bool((opts.get("profile") is None)))))))))
 
-# Resolve the caller's physical working directory directly via getcwd(2) without forking.
-# !caps: !fs-ro
+# Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
+# !caps: (!fs-ro !try)
 def xac_current_dir() -> Any:
-    d = sys_getcwd()
-    if al_truthy(xac_abs_path_p(d)):
-        return d
+    r = xa_try((lambda : sys_getcwd()))
+    if (al_eq(al_at(r, 0), sym("ok")) and al_truthy(xac_abs_path_p(al_at(r, 1)))):
+        return al_at(r, 1)
     else:
         return None
 
@@ -1996,7 +2036,7 @@ def xac_caller_path(cwd: Any, path: str) -> str:
         return xac_path_join(cwd, path)
 
 # Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xac_try_build_fast(opts: XacOpts, compiler: str, bin_path: str) -> bool:
     man = opts.get("manifest")
     src = (man if al_truthy(man) else opts.get("file"))
@@ -2136,7 +2176,7 @@ def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str
         return nrc
 
 # Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
-# !caps: (!io !fs !net !exec)
+# !caps: (!io !fs !net !exec !try)
 def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) -> int:
     destination = opts.get("bin")
     xao_destination = (destination if al_truthy(opts.get("xao-cache")) else None)
@@ -2162,7 +2202,7 @@ def xac_run_lean_on(opts: XacOpts, self_dir: str, src_path: str, orig_path: str,
     return xac_let_ok_with(e(xac_err_opts(opts, "lean", e, 1, t0)), (lean_bin(xac_resolve_lean_bin(opts, self_dir)))(), (lambda out_p: (lambda mod_p: (lambda stats_p: (lambda r0: (lambda r1: (lambda r2: (lambda r3: (lambda cmd: (lambda ex: (lambda rc: (lambda out: (lambda err: (lambda nrc: (((print(bytes_concat(["{\"ok\":true,\"stage\":\"lean\",\"file\":", xac_json_str(orig_path), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err("lean", xac_pick_err_msg(out, err, "alien-lean failed"), nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(cmd, "")))(reverse(r3)))((r2 if (stats_p is None) else xac_push_opt_flag(r2, "--stats", True))))((r1 if (mod_p is None) else xac_push_opt_kv(r1, "--module", mod_p))))((r0 if (out_p is None) else xac_push_opt_kv(r0, "--out", out_p))))(reverse([lean_bin, "--file", src_path])))(opts.get("stats")))(opts.get("lean-module")))(opts.get("lean-out")))
 
 # Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_lean(opts: XacOpts, self_dir: str, t0: int) -> int:
     file_p = opts.get("file")
     if al_truthy(opts.get("no-typecheck")):
@@ -2184,7 +2224,7 @@ def xac_run_render_on(opts: XacOpts, self_dir: str, src_path: str, orig_path: st
     return xac_let_ok_with(e(xac_err_opts(opts, "render", e, 1, t0)), (render_bin(xac_resolve_render_bin(opts, self_dir)))(), (lambda lang_p: (lambda out_p: (lambda ann_p: (lambda stats_p: (lambda r0: (lambda r1: (lambda r2: (lambda r3: (lambda cmd: (lambda ex: (lambda rc: (lambda out: (lambda err: (lambda nrc: (((print(bytes_concat(["{\"ok\":true,\"stage\":\"render\",\"file\":", xac_json_str(orig_path), ",\"lang\":", xac_json_str(lang_p), ",\"stdout\":", xac_json_str(out), ",\"stderr\":", xac_json_str(err), ",\"rc\":0,\"ms\":", xac_format_ms((sys_time_ns() - t0)), "}"])), 0)[-1] if al_num_eq(rc, 0) else xac_emit_json_err("render", xac_pick_err_msg(out, err, "alien-render failed"), nrc, t0)) if al_truthy(opts.get("json")) else (xac_forward_io(out, err), nrc)[-1]))(xac_norm_rc(rc)))(nth(2, ex)))(nth(1, ex)))(nth(0, ex)))(sys_exec(cmd, "")))(reverse(r3)))((r2 if (stats_p is None) else xac_push_opt_flag(r2, "--stats", True))))((r1 if (ann_p is None) else xac_push_opt_flag(r1, "--annotate", True))))((r0 if (out_p is None) else xac_push_opt_kv(r0, "--out", out_p))))(reverse([render_bin, "--file", src_path, "--lang", lang_p])))(opts.get("stats")))(opts.get("annotate")))(opts.get("lean-out")))(opts.get("render")))
 
 # Handle --render mode: bundle imports, expand macros, optionally run alien-opt, and render to the target syntax.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_render(opts: XacOpts, self_dir: str, t0: int) -> int:
     file_p = opts.get("file")
     if al_truthy(xac_a64_target_p(opts)):
@@ -2265,22 +2305,24 @@ def xac_do_fmt(opts: XacOpts, self_dir: str, t0: int) -> int:
                 return nrc
 
 # Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_ensure_bundle_cached(xao_dir: Any, bundle_src: str) -> XacResult[str]:
-    if ((xao_dir is None) or al_num_eq(al_len(xao_dir), 0) or al_truthy(xac_has_bad_ctrl_p(xao_dir))):
+    if ((xao_dir is None) or al_num_eq(al_len(xao_dir), 0) or al_truthy(xac_has_bad_path_ctrl_p(xao_dir))):
         return cons(None, "invalid --xao-cache path")
-    elif al_truthy(xac_path_symlink_hit(xao_dir)):
-        return cons(None, ("Security error: refusing symlinked --xao-cache path: " + xao_dir))
     else:
-        script = ("set -eu; PATH=/usr/bin:/bin; umask 077; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); me=$(id -u); " + "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; " + "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; " + "parent=$directory; while :; do " + "if [ -e \"$parent\" ]; then " + "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; " + "mode=$(/usr/bin/stat -c %a -- \"$parent\"); " + "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; " + "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; " + "mkdir -p -- \"$directory\"; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; " + "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; " + "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; " + "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; " + "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"")
-        ex = sys_exec(["/bin/sh", "-c", script, "_", xao_dir], bundle_src)
-        if al_num_eq(head(ex), 0):
-            return cons(True, head(tail(ex)))
+        shit = xac_path_symlink_hit(xao_dir)
+        if (not (shit is None)):
+            return cons(None, ("Security error: refusing symlinked --xao-cache path: " + shit))
         else:
-            return cons(None, ("Cannot prepare source bundle in private XAO cache: " + xao_dir))
+            script = ("set -eu; PATH=/usr/bin:/bin; umask 077; " + "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); chk_pfx \"$directory\"; me=$(id -u); " + "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; " + "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; " + "parent=$directory; while :; do " + "if [ -e \"$parent\" ]; then " + "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; " + "mode=$(/usr/bin/stat -c %a -- \"$parent\"); " + "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; " + "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; " + "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; " + "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; " + "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; " + "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; " + "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"")
+            ex = sys_exec(["/bin/sh", "-c", script, "_", xao_dir], bundle_src)
+            if al_num_eq(head(ex), 0):
+                return cons(True, head(tail(ex)))
+            else:
+                return cons(None, ("Cannot prepare source bundle in private XAO cache: " + xao_dir))
 
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
-# !caps: (!io !fs !net !exec)
+# !caps: (!io !fs !net !exec !try)
 def xac_do_compile_file(opts: XacOpts, file_p: str, compiler: str, self_dir: str, t0: int) -> int:
     eff_opts = (map_put(opts, "xao-cache", xac_path_join(xac_dirname(file_p), ".alien_xao_cache")) if (al_truthy(opts.get("auto-xao")) and (opts.get("xao-cache") is None)) else opts)
     xao_dir = eff_opts.get("xao-cache")
@@ -2302,7 +2344,7 @@ def xac_do_compile_file(opts: XacOpts, file_p: str, compiler: str, self_dir: str
         return xac_let_tagged(e(xac_err_opts(eff_opts, "compile", e, 1, t0)), sym("bundled"), work_path, bpair, xac_prepare_bundled_file(eff_opts, file_p), (lambda opts_w: (xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]), sym("expanded"), mac_path, mpair, xac_maybe_expand_macros(opts_w, self_dir, work_path), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]), (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(), (lambda rc: (xac_cleanup_opt_pair(opt_pair), xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1])(xac_do_compile_with(map_put(opts_w, "file", tail(opt_pair)), compiler, self_dir, t0)))) if al_truthy(opts_w.get("opt")) else (lambda rc: (xac_cleanup_bundle(bpair), rc)[-1])(xac_do_compile_with(opts_w, compiler, self_dir, t0))))(map_put(eff_opts, "file", work_path)))
 
 # Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links).
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_output_alias_st_p(output: Any, out_st: Any, input: Any) -> bool:
     if ((output is None) or (out_st is None) or (input is None)):
         return None
@@ -2321,7 +2363,7 @@ def xac_output_alias_st_p(output: Any, out_st: Any, input: Any) -> bool:
                 return al_bool(al_num_eq(head(sys_exec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", output, input], "")), 0))
 
 # Check whether two existing paths refer to the same file without forking in the common non-hardlink case.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_output_alias_p(output: Any, input: Any) -> bool:
     if ((output is None) or (input is None)):
         return None
@@ -2329,7 +2371,7 @@ def xac_output_alias_p(output: Any, input: Any) -> bool:
         return xac_output_alias_st_p(output, sys_stat(output), input)
 
 # Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file.
-# !caps: (!exec !fs-ro)
+# !caps: (!exec !fs-ro !try)
 def xac_manifest_output_alias_loop(text: str, pos: int, output: str, out_st: Any, man_dir: Any) -> bool:
     if (pos >= al_len(text)):
         return None
@@ -2347,7 +2389,7 @@ def xac_gas_assembly_destination(opts: XacOpts) -> Any:
     return (((opts.get("out-s") if (not (al_truthy(opts.get("auto-xao")) and al_truthy(opts.get("file")))) else None) if (opts.get("xao-cache") is None) else None) if al_equal(opts.get("backend"), "gas") else None)
 
 # Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
-# !caps: (!exec !fs-ro)
+# !caps: (!exec !fs-ro !try)
 def xac_build_output_alias_p(opts: XacOpts, output: Any, compiler: str) -> bool:
     if (output is None):
         return None
@@ -2361,7 +2403,7 @@ def xac_build_output_alias_p(opts: XacOpts, output: Any, compiler: str) -> bool:
 
 # Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
 # falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_same_output_path_p(a: Any, b: Any) -> bool:
     return ((al_or(xac_output_alias_p(a, b), lambda: (lambda ra, rb: (al_equal(ra, rb) if (al_truthy(ra) and al_truthy(rb)) else al_bool(al_num_eq(head(sys_exec(["/bin/sh", "-c", "set -e; a=$(/bin/readlink -m -- \"$1\" && printf .); b=$(/bin/readlink -m -- \"$2\" && printf .); [ \"$a\" = \"$b\" ]", "_", a, b], "")), 0))))(xac_realpath_missing(a), xac_realpath_missing(b))) if al_truthy(b) else None) if al_truthy(a) else None)
 
@@ -2427,7 +2469,7 @@ def xac_manifest_dup_err(manifest: str, strict: bool) -> Any:
     return xac_dup_scan_files(xac_manifest_dup_paths(read_file(manifest), 0, xac_dirname(manifest), None), {}, strict)
 
 # Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building.
-# !caps: (!io !fs !net !exec)
+# !caps: (!io !fs !net !exec !try)
 def xac_do_compile(opts: XacOpts, self_dir: str, t0: int) -> int:
     file_p = opts.get("file")
     man_p = opts.get("manifest")
@@ -2455,7 +2497,7 @@ def xac_eval_limit_ok_p(s: Any) -> bool:
     return (al_bool((al_len(s) <= 18)) if al_truthy(xac_pos_uint_str(s)) else None)
 
 # Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
-# !caps: (!io !fs !net !exec)
+# !caps: (!io !fs !net !exec !try)
 def xac_do_eval_fast(opts: XacOpts, t0: int) -> int:
     fn_name = opts.get("run")
     if (fn_name is None):
@@ -2892,20 +2934,22 @@ def xac_expand_macros_conflict_err(opts: XacOpts) -> Any:
             return ("--expand-macros cannot be combined with " + xac_flag_for_key(opts, badk))
 
 # Guard --out for --expand-macros/--emit-air against control chars, symlinks, input aliasing, and directories.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_validate_expand_out(opts: XacOpts, out_p: Any, compiler: str) -> Any:
     if (out_p is None):
         return None
-    elif (al_num_eq(al_len(out_p), 0) or al_truthy(xac_has_bad_ctrl_p(out_p))):
+    elif (al_num_eq(al_len(out_p), 0) or al_truthy(xac_has_bad_path_ctrl_p(out_p))):
         return ("invalid --out path: " + out_p)
-    elif (not (xac_path_symlink_hit(out_p) is None)):
-        return ("Security error: refusing symlinked --out path: " + xac_path_symlink_hit(out_p))
-    elif al_truthy(xac_build_output_alias_p(opts, out_p, compiler)):
-        return "output aliases a compiler input"
-    elif al_truthy((lambda st: (nth(3, st) if al_truthy(st) else None))(sys_stat(out_p))):
-        return ("--out path is a directory: " + out_p)
     else:
-        return None
+        shit = xac_path_symlink_hit(out_p)
+        if (not (shit is None)):
+            return ("Security error: refusing symlinked --out path: " + shit)
+        elif al_truthy(xac_build_output_alias_p(opts, out_p, compiler)):
+            return "output aliases a compiler input"
+        elif al_truthy((lambda st: (nth(3, st) if al_truthy(st) else None))(sys_stat(out_p))):
+            return ("--out path is a directory: " + out_p)
+        else:
+            return None
 
 # Handle --expand-macros: bundle imports, run xa-expand-program-source in the compiler, and emit to stdout or --out.
 # !caps: (!io !fs !exec !try)
@@ -3032,35 +3076,158 @@ def xac_split_mod_segs(name: str) -> XacStrList:
 # Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
 # !caps: !fs-ro
 def xac_symlink_p(path: Any) -> bool:
-    if ((path is None) or al_num_eq(al_len(path), 0) or al_truthy(xac_has_bad_ctrl_p(path))):
+    if ((path is None) or al_num_eq(al_len(path), 0) or al_truthy(xac_has_bad_path_ctrl_p(path))):
         return None
     else:
         return xac_lstat_symlink_p(xac_strip_trailing_slashes(path))
 
-# Tail-recursively walk path segments with sys-lstat and return the first symbolic link prefix, or nil if clean.
+# Check via sys-stat that a path exists and is a directory.
 # !caps: !fs-ro
-def xac_path_symlink_hit_loop(cur: str, segs: XacStrList) -> Any:
+def xac_dir_p(p: str) -> bool:
+    st = sys_stat(p)
+    return (al_bool((not (st is None))) and al_bool((not (nth(3, st) is None))))
+
+# Scan NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match.
+def xac_proc_env_find_loop(buf: str, pos: int, n: int, name: str, nlen: int) -> Any:
+    if (pos >= n):
+        return None
+    else:
+        nul = bytes_find_byte(buf, pos, 0)
+        end = (n if (nul < 0) else nul)
+        elen = al_wrap((end - pos))
+        if ((elen > nlen) and al_num_eq(al_at(buf, al_wrap((pos + nlen))), 61) and al_truthy(xac_match_at_loop(buf, pos, name, 0, nlen))):
+            return cons(True, al_sub(buf, al_wrap((pos + al_wrap((nlen + 1)))), end))
+        else:
+            return xac_proc_env_find_loop(buf, al_wrap((end + 1)), n, name, nlen)
+
+# Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
+# !caps: (!fs-ro !exec !try)
+def xac_getenv(name: str) -> Any:
+    pr = xa_try((lambda : read_file("/proc/self/environ")))
+    if al_eq(al_at(pr, 0), sym("ok")):
+        buf = al_at(pr, 1)
+        hit = xac_proc_env_find_loop(buf, 0, al_len(buf), name, al_len(name))
+        if (hit is None):
+            return None
+        else:
+            return tail(hit)
+    else:
+        sh_cmd = "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\""
+        ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", name], "")
+        if al_num_eq(nth(0, ex), 0):
+            return nth(1, ex)
+        else:
+            return None
+
+# Check whether a segment list contains "." or ".." traversal components.
+def xac_has_dot_seg_p(segs: XacStrList) -> bool:
+    if (segs is None):
+        return None
+    elif (al_equal(head(segs), ".") or al_equal(head(segs), "..")):
+        return True
+    else:
+        return xac_has_dot_seg_p(tail(segs))
+
+# Return POSIX logical CWD ($PWD when valid existing dir resolving to physical CWD, else sys-getcwd) or nil on error.
+# !caps: (!fs-ro !exec !try)
+def xac_logical_cwd() -> Any:
+    phys = xac_current_dir()
+    if (phys is None):
+        return None
+    else:
+        pwd_raw = xac_getenv("PWD")
+        if ((not (pwd_raw is None)) and al_truthy(xac_abs_path_p(pwd_raw)) and (not al_truthy(xac_has_bad_path_ctrl_p(pwd_raw)))):
+            pwd_clean = xac_strip_trailing_slashes(pwd_raw)
+            if ((not al_truthy(xac_has_dot_seg_p(xac_split_path_segs(pwd_clean)))) and al_truthy(xac_dir_p(pwd_clean)) and al_equal(xac_realpath(pwd_clean), phys)):
+                return pwd_clean
+            else:
+                return phys
+        else:
+            return phys
+
+# Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
+# !caps: !fs-ro
+def xac_walk_abs_symlink_stack(segs: XacStrList, stk: XacStrList) -> Any:
     if (segs is None):
         return None
     else:
         seg = head(segs)
-        next_p = (seg if al_num_eq(al_len(cur), 0) else (("/" + seg) if al_equal(cur, "/") else (cur + "/" + seg)))
-        if al_truthy(xac_lstat_symlink_p(next_p)):
-            return next_p
+        rem = tail(segs)
+        if (al_equal(seg, "") or al_equal(seg, ".")):
+            return xac_walk_abs_symlink_stack(rem, stk)
+        elif al_equal(seg, ".."):
+            return xac_walk_abs_symlink_stack(rem, (None if (stk is None) else tail(stk)))
         else:
-            return xac_path_symlink_hit_loop(next_p, tail(segs))
+            next_p = (("/" + seg) if (stk is None) else (head(stk) + "/" + seg))
+            if al_truthy(xac_lstat_symlink_p(next_p)):
+                return next_p
+            else:
+                return xac_walk_abs_symlink_stack(rem, cons(next_p, stk))
 
-# Walk every prefix component of a path via sys-lstat and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
+# Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
 # !caps: !fs-ro
-def xac_path_symlink_hit(path: Any) -> Any:
+def xac_walk_rel_symlink_stack(segs: XacStrList, stk: Any) -> Any:
+    if (segs is None):
+        return None
+    else:
+        seg = head(segs)
+        rem = tail(segs)
+        if (al_equal(seg, "") or al_equal(seg, ".")):
+            return xac_walk_rel_symlink_stack(rem, stk)
+        elif al_equal(seg, ".."):
+            if ((not (stk is None)) and (not al_equal(head(head(stk)), ".."))):
+                return xac_walk_rel_symlink_stack(rem, tail(stk))
+            else:
+                next_p = (".." if (stk is None) else (tail(head(stk)) + "/.."))
+                return xac_walk_rel_symlink_stack(rem, cons(cons("..", next_p), stk))
+        else:
+            next_p = (seg if (stk is None) else (tail(head(stk)) + "/" + seg))
+            if al_truthy(xac_lstat_symlink_p(next_p)):
+                return next_p
+            else:
+                return xac_walk_rel_symlink_stack(rem, cons(cons(seg, next_p), stk))
+
+# Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
+# !caps: !fs-ro
+def xac_check_abs_symlink_hit(abs_path: str) -> Any:
+    return xac_walk_abs_symlink_stack(xac_split_path_segs(abs_path), None)
+
+# Check every incrementally-pushed prefix of a relative path without prepending $PWD.
+# !caps: !fs-ro
+def xac_check_rel_symlink_hit(rel_path: str) -> Any:
+    return xac_walk_rel_symlink_stack(xac_split_path_segs(rel_path), None)
+
+# Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
+# !caps: !fs-ro
+def xac_mod_path_symlink_hit(path: Any) -> Any:
     if ((path is None) or al_num_eq(al_len(path), 0)):
         return None
-    elif al_truthy(xac_has_bad_ctrl_p(path)):
+    elif al_truthy(xac_has_bad_path_ctrl_p(path)):
         return path
     else:
         p = xac_strip_trailing_slashes(path)
-        init = ("/" if al_truthy(xac_abs_path_p(p)) else "")
-        return xac_path_symlink_hit_loop(init, xac_split_path_segs(p))
+        if al_truthy(xac_abs_path_p(p)):
+            return xac_check_abs_symlink_hit(p)
+        else:
+            return xac_check_rel_symlink_hit(p)
+
+# Walk every prefix component of a writable path (expanding logical $PWD for relative paths and incrementally checking every segment) via sys-lstat.
+# !caps: (!fs-ro !exec !try)
+def xac_path_symlink_hit(path: Any) -> Any:
+    if ((path is None) or al_num_eq(al_len(path), 0)):
+        return None
+    elif al_truthy(xac_has_bad_path_ctrl_p(path)):
+        return path
+    else:
+        p = xac_strip_trailing_slashes(path)
+        if al_truthy(xac_abs_path_p(p)):
+            return xac_check_abs_symlink_hit(p)
+        else:
+            lcwd = xac_logical_cwd()
+            if (lcwd is None):
+                return path
+            else:
+                return xac_check_abs_symlink_hit(xac_path_join(lcwd, p))
 
 # Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory.
 # !caps: !fs-ro
@@ -3068,10 +3235,10 @@ def xac_validate_lib_dir(opts: XacOpts) -> Any:
     ld = opts.get("lib-dir")
     if (ld is None):
         return None
-    elif (al_num_eq(al_len(ld), 0) or al_truthy(xac_has_bad_ctrl_p(ld))):
+    elif (al_num_eq(al_len(ld), 0) or al_truthy(xac_has_bad_path_ctrl_p(ld))):
         return ("--lib-dir is invalid: " + ld)
     else:
-        shit = xac_path_symlink_hit(ld)
+        shit = xac_mod_path_symlink_hit(ld)
         if (not (shit is None)):
             return ("Security error: refusing symlinked --lib-dir path: " + shit)
         else:
@@ -3108,14 +3275,14 @@ def xac_probe_mod_segs_loop(cur: str, segs: XacStrList) -> XacTagged[Any]:
 # Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
 # !caps: !fs-ro
 def xac_probe_mod_in_root(root: str, segs: XacStrList) -> XacTagged[Any]:
-    if al_truthy(xac_has_bad_ctrl_p(root)):
+    if al_truthy(xac_has_bad_path_ctrl_p(root)):
         return cons(sym("sec"), ("Security error: invalid search root: " + root))
     else:
         r = xac_strip_trailing_slashes(root)
         if al_num_eq(al_len(r), 0):
             return cons(sym("missing"), None)
         else:
-            shit = xac_path_symlink_hit(r)
+            shit = xac_mod_path_symlink_hit(r)
             if (not (shit is None)):
                 return cons(sym("sec"), ("Security error: refusing symlinked module path: " + shit))
             else:
@@ -3271,7 +3438,7 @@ def xac_resolve_dfs_loop(stack: list[Any], visiting: XacStrSet, active: XacStrLi
                 return xac_let_err_with(e(cons(None, e)), (mpath(xac_find_mod_file(mname, entry_dir, lib_dir)))(), (lambda mtxt: xac_let_ok((info(xac_scan_file_imports(mpath, mtxt)))(), (lambda inlines, imps: (cons(None, ("Module error: file " + mpath + " must declare (module " + mname + " ...)")) if (not (mname in inlines)) else (cons(None, ("Module error: circular import detected: " + mname + " -> " + mname)) if al_truthy(xac_str_list_contains_p(imps, mname)) else (lambda ext_imps: (lambda st1: (lambda st2: xac_resolve_dfs_loop(st2, map_put(visiting, mname, True), cons(mname, active), visited, al_wrap((cnt + 1)), ordered_rev, entry_dir, lib_dir))(xac_push_visit_frames(reverse(ext_imps), al_wrap((depth + 1)), st1)))(cons([sym("finish"), mname, mpath, mtxt], rem)))(xac_filter_ext_imports_loop(imps, inlines, None)))))(al_at(info, 0), al_at(info, 1))))(read_file(mpath)))
 
 # Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_module_output_alias_loop(output, out_st, modules):
     if (modules is None):
         return None
@@ -3279,7 +3446,7 @@ def xac_module_output_alias_loop(output, out_st, modules):
         return al_or(xac_output_alias_st_p(output, out_st, head(head(modules))), lambda: xac_module_output_alias_loop(output, out_st, tail(modules)))
 
 # Check whether a build output path aliases any resolved imported module file.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_module_output_alias_p(output: Any, modules: list[XacStrPair]) -> bool:
     if ((output is None) or (modules is None)):
         return None
@@ -3291,7 +3458,7 @@ def xac_module_output_alias_p(output: Any, modules: list[XacStrPair]) -> bool:
             return xac_module_output_alias_loop(output, out_st, modules)
 
 # Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xac_resolve_entry_deps(opts: XacOpts, entry_path: str) -> XacTagged[Any]:
     lib_err = xac_validate_lib_dir(opts)
     if (not (lib_err is None)):
@@ -3319,7 +3486,7 @@ def xac_concat_pair_contents_loop(pairs: list[XacStrPair], acc: XacStrList) -> s
         return xac_concat_pair_contents_loop(tail(pairs), acc2)
 
 # Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
-# !caps: (!fs !exec)
+# !caps: (!fs !exec !try)
 def xac_prepare_bundled_file(opts: XacOpts, entry_path: str) -> XacTagged[Any]:
     dres = xac_resolve_entry_deps(opts, entry_path)
     if al_eq(head(dres), sym("err")):
@@ -4232,7 +4399,7 @@ def xac_verify_native_conflict_err(opts: XacOpts) -> Any:
             return ("--verify-native cannot be combined with " + xac_flag_for_key(opts, badk))
 
 # Handle --verify-native / --verify --native: bundle imports, expand macros, resolve tools, and verify in a temp dir.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_verify_native(opts: XacOpts, self_dir: str, t0: int) -> int:
     file_p = opts.get("file")
     conf_err = xac_verify_native_conflict_err(opts)
@@ -4246,7 +4413,7 @@ def xac_do_verify_native(opts: XacOpts, self_dir: str, t0: int) -> int:
         return xac_let_tagged(e(xac_err_opts(opts, "verify-native", e, 1, t0)), sym("bundled"), work_src0, bpair, xac_prepare_bundled_file(opts, file_p), xac_let_tagged(e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify-native", e, 1, t0))[-1]), sym("expanded"), work_src, mpair, xac_maybe_expand_macros(opts, self_dir, work_src0), xac_let_ok_with(e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts, "verify-native", e, 1, t0))[-1]), (compiler(xac_resolve_compiler(opts, self_dir)))(verify_bin(xac_resolve_verify_bin(opts, self_dir)), td(xac_mktemp_dir("xa_verify_nat"))), (lambda rc: (xac_rm_temp_dir(td), xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1])(xac_verify_native_snapshot(opts, self_dir, compiler, verify_bin, work_src, xac_orig_label(opts, "file"), td, t0)))))
 
 # Handle --verify: route --native to alien-verify, otherwise validate flags, locate Lean 4, and run full Lean kernel verification.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xac_do_verify(opts: XacOpts, self_dir: str, t0: int) -> int:
     if al_truthy(opts.get("native")):
         return xac_do_verify_native(opts, self_dir, t0)

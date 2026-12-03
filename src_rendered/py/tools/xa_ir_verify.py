@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 337 fns, 0 structs | 31 effectful]
-# effects: sys-exec=5
+# [Alien pure view (python) | 364 fns, 0 structs | 49 effectful]
+# effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -98,6 +98,8 @@ type XaiIntPairList = list[XaiIntPair]
 type XaiRslotsMap = dict[int, Any]
 
 type XaiInstMap = dict[int, list[Any]]
+
+type XaiInstVec = list[Any]
 
 type XaiStateMap = dict[int, list[Any]]
 
@@ -1361,21 +1363,25 @@ def xav_is_term_inst_p(ins: list[Any]) -> bool:
     op = head(ins)
     return (True if al_num_eq(op, 5) else (True if al_num_eq(op, 6) else (True if al_num_eq(op, 7) else (True if al_num_eq(op, 8) else (True if al_num_eq(op, 21) else (True if al_num_eq(op, 60) else (xav_trap_label_p(nth(1, ins)) if al_num_eq(op, 9) else None)))))))
 
-# Index a function's instructions by offset, mapping labels and marking basic-block leader indices.
-def xav_index_fn_loop(insts: list[Any], idx: int, imap: XaiInstMap, l2i: XaiStrIntMap, llist: list[Any], bstarts: XaiIntSet) -> list[Any]:
+# Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
+def xav_index_fn_loop(insts: list[Any], idx: int, l2i: XaiStrIntMap, llist: list[Any], bstarts: XaiIntSet) -> list[Any]:
     if (insts is None):
-        return [idx, imap, l2i, reverse(llist), bstarts]
+        return [idx, l2i, reverse(llist), bstarts]
     else:
         ins = head(insts)
         op = head(ins)
-        imap2 = map_put(imap, idx, ins)
         bs1 = (map_put(bstarts, 0, True) if al_num_eq(idx, 0) else bstarts)
         is_lbl = al_bool(al_num_eq(op, 0))
         l2i2 = (map_put(l2i, xav_lbl_key(nth(1, ins)), idx) if al_truthy(is_lbl) else l2i)
         llist2 = (cons(nth(1, ins), llist) if al_truthy(is_lbl) else llist)
         bs2 = (map_put(bs1, idx, True) if al_truthy(is_lbl) else bs1)
         bs3 = (map_put(bs2, al_wrap((idx + 1)), True) if (al_truthy(xav_is_term_inst_p(ins)) and (not (tail(insts) is None))) else bs2)
-        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), imap2, l2i2, llist2, bs3)
+        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), l2i2, llist2, bs3)
+
+# Build O(1) instruction vector, label map, label list, and block-start set for one function.
+def xav_index_fn(insts: list[Any]) -> list[Any]:
+    res = xav_index_fn_loop(insts, 0, {}, None, {})
+    return [nth(0, res), vec(*insts), nth(1, res), nth(2, res), nth(3, res)]
 
 # Build basic blocks from bstarts over 0..n-1
 # Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
@@ -1403,12 +1409,12 @@ def xav_map_lbls_to_blks(ks: XaiStrList, l2i: XaiStrIntMap, i2b: XaiIntIntMap, o
 # Check if jmp-r at last-idx is a case jump-table dispatch:
 # Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
 # Returns jump-table label string or nil
-def xav_jtbl_label_at(imap: XaiInstMap, start_idx: int, last_idx: int, dst_reg: int):
+def xav_jtbl_label_at(imap: XaiInstVec, start_idx: int, last_idx: int, dst_reg: int):
     if (al_wrap((last_idx - start_idx)) < 2):
         return None
     else:
-        i1 = imap.get(al_wrap((last_idx - 1)))
-        i2 = imap.get(al_wrap((last_idx - 2)))
+        i1 = al_at(imap, al_wrap((last_idx - 1)))
+        i2 = al_at(imap, al_wrap((last_idx - 2)))
         if (al_num_eq(head(i1), 44) and al_num_eq(nth(1, i1), dst_reg) and al_num_eq(head(i2), 15) and al_num_eq(nth(1, i2), nth(2, i1)) and stringp(nth(2, i2)) and al_truthy(xav_str_contains_p(nth(2, i2), ".Lctbl_"))):
             return nth(2, i2)
         else:
@@ -1437,12 +1443,12 @@ def xav_jtbl_succs(tlbl: str, llist: list[Any], l2b: XaiStrIntMap) -> XaiIntList
 
 # Compute successors of block b: (values succs is-jtbl-p fall-err)
 # Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-def xav_block_succs(b: int, nb: int, bmap: XaiIntListMap, imap: XaiInstMap, llist: list[Any], l2b: XaiStrIntMap, fn_name: str):
+def xav_block_succs(b: int, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str):
     br = bmap.get(b)
     s = nth(0, br)
     e = nth(1, br)
     last_idx = al_wrap((e - 1))
-    ins = imap.get(last_idx)
+    ins = al_at(imap, last_idx)
     op = head(ins)
     has_fall = al_bool((al_wrap((b + 1)) < nb))
     fall = ([al_wrap((b + 1))] if al_truthy(has_fall) else None)
@@ -2309,11 +2315,11 @@ def xav_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, st: lis
 
 # Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 # Returns (values ok-p out-st catch-edges err-msg)
-def xav_exec_block_loop(idx: int, end: int, imap: XaiInstMap, st: list[Any], fn_name: str, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins, prev_vk: int, prev_nfx: int):
+def xav_exec_block_loop(idx: int, end: int, imap: XaiInstVec, st: list[Any], fn_name: str, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins, prev_vk: int, prev_nfx: int):
     if (idx >= end):
         return (True, st, catch_edges, None)
     else:
-        ins = imap.get(idx)
+        ins = al_at(imap, idx)
         is_last = al_bool(al_num_eq(idx, al_wrap((end - 1))))
         cur_vk = nth(5, st)
         cur_nfx = nth(9, st)
@@ -2350,19 +2356,19 @@ def xav_propagate_edges(edges: XaiEdgeList, in_states: XaiStateMap, wl: XaiIntLi
 #   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
 #   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
 # Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-def xav_legacy_fallthrough_fx_mask(imap: XaiInstMap, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int) -> int:
+def xav_legacy_fallthrough_fx_mask(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int) -> int:
     i0 = al_wrap((e - 1))
     if (i0 < al_wrap((s + 1))):
         return 0
     else:
-        ins0 = imap.get(i0)
-        ins1 = imap.get(al_wrap((i0 - 1)))
+        ins0 = al_at(imap, i0)
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
         if (al_num_eq(head(ins0), 5) and al_equal(nth(1, ins0), "ne") and al_truthy((lambda tgt: al_or(xav_trap_label_p(tgt), lambda: (lambda tk: (al_bool((tk in l2b)) and al_bool((not al_num_eq(l2b.get(tk), fall_blk)))))(xav_lbl_key(tgt))))(nth(2, ins0))) and al_num_eq(head(ins1), 13) and al_num_eq(nth(2, ins1), 7)):
             tr = nth(1, ins1)
             m0 = xav_bit(tr)
             if (al_wrap((i0 - 3)) >= s):
-                ins2 = imap.get(al_wrap((i0 - 2)))
-                ins3 = imap.get(al_wrap((i0 - 3)))
+                ins2 = al_at(imap, al_wrap((i0 - 2)))
+                ins3 = al_at(imap, al_wrap((i0 - 3)))
                 if (al_num_eq(head(ins2), 25) and al_num_eq(nth(1, ins2), tr) and al_num_eq(head(ins3), 1) and al_num_eq(nth(1, ins3), tr)):
                     return (m0 | (xav_bit(nth(2, ins2)) | xav_bit(nth(2, ins3))))
                 else:
@@ -2383,7 +2389,7 @@ def xav_pair_succs_fx(succs: XaiIntList, st: list[Any], fall_blk: int, fx_clr: i
 
 # Worklist fixed-point loop over CFG blocks
 # Returns (values ok-p in-states fn-is-noalloc err-msg)
-def xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: int, bmap: XaiIntListMap, imap: XaiInstMap, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, fn_noalloc: bool):
+def xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, fn_noalloc: bool):
     if (wl is None):
         return (True, in_states, fn_noalloc, None)
     else:
@@ -2413,13 +2419,13 @@ def xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: int, bmap: XaiI
 # Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 # is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
 # Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
-def xav_scan_fn_summary_loop(idx: int, n: int, imap: XaiInstMap, l2b: XaiStrIntMap, bstarts: XaiIntSet, is_noalloc: bool, is_framed: bool, has_alloc: bool, has_ind: bool, callees: XaiStrList) -> list[Any]:
+def xav_scan_fn_summary_loop(idx: int, n: int, imap: XaiInstVec, l2b: XaiStrIntMap, bstarts: XaiIntSet, is_noalloc: bool, is_framed: bool, has_alloc: bool, has_ind: bool, callees: XaiStrList) -> list[Any]:
     if (idx >= n):
         return [is_noalloc, is_framed, has_alloc, has_ind, callees]
     else:
-        ins = imap.get(idx)
+        ins = al_at(imap, idx)
         op = head(ins)
-        prev = (imap.get(al_wrap((idx - 1))) if ((idx > 0) and (not (idx in bstarts))) else None)
+        prev = (al_at(imap, al_wrap((idx - 1))) if ((idx > 0) and (not (idx in bstarts))) else None)
         fr2 = (True if (al_num_eq(op, 1) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, ins), 4)) else is_framed)
         alloc2 = (True if (((al_num_eq(op, 11) or al_num_eq(op, 12) or al_num_eq(op, 1) or al_num_eq(op, 14)) and al_num_eq(nth(1, ins), 12)) or (al_num_eq(op, 9) and al_equal(nth(1, ins), "rt_alloc"))) else has_alloc)
         ind2 = (True if al_num_eq(op, 59) else ((True if (xav_jtbl_label_at(imap, 0, idx, nth(1, ins)) is None) else has_ind) if al_num_eq(op, 60) else has_ind))
@@ -2428,11 +2434,11 @@ def xav_scan_fn_summary_loop(idx: int, n: int, imap: XaiInstMap, l2b: XaiStrIntM
         return xav_scan_fn_summary_loop(al_wrap((idx + 1)), n, imap, l2b, bstarts, is_noalloc, fr2, alloc2, ind2, cal2)
 
 # Run Analysis 1 on every instruction of a function
-def xav_check_fn_bounds_loop(idx: int, n: int, imap: XaiInstMap, fn_name: str, l2i: XaiStrIntMap, fn_entries: XaiStrSet):
+def xav_check_fn_bounds_loop(idx: int, n: int, imap: XaiInstVec, fn_name: str, l2i: XaiStrIntMap, fn_entries: XaiStrSet):
     if (idx >= n):
         return None
     else:
-        err = xav_check_inst_bounds(imap.get(idx), fn_name, idx, l2i, fn_entries)
+        err = xav_check_inst_bounds(al_at(imap, idx), fn_name, idx, l2i, fn_entries)
         if (not (err is None)):
             return err
         else:
@@ -2441,7 +2447,7 @@ def xav_check_fn_bounds_loop(idx: int, n: int, imap: XaiInstMap, fn_name: str, l
 # Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 # Returns (values ok-p summary-or-err inst-count)
 def xav_verify_fn(fn_name: str, insts: list[Any], fn_entries: XaiStrSet, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet):
-    idxed = xav_index_fn_loop(insts, 0, {}, {}, None, {})
+    idxed = xav_index_fn(insts)
     n = nth(0, idxed)
     imap = nth(1, idxed)
     l2i = nth(2, idxed)
@@ -2541,7 +2547,8 @@ def xav_verify_fn_list_loop(fns: list[Any], fn_entries: XaiStrSet, rt_tbls: list
 # Verify an already-parsed IR dump: (xa-ir-dump o2 std-insts user-insts)
 # OR a raw list of instructions ((0 "xfn_...") ...)
 # Returns (values ok-p msg fn-count inst-count)
-def xav_verify_ir_forms(forms):
+# Verify parsed IR forms using pre-built runtime tables to avoid rebuilding HAMT tables on every file or negative test.
+def xav_verify_ir_forms_rt(forms, rt_tbls: list[Any]):
     if (forms is None):
         return (None, "empty IR input", 0, 0)
     else:
@@ -2555,7 +2562,6 @@ def xav_verify_ir_forms(forms):
         fn_entries = xav_collect_fn_entries_loop(all_fns, {})
         code_lbls = xav_collect_code_lbls_fns(all_fns, {})
         fn_mv_min = xav_compute_fn_mv_min(all_fns)
-        rt_tbls = xav_make_rt_tables()
         if (all_fns is None):
             return (None, "no functions found in IR", 0, 0)
         else:
@@ -2569,9 +2575,13 @@ def xav_verify_ir_forms(forms):
                 else:
                     return (True, "OK", xav_list_len(all_fns), tot_insts)
 
-# Read, parse, and verify a dumped IR S-expression file.
+# Verify parsed IR forms (either (xa-ir-dump ...) or raw instruction list) with freshly built runtime tables.
+def xav_verify_ir_forms(forms):
+    return xav_verify_ir_forms_rt(forms, xav_make_rt_tables())
+
+# Read, parse, and verify a dumped IR S-expression file using pre-built runtime tables.
 # !caps: !fs-ro
-def xav_verify_ir_file(ir_path: str):
+def xav_verify_ir_file_rt(ir_path: str, rt_tbls: list[Any]):
     if (not al_truthy(xav_file_exists_p(ir_path))):
         return (None, ("IR file not found: " + ir_path), 0, 0)
     else:
@@ -2579,18 +2589,28 @@ def xav_verify_ir_file(ir_path: str):
         if (head(pres) is None):
             return (None, ("IR parse error in " + ir_path + ": " + tail(pres)), 0, 0)
         else:
-            return xav_verify_ir_forms(tail(pres))
+            return xav_verify_ir_forms_rt(tail(pres), rt_tbls)
 
-# Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+# Read, parse, and verify a dumped IR S-expression file.
+# !caps: !fs-ro
+def xav_verify_ir_file(ir_path: str):
+    return xav_verify_ir_file_rt(ir_path, xav_make_rt_tables())
+
+# Dump and verify -O1 or -O2 live IR for a .aln source file using pre-built runtime tables.
 # !caps: (!fs-ro !exec)
-def xav_verify_lisp_opt(comp: str, lisp_path: str, td: str, tag: str, o2_p: bool):
+def xav_verify_lisp_opt_rt(comp: str, lisp_path: str, td: str, tag: str, o2_p: bool, rt_tbls: list[Any]):
     ir_path = xav_path_join(td, (tag + ".ir"))
     fn_name = ("xa-dump-ir-sexp-o2-to" if al_truthy(o2_p) else "xa-dump-ir-sexp-to")
     ok_d, msg_d = xav_run_cmd([comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ir_path], ("dump-ir " + tag))
     if (ok_d is None):
         return (None, msg_d, 0, 0)
     else:
-        return xav_verify_ir_file(ir_path)
+        return xav_verify_ir_file_rt(ir_path, rt_tbls)
+
+# Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+# !caps: (!fs-ro !exec)
+def xav_verify_lisp_opt(comp: str, lisp_path: str, td: str, tag: str, o2_p: bool):
+    return xav_verify_lisp_opt_rt(comp, lisp_path, td, tag, o2_p, xav_make_rt_tables())
 
 # Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
 # Escape quotes, backslashes, and newlines when serializing IR string operands.
@@ -3221,29 +3241,37 @@ def xav_disasm_elf(objdump: str, elf_path: str):
 
 # Full Part B encoder cross-checker
 # Returns (values ok-p summary-msg)
-# Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
-# !caps: (!io !fs !exec)
-def xav_run_check_sizes_only(comp: str, td: str):
+# Fallback encoder gate returning (values ok msg skip-line) without stdout I/O so workers never interleave output.
+# !caps: (!fs !exec)
+def xav_run_check_sizes_only_quiet(comp: str, td: str):
     p_all = xav_path_join(td, "enc_all114.ir")
-    print("[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found")
+    skip_msg = "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found"
     write_file(p_all, xav_fmt_ir_loop(xav_build_enc_all114_ir(), None))
     ok_sz, out_sz = xav_run_cmd([comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", p_all], "xa-check-enc-sizes")
     if (ok_sz is None):
-        return (None, out_sz)
+        return (None, out_sz, skip_msg)
     else:
         s_sz = xav_trim(out_sz)
         if (not al_truthy(xav_str_contains_p(s_sz, "OK:"))):
-            return (None, ("xa-check-enc-sizes did not report OK:<N>: " + s_sz))
+            return (None, ("xa-check-enc-sizes did not report OK:<N>: " + s_sz), skip_msg)
         else:
-            return (True, ("sizes=" + s_sz + " elf_vs_gas=SKIPPED(objdump not found)"))
+            return (True, ("sizes=" + s_sz + " elf_vs_gas=SKIPPED(objdump not found)"), skip_msg)
 
-# Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+# Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
 # !caps: (!io !fs !exec)
-def xav_run_check_encoder(comp: str, td: str):
+def xav_run_check_sizes_only(comp: str, td: str):
+    ok, msg, skip_msg = xav_run_check_sizes_only_quiet(comp, td)
+    if (not (skip_msg is None)):
+        print(skip_msg)
+    return (ok, msg)
+
+# Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+# !caps: (!fs !exec)
+def xav_run_check_encoder_quiet(comp: str, td: str):
     objdump = xav_resolve_tool("objdump")
     gas = xav_resolve_tool("as")
     if (objdump is None):
-        return xav_run_check_sizes_only(comp, td)
+        return xav_run_check_sizes_only_quiet(comp, td)
     else:
         ir114 = xav_build_enc_all114_ir()
         ircode = xav_build_enc_code_ir()
@@ -3254,7 +3282,57 @@ def xav_run_check_encoder(comp: str, td: str):
         p_obj = xav_path_join(td, "enc_gas.o")
         write_file(p_all, xav_fmt_ir_loop(ir114, None))
         write_file(p_code, xav_fmt_ir_loop(ircode, None))
-        return xav_bind_ok(xav_fail2, (ok_sz(out_sz)(xav_run_cmd([comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", p_all], "xa-check-enc-sizes")))((lambda s_sz: None)(xav_trim(out_sz)), guard(xav_str_contains_p(s_sz, "OK:"), ("xa-check-enc-sizes did not report OK:<N>: " + s_sz)), ok_elf(out_elf)(xav_run_cmd([comp, "--call", "xa-assemble-raw-ir-elf", "--aln-file-arg", p_code, "--out-elf", p_elf], "xa-assemble-raw-ir-elf")), (ok_de(elf_ins, err_de))(xav_disasm_elf(objdump, p_elf)), (lambda n_elf: None)(xav_list_len(elf_ins)), guard(al_bool((not al_num_eq(n_elf, 0))), "ELF disassembly produced 0 instructions")), ((print("[SKIP] encoder ELF64-vs-GAS cross-check: as not found"), (True, ("sizes=" + s_sz + " elf_insns=" + str(n_elf) + " elf_vs_gas=SKIPPED(as not found)")))[-1] if (gas is None) else xav_bind_ok(xav_fail2, (ok_g(_out_g)(xav_run_cmd([comp, "--call", "xa-emit-raw-ir-gas-to", "--aln-file-arg", p_code, "--arg", p_gas], "xa-emit-raw-ir-gas-to")))(ok_as(_out_as)(xav_run_cmd([gas, "--64", p_gas, "-o", p_obj], "gnu-as")), ok_dg(out_dg)(xav_run_cmd([objdump, "-d", "-M", "intel", "--no-show-raw-insn", p_obj], "objdump GAS .o")), (pok_g(gas_ins, err_g))(xav_parse_objdump(xav_split_lines(out_dg))), (ok_cmp(cnt, cerr))(xav_cmp_disasm_loop(elf_ins, gas_ins, 0))), (True, ("sizes=" + s_sz + " elf_vs_gas=" + str(cnt) + "/" + str(cnt) + " exact_match=100%")))))
+        ok_sz, out_sz = xav_run_cmd([comp, "--call", "xa-check-enc-sizes", "--aln-file-arg", p_all], "xa-check-enc-sizes")
+        if (ok_sz is None):
+            return (None, out_sz, None)
+        else:
+            s_sz = xav_trim(out_sz)
+            if (not al_truthy(xav_str_contains_p(s_sz, "OK:"))):
+                return (None, ("xa-check-enc-sizes did not report OK:<N>: " + s_sz), None)
+            else:
+                ok_elf, out_elf = xav_run_cmd([comp, "--call", "xa-assemble-raw-ir-elf", "--aln-file-arg", p_code, "--out-elf", p_elf], "xa-assemble-raw-ir-elf")
+                if (ok_elf is None):
+                    return (None, out_elf, None)
+                else:
+                    ok_de, elf_ins, err_de = xav_disasm_elf(objdump, p_elf)
+                    if (ok_de is None):
+                        return (None, err_de, None)
+                    else:
+                        n_elf = xav_list_len(elf_ins)
+                        if al_num_eq(n_elf, 0):
+                            return (None, "ELF disassembly produced 0 instructions", None)
+                        elif (gas is None):
+                            return (True, ("sizes=" + s_sz + " elf_insns=" + str(n_elf) + " elf_vs_gas=SKIPPED(as not found)"), "[SKIP] encoder ELF64-vs-GAS cross-check: as not found")
+                        else:
+                            ok_g, out_g = xav_run_cmd([comp, "--call", "xa-emit-raw-ir-gas-to", "--aln-file-arg", p_code, "--arg", p_gas], "xa-emit-raw-ir-gas-to")
+                            if (ok_g is None):
+                                return (None, out_g, None)
+                            else:
+                                ok_as, out_as = xav_run_cmd([gas, "--64", p_gas, "-o", p_obj], "gnu-as")
+                                if (ok_as is None):
+                                    return (None, out_as, None)
+                                else:
+                                    ok_dg, out_dg = xav_run_cmd([objdump, "-d", "-M", "intel", "--no-show-raw-insn", p_obj], "objdump GAS .o")
+                                    if (ok_dg is None):
+                                        return (None, out_dg, None)
+                                    else:
+                                        pok_g, gas_ins, err_g = xav_parse_objdump(xav_split_lines(out_dg))
+                                        if (pok_g is None):
+                                            return (None, err_g, None)
+                                        else:
+                                            ok_cmp, cnt, cerr = xav_cmp_disasm_loop(elf_ins, gas_ins, 0)
+                                            if (ok_cmp is None):
+                                                return (None, cerr, None)
+                                            else:
+                                                return (True, ("sizes=" + s_sz + " elf_vs_gas=" + str(cnt) + "/" + str(cnt) + " exact_match=100%"), None)
+
+# Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+# !caps: (!io !fs !exec)
+def xav_run_check_encoder(comp: str, td: str):
+    ok, msg, skip_msg = xav_run_check_encoder_quiet(comp, td)
+    if (not (skip_msg is None)):
+        print(skip_msg)
+    return (ok, msg)
 
 # Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
 def xav_negative_tests():
@@ -3276,10 +3354,36 @@ def xav_run_neg_cases(tests: XaiNegCaseList, cnt: int, verbose, fail_pfx: str, c
                 print(("  [OK-REJECT] " + tname + " -> " + tail(res)))
             return xav_run_neg_cases(tail(tests), al_wrap((cnt + 1)), verbose, fail_pfx, check_fn)
 
+# Run legacy IR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+def xav_run_neg_tests_rt_loop(tests: XaiNegCaseList, rt_tbls: list[Any], cnt: int, verbose, logs_rev: XaiStrList):
+    if (tests is None):
+        return (True, cnt, reverse(logs_rev), None)
+    else:
+        tc = head(tests)
+        name = head(tc)
+        forms = tail(tc)
+        ok, msg, _nf, _ni = xav_verify_ir_forms_rt(forms, rt_tbls)
+        if al_truthy(ok):
+            return (None, cnt, reverse(logs_rev), ("negative test FAILED to reject: " + name))
+        else:
+            nlogs = (cons(("  [REJECT OK] " + name + ": " + msg), logs_rev) if al_truthy(verbose) else logs_rev)
+            return xav_run_neg_tests_rt_loop(tail(tests), rt_tbls, al_wrap((cnt + 1)), verbose, nlogs)
+
+# Print a list of buffered diagnostic lines in canonical order.
+# !caps: !io
+def xav_print_lines(lines: XaiStrList):
+    if (lines is None):
+        return None
+    else:
+        print(head(lines))
+        return xav_print_lines(tail(lines))
+
 # Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
 # !caps: !io
 def xav_run_neg_tests_loop(tests: XaiNegCaseList, cnt: int, verbose):
-    return xav_run_neg_cases(tests, cnt, verbose, "negative test FAILED to reject: ", (lambda forms: (lambda ok, msg, _nf, _ni: cons(ok, msg))(*(xav_verify_ir_forms(forms)))))
+    ok, ncnt, logs, err = xav_run_neg_tests_rt_loop(tests, xav_make_rt_tables(), cnt, verbose, None)
+    xav_print_lines(logs)
+    return (ok, ncnt, err)
 
 # Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
 def xav_self_test_targets() -> XaiStrPairList:
@@ -3311,11 +3415,17 @@ def xav_run_pos_targets_loop(targets: XaiStrPairList, comp: str, td: str, tot_fn
                         print(("  [OK] " + path + " -O2: fns=" + str(nf2) + " insts=" + str(ni2)))
                     return xav_run_pos_targets_loop(tail(targets), comp, td, al_wrap((tot_fns + al_wrap((nf1 + nf2)))), al_wrap((tot_insts + al_wrap((ni1 + ni2)))), verbose)
 
+# Write the rt_cmp_i regression source file into `td` and return its path.
+# !caps: !fs
+def xav_write_cmp_i_reg(td: str) -> str:
+    lp = (td + "/reg_cmp_i.aln")
+    _w = write_file(lp, ("(def leaf-le (a b) (<= a b))\n" + "(def leaf-ge (a b) (>= a b))\n" + "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n" + "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))
+    return lp
+
 # Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
 # !caps: (!io !fs !exec)
 def xav_run_cmp_i_reg(comp: str, td: str):
-    lp = (td + "/reg_cmp_i.aln")
-    _w = write_file(lp, ("(def leaf-le (a b) (<= a b))\n" + "(def leaf-ge (a b) (>= a b))\n" + "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n" + "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))
+    lp = xav_write_cmp_i_reg(td)
     ok1, m1, nf1, ni1 = xav_verify_lisp_opt(comp, lp, td, "reg_cmp_i_o1", None)
     if (ok1 is None):
         return (None, ("reg_cmp_i -O1: " + m1), 0, 0)
@@ -4976,11 +5086,11 @@ def xav_vk_clobber_mask_loop(vk: int, mask: int, r: int) -> int:
         return xav_vk_clobber_mask_loop(vk1, mask, al_wrap((r + 1)))
 
 # Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstMap, st: list[Any], fn_name: str, meta_ngc, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins, prev_vk: int, prev_aux: int, prev_nfx: int):
+def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: list[Any], fn_name: str, meta_ngc, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins, prev_vk: int, prev_aux: int, prev_nfx: int):
     if (idx >= end):
         return (True, st, catch_edges, None)
     else:
-        ins = imap.get(idx)
+        ins = al_at(imap, idx)
         is_last = al_bool(al_num_eq(idx, al_wrap((end - 1))))
         cur_vk = nth(5, st)
         cur_aux = nth(8, st)
@@ -5021,14 +5131,14 @@ def xav_amir_make_edges[A, B](succs: list[A], st: B, acc: list[tuple[A, B]]) -> 
 # Recognize AIR switch jump-table dispatch:
 #   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 # Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
-def xav_amir_jtbl_find_mov(imap: XaiInstMap, start_idx: int, cur_idx: int, dst_reg: int, rem: int):
+def xav_amir_jtbl_find_mov(imap: XaiInstVec, start_idx: int, cur_idx: int, dst_reg: int, rem: int):
     if ((cur_idx < start_idx) or (rem < 0)):
         return None
     else:
-        ins = imap.get(cur_idx)
+        ins = al_at(imap, cur_idx)
         if (al_num_eq(head(ins), 44) and al_num_eq(nth(1, ins), dst_reg)):
             if (cur_idx > start_idx):
-                i2 = imap.get(al_wrap((cur_idx - 1)))
+                i2 = al_at(imap, al_wrap((cur_idx - 1)))
                 if (al_num_eq(head(i2), 15) and al_num_eq(nth(1, i2), nth(2, ins)) and stringp(nth(2, i2)) and al_truthy(xav_str_starts_with_p(nth(2, i2), "xjtbl_"))):
                     return nth(2, i2)
                 else:
@@ -5054,12 +5164,12 @@ def xav_amir_collect_xjta_loop(llist: list[Any], l2b: XaiStrIntMap, acc: XaiIntL
             return xav_amir_collect_xjta_loop(tail(llist), l2b, acc)
 
 # Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-def xav_amir_block_succs(b: int, nb: int, bmap: XaiIntListMap, imap: XaiInstMap, llist: list[Any], l2b: XaiStrIntMap, fn_name: str):
+def xav_amir_block_succs(b: int, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str):
     br = bmap.get(b)
     s = nth(0, br)
     e = nth(1, br)
     last_idx = al_wrap((e - 1))
-    ins = imap.get(last_idx)
+    ins = al_at(imap, last_idx)
     op = head(ins)
     if al_num_eq(op, 60):
         tlbl = xav_amir_jtbl_find_mov(imap, s, al_wrap((last_idx - 1)), nth(1, ins), 3)
@@ -5078,31 +5188,31 @@ def xav_amir_block_succs(b: int, nb: int, bmap: XaiIntListMap, imap: XaiInstMap,
 #   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
 #   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 # Requires slow != fall-blk (either a trap label or a distinct local block)!
-def xav_amir_fallthrough_fx_mask(imap: XaiInstMap, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int) -> int:
+def xav_amir_fallthrough_fx_mask(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int) -> int:
     i0 = al_wrap((e - 1))
     if (i0 < al_wrap((s + 1))):
         return 0
     else:
-        ins0 = imap.get(i0)
-        ins1 = imap.get(al_wrap((i0 - 1)))
+        ins0 = al_at(imap, i0)
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
         jne_ok = (((lambda tgt: al_or(xav_trap_label_p(tgt), lambda: (lambda tk: (al_bool((tk in l2b)) and al_bool((not al_num_eq(l2b.get(tk), fall_blk)))))(xav_lbl_key(tgt))))(nth(2, ins0)) if al_equal(nth(1, ins0), "ne") else None) if al_num_eq(head(ins0), 5) else None)
         if (not al_truthy(jne_ok)):
             return 0
         elif (al_num_eq(head(ins1), 13) and al_num_eq(nth(2, ins1), 7)):
             r = nth(1, ins1)
             m0 = xav_bit(r)
-            if ((al_wrap((i0 - 3)) >= s) and al_truthy((lambda ins2, ins3: (al_bool(al_num_eq(head(ins2), 25)) and (al_bool(al_num_eq(nth(1, ins2), r)) and (al_bool(al_num_eq(head(ins3), 1)) and al_bool(al_num_eq(nth(1, ins3), r))))))(imap.get(al_wrap((i0 - 2))), imap.get(al_wrap((i0 - 3)))))):
-                ins2 = imap.get(al_wrap((i0 - 2)))
-                ins3 = imap.get(al_wrap((i0 - 3)))
+            if ((al_wrap((i0 - 3)) >= s) and al_truthy((lambda ins2, ins3: (al_bool(al_num_eq(head(ins2), 25)) and (al_bool(al_num_eq(nth(1, ins2), r)) and (al_bool(al_num_eq(head(ins3), 1)) and al_bool(al_num_eq(nth(1, ins3), r))))))(al_at(imap, al_wrap((i0 - 2))), al_at(imap, al_wrap((i0 - 3)))))):
+                ins2 = al_at(imap, al_wrap((i0 - 2)))
+                ins3 = al_at(imap, al_wrap((i0 - 3)))
                 return (m0 | (xav_bit(nth(2, ins2)) | xav_bit(nth(2, ins3))))
-            elif ((al_wrap((i0 - 2)) >= s) and al_truthy((lambda ins2: (al_bool(al_num_eq(head(ins2), 1)) and al_bool(al_num_eq(nth(1, ins2), r))))(imap.get(al_wrap((i0 - 2)))))):
-                return (m0 | xav_bit(nth(2, imap.get(al_wrap((i0 - 2))))))
+            elif ((al_wrap((i0 - 2)) >= s) and al_truthy((lambda ins2: (al_bool(al_num_eq(head(ins2), 1)) and al_bool(al_num_eq(nth(1, ins2), r))))(al_at(imap, al_wrap((i0 - 2)))))):
+                return (m0 | xav_bit(nth(2, al_at(imap, al_wrap((i0 - 2))))))
             else:
                 return m0
-        elif ((i0 >= al_wrap((s + 2))) and ((al_num_eq(head(ins1), 28) and al_num_eq(nth(1, ins1), nth(2, ins1))) or (al_num_eq(head(ins1), 10) and al_num_eq(nth(2, ins1), 0))) and al_truthy((lambda ins2: (al_bool(al_num_eq(head(ins2), 31)) and (al_bool(al_num_eq(nth(1, ins2), nth(1, ins1))) and al_bool(al_num_eq(nth(2, ins2), 7)))))(imap.get(al_wrap((i0 - 2)))))):
-            tmp = nth(1, imap.get(al_wrap((i0 - 2))))
+        elif ((i0 >= al_wrap((s + 2))) and ((al_num_eq(head(ins1), 28) and al_num_eq(nth(1, ins1), nth(2, ins1))) or (al_num_eq(head(ins1), 10) and al_num_eq(nth(2, ins1), 0))) and al_truthy((lambda ins2: (al_bool(al_num_eq(head(ins2), 31)) and (al_bool(al_num_eq(nth(1, ins2), nth(1, ins1))) and al_bool(al_num_eq(nth(2, ins2), 7)))))(al_at(imap, al_wrap((i0 - 2)))))):
+            tmp = nth(1, al_at(imap, al_wrap((i0 - 2))))
             if (al_wrap((i0 - 3)) >= s):
-                ins3 = imap.get(al_wrap((i0 - 3)))
+                ins3 = al_at(imap, al_wrap((i0 - 3)))
                 if (al_num_eq(head(ins3), 1) and al_num_eq(nth(1, ins3), tmp)):
                     return xav_bit(nth(2, ins3))
                 else:
@@ -5122,7 +5232,7 @@ def xav_amir_make_edges_fx(succs: XaiIntList, st: list[Any], fall_blk: int, fx_m
         return xav_amir_make_edges_fx(tail(succs), st, fall_blk, fx_mask, cons(cons(sb, est), acc))
 
 # Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
-def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInstMap, llist: list[Any], l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: str, meta_ngc, rt_tbls: list[Any], code_lbls: XaiStrSet, steps: int):
+def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: str, meta_ngc, rt_tbls: list[Any], code_lbls: XaiStrSet, steps: int):
     if (wl is None):
         return (True, "OK")
     elif (steps <= 0):
@@ -5177,7 +5287,7 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
             if (not (berr is None)):
                 return (None, berr, 0)
             else:
-                idx_res = xav_index_fn_loop(insts, 0, {}, {}, None, {})
+                idx_res = xav_index_fn(insts)
                 n = nth(0, idx_res)
                 imap = nth(1, idx_res)
                 l2i = nth(2, idx_res)
@@ -5215,9 +5325,8 @@ def xav_amir_verify_fns_loop(fents: list[Any], fn_entries: XaiStrSet, rt_tbls: l
         else:
             return xav_amir_verify_fns_loop(tail(fents), fn_entries, rt_tbls, code_lbls, al_wrap((nf + 1)), al_wrap((ni + cnt)))
 
-# Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
-# Returns (values ok-p msg air-fns mir-fns mir-insts)
-def xav_verify_air_form(form):
+# Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
     if (not pairp(form)):
         return (None, "AIR dump root must be a list", 0, 0, 0)
     elif al_equal(xav_air_id(head(form)), "air-module"):
@@ -5243,7 +5352,6 @@ def xav_verify_air_form(form):
                 else:
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     code_lbls = xav_amir_collect_code_lbls(mir_fns, {})
-                    rt_tbls = xav_make_rt_tables()
                     ok_m, msg_m, m_fns, m_insts = ((True, "OK", 0, 0) if (mir_fns is None) else xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls, code_lbls, 0, 0))
                     if (ok_m is None):
                         return (None, ("[" + str(mode) + " MIR] " + msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)
@@ -5252,9 +5360,14 @@ def xav_verify_air_form(form):
     else:
         return (None, ("unknown AIR dump head: " + str(head(form))), 0, 0, 0)
 
-# Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+# Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
+# Returns (values ok-p msg air-fns mir-fns mir-insts)
+def xav_verify_air_form(form):
+    return xav_verify_air_form_rt(form, xav_make_rt_tables())
+
+# Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 # !caps: (!fs-ro !try)
-def xav_verify_air_file(air_path: str):
+def xav_verify_air_file_rt(air_path: str, rt_tbls: list[Any]):
     if (not al_truthy(xav_file_exists_p(air_path))):
         return (None, ("AIR file not found: " + air_path), 0, 0, 0)
     else:
@@ -5270,18 +5383,28 @@ def xav_verify_air_file(air_path: str):
                 if (forms is None):
                     return (None, ("empty AIR file: " + air_path), 0, 0, 0)
                 else:
-                    return xav_verify_air_form(head(forms))
+                    return xav_verify_air_form_rt(head(forms), rt_tbls)
 
-# Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+# Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+# !caps: (!fs-ro !try)
+def xav_verify_air_file(air_path: str):
+    return xav_verify_air_file_rt(air_path, xav_make_rt_tables())
+
+# Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 # !caps: (!fs-ro !exec !try)
-def xav_verify_lisp_air(comp: str, lisp_path: str, td: str, tag: str, m4b_p: bool):
+def xav_verify_lisp_air_rt(comp: str, lisp_path: str, td: str, tag: str, m4b_p: bool, rt_tbls: list[Any]):
     ap = xav_path_join(td, (tag + ".airdump"))
     fn_name = ("xa-dump-air-m4b-mir-to" if al_truthy(m4b_p) else "xa-dump-air-mir-to")
     ok_d, msg_d = xav_run_cmd([comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ap], ("dump-air " + tag))
     if (ok_d is None):
         return (None, msg_d, 0, 0, 0)
     else:
-        return xav_verify_air_file(ap)
+        return xav_verify_air_file_rt(ap, rt_tbls)
+
+# Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+# !caps: (!fs-ro !exec !try)
+def xav_verify_lisp_air(comp: str, lisp_path: str, td: str, tag: str, m4b_p: bool):
+    return xav_verify_lisp_air_rt(comp, lisp_path, td, tag, m4b_p, xav_make_rt_tables())
 
 # Helper for AIR negative MIR cases: wraps insts in (xa-air-mir-dump "neg" nil nil ((fn-lbl meta-ngc 80 t insts)))
 defmacro(xav_amir_neg, name(fn_lbl, meta_ngc, noguard, _rest, insts), quasiquote(cons(unquote(name), [sym("xa-air-mir-dump"), "neg", None, None, [[unquote(fn_lbl), unquote(meta_ngc), 80, unquote(noguard), [unquote_splicing(insts)]]]])))
@@ -5291,58 +5414,329 @@ def xav_air_negative_tests():
     return [cons("air-neg-missing-term", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]]]]]), cons("air-neg-mid-block-term", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("ret"), sym("x")], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("ret"), sym("x")]]]]), cons("air-neg-bad-jump-target", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("jump"), sym("nonexistent_blk")]]]]), cons("air-neg-bad-br-target", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), [sym("i"), 1], [sym("i"), 1]]], [sym("br"), sym("c"), sym("ok_blk"), sym("missing_else")]], [sym("block"), sym("ok_blk"), None, [sym("ret"), sym("x")]]]]), cons("air-neg-bad-block-arity", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("jump"), sym("join"), sym("x"), sym("x")]], [sym("block"), sym("join"), [[sym("y"), sym("val")]], [sym("ret"), sym("y")]]]]), cons("air-neg-dup-ssa-def", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.add"), sym("v0"), [sym("i"), 1]]], [sym("ret"), sym("x")]]]]), cons("air-neg-undef-ssa-use", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("v0"), sym("i64")], [sym("l.add"), sym("ghost_var"), [sym("i"), 1]]], [sym("ret"), sym("x")]]]]), cons("air-neg-non-dom-use", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("b1")], [sym("l.eq"), [sym("i"), 1], [sym("i"), 1]]], [sym("br"), sym("c"), sym("left"), sym("right")]], [sym("block"), sym("left"), None, [sym("="), [sym("lv"), sym("i64")], [sym("l.val.bits"), sym("x")]], [sym("jump"), sym("merge")]], [sym("block"), sym("right"), None, [sym("jump"), sym("merge")]], [sym("block"), sym("merge"), None, [sym("="), [sym("bad"), sym("i64")], [sym("l.add"), sym("lv"), [sym("i"), 1]]], [sym("ret"), sym("x")]]]]), cons("air-neg-p1-ptr-across-safepoint", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], [sym("="), [sym("w"), sym("i64")], [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0]]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-untagged-alloc", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.alloc"), [sym("i"), 24], [sym("i"), 0]]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-passed-to-call", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call.rt"), [sym("sym"), sym("rt_b_print")], sym("p")]], [sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-tailcall", [sym("air-module"), sym("m"), [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("tailcall.rt"), [sym("sym"), sym("rt_b_print")], sym("p")]]]]), cons("air-neg-p1-lying-callee-attrs", [sym("air-module"), sym("m"), [sym("func"), sym("g"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("c"), sym("val")], [sym("h.cons"), sym("x"), sym("x")]], [sym("ret"), sym("c")]]], [sym("func"), sym("f"), [[sym("x"), sym("val")]], sym("->"), [sym("val")], [sym("block"), sym("entry"), [[sym("x"), sym("val")]], [sym("="), [sym("p"), sym("ptr")], [sym("l.addr"), sym("x")]], [sym("="), [sym("r"), sym("val")], [sym("call"), [sym("sym"), sym("g")], sym("x")]], [sym("="), [sym("w"), sym("i64")], [sym("l.load"), [sym("type"), sym("i64")], sym("p"), [sym("i"), 0]]], [sym("ret"), sym("r")]]]]), xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, True, [0, "xfn_aneg12"], [4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, True, [0, "xfn_aneg13"], [7, 9999], [21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, None, [0, "xfn_aneg14"], [4, 0, 8], [21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, True, [0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, True, [0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, True, [0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, True, [0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, True, [0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, True, [0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, True, [0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, True, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, True, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, True, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, True, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, True, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, True, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, True, [0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, True, [0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, True, [0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, True, [0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, True, [0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, True, [0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, True, [0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, True, [0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, True, [0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, True, [0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, True, [0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, True, [0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, True, [0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, True, [0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, True, [0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])]
 
 # Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
+# Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+def xav_run_air_neg_rt_loop(tests: XaiNegCaseList, rt_tbls: list[Any], cnt: int, verbose, logs_rev: XaiStrList):
+    if (tests is None):
+        return (True, cnt, reverse(logs_rev), None)
+    else:
+        tc = head(tests)
+        name = head(tc)
+        form = tail(tc)
+        ok, msg, _af, _mf, _mi = xav_verify_air_form_rt(form, rt_tbls)
+        if al_truthy(ok):
+            return (None, cnt, reverse(logs_rev), ("AIR negative test FAILED to reject: " + name))
+        else:
+            nlogs = (cons(("  [REJECT OK] " + name + ": " + msg), logs_rev) if al_truthy(verbose) else logs_rev)
+            return xav_run_air_neg_rt_loop(tail(tests), rt_tbls, al_wrap((cnt + 1)), verbose, nlogs)
+
+# Run all AIR-H/AIR-L and lowered x86-64 MIR negative fault-injection tests, failing if any faulty case passes.
 # !caps: !io
 def xav_run_air_neg_loop(tests: XaiNegCaseList, cnt: int, verbose):
-    return xav_run_neg_cases(tests, cnt, verbose, "AIR negative test FAILED to reject: ", (lambda form: (lambda ok, msg, _af, _mf, _mi: cons(ok, msg))(*(xav_verify_air_form(form)))))
+    ok, ncnt, logs, err = xav_run_air_neg_rt_loop(tests, xav_make_rt_tables(), cnt, verbose, None)
+    xav_print_lines(logs)
+    return (ok, ncnt, err)
 
 # Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
 def xav_air_self_test_targets() -> XaiStrPairList:
     return [cons("hello_pure", "examples/hello_pure.aln"), cons("multicore_actors", "examples/multicore_actors.aln"), cons("verif_targets", "bench/verify/verif_targets.aln"), cons("mini_alien", "bench/mini_alien.aln")]
 
-# Dump and verify every positive self-test target under both `--backend air` and `--backend air-m4b`, totaling verified AIR and MIR counts.
-# !caps: (!io !fs-ro !exec !try)
-def xav_run_air_pos_loop(targets: XaiStrPairList, comp: str, td: str, tot_af: int, tot_mf: int, tot_mi: int, verbose):
+# Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
+def xav_st_crash_res(kind, msg: str):
+    if (al_eq(kind, sym("neg-leg")) or al_eq(kind, sym("neg-air"))):
+        return [None, 0, 0, None, msg]
+    elif al_eq(kind, sym("enc")):
+        return [None, msg, None]
+    else:
+        return [None, msg, 0, 0, 0]
+
+# Execute one parallel self-test work unit (`'leg`, `'air`, `'enc`, `'neg-leg`, or `'neg-air`) using shared runtime tables.
+# !caps: (!fs !exec !try)
+def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
+    kind = al_at(job, 0)
+    if al_eq(kind, sym("leg")):
+        path = al_at(job, 2)
+        tag = al_at(job, 3)
+        o2_p = al_at(job, 4)
+        if (not al_truthy(xav_file_exists_p(path))):
+            return [None, ("self-test target missing: " + path), 0, 0]
+        else:
+            ok, msg, nf, ni = xav_verify_lisp_opt_rt(comp, path, td, tag, o2_p, rt_tbls)
+            return [ok, msg, nf, ni]
+    elif al_eq(kind, sym("air")):
+        path = al_at(job, 2)
+        tag = al_at(job, 3)
+        m4b_p = al_at(job, 4)
+        if (not al_truthy(xav_file_exists_p(path))):
+            return [None, ("AIR self-test target missing: " + path), 0, 0, 0]
+        else:
+            ok, msg, af, mf, mi = xav_verify_lisp_air_rt(comp, path, td, tag, m4b_p, rt_tbls)
+            return [ok, msg, af, mf, mi]
+    elif al_eq(kind, sym("enc")):
+        ok, msg, skip_msg = xav_run_check_encoder_quiet(comp, td)
+        return [ok, msg, skip_msg]
+    elif al_eq(kind, sym("neg-leg")):
+        negs = xav_negative_tests()
+        ok, ncnt, logs, err = xav_run_neg_tests_rt_loop(negs, rt_tbls, 0, verbose, None)
+        return [ok, ncnt, xav_list_len(negs), logs, err]
+    elif al_eq(kind, sym("neg-air")):
+        negs = xav_air_negative_tests()
+        ok, ncnt, logs, err = xav_run_air_neg_rt_loop(negs, rt_tbls, 0, verbose, None)
+        return [ok, ncnt, xav_list_len(negs), logs, err]
+    else:
+        return [None, ("unknown self-test job kind: " + str(kind))]
+
+# Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
+# !caps: (!fs !exec !try)
+def xav_st_run_one(job, comp: str, td: str, rt_tbls: list[Any], verbose):
+    kind = al_at(job, 0)
+    tr = xa_try((lambda : xav_st_run_one_raw(job, comp, td, rt_tbls, verbose)))
+    if (vecp(tr) and al_eq(al_at(tr, 0), sym("ok"))):
+        return al_at(tr, 1)
+    else:
+        return xav_st_crash_res(kind, ("verifier exception: " + str(al_at(tr, 1))))
+
+# OS-thread worker actor executing self-test verification jobs until receiving nil, isolating job exceptions via `xa-try`.
+# !caps: (!actors !fs !exec !try)
+def xav_st_worker(parent, comp: str, td: str, rt_tbls: list[Any], verbose):
+    job = recv()
+    if (job is None):
+        return None
+    else:
+        jkey = al_at(job, 1)
+        res = xav_st_run_one(job, comp, td, rt_tbls, verbose)
+        send(parent, [sym("xav-ok"), self(), jkey, res])
+        return xav_st_worker(parent, comp, td, rt_tbls, verbose)
+
+# Spawn and monitor `n` OS-thread worker actors for parallel verifier self-test execution.
+# !caps: (!actors !fs !exec !try)
+def xav_st_spawn_workers(parent, comp: str, td: str, rt_tbls: list[Any], verbose, n: int, acc):
+    if (n <= 0):
+        return acc
+    else:
+        pid = spawn(xav_st_worker, [parent, comp, td, rt_tbls, verbose])
+        monitor(pid)
+        return xav_st_spawn_workers(parent, comp, td, rt_tbls, verbose, al_wrap((n - 1)), cons(pid, acc))
+
+# Build initial live-worker PID membership set for filtering monitor `down` notices.
+def xav_st_init_live(pids, m):
+    if (pids is None):
+        return m
+    else:
+        return xav_st_init_live(tail(pids), map_put(m, head(pids), True))
+
+# Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
+# !caps: !actors
+def xav_st_dispatch_init(pids, jobs, pend: int, active):
+    if (pids is None):
+        return (jobs, pend, active)
+    elif (jobs is None):
+        send(head(pids), None)
+        return xav_st_dispatch_init(tail(pids), None, pend, active)
+    else:
+        wpid = head(pids)
+        job = head(jobs)
+        send(wpid, job)
+        return xav_st_dispatch_init(tail(pids), tail(jobs), al_wrap((pend + 1)), map_put(active, wpid, job))
+
+# Mark remaining queued jobs with kind-matched crash failure vectors if all monitored workers die before draining the queue.
+def xav_st_fail_queued(rem_jobs, reason, res_map):
+    if (rem_jobs is None):
+        return res_map
+    else:
+        job = head(rem_jobs)
+        kind = al_at(job, 0)
+        jkey = al_at(job, 1)
+        return xav_st_fail_queued(tail(rem_jobs), reason, map_put(res_map, jkey, xav_st_crash_res(kind, ("verifier worker crashed: " + str(reason)))))
+
+# Coordinator loop collecting worker completions and draining monitored `down` notices until all live workers exit.
+# !caps: !actors
+def xav_st_pool_loop(rem_jobs, pending: int, alive: int, res_map, active, live):
+    if ((pending <= 0) and (alive <= 0)):
+        return res_map
+    else:
+        msg = recv()
+        if (pairp(msg) and al_eq(head(msg), sym("down")) and (nth(1, msg) in live)):
+            wpid = nth(1, msg)
+            reason = nth(2, msg)
+            job = active.get(wpid)
+            nlive = map_del(live, wpid)
+            nalive = al_wrap((alive - 1))
+            if (job is None):
+                return xav_st_pool_loop(rem_jobs, pending, nalive, res_map, active, nlive)
+            else:
+                nactive = map_del(active, wpid)
+                kind = al_at(job, 0)
+                jkey = al_at(job, 1)
+                nrmap = map_put(res_map, jkey, xav_st_crash_res(kind, ("verifier worker crashed: " + str(reason))))
+                npend = al_wrap((pending - 1))
+                if ((npend <= 0) and pairp(rem_jobs)):
+                    return xav_st_pool_loop(None, 0, nalive, xav_st_fail_queued(rem_jobs, reason, nrmap), nactive, nlive)
+                else:
+                    return xav_st_pool_loop(rem_jobs, npend, nalive, nrmap, nactive, nlive)
+        elif (vecp(msg) and al_num_eq(al_len(msg), 4) and al_eq(al_at(msg, 0), sym("xav-ok")) and (al_at(msg, 1) in live)):
+            wpid = al_at(msg, 1)
+            jkey = al_at(msg, 2)
+            nrmap = map_put(res_map, jkey, al_at(msg, 3))
+            nactive = (map_del(active, wpid) if (wpid in active) else active)
+            if (rem_jobs is None):
+                send(wpid, None)
+                return xav_st_pool_loop(None, al_wrap((pending - 1)), alive, nrmap, nactive, live)
+            else:
+                njob = head(rem_jobs)
+                send(wpid, njob)
+                return xav_st_pool_loop(tail(rem_jobs), pending, alive, nrmap, map_put(nactive, wpid, njob), live)
+        else:
+            return xav_st_pool_loop(rem_jobs, pending, alive, res_map, active, live)
+
+# Execute a list of self-test jobs sequentially into a key-indexed result map (used when `--jobs 1`).
+# !caps: (!fs !exec !try)
+def xav_st_run_serial(job_list, comp: str, td: str, rt_tbls: list[Any], verbose, res_map):
+    if (job_list is None):
+        return res_map
+    else:
+        job = head(job_list)
+        res = xav_st_run_one(job, comp, td, rt_tbls, verbose)
+        return xav_st_run_serial(tail(job_list), comp, td, rt_tbls, verbose, map_put(res_map, al_at(job, 1), res))
+
+# Run a list of self-test jobs serially (when `jobs <= 1`) or across up to `jobs` monitored worker actors.
+# !caps: (!fs !exec !actors !try)
+def xav_st_run_pool(job_list, comp: str, td: str, rt_tbls: list[Any], verbose, jobs: int):
+    nj = xav_list_len(job_list)
+    if al_num_eq(nj, 0):
+        return {}
+    elif (jobs <= 1):
+        return xav_st_run_serial(job_list, comp, td, rt_tbls, verbose, {})
+    else:
+        nw = (jobs if (jobs < nj) else nj)
+        pids = xav_st_spawn_workers(self(), comp, td, rt_tbls, verbose, nw, None)
+        live0 = xav_st_init_live(pids, {})
+        rem, pend, active = xav_st_dispatch_init(pids, job_list, 0, {})
+        return xav_st_pool_loop(rem, pend, nw, {}, active, live0)
+
+# Aggregate legacy positive target results (-O1 and -O2) from the parallel result map in canonical target order.
+# !caps: !io
+def xav_collect_leg_pos(targets: XaiStrPairList, rmap, tot_fns: int, tot_insts: int, verbose):
+    if (targets is None):
+        return (True, tot_fns, tot_insts, None)
+    else:
+        ent = head(targets)
+        tag = head(ent)
+        path = tail(ent)
+        r1 = rmap.get(("leg:" + tag + ":o1"))
+        r2 = rmap.get(("leg:" + tag + ":o2"))
+        if ((r1 is None) or (al_at(r1, 0) is None)):
+            return (None, tot_fns, tot_insts, (path + " (-O1): " + ("missing worker result" if (r1 is None) else al_at(r1, 1))))
+        else:
+            if al_truthy(verbose):
+                print(("  [OK] " + path + " -O1: fns=" + str(al_at(r1, 2)) + " insts=" + str(al_at(r1, 3))))
+            if ((r2 is None) or (al_at(r2, 0) is None)):
+                return (None, tot_fns, tot_insts, (path + " (-O2): " + ("missing worker result" if (r2 is None) else al_at(r2, 1))))
+            else:
+                if al_truthy(verbose):
+                    print(("  [OK] " + path + " -O2: fns=" + str(al_at(r2, 2)) + " insts=" + str(al_at(r2, 3))))
+                return xav_collect_leg_pos(tail(targets), rmap, al_wrap((tot_fns + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((tot_insts + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), verbose)
+
+# Aggregate AIR positive target results (--backend air and air-m4b) from the parallel result map in canonical order.
+# !caps: !io
+def xav_collect_air_pos(targets: XaiStrPairList, rmap, tot_af: int, tot_mf: int, tot_mi: int, verbose):
     if (targets is None):
         return (True, tot_af, tot_mf, tot_mi, None)
     else:
         ent = head(targets)
         tag = head(ent)
         path = tail(ent)
-        if (not al_truthy(xav_file_exists_p(path))):
-            return (None, tot_af, tot_mf, tot_mi, ("AIR self-test target missing: " + path))
+        r1 = rmap.get(("air:" + tag + ":air"))
+        r2 = rmap.get(("air:" + tag + ":m4b"))
+        if ((r1 is None) or (al_at(r1, 0) is None)):
+            return (None, tot_af, tot_mf, tot_mi, (path + " (--backend air): " + ("missing worker result" if (r1 is None) else al_at(r1, 1))))
         else:
-            ok1, m1, af1, mf1, mi1 = xav_verify_lisp_air(comp, path, td, (tag + "_air"), None)
-            if (ok1 is None):
-                return (None, tot_af, tot_mf, tot_mi, (path + " (--backend air): " + m1))
+            if al_truthy(verbose):
+                print(("  [OK] " + path + " --backend air: air_fns=" + str(al_at(r1, 2)) + " mir_fns=" + str(al_at(r1, 3)) + " mir_insts=" + str(al_at(r1, 4))))
+            if ((r2 is None) or (al_at(r2, 0) is None)):
+                return (None, tot_af, tot_mf, tot_mi, (path + " (--backend air-m4b): " + ("missing worker result" if (r2 is None) else al_at(r2, 1))))
             else:
                 if al_truthy(verbose):
-                    print(("  [OK] " + path + " --backend air: air_fns=" + str(af1) + " mir_fns=" + str(mf1) + " mir_insts=" + str(mi1)))
-                ok2, m2, af2, mf2, mi2 = xav_verify_lisp_air(comp, path, td, (tag + "_m4b"), True)
-                if (ok2 is None):
-                    return (None, tot_af, tot_mf, tot_mi, (path + " (--backend air-m4b): " + m2))
-                else:
-                    if al_truthy(verbose):
-                        print(("  [OK] " + path + " --backend air-m4b: air_fns=" + str(af2) + " mir_fns=" + str(mf2) + " mir_insts=" + str(mi2)))
-                    return xav_run_air_pos_loop(tail(targets), comp, td, al_wrap((tot_af + al_wrap((af1 + af2)))), al_wrap((tot_mf + al_wrap((mf1 + mf2)))), al_wrap((tot_mi + al_wrap((mi1 + mi2)))), verbose)
+                    print(("  [OK] " + path + " --backend air-m4b: air_fns=" + str(al_at(r2, 2)) + " mir_fns=" + str(al_at(r2, 3)) + " mir_insts=" + str(al_at(r2, 4))))
+                return xav_collect_air_pos(tail(targets), rmap, al_wrap((tot_af + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((tot_mf + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), al_wrap((tot_mi + al_wrap((al_at(r1, 4) + al_at(r2, 4))))), verbose)
 
-# Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
-# !caps: (!io !fs-ro !exec !try)
-def xav_run_air_suite(comp: str, td: str, verbose):
-    ok_p, af, mf, mi, err_p = xav_run_air_pos_loop(xav_air_self_test_targets(), comp, td, 0, 0, 0, verbose)
+# Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
+# !caps: (!io !fs !exec !actors !try)
+def xav_run_air_suite_jobs(comp: str, td: str, verbose, jobs: int):
+    rt_tbls = xav_make_rt_tables()
+    air_jobs = [[sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None], [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", True], [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", None], [sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", None], [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", None], [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", True], [sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", True], [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", True], [sym("neg-air"), "neg:air"]]
+    rmap = xav_st_run_pool(air_jobs, comp, td, rt_tbls, verbose, jobs)
+    ok_p, af, mf, mi, err_p = xav_collect_air_pos(xav_air_self_test_targets(), rmap, 0, 0, 0, verbose)
     if (ok_p is None):
         return (None, err_p)
     else:
-        negs = xav_air_negative_tests()
-        ok_n, ncnt, err_n = xav_run_air_neg_loop(negs, 0, verbose)
-        if (ok_n is None):
-            return (None, err_n)
+        rn = rmap.get("neg:air")
+        if (rn is None):
+            return (None, "AIR negative test suite missing worker result")
         else:
-            return (True, ("air_targets=4x2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(ncnt) + "/" + str(xav_list_len(negs))))
+            if pairp(al_at(rn, 3)):
+                xav_print_lines(al_at(rn, 3))
+            if (al_at(rn, 0) is None):
+                return (None, str(al_at(rn, 4)))
+            else:
+                return (True, ("air_targets=4x2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(al_at(rn, 1)) + "/" + str(al_at(rn, 2))))
 
-# Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, and encoder cross-check.
-# !caps: (!io !fs !exec !try)
-def xav_run_self_test(comp: str, td: str, verbose):
-    return xav_bind_ok(xav_fail2, (ok_pos(tot_fns0, tot_insts0, err_pos))(xav_run_pos_targets_loop(xav_self_test_targets(), comp, td, 0, 0, verbose))((ok_ci(err_ci, ci_fns, ci_insts))(xav_run_cmp_i_reg(comp, td), err_ci), (lambda tot_fns, tot_insts, neg_all: None)(al_wrap((tot_fns0 + ci_fns)), al_wrap((tot_insts0 + ci_insts)), xav_negative_tests()), (ok_neg(neg_cnt, err_neg))(xav_run_neg_tests_loop(neg_all, 0, verbose)), ok_air(air_msg)(xav_run_air_suite(comp, td, verbose), ("AIR verification failed: " + air_msg)), ok_enc(enc_msg)(xav_run_check_encoder(comp, td), ("encoder cross-check failed: " + enc_msg))), (True, ("targets=4x2 fns=" + str(tot_fns) + " insts=" + str(tot_insts) + " neg_rejected=" + str(neg_cnt) + "/" + str(xav_list_len(neg_all)) + " " + air_msg + " " + enc_msg)))
+# Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
+# !caps: (!io !fs !exec !actors !try)
+def xav_run_air_suite(comp: str, td: str, verbose):
+    return xav_run_air_suite_jobs(comp, td, verbose, 8)
+
+# Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, AIR/MIR suite, and encoder cross-check in parallel LPT order.
+# !caps: (!io !fs !exec !actors !try)
+def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
+    rt_tbls = xav_make_rt_tables()
+    ci_lp = xav_write_cmp_i_reg(td)
+    all_jobs = [[sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None], [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", True], [sym("enc"), "enc"], [sym("leg"), "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", True], [sym("leg"), "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", True], [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", None], [sym("air"), "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", None], [sym("air"), "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", None], [sym("leg"), "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", None], [sym("leg"), "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", None], [sym("leg"), "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", True], [sym("leg"), "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", True], [sym("leg"), "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", None], [sym("leg"), "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", None], [sym("air"), "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", True], [sym("air"), "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", True], [sym("air"), "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", True], [sym("leg"), "leg:reg_cmp_i:o2", ci_lp, "reg_cmp_i_o2", True], [sym("leg"), "leg:reg_cmp_i:o1", ci_lp, "reg_cmp_i_o1", None], [sym("neg-leg"), "neg:leg"], [sym("neg-air"), "neg:air"]]
+    rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs)
+    ok_pos, tot_fns0, tot_insts0, err_pos = xav_collect_leg_pos(xav_self_test_targets(), rmap, 0, 0, verbose)
+    if (ok_pos is None):
+        return (None, err_pos)
+    else:
+        rci1 = rmap.get("leg:reg_cmp_i:o1")
+        rci2 = rmap.get("leg:reg_cmp_i:o2")
+        if ((rci1 is None) or (al_at(rci1, 0) is None)):
+            return (None, ("reg_cmp_i -O1: " + ("missing worker result" if (rci1 is None) else al_at(rci1, 1))))
+        elif ((rci2 is None) or (al_at(rci2, 0) is None)):
+            return (None, ("reg_cmp_i -O2: " + ("missing worker result" if (rci2 is None) else al_at(rci2, 1))))
+        else:
+            tot_fns = al_wrap((tot_fns0 + al_wrap((al_at(rci1, 2) + al_at(rci2, 2)))))
+            tot_insts = al_wrap((tot_insts0 + al_wrap((al_at(rci1, 3) + al_at(rci2, 3)))))
+            rn_leg = rmap.get("neg:leg")
+            if (rn_leg is None):
+                return (None, "legacy negative test suite missing worker result")
+            else:
+                if pairp(al_at(rn_leg, 3)):
+                    xav_print_lines(al_at(rn_leg, 3))
+                if (al_at(rn_leg, 0) is None):
+                    return (None, str(al_at(rn_leg, 4)))
+                else:
+                    ok_ap, af, mf, mi, err_ap = xav_collect_air_pos(xav_air_self_test_targets(), rmap, 0, 0, 0, verbose)
+                    if (ok_ap is None):
+                        return (None, ("AIR verification failed: " + err_ap))
+                    else:
+                        rn_air = rmap.get("neg:air")
+                        if (rn_air is None):
+                            return (None, "AIR verification failed: missing negative test worker result")
+                        else:
+                            if pairp(al_at(rn_air, 3)):
+                                xav_print_lines(al_at(rn_air, 3))
+                            if (al_at(rn_air, 0) is None):
+                                return (None, ("AIR verification failed: " + str(al_at(rn_air, 4))))
+                            else:
+                                renc = rmap.get("enc")
+                                if (renc is None):
+                                    return (None, "encoder cross-check failed: missing worker result")
+                                else:
+                                    if stringp(al_at(renc, 2)):
+                                        print(al_at(renc, 2))
+                                    if (al_at(renc, 0) is None):
+                                        return (None, ("encoder cross-check failed: " + al_at(renc, 1)))
+                                    else:
+                                        return (True, ("targets=4x2 fns=" + str(tot_fns) + " insts=" + str(tot_insts) + " neg_rejected=" + str(al_at(rn_leg, 1)) + "/" + str(al_at(rn_leg, 2)) + " " + "air_targets=4x2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " " + al_at(renc, 1)))
 
 # Print CLI usage and option descriptions for alien-ir-verify.
 # !caps: !io
@@ -5358,6 +5752,7 @@ def xav_print_help():
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
+    print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --verbose, -v       Print per-target verification details")
     print("  --help, -h          Show this help message")
@@ -5421,9 +5816,21 @@ def xav_default_cfg() -> XaiCfgMap:
     m_8 = map_put(m_7, "check-encoder", None)
     m_9 = map_put(m_8, "self-test", None)
     m_10 = map_put(m_9, "compiler", None)
-    m_11 = map_put(m_10, "verbose", None)
-    m_12 = map_put(m_11, "help", None)
-    return m_12
+    m_11 = map_put(m_10, "jobs", 8)
+    m_12 = map_put(m_11, "verbose", None)
+    m_13 = map_put(m_12, "help", None)
+    return m_13
+
+# Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
+    if (i >= n):
+        return acc
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xav_parse_pos_int_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        else:
+            return None
 
 # Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
 def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
@@ -5446,6 +5853,16 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
             return xav_parse_args_loop(rem, map_put(cfg, "check-encoder", True))
         elif al_equal(a, "--self-test"):
             return xav_parse_args_loop(rem, map_put(cfg, "self-test", True))
+        elif al_equal(a, "--jobs"):
+            if (rem is None):
+                return cons(None, "missing value for --jobs")
+            else:
+                sv = head(rem)
+                jv = (None if al_num_eq(al_len(sv), 0) else xav_parse_pos_int_loop(sv, 0, al_len(sv), 0))
+                if ((jv is None) or (jv < 1) or (jv > 16)):
+                    return cons(None, ("invalid --jobs value (expected 1..16): " + sv))
+                else:
+                    return xav_parse_args_loop(tail(rem), map_put(cfg, "jobs", jv))
         elif al_equal(a, "--file"):
             if (rem is None):
                 return cons(None, "missing value for --file")
@@ -5515,7 +5932,7 @@ def xav_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
                 return xav_finish(td, t0, True, ("file=" + lp + ((" -O1(fns=" + str(nf1) + ",insts=" + str(ni1) + ")") if al_truthy(do_o1) else "") + ((" -O2(fns=" + str(nf2) + ",insts=" + str(ni2) + ")") if al_truthy(do_o2) else "")))
 
 # Exported CLI entrypoint dispatching --ir-file, --file, --check-encoder, and --self-test modes.
-# !caps: (!io !fs !exec !try)
+# !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
     t0 = sys_time_ns()
     pres = xav_parse_args_loop(tail(sys_argv()), xav_default_cfg())
@@ -5550,13 +5967,13 @@ def xa_cli_main():
                 else:
                     td = tail(td_res)
                     if al_truthy(cfg.get("self-test")):
-                        ok, msg = xav_run_self_test(comp, td, cfg.get("verbose"))
+                        ok, msg = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"))
                         return xav_finish(td, t0, ok, msg)
                     elif al_truthy(cfg.get("check-encoder")):
                         ok, msg = xav_run_check_encoder(comp, td)
                         return xav_finish(td, t0, ok, msg)
                     elif (al_truthy(cfg.get("air")) and (cfg.get("file") is None)):
-                        ok, msg = xav_run_air_suite(comp, td, cfg.get("verbose"))
+                        ok, msg = xav_run_air_suite_jobs(comp, td, cfg.get("verbose"), cfg.get("jobs"))
                         return xav_finish(td, t0, ok, msg)
                     else:
                         return xav_run_file_mode(cfg, td, t0)

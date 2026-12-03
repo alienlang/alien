@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 556 fns, 0 structs | 151 effectful]
-// effects: sys-exec=23, spawn=7, pmap=2
+// [Alien pure view (ts) | 572 fns, 0 structs | 161 effectful]
+// effects: sys-exec=31, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8210,21 +8210,290 @@ export function xalCheckCacheEntriesScript(): unknown {
   return ("_ce_find() { bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 " + "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); [ -z \"$bad\" ]; }; " + "set --; _cnt=0; _over=0; " + "for _e in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do " + "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; " + "_cnt=$((_cnt+1)); if [ \"$_cnt\" -gt 200 ]; then _over=1; break; fi; " + "set -- \"$@\" \"$_e\"; done; " + "if [ \"$_over\" -eq 1 ]; then _ce_find; " + "elif [ $# -gt 0 ]; then " + "if _cs=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null); then " + "_nl=$(printf '\\n_'); _nl=${_nl%_}; " + "while [ -n \"$_cs\" ]; do " + "_ln=${_cs%%\"$_nl\"*}; case \"$_cs\" in *\"$_nl\"*) _cs=${_cs#*\"$_nl\"} ;; *) _cs= ;; esac; " + "_eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; " + "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && " + "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 1; " + "done; else _ce_find; fi; fi; ");
 }
 
-/** Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files. */
-/** @caps (!fs-ro !exec !try) */
-export function xalPrepareCacheDir(path: unknown): unknown {
-  const cpath = xalStripTrailSlashes(path);
-  const lst = sysLstat(cpath);
-  if ((al_truthy(lst) && ((nth(2n, lst) & 61440n) === 40960n))) {
+/** Tail-recursively scan a string for disallowed ASCII control bytes (NUL..US or DEL). */
+export function xalHasBadCtrlLoop(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (((al_at(s, i) < 32n) || (al_at(s, i) === 127n))) {
+    return true;
+  } else {
+    return xalHasBadCtrlLoop(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Return true if a path contains unsafe ASCII control bytes. */
+export function xalHasBadCtrlP(s: unknown): unknown {
+  if ((s === null)) {
     return null;
   } else {
-    const [needTmp, needOld] = ((al_truthy(lst) && al_truthy(nth(3n, lst))) ? xalCacheReapNeeds(cpath) : [null, null]);
-    const check = ("set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); " + xalShMeScript() + xalCheckAncestorsScript() + "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; " + "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; " + xalCheckCacheEntriesScript() + (al_truthy(needTmp) ? xalReapStaleTmpsScript() : "") + (al_truthy(needOld) ? xalReapOldFormatScript() : "") + "printf %s \"$directory\"");
-    const res = sysExec(["/bin/sh", "-c", check, "_", cpath], "");
-    if ((head(res) === 0n)) {
-      return head(tail(res));
+    return xalHasBadCtrlLoop(s, 0n, al_len(s));
+  }
+}
+
+/** Check whether a path is non-empty and begins with '/'. */
+export function xalAbsPathP(p: unknown): unknown {
+  return (al_bool((!(p === null))) && (al_bool((al_len(p) > 0n)) && al_bool((al_at(p, 0n) === 47n))));
+}
+
+/** Check whether a path segment list contains "." or ".." dot segments. */
+export function xalHasDotSegP(segs: unknown): unknown {
+  if ((segs === null)) {
+    return null;
+  } else if ((al_equal(head(segs), ".") || al_equal(head(segs), ".."))) {
+    return true;
+  } else {
+    return xalHasDotSegP(tail(segs));
+  }
+}
+
+/** Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK). */
+/** @caps !fs-ro */
+export function xalLstatSymlinkP(p: unknown): unknown {
+  const st = sysLstat(p);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 40960n)));
+}
+
+/** Check via sys-stat whether a path exists and resolves to a directory. */
+/** @caps !fs-ro */
+export function xalDirP(p: unknown): unknown {
+  const st = sysStat(p);
+  return (al_bool((!(st === null))) && al_bool((!(nth(3n, st) === null))));
+}
+
+/** Compare needle bytes against haystack starting at byte offset pos. */
+export function xalMatchAtLoop(hay: unknown, pos: unknown, needle: unknown, j: unknown, nlen: unknown): unknown {
+  if ((j >= nlen)) {
+    return true;
+  } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
+    return xalMatchAtLoop(hay, pos, needle, al_wrap((j + 1n)), nlen);
+  } else {
+    return null;
+  }
+}
+
+/** Scan NUL-delimited KEY=VAL entries in /proc/self/environ for an exact variable name match. */
+export function xalProcEnvFindLoop(buf: unknown, pos: unknown, n: unknown, name: unknown, nlen: unknown): unknown {
+  if ((pos >= n)) {
+    return null;
+  } else {
+    const nul = bytesFindByte(buf, pos, 0n);
+    const end = ((nul < 0n) ? n : nul);
+    const elen = al_wrap((end - pos));
+    if (((elen > nlen) && (al_at(buf, al_wrap((pos + nlen))) === 61n) && al_truthy(xalMatchAtLoop(buf, pos, name, 0n, nlen)))) {
+      return cons(true, al_sub(buf, al_wrap((pos + al_wrap((nlen + 1n)))), end));
+    } else {
+      return xalProcEnvFindLoop(buf, al_wrap((end + 1n)), n, name, nlen);
+    }
+  }
+}
+
+/** Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent. */
+/** @caps (!fs-ro !exec !try) */
+export function xalGetenv(name: unknown): unknown {
+  const pr = xaTry((() => {
+  return readFile("/proc/self/environ");
+}));
+  if (al_eq(al_at(pr, 0n), sym("ok"))) {
+    const buf = al_at(pr, 1n);
+    const hit = xalProcEnvFindLoop(buf, 0n, al_len(buf), name, al_len(name));
+    if ((hit === null)) {
+      return null;
+    } else {
+      return tail(hit);
+    }
+  } else {
+    const shCmd = "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"";
+    const ex = sysExec(["/bin/sh", "-c", shCmd, "_", name], "");
+    if ((nth(0n, ex) === 0n)) {
+      return nth(1n, ex);
     } else {
       return null;
+    }
+  }
+}
+
+/** Read physical current working directory via sys-getcwd under xa-try, returning nil on failure. */
+/** @caps (!fs-ro !try) */
+export function xalCurrentDir(): unknown {
+  const r = xaTry((() => {
+  return sysGetcwd();
+}));
+  if ((al_eq(al_at(r, 0n), sym("ok")) && al_truthy(xalAbsPathP(al_at(r, 1n))))) {
+    return al_at(r, 1n);
+  } else {
+    return null;
+  }
+}
+
+/** Iteratively resolve path segments via sys-lstat and sys-readlink up to 40 symlink hops (matching readlink -f). */
+/** @caps !fs-ro */
+export function xalRealpathFLoop(cur: unknown, segs: unknown, hops: unknown, wantDir: unknown): unknown {
+  if ((hops > 40n)) {
+    return null;
+  } else if ((segs === null)) {
+    if ((al_truthy(wantDir) && al_truthy((() => {
+  const st = sysLstat(cur);
+  return (al_bool((st === null)) || al_bool((nth(3n, st) === null)));
+})()))) {
+      return null;
+    } else {
+      return cur;
+    }
+  } else {
+    const seg = head(segs);
+    const rem = tail(segs);
+    if ((al_equal(seg, "") || al_equal(seg, "."))) {
+      return xalRealpathFLoop(cur, rem, hops, wantDir);
+    } else if (al_equal(seg, "..")) {
+      const cst = sysLstat(cur);
+      if (((cst === null) || (nth(3n, cst) === null))) {
+        return null;
+      } else {
+        return xalRealpathFLoop(xalAbsParent(cur), rem, hops, wantDir);
+      }
+    } else {
+      const next = (al_equal(cur, "/") ? ("/" + seg) : (cur + "/" + seg));
+      const st = sysLstat(next);
+      if (((!(st === null)) && ((nth(2n, st) & 61440n) === 40960n))) {
+        const tgt = sysReadlink(next);
+        if (((tgt === null) || (al_len(tgt) === 0n) || al_truthy(xalHasBadCtrlP(tgt)))) {
+          return null;
+        } else {
+          const ttrail = (al_bool((al_len(tgt) > 1n)) && al_bool((al_at(tgt, al_wrap((al_len(tgt) - 1n))) === 47n)));
+          const nwant = ((rem === null) ? (al_truthy(wantDir) ? wantDir : ttrail) : wantDir);
+          const tsegs = xalSplitSegs(tgt);
+          const base = (al_truthy(xalAbsPathP(tgt)) ? "/" : cur);
+          return xalRealpathFLoop(base, append(tsegs, rem), al_wrap((hops + 1n)), nwant);
+        }
+      } else if ((rem === null)) {
+        if ((al_truthy(wantDir) && ((st === null) || (nth(3n, st) === null)))) {
+          return null;
+        } else {
+          return next;
+        }
+      } else if (((!(st === null)) && (!(nth(3n, st) === null)))) {
+        return xalRealpathFLoop(next, rem, hops, wantDir);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Resolve canonical absolute path via native syscalls without forking, or return nil on failure. */
+/** @caps (!fs-ro !try) */
+export function xalRealpathF(path: unknown): unknown {
+  if (((path === null) || (al_len(path) === 0n) || al_truthy(xalHasBadCtrlP(path)))) {
+    return null;
+  } else {
+    const wantDir = (al_bool((al_len(path) > 1n)) && al_bool((al_at(path, al_wrap((al_len(path) - 1n))) === 47n)));
+    const absP = (al_truthy(xalAbsPathP(path)) ? path : (() => {
+  const cwd = xalCurrentDir();
+  if ((cwd === null)) {
+    return null;
+  } else {
+    return xalPathJoin(cwd, path);
+  }
+})());
+    if ((absP === null)) {
+      return null;
+    } else {
+      return xalRealpathFLoop("/", xalSplitSegs(absP), 0n, wantDir);
+    }
+  }
+}
+
+/** Return POSIX logical CWD ($PWD when valid existing dir resolving to physical CWD, else physical CWD) or nil. */
+/** @caps (!fs-ro !exec !try) */
+export function xalLogicalCwd(): unknown {
+  const phys = xalCurrentDir();
+  if ((phys === null)) {
+    return null;
+  } else {
+    const pwdRaw = xalGetenv("PWD");
+    if (((!(pwdRaw === null)) && al_truthy(xalAbsPathP(pwdRaw)) && (!al_truthy(xalHasBadCtrlP(pwdRaw))))) {
+      const pwdClean = xalStripTrailSlashes(pwdRaw);
+      if (((!al_truthy(xalHasDotSegP(xalSplitSegs(pwdClean)))) && al_truthy(xalDirP(pwdClean)) && al_equal(xalRealpathF(pwdClean), phys))) {
+        return pwdClean;
+      } else {
+        return phys;
+      }
+    } else {
+      return phys;
+    }
+  }
+}
+
+/** Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it. */
+/** @caps !fs-ro */
+export function xalWalkAbsSymlinkStack(segs: unknown, stk: unknown): unknown {
+  if ((segs === null)) {
+    return null;
+  } else {
+    const seg = head(segs);
+    const rem = tail(segs);
+    if ((al_equal(seg, "") || al_equal(seg, "."))) {
+      return xalWalkAbsSymlinkStack(rem, stk);
+    } else if (al_equal(seg, "..")) {
+      return xalWalkAbsSymlinkStack(rem, ((stk === null) ? null : tail(stk)));
+    } else {
+      const next = ((stk === null) ? ("/" + seg) : (head(stk) + "/" + seg));
+      if (al_truthy(xalLstatSymlinkP(next))) {
+        return next;
+      } else {
+        return xalWalkAbsSymlinkStack(rem, cons(next, stk));
+      }
+    }
+  }
+}
+
+/** Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot bypass symlink checks. */
+/** @caps !fs-ro */
+export function xalCheckAbsSymlinkHit(absPath: unknown): unknown {
+  return xalWalkAbsSymlinkStack(xalSplitSegs(absPath), null);
+}
+
+/** Walk every prefix of a writable cache path (expanding logical $PWD for relative paths) and return the first symlink found. */
+/** @caps (!fs-ro !exec !try) */
+export function xalPathSymlinkHit(path: unknown): unknown {
+  if (((path === null) || (al_len(path) === 0n))) {
+    return null;
+  } else if (al_truthy(xalHasBadCtrlP(path))) {
+    return path;
+  } else {
+    const p = xalStripTrailSlashes(path);
+    if (al_truthy(xalAbsPathP(p))) {
+      return xalCheckAbsSymlinkHit(p);
+    } else {
+      const lcwd = xalLogicalCwd();
+      if ((lcwd === null)) {
+        return path;
+      } else {
+        return xalCheckAbsSymlinkHit(xalPathJoin(lcwd, p));
+      }
+    }
+  }
+}
+
+/** Verify symlink-free prefixes, ancestor ownership/permissions, and 0700 private cache directory integrity, then reap stale temps and legacy cache files. */
+/** @caps (!fs-ro !exec !try) */
+export function xalPrepareCacheDir(path: unknown): unknown {
+  if (((path === null) || (al_len(path) === 0n) || al_truthy(xalHasBadCtrlP(path)) || (!(xalPathSymlinkHit(path) === null)))) {
+    return null;
+  } else {
+    const cpath = xalStripTrailSlashes(path);
+    const lst = sysLstat(cpath);
+    if ((al_truthy(lst) && ((nth(2n, lst) & 61440n) === 40960n))) {
+      return null;
+    } else {
+      const [needTmp, needOld] = ((al_truthy(lst) && al_truthy(nth(3n, lst))) ? xalCacheReapNeeds(cpath) : [null, null]);
+      const check = ("set -eu; umask 077; " + "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); chk_pfx \"$directory\"; " + xalShMeScript() + xalCheckAncestorsScript() + "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; " + "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; " + xalCheckCacheEntriesScript() + (al_truthy(needTmp) ? xalReapStaleTmpsScript() : "") + (al_truthy(needOld) ? xalReapOldFormatScript() : "") + "printf %s \"$directory\"");
+      const res = sysExec(["/bin/sh", "-c", check, "_", cpath], "");
+      if ((head(res) === 0n)) {
+        return head(tail(res));
+      } else {
+        return null;
+      }
     }
   }
 }
@@ -8670,54 +8939,58 @@ export function xalNormTarget(tgt: string): unknown {
  */
 /** @caps (!fs-ro !exec !try) */
 export function xalPreflightBuild(cacheDir: unknown, outElf: unknown): unknown {
-  const envBuf = xalReadProcEnv();
-  const cdirClean = xalStripTrailSlashes(cacheDir);
-  const cdirLst = sysLstat(cdirClean);
-  if ((envBuf === null)) {
-    return [sym("fallback"), null, null, null, null];
-  } else if ((al_truthy(cdirLst) && ((nth(2n, cdirLst) & 61440n) === 40960n))) {
+  if (((cacheDir === null) || (al_len(cacheDir) === 0n) || al_truthy(xalHasBadCtrlP(cacheDir)) || (!(xalPathSymlinkHit(cacheDir) === null)))) {
     return [sym("bad-cache"), null, null, null, null];
   } else {
-    const [rawKf, _expKf] = xalDefaultKeyFromEnv(envBuf);
-    const rawKd = ((al_truthy(rawKf) && (al_len(rawKf) > 1n) && (al_at(rawKf, 0n) === 47n)) ? xalStripTrailSlashes(xalPathDirname(rawKf)) : null);
-    const rawOd = xalPathDirname(outElf);
-    const cdirR = ((al_truthy(cdirLst) && al_truthy(nth(3n, cdirLst))) ? xalRealpathMissing(cdirClean) : null);
-    const kdLst = (al_truthy(rawKd) ? sysLstat(rawKd) : null);
-    const kdSym = (al_truthy(kdLst) ? al_bool(((nth(2n, kdLst) & 61440n) === 40960n)) : null);
-    const kdirR = ((al_truthy(kdLst) && al_truthy(nth(3n, kdLst)) && (!al_truthy(kdSym))) ? xalRealpathMissing(rawKd) : null);
-    const kfR = (al_truthy(kdirR) ? xalPathJoin(kdirR, xalPathBasename(rawKf)) : null);
-    const kfLst = (al_truthy(kfR) ? sysLstat(kfR) : null);
-    const odR = xalRealpathMissing(rawOd);
-    const odSt = (al_truthy(odR) ? sysStat(odR) : null);
-    if (al_truthy(kdSym)) {
-      return [sym("bad-key"), null, null, null, null];
-    } else if (((cdirR === null) || (kdirR === null) || (kfR === null) || (kfLst === null) || (!((nth(2n, kfLst) & 61440n) === 32768n)) || (odR === null) || (odSt === null) || (!(al_truthy(nth(3n, odSt)))))) {
+    const envBuf = xalReadProcEnv();
+    const cdirClean = xalStripTrailSlashes(cacheDir);
+    const cdirLst = sysLstat(cdirClean);
+    if ((envBuf === null)) {
       return [sym("fallback"), null, null, null, null];
+    } else if ((al_truthy(cdirLst) && ((nth(2n, cdirLst) & 61440n) === 40960n))) {
+      return [sym("bad-cache"), null, null, null, null];
     } else {
-      const [needTmp, needOld] = xalCacheReapNeeds(cdirR);
-      const script = ("set -eu; umask 077; " + "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; " + xalShMeScript() + xalPgsafeDefsScript() + "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; " + "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; " + "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; " + "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; " + "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_e=0; _over=0; " + "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do " + "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; " + "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; " + "set -- \"$@\" \"$_e\"; done; " + "if [ \"$_over\" -eq 1 ]; then exit 10; fi; " + "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; " + "_nl=$(printf '\\n_'); _nl=${_nl%_}; " + "next_ln() { _ln=${_st%%\"$_nl\"*}; case \"$_st\" in *\"$_nl\"*) _st=${_st#*\"$_nl\"} ;; *) _st= ;; esac; }; " + "chk_anc() { next_ln; _u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; " + "[ \"$_f\" = directory ] || exit $2; " + "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; " + "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; " + "next_ln; _cu=${_ln%% *}; _r=${_ln#* }; _ca=${_r%% *}; _r=${_r#* }; _ch=${_r%% *}; _cf=${_r#* }; " + "[ \"$_cf\" = directory ] && [ \"$_cu\" = \"$me\" ] && [ \"$_ca\" = 700 ] || exit 11; " + "next_ln; _ku=${_ln%% *}; _r=${_ln#* }; _ka=${_r%% *}; _r=${_r#* }; _kh=${_r%% *}; _kf=${_r#* }; " + "[ \"$_kf\" = directory ] && [ \"$_ku\" = \"$me\" ] && [ $((0$_ka & 022)) -eq 0 ] || exit 12; " + "next_ln; _fu=${_ln%% *}; _r=${_ln#* }; _fa=${_r%% *}; _r=${_r#* }; _fh=${_r%% *}; _ff=${_r#* }; " + "[ \"$_fu\" = \"$me\" ] && [ $((0$_fa & 077)) -eq 0 ] && [ \"$_fh\" = 1 ] && { [ \"$_ff\" = 'regular file' ] || [ \"$_ff\" = 'regular empty file' ]; } || exit 12; " + "next_ln; _ou=${_ln%% *}; _r=${_ln#* }; _oa=${_r%% *}; _r=${_r#* }; _oh=${_r%% *}; _of=${_r#* }; " + "[ \"$_of\" = directory ] || exit 13; " + "shift 4; " + "_i=0; while [ \"$_i\" -lt \"$_n_c\" ]; do chk_anc \"$1\" 11; shift; _i=$((_i+1)); done; " + "_i=0; while [ \"$_i\" -lt \"$_n_k\" ]; do chk_anc \"$1\" 12; shift; _i=$((_i+1)); done; " + "_i=0; while [ \"$_i\" -lt \"$_n_o\" ]; do chk_anc \"$1\" 13; shift; _i=$((_i+1)); done; " + "_i=0; while [ \"$_i\" -lt \"$_n_e\" ]; do " + "next_ln; _eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; " + "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && " + "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 11; " + "shift; _i=$((_i+1)); done; " + "directory=$cdir; " + (al_truthy(needTmp) ? xalReapStaleTmpsScript() : "") + (al_truthy(needOld) ? xalReapOldFormatScript() : "") + "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then " + "printf 'P%s' \"$odir\"; " + "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi");
-      const res = sysExec(["/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR], "");
-      const rc = head(res);
-      const out = head(tail(res));
-      if ((rc === 11n)) {
-        return [sym("bad-cache"), null, null, null, null];
-      } else if ((rc === 12n)) {
+      const [rawKf, _expKf] = xalDefaultKeyFromEnv(envBuf);
+      const rawKd = ((al_truthy(rawKf) && (al_len(rawKf) > 1n) && (al_at(rawKf, 0n) === 47n)) ? xalStripTrailSlashes(xalPathDirname(rawKf)) : null);
+      const rawOd = xalPathDirname(outElf);
+      const cdirR = ((al_truthy(cdirLst) && al_truthy(nth(3n, cdirLst))) ? xalRealpathMissing(cdirClean) : null);
+      const kdLst = (al_truthy(rawKd) ? sysLstat(rawKd) : null);
+      const kdSym = (al_truthy(kdLst) ? al_bool(((nth(2n, kdLst) & 61440n) === 40960n)) : null);
+      const kdirR = ((al_truthy(kdLst) && al_truthy(nth(3n, kdLst)) && (!al_truthy(kdSym))) ? xalRealpathMissing(rawKd) : null);
+      const kfR = (al_truthy(kdirR) ? xalPathJoin(kdirR, xalPathBasename(rawKf)) : null);
+      const kfLst = (al_truthy(kfR) ? sysLstat(kfR) : null);
+      const odR = xalRealpathMissing(rawOd);
+      const odSt = (al_truthy(odR) ? sysStat(odR) : null);
+      if (al_truthy(kdSym)) {
         return [sym("bad-key"), null, null, null, null];
-      } else if ((rc === 13n)) {
-        return [sym("bad-out"), null, null, null, null];
-      } else if (((!(rc === 0n)) || (al_len(out) < 2n))) {
+      } else if (((cdirR === null) || (kdirR === null) || (kfR === null) || (kfLst === null) || (!((nth(2n, kfLst) & 61440n) === 32768n)) || (odR === null) || (odSt === null) || (!(al_truthy(nth(3n, odSt)))))) {
         return [sym("fallback"), null, null, null, null];
       } else {
-        const rawSec = xalReadInput(kfR);
-        const sec = (al_truthy(rawSec) ? xalTrimTrailLf(rawSec, al_len(rawSec)) : null);
-        const tag = al_at(out, 0n);
-        const spath = al_sub(out, 1n, al_len(out));
-        const sinfo = ((tag === 80n) ? [sym("priv"), spath, ""] : [sym("stage"), spath]);
-        if (((sec === null) || (al_len(sec) < 32n))) {
-          xalCleanupStageInfo(sinfo);
+        const [needTmp, needOld] = xalCacheReapNeeds(cdirR);
+        const script = ("set -eu; umask 077; " + "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; " + "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "[ ! -L \"$cur\" ] || return 1; done; return 0; }; " + xalShMeScript() + xalPgsafeDefsScript() + "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; " + "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; " + "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; " + "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; " + "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; " + "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; " + "_n_e=0; _over=0; " + "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do " + "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; " + "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; " + "set -- \"$@\" \"$_e\"; done; " + "if [ \"$_over\" -eq 1 ]; then exit 10; fi; " + "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; " + "_nl=$(printf '\\n_'); _nl=${_nl%_}; " + "next_ln() { _ln=${_st%%\"$_nl\"*}; case \"$_st\" in *\"$_nl\"*) _st=${_st#*\"$_nl\"} ;; *) _st= ;; esac; }; " + "chk_anc() { next_ln; _u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; " + "[ \"$_f\" = directory ] || exit $2; " + "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; " + "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; " + "next_ln; _cu=${_ln%% *}; _r=${_ln#* }; _ca=${_r%% *}; _r=${_r#* }; _ch=${_r%% *}; _cf=${_r#* }; " + "[ \"$_cf\" = directory ] && [ \"$_cu\" = \"$me\" ] && [ \"$_ca\" = 700 ] || exit 11; " + "next_ln; _ku=${_ln%% *}; _r=${_ln#* }; _ka=${_r%% *}; _r=${_r#* }; _kh=${_r%% *}; _kf=${_r#* }; " + "[ \"$_kf\" = directory ] && [ \"$_ku\" = \"$me\" ] && [ $((0$_ka & 022)) -eq 0 ] || exit 12; " + "next_ln; _fu=${_ln%% *}; _r=${_ln#* }; _fa=${_r%% *}; _r=${_r#* }; _fh=${_r%% *}; _ff=${_r#* }; " + "[ \"$_fu\" = \"$me\" ] && [ $((0$_fa & 077)) -eq 0 ] && [ \"$_fh\" = 1 ] && { [ \"$_ff\" = 'regular file' ] || [ \"$_ff\" = 'regular empty file' ]; } || exit 12; " + "next_ln; _ou=${_ln%% *}; _r=${_ln#* }; _oa=${_r%% *}; _r=${_r#* }; _oh=${_r%% *}; _of=${_r#* }; " + "[ \"$_of\" = directory ] || exit 13; " + "shift 4; " + "_i=0; while [ \"$_i\" -lt \"$_n_c\" ]; do chk_anc \"$1\" 11; shift; _i=$((_i+1)); done; " + "_i=0; while [ \"$_i\" -lt \"$_n_k\" ]; do chk_anc \"$1\" 12; shift; _i=$((_i+1)); done; " + "_i=0; while [ \"$_i\" -lt \"$_n_o\" ]; do chk_anc \"$1\" 13; shift; _i=$((_i+1)); done; " + "_i=0; while [ \"$_i\" -lt \"$_n_e\" ]; do " + "next_ln; _eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; " + "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && " + "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 11; " + "shift; _i=$((_i+1)); done; " + "directory=$cdir; " + (al_truthy(needTmp) ? xalReapStaleTmpsScript() : "") + (al_truthy(needOld) ? xalReapOldFormatScript() : "") + "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then " + "printf 'P%s' \"$odir\"; " + "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi");
+        const res = sysExec(["/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR], "");
+        const rc = head(res);
+        const out = head(tail(res));
+        if ((rc === 11n)) {
+          return [sym("bad-cache"), null, null, null, null];
+        } else if ((rc === 12n)) {
           return [sym("bad-key"), null, null, null, null];
+        } else if ((rc === 13n)) {
+          return [sym("bad-out"), null, null, null, null];
+        } else if (((!(rc === 0n)) || (al_len(out) < 2n))) {
+          return [sym("fallback"), null, null, null, null];
         } else {
-          return [sym("ok"), cdirR, kfR, sec, sinfo];
+          const rawSec = xalReadInput(kfR);
+          const sec = (al_truthy(rawSec) ? xalTrimTrailLf(rawSec, al_len(rawSec)) : null);
+          const tag = al_at(out, 0n);
+          const spath = al_sub(out, 1n, al_len(out));
+          const sinfo = ((tag === 80n) ? [sym("priv"), spath, ""] : [sym("stage"), spath]);
+          if (((sec === null) || (al_len(sec) < 32n))) {
+            xalCleanupStageInfo(sinfo);
+            return [sym("bad-key"), null, null, null, null];
+          } else {
+            return [sym("ok"), cdirR, kfR, sec, sinfo];
+          }
         }
       }
     }
@@ -10075,13 +10348,23 @@ export function xalStCacheDirChecks(td: string): unknown {
   }
 }
 
-/** A refused (group-writable) cache dir must be left untouched: no reaping of old .tmp_ or old-format files. */
-/** @caps (!fs !exec !try) */
+/** A refused (group-writable or symlinked/traversal) cache dir must be left untouched: no reaping or subdir creation. */
+/** @caps (!io !fs !exec !try) */
 export function xalStRefusedDirCheck(td: string): unknown {
   const bad = xalPathJoin(td, "refused");
   const t1 = xalPathJoin(bad, ".tmp_old_1.aln");
   const o1 = xalPathJoin(bad, "_plan_v1.bin");
+  const victim = xalPathJoin(td, "refused_sym_victim");
+  const exsub = xalPathJoin(victim, "existing_sub");
+  const reald = xalPathJoin(td, "refused_real_dir");
+  const symc = xalPathJoin(td, "refused_sym_cache");
+  const dang = xalPathJoin(td, "refused_dang_sym");
   const _m = sysExec(["/bin/mkdir", "-m", "770", bad], "");
+  const _mv = sysExec(["/bin/mkdir", "-m", "700", victim], "");
+  const _me = sysExec(["/bin/mkdir", "-m", "700", exsub], "");
+  const _mr = sysExec(["/bin/mkdir", "-m", "700", reald], "");
+  const _ln = sysExec(["/bin/ln", "-s", "--", victim, symc], "");
+  const _lnd = sysExec(["/bin/ln", "-s", "--", xalPathJoin(victim, "nonexistent"), dang], "");
   const w1 = xaTry((() => {
   return bytesWriteFile("x", t1, 384n);
 }));
@@ -10090,7 +10373,31 @@ export function xalStRefusedDirCheck(td: string): unknown {
 }));
   const _t = sysExec(["/usr/bin/touch", "-d", "3 hours ago", t1], "");
   const _c = sysExec(["/bin/chmod", "770", bad], "");
-  if ((!(al_eq(al_at(w1, 0n), sym("ok")) && al_eq(al_at(w2, 0n), sym("ok"))))) {
+  const exe = head(sysArgv());
+  const comp = xalPathJoin(td, "refused_sym_fake_comp");
+  const src = xalPathJoin(td, "refused_sym_u.aln");
+  const man = xalPathJoin(td, "refused_sym_m.manifest");
+  const wc = xaTry((() => {
+  return bytesWriteFile("fake", comp, 448n);
+}));
+  const ws = xaTry((() => {
+  return bytesWriteFile("(def main () 0)\n", src, 384n);
+}));
+  const wm = xaTry((() => {
+  return bytesWriteFile((src + "\n"), man, 384n);
+}));
+  const outEx = xalPathJoin(td, "refused_sym_out.elf");
+  const rCwd = sysExec(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symc, exe, "--manifest", man, "--out-elf", outEx, "--compiler", comp, "--cache-dir", "rel_sub"], "");
+  const rCwdEx = sysExec(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symc, exe, "--manifest", man, "--out-elf", outEx, "--compiler", comp, "--cache-dir", "existing_sub"], "");
+  const pfSym = (() => {
+  const [st, _d, _k, _s, _si] = xalPreflightBuild(xalPathJoin(symc, "existing_sub"), outEx);
+  return st;
+})();
+  const pfDot = (() => {
+  const [st, _d, _k, _s, _si] = xalPreflightBuild(xalPathJoin(td, "refused_real_dir/../refused_sym_cache/existing_sub"), outEx);
+  return st;
+})();
+  if ((!(al_eq(al_at(w1, 0n), sym("ok")) && al_eq(al_at(w2, 0n), sym("ok")) && al_eq(al_at(wc, 0n), sym("ok")) && al_eq(al_at(ws, 0n), sym("ok")) && al_eq(al_at(wm, 0n), sym("ok"))))) {
     return "refused-dir self-test: cannot create fixtures";
   } else if (al_truthy(xalPrepareCacheDir(bad))) {
     return "refused-dir self-test: group-writable cache dir was accepted";
@@ -10098,6 +10405,30 @@ export function xalStRefusedDirCheck(td: string): unknown {
     return "refused-dir self-test: stale .tmp_ file deleted in a refused dir";
   } else if ((sysStat(o1) === null)) {
     return "refused-dir self-test: old-format file deleted in a refused dir";
+  } else if (al_truthy(xalPrepareCacheDir(symc))) {
+    return "refused-dir self-test: direct symlink cache dir was accepted";
+  } else if (al_truthy(xalPrepareCacheDir(xalPathJoin(symc, "sub")))) {
+    return "refused-dir self-test: child of symlink cache dir was accepted";
+  } else if (al_truthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/sub")))) {
+    return "refused-dir self-test: ghost/../sym_cache/sub traversal was accepted";
+  } else if (al_truthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/..")))) {
+    return "refused-dir self-test: ghost/../sym_cache/.. traversal was accepted";
+  } else if (al_truthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/..")))) {
+    return "refused-dir self-test: ghost/../dang_sym/.. dangling symlink traversal was accepted";
+  } else if (al_truthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/../sub")))) {
+    return "refused-dir self-test: ghost/../dang_sym/../sub dangling symlink traversal was accepted";
+  } else if ((!(al_eq(pfSym, sym("bad-cache"))))) {
+    return "refused-dir self-test: xal-preflight-build accepted existing 0700 dir under symlink parent";
+  } else if ((!(al_eq(pfDot, sym("bad-cache"))))) {
+    return "refused-dir self-test: xal-preflight-build accepted real_dir/../sym_cache/existing_sub";
+  } else if ((head(rCwd) === 0n)) {
+    return "refused-dir self-test: relative --cache-dir in symlinked CWD was accepted";
+  } else if ((head(rCwdEx) === 0n)) {
+    return "refused-dir self-test: relative existing --cache-dir in symlinked CWD was accepted";
+  } else if (al_truthy(sysStat(xalPathJoin(victim, "sub")))) {
+    return "refused-dir self-test: sub dir created inside symlink target";
+  } else if (al_truthy(sysStat(xalPathJoin(victim, "rel_sub")))) {
+    return "refused-dir self-test: rel_sub created inside symlink target via CWD";
   } else {
     return null;
   }

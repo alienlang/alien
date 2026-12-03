@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 636 fns, 0 structs | 304 effectful]
+// [Alien pure view (rust) | 640 fns, 0 structs | 305 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9037,18 +9037,31 @@ pub fn xat_rg_known_check_list(all: Val, dir: Val) -> Val {
     }
 }
 
-/// Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+/// Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading.
+pub fn xat_rg_heavy_src_p(src: Val) -> Val {
+    ((src.len() >= 1200) || (string_find(src, "0000", 0) >= 0))
+}
+
+/// Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector.
+pub fn xat_rg_push_bkt(bkts: Val, bidx: Val, unit: Val) -> Val {
+    map_put(bkts, bidx, cons(unit, al_at(bkts, bidx)))
+}
+
+/// Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list.
+pub fn xat_rg_flatten_bkts(bkts: Val, idx: Val, acc: Val) -> Val {
+    if (idx < 0) {
+        acc
+    } else {
+        xat_rg_flatten_bkts(bkts, al_wrap((idx - 1)), xat_rev_prepend(al_at(bkts, idx), acc))
+    }
+}
+
+/// Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
 /// Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
 // !caps: !fs
-pub fn xat_rg_prepare_loop(files: Val, dir: Val, kmap: Val, qemu: Val, specs_rev: Val, u_m4b: Val, u_air: Val, u_airo2: Val, u_a64: Val, u_o2: Val, u_leg: Val) -> Val {
+pub fn xat_rg_prepare_loop(files: Val, dir: Val, kmap: Val, qemu: Val, specs_rev: Val, bkts: Val) -> Val {
     if files.is_none() {
-        let u0 = xat_rev_prepend(u_leg, None);
-        let u1 = xat_rev_prepend(u_o2, u0);
-        let u2 = xat_rev_prepend(u_a64, u1);
-        let u3 = xat_rev_prepend(u_airo2, u2);
-        let u4 = xat_rev_prepend(u_air, u3);
-        let u5 = xat_rev_prepend(u_m4b, u4);
-        (reverse(specs_rev), u5)
+        (reverse(specs_rev), xat_rg_flatten_bkts(bkts, 13, None))
     } else {
         let f = head(files);
         let name = (&f[0..al_wrap((f.len() - 4))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
@@ -9058,20 +9071,20 @@ pub fn xat_rg_prepare_loop(files: Val, dir: Val, kmap: Val, qemu: Val, specs_rev
         let hdr = xat_first_line(src);
         if (!(al_truthy(xat_startswith(hdr, ";; regress:")))) {
             let pe = concat("regress ", name, ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '", xat_trunc(hdr, 80), "')");
-            xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, "", None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+            xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, "", None, "", None, pe], specs_rev), bkts)
         } else if (!al_truthy(xat_stat_exists(ep))) {
             let pe = concat("regress ", name, ": missing ", name, ".expected");
-            xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, "", None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+            xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, "", None, "", None, pe], specs_rev), bkts)
         } else {
             let mpos = string_find(hdr, "modes=", 0);
             let mres = xat_rg_modes_loop((if (mpos < 0) { "o1,o2,gc64k,eval" } else { (&hdr[al_wrap((mpos + 6))..hdr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }), None);
             let exp = xat_first_line(read_file(ep));
             if (!head(mres).is_none()) {
                 let pe = concat("regress ", name, ": bad header modes: ", head(mres));
-                xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, exp, None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+                xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, exp, None, "", None, pe], specs_rev), bkts)
             } else if tail(mres).is_none() {
                 let pe = concat("regress ", name, ": no modes would execute");
-                xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, exp, None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+                xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, None, exp, None, "", None, pe], specs_rev), bkts)
             } else {
                 let modes = xat_rg_effective_modes(tail(mres));
                 let known = {
@@ -9086,17 +9099,19 @@ pub fn xat_rg_prepare_loop(files: Val, dir: Val, kmap: Val, qemu: Val, specs_rev
                 let cerr = xat_startswith(exp, "COMPILE-ERROR:");
                 let sub = (if al_truthy(cerr) { xat_trim((&exp[14..exp.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { "" });
                 if (!stale.is_none()) {
-                    xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, modes, exp, cerr, sub, known, stale], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+                    xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(vec![f, name, lp, modes, exp, cerr, sub, known, stale], specs_rev), bkts)
                 } else {
                     let spec = vec![f, name, lp, modes, exp, cerr, sub, known, None];
-                    let has_leg = al_or(xat_rg_has(modes, "o1"), || al_or(xat_rg_has(modes, "gc64k"), || xat_rg_has(modes, "eval")));
-                    let n_m4b = (if al_truthy(xat_rg_has(modes, "m4b")) { cons(vec![sym("rg"), concat(name, ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known], u_m4b) } else { u_m4b });
-                    let n_air = (if al_truthy(xat_rg_has(modes, "air")) { cons(vec![sym("rg"), concat(name, ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known], u_air) } else { u_air });
-                    let n_ao2 = (if al_truthy(xat_rg_has(modes, "air-o2")) { cons(vec![sym("rg"), concat(name, ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known], u_airo2) } else { u_airo2 });
-                    let n_a64 = (if (al_truthy(xat_rg_has(modes, "a64")) && (!(qemu == ""))) { cons(vec![sym("rg"), concat(name, ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known], u_a64) } else { u_a64 });
-                    let n_o2 = (if al_truthy(xat_rg_has(modes, "o2")) { cons(vec![sym("rg"), concat(name, ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known], u_o2) } else { u_o2 });
-                    let n_leg = (if al_truthy(has_leg) { cons(vec![sym("rg"), concat(name, ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known], u_leg) } else { u_leg });
-                    xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(spec, specs_rev), n_m4b, n_air, n_ao2, n_a64, n_o2, n_leg)
+                    let heavy = (if (!al_truthy(cerr)) { xat_rg_heavy_src_p(src) } else { None });
+                    let has_leg = al_or(xat_rg_has(modes, "o1"), || xat_rg_has(modes, "gc64k"));
+                    let b1 = (if al_truthy(xat_rg_has(modes, "eval")) { xat_rg_push_bkt(bkts, (if al_truthy(heavy) { 0 } else { 13 }), vec![sym("rg"), concat(name, ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes, known]) } else { bkts });
+                    let b2 = (if (al_truthy(xat_rg_has(modes, "a64")) && (!(qemu == ""))) { xat_rg_push_bkt(b1, (if al_truthy(heavy) { 1 } else { 7 }), vec![sym("rg"), concat(name, ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known]) } else { b1 });
+                    let b3 = (if al_truthy(xat_rg_has(modes, "air")) { xat_rg_push_bkt(b2, (if al_truthy(heavy) { 2 } else { 8 }), vec![sym("rg"), concat(name, ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known]) } else { b2 });
+                    let b4 = (if al_truthy(xat_rg_has(modes, "air-o2")) { xat_rg_push_bkt(b3, (if al_truthy(heavy) { 3 } else { 9 }), vec![sym("rg"), concat(name, ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known]) } else { b3 });
+                    let b5 = (if al_truthy(xat_rg_has(modes, "m4b")) { xat_rg_push_bkt(b4, (if al_truthy(heavy) { 4 } else { 10 }), vec![sym("rg"), concat(name, ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known]) } else { b4 });
+                    let b6 = (if al_truthy(xat_rg_has(modes, "o2")) { xat_rg_push_bkt(b5, (if al_truthy(heavy) { 5 } else { 11 }), vec![sym("rg"), concat(name, ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known]) } else { b5 });
+                    let b7 = (if al_truthy(has_leg) { xat_rg_push_bkt(b6, (if al_truthy(heavy) { 6 } else { 12 }), vec![sym("rg"), concat(name, ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known]) } else { b6 });
+                    xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(spec, specs_rev), b7)
                 }
             }
         }
@@ -9119,7 +9134,7 @@ pub fn xat_rg_prepare(cfg: Val, td: Val) -> Val {
         if sorted.is_none() {
             vec![sym("err"), (if kerr.is_none() { concat("Regress: 0 cases found in '", dir, "' (empty corpus is a failure)") } else { kerr })]
         } else {
-            let (specs, units) = xat_rg_prepare_loop(sorted, dir, kmap, qemu, None, None, None, None, None, None, None);
+            let (specs, units) = xat_rg_prepare_loop(sorted, dir, kmap, qemu, None, vec![None, None, None, None, None, None, None, None, None, None, None, None, None, None]);
             vec![sym("ok"), specs, units, qemu, kerr]
         }
     }
@@ -9136,25 +9151,30 @@ pub fn xat_rg_check_cerr_res(ok: Val, comb: Val, sub: Val, label: Val) -> Val {
     }
 }
 
-/// Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+/// Execute the standalone eval regression unit for one case without requiring a compiler daemon.
+// !caps: (!fs !exec)
+pub fn xat_rg_exec_eval(eval_bin: Val, name: Val, lp: Val, exp: Val, cerr: Val, sub: Val) -> Val {
+    vec![cons("eval", xat_rg_note_line(name, "eval", (if ((eval_bin == "") || xat_stat_exists(eval_bin).is_none()) { concat("regress ", name, " eval: alien-eval binary '", eval_bin, "' not found (part of the toolchain; cannot skip)") } else { (if al_truthy(cerr) { xat_rg_expect_eval_cerr(vec![eval_bin, "--eval-file", lp, "--call", "main"], sub, concat("regress ", name, " eval")) } else { xat_rg_expect_line(vec![eval_bin, "--eval-file", lp, "--call", "main"], exp, concat("regress ", name, " eval")) }) })))]
+}
+
+/// Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
 /// Returns (values pairs dm-healthy).
 // !caps: (!fs !net !exec)
-pub fn xat_rg_exec_leg(dm: Val, comp: Val, eval_bin: Val, td: Val, name: Val, lp: Val, exp: Val, cerr: Val, sub: Val, modes: Val) -> Val {
+pub fn xat_rg_exec_leg(dm: Val, comp: Val, td: Val, name: Val, lp: Val, exp: Val, cerr: Val, sub: Val, modes: Val) -> Val {
     let m_o1 = xat_rg_has(modes, "o1");
     let m_gc = xat_rg_has(modes, "gc64k");
-    let m_ev = xat_rg_has(modes, "eval");
     let b1 = xat_path_join(td, concat("rg_", name, "_o1"));
-    let (res_o1_gc, h1) = (if (al_truthy(m_o1) || al_truthy(m_gc)) { {
-    let (ok0, comb0, dmh) = xat_dm_compile_ex(dm, comp, lp, b1, None);
-    let (ok1, comb1) = (if (al_truthy(cerr) && (!al_truthy(ok0)) && (!dm.is_none()) && (!(al_truthy(xat_contains(comb0, sub))))) { xat_dm_cold_compile(comp, lp, b1, None) } else { (ok0, comb0) });
-    let r_o1 = (if al_truthy(m_o1) { cons("o1", xat_rg_note_line(name, "O1", (if al_truthy(cerr) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " -O1")) } else { (if (!al_truthy(ok1)) { concat("regress ", name, " -O1 failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--call", "main"], exp, concat("regress ", name, " -O1")) }) }))) } else { None });
-    let r_gc = (if al_truthy(m_gc) { cons("gc64k", xat_rg_note_line(name, "GC64K", (if al_truthy(cerr) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " GC64K")) } else { (if (!al_truthy(ok1)) { concat("regress ", name, " GC64K failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--gc-size", "65536", "--call", "main"], exp, concat("regress ", name, " GC64K")) }) }))) } else { None });
-    xat_safe_unlink(b1);
-    let acc1 = (if r_gc.is_none() { None } else { vec![r_gc] });
-    ((if r_o1.is_none() { acc1 } else { cons(r_o1, acc1) }), dmh)
-} } else { (None, (!dm.is_none())) });
-    let r_ev = (if al_truthy(m_ev) { cons("eval", xat_rg_note_line(name, "eval", (if ((eval_bin == "") || xat_stat_exists(eval_bin).is_none()) { concat("regress ", name, " eval: alien-eval binary '", eval_bin, "' not found (part of the toolchain; cannot skip)") } else { (if al_truthy(cerr) { xat_rg_expect_eval_cerr(vec![eval_bin, "--eval-file", lp, "--call", "main"], sub, concat("regress ", name, " eval")) } else { xat_rg_expect_line(vec![eval_bin, "--eval-file", lp, "--call", "main"], exp, concat("regress ", name, " eval")) }) }))) } else { None });
-    ((if r_ev.is_none() { res_o1_gc } else { xat_append_list(res_o1_gc, vec![r_ev]) }), h1)
+    if (al_truthy(m_o1) || al_truthy(m_gc)) {
+        let (ok0, comb0, dmh) = xat_dm_compile_ex(dm, comp, lp, b1, None);
+        let (ok1, comb1) = (if (al_truthy(cerr) && (!al_truthy(ok0)) && (!dm.is_none()) && (!(al_truthy(xat_contains(comb0, sub))))) { xat_dm_cold_compile(comp, lp, b1, None) } else { (ok0, comb0) });
+        let r_o1 = (if al_truthy(m_o1) { cons("o1", xat_rg_note_line(name, "O1", (if al_truthy(cerr) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " -O1")) } else { (if (!al_truthy(ok1)) { concat("regress ", name, " -O1 failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--call", "main"], exp, concat("regress ", name, " -O1")) }) }))) } else { None });
+        let r_gc = (if al_truthy(m_gc) { cons("gc64k", xat_rg_note_line(name, "GC64K", (if al_truthy(cerr) { xat_rg_check_cerr_res(ok1, comb1, sub, concat("regress ", name, " GC64K")) } else { (if (!al_truthy(ok1)) { concat("regress ", name, " GC64K failed: ", xat_trunc(comb1, 240)) } else { xat_rg_expect_line(vec![b1, "--gc-size", "65536", "--call", "main"], exp, concat("regress ", name, " GC64K")) }) }))) } else { None });
+        xat_safe_unlink(b1);
+        let acc1 = (if r_gc.is_none() { None } else { vec![r_gc] });
+        ((if r_o1.is_none() { acc1 } else { cons(r_o1, acc1) }), dmh)
+    } else {
+        (None, (!dm.is_none()))
+    }
 }
 
 /// Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
@@ -9198,8 +9218,10 @@ pub fn xat_rg_exec_unit(dm: Val, comp: Val, eval_bin: Val, qemu: Val, td: Val, u
     let sub = al_at(unit, 7);
     let modes = al_at(unit, 8);
     let known = al_at(unit, 9);
-    if al_eq(kind, sym("leg")) {
-        let (ps, h) = xat_rg_exec_leg(dm, comp, eval_bin, td, name, lp, exp, cerr, sub, modes);
+    if al_eq(kind, sym("eval")) {
+        cons(xat_rg_exec_eval(eval_bin, name, lp, exp, cerr, sub), (!dm.is_none()))
+    } else if al_eq(kind, sym("leg")) {
+        let (ps, h) = xat_rg_exec_leg(dm, comp, td, name, lp, exp, cerr, sub, modes);
         cons(ps, h)
     } else if al_eq(kind, sym("o2")) {
         let (ps, h) = xat_rg_exec_o2(dm, comp, td, name, lp, exp, cerr, sub);
@@ -9226,9 +9248,10 @@ pub fn xat_rg_store_pairs(res_map: Val, name: Val, pairs: Val) -> Val {
 pub fn xat_rg_unit_fail_pairs(unit: Val, msg: Val) -> Val {
     let kind = al_at(unit, 2);
     let modes = al_at(unit, 8);
-    if al_eq(kind, sym("leg")) {
-        let a = (if al_truthy(xat_rg_has(modes, "eval")) { vec![cons("eval", cons(msg, None))] } else { None });
-        let b = (if al_truthy(xat_rg_has(modes, "gc64k")) { cons(cons("gc64k", cons(msg, None)), a) } else { a });
+    if al_eq(kind, sym("eval")) {
+        vec![cons("eval", cons(msg, None))]
+    } else if al_eq(kind, sym("leg")) {
+        let b = (if al_truthy(xat_rg_has(modes, "gc64k")) { vec![cons("gc64k", cons(msg, None))] } else { None });
         if al_truthy(xat_rg_has(modes, "o1")) {
             cons(cons("o1", cons(msg, None)), b)
         } else {

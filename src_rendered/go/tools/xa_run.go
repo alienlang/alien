@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 68 effectful]
-// effects: sys-exec=21, io=1
+// [Alien pure view (go) | 182 fns, 0 structs | 79 effectful]
+// effects: sys-exec=34, io=1
 package alien
 
 // Alien semantics helpers used below
@@ -610,23 +610,6 @@ func xarSplitSlashes(s any) any {
 	}
 }
 
-// Collapse "." and ".." segments lexically on a split segment list of an absolute path.
-func xarNormAbsSegsLoop(segs any, stk any) any {
-	if (segs == nil) {
-		return reverse(stk)
-	} else {
-		s := alHead(segs)
-		rem := alTail(segs)
-		if (alEqual(s, "") || alEqual(s, ".")) {
-			return xarNormAbsSegsLoop(rem, stk)
-		} else if alEqual(s, "..") {
-			return xarNormAbsSegsLoop(rem, func() any { if (stk == nil) { return nil }; return alTail(stk) }())
-		} else {
-			return xarNormAbsSegsLoop(rem, alCons(s, stk))
-		}
-	}
-}
-
 // Check whether a segment list contains "." or ".." dot-traversal segments.
 func xarHasDotSegP(segs any) any {
 	if (segs == nil) {
@@ -791,6 +774,30 @@ func xarSkipSpacesLoop(buf any, pos any, end any, k any) any {
 	}
 }
 
+// Parse a non-empty unsigned decimal integer in buf[pos..end) (at most 15 digits), returning nil on invalid bytes.
+func xarParseUintSliceLoop(buf any, i any, end any, acc any) any {
+	if (i >= end) {
+		return acc
+	} else {
+		c := alAt(buf, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xarParseUintSliceLoop(buf, alWrap((i + 1)), end, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Parse an unsigned fixnum decimal integer from buf[pos..end), or return nil if empty, too long, or non-numeric.
+func xarParseUintSlice(buf any, pos any, end any) any {
+	n := alWrap((end - pos))
+	if ((n <= 0) || (n > 15)) {
+		return nil
+	} else {
+		return xarParseUintSliceLoop(buf, pos, end, 0)
+	}
+}
+
 // Test in-place (zero allocations) whether buf[mp-s..mp-e) is a path-boundary prefix of canonical path p.
 func xarMountPrefixAtP(buf any, mpS any, mpE any, p any, plen any) any {
 	mlen := alWrap((mpE - mpS))
@@ -807,57 +814,186 @@ func xarMountPrefixAtP(buf any, mpS any, mpE any, p any, plen any) any {
 	}
 }
 
-// Find the filesystem type token immediately following " - " within a single /proc/self/mountinfo line slice.
-func xarMountinfoFstypeInLine(buf any, pos any, end any) any {
+// Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed.
+func xarMountinfoTailInLine(buf any, pos any, end any) any {
 	dash := xarStrFindLoop(buf, pos, alWrap((end - 3)), " - ", 3)
 	if (dash < 0) {
 		return nil
 	} else {
 		ftS := alWrap((dash + 3))
-		sp := bytesFindByte(buf, ftS, 32)
-		ftE := func() any { if ((sp < 0) || (sp > end)) { return end }; return sp }()
-		if (ftE > ftS) {
-			return alSub(buf, ftS, ftE)
-		} else {
+		sp1 := bytesFindByte(buf, ftS, 32)
+		ftE := func() any { if ((sp1 < 0) || (sp1 > end)) { return end }; return sp1 }()
+		if (ftE <= ftS) {
 			return nil
+		} else {
+			ft := alSub(buf, ftS, ftE)
+			srcS := func() any { if (ftE < end) { return alWrap((ftE + 1)) }; return end }()
+			sp2 := func() any { if (srcS < end) { return bytesFindByte(buf, srcS, 32) }; return -1 }()
+			sbS := func() any { if ((sp2 >= 0) && (sp2 < end)) { return alWrap((sp2 + 1)) }; return end }()
+			sbOpts := func() any { if (sbS < end) { return alSub(buf, sbS, end) }; return "" }()
+			return alCons(ft, sbOpts)
 		}
 	}
 }
 
-// Scan raw /proc/self/mountinfo bytes line-by-line with zero allocations for non-matching lines to find the longest mount for p.
-func xarMountScanLoop(buf any, pos any, n any, p any, plen any, best any, bestLen any) any {
+// Collect all /proc/self/mountinfo entries whose mount point is a path-boundary prefix of p, allocating only for matching lines.
+// Returns (t . entries) where each entry is #(mid pid mlen opts fstype sb-opts), or (nil . nil) on malformed matching lines.
+func xarMountCollectLoop(buf any, pos any, n any, p any, plen any, acc any) any {
 	if (pos >= n) {
-		return best
+		return alCons(true, reverse(acc))
 	} else {
 		nl := bytesFindByte(buf, pos, 10)
 		end := func() any { if (nl < 0) { return n }; return nl }()
 		nxt := func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }()
 		mpS := xarSkipSpacesLoop(buf, pos, end, 4)
 		if (mpS < 0) {
-			return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen)
+			return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
 		} else {
 			mpE := bytesFindByte(buf, mpS, 32)
 			if ((mpE < 0) || (mpE >= end)) {
-				return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen)
+				return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
+			} else if (!(alTruthy(xarMountPrefixAtP(buf, mpS, mpE, p, plen)))) {
+				return xarMountCollectLoop(buf, nxt, n, p, plen, acc)
 			} else {
-				mlen := alWrap((mpE - mpS))
-				if ((mlen >= bestLen) && alTruthy(xarMountPrefixAtP(buf, mpS, mpE, p, plen))) {
-					optS := alWrap((mpE + 1))
-					optE0 := bytesFindByte(buf, optS, 32)
-					optE := func() any { if ((optE0 < 0) || (optE0 > end)) { return end }; return optE0 }()
-					ft := xarMountinfoFstypeInLine(buf, optE, end)
-					if ((ft == nil) || (bytesFindByte(buf, mpS, 92) >= 0)) {
-						if ((!(ft == nil)) && (bytesFindByte(buf, mpS, 92) >= mpE)) {
-							return xarMountScanLoop(buf, nxt, n, p, plen, []any{alSub(buf, optS, optE), ft}, mlen)
-						} else {
-							return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen)
-						}
-					} else {
-						return xarMountScanLoop(buf, nxt, n, p, plen, []any{alSub(buf, optS, optE), ft}, mlen)
-					}
+				sp0 := bytesFindByte(buf, pos, 32)
+				sp1 := func() any { if ((sp0 >= 0) && (sp0 < end)) { return bytesFindByte(buf, alWrap((sp0 + 1)), 32) }; return -1 }()
+				mid := func() any { if ((sp0 >= 0) && (sp0 < end)) { return xarParseUintSlice(buf, pos, sp0) }; return nil }()
+				pid := func() any { if ((sp1 >= 0) && (sp1 < end)) { return xarParseUintSlice(buf, alWrap((sp0 + 1)), sp1) }; return nil }()
+				bs := bytesFindByte(buf, mpS, 92)
+				hasBs := ((bs >= 0) && (bs < mpE))
+				optS := alWrap((mpE + 1))
+				optE0 := bytesFindByte(buf, optS, 32)
+				optE := func() any { if ((optE0 < 0) || (optE0 > end)) { return end }; return optE0 }()
+				tail := xarMountinfoTailInLine(buf, optE, end)
+				if ((mid == nil) || (pid == nil) || (tail == nil) || alTruthy(hasBs)) {
+					return alCons(nil, nil)
 				} else {
-					return xarMountScanLoop(buf, nxt, n, p, plen, best, bestLen)
+					return xarMountCollectLoop(buf, nxt, n, p, plen, alCons([]any{mid, pid, alWrap((mpE - mpS)), alSub(buf, optS, optE), alHead(tail), alTail(tail)}, acc))
 				}
+			}
+		}
+	}
+}
+
+// Test whether any collected mount entry has mount ID equal to target-mid.
+func xarMountHasMidP(cands any, targetMid any) any {
+	if (cands == nil) {
+		return nil
+	} else if (alAt(alHead(cands), 0) == targetMid) {
+		return true
+	} else {
+		return xarMountHasMidP(alTail(cands), targetMid)
+	}
+}
+
+// Find the unique root mount entry (mount point "/" with self-parent or parent outside cands), returning nil if absent or ambiguous.
+func xarMountFindRootLoop(xs any, cands any, root any) any {
+	if (xs == nil) {
+		return root
+	} else {
+		m := alHead(xs)
+		mid := alAt(m, 0)
+		pid := alAt(m, 1)
+		mlen := alAt(m, 2)
+		if ((mlen == 1) && ((pid == mid) || (!(alTruthy(xarMountHasMidP(cands, pid)))))) {
+			if (!(root == nil)) {
+				return nil
+			} else {
+				return xarMountFindRootLoop(alTail(xs), cands, m)
+			}
+		} else {
+			return xarMountFindRootLoop(alTail(xs), cands, root)
+		}
+	}
+}
+
+// Find a unique stacked over-mount child mounted at the exact same mount point as cur (follow_mount step).
+func xarMountFindSameChildLoop(xs any, curMid any, curMlen any, hit any) any {
+	if (xs == nil) {
+		if (hit == nil) {
+			return alCons(alSym("none"), nil)
+		} else {
+			return alCons(alSym("ok"), hit)
+		}
+	} else {
+		m := alHead(xs)
+		if ((alAt(m, 1) == curMid) && (alAt(m, 2) == curMlen) && (!(alAt(m, 0) == curMid))) {
+			if (!(hit == nil)) {
+				return alCons(alSym("ambig"), nil)
+			} else {
+				return xarMountFindSameChildLoop(alTail(xs), curMid, curMlen, m)
+			}
+		} else {
+			return xarMountFindSameChildLoop(alTail(xs), curMid, curMlen, hit)
+		}
+	}
+}
+
+// Find the unique direct child of cur at the shallowest strictly deeper prefix of p (matching Linux VFS left-to-right lookup).
+func xarMountFindShallowChildLoop(xs any, curMid any, curMlen any, best any, bestMlen any, ambig any) any {
+	if (xs == nil) {
+		if alTruthy(ambig) {
+			return alCons(alSym("ambig"), nil)
+		} else if (best == nil) {
+			return alCons(alSym("none"), nil)
+		} else {
+			return alCons(alSym("ok"), best)
+		}
+	} else {
+		m := alHead(xs)
+		mlen := alAt(m, 2)
+		if ((alAt(m, 1) == curMid) && (mlen > curMlen)) {
+			if (mlen < bestMlen) {
+				return xarMountFindShallowChildLoop(alTail(xs), curMid, curMlen, m, mlen, nil)
+			} else if (mlen == bestMlen) {
+				return xarMountFindShallowChildLoop(alTail(xs), curMid, curMlen, best, bestMlen, true)
+			} else {
+				return xarMountFindShallowChildLoop(alTail(xs), curMid, curMlen, best, bestMlen, ambig)
+			}
+		} else {
+			return xarMountFindShallowChildLoop(alTail(xs), curMid, curMlen, best, bestMlen, ambig)
+		}
+	}
+}
+
+// Walk the Linux VFS mount tree from root to the active mount covering p, failing closed on ambiguity or cycles.
+func xarMountWalkLoop(cur any, cands any, steps any) any {
+	if (steps > 256) {
+		return nil
+	} else {
+		same := xarMountFindSameChildLoop(cands, alAt(cur, 0), alAt(cur, 2), nil)
+		if alEq(alHead(same), alSym("ambig")) {
+			return nil
+		} else if alEq(alHead(same), alSym("ok")) {
+			return xarMountWalkLoop(alTail(same), cands, alWrap((steps + 1)))
+		} else {
+			nxt := xarMountFindShallowChildLoop(cands, alAt(cur, 0), alAt(cur, 2), nil, 2147483647, nil)
+			if alEq(alHead(nxt), alSym("ambig")) {
+				return nil
+			} else if alEq(alHead(nxt), alSym("none")) {
+				return cur
+			} else {
+				return xarMountWalkLoop(alTail(nxt), cands, alWrap((steps + 1)))
+			}
+		}
+	}
+}
+
+// Resolve the active mountinfo entry #(mid pid mlen opts fstype sb-opts) covering canon-path respecting over-mounts, or nil on error.
+func xarMountResolve(mntBuf any, canonPath any) any {
+	if ((mntBuf == nil) || (!alTruthy(xarAbsPathP(canonPath))) || alTruthy(xarHasBadCtrlP(canonPath)) || alTruthy(xarStrContainsP(canonPath, " ")) || alTruthy(xarStrContainsP(canonPath, "\\"))) {
+		return nil
+	} else {
+		col := xarMountCollectLoop(mntBuf, 0, alLen(mntBuf), canonPath, alLen(canonPath), nil)
+		if (alHead(col) == nil) {
+			return nil
+		} else {
+			cands := alTail(col)
+			root := xarMountFindRootLoop(cands, cands, nil)
+			if (root == nil) {
+				return nil
+			} else {
+				return xarMountWalkLoop(root, cands, 0)
 			}
 		}
 	}
@@ -896,32 +1032,25 @@ func xarPosixDacFstypeP(ft any) any {
 	return (alEqual(ft, "ext4") || alEqual(ft, "btrfs") || alEqual(ft, "xfs") || alEqual(ft, "tmpfs") || alEqual(ft, "ext3") || alEqual(ft, "ext2") || alEqual(ft, "ramfs") || alEqual(ft, "zfs") || alEqual(ft, "f2fs") || alEqual(ft, "jfs") || alEqual(ft, "bcachefs") || alEqual(ft, "reiserfs") || alEqual(ft, "overlay"))
 }
 
-// Return true only when mountinfo confirms path resides on a strict POSIX-DAC local filesystem.
+// Return true only when mountinfo confirms path's active mount resides on a strict POSIX-DAC local filesystem.
 func xarPosixDacMountP(mntBuf any, canonPath any) any {
-	if ((mntBuf == nil) || (!alTruthy(xarAbsPathP(canonPath))) || alTruthy(xarStrContainsP(canonPath, " ")) || alTruthy(xarStrContainsP(canonPath, "\\"))) {
+	hit := xarMountResolve(mntBuf, canonPath)
+	if (hit == nil) {
 		return nil
 	} else {
-		hit := xarMountScanLoop(mntBuf, 0, alLen(mntBuf), canonPath, alLen(canonPath), nil, -1)
-		if (hit == nil) {
-			return nil
-		} else {
-			return xarPosixDacFstypeP(alAt(hit, 1))
-		}
+		return xarPosixDacFstypeP(alAt(hit, 4))
 	}
 }
 
-// Return true only when mountinfo confirms path's mount does not carry the noexec option.
+// Return true only when mountinfo confirms path's active mount does not carry the noexec option.
 func xarMountExecOkP(mntBuf any, canonPath any) any {
-	if ((mntBuf == nil) || (!alTruthy(xarAbsPathP(canonPath))) || alTruthy(xarStrContainsP(canonPath, " ")) || alTruthy(xarStrContainsP(canonPath, "\\"))) {
+	hit := xarMountResolve(mntBuf, canonPath)
+	if (hit == nil) {
 		return nil
 	} else {
-		hit := xarMountScanLoop(mntBuf, 0, alLen(mntBuf), canonPath, alLen(canonPath), nil, -1)
-		if (hit == nil) {
-			return nil
-		} else {
-			opts := alAt(hit, 0)
-			return (!(alTruthy(xarMountHasOptLoop(opts, 0, alLen(opts), "noexec", 6))))
-		}
+		opts := alAt(hit, 3)
+		sbOpts := alAt(hit, 5)
+		return ((!(alTruthy(xarMountHasOptLoop(opts, 0, alLen(opts), "noexec", 6)))) && (!(alTruthy(xarMountHasOptLoop(sbOpts, 0, alLen(sbOpts), "noexec", 6)))))
 	}
 }
 
@@ -998,23 +1127,27 @@ func xarTryGetcwd() any {
 	}
 }
 
-// Iteratively resolve path segments from root '/', enforcing intermediate directory existence and following symlinks up to 40 hops.
+// Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
 // !caps: !fs-ro
-func xarRealpathLoop(cur string, segs XarStrList, hops int64) any {
+func xarRealpathLoop(cur string, segs XarStrList, hops int64, wantDir bool) any {
 	if (hops > 40) {
 		return nil
 	} else if (segs == nil) {
-		return cur
+		if (alTruthy(wantDir) && (!alTruthy(xarDirStatP(sysLstat(cur))))) {
+			return nil
+		} else {
+			return cur
+		}
 	} else {
 		seg := alHead(segs)
 		rem := alTail(segs)
 		if (alEqual(seg, "") || alEqual(seg, ".")) {
-			return xarRealpathLoop(cur, rem, hops)
+			return xarRealpathLoop(cur, rem, hops, wantDir)
 		} else if alEqual(seg, "..") {
 			if (!alTruthy(xarDirStatP(sysLstat(cur)))) {
 				return nil
 			} else {
-				return xarRealpathLoop(xarDirname(cur), rem, hops)
+				return xarRealpathLoop(xarDirname(cur), rem, hops, wantDir)
 			}
 		} else {
 			next := xarPathJoin(cur, seg)
@@ -1024,17 +1157,23 @@ func xarRealpathLoop(cur string, segs XarStrList, hops int64) any {
 				if ((tgt == nil) || (alLen(tgt) == 0) || alTruthy(xarHasBadCtrlP(tgt))) {
 					return nil
 				} else {
+					ttrail := ((alLen(tgt) > 1) && (alAt(tgt, alWrap((alLen(tgt) - 1))) == 47))
+					nwant := func() any { if (rem == nil) { return alOr(wantDir, func() any { return ttrail }) }; return wantDir }()
 					tsegs := xarSplitSlashes(tgt)
 					if alTruthy(xarAbsPathP(tgt)) {
-						return xarRealpathLoop("/", append(tsegs, rem), alWrap((hops + 1)))
+						return xarRealpathLoop("/", append(tsegs, rem), alWrap((hops + 1)), nwant)
 					} else {
-						return xarRealpathLoop(cur, append(tsegs, rem), alWrap((hops + 1)))
+						return xarRealpathLoop(cur, append(tsegs, rem), alWrap((hops + 1)), nwant)
 					}
 				}
 			} else if (rem == nil) {
-				return next
+				if (alTruthy(wantDir) && (!alTruthy(xarDirStatP(st)))) {
+					return nil
+				} else {
+					return next
+				}
 			} else if alTruthy(xarDirStatP(st)) {
-				return xarRealpathLoop(next, rem, hops)
+				return xarRealpathLoop(next, rem, hops, wantDir)
 			} else {
 				return nil
 			}
@@ -1049,24 +1188,15 @@ func xarRealpath(path any) any {
 		return nil
 	} else {
 		wantDir := ((alLen(path) > 1) && (alAt(path, alWrap((alLen(path) - 1))) == 47))
-		res := func() any {
-	if alTruthy(xarAbsPathP(path)) {
-		return xarRealpathLoop("/", xarSplitSlashes(path), 0)
-	} else {
-		cwd := xarTryGetcwd()
-		if (cwd == nil) {
-			return nil
+		if alTruthy(xarAbsPathP(path)) {
+			return xarRealpathLoop("/", xarSplitSlashes(path), 0, wantDir)
 		} else {
-			return xarRealpathLoop("/", xarSplitSlashes(xarPathJoin(cwd, path)), 0)
-		}
-	}
-}()
-		if (res == nil) {
-			return nil
-		} else if (alTruthy(wantDir) && (!alTruthy(xarDirP(res)))) {
-			return nil
-		} else {
-			return res
+			cwd := xarTryGetcwd()
+			if (cwd == nil) {
+				return nil
+			} else {
+				return xarRealpathLoop("/", xarSplitSlashes(xarPathJoin(cwd, path)), 0, wantDir)
+			}
 		}
 	}
 }
@@ -1092,69 +1222,69 @@ func xarLogicalCwd(procEnv any) any {
 	}
 }
 
-// Walk every prefix component of an absolute path via sys-lstat and return the first symlink component found.
+// Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
 // !caps: !fs-ro
-func xarWalkSymlinkSegs(cur string, segs XarStrList) any {
+func xarWalkAbsSymlinkStack(segs XarStrList, stk XarStrList) any {
 	if (segs == nil) {
 		return nil
 	} else {
-		next := xarPathJoin(cur, alHead(segs))
-		st := sysLstat(next)
-		if alTruthy(xarSymlinkStatP(st)) {
-			return next
+		seg := alHead(segs)
+		rem := alTail(segs)
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xarWalkAbsSymlinkStack(rem, stk)
+		} else if alEqual(seg, "..") {
+			return xarWalkAbsSymlinkStack(rem, func() any { if (stk == nil) { return nil }; return alTail(stk) }())
 		} else {
-			return xarWalkSymlinkSegs(next, alTail(segs))
+			next := func() any { if (stk == nil) { return alCat("/", seg) }; return alCat(alHead(stk), "/", seg) }()
+			st := sysLstat(next)
+			if alTruthy(xarSymlinkStatP(st)) {
+				return next
+			} else {
+				return xarWalkAbsSymlinkStack(rem, alCons(next, stk))
+			}
 		}
 	}
 }
 
-// Check both raw and lexically-collapsed prefixes of an absolute path so ghost/../sym traversal cannot evade symlink guards.
+// Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
 // !caps: !fs-ro
-func xarCheckAbsSymlinkHit(absPath string) any {
-	rawSegs := xarSplitSlashes(absPath)
-	rawHit := xarWalkSymlinkSegs("/", rawSegs)
-	if (!(rawHit == nil)) {
-		return rawHit
-	} else if alTruthy(xarHasDotSegP(rawSegs)) {
-		return xarWalkSymlinkSegs("/", xarNormAbsSegsLoop(rawSegs, nil))
-	} else {
-		return nil
-	}
-}
-
-// Collapse "." and ".." segments lexically on a relative path segment list while preserving leading ".." traversals.
-func xarNormRelSegsLoop(segs XarStrList, stk XarStrList) XarStrList {
+func xarWalkRelSymlinkStack(segs XarStrList, stk any) any {
 	if (segs == nil) {
-		return reverse(stk)
+		return nil
 	} else {
-		s := alHead(segs)
+		seg := alHead(segs)
 		rem := alTail(segs)
-		if (alEqual(s, "") || alEqual(s, ".")) {
-			return xarNormRelSegsLoop(rem, stk)
-		} else if alEqual(s, "..") {
-			if ((!(stk == nil)) && (!(alEqual(alHead(stk), "..")))) {
-				return xarNormRelSegsLoop(rem, alTail(stk))
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xarWalkRelSymlinkStack(rem, stk)
+		} else if alEqual(seg, "..") {
+			if ((!(stk == nil)) && (!(alEqual(alHead(alHead(stk)), "..")))) {
+				return xarWalkRelSymlinkStack(rem, alTail(stk))
 			} else {
-				return xarNormRelSegsLoop(rem, alCons("..", stk))
+				next := func() any { if (stk == nil) { return ".." }; return alCat(alTail(alHead(stk)), "/..") }()
+				return xarWalkRelSymlinkStack(rem, alCons(alCons("..", next), stk))
 			}
 		} else {
-			return xarNormRelSegsLoop(rem, alCons(s, stk))
+			next := func() any { if (stk == nil) { return seg }; return alCat(alTail(alHead(stk)), "/", seg) }()
+			st := sysLstat(next)
+			if alTruthy(xarSymlinkStatP(st)) {
+				return next
+			} else {
+				return xarWalkRelSymlinkStack(rem, alCons(alCons(seg, next), stk))
+			}
 		}
 	}
 }
 
-// Check both raw and lexically-collapsed prefixes of a relative path without prepending $PWD.
+// Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
+// !caps: !fs-ro
+func xarCheckAbsSymlinkHit(absPath string) any {
+	return xarWalkAbsSymlinkStack(xarSplitSlashes(absPath), nil)
+}
+
+// Check every incrementally-pushed prefix of a relative path without prepending $PWD.
 // !caps: !fs-ro
 func xarCheckRelSymlinkHit(relPath string) any {
-	rawSegs := xarSplitSlashes(relPath)
-	rawHit := xarWalkSymlinkSegs("", rawSegs)
-	if (!(rawHit == nil)) {
-		return rawHit
-	} else if alTruthy(xarHasDotSegP(rawSegs)) {
-		return xarWalkSymlinkSegs("", xarNormRelSegsLoop(rawSegs, nil))
-	} else {
-		return nil
-	}
+	return xarWalkRelSymlinkStack(xarSplitSlashes(relPath), nil)
 }
 
 // Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
@@ -1283,9 +1413,9 @@ func xarWhichFirst(names XarStrList) any {
 	}
 }
 
-// Resolve an explicit or auto-discovered helper binary (sibling of self, build/ fallback, or trusted PATH), canonicalizing relative hits.
+// Resolve an explicit or auto-discovered helper binary (sibling of self or trusted PATH; never untrusted CWD).
 // !caps: (!fs-ro !exec !try)
-func xarResolveTool(explicit any, selfDir string, names XarStrList, relFallbacks XarStrList, label string, flag string, mnts any) XarResult {
+func xarResolveTool(explicit any, selfDir string, names XarStrList, label string, flag string, mnts any) XarResult {
 	if (!(explicit == nil)) {
 		if ((alLen(explicit) == 0) || alTruthy(xarHasBadCtrlP(explicit))) {
 			return alCons(nil, alCat(label, " binary path is invalid"))
@@ -1305,22 +1435,17 @@ func xarResolveTool(explicit any, selfDir string, names XarStrList, relFallbacks
 		if (!(sib == nil)) {
 			return alCons(true, sib)
 		} else {
-			rel := xarProbeExec(relFallbacks, mnts)
-			if (!(rel == nil)) {
-				return alCons(true, rel)
+			wh := xarWhichFirst(names)
+			if (!(wh == nil)) {
+				return alCons(true, wh)
 			} else {
-				wh := xarWhichFirst(names)
-				if (!(wh == nil)) {
-					return alCons(true, wh)
-				} else {
-					return alCons(nil, alCat("no native ", alListHeadOr(names, label), " found (pass ", flag, " <path> or run 'make all')"))
-				}
+				return alCons(nil, alCat("no native ", alListHeadOr(names, label), " found (pass ", flag, " <path> or run 'make all')"))
 			}
 		}
 	}
 }
 
-// Detect the Alien repository root from the runner's build/ parent, CLI's build/ parent, or CWD with Alien markers.
+// Detect the Alien repository root strictly from the runner's or CLI's own build/ parent directory (never untrusted CWD).
 // !caps: (!fs-ro !try)
 func xarDetectRepoRoot(selfDir string, cliPath string) any {
 	selfParent := func() any { if (alTruthy(xarAbsPathP(selfDir)) && alEqual(xarBasename(selfDir), "build")) { return xarDirname(selfDir) }; return nil }()
@@ -1331,12 +1456,7 @@ func xarDetectRepoRoot(selfDir string, cliPath string) any {
 	} else if ((!(cliParent == nil)) && alTruthy(xarDirP(cliParent))) {
 		return cliParent
 	} else {
-		cwd := xarTryGetcwd()
-		if ((!(cwd == nil)) && (alTruthy(xarRegularFileP(xarPathJoin(cwd, "src/xa_compiler_all.aln"))) || alTruthy(xarRegularFileP(xarPathJoin(cwd, "lib/macros.aln"))))) {
-			return cwd
-		} else {
-			return nil
-		}
+		return nil
 	}
 }
 
@@ -1405,19 +1525,155 @@ func xarRmTempDir(dir any) any {
 	}
 }
 
-// Compute stable zero-fork stat fingerprints (canonical-path:size:mtime:mode) for compiler and CLI binaries via sys-stat.
-// !caps: (!fs-ro !try)
+// Decode an ASCII hexadecimal byte ('0'-'9', 'a'-'f', 'A'-'F') into 0..15, or -1 if invalid.
+func xarHexValCi(c int64) int64 {
+	if ((c >= 48) && (c <= 57)) {
+		return alWrap((c - 48))
+	} else if ((c >= 97) && (c <= 102)) {
+		return alWrap((c - 87))
+	} else if ((c >= 65) && (c <= 70)) {
+		return alWrap((c - 55))
+	} else {
+		return -1
+	}
+}
+
+// Tail-recursively parse a non-empty hexadecimal unsigned integer string (at most 14 digits), returning nil on invalid bytes.
+func xarParseHexUintLoop(s string, i int64, n int64, acc int64) any {
+	if (i >= n) {
+		return acc
+	} else {
+		v := xarHexValCi(alAt(s, i))
+		if (v < 0) {
+			return nil
+		} else {
+			return xarParseHexUintLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc << 4)) + v)))
+		}
+	}
+}
+
+// Parse a non-empty ASCII hexadecimal unsigned integer (e.g. stat %f mode), returning nil on malformed input.
+func xarParseHexUint(s any) any {
+	n := func() any { if stringp(s) { return alLen(s) }; return 0 }()
+	if ((n == 0) || (n > 14)) {
+		return nil
+	} else {
+		return xarParseHexUintLoop(s, 0, n, 0)
+	}
+}
+
+// Tail-recursively split string s on single byte delimiter sep, preserving empty fields.
+func xarSplitByteLoop(s string, i int64, n int64, sep int64, start int64, acc XarStrList) XarStrList {
+	if (i >= n) {
+		return reverse(alCons(alSub(s, start, n), acc))
+	} else if (alAt(s, i) == sep) {
+		return xarSplitByteLoop(s, alWrap((i + 1)), n, sep, alWrap((i + 1)), alCons(alSub(s, start, i), acc))
+	} else {
+		return xarSplitByteLoop(s, alWrap((i + 1)), n, sep, start, acc)
+	}
+}
+
+// Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF.
+func xarSplitLinesLoop(s string, i int64, n int64, start int64, acc XarStrList) XarStrList {
+	if (i >= n) {
+		return reverse(func() any { if (i > start) { return alCons(alSub(s, start, i), acc) }; return acc }())
+	} else if (alAt(s, i) == 10) {
+		return xarSplitLinesLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), alCons(alSub(s, start, i), acc))
+	} else {
+		return xarSplitLinesLoop(s, alWrap((i + 1)), n, start, acc)
+	}
+}
+
+// Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
+func xarParseStatRec(line string) any {
+	fs := xarSplitByteLoop(line, 0, alLen(line), 124, 0, nil)
+	if (!(alLen(fs) == 10)) {
+		return nil
+	} else {
+		modeS := nth(0, fs)
+		uidS := nth(1, fs)
+		nlinkS := nth(2, fs)
+		devS := nth(3, fs)
+		inoS := nth(4, fs)
+		szS := nth(5, fs)
+		mtS := nth(6, fs)
+		ctS := nth(7, fs)
+		mnsS := nth(8, fs)
+		cnsS := nth(9, fs)
+		modeI := xarParseHexUint(modeS)
+		if ((modeI == nil) || (!alTruthy(xarUintStrP(uidS))) || (!alTruthy(xarUintStrP(nlinkS))) || (!alTruthy(xarUintStrP(devS))) || (!alTruthy(xarUintStrP(inoS))) || (!alTruthy(xarUintStrP(szS))) || (alLen(mtS) == 0) || (alLen(ctS) == 0) || (alLen(mnsS) == 0) || (alLen(cnsS) == 0)) {
+			return nil
+		} else {
+			return []any{modeI, uidS, nlinkS, alCat(devS, ":", inoS, ":", szS, ":", mtS, ":", ctS, ":", mnsS, ":", cnsS, ":", modeS)}
+		}
+	}
+}
+
+// Parse a list of stat output lines into parsed records, returning nil if any line is malformed.
+func xarParseStatLinesLoop(lines XarStrList, acc any) any {
+	if (lines == nil) {
+		return reverse(acc)
+	} else {
+		rec := xarParseStatRec(alHead(lines))
+		if (rec == nil) {
+			return nil
+		} else {
+			return xarParseStatLinesLoop(alTail(lines), alCons(rec, acc))
+		}
+	}
+}
+
+// Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell).
+// !caps: !exec
+func xarStatBatch(followP bool, paths XarStrList) XarResult {
+	flag := func() any { if alTruthy(followP) { return "-Lc" }; return "-c" }()
+	cmd := alCons("stat", alCons(flag, alCons("%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z", alCons("--", paths))))
+	ex := sysExec(cmd, "")
+	rc := nth(0, ex)
+	out := nth(1, ex)
+	if (!(rc == 0)) {
+		return alCons(nil, "stat failed")
+	} else {
+		lines := xarSplitLinesLoop(out, 0, alLen(out), 0, nil)
+		recs := func() any { if (alLen(lines) == alLen(paths)) { return xarParseStatLinesLoop(lines, nil) }; return nil }()
+		if (recs == nil) {
+			return alCons(nil, "unexpected stat output")
+		} else {
+			return alCons(true, recs)
+		}
+	}
+}
+
+// Verify that a stat record is a non-symlink mode-0700 directory owned by uid-str.
+func xarStatRecDir0700P(rec any, uidStr string) bool {
+	return ((!(rec == nil)) && ((alAt(rec, 0) & 61440) == 16384) && ((alAt(rec, 0) & 4095) == 448) && alEqual(alAt(rec, 1), uidStr))
+}
+
+// Verify that a stat record is a non-symlink regular file with exact permission bits, owner uid-str, and nlink == 1.
+func xarStatRecRegP(rec any, uidStr string, wantMode int64) bool {
+	return ((!(rec == nil)) && ((alAt(rec, 0) & 61440) == 32768) && ((alAt(rec, 0) & 4095) == wantMode) && alEqual(alAt(rec, 1), uidStr) && alEqual(alAt(rec, 2), "1"))
+}
+
+// Verify that a stat record is a non-symlink regular file (S_IFREG).
+func xarStatRecAnyRegP(rec any) bool {
+	return ((!(rec == nil)) && ((alAt(rec, 0) & 61440) == 32768))
+}
+
+// Compute authoritative stat fingerprints (canonical-path:dev:ino:size:mtime:ctime:mode) for compiler and CLI binaries.
+// !caps: (!fs-ro !exec !try)
 func xarStatFingerprint(compiler string, cli string) XarResult {
-	st1 := sysStat(compiler)
-	st2 := sysStat(cli)
-	if ((st1 == nil) || (st2 == nil)) {
+	rp1 := xarRealpath(compiler)
+	rp2 := xarRealpath(cli)
+	p1 := func() any { if (!(rp1 == nil)) { return rp1 }; return compiler }()
+	p2 := func() any { if (!(rp2 == nil)) { return rp2 }; return cli }()
+	sr := xarStatBatch(true, []any{compiler, cli})
+	if (alHead(sr) == nil) {
 		return alCons(nil, "failed to stat compiler/CLI binaries for cache fingerprint")
 	} else {
-		rp1 := xarRealpath(compiler)
-		rp2 := xarRealpath(cli)
-		p1 := func() any { if (!(rp1 == nil)) { return rp1 }; return compiler }()
-		p2 := func() any { if (!(rp2 == nil)) { return rp2 }; return cli }()
-		return alCons(true, alCat(p1, ":", alStr(nth(0, st1)), ":", alStr(nth(1, st1)), ":", alStr(nth(2, st1)), "\n", p2, ":", alStr(nth(0, st2)), ":", alStr(nth(1, st2)), ":", alStr(nth(2, st2))))
+		recs := alTail(sr)
+		r1 := nth(0, recs)
+		r2 := nth(1, recs)
+		return alCons(true, alCat(p1, ":", alAt(r1, 3), "\n", p2, ":", alAt(r2, 3)))
 	}
 }
 
@@ -1822,6 +2078,21 @@ func xarKeyAppendMods(mods []XarVecRes, acc XarStrList) XarStrList {
 	}
 }
 
+// Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
+func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, src string, mods []XarVecRes) string {
+	fastFp := alCat(rp1, ":", alStr(nth(0, st1)), ":", alStr(nth(1, st1)), ":", alStr(nth(2, st1)), "\n", rp2, ":", alStr(nth(0, st2)), ":", alStr(nth(1, st2)), ":", alStr(nth(2, st2)))
+	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
+	tc := func() any { if alTruthy(alMapGetOr(opts, "no-typecheck", nil)) { return "no-tc" }; return "tc" }()
+	caps := alMapGetOr(opts, "caps", nil)
+	capsK := func() any { if (caps == nil) { return "-" }; return alCat("=", caps) }()
+	ccK := func() any { if alTruthy(alMapGetOr(opts, "check-contracts", nil)) { return "1" }; return "0" }()
+	fastK := func() any { if alTruthy(alMapGetOr(opts, "fast", nil)) { return "1" }; return "0" }()
+	shakeK := func() any { if alTruthy(alMapGetOr(opts, "shake", nil)) { return "1" }; return "0" }()
+	hdr := []any{"alien-run-hint-v1\n", "tier:", alStr(alLen(tier)), ":", tier, "\n", "tc:", alStr(alLen(tc)), ":", tc, "\n", "caps:", alStr(alLen(capsK)), ":", capsK, "\n", "contracts:", alStr(alLen(ccK)), ":", ccK, "\n", "fast:", alStr(alLen(fastK)), ":", fastK, "\n", "shake:", alStr(alLen(shakeK)), ":", shakeK, "\n", "tools:", alStr(alLen(fastFp)), ":", fastFp, "\n", "script:", alStr(alLen(src)), ":", src, "\n"}
+	parts := append(hdr, xarKeyAppendMods(mods, nil))
+	return xarSha256Hex(bytesConcat(parts))
+}
+
 // Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRes) string {
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
@@ -1839,7 +2110,7 @@ func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRe
 // Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
 // !caps: !exec
 func xarEnsureCacheDirSlow(dir string) XarResult {
-	shCmd := alCat("PATH=/usr/bin:/bin; d=\"$1\"; ", "chk_pfx() { ", "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "[ -n \"$seg\" ] || continue; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; ", "done; return 0; }; ", "chk_pfx \"$d\" || exit 2; ", "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; ", "need_purge=0; me=$(id -u) || exit 1; ", "if [ -e \"$d\" ]; then ", "[ -d \"$d\" ] || exit 3; ", "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; ", "[ \"$ow\" = \"$me\" ] || exit 4; ", "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "else ", "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "need_purge=1; ", "fi; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; ", "sent=\"$d/.alien-run-v2-owner\"; ", "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; ", "if [ \"$need_purge\" = 1 ]; then ", "for f in \"$d\"/script-*; do ", "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; ", "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; ", "done; ", "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; ", "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; ", "fi; ", "readlink -f -- \"$d\"")
+	shCmd := alCat("PATH=/usr/bin:/bin; d=\"$1\"; ", "chk_pfx() { ", "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; ", "done; return 0; }; ", "chk_pfx \"$d\" || exit 2; ", "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; ", "need_purge=0; me=$(id -u) || exit 1; ", "if [ -e \"$d\" ]; then ", "[ -d \"$d\" ] || exit 3; ", "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; ", "[ \"$ow\" = \"$me\" ] || exit 4; ", "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "else ", "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "need_purge=1; ", "fi; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; ", "sent=\"$d/.alien-run-v2-owner\"; ", "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; ", "if [ \"$need_purge\" = 1 ]; then ", "for f in \"$d\"/script-* \"$d\"/.hint-*; do ", "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; ", "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; ", "done; ", "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; ", "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; ", "fi; ", "readlink -f -- \"$d\"")
 	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", dir}, "")
 	rc := nth(0, ex)
 	out := xarStripOneNl(nth(1, ex))
@@ -1860,29 +2131,35 @@ func xarEnsureCacheDirSlow(dir string) XarResult {
 	}
 }
 
-// Check whether a mode-0600 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
-// !caps: (!fs-ro !try)
+// Check whether a mode-0600 nlink=1 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
+// !caps: (!fs-ro !exec !try)
 func xarCacheSentinelOkP(canonDir string, procSt XarVecRes, mnts any) bool {
 	if (!(alTruthy(alVecGetOr(procSt, 2, nil)) && alTruthy(xarPosixDacMountP(mnts, canonDir)))) {
 		return nil
 	} else {
+		uidStr := alVecGetOr(procSt, 1, "")
 		sent := xarPathJoin(canonDir, ".alien-run-v2-owner")
 		st1 := sysLstat(sent)
 		if (!(alTruthy(xarRegStatP(st1)) && ((nth(2, st1) & 4095) == 384))) {
 			return nil
 		} else {
-			sr := xarTryMmapFile(sent)
-			if (alHead(sr) == nil) {
+			bs := xarStatBatch(nil, []any{canonDir, sent})
+			if ((alHead(bs) == nil) || (!(alTruthy(xarStatRecDir0700P(nth(0, alTail(bs)), uidStr)))) || (!(alTruthy(xarStatRecRegP(nth(1, alTail(bs)), uidStr, 384))))) {
 				return nil
 			} else {
-				st2 := sysLstat(sent)
-				return (alEqual(st1, st2) && alEqual(xarTrim(alTail(sr)), alVecGetOr(procSt, 1, "")))
+				sr := xarTryMmapFile(sent)
+				if (alHead(sr) == nil) {
+					return nil
+				} else {
+					st2 := sysLstat(sent)
+					return (alEqual(st1, st2) && alEqual(xarTrim(alTail(sr)), uidStr))
+				}
 			}
 		}
 	}
 }
 
-// Validate or create a mode-0700 user-owned non-symlink cache directory; warm hits run with zero forks via sys-lstat + sentinel.
+// Validate or create a mode-0700 user-owned non-symlink cache directory; verified hits avoid the shell via lstat + direct stat + sentinel.
 // !caps: (!fs-ro !exec !try)
 func xarEnsureCacheDir(dir any, procEnv any, procSt XarVecRes, mnts any) XarResult {
 	if ((dir == nil) || (alLen(dir) == 0) || alTruthy(xarHasBadCtrlP(dir))) {
@@ -1959,7 +2236,7 @@ func xarCacheCheckOwnersSlow(cacheDir string, entry string, sidecar string) bool
 	return (nth(0, ex) == 0)
 }
 
-// Verify an existing cached binary and its .sha256 sidecar with zero forks on POSIX-DAC mounts via double-lstat + mmap-file + sha256.
+// Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity.
 // !caps: (!fs-ro !exec !try)
 func xarCacheCheck(cacheDir string, key string, procSt XarVecRes, mnts any) any {
 	entry := xarPathJoin(cacheDir, alCat("script-", key))
@@ -1970,7 +2247,15 @@ func xarCacheCheck(cacheDir string, key string, procSt XarVecRes, mnts any) any 
 	if (!(alTruthy(xarDirStatP(stDir)) && ((nth(2, stDir) & 4095) == 448) && alTruthy(xarRegStatP(stBin)) && ((nth(2, stBin) & 4095) == 448) && alTruthy(xarRegStatP(stSha)) && ((nth(2, stSha) & 4095) == 384))) {
 		return nil
 	} else {
-		ownOk := func() any { if (alTruthy(alVecGetOr(procSt, 2, nil)) && alTruthy(xarPosixDacMountP(mnts, cacheDir))) { return true }; return xarCacheCheckOwnersSlow(cacheDir, entry, sidecar) }()
+		ownOk := func() any {
+	if (alTruthy(alVecGetOr(procSt, 2, nil)) && alTruthy(xarPosixDacMountP(mnts, cacheDir))) {
+		uidStr := alVecGetOr(procSt, 1, "")
+		bs := xarStatBatch(nil, []any{cacheDir, entry, sidecar})
+		return alAnd(alHead(bs), func() any { return alAnd(xarStatRecDir0700P(nth(0, alTail(bs)), uidStr), func() any { return alAnd(xarStatRecRegP(nth(1, alTail(bs)), uidStr, 448), func() any { return xarStatRecRegP(nth(2, alTail(bs)), uidStr, 384) }) }) })
+	} else {
+		return xarCacheCheckOwnersSlow(cacheDir, entry, sidecar)
+	}
+}()
 		if (!alTruthy(ownOk)) {
 			return nil
 		} else {
@@ -2042,9 +2327,68 @@ func xarEnsureFileMode(path string, wantMode int64, octStr string) bool {
 	}
 }
 
-// Compile script into a private staging directory inside cache-dir and atomically publish sidecar before binary.
+// Best-effort atomically write a mode-0600 speculative hint file inside stage-dir and rename it into cache-dir.
 // !caps: (!fs !exec !try)
-func xarCacheCompileStore(cacheDir string, key string, cli string, compiler string, libDir any, opts XarOpts, scriptPath string) XarVecRes {
+func xarPublishHintInStage(stageDir string, cacheDir string, hintKey any, fullKey string) any {
+	if ((hintKey == nil) || (alLen(hintKey) == 0)) {
+		return nil
+	} else {
+		stagedHint := xarPathJoin(stageDir, "script.hint")
+		hintPath := xarPathJoin(cacheDir, alCat(".hint-", hintKey))
+		wh := xaTry(func() any {
+	return bytesWriteFile(alCat(fullKey, "\n"), stagedHint, 384)
+})
+		if (alEq(alVecGetOr(wh, 0, alSym("err")), alSym("ok")) && alTruthy(xarEnsureFileMode(stagedHint, 384, "00600"))) {
+			_r := xaTry(func() any {
+	return sysRename(stagedHint, hintPath)
+})
+			return nil
+		} else {
+			return nil
+		}
+	}
+}
+
+// Best-effort atomically refresh a missing or stale mode-0600 speculative hint file inside cache-dir without forking.
+// !caps: (!io !fs !try)
+func xarRefreshHintBestEffort(cacheDir string, hintKey any, fullKey string) any {
+	if ((hintKey == nil) || (alLen(hintKey) == 0)) {
+		return nil
+	} else {
+		hintPath := xarPathJoin(cacheDir, alCat(".hint-", hintKey))
+		tmpPath := xarPathJoin(cacheDir, alCat(".tmp.hint-", alStr(sysTimeNs())))
+		wh := xaTry(func() any {
+	return bytesWriteFile(alCat(fullKey, "\n"), tmpPath, 384)
+})
+		if alEq(alVecGetOr(wh, 0, alSym("err")), alSym("ok")) {
+			st := sysLstat(tmpPath)
+			if (alTruthy(xarRegStatP(st)) && ((nth(2, st) & 4095) == 384)) {
+				rn := xaTry(func() any {
+	return sysRename(tmpPath, hintPath)
+})
+				if (alEq(alVecGetOr(rn, 0, alSym("err")), alSym("ok")) && alTruthy(alVecGetOr(rn, 1, nil))) {
+					return nil
+				} else {
+					_u := xaTry(func() any {
+	return sysUnlink(tmpPath)
+})
+					return nil
+				}
+			} else {
+				_u := xaTry(func() any {
+	return sysUnlink(tmpPath)
+})
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint.
+// !caps: (!fs !exec !try)
+func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, compiler string, libDir any, opts XarOpts, scriptPath string) XarVecRes {
 	return xarLetOkWith(e([]any{alSym("sys-err"), e}), (stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(), func() any {
 	stagedBin := xarPathJoin(stageDir, "script")
 	stagedSha := xarPathJoin(stageDir, "script.sha256")
@@ -2083,6 +2427,7 @@ func xarCacheCompileStore(cacheDir string, key string, cli string, compiler stri
 				xarRmTempDir(stageDir)
 				return []any{alSym("sys-err"), "failed to publish cached script binary"}
 			} else {
+				xarPublishHintInStage(stageDir, cacheDir, hintKey, key)
 				xarRmTempDir(stageDir)
 				return []any{alSym("ok"), entry}
 			}
@@ -2091,19 +2436,38 @@ func xarCacheCompileStore(cacheDir string, key string, cli string, compiler stri
 }())
 }
 
-// Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via /usr/bin/env without an extra fork.
+// Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
 // !caps: (!fs-ro !try)
 func xarBuildExecArgv(binPath string, scriptPath string, scriptArgs XarStrList) XarStrList {
 	absScript := xarRealpath(scriptPath)
-	if ((!(absScript == nil)) && (!alTruthy(xarHasBadCtrlP(absScript))) && alTruthy(xarRegularFileP("/usr/bin/env"))) {
+	haveScript := ((!(absScript == nil)) && (!alTruthy(xarHasBadCtrlP(absScript))))
+	envBin := func() any {
+	if alTruthy(xarRegularFileP("/usr/bin/env")) {
+		return "/usr/bin/env"
+	} else if alTruthy(xarRegularFileP("/bin/env")) {
+		return "/bin/env"
+	} else {
+		return nil
+	}
+}()
+	hasEq := xarStrContainsP(binPath, "=")
+	if (alTruthy(haveScript) && (!(envBin == nil))) {
 		envAssign := alCat("ALIEN_SCRIPT_PATH=", absScript)
-		if alTruthy(xarStrContainsP(binPath, "=")) {
-			return alCons("/usr/bin/env", alCons("--", alCons(envAssign, alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs))))))))
+		if alTruthy(hasEq) {
+			return alCons(envBin, alCons("--", alCons(envAssign, alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs))))))))
 		} else {
-			return alCons("/usr/bin/env", alCons("--", alCons(envAssign, alCons(binPath, scriptArgs))))
+			return alCons(envBin, alCons("--", alCons(envAssign, alCons(binPath, scriptArgs))))
+		}
+	} else if alTruthy(haveScript) {
+		return alCons("/bin/sh", alCons("-c", alCons("ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"", alCons("_", alCons(absScript, alCons(binPath, scriptArgs))))))
+	} else if (!(envBin == nil)) {
+		if alTruthy(hasEq) {
+			return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs)))))))))
+		} else {
+			return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", alCons(binPath, scriptArgs)))))
 		}
 	} else {
-		return alCons(binPath, scriptArgs)
+		return alCons("/bin/sh", alCons("-c", alCons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs)))))
 	}
 }
 
@@ -2152,19 +2516,175 @@ func xarRunNoCache(opts XarOpts, cli string, compiler string, libDir any) int64 
 }())
 }
 
+// Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
+// !caps: !exec
+func xarPickFastCacheDir(explicit any, repoRoot any, procEnv any, procSt XarVecRes) any {
+	if (!(explicit == nil)) {
+		return explicit
+	} else {
+		envC := xarGetenv(procEnv, "ALIEN_SCRIPT_CACHE")
+		if ((!(envC == nil)) && (alLen(envC) > 0)) {
+			return envC
+		} else if (!(repoRoot == nil)) {
+			return xarPathJoin(xarPathJoin(repoRoot, ".build_cache"), "scripts")
+		} else if (alTruthy(alVecGetOr(procSt, 0, nil)) && (!(alVecGetOr(procSt, 1, nil) == nil))) {
+			tdRaw := xarGetenv(procEnv, "TMPDIR")
+			td := func() any { if ((!(tdRaw == nil)) && (alLen(tdRaw) > 0)) { return tdRaw }; return "/tmp" }()
+			return alCat(td, "/alien-script-cache-", alVecGetOr(procSt, 1, ""))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Compute the speculative hint key for (opts, compiler, cli, src, mods) using zero-fork sys-lstat on canonical tool paths.
+// !caps: (!fs-ro !try)
+func xarMakeHintKey(opts XarOpts, compiler string, cli string, src string, mods []XarVecRes) any {
+	rp1 := xarRealpath(compiler)
+	rp2 := xarRealpath(cli)
+	if ((rp1 == nil) || (rp2 == nil)) {
+		return nil
+	} else {
+		st1 := sysLstat(rp1)
+		st2 := sysLstat(rp2)
+		if (alTruthy(xarRegStatP(st1)) && alTruthy(xarRegStatP(st2))) {
+			return xarComputeHintKey(opts, rp1, st1, rp2, st2, src, mods)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Read an untrusted speculative 64-hex hint key from canon-dir/.hint-<hkey> when it is a small 0600 regular file.
+// !caps: (!fs-ro !try)
+func xarReadValidHintKey(canonDir string, hkey string) any {
+	hpath := xarPathJoin(canonDir, alCat(".hint-", hkey))
+	stH := sysLstat(hpath)
+	if (!(alTruthy(xarRegStatP(stH)) && ((nth(2, stH) & 4095) == 384) && (nth(0, stH) <= 128))) {
+		return nil
+	} else {
+		hr := xarTryMmapFile(hpath)
+		if (alHead(hr) == nil) {
+			return nil
+		} else {
+			candKey := xarTrim(alTail(hr))
+			if alTruthy(xarHex64P(candKey)) {
+				return candKey
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
+// !caps: (!fs-ro !exec !try)
+func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any, rpComp string, stC1 any, rpCli string, stC2 any, candKey string, opts XarOpts, src string, mods []XarVecRes, uidStr string) XarTagResult {
+	entry := xarPathJoin(canonDir, alCat("script-", candKey))
+	sidecar := alCat(entry, ".sha256")
+	stBin := sysLstat(entry)
+	stSha := sysLstat(sidecar)
+	if (!(alTruthy(xarRegStatP(stBin)) && ((nth(2, stBin) & 4095) == 448) && alTruthy(xarRegStatP(stSha)) && ((nth(2, stSha) & 4095) == 384))) {
+		return alCons(alSym("miss"), nil)
+	} else {
+		bs := xarStatBatch(nil, []any{canonDir, sent, rpComp, rpCli, entry, sidecar})
+		if (alHead(bs) == nil) {
+			return alCons(alSym("miss"), nil)
+		} else {
+			recs := alTail(bs)
+			rDir := nth(0, recs)
+			rSent := nth(1, recs)
+			rComp := nth(2, recs)
+			rCli := nth(3, recs)
+			rBin := nth(4, recs)
+			rSha := nth(5, recs)
+			if (!(alTruthy(xarStatRecDir0700P(rDir, uidStr)) && alTruthy(xarStatRecRegP(rSent, uidStr, 384)) && alTruthy(xarStatRecAnyRegP(rComp)) && alTruthy(xarStatRecAnyRegP(rCli)) && alTruthy(xarStatRecRegP(rBin, uidStr, 448)) && alTruthy(xarStatRecRegP(rSha, uidStr, 384)))) {
+				return alCons(alSym("miss"), nil)
+			} else {
+				toolFp := alCat(rpComp, ":", alAt(rComp, 3), "\n", rpCli, ":", alAt(rCli, 3))
+				realKey := xarComputeCacheKey(opts, toolFp, src, mods)
+				if (!(alEqual(realKey, candKey))) {
+					return alCons(alSym("miss"), nil)
+				} else {
+					sentR := xarTryMmapFile(sent)
+					sr := xarTryMmapFile(sidecar)
+					br := xarTryMmapFile(entry)
+					if (alTruthy(alHead(sentR)) && alEqual(stSent, sysLstat(sent)) && alEqual(xarTrim(alTail(sentR)), uidStr) && alTruthy(alHead(sr)) && alEqual(stSha, sysLstat(sidecar)) && alTruthy(xarHex64P(xarTrim(alTail(sr)))) && alTruthy(alHead(br)) && alEqual(stBin, sysLstat(entry)) && alEqual(stC1, sysLstat(rpComp)) && alEqual(stC2, sysLstat(rpCli)) && alEqual(stDir0, sysLstat(canonDir)) && alEqual(xarTrim(alTail(sr)), xarSha256Hex(alTail(br)))) {
+						return alCons(alSym("hit"), entry)
+					} else {
+						return alCons(alSym("miss"), nil)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Attempt a single-stat warm cache hit verifying cache-dir, sentinel (nlink=1), compiler/cli (dev/ino/ctime), entry (nlink=1), sidecar (nlink=1), and SHA-256.
+// Returns ('hit . bin-path), ('sec . err-msg), or ('miss . nil).
+// !caps: (!fs-ro !exec !try)
+func xarTryFastWarmHit(rawDir any, opts XarOpts, compiler string, cli string, src string, mods []XarVecRes, procEnv any, procSt XarVecRes, mnts any) XarTagResult {
+	if ((rawDir == nil) || (alLen(rawDir) == 0) || alTruthy(xarHasBadCtrlP(rawDir))) {
+		return alCons(alSym("miss"), nil)
+	} else {
+		shit := xarPathSymlinkHit(rawDir, procEnv)
+		if (!(shit == nil)) {
+			return alCons(alSym("sec"), alCat("Security error: refusing symlinked cache directory: ", shit))
+		} else if (!(alTruthy(alVecGetOr(procSt, 2, nil)))) {
+			return alCons(alSym("miss"), nil)
+		} else {
+			uidStr := alVecGetOr(procSt, 1, "")
+			clean := xarStripTrailingSlashes(rawDir, alLen(rawDir))
+			stDir0 := sysLstat(clean)
+			if (!(alTruthy(xarDirStatP(stDir0)) && ((nth(2, stDir0) & 4095) == 448))) {
+				return alCons(alSym("miss"), nil)
+			} else {
+				canonDir := xarRealpath(clean)
+				if ((canonDir == nil) || (!(alTruthy(xarPosixDacMountP(mnts, canonDir))))) {
+					return alCons(alSym("miss"), nil)
+				} else {
+					sent := xarPathJoin(canonDir, ".alien-run-v2-owner")
+					stSent := sysLstat(sent)
+					rpComp := xarRealpath(compiler)
+					rpCli := xarRealpath(cli)
+					if ((!(alTruthy(xarRegStatP(stSent)) && ((nth(2, stSent) & 4095) == 384))) || (rpComp == nil) || (rpCli == nil)) {
+						return alCons(alSym("miss"), nil)
+					} else {
+						stC1 := sysLstat(rpComp)
+						stC2 := sysLstat(rpCli)
+						if ((!alTruthy(xarRegStatP(stC1))) || (!alTruthy(xarRegStatP(stC2)))) {
+							return alCons(alSym("miss"), nil)
+						} else {
+							hkey := xarComputeHintKey(opts, rpComp, stC1, rpCli, stC2, src, mods)
+							candKey := xarReadValidHintKey(canonDir, hkey)
+							if (candKey == nil) {
+								return alCons(alSym("miss"), nil)
+							} else {
+								return xarVerifyFastWarmEntry(canonDir, stDir0, sent, stSent, rpComp, stC1, rpCli, stC2, candKey, opts, src, mods, uidStr)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 // !caps: (!io !fs !exec !try)
 func xarRunCached(opts XarOpts, cli string, compiler string, libDir any, repoRoot any, procEnv any, procSt XarVecRes, mnts any) int64 {
 	scriptPath := alMapGetOr(opts, "script", "")
 	scriptArgs := alMapGetOr(opts, "script-args", nil)
 	buildOnly := alMapGetOr(opts, "build-only", nil)
-	return xarLetOkWith(e(xarErr(e, 1)), (cacheDir(xarResolveCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt, mnts)))(deps(xarCollectScriptDeps(scriptPath, libDir)), toolFp(xarStatFingerprint(compiler, cli))), func() any {
+	return xarLetOkWith(e(xarErr(e, 1)), (deps(xarCollectScriptDeps(scriptPath, libDir)))(), func() any {
 	src := alVecGetOr(deps, 0, "")
 	mods := alVecGetOr(deps, 1, nil)
-	key := xarComputeCacheKey(opts, toolFp, src, mods)
-	hit := xarCacheCheck(cacheDir, key, procSt, mnts)
-	if (!(hit == nil)) {
-		binPath := alTail(hit)
+	rawCdir := xarPickFastCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt)
+	fast := xarTryFastWarmHit(rawCdir, opts, compiler, cli, src, mods, procEnv, procSt, mnts)
+	if alEq(alHead(fast), alSym("sec")) {
+		return xarErr(alTail(fast), 1)
+	} else if alEq(alHead(fast), alSym("hit")) {
+		binPath := alTail(fast)
 		if alTruthy(buildOnly) {
 			print(binPath)
 			return 0
@@ -2172,7 +2692,21 @@ func xarRunCached(opts XarOpts, cli string, compiler string, libDir any, repoRoo
 			return xarRunCompiled(binPath, scriptPath, scriptArgs)
 		}
 	} else {
-		sres := xarCacheCompileStore(cacheDir, key, cli, compiler, libDir, opts, scriptPath)
+		return xarLetOkWith(e(xarErr(e, 1)), (cacheDir(xarResolveCacheDir(alMapGetOr(opts, "cache-dir", nil), repoRoot, procEnv, procSt, mnts)))(toolFp(xarStatFingerprint(compiler, cli))), func() any {
+	key := xarComputeCacheKey(opts, toolFp, src, mods)
+	hkey := xarMakeHintKey(opts, compiler, cli, src, mods)
+	hit := xarCacheCheck(cacheDir, key, procSt, mnts)
+	if (!(hit == nil)) {
+		binPath := alTail(hit)
+		xarRefreshHintBestEffort(cacheDir, hkey, key)
+		if alTruthy(buildOnly) {
+			print(binPath)
+			return 0
+		} else {
+			return xarRunCompiled(binPath, scriptPath, scriptArgs)
+		}
+	} else {
+		sres := xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath)
 		if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("ok")) {
 			binPath := alVecGetOr(sres, 1, "")
 			if alTruthy(buildOnly) {
@@ -2186,6 +2720,8 @@ func xarRunCached(opts XarOpts, cli string, compiler string, libDir any, repoRoo
 		} else {
 			return xarErr(alVecGetOr(sres, 1, "cache compile error"), 1)
 		}
+	}
+}())
 	}
 }())
 }
@@ -2216,9 +2752,9 @@ func xarCapsValidP(s any) any {
 func xarPrintHelp() int64 {
 	print("Usage: alien-run [options] [--] <script.aln> [script-args...]")
 	print("Options:")
-	print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib if present)")
-	print("  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or build/alien-compiler)")
-	print("  --cli <path>          Path to alien CLI (default: sibling of alien-run or build/alien)")
+	print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib from runner/CLI build/ parent)")
+	print("  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)")
+	print("  --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)")
 	print("  --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)")
 	print("  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma list)")
 	print("  --check-contracts     Enable runtime requires/ensures contract checks")
@@ -2229,7 +2765,7 @@ func xarPrintHelp() int64 {
 	print("  --no-typecheck        Skip offline static type checking for faster script launch")
 	print("  -O2, --O2, --o2       Compile script with -O2 optimization")
 	print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
-	print("  --self-test           Run built-in 14-check self-test suite")
+	print("  --self-test           Run built-in 20-check self-test suite")
 	print("  -h, --help            Print usage and exit 0")
 	return 0
 }
@@ -2415,6 +2951,93 @@ func xarStExecEnvNocache(tmpdir string, cmd XarStrList) XarVecRes {
 	return []any{xarNormRc(nth(0, ex)), nth(1, ex), nth(2, ex), (t1 - t0)}
 }
 
+// Return t iff string s ends with exact suffix sfx.
+func xarEndsWithP(s string, sfx string) bool {
+	slen := alLen(s)
+	flen := alLen(sfx)
+	return alAnd((slen >= flen), func() any { return xarMatchAtLoop(s, alWrap((slen - flen)), sfx, 0, flen) })
+}
+
+// Read stat inode:nlink string for path via stat -c '%i:%h' to verify hardlink rejection and inode replacement.
+// !caps: !exec
+func xarStInoNlink(path string) string {
+	ex := sysExec([]any{"stat", "-c", "%i:%h", "--", path}, "")
+	out := xarTrim(nth(1, ex))
+	if (nth(0, ex) == 0) {
+		return out
+	} else {
+		return ""
+	}
+}
+
+// Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+// !caps: (!io !fs !exec !try)
+func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarStrList, work string, cacheDir string, fastScript string, st0 []int64) []int64 {
+	mi1 := alCat("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n", "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n", "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n")
+	mi2 := alCat(mi1, "103 102 0:81 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n")
+	mi3 := alCat(mi2, "104 102 0:82 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n")
+	mi4 := alCat("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n", "101 100 0:79 / /a/parent/sub rw,relatime - ext4 /dev/vda2 rw\n", "102 100 0:80 / /a/parent rw,relatime - fuse fuse rw\n")
+	mi5 := alCat("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n", "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n", "102 100 0:80 / /a/parent rw,relatime - vfat /dev/vda3 rw\n")
+	ok15 := alAnd((!(alTruthy(xarMountExecOkP(mi1, "/a/parent/sub/comp")))), func() any { return alAnd(xarMountExecOkP(mi2, "/a/parent/sub/comp"), func() any { return ((!(alTruthy(xarMountExecOkP(mi3, "/a/parent/sub/comp")))) && (!(alTruthy(xarPosixDacMountP(mi4, "/a/parent/sub/c")))) && (!(alTruthy(xarPosixDacMountP(mi5, "/a/parent/sub/c"))))) }) })
+	st15 := xarStRecord(ok15, "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", func() any { if alTruthy(ok15) { return "5 over-mount cases verified" }; return "over-mount bypassed" }(), st0)
+	hlCache := xarPathJoin(work, "hl_cache")
+	hlOther := xarPathJoin(work, "hl_other")
+	hlScript := xarPathJoin(work, "hl_s.aln")
+	_mhl := sysMkdir(hlOther)
+	_whl := writeFile(hlScript, "(def xa-cli-main () !io (print \"hl-ok\") 0)\n")
+	r160 := xarStExec(append(base, []any{"--cache-dir", hlCache, "--build-only", hlScript}))
+	hlBin := xarTrim(alVecGetOr(r160, 1, ""))
+	hlSha := alCat(hlBin, ".sha256")
+	hlSent := xarPathJoin(hlCache, ".alien-run-v2-owner")
+	in1 := xarStInoNlink(hlBin)
+	_l1 := sysExec([]any{"ln", "--", hlBin, xarPathJoin(hlOther, "b1")}, "")
+	_l2 := sysExec([]any{"ln", "--", hlSent, xarPathJoin(hlOther, "s1")}, "")
+	r161 := xarStExec(append(base, []any{"--cache-dir", hlCache, hlScript}))
+	in2 := xarStInoNlink(hlBin)
+	sn2 := xarStInoNlink(hlSent)
+	_l3 := sysExec([]any{"ln", "--", hlBin, xarPathJoin(hlOther, "b2")}, "")
+	r162 := xarStExec(append(base, []any{"--cache-dir", hlCache, hlScript}))
+	in3 := xarStInoNlink(hlBin)
+	sh3 := xarStInoNlink(hlSha)
+	_l4 := sysExec([]any{"ln", "--", hlSha, xarPathJoin(hlOther, "h4")}, "")
+	r163 := xarStExec(append(base, []any{"--cache-dir", hlCache, hlScript}))
+	sh4 := xarStInoNlink(hlSha)
+	ok16 := alAnd((alVecGetOr(r160, 0, 1) == 0), func() any { return alAnd((alVecGetOr(r161, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r161, 1, ""), "hl-ok\n"), func() any { return alAnd((!(alEqual(in1, in2))), func() any { return alAnd(xarEndsWithP(in2, ":1"), func() any { return alAnd(xarEndsWithP(sn2, ":1"), func() any { return alAnd((alVecGetOr(r162, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r162, 1, ""), "hl-ok\n"), func() any { return alAnd((!(alEqual(in2, in3))), func() any { return alAnd(xarEndsWithP(in3, ":1"), func() any { return alAnd((alVecGetOr(r163, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r163, 1, ""), "hl-ok\n"), func() any { return alAnd((!(alEqual(sh3, sh4))), func() any { return xarEndsWithP(sh4, ":1") }) }) }) }) }) }) }) }) }) }) }) }) })
+	st16 := xarStRecord(ok16, "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", func() any { if alTruthy(ok16) { return "hardlinks rejected & replaced" }; return alCat(in1, " -> ", in2, " -> ", in3, " / ", sh3, " -> ", sh4) }(), st15)
+	rpFile := xarPathJoin(work, "rp_reg_file")
+	rpDir := xarPathJoin(work, "rp_real_dir")
+	rpBad := xarPathJoin(work, "rp_bad_slash")
+	rpFlink := xarPathJoin(work, "rp_file_link")
+	rpBadCh := xarPathJoin(work, "rp_bad_chain")
+	rpGood := xarPathJoin(work, "rp_good_slash")
+	rpDlink := xarPathJoin(work, "rp_dir_link")
+	rpGoodCh := xarPathJoin(work, "rp_good_chain")
+	_wrf := writeFile(rpFile, "x")
+	_mrd := sysMkdir(rpDir)
+	_rl1 := sysExec([]any{"ln", "-s", alCat(rpFile, "/"), rpBad}, "")
+	_rl2 := sysExec([]any{"ln", "-s", rpFile, rpFlink}, "")
+	_rl3 := sysExec([]any{"ln", "-s", alCat(rpFlink, "/"), rpBadCh}, "")
+	_rl4 := sysExec([]any{"ln", "-s", alCat(rpDir, "/"), rpGood}, "")
+	_rl5 := sysExec([]any{"ln", "-s", rpDir, rpDlink}, "")
+	_rl6 := sysExec([]any{"ln", "-s", alCat(rpDlink, "/"), rpGoodCh}, "")
+	rpDirC := xarRealpath(rpDir)
+	ok17 := ((xarRealpath(rpBad) == nil) && (xarRealpath(rpBadCh) == nil) && (!(rpDirC == nil)) && alEqual(xarRealpath(rpGood), rpDirC) && alEqual(xarRealpath(rpGoodCh), rpDirC))
+	st17 := xarStRecord(ok17, "17. xar-realpath preserves trailing '/' on symlink targets", func() any { if alTruthy(ok17) { return "file/ -> nil, dir/ -> dir" }; return "trailing-slash mismatch" }(), st16)
+	f3Sh := alCat("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; ", "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; ", "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; ", "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; ", "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; ", "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; ", "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); ", "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); ", "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; ", "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; ", "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; ", "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; ", "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; ", "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; ", "exit 0")
+	r18 := xarStExec([]any{"/bin/sh", "-c", f3Sh, "_", work, selfExe, cli, compiler, fastScript, cacheDir})
+	ok18 := (alVecGetOr(r18, 0, 1) == 0)
+	st18 := xarStRecord(ok18, "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", func() any { if alTruthy(ok18) { return "CWD hijack & lib injection blocked" }; return alCat("rc=", alStr(alVecGetOr(r18, 0, -1)), " ", alVecGetOr(r18, 2, "")) }(), st17)
+	f4Sh := alCat("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; ", "mkdir -p \"$w/fp/build\"; ", "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; ", "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; ", "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; ", "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); ", "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; ", "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; ", "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; ", "exit 0")
+	r19 := xarStExec([]any{"/bin/sh", "-c", f4Sh, "_", work, selfExe, cli, compiler})
+	ok19 := (alVecGetOr(r19, 0, 1) == 0)
+	st19 := xarStRecord(ok19, "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", func() any { if alTruthy(ok19) { return "same-size/mtime swap caused cache miss" }; return alCat("rc=", alStr(alVecGetOr(r19, 0, -1))) }(), st18)
+	f11Sh := alCat("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; ", "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; ", "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; ", "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); ", "[ \"$out\" = \"UNSET\" ]")
+	r20 := xarStExec(append([]any{"/bin/sh", "-c", f11Sh, "_", work, cacheDir}, base))
+	ok20 := (alVecGetOr(r20, 0, 1) == 0)
+	st20 := xarStRecord(ok20, "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", func() any { if alTruthy(ok20) { return "ALIEN_SCRIPT_PATH=UNSET" }; return alCat("rc=", alStr(alVecGetOr(r20, 0, -1)), " ", alVecGetOr(r20, 2, "")) }(), st19)
+	return st20
+}
+
 // Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 // !caps: (!io !fs !exec !try)
 func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 []int64) []int64 {
@@ -2454,14 +3077,14 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 	r13Cold := xarStExec(append(base, []any{"--cache-dir", cacheDir, fastScript}))
 	r13Warm := xarStExec(append(base, []any{"--cache-dir", cacheDir, fastScript}))
 	ok13 := ((alVecGetOr(r13Sp, 0, 1) == 0) && (!(wantSp == nil)) && alEqual(xarStripOneNl(alVecGetOr(r13Sp, 1, "")), wantSp) && (alVecGetOr(r13Cold, 0, 1) == 0) && alEqual(alVecGetOr(r13Cold, 1, ""), "fast-ok\n") && (alVecGetOr(r13Warm, 0, 1) == 0) && alEqual(alVecGetOr(r13Warm, 1, ""), "fast-ok\n") && (alVecGetOr(r13Warm, 3, 0) < alVecGetOr(r13Cold, 3, 0)) && (alVecGetOr(r13Warm, 3, 0) < 50000000))
-	st13 := xarStRecord(ok13, "13. zero-fork warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", alCat("cold=", xarFormatMs(alVecGetOr(r13Cold, 3, 0)), "ms, warm=", xarFormatMs(alVecGetOr(r13Warm, 3, 0)), "ms"), st12)
+	st13 := xarStRecord(ok13, "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", alCat("cold=", xarFormatMs(alVecGetOr(r13Cold, 3, 0)), "ms, warm=", xarFormatMs(alVecGetOr(r13Warm, 3, 0)), "ms"), st12)
 	return st13
 }
 
-// Execute the 14-check built-in self-test suite in an isolated temporary workspace.
+// Execute the 20-check built-in self-test suite in an isolated temporary workspace.
 // !caps: (!io !fs !exec !try)
 func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int64 {
-	return xarLetOkWith(e(xarErr(e, 1)), (cli(xarResolveTool(alMapGetOr(opts, "cli", nil), selfDir, []any{"alien"}, []any{"build/alien"}, "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(alMapGetOr(opts, "compiler", nil), selfDir, []any{"alien-compiler", "xa_stage2"}, []any{"build/alien-compiler"}, "compiler", "--compiler", mnts)), work(xarMktempDir("alien-run-selftest"))), func() any {
+	return xarLetOkWith(e(xarErr(e, 1)), (cli(xarResolveTool(alMapGetOr(opts, "cli", nil), selfDir, []any{"alien"}, "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(alMapGetOr(opts, "compiler", nil), selfDir, []any{"alien-compiler", "xa_stage2"}, "compiler", "--compiler", mnts)), work(xarMktempDir("alien-run-selftest"))), func() any {
 	procEnv := xarLoadProcEnv()
 	gcSize := alMapGetOr(opts, "gc-size", nil)
 	cliRp := xarRealpath(cli)
@@ -2550,6 +3173,11 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 	r9b := xarStExec(append(base, []any{"--cache-dir", alCat(symCache, " "), argsScript}))
 	r9c := xarStExec(append([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symCache}, base, []any{"--cache-dir", "relcache", argsScript}))
 	r9e := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../sym_cache/sub"), argsScript}))
+	dangSym := xarPathJoin(work, "dang_sym")
+	_ds9 := sysExec([]any{"ln", "-s", xarPathJoin(realSymTgt, "nonexistent"), dangSym}, "")
+	r9j := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../sym_cache/.."), argsScript}))
+	r9k := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../dang_sym/.."), argsScript}))
+	r9l := xarStExec(append(base, []any{"--cache-dir", xarPathJoin(work, "ghost/../dang_sym/../sub"), argsScript}))
 	sgidParent := xarPathJoin(work, "sgid_parent")
 	_sg1 := sysMkdir(sgidParent)
 	_sg2 := sysExec([]any{"chmod", "2755", "--", sgidParent}, "")
@@ -2562,8 +3190,9 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 	r9g := xarStExec(append([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symWork}, base, []any{"--lib-dir", "lib", "--cache-dir", cacheDir, "./app.aln"}))
 	r9h := xarStExec(append([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work}, base, []any{"--lib-dir", "sym_lib", "--cache-dir", cacheDir, "./app.aln"}))
 	r9i := xarStExec(append([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work}, base, []any{"--lib-dir", "ghost/../sym_lib", "--cache-dir", cacheDir, "./app.aln"}))
+	r9m := xarStExec(append([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work}, base, []any{"--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", cacheDir, "./app.aln"}))
 	tgtCnt := xarStDirEntryCount(realSymTgt)
-	ok9 := alAnd((!(alVecGetOr(r9a, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9a, 2, ""), "symlink"), func() any { return alAnd((alVecGetOr(r9b, 0, 1) == 0), func() any { return alAnd((tgtCnt == 0), func() any { return alAnd((!(alVecGetOr(r9c, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9c, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9e, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9e, 2, ""), "symlink"), func() any { return alAnd((alVecGetOr(r9d, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r9d, 1, ""), "(\"sgid-ok\")\n"), func() any { return alAnd((alVecGetOr(r9f, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r9f, 1, ""), "(\"dpwd-ok\")\n"), func() any { return alAnd((alVecGetOr(r9g, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r9g, 1, ""), "val2=42\n"), func() any { return alAnd((!(alVecGetOr(r9h, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9h, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9i, 0, 0) == 0)), func() any { return xarStrContainsP(alVecGetOr(r9i, 2, ""), "symlink") }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+	ok9 := alAnd((!(alVecGetOr(r9a, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9a, 2, ""), "symlink"), func() any { return alAnd((alVecGetOr(r9b, 0, 1) == 0), func() any { return alAnd((tgtCnt == 0), func() any { return alAnd((!(alVecGetOr(r9c, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9c, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9e, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9e, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9j, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9j, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9k, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9k, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9l, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9l, 2, ""), "symlink"), func() any { return alAnd((alVecGetOr(r9d, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r9d, 1, ""), "(\"sgid-ok\")\n"), func() any { return alAnd((alVecGetOr(r9f, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r9f, 1, ""), "(\"dpwd-ok\")\n"), func() any { return alAnd((alVecGetOr(r9g, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r9g, 1, ""), "val2=42\n"), func() any { return alAnd((!(alVecGetOr(r9h, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9h, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9i, 0, 0) == 0)), func() any { return alAnd(xarStrContainsP(alVecGetOr(r9i, 2, ""), "symlink"), func() any { return alAnd((!(alVecGetOr(r9m, 0, 0) == 0)), func() any { return xarStrContainsP(alVecGetOr(r9m, 2, ""), "symlink") }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	st9 := xarStRecord(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", alCat("rc=", alStr(alVecGetOr(r9a, 0, -1)), "/", alStr(alVecGetOr(r9c, 0, -1)), "/", alStr(alVecGetOr(r9e, 0, -1)), "/", alStr(alVecGetOr(r9g, 0, -1)), "/", alStr(alVecGetOr(r9h, 0, -1)), "/", alStr(alVecGetOr(r9i, 0, -1)), ", target-entries=", alStr(tgtCnt)), st8)
 	st13 := xarStRunSafetyAndSpeed(base, work, cacheDir, st9)
 	r14a := xarStExec(append(base, []any{"--cache-dir", cacheDir, notcScript}))
@@ -2574,7 +3203,8 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 	bin14a := xarStripOneNl(alVecGetOr(b14a, 1, ""))
 	bin14b := xarStripOneNl(alVecGetOr(b14b, 1, ""))
 	ok14 := alAnd((!(alVecGetOr(r14a, 0, 0) == 0)), func() any { return alAnd(alOr(xarStrContainsP(alVecGetOr(r14a, 2, ""), "Type error"), func() any { return xarStrContainsP(alVecGetOr(r14a, 1, ""), "Type error") }), func() any { return alAnd((alVecGetOr(r14b, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r14b, 1, ""), "2\n"), func() any { return alAnd((alVecGetOr(r14c, 0, 1) == 0), func() any { return alAnd(alEqual(alVecGetOr(r14c, 1, ""), "2\n"), func() any { return alAnd((alVecGetOr(b14a, 0, 1) == 0), func() any { return alAnd((alVecGetOr(b14b, 0, 1) == 0), func() any { return alAnd(xarRegularFileP(bin14a), func() any { return alAnd(xarRegularFileP(bin14b), func() any { return (!(alEqual(bin14a, bin14b))) }) }) }) }) }) }) }) }) }) })
-	stFinal := xarStRecord(ok14, "14. --no-typecheck bypass + cache key separation", func() any { if alTruthy(ok14) { return "distinct cache keys" }; return alCat("rc=", alStr(alVecGetOr(r14a, 0, -1)), "/", alStr(alVecGetOr(r14b, 0, -1)), "/", alStr(alVecGetOr(r14c, 0, -1))) }(), st13)
+	st14 := xarStRecord(ok14, "14. --no-typecheck bypass + cache key separation", func() any { if alTruthy(ok14) { return "distinct cache keys" }; return alCat("rc=", alStr(alVecGetOr(r14a, 0, -1)), "/", alStr(alVecGetOr(r14b, 0, -1)), "/", alStr(alVecGetOr(r14c, 0, -1))) }(), st13)
+	stFinal := xarStRunAuditChecks(selfExe, cliAbs, compAbs, base, work, cacheDir, xarPathJoin(work, "fast_hello.aln"), st14)
 	xarRmTempDir(work)
 	print(alCat("alien-run self-test: ", alStr(alVecGetOr(stFinal, 0, 0)), " passed, ", alStr(alVecGetOr(stFinal, 1, 1)), " failed"))
 	if (alVecGetOr(stFinal, 1, 1) == 0) {
@@ -2617,7 +3247,7 @@ func xaCliMain() int64 {
 			procEnv := xarLoadProcEnv()
 			procSt := xarLoadProcStatus()
 			mnts := xarLoadMountinfo()
-			return xarLetOkWith(e(xarErr(e, 1)), (cli(xarResolveTool(alMapGetOr(opts, "cli", nil), selfDir, []any{"alien"}, []any{"build/alien"}, "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(alMapGetOr(opts, "compiler", nil), selfDir, []any{"alien-compiler", "xa_stage2"}, []any{"build/alien-compiler"}, "compiler", "--compiler", mnts))), func() any {
+			return xarLetOkWith(e(xarErr(e, 1)), (cli(xarResolveTool(alMapGetOr(opts, "cli", nil), selfDir, []any{"alien"}, "alien CLI", "--cli", mnts)))(compiler(xarResolveTool(alMapGetOr(opts, "compiler", nil), selfDir, []any{"alien-compiler", "xa_stage2"}, "compiler", "--compiler", mnts))), func() any {
 	repoRoot := xarDetectRepoRoot(selfDir, cli)
 	return xarLetOkWith(e(xarErr(e, 1)), (libDir(xarResolveLibDir(alMapGetOr(opts, "lib-dir", nil), repoRoot)))(), func() any {
 	envNoCache := alEqual(xarGetenv(procEnv, "ALIEN_SCRIPT_NO_CACHE"), "1")

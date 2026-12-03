@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 636 fns, 0 structs | 304 effectful]
+// [Alien pure view (go) | 640 fns, 0 structs | 305 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 package alien
 
@@ -9324,18 +9324,31 @@ func xatRgKnownCheckList(all any, dir any) any {
 	}
 }
 
-// Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+// Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading.
+func xatRgHeavySrcP(src any) any {
+	return ((alLen(src) >= 1200) || (stringFind(src, "0000", 0) >= 0))
+}
+
+// Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector.
+func xatRgPushBkt(bkts any, bidx any, unit any) any {
+	return alPut(bkts, bidx, alCons(unit, alAt(bkts, bidx)))
+}
+
+// Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list.
+func xatRgFlattenBkts(bkts any, idx any, acc any) any {
+	if (idx < 0) {
+		return acc
+	} else {
+		return xatRgFlattenBkts(bkts, alWrap((idx - 1)), xatRevPrepend(alAt(bkts, idx), acc))
+	}
+}
+
+// Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
 // Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
 // !caps: !fs
-func xatRgPrepareLoop(files any, dir any, kmap any, qemu any, specsRev any, uM4b any, uAir any, uAiro2 any, uA64 any, uO2 any, uLeg any) (any, any) {
+func xatRgPrepareLoop(files any, dir any, kmap any, qemu any, specsRev any, bkts any) (any, any) {
 	if (files == nil) {
-		u0 := xatRevPrepend(uLeg, nil)
-		u1 := xatRevPrepend(uO2, u0)
-		u2 := xatRevPrepend(uA64, u1)
-		u3 := xatRevPrepend(uAiro2, u2)
-		u4 := xatRevPrepend(uAir, u3)
-		u5 := xatRevPrepend(uM4b, u4)
-		return reverse(specsRev), u5
+		return reverse(specsRev), xatRgFlattenBkts(bkts, 13, nil)
 	} else {
 		f := alHead(files)
 		name := alSub(f, 0, alWrap((alLen(f) - 4)))
@@ -9345,20 +9358,20 @@ func xatRgPrepareLoop(files any, dir any, kmap any, qemu any, specsRev any, uM4b
 		hdr := xatFirstLine(src)
 		if (!(alTruthy(xatStartswith(hdr, ";; regress:")))) {
 			pe := alCat("regress ", name, ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '", xatTrunc(hdr, 80), "')")
-			return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, "", nil, "", nil, pe}, specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg)
+			return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, "", nil, "", nil, pe}, specsRev), bkts)
 		} else if (!alTruthy(xatStatExists(ep))) {
 			pe := alCat("regress ", name, ": missing ", name, ".expected")
-			return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, "", nil, "", nil, pe}, specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg)
+			return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, "", nil, "", nil, pe}, specsRev), bkts)
 		} else {
 			mpos := stringFind(hdr, "modes=", 0)
 			mres := xatRgModesLoop(func() any { if (mpos < 0) { return "o1,o2,gc64k,eval" }; return alSub(hdr, alWrap((mpos + 6)), alLen(hdr)) }(), nil)
 			exp := xatFirstLine(readFile(ep))
 			if (!(alHead(mres) == nil)) {
 				pe := alCat("regress ", name, ": bad header modes: ", alHead(mres))
-				return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, exp, nil, "", nil, pe}, specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg)
+				return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, exp, nil, "", nil, pe}, specsRev), bkts)
 			} else if (alTail(mres) == nil) {
 				pe := alCat("regress ", name, ": no modes would execute")
-				return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, exp, nil, "", nil, pe}, specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg)
+				return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, nil, exp, nil, "", nil, pe}, specsRev), bkts)
 			} else {
 				modes := xatRgEffectiveModes(alTail(mres))
 				known := func() any {
@@ -9373,17 +9386,19 @@ func xatRgPrepareLoop(files any, dir any, kmap any, qemu any, specsRev any, uM4b
 				cerr := xatStartswith(exp, "COMPILE-ERROR:")
 				sub := func() any { if alTruthy(cerr) { return xatTrim(alSub(exp, 14, alLen(exp))) }; return "" }()
 				if (!(stale == nil)) {
-					return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, modes, exp, cerr, sub, known, stale}, specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg)
+					return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons([]any{f, name, lp, modes, exp, cerr, sub, known, stale}, specsRev), bkts)
 				} else {
 					spec := []any{f, name, lp, modes, exp, cerr, sub, known, nil}
-					hasLeg := alOr(xatRgHas(modes, "o1"), func() any { return alOr(xatRgHas(modes, "gc64k"), func() any { return xatRgHas(modes, "eval") }) })
-					nM4b := func() any { if alTruthy(xatRgHas(modes, "m4b")) { return alCons([]any{alSym("rg"), alCat(name, ":m4b"), alSym("m4b"), name, lp, exp, cerr, sub, modes, known}, uM4b) }; return uM4b }()
-					nAir := func() any { if alTruthy(xatRgHas(modes, "air")) { return alCons([]any{alSym("rg"), alCat(name, ":air"), alSym("air"), name, lp, exp, cerr, sub, modes, known}, uAir) }; return uAir }()
-					nAo2 := func() any { if alTruthy(xatRgHas(modes, "air-o2")) { return alCons([]any{alSym("rg"), alCat(name, ":air-o2"), alSym("air-o2"), name, lp, exp, cerr, sub, modes, known}, uAiro2) }; return uAiro2 }()
-					nA64 := func() any { if (alTruthy(xatRgHas(modes, "a64")) && (!(alEqual(qemu, "")))) { return alCons([]any{alSym("rg"), alCat(name, ":a64"), alSym("a64"), name, lp, exp, cerr, sub, modes, known}, uA64) }; return uA64 }()
-					nO2 := func() any { if alTruthy(xatRgHas(modes, "o2")) { return alCons([]any{alSym("rg"), alCat(name, ":o2"), alSym("o2"), name, lp, exp, cerr, sub, modes, known}, uO2) }; return uO2 }()
-					nLeg := func() any { if alTruthy(hasLeg) { return alCons([]any{alSym("rg"), alCat(name, ":leg"), alSym("leg"), name, lp, exp, cerr, sub, modes, known}, uLeg) }; return uLeg }()
-					return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons(spec, specsRev), nM4b, nAir, nAo2, nA64, nO2, nLeg)
+					heavy := alAnd((!alTruthy(cerr)), func() any { return xatRgHeavySrcP(src) })
+					hasLeg := alOr(xatRgHas(modes, "o1"), func() any { return xatRgHas(modes, "gc64k") })
+					b1 := func() any { if alTruthy(xatRgHas(modes, "eval")) { return xatRgPushBkt(bkts, func() any { if alTruthy(heavy) { return 0 }; return 13 }(), []any{alSym("rg"), alCat(name, ":eval"), alSym("eval"), name, lp, exp, cerr, sub, modes, known}) }; return bkts }()
+					b2 := func() any { if (alTruthy(xatRgHas(modes, "a64")) && (!(alEqual(qemu, "")))) { return xatRgPushBkt(b1, func() any { if alTruthy(heavy) { return 1 }; return 7 }(), []any{alSym("rg"), alCat(name, ":a64"), alSym("a64"), name, lp, exp, cerr, sub, modes, known}) }; return b1 }()
+					b3 := func() any { if alTruthy(xatRgHas(modes, "air")) { return xatRgPushBkt(b2, func() any { if alTruthy(heavy) { return 2 }; return 8 }(), []any{alSym("rg"), alCat(name, ":air"), alSym("air"), name, lp, exp, cerr, sub, modes, known}) }; return b2 }()
+					b4 := func() any { if alTruthy(xatRgHas(modes, "air-o2")) { return xatRgPushBkt(b3, func() any { if alTruthy(heavy) { return 3 }; return 9 }(), []any{alSym("rg"), alCat(name, ":air-o2"), alSym("air-o2"), name, lp, exp, cerr, sub, modes, known}) }; return b3 }()
+					b5 := func() any { if alTruthy(xatRgHas(modes, "m4b")) { return xatRgPushBkt(b4, func() any { if alTruthy(heavy) { return 4 }; return 10 }(), []any{alSym("rg"), alCat(name, ":m4b"), alSym("m4b"), name, lp, exp, cerr, sub, modes, known}) }; return b4 }()
+					b6 := func() any { if alTruthy(xatRgHas(modes, "o2")) { return xatRgPushBkt(b5, func() any { if alTruthy(heavy) { return 5 }; return 11 }(), []any{alSym("rg"), alCat(name, ":o2"), alSym("o2"), name, lp, exp, cerr, sub, modes, known}) }; return b5 }()
+					b7 := func() any { if alTruthy(hasLeg) { return xatRgPushBkt(b6, func() any { if alTruthy(heavy) { return 6 }; return 12 }(), []any{alSym("rg"), alCat(name, ":leg"), alSym("leg"), name, lp, exp, cerr, sub, modes, known}) }; return b6 }()
+					return xatRgPrepareLoop(alTail(files), dir, kmap, qemu, alCons(spec, specsRev), b7)
 				}
 			}
 		}
@@ -9406,7 +9421,7 @@ func xatRgPrepare(cfg any, td any) any {
 		if (sorted == nil) {
 			return []any{alSym("err"), func() any { if (kerr == nil) { return alCat("Regress: 0 cases found in '", dir, "' (empty corpus is a failure)") }; return kerr }()}
 		} else {
-			specs, units := xatRgPrepareLoop(sorted, dir, kmap, qemu, nil, nil, nil, nil, nil, nil, nil)
+			specs, units := xatRgPrepareLoop(sorted, dir, kmap, qemu, nil, []any{nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil})
 			return []any{alSym("ok"), specs, units, qemu, kerr}
 		}
 	}
@@ -9423,15 +9438,27 @@ func xatRgCheckCerrRes(ok any, comb any, sub any, label any) any {
 	}
 }
 
-// Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+// Execute the standalone eval regression unit for one case without requiring a compiler daemon.
+// !caps: (!fs !exec)
+func xatRgExecEval(evalBin any, name any, lp any, exp any, cerr any, sub any) any {
+	return []any{alCons("eval", xatRgNoteLine(name, "eval", func() any {
+	if (alEqual(evalBin, "") || (xatStatExists(evalBin) == nil)) {
+		return alCat("regress ", name, " eval: alien-eval binary '", evalBin, "' not found (part of the toolchain; cannot skip)")
+	} else if alTruthy(cerr) {
+		return xatRgExpectEvalCerr([]any{evalBin, "--eval-file", lp, "--call", "main"}, sub, alCat("regress ", name, " eval"))
+	} else {
+		return xatRgExpectLine([]any{evalBin, "--eval-file", lp, "--call", "main"}, exp, alCat("regress ", name, " eval"))
+	}
+}()))}
+}
+
+// Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
 // Returns (values pairs dm-healthy).
 // !caps: (!fs !net !exec)
-func xatRgExecLeg(dm any, comp any, evalBin any, td any, name any, lp any, exp any, cerr any, sub any, modes any) (any, any) {
+func xatRgExecLeg(dm any, comp any, td any, name any, lp any, exp any, cerr any, sub any, modes any) (any, any) {
 	mO1 := xatRgHas(modes, "o1")
 	mGc := xatRgHas(modes, "gc64k")
-	mEv := xatRgHas(modes, "eval")
 	b1 := xatPathJoin(td, alCat("rg_", name, "_o1"))
-	resO1Gc, h1 := func() any {
 	if (alTruthy(mO1) || alTruthy(mGc)) {
 		ok0, comb0, dmh := xatDmCompileEx(dm, comp, lp, b1, nil)
 		ok1, comb1 := func() any { if (alTruthy(cerr) && (!alTruthy(ok0)) && (!(dm == nil)) && (!(alTruthy(xatContains(comb0, sub))))) { return xatDmColdCompile(comp, lp, b1, nil) }; return alValues(ok0, comb0) }()
@@ -9467,27 +9494,10 @@ func xatRgExecLeg(dm any, comp any, evalBin any, td any, name any, lp any, exp a
 }()
 		xatSafeUnlink(b1)
 		acc1 := func() any { if (rGc == nil) { return nil }; return []any{rGc} }()
-		return alValues(func() any { if (rO1 == nil) { return acc1 }; return alCons(rO1, acc1) }(), dmh)
+		return func() any { if (rO1 == nil) { return acc1 }; return alCons(rO1, acc1) }(), dmh
 	} else {
-		return alValues(nil, (!(dm == nil)))
+		return nil, (!(dm == nil))
 	}
-}()
-	rEv := func() any {
-	if alTruthy(mEv) {
-		return alCons("eval", xatRgNoteLine(name, "eval", func() any {
-	if (alEqual(evalBin, "") || (xatStatExists(evalBin) == nil)) {
-		return alCat("regress ", name, " eval: alien-eval binary '", evalBin, "' not found (part of the toolchain; cannot skip)")
-	} else if alTruthy(cerr) {
-		return xatRgExpectEvalCerr([]any{evalBin, "--eval-file", lp, "--call", "main"}, sub, alCat("regress ", name, " eval"))
-	} else {
-		return xatRgExpectLine([]any{evalBin, "--eval-file", lp, "--call", "main"}, exp, alCat("regress ", name, " eval"))
-	}
-}()))
-	} else {
-		return nil
-	}
-}()
-	return func() any { if (rEv == nil) { return resO1Gc }; return xatAppendList(resO1Gc, []any{rEv}) }(), h1
 }
 
 // Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
@@ -9539,8 +9549,10 @@ func xatRgExecUnit(dm any, comp any, evalBin any, qemu any, td any, unit any) an
 	sub := alAt(unit, 7)
 	modes := alAt(unit, 8)
 	known := alAt(unit, 9)
-	if alEq(kind, alSym("leg")) {
-		ps, h := xatRgExecLeg(dm, comp, evalBin, td, name, lp, exp, cerr, sub, modes)
+	if alEq(kind, alSym("eval")) {
+		return alCons(xatRgExecEval(evalBin, name, lp, exp, cerr, sub), (!(dm == nil)))
+	} else if alEq(kind, alSym("leg")) {
+		ps, h := xatRgExecLeg(dm, comp, td, name, lp, exp, cerr, sub, modes)
 		return alCons(ps, h)
 	} else if alEq(kind, alSym("o2")) {
 		ps, h := xatRgExecO2(dm, comp, td, name, lp, exp, cerr, sub)
@@ -9567,9 +9579,10 @@ func xatRgStorePairs(resMap any, name any, pairs any) any {
 func xatRgUnitFailPairs(unit any, msg any) any {
 	kind := alAt(unit, 2)
 	modes := alAt(unit, 8)
-	if alEq(kind, alSym("leg")) {
-		a := func() any { if alTruthy(xatRgHas(modes, "eval")) { return []any{alCons("eval", alCons(msg, nil))} }; return nil }()
-		b := func() any { if alTruthy(xatRgHas(modes, "gc64k")) { return alCons(alCons("gc64k", alCons(msg, nil)), a) }; return a }()
+	if alEq(kind, alSym("eval")) {
+		return []any{alCons("eval", alCons(msg, nil))}
+	} else if alEq(kind, alSym("leg")) {
+		b := func() any { if alTruthy(xatRgHas(modes, "gc64k")) { return []any{alCons("gc64k", alCons(msg, nil))} }; return nil }()
 		if alTruthy(xatRgHas(modes, "o1")) {
 			return alCons(alCons("o1", alCons(msg, nil)), b)
 		} else {

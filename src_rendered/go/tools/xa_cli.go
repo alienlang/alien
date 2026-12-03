@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 384 fns, 0 structs | 153 effectful]
-// effects: sys-exec=55, io=2
+// [Alien pure view (go) | 396 fns, 0 structs | 160 effectful]
+// effects: sys-exec=57, io=2
 package alien
 
 // Alien semantics helpers used below
@@ -448,6 +448,31 @@ func xacHasBadCtrlP(s any) bool {
 		return nil
 	} else {
 		return xacHasBadCtrlLoop(s, 0, alLen(s))
+	}
+}
+
+// Identify any ASCII control byte (NUL..US including tab/LF/CR, plus DEL) forbidden in filesystem paths.
+func xacBadPathCtrlByteP(cc int64) bool {
+	return ((cc < 32) || (cc == 127))
+}
+
+// Tail-recursively scan a path string for disallowed ASCII control bytes (including tab/LF/CR).
+func xacHasBadPathCtrlLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xacBadPathCtrlByteP(alAt(s, i))) {
+		return true
+	} else {
+		return xacHasBadPathCtrlLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Return true if a filesystem path contains any ASCII control byte (NUL..US or DEL).
+func xacHasBadPathCtrlP(s any) bool {
+	if (s == nil) {
+		return nil
+	} else {
+		return xacHasBadPathCtrlLoop(s, 0, alLen(s))
 	}
 }
 
@@ -1034,7 +1059,7 @@ func xacRealpathLoop(cur string, segs XacStrList, hops int64, allowMissing bool,
 }
 
 // Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xacRealpathCore(path any, allowMissing bool) any {
 	if ((path == nil) || (alLen(path) == 0) || alTruthy(xacHasBadCtrlP(path))) {
 		return nil
@@ -1061,13 +1086,13 @@ func xacRealpathCore(path any, allowMissing bool) any {
 }
 
 // Canonical absolute path of PATH (symlinks resolved, matching readlink -f) or nil.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xacRealpath(path any) any {
 	return xacRealpathCore(path, nil)
 }
 
 // Canonical absolute path of PATH allowing missing components (matching readlink -m) or nil.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xacRealpathMissing(path any) any {
 	return xacRealpathCore(path, true)
 }
@@ -1141,7 +1166,7 @@ func xacWhichFirst(names XacStrList) any {
 // Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
 // !caps: !exec
 func xacMktempDir(pfx string) XacResult[string] {
-	ex := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\"", "_", pfx}, "")
+	ex := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf %s \"$d\"", "_", pfx}, "")
 	rc := nth(0, ex)
 	out := xacTrim(nth(1, ex))
 	if ((rc == 0) && (alLen(out) > 0)) {
@@ -1172,14 +1197,19 @@ func xacExplicitPath(p any) any {
 	}
 }
 
-// Verify that the current user has execute permission on path, fast-pathing mode 0111 (u+x, g+x, o+x) via sys-stat.
+// Verify via kernel eaccess (test -x) that the current user can execute path, respecting noexec mounts and POSIX ACLs.
 // !caps: (!fs-ro !exec)
 func xacExecOkP(path string) bool {
 	st := sysStat(path)
-	if ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && ((nth(2, st) & 73) == 73)) {
-		return true
+	if ((st == nil) || alTruthy(nth(3, st)) || (!((nth(2, st) & 61440) == 32768)) || ((nth(2, st) & 73) == 0)) {
+		return nil
 	} else {
-		return (nth(0, sysExec([]any{"/bin/sh", "-c", "[ -x \"$1\" ]", "_", path}, "")) == 0)
+		rc := nth(0, sysExec([]any{"test", "-x", path}, ""))
+		if (rc == 127) {
+			return (nth(0, sysExec([]any{"/bin/sh", "-c", "[ -x \"$1\" ]", "_", path}, "")) == 0)
+		} else {
+			return (rc == 0)
+		}
 	}
 }
 
@@ -1862,14 +1892,23 @@ func xacDoAssemble(dir string, opts XacOpts, emitOk bool, t0 int64) int64 {
 }
 
 // Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacResolveDaemonDir(opts XacOpts, createP bool) XacResult[string] {
 	d := alGet(opts, "daemon-dir")
-	if ((!(d == nil)) && ((alLen(d) == 0) || alTruthy(xacHasBadCtrlP(d)))) {
+	xdg := func() any { if (d == nil) { return xacGetenv("XDG_RUNTIME_DIR") }; return nil }()
+	xdgNe := ((!(xdg == nil)) && (alLen(xdg) > 0))
+	if ((!(d == nil)) && ((alLen(d) == 0) || alTruthy(xacHasBadPathCtrlP(d)))) {
 		return alCons(nil, "invalid --daemon-dir path")
+	} else if ((!(d == nil)) && (!(xacPathSymlinkHit(d) == nil))) {
+		return alCons(nil, alCat("Security error: refusing symlinked --daemon-dir path: ", xacPathSymlinkHit(d)))
+	} else if (alTruthy(xdgNe) && alTruthy(xacHasBadPathCtrlP(xdg))) {
+		return alCons(nil, "invalid XDG_RUNTIME_DIR path")
+	} else if (alTruthy(xdgNe) && (!(xacPathSymlinkHit(xdg) == nil))) {
+		return alCons(nil, alCat("Security error: refusing symlinked daemon runtime directory: ", xacPathSymlinkHit(xdg)))
 	} else {
+		shPfx := alCat("chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ")
 		shDef := "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\""
-		shChk := func() any { if alTruthy(createP) { return "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p \"$d\") || exit 1; fi; chmod 700 \"$d\" || exit 1; printf %s \"$d\"" }; return "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\")\" = 700 ] || exit 1; fi; printf %s \"$d\"" }()
+		shChk := func() any { if alTruthy(createP) { return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") }; return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\"") }()
 		ex := func() any { if (d == nil) { return sysExec([]any{"/bin/sh", "-c", alCat(shDef, "; ", shChk)}, "") }; return sysExec([]any{"/bin/sh", "-c", alCat("PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; ", shChk), "_", d}, "") }()
 		rc := nth(0, ex)
 		out := nth(1, ex)
@@ -2106,7 +2145,7 @@ func xacDaemonStartLocked(ddir string, sock string, pidfile string, compiler str
 }
 
 // Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoDaemonStart(opts XacOpts, selfDir string, t0 int64) int64 {
 	return xacLetOkWith(e(xacErrOpts(opts, "daemon-start", e, 1, t0)), (compiler(xacResolveCompiler(opts, selfDir)))(ddir(xacResolveDaemonDir(opts, true))), func() any {
 	fingerprint := xacCompilerFingerprint(compiler)
@@ -2163,7 +2202,7 @@ func xacDaemonStopLocked(ddir string, sock string, pidfile string) XacResult[any
 }
 
 // Handle --daemon-stop: lock the daemon directory, shut down the managed daemon cleanly, and report result.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoDaemonStop(opts XacOpts, t0 int64) int64 {
 	return xacLetOkWith(e(xacErrOpts(opts, "daemon-stop", e, 1, t0)), (ddir(xacResolveDaemonDir(opts, nil)))(), func() any {
 	sock := xacPathJoin(ddir, "alien.sock")
@@ -2197,7 +2236,7 @@ func xacDoDaemonStop(opts XacOpts, t0 int64) int64 {
 }
 
 // Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status.
-// !caps: (!io !fs !net !exec)
+// !caps: (!io !fs !net !exec !try)
 func xacDoDaemonStatus(opts XacOpts, t0 int64) int64 {
 	return xacLetOkWith(e(xacErrOpts(opts, "daemon-status", e, 1, t0)), (ddir(xacResolveDaemonDir(opts, nil)))(), func() any {
 	sock := xacPathJoin(ddir, "alien.sock")
@@ -2244,7 +2283,7 @@ func xacInGitWorkTreeP() bool {
 }
 
 // Handle --setup-git-diff: configure diff.alien.textconv with a canonical render path and safely update .gitattributes.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoSetupGitDiff(opts XacOpts, selfDir string, t0 int64) int64 {
 	return xacLetOkWith(e(xacErrOpts(opts, "setup-git-diff", e, 1, t0)), (renderBin0(xacResolveRenderBin(opts, selfDir)))(), func() any {
 	renderBin := xacRealpath(renderBin0)
@@ -2461,7 +2500,7 @@ func xacDoJitSandboxed(opts XacOpts, selfDir string, safeJit bool, t0 int64) int
 }
 
 // Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoJit(opts XacOpts, selfDir string, t0 int64) int64 {
 	safeJit := (!(alGet(opts, "safe-jit") == nil))
 	sandbox := (!(alGet(opts, "sandbox") == nil))
@@ -2613,11 +2652,18 @@ func xacEmitBuildFail(opts XacOpts, out string, err string, rc int64, fallback s
 }
 
 // Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, t0 int64, emitOk bool) int64 {
 	secErr := xacUnsupportedXaoFlagsErr(opts, "--xao-cache")
+	xaoDir := alGet(opts, "xao-cache")
+	badXao := alAnd((!(xaoDir == nil)), func() any { return alOr((alLen(xaoDir) == 0), func() any { return xacHasBadPathCtrlP(xaoDir) }) })
+	xaoHit := func() any { if ((!(secErr == nil)) || (xaoDir == nil) || alTruthy(badXao)) { return nil }; return xacPathSymlinkHit(xaoDir) }()
 	if (!(secErr == nil)) {
 		return xacErrOpts(opts, "compile", secErr, 1, t0)
+	} else if alTruthy(badXao) {
+		return xacErrOpts(opts, "compile", "invalid --xao-cache path", 1, t0)
+	} else if (!(xaoHit == nil)) {
+		return xacErrOpts(opts, "compile", alCat("Security error: refusing symlinked --xao-cache path: ", xaoHit), 1, t0)
 	} else {
 		return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1, t0)), (linker(xacResolveXaoLinker(opts, selfDir)))(), func() any {
 	if alTruthy(xacOutputAliasP(binPath, linker)) {
@@ -2633,7 +2679,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 		writeFile(tmpMan, mtxt)
 	}
 	workersS := alGet(opts, "workers")
-	r0 := reverse([]any{linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", alGet(opts, "xao-cache")})
+	r0 := reverse([]any{linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir})
 	r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
 	r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
 	cmd := reverse(r2)
@@ -2805,12 +2851,14 @@ func xacFastEligibleP(opts XacOpts) bool {
 	return ((!(alGet(opts, "fast") == nil)) && (!alTruthy(xacA64TargetP(opts))) && alEqual(alGet(opts, "backend"), "elf") && (alGet(opts, "emit-air") == nil) && (alGet(opts, "emit-air-l") == nil) && (alGet(opts, "xao-cache") == nil) && (alGet(opts, "gc-size") == nil) && (alGet(opts, "profile") == nil))
 }
 
-// Resolve the caller's physical working directory directly via getcwd(2) without forking.
-// !caps: !fs-ro
+// Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
+// !caps: (!fs-ro !try)
 func xacCurrentDir() any {
-	d := sysGetcwd()
-	if alTruthy(xacAbsPathP(d)) {
-		return d
+	r := xaTry(func() any {
+	return sysGetcwd()
+})
+	if (alEq(alAt(r, 0), alSym("ok")) && alTruthy(xacAbsPathP(alAt(r, 1)))) {
+		return alAt(r, 1)
 	} else {
 		return nil
 	}
@@ -2826,7 +2874,7 @@ func xacCallerPath(cwd any, path string) string {
 }
 
 // Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 func xacTryBuildFast(opts XacOpts, compiler string, binPath string) bool {
 	man := alGet(opts, "manifest")
 	src := alOr(man, func() any { return alGet(opts, "file") })
@@ -2994,7 +3042,7 @@ func xacRunBuilt(opts XacOpts, binPath string, tmpBin bool, usedBackend string, 
 }
 
 // Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
-// !caps: (!io !fs !net !exec)
+// !caps: (!io !fs !net !exec !try)
 func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) int64 {
 	destination := alGet(opts, "bin")
 	xaoDestination := alAnd(alGet(opts, "xao-cache"), func() any { return destination })
@@ -3113,7 +3161,7 @@ func xacRunLeanOn(opts XacOpts, selfDir string, srcPath string, origPath string,
 }
 
 // Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoLean(opts XacOpts, selfDir string, t0 int64) int64 {
 	fileP := alGet(opts, "file")
 	if alTruthy(alGet(opts, "no-typecheck")) {
@@ -3186,7 +3234,7 @@ func xacRunRenderOn(opts XacOpts, selfDir string, srcPath string, origPath strin
 }
 
 // Handle --render mode: bundle imports, expand macros, optionally run alien-opt, and render to the target syntax.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoRender(opts XacOpts, selfDir string, t0 int64) int64 {
 	fileP := alGet(opts, "file")
 	if alTruthy(xacA64TargetP(opts)) {
@@ -3301,25 +3349,28 @@ func xacDoFmt(opts XacOpts, selfDir string, t0 int64) int64 {
 }
 
 // Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacEnsureBundleCached(xaoDir any, bundleSrc string) XacResult[string] {
-	if ((xaoDir == nil) || (alLen(xaoDir) == 0) || alTruthy(xacHasBadCtrlP(xaoDir))) {
+	if ((xaoDir == nil) || (alLen(xaoDir) == 0) || alTruthy(xacHasBadPathCtrlP(xaoDir))) {
 		return alCons(nil, "invalid --xao-cache path")
-	} else if alTruthy(xacPathSymlinkHit(xaoDir)) {
-		return alCons(nil, alCat("Security error: refusing symlinked --xao-cache path: ", xaoDir))
 	} else {
-		script := alCat("set -eu; PATH=/usr/bin:/bin; umask 077; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); me=$(id -u); ", "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(/usr/bin/stat -c %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ", "mkdir -p -- \"$directory\"; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; ", "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; ", "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; ", "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; ", "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"")
-		ex := sysExec([]any{"/bin/sh", "-c", script, "_", xaoDir}, bundleSrc)
-		if (alHead(ex) == 0) {
-			return alCons(true, alHead(alTail(ex)))
+		shit := xacPathSymlinkHit(xaoDir)
+		if (!(shit == nil)) {
+			return alCons(nil, alCat("Security error: refusing symlinked --xao-cache path: ", shit))
 		} else {
-			return alCons(nil, alCat("Cannot prepare source bundle in private XAO cache: ", xaoDir))
+			script := alCat("set -eu; PATH=/usr/bin:/bin; umask 077; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); chk_pfx \"$directory\"; me=$(id -u); ", "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(/usr/bin/stat -c %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ", "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; ", "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; ", "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; ", "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; ", "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"")
+			ex := sysExec([]any{"/bin/sh", "-c", script, "_", xaoDir}, bundleSrc)
+			if (alHead(ex) == 0) {
+				return alCons(true, alHead(alTail(ex)))
+			} else {
+				return alCons(nil, alCat("Cannot prepare source bundle in private XAO cache: ", xaoDir))
+			}
 		}
 	}
 }
 
 // Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
-// !caps: (!io !fs !net !exec)
+// !caps: (!io !fs !net !exec !try)
 func xacDoCompileFile(opts XacOpts, fileP string, compiler string, selfDir string, t0 int64) int64 {
 	effOpts := func() any { if (alTruthy(alGet(opts, "auto-xao")) && (alGet(opts, "xao-cache") == nil)) { return alPut(opts, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache")) }; return opts }()
 	xaoDir := alGet(effOpts, "xao-cache")
@@ -3367,7 +3418,7 @@ func xacDoCompileFile(opts XacOpts, fileP string, compiler string, selfDir strin
 }
 
 // Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacOutputAliasStP(output any, outSt any, input any) bool {
 	if ((output == nil) || (outSt == nil) || (input == nil)) {
 		return nil
@@ -3390,7 +3441,7 @@ func xacOutputAliasStP(output any, outSt any, input any) bool {
 }
 
 // Check whether two existing paths refer to the same file without forking in the common non-hardlink case.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacOutputAliasP(output any, input any) bool {
 	if ((output == nil) || (input == nil)) {
 		return nil
@@ -3400,7 +3451,7 @@ func xacOutputAliasP(output any, input any) bool {
 }
 
 // Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file.
-// !caps: (!exec !fs-ro)
+// !caps: (!exec !fs-ro !try)
 func xacManifestOutputAliasLoop(text string, pos int64, output string, outSt any, manDir any) bool {
 	if (pos >= alLen(text)) {
 		return nil
@@ -3422,7 +3473,7 @@ func xacGasAssemblyDestination(opts XacOpts) any {
 }
 
 // Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
-// !caps: (!exec !fs-ro)
+// !caps: (!exec !fs-ro !try)
 func xacBuildOutputAliasP(opts XacOpts, output any, compiler string) bool {
 	if (output == nil) {
 		return nil
@@ -3439,7 +3490,7 @@ func xacBuildOutputAliasP(opts XacOpts, output any, compiler string) bool {
 
 // Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
 // falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacSameOutputPathP(a any, b any) bool {
 	return alAnd(a, func() any { return alAnd(b, func() any { return alOr(xacOutputAliasP(a, b), func() any { return func() any {
 	ra := xacRealpathMissing(a)
@@ -3525,7 +3576,7 @@ func xacManifestDupErr(manifest string, strict bool) any {
 }
 
 // Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building.
-// !caps: (!io !fs !net !exec)
+// !caps: (!io !fs !net !exec !try)
 func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 	fileP := alGet(opts, "file")
 	manP := alGet(opts, "manifest")
@@ -3570,7 +3621,7 @@ func xacEvalLimitOkP(s any) bool {
 }
 
 // Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
-// !caps: (!io !fs !net !exec)
+// !caps: (!io !fs !net !exec !try)
 func xacDoEvalFast(opts XacOpts, t0 int64) int64 {
 	fnName := alGet(opts, "run")
 	if (fnName == nil) {
@@ -4167,23 +4218,26 @@ func xacExpandMacrosConflictErr(opts XacOpts) any {
 }
 
 // Guard --out for --expand-macros/--emit-air against control chars, symlinks, input aliasing, and directories.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacValidateExpandOut(opts XacOpts, outP any, compiler string) any {
 	if (outP == nil) {
 		return nil
-	} else if ((alLen(outP) == 0) || alTruthy(xacHasBadCtrlP(outP))) {
+	} else if ((alLen(outP) == 0) || alTruthy(xacHasBadPathCtrlP(outP))) {
 		return alCat("invalid --out path: ", outP)
-	} else if (!(xacPathSymlinkHit(outP) == nil)) {
-		return alCat("Security error: refusing symlinked --out path: ", xacPathSymlinkHit(outP))
-	} else if alTruthy(xacBuildOutputAliasP(opts, outP, compiler)) {
-		return "output aliases a compiler input"
-	} else if alTruthy(func() any {
+	} else {
+		shit := xacPathSymlinkHit(outP)
+		if (!(shit == nil)) {
+			return alCat("Security error: refusing symlinked --out path: ", shit)
+		} else if alTruthy(xacBuildOutputAliasP(opts, outP, compiler)) {
+			return "output aliases a compiler input"
+		} else if alTruthy(func() any {
 	st := sysStat(outP)
 	return alAnd(st, func() any { return nth(3, st) })
 }()) {
-		return alCat("--out path is a directory: ", outP)
-	} else {
-		return nil
+			return alCat("--out path is a directory: ", outP)
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -4432,48 +4486,192 @@ func xacSplitModSegs(name string) XacStrList {
 // Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
 // !caps: !fs-ro
 func xacSymlinkP(path any) bool {
-	if ((path == nil) || (alLen(path) == 0) || alTruthy(xacHasBadCtrlP(path))) {
+	if ((path == nil) || (alLen(path) == 0) || alTruthy(xacHasBadPathCtrlP(path))) {
 		return nil
 	} else {
 		return xacLstatSymlinkP(xacStripTrailingSlashes(path))
 	}
 }
 
-// Tail-recursively walk path segments with sys-lstat and return the first symbolic link prefix, or nil if clean.
+// Check via sys-stat that a path exists and is a directory.
 // !caps: !fs-ro
-func xacPathSymlinkHitLoop(cur string, segs XacStrList) any {
-	if (segs == nil) {
+func xacDirP(p string) bool {
+	st := sysStat(p)
+	return ((!(st == nil)) && (!(nth(3, st) == nil)))
+}
+
+// Scan NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match.
+func xacProcEnvFindLoop(buf string, pos int64, n int64, name string, nlen int64) any {
+	if (pos >= n) {
 		return nil
 	} else {
-		seg := alHead(segs)
-		nextP := func() any {
-	if (alLen(cur) == 0) {
-		return seg
-	} else if alEqual(cur, "/") {
-		return alCat("/", seg)
-	} else {
-		return alCat(cur, "/", seg)
-	}
-}()
-		if alTruthy(xacLstatSymlinkP(nextP)) {
-			return nextP
+		nul := bytesFindByte(buf, pos, 0)
+		end := func() any { if (nul < 0) { return n }; return nul }()
+		elen := alWrap((end - pos))
+		if ((elen > nlen) && (alAt(buf, alWrap((pos + nlen))) == 61) && alTruthy(xacMatchAtLoop(buf, pos, name, 0, nlen))) {
+			return alCons(true, alSub(buf, alWrap((pos + alWrap((nlen + 1)))), end))
 		} else {
-			return xacPathSymlinkHitLoop(nextP, alTail(segs))
+			return xacProcEnvFindLoop(buf, alWrap((end + 1)), n, name, nlen)
 		}
 	}
 }
 
-// Walk every prefix component of a path via sys-lstat and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
+// Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
+// !caps: (!fs-ro !exec !try)
+func xacGetenv(name string) any {
+	pr := xaTry(func() any {
+	return readFile("/proc/self/environ")
+})
+	if alEq(alAt(pr, 0), alSym("ok")) {
+		buf := alAt(pr, 1)
+		hit := xacProcEnvFindLoop(buf, 0, alLen(buf), name, alLen(name))
+		if (hit == nil) {
+			return nil
+		} else {
+			return alTail(hit)
+		}
+	} else {
+		shCmd := "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\""
+		ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", name}, "")
+		if (nth(0, ex) == 0) {
+			return nth(1, ex)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Check whether a segment list contains "." or ".." traversal components.
+func xacHasDotSegP(segs XacStrList) bool {
+	if (segs == nil) {
+		return nil
+	} else if (alEqual(alHead(segs), ".") || alEqual(alHead(segs), "..")) {
+		return true
+	} else {
+		return xacHasDotSegP(alTail(segs))
+	}
+}
+
+// Return POSIX logical CWD ($PWD when valid existing dir resolving to physical CWD, else sys-getcwd) or nil on error.
+// !caps: (!fs-ro !exec !try)
+func xacLogicalCwd() any {
+	phys := xacCurrentDir()
+	if (phys == nil) {
+		return nil
+	} else {
+		pwdRaw := xacGetenv("PWD")
+		if ((!(pwdRaw == nil)) && alTruthy(xacAbsPathP(pwdRaw)) && (!alTruthy(xacHasBadPathCtrlP(pwdRaw)))) {
+			pwdClean := xacStripTrailingSlashes(pwdRaw)
+			if ((!alTruthy(xacHasDotSegP(xacSplitPathSegs(pwdClean)))) && alTruthy(xacDirP(pwdClean)) && alEqual(xacRealpath(pwdClean), phys)) {
+				return pwdClean
+			} else {
+				return phys
+			}
+		} else {
+			return phys
+		}
+	}
+}
+
+// Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
 // !caps: !fs-ro
-func xacPathSymlinkHit(path any) any {
+func xacWalkAbsSymlinkStack(segs XacStrList, stk XacStrList) any {
+	if (segs == nil) {
+		return nil
+	} else {
+		seg := alHead(segs)
+		rem := alTail(segs)
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xacWalkAbsSymlinkStack(rem, stk)
+		} else if alEqual(seg, "..") {
+			return xacWalkAbsSymlinkStack(rem, func() any { if (stk == nil) { return nil }; return alTail(stk) }())
+		} else {
+			nextP := func() any { if (stk == nil) { return alCat("/", seg) }; return alCat(alHead(stk), "/", seg) }()
+			if alTruthy(xacLstatSymlinkP(nextP)) {
+				return nextP
+			} else {
+				return xacWalkAbsSymlinkStack(rem, alCons(nextP, stk))
+			}
+		}
+	}
+}
+
+// Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
+// !caps: !fs-ro
+func xacWalkRelSymlinkStack(segs XacStrList, stk any) any {
+	if (segs == nil) {
+		return nil
+	} else {
+		seg := alHead(segs)
+		rem := alTail(segs)
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xacWalkRelSymlinkStack(rem, stk)
+		} else if alEqual(seg, "..") {
+			if ((!(stk == nil)) && (!(alEqual(alHead(alHead(stk)), "..")))) {
+				return xacWalkRelSymlinkStack(rem, alTail(stk))
+			} else {
+				nextP := func() any { if (stk == nil) { return ".." }; return alCat(alTail(alHead(stk)), "/..") }()
+				return xacWalkRelSymlinkStack(rem, alCons(alCons("..", nextP), stk))
+			}
+		} else {
+			nextP := func() any { if (stk == nil) { return seg }; return alCat(alTail(alHead(stk)), "/", seg) }()
+			if alTruthy(xacLstatSymlinkP(nextP)) {
+				return nextP
+			} else {
+				return xacWalkRelSymlinkStack(rem, alCons(alCons(seg, nextP), stk))
+			}
+		}
+	}
+}
+
+// Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
+// !caps: !fs-ro
+func xacCheckAbsSymlinkHit(absPath string) any {
+	return xacWalkAbsSymlinkStack(xacSplitPathSegs(absPath), nil)
+}
+
+// Check every incrementally-pushed prefix of a relative path without prepending $PWD.
+// !caps: !fs-ro
+func xacCheckRelSymlinkHit(relPath string) any {
+	return xacWalkRelSymlinkStack(xacSplitPathSegs(relPath), nil)
+}
+
+// Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
+// !caps: !fs-ro
+func xacModPathSymlinkHit(path any) any {
 	if ((path == nil) || (alLen(path) == 0)) {
 		return nil
-	} else if alTruthy(xacHasBadCtrlP(path)) {
+	} else if alTruthy(xacHasBadPathCtrlP(path)) {
 		return path
 	} else {
 		p := xacStripTrailingSlashes(path)
-		init := func() any { if alTruthy(xacAbsPathP(p)) { return "/" }; return "" }()
-		return xacPathSymlinkHitLoop(init, xacSplitPathSegs(p))
+		if alTruthy(xacAbsPathP(p)) {
+			return xacCheckAbsSymlinkHit(p)
+		} else {
+			return xacCheckRelSymlinkHit(p)
+		}
+	}
+}
+
+// Walk every prefix component of a writable path (expanding logical $PWD for relative paths and incrementally checking every segment) via sys-lstat.
+// !caps: (!fs-ro !exec !try)
+func xacPathSymlinkHit(path any) any {
+	if ((path == nil) || (alLen(path) == 0)) {
+		return nil
+	} else if alTruthy(xacHasBadPathCtrlP(path)) {
+		return path
+	} else {
+		p := xacStripTrailingSlashes(path)
+		if alTruthy(xacAbsPathP(p)) {
+			return xacCheckAbsSymlinkHit(p)
+		} else {
+			lcwd := xacLogicalCwd()
+			if (lcwd == nil) {
+				return path
+			} else {
+				return xacCheckAbsSymlinkHit(xacPathJoin(lcwd, p))
+			}
+		}
 	}
 }
 
@@ -4483,10 +4681,10 @@ func xacValidateLibDir(opts XacOpts) any {
 	ld := alGet(opts, "lib-dir")
 	if (ld == nil) {
 		return nil
-	} else if ((alLen(ld) == 0) || alTruthy(xacHasBadCtrlP(ld))) {
+	} else if ((alLen(ld) == 0) || alTruthy(xacHasBadPathCtrlP(ld))) {
 		return alCat("--lib-dir is invalid: ", ld)
 	} else {
-		shit := xacPathSymlinkHit(ld)
+		shit := xacModPathSymlinkHit(ld)
 		if (!(shit == nil)) {
 			return alCat("Security error: refusing symlinked --lib-dir path: ", shit)
 		} else {
@@ -4531,14 +4729,14 @@ func xacProbeModSegsLoop(cur string, segs XacStrList) XacTagged[any] {
 // Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
 // !caps: !fs-ro
 func xacProbeModInRoot(root string, segs XacStrList) XacTagged[any] {
-	if alTruthy(xacHasBadCtrlP(root)) {
+	if alTruthy(xacHasBadPathCtrlP(root)) {
 		return alCons(alSym("sec"), alCat("Security error: invalid search root: ", root))
 	} else {
 		r := xacStripTrailingSlashes(root)
 		if (alLen(r) == 0) {
 			return alCons(alSym("missing"), nil)
 		} else {
-			shit := xacPathSymlinkHit(r)
+			shit := xacModPathSymlinkHit(r)
 			if (!(shit == nil)) {
 				return alCons(alSym("sec"), alCat("Security error: refusing symlinked module path: ", shit))
 			} else {
@@ -4745,7 +4943,7 @@ func xacResolveDfsLoop(stack []any, visiting XacStrSet, active XacStrList, visit
 }
 
 // Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacModuleOutputAliasLoop(output any, outSt any, modules any) any {
 	if (modules == nil) {
 		return nil
@@ -4755,7 +4953,7 @@ func xacModuleOutputAliasLoop(output any, outSt any, modules any) any {
 }
 
 // Check whether a build output path aliases any resolved imported module file.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacModuleOutputAliasP(output any, modules []XacStrPair) bool {
 	if ((output == nil) || (modules == nil)) {
 		return nil
@@ -4770,7 +4968,7 @@ func xacModuleOutputAliasP(output any, modules []XacStrPair) bool {
 }
 
 // Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xacResolveEntryDeps(opts XacOpts, entryPath string) XacTagged[any] {
 	libErr := xacValidateLibDir(opts)
 	if (!(libErr == nil)) {
@@ -4815,7 +5013,7 @@ func xacConcatPairContentsLoop(pairs []XacStrPair, acc XacStrList) string {
 }
 
 // Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 func xacPrepareBundledFile(opts XacOpts, entryPath string) XacTagged[any] {
 	dres := xacResolveEntryDeps(opts, entryPath)
 	if alEq(alHead(dres), alSym("err")) {
@@ -6194,7 +6392,7 @@ func xacVerifyNativeConflictErr(opts XacOpts) any {
 }
 
 // Handle --verify-native / --verify --native: bundle imports, expand macros, resolve tools, and verify in a temp dir.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoVerifyNative(opts XacOpts, selfDir string, t0 int64) int64 {
 	fileP := alGet(opts, "file")
 	confErr := xacVerifyNativeConflictErr(opts)
@@ -6223,7 +6421,7 @@ func xacDoVerifyNative(opts XacOpts, selfDir string, t0 int64) int64 {
 }
 
 // Handle --verify: route --native to alien-verify, otherwise validate flags, locate Lean 4, and run full Lean kernel verification.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xacDoVerify(opts XacOpts, selfDir string, t0 int64) int64 {
 	if alTruthy(alGet(opts, "native")) {
 		return xacDoVerifyNative(opts, selfDir, t0)

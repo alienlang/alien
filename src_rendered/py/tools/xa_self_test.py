@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 636 fns, 0 structs | 304 effectful]
+# [Alien pure view (python) | 640 fns, 0 structs | 305 effectful]
 # effects: sys-exec=112, spawn=14, io=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7441,18 +7441,27 @@ def xat_rg_known_check_list(all, dir):
     else:
         return r
 
-# Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+# Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading.
+def xat_rg_heavy_src_p(src):
+    return (al_bool((al_len(src) >= 1200)) or al_bool((string_find(src, "0000", 0) >= 0)))
+
+# Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector.
+def xat_rg_push_bkt(bkts, bidx, unit):
+    return map_put(bkts, bidx, cons(unit, al_at(bkts, bidx)))
+
+# Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list.
+def xat_rg_flatten_bkts(bkts, idx, acc):
+    if (idx < 0):
+        return acc
+    else:
+        return xat_rg_flatten_bkts(bkts, al_wrap((idx - 1)), xat_rev_prepend(al_at(bkts, idx), acc))
+
+# Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
 # Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
 # !caps: !fs
-def xat_rg_prepare_loop(files, dir, kmap, qemu, specs_rev, u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg):
+def xat_rg_prepare_loop(files, dir, kmap, qemu, specs_rev, bkts):
     if (files is None):
-        u0 = xat_rev_prepend(u_leg, None)
-        u1 = xat_rev_prepend(u_o2, u0)
-        u2 = xat_rev_prepend(u_a64, u1)
-        u3 = xat_rev_prepend(u_airo2, u2)
-        u4 = xat_rev_prepend(u_air, u3)
-        u5 = xat_rev_prepend(u_m4b, u4)
-        return (reverse(specs_rev), u5)
+        return (reverse(specs_rev), xat_rg_flatten_bkts(bkts, 13, None))
     else:
         f = head(files)
         name = al_sub(f, 0, al_wrap((al_len(f) - 4)))
@@ -7462,20 +7471,20 @@ def xat_rg_prepare_loop(files, dir, kmap, qemu, specs_rev, u_m4b, u_air, u_airo2
         hdr = xat_first_line(src)
         if (not al_truthy(xat_startswith(hdr, ";; regress:"))):
             pe = ("regress " + name + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xat_trunc(hdr, 80) + "')")
-            return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, "", None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+            return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, "", None, "", None, pe], specs_rev), bkts)
         elif (not al_truthy(xat_stat_exists(ep))):
             pe = ("regress " + name + ": missing " + name + ".expected")
-            return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, "", None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+            return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, "", None, "", None, pe], specs_rev), bkts)
         else:
             mpos = string_find(hdr, "modes=", 0)
             mres = xat_rg_modes_loop(("o1,o2,gc64k,eval" if (mpos < 0) else al_sub(hdr, al_wrap((mpos + 6)), al_len(hdr))), None)
             exp = xat_first_line(read_file(ep))
             if (not (head(mres) is None)):
                 pe = ("regress " + name + ": bad header modes: " + head(mres))
-                return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, exp, None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+                return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, exp, None, "", None, pe], specs_rev), bkts)
             elif (tail(mres) is None):
                 pe = ("regress " + name + ": no modes would execute")
-                return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, exp, None, "", None, pe], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+                return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, None, exp, None, "", None, pe], specs_rev), bkts)
             else:
                 modes = xat_rg_effective_modes(tail(mres))
                 known = (lambda kv: (None if (kv is None) else kv))(kmap.get(name))
@@ -7483,17 +7492,19 @@ def xat_rg_prepare_loop(files, dir, kmap, qemu, specs_rev, u_m4b, u_air, u_airo2
                 cerr = xat_startswith(exp, "COMPILE-ERROR:")
                 sub = (xat_trim(al_sub(exp, 14, al_len(exp))) if al_truthy(cerr) else "")
                 if (not (stale is None)):
-                    return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, modes, exp, cerr, sub, known, stale], specs_rev), u_m4b, u_air, u_airo2, u_a64, u_o2, u_leg)
+                    return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons([f, name, lp, modes, exp, cerr, sub, known, stale], specs_rev), bkts)
                 else:
                     spec = [f, name, lp, modes, exp, cerr, sub, known, None]
-                    has_leg = al_or(xat_rg_has(modes, "o1"), lambda: al_or(xat_rg_has(modes, "gc64k"), lambda: xat_rg_has(modes, "eval")))
-                    n_m4b = (cons([sym("rg"), (name + ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known], u_m4b) if al_truthy(xat_rg_has(modes, "m4b")) else u_m4b)
-                    n_air = (cons([sym("rg"), (name + ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known], u_air) if al_truthy(xat_rg_has(modes, "air")) else u_air)
-                    n_ao2 = (cons([sym("rg"), (name + ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known], u_airo2) if al_truthy(xat_rg_has(modes, "air-o2")) else u_airo2)
-                    n_a64 = (cons([sym("rg"), (name + ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known], u_a64) if (al_truthy(xat_rg_has(modes, "a64")) and (not al_equal(qemu, ""))) else u_a64)
-                    n_o2 = (cons([sym("rg"), (name + ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known], u_o2) if al_truthy(xat_rg_has(modes, "o2")) else u_o2)
-                    n_leg = (cons([sym("rg"), (name + ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known], u_leg) if al_truthy(has_leg) else u_leg)
-                    return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(spec, specs_rev), n_m4b, n_air, n_ao2, n_a64, n_o2, n_leg)
+                    heavy = (xat_rg_heavy_src_p(src) if (not al_truthy(cerr)) else None)
+                    has_leg = al_or(xat_rg_has(modes, "o1"), lambda: xat_rg_has(modes, "gc64k"))
+                    b1 = (xat_rg_push_bkt(bkts, (0 if al_truthy(heavy) else 13), [sym("rg"), (name + ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes, known]) if al_truthy(xat_rg_has(modes, "eval")) else bkts)
+                    b2 = (xat_rg_push_bkt(b1, (1 if al_truthy(heavy) else 7), [sym("rg"), (name + ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known]) if (al_truthy(xat_rg_has(modes, "a64")) and (not al_equal(qemu, ""))) else b1)
+                    b3 = (xat_rg_push_bkt(b2, (2 if al_truthy(heavy) else 8), [sym("rg"), (name + ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known]) if al_truthy(xat_rg_has(modes, "air")) else b2)
+                    b4 = (xat_rg_push_bkt(b3, (3 if al_truthy(heavy) else 9), [sym("rg"), (name + ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known]) if al_truthy(xat_rg_has(modes, "air-o2")) else b3)
+                    b5 = (xat_rg_push_bkt(b4, (4 if al_truthy(heavy) else 10), [sym("rg"), (name + ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known]) if al_truthy(xat_rg_has(modes, "m4b")) else b4)
+                    b6 = (xat_rg_push_bkt(b5, (5 if al_truthy(heavy) else 11), [sym("rg"), (name + ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known]) if al_truthy(xat_rg_has(modes, "o2")) else b5)
+                    b7 = (xat_rg_push_bkt(b6, (6 if al_truthy(heavy) else 12), [sym("rg"), (name + ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known]) if al_truthy(has_leg) else b6)
+                    return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(spec, specs_rev), b7)
 
 # Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
 # !caps: (!fs !exec)
@@ -7511,7 +7522,7 @@ def xat_rg_prepare(cfg, td):
         if (sorted is None):
             return [sym("err"), (("Regress: 0 cases found in '" + dir + "' (empty corpus is a failure)") if (kerr is None) else kerr)]
         else:
-            specs, units = xat_rg_prepare_loop(sorted, dir, kmap, qemu, None, None, None, None, None, None, None)
+            specs, units = xat_rg_prepare_loop(sorted, dir, kmap, qemu, None, [None, None, None, None, None, None, None, None, None, None, None, None, None, None])
             return [sym("ok"), specs, units, qemu, kerr]
 
 # Verify that an expected-compile-error regression case actually failed compilation and emitted the required substring `sub`.
@@ -7523,17 +7534,28 @@ def xat_rg_check_cerr_res(ok, comb, sub, label):
     else:
         return (label + " compile failed without '" + sub + "': " + xat_trunc(comb, 200))
 
-# Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+# Execute the standalone eval regression unit for one case without requiring a compiler daemon.
+# !caps: (!fs !exec)
+def xat_rg_exec_eval(eval_bin, name, lp, exp, cerr, sub):
+    return [cons("eval", xat_rg_note_line(name, "eval", (("regress " + name + " eval: alien-eval binary '" + eval_bin + "' not found (part of the toolchain; cannot skip)") if (al_equal(eval_bin, "") or (xat_stat_exists(eval_bin) is None)) else (xat_rg_expect_eval_cerr([eval_bin, "--eval-file", lp, "--call", "main"], sub, ("regress " + name + " eval")) if al_truthy(cerr) else xat_rg_expect_line([eval_bin, "--eval-file", lp, "--call", "main"], exp, ("regress " + name + " eval"))))))]
+
+# Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
 # Returns (values pairs dm-healthy).
 # !caps: (!fs !net !exec)
-def xat_rg_exec_leg(dm, comp, eval_bin, td, name, lp, exp, cerr, sub, modes):
+def xat_rg_exec_leg(dm, comp, td, name, lp, exp, cerr, sub, modes):
     m_o1 = xat_rg_has(modes, "o1")
     m_gc = xat_rg_has(modes, "gc64k")
-    m_ev = xat_rg_has(modes, "eval")
     b1 = xat_path_join(td, ("rg_" + name + "_o1"))
-    res_o1_gc, h1 = ((lambda ok0, comb0, dmh: (lambda ok1, comb1: (lambda r_o1: (lambda r_gc: (xat_safe_unlink(b1), (lambda acc1: ((acc1 if (r_o1 is None) else cons(r_o1, acc1)), dmh))((None if (r_gc is None) else [r_gc])))[-1])((cons("gc64k", xat_rg_note_line(name, "GC64K", (xat_rg_check_cerr_res(ok1, comb1, sub, ("regress " + name + " GC64K")) if al_truthy(cerr) else (("regress " + name + " GC64K failed: " + xat_trunc(comb1, 240)) if (not al_truthy(ok1)) else xat_rg_expect_line([b1, "--gc-size", "65536", "--call", "main"], exp, ("regress " + name + " GC64K")))))) if al_truthy(m_gc) else None)))((cons("o1", xat_rg_note_line(name, "O1", (xat_rg_check_cerr_res(ok1, comb1, sub, ("regress " + name + " -O1")) if al_truthy(cerr) else (("regress " + name + " -O1 failed: " + xat_trunc(comb1, 240)) if (not al_truthy(ok1)) else xat_rg_expect_line([b1, "--call", "main"], exp, ("regress " + name + " -O1")))))) if al_truthy(m_o1) else None)))(*((xat_dm_cold_compile(comp, lp, b1, None) if (al_truthy(cerr) and (not al_truthy(ok0)) and (not (dm is None)) and (not al_truthy(xat_contains(comb0, sub)))) else (ok0, comb0)))))(*(xat_dm_compile_ex(dm, comp, lp, b1, None))) if (al_truthy(m_o1) or al_truthy(m_gc)) else (None, al_bool((not (dm is None)))))
-    r_ev = (cons("eval", xat_rg_note_line(name, "eval", (("regress " + name + " eval: alien-eval binary '" + eval_bin + "' not found (part of the toolchain; cannot skip)") if (al_equal(eval_bin, "") or (xat_stat_exists(eval_bin) is None)) else (xat_rg_expect_eval_cerr([eval_bin, "--eval-file", lp, "--call", "main"], sub, ("regress " + name + " eval")) if al_truthy(cerr) else xat_rg_expect_line([eval_bin, "--eval-file", lp, "--call", "main"], exp, ("regress " + name + " eval")))))) if al_truthy(m_ev) else None)
-    return ((res_o1_gc if (r_ev is None) else xat_append_list(res_o1_gc, [r_ev])), h1)
+    if (al_truthy(m_o1) or al_truthy(m_gc)):
+        ok0, comb0, dmh = xat_dm_compile_ex(dm, comp, lp, b1, None)
+        ok1, comb1 = (xat_dm_cold_compile(comp, lp, b1, None) if (al_truthy(cerr) and (not al_truthy(ok0)) and (not (dm is None)) and (not al_truthy(xat_contains(comb0, sub)))) else (ok0, comb0))
+        r_o1 = (cons("o1", xat_rg_note_line(name, "O1", (xat_rg_check_cerr_res(ok1, comb1, sub, ("regress " + name + " -O1")) if al_truthy(cerr) else (("regress " + name + " -O1 failed: " + xat_trunc(comb1, 240)) if (not al_truthy(ok1)) else xat_rg_expect_line([b1, "--call", "main"], exp, ("regress " + name + " -O1")))))) if al_truthy(m_o1) else None)
+        r_gc = (cons("gc64k", xat_rg_note_line(name, "GC64K", (xat_rg_check_cerr_res(ok1, comb1, sub, ("regress " + name + " GC64K")) if al_truthy(cerr) else (("regress " + name + " GC64K failed: " + xat_trunc(comb1, 240)) if (not al_truthy(ok1)) else xat_rg_expect_line([b1, "--gc-size", "65536", "--call", "main"], exp, ("regress " + name + " GC64K")))))) if al_truthy(m_gc) else None)
+        xat_safe_unlink(b1)
+        acc1 = (None if (r_gc is None) else [r_gc])
+        return ((acc1 if (r_o1 is None) else cons(r_o1, acc1)), dmh)
+    else:
+        return (None, al_bool((not (dm is None))))
 
 # Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
 # !caps: (!fs !net !exec)
@@ -7572,8 +7594,10 @@ def xat_rg_exec_unit(dm, comp, eval_bin, qemu, td, unit):
     sub = al_at(unit, 7)
     modes = al_at(unit, 8)
     known = al_at(unit, 9)
-    if al_eq(kind, sym("leg")):
-        ps, h = xat_rg_exec_leg(dm, comp, eval_bin, td, name, lp, exp, cerr, sub, modes)
+    if al_eq(kind, sym("eval")):
+        return cons(xat_rg_exec_eval(eval_bin, name, lp, exp, cerr, sub), al_bool((not (dm is None))))
+    elif al_eq(kind, sym("leg")):
+        ps, h = xat_rg_exec_leg(dm, comp, td, name, lp, exp, cerr, sub, modes)
         return cons(ps, h)
     elif al_eq(kind, sym("o2")):
         ps, h = xat_rg_exec_o2(dm, comp, td, name, lp, exp, cerr, sub)
@@ -7596,9 +7620,10 @@ def xat_rg_store_pairs(res_map, name, pairs):
 def xat_rg_unit_fail_pairs(unit, msg):
     kind = al_at(unit, 2)
     modes = al_at(unit, 8)
-    if al_eq(kind, sym("leg")):
-        a = ([cons("eval", cons(msg, None))] if al_truthy(xat_rg_has(modes, "eval")) else None)
-        b = (cons(cons("gc64k", cons(msg, None)), a) if al_truthy(xat_rg_has(modes, "gc64k")) else a)
+    if al_eq(kind, sym("eval")):
+        return [cons("eval", cons(msg, None))]
+    elif al_eq(kind, sym("leg")):
+        b = ([cons("gc64k", cons(msg, None))] if al_truthy(xat_rg_has(modes, "gc64k")) else None)
         if al_truthy(xat_rg_has(modes, "o1")):
             return cons(cons("o1", cons(msg, None)), b)
         else:

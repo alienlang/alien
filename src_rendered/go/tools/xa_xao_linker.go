@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 556 fns, 0 structs | 151 effectful]
-// effects: sys-exec=23, spawn=7, pmap=2
+// [Alien pure view (go) | 572 fns, 0 structs | 161 effectful]
+// effects: sys-exec=31, spawn=7, pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -8312,21 +8312,294 @@ func xalCheckCacheEntriesScript() any {
 	return alCat("_ce_find() { bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 ", "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); [ -z \"$bad\" ]; }; ", "set --; _cnt=0; _over=0; ", "for _e in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_cnt=$((_cnt+1)); if [ \"$_cnt\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then _ce_find; ", "elif [ $# -gt 0 ]; then ", "if _cs=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null); then ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "while [ -n \"$_cs\" ]; do ", "_ln=${_cs%%\"$_nl\"*}; case \"$_cs\" in *\"$_nl\"*) _cs=${_cs#*\"$_nl\"} ;; *) _cs= ;; esac; ", "_eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; ", "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && ", "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 1; ", "done; else _ce_find; fi; fi; ")
 }
 
-// Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
-// !caps: (!fs-ro !exec !try)
-func xalPrepareCacheDir(path any) any {
-	cpath := xalStripTrailSlashes(path)
-	lst := sysLstat(cpath)
-	if (alTruthy(lst) && ((nth(2, lst) & 61440) == 40960)) {
+// Tail-recursively scan a string for disallowed ASCII control bytes (NUL..US or DEL).
+func xalHasBadCtrlLoop(s any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if ((alAt(s, i) < 32) || (alAt(s, i) == 127)) {
+		return true
+	} else {
+		return xalHasBadCtrlLoop(s, alWrap((i + 1)), n)
+	}
+}
+
+// Return true if a path contains unsafe ASCII control bytes.
+func xalHasBadCtrlP(s any) any {
+	if (s == nil) {
 		return nil
 	} else {
-		needTmp, needOld := func() any { if (alTruthy(lst) && alTruthy(nth(3, lst))) { return xalCacheReapNeeds(cpath) }; return alValues(nil, nil) }()
-		check := alCat("set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); ", xalShMeScript(), xalCheckAncestorsScript(), "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; ", "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; ", xalCheckCacheEntriesScript(), func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "printf %s \"$directory\"")
-		res := sysExec([]any{"/bin/sh", "-c", check, "_", cpath}, "")
-		if (alHead(res) == 0) {
-			return alHead(alTail(res))
+		return xalHasBadCtrlLoop(s, 0, alLen(s))
+	}
+}
+
+// Check whether a path is non-empty and begins with '/'.
+func xalAbsPathP(p any) any {
+	return ((!(p == nil)) && (alLen(p) > 0) && (alAt(p, 0) == 47))
+}
+
+// Check whether a path segment list contains "." or ".." dot segments.
+func xalHasDotSegP(segs any) any {
+	if (segs == nil) {
+		return nil
+	} else if (alEqual(alHead(segs), ".") || alEqual(alHead(segs), "..")) {
+		return true
+	} else {
+		return xalHasDotSegP(alTail(segs))
+	}
+}
+
+// Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK).
+// !caps: !fs-ro
+func xalLstatSymlinkP(p any) any {
+	st := sysLstat(p)
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 40960))
+}
+
+// Check via sys-stat whether a path exists and resolves to a directory.
+// !caps: !fs-ro
+func xalDirP(p any) any {
+	st := sysStat(p)
+	return ((!(st == nil)) && (!(nth(3, st) == nil)))
+}
+
+// Compare needle bytes against haystack starting at byte offset pos.
+func xalMatchAtLoop(hay any, pos any, needle any, j any, nlen any) any {
+	if (j >= nlen) {
+		return true
+	} else if (alAt(hay, alWrap((pos + j))) == alAt(needle, j)) {
+		return xalMatchAtLoop(hay, pos, needle, alWrap((j + 1)), nlen)
+	} else {
+		return nil
+	}
+}
+
+// Scan NUL-delimited KEY=VAL entries in /proc/self/environ for an exact variable name match.
+func xalProcEnvFindLoop(buf any, pos any, n any, name any, nlen any) any {
+	if (pos >= n) {
+		return nil
+	} else {
+		nul := bytesFindByte(buf, pos, 0)
+		end := func() any { if (nul < 0) { return n }; return nul }()
+		elen := alWrap((end - pos))
+		if ((elen > nlen) && (alAt(buf, alWrap((pos + nlen))) == 61) && alTruthy(xalMatchAtLoop(buf, pos, name, 0, nlen))) {
+			return alCons(true, alSub(buf, alWrap((pos + alWrap((nlen + 1)))), end))
+		} else {
+			return xalProcEnvFindLoop(buf, alWrap((end + 1)), n, name, nlen)
+		}
+	}
+}
+
+// Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
+// !caps: (!fs-ro !exec !try)
+func xalGetenv(name any) any {
+	pr := xaTry(func() any {
+	return readFile("/proc/self/environ")
+})
+	if alEq(alAt(pr, 0), alSym("ok")) {
+		buf := alAt(pr, 1)
+		hit := xalProcEnvFindLoop(buf, 0, alLen(buf), name, alLen(name))
+		if (hit == nil) {
+			return nil
+		} else {
+			return alTail(hit)
+		}
+	} else {
+		shCmd := "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\""
+		ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", name}, "")
+		if (nth(0, ex) == 0) {
+			return nth(1, ex)
 		} else {
 			return nil
+		}
+	}
+}
+
+// Read physical current working directory via sys-getcwd under xa-try, returning nil on failure.
+// !caps: (!fs-ro !try)
+func xalCurrentDir() any {
+	r := xaTry(func() any {
+	return sysGetcwd()
+})
+	if (alEq(alAt(r, 0), alSym("ok")) && alTruthy(xalAbsPathP(alAt(r, 1)))) {
+		return alAt(r, 1)
+	} else {
+		return nil
+	}
+}
+
+// Iteratively resolve path segments via sys-lstat and sys-readlink up to 40 symlink hops (matching readlink -f).
+// !caps: !fs-ro
+func xalRealpathFLoop(cur any, segs any, hops any, wantDir any) any {
+	if (hops > 40) {
+		return nil
+	} else if (segs == nil) {
+		if (alTruthy(wantDir) && alTruthy(func() any {
+	st := sysLstat(cur)
+	return ((st == nil) || (nth(3, st) == nil))
+}())) {
+			return nil
+		} else {
+			return cur
+		}
+	} else {
+		seg := alHead(segs)
+		rem := alTail(segs)
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xalRealpathFLoop(cur, rem, hops, wantDir)
+		} else if alEqual(seg, "..") {
+			cst := sysLstat(cur)
+			if ((cst == nil) || (nth(3, cst) == nil)) {
+				return nil
+			} else {
+				return xalRealpathFLoop(xalAbsParent(cur), rem, hops, wantDir)
+			}
+		} else {
+			next := func() any { if alEqual(cur, "/") { return alCat("/", seg) }; return alCat(cur, "/", seg) }()
+			st := sysLstat(next)
+			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
+				tgt := sysReadlink(next)
+				if ((tgt == nil) || (alLen(tgt) == 0) || alTruthy(xalHasBadCtrlP(tgt))) {
+					return nil
+				} else {
+					ttrail := ((alLen(tgt) > 1) && (alAt(tgt, alWrap((alLen(tgt) - 1))) == 47))
+					nwant := func() any { if (rem == nil) { return alOr(wantDir, func() any { return ttrail }) }; return wantDir }()
+					tsegs := xalSplitSegs(tgt)
+					base := func() any { if alTruthy(xalAbsPathP(tgt)) { return "/" }; return cur }()
+					return xalRealpathFLoop(base, append(tsegs, rem), alWrap((hops + 1)), nwant)
+				}
+			} else if (rem == nil) {
+				if (alTruthy(wantDir) && ((st == nil) || (nth(3, st) == nil))) {
+					return nil
+				} else {
+					return next
+				}
+			} else if ((!(st == nil)) && (!(nth(3, st) == nil))) {
+				return xalRealpathFLoop(next, rem, hops, wantDir)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Resolve canonical absolute path via native syscalls without forking, or return nil on failure.
+// !caps: (!fs-ro !try)
+func xalRealpathF(path any) any {
+	if ((path == nil) || (alLen(path) == 0) || alTruthy(xalHasBadCtrlP(path))) {
+		return nil
+	} else {
+		wantDir := ((alLen(path) > 1) && (alAt(path, alWrap((alLen(path) - 1))) == 47))
+		absP := func() any {
+	if alTruthy(xalAbsPathP(path)) {
+		return path
+	} else {
+		cwd := xalCurrentDir()
+		if (cwd == nil) {
+			return nil
+		} else {
+			return xalPathJoin(cwd, path)
+		}
+	}
+}()
+		if (absP == nil) {
+			return nil
+		} else {
+			return xalRealpathFLoop("/", xalSplitSegs(absP), 0, wantDir)
+		}
+	}
+}
+
+// Return POSIX logical CWD ($PWD when valid existing dir resolving to physical CWD, else physical CWD) or nil.
+// !caps: (!fs-ro !exec !try)
+func xalLogicalCwd() any {
+	phys := xalCurrentDir()
+	if (phys == nil) {
+		return nil
+	} else {
+		pwdRaw := xalGetenv("PWD")
+		if ((!(pwdRaw == nil)) && alTruthy(xalAbsPathP(pwdRaw)) && (!alTruthy(xalHasBadCtrlP(pwdRaw)))) {
+			pwdClean := xalStripTrailSlashes(pwdRaw)
+			if ((!alTruthy(xalHasDotSegP(xalSplitSegs(pwdClean)))) && alTruthy(xalDirP(pwdClean)) && alEqual(xalRealpathF(pwdClean), phys)) {
+				return pwdClean
+			} else {
+				return phys
+			}
+		} else {
+			return phys
+		}
+	}
+}
+
+// Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
+// !caps: !fs-ro
+func xalWalkAbsSymlinkStack(segs any, stk any) any {
+	if (segs == nil) {
+		return nil
+	} else {
+		seg := alHead(segs)
+		rem := alTail(segs)
+		if (alEqual(seg, "") || alEqual(seg, ".")) {
+			return xalWalkAbsSymlinkStack(rem, stk)
+		} else if alEqual(seg, "..") {
+			return xalWalkAbsSymlinkStack(rem, func() any { if (stk == nil) { return nil }; return alTail(stk) }())
+		} else {
+			next := func() any { if (stk == nil) { return alCat("/", seg) }; return alCat(alHead(stk), "/", seg) }()
+			if alTruthy(xalLstatSymlinkP(next)) {
+				return next
+			} else {
+				return xalWalkAbsSymlinkStack(rem, alCons(next, stk))
+			}
+		}
+	}
+}
+
+// Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot bypass symlink checks.
+// !caps: !fs-ro
+func xalCheckAbsSymlinkHit(absPath any) any {
+	return xalWalkAbsSymlinkStack(xalSplitSegs(absPath), nil)
+}
+
+// Walk every prefix of a writable cache path (expanding logical $PWD for relative paths) and return the first symlink found.
+// !caps: (!fs-ro !exec !try)
+func xalPathSymlinkHit(path any) any {
+	if ((path == nil) || (alLen(path) == 0)) {
+		return nil
+	} else if alTruthy(xalHasBadCtrlP(path)) {
+		return path
+	} else {
+		p := xalStripTrailSlashes(path)
+		if alTruthy(xalAbsPathP(p)) {
+			return xalCheckAbsSymlinkHit(p)
+		} else {
+			lcwd := xalLogicalCwd()
+			if (lcwd == nil) {
+				return path
+			} else {
+				return xalCheckAbsSymlinkHit(xalPathJoin(lcwd, p))
+			}
+		}
+	}
+}
+
+// Verify symlink-free prefixes, ancestor ownership/permissions, and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
+// !caps: (!fs-ro !exec !try)
+func xalPrepareCacheDir(path any) any {
+	if ((path == nil) || (alLen(path) == 0) || alTruthy(xalHasBadCtrlP(path)) || (!(xalPathSymlinkHit(path) == nil))) {
+		return nil
+	} else {
+		cpath := xalStripTrailSlashes(path)
+		lst := sysLstat(cpath)
+		if (alTruthy(lst) && ((nth(2, lst) & 61440) == 40960)) {
+			return nil
+		} else {
+			needTmp, needOld := func() any { if (alTruthy(lst) && alTruthy(nth(3, lst))) { return xalCacheReapNeeds(cpath) }; return alValues(nil, nil) }()
+			check := alCat("set -eu; umask 077; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); chk_pfx \"$directory\"; ", xalShMeScript(), xalCheckAncestorsScript(), "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; ", "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; ", xalCheckCacheEntriesScript(), func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "printf %s \"$directory\"")
+			res := sysExec([]any{"/bin/sh", "-c", check, "_", cpath}, "")
+			if (alHead(res) == 0) {
+				return alHead(alTail(res))
+			} else {
+				return nil
+			}
 		}
 	}
 }
@@ -8787,55 +9060,59 @@ func xalNormTarget(tgt string) any {
 // Single-shell combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors in ONE /usr/bin/stat call.
 // Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
 // !caps: (!fs-ro !exec !try)
-func xalPreflightBuild(cacheDir any, outElf any) any {
-	envBuf := xalReadProcEnv()
-	cdirClean := xalStripTrailSlashes(cacheDir)
-	cdirLst := sysLstat(cdirClean)
-	if (envBuf == nil) {
-		return alValues(alSym("fallback"), nil, nil, nil, nil)
-	} else if (alTruthy(cdirLst) && ((nth(2, cdirLst) & 61440) == 40960)) {
-		return alValues(alSym("bad-cache"), nil, nil, nil, nil)
+func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
+	if ((cacheDir == nil) || (alLen(cacheDir) == 0) || alTruthy(xalHasBadCtrlP(cacheDir)) || (!(xalPathSymlinkHit(cacheDir) == nil))) {
+		return alSym("bad-cache"), nil, nil, nil, nil
 	} else {
-		rawKf, _expKf := xalDefaultKeyFromEnv(envBuf)
-		rawKd := func() any { if (alTruthy(rawKf) && (alLen(rawKf) > 1) && (alAt(rawKf, 0) == 47)) { return xalStripTrailSlashes(xalPathDirname(rawKf)) }; return nil }()
-		rawOd := xalPathDirname(outElf)
-		cdirR := func() any { if (alTruthy(cdirLst) && alTruthy(nth(3, cdirLst))) { return xalRealpathMissing(cdirClean) }; return nil }()
-		kdLst := func() any { if alTruthy(rawKd) { return sysLstat(rawKd) }; return nil }()
-		kdSym := alAnd(kdLst, func() any { return ((nth(2, kdLst) & 61440) == 40960) })
-		kdirR := func() any { if (alTruthy(kdLst) && alTruthy(nth(3, kdLst)) && (!alTruthy(kdSym))) { return xalRealpathMissing(rawKd) }; return nil }()
-		kfR := func() any { if alTruthy(kdirR) { return xalPathJoin(kdirR, xalPathBasename(rawKf)) }; return nil }()
-		kfLst := func() any { if alTruthy(kfR) { return sysLstat(kfR) }; return nil }()
-		odR := xalRealpathMissing(rawOd)
-		odSt := func() any { if alTruthy(odR) { return sysStat(odR) }; return nil }()
-		if alTruthy(kdSym) {
-			return alValues(alSym("bad-key"), nil, nil, nil, nil)
-		} else if ((cdirR == nil) || (kdirR == nil) || (kfR == nil) || (kfLst == nil) || (!((nth(2, kfLst) & 61440) == 32768)) || (odR == nil) || (odSt == nil) || (!(alTruthy(nth(3, odSt))))) {
-			return alValues(alSym("fallback"), nil, nil, nil, nil)
+		envBuf := xalReadProcEnv()
+		cdirClean := xalStripTrailSlashes(cacheDir)
+		cdirLst := sysLstat(cdirClean)
+		if (envBuf == nil) {
+			return alSym("fallback"), nil, nil, nil, nil
+		} else if (alTruthy(cdirLst) && ((nth(2, cdirLst) & 61440) == 40960)) {
+			return alSym("bad-cache"), nil, nil, nil, nil
 		} else {
-			needTmp, needOld := xalCacheReapNeeds(cdirR)
-			script := alCat("set -eu; umask 077; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", xalShMeScript(), xalPgsafeDefsScript(), "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "next_ln() { _ln=${_st%%\"$_nl\"*}; case \"$_st\" in *\"$_nl\"*) _st=${_st#*\"$_nl\"} ;; *) _st= ;; esac; }; ", "chk_anc() { next_ln; _u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "[ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "next_ln; _cu=${_ln%% *}; _r=${_ln#* }; _ca=${_r%% *}; _r=${_r#* }; _ch=${_r%% *}; _cf=${_r#* }; ", "[ \"$_cf\" = directory ] && [ \"$_cu\" = \"$me\" ] && [ \"$_ca\" = 700 ] || exit 11; ", "next_ln; _ku=${_ln%% *}; _r=${_ln#* }; _ka=${_r%% *}; _r=${_r#* }; _kh=${_r%% *}; _kf=${_r#* }; ", "[ \"$_kf\" = directory ] && [ \"$_ku\" = \"$me\" ] && [ $((0$_ka & 022)) -eq 0 ] || exit 12; ", "next_ln; _fu=${_ln%% *}; _r=${_ln#* }; _fa=${_r%% *}; _r=${_r#* }; _fh=${_r%% *}; _ff=${_r#* }; ", "[ \"$_fu\" = \"$me\" ] && [ $((0$_fa & 077)) -eq 0 ] && [ \"$_fh\" = 1 ] && { [ \"$_ff\" = 'regular file' ] || [ \"$_ff\" = 'regular empty file' ]; } || exit 12; ", "next_ln; _ou=${_ln%% *}; _r=${_ln#* }; _oa=${_r%% *}; _r=${_r#* }; _oh=${_r%% *}; _of=${_r#* }; ", "[ \"$_of\" = directory ] || exit 13; ", "shift 4; ", "_i=0; while [ \"$_i\" -lt \"$_n_c\" ]; do chk_anc \"$1\" 11; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_k\" ]; do chk_anc \"$1\" 12; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_o\" ]; do chk_anc \"$1\" 13; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_e\" ]; do ", "next_ln; _eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; ", "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && ", "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 11; ", "shift; _i=$((_i+1)); done; ", "directory=$cdir; ", func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi")
-			res := sysExec([]any{"/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR}, "")
-			rc := alHead(res)
-			out := alHead(alTail(res))
-			if (rc == 11) {
-				return alValues(alSym("bad-cache"), nil, nil, nil, nil)
-			} else if (rc == 12) {
-				return alValues(alSym("bad-key"), nil, nil, nil, nil)
-			} else if (rc == 13) {
-				return alValues(alSym("bad-out"), nil, nil, nil, nil)
-			} else if ((!(rc == 0)) || (alLen(out) < 2)) {
-				return alValues(alSym("fallback"), nil, nil, nil, nil)
+			rawKf, _expKf := xalDefaultKeyFromEnv(envBuf)
+			rawKd := func() any { if (alTruthy(rawKf) && (alLen(rawKf) > 1) && (alAt(rawKf, 0) == 47)) { return xalStripTrailSlashes(xalPathDirname(rawKf)) }; return nil }()
+			rawOd := xalPathDirname(outElf)
+			cdirR := func() any { if (alTruthy(cdirLst) && alTruthy(nth(3, cdirLst))) { return xalRealpathMissing(cdirClean) }; return nil }()
+			kdLst := func() any { if alTruthy(rawKd) { return sysLstat(rawKd) }; return nil }()
+			kdSym := alAnd(kdLst, func() any { return ((nth(2, kdLst) & 61440) == 40960) })
+			kdirR := func() any { if (alTruthy(kdLst) && alTruthy(nth(3, kdLst)) && (!alTruthy(kdSym))) { return xalRealpathMissing(rawKd) }; return nil }()
+			kfR := func() any { if alTruthy(kdirR) { return xalPathJoin(kdirR, xalPathBasename(rawKf)) }; return nil }()
+			kfLst := func() any { if alTruthy(kfR) { return sysLstat(kfR) }; return nil }()
+			odR := xalRealpathMissing(rawOd)
+			odSt := func() any { if alTruthy(odR) { return sysStat(odR) }; return nil }()
+			if alTruthy(kdSym) {
+				return alSym("bad-key"), nil, nil, nil, nil
+			} else if ((cdirR == nil) || (kdirR == nil) || (kfR == nil) || (kfLst == nil) || (!((nth(2, kfLst) & 61440) == 32768)) || (odR == nil) || (odSt == nil) || (!(alTruthy(nth(3, odSt))))) {
+				return alSym("fallback"), nil, nil, nil, nil
 			} else {
-				rawSec := xalReadInput(kfR)
-				sec := func() any { if alTruthy(rawSec) { return xalTrimTrailLf(rawSec, alLen(rawSec)) }; return nil }()
-				tag := alAt(out, 0)
-				spath := alSub(out, 1, alLen(out))
-				sinfo := func() any { if (tag == 80) { return []any{alSym("priv"), spath, ""} }; return []any{alSym("stage"), spath} }()
-				if ((sec == nil) || (alLen(sec) < 32)) {
-					xalCleanupStageInfo(sinfo)
-					return alValues(alSym("bad-key"), nil, nil, nil, nil)
+				needTmp, needOld := xalCacheReapNeeds(cdirR)
+				script := alCat("set -eu; umask 077; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xalShMeScript(), xalPgsafeDefsScript(), "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "next_ln() { _ln=${_st%%\"$_nl\"*}; case \"$_st\" in *\"$_nl\"*) _st=${_st#*\"$_nl\"} ;; *) _st= ;; esac; }; ", "chk_anc() { next_ln; _u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "[ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "next_ln; _cu=${_ln%% *}; _r=${_ln#* }; _ca=${_r%% *}; _r=${_r#* }; _ch=${_r%% *}; _cf=${_r#* }; ", "[ \"$_cf\" = directory ] && [ \"$_cu\" = \"$me\" ] && [ \"$_ca\" = 700 ] || exit 11; ", "next_ln; _ku=${_ln%% *}; _r=${_ln#* }; _ka=${_r%% *}; _r=${_r#* }; _kh=${_r%% *}; _kf=${_r#* }; ", "[ \"$_kf\" = directory ] && [ \"$_ku\" = \"$me\" ] && [ $((0$_ka & 022)) -eq 0 ] || exit 12; ", "next_ln; _fu=${_ln%% *}; _r=${_ln#* }; _fa=${_r%% *}; _r=${_r#* }; _fh=${_r%% *}; _ff=${_r#* }; ", "[ \"$_fu\" = \"$me\" ] && [ $((0$_fa & 077)) -eq 0 ] && [ \"$_fh\" = 1 ] && { [ \"$_ff\" = 'regular file' ] || [ \"$_ff\" = 'regular empty file' ]; } || exit 12; ", "next_ln; _ou=${_ln%% *}; _r=${_ln#* }; _oa=${_r%% *}; _r=${_r#* }; _oh=${_r%% *}; _of=${_r#* }; ", "[ \"$_of\" = directory ] || exit 13; ", "shift 4; ", "_i=0; while [ \"$_i\" -lt \"$_n_c\" ]; do chk_anc \"$1\" 11; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_k\" ]; do chk_anc \"$1\" 12; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_o\" ]; do chk_anc \"$1\" 13; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_e\" ]; do ", "next_ln; _eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; ", "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && ", "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 11; ", "shift; _i=$((_i+1)); done; ", "directory=$cdir; ", func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi")
+				res := sysExec([]any{"/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR}, "")
+				rc := alHead(res)
+				out := alHead(alTail(res))
+				if (rc == 11) {
+					return alSym("bad-cache"), nil, nil, nil, nil
+				} else if (rc == 12) {
+					return alSym("bad-key"), nil, nil, nil, nil
+				} else if (rc == 13) {
+					return alSym("bad-out"), nil, nil, nil, nil
+				} else if ((!(rc == 0)) || (alLen(out) < 2)) {
+					return alSym("fallback"), nil, nil, nil, nil
 				} else {
-					return alValues(alSym("ok"), cdirR, kfR, sec, sinfo)
+					rawSec := xalReadInput(kfR)
+					sec := func() any { if alTruthy(rawSec) { return xalTrimTrailLf(rawSec, alLen(rawSec)) }; return nil }()
+					tag := alAt(out, 0)
+					spath := alSub(out, 1, alLen(out))
+					sinfo := func() any { if (tag == 80) { return []any{alSym("priv"), spath, ""} }; return []any{alSym("stage"), spath} }()
+					if ((sec == nil) || (alLen(sec) < 32)) {
+						xalCleanupStageInfo(sinfo)
+						return alSym("bad-key"), nil, nil, nil, nil
+					} else {
+						return alSym("ok"), cdirR, kfR, sec, sinfo
+					}
 				}
 			}
 		}
@@ -10195,13 +10472,23 @@ func xalStCacheDirChecks(td string) any {
 	}
 }
 
-// A refused (group-writable) cache dir must be left untouched: no reaping of old .tmp_ or old-format files.
-// !caps: (!fs !exec !try)
+// A refused (group-writable or symlinked/traversal) cache dir must be left untouched: no reaping or subdir creation.
+// !caps: (!io !fs !exec !try)
 func xalStRefusedDirCheck(td string) any {
 	bad := xalPathJoin(td, "refused")
 	t1 := xalPathJoin(bad, ".tmp_old_1.aln")
 	o1 := xalPathJoin(bad, "_plan_v1.bin")
+	victim := xalPathJoin(td, "refused_sym_victim")
+	exsub := xalPathJoin(victim, "existing_sub")
+	reald := xalPathJoin(td, "refused_real_dir")
+	symc := xalPathJoin(td, "refused_sym_cache")
+	dang := xalPathJoin(td, "refused_dang_sym")
 	_m := sysExec([]any{"/bin/mkdir", "-m", "770", bad}, "")
+	_mv := sysExec([]any{"/bin/mkdir", "-m", "700", victim}, "")
+	_me := sysExec([]any{"/bin/mkdir", "-m", "700", exsub}, "")
+	_mr := sysExec([]any{"/bin/mkdir", "-m", "700", reald}, "")
+	_ln := sysExec([]any{"/bin/ln", "-s", "--", victim, symc}, "")
+	_lnd := sysExec([]any{"/bin/ln", "-s", "--", xalPathJoin(victim, "nonexistent"), dang}, "")
 	w1 := xaTry(func() any {
 	return bytesWriteFile("x", t1, 384)
 })
@@ -10210,7 +10497,31 @@ func xalStRefusedDirCheck(td string) any {
 })
 	_t := sysExec([]any{"/usr/bin/touch", "-d", "3 hours ago", t1}, "")
 	_c := sysExec([]any{"/bin/chmod", "770", bad}, "")
-	if (!(alEq(alAt(w1, 0), alSym("ok")) && alEq(alAt(w2, 0), alSym("ok")))) {
+	exe := alHead(sysArgv())
+	comp := xalPathJoin(td, "refused_sym_fake_comp")
+	src := xalPathJoin(td, "refused_sym_u.aln")
+	man := xalPathJoin(td, "refused_sym_m.manifest")
+	wc := xaTry(func() any {
+	return bytesWriteFile("fake", comp, 448)
+})
+	ws := xaTry(func() any {
+	return bytesWriteFile("(def main () 0)\n", src, 384)
+})
+	wm := xaTry(func() any {
+	return bytesWriteFile(alCat(src, "\n"), man, 384)
+})
+	outEx := xalPathJoin(td, "refused_sym_out.elf")
+	rCwd := sysExec([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symc, exe, "--manifest", man, "--out-elf", outEx, "--compiler", comp, "--cache-dir", "rel_sub"}, "")
+	rCwdEx := sysExec([]any{"/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", symc, exe, "--manifest", man, "--out-elf", outEx, "--compiler", comp, "--cache-dir", "existing_sub"}, "")
+	pfSym := func() any {
+	st, _d, _k, _s, _si := xalPreflightBuild(xalPathJoin(symc, "existing_sub"), outEx)
+	return st
+}()
+	pfDot := func() any {
+	st, _d, _k, _s, _si := xalPreflightBuild(xalPathJoin(td, "refused_real_dir/../refused_sym_cache/existing_sub"), outEx)
+	return st
+}()
+	if (!(alEq(alAt(w1, 0), alSym("ok")) && alEq(alAt(w2, 0), alSym("ok")) && alEq(alAt(wc, 0), alSym("ok")) && alEq(alAt(ws, 0), alSym("ok")) && alEq(alAt(wm, 0), alSym("ok")))) {
 		return "refused-dir self-test: cannot create fixtures"
 	} else if alTruthy(xalPrepareCacheDir(bad)) {
 		return "refused-dir self-test: group-writable cache dir was accepted"
@@ -10218,6 +10529,30 @@ func xalStRefusedDirCheck(td string) any {
 		return "refused-dir self-test: stale .tmp_ file deleted in a refused dir"
 	} else if (sysStat(o1) == nil) {
 		return "refused-dir self-test: old-format file deleted in a refused dir"
+	} else if alTruthy(xalPrepareCacheDir(symc)) {
+		return "refused-dir self-test: direct symlink cache dir was accepted"
+	} else if alTruthy(xalPrepareCacheDir(xalPathJoin(symc, "sub"))) {
+		return "refused-dir self-test: child of symlink cache dir was accepted"
+	} else if alTruthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/sub"))) {
+		return "refused-dir self-test: ghost/../sym_cache/sub traversal was accepted"
+	} else if alTruthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/.."))) {
+		return "refused-dir self-test: ghost/../sym_cache/.. traversal was accepted"
+	} else if alTruthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/.."))) {
+		return "refused-dir self-test: ghost/../dang_sym/.. dangling symlink traversal was accepted"
+	} else if alTruthy(xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/../sub"))) {
+		return "refused-dir self-test: ghost/../dang_sym/../sub dangling symlink traversal was accepted"
+	} else if (!(alEq(pfSym, alSym("bad-cache")))) {
+		return "refused-dir self-test: xal-preflight-build accepted existing 0700 dir under symlink parent"
+	} else if (!(alEq(pfDot, alSym("bad-cache")))) {
+		return "refused-dir self-test: xal-preflight-build accepted real_dir/../sym_cache/existing_sub"
+	} else if (alHead(rCwd) == 0) {
+		return "refused-dir self-test: relative --cache-dir in symlinked CWD was accepted"
+	} else if (alHead(rCwdEx) == 0) {
+		return "refused-dir self-test: relative existing --cache-dir in symlinked CWD was accepted"
+	} else if alTruthy(sysStat(xalPathJoin(victim, "sub"))) {
+		return "refused-dir self-test: sub dir created inside symlink target"
+	} else if alTruthy(sysStat(xalPathJoin(victim, "rel_sub"))) {
+		return "refused-dir self-test: rel_sub created inside symlink target via CWD"
 	} else {
 		return nil
 	}

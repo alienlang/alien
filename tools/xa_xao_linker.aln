@@ -6374,28 +6374,213 @@
     "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 1; "
     "done; else _ce_find; fi; fi; "))
 
-;; Verify ancestor ownership/permissions and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
-(def xal-prepare-cache-dir (path) (!fs-ro !exec !try)
-  ;; Strip trailing slashes first so sys-lstat and [ ! -L ] test the path itself rather than dereferencing a symlinked dir.
-  (let* ((cpath (xal-strip-trail-slashes path))
-         (lst (sys-lstat cpath)))
-    (if (and lst (fx= (fxand (nth 2 lst) 61440) 40960))
+;; Tail-recursively scan a string for disallowed ASCII control bytes (NUL..US or DEL).
+(def xal-has-bad-ctrl-loop (s i n)
+  (cond
+    ((fx>= i n) nil)
+    ((or (fx< (at s i) 32) (fx= (at s i) 127)) t)
+    (t (xal-has-bad-ctrl-loop s (fx+ i 1) n))))
+
+;; Return true if a path contains unsafe ASCII control bytes.
+(def xal-has-bad-ctrl-p (s)
+  (if (null s) nil (xal-has-bad-ctrl-loop s 0 (len s))))
+
+;; Check whether a path is non-empty and begins with '/'.
+(def xal-abs-path-p (p)
+  (and (not (null p)) (fx> (len p) 0) (fx= (at p 0) 47)))
+
+;; Check whether a path segment list contains "." or ".." dot segments.
+(def xal-has-dot-seg-p (segs)
+  (cond
+    ((null segs) nil)
+    ((or (equal (car segs) ".") (equal (car segs) "..")) t)
+    (t (xal-has-dot-seg-p (cdr segs)))))
+
+;; Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK).
+(def xal-lstat-symlink-p (p) !fs-ro
+  (let ((st (sys-lstat p)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; Check via sys-stat whether a path exists and resolves to a directory.
+(def xal-dir-p (p) !fs-ro
+  (let ((st (sys-stat p)))
+    (and (not (null st)) (not (null (nth 3 st))))))
+
+;; Compare needle bytes against haystack starting at byte offset pos.
+(def xal-match-at-loop (hay pos needle j nlen)
+  (cond
+    ((fx>= j nlen) t)
+    ((fx= (at hay (fx+ pos j)) (at needle j))
+     (xal-match-at-loop hay pos needle (fx+ j 1) nlen))
+    (t nil)))
+
+;; Scan NUL-delimited KEY=VAL entries in /proc/self/environ for an exact variable name match.
+(def xal-proc-env-find-loop (buf pos n name nlen)
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen nlen)
+               (fx= (at buf (fx+ pos nlen)) 61)
+               (xal-match-at-loop buf pos name 0 nlen))
+        (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
+        (xal-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
+
+;; Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
+(def xal-getenv (name) (!fs-ro !exec !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (eq (at pr 0) 'ok)
+      (let* ((buf (at pr 1))
+             (hit (xal-proc-env-find-loop buf 0 (len buf) name (len name))))
+        (if (null hit) nil (cdr hit)))
+      (let* ((sh-cmd "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
+             (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
+        (if (fx= (nth 0 ex) 0) (nth 1 ex) nil)))))
+
+;; Read physical current working directory via sys-getcwd under xa-try, returning nil on failure.
+(def xal-current-dir () (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (eq (at r 0) 'ok) (xal-abs-path-p (at r 1)))
+      (at r 1)
+      nil)))
+
+;; Iteratively resolve path segments via sys-lstat and sys-readlink up to 40 symlink hops (matching readlink -f).
+(def xal-realpath-f-loop (cur segs hops want-dir) !fs-ro
+  (cond
+    ((fx> hops 40) nil)
+    ((null segs)
+     (if (and want-dir (let ((st (sys-lstat cur))) (or (null st) (null (nth 3 st)))))
+       nil
+       cur))
+    (t
+     (let ((seg (car segs))
+           (rem (cdr segs)))
+       (cond
+         ((or (equal seg "") (equal seg "."))
+          (xal-realpath-f-loop cur rem hops want-dir))
+         ((equal seg "..")
+          (let ((cst (sys-lstat cur)))
+            (if (or (null cst) (null (nth 3 cst)))
+              nil
+              (xal-realpath-f-loop (xal-abs-parent cur) rem hops want-dir))))
+         (t
+          (let* ((next (if (equal cur "/") (cat "/" seg) (cat cur "/" seg)))
+                 (st (sys-lstat next)))
+            (cond
+              ((and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+               (let ((tgt (sys-readlink next)))
+                 (if (or (null tgt) (fx= (len tgt) 0) (xal-has-bad-ctrl-p tgt))
+                   nil
+                   (let* ((ttrail (and (fx> (len tgt) 1) (fx= (at tgt (fx- (len tgt) 1)) 47)))
+                          (nwant (if (null rem) (or want-dir ttrail) want-dir))
+                          (tsegs (xal-split-segs tgt))
+                          (base (if (xal-abs-path-p tgt) "/" cur)))
+                     (xal-realpath-f-loop base (append tsegs rem) (fx+ hops 1) nwant)))))
+              ((null rem)
+               (if (and want-dir (or (null st) (null (nth 3 st))))
+                 nil
+                 next))
+              ((and (not (null st)) (not (null (nth 3 st))))
+               (xal-realpath-f-loop next rem hops want-dir))
+              (t nil)))))))))
+
+;; Resolve canonical absolute path via native syscalls without forking, or return nil on failure.
+(def xal-realpath-f (path) (!fs-ro !try)
+  (if (or (null path) (fx= (len path) 0) (xal-has-bad-ctrl-p path))
+    nil
+    (let* ((want-dir (and (fx> (len path) 1) (fx= (at path (fx- (len path) 1)) 47)))
+           (abs-p (if (xal-abs-path-p path)
+                    path
+                    (let ((cwd (xal-current-dir)))
+                      (if (null cwd) nil (xal-path-join cwd path))))))
+      (if (null abs-p)
+        nil
+        (xal-realpath-f-loop "/" (xal-split-segs abs-p) 0 want-dir)))))
+
+;; Return POSIX logical CWD ($PWD when valid existing dir resolving to physical CWD, else physical CWD) or nil.
+(def xal-logical-cwd () (!fs-ro !exec !try)
+  (let ((phys (xal-current-dir)))
+    (if (null phys)
       nil
-      (bind (need-tmp need-old) (if (and lst (nth 3 lst)) (xal-cache-reap-needs cpath) (values nil nil))
-        ;; Every ancestor must resist directory-entry replacement by other users.
-        (let* ((check (cat
-                        "set -eu; umask 077; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); "
-                        (xal-sh-me-script)
-                        (xal-check-ancestors-script)
-                        "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; "
-                        "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; "
-                        (xal-check-cache-entries-script)
-                        ;; only a directory that passed every check above is ever modified
-                        (if need-tmp (xal-reap-stale-tmps-script) "")
-                        (if need-old (xal-reap-old-format-script) "")
-                        "printf %s \"$directory\""))
-               (res (sys-exec (list "/bin/sh" "-c" check "_" cpath) "")))
-          (if (fx= (car res) 0) (cadr res) nil))))))
+      (let ((pwd-raw (xal-getenv "PWD")))
+        (if (and (not (null pwd-raw))
+                 (xal-abs-path-p pwd-raw)
+                 (not (xal-has-bad-ctrl-p pwd-raw)))
+          (let ((pwd-clean (xal-strip-trail-slashes pwd-raw)))
+            (if (and (not (xal-has-dot-seg-p (xal-split-segs pwd-clean)))
+                     (xal-dir-p pwd-clean)
+                     (equal (xal-realpath-f pwd-clean) phys))
+              pwd-clean
+              phys))
+          phys)))))
+
+;; Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
+(def xal-walk-abs-symlink-stack (segs stk) !fs-ro
+  (if (null segs)
+    nil
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (xal-walk-abs-symlink-stack rem stk))
+        ((equal seg "..")
+         (xal-walk-abs-symlink-stack rem (if (null stk) nil (cdr stk))))
+        (t
+         (let ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg))))
+           (if (xal-lstat-symlink-p next)
+             next
+             (xal-walk-abs-symlink-stack rem (cons next stk)))))))))
+
+;; Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot bypass symlink checks.
+(def xal-check-abs-symlink-hit (abs-path) !fs-ro
+  (xal-walk-abs-symlink-stack (xal-split-segs abs-path) nil))
+
+;; Walk every prefix of a writable cache path (expanding logical $PWD for relative paths) and return the first symlink found.
+(def xal-path-symlink-hit (path) (!fs-ro !exec !try)
+  (cond
+    ((or (null path) (fx= (len path) 0)) nil)
+    ((xal-has-bad-ctrl-p path) path)
+    (t
+     (let ((p (xal-strip-trail-slashes path)))
+       (if (xal-abs-path-p p)
+         (xal-check-abs-symlink-hit p)
+         (let ((lcwd (xal-logical-cwd)))
+           (if (null lcwd)
+             path
+             (xal-check-abs-symlink-hit (xal-path-join lcwd p)))))))))
+
+;; Verify symlink-free prefixes, ancestor ownership/permissions, and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
+(def xal-prepare-cache-dir (path) (!fs-ro !exec !try)
+  ;; Strip trailing slashes and reject any symlinked prefix (incremental stack walk + logical $PWD) before touching disk.
+  (if (or (null path) (fx= (len path) 0) (xal-has-bad-ctrl-p path) (not (null (xal-path-symlink-hit path))))
+    nil
+    (let* ((cpath (xal-strip-trail-slashes path))
+           (lst (sys-lstat cpath)))
+      (if (and lst (fx= (fxand (nth 2 lst) 61440) 40960))
+        nil
+        (bind (need-tmp need-old) (if (and lst (nth 3 lst)) (xal-cache-reap-needs cpath) (values nil nil))
+          ;; Every ancestor must resist directory-entry replacement by other users.
+          (let* ((check (cat
+                          "set -eu; umask 077; "
+                          "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
+                          "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
+                          "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
+                          "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; "
+                          "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
+                          "[ ! -L \"$cur\" ] || return 1; done; return 0; }; "
+                          "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); chk_pfx \"$directory\"; "
+                          (xal-sh-me-script)
+                          (xal-check-ancestors-script)
+                          "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; "
+                          "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; "
+                          (xal-check-cache-entries-script)
+                          ;; only a directory that passed every check above is ever modified
+                          (if need-tmp (xal-reap-stale-tmps-script) "")
+                          (if need-old (xal-reap-old-format-script) "")
+                          "printf %s \"$directory\""))
+                 (res (sys-exec (list "/bin/sh" "-c" check "_" cpath) "")))
+            (if (fx= (car res) 0) (cadr res) nil)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Native POSIX Path Canonicalization & Zero-Fork Alias Verification
@@ -6747,44 +6932,54 @@
 ;; Single-shell combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors in ONE /usr/bin/stat call.
 ;; Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
 (def xal-preflight-build (cache-dir out-elf) (!fs-ro !exec !try)
-  (let* ((env-buf (xal-read-proc-env))
-         (cdir-clean (xal-strip-trail-slashes cache-dir))
-         (cdir-lst (sys-lstat cdir-clean)))
-    (cond
-      ((null env-buf) (values 'fallback nil nil nil nil))
-      ((and cdir-lst (fx= (fxand (nth 2 cdir-lst) 61440) 40960))
-       (values 'bad-cache nil nil nil nil))
-      (t
-       (bind (raw-kf _exp-kf) (xal-default-key-from-env env-buf)
-         (let* ((raw-kd (if (and raw-kf (fx> (len raw-kf) 1) (fx= (at raw-kf 0) 47))
-                          (xal-strip-trail-slashes (xal-path-dirname raw-kf))
-                          nil))
-                (raw-od (xal-path-dirname out-elf))
-                (cdir-r (if (and cdir-lst (nth 3 cdir-lst)) (xal-realpath-missing cdir-clean) nil))
-                (kd-lst (if raw-kd (sys-lstat raw-kd) nil))
-                (kd-sym (and kd-lst (fx= (fxand (nth 2 kd-lst) 61440) 40960)))
-                (kdir-r (if (and kd-lst (nth 3 kd-lst) (not kd-sym))
-                          (xal-realpath-missing raw-kd)
-                          nil))
-                (kf-r (if kdir-r (xal-path-join kdir-r (xal-path-basename raw-kf)) nil))
-                (kf-lst (if kf-r (sys-lstat kf-r) nil))
-                (od-r (xal-realpath-missing raw-od))
-                (od-st (if od-r (sys-stat od-r) nil)))
-           (cond
-             (kd-sym (values 'bad-key nil nil nil nil))
-             ((or (null cdir-r) (null kdir-r) (null kf-r)
-                  (null kf-lst) (not (fx= (fxand (nth 2 kf-lst) 61440) 32768))
-                  (null od-r) (null od-st) (not (nth 3 od-st)))
-              (values 'fallback nil nil nil nil))
-             (t
-              (bind (need-tmp need-old) (xal-cache-reap-needs cdir-r)
-               (let* ((script
-                        (cat
-                          "set -eu; umask 077; "
-                          "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; "
-                          (xal-sh-me-script)
-                          (xal-pgsafe-defs-script)
-                          "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
+  (if (or (null cache-dir) (fx= (len cache-dir) 0) (xal-has-bad-ctrl-p cache-dir)
+          (not (null (xal-path-symlink-hit cache-dir))))
+    (values 'bad-cache nil nil nil nil)
+    (let* ((env-buf (xal-read-proc-env))
+           (cdir-clean (xal-strip-trail-slashes cache-dir))
+           (cdir-lst (sys-lstat cdir-clean)))
+      (cond
+        ((null env-buf) (values 'fallback nil nil nil nil))
+        ((and cdir-lst (fx= (fxand (nth 2 cdir-lst) 61440) 40960))
+         (values 'bad-cache nil nil nil nil))
+        (t
+         (bind (raw-kf _exp-kf) (xal-default-key-from-env env-buf)
+           (let* ((raw-kd (if (and raw-kf (fx> (len raw-kf) 1) (fx= (at raw-kf 0) 47))
+                            (xal-strip-trail-slashes (xal-path-dirname raw-kf))
+                            nil))
+                  (raw-od (xal-path-dirname out-elf))
+                  (cdir-r (if (and cdir-lst (nth 3 cdir-lst)) (xal-realpath-missing cdir-clean) nil))
+                  (kd-lst (if raw-kd (sys-lstat raw-kd) nil))
+                  (kd-sym (and kd-lst (fx= (fxand (nth 2 kd-lst) 61440) 40960)))
+                  (kdir-r (if (and kd-lst (nth 3 kd-lst) (not kd-sym))
+                            (xal-realpath-missing raw-kd)
+                            nil))
+                  (kf-r (if kdir-r (xal-path-join kdir-r (xal-path-basename raw-kf)) nil))
+                  (kf-lst (if kf-r (sys-lstat kf-r) nil))
+                  (od-r (xal-realpath-missing raw-od))
+                  (od-st (if od-r (sys-stat od-r) nil)))
+             (cond
+               (kd-sym (values 'bad-key nil nil nil nil))
+               ((or (null cdir-r) (null kdir-r) (null kf-r)
+                    (null kf-lst) (not (fx= (fxand (nth 2 kf-lst) 61440) 32768))
+                    (null od-r) (null od-st) (not (nth 3 od-st)))
+                (values 'fallback nil nil nil nil))
+               (t
+                (bind (need-tmp need-old) (xal-cache-reap-needs cdir-r)
+                 (let* ((script
+                          (cat
+                            "set -eu; umask 077; "
+                            "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; "
+                            "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
+                            "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
+                            "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
+                            "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; "
+                            "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
+                            "[ ! -L \"$cur\" ] || return 1; done; return 0; }; "
+                            (xal-sh-me-script)
+                            (xal-pgsafe-defs-script)
+                            "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; "
+                            "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
                           "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; "
                           "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; "
                           "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; "
@@ -6849,7 +7044,7 @@
                            (sinfo (if (fx= tag 80) (vec 'priv spath "") (vec 'stage spath))))
                       (if (or (null sec) (fx< (len sec) 32))
                         (progn (xal-cleanup-stage-info sinfo) (values 'bad-key nil nil nil nil))
-                        (values 'ok cdir-r kf-r sec sinfo)))))))))))))))
+                        (values 'ok cdir-r kf-r sec sinfo))))))))))))))))
 
 ;; Top-level incremental manifest builder: check aliases natively, run single-stat preflight (with fallback), retain compiler bytes in RAM, and run the build pipeline.
 (def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
@@ -8148,21 +8343,68 @@
            ((not (eq (at pl 0) 'ok)) "cache self-test: old-format plan cache was not ignored")
            (t nil)))))))
 
-;; A refused (group-writable) cache dir must be left untouched: no reaping of old .tmp_ or old-format files.
-(def xal-st-refused-dir-check ((td str)) (!fs !exec !try)
+;; A refused (group-writable or symlinked/traversal) cache dir must be left untouched: no reaping or subdir creation.
+(def xal-st-refused-dir-check ((td str)) (!io !fs !exec !try)
   (let* ((bad (xal-path-join td "refused"))
          (t1 (xal-path-join bad ".tmp_old_1.aln"))
          (o1 (xal-path-join bad "_plan_v1.bin"))
+         (victim (xal-path-join td "refused_sym_victim"))
+         (exsub (xal-path-join victim "existing_sub"))
+         (reald (xal-path-join td "refused_real_dir"))
+         (symc (xal-path-join td "refused_sym_cache"))
+         (dang (xal-path-join td "refused_dang_sym"))
          (_m (sys-exec (list "/bin/mkdir" "-m" "770" bad) ""))
+         (_mv (sys-exec (list "/bin/mkdir" "-m" "700" victim) ""))
+         (_me (sys-exec (list "/bin/mkdir" "-m" "700" exsub) ""))
+         (_mr (sys-exec (list "/bin/mkdir" "-m" "700" reald) ""))
+         (_ln (sys-exec (list "/bin/ln" "-s" "--" victim symc) ""))
+         (_lnd (sys-exec (list "/bin/ln" "-s" "--" (xal-path-join victim "nonexistent") dang) ""))
          (w1 (xa-try (lambda () (bytes-write-file "x" t1 384))))
          (w2 (xa-try (lambda () (bytes-write-file "x" o1 384))))
          (_t (sys-exec (list "/usr/bin/touch" "-d" "3 hours ago" t1) ""))
-         (_c (sys-exec (list "/bin/chmod" "770" bad) "")))
+         (_c (sys-exec (list "/bin/chmod" "770" bad) ""))
+         (exe (car (sys-argv)))
+         (comp (xal-path-join td "refused_sym_fake_comp"))
+         (src (xal-path-join td "refused_sym_u.aln"))
+         (man (xal-path-join td "refused_sym_m.manifest"))
+         (wc (xa-try (lambda () (bytes-write-file "fake" comp 448))))
+         (ws (xa-try (lambda () (bytes-write-file "(def main () 0)\n" src 384))))
+         (wm (xa-try (lambda () (bytes-write-file (cat src "\n") man 384))))
+         (out-ex (xal-path-join td "refused_sym_out.elf"))
+         (r-cwd (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_"
+                                symc exe "--manifest" man "--out-elf" out-ex
+                                "--compiler" comp "--cache-dir" "rel_sub")
+                          ""))
+         (r-cwd-ex (sys-exec (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_"
+                                   symc exe "--manifest" man "--out-elf" out-ex
+                                   "--compiler" comp "--cache-dir" "existing_sub")
+                             ""))
+         (pf-sym (bind (st _d _k _s _si) (xal-preflight-build (xal-path-join symc "existing_sub") out-ex) st))
+         (pf-dot (bind (st _d _k _s _si) (xal-preflight-build (xal-path-join td "refused_real_dir/../refused_sym_cache/existing_sub") out-ex) st)))
     (cond
-      ((not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok))) "refused-dir self-test: cannot create fixtures")
+      ((not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok) (eq (at wc 0) 'ok) (eq (at ws 0) 'ok) (eq (at wm 0) 'ok)))
+       "refused-dir self-test: cannot create fixtures")
       ((xal-prepare-cache-dir bad) "refused-dir self-test: group-writable cache dir was accepted")
       ((null (sys-stat t1)) "refused-dir self-test: stale .tmp_ file deleted in a refused dir")
       ((null (sys-stat o1)) "refused-dir self-test: old-format file deleted in a refused dir")
+      ((xal-prepare-cache-dir symc) "refused-dir self-test: direct symlink cache dir was accepted")
+      ((xal-prepare-cache-dir (xal-path-join symc "sub")) "refused-dir self-test: child of symlink cache dir was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_sym_cache/sub"))
+       "refused-dir self-test: ghost/../sym_cache/sub traversal was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_sym_cache/.."))
+       "refused-dir self-test: ghost/../sym_cache/.. traversal was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_dang_sym/.."))
+       "refused-dir self-test: ghost/../dang_sym/.. dangling symlink traversal was accepted")
+      ((xal-prepare-cache-dir (xal-path-join td "refused_ghost/../refused_dang_sym/../sub"))
+       "refused-dir self-test: ghost/../dang_sym/../sub dangling symlink traversal was accepted")
+      ((not (eq pf-sym 'bad-cache))
+       "refused-dir self-test: xal-preflight-build accepted existing 0700 dir under symlink parent")
+      ((not (eq pf-dot 'bad-cache))
+       "refused-dir self-test: xal-preflight-build accepted real_dir/../sym_cache/existing_sub")
+      ((fx= (car r-cwd) 0) "refused-dir self-test: relative --cache-dir in symlinked CWD was accepted")
+      ((fx= (car r-cwd-ex) 0) "refused-dir self-test: relative existing --cache-dir in symlinked CWD was accepted")
+      ((sys-stat (xal-path-join victim "sub")) "refused-dir self-test: sub dir created inside symlink target")
+      ((sys-stat (xal-path-join victim "rel_sub")) "refused-dir self-test: rel_sub created inside symlink target via CWD")
       (t nil))))
 
 ;; Self-test assertion requiring xal-output-cache-alias to reject an aliased output path with the expected diagnostic.

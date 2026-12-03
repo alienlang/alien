@@ -256,6 +256,23 @@
     nil
     (xac-has-bad-ctrl-loop s 0 (len s))))
 
+;; Identify any ASCII control byte (NUL..US including tab/LF/CR, plus DEL) forbidden in filesystem paths.
+(def xac-bad-path-ctrl-byte-p ((cc i64)) -> bool
+  (or (fx< cc 32) (fx= cc 127)))
+
+;; Tail-recursively scan a path string for disallowed ASCII control bytes (including tab/LF/CR).
+(def xac-has-bad-path-ctrl-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xac-bad-path-ctrl-byte-p (at s i)) t)
+    (t (xac-has-bad-path-ctrl-loop s (fx+ i 1) n))))
+
+;; Return true if a filesystem path contains any ASCII control byte (NUL..US or DEL).
+(def xac-has-bad-path-ctrl-p ((s any)) -> bool
+  (if (null s)
+    nil
+    (xac-has-bad-path-ctrl-loop s 0 (len s))))
+
 ;; Map a special byte to its Alien string literal escape sequence, dropping raw control bytes.
 (def xac-lisp-esc-char ((cc i64)) -> str
   (cond
@@ -690,7 +707,7 @@
               (t nil)))))))))
 
 ;; Canonicalize path using native syscalls without forking; allow-missing selects readlink -m vs -f rules.
-(def xac-realpath-core ((path any) (allow-missing bool)) -> any !fs-ro
+(def xac-realpath-core ((path any) (allow-missing bool)) -> any (!fs-ro !try)
   (if (or (null path) (fx= (len path) 0) (xac-has-bad-ctrl-p path))
     nil
     (let* ((trail (and (fx> (len path) 1) (fx= (at path -1) 47)))
@@ -703,11 +720,11 @@
         (xac-realpath-loop "/" (xac-split-path-segs abs-p) 0 allow-missing trail)))))
 
 ;; Canonical absolute path of PATH (symlinks resolved, matching readlink -f) or nil.
-(def xac-realpath ((path any)) -> any !fs-ro
+(def xac-realpath ((path any)) -> any (!fs-ro !try)
   (xac-realpath-core path nil))
 
 ;; Canonical absolute path of PATH allowing missing components (matching readlink -m) or nil.
-(def xac-realpath-missing ((path any)) -> any !fs-ro
+(def xac-realpath-missing ((path any)) -> any (!fs-ro !try)
   (xac-realpath-core path t))
 
 ;; Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD.
@@ -757,7 +774,7 @@
 (def xac-mktemp-dir ((pfx str)) -> (xac-Result str) !exec
   (let* ((ex (sys-exec
                (list "/bin/sh" "-c"
-                     "PATH=/usr/bin:/bin; d=$(mktemp -d \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\""
+                     "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf %s \"$d\""
                      "_" pfx)
                ""))
          (rc (nth 0 ex))
@@ -780,12 +797,18 @@
     p
     (cat "./" p)))
 
-;; Verify that the current user has execute permission on path, fast-pathing mode 0111 (u+x, g+x, o+x) via sys-stat.
+;; Verify via kernel eaccess (test -x) that the current user can execute path, respecting noexec mounts and POSIX ACLs.
 (def xac-exec-ok-p ((path str)) -> bool (!fs-ro !exec)
   (let ((st (sys-stat path)))
-    (if (and (not (null st)) (not (nth 3 st)) (fx= (fxand (nth 2 st) 73) 73))
-      t
-      (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))))
+    (if (or (null st)
+            (nth 3 st)
+            (not (fx= (fxand (nth 2 st) 61440) 32768))
+            (fx= (fxand (nth 2 st) 73) 0))
+      nil
+      (let ((rc (nth 0 (sys-exec (list "test" "-x" path) ""))))
+        (if (fx= rc 127)
+          (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0)
+          (fx= rc 0))))))
 
 ;; Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
 (def xac-resolve-tool ((opts xac-Opts) (key str) (self-dir str) (names xac-StrList) (label str) (flag str)) -> (xac-Result str) (!fs-ro !exec)
@@ -1419,25 +1442,45 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
-(def xac-resolve-daemon-dir ((opts xac-Opts) (create-p bool)) -> (xac-Result str) (!fs-ro !exec)
-  (let ((d (get opts "daemon-dir")))
-    (if (and (not (null d)) (or (fx= (len d) 0) (xac-has-bad-ctrl-p d)))
-      (cons nil "invalid --daemon-dir path")
-      (let* ((sh-def "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"")
-             (sh-chk (if create-p
-                       "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p \"$d\") || exit 1; fi; chmod 700 \"$d\" || exit 1; printf %s \"$d\""
-                       "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\")\" = 700 ] || exit 1; fi; printf %s \"$d\""))
-             (ex (if (null d)
-                   (sys-exec (list "/bin/sh" "-c" (cat sh-def "; " sh-chk)) "")
-                   (sys-exec (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " sh-chk) "_" d) "")))
-             (rc (nth 0 ex))
-             (out (nth 1 ex)))
-        (if (and (fx= rc 0) (fx> (len out) 0))
-          (let ((cwd (if (xac-abs-path-p out) nil (xac-current-dir))))
-            (if (or (xac-abs-path-p out) cwd)
-              (cons t (xac-caller-path cwd out))
-              (cons nil "could not resolve daemon directory")))
-          (cons nil "untrusted or inaccessible daemon directory"))))))
+(def xac-resolve-daemon-dir ((opts xac-Opts) (create-p bool)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let* ((d (get opts "daemon-dir"))
+         (xdg (if (null d) (xac-getenv "XDG_RUNTIME_DIR") nil))
+         (xdg-ne (and (not (null xdg)) (fx> (len xdg) 0))))
+    (cond
+      ((and (not (null d)) (or (fx= (len d) 0) (xac-has-bad-path-ctrl-p d)))
+       (cons nil "invalid --daemon-dir path"))
+      ((and (not (null d)) (not (null (xac-path-symlink-hit d))))
+       (cons nil (cat "Security error: refusing symlinked --daemon-dir path: " (xac-path-symlink-hit d))))
+      ((and xdg-ne (xac-has-bad-path-ctrl-p xdg))
+       (cons nil "invalid XDG_RUNTIME_DIR path"))
+      ((and xdg-ne (not (null (xac-path-symlink-hit xdg))))
+       (cons nil (cat "Security error: refusing symlinked daemon runtime directory: " (xac-path-symlink-hit xdg))))
+      (t
+       (let* ((sh-pfx (cat "chk_pfx() { p=\"$1\"; "
+                           "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
+                           "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
+                           "cur=\"/\"; p=\"${p#/}\"; "
+                           "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
+                           "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; "
+                           "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
+                           "[ ! -L \"$cur\" ] || return 1; done; return 0; }; "
+                           "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; "
+                           "chk_pfx \"$d\" || exit 1; "))
+              (sh-def "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"")
+              (sh-chk (if create-p
+                        (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
+                        (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\"")))
+              (ex (if (null d)
+                    (sys-exec (list "/bin/sh" "-c" (cat sh-def "; " sh-chk)) "")
+                    (sys-exec (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " sh-chk) "_" d) "")))
+              (rc (nth 0 ex))
+              (out (nth 1 ex)))
+         (if (and (fx= rc 0) (fx> (len out) 0))
+           (let ((cwd (if (xac-abs-path-p out) nil (xac-current-dir))))
+             (if (or (xac-abs-path-p out) cwd)
+               (cons t (xac-caller-path cwd out))
+               (cons nil "could not resolve daemon directory")))
+           (cons nil "untrusted or inaccessible daemon directory")))))))
 
 ;; Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 (def xac-check-daemon-sock ((ddir str) (sock str)) -> str !exec
@@ -1628,7 +1671,7 @@
        (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")))))
 
 ;; Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
-(def xac-do-daemon-start ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-daemon-start ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "daemon-start" e 1 t0))
     ((compiler (xac-resolve-compiler opts self-dir))
      (ddir (xac-resolve-daemon-dir opts t)))
@@ -1690,7 +1733,7 @@
             (cons nil "daemon did not stop before the RPC deadline"))))))))
 
 ;; Handle --daemon-stop: lock the daemon directory, shut down the managed daemon cleanly, and report result.
-(def xac-do-daemon-stop ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-daemon-stop ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "daemon-stop" e 1 t0))
     ((ddir (xac-resolve-daemon-dir opts nil)))
     (let* ((sock (xac-path-join ddir "alien.sock"))
@@ -1718,7 +1761,7 @@
           0)))))
 
 ;; Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status.
-(def xac-do-daemon-status ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec)
+(def xac-do-daemon-status ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "daemon-status" e 1 t0))
     ((ddir (xac-resolve-daemon-dir opts nil)))
     (let* ((sock (xac-path-join ddir "alien.sock"))
@@ -1769,7 +1812,7 @@
     (fx= (nth 0 ex) 0)))
 
 ;; Handle --setup-git-diff: configure diff.alien.textconv with a canonical render path and safely update .gitattributes.
-(def xac-do-setup-git-diff ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-setup-git-diff ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (xac-let-ok-with (e (xac-err-opts opts "setup-git-diff" e 1 t0))
     ((render-bin0 (xac-resolve-render-bin opts self-dir)))
     (let* (;; Security: git resolves a relative textconv path inside the work tree
@@ -2024,7 +2067,7 @@
                 fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
 
 ;; Handle --jit-aln: route --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
-(def xac-do-jit ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-jit ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((safe-jit (not (null (get opts "safe-jit"))))
         (sandbox (not (null (get opts "sandbox"))))
         (b (get opts "backend")))
@@ -2177,50 +2220,59 @@
         nrc))))
 
 ;; Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
-(def xac-build-xao ((opts xac-Opts) (compiler str) (self-dir str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec)
-  (let ((sec-err (xac-unsupported-xao-flags-err opts "--xao-cache")))
-    (if (not (null sec-err))
-      (xac-err-opts opts "compile" sec-err 1 t0)
-      (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-        ((linker (xac-resolve-xao-linker opts self-dir)))
-        (if (xac-output-alias-p bin-path linker)
-          (xac-err-opts opts "compile" "output aliases the XAO linker" 1 t0)
-          (let ((man-opt (get opts "manifest")))
-            (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-              ((tmp-dir (if (null man-opt) (xac-mktemp-dir "xa_cli_man") (cons t nil))))
-              (let* ((tmp-man (if (null man-opt) (xac-path-join tmp-dir "tmp.manifest") nil))
-                     (man-path (if (null man-opt) tmp-man man-opt)))
-                (progn
-                  (if (not (null tmp-man))
-                    (let* ((xfiles (get opts "xao-files"))
-                           (mtxt (if (null xfiles)
-                                   (cat (get opts "file") "\n")
-                                   (cat (string-join xfiles "\n") "\n"))))
-                      (write-file tmp-man mtxt))
-                    nil)
-                  (let* ((workers-s (get opts "workers"))
-                         (r0 (reverse (list linker
-                                            "--manifest" man-path
-                                            "--out-elf" bin-path
-                                            "--compiler" compiler
-                                            "--cache-dir" (get opts "xao-cache"))))
-                         (r1 (if (xac-pos-uint-str workers-s)
-                               (xac-push-opt-kv r0 "--workers" workers-s)
-                               r0))
-                         (r2 (if (xac-a64-target-p opts)
-                               (xac-push-opt-kv r1 "--target" "aarch64-linux")
-                               r1))
-                         (cmd (reverse r2))
-                         (ex (sys-exec cmd ""))
-                         (rc (nth 0 ex))
-                         (out (nth 1 ex))
-                         (err (nth 2 ex)))
-                    (progn
-                      (xac-rm-temp-dir tmp-dir)
-                      (cond
-                        ((not (fx= rc 0))
-                         (xac-emit-build-fail opts out err rc "xao linker failed" t0))
-                        ((not (xac-regular-file-p bin-path))
+(def xac-build-xao ((opts xac-Opts) (compiler str) (self-dir str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
+  (let* ((sec-err (xac-unsupported-xao-flags-err opts "--xao-cache"))
+         (xao-dir (get opts "xao-cache"))
+         (bad-xao (and (not (null xao-dir)) (or (fx= (len xao-dir) 0) (xac-has-bad-path-ctrl-p xao-dir))))
+         (xao-hit (if (or (not (null sec-err)) (null xao-dir) bad-xao) nil (xac-path-symlink-hit xao-dir))))
+    (cond
+      ((not (null sec-err))
+       (xac-err-opts opts "compile" sec-err 1 t0))
+      (bad-xao
+       (xac-err-opts opts "compile" "invalid --xao-cache path" 1 t0))
+      ((not (null xao-hit))
+       (xac-err-opts opts "compile" (cat "Security error: refusing symlinked --xao-cache path: " xao-hit) 1 t0))
+      (t
+       (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+         ((linker (xac-resolve-xao-linker opts self-dir)))
+         (if (xac-output-alias-p bin-path linker)
+           (xac-err-opts opts "compile" "output aliases the XAO linker" 1 t0)
+           (let ((man-opt (get opts "manifest")))
+             (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+               ((tmp-dir (if (null man-opt) (xac-mktemp-dir "xa_cli_man") (cons t nil))))
+               (let* ((tmp-man (if (null man-opt) (xac-path-join tmp-dir "tmp.manifest") nil))
+                      (man-path (if (null man-opt) tmp-man man-opt)))
+                 (progn
+                   (if (not (null tmp-man))
+                     (let* ((xfiles (get opts "xao-files"))
+                            (mtxt (if (null xfiles)
+                                    (cat (get opts "file") "\n")
+                                    (cat (string-join xfiles "\n") "\n"))))
+                       (write-file tmp-man mtxt))
+                     nil)
+                   (let* ((workers-s (get opts "workers"))
+                          (r0 (reverse (list linker
+                                             "--manifest" man-path
+                                             "--out-elf" bin-path
+                                             "--compiler" compiler
+                                             "--cache-dir" xao-dir)))
+                          (r1 (if (xac-pos-uint-str workers-s)
+                                (xac-push-opt-kv r0 "--workers" workers-s)
+                                r0))
+                          (r2 (if (xac-a64-target-p opts)
+                                (xac-push-opt-kv r1 "--target" "aarch64-linux")
+                                r1))
+                          (cmd (reverse r2))
+                          (ex (sys-exec cmd ""))
+                          (rc (nth 0 ex))
+                          (out (nth 1 ex))
+                          (err (nth 2 ex)))
+                     (progn
+                       (xac-rm-temp-dir tmp-dir)
+                       (cond
+                         ((not (fx= rc 0))
+                          (xac-emit-build-fail opts out err rc "xao linker failed" t0))
+                         ((not (xac-regular-file-p bin-path))
                           (if (get opts "json")
                             (xac-emit-json-err "compile"
                               (xac-pick-err-msg out err (cat "xao linker produced no output: " bin-path))
@@ -2231,7 +2283,7 @@
                          (t
                           (progn
                             (if emit-ok (xac-emit-build-ok opts bin-path "xao" err t0) nil)
-                            0))))))))))))))
+                            0)))))))))))))))
 
 ;; Serialize caps, shake, optional profile, packed, O2, contract-check, and trace flags as an S-expression arg list.
 (def xac-elf-args-str ((opts xac-Opts) (with-prof bool)) -> str
@@ -2393,17 +2445,19 @@
        (null (get opts "gc-size"))
        (null (get opts "profile"))))
 
-;; Resolve the caller's physical working directory directly via getcwd(2) without forking.
-(def xac-current-dir () -> any !fs-ro
-  (let ((d (sys-getcwd)))
-    (if (xac-abs-path-p d) d nil)))
+;; Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
+(def xac-current-dir () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (eq (at r 0) 'ok) (xac-abs-path-p (at r 1)))
+      (at r 1)
+      nil)))
 
 ;; Absolutize a relative path against the caller's working directory for daemon IPC requests.
 (def xac-caller-path ((cwd any) (path str)) -> str
   (if (xac-abs-path-p path) path (xac-path-join cwd path)))
 
 ;; Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
-(def xac-try-build-fast ((opts xac-Opts) (compiler str) (bin-path str)) -> bool (!fs !exec)
+(def xac-try-build-fast ((opts xac-Opts) (compiler str) (bin-path str)) -> bool (!fs !exec !try)
   (let* ((man (get opts "manifest"))
          (src (or man (get opts "file")))
          (cwd (xac-current-dir))
@@ -2565,7 +2619,7 @@
           nrc)))))
 
 ;; Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
-(def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec)
+(def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let* ((destination (get opts "bin"))
          ;; An explicit XAO destination is published by the linker, including
          ;; its support for creating a missing destination parent.
@@ -2691,7 +2745,7 @@
           nrc)))))
 
 ;; Handle --lean mode: bundle imports, expand macros, optionally run alien-opt, and extract to Lean 4.
-(def xac-do-lean ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-lean ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
       ((get opts "no-typecheck")
@@ -2765,7 +2819,7 @@
           nrc)))))
 
 ;; Handle --render mode: bundle imports, expand macros, optionally run alien-opt, and render to the target syntax.
-(def xac-do-render ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-render ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
       ((xac-a64-target-p opts)
@@ -2873,35 +2927,43 @@
                  nrc)))))))))
 
 ;; Validate ownership/permissions along --xao-cache ancestors and atomically cache a SHA-256-keyed multi-file bundle.
-(def xac-ensure-bundle-cached ((xao-dir any) (bundle-src str)) -> (xac-Result str) (!fs-ro !exec)
+(def xac-ensure-bundle-cached ((xao-dir any) (bundle-src str)) -> (xac-Result str) (!fs-ro !exec !try)
   (cond
-    ((or (null xao-dir) (fx= (len xao-dir) 0) (xac-has-bad-ctrl-p xao-dir))
+    ((or (null xao-dir) (fx= (len xao-dir) 0) (xac-has-bad-path-ctrl-p xao-dir))
      (cons nil "invalid --xao-cache path"))
-    ((xac-path-symlink-hit xao-dir)
-     (cons nil (cat "Security error: refusing symlinked --xao-cache path: " xao-dir)))
     (t
-     (let* ((script (cat
-                      "set -eu; PATH=/usr/bin:/bin; umask 077; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); me=$(id -u); "
-                      "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; "
-                      "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; "
-                      "parent=$directory; while :; do "
-                      "if [ -e \"$parent\" ]; then "
-                      "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; "
-                      "mode=$(/usr/bin/stat -c %a -- \"$parent\"); "
-                      "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; "
-                      "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; "
-                      "mkdir -p -- \"$directory\"; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; "
-                      "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; "
-                      "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; "
-                      "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; "
-                      "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\""))
-            (ex (sys-exec (list "/bin/sh" "-c" script "_" xao-dir) bundle-src)))
-       (if (fx= (car ex) 0)
-         (cons t (cadr ex))
-         (cons nil (cat "Cannot prepare source bundle in private XAO cache: " xao-dir)))))))
+     (let ((shit (xac-path-symlink-hit xao-dir)))
+       (if (not (null shit))
+         (cons nil (cat "Security error: refusing symlinked --xao-cache path: " shit))
+         (let* ((script (cat
+                          "set -eu; PATH=/usr/bin:/bin; umask 077; "
+                          "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
+                          "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
+                          "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
+                          "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; "
+                          "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
+                          "[ ! -L \"$cur\" ] || return 1; done; return 0; }; "
+                          "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); chk_pfx \"$directory\"; me=$(id -u); "
+                          "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; "
+                          "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; "
+                          "parent=$directory; while :; do "
+                          "if [ -e \"$parent\" ]; then "
+                          "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; "
+                          "mode=$(/usr/bin/stat -c %a -- \"$parent\"); "
+                          "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; "
+                          "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; "
+                          "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; [ \"$(stat -c %u:%a -- \"$directory\")\" = \"$me:700\" ]; "
+                          "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; "
+                          "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; "
+                          "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; "
+                          "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\""))
+                (ex (sys-exec (list "/bin/sh" "-c" script "_" xao-dir) bundle-src)))
+           (if (fx= (car ex) 0)
+             (cons t (cadr ex))
+             (cons nil (cat "Cannot prepare source bundle in private XAO cache: " xao-dir)))))))))
 
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
-(def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec)
+(def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let* ((eff-opts (if (and (get opts "auto-xao") (null (get opts "xao-cache")))
                      (put opts "xao-cache" (xac-path-join (xac-dirname file-p) ".alien_xao_cache"))
                      opts))
@@ -2943,7 +3005,7 @@
               rc)))))))
 
 ;; Check whether output (with precomputed sys-stat tuple out-st) aliases input, falling back to shell test -ef only for distinct canonical paths sharing size/mtime/mode (hard links).
-(def xac-output-alias-st-p ((output any) (out-st any) (input any)) -> bool (!fs-ro !exec)
+(def xac-output-alias-st-p ((output any) (out-st any) (input any)) -> bool (!fs-ro !exec !try)
   (if (or (null output) (null out-st) (null input))
     nil
     (let ((in-st (sys-stat input)))
@@ -2961,13 +3023,13 @@
              (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" output input) "")) 0))))))))
 
 ;; Check whether two existing paths refer to the same file without forking in the common non-hardlink case.
-(def xac-output-alias-p ((output any) (input any)) -> bool (!fs-ro !exec)
+(def xac-output-alias-p ((output any) (input any)) -> bool (!fs-ro !exec !try)
   (if (or (null output) (null input))
     nil
     (xac-output-alias-st-p output (sys-stat output) input)))
 
 ;; Scan every non-comment manifest entry to ensure a build output path does not alias any manifest input file.
-(def xac-manifest-output-alias-loop ((text str) (pos i64) (output str) (out-st any) (man-dir any)) -> bool (!exec !fs-ro)
+(def xac-manifest-output-alias-loop ((text str) (pos i64) (output str) (out-st any) (man-dir any)) -> bool (!exec !fs-ro !try)
   (if (fx>= pos (len text))
     nil
     (let* ((nl (string-find text "\n" pos))
@@ -2989,7 +3051,7 @@
        (get opts "out-s")))
 
 ;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
-(def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro)
+(def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro !try)
   (if (null output)
     nil
     (let ((out-st (sys-stat output)))
@@ -3006,7 +3068,7 @@
 
 ;; Check whether two output paths (e.g., --bin and --out-s) resolve to the same file or canonical path without forking,
 ;; falling back to /bin/readlink -m only when native canonicalization hits a symlink loop (nil).
-(def xac-same-output-path-p ((a any) (b any)) -> bool (!fs-ro !exec)
+(def xac-same-output-path-p ((a any) (b any)) -> bool (!fs-ro !exec !try)
   (and a b
        (or (xac-output-alias-p a b)
            (let ((ra (xac-realpath-missing a))
@@ -3083,7 +3145,7 @@
     (map) strict))
 
 ;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building.
-(def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec)
+(def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((file-p (get opts "file"))
         (man-p (get opts "manifest")))
     (cond
@@ -3128,7 +3190,7 @@
   (and (xac-pos-uint-str s) (fx<= (len s) 18)))
 
 ;; Handle --eval-fast: validate limits/syntax, check daemon socket trust, and run a sandboxed eval RPC over AF_UNIX.
-(def xac-do-eval-fast ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec)
+(def xac-do-eval-fast ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((fn-name (get opts "run")))
     (if (null fn-name)
       (xac-err-opts opts "eval-fast" "--eval-fast requires --run <fn>" 1 t0)
@@ -3605,18 +3667,21 @@
          (cat "--expand-macros cannot be combined with " (xac-flag-for-key opts badk)))))))
 
 ;; Guard --out for --expand-macros/--emit-air against control chars, symlinks, input aliasing, and directories.
-(def xac-validate-expand-out ((opts xac-Opts) (out-p any) (compiler str)) -> any (!fs-ro !exec)
+(def xac-validate-expand-out ((opts xac-Opts) (out-p any) (compiler str)) -> any (!fs-ro !exec !try)
   (cond
     ((null out-p) nil)
-    ((or (fx= (len out-p) 0) (xac-has-bad-ctrl-p out-p))
+    ((or (fx= (len out-p) 0) (xac-has-bad-path-ctrl-p out-p))
      (cat "invalid --out path: " out-p))
-    ((not (null (xac-path-symlink-hit out-p)))
-     (cat "Security error: refusing symlinked --out path: " (xac-path-symlink-hit out-p)))
-    ((xac-build-output-alias-p opts out-p compiler)
-     "output aliases a compiler input")
-    ((let ((st (sys-stat out-p))) (and st (nth 3 st)))
-     (cat "--out path is a directory: " out-p))
-    (t nil)))
+    (t
+     (let ((shit (xac-path-symlink-hit out-p)))
+       (cond
+         ((not (null shit))
+          (cat "Security error: refusing symlinked --out path: " shit))
+         ((xac-build-output-alias-p opts out-p compiler)
+          "output aliases a compiler input")
+         ((let ((st (sys-stat out-p))) (and st (nth 3 st)))
+          (cat "--out path is a directory: " out-p))
+         (t nil))))))
 
 ;; Handle --expand-macros: bundle imports, run xa-expand-program-source in the compiler, and emit to stdout or --out.
 (def xac-do-expand-macros ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
@@ -3838,42 +3903,142 @@
 
 ;; Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
 (def xac-symlink-p ((path any)) -> bool !fs-ro
-  (if (or (null path) (fx= (len path) 0) (xac-has-bad-ctrl-p path))
+  (if (or (null path) (fx= (len path) 0) (xac-has-bad-path-ctrl-p path))
     nil
     (xac-lstat-symlink-p (xac-strip-trailing-slashes path))))
 
-;; Tail-recursively walk path segments with sys-lstat and return the first symbolic link prefix, or nil if clean.
-(def xac-path-symlink-hit-loop ((cur str) (segs xac-StrList)) -> any !fs-ro
+;; Check via sys-stat that a path exists and is a directory.
+(def xac-dir-p ((p str)) -> bool !fs-ro
+  (let ((st (sys-stat p)))
+    (and (not (null st)) (not (null (nth 3 st))))))
+
+;; Scan NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match.
+(def xac-proc-env-find-loop ((buf str) (pos i64) (n i64) (name str) (nlen i64)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen nlen)
+               (fx= (at buf (fx+ pos nlen)) 61)
+               (xac-match-at-loop buf pos name 0 nlen))
+        (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
+        (xac-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
+
+;; Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
+(def xac-getenv ((name str)) -> any (!fs-ro !exec !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (eq (at pr 0) 'ok)
+      (let* ((buf (at pr 1))
+             (hit (xac-proc-env-find-loop buf 0 (len buf) name (len name))))
+        (if (null hit) nil (cdr hit)))
+      (let* ((sh-cmd "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
+             (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
+        (if (fx= (nth 0 ex) 0) (nth 1 ex) nil)))))
+
+;; Check whether a segment list contains "." or ".." traversal components.
+(def xac-has-dot-seg-p ((segs xac-StrList)) -> bool
+  (cond
+    ((null segs) nil)
+    ((or (equal (car segs) ".") (equal (car segs) "..")) t)
+    (t (xac-has-dot-seg-p (cdr segs)))))
+
+;; Return POSIX logical CWD ($PWD when valid existing dir resolving to physical CWD, else sys-getcwd) or nil on error.
+(def xac-logical-cwd () -> any (!fs-ro !exec !try)
+  (let ((phys (xac-current-dir)))
+    (if (null phys)
+      nil
+      (let ((pwd-raw (xac-getenv "PWD")))
+        (if (and (not (null pwd-raw))
+                 (xac-abs-path-p pwd-raw)
+                 (not (xac-has-bad-path-ctrl-p pwd-raw)))
+          (let ((pwd-clean (xac-strip-trailing-slashes pwd-raw)))
+            (if (and (not (xac-has-dot-seg-p (xac-split-path-segs pwd-clean)))
+                     (xac-dir-p pwd-clean)
+                     (equal (xac-realpath pwd-clean) phys))
+              pwd-clean
+              phys))
+          phys)))))
+
+;; Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
+(def xac-walk-abs-symlink-stack ((segs xac-StrList) (stk xac-StrList)) -> any !fs-ro
   (if (null segs)
     nil
-    (let* ((seg (car segs))
-           (next-p (cond
-                     ((fx= (len cur) 0) seg)
-                     ((equal cur "/") (cat "/" seg))
-                     (t (cat cur "/" seg)))))
-      (if (xac-lstat-symlink-p next-p)
-        next-p
-        (xac-path-symlink-hit-loop next-p (cdr segs))))))
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (xac-walk-abs-symlink-stack rem stk))
+        ((equal seg "..")
+         (xac-walk-abs-symlink-stack rem (if (null stk) nil (cdr stk))))
+        (t
+         (let ((next-p (if (null stk) (cat "/" seg) (cat (car stk) "/" seg))))
+           (if (xac-lstat-symlink-p next-p)
+             next-p
+             (xac-walk-abs-symlink-stack rem (cons next-p stk)))))))))
 
-;; Walk every prefix component of a path via sys-lstat and return the first symbolic link encountered (failing closed with path on control chars), or nil if clean.
-(def xac-path-symlink-hit ((path any)) -> any !fs-ro
+;; Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
+(def xac-walk-rel-symlink-stack ((segs xac-StrList) (stk any)) -> any !fs-ro
+  (if (null segs)
+    nil
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (xac-walk-rel-symlink-stack rem stk))
+        ((equal seg "..")
+         (if (and (not (null stk)) (not (equal (car (car stk)) "..")))
+           (xac-walk-rel-symlink-stack rem (cdr stk))
+           (let ((next-p (if (null stk) ".." (cat (cdr (car stk)) "/.."))))
+             (xac-walk-rel-symlink-stack rem (cons (cons ".." next-p) stk)))))
+        (t
+         (let ((next-p (if (null stk) seg (cat (cdr (car stk)) "/" seg))))
+           (if (xac-lstat-symlink-p next-p)
+             next-p
+             (xac-walk-rel-symlink-stack rem (cons (cons seg next-p) stk)))))))))
+
+;; Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
+(def xac-check-abs-symlink-hit ((abs-path str)) -> any !fs-ro
+  (xac-walk-abs-symlink-stack (xac-split-path-segs abs-path) nil))
+
+;; Check every incrementally-pushed prefix of a relative path without prepending $PWD.
+(def xac-check-rel-symlink-hit ((rel-path str)) -> any !fs-ro
+  (xac-walk-rel-symlink-stack (xac-split-path-segs rel-path) nil))
+
+;; Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
+(def xac-mod-path-symlink-hit ((path any)) -> any !fs-ro
   (cond
     ((or (null path) (fx= (len path) 0)) nil)
-    ((xac-has-bad-ctrl-p path) path)
+    ((xac-has-bad-path-ctrl-p path) path)
     (t
-     (let* ((p (xac-strip-trailing-slashes path))
-            (init (if (xac-abs-path-p p) "/" "")))
-       (xac-path-symlink-hit-loop init (xac-split-path-segs p))))))
+     (let ((p (xac-strip-trailing-slashes path)))
+       (if (xac-abs-path-p p)
+         (xac-check-abs-symlink-hit p)
+         (xac-check-rel-symlink-hit p))))))
+
+;; Walk every prefix component of a writable path (expanding logical $PWD for relative paths and incrementally checking every segment) via sys-lstat.
+(def xac-path-symlink-hit ((path any)) -> any (!fs-ro !exec !try)
+  (cond
+    ((or (null path) (fx= (len path) 0)) nil)
+    ((xac-has-bad-path-ctrl-p path) path)
+    (t
+     (let ((p (xac-strip-trailing-slashes path)))
+       (if (xac-abs-path-p p)
+         (xac-check-abs-symlink-hit p)
+         (let ((lcwd (xac-logical-cwd)))
+           (if (null lcwd)
+             path
+             (xac-check-abs-symlink-hit (xac-path-join lcwd p)))))))))
 
 ;; Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory.
 (def xac-validate-lib-dir ((opts xac-Opts)) -> any !fs-ro
   (let ((ld (get opts "lib-dir")))
     (cond
       ((null ld) nil)
-      ((or (fx= (len ld) 0) (xac-has-bad-ctrl-p ld))
+      ((or (fx= (len ld) 0) (xac-has-bad-path-ctrl-p ld))
        (cat "--lib-dir is invalid: " ld))
       (t
-       (let ((shit (xac-path-symlink-hit ld)))
+       (let ((shit (xac-mod-path-symlink-hit ld)))
          (if (not (null shit))
            (cat "Security error: refusing symlinked --lib-dir path: " shit)
            (let ((st (sys-stat ld)))
@@ -3902,12 +4067,12 @@
 
 ;; Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
 (def xac-probe-mod-in-root ((root str) (segs xac-StrList)) -> (xac-Tagged any) !fs-ro
-  (if (xac-has-bad-ctrl-p root)
+  (if (xac-has-bad-path-ctrl-p root)
     (cons 'sec (cat "Security error: invalid search root: " root))
     (let ((r (xac-strip-trailing-slashes root)))
       (if (fx= (len r) 0)
         (cons 'missing nil)
-        (let ((shit (xac-path-symlink-hit r)))
+        (let ((shit (xac-mod-path-symlink-hit r)))
           (if (not (null shit))
             (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
             (let ((rst (sys-lstat r)))
@@ -4067,14 +4232,14 @@
                             visited (fx+ cnt 1) ordered-rev entry-dir lib-dir)))))))))))))))
 
 ;; Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
-(def xac-module-output-alias-loop (output out-st modules) (!fs-ro !exec)
+(def xac-module-output-alias-loop (output out-st modules) (!fs-ro !exec !try)
   (if (null modules)
     nil
     (or (xac-output-alias-st-p output out-st (car (car modules)))
         (xac-module-output-alias-loop output out-st (cdr modules)))))
 
 ;; Check whether a build output path aliases any resolved imported module file.
-(def xac-module-output-alias-p ((output any) (modules (list xac-StrPair))) -> bool (!fs-ro !exec)
+(def xac-module-output-alias-p ((output any) (modules (list xac-StrPair))) -> bool (!fs-ro !exec !try)
   (if (or (null output) (null modules))
     nil
     (let ((out-st (sys-stat output)))
@@ -4083,7 +4248,7 @@
         (xac-module-output-alias-loop output out-st modules)))))
 
 ;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-(def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs-ro !exec)
+(def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs-ro !exec !try)
   (let ((lib-err (xac-validate-lib-dir opts)))
     (if (not (null lib-err))
       (cons 'err lib-err)
@@ -4124,7 +4289,7 @@
       (xac-concat-pair-contents-loop (cdr pairs) acc2))))
 
 ;; Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
-(def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs !exec)
+(def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((dres (xac-resolve-entry-deps opts entry-path)))
     (cond
       ((eq (car dres) 'err) dres)
@@ -5373,7 +5538,7 @@
          (cat "--verify-native cannot be combined with " (xac-flag-for-key opts badk)))))))
 
 ;; Handle --verify-native / --verify --native: bundle imports, expand macros, resolve tools, and verify in a temp dir.
-(def xac-do-verify-native ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-verify-native ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let ((file-p (get opts "file"))
         (conf-err (xac-verify-native-conflict-err opts)))
     (cond
@@ -5402,7 +5567,7 @@
                rc))))))))
 
 ;; Handle --verify: route --native to alien-verify, otherwise validate flags, locate Lean 4, and run full Lean kernel verification.
-(def xac-do-verify ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec)
+(def xac-do-verify ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (if (get opts "native")
     (xac-do-verify-native opts self-dir t0)
     (let ((file-p (get opts "file")))

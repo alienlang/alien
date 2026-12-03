@@ -24,6 +24,7 @@
 (type xai-int-pair-list (list xai-int-pair))
 (type xai-rslots-map (map i64 any))
 (type xai-inst-map (map i64 list))
+(type xai-inst-vec (vec any))
 (type xai-state-map (map i64 list))
 (type xai-cfg-map (map str any))
 (type xai-sym-cache (map slice sym))
@@ -1402,13 +1403,12 @@
     (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
         (and (fx= op 9) (xav-trap-label-p (nth 1 ins))))))
 
-;; Index a function's instructions by offset, mapping labels and marking basic-block leader indices.
-(def xav-index-fn-loop ((insts list) (idx i64) (imap xai-inst-map) (l2i xai-str-int-map) (llist list) (bstarts xai-int-set)) -> list
+;; Index a function's label offsets and basic-block leaders in one pass (instruction map is built as an O(1) flat vector).
+(def xav-index-fn-loop ((insts list) (idx i64) (l2i xai-str-int-map) (llist list) (bstarts xai-int-set)) -> list
   (if (null insts)
-    (list idx imap l2i (reverse llist) bstarts)
+    (list idx l2i (reverse llist) bstarts)
     (let* ((ins (car insts))
            (op (car ins))
-           (imap2 (put imap idx ins))
            (bs1 (if (fx= idx 0) (put bstarts 0 t) bstarts))
            (is-lbl (fx= op 0))
            (l2i2 (if is-lbl (put l2i (xav-lbl-key (nth 1 ins)) idx) l2i))
@@ -1417,7 +1417,12 @@
            (bs3 (if (and (xav-is-term-inst-p ins) (not (null (cdr insts))))
                   (put bs2 (fx+ idx 1) t)
                   bs2)))
-      (xav-index-fn-loop (cdr insts) (fx+ idx 1) imap2 l2i2 llist2 bs3))))
+      (xav-index-fn-loop (cdr insts) (fx+ idx 1) l2i2 llist2 bs3))))
+
+;; Build O(1) instruction vector, label map, label list, and block-start set for one function.
+(def xav-index-fn ((insts list)) -> list
+  (let ((res (xav-index-fn-loop insts 0 (map) nil (map))))
+    (list (nth 0 res) (apply vec insts) (nth 1 res) (nth 2 res) (nth 3 res))))
 
 ;; Build basic blocks from bstarts over 0..n-1
 ;; Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
@@ -1445,11 +1450,11 @@
 ;; Check if jmp-r at last-idx is a case jump-table dispatch:
 ;; Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
 ;; Returns jump-table label string or nil
-(def xav-jtbl-label-at ((imap xai-inst-map) (start-idx i64) (last-idx i64) (dst-reg i64))
+(def xav-jtbl-label-at ((imap xai-inst-vec) (start-idx i64) (last-idx i64) (dst-reg i64))
   (if (fx< (fx- last-idx start-idx) 2)
     nil
-    (let* ((i1 (get imap (fx- last-idx 1)))
-           (i2 (get imap (fx- last-idx 2))))
+    (let* ((i1 (at imap (fx- last-idx 1)))
+           (i2 (at imap (fx- last-idx 2))))
       (if (and (fx= (car i1) 44) (fx= (nth 1 i1) dst-reg)
                (fx= (car i2) 15) (fx= (nth 1 i2) (nth 2 i1))
                (stringp (nth 2 i2))
@@ -1479,12 +1484,12 @@
 
 ;; Compute successors of block b: (values succs is-jtbl-p fall-err)
 ;; Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-(def xav-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-map) (llist list) (l2b xai-str-int-map) (fn-name str))
+(def xav-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (fn-name str))
   (let* ((br (get bmap b))
          (s (nth 0 br))
          (e (nth 1 br))
          (last-idx (fx- e 1))
-         (ins (get imap last-idx))
+         (ins (at imap last-idx))
          (op (car ins))
          (has-fall (fx< (fx+ b 1) nb))
          (fall (if has-fall (list (fx+ b 1)) nil)))
@@ -2635,10 +2640,10 @@
 
 ;; Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 ;; Returns (values ok-p out-st catch-edges err-msg)
-(def xav-exec-block-loop ((idx i64) (end i64) (imap xai-inst-map) (st list) (fn-name str) (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (fn-mv-min xai-str-int-map) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-nfx i64))
+(def xav-exec-block-loop ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (fn-mv-min xai-str-int-map) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-nfx i64))
   (if (fx>= idx end)
     (values t st catch-edges nil)
-    (let* ((ins (get imap idx))
+    (let* ((ins (at imap idx))
            (is-last (fx= idx (fx- end 1)))
            (cur-vk (nth 5 st))
            (cur-nfx (nth 9 st)))
@@ -2684,12 +2689,12 @@
 ;;   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
 ;;   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
 ;; Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-(def xav-legacy-fallthrough-fx-mask ((imap xai-inst-map) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> i64
+(def xav-legacy-fallthrough-fx-mask ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> i64
   (let ((i0 (fx- e 1)))
     (if (fx< i0 (fx+ s 1))
       0
-      (let ((ins0 (get imap i0))
-            (ins1 (get imap (fx- i0 1))))
+      (let ((ins0 (at imap i0))
+            (ins1 (at imap (fx- i0 1))))
         (if (and (fx= (car ins0) 5) (equal (nth 1 ins0) "ne")
                  (let ((tgt (nth 2 ins0)))
                    (or (xav-trap-label-p tgt)
@@ -2699,8 +2704,8 @@
           (let* ((tr (nth 1 ins1))
                  (m0 (xav-bit tr)))
             (if (fx>= (fx- i0 3) s)
-              (let ((ins2 (get imap (fx- i0 2)))
-                    (ins3 (get imap (fx- i0 3))))
+              (let ((ins2 (at imap (fx- i0 2)))
+                    (ins3 (at imap (fx- i0 3))))
                 (if (and (fx= (car ins2) 25) (fx= (nth 1 ins2) tr)
                          (fx= (car ins3) 1) (fx= (nth 1 ins3) tr))
                   (fxor m0 (fxor (xav-bit (nth 2 ins2)) (xav-bit (nth 2 ins3))))
@@ -2722,7 +2727,7 @@
 
 ;; Worklist fixed-point loop over CFG blocks
 ;; Returns (values ok-p in-states fn-is-noalloc err-msg)
-(def xav-cfg-worklist ((wl xai-int-list) (in-states xai-state-map) (nb i64) (bmap xai-int-list-map) (imap xai-inst-map) (llist list) (l2b xai-str-int-map) (fn-name str) (rt-tbls list) (fn-mv-min xai-str-int-map) (code-lbls xai-str-set) (fn-noalloc bool))
+(def xav-cfg-worklist ((wl xai-int-list) (in-states xai-state-map) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (fn-name str) (rt-tbls list) (fn-mv-min xai-str-int-map) (code-lbls xai-str-set) (fn-noalloc bool))
   (if (null wl)
     (values t in-states fn-noalloc nil)
     (let* ((b (car wl))
@@ -2749,12 +2754,12 @@
 ;; Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 ;; is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
 ;; Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
-(def xav-scan-fn-summary-loop ((idx i64) (n i64) (imap xai-inst-map) (l2b xai-str-int-map) (bstarts xai-int-set) (is-noalloc bool) (is-framed bool) (has-alloc bool) (has-ind bool) (callees xai-str-list)) -> list
+(def xav-scan-fn-summary-loop ((idx i64) (n i64) (imap xai-inst-vec) (l2b xai-str-int-map) (bstarts xai-int-set) (is-noalloc bool) (is-framed bool) (has-alloc bool) (has-ind bool) (callees xai-str-list)) -> list
   (if (fx>= idx n)
     (list is-noalloc is-framed has-alloc has-ind callees)
-    (let* ((ins (get imap idx))
+    (let* ((ins (at imap idx))
            (op (car ins))
-           (prev (if (and (fx> idx 0) (not (has bstarts idx))) (get imap (fx- idx 1)) nil))
+           (prev (if (and (fx> idx 0) (not (has bstarts idx))) (at imap (fx- idx 1)) nil))
            (fr2 (if (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
                   t is-framed))
            (alloc2 (if (or (and (or (fx= op 11) (fx= op 12) (fx= op 1) (fx= op 14))
@@ -2790,10 +2795,10 @@
       (xav-scan-fn-summary-loop (fx+ idx 1) n imap l2b bstarts is-noalloc fr2 alloc2 ind2 cal2))))
 
 ;; Run Analysis 1 on every instruction of a function
-(def xav-check-fn-bounds-loop ((idx i64) (n i64) (imap xai-inst-map) (fn-name str) (l2i xai-str-int-map) (fn-entries xai-str-set))
+(def xav-check-fn-bounds-loop ((idx i64) (n i64) (imap xai-inst-vec) (fn-name str) (l2i xai-str-int-map) (fn-entries xai-str-set))
   (if (fx>= idx n)
     nil
-    (let ((err (xav-check-inst-bounds (get imap idx) fn-name idx l2i fn-entries)))
+    (let ((err (xav-check-inst-bounds (at imap idx) fn-name idx l2i fn-entries)))
       (if (not (null err))
         err
         (xav-check-fn-bounds-loop (fx+ idx 1) n imap fn-name l2i fn-entries)))))
@@ -2801,7 +2806,7 @@
 ;; Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 ;; Returns (values ok-p summary-or-err inst-count)
 (def xav-verify-fn ((fn-name str) (insts list) (fn-entries xai-str-set) (rt-tbls list) (fn-mv-min xai-str-int-map) (code-lbls xai-str-set))
-  (let* ((idxed (xav-index-fn-loop insts 0 (map) (map) nil (map)))
+  (let* ((idxed (xav-index-fn insts))
          (n (nth 0 idxed))
          (imap (nth 1 idxed))
          (l2i (nth 2 idxed))
@@ -2910,7 +2915,8 @@
 ;; Verify an already-parsed IR dump: (xa-ir-dump o2 std-insts user-insts)
 ;; OR a raw list of instructions ((0 "xfn_...") ...)
 ;; Returns (values ok-p msg fn-count inst-count)
-(def xav-verify-ir-forms (forms)
+;; Verify parsed IR forms using pre-built runtime tables to avoid rebuilding HAMT tables on every file or negative test.
+(def xav-verify-ir-forms-rt (forms (rt-tbls list))
   (if (null forms)
     (values nil "empty IR input" 0 0)
     (let* ((f0 (car forms))
@@ -2922,8 +2928,7 @@
            (all-fns (xav-append-fast std-fns usr-fns))
            (fn-entries (xav-collect-fn-entries-loop all-fns (map)))
            (code-lbls (xav-collect-code-lbls-fns all-fns (map)))
-           (fn-mv-min (xav-compute-fn-mv-min all-fns))
-           (rt-tbls (xav-make-rt-tables)))
+           (fn-mv-min (xav-compute-fn-mv-min all-fns)))
       (if (null all-fns)
         (values nil "no functions found in IR" 0 0)
         (bind (ok summaries fn-names tot-insts err)
@@ -2935,17 +2940,25 @@
                 (values nil na-err (xav-list-len all-fns) tot-insts)
                 (values t "OK" (xav-list-len all-fns) tot-insts)))))))))
 
-;; Read, parse, and verify a dumped IR S-expression file.
-(def xav-verify-ir-file ((ir-path str)) !fs-ro
+;; Verify parsed IR forms (either (xa-ir-dump ...) or raw instruction list) with freshly built runtime tables.
+(def xav-verify-ir-forms (forms)
+  (xav-verify-ir-forms-rt forms (xav-make-rt-tables)))
+
+;; Read, parse, and verify a dumped IR S-expression file using pre-built runtime tables.
+(def xav-verify-ir-file-rt ((ir-path str) (rt-tbls list)) !fs-ro
   (if (not (xav-file-exists-p ir-path))
     (values nil (cat "IR file not found: " ir-path) 0 0)
     (let ((pres (xav-parse-sexps (read-file ir-path))))
       (if (null (car pres))
         (values nil (cat "IR parse error in " ir-path ": " (cdr pres)) 0 0)
-        (xav-verify-ir-forms (cdr pres))))))
+        (xav-verify-ir-forms-rt (cdr pres) rt-tbls)))))
 
-;; Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
-(def xav-verify-lisp-opt ((comp str) (lisp-path str) (td str) (tag str) (o2-p bool)) (!fs-ro !exec)
+;; Read, parse, and verify a dumped IR S-expression file.
+(def xav-verify-ir-file ((ir-path str)) !fs-ro
+  (xav-verify-ir-file-rt ir-path (xav-make-rt-tables)))
+
+;; Dump and verify -O1 or -O2 live IR for a .aln source file using pre-built runtime tables.
+(def xav-verify-lisp-opt-rt ((comp str) (lisp-path str) (td str) (tag str) (o2-p bool) (rt-tbls list)) (!fs-ro !exec)
   (let* ((ir-path (xav-path-join td (cat tag ".ir")))
          (fn-name (if o2-p "xa-dump-ir-sexp-o2-to" "xa-dump-ir-sexp-to")))
     (bind (ok-d msg-d)
@@ -2953,7 +2966,11 @@
                    (cat "dump-ir " tag))
       (if (null ok-d)
         (values nil msg-d 0 0)
-        (xav-verify-ir-file ir-path)))))
+        (xav-verify-ir-file-rt ir-path rt-tbls)))))
+
+;; Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
+(def xav-verify-lisp-opt ((comp str) (lisp-path str) (td str) (tag str) (o2-p bool)) (!fs-ro !exec)
+  (xav-verify-lisp-opt-rt comp lisp-path td tag o2-p (xav-make-rt-tables)))
 
 ;;; ============================================================================
 ;;; Section 9: Part B -- Exhaustive 138-Opcode x86-64 Encoder Cross-Checker
@@ -3576,27 +3593,34 @@
 
 ;; Full Part B encoder cross-checker
 ;; Returns (values ok-p summary-msg)
-;; Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
-(def xav-run-check-sizes-only ((comp str) (td str)) (!io !fs !exec)
-  (let ((p-all (xav-path-join td "enc_all114.ir")))
-    (print "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found")
+;; Fallback encoder gate returning (values ok msg skip-line) without stdout I/O so workers never interleave output.
+(def xav-run-check-sizes-only-quiet ((comp str) (td str)) (!fs !exec)
+  (let ((p-all (xav-path-join td "enc_all114.ir"))
+        (skip-msg "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found"))
     (write-file p-all (xav-fmt-ir-loop (xav-build-enc-all114-ir) nil))
     (bind (ok-sz out-sz)
       (xav-run-cmd (list comp "--call" "xa-check-enc-sizes" "--aln-file-arg" p-all)
                    "xa-check-enc-sizes")
       (if (null ok-sz)
-        (values nil out-sz)
+        (values nil out-sz skip-msg)
         (let ((s-sz (xav-trim out-sz)))
           (if (not (xav-str-contains-p s-sz "OK:"))
-            (values nil (cat "xa-check-enc-sizes did not report OK:<N>: " s-sz))
-            (values t (cat "sizes=" s-sz " elf_vs_gas=SKIPPED(objdump not found)"))))))))
+            (values nil (cat "xa-check-enc-sizes did not report OK:<N>: " s-sz) skip-msg)
+            (values t (cat "sizes=" s-sz " elf_vs_gas=SKIPPED(objdump not found)") skip-msg)))))))
 
-;; Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-(def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec)
+;; Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
+(def xav-run-check-sizes-only ((comp str) (td str)) (!io !fs !exec)
+  (bind (ok msg skip-msg) (xav-run-check-sizes-only-quiet comp td)
+    (progn
+      (if (not (null skip-msg)) (print skip-msg) nil)
+      (values ok msg))))
+
+;; Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+(def xav-run-check-encoder-quiet ((comp str) (td str)) (!fs !exec)
   (let ((objdump (xav-resolve-tool "objdump"))
         (gas (xav-resolve-tool "as")))
     (if (null objdump)
-      (xav-run-check-sizes-only comp td)
+      (xav-run-check-sizes-only-quiet comp td)
       (let* ((ir114 (xav-build-enc-all114-ir))
              (ircode (xav-build-enc-code-ir))
              (p-all (xav-path-join td "enc_all114.ir"))
@@ -3606,39 +3630,58 @@
              (p-obj (xav-path-join td "enc_gas.o")))
         (write-file p-all (xav-fmt-ir-loop ir114 nil))
         (write-file p-code (xav-fmt-ir-loop ircode nil))
-        ;; Step 1..3: check sizes (all 139 opcodes), assemble ELF64, disassemble with objdump
-        (xav-bind-ok xav-fail2
-          (((ok-sz out-sz)
-            (xav-run-cmd (list comp "--call" "xa-check-enc-sizes" "--aln-file-arg" p-all)
-                         "xa-check-enc-sizes"))
-           (let ((s-sz (xav-trim out-sz))))
-           (guard (xav-str-contains-p s-sz "OK:")
-                  (cat "xa-check-enc-sizes did not report OK:<N>: " s-sz))
-           ((ok-elf out-elf)
-            (xav-run-cmd (list comp "--call" "xa-assemble-raw-ir-elf"
-                               "--aln-file-arg" p-code "--out-elf" p-elf)
-                         "xa-assemble-raw-ir-elf"))
-           ((ok-de elf-ins err-de) (xav-disasm-elf objdump p-elf))
-           (let ((n-elf (xav-list-len elf-ins))))
-           (guard (not (fx= n-elf 0))
-                  "ELF disassembly produced 0 instructions"))
-          (if (null gas)
-            (progn
-              (print "[SKIP] encoder ELF64-vs-GAS cross-check: as not found")
-              (values t (cat "sizes=" s-sz " elf_insns=" (str n-elf) " elf_vs_gas=SKIPPED(as not found)")))
-            ;; Step 4: Emit GAS, assemble with GNU as, and cross-check 1-to-1!
-            (xav-bind-ok xav-fail2
-              (((ok-g _out-g)
-                (xav-run-cmd (list comp "--call" "xa-emit-raw-ir-gas-to"
-                                   "--aln-file-arg" p-code "--arg" p-gas)
-                             "xa-emit-raw-ir-gas-to"))
-               ((ok-as _out-as) (xav-run-cmd (list gas "--64" p-gas "-o" p-obj) "gnu-as"))
-               ((ok-dg out-dg)
-                (xav-run-cmd (list objdump "-d" "-M" "intel" "--no-show-raw-insn" p-obj)
-                             "objdump GAS .o"))
-               ((pok-g gas-ins err-g) (xav-parse-objdump (xav-split-lines out-dg)))
-               ((ok-cmp cnt cerr) (xav-cmp-disasm-loop elf-ins gas-ins 0)))
-              (values t (cat "sizes=" s-sz " elf_vs_gas=" (str cnt) "/" (str cnt) " exact_match=100%")))))))))
+        (bind (ok-sz out-sz)
+          (xav-run-cmd (list comp "--call" "xa-check-enc-sizes" "--aln-file-arg" p-all) "xa-check-enc-sizes")
+          (if (null ok-sz)
+            (values nil out-sz nil)
+            (let ((s-sz (xav-trim out-sz)))
+              (if (not (xav-str-contains-p s-sz "OK:"))
+                (values nil (cat "xa-check-enc-sizes did not report OK:<N>: " s-sz) nil)
+                (bind (ok-elf out-elf)
+                  (xav-run-cmd (list comp "--call" "xa-assemble-raw-ir-elf"
+                                     "--aln-file-arg" p-code "--out-elf" p-elf)
+                               "xa-assemble-raw-ir-elf")
+                  (if (null ok-elf)
+                    (values nil out-elf nil)
+                    (bind (ok-de elf-ins err-de) (xav-disasm-elf objdump p-elf)
+                      (if (null ok-de)
+                        (values nil err-de nil)
+                        (let ((n-elf (xav-list-len elf-ins)))
+                          (cond
+                            ((fx= n-elf 0)
+                             (values nil "ELF disassembly produced 0 instructions" nil))
+                            ((null gas)
+                             (values t (cat "sizes=" s-sz " elf_insns=" (str n-elf) " elf_vs_gas=SKIPPED(as not found)")
+                                     "[SKIP] encoder ELF64-vs-GAS cross-check: as not found"))
+                            (t
+                             (bind (ok-g out-g)
+                               (xav-run-cmd (list comp "--call" "xa-emit-raw-ir-gas-to"
+                                                  "--aln-file-arg" p-code "--arg" p-gas)
+                                            "xa-emit-raw-ir-gas-to")
+                               (if (null ok-g)
+                                 (values nil out-g nil)
+                                 (bind (ok-as out-as) (xav-run-cmd (list gas "--64" p-gas "-o" p-obj) "gnu-as")
+                                   (if (null ok-as)
+                                     (values nil out-as nil)
+                                     (bind (ok-dg out-dg)
+                                       (xav-run-cmd (list objdump "-d" "-M" "intel" "--no-show-raw-insn" p-obj)
+                                                    "objdump GAS .o")
+                                       (if (null ok-dg)
+                                         (values nil out-dg nil)
+                                         (bind (pok-g gas-ins err-g) (xav-parse-objdump (xav-split-lines out-dg))
+                                           (if (null pok-g)
+                                             (values nil err-g nil)
+                                             (bind (ok-cmp cnt cerr) (xav-cmp-disasm-loop elf-ins gas-ins 0)
+                                               (if (null ok-cmp)
+                                                 (values nil cerr nil)
+                                                 (values t (cat "sizes=" s-sz " elf_vs_gas=" (str cnt) "/" (str cnt) " exact_match=100%") nil))))))))))))))))))))))))))
+
+;; Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
+(def xav-run-check-encoder ((comp str) (td str)) (!io !fs !exec)
+  (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
+    (progn
+      (if (not (null skip-msg)) (print skip-msg) nil)
+      (values ok msg))))
 
 ;;; ============================================================================
 ;;; Section 10: Part C -- 29 Negative Fault-Injection Tests & --self-test Suite
@@ -3925,12 +3968,33 @@
           (if verbose (print (cat "  [OK-REJECT] " tname " -> " (cdr res))) nil)
           (xav-run-neg-cases (cdr tests) (fx+ cnt 1) verbose fail-pfx check-fn))))))
 
+;; Run legacy IR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+(def xav-run-neg-tests-rt-loop ((tests xai-neg-case-list) (rt-tbls list) (cnt i64) verbose (logs-rev xai-str-list))
+  (if (null tests)
+    (values t cnt (reverse logs-rev) nil)
+    (let* ((tc (car tests))
+           (name (car tc))
+           (forms (cdr tc)))
+      (bind (ok msg _nf _ni) (xav-verify-ir-forms-rt forms rt-tbls)
+        (if ok
+          (values nil cnt (reverse logs-rev) (cat "negative test FAILED to reject: " name))
+          (let ((nlogs (if verbose (cons (cat "  [REJECT OK] " name ": " msg) logs-rev) logs-rev)))
+            (xav-run-neg-tests-rt-loop (cdr tests) rt-tbls (fx+ cnt 1) verbose nlogs)))))))
+
+;; Print a list of buffered diagnostic lines in canonical order.
+(def xav-print-lines ((lines xai-str-list)) !io
+  (if (null lines)
+    nil
+    (progn
+      (print (car lines))
+      (xav-print-lines (cdr lines)))))
+
 ;; Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
 (def xav-run-neg-tests-loop ((tests xai-neg-case-list) (cnt i64) verbose) !io
-  (xav-run-neg-cases tests cnt verbose "negative test FAILED to reject: "
-    (lambda (forms)
-      (bind (ok msg _nf _ni) (xav-verify-ir-forms forms)
-        (cons ok msg)))))
+  (bind (ok ncnt logs err) (xav-run-neg-tests-rt-loop tests (xav-make-rt-tables) cnt verbose nil)
+    (progn
+      (xav-print-lines logs)
+      (values ok ncnt err))))
 
 ;; Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
 (def xav-self-test-targets () -> xai-str-pair-list
@@ -3966,14 +4030,19 @@
                     (xav-run-pos-targets-loop (cdr targets) comp td
                       (fx+ tot-fns (fx+ nf1 nf2)) (fx+ tot-insts (fx+ ni1 ni2)) verbose)))))))))))
 
-;; Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
-(def xav-run-cmp-i-reg ((comp str) (td str)) (!io !fs !exec)
+;; Write the rt_cmp_i regression source file into `td` and return its path.
+(def xav-write-cmp-i-reg ((td str)) -> str !fs
   (let* ((lp (cat td "/reg_cmp_i.aln"))
          (_w (write-file lp
                (cat "(def leaf-le (a b) (<= a b))\n"
                     "(def leaf-ge (a b) (>= a b))\n"
                     "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n"
                     "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"))))
+    lp))
+
+;; Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
+(def xav-run-cmp-i-reg ((comp str) (td str)) (!io !fs !exec)
+  (let ((lp (xav-write-cmp-i-reg td)))
     (bind (ok1 m1 nf1 ni1) (xav-verify-lisp-opt comp lp td "reg_cmp_i_o1" nil)
       (if (null ok1)
         (values nil (cat "reg_cmp_i -O1: " m1) 0 0)
@@ -5736,10 +5805,10 @@
       (xav-vk-clobber-mask-loop vk1 mask (fx+ r 1)))))
 
 ;; Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-(def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-map) (st list) (fn-name str) meta-ngc (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64))
+(def xav-amir-exec-blk ((idx i64) (end i64) (imap xai-inst-vec) (st list) (fn-name str) meta-ngc (is-jtbl bool) (l2b xai-str-int-map) (rt-tbls list) (code-lbls xai-str-set) (catch-edges xai-edge-list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64))
   (if (fx>= idx end)
     (values t st catch-edges nil)
-    (let* ((ins (get imap idx))
+    (let* ((ins (at imap idx))
            (is-last (fx= idx (fx- end 1)))
            (cur-vk (nth 5 st))
            (cur-aux (nth 8 st))
@@ -5783,14 +5852,14 @@
 ;; Recognize AIR switch jump-table dispatch:
 ;;   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 ;; Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
-(def xav-amir-jtbl-find-mov ((imap xai-inst-map) (start-idx i64) (cur-idx i64) (dst-reg i64) (rem i64))
+(def xav-amir-jtbl-find-mov ((imap xai-inst-vec) (start-idx i64) (cur-idx i64) (dst-reg i64) (rem i64))
   (cond
     ((or (fx< cur-idx start-idx) (fx< rem 0)) nil)
     (t
-     (let ((ins (get imap cur-idx)))
+     (let ((ins (at imap cur-idx)))
        (if (and (fx= (car ins) 44) (fx= (nth 1 ins) dst-reg))
          (if (fx> cur-idx start-idx)
-           (let ((i2 (get imap (fx- cur-idx 1))))
+           (let ((i2 (at imap (fx- cur-idx 1))))
              (if (and (fx= (car i2) 15) (fx= (nth 1 i2) (nth 2 ins))
                       (stringp (nth 2 i2)) (xav-str-starts-with-p (nth 2 i2) "xjtbl_"))
                (nth 2 i2)
@@ -5814,12 +5883,12 @@
         (xav-amir-collect-xjta-loop (cdr llist) l2b acc)))))
 
 ;; Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-(def xav-amir-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-map) (llist list) (l2b xai-str-int-map) (fn-name str))
+(def xav-amir-block-succs ((b i64) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (fn-name str))
   (let* ((br (get bmap b))
          (s (nth 0 br))
          (e (nth 1 br))
          (last-idx (fx- e 1))
-         (ins (get imap last-idx))
+         (ins (at imap last-idx))
          (op (car ins)))
     (if (fx= op 60)
       (let ((tlbl (xav-amir-jtbl-find-mov imap s (fx- last-idx 1) (nth 1 ins) 3)))
@@ -5835,12 +5904,12 @@
 ;;   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
 ;;   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 ;; Requires slow != fall-blk (either a trap label or a distinct local block)!
-(def xav-amir-fallthrough-fx-mask ((imap xai-inst-map) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> i64
+(def xav-amir-fallthrough-fx-mask ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64)) -> i64
   (let ((i0 (fx- e 1)))
     (if (fx< i0 (fx+ s 1))
       0
-      (let* ((ins0 (get imap i0))
-             (ins1 (get imap (fx- i0 1)))
+      (let* ((ins0 (at imap i0))
+             (ins1 (at imap (fx- i0 1)))
              (jne-ok (and (fx= (car ins0) 5) (equal (nth 1 ins0) "ne")
                           (let ((tgt (nth 2 ins0)))
                             (or (xav-trap-label-p tgt)
@@ -5854,27 +5923,27 @@
                   (m0 (xav-bit r)))
              (cond
                ((and (fx>= (fx- i0 3) s)
-                     (let ((ins2 (get imap (fx- i0 2)))
-                           (ins3 (get imap (fx- i0 3))))
+                     (let ((ins2 (at imap (fx- i0 2)))
+                           (ins3 (at imap (fx- i0 3))))
                        (and (fx= (car ins2) 25) (fx= (nth 1 ins2) r)
                             (fx= (car ins3) 1) (fx= (nth 1 ins3) r))))
-                (let ((ins2 (get imap (fx- i0 2)))
-                      (ins3 (get imap (fx- i0 3))))
+                (let ((ins2 (at imap (fx- i0 2)))
+                      (ins3 (at imap (fx- i0 3))))
                   (fxor m0 (fxor (xav-bit (nth 2 ins2)) (xav-bit (nth 2 ins3))))))
                ((and (fx>= (fx- i0 2) s)
-                     (let ((ins2 (get imap (fx- i0 2))))
+                     (let ((ins2 (at imap (fx- i0 2))))
                        (and (fx= (car ins2) 1) (fx= (nth 1 ins2) r))))
-                (fxor m0 (xav-bit (nth 2 (get imap (fx- i0 2))))))
+                (fxor m0 (xav-bit (nth 2 (at imap (fx- i0 2))))))
                (t m0))))
           ;; Pattern B: [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
           ((and (fx>= i0 (fx+ s 2))
                 (or (and (fx= (car ins1) 28) (fx= (nth 1 ins1) (nth 2 ins1)))
                     (and (fx= (car ins1) 10) (fx= (nth 2 ins1) 0)))
-                (let ((ins2 (get imap (fx- i0 2))))
+                (let ((ins2 (at imap (fx- i0 2))))
                   (and (fx= (car ins2) 31) (fx= (nth 1 ins2) (nth 1 ins1)) (fx= (nth 2 ins2) 7))))
-           (let ((tmp (nth 1 (get imap (fx- i0 2)))))
+           (let ((tmp (nth 1 (at imap (fx- i0 2)))))
              (if (fx>= (fx- i0 3) s)
-               (let ((ins3 (get imap (fx- i0 3))))
+               (let ((ins3 (at imap (fx- i0 3))))
                  (if (and (fx= (car ins3) 1) (fx= (nth 1 ins3) tmp))
                    (xav-bit (nth 2 ins3))
                    (xav-bit tmp)))
@@ -5897,7 +5966,7 @@
       (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-mask (cons (cons sb est) acc)))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
-(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-map) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (steps i64))
+(def xav-amir-wl-loop ((wl xai-int-list) (nb i64) (bmap xai-int-list-map) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (in-states xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (steps i64))
   (cond
     ((null wl) (values t "OK"))
     ((fx<= steps 0) (values nil (cat fn-name ": AIR MIR CFG verifier exceeded iteration bound")))
@@ -5950,7 +6019,7 @@
                 (berr (xav-amir-check-bounds-loop insts 0 fn-name local-lbls fn-entries)))
            (if (not (null berr))
              (values nil berr 0)
-             (let* ((idx-res (xav-index-fn-loop insts 0 (map) (map) nil (map)))
+             (let* ((idx-res (xav-index-fn insts))
                     (n (nth 0 idx-res))
                     (imap (nth 1 idx-res))
                     (l2i (nth 2 idx-res))
@@ -5983,9 +6052,8 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
-;; Returns (values ok-p msg air-fns mir-fns mir-insts)
-(def xav-verify-air-form (form)
+;; Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+(def xav-verify-air-form-rt (form (rt-tbls list))
   (cond
     ((not (pairp form))
      (values nil "AIR dump root must be a list" 0 0 0))
@@ -6012,8 +6080,7 @@
                   (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
                  (t
                   (let ((fn-entries (xav-amir-collect-entries mir-fns (map)))
-                        (code-lbls (xav-amir-collect-code-lbls mir-fns (map)))
-                        (rt-tbls (xav-make-rt-tables)))
+                        (code-lbls (xav-amir-collect-code-lbls mir-fns (map))))
                     (bind (ok-m msg-m m-fns m-insts)
                       (if (null mir-fns)
                         (values t "OK" 0 0)
@@ -6024,8 +6091,13 @@
     (t
      (values nil (cat "unknown AIR dump head: " (str (car form))) 0 0 0))))
 
-;; Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
-(def xav-verify-air-file ((air-path str)) (!fs-ro !try)
+;; Verify either an (air-module ...) OR a full (xa-air-mir-dump mode air-h air-l mir-fns)
+;; Returns (values ok-p msg air-fns mir-fns mir-insts)
+(def xav-verify-air-form (form)
+  (xav-verify-air-form-rt form (xav-make-rt-tables)))
+
+;; Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
+(def xav-verify-air-file-rt ((air-path str) (rt-tbls list)) (!fs-ro !try)
   (if (not (xav-file-exists-p air-path))
     (values nil (cat "AIR file not found: " air-path) 0 0 0)
     (let ((rf (xa-try (lambda () (read-file air-path)))))
@@ -6037,10 +6109,14 @@
             (let ((forms (at pr 1)))
               (if (null forms)
                 (values nil (cat "empty AIR file: " air-path) 0 0 0)
-                (xav-verify-air-form (car forms))))))))))
+                (xav-verify-air-form-rt (car forms) rt-tbls)))))))))
 
-;; Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
-(def xav-verify-lisp-air ((comp str) (lisp-path str) (td str) (tag str) (m4b-p bool)) (!fs-ro !exec !try)
+;; Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
+(def xav-verify-air-file ((air-path str)) (!fs-ro !try)
+  (xav-verify-air-file-rt air-path (xav-make-rt-tables)))
+
+;; Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
+(def xav-verify-lisp-air-rt ((comp str) (lisp-path str) (td str) (tag str) (m4b-p bool) (rt-tbls list)) (!fs-ro !exec !try)
   (let* ((ap (xav-path-join td (cat tag ".airdump")))
          (fn-name (if m4b-p "xa-dump-air-m4b-mir-to" "xa-dump-air-mir-to")))
     (bind (ok-d msg-d)
@@ -6048,7 +6124,11 @@
                    (cat "dump-air " tag))
       (if (null ok-d)
         (values nil msg-d 0 0 0)
-        (xav-verify-air-file ap)))))
+        (xav-verify-air-file-rt ap rt-tbls)))))
+
+;; Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
+(def xav-verify-lisp-air ((comp str) (lisp-path str) (td str) (tag str) (m4b-p bool)) (!fs-ro !exec !try)
+  (xav-verify-lisp-air-rt comp lisp-path td tag m4b-p (xav-make-rt-tables)))
 
 ;;; ============================================================================
 ;;; Section 13: AIR Positive Suite & 20 Negative Fault-Injection Tests
@@ -6363,11 +6443,25 @@
       (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
 
 ;; Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
+;; Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
+(def xav-run-air-neg-rt-loop ((tests xai-neg-case-list) (rt-tbls list) (cnt i64) verbose (logs-rev xai-str-list))
+  (if (null tests)
+    (values t cnt (reverse logs-rev) nil)
+    (let* ((tc (car tests))
+           (name (car tc))
+           (form (cdr tc)))
+      (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt form rt-tbls)
+        (if ok
+          (values nil cnt (reverse logs-rev) (cat "AIR negative test FAILED to reject: " name))
+          (let ((nlogs (if verbose (cons (cat "  [REJECT OK] " name ": " msg) logs-rev) logs-rev)))
+            (xav-run-air-neg-rt-loop (cdr tests) rt-tbls (fx+ cnt 1) verbose nlogs)))))))
+
+;; Run all AIR-H/AIR-L and lowered x86-64 MIR negative fault-injection tests, failing if any faulty case passes.
 (def xav-run-air-neg-loop ((tests xai-neg-case-list) (cnt i64) verbose) !io
-  (xav-run-neg-cases tests cnt verbose "AIR negative test FAILED to reject: "
-    (lambda (form)
-      (bind (ok msg _af _mf _mi) (xav-verify-air-form form)
-        (cons ok msg)))))
+  (bind (ok ncnt logs err) (xav-run-air-neg-rt-loop tests (xav-make-rt-tables) cnt verbose nil)
+    (progn
+      (xav-print-lines logs)
+      (values ok ncnt err))))
 
 ;; Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
 (def xav-air-self-test-targets () -> xai-str-pair-list
@@ -6377,72 +6471,323 @@
     (cons "verif_targets" "bench/verify/verif_targets.aln")
     (cons "mini_alien" "bench/mini_alien.aln")))
 
-;; Dump and verify every positive self-test target under both `--backend air` and `--backend air-m4b`, totaling verified AIR and MIR counts.
-(def xav-run-air-pos-loop ((targets xai-str-pair-list) (comp str) (td str) (tot-af i64) (tot-mf i64) (tot-mi i64) verbose) (!io !fs-ro !exec !try)
+;; Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
+(def xav-st-crash-res (kind (msg str))
+  (cond
+    ((or (eq kind 'neg-leg) (eq kind 'neg-air))
+     (vec nil 0 0 nil msg))
+    ((eq kind 'enc)
+     (vec nil msg nil))
+    (t (vec nil msg 0 0 0))))
+
+;; Execute one parallel self-test work unit (`'leg`, `'air`, `'enc`, `'neg-leg`, or `'neg-air`) using shared runtime tables.
+(def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
+  (let ((kind (at job 0)))
+    (cond
+      ((eq kind 'leg)
+       (let ((path (at job 2))
+             (tag (at job 3))
+             (o2-p (at job 4)))
+         (if (not (xav-file-exists-p path))
+           (vec nil (cat "self-test target missing: " path) 0 0)
+           (bind (ok msg nf ni) (xav-verify-lisp-opt-rt comp path td tag o2-p rt-tbls)
+             (vec ok msg nf ni)))))
+      ((eq kind 'air)
+       (let ((path (at job 2))
+             (tag (at job 3))
+             (m4b-p (at job 4)))
+         (if (not (xav-file-exists-p path))
+           (vec nil (cat "AIR self-test target missing: " path) 0 0 0)
+           (bind (ok msg af mf mi) (xav-verify-lisp-air-rt comp path td tag m4b-p rt-tbls)
+             (vec ok msg af mf mi)))))
+      ((eq kind 'enc)
+       (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
+         (vec ok msg skip-msg)))
+      ((eq kind 'neg-leg)
+       (let ((negs (xav-negative-tests)))
+         (bind (ok ncnt logs err) (xav-run-neg-tests-rt-loop negs rt-tbls 0 verbose nil)
+           (vec ok ncnt (xav-list-len negs) logs err))))
+      ((eq kind 'neg-air)
+       (let ((negs (xav-air-negative-tests)))
+         (bind (ok ncnt logs err) (xav-run-air-neg-rt-loop negs rt-tbls 0 verbose nil)
+           (vec ok ncnt (xav-list-len negs) logs err))))
+      (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
+
+;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
+(def xav-st-run-one (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
+  (let* ((kind (at job 0))
+         (tr (xa-try (lambda () (xav-st-run-one-raw job comp td rt-tbls verbose)))))
+    (if (and (vecp tr) (eq (at tr 0) 'ok))
+      (at tr 1)
+      (xav-st-crash-res kind (cat "verifier exception: " (str (at tr 1)))))))
+
+;; OS-thread worker actor executing self-test verification jobs until receiving nil, isolating job exceptions via `xa-try`.
+(def xav-st-worker (parent (comp str) (td str) (rt-tbls list) verbose) (!actors !fs !exec !try)
+  (let ((job (recv)))
+    (if (null job)
+      nil
+      (let* ((jkey (at job 1))
+             (res (xav-st-run-one job comp td rt-tbls verbose)))
+        (send parent (vec 'xav-ok (self) jkey res))
+        (xav-st-worker parent comp td rt-tbls verbose)))))
+
+;; Spawn and monitor `n` OS-thread worker actors for parallel verifier self-test execution.
+(def xav-st-spawn-workers (parent (comp str) (td str) (rt-tbls list) verbose (n i64) acc) (!actors !fs !exec !try)
+  (if (fx<= n 0)
+    acc
+    (let ((pid (spawn xav-st-worker (list parent comp td rt-tbls verbose))))
+      (progn
+        (monitor pid)
+        (xav-st-spawn-workers parent comp td rt-tbls verbose (fx- n 1) (cons pid acc))))))
+
+;; Build initial live-worker PID membership set for filtering monitor `down` notices.
+(def xav-st-init-live (pids m)
+  (if (null pids) m (xav-st-init-live (cdr pids) (put m (car pids) t))))
+
+;; Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
+(def xav-st-dispatch-init (pids jobs (pend i64) active) !actors
+  (cond
+    ((null pids) (values jobs pend active))
+    ((null jobs)
+     (progn
+       (send (car pids) nil)
+       (xav-st-dispatch-init (cdr pids) nil pend active)))
+    (t
+     (let ((wpid (car pids))
+           (job (car jobs)))
+       (send wpid job)
+       (xav-st-dispatch-init (cdr pids) (cdr jobs) (fx+ pend 1) (put active wpid job))))))
+
+;; Mark remaining queued jobs with kind-matched crash failure vectors if all monitored workers die before draining the queue.
+(def xav-st-fail-queued (rem-jobs reason res-map)
+  (if (null rem-jobs)
+    res-map
+    (let* ((job (car rem-jobs))
+           (kind (at job 0))
+           (jkey (at job 1)))
+      (xav-st-fail-queued (cdr rem-jobs) reason
+        (put res-map jkey (xav-st-crash-res kind (cat "verifier worker crashed: " (str reason))))))))
+
+;; Coordinator loop collecting worker completions and draining monitored `down` notices until all live workers exit.
+(def xav-st-pool-loop (rem-jobs (pending i64) (alive i64) res-map active live) !actors
+  (if (and (fx<= pending 0) (fx<= alive 0))
+    res-map
+    (let ((msg (recv)))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'down) (has live (nth 1 msg)))
+         (let* ((wpid (nth 1 msg))
+                (reason (nth 2 msg))
+                (job (get active wpid))
+                (nlive (del live wpid))
+                (nalive (fx- alive 1)))
+           (if (null job)
+             (xav-st-pool-loop rem-jobs pending nalive res-map active nlive)
+             (let* ((nactive (del active wpid))
+                    (kind (at job 0))
+                    (jkey (at job 1))
+                    (nrmap (put res-map jkey (xav-st-crash-res kind (cat "verifier worker crashed: " (str reason)))))
+                    (npend (fx- pending 1)))
+               (if (and (fx<= npend 0) (pairp rem-jobs))
+                 (xav-st-pool-loop nil 0 nalive (xav-st-fail-queued rem-jobs reason nrmap) nactive nlive)
+                 (xav-st-pool-loop rem-jobs npend nalive nrmap nactive nlive))))))
+        ((and (vecp msg) (fx= (len msg) 4) (eq (at msg 0) 'xav-ok) (has live (at msg 1)))
+         (let* ((wpid (at msg 1))
+                (jkey (at msg 2))
+                (nrmap (put res-map jkey (at msg 3)))
+                (nactive (if (has active wpid) (del active wpid) active)))
+           (if (null rem-jobs)
+             (progn
+               (send wpid nil)
+               (xav-st-pool-loop nil (fx- pending 1) alive nrmap nactive live))
+             (let ((njob (car rem-jobs)))
+               (send wpid njob)
+               (xav-st-pool-loop (cdr rem-jobs) pending alive nrmap (put nactive wpid njob) live)))))
+        (t (xav-st-pool-loop rem-jobs pending alive res-map active live))))))
+
+;; Execute a list of self-test jobs sequentially into a key-indexed result map (used when `--jobs 1`).
+(def xav-st-run-serial (job-list (comp str) (td str) (rt-tbls list) verbose res-map) (!fs !exec !try)
+  (if (null job-list)
+    res-map
+    (let* ((job (car job-list))
+           (res (xav-st-run-one job comp td rt-tbls verbose)))
+      (xav-st-run-serial (cdr job-list) comp td rt-tbls verbose (put res-map (at job 1) res)))))
+
+;; Run a list of self-test jobs serially (when `jobs <= 1`) or across up to `jobs` monitored worker actors.
+(def xav-st-run-pool (job-list (comp str) (td str) (rt-tbls list) verbose (jobs i64)) (!fs !exec !actors !try)
+  (let ((nj (xav-list-len job-list)))
+    (cond
+      ((fx= nj 0) (map))
+      ((fx<= jobs 1) (xav-st-run-serial job-list comp td rt-tbls verbose (map)))
+      (t
+       (let* ((nw (if (fx< jobs nj) jobs nj))
+              (pids (xav-st-spawn-workers (self) comp td rt-tbls verbose nw nil))
+              (live0 (xav-st-init-live pids (map))))
+         (bind (rem pend active) (xav-st-dispatch-init pids job-list 0 (map))
+           (xav-st-pool-loop rem pend nw (map) active live0)))))))
+
+;; Aggregate legacy positive target results (-O1 and -O2) from the parallel result map in canonical target order.
+(def xav-collect-leg-pos ((targets xai-str-pair-list) rmap (tot-fns i64) (tot-insts i64) verbose) !io
+  (if (null targets)
+    (values t tot-fns tot-insts nil)
+    (let* ((ent (car targets))
+           (tag (car ent))
+           (path (cdr ent))
+           (r1 (get rmap (cat "leg:" tag ":o1")))
+           (r2 (get rmap (cat "leg:" tag ":o2"))))
+      (cond
+        ((or (null r1) (null (at r1 0)))
+         (values nil tot-fns tot-insts (cat path " (-O1): " (if (null r1) "missing worker result" (at r1 1)))))
+        (t
+         (progn
+           (if verbose
+             (print (cat "  [OK] " path " -O1: fns=" (str (at r1 2)) " insts=" (str (at r1 3))))
+             nil)
+           (if (or (null r2) (null (at r2 0)))
+             (values nil tot-fns tot-insts (cat path " (-O2): " (if (null r2) "missing worker result" (at r2 1))))
+             (progn
+               (if verbose
+                 (print (cat "  [OK] " path " -O2: fns=" (str (at r2 2)) " insts=" (str (at r2 3))))
+                 nil)
+               (xav-collect-leg-pos (cdr targets) rmap
+                 (fx+ tot-fns (fx+ (at r1 2) (at r2 2)))
+                 (fx+ tot-insts (fx+ (at r1 3) (at r2 3)))
+                 verbose)))))))))
+
+;; Aggregate AIR positive target results (--backend air and air-m4b) from the parallel result map in canonical order.
+(def xav-collect-air-pos ((targets xai-str-pair-list) rmap (tot-af i64) (tot-mf i64) (tot-mi i64) verbose) !io
   (if (null targets)
     (values t tot-af tot-mf tot-mi nil)
     (let* ((ent (car targets))
            (tag (car ent))
-           (path (cdr ent)))
-      (if (not (xav-file-exists-p path))
-        (values nil tot-af tot-mf tot-mi (cat "AIR self-test target missing: " path))
-        (bind (ok1 m1 af1 mf1 mi1) (xav-verify-lisp-air comp path td (cat tag "_air") nil)
-          (if (null ok1)
-            (values nil tot-af tot-mf tot-mi (cat path " (--backend air): " m1))
+           (path (cdr ent))
+           (r1 (get rmap (cat "air:" tag ":air")))
+           (r2 (get rmap (cat "air:" tag ":m4b"))))
+      (cond
+        ((or (null r1) (null (at r1 0)))
+         (values nil tot-af tot-mf tot-mi (cat path " (--backend air): " (if (null r1) "missing worker result" (at r1 1)))))
+        (t
+         (progn
+           (if verbose
+             (print (cat "  [OK] " path " --backend air: air_fns=" (str (at r1 2)) " mir_fns=" (str (at r1 3)) " mir_insts=" (str (at r1 4))))
+             nil)
+           (if (or (null r2) (null (at r2 0)))
+             (values nil tot-af tot-mf tot-mi (cat path " (--backend air-m4b): " (if (null r2) "missing worker result" (at r2 1))))
+             (progn
+               (if verbose
+                 (print (cat "  [OK] " path " --backend air-m4b: air_fns=" (str (at r2 2)) " mir_fns=" (str (at r2 3)) " mir_insts=" (str (at r2 4))))
+                 nil)
+               (xav-collect-air-pos (cdr targets) rmap
+                 (fx+ tot-af (fx+ (at r1 2) (at r2 2)))
+                 (fx+ tot-mf (fx+ (at r1 3) (at r2 3)))
+                 (fx+ tot-mi (fx+ (at r1 4) (at r2 4)))
+                 verbose)))))))))
+
+;; Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
+(def xav-run-air-suite-jobs ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
+  (let* ((rt-tbls (xav-make-rt-tables))
+         (air-jobs (list
+                     (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
+                     (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
+                     (vec 'air "air:hello_pure:air" "examples/hello_pure.aln" "hello_pure_air" nil)
+                     (vec 'air "air:multicore_actors:air" "examples/multicore_actors.aln" "multicore_actors_air" nil)
+                     (vec 'air "air:verif_targets:air" "bench/verify/verif_targets.aln" "verif_targets_air" nil)
+                     (vec 'air "air:hello_pure:m4b" "examples/hello_pure.aln" "hello_pure_m4b" t)
+                     (vec 'air "air:multicore_actors:m4b" "examples/multicore_actors.aln" "multicore_actors_m4b" t)
+                     (vec 'air "air:verif_targets:m4b" "bench/verify/verif_targets.aln" "verif_targets_m4b" t)
+                     (vec 'neg-air "neg:air")))
+         (rmap (xav-st-run-pool air-jobs comp td rt-tbls verbose jobs)))
+    (bind (ok-p af mf mi err-p) (xav-collect-air-pos (xav-air-self-test-targets) rmap 0 0 0 verbose)
+      (if (null ok-p)
+        (values nil err-p)
+        (let ((rn (get rmap "neg:air")))
+          (if (null rn)
+            (values nil "AIR negative test suite missing worker result")
             (progn
-              (if verbose
-                (print (cat "  [OK] " path " --backend air: air_fns=" (str af1) " mir_fns=" (str mf1) " mir_insts=" (str mi1)))
-                nil)
-              (bind (ok2 m2 af2 mf2 mi2) (xav-verify-lisp-air comp path td (cat tag "_m4b") t)
-                (if (null ok2)
-                  (values nil tot-af tot-mf tot-mi (cat path " (--backend air-m4b): " m2))
-                  (progn
-                    (if verbose
-                      (print (cat "  [OK] " path " --backend air-m4b: air_fns=" (str af2) " mir_fns=" (str mf2) " mir_insts=" (str mi2)))
-                      nil)
-                    (xav-run-air-pos-loop (cdr targets) comp td
-                      (fx+ tot-af (fx+ af1 af2))
-                      (fx+ tot-mf (fx+ mf1 mf2))
-                      (fx+ tot-mi (fx+ mi1 mi2))
-                      verbose)))))))))))
+              (if (pairp (at rn 3)) (xav-print-lines (at rn 3)) nil)
+              (if (null (at rn 0))
+                (values nil (str (at rn 4)))
+                (values t (cat "air_targets=4x2 air_fns=" (str af)
+                               " air_mir_fns=" (str mf)
+                               " air_mir_insts=" (str mi)
+                               " air_faults=" (str (at rn 1)) "/" (str (at rn 2))))))))))))
 
 ;; Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
-(def xav-run-air-suite ((comp str) (td str) verbose) (!io !fs-ro !exec !try)
-  (bind (ok-p af mf mi err-p) (xav-run-air-pos-loop (xav-air-self-test-targets) comp td 0 0 0 verbose)
-    (if (null ok-p)
-      (values nil err-p)
-      (let ((negs (xav-air-negative-tests)))
-        (bind (ok-n ncnt err-n) (xav-run-air-neg-loop negs 0 verbose)
-          (if (null ok-n)
-            (values nil err-n)
-            (values t (cat "air_targets=4x2 air_fns=" (str af)
-                           " air_mir_fns=" (str mf)
-                           " air_mir_insts=" (str mi)
-                           " air_faults=" (str ncnt) "/" (str (xav-list-len negs))))))))))
+(def xav-run-air-suite ((comp str) (td str) verbose) (!io !fs !exec !actors !try)
+  (xav-run-air-suite-jobs comp td verbose 8))
 
-;; Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, and encoder cross-check.
-(def xav-run-self-test ((comp str) (td str) verbose) (!io !fs !exec !try)
-  ;; 1. Positive verification on 4 real Alien targets (-O1 & -O2) + rt_cmp_i regression
-  ;; 2. 61 legacy negative fault-injection tests
-  ;; 3. AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 verification (--backend air & air-m4b + 44 negative tests)
-  ;; 4. Exhaustive 139+R5-opcode encoder cross-check
-  (xav-bind-ok xav-fail2
-    (((ok-pos tot-fns0 tot-insts0 err-pos)
-      (xav-run-pos-targets-loop (xav-self-test-targets) comp td 0 0 verbose))
-     ((ok-ci err-ci ci-fns ci-insts) (xav-run-cmp-i-reg comp td) err-ci)
-     (let ((tot-fns (fx+ tot-fns0 ci-fns))
-           (tot-insts (fx+ tot-insts0 ci-insts))
-           (neg-all (xav-negative-tests))))
-     ((ok-neg neg-cnt err-neg) (xav-run-neg-tests-loop neg-all 0 verbose))
-     ((ok-air air-msg) (xav-run-air-suite comp td verbose)
-      (cat "AIR verification failed: " air-msg))
-     ((ok-enc enc-msg) (xav-run-check-encoder comp td)
-      (cat "encoder cross-check failed: " enc-msg)))
-    (values t (cat "targets=4x2 fns=" (str tot-fns)
-                   " insts=" (str tot-insts)
-                   " neg_rejected=" (str neg-cnt) "/" (str (xav-list-len neg-all)) " "
-                   air-msg " "
-                   enc-msg))))
+;; Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, AIR/MIR suite, and encoder cross-check in parallel LPT order.
+(def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
+  (let* ((rt-tbls (xav-make-rt-tables))
+         (ci-lp (xav-write-cmp-i-reg td))
+         (all-jobs (list
+                     (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
+                     (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
+                     (vec 'enc "enc")
+                     (vec 'leg "leg:xa_fuzz:o2" "tools/xa_fuzz.aln" "xa_fuzz_o2" t)
+                     (vec 'leg "leg:mini_alien:o2" "bench/mini_alien.aln" "mini_alien_o2" t)
+                     (vec 'air "air:hello_pure:air" "examples/hello_pure.aln" "hello_pure_air" nil)
+                     (vec 'air "air:multicore_actors:air" "examples/multicore_actors.aln" "multicore_actors_air" nil)
+                     (vec 'air "air:verif_targets:air" "bench/verify/verif_targets.aln" "verif_targets_air" nil)
+                     (vec 'leg "leg:xa_fuzz:o1" "tools/xa_fuzz.aln" "xa_fuzz_o1" nil)
+                     (vec 'leg "leg:mini_alien:o1" "bench/mini_alien.aln" "mini_alien_o1" nil)
+                     (vec 'leg "leg:verif_targets:o2" "bench/verify/verif_targets.aln" "verif_targets_o2" t)
+                     (vec 'leg "leg:xa_stdlib:o2" "src/xa_stdlib.aln" "xa_stdlib_o2" t)
+                     (vec 'leg "leg:verif_targets:o1" "bench/verify/verif_targets.aln" "verif_targets_o1" nil)
+                     (vec 'leg "leg:xa_stdlib:o1" "src/xa_stdlib.aln" "xa_stdlib_o1" nil)
+                     (vec 'air "air:hello_pure:m4b" "examples/hello_pure.aln" "hello_pure_m4b" t)
+                     (vec 'air "air:multicore_actors:m4b" "examples/multicore_actors.aln" "multicore_actors_m4b" t)
+                     (vec 'air "air:verif_targets:m4b" "bench/verify/verif_targets.aln" "verif_targets_m4b" t)
+                     (vec 'leg "leg:reg_cmp_i:o2" ci-lp "reg_cmp_i_o2" t)
+                     (vec 'leg "leg:reg_cmp_i:o1" ci-lp "reg_cmp_i_o1" nil)
+                     (vec 'neg-leg "neg:leg")
+                     (vec 'neg-air "neg:air")))
+         (rmap (xav-st-run-pool all-jobs comp td rt-tbls verbose jobs)))
+    (bind (ok-pos tot-fns0 tot-insts0 err-pos) (xav-collect-leg-pos (xav-self-test-targets) rmap 0 0 verbose)
+      (if (null ok-pos)
+        (values nil err-pos)
+        (let ((rci1 (get rmap "leg:reg_cmp_i:o1"))
+              (rci2 (get rmap "leg:reg_cmp_i:o2")))
+          (cond
+            ((or (null rci1) (null (at rci1 0)))
+             (values nil (cat "reg_cmp_i -O1: " (if (null rci1) "missing worker result" (at rci1 1)))))
+            ((or (null rci2) (null (at rci2 0)))
+             (values nil (cat "reg_cmp_i -O2: " (if (null rci2) "missing worker result" (at rci2 1)))))
+            (t
+             (let* ((tot-fns (fx+ tot-fns0 (fx+ (at rci1 2) (at rci2 2))))
+                    (tot-insts (fx+ tot-insts0 (fx+ (at rci1 3) (at rci2 3))))
+                    (rn-leg (get rmap "neg:leg")))
+               (if (null rn-leg)
+                 (values nil "legacy negative test suite missing worker result")
+                 (progn
+                   (if (pairp (at rn-leg 3)) (xav-print-lines (at rn-leg 3)) nil)
+                   (if (null (at rn-leg 0))
+                     (values nil (str (at rn-leg 4)))
+                     (bind (ok-ap af mf mi err-ap) (xav-collect-air-pos (xav-air-self-test-targets) rmap 0 0 0 verbose)
+                       (if (null ok-ap)
+                         (values nil (cat "AIR verification failed: " err-ap))
+                         (let ((rn-air (get rmap "neg:air")))
+                           (if (null rn-air)
+                             (values nil "AIR verification failed: missing negative test worker result")
+                             (progn
+                               (if (pairp (at rn-air 3)) (xav-print-lines (at rn-air 3)) nil)
+                               (if (null (at rn-air 0))
+                                 (values nil (cat "AIR verification failed: " (str (at rn-air 4))))
+                                 (let ((renc (get rmap "enc")))
+                                   (if (null renc)
+                                     (values nil "encoder cross-check failed: missing worker result")
+                                     (progn
+                                       (if (stringp (at renc 2)) (print (at renc 2)) nil)
+                                       (if (null (at renc 0))
+                                         (values nil (cat "encoder cross-check failed: " (at renc 1)))
+                                         (values t
+                                           (cat "targets=4x2 fns=" (str tot-fns)
+                                                " insts=" (str tot-insts)
+                                                " neg_rejected=" (str (at rn-leg 1)) "/" (str (at rn-leg 2)) " "
+                                                "air_targets=4x2 air_fns=" (str af)
+                                                " air_mir_fns=" (str mf)
+                                                " air_mir_insts=" (str mi)
+                                                " air_faults=" (str (at rn-air 1)) "/" (str (at rn-air 2)) " "
+                                                (at renc 1))))))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 14: CLI Argument Parser & Exported Entrypoint (xa-cli-main)
@@ -6462,6 +6807,7 @@
     (print "  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     (print "  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check")
+    (print "  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
     (print "  --verbose, -v       Print per-target verification details")
     (print "  --help, -h          Show this help message")
@@ -6514,9 +6860,19 @@
          (m (put m "check-encoder" nil))
          (m (put m "self-test" nil))
          (m (put m "compiler" nil))
+         (m (put m "jobs" 8))
          (m (put m "verbose" nil))
          (m (put m "help" nil)))
     m))
+
+;; Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+(def xav-parse-pos-int-loop ((s str) (i i64) (n i64) (acc i64))
+  (if (fx>= i n)
+    acc
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xav-parse-pos-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        nil))))
 
 ;; Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
 (def xav-parse-args-loop ((args xai-str-list) (cfg xai-cfg-map)) -> (pair bool any)
@@ -6539,6 +6895,14 @@
          (xav-parse-args-loop rem (put cfg "check-encoder" t)))
         ((equal a "--self-test")
          (xav-parse-args-loop rem (put cfg "self-test" t)))
+        ((equal a "--jobs")
+         (if (null rem)
+           (cons nil "missing value for --jobs")
+           (let* ((sv (car rem))
+                  (jv (if (fx= (len sv) 0) nil (xav-parse-pos-int-loop sv 0 (len sv) 0))))
+             (if (or (null jv) (fx< jv 1) (fx> jv 16))
+               (cons nil (cat "invalid --jobs value (expected 1..16): " sv))
+               (xav-parse-args-loop (cdr rem) (put cfg "jobs" jv))))))
         ((equal a "--file")
          (if (null rem) (cons nil "missing value for --file")
            (xav-parse-args-loop (cdr rem) (put cfg "file" (car rem)))))
@@ -6604,7 +6968,7 @@
                       (if do-o2 (cat " -O2(fns=" (str nf2) ",insts=" (str ni2) ")") "")))))))))))
 
 ;; Exported CLI entrypoint dispatching --ir-file, --file, --check-encoder, and --self-test modes.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () (!io !fs !exec !actors !try)
   (let ((t0 (sys-time-ns))
         (pres (xav-parse-args-loop (cdr (sys-argv)) (xav-default-cfg))))
     (if (null (car pres))
@@ -6635,13 +6999,13 @@
                    (let ((td (cdr td-res)))
                      (cond
                        ((get cfg "self-test")
-                        (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose"))
+                        (bind (ok msg) (xav-run-self-test comp td (get cfg "verbose") (get cfg "jobs"))
                           (xav-finish td t0 ok msg)))
                        ((get cfg "check-encoder")
                         (bind (ok msg) (xav-run-check-encoder comp td)
                           (xav-finish td t0 ok msg)))
                        ((and (get cfg "air") (null (get cfg "file")))
-                        (bind (ok msg) (xav-run-air-suite comp td (get cfg "verbose"))
+                        (bind (ok msg) (xav-run-air-suite-jobs comp td (get cfg "verbose") (get cfg "jobs"))
                           (xav-finish td t0 ok msg)))
                        (t
                         (xav-run-file-mode cfg td t0)))))))))

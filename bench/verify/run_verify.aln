@@ -238,7 +238,7 @@
                       er
                       nil)))))))))))
 
-;; Detect bounded parallel worker count from VERIFY_JOBS (1..16) or nproc (1..8, fallback 4).
+;; Detect bounded parallel worker count from VERIFY_JOBS (1..16) or nproc (1..12, fallback 4).
 (def rv-detect-verify-jobs (env-map) (!fs-ro !exec)
   (let* ((raw (if (has env-map "VERIFY_JOBS") (get env-map "VERIFY_JOBS") nil))
          (v (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-pos-int raw) nil)))
@@ -247,8 +247,16 @@
       (let ((nc (sh/nproc)))
         (cond
           ((< nc 1) 4)
-          ((> nc 8) 8)
+          ((> nc 12) 12)
           (t nc))))))
+
+;; Choose per-process Lean -j thread counts #(heavy med small) scaled to host nproc and verify-jobs to avoid thread oversubscription.
+(def rv-lean-threads (nc verify-jobs)
+  (cond
+    ((>= nc 32) (vec "4" "2" "1"))
+    ((>= nc 16) (vec "2" "2" "1"))
+    ((and (>= nc 8) (<= verify-jobs 4)) (vec "2" "1" "1"))
+    (t (vec "1" "1" "1"))))
 
 ;; Detect positive step timeout in seconds from VERIFY_STEP_TIMEOUT (default 3600).
 (def rv-detect-step-timeout (env-map)
@@ -1858,14 +1866,199 @@
     (cat prefix ":" old-lp)
     prefix))
 
-;; Execute the full Lean 4 + Live Bridge + Audit + Docs pipeline inside tmp-dir; returns (ok . skips-list) or (err . msg).
-(def rv-run-full-pipeline (root verify-dir tmp-dir tools lean-bin lean-ver verify-jobs step-timeout st-out ir-verify-log env-map) (!io !fs !exec !actors !try)
+;; Execute one DAG job spec #(id argv env-pairs cwd timeout-secs) inside a worker actor, returning #(id rc out err ms).
+(def rv-dag-exec-one (spec) (!io !fs-ro !exec)
+  (let* ((id (at spec 0))
+         (argv (at spec 1))
+         (env-pairs (at spec 2))
+         (dir (at spec 3))
+         (tsecs (at spec 4))
+         (t0 (sys-time-ns))
+         (cmd1 (if (null dir)
+                 argv
+                 (cons "/bin/sh"
+                       (cons "-c"
+                             (cons "CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\""
+                                   (cons "_" (cons dir argv)))))))
+         (res (if (null tsecs)
+                (sh/exec-env env-pairs cmd1 "")
+                (sh/exec-timeout tsecs env-pairs cmd1 "")))
+         (t1 (sys-time-ns))
+         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (vec id (at res 0) (at res 1) (at res 2) dt)))
+
+;; Monitored OS-thread worker actor for the dependency-aware verification DAG pool.
+(def rv-dag-worker (parent) (!io !fs-ro !exec !actors !try)
+  (let ((spec (recv)))
+    (if (null spec)
+      nil
+      (let* ((id (at spec 0))
+             (t0 (sys-time-ns))
+             (tr (xa-try (lambda () (rv-dag-exec-one spec))))
+             (out (if (and (vecp tr) (eq (at tr 0) 'ok))
+                    (at tr 1)
+                    (let* ((t1 (sys-time-ns))
+                           (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+                      (vec id 1 "" (str (at tr 1)) dt)))))
+        (send parent (vec 'rv-dag-done (self) id out))
+        (rv-dag-worker parent)))))
+
+;; Spawn and monitor `n` DAG worker actors pointing back to parent.
+(def rv-dag-spawn-workers (parent n acc) (!io !fs-ro !exec !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((pid (spawn rv-dag-worker (list parent))))
+      (progn
+        (monitor pid)
+        (rv-dag-spawn-workers parent (fx- n 1) (cons pid acc))))))
+
+;; Send nil shutdown sentinels to every worker PID in pids.
+(def rv-dag-stop-all (pids) !actors
+  (if (null pids)
+    nil
+    (progn
+      (send (car pids) nil)
+      (rv-dag-stop-all (cdr pids)))))
+
+;; Remove wpid from a list of idle worker PIDs.
+(def rv-dag-remove-pid (pids wpid acc)
+  (cond
+    ((null pids) (reverse acc))
+    ((eq (car pids) wpid) (rv-dag-remove-pid (cdr pids) wpid acc))
+    (t (rv-dag-remove-pid (cdr pids) wpid (cons (car pids) acc)))))
+
+;; Classify a dependency list against completed results: 'ready (all rc=0), 'failed (any rc!=0), or 'wait.
+(def rv-dag-deps-state (deps results)
+  (if (null deps)
+    'ready
+    (let ((d (car deps)))
+      (if (not (has results d))
+        (let ((rest-st (rv-dag-deps-state (cdr deps) results)))
+          (if (eq rest-st 'failed) 'failed 'wait))
+        (let ((r (get results d)))
+          (if (not (fx= (at r 1) 0))
+            'failed
+            (rv-dag-deps-state (cdr deps) results)))))))
+
+;; Partition waiting `(vec deps spec)` entries into newly ready specs (prepended to ready-q) and still-waiting entries.
+(def rv-dag-release-waiting (waiting results ready-acc wait-acc)
+  (if (null waiting)
+    (cons (reverse ready-acc) (reverse wait-acc))
+    (let* ((w (car waiting))
+           (st (rv-dag-deps-state (at w 0) results)))
+      (cond
+        ((eq st 'ready)
+         (rv-dag-release-waiting (cdr waiting) results (cons (at w 1) ready-acc) wait-acc))
+        ((eq st 'failed)
+         (rv-dag-release-waiting (cdr waiting) results ready-acc wait-acc))
+        (t
+         (rv-dag-release-waiting (cdr waiting) results ready-acc (cons w wait-acc)))))))
+
+;; Assign ready jobs to idle worker PIDs, returning #(rem-ready rem-idle new-pending new-active).
+(def rv-dag-dispatch (ready-q idle-pids pending active) !actors
+  (if (or (null ready-q) (null idle-pids))
+    (vec ready-q idle-pids pending active)
+    (let ((wpid (car idle-pids))
+          (spec (car ready-q)))
+      (progn
+        (send wpid spec)
+        (rv-dag-dispatch (cdr ready-q) (cdr idle-pids) (fx+ pending 1) (put active wpid spec))))))
+
+;; Record synthetic crash failure entries for any ready specs left queued if all DAG workers crash.
+(def rv-dag-fail-rem (specs reason results)
+  (if (null specs)
+    results
+    (let* ((sp (car specs))
+           (id (at sp 0)))
+      (rv-dag-fail-rem (cdr specs) reason
+        (put results id (vec id 1 "" (cat "rv-run-dag: worker crashed: " (str reason)) 0))))))
+
+;; Record synthetic crash failure entries for any waiting DAG specs if all workers die before dispatching them.
+(def rv-dag-fail-waiting (waiting reason results)
+  (if (null waiting)
+    results
+    (let* ((sp (at (car waiting) 1))
+           (id (at sp 0)))
+      (rv-dag-fail-waiting (cdr waiting) reason
+        (put results id (vec id 1 "" (cat "rv-run-dag: worker crashed: " (str reason)) 0))))))
+
+;; Drain remaining monitor DOWN notifications after all DAG workers have been sent nil shutdown sentinels.
+(def rv-dag-drain-downs (alive live) !actors
+  (if (fx<= alive 0)
+    nil
+    (let ((wpid (recv-match
+                  ((list 'down p _) :when (has live p) p))))
+      (rv-dag-drain-downs (fx- alive 1) (del live wpid)))))
+
+;; Coordinator loop driving dependency-aware DAG dispatch until all jobs finish and all monitored workers exit.
+(def rv-dag-coord-loop (ready-q waiting idle-pids pending alive results active live) !actors
+  (if (and (fx<= pending 0) (null ready-q))
+    (progn
+      (rv-dag-stop-all idle-pids)
+      (rv-dag-drain-downs alive live)
+      results)
+    (let ((ev (recv-match
+                ((vec 'rv-dag-done wpid id out) :when (has live wpid) (vec 'done wpid id out))
+                ((list 'down wpid reason) :when (has live wpid) (vec 'down wpid reason)))))
+      (if (eq (at ev 0) 'done)
+        (let* ((wpid (at ev 1))
+               (id (at ev 2))
+               (out (at ev 3))
+               (results1 (put results id out))
+               (active1 (if (has active wpid) (del active wpid) active))
+               (pend1 (fx- pending 1))
+               (rel (rv-dag-release-waiting waiting results1 nil nil))
+               (ready1 (append (car rel) ready-q))
+               (wait1 (cdr rel))
+               (disp (rv-dag-dispatch ready1 (cons wpid idle-pids) pend1 active1)))
+          (rv-dag-coord-loop (at disp 0) wait1 (at disp 1) (at disp 2) alive results1 (at disp 3) live))
+        (let* ((wpid (at ev 1))
+               (reason (at ev 2))
+               (live1 (del live wpid))
+               (alive1 (fx- alive 1))
+               (idle1 (rv-dag-remove-pid idle-pids wpid nil)))
+          (if (not (has active wpid))
+            (rv-dag-coord-loop ready-q waiting idle1 pending alive1 results active live1)
+            (let* ((spec (get active wpid))
+                   (id (at spec 0))
+                   (err-res (vec id 1 "" (cat "rv-run-dag: worker crashed: " (str reason)) 0))
+                   (results1 (put results id err-res))
+                   (active1 (del active wpid))
+                   (pend1 (fx- pending 1)))
+              (if (and (fx<= pend1 0) (null idle1))
+                (progn
+                  (rv-dag-drain-downs alive1 live1)
+                  (rv-dag-fail-waiting waiting reason (rv-dag-fail-rem ready-q reason results1)))
+                (let ((disp (rv-dag-dispatch ready-q idle1 pend1 active1)))
+                  (rv-dag-coord-loop (at disp 0) waiting (at disp 1) (at disp 2) alive1 results1 (at disp 3) live1))))))))))
+
+;; Build a HAMT membership set tracking monitored DAG worker PIDs.
+(def rv-dag-init-live (pids acc)
+  (if (null pids)
+    acc
+    (rv-dag-init-live (cdr pids) (put acc (car pids) t))))
+
+;; Run initial jobs plus dependency-gated downstream jobs across up to `max-jobs` monitored worker actors, returning an id->result map.
+(def rv-run-dag (max-jobs init-specs wait-entries) (!io !fs-ro !exec !actors !try)
+  (if (null init-specs)
+    (map)
+    (let* ((mj (cond ((< max-jobs 1) 1) ((> max-jobs 16) 16) (t max-jobs)))
+           (ntot (length init-specs))
+           (nw (if (fx< mj ntot) mj ntot))
+           (pids (rv-dag-spawn-workers (self) nw nil))
+           (live0 (rv-dag-init-live pids (map)))
+           (disp (rv-dag-dispatch init-specs pids 0 (map))))
+      (rv-dag-coord-loop (at disp 0) wait-entries (at disp 1) (at disp 2) nw (map) (at disp 3) live0))))
+
+;; Execute the full Lean 4 + Live Bridge + Audit + Docs pipeline inside tmp-dir; returns (ok . skips-list), (err . msg), or (err-rc . rc).
+(def rv-run-full-pipeline (root verify-dir tmp-dir tools lean-bin lean-ver verify-jobs step-timeout lean-st-log reused-st ir-verify-log env-map) (!io !fs !exec !actors !try)
   (let* ((compiler (at tools 0))
          (alien-lean (at tools 1))
          (alien-opt (at tools 2))
          (alien-ir-verify (at tools 3))
          (alien-run (at tools 4))
          (verif-targets (sh/path-join verify-dir "verif_targets.aln"))
+         (vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
          (extracted-lean (sh/path-join tmp-dir "alien_extracted.lean"))
          (extracted-olean (sh/path-join tmp-dir "alien_extracted.olean"))
          (opt-rules-olean (sh/path-join tmp-dir "alien_opt_rules.olean"))
@@ -1904,7 +2097,6 @@
                               ext-r
                               (let* ((extract-ms (at (cdr ext-r) 0))
                                      (ext-stats (at (cdr ext-r) 1))
-                                     (_ (print (cat "  Extraction (median of 5): " (f64->str extract-ms) " ms | " ext-stats)))
                                      (audit-specs (list
                                                     (vec "extracted" extracted-lean t)
                                                     (vec "alien_proofs" alien-proofs nil)
@@ -1959,85 +2151,118 @@
                                             (if (not (eq (car mac-sp-r) 'ok))
                                               mac-sp-r
                                               (let* ((mac-specs (cdr mac-sp-r))
-                                                     (w1-base (list
-                                                                (vec "extracted" (list lean-bin "-o" extracted-olean "alien_extracted.lean") nil tmp-dir step-timeout)
-                                                                (vec "suite:security_invariants" (list lean-bin (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)
-                                                                (vec "suite:opt_rules" (list lean-bin "-R" tmp-dir "-o" opt-rules-olean opt-rules) nil nil step-timeout)
-                                                                (vec "suite:compiler_proofs" (list lean-bin "-R" verify-dir "-o" compiler-proofs-olean (sh/path-join verify-dir "alien_compiler_proofs.lean")) nil nil step-timeout)
-                                                                (vec "suite:gc_hamt_proofs" (list lean-bin (sh/path-join verify-dir "alien_gc_hamt_proofs.lean")) nil nil step-timeout)
-                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean")) nil nil step-timeout)
-                                                                (vec "suite:macro_proofs" (list lean-bin (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
-                                                                (vec "c_proofs" (list lean-bin c-proofs) nil nil step-timeout)
-                                                                (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
+                                                     (lth (rv-lean-threads (sh/nproc) verify-jobs))
+                                                     (hj (at lth 0))
+                                                     (mj (at lth 1))
+                                                     (sj (at lth 2))
+                                                     (st-jobs (if (> verify-jobs 4) 4 verify-jobs))
+                                                     (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
+                                                     (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
+                                                     (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path (cat tmp-dir ":" verify-dir) old-lp))))
+                                                     (w1-core (list
+                                                                (vec "suite:macro_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
+                                                                (vec "suite:security_invariants" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)
+                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean")) nil nil step-timeout)
+                                                                (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" verify-dir "-o" compiler-proofs-olean (sh/path-join verify-dir "alien_compiler_proofs.lean")) nil nil step-timeout)
+                                                                (vec "extracted" (list lean-bin "-j" hj "-o" extracted-olean "alien_extracted.lean") nil tmp-dir step-timeout)
+                                                                (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" tmp-dir "-o" opt-rules-olean opt-rules) nil nil step-timeout)
+                                                                (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (sh/path-join verify-dir "alien_gc_hamt_proofs.lean")) nil nil step-timeout)
                                                                 (vec "ir_o1_prep" (list compiler "--call" "xa-dump-ir-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
                                                                 (vec "ir_o2_prep" (list compiler "--call" "xa-dump-ir-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
-                                                                (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)))
+                                                                (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
+                                                                (vec "c_proofs" (list lean-bin "-j" mj c-proofs) nil nil step-timeout)
+                                                                (vec "vtc" (list compiler "--call" "xa-compile-to-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
+                                                                (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)))
+                                                     (w1-st (if (null lean-st-log)
+                                                              (cons (vec "selftest" (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str st-jobs)) nil nil step-timeout) w1-core)
+                                                              w1-core))
                                                      (w1-cfg (if (null ir-verify-log)
-                                                               (cons (vec "ir_cfg" (list alien-ir-verify "--self-test" "--compiler" compiler) nil root step-timeout) w1-base)
-                                                               w1-base))
-                                                     (w1-specs (append w1-cfg mac-specs))
-                                                     (w1-res (sh/run-parallel verify-jobs w1-specs))
-                                                     (rmap1 (rv-index-par-results w1-res (map)))
-                                                     (r-ext (get rmap1 "extracted"))
-                                                     (r-c (get rmap1 "c_proofs"))
-                                                     (r-laws (get rmap1 "builtin_laws"))
-                                                     (r-ir1-p (get rmap1 "ir_o1_prep"))
-                                                     (r-ir2-p (get rmap1 "ir_o2_prep"))
-                                                     (r-oc-p (get rmap1 "oc_prep"))
-                                                     (sw1-rc (rv-check-wave1-suites-rc suites rmap1))
-                                                     (mac-pr-r (rv-verify-macro-probes rmap1))
-                                                     (mac-probe-max (rv-max-probe-ms
-                                                                      (list "mac:big_id" "mac:huge_id" "mac:vec_mtop" "mac:vec_vlit"
-                                                                            "mac:dag2" "mac:cyc2" "mac:p5" "mac:p6a" "mac:p6b"
-                                                                            "mac:p7" "mac:p8")
-                                                                      rmap1 0))
-                                                     (live-macro-ms (rv-round-ms-2 (f64+ mac-static-ms (f64 mac-probe-max)))))
-                                                (cond
-                                                  ((not (fx= (at r-ext 1) 0))
-                                                   (cons 'err (cat "Lean failed on alien_extracted.lean (exit " (str (at r-ext 1)) ")\n" (at r-ext 2) (at r-ext 3))))
-                                                  ((not (eq (car sw1-rc) 'ok)) sw1-rc)
-                                                  ((not (fx= (at r-c 1) 0))
-                                                   (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
-                                                  ((not (fx= (at r-laws 1) 0))
-                                                   (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
-                                                  ((not (fx= (at r-ir1-p 1) 0))
-                                                   (cons 'err (cat "xa-dump-ir-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
-                                                  ((not (fx= (at r-ir2-p 1) 0))
-                                                   (cons 'err (cat "xa-dump-ir-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
-                                                  ((not (fx= (at r-oc-p 1) 0))
-                                                   (cons 'err (cat "alien-opt --emit-lean-proof failed (exit " (str (at r-oc-p 1)) "):\n" (at r-oc-p 3))))
-                                                  ((not (eq (car mac-pr-r) 'ok)) mac-pr-r)
-                                                  ((not (sh/file-p extracted-olean))
-                                                   (cons 'err "Missing precompiled alien_extracted.olean!"))
-                                                  ((not (sh/file-p compiler-proofs-olean))
-                                                   (cons 'err "Missing precompiled alien_compiler_proofs.olean!"))
-                                                  ((not (sh/file-p opt-rules-olean))
-                                                   (cons 'err "Missing precompiled alien_opt_rules.olean!"))
-                                                  (t
-                                                   (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-ir-lean-to"))
-                                                         (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-ir-lean-o2-to"))
-                                                         (oc-v (rv-validate-opt-cert-prep oc-lean)))
-                                                     (cond
-                                                       ((not (eq (car ir1-v) 'ok)) ir1-v)
-                                                       ((not (eq (car ir2-v) 'ok)) ir2-v)
-                                                       ((not (eq (car oc-v) 'ok)) oc-v)
-                                                       (t
-                                                        (let* ((old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
-                                                               (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
-                                                               (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path (cat tmp-dir ":" verify-dir) old-lp))))
-                                                               (w2-specs (list
-                                                                           (vec "alien_proofs" (list lean-bin "alien_proofs.lean") lp-ap verify-dir step-timeout)
-                                                                           (vec "live_ir_o1" (list lean-bin ir-o1-lean) lp-ir nil step-timeout)
-                                                                           (vec "live_ir_o2" (list lean-bin ir-o2-lean) lp-ir nil step-timeout)
-                                                                           (vec "opt_cert" (list lean-bin oc-lean) lp-ir nil step-timeout)))
-                                                               (w2-res (sh/run-parallel verify-jobs w2-specs))
-                                                               (rmap2 (rv-index-par-results w2-res (map))))
-                                                          (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
-                                                            env-map extract-ms ext-stats live-defs suites raw-map strip-map
-                                                            lean-bpf-len rt-bpf-len live-macro-ms
-                                                            extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
-                                                            ir-o1-lean ir-o2-lean oc-lean (cdr ir1-v) (cdr ir2-v) (cdr oc-v)
-                                                            rmap1 rmap2)))))))))))))))))))))))))))))))
+                                                               (append w1-st (list (vec "ir_cfg" (list alien-ir-verify "--self-test" "--compiler" compiler) nil root step-timeout)))
+                                                               w1-st))
+                                                     (init-specs (append w1-cfg mac-specs))
+                                                     (wait-entries (list
+                                                                     (vec (list "suite:compiler_proofs" "ir_o1_prep")
+                                                                          (vec "live_ir_o1" (list lean-bin "-j" mj ir-o1-lean) lp-ir nil step-timeout))
+                                                                     (vec (list "suite:compiler_proofs" "ir_o2_prep")
+                                                                          (vec "live_ir_o2" (list lean-bin "-j" mj ir-o2-lean) lp-ir nil step-timeout))
+                                                                     (vec (list "extracted")
+                                                                          (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap verify-dir step-timeout))
+                                                                     (vec (list "suite:opt_rules" "oc_prep")
+                                                                          (vec "opt_cert" (list lean-bin "-j" sj oc-lean) lp-ir nil step-timeout))))
+                                                     (rmap (rv-run-dag verify-jobs init-specs wait-entries))
+                                                     (st-r (if (null lean-st-log) (get rmap "selftest") nil))
+                                                     (vtc-r (get rmap "vtc")))
+                                                (progn
+                                                  (print "")
+                                                  (print "--- Step 2: Run build/alien-lean --self-test ---")
+                                                  (if (not (null lean-st-log))
+                                                    (print "[OK] Reused verified alien-lean --self-test output")
+                                                    (progn
+                                                      (rv-write-stdout (at st-r 2))
+                                                      (rv-write-stderr (at st-r 3))))
+                                                  (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
+                                                    (cons 'err-rc (at st-r 1))
+                                                    (let ((st-out (if (null lean-st-log) (at st-r 2) (cdr reused-st))))
+                                                      (progn
+                                                        (print "")
+                                                        (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
+                                                        (if (not (fx= (at vtc-r 1) 0))
+                                                          (progn
+                                                            (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
+                                                            (cons 'err-rc (at vtc-r 1)))
+                                                          (progn
+                                                            (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
+                                                            (print (cat "  Extraction (median of 5): " (f64->str extract-ms) " ms | " ext-stats))
+                                                            (let* ((r-ext (get rmap "extracted"))
+                                                                   (r-c (get rmap "c_proofs"))
+                                                                   (r-laws (get rmap "builtin_laws"))
+                                                                   (r-ir1-p (get rmap "ir_o1_prep"))
+                                                                   (r-ir2-p (get rmap "ir_o2_prep"))
+                                                                   (r-oc-p (get rmap "oc_prep"))
+                                                                   (sw1-rc (rv-check-wave1-suites-rc suites rmap))
+                                                                   (mac-pr-r (rv-verify-macro-probes rmap))
+                                                                   (mac-probe-max (rv-max-probe-ms
+                                                                                    (list "mac:big_id" "mac:huge_id" "mac:vec_mtop" "mac:vec_vlit"
+                                                                                          "mac:dag2" "mac:cyc2" "mac:p5" "mac:p6a" "mac:p6b"
+                                                                                          "mac:p7" "mac:p8")
+                                                                                    rmap 0))
+                                                                   (live-macro-ms (rv-round-ms-2 (f64+ mac-static-ms (f64 mac-probe-max)))))
+                                                              (cond
+                                                                ((not (fx= (at r-ext 1) 0))
+                                                                 (cons 'err (cat "Lean failed on alien_extracted.lean (exit " (str (at r-ext 1)) ")\n" (at r-ext 2) (at r-ext 3))))
+                                                                ((not (eq (car sw1-rc) 'ok)) sw1-rc)
+                                                                ((not (fx= (at r-c 1) 0))
+                                                                 (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
+                                                                ((not (fx= (at r-laws 1) 0))
+                                                                 (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
+                                                                ((not (fx= (at r-ir1-p 1) 0))
+                                                                 (cons 'err (cat "xa-dump-ir-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
+                                                                ((not (fx= (at r-ir2-p 1) 0))
+                                                                 (cons 'err (cat "xa-dump-ir-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
+                                                                ((not (fx= (at r-oc-p 1) 0))
+                                                                 (cons 'err (cat "alien-opt --emit-lean-proof failed (exit " (str (at r-oc-p 1)) "):\n" (at r-oc-p 3))))
+                                                                ((not (eq (car mac-pr-r) 'ok)) mac-pr-r)
+                                                                ((not (sh/file-p extracted-olean))
+                                                                 (cons 'err "Missing precompiled alien_extracted.olean!"))
+                                                                ((not (sh/file-p compiler-proofs-olean))
+                                                                 (cons 'err "Missing precompiled alien_compiler_proofs.olean!"))
+                                                                ((not (sh/file-p opt-rules-olean))
+                                                                 (cons 'err "Missing precompiled alien_opt_rules.olean!"))
+                                                                (t
+                                                                 (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-ir-lean-to"))
+                                                                       (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-ir-lean-o2-to"))
+                                                                       (oc-v (rv-validate-opt-cert-prep oc-lean)))
+                                                                   (cond
+                                                                     ((not (eq (car ir1-v) 'ok)) ir1-v)
+                                                                     ((not (eq (car ir2-v) 'ok)) ir2-v)
+                                                                     ((not (eq (car oc-v) 'ok)) oc-v)
+                                                                     (t
+                                                                      (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+                                                                        env-map extract-ms ext-stats live-defs suites raw-map strip-map
+                                                                        lean-bpf-len rt-bpf-len live-macro-ms
+                                                                        extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+                                                                        ir-o1-lean ir-o2-lean oc-lean (cdr ir1-v) (cdr ir2-v) (cdr oc-v)
+                                                                        rmap rmap)))))))))))))))))))))))))))))))))))))
 
 ;; Complete post-wave checks, write timings.json, invoke audit_verif.aln, and run optional docs update.
 (def rv-finish-after-waves
@@ -2472,73 +2697,74 @@
                             (progn (print-err "ERROR: failed to create temporary directory") 1)
                             (let* ((reused-st (if (null lean-st-log)
                                                 nil
-                                                (rv-validate-lean-selftest-log lean-st-log))))
-                              (if (and (not (null lean-st-log)) (not (car reused-st)))
-                                (progn
-                                  (print-err (cdr reused-st))
-                                  (sh/rm-rf tmp-dir)
-                                  1)
-                                (let* ((vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
-                                       (vt-spec (vec "vtc"
-                                                     (list compiler "--call" "xa-compile-to-elf-packed"
-                                                           "--aln-file-arg" (sh/path-join verify-dir "verif_targets.aln")
-                                                           "--out-elf" vt-elf)
-                                                     nil nil step-timeout))
-                                       (st-argv (if full-p
-                                                  (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str verify-jobs))
-                                                  (list alien-lean "--self-test" "--jobs" (str verify-jobs))))
-                                       (s23-specs (if (null lean-st-log)
-                                                    (list vt-spec (vec "selftest" st-argv nil nil step-timeout))
-                                                    (list vt-spec)))
-                                       (s23-res (rv-index-par-results (sh/run-parallel 2 s23-specs) (map)))
-                                       (vtc-r (get s23-res "vtc"))
-                                       (st-r (if (null lean-st-log) (get s23-res "selftest") nil)))
-                                  (progn
-                                    (print "")
-                                    (print "--- Step 2: Run build/alien-lean --self-test ---")
-                                    (if (not (null lean-st-log))
-                                      (print "[OK] Reused verified alien-lean --self-test output")
+                                                (rv-validate-lean-selftest-log lean-st-log)))
+                                   (ir-pre-ok (if (null ir-ver-log)
+                                                (cons t "")
+                                                (rv-validate-ir-verify-log ir-ver-log))))
+                              (cond
+                                ((and (not (null lean-st-log)) (not (car reused-st)))
+                                 (progn
+                                   (print-err (cdr reused-st))
+                                   (sh/rm-rf tmp-dir)
+                                   1))
+                                ((not (car ir-pre-ok))
+                                 (progn
+                                   (print-err (cdr ir-pre-ok))
+                                   (sh/rm-rf tmp-dir)
+                                   1))
+                                (full-p
+                                 (let ((pipe-r (rv-run-full-pipeline root verify-dir tmp-dir
+                                                 (vec compiler alien-lean alien-opt alien-ir-verify alien-run)
+                                                 lean-bin lean-ver verify-jobs step-timeout lean-st-log reused-st ir-ver-log env-map)))
+                                   (cond
+                                     ((eq (car pipe-r) 'err-rc)
+                                      (progn (sh/rm-rf tmp-dir) (cdr pipe-r)))
+                                     ((not (eq (car pipe-r) 'ok))
                                       (progn
-                                        (rv-write-stdout (at st-r 2))
-                                        (rv-write-stderr (at st-r 3))))
-                                    (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
-                                      (progn (sh/rm-rf tmp-dir) (at st-r 1))
-                                      (let ((st-out (if (null lean-st-log) (at st-r 2) (cdr reused-st))))
+                                        (print-err (cdr pipe-r))
+                                        (sh/rm-rf tmp-dir)
+                                        1))
+                                     (t
+                                      (let* ((skips-path (sh/path-join tmp-dir "skips.log"))
+                                             (all-skips (append pre-skips (cdr pipe-r)))
+                                             (_ (rv-write-skips-file skips-path all-skips))
+                                             (hl (rv-final-headline "COMPLETE" skips-path)))
                                         (progn
-                                          (print "")
-                                          (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
-                                          (if (not (fx= (at vtc-r 1) 0))
-                                            (progn
-                                              (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
-                                              (sh/rm-rf tmp-dir)
-                                              (at vtc-r 1))
-                                            (progn
-                                              (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
-                                              (let ((ir-pre-ok (if (null ir-ver-log)
-                                                                 (cons t "")
-                                                                 (rv-validate-ir-verify-log ir-ver-log))))
-                                                (cond
-                                                  ((not (car ir-pre-ok))
-                                                   (progn
-                                                     (print-err (cdr ir-pre-ok))
-                                                     (sh/rm-rf tmp-dir)
-                                                     1))
-                                                  ((not full-p)
-                                                   (rv-run-partial-branch tmp-dir alien-opt alien-ir-verify ir-ver-log pre-skips))
-                                                  (t
-                                                   (let ((pipe-r (rv-run-full-pipeline root verify-dir tmp-dir
-                                                                   (vec compiler alien-lean alien-opt alien-ir-verify alien-run)
-                                                                   lean-bin lean-ver verify-jobs step-timeout st-out ir-ver-log env-map)))
-                                                     (if (not (eq (car pipe-r) 'ok))
-                                                       (progn
-                                                         (print-err (cdr pipe-r))
-                                                         (sh/rm-rf tmp-dir)
-                                                         1)
-                                                       (let* ((skips-path (sh/path-join tmp-dir "skips.log"))
-                                                              (all-skips (append pre-skips (cdr pipe-r)))
-                                                              (_ (rv-write-skips-file skips-path all-skips))
-                                                              (hl (rv-final-headline "COMPLETE" skips-path)))
-                                                         (progn
-                                                           (print (cdr hl))
-                                                           (sh/rm-rf tmp-dir)
-                                                           (car hl))))))))))))))))))))))))))))))))
+                                          (print (cdr hl))
+                                          (sh/rm-rf tmp-dir)
+                                          (car hl)))))))
+                                (t
+                                 (let* ((vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
+                                        (vt-spec (vec "vtc"
+                                                      (list compiler "--call" "xa-compile-to-elf-packed"
+                                                            "--aln-file-arg" (sh/path-join verify-dir "verif_targets.aln")
+                                                            "--out-elf" vt-elf)
+                                                      nil nil step-timeout))
+                                        (st-argv (list alien-lean "--self-test" "--jobs" (str verify-jobs)))
+                                        (s23-specs (if (null lean-st-log)
+                                                     (list vt-spec (vec "selftest" st-argv nil nil step-timeout))
+                                                     (list vt-spec)))
+                                        (s23-res (rv-index-par-results (sh/run-parallel 2 s23-specs) (map)))
+                                        (vtc-r (get s23-res "vtc"))
+                                        (st-r (if (null lean-st-log) (get s23-res "selftest") nil)))
+                                   (progn
+                                     (print "")
+                                     (print "--- Step 2: Run build/alien-lean --self-test ---")
+                                     (if (not (null lean-st-log))
+                                       (print "[OK] Reused verified alien-lean --self-test output")
+                                       (progn
+                                         (rv-write-stdout (at st-r 2))
+                                         (rv-write-stderr (at st-r 3))))
+                                     (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
+                                       (progn (sh/rm-rf tmp-dir) (at st-r 1))
+                                       (progn
+                                         (print "")
+                                         (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
+                                         (if (not (fx= (at vtc-r 1) 0))
+                                           (progn
+                                             (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
+                                             (sh/rm-rf tmp-dir)
+                                             (at vtc-r 1))
+                                           (progn
+                                             (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
+                                             (rv-run-partial-branch tmp-dir alien-opt alien-ir-verify ir-ver-log pre-skips)))))))))))))))))))))))))
