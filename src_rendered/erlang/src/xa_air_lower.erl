@@ -2716,14 +2716,17 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
                                 xa_air_l_return([ok, al_car(Tr)], InTail, WantMv, [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk], al_cdr(Tr));
                             false -> xa_air_l_eval_seq(Body, Env, InTail, WantMv, [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk], St)
                         end;
-                        false -> case (Body =:= nil orelse Body =:= []) of
-                            true -> xa_air_l_eval(Tst, Env, nil, 1, [['cond-1test', Rem, Env, InTail, WantMv, Jblk, Jcnt] | Kstk], St);
-                            false -> Brt = xa_air_l_fresh_blk("cth_", St),
-                            ThnB = al_car(Brt),
-                            Bre = xa_air_l_fresh_blk("cel_", al_cdr(Brt)),
-                            ElsB = al_car(Bre),
-                            St1 = al_cdr(Bre),
-                            xa_air_l_eval_cond(Tst, Env, ThnB, ElsB, true, true, [['cond-after-test', ThnB, ElsB, Body, Rem, Env, InTail, WantMv, Jblk, Jcnt] | Kstk], St1)
+                        false -> case ((not (Body =:= nil orelse Body =:= [])) andalso (is_number(Tst) orelse is_list(Tst))) of
+                            true -> xa_air_l_eval_seq(Body, Env, InTail, WantMv, [['cond-def-end', InTail, WantMv, Jblk, Jcnt] | Kstk], St);
+                            false -> case (Body =:= nil orelse Body =:= []) of
+                                true -> xa_air_l_eval(Tst, Env, nil, 1, [['cond-1test', Rem, Env, InTail, WantMv, Jblk, Jcnt] | Kstk], St);
+                                false -> Brt = xa_air_l_fresh_blk("cth_", St),
+                                ThnB = al_car(Brt),
+                                Bre = xa_air_l_fresh_blk("cel_", al_cdr(Brt)),
+                                ElsB = al_car(Bre),
+                                St1 = al_cdr(Bre),
+                                xa_air_l_eval_cond(Tst, Env, ThnB, ElsB, true, true, [['cond-after-test', ThnB, ElsB, Body, Rem, Env, InTail, WantMv, Jblk, Jcnt] | Kstk], St1)
+                            end
                         end
                     end
             end
@@ -4526,7 +4529,7 @@ xa_air_l_apply_dispatch(Args, Env, FnSigs) ->
     false -> [[Fsym, F]]
 end ++ (xa_air_l_ap_binds(Pnames, Ps, nil) ++ [[Lv, Lexpr]])),
     Clauses = xa_air_l_ap_clauses(Fv, Pnames, Lv, 0, al_wrap((6 - K)), nil),
-    Fallback = [true, [al_sym("__xa_b_apply") | [Fv | (Pnames ++ [Lv])]]],
+    Fallback = [1, [al_sym("__xa_b_apply") | [Fv | (Pnames ++ [Lv])]]],
     [al_sym("let*"), Binds, [al_sym("cond") | (Clauses ++ [Fallback])]].
 
 %% (apply f p... (list e...)) whose last argument is a literal (list ...) call of the builtin list
@@ -6150,7 +6153,7 @@ xa_air_l_cmod_struct_guard_expr(VarSym, Pt, Cmod) ->
                     true -> ['__xa_raw_f64_struct_p', VarSym, Nf, [quote, Tsym]];
                     false -> case (al_truthy(xa_typ_struct_all_i64_p(Pt, Cmod)) andalso (Nf >= 1)) of
                         true -> ['__xa_raw_i64_struct_p', VarSym, Nf, [quote, Tsym]];
-                        false -> ['and', [vecp, VarSym], ['fx=', ['vec-len', VarSym], (Nf + 1)], [eq, ['vec-ref', VarSym, 0], [quote, Tsym]]]
+                        false -> ['and', ['__xa_b_vecp', VarSym], ['__xa_b_fx=', ['__xa_b_vec-len', VarSym], (Nf + 1)], ['__xa_b_eq', ['__xa_b_vec-ref', VarSym, 0], [quote, Tsym]]]
                     end
                 end;
                 false -> case ((not al_null(xa_typ_data_rec(Pt, Cmod))) orelse ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:"))) of
@@ -6164,7 +6167,7 @@ xa_air_l_cmod_struct_guard_expr(VarSym, Pt, Cmod) ->
                         false ->
                             Base = al_car(Drec),
                             Nvars = xa_list_len(al_nth(1, Drec)),
-                            ['and', [vecp, VarSym], ['fx>=', ['vec-len', VarSym], 1], ['let', [['__air_tag', ['vec-ref', VarSym, 0]]], ['and', [numberp, '__air_tag'], ['>=', '__air_tag', Base], ['<', '__air_tag', (Base + Nvars)]]]]
+                            ['and', ['__xa_b_vecp', VarSym], ['__xa_b_fx>=', ['__xa_b_vec-len', VarSym], 1], ['let', [['__air_tag', ['__xa_b_vec-ref', VarSym, 0]]], ['and', ['__xa_b_numberp', '__air_tag'], ['__xa_b_>=', '__air_tag', Base], ['__xa_b_<', '__air_tag', (Base + Nvars)]]]]
                     end;
                     false -> nil
                 end
@@ -6176,7 +6179,7 @@ xa_air_l_cmod_wrap_ret_guard(Body, Rtype, Cmod) ->
     G = xa_air_l_cmod_struct_guard_expr('__air_ret', Rtype, Cmod),
     case (G =:= nil orelse G =:= []) of
         true -> Body;
-        false -> [['let', [['__air_ret', xa_air_l_cmod_body_expr(Body)]], ['if', G, '__air_ret', [error, "Runtime type error\n"]]]]
+        false -> [['let', [['__air_ret', xa_air_l_cmod_body_expr(Body)]], ['if', G, '__air_ret', ['__xa_b_error', "Runtime type error\n"]]]]
     end.
 
 %% Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
@@ -6218,15 +6221,16 @@ xa_air_l_cmod_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod) ->
             G = xa_air_l_cmod_struct_guard_expr(P, Pt, Cmod),
             Nbody = case (G =:= nil orelse G =:= []) of
                 true -> Body;
-                false -> [['if', G, xa_air_l_cmod_body_expr(Body), [error, "Runtime type error\n"]]]
+                false -> [['if', G, xa_air_l_cmod_body_expr(Body), ['__xa_b_error', "Runtime type error\n"]]]
             end,
             xa_air_l_cmod_wrap_param_guards_rev(al_cdr(Rparams), al_cdr(Rptypes), Nbody, Cmod)
     end.
 
-%% The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
-%% A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+%% The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+%% `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+%% are alpha-renamed first.
 xa_air_l_cmod_guard_reserved_names() ->
-    ["vecp", "vec-len", "vec-ref", "eq", "fx=", "fx>=", "numberp", ">=", "<", "and", "or", "if", "let", "quote", "error", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"].
+    ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"].
 
 %% Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 %% struct/ADT guards.

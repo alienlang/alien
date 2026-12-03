@@ -2644,6 +2644,8 @@ func xaAirLStepCondClause(cls any, env any, inTail any, wantMv any, jblk any, jc
 				} else {
 					return xaAirLEvalSeq(body, env, inTail, wantMv, alCons([]any{alSym("cond-def-end"), inTail, wantMv, jblk, jcnt}, kstk), st)
 				}
+			} else if ((!(body == nil)) && (numberp(tst) || stringp(tst))) {
+				return xaAirLEvalSeq(body, env, inTail, wantMv, alCons([]any{alSym("cond-def-end"), inTail, wantMv, jblk, jcnt}, kstk), st)
 			} else if (body == nil) {
 				return xaAirLEval(tst, env, nil, 1, alCons([]any{alSym("cond-1test"), rem, env, inTail, wantMv, jblk, jcnt}, kstk), st)
 			} else {
@@ -4314,7 +4316,7 @@ func xaAirLApplyDispatch(args any, env any, fnSigs any) any {
 	lv := alSym("__xa_ap_l")
 	binds := append(func() any { if alTruthy(direct) { return nil }; return []any{[]any{fsym, f}} }(), append(xaAirLApBinds(pnames, ps, nil), []any{[]any{lv, lexpr}}))
 	clauses := xaAirLApClauses(fv, pnames, lv, 0, alWrap((6 - k)), nil)
-	fallback := []any{true, alCons(alSym("__xa_b_apply"), alCons(fv, append(pnames, []any{lv})))}
+	fallback := []any{1, alCons(alSym("__xa_b_apply"), alCons(fv, append(pnames, []any{lv})))}
 	return []any{alSym("let*"), binds, alCons(alSym("cond"), append(clauses, []any{fallback}))}
 }
 
@@ -5802,7 +5804,7 @@ func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
 			} else if (alTruthy(xaTypStructAllI64P(pt, cmod)) && (nf >= 1)) {
 				return []any{alSym("__xa_raw_i64_struct_p"), varSym, nf, []any{alSym("quote"), tsym}}
 			} else {
-				return []any{alSym("and"), []any{alSym("vecp"), varSym}, []any{alSym("fx="), []any{alSym("vec-len"), varSym}, (nf + 1)}, []any{alSym("eq"), []any{alSym("vec-ref"), varSym, 0}, []any{alSym("quote"), tsym}}}
+				return []any{alSym("and"), []any{alSym("__xa_b_vecp"), varSym}, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), varSym}, (nf + 1)}, []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_vec-ref"), varSym, 0}, []any{alSym("quote"), tsym}}}
 			}
 		} else if ((!(xaTypDataRec(pt, cmod) == nil)) || ((alLen(pt) >= 4) && alEqual(alSub(pt, 0, 4), "adt:"))) {
 			dpt := func() any { if ((alLen(pt) >= 4) && alEqual(alSub(pt, 0, 4), "adt:")) { return alCat("data:", alSub(pt, 4, alLen(pt))) }; return pt }()
@@ -5812,7 +5814,7 @@ func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
 			} else {
 				base := alHead(drec)
 				nvars := xaListLen(nth(1, drec))
-				return []any{alSym("and"), []any{alSym("vecp"), varSym}, []any{alSym("fx>="), []any{alSym("vec-len"), varSym}, 1}, []any{alSym("let"), []any{[]any{alSym("__air_tag"), []any{alSym("vec-ref"), varSym, 0}}}, []any{alSym("and"), []any{alSym("numberp"), alSym("__air_tag")}, []any{alSym(">="), alSym("__air_tag"), base}, []any{alSym("<"), alSym("__air_tag"), (base + nvars)}}}}
+				return []any{alSym("and"), []any{alSym("__xa_b_vecp"), varSym}, []any{alSym("__xa_b_fx>="), []any{alSym("__xa_b_vec-len"), varSym}, 1}, []any{alSym("let"), []any{[]any{alSym("__air_tag"), []any{alSym("__xa_b_vec-ref"), varSym, 0}}}, []any{alSym("and"), []any{alSym("__xa_b_numberp"), alSym("__air_tag")}, []any{alSym("__xa_b_>="), alSym("__air_tag"), base}, []any{alSym("__xa_b_<"), alSym("__air_tag"), (base + nvars)}}}}
 			}
 		} else {
 			return nil
@@ -5826,7 +5828,7 @@ func xaAirLCmodWrapRetGuard(body any, rtype any, cmod any) any {
 	if (g == nil) {
 		return body
 	} else {
-		return []any{[]any{alSym("let"), []any{[]any{alSym("__air_ret"), xaAirLCmodBodyExpr(body)}}, []any{alSym("if"), g, alSym("__air_ret"), []any{alSym("error"), "Runtime type error\n"}}}}
+		return []any{[]any{alSym("let"), []any{[]any{alSym("__air_ret"), xaAirLCmodBodyExpr(body)}}, []any{alSym("if"), g, alSym("__air_ret"), []any{alSym("__xa_b_error"), "Runtime type error\n"}}}}
 	}
 }
 
@@ -5864,15 +5866,16 @@ func xaAirLCmodWrapParamGuardsRev(rparams any, rptypes any, body any, cmod any) 
 		p := alHead(rparams)
 		pt := alHead(rptypes)
 		g := xaAirLCmodStructGuardExpr(p, pt, cmod)
-		nbody := func() any { if (g == nil) { return body }; return []any{[]any{alSym("if"), g, xaAirLCmodBodyExpr(body), []any{alSym("error"), "Runtime type error\n"}}} }()
+		nbody := func() any { if (g == nil) { return body }; return []any{[]any{alSym("if"), g, xaAirLCmodBodyExpr(body), []any{alSym("__xa_b_error"), "Runtime type error\n"}}} }()
 		return xaAirLCmodWrapParamGuardsRev(alTail(rparams), alTail(rptypes), nbody, cmod)
 	}
 }
 
-// The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
-// A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+// The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+// `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+// are alpha-renamed first.
 func xaAirLCmodGuardReservedNames() any {
-	return []any{"vecp", "vec-len", "vec-ref", "eq", "fx=", "fx>=", "numberp", ">=", "<", "and", "or", "if", "let", "quote", "error", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"}
+	return []any{"__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"}
 }
 
 // Check whether any parameter name collides with the builtins/temporaries referenced by synthesized

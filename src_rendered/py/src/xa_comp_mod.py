@@ -7936,66 +7936,23 @@ def xa_air_in_str_list_p(s, xs):
 
 # Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 def xa_air_struct_guard_expr(var_sym, pt, cmod):
-    if (not stringp(pt)):
-        return None
-    else:
-        nf = xa_typ_struct_nf(pt, cmod)
-        if numberp(nf):
-            tsym = string_to_symbol(xa_struct_tag_sym_name(pt))
-            if (al_truthy(xa_raw_f64_struct_p(pt, cmod)) and (nf >= 1)):
-                return [sym("__xa_raw_f64_struct_p"), var_sym, nf, [sym("quote"), tsym]]
-            elif (al_truthy(xa_raw_i64_struct_p(pt, cmod)) and (nf >= 1)):
-                return [sym("__xa_raw_i64_struct_p"), var_sym, nf, [sym("quote"), tsym]]
-            else:
-                return [sym("and"), [sym("vecp"), var_sym], [sym("fx="), [sym("vec-len"), var_sym], (nf + 1)], [sym("eq"), [sym("vec-ref"), var_sym, 0], [sym("quote"), tsym]]]
-        elif (al_truthy(xa_adt_type_p(pt, cmod)) or ((al_len(pt) >= 4) and al_equal(al_sub(pt, 0, 4), "adt:"))):
-            dpt = (("data:" + al_sub(pt, 4, al_len(pt))) if ((al_len(pt) >= 4) and al_equal(al_sub(pt, 0, 4), "adt:")) else pt)
-            drec = xa_typ_data_rec(dpt, cmod)
-            if (drec is None):
-                return None
-            else:
-                base = head(drec)
-                nvars = xa_list_len(nth(1, drec))
-                return [sym("and"), [sym("vecp"), var_sym], [sym("fx>="), [sym("vec-len"), var_sym], 1], [sym("let"), [[sym("__air_tag"), [sym("vec-ref"), var_sym, 0]]], [sym("and"), [sym("numberp"), sym("__air_tag")], [sym(">="), sym("__air_tag"), base], [sym("<"), sym("__air_tag"), (base + nvars)]]]]
-        else:
-            return None
+    return xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod)
 
 # Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 def xa_air_body_expr(body):
-    if (body is None):
-        return None
-    elif (tail(body) is None):
-        return head(body)
-    else:
-        return cons(sym("progn"), body)
+    return xa_air_l_cmod_body_expr(body)
 
 # Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 def xa_air_wrap_ret_guard(body, rtype, cmod):
-    g = xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod)
-    if (g is None):
-        return body
-    else:
-        return [[sym("let"), [[sym("__air_ret"), xa_air_body_expr(body)]], [sym("if"), g, sym("__air_ret"), [sym("error"), "Runtime type error\n"]]]]
+    return xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod)
 
 # Pair and reverse parameter names with their declared types for nested guard wrapping.
 def xa_air_rev_param_types(params, ptypes, pacc, tacc):
-    if (params is None):
-        return cons(pacc, tacc)
-    else:
-        pt = (head(ptypes) if pairp(ptypes) else 0)
-        npt = (tail(ptypes) if pairp(ptypes) else None)
-        return xa_air_rev_param_types(tail(params), npt, cons(head(params), pacc), cons(pt, tacc))
+    return xa_air_l_cmod_rev_param_types(params, ptypes, pacc, tacc)
 
-# Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+# Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 def xa_air_wrap_param_guards_rev(rparams, rptypes, body, cmod):
-    if ((rparams is None) or (rptypes is None)):
-        return body
-    else:
-        p = head(rparams)
-        pt = head(rptypes)
-        g = xa_air_struct_guard_expr(p, pt, cmod)
-        nbody = (body if (g is None) else [[sym("if"), g, xa_air_body_expr(body), [sym("error"), "Runtime type error\n"]]])
-        return xa_air_wrap_param_guards_rev(tail(rparams), tail(rptypes), nbody, cmod)
+    return xa_air_l_cmod_wrap_param_guards_rev(rparams, rptypes, body, cmod)
 
 # Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
 def xa_air_pick_top_fn(funs, idx):
@@ -8035,25 +7992,28 @@ def xa_air_reconstruct_def(fname, frec, cmod):
     elif al_equal(fname, "xa-std-rparen"):
         return [sym("def"), string_to_symbol(fname), None, xa_std_rparen()]
     else:
-        params = nth(2, frec)
+        oparams0 = nth(2, frec)
         body0 = nth(3, frec)
-        body1 = ([None] if (body0 is None) else body0)
+        obody1 = ([None] if (body0 is None) else body0)
         tt = xa_cmod_typtbl(cmod)
         ftypes = (None if (tt is None) else head(tt))
         fthit = (None if (ftypes is None) else xa_sb_get(fname, ftypes))
         ptypes = (None if (fthit is None) else head(tail(fthit)))
         rtype = (0 if (fthit is None) else tail(tail(fthit)))
+        guard_p = al_or(xa_air_l_cmod_has_struct_param_p(ptypes, cmod), lambda: al_bool((not (xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod) is None))))
+        rename_p = (xa_air_l_cmod_any_reserved_param_p(oparams0) if al_truthy(guard_p) else None)
+        params0 = (xa_air_l_cmod_guard_fresh_params(oparams0, 0, None) if al_truthy(rename_p) else oparams0)
+        body1 = ([cons(sym("let"), cons(xa_trace_param_bnds(oparams0, params0, None), obody1))] if al_truthy(rename_p) else obody1)
         body2 = xa_air_wrap_ret_guard(body1, rtype, cmod)
         tfn = xa_cmod_trace_fn(cmod)
         traced_p = xa_trace_matches_p(tfn, fname)
-        tr = (xa_maybe_trace_fn(fname, params, body2, cmod) if al_truthy(traced_p) else cons(params, body2))
+        tr = (xa_maybe_trace_fn(fname, params0, body2, cmod) if al_truthy(traced_p) else cons(params0, body2))
         use_params = head(tr)
         body3 = tail(tr)
-        rp = xa_air_rev_param_types(use_params, ptypes, None, None)
-        body = xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
-        allowbig = xa_body_is_raw_i64_ctor_p(fname, body1, cmod)
+        body = (body3 if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod) is None) else (lambda rp: xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod))(xa_air_rev_param_types(use_params, ptypes, None, None)))
+        allowbig = xa_body_is_raw_i64_ctor_p(fname, obody1, cmod)
         tparams = xa_air_rebuild_params(use_params, ptypes, allowbig, None)
-        rsym = (None if (al_equal(rtype, 1) and al_truthy(xa_body_is_raw_i64_ref_p(body1))) else (sym("any") if (al_equal(rtype, 0) and al_equal(xa_cmod_declared_retcnt(fname, cmod), 1)) else xa_air_type_code_to_sym(rtype)))
+        rsym = (None if (al_equal(rtype, 1) and al_truthy(xa_body_is_raw_i64_ref_p(obody1))) else (sym("any") if (al_equal(rtype, 0) and al_equal(xa_cmod_declared_retcnt(fname, cmod), 1)) else xa_air_type_code_to_sym(rtype)))
         fncaps = xa_cmod_fncaps(cmod)
         chit = (None if (fncaps is None) else xa_sb_get(fname, fncaps))
         cspec = (None if ((chit is None) or (tail(chit) is None)) else tail(chit))

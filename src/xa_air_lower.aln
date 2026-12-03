@@ -2045,6 +2045,10 @@
                    (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr tr)))
                (xa-air-l-eval-seq body env in-tail want-mv
                  (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) st)))
+            ((and (not (null body)) (or (numberp tst) (stringp tst)))
+             ;; Unshadowable truthy literal test with a body: emit unconditional branch directly.
+             (xa-air-l-eval-seq body env in-tail want-mv
+               (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) st))
             ((null body)
              ;; 1-element cond clause: evaluate tst once, return if non-nil
              (xa-air-l-eval tst env nil 1
@@ -3564,7 +3568,8 @@
          (binds (append (if direct nil (list (list fsym f)))
                   (append (xa-air-l-ap-binds pnames ps nil) (list (list lv lexpr)))))
          (clauses (xa-air-l-ap-clauses fv pnames lv 0 (fx- 6 k) nil))
-         (fallback (list t
+         ;; Use unshadowable truthy literal 1 instead of bare `t` so lexical `t` bound to nil cannot skip fallback.
+         (fallback (list 1
                      (cons (string-to-symbol "__xa_b_apply") (cons fv (append pnames (list lv)))))))
     (list (string-to-symbol "let*") binds
       (cons (string-to-symbol "cond") (append clauses (list fallback))))))
@@ -5051,9 +5056,9 @@
              ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
               (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
              (t
-              (list 'and (list 'vecp var-sym)
-                    (list 'fx= (list 'vec-len var-sym) (+ nf 1))
-                    (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
+              (list 'and (list '__xa_b_vecp var-sym)
+                    (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (+ nf 1))
+                    (list '__xa_b_eq (list '__xa_b_vec-ref var-sym 0) (list 'quote tsym)))))))
         ((or (not (null (xa-typ-data-rec pt cmod)))
              (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
          (let* ((dpt (if (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
@@ -5064,12 +5069,12 @@
              nil
              (let ((base (car drec))
                    (nvars (xa-list-len (nth 1 drec))))
-               (list 'and (list 'vecp var-sym)
-                     (list 'fx>= (list 'vec-len var-sym) 1)
-                     (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
-                       (list 'and (list 'numberp '__air_tag)
-                             (list '>= '__air_tag base)
-                             (list '< '__air_tag (+ base nvars)))))))))
+               (list 'and (list '__xa_b_vecp var-sym)
+                     (list '__xa_b_fx>= (list '__xa_b_vec-len var-sym) 1)
+                     (list 'let (list (list '__air_tag (list '__xa_b_vec-ref var-sym 0)))
+                       (list 'and (list '__xa_b_numberp '__air_tag)
+                             (list '__xa_b_>= '__air_tag base)
+                             (list '__xa_b_< '__air_tag (+ base nvars)))))))))
         (t nil)))))
 
 ;; Wrap a compiler-module function body in a `let` checking its struct/ADT return guard before returning.
@@ -5079,7 +5084,7 @@
       body
       (list
         (list 'let (list (list '__air_ret (xa-air-l-cmod-body-expr body)))
-          (list 'if g '__air_ret '(error "Runtime type error\n")))))))
+          (list 'if g '__air_ret '(__xa_b_error "Runtime type error\n")))))))
 
 ;; Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
 ;; runtime guard.
@@ -5108,13 +5113,15 @@
            (g (xa-air-l-cmod-struct-guard-expr p pt cmod))
            (nbody (if (null g)
                     body
-                    (list (list 'if g (xa-air-l-cmod-body-expr body) '(error "Runtime type error\n"))))))
+                    (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
       (xa-air-l-cmod-wrap-param-guards-rev (cdr rparams) (cdr rptypes) nbody cmod))))
 
-;; The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
-;; A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+;; The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+;; `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+;; are alpha-renamed first.
 (def xa-air-l-cmod-guard-reserved-names ()
-  (list "vecp" "vec-len" "vec-ref" "eq" "fx=" "fx>=" "numberp" ">=" "<" "and" "or" "if" "let" "quote" "error"
+  (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
+    "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_error" "and" "or" "if" "let" "quote"
     "__air_ret" "__air_tag" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
 
 ;; Check whether any parameter name collides with the builtins/temporaries referenced by synthesized

@@ -4424,7 +4424,7 @@
       ((or (equal op "call.clo") (equal op "h.mv.call")) (cons "rt_call_clo" acc))
       ((or (equal op "l.alloc") (equal op "l.alloc.fill"))
        (cons "rt_alloc" (cons "rt_alloc_slow" (cons "rt_rem_slot" acc))))
-      ((equal op "l.gc.wb") (cons "rt_rem_slot" acc))
+      ((equal op "l.store.wb") (cons "rt_rem_slot" acc))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
        (cons "rt_div_zero" acc))
       (t acc))))

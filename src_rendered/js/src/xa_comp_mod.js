@@ -9697,78 +9697,27 @@ function xaAirInStrListP(s, xs) {
 
 /** Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR. */
 function xaAirStructGuardExpr(varSym, pt, cmod) {
-  if ((!stringp(pt))) {
-    return null;
-  } else {
-    const nf = xaTypStructNf(pt, cmod);
-    if (numberp(nf)) {
-      const tsym = stringToSymbol(xaStructTagSymName(pt));
-      if ((al_truthy(xaRawF64StructP(pt, cmod)) && (nf >= 1n))) {
-        return [sym("__xa_raw_f64_struct_p"), varSym, nf, [sym("quote"), tsym]];
-      } else if ((al_truthy(xaRawI64StructP(pt, cmod)) && (nf >= 1n))) {
-        return [sym("__xa_raw_i64_struct_p"), varSym, nf, [sym("quote"), tsym]];
-      } else {
-        return [sym("and"), [sym("vecp"), varSym], [sym("fx="), [sym("vec-len"), varSym], (nf + 1n)], [sym("eq"), [sym("vec-ref"), varSym, 0n], [sym("quote"), tsym]]];
-      }
-    } else if ((al_truthy(xaAdtTypeP(pt, cmod)) || ((al_len(pt) >= 4n) && al_equal(al_sub(pt, 0n, 4n), "adt:")))) {
-      const dpt = (((al_len(pt) >= 4n) && al_equal(al_sub(pt, 0n, 4n), "adt:")) ? ("data:" + al_sub(pt, 4n, al_len(pt))) : pt);
-      const drec = xaTypDataRec(dpt, cmod);
-      if ((drec === null)) {
-        return null;
-      } else {
-        const base = head(drec);
-        const nvars = xaListLen(nth(1n, drec));
-        return [sym("and"), [sym("vecp"), varSym], [sym("fx>="), [sym("vec-len"), varSym], 1n], [sym("let"), [[sym("__air_tag"), [sym("vec-ref"), varSym, 0n]]], [sym("and"), [sym("numberp"), sym("__air_tag")], [sym(">="), sym("__air_tag"), base], [sym("<"), sym("__air_tag"), (base + nvars)]]]];
-      }
-    } else {
-      return null;
-    }
-  }
+  return xaAirLCmodStructGuardExpr(varSym, pt, cmod);
 }
 
 /** Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`). */
 function xaAirBodyExpr(body) {
-  if ((body === null)) {
-    return null;
-  } else if ((tail(body) === null)) {
-    return head(body);
-  } else {
-    return cons(sym("progn"), body);
-  }
+  return xaAirLCmodBodyExpr(body);
 }
 
 /** Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR. */
 function xaAirWrapRetGuard(body, rtype, cmod) {
-  const g = xaAirStructGuardExpr(sym("__air_ret"), rtype, cmod);
-  if ((g === null)) {
-    return body;
-  } else {
-    return [[sym("let"), [[sym("__air_ret"), xaAirBodyExpr(body)]], [sym("if"), g, sym("__air_ret"), [sym("error"), "Runtime type error\n"]]]];
-  }
+  return xaAirLCmodWrapRetGuard(body, rtype, cmod);
 }
 
 /** Pair and reverse parameter names with their declared types for nested guard wrapping. */
 function xaAirRevParamTypes(params, ptypes, pacc, tacc) {
-  if ((params === null)) {
-    return cons(pacc, tacc);
-  } else {
-    const pt = (pairp(ptypes) ? head(ptypes) : 0n);
-    const npt = (pairp(ptypes) ? tail(ptypes) : null);
-    return xaAirRevParamTypes(tail(params), npt, cons(head(params), pacc), cons(pt, tacc));
-  }
+  return xaAirLCmodRevParamTypes(params, ptypes, pacc, tacc);
 }
 
-/** Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR. */
+/** Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR. */
 function xaAirWrapParamGuardsRev(rparams, rptypes, body, cmod) {
-  if (((rparams === null) || (rptypes === null))) {
-    return body;
-  } else {
-    const p = head(rparams);
-    const pt = head(rptypes);
-    const g = xaAirStructGuardExpr(p, pt, cmod);
-    const nbody = ((g === null) ? body : [[sym("if"), g, xaAirBodyExpr(body), [sym("error"), "Runtime type error\n"]]]);
-    return xaAirWrapParamGuardsRev(tail(rparams), tail(rptypes), nbody, cmod);
-  }
+  return xaAirLCmodWrapParamGuardsRev(rparams, rptypes, body, cmod);
 }
 
 /** Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`. */
@@ -9816,25 +9765,31 @@ function xaAirReconstructDef(fname, frec, cmod) {
   } else if (al_equal(fname, "xa-std-rparen")) {
     return [sym("def"), stringToSymbol(fname), null, xaStdRparen()];
   } else {
-    const params = nth(2n, frec);
+    const oparams0 = nth(2n, frec);
     const body0 = nth(3n, frec);
-    const body1 = ((body0 === null) ? [null] : body0);
+    const obody1 = ((body0 === null) ? [null] : body0);
     const tt = xaCmodTyptbl(cmod);
     const ftypes = ((tt === null) ? null : head(tt));
     const fthit = ((ftypes === null) ? null : xaSbGet(fname, ftypes));
     const ptypes = ((fthit === null) ? null : head(tail(fthit)));
     const rtype = ((fthit === null) ? 0n : tail(tail(fthit)));
+    const guardP = al_or(xaAirLCmodHasStructParamP(ptypes, cmod), () => al_bool((!(xaAirStructGuardExpr(sym("__air_ret"), rtype, cmod) === null))));
+    const renameP = (al_truthy(guardP) ? xaAirLCmodAnyReservedParamP(oparams0) : null);
+    const params0 = (al_truthy(renameP) ? xaAirLCmodGuardFreshParams(oparams0, 0n, null) : oparams0);
+    const body1 = (al_truthy(renameP) ? [cons(sym("let"), cons(xaTraceParamBnds(oparams0, params0, null), obody1))] : obody1);
     const body2 = xaAirWrapRetGuard(body1, rtype, cmod);
     const tfn = xaCmodTraceFn(cmod);
     const tracedP = xaTraceMatchesP(tfn, fname);
-    const tr = (al_truthy(tracedP) ? xaMaybeTraceFn(fname, params, body2, cmod) : cons(params, body2));
+    const tr = (al_truthy(tracedP) ? xaMaybeTraceFn(fname, params0, body2, cmod) : cons(params0, body2));
     const useParams = head(tr);
     const body3 = tail(tr);
-    const rp = xaAirRevParamTypes(useParams, ptypes, null, null);
-    const body = xaAirWrapParamGuardsRev(head(rp), tail(rp), body3, cmod);
-    const allowbig = xaBodyIsRawI64CtorP(fname, body1, cmod);
+    const body = ((xaAirLCmodHasStructParamP(ptypes, cmod) === null) ? body3 : (() => {
+  const rp = xaAirRevParamTypes(useParams, ptypes, null, null);
+  return xaAirWrapParamGuardsRev(head(rp), tail(rp), body3, cmod);
+})());
+    const allowbig = xaBodyIsRawI64CtorP(fname, obody1, cmod);
     const tparams = xaAirRebuildParams(useParams, ptypes, allowbig, null);
-    const rsym = ((al_equal(rtype, 1n) && al_truthy(xaBodyIsRawI64RefP(body1))) ? null : ((al_equal(rtype, 0n) && al_equal(xaCmodDeclaredRetcnt(fname, cmod), 1n)) ? sym("any") : xaAirTypeCodeToSym(rtype)));
+    const rsym = ((al_equal(rtype, 1n) && al_truthy(xaBodyIsRawI64RefP(obody1))) ? null : ((al_equal(rtype, 0n) && al_equal(xaCmodDeclaredRetcnt(fname, cmod), 1n)) ? sym("any") : xaAirTypeCodeToSym(rtype)));
     const fncaps = xaCmodFncaps(cmod);
     const chit = ((fncaps === null) ? null : xaSbGet(fname, fncaps));
     const cspec = (((chit === null) || (tail(chit) === null)) ? null : tail(chit));

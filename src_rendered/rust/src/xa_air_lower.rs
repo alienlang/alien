@@ -2509,6 +2509,8 @@ pub fn xa_air_l_step_cond_clause(cls: Val, env: Val, in_tail: Val, want_mv: Val,
                 } else {
                     xa_air_l_eval_seq(body, env, in_tail, want_mv, cons(vec![sym("cond-def-end"), in_tail, want_mv, jblk, jcnt], kstk), st)
                 }
+            } else if ((!body.is_none()) && (numberp(tst) || stringp(tst))) {
+                xa_air_l_eval_seq(body, env, in_tail, want_mv, cons(vec![sym("cond-def-end"), in_tail, want_mv, jblk, jcnt], kstk), st)
             } else if body.is_none() {
                 xa_air_l_eval(tst, env, None, 1, cons(vec![sym("cond-1test"), rem, env, in_tail, want_mv, jblk, jcnt], kstk), st)
             } else {
@@ -4155,7 +4157,7 @@ pub fn xa_air_l_apply_dispatch(args: Val, env: Val, fn_sigs: Val) -> Val {
     let lv = string_to_symbol("__xa_ap_l");
     let binds = append((if al_truthy(direct) { None } else { vec![vec![fsym, f]] }), append(xa_air_l_ap_binds(pnames, ps, None), vec![vec![lv, lexpr]]));
     let clauses = xa_air_l_ap_clauses(fv, pnames, lv, 0, al_wrap((6 - k)), None);
-    let fallback = vec![true, cons(string_to_symbol("__xa_b_apply"), cons(fv, append(pnames, vec![lv])))];
+    let fallback = vec![1, cons(string_to_symbol("__xa_b_apply"), cons(fv, append(pnames, vec![lv])))];
     vec![string_to_symbol("let*"), binds, cons(string_to_symbol("cond"), append(clauses, vec![fallback]))]
 }
 
@@ -5619,7 +5621,7 @@ pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val 
             } else if (al_truthy(xa_typ_struct_all_i64_p(pt, cmod)) && (nf >= 1)) {
                 vec![sym("__xa_raw_i64_struct_p"), var_sym, nf, vec![sym("quote"), tsym]]
             } else {
-                vec![sym("and"), vec![sym("vecp"), var_sym], vec![sym("fx="), vec![sym("vec-len"), var_sym], (nf + 1)], vec![sym("eq"), vec![sym("vec-ref"), var_sym, 0], vec![sym("quote"), tsym]]]
+                vec![sym("and"), vec![sym("__xa_b_vecp"), var_sym], vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), var_sym], (nf + 1)], vec![sym("__xa_b_eq"), vec![sym("__xa_b_vec-ref"), var_sym, 0], vec![sym("quote"), tsym]]]
             }
         } else if ((!(xa_typ_data_rec(pt, cmod)).is_none()) || ((pt.len() >= 4) && ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
             let dpt = (if ((pt.len() >= 4) && ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:")) { concat("data:", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { pt });
@@ -5629,7 +5631,7 @@ pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val 
             } else {
                 let base = head(drec);
                 let nvars = xa_list_len(nth(1, drec));
-                vec![sym("and"), vec![sym("vecp"), var_sym], vec![sym("fx>="), vec![sym("vec-len"), var_sym], 1], vec![sym("let"), vec![vec![sym("__air_tag"), vec![sym("vec-ref"), var_sym, 0]]], vec![sym("and"), vec![sym("numberp"), sym("__air_tag")], vec![sym(">="), sym("__air_tag"), base], vec![sym("<"), sym("__air_tag"), (base + nvars)]]]]
+                vec![sym("and"), vec![sym("__xa_b_vecp"), var_sym], vec![sym("__xa_b_fx>="), vec![sym("__xa_b_vec-len"), var_sym], 1], vec![sym("let"), vec![vec![sym("__air_tag"), vec![sym("__xa_b_vec-ref"), var_sym, 0]]], vec![sym("and"), vec![sym("__xa_b_numberp"), sym("__air_tag")], vec![sym("__xa_b_>="), sym("__air_tag"), base], vec![sym("__xa_b_<"), sym("__air_tag"), (base + nvars)]]]]
             }
         } else {
             None
@@ -5643,7 +5645,7 @@ pub fn xa_air_l_cmod_wrap_ret_guard(body: Val, rtype: Val, cmod: Val) -> Val {
     if g.is_none() {
         body
     } else {
-        vec![vec![sym("let"), vec![vec![sym("__air_ret"), xa_air_l_cmod_body_expr(body)]], vec![sym("if"), g, sym("__air_ret"), vec![sym("error"), "Runtime type error\n"]]]]
+        vec![vec![sym("let"), vec![vec![sym("__air_ret"), xa_air_l_cmod_body_expr(body)]], vec![sym("if"), g, sym("__air_ret"), vec![sym("__xa_b_error"), "Runtime type error\n"]]]]
     }
 }
 
@@ -5681,15 +5683,16 @@ pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Val, rptypes: Val, body: Val
         let p = head(rparams);
         let pt = head(rptypes);
         let g = xa_air_l_cmod_struct_guard_expr(p, pt, cmod);
-        let nbody = (if g.is_none() { body } else { vec![vec![sym("if"), g, xa_air_l_cmod_body_expr(body), vec![sym("error"), "Runtime type error\n"]]] });
+        let nbody = (if g.is_none() { body } else { vec![vec![sym("if"), g, xa_air_l_cmod_body_expr(body), vec![sym("__xa_b_error"), "Runtime type error\n"]]] });
         xa_air_l_cmod_wrap_param_guards_rev(tail(rparams), tail(rptypes), nbody, cmod)
     }
 }
 
-/// The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
-/// A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+/// The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+/// `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+/// are alpha-renamed first.
 pub fn xa_air_l_cmod_guard_reserved_names() -> Val {
-    vec!["vecp", "vec-len", "vec-ref", "eq", "fx=", "fx>=", "numberp", ">=", "<", "and", "or", "if", "let", "quote", "error", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
+    vec!["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
 }
 
 /// Check whether any parameter name collides with the builtins/temporaries referenced by synthesized

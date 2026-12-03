@@ -9633,85 +9633,23 @@ xa_air_in_str_list_p(S, Xs) ->
 
 %% Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 xa_air_struct_guard_expr(VarSym, Pt, Cmod) ->
-    case (not is_list(Pt)) of
-        true -> nil;
-        false ->
-            Nf = xa_typ_struct_nf(Pt, Cmod),
-            case is_number(Nf) of
-                true -> Tsym = al_sym(xa_struct_tag_sym_name(Pt)),
-                case (al_truthy(xa_raw_f64_struct_p(Pt, Cmod)) andalso (Nf >= 1)) of
-                    true -> ['__xa_raw_f64_struct_p', VarSym, Nf, [quote, Tsym]];
-                    false -> case (al_truthy(xa_raw_i64_struct_p(Pt, Cmod)) andalso (Nf >= 1)) of
-                        true -> ['__xa_raw_i64_struct_p', VarSym, Nf, [quote, Tsym]];
-                        false -> ['and', [vecp, VarSym], ['fx=', ['vec-len', VarSym], (Nf + 1)], [eq, ['vec-ref', VarSym, 0], [quote, Tsym]]]
-                    end
-                end;
-                false -> case (al_truthy(xa_adt_type_p(Pt, Cmod)) orelse ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:"))) of
-                    true -> Dpt = case ((al_len(Pt) >= 4) andalso (al_sub(Pt, 0, 4) =:= "adt:")) of
-                        true -> ("data:" ++ al_sub(Pt, 4, al_len(Pt)));
-                        false -> Pt
-                    end,
-                    Drec = xa_typ_data_rec(Dpt, Cmod),
-                    case (Drec =:= nil orelse Drec =:= []) of
-                        true -> nil;
-                        false ->
-                            Base = al_car(Drec),
-                            Nvars = xa_list_len(al_nth(1, Drec)),
-                            ['and', [vecp, VarSym], ['fx>=', ['vec-len', VarSym], 1], ['let', [['__air_tag', ['vec-ref', VarSym, 0]]], ['and', [numberp, '__air_tag'], ['>=', '__air_tag', Base], ['<', '__air_tag', (Base + Nvars)]]]]
-                    end;
-                    false -> nil
-                end
-            end
-    end.
+    xa_air_l_cmod_struct_guard_expr(VarSym, Pt, Cmod).
 
 %% Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 xa_air_body_expr(Body) ->
-    case (Body =:= nil orelse Body =:= []) of
-        true -> nil;
-        false -> case al_null(al_cdr(Body)) of
-            true -> al_car(Body);
-            false -> [progn | Body]
-        end
-    end.
+    xa_air_l_cmod_body_expr(Body).
 
 %% Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 xa_air_wrap_ret_guard(Body, Rtype, Cmod) ->
-    G = xa_air_struct_guard_expr('__air_ret', Rtype, Cmod),
-    case (G =:= nil orelse G =:= []) of
-        true -> Body;
-        false -> [['let', [['__air_ret', xa_air_body_expr(Body)]], ['if', G, '__air_ret', [error, "Runtime type error\n"]]]]
-    end.
+    xa_air_l_cmod_wrap_ret_guard(Body, Rtype, Cmod).
 
 %% Pair and reverse parameter names with their declared types for nested guard wrapping.
 xa_air_rev_param_types(Params, Ptypes, Pacc, Tacc) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> [Pacc | Tacc];
-        false ->
-            Pt = case (is_list(Ptypes) andalso Ptypes =/= []) of
-                true -> al_car(Ptypes);
-                false -> 0
-            end,
-            Npt = case (is_list(Ptypes) andalso Ptypes =/= []) of
-                true -> al_cdr(Ptypes);
-                false -> nil
-            end,
-            xa_air_rev_param_types(al_cdr(Params), Npt, [al_car(Params) | Pacc], [Pt | Tacc])
-    end.
+    xa_air_l_cmod_rev_param_types(Params, Ptypes, Pacc, Tacc).
 
-%% Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+%% Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 xa_air_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod) ->
-    case ((Rparams =:= nil orelse Rparams =:= []) orelse (Rptypes =:= nil orelse Rptypes =:= [])) of
-        true -> Body;
-        false ->
-            P = al_car(Rparams),
-            Pt = al_car(Rptypes),
-            G = xa_air_struct_guard_expr(P, Pt, Cmod),
-            Nbody = case (G =:= nil orelse G =:= []) of
-                true -> Body;
-                false -> [['if', G, xa_air_body_expr(Body), [error, "Runtime type error\n"]]]
-            end,
-            xa_air_wrap_param_guards_rev(al_cdr(Rparams), al_cdr(Rptypes), Nbody, Cmod)
-    end.
+    xa_air_l_cmod_wrap_param_guards_rev(Rparams, Rptypes, Body, Cmod).
 
 %% Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
 xa_air_pick_top_fn(Funs, Idx) ->
@@ -9767,9 +9705,9 @@ xa_air_reconstruct_def(Fname, Frec, Cmod) ->
         true -> [def, al_sym(Fname), nil, xa_std_lparen()];
         false -> case (Fname =:= "xa-std-rparen") of
             true -> [def, al_sym(Fname), nil, xa_std_rparen()];
-            false -> Params = al_nth(2, Frec),
+            false -> Oparams0 = al_nth(2, Frec),
             Body0 = al_nth(3, Frec),
-            Body1 = case (Body0 =:= nil orelse Body0 =:= []) of
+            Obody1 = case (Body0 =:= nil orelse Body0 =:= []) of
                 true -> [nil];
                 false -> Body0
             end,
@@ -9790,20 +9728,34 @@ xa_air_reconstruct_def(Fname, Frec, Cmod) ->
                 true -> 0;
                 false -> al_cdr(al_cdr(Fthit))
             end,
+            GuardP = case xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not al_null(xa_air_struct_guard_expr('__air_ret', Rtype, Cmod))) end,
+            RenameP = case al_truthy(GuardP) of true -> xa_air_l_cmod_any_reserved_param_p(Oparams0); false -> nil end,
+            Params0 = case al_truthy(RenameP) of
+                true -> xa_air_l_cmod_guard_fresh_params(Oparams0, 0, nil);
+                false -> Oparams0
+            end,
+            Body1 = case al_truthy(RenameP) of
+                true -> [['let' | [xa_trace_param_bnds(Oparams0, Params0, nil) | Obody1]]];
+                false -> Obody1
+            end,
             Body2 = xa_air_wrap_ret_guard(Body1, Rtype, Cmod),
             Tfn = xa_cmod_trace_fn(Cmod),
             TracedP = xa_trace_matches_p(Tfn, Fname),
             Tr = case al_truthy(TracedP) of
-                true -> xa_maybe_trace_fn(Fname, Params, Body2, Cmod);
-                false -> [Params | Body2]
+                true -> xa_maybe_trace_fn(Fname, Params0, Body2, Cmod);
+                false -> [Params0 | Body2]
             end,
             UseParams = al_car(Tr),
             Body3 = al_cdr(Tr),
-            Rp = xa_air_rev_param_types(UseParams, Ptypes, nil, nil),
-            Body = xa_air_wrap_param_guards_rev(al_car(Rp), al_cdr(Rp), Body3, Cmod),
-            Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Body1, Cmod),
+            Body = case al_null(xa_air_l_cmod_has_struct_param_p(Ptypes, Cmod)) of
+                true -> Body3;
+                false ->
+                    Rp = xa_air_rev_param_types(UseParams, Ptypes, nil, nil),
+                    xa_air_wrap_param_guards_rev(al_car(Rp), al_cdr(Rp), Body3, Cmod)
+            end,
+            Allowbig = xa_body_is_raw_i64_ctor_p(Fname, Obody1, Cmod),
             Tparams = xa_air_rebuild_params(UseParams, Ptypes, Allowbig, nil),
-            Rsym = case ((Rtype =:= 1) andalso al_truthy(xa_body_is_raw_i64_ref_p(Body1))) of
+            Rsym = case ((Rtype =:= 1) andalso al_truthy(xa_body_is_raw_i64_ref_p(Obody1))) of
                 true -> nil;
                 false -> case ((Rtype =:= 0) andalso (xa_cmod_declared_retcnt(Fname, Cmod) =:= 1)) of
                     true -> any;
@@ -9823,7 +9775,7 @@ xa_air_reconstruct_def(Fname, Frec, Cmod) ->
                 true -> nil;
                 false -> al_car(Cspec)
             end,
-            NeedIo = case (not (Tfn =:= nil orelse Tfn =:= [])) of true -> case TracedP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> ((al_len(Fname) < 7) orelse (not (al_sub(Fname, 0, 7) =:= "xa-std-"))) end; false -> nil end,
+            NeedIo = case (not (Tfn =:= nil orelse Tfn =:= [])) of true -> case TracedP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((al_len(Fname) < 7) orelse (not (al_sub(Fname, 0, 7) =:= "xa-std-"))) end; false -> nil end,
             Dcaps = case (al_truthy(NeedIo) andalso al_null(xa_air_in_str_list_p("io", Dcaps0))) of
                 true -> ["io" | Dcaps0];
                 false -> Dcaps0

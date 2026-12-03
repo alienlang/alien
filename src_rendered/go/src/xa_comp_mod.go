@@ -9634,78 +9634,27 @@ func xaAirInStrListP(s any, xs any) any {
 
 // Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 func xaAirStructGuardExpr(varSym any, pt any, cmod any) any {
-	if (!stringp(pt)) {
-		return nil
-	} else {
-		nf := xaTypStructNf(pt, cmod)
-		if numberp(nf) {
-			tsym := alSym(xaStructTagSymName(pt))
-			if (alTruthy(xaRawF64StructP(pt, cmod)) && (nf >= 1)) {
-				return []any{alSym("__xa_raw_f64_struct_p"), varSym, nf, []any{alSym("quote"), tsym}}
-			} else if (alTruthy(xaRawI64StructP(pt, cmod)) && (nf >= 1)) {
-				return []any{alSym("__xa_raw_i64_struct_p"), varSym, nf, []any{alSym("quote"), tsym}}
-			} else {
-				return []any{alSym("and"), []any{alSym("vecp"), varSym}, []any{alSym("fx="), []any{alSym("vec-len"), varSym}, (nf + 1)}, []any{alSym("eq"), []any{alSym("vec-ref"), varSym, 0}, []any{alSym("quote"), tsym}}}
-			}
-		} else if (alTruthy(xaAdtTypeP(pt, cmod)) || ((alLen(pt) >= 4) && alEqual(alSub(pt, 0, 4), "adt:"))) {
-			dpt := func() any { if ((alLen(pt) >= 4) && alEqual(alSub(pt, 0, 4), "adt:")) { return alCat("data:", alSub(pt, 4, alLen(pt))) }; return pt }()
-			drec := xaTypDataRec(dpt, cmod)
-			if (drec == nil) {
-				return nil
-			} else {
-				base := alHead(drec)
-				nvars := xaListLen(nth(1, drec))
-				return []any{alSym("and"), []any{alSym("vecp"), varSym}, []any{alSym("fx>="), []any{alSym("vec-len"), varSym}, 1}, []any{alSym("let"), []any{[]any{alSym("__air_tag"), []any{alSym("vec-ref"), varSym, 0}}}, []any{alSym("and"), []any{alSym("numberp"), alSym("__air_tag")}, []any{alSym(">="), alSym("__air_tag"), base}, []any{alSym("<"), alSym("__air_tag"), (base + nvars)}}}}
-			}
-		} else {
-			return nil
-		}
-	}
+	return xaAirLCmodStructGuardExpr(varSym, pt, cmod)
 }
 
 // Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 func xaAirBodyExpr(body any) any {
-	if (body == nil) {
-		return nil
-	} else if (alTail(body) == nil) {
-		return alHead(body)
-	} else {
-		return alCons(alSym("progn"), body)
-	}
+	return xaAirLCmodBodyExpr(body)
 }
 
 // Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 func xaAirWrapRetGuard(body any, rtype any, cmod any) any {
-	g := xaAirStructGuardExpr(alSym("__air_ret"), rtype, cmod)
-	if (g == nil) {
-		return body
-	} else {
-		return []any{[]any{alSym("let"), []any{[]any{alSym("__air_ret"), xaAirBodyExpr(body)}}, []any{alSym("if"), g, alSym("__air_ret"), []any{alSym("error"), "Runtime type error\n"}}}}
-	}
+	return xaAirLCmodWrapRetGuard(body, rtype, cmod)
 }
 
 // Pair and reverse parameter names with their declared types for nested guard wrapping.
 func xaAirRevParamTypes(params any, ptypes any, pacc any, tacc any) any {
-	if (params == nil) {
-		return alCons(pacc, tacc)
-	} else {
-		pt := func() any { if pairp(ptypes) { return alHead(ptypes) }; return 0 }()
-		npt := func() any { if pairp(ptypes) { return alTail(ptypes) }; return nil }()
-		return xaAirRevParamTypes(alTail(params), npt, alCons(alHead(params), pacc), alCons(pt, tacc))
-	}
+	return xaAirLCmodRevParamTypes(params, ptypes, pacc, tacc)
 }
 
-// Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+// Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 func xaAirWrapParamGuardsRev(rparams any, rptypes any, body any, cmod any) any {
-	if ((rparams == nil) || (rptypes == nil)) {
-		return body
-	} else {
-		p := alHead(rparams)
-		pt := alHead(rptypes)
-		g := xaAirStructGuardExpr(p, pt, cmod)
-		nbody := func() any { if (g == nil) { return body }; return []any{[]any{alSym("if"), g, xaAirBodyExpr(body), []any{alSym("error"), "Runtime type error\n"}}} }()
-		return xaAirWrapParamGuardsRev(alTail(rparams), alTail(rptypes), nbody, cmod)
-	}
+	return xaAirLCmodWrapParamGuardsRev(rparams, rptypes, body, cmod)
 }
 
 // Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
@@ -9753,26 +9702,36 @@ func xaAirReconstructDef(fname any, frec any, cmod any) any {
 	} else if alEqual(fname, "xa-std-rparen") {
 		return []any{alSym("def"), alSym(fname), nil, xaStdRparen()}
 	} else {
-		params := nth(2, frec)
+		oparams0 := nth(2, frec)
 		body0 := nth(3, frec)
-		body1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
+		obody1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
 		tt := xaCmodTyptbl(cmod)
 		ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 		fthit := func() any { if (ftypes == nil) { return nil }; return xaSbGet(fname, ftypes) }()
 		ptypes := func() any { if (fthit == nil) { return nil }; return alHead(alTail(fthit)) }()
 		rtype := func() any { if (fthit == nil) { return 0 }; return alTail(alTail(fthit)) }()
+		guardP := alOr(xaAirLCmodHasStructParamP(ptypes, cmod), func() any { return (!(xaAirStructGuardExpr(alSym("__air_ret"), rtype, cmod) == nil)) })
+		renameP := alAnd(guardP, func() any { return xaAirLCmodAnyReservedParamP(oparams0) })
+		params0 := func() any { if alTruthy(renameP) { return xaAirLCmodGuardFreshParams(oparams0, 0, nil) }; return oparams0 }()
+		body1 := func() any { if alTruthy(renameP) { return []any{alCons(alSym("let"), alCons(xaTraceParamBnds(oparams0, params0, nil), obody1))} }; return obody1 }()
 		body2 := xaAirWrapRetGuard(body1, rtype, cmod)
 		tfn := xaCmodTraceFn(cmod)
 		tracedP := xaTraceMatchesP(tfn, fname)
-		tr := func() any { if alTruthy(tracedP) { return xaMaybeTraceFn(fname, params, body2, cmod) }; return alCons(params, body2) }()
+		tr := func() any { if alTruthy(tracedP) { return xaMaybeTraceFn(fname, params0, body2, cmod) }; return alCons(params0, body2) }()
 		useParams := alHead(tr)
 		body3 := alTail(tr)
+		body := func() any {
+	if (xaAirLCmodHasStructParamP(ptypes, cmod) == nil) {
+		return body3
+	} else {
 		rp := xaAirRevParamTypes(useParams, ptypes, nil, nil)
-		body := xaAirWrapParamGuardsRev(alHead(rp), alTail(rp), body3, cmod)
-		allowbig := xaBodyIsRawI64CtorP(fname, body1, cmod)
+		return xaAirWrapParamGuardsRev(alHead(rp), alTail(rp), body3, cmod)
+	}
+}()
+		allowbig := xaBodyIsRawI64CtorP(fname, obody1, cmod)
 		tparams := xaAirRebuildParams(useParams, ptypes, allowbig, nil)
 		rsym := func() any {
-	if (alEqual(rtype, 1) && alTruthy(xaBodyIsRawI64RefP(body1))) {
+	if (alEqual(rtype, 1) && alTruthy(xaBodyIsRawI64RefP(obody1))) {
 		return nil
 	} else if (alEqual(rtype, 0) && alEqual(xaCmodDeclaredRetcnt(fname, cmod), 1)) {
 		return alSym("any")

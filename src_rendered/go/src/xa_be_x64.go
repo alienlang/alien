@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 369 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 370 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8728,34 +8728,34 @@ func xaBeX64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 				__th_3 := xaBeX64Emit([]any{70, 9, 208}, __th_2)
 				__th_4 := xaBeX64Emit([]any{10, 9, 0}, __th_3)
 				__th_5 := xaBeX64Emit([]any{5, "e", "rt_unwind_return"}, __th_4)
-				__th_6 := xaBeX64Emit([]any{4, 11, m}, __th_5)
-				__th_7 := xaBeX64Emit([]any{71, 216, 11}, __th_6)
-				__th_8 := xaBeX64Emit([]any{2, 10, 9, 16}, __th_7)
-				__th_9 := xaBeX64Emit([]any{71, 224, 10}, __th_8)
-				__th_10 := xaBeX64Emit([]any{70, 0, 65496}, __th_9)
-				__th_11 := xaBeX64Emit([]any{10, 0, 0}, __th_10)
-				__th_12 := xaBeX64Emit([]any{5, "e", lnoa}, __th_11)
-				__th_13 := xaBeX64Emit([]any{18, 7}, __th_12)
-				__th_14 := xaBeX64Emit([]any{18, 2}, __th_13)
-				__th_15 := xaBeX64Emit([]any{18, 1}, __th_14)
-				__th_16 := xaBeX64Emit([]any{18, 8}, __th_15)
-				__th_17 := xaBeX64Emit([]any{18, 9}, __th_16)
-				__th_18 := xaBeX64Emit([]any{1, 10, 4}, __th_17)
-				__th_19 := xaBeX64Emit([]any{31, 4, -16}, __th_18)
-				__th_20 := xaBeX64Emit([]any{18, 10}, __th_19)
-				__th_21 := xaBeX64Emit([]any{12, 4, 8}, __th_20)
-				__th_22 := xaBeX64Emit([]any{2, 7, 9, 8}, __th_21)
-				__th_23 := xaBeX64Emit([]any{1, 6, 9}, __th_22)
-				__th_24 := xaBeX64Emit([]any{9, "rt_arena_unwind_to"}, __th_23)
-				__th_25 := xaBeX64Emit([]any{11, 4, 8}, __th_24)
-				__th_26 := xaBeX64Emit([]any{19, 10}, __th_25)
-				__th_27 := xaBeX64Emit([]any{1, 4, 10}, __th_26)
-				__th_28 := xaBeX64Emit([]any{19, 9}, __th_27)
-				__th_29 := xaBeX64Emit([]any{19, 8}, __th_28)
-				__th_30 := xaBeX64Emit([]any{19, 1}, __th_29)
-				__th_31 := xaBeX64Emit([]any{19, 2}, __th_30)
-				__th_32 := xaBeX64Emit([]any{19, 7}, __th_31)
-				__th_33 := xaBeX64Emit([]any{0, lnoa}, __th_32)
+				__th_6 := xaBeX64Emit([]any{70, 0, 65496}, __th_5)
+				__th_7 := xaBeX64Emit([]any{10, 0, 0}, __th_6)
+				__th_8 := xaBeX64Emit([]any{5, "e", lnoa}, __th_7)
+				__th_9 := xaBeX64Emit([]any{18, 7}, __th_8)
+				__th_10 := xaBeX64Emit([]any{18, 2}, __th_9)
+				__th_11 := xaBeX64Emit([]any{18, 1}, __th_10)
+				__th_12 := xaBeX64Emit([]any{18, 8}, __th_11)
+				__th_13 := xaBeX64Emit([]any{18, 9}, __th_12)
+				__th_14 := xaBeX64Emit([]any{1, 10, 4}, __th_13)
+				__th_15 := xaBeX64Emit([]any{31, 4, -16}, __th_14)
+				__th_16 := xaBeX64Emit([]any{18, 10}, __th_15)
+				__th_17 := xaBeX64Emit([]any{12, 4, 8}, __th_16)
+				__th_18 := xaBeX64Emit([]any{2, 7, 9, 8}, __th_17)
+				__th_19 := xaBeX64Emit([]any{1, 6, 9}, __th_18)
+				__th_20 := xaBeX64Emit([]any{9, "rt_arena_unwind_to"}, __th_19)
+				__th_21 := xaBeX64Emit([]any{11, 4, 8}, __th_20)
+				__th_22 := xaBeX64Emit([]any{19, 10}, __th_21)
+				__th_23 := xaBeX64Emit([]any{1, 4, 10}, __th_22)
+				__th_24 := xaBeX64Emit([]any{19, 9}, __th_23)
+				__th_25 := xaBeX64Emit([]any{19, 8}, __th_24)
+				__th_26 := xaBeX64Emit([]any{19, 1}, __th_25)
+				__th_27 := xaBeX64Emit([]any{19, 2}, __th_26)
+				__th_28 := xaBeX64Emit([]any{19, 7}, __th_27)
+				__th_29 := xaBeX64Emit([]any{0, lnoa}, __th_28)
+				__th_30 := xaBeX64Emit([]any{4, 11, m}, __th_29)
+				__th_31 := xaBeX64Emit([]any{71, 216, 11}, __th_30)
+				__th_32 := xaBeX64Emit([]any{2, 10, 9, 16}, __th_31)
+				__th_33 := xaBeX64Emit([]any{71, 224, 10}, __th_32)
 				__th_34 := xaBeX64Emit([]any{2, 10, 9, 0}, __th_33)
 				__th_35 := xaBeX64Emit([]any{71, 208, 10}, __th_34)
 				__th_36 := xaBeX64Emit([]any{2, 5, 9, 8}, __th_35)
@@ -10038,6 +10038,17 @@ func xaBeX64IrHasExactOpP(ir any, pat any) any {
 	}
 }
 
+// Selftest helper: return the 0-based index of the first IR instruction matching `pat`, or -1 if absent.
+func xaBeX64IrIndexExact(ir any, pat any, idx any) any {
+	if (ir == nil) {
+		return -1
+	} else if alEqual(alHead(ir), pat) {
+		return idx
+	} else {
+		return xaBeX64IrIndexExact(alTail(ir), pat, alWrap((idx + 1)))
+	}
+}
+
 // Selftest helper: verify that an IR list copies closure-self out of entry register r10 (id 10).
 func xaBeX64IrHasR10CopyP(ir any) any {
 	if (ir == nil) {
@@ -10325,15 +10336,21 @@ func xaBeX64Selftest() any {
 	r4eCloIr := func() any { if (r4eIrs == nil) { return nil }; return nth(1, r4eIrs) }()
 	r4eOk := alAnd((!(r4eMod == nil)), func() any { return alAnd((!alTruthy(xaAirErrP(r4eRes))), func() any { return alAnd(xaBeX64CheckAllFnsIr(r4eIrs, xaAirModFuncs(r4eMod)), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(r4eMcpIr, 55)))), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(r4eMcpIr, 54)))), func() any { return alAnd(xaBeX64IrHasOpP(r4eMcpIr, 2), func() any { return alAnd(xaBeX64IrHasOpP(r4eMcpIr, 3), func() any { return alAnd(xaBeX64IrHasOpP(r4eMcpIr, 135), func() any { return alAnd(xaBeX64IrHasOpP(r4eMcpIr, 136), func() any { return alAnd(xaBeX64IrHasOpP(r4eMcpIr, 38), func() any { return alAnd(xaBeX64IrHasOpP(r4eMcpIr, 39), func() any { return alAnd(xaBeX64IrHasExactOpP(r3MemIr, []any{10, 1, 64}), func() any { return alAnd(xaBeX64IrHasOpP(r3MemIr, 38), func() any { return alAnd(xaBeX64IrHasExactOpP(r4eCloIr, []any{59, 11}), func() any { return xaBeX64IrHasExactOpP(r4eCloIr, []any{9, "rt_call_clo"}) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	abiF64str := xaBeX64RtAbi("rt_f64_to_str_raw")
-	r5Src := "(air-module r5_mod\n              (func r5_ops ((p ptr) (x i64) (y i64)) -> (i64)\n                (attrs (effects read write div) (caps))\n                (block entry ((p ptr) (x i64) (y i64))\n                  (l.store (type i64) p (i 8) (i 0))\n                  (= (w16 i16) (l.load (type i16) p (i 16)))\n                  (l.store (type i16) p (i 16) w16)\n                  (= (w32 i32) (l.trunc x))\n                  (= (w32e i64) (l.sext w32))\n                  (= (m5 i64) (l.mul x (i 5)))\n                  (= (a3 i64) (l.add y w32e))\n                  (= (negp b1) (l.lt x (i 0)))\n                  (= (neg64 i64) (l.zext negp))\n                  (= (s0 i64) (l.add m5 a3))\n                  (= (s1 i64) (l.add s0 neg64))\n                  (jump (loop_hdr s1)))\n                (block loop_hdr ((k i64)) (attrs loop-header)\n                  (= (k1 i64) (l.sub k (i 1)))\n                  (= (done b1) (l.eq k1 (i 0)))\n                  (br done (exit_b k1) (loop_hdr k1)))\n                (block exit_b ((res i64))\n                  (ret res)))\n              (func r5_f64_str ((f f64)) -> (val)\n                (attrs (effects read write alloc move hp trap div) (caps))\n                (block entry ((f f64))\n                  (= (s val) (call.rt (sym rt_f64_to_str_raw) f))\n                  (ret s))))"
+	r5Src := "(air-module r5_mod\n              (func r5_ops ((p ptr) (x i64) (y i64)) -> (i64)\n                (attrs (effects read write div) (caps))\n                (block entry ((p ptr) (x i64) (y i64))\n                  (l.store (type i64) p (i 8) (i 0))\n                  (= (w16 i16) (l.load (type i16) p (i 16)))\n                  (l.store (type i16) p (i 16) w16)\n                  (= (w32 i32) (l.trunc x))\n                  (= (w32e i64) (l.sext w32))\n                  (= (m5 i64) (l.mul x (i 5)))\n                  (= (a3 i64) (l.add y w32e))\n                  (= (negp b1) (l.lt x (i 0)))\n                  (= (neg64 i64) (l.zext negp))\n                  (= (s0 i64) (l.add m5 a3))\n                  (= (s1 i64) (l.add s0 neg64))\n                  (jump (loop_hdr s1)))\n                (block loop_hdr ((k i64)) (attrs loop-header)\n                  (= (k1 i64) (l.sub k (i 1)))\n                  (= (done b1) (l.eq k1 (i 0)))\n                  (br done (exit_b k1) (loop_hdr k1)))\n                (block exit_b ((res i64))\n                  (ret res)))\n              (func r5_f64_str ((f f64)) -> (val)\n                (attrs (effects read write alloc move hp trap div) (caps))\n                (block entry ((f f64))\n                  (= (s val) (call.rt (sym rt_f64_to_str_raw) f))\n                  (ret s)))\n              (func r5_cret ((a0 val) (a1 val)) -> (val)\n                (attrs (effects read write move hp trap noreturn) (caps))\n                (block entry ((a0 val) (a1 val))\n                  (h.catch-ret a0 a1))))"
 	r5Pr := xaAirParseStr(r5Src)
 	r5Mod := func() any { if alTruthy(alHead(r5Pr)) { return alTail(r5Pr) }; return nil }()
 	r5Res := func() any { if (r5Mod == nil) { return xaAirErr("r5 parse") }; return xaBeX64CompileMod(r5Mod, map[any]any{}, cmod0, nil) }()
 	r5Irs := func() any { if alTruthy(xaAirErrP(r5Res)) { return nil }; return nth(0, alTail(r5Res)) }()
 	r5OpsIr := func() any { if (r5Irs == nil) { return nil }; return nth(0, r5Irs) }()
 	r5F64Ir := func() any { if (r5Irs == nil) { return nil }; return nth(1, r5Irs) }()
+	r5CrIr := func() any { if (r5Irs == nil) { return nil }; return nth(2, r5Irs) }()
+	tcAuwIdx := xaBeX64IrIndexExact(r5CrIr, []any{9, "rt_arena_unwind_to"}, 0)
+	tcMvcIdx := xaBeX64IrIndexExact(r5CrIr, []any{71, 216, 11}, 0)
+	tcMvmIdx := xaBeX64IrIndexExact(r5CrIr, []any{71, 224, 10}, 0)
+	wbOnlyPr := xaAirParseStr("(air-module wb_only_x64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))")
+	wbOnlyRefs := func() any { if alTruthy(alHead(wbOnlyPr)) { return xaAirRtShakeScanModFns(xaAirModFuncs(alTail(wbOnlyPr)), nil) }; return nil }()
 	r5Cmp0 := reverse(nth(0, xaBeX64EmitCmpB1("l", alCons(alSym("gpr"), 0), []any{alSym("var"), "b"}, []any{alSym("imm-i"), 0}, sxLm, sxVm, shFr, map[any]any{}, []any{nil, nil, cmod0})))
-	r5Ok := alAnd(alEqual(nth(1, abiF64str), 1), func() any { return alAnd((nth(2, abiF64str) == nil), func() any { return alAnd(alEqual(nth(3, abiF64str), true), func() any { return alAnd((!(r5Mod == nil)), func() any { return alAnd((!alTruthy(xaAirErrP(r5Res))), func() any { return alAnd(xaBeX64CheckAllFnsIr(r5Irs, xaAirModFuncs(r5Mod)), func() any { return alAnd(xaBeX64IrHasExactOpP(r5Cmp0, []any{28, 0, 0}), func() any { return alAnd(xaBeX64IrHasExactOpP(r5Cmp0, []any{140, "s", 0}), func() any { return alAnd(xaBeX64IrHasExactOpP(r5Cmp0, []any{141, 0}), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 140), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 141), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 142), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 143), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 144), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 145), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 148), func() any { return alAnd(xaBeX64IrHasExactOpP(r5OpsIr, []any{150, 224, 0}), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 51), func() any { return alAnd(xaBeX64IrHasExactOpP(r5F64Ir, []any{9, "rt_f64_to_str_raw"}), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(r5F64Ir, 80)))), func() any { return xaBeX64IrHasExactOpP(r5F64Ir, []any{150, 224, 0}) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+	r5Ok := alAnd(alEqual(nth(1, abiF64str), 1), func() any { return alAnd((nth(2, abiF64str) == nil), func() any { return alAnd(alEqual(nth(3, abiF64str), true), func() any { return alAnd((!(r5Mod == nil)), func() any { return alAnd((!alTruthy(xaAirErrP(r5Res))), func() any { return alAnd(xaBeX64CheckAllFnsIr(r5Irs, xaAirModFuncs(r5Mod)), func() any { return alAnd((tcAuwIdx >= 0), func() any { return alAnd((tcAuwIdx < tcMvcIdx), func() any { return alAnd((tcAuwIdx < tcMvmIdx), func() any { return alAnd(xaAirRtInListP("rt_rem_slot", wbOnlyRefs), func() any { return alAnd(xaBeX64IrHasExactOpP(r5Cmp0, []any{28, 0, 0}), func() any { return alAnd(xaBeX64IrHasExactOpP(r5Cmp0, []any{140, "s", 0}), func() any { return alAnd(xaBeX64IrHasExactOpP(r5Cmp0, []any{141, 0}), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 140), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 141), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 142), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 143), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 144), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 145), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 148), func() any { return alAnd(xaBeX64IrHasExactOpP(r5OpsIr, []any{150, 224, 0}), func() any { return alAnd(xaBeX64IrHasOpP(r5OpsIr, 51), func() any { return alAnd(xaBeX64IrHasExactOpP(r5F64Ir, []any{9, "rt_f64_to_str_raw"}), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(r5F64Ir, 80)))), func() any { return xaBeX64IrHasExactOpP(r5F64Ir, []any{150, 224, 0}) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	bjPr := xaAirParseStr("(air-module bj_mod (attrs privileged)\n                     (func bj_bug ((a i64) (b i64)) -> (i64)\n                       (attrs (effects div) (caps))\n                       (block entry ((a i64) (b i64))\n                         (= (c b1) (l.lt a b))\n                         (jump (j c)))\n                       (block j ((p b1))\n                         (br p (exit c) (retry)))\n                       (block retry ()\n                         (= (t1 b1) (l.eq a a))\n                         (jump (j t1)))\n                       (block exit ((res b1))\n                         (= (z i64) (l.zext res))\n                         (ret z))))")
 	bjMod := func() any { if alTruthy(alHead(bjPr)) { return alTail(bjPr) }; return func() any { panic(alCat("bj parse: ", alTail(bjPr))) }() }()
 	bjFmap := xaSbPut("bj_bug", []any{"xfn_bj_bug", "xclo_bj_bug", 2}, map[any]any{})

@@ -2530,7 +2530,7 @@ def xa_air_rt_shake_fn_refs_inst(ins, acc):
         return cons("rt_call_clo", acc)
     elif (al_equal(op, "l.alloc") or al_equal(op, "l.alloc.fill")):
         return cons("rt_alloc", cons("rt_alloc_slow", cons("rt_rem_slot", acc)))
-    elif al_equal(op, "l.gc.wb"):
+    elif al_equal(op, "l.store.wb"):
         return cons("rt_rem_slot", acc)
     elif (al_equal(op, "l.sdiv") or al_equal(op, "l.udiv") or al_equal(op, "l.srem") or al_equal(op, "l.urem")):
         return cons("rt_div_zero", acc)
