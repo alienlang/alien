@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 795 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 804 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -576,6 +576,26 @@ func xaEmitAtomInto(expr any, reg any, ctx any, mod any) any {
 	}
 }
 
+// Return the GPR id (non-rax) holding an immutable, unboxed lexical symbol in `ctx`, or `nil`.
+func xaCgRegAtom(expr any, ctx any) any {
+	if (symbolp(expr) == nil) {
+		return nil
+	} else {
+		sname := alStr(expr)
+		loc := xaLexLookup(sname, xaFnctxXfcenv(ctx))
+		if (((loc == nil) == nil) && alEqual(alHead(loc), 0) && alEqual(nth(2, loc), 0) && (!(alEqual(nth(1, loc), 0))) && (xaAvlGet(sname, xaFnctxXfcboxed(ctx)) == nil) && (xaAvlGet(sname, xaFnctxXfcmut(ctx)) == nil)) {
+			return nth(1, loc)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Check whether a register id is callee-saved (`rbx`=3, `r14`=14, `r15`=15).
+func xaCgCalleeSavedP(r any) any {
+	return (alEqual(r, 3) || alEqual(r, 14) || alEqual(r, 15))
+}
+
 // Test whether an atomic expression is pure and immutable across subexpression evaluation.
 func xaCgAtomPureP(expr any, ctx any) any {
 	if (expr == nil) {
@@ -630,23 +650,102 @@ func xaEnvHasXmmP(env any) any {
 	}
 }
 
-// Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
+// Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` ops.
+func xaCgFxTreeLoop(wl any, steps any, ctx any, mod any) any {
+	if (wl == nil) {
+		return true
+	} else if (steps <= 0) {
+		return nil
+	} else {
+		expr := alHead(wl)
+		rem := alTail(wl)
+		if alTruthy(xaAtomInP(expr, ctx)) {
+			return xaCgFxTreeLoop(rem, (steps - 1), ctx, mod)
+		} else if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
+			return nil
+		} else {
+			hn := alStr(alHead(expr))
+			args := alTail(expr)
+			argc := xaListLen(args)
+			if (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) {
+				return nil
+			} else if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
+				return xaCgFxTreeLoop(alCons(alHead(args), rem), (steps - 1), ctx, mod)
+			} else if (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr"))) {
+				return xaCgFxTreeLoop(alCons(alHead(args), alCons(nth(1, args), rem)), (steps - 1), ctx, mod)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Test whether an expression is a bounded pure `fx*` tree safe to evaluate while holding a temporary in `r10`/`r9`/`r11`.
+func xaCgFxTreeP(expr any, ctx any, mod any) any {
+	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
+		return nil
+	} else {
+		return xaCgFxTreeLoop([]any{expr}, 16, ctx, mod)
+	}
+}
+
+// Pick the first unused temporary scratch register from `(r10, r9, r11)` not occupied in `env`.
+func xaCgPickAluTreg(env any) any {
+	if (xaEnvUsesRegP(env, 10) == nil) {
+		return 10
+	} else if (xaEnvUsesRegP(env, 9) == nil) {
+		return 9
+	} else if (xaEnvUsesRegP(env, 11) == nil) {
+		return 11
+	} else {
+		return nil
+	}
+}
+
+// Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` ops without touching `r10`.
+func xaCgR10FreeLoop(wl any, steps any, ctx any, mod any) any {
+	if (wl == nil) {
+		return true
+	} else if (steps <= 0) {
+		return nil
+	} else {
+		expr := alHead(wl)
+		rem := alTail(wl)
+		if alTruthy(xaAtomInP(expr, ctx)) {
+			return xaCgR10FreeLoop(rem, (steps - 1), ctx, mod)
+		} else if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
+			return nil
+		} else {
+			hn := alStr(alHead(expr))
+			args := alTail(expr)
+			argc := xaListLen(args)
+			if (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) {
+				return nil
+			} else if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
+				return xaCgR10FreeLoop(alCons(alHead(args), rem), (steps - 1), ctx, mod)
+			} else if (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr"))) {
+				a1 := alHead(args)
+				a2 := nth(1, args)
+				if alTruthy(xaAtomInP(a2, ctx)) {
+					return xaCgR10FreeLoop(alCons(a1, rem), (steps - 1), ctx, mod)
+				} else if (alTruthy(xaAtomInP(a1, ctx)) && alTruthy(xaCgAtomPureP(a1, ctx))) {
+					return xaCgR10FreeLoop(alCons(a2, rem), (steps - 1), ctx, mod)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Test whether an expression compiles via linear `fx*` ops (bounded depth) without clobbering `r10`.
 func xaCgR10FreeE2P(expr any, ctx any, mod any) any {
 	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
 		return nil
 	} else {
-		hn := alStr(alHead(expr))
-		args := alTail(expr)
-		argc := xaListLen(args)
-		if (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) {
-			return nil
-		} else if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
-			return xaAtomInP(alHead(args), ctx)
-		} else if (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr"))) {
-			return alAnd(xaAtomInP(alHead(args), ctx), func() any { return xaAtomInP(nth(1, args), ctx) })
-		} else {
-			return nil
-		}
+		return xaCgR10FreeLoop([]any{expr}, 8, ctx, mod)
 	}
 }
 
@@ -2809,7 +2908,7 @@ func xaExprFixnumBuiltinP(hname any, args any, argc any, ctx any, mod any) any {
 		return true
 	} else if (alEqual(argc, 1) && (alEqual(hname, "map-len") || alEqual(hname, "i64-vec-len") || alEqual(hname, "f32-vec-len") || alEqual(hname, "i32-vec-len") || alEqual(hname, "u8-vec-len") || alEqual(hname, "u8-vec-sum"))) {
 		return true
-	} else if (alEqual(argc, 2) && (alEqual(hname, "char-code-at") || alEqual(hname, "byte") || alEqual(hname, "i32-vec-ref") || alEqual(hname, "u8-vec-ref"))) {
+	} else if (alEqual(argc, 2) && (alEqual(hname, "char-code-at") || alEqual(hname, "byte") || alEqual(hname, "bytes-u32-at") || alEqual(hname, "i32-vec-ref") || alEqual(hname, "u8-vec-ref"))) {
 		return true
 	} else if (alEqual(argc, 2) && alEqual(hname, "at")) {
 		return alEqual(xaExprTypeAt(args, ctx, mod), 1)
@@ -3586,6 +3685,8 @@ func xaO2CfBuiltinP(hname any, args any, argc any, ctx any, mod any, wl any) any
 		} else {
 			return nil
 		}
+	} else if (alTruthy(xaCmodO2P(mod)) && alEqual(argc, 2) && alEqual(hname, "bytes-u32-at")) {
+		return alCons(true, xaO2CfPushList(args, ctx, wl))
 	} else if (alEqual(argc, 2) && (alEqual(hname, "<") || alEqual(hname, "<=") || alEqual(hname, ">") || alEqual(hname, ">=") || alEqual(hname, "=")) && alTruthy(xaExprFixnumP(alHead(args), ctx, mod)) && alTruthy(xaExprFixnumP(nth(1, args), ctx, mod))) {
 		return alCons(true, xaO2CfPushList(args, ctx, wl))
 	} else {
@@ -7021,8 +7122,25 @@ func xaCgBranchCmp(cc any, e1 any, e2 any, wanttrue any, lbl any, ctx any, mod a
 
 // Fast path for fused comparison branches when both operands are statically proven fixnums.
 func xaCgBranchCmpFast(jccuse any, e1 any, e2 any, lbl any, ctx any, mod any) any {
-	pr := xaCgPairArgs(e1, e2, ctx, mod)
-	return alCons(alHead(pr), xaEmit(xaEmit(alTail(pr), cmpRr(7, 6)), jcc(jccuse, lbl)))
+	r1 := xaCgRegAtom(e1, ctx)
+	r2 := xaCgRegAtom(e2, ctx)
+	if (((r1 == nil) == nil) && ((r2 == nil) == nil)) {
+		return alCons(ctx, xaEmit(mod, cmpRr(r1, r2), jcc(jccuse, lbl)))
+	} else if (((r2 == nil) == nil) && (alTruthy(xaAtomInP(e1, ctx)) || alTruthy(xaCgCalleeSavedP(r2)))) {
+		saved := xaFnctxXfcslot(ctx)
+		ev := func() any {
+	if alTruthy(xaAtomInP(e1, ctx)) {
+		return alCons(ctx, xaEmitAtomInto(e1, 0, ctx, mod))
+	} else {
+		rr := xaCgExpr(e1, nil, ctx, mod)
+		return alCons(xaCtxRestoreCar(saved, rr), alTail(rr))
+	}
+}()
+		return alCons(alHead(ev), xaEmit(alTail(ev), cmpRr(0, r2), jcc(jccuse, lbl)))
+	} else {
+		pr := xaCgPairArgs(e1, e2, ctx, mod)
+		return alCons(alHead(pr), xaEmit(xaEmit(alTail(pr), cmpRr(7, 6)), jcc(jccuse, lbl)))
+	}
 }
 
 // Emit a fused comparison branch against a small fixnum immediate with a cold `rt_cmp` slow path for non-fixnums.
@@ -7445,6 +7563,24 @@ func xaCgBuiltinChecked(hname any, binfo any, args any, argc any, intail any, ct
 			return xaCgInlineBytesSkipWsOver(args, intail, ctx, mod)
 		} else {
 			return xaCgFixed2("rt_b_bytes_skip_ws", args, intail, ctx, mod)
+		}
+	} else if (alEqual(argc, 2) && alEqual(hname, "bytes-u32-at")) {
+		if alTruthy(xaCmodO2P(mod)) {
+			return xaCgInlineBytesAtOver(4, 0, args, intail, ctx, mod)
+		} else {
+			return xaCgFixed2("rt_b_bytes_u32_at", args, intail, ctx, mod)
+		}
+	} else if (alEqual(argc, 2) && alEqual(hname, "bytes-u64-at")) {
+		if alTruthy(xaCmodO2P(mod)) {
+			return xaCgInlineBytesAtOver(8, 1, args, intail, ctx, mod)
+		} else {
+			return xaCgFixed2("rt_b_bytes_u64_at", args, intail, ctx, mod)
+		}
+	} else if (alEqual(argc, 2) && alEqual(hname, "bytes-i64-at")) {
+		if alTruthy(xaCmodO2P(mod)) {
+			return xaCgInlineBytesAtOver(8, 2, args, intail, ctx, mod)
+		} else {
+			return xaCgFixed2("rt_b_bytes_i64_at", args, intail, ctx, mod)
 		}
 	} else if (alEqual(argc, 3) && alEqual(hname, "bytes-find-byte")) {
 		if ((xaEnvHasXmmP(xaFnctxXfcenv(ctx)) == nil) && alEqual(xaExprType(alHead(args), ctx, mod), "str") && alTruthy(xaExprFixnumP(nth(1, args), ctx, mod)) && alTruthy(xaExprFixnumP(nth(2, args), ctx, mod))) {
@@ -11169,28 +11305,67 @@ func xaCgInlineBytesSkipWsOver(args any, intail any, ctx any, mod any) any {
 	__th_6 := xaCmodEmit([]any{36, 1, 3}, __th_5)
 	__th_7 := xaCmodEmit([]any{2, 2, 7, 6}, __th_6)
 	__th_8 := xaCmodEmit([]any{22, 1, 2}, __th_7)
-	__th_9 := xaCmodEmit([]any{5, "ae", lslow}, __th_8)
-	__th_10 := xaCmodEmit([]any{14, 11, 7, 14}, __th_9)
-	__th_11 := xaCmodEmit([]any{40, 0, 11, 1}, __th_10)
-	__th_12 := xaCmodEmit([]any{10, 0, 32}, __th_11)
-	__th_13 := xaCmodEmit([]any{5, "a", lret0}, __th_12)
-	__th_14 := xaCmodEmit([]any{5, "ne", lslow}, __th_13)
-	__th_15 := xaCmodEmit([]any{11, 1, 1}, __th_14)
-	__th_16 := xaCmodEmit([]any{22, 1, 2}, __th_15)
-	__th_17 := xaCmodEmit([]any{5, "ae", lslow}, __th_16)
-	__th_18 := xaCmodEmit([]any{40, 0, 11, 1}, __th_17)
-	__th_19 := xaCmodEmit([]any{10, 0, 32}, __th_18)
-	__th_20 := xaCmodEmit([]any{5, "be", lslow}, __th_19)
-	__th_21 := xaCmodEmit([]any{14, 0, 6, 8}, __th_20)
-	__th_22 := xaCmodEmit([]any{7, ldone}, __th_21)
-	__th_23 := xaCmodEmit([]any{0, lret0}, __th_22)
-	__th_24 := xaCmodEmit([]any{1, 0, 6}, __th_23)
-	__th_25 := xaCmodEmit([]any{0, ldone}, __th_24)
-	__th_26 := xaCmodEmitCold([]any{0, lslow}, __th_25)
-	__th_27 := xaCmodEmitCold([]any{9, "rt_b_bytes_skip_ws"}, __th_26)
-	__th_28 := xaCmodEmitCold([]any{7, ldone}, __th_27)
-	__th_29 := xaFinishTail(intail, ctx1, __th_28)
-	return alCons(ctx1, __th_29)
+	__th_9 := xaCmodEmit([]any{5, "e", lret0}, __th_8)
+	__th_10 := xaCmodEmit([]any{5, "a", lslow}, __th_9)
+	__th_11 := xaCmodEmit([]any{14, 11, 7, 14}, __th_10)
+	__th_12 := xaCmodEmit([]any{40, 0, 11, 1}, __th_11)
+	__th_13 := xaCmodEmit([]any{10, 0, 32}, __th_12)
+	__th_14 := xaCmodEmit([]any{5, "a", lret0}, __th_13)
+	__th_15 := xaCmodEmit([]any{5, "ne", lslow}, __th_14)
+	__th_16 := xaCmodEmit([]any{11, 1, 1}, __th_15)
+	__th_17 := xaCmodEmit([]any{22, 1, 2}, __th_16)
+	__th_18 := xaCmodEmit([]any{5, "a", lslow}, __th_17)
+	__th_19 := xaCmodEmit([]any{5, "e", lslow}, __th_18)
+	__th_20 := xaCmodEmit([]any{40, 0, 11, 1}, __th_19)
+	__th_21 := xaCmodEmit([]any{10, 0, 32}, __th_20)
+	__th_22 := xaCmodEmit([]any{5, "be", lslow}, __th_21)
+	__th_23 := xaCmodEmit([]any{14, 0, 6, 8}, __th_22)
+	__th_24 := xaCmodEmit([]any{7, ldone}, __th_23)
+	__th_25 := xaCmodEmit([]any{0, lret0}, __th_24)
+	__th_26 := xaCmodEmit([]any{1, 0, 6}, __th_25)
+	__th_27 := xaCmodEmit([]any{0, ldone}, __th_26)
+	__th_28 := xaCmodEmitCold([]any{0, lslow}, __th_27)
+	__th_29 := xaCmodEmitCold([]any{9, "rt_b_bytes_skip_ws"}, __th_28)
+	__th_30 := xaCmodEmitCold([]any{7, ldone}, __th_29)
+	__th_31 := xaFinishTail(intail, ctx1, __th_30)
+	return alCons(ctx1, __th_31)
+}
+
+// Emit direct-trap tag checks and bounds-checked inline load for `-O2` `bytes-u32-at` (0), `bytes-u64-at` (1), and `bytes-i64-at` (2).
+func xaCgInlineBytesAtBody(width any, kind any, sreg any, ireg any, isstr any, isidx any, intail any, ctx any, mod any) any {
+	m1 := func() any { if alTruthy(isstr) { return mod }; return xaEmit(mod, leaRm(1, sreg, -2), testRi(1, 7), jcc("ne", "rt_bytes_notstr")) }()
+	m2 := func() any { if alTruthy(isidx) { return m1 }; return xaEmit(m1, testRi(ireg, 7), jcc("ne", "rt_prim_oob")) }()
+	m3 := xaEmit(m2, movRr(1, ireg), sarRi(1, 3), movRm(2, sreg, 6), subRi(2, width), jcc("b", "rt_prim_oob"), cmpRr(1, 2), jcc("a", "rt_prim_oob"), leaRm(2, sreg, 14), addRr(2, 1))
+	if alEqual(kind, 0) {
+		return alCons(ctx, xaEmit(m3, movRm32(0, 2, 0), shlRi(0, 3), xaFinishTail(intail, ctx)))
+	} else if alEqual(kind, 1) {
+		lp1 := xaCmodLabel(".Lu64b", m3)
+		lcold := alHead(lp1)
+		lp2 := xaCmodLabel(".Ld", alTail(lp1))
+		ldone := alHead(lp2)
+		return alCons(ctx, xaEmit(alTail(lp2), movRm(0, 2, 0), movRr(1, 0), shrRi(1, 60), jcc("ne", lcold), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lcold}), xaCmodEmitCold([]any{9, "rt_b_bytes_u64_at"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx)))
+	} else {
+		lp := xaCmodLabel(".Ld", m3)
+		ldone := alHead(lp)
+		return alCons(ctx, xaEmit(alTail(lp), movRm(0, 2, 0), xaCgRawI64BoxRax(ldone), xaFinishTail(intail, ctx)))
+	}
+}
+
+// Compile `-O2` `bytes-u32-at`, `bytes-u64-at`, and `bytes-i64-at` inline with zero-call bounds checks and cold BigInt boxing.
+func xaCgInlineBytesAtOver(width any, kind any, args any, intail any, ctx any, mod any) any {
+	sexpr := alHead(args)
+	iexpr := nth(1, args)
+	isstr := alEqual(xaExprType(sexpr, ctx, mod), "str")
+	isidx := xaExprFixnumP(iexpr, ctx, mod)
+	rs := func() any { if alEqual(kind, 0) { return xaCgRegAtom(sexpr, ctx) }; return nil }()
+	ri := func() any { if alEqual(kind, 0) { return xaCgRegAtom(iexpr, ctx) }; return nil }()
+	if (((rs == nil) == nil) && ((ri == nil) == nil)) {
+		return xaCgInlineBytesAtBody(width, kind, rs, ri, isstr, isidx, intail, ctx, mod)
+	} else {
+		pr := xaCgPairArgs(sexpr, iexpr, ctx, mod)
+		ctx1 := alHead(pr)
+		return xaCgInlineBytesAtBody(width, kind, 7, 6, isstr, isidx, intail, ctx1, alTail(pr))
+	}
 }
 
 // Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
@@ -11357,6 +11532,50 @@ func xaCgInlineFxnegOn(e1 any, intail any, ctx any, mod any) any {
 	return alCons(ctx1, __th_5)
 }
 
+// Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe.
+func xaCgInlineFxbinAlu(rrop any, comm any, e1 any, e2 any, intail any, ctx any, mod any) any {
+	isf1 := xaExprFixnumP(e1, ctx, mod)
+	isf2 := xaExprFixnumP(e2, ctx, mod)
+	r2 := xaCgRegAtom(e2, ctx)
+	if (((r2 == nil) == nil) && (alTruthy(xaAtomInP(e1, ctx)) || alTruthy(xaCgCalleeSavedP(r2)))) {
+		saved := xaFnctxXfcslot(ctx)
+		ev := func() any {
+	if alTruthy(xaAtomInP(e1, ctx)) {
+		return alCons(ctx, xaEmitAtomInto(e1, 0, ctx, mod))
+	} else {
+		rr := xaCgExpr(e1, nil, ctx, mod)
+		return alCons(xaCtxRestoreCar(saved, rr), alTail(rr))
+	}
+}()
+		ctx1 := alHead(ev)
+		__th_1 := ev
+		__th_2 := alTail(__th_1)
+		__th_3 := xaCgChkFixReg(0, isf1, __th_2)
+		__th_4 := xaCgChkFixReg(r2, isf2, __th_3)
+		__th_5 := xaCmodEmit([]any{rrop, 0, r2}, __th_4)
+		__th_6 := xaFinishTail(intail, ctx1, __th_5)
+		return alCons(ctx1, __th_6)
+	} else if (alTruthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) == nil) && (xaAtomInP(e1, ctx) == nil) && (xaAtomInP(e2, ctx) == nil) && (!(xaCgPickAluTreg(xaFnctxXfcenv(ctx)) == nil)) && alTruthy(xaCgFxTreeP(e2, ctx, mod))) {
+		treg := xaCgPickAluTreg(xaFnctxXfcenv(ctx))
+		saved := xaFnctxXfcslot(ctx)
+		r1 := xaCgExpr(e1, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r1)
+		oldenv := xaFnctxXfcenv(ctx1)
+		resctx := xaCtxWithEnv(ctx1, alCons(alCons("", []any{0, treg, 0}), oldenv))
+		m1 := xaEmit(alTail(r1), movRr(treg, 0))
+		r2ev := xaCgExpr(e2, nil, resctx, m1)
+		ctx2 := xaCtxWithEnv(xaCtxRestoreCar(saved, r2ev), oldenv)
+		m2 := xaCgChkFixReg(0, isf2, xaCgChkFixReg(treg, isf1, alTail(r2ev)))
+		m3 := func() any { if alTruthy(comm) { return xaCmodEmit([]any{rrop, 0, treg}, m2) }; return xaCmodEmit([]any{rrop, 0, 6}, xaEmit(xaEmit(m2, movRr(6, 0)), movRr(0, treg))) }()
+		return alCons(ctx2, xaFinishTail(intail, ctx2, m3))
+	} else {
+		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
+		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
+		m1 := xaCmodEmit([]any{rrop, 0, 6}, m0)
+		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
+	}
+}
+
 // Compile wrapping fixnum `fx+`/`fx-` inline, folding small immediate operands and eliding proven tag checks.
 func xaCgInlineFxaddsub(rrop any, riop any, e1 any, e2 any, intail any, ctx any, mod any) any {
 	if alTruthy(xaSmallFixImmP(e2)) {
@@ -11364,12 +11583,7 @@ func xaCgInlineFxaddsub(rrop any, riop any, e1 any, e2 any, intail any, ctx any,
 	} else if (alEqual(rrop, 23) && alTruthy(xaSmallFixImmP(e1))) {
 		return xaCgInlineFxRiop(riop, e2, e1, intail, ctx, mod)
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, mod)
-		isf2 := xaExprFixnumP(e2, ctx, mod)
-		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
-		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
-		m1 := xaCmodEmit([]any{rrop, 0, 6}, m0)
-		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
+		return xaCgInlineFxbinAlu(rrop, alEqual(rrop, 23), e1, e2, intail, ctx, mod)
 	}
 }
 
@@ -11396,12 +11610,7 @@ func xaCgInlineFxbit(rrop any, riop any, e1 any, e2 any, intail any, ctx any, mo
 	} else if alTruthy(xaSmallFixImmP(e1)) {
 		return xaCgInlineFxRiop(riop, e2, e1, intail, ctx, mod)
 	} else {
-		isf1 := xaExprFixnumP(e1, ctx, mod)
-		isf2 := xaExprFixnumP(e2, ctx, mod)
-		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
-		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
-		m1 := xaCmodEmit([]any{rrop, 0, 6}, m0)
-		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
+		return xaCgInlineFxbinAlu(rrop, true, e1, e2, intail, ctx, mod)
 	}
 }
 
