@@ -1568,6 +1568,7 @@
     ((equal hn "sys-time-ns")      (list 0 0  "rt_b_sys_time_ns" "io"))
     ((equal hn "read-file")        (list 1 1  "rt_b_read_file" "fs-ro"))
     ((equal hn "write-file")       (list 2 2  "rt_b_write_file" "fs-rw"))
+    ((equal hn "write-stdout")     (list 1 1  "rt_b_write_stdout" "io"))
     ((equal hn "append-file")      (list 2 2  "rt_b_append_file" "fs-rw"))
     ((equal hn "xa-try")           (list 1 1  "rt_b_xa_try" "try"))
     ((equal hn "__xa_b_f64")       (list 1 1  "rt_b_f64" nil))

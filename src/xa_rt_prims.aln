@@ -1556,7 +1556,15 @@
         (set rax 4)
         (syscall)
         (cmp rax 0)
-        (jump-if lt "rt_b_sys_stat.nil")
+        (jump-if ge "rt_b_sys_stat.ok")
+        (cmp rax -2)
+        (jump-if eq "rt_b_sys_stat.nil")
+        (cmp rax -20)
+        (jump-if eq "rt_b_sys_stat.nil")
+        (cmp rax -36)
+        (jump-if eq "rt_b_sys_stat.nil")
+        (jump "rt_io_err")
+        (label "rt_b_sys_stat.ok")
         (set r8 (lea rbp -184))
         (set r9 0)
         (set rcx (load32x r8 r9))
@@ -11272,7 +11280,7 @@
     ("substring" 3) ("string_append" -1) ("string_downcase" 1) ("char_code" 1)
     ("string_to_symbol" 1) ("symbol_to_string" 1) ("string_to_number" 1)
     ("number_to_string" 1) ("funcall" -1) ("apply" -1) ("read_file" 1)
-    ("write_file" 2) ("read_line" 0) ("cli_args" 0) ("format_sexp" 1)
+    ("write_file" 2) ("write_stdout" 1) ("read_line" 0) ("cli_args" 0) ("format_sexp" 1)
     ("format_program" 1) ("parse_lisp" 1) ("print" -1) ("print_err" -1)
     ("xa_try" 1) ("error" -1)
     xa-rt-emit-builtin-clos-part2-onto))
@@ -11432,7 +11440,7 @@
   "string_length" "string_ref" "substring" "string_append" "string_downcase"
   "char_code" "string_to_symbol" "symbol_to_string" "string_to_number"
   "number_to_string" "funcall" "apply" (:b-raw "rt_apply_tp") "read_file"
-  "write_file" "read_line" "cli_args" "format_sexp" "format_program"
+  "write_file" "write_stdout" "read_line" "cli_args" "format_sexp" "format_program"
   "parse_lisp" "print" "error")
 
 (xa-rt-def-jit-bc-group xa-rt-jit-syms-b3 xa-rt-jit-syms-c3
@@ -15535,7 +15543,15 @@
     (4 0 4)
     (53)
     (10 0 0)
-    (5 "l" "rt_b_sys_stat.nil")
+    (5 "ge" "rt_b_sys_stat.ok")
+    (10 0 -2)
+    (5 "e" "rt_b_sys_stat.nil")
+    (10 0 -20)
+    (5 "e" "rt_b_sys_stat.nil")
+    (10 0 -36)
+    (5 "e" "rt_b_sys_stat.nil")
+    (7 "rt_io_err")
+    (0 "rt_b_sys_stat.ok")
     (14 8 5 -184)
     (4 9 0)
     (42 1 8 9)

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 951 fns, 0 structs | 76 effectful]
-// effects: sys-exec=32, spawn=1
+// [Alien pure view (go) | 952 fns, 0 structs | 77 effectful]
+// effects: sys-exec=37, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -262,34 +262,26 @@ type XarMapFn[A any, B any] = func(A) B
 
 type XarPred[A any] = func(A) bool
 
-// Print a string to stdout, stripping a single trailing newline so `print` does not double-terminate
-// lines.
+// Write rendered output bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 // !caps: !io
 func xarWriteStdout(s string) any {
-	n := alLen(s)
-	if (n == 0) {
+	if (alLen(s) == 0) {
 		return nil
-	} else if (alAt(s, -1) == 10) {
-		return print(alSub(s, 0, alWrap((n - 1))))
 	} else {
-		return print(s)
+		return writeStdout(s)
 	}
 }
 
-// Write a diagnostic to stderr when `/dev/stderr` is available, falling back to stdout otherwise.
-// !caps: (!io !fs)
+// Write a diagnostic directly to stderr (fd 2), never falling back to stdout.
+// !caps: !io
 func xarWriteStderr(s string) any {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
-	} else if (!(sysStat("/dev/stderr") == nil)) {
-		if (alAt(s, -1) == 10) {
-			return printErr(alSub(s, 0, alWrap((n - 1))))
-		} else {
-			return printErr(s)
-		}
+	} else if (alAt(s, -1) == 10) {
+		return printErr(alSub(s, 0, alWrap((n - 1))))
 	} else {
-		return xarWriteStdout(s)
+		return printErr(s)
 	}
 }
 
@@ -16718,7 +16710,32 @@ func xarStWave2Typing(td any) any {
 	}
 }
 
-// Dispatch one numbered self-test case (1..29) in an isolated temp directory for `--st-case` worker subprocesses.
+// Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
+// !caps: (!io !fs !exec !try)
+func xarStSol1ShebangEof(td any) any {
+	selfR := xaTry(func() any {
+	return sysReadlink("/proc/self/exe")
+})
+	selfExe := func() any { if (alEq(alAt(selfR, 0), alSym("ok")) && stringp(alAt(selfR, 1)) && (alLen(alAt(selfR, 1)) > 0)) { return alAt(selfR, 1) }; return alHead(sysArgv()) }()
+	fSb := xarPathJoin(td, "shebang.aln")
+	fOut := xarPathJoin(td, "out.bin")
+	fCmp := xarPathJoin(td, "cmp.bin")
+	uDir := xarPathJoin(td, "u")
+	_w := writeFile(fSb, "#!")
+	_mu := sysMkdir(uDir)
+	rPipe := sysExec([]any{selfExe, "--lang", "compact", "--file", fSb}, "")
+	rFile := sysExec([]any{"/bin/sh", "-c", "\"$1\" --lang compact --file \"$2\" > \"$3\"", "_", selfExe, fSb, fOut}, "")
+	fileBytes := func() any { if (alHead(rFile) == 0) { return readFile(fOut) }; return "" }()
+	rCmp := sysExec([]any{"/bin/sh", "-c", "(\"$1\" --lang compact --file \"$2\"; printf 'AFTER\\n') > \"$3\"", "_", selfExe, fSb, fCmp}, "")
+	cmpBytes := func() any { if (alHead(rCmp) == 0) { return readFile(fCmp) }; return "" }()
+	rUnlk := sysExec([]any{"/bin/sh", "-c", "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" --lang compact --file \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-", "_", selfExe, fSb, uDir}, "")
+	uEntries := sysReaddir(uDir)
+	rSock := sysExec([]any{"/bin/sh", "-c", "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],\"--lang\",\"compact\",\"--file\",sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi", "_", selfExe, fSb}, "")
+	ok := ((alHead(rPipe) == 0) && alEqual(alHead(alTail(rPipe)), "#!") && (alHead(rFile) == 0) && alEqual(fileBytes, "#!") && (alHead(rCmp) == 0) && alEqual(cmpBytes, "#!AFTER\n") && (alHead(rUnlk) == 0) && alEqual(alHead(alTail(rUnlk)), "#!") && (uEntries == nil) && (alHead(rSock) == 0))
+	return xarStReport("sol-1-shebang-eof-stdout", ok, func() any { if alTruthy(ok) { return "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair" }; return alCat("pipe=", formatSexp(alHead(alTail(rPipe))), " file=", formatSexp(fileBytes), " cmp=", formatSexp(cmpBytes), " unlk=", formatSexp(alHead(alTail(rUnlk))), " u-ent=", formatSexp(uEntries), " sock-rc=", alStr(alHead(rSock))) }())
+}
+
+// Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -16781,6 +16798,8 @@ func xarStRunOne(idx any, td any) any {
 		return xarStContainersAndHelpers(td)
 	case 29:
 		return xarStWave2Typing(td)
+	case 30:
+		return xarStSol1ShebangEof(td)
 	default:
 		return nil
 	}
@@ -16918,11 +16937,11 @@ func xarRunSelfTest() any {
 		t0 := sysTimeNs()
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
-		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
+		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 29, td, rmap, true, 0)
+		allOk, nskip := xarStCollect(1, 30, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
@@ -17111,8 +17130,8 @@ func xaCliMain() any {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)
-			if ((idx < 1) || (idx > 29)) {
-				return xarErr(alCat("invalid --st-case index (expected 1..29): ", sidx))
+			if ((idx < 1) || (idx > 30)) {
+				return xarErr(alCat("invalid --st-case index (expected 1..30): ", sidx))
 			} else if alTruthy(xarStRunOne(idx, nth(2, args))) {
 				return 0
 			} else {

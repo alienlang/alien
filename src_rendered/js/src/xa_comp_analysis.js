@@ -1543,6 +1543,8 @@ function xaBuiltinInfo(name) {
       {
         if (al_equal(name, "write-file")) {
           return [2n, "rt_b_write_file", "rt_clo_write_file"];
+        } else if (al_equal(name, "write-stdout")) {
+          return [1n, "rt_b_write_stdout", "rt_clo_write_stdout"];
         } else {
           return null;
         }
@@ -14455,6 +14457,8 @@ function xaOpRequiredCap(hname0) {
       {
         if (al_equal(nm, "write-file")) {
           return "fs-rw";
+        } else if (al_equal(nm, "write-stdout")) {
+          return "io";
         } else {
           return null;
         }
