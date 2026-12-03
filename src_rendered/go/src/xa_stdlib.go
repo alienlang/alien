@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -201,10 +201,10 @@ func xaStdEscRun(s any, idx any, lim any) any {
 		return idx
 	} else {
 		cc := alAt(s, idx)
-		if (alEqual(cc, 92) || alEqual(cc, 34) || alEqual(cc, 10) || alEqual(cc, 9) || alEqual(cc, 13)) {
+		if ((cc == 92) || (cc == 34) || (cc == 10) || (cc == 9) || (cc == 13)) {
 			return idx
 		} else {
-			return xaStdEscRun(s, (idx + 1), lim)
+			return xaStdEscRun(s, alWrap((idx + 1)), lim)
 		}
 	}
 }
@@ -216,7 +216,7 @@ func xaStdEscLoop(s any, idx any, lim any, acc any) any {
 	if (e >= lim) {
 		return xaStdJoinRev(alCons("\"", acc2))
 	} else {
-		return xaStdEscLoop(s, (e + 1), lim, alCons(xaStdEscChar(alAt(s, e), alSub(s, e, (e + 1))), acc2))
+		return xaStdEscLoop(s, alWrap((e + 1)), lim, alCons(xaStdEscChar(alAt(s, e), nil), acc2))
 	}
 }
 
@@ -584,16 +584,16 @@ func xaStdUnesc(ch any) any {
 	}
 }
 
-// Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+// Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
 func xaStdScanRun(s any, idx any, n any, term any) any {
 	if (idx >= n) {
 		return idx
 	} else {
 		cc := alAt(s, idx)
-		if (alEqual(cc, term) || alEqual(cc, 92)) {
+		if ((cc == term) || (cc == 92)) {
 			return idx
 		} else {
-			return xaStdScanRun(s, (idx + 1), n, term)
+			return xaStdScanRun(s, alWrap((idx + 1)), n, term)
 		}
 	}
 }
@@ -693,11 +693,11 @@ func xaStdAllDigits(s any, idx any, n any) any {
 	if (idx >= n) {
 		return true
 	} else {
-		cc := charCode(stringRef(s, idx))
+		cc := alAt(s, idx)
 		if ((cc < 48) || (cc > 57)) {
 			return nil
 		} else {
-			return xaStdAllDigits(s, (idx + 1), n)
+			return xaStdAllDigits(s, alWrap((idx + 1)), n)
 		}
 	}
 }
@@ -1899,13 +1899,32 @@ func xaStdMsLoop(runs any, dir any) any {
 	}
 }
 
-// Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+// Initializes tiny decorated sorts with singleton runs in the original reversed order.
 func xaStdMsSingles(ks any, acc any) any {
 	if (ks == nil) {
 		return acc
 	} else {
 		return xaStdMsSingles(alTail(ks), alCons(alCons(xaStdDeco(alHead(ks)), nil), acc))
 	}
+}
+
+// Seeds the decorated sort after its first merge pass, preserving that pass's tie order.
+func xaStdMsPairs(ks any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		tail := alTail(ks)
+		a := xaStdDeco(alHead(ks))
+		b := xaStdDeco(alHead(tail))
+		run := func() any { if (xaStdDcmp(b, a) <= 0) { return []any{a, b} }; return []any{b, a} }()
+		return xaStdMsPairs(alTail(tail), alCons(run, acc))
+	}
+}
+
+// With an odd count, the first merge pass would leave the original first key as a singleton.
+func xaStdSortDecorated(ks any) any {
+	runs := func() any { if ((alLen(ks) & 1) == 0) { return xaStdMsPairs(ks, nil) }; return xaStdMsPairs(alTail(ks), []any{[]any{xaStdDeco(alHead(ks))}}) }()
+	return xaStdMsLoop(runs, -1)
 }
 
 // Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
@@ -2164,7 +2183,7 @@ func xaStdSortKeys(ks any) any {
 					if (stringp(a) && stringp(b) && stringp(c)) {
 						return xaStdSort3Str(a, b, c, ks)
 					} else {
-						return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+						return xaStdSortDecorated(ks)
 					}
 				} else {
 					d := alHead(t3)
@@ -2173,12 +2192,12 @@ func xaStdSortKeys(ks any) any {
 						if (stringp(a) && stringp(b) && stringp(c) && stringp(d)) {
 							return xaStdSort4Str(a, b, c, d)
 						} else {
-							return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+							return xaStdSortDecorated(ks)
 						}
 					} else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && alTruthy(xaStdAllStrP(t4))) {
 						return xaStdSortStrKeys(a, b, c, d, t4)
 					} else {
-						return xaStdMsLoop(xaStdMsSingles(ks, nil), 1)
+						return xaStdSortDecorated(ks)
 					}
 				}
 			}

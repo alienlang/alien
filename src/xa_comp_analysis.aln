@@ -13360,67 +13360,68 @@
     ((and (equal argc 2) (equal hn "u8-vec-make")) 1)
     (t nil)))
 
-;; Maps a builtin call (by name, arity, and argument index) to its expected gradual argument type for static checking.
+;; Filters builtin signatures by initial byte before checking arity and argument position.
 (def xa-typ-builtin-arg-type (hn argc idx)
-  (cond
-    ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
-         (and (equal argc 2)
-              (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
-                "fxand" "fxor" "fxxor" "fxshl" "fxshr")))
-     1)
-    ((or (and (equal argc 1) (xa-str-in hn "f64sqrt" "f64->int" "f64->str"))
-         (and (equal argc 2) (xa-str-in hn "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64=")))
-     "f64")
-    ((or (and (equal argc 1) (xa-str-in hn "f64-vec-len" "f64-vec-sum"))
-         (and (equal argc 2) (xa-str-in hn "f64-vec-dot" "f64-vec-add" "f64-vec-mul")))
-     "f64-vec")
-    ((and (equal argc 2) (equal hn "f64-vec-scale"))
-     (if (equal idx 0) "f64-vec" "f64"))
-    ((and (equal argc 3) (equal hn "f64-vec-set"))
-     (cond
-       ((equal idx 0) "f64-vec")
-       ((equal idx 1) 1)
-       (t 0)))
-    ((and (equal argc 2) (equal hn "f64-vec-ref"))
-     (if (equal idx 0) "f64-vec" 1))
-    ((and (equal argc 2) (equal hn "i64-vec-make")) 1)
-    ((and (equal argc 1) (xa-str-in hn "i64-vec-len" "i64-vec-sum"))
-     "i64-vec")
-    ((or (and (equal argc 2) (equal hn "i64-vec-ref"))
-         (and (equal argc 3) (equal hn "i64-vec-set")))
-     (if (equal idx 0) "i64-vec" 1))
-    (t
-     (let ((v3 (xa-typ-builtin-vec3-arg hn argc idx)))
+  (if (fx= (len hn) 0)
+    0
+    (case (at hn 0)
+      (102
        (cond
-         ((null (null v3)) v3)
+         ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
+              (and (equal argc 2)
+                (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
+                  "fxand" "fxor" "fxxor" "fxshl" "fxshr"))) 1)
+         ((or (and (equal argc 1) (xa-str-in hn "f64sqrt" "f64->int" "f64->str"))
+              (and (equal argc 2) (xa-str-in hn "f64+" "f64-" "f64*" "f64/" "f64<" "f64>" "f64="))) "f64")
+         ((or (and (equal argc 1) (xa-str-in hn "f64-vec-len" "f64-vec-sum"))
+              (and (equal argc 2) (xa-str-in hn "f64-vec-dot" "f64-vec-add" "f64-vec-mul"))) "f64-vec")
+         ((and (equal argc 2) (equal hn "f64-vec-scale")) (if (equal idx 0) "f64-vec" "f64"))
+         ((and (equal argc 3) (equal hn "f64-vec-set"))
+          (cond ((equal idx 0) "f64-vec") ((equal idx 1) 1) (t 0)))
+         ((and (equal argc 2) (equal hn "f64-vec-ref")) (if (equal idx 0) "f64-vec" 1))
+         (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))))
+      (105
+       (cond
+         ((and (equal argc 2) (equal hn "i64-vec-make")) 1)
+         ((and (equal argc 1) (xa-str-in hn "i64-vec-len" "i64-vec-sum")) "i64-vec")
+         ((or (and (equal argc 2) (equal hn "i64-vec-ref"))
+              (and (equal argc 3) (equal hn "i64-vec-set"))) (if (equal idx 0) "i64-vec" 1))
+         (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))))
+      (117 (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))
+      ((98 99 104 110 115 116)
+       (cond
          ((or (xa-str-in hn "string-append" "cat")
               (and (equal argc 2) (equal hn "hmac-sha256"))
-              (and (equal argc 1)
-                   (xa-str-in hn "string-length" "string-downcase" "string-to-symbol" "sha256")))
-          "str")
+              (and (equal argc 1) (xa-str-in hn "string-length" "string-downcase" "string-to-symbol" "sha256" "try-parse-lisp"))) "str")
          ((or (and (equal argc 2) (xa-str-in hn "string-ref" "char-code-at" "byte"))
-              (and (equal argc 3) (xa-str-in hn "substring" "sub")))
-          (if (equal idx 0) "str" 1))
+              (and (equal argc 3) (xa-str-in hn "substring" "sub"))) (if (equal idx 0) "str" 1))
          ((and (equal argc 1) (equal hn "symbol-to-string")) "sym")
          ((and (equal argc 1) (equal hn "number-to-string")) 1)
-         ((or (and (equal argc 1) (xa-str-in hn "map-len" "map-keys"))
-              (and (equal argc 2) (equal idx 0)
-                   (xa-str-in hn "map-get" "get" "map-has" "has" "map-del" "del"))
-              (and (equal argc 3) (equal idx 0) (xa-str-in hn "map-put" "map-get-or" "get-or")))
-          "map")
-         ((and (equal argc 2) (equal hn "map-merge")) "map")
+         ((and (equal argc 2) (equal idx 0) (equal hn "has")) "map")
+         (t 0)))
+      ((100 103 109)
+       (if (or (and (equal argc 1) (xa-str-in hn "map-len" "map-keys"))
+               (and (equal argc 2)
+                 (or (equal hn "map-merge")
+                     (and (equal idx 0) (xa-str-in hn "map-get" "get" "map-has" "map-del" "del"))))
+               (and (equal argc 3) (equal idx 0) (xa-str-in hn "map-put" "map-get-or" "get-or")))
+         "map" 0))
+      (112
+       (cond
          ((or (and (equal argc 1) (equal hn "pvec-len"))
               (and (equal argc 2) (equal idx 0) (xa-str-in hn "pvec-ref" "pvec-push"))
-              (and (equal argc 3) (equal idx 0) (xa-str-in hn "pvec-set" "pvec-get-or")))
-          "pvec")
+              (and (equal argc 3) (equal idx 0) (xa-str-in hn "pvec-set" "pvec-get-or"))) "pvec")
          ((or (and (equal argc 2) (equal idx 1) (equal hn "pvec-ref"))
-              (and (equal argc 3) (equal idx 1) (xa-str-in hn "pvec-set" "pvec-get-or" "vec-get-or")))
-          1)
-         ((and (equal argc 3) (equal idx 0) (equal hn "vec-get-or")) "vec")
-         ((and (equal argc 1) (equal hn "try-parse-lisp")) "str")
-         ((and (equal argc 2) (equal hn "at")) (if (equal idx 1) 1 0))
-         ((and (equal argc 2) (equal hn "pmap-vec") (equal idx 1)) "vec")
-         (t 0))))))
+              (and (equal argc 3) (equal idx 1) (xa-str-in hn "pvec-set" "pvec-get-or"))) 1)
+         ((and (equal argc 2) (equal idx 1) (equal hn "pmap-vec")) "vec")
+         (t 0)))
+      (118
+       (cond
+         ((and (equal argc 3) (equal hn "vec-get-or"))
+          (cond ((equal idx 0) "vec") ((equal idx 1) 1) (t 0)))
+         (t 0)))
+      (97 (if (and (equal argc 2) (equal idx 1) (equal hn "at")) 1 0))
+      (else 0))))
 
 ;; Pushes a sequence of body expressions onto the bidirectional typecheck stack, passing `exp` only to the
 ;; final tail expression.
@@ -13986,7 +13987,10 @@
          (xa-gtyp-size-n (cons (nth 2 t0) rem) subst (+ n 1) lim))
         (t (xa-gtyp-size-n rem subst (+ n 1) lim))))))
 
-;; Checker state vector slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim.
+;; Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim, raw-signature index.
+(def xa-gtyp-make-state (fn funs ft2 st0 mset grtbl isinf sktmap wlim)
+  (vec fn funs ft2 st0 mset grtbl isinf sktmap wlim (xa-sb-get-val " ?gfn-index" st0)))
+
 ;; Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
 ;; of `dyn` (ids only stay monotone) whenever `state` carries a budget, failing once the clock passes it.
 (def xa-gtyp-charge (val wlim dyn)
@@ -15778,6 +15782,10 @@
     (reverse acc)
     (xa-gtyp-bi-arg-types bi arity (+ idx 1) (cons (xa-gtyp-norm-base (xa-typ-builtin-arg-type bi arity idx)) acc))))
 
+;; Looks up a raw signature without constructing a prefixed string at each call or function reference.
+(def xa-gtyp-raw-signature (nm state)
+  (xa-sb-get-val nm (vec-ref state 9)))
+
 ;; Infers a first-class function type `("fn" params ret)` for a top-level function or builtin reference.
 (def xa-gtyp-fn-ref-type (nm state dyn)
   (let* ((funs (vec-ref state 1))
@@ -15785,7 +15793,7 @@
          (st0 (vec-ref state 3))
          (grtbl (vec-ref state 5))
          (frec (xa-sb-get-val nm funs))
-         (ghit (xa-sb-get-val (cat " ?gfn:" nm) st0))
+         (ghit (xa-gtyp-raw-signature nm state))
          (fhit (xa-sb-get-val nm ft2))
          (grhit0 (xa-sb-get-val nm grtbl))
          (grw (xa-gtyp-widened-p grhit0))
@@ -16170,7 +16178,7 @@
          (ptmap (xa-gtyp-tmap-merge (xa-gtyp-tmap-names tmap) tmap sktmap))
          (ptypes (xa-gtyp-raw-list rawps ptmap st0 nil))
          (env0 (xa-gtyp-env-bind-params (nth 2 frec) ptypes (cons nil nil)))
-         (state (vec fn funs ft2 st0 (get msets fn) grtbl t sktmap wlim))
+         (state (xa-gtyp-make-state fn funs ft2 st0 (get msets fn) grtbl t sktmap wlim))
          (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w)))))
     (cons (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil) (if (null wlim) w (cdr (cdr er))))))
 
@@ -16323,7 +16331,7 @@
             (st0 (vec-ref state 3))
             (grtbl (vec-ref state 5))
             (isinf (vec-ref state 6))
-            (ghit (xa-sb-get-val (cat " ?gfn:" hn) st0)))
+            (ghit (xa-gtyp-raw-signature hn state)))
        (cond
          ((and (xa-gtyp-std-poly-p hn)
                (null (xa-sb-get-val (cat " ?user_std:" hn) st0))
@@ -16514,6 +16522,48 @@
      (xa-gtyp-push-clause-tails (cdr cls) (cons (xa-gtyp-last-elt (cdr (car cls))) rem)))
     (t (xa-gtyp-push-clause-tails (cdr cls) rem))))
 
+;; Evaluates sequence operands without propagating their final type, retaining each work charge.
+(def xa-gtyp-eval-discard-args (args env kstk state dyn)
+  (if (null args)
+    (xa-gtyp-cont nil env kstk state dyn)
+    (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
+
+;; Checks a typed uniqueness wrapper without skipping its bidirectional lambda check.
+(def xa-gtyp-eval-uniq (args env kstk state dyn)
+  (cond
+    ((and (pairp (cdr args))
+          (pairp (cdr (cdr args)))
+          (pairp (nth 2 args))
+          (equal (car (nth 2 args)) 'quote)
+          (pairp (cdr (nth 2 args))))
+     (let* ((rawt (nth 1 (nth 2 args)))
+            (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) (vec-ref state 3) nil))
+            (rhs (nth 1 args)))
+       (cond
+         ((and (pairp declt) (equal (car declt) "fn")
+               (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "lambda")
+               (pairp (cdr rhs)))
+          (let ((lps (nth 1 rhs))
+                (fps (nth 1 declt))
+                (fret (nth 2 declt)))
+            (if (not (equal (xa-list-len lps) (xa-list-len fps)))
+              (error
+                (cat "Type error in "
+                  (cat (vec-ref state 0)
+                    (cat ": let binding expected "
+                      (cat (xa-gtyp-fmt-eval declt (car dyn) nil)
+                        (cat ", got " (cat (str (xa-list-len lps)) "-arg lambda")))))))
+              (let* ((nenv (xa-gtyp-env-bind-params lps fps env))
+                     (dyn1 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq (cdr (cdr rhs)) nenv fret nil) state dyn)))
+                (xa-gtyp-cont (xa-gtyp-resolve-eval declt (car dyn1) nil) env kstk state dyn1)))))
+         ((and (pairp declt) (equal (car declt) "fn") (xa-gtyp-tail-lambda-p (list rhs)))
+          (let ((dyn1 (xa-gtyp-chk-loop (list (list rhs env declt)) state dyn)))
+            (xa-gtyp-cont (xa-gtyp-resolve-eval declt (car dyn1) nil) env kstk state dyn1)))
+         (t (xa-gtyp-eval rhs env (cons (vec 11 declt env) kstk) state dyn)))))
+    ((pairp (cdr args))
+     (xa-gtyp-eval (nth 1 args) env kstk state dyn))
+    (t (xa-gtyp-cont nil env kstk state dyn))))
+
 ;; Explicit-stack generic type inferencer/checker evaluating literals, `let*`, `case` ADT refinements,
 ;; `cond`, `if`, `lambda`, and calls.
 (def xa-gtyp-eval (expr env kstk state dyn)
@@ -16542,142 +16592,107 @@
             (args (cdr expr)))
        (if (null (symbolp hd))
          (xa-gtyp-eval hd env (cons (vec 0 "" expr nil args env) kstk) state dyn)
-         (let ((hn (str hd)))
-           (cond
-             ((equal hn "quote")
-              (let ((qr (xa-gtyp-quote-eval (car args) nil dyn)))
-                (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
-             ((equal hn "__xa_vec_lit")
-              (let ((qr (xa-gtyp-quote-eval expr nil dyn)))
-                (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
-             ((or (equal hn "progn") (equal hn "with-arena"))
+         (case hd
+           (quote
+            (let ((qr (xa-gtyp-quote-eval (car args) nil dyn)))
+              (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
+           ((progn with-arena)
               (cond
                 ((null args) (xa-gtyp-cont nil env kstk state dyn))
                 ((null (cdr args))
                  (xa-gtyp-eval (car args) env kstk state dyn))
                 (t
                  (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t nil) kstk) state dyn))))
-             ((equal hn "__xa_uniq")
+           ((let let*)
+            (let* ((bnds (car args))
+                   (body (cdr args)))
+              (if (null body)
+                (xa-gtyp-cont nil env kstk state dyn)
+                (let ((bprog (xa-mac-mk-progn body)))
+                  (if (null bnds)
+                    (xa-gtyp-eval bprog env kstk state dyn)
+                    (let* ((b0 (car bnds))
+                           (v0 (str (xa-mac-bnd-var b0)))
+                           (r0 (nth 1 b0))
+                           (bgid (cdr dyn))
+                           (fr (if (eq hd 'let*)
+                                 (vec 3 v0 (cdr bnds) bprog env bgid r0)
+                                 (vec 2 v0 (cdr bnds) bprog env env bgid r0))))
+                      (xa-gtyp-eval r0 env (cons fr kstk) state dyn)))))))
+           (mv-let
+            (let* ((body (cdr (cdr args)))
+                   (nenv (xa-gtyp-env-shadow (car args) env)))
+              (if (null body)
+                (xa-gtyp-eval (nth 1 args) env (cons (vec 4 nil nil nil) kstk) state dyn)
+                (xa-gtyp-eval (nth 1 args) env (cons (vec 4 (list (cons (xa-mac-mk-progn body) nenv)) t nil) kstk) state dyn))))
+           (lambda
+            (if (null (cdr args))
+              (xa-gtyp-cont (list "fn" (xa-gtyp-mk-nils (xa-list-len (car args)) nil) nil) env kstk state dyn)
+              (let* ((al (xa-gtyp-alloc-param-uvs (car args) env (cdr dyn) nil))
+                     (nenv (nth 0 al))
+                     (puvs (nth 1 al))
+                     (dyn1 (cons (car dyn) (nth 2 al))))
+                (xa-gtyp-eval (xa-mac-mk-progn (cdr args)) nenv (cons (vec 6 env puvs) kstk) state dyn1))))
+           (if
+            (cond
+              ((equal (xa-list-len args) 3)
+               (xa-gtyp-eval (car args) env (cons (vec 5 args env) kstk) state dyn))
+              ((null args) (xa-gtyp-cont nil env kstk state dyn))
+              (t
+               (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn))))
+           (cond (xa-gtyp-eval-cond args env nil kstk state dyn))
+           (case
+            (if (or (null (pairp args)) (null (pairp (cdr args))))
+              (xa-gtyp-cont nil env kstk state dyn)
+              (let* ((scrut (car args))
+                     (hasdef (xa-gtyp-case-has-def-p (cdr args) nil)))
+                (xa-gtyp-eval scrut env (cons (vec 8 scrut (cdr args) hasdef env) kstk) state dyn))))
+           (and
+            (cond
+              ((null args) (xa-gtyp-cont "bool" env kstk state dyn))
+              ((null (cdr args))
+               (xa-gtyp-eval (car args) env (cons (vec 9 env) kstk) state dyn))
+              (t
+               (let ((items (xa-gtyp-short-circuit-items args t env state dyn nil)))
+                 (xa-gtyp-eval (car args) env (cons (vec 4 (cdr items) t (vec 9 env)) kstk) state dyn)))))
+           (or
+            (if (null args)
+              (xa-gtyp-cont nil env kstk state dyn)
+              (let ((items (xa-gtyp-short-circuit-items args nil env state dyn nil)))
+                (xa-gtyp-eval (car args) env (cons (vec 1 "__err__" (cdr items) t) kstk) state dyn))))
+           ((catch-return return-val values)
+            (xa-gtyp-eval-discard-args args env kstk state dyn))
+           (else
+            (let ((hn (str hd)))
               (cond
-                ((and (pairp (cdr args))
-                      (pairp (cdr (cdr args)))
-                      (pairp (nth 2 args))
-                      (equal (car (nth 2 args)) 'quote)
-                      (pairp (cdr (nth 2 args))))
-                 (let* ((rawt (nth 1 (nth 2 args)))
-                        (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) (vec-ref state 3) nil))
-                        (rhs (nth 1 args)))
-                   (cond
-                     ((and (pairp declt) (equal (car declt) "fn")
-                           (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "lambda")
-                           (pairp (cdr rhs)))
-                      (let ((lps (nth 1 rhs))
-                            (fps (nth 1 declt))
-                            (fret (nth 2 declt)))
-                        (if (not (equal (xa-list-len lps) (xa-list-len fps)))
-                          (error
-                            (cat "Type error in "
-                              (cat (vec-ref state 0)
-                                (cat ": let binding expected "
-                                  (cat (xa-gtyp-fmt-eval declt (car dyn) nil)
-                                    (cat ", got " (cat (str (xa-list-len lps)) "-arg lambda")))))))
-                          (let* ((nenv (xa-gtyp-env-bind-params lps fps env))
-                                 (dyn1 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq (cdr (cdr rhs)) nenv fret nil) state dyn)))
-                            (xa-gtyp-cont (xa-gtyp-resolve-eval declt (car dyn1) nil) env kstk state dyn1)))))
-                     ((and (pairp declt) (equal (car declt) "fn") (xa-gtyp-tail-lambda-p (list rhs)))
-                      (let ((dyn1 (xa-gtyp-chk-loop (list (list rhs env declt)) state dyn)))
-                        (xa-gtyp-cont (xa-gtyp-resolve-eval declt (car dyn1) nil) env kstk state dyn1)))
-                     (t (xa-gtyp-eval rhs env (cons (vec 11 declt env) kstk) state dyn)))))
-                ((pairp (cdr args))
-                 (xa-gtyp-eval (nth 1 args) env kstk state dyn))
-                (t (xa-gtyp-cont nil env kstk state dyn))))
-             ((or (equal hn "let") (equal hn "let*"))
-              (let* ((bnds (car args))
-                     (body (cdr args)))
-                (if (null body)
-                  (xa-gtyp-cont nil env kstk state dyn)
-                  (let ((bprog (xa-mac-mk-progn body)))
-                    (if (null bnds)
-                      (xa-gtyp-eval bprog env kstk state dyn)
-                      (let* ((b0 (car bnds))
-                             (v0 (str (xa-mac-bnd-var b0)))
-                             (r0 (nth 1 b0))
-                             (bgid (cdr dyn))
-                             (fr (if (equal hn "let*")
-                                   (vec 3 v0 (cdr bnds) bprog env bgid r0)
-                                   (vec 2 v0 (cdr bnds) bprog env env bgid r0))))
-                        (xa-gtyp-eval r0 env (cons fr kstk) state dyn)))))))
-             ((equal hn "mv-let")
-              (let* ((body (cdr (cdr args)))
-                     (nenv (xa-gtyp-env-shadow (car args) env)))
-                (if (null body)
-                  (xa-gtyp-eval (nth 1 args) env (cons (vec 4 nil nil nil) kstk) state dyn)
-                  (xa-gtyp-eval (nth 1 args) env (cons (vec 4 (list (cons (xa-mac-mk-progn body) nenv)) t nil) kstk) state dyn))))
-             ((equal hn "lambda")
-              (if (null (cdr args))
-                (xa-gtyp-cont (list "fn" (xa-gtyp-mk-nils (xa-list-len (car args)) nil) nil) env kstk state dyn)
-                (let* ((al (xa-gtyp-alloc-param-uvs (car args) env (cdr dyn) nil))
-                       (nenv (nth 0 al))
-                       (puvs (nth 1 al))
-                       (dyn1 (cons (car dyn) (nth 2 al))))
-                  (xa-gtyp-eval (xa-mac-mk-progn (cdr args)) nenv (cons (vec 6 env puvs) kstk) state dyn1))))
-             ((equal hn "__xa_setq")
-              (if (pairp (cdr args))
-                (xa-gtyp-eval (nth 1 args) env kstk state dyn)
-                (xa-gtyp-cont nil env kstk state dyn)))
-             ((equal hn "if")
-              (cond
-                ((equal (xa-list-len args) 3)
-                 (xa-gtyp-eval (car args) env (cons (vec 5 args env) kstk) state dyn))
-                ((null args) (xa-gtyp-cont nil env kstk state dyn))
+                ((equal hn "__xa_vec_lit")
+                 (let ((qr (xa-gtyp-quote-eval expr nil dyn)))
+                   (xa-gtyp-cont (car qr) env kstk state (cdr qr))))
+                ((equal hn "__xa_uniq") (xa-gtyp-eval-uniq args env kstk state dyn))
+                ((equal hn "__xa_while") (xa-gtyp-eval-discard-args args env kstk state dyn))
+                ((equal hn "__xa_setq")
+                 (if (pairp (cdr args))
+                   (xa-gtyp-eval (nth 1 args) env kstk state dyn)
+                   (xa-gtyp-cont nil env kstk state dyn)))
+                ((and (or (equal hn "xa-try") (equal hn "__xa_b_xa-try"))
+                      (null (xa-sb-has-p hn (car env)))
+                      (null (xa-sb-has-p hn (vec-ref state 1)))
+                      (pairp args)
+                      (null (cdr args))
+                      (pairp (car args))
+                      (symbolp (car (car args)))
+                      (equal (str (car (car args))) "lambda"))
+                 (let ((lps (if (pairp (cdr (car args))) (nth 1 (car args)) nil)))
+                   (if (pairp lps)
+                     (error
+                       (cat "Type error in "
+                         (cat (vec-ref state 0)
+                           (cat ": xa-try expects a 0-argument thunk, got "
+                             (cat (str (xa-list-len lps)) "-arg lambda")))))
+                     (xa-gtyp-eval (car args) env (cons (vec 12 "vec" env) kstk) state dyn))))
+                ((null args) (xa-gtyp-apply-call hn nil nil env kstk state dyn))
                 (t
-                 (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn))))
-             ((equal hn "cond") (xa-gtyp-eval-cond args env nil kstk state dyn))
-             ((equal hn "case")
-              (if (or (null (pairp args)) (null (pairp (cdr args))))
-                (xa-gtyp-cont nil env kstk state dyn)
-                (let* ((scrut (car args))
-                       (hasdef (xa-gtyp-case-has-def-p (cdr args) nil)))
-                  (xa-gtyp-eval scrut env (cons (vec 8 scrut (cdr args) hasdef env) kstk) state dyn))))
-             ((equal hn "and")
-              (cond
-                ((null args) (xa-gtyp-cont "bool" env kstk state dyn))
-                ((null (cdr args))
-                 (xa-gtyp-eval (car args) env (cons (vec 9 env) kstk) state dyn))
-                (t
-                 (let ((items (xa-gtyp-short-circuit-items args t env state dyn nil)))
-                   (xa-gtyp-eval (car args) env (cons (vec 4 (cdr items) t (vec 9 env)) kstk) state dyn)))))
-             ((equal hn "or")
-              (if (null args)
-                (xa-gtyp-cont nil env kstk state dyn)
-                (let ((items (xa-gtyp-short-circuit-items args nil env state dyn nil)))
-                  (xa-gtyp-eval (car args) env (cons (vec 1 "__err__" (cdr items) t) kstk) state dyn))))
-             ((or (equal hn "__xa_while")
-                (equal hn "catch-return")
-                (equal hn "return-val")
-                (equal hn "values"))
-              (if (null args)
-                (xa-gtyp-cont nil env kstk state dyn)
-                (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
-             ((and (or (equal hn "xa-try") (equal hn "__xa_b_xa-try"))
-                (null (xa-sb-has-p hn (car env)))
-                (null (xa-sb-has-p hn (vec-ref state 1)))
-                (pairp args)
-                (null (cdr args))
-                (pairp (car args))
-                (symbolp (car (car args)))
-                (equal (str (car (car args))) "lambda"))
-              (let ((lps (if (pairp (cdr (car args))) (nth 1 (car args)) nil)))
-                (if (pairp lps)
-                  (error
-                    (cat "Type error in "
-                      (cat (vec-ref state 0)
-                        (cat ": xa-try expects a 0-argument thunk, got "
-                          (cat (str (xa-list-len lps)) "-arg lambda")))))
-                  (xa-gtyp-eval (car args) env (cons (vec 12 "vec" env) kstk) state dyn))))
-             ((null args) (xa-gtyp-apply-call hn nil nil env kstk state dyn))
-             (t
-              (xa-gtyp-eval (car args) env (cons (vec 0 hn args nil (cdr args) env) kstk) state dyn)))))))))
+                 (xa-gtyp-eval (car args) env (cons (vec 0 hn args nil (cdr args) env) kstk) state dyn)))))))))))
 
 ;; Continuation machine for `xa-gtyp-eval` managing call args, branch joins, `let*` scoping, `case`/`cond`
 ;; arms, and `setq` checks; each result type is first charged to the sandbox work clock (`xa-gtyp-charge`).
@@ -16694,14 +16709,18 @@
            (kind (vec-ref fr 0)))
       (case kind
         (0
-         (let* ((hn (vec-ref fr 1))
-                (args_orig (vec-ref fr 2))
-                (ndone (cons val (vec-ref fr 3)))
+         (let* ((done (vec-ref fr 3))
                 (todo (vec-ref fr 4))
-                (oenv (vec-ref fr 5)))
+                (oenv (vec-ref fr 5))
+                (hn (vec-ref fr 1))
+                (args_orig (vec-ref fr 2)))
            (if (null todo)
-             (xa-gtyp-apply-call hn args_orig (reverse ndone) oenv rem state dyn)
-             (xa-gtyp-eval (car todo) oenv (cons (vec 0 hn args_orig ndone (cdr todo) oenv) rem) state dyn))))
+             (let ((vals (cond
+                           ((null done) (list val))
+                           ((null (cdr done)) (list (car done) val))
+                           (t (xa-rev-prepend done (list val))))))
+               (xa-gtyp-apply-call hn args_orig vals oenv rem state dyn))
+             (xa-gtyp-eval (car todo) oenv (cons (vec 0 hn args_orig (cons val done) (cdr todo) oenv) rem) state dyn))))
         (1
          (let* ((jr (xa-gtyp-join2 (vec-ref fr 1) val dyn))
                 (nacc (car jr))
@@ -17079,7 +17098,7 @@
 ;; (an inferred `fn` type with no concrete part collapses to bare `"fn"`).
 (def xa-gtyp-infer-one (fn params body ptypes sktmap funs ft2 st0 mset grtbl wlim w)
   (let* ((env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
-         (state (vec fn funs ft2 st0 mset grtbl t sktmap wlim))
+         (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl t sktmap wlim))
          (er (xa-gtyp-eval (xa-typ-last-expr body) env0 nil state (cons nil (if (null wlim) 1 w))))
          (w1 (if (null wlim) w (cdr (cdr er))))
          (inf0 (xa-gtyp-resolve-eval (car er) (car (cdr er)) nil))
@@ -17088,18 +17107,23 @@
                 inf0)))
     (cons inf w1)))
 
-;; Caches each inference body's non-self edges and the original case-insensitive self-mention test in one walk.
+;; Caches non-self edges and case-insensitive self mentions in the original leaf order.
 (def xa-gtyp-body-callees (x stk nset self seen acc selfr)
-  (if (pairp x)
-    (xa-gtyp-body-callees (car x) (cons (cdr x) stk) nset self seen acc selfr)
-    (let* ((k (if (and (symbolp x) (not (null x))) (string-downcase (str x)) nil))
-           (is-self (and k (equal k self)))
-           (r (and k (not is-self) (get nset k)))
-           (add (and r (not (xa-sb-has-p k seen)))))
-      (if (null stk)
-        (cons (or selfr is-self) (if add (cons r acc) acc))
-        (xa-gtyp-body-callees (car stk) (cdr stk) nset self
-          (if add (xa-sb-put k t seen) seen) (if add (cons r acc) acc) (or selfr is-self))))))
+  (let* ((has-tail (pairp x))
+         (hd (if has-tail (car x) x))
+         (tl (if has-tail (cdr x) nil)))
+    (if (and has-tail (pairp hd))
+      (xa-gtyp-body-callees hd (if (null tl) stk (cons tl stk)) nset self seen acc selfr)
+      (let* ((k (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) nil))
+             (is-self (and k (equal k self)))
+             (r (and k (not is-self) (get nset k)))
+             (add (and r (not (xa-sb-has-p k seen))))
+             (a1 (if add (cons r acc) acc))
+             (s1 (or selfr is-self)))
+        (cond
+          (tl (xa-gtyp-body-callees tl stk nset self (if add (xa-sb-put k t seen) seen) a1 s1))
+          ((null stk) (cons s1 a1))
+          (t (xa-gtyp-body-callees (car stk) (cdr stk) nset self (if add (xa-sb-put k t seen) seen) a1 s1)))))))
 
 ;; Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
 (def xa-gtyp-name-set (names acc)
@@ -17212,7 +17236,7 @@
                    (t rbase)))
                (mset (get msets fn))
                (env0 (xa-gtyp-env-bind-params params ptypes (cons nil nil)))
-               (state (vec fn funs ft2 st0 mset grtbl nil sktmap wlim))
+               (state (xa-gtyp-make-state fn funs ft2 st0 mset grtbl nil sktmap wlim))
                (dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq body env0 ret nil) state (cons nil (if (null wlim) 1 w)))))
           (xa-gtyp-chk-defuns (cdr names) funs ft2 st0 has-gen msets grtbl wlim (if (null wlim) w (cdr dyn))))))))
 
@@ -17220,10 +17244,22 @@
 (def xa-gtyp-check-mod (names funs tops ft2 st0)
   (xa-gtyp-check-mod-lim names funs tops ft2 st0 (xa-typ-build-msets names funs (map)) nil))
 
+;; Pre-indexes raw signatures once for this checker invocation, including cross-module signatures.
+(def xa-gtyp-index-raws (keys st0 acc)
+  (if (null keys)
+    acc
+    (let* ((k (car keys))
+           (n (len k))
+           (a1 (if (and (fx>= n 6) (string-eq-at k 0 " ?gfn:"))
+                 (xa-sb-put (sub k 6 n) (get st0 k) acc)
+                 acc)))
+      (xa-gtyp-index-raws (cdr keys) st0 a1))))
+
 ;; Runs postorder return inference and bottom-flag discovery before checking each definition.
 ;; The sandbox keeps the original order of every charged inference, probe, and body check.
 (def xa-gtyp-check-mod-lim (names funs tops ft2 st0 msets wlim)
   (let* ((has-gen (xa-sb-has-p " ?has_gen" st0))
+         (st0 (if has-gen (put st0 " ?gfn-index" (xa-gtyp-index-raws (map-keys st0) st0 nil)) st0))
          (eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
          (c1 (if has-gen (xa-gtyp-flag-cands names funs st0 nil t nil) nil))
          (f1 (if (null c1) (cons nil 1) (xa-gtyp-flags-fix c1 funs ft2 st0 msets (xa-gtyp-flags-seed c1 nil) 0 wlim 1)))
@@ -17233,7 +17269,7 @@
     (if (null tops)
       t
       (let* ((tmset (xa-typ-scan-mset-loop tops nil))
-             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (vec "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (cons nil (if (null wlim) 1 w3)))))
+             (_dyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim) (cons nil (if (null wlim) 1 w3)))))
         t))))
 
 ;; Inference keeps the postorder of the full dependency graph, even through non-inferred definitions.

@@ -449,25 +449,22 @@ xa_air_rt_w2s_guard_routines() ->
             nil,
             [attrs, noguard, noreturn],
             [
-                'let*',
-                [[tc, i64, ['tc-load', base]], [sb, i64, ['tc-load', sandbox]]],
+                'let',
+                [[sb, i64, ['tc-load', sandbox]]],
                 [
                     'if',
                     ['!=', sb, 0],
                     [
-                        progn,
-                        [store, i64, ['i64->ptr', ['+', tc, 504]], 0, 0],
+                        'let',
+                        [[tc, ptr, ['i64->ptr', ['tc-load', base]]]],
+                        ['tc-store', 'stack-limit', 0],
                         [
                             'if',
                             ['==', sb, 2],
                             [
                                 progn,
-                                [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ['hp-get']],
-                                [
-                                    'let',
-                                    [[orig_hl, i64, [load, i64, ['i64->ptr', ['+', tc, 368]], 0]]],
-                                    ['if', ['!=', orig_hl, 0], ['hl-set', orig_hl]]
-                                ]
+                                [store, i64, tc, 416, ['hp-get']],
+                                ['let', [[orig_hl, i64, [load, i64, tc, 368]]], ['if', ['!=', orig_hl, 0], ['hl-set', orig_hl]]]
                             ]
                         ],
                         [
@@ -475,10 +472,10 @@ xa_air_rt_w2s_guard_routines() ->
                             ['==', sb, 3],
                             [
                                 'let',
-                                [[node, i64, [load, i64, ['i64->ptr', ['+', tc, 400]], 0]]],
+                                [[node, i64, ['val->i64', ['tc-load', 'jit-chain']]]],
                                 [
                                     'if',
-                                    ['and', ['!=', node, 0], ['!=', node, [load, i64, ['i64->ptr', ['+', tc, 63408]], 0]]],
+                                    ['and', ['!=', node, 0], ['!=', node, [load, i64, tc, 63408]]],
                                     ['set!', msg, [call, "rt_w2s_unwind_try_jit", msg]]
                                 ]
                             ]
@@ -487,14 +484,91 @@ xa_air_rt_w2s_guard_routines() ->
                         ['call-void', "rt_sb_longjmp", msg],
                         [ret]
                     ]
-                ],
+                ]
+            ],
+            [
+                'let',
+                [[act_catch, i64, [load, i64, ['i64->ptr', ['tc-load', base]], 63392]]],
+                ['call-void', "rt_w2s_jev_memo_end"],
                 [
-                    'let',
-                    [[act_catch, i64, [load, i64, ['i64->ptr', ['+', tc, 63392]], 0]]],
-                    ['call-void', "rt_w2s_jev_memo_end"],
+                    'if',
+                    ['!=', act_catch, 0],
                     [
-                        'if',
-                        ['!=', act_catch, 0],
+                        'let',
+                        [[av, ptr, [alloca, 8]]],
+                        [store, val, av, 0, msg],
+                        [
+                            'let',
+                            [['_ign', val, ['call-rt', "rt_jit_invoke_tramp", act_catch, 1, ['ptr->i64', av], 0, 0, 0, 0]]],
+                            ['sys-void', exit_group, 1],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+            ['call-void', "rt_write_cstr", 2, msg],
+            ['call-void', "rt_fatal_nl", msg],
+            ['call-void', "rt_print_backtrace"],
+            ['sys-void', exit_group, 1],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_b_error",
+            [[argc, i64], [argv, ptr]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['if', ['==', ['tc-load', sandbox], 0], [tailcall, "rt_w2s_error_uncaught", argc, argv]],
+            ['if', ['<=', argc, 0], [tailcall, "rt_fatal_str", [data, "rt_d_w2s_msg_sb_err"]]],
+            [
+                'let',
+                [[msg, val, [load, val, argv, 0]]],
+                ['if', ['==', ['and', ['val->i64', msg], 7], 2], [tailcall, "rt_fatal_str", msg]],
+                [tailcall, "rt_w2s_error_format", msg]
+            ]
+        ],
+        [
+            routine,
+            "rt_w2s_error_format",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['let', [[s, val, [call, "rt_b_format_sexp", msg]]], [tailcall, "rt_fatal_str", s]]
+        ],
+        [
+            routine,
+            "rt_w2s_error_uncaught",
+            [[argc, i64], [argv, ptr]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            [
+                'let',
+                [[act_catch, i64, [load, i64, ['i64->ptr', ['tc-load', base]], 63392]]],
+                ['call-void', "rt_w2s_jev_memo_end"],
+                [
+                    'if',
+                    ['!=', act_catch, 0],
+                    [
+                        'let',
+                        [[msg, val, [data, "rt_d_msg_user"]]],
+                        [
+                            'if',
+                            ['>', argc, 0],
+                            [
+                                'let',
+                                [[a0, val, [load, val, argv, 0]]],
+                                [
+                                    'if',
+                                    ['==', ['and', ['val->i64', a0], 7], 2],
+                                    ['set!', msg, a0],
+                                    ['set!', msg, [call, "rt_b_format_sexp", a0]]
+                                ]
+                            ]
+                        ],
                         [
                             'let',
                             [[av, ptr, [alloca, 8]]],
@@ -507,107 +581,32 @@ xa_air_rt_w2s_guard_routines() ->
                             ]
                         ]
                     ]
-                ],
+                ]
+            ],
+            [
+                'let',
+                [[av_i, i64, ['ptr->i64', argv]], [i, i64, 0]],
                 ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
-                ['call-void', "rt_write_cstr", 2, msg],
-                ['call-void', "rt_fatal_nl", msg],
+                [
+                    while,
+                    ['<', i, argc],
+                    ['if', ['>', i, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_sp"]]],
+                    [
+                        'let',
+                        [[arg, val, [loadx, val, ['i64->ptr', av_i], i, 8, 0]]],
+                        [
+                            'if',
+                            ['==', ['and', ['val->i64', arg], 7], 2],
+                            ['call-void', "rt_write_cstr", 2, arg],
+                            ['let', [[s, val, [call, "rt_b_format_sexp", arg]]], ['call-void', "rt_write_cstr", 2, s]]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['call-void', "rt_write_cstr", 2, [data, "rt_d_nl"]],
                 ['call-void', "rt_print_backtrace"],
                 ['sys-void', exit_group, 1],
                 [ret]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_error",
-            [[argc, i64], [argv, ptr]],
-            '->',
-            nil,
-            [attrs, noguard, noreturn],
-            [
-                'let*',
-                [[tc, i64, ['tc-load', base]], [sb, i64, ['tc-load', sandbox]]],
-                [
-                    'if',
-                    ['!=', sb, 0],
-                    [
-                        'if',
-                        ['<=', argc, 0],
-                        [tailcall, "rt_fatal_str", [data, "rt_d_w2s_msg_sb_err"]],
-                        [
-                            'let',
-                            [[arg0, val, [load, val, argv, 0]]],
-                            [
-                                'if',
-                                ['==', ['and', ['val->i64', arg0], 7], 2],
-                                [tailcall, "rt_fatal_str", arg0],
-                                ['let', [[s, val, [call, "rt_b_format_sexp", arg0]]], [tailcall, "rt_fatal_str", s]]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    'let',
-                    [[act_catch, i64, [load, i64, ['i64->ptr', ['+', tc, 63392]], 0]]],
-                    ['call-void', "rt_w2s_jev_memo_end"],
-                    [
-                        'if',
-                        ['!=', act_catch, 0],
-                        [
-                            'let',
-                            [[msg, val, [data, "rt_d_msg_user"]]],
-                            [
-                                'if',
-                                ['>', argc, 0],
-                                [
-                                    'let',
-                                    [[a0, val, [load, val, argv, 0]]],
-                                    [
-                                        'if',
-                                        ['==', ['and', ['val->i64', a0], 7], 2],
-                                        ['set!', msg, a0],
-                                        ['set!', msg, [call, "rt_b_format_sexp", a0]]
-                                    ]
-                                ]
-                            ],
-                            [
-                                'let',
-                                [[av, ptr, [alloca, 8]]],
-                                [store, val, av, 0, msg],
-                                [
-                                    'let',
-                                    [['_ign', val, ['call-rt', "rt_jit_invoke_tramp", act_catch, 1, ['ptr->i64', av], 0, 0, 0, 0]]],
-                                    ['sys-void', exit_group, 1],
-                                    [ret]
-                                ]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    'let',
-                    [[av_i, i64, ['ptr->i64', argv]], [i, i64, 0]],
-                    ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
-                    [
-                        while,
-                        ['<', i, argc],
-                        ['if', ['>', i, 0], ['call-void', "rt_write_cstr", 2, [data, "rt_d_sp"]]],
-                        [
-                            'let',
-                            [[arg, val, [loadx, val, ['i64->ptr', av_i], i, 8, 0]]],
-                            [
-                                'if',
-                                ['==', ['and', ['val->i64', arg], 7], 2],
-                                ['call-void', "rt_write_cstr", 2, arg],
-                                ['let', [[s, val, [call, "rt_b_format_sexp", arg]]], ['call-void', "rt_write_cstr", 2, s]]
-                            ],
-                            ['set!', i, ['+', i, 1]]
-                        ]
-                    ],
-                    ['call-void', "rt_write_cstr", 2, [data, "rt_d_nl"]],
-                    ['call-void', "rt_print_backtrace"],
-                    ['sys-void', exit_group, 1],
-                    [ret]
-                ]
             ]
         ],
         [
@@ -656,23 +655,19 @@ xa_air_rt_w2s_guard_routines() ->
             nil,
             [attrs, noguard],
             [
-                'let',
-                [[tc, i64, ['tc-load', base]]],
+                'if',
+                ['==', ['tc-load', sandbox], 2],
                 [
-                    'if',
-                    ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
-                    [
-                        'let',
-                        [[f, i64, ['-', [load, i64, ['i64->ptr', ['+', tc, 328]], 0], 1]]],
-                        [store, i64, ['i64->ptr', ['+', tc, 328]], 0, f],
-                        ['if', ['<', f, 0], [progn, ['call-void', "rt_sandbox_fuel_err"], [ret]]]
-                    ]
-                ],
-                [
-                    'let',
-                    [[slim, i64, [load, i64, ['i64->ptr', ['+', tc, 504]], 0]]],
-                    ['if', ['and', ['!=', slim, 0], ['u<=', ['fp-get'], slim]], ['call-void', "rt_sb_stack_err"]]
+                    'let*',
+                    [[tc, ptr, ['i64->ptr', ['tc-load', base]]], [f, i64, ['-', [load, i64, tc, 328], 1]]],
+                    [store, i64, tc, 328, f],
+                    ['if', ['<', f, 0], [tailcall, "rt_sandbox_fuel_err"]]
                 ]
+            ],
+            [
+                'let',
+                [[slim, i64, ['tc-load', 'stack-limit']]],
+                ['if', ['and', ['!=', slim, 0], ['u<=', ['fp-get'], slim]], ['call-void', "rt_sb_stack_err"]]
             ]
         ],
         [
@@ -708,14 +703,15 @@ xa_air_rt_w2s_guard_routines() ->
                 ],
                 [
                     'if',
-                    ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
+                    ['==', ['tc-load', sandbox], 2],
                     [
                         'let*',
                         [
+                            [tc_p, ptr, ['i64->ptr', tc]],
                             [cur_hp, i64, ['hp-get']],
-                            [sbhp, i64, [load, i64, ['i64->ptr', ['+', tc, 408]], 0]],
+                            [sbhp, i64, [load, i64, tc_p, 408]],
                             [used, i64, ['-', cur_hp, sbhp]],
-                            [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                            [mlft, i64, [load, i64, tc_p, 336]]
                         ],
                         ['if', ['u>', used, mlft], [progn, ['call-void', "rt_sandbox_mem_err"], [ret, 0]]],
                         [
@@ -726,10 +722,10 @@ xa_air_rt_w2s_guard_routines() ->
                                 'let*',
                                 [
                                     [nrem, i64, ['-', 'rem', sz]],
-                                    [orig_hl, i64, [load, i64, ['i64->ptr', ['+', tc, 368]], 0]],
+                                    [orig_hl, i64, [load, i64, tc_p, 368]],
                                     [avail, i64, ['-', orig_hl, cur_hp]]
                                 ],
-                                [store, i64, ['i64->ptr', ['+', tc, 336]], 0, nrem],
+                                [store, i64, tc_p, 336, nrem],
                                 [
                                     'if',
                                     ['u<=', sz, avail],
@@ -737,13 +733,9 @@ xa_air_rt_w2s_guard_routines() ->
                                         'let',
                                         [[nhp, i64, ['+', cur_hp, sz]]],
                                         ['hp-set', nhp],
-                                        [store, i64, ['i64->ptr', ['+', tc, 408]], 0, nhp],
-                                        [store, i64, ['i64->ptr', ['+', tc, 416]], 0, nhp],
-                                        [
-                                            'let',
-                                            [[n_avail, i64, ['-', orig_hl, nhp]]],
-                                            ['hl-set', ['if', ['u<', nrem, n_avail], ['+', nhp, nrem], orig_hl]]
-                                        ],
+                                        [store, i64, tc_p, 408, nhp],
+                                        [store, i64, tc_p, 416, nhp],
+                                        ['hl-set', ['if', ['u<', nrem, ['-', avail, sz]], ['+', nhp, nrem], orig_hl]],
                                         [ret, cur_hp]
                                     ]
                                 ],
@@ -769,8 +761,8 @@ xa_air_rt_w2s_guard_routines() ->
                                 ['!=', [call, "rt_w2s_large_old_p", sz], 0],
                                 [
                                     'let',
-                                    [[sbm, i64, [load, i64, ['i64->ptr', ['+', tc, 320]], 0]]],
-                                    ['if', ['==', sbm, 2], [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ['hp-get']]],
+                                    [[sbm, i64, ['tc-load', sandbox]]],
+                                    ['if', ['==', sbm, 2], [store, i64, ['i64->ptr', tc], 408, ['hp-get']]],
                                     [
                                         'let',
                                         [[lp, i64, [call, "rt_w2s_alloc_old_large", sz]]],
@@ -780,15 +772,16 @@ xa_air_rt_w2s_guard_routines() ->
                                             [
                                                 'let*',
                                                 [
+                                                    [tc_p, ptr, ['i64->ptr', tc]],
                                                     [lhp, i64, ['hp-get']],
-                                                    [lhl0, i64, [load, i64, ['i64->ptr', ['+', tc, 368]], 0]],
+                                                    [lhl0, i64, [load, i64, tc_p, 368]],
                                                     [lhl, i64, ['if', ['==', lhl0, 0], ['hl-get'], lhl0]],
-                                                    [lmlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]],
+                                                    [lmlft, i64, [load, i64, tc_p, 336]],
                                                     [lavail, i64, ['if', ['u>=', lhl, lhp], ['-', lhl, lhp], 0]]
                                                 ],
-                                                [store, i64, ['i64->ptr', ['+', tc, 368]], 0, lhl],
-                                                [store, i64, ['i64->ptr', ['+', tc, 408]], 0, lhp],
-                                                [store, i64, ['i64->ptr', ['+', tc, 416]], 0, lhp],
+                                                [store, i64, tc_p, 368, lhl],
+                                                [store, i64, tc_p, 408, lhp],
+                                                [store, i64, tc_p, 416, lhp],
                                                 ['hl-set', ['if', ['u<', lmlft, lavail], ['+', lhp, lmlft], lhl]]
                                             ]
                                         ],
@@ -827,17 +820,18 @@ xa_air_rt_w2s_guard_routines() ->
                     ['hp-set', np],
                     [
                         'if',
-                        ['==', [load, i64, ['i64->ptr', ['+', tc, 320]], 0], 2],
+                        ['==', ['tc-load', sandbox], 2],
                         [
                             'let*',
                             [
+                                [tc_p, ptr, ['i64->ptr', tc]],
                                 [nhl, i64, ['hl-get']],
-                                [mlft2, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]],
+                                [mlft2, i64, [load, i64, tc_p, 336]],
                                 [avail2, i64, ['-', nhl, np]]
                             ],
-                            [store, i64, ['i64->ptr', ['+', tc, 368]], 0, nhl],
-                            [store, i64, ['i64->ptr', ['+', tc, 408]], 0, np],
-                            [store, i64, ['i64->ptr', ['+', tc, 416]], 0, np],
+                            [store, i64, tc_p, 368, nhl],
+                            [store, i64, tc_p, 408, np],
+                            [store, i64, tc_p, 416, np],
                             ['if', ['u<', mlft2, avail2], ['hl-set', ['+', np, mlft2]]]
                         ]
                     ],
@@ -1047,20 +1041,31 @@ xa_air_rt_w2s_jit_helpers() ->
             [attrs, noguard],
             [
                 'let',
-                [[cur, i64, tbl]],
+                [[cur, ptr, ['i64->ptr', tbl]], [name_p, ptr, ['i64->ptr', name_cstr]]],
+                ['if', ['==', tbl, 0], [ret, ['i64->val', 0]]],
                 [
                     while,
-                    ['!=', cur, 0],
+                    ['==', 1, 1],
                     [
                         'let',
-                        [[nm, i64, [load, i64, ['i64->ptr', cur], 0]]],
+                        [[nm, i64, [load, i64, cur, 0]]],
                         ['if', ['==', nm, 0], [ret, ['i64->val', 0]]],
                         [
-                            'if',
-                            ['!=', [call, "rt_w2s_cstr_eq", nm, name_cstr], 0],
-                            [ret, ['i64->val', ['+', [load, i64, ['i64->ptr', cur], 8], 4]]]
+                            'let',
+                            [[nm_p, ptr, ['i64->ptr', nm]], [i, i64, 0]],
+                            [
+                                while,
+                                ['==', 1, 1],
+                                [
+                                    'let',
+                                    [[ch, i64, [zext, i64, [load, i8, nm_p, i]]]],
+                                    ['if', ['!=', ch, [zext, i64, [load, i8, name_p, i]]], [break]],
+                                    ['if', ['==', ch, 0], [ret, ['i64->val', ['+', [load, i64, cur, 8], 4]]]],
+                                    ['set!', i, ['+', i, 1]]
+                                ]
+                            ]
                         ],
-                        ['set!', cur, ['+', cur, 24]]
+                        ['set!', cur, ['i64->ptr', ['+', ['ptr->i64', cur], 24]]]
                     ]
                 ],
                 [ret, ['i64->val', 0]]
@@ -1167,16 +1172,20 @@ xa_air_rt_w2s_jit_helpers() ->
                                         [[cnt, i64, [shr, v, 56]]],
                                         ['if', ['or', ['u>', cnt, 7], ['u>', cnt, ['-', dst_end, p]]], [ret, -1]],
                                         [
-                                            'let',
-                                            [[k, i64, 0], [val_u, i64, [shr, [shl, v, 8], 8]]],
+                                            'let*',
+                                            [[wide, i64, ['and', cnt, 4]], [mid, i64, ['and', cnt, 2]], [tail, i64, ['+', wide, mid]]],
+                                            ['if', ['!=', wide, 0], [store, i32, ['i64->ptr', p], 0, [trunc, i32, v]]],
                                             [
-                                                while,
-                                                ['<', k, cnt],
-                                                [store, i8, ['i64->ptr', p], 0, [trunc, i8, val_u]],
-                                                ['set!', val_u, [shr, val_u, 8]],
-                                                ['set!', p, ['+', p, 1]],
-                                                ['set!', k, ['+', k, 1]]
-                                            ]
+                                                'if',
+                                                ['!=', mid, 0],
+                                                [store, i16, ['i64->ptr', ['+', p, wide]], 0, [trunc, i16, [shr, v, [shl, wide, 3]]]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['!=', ['and', cnt, 1], 0],
+                                                [store, i8, ['i64->ptr', ['+', p, tail]], 0, [trunc, i8, [shr, v, [shl, tail, 3]]]]
+                                            ],
+                                            ['set!', p, ['+', p, cnt]]
                                         ]
                                     ]
                                 ]

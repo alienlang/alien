@@ -53,7 +53,7 @@
   (def (result-unwrap-or ok err) ((r (Result ok err)) (default ok)) -> ok
     (match r
       ((Ok v) v)
-      ((Err _e) default)))
+      ((Err _) default)))
 
   ;; Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
   (def (result-map ok ok2 err) ((r (Result ok err)) (f (fn (ok) ok2))) -> (Result ok2 err)
@@ -124,13 +124,13 @@
 
   ;; Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
   (def from-try (r) -> (Result any str)
-    (if (and (vecp r) (= (vec-len r) 2))
-      (let ((tag (vec-ref r 0))
-            (payload (vec-ref r 1)))
+    (if (and (vecp r) (fx= (vec-len r) 2))
+      (let ((tag (vec-ref r 0)))
         (cond
-          ((eq tag 'ok) (Ok payload))
+          ((eq tag 'ok) (Ok (vec-ref r 1)))
           ((eq tag 'err)
-           (Err (if (stringp payload) payload (format-sexp payload))))
+           (let ((payload (vec-ref r 1)))
+             (Err (if (stringp payload) payload (format-sexp payload)))))
           (t (Err "from-try: invalid try result"))))
       (Err "from-try: invalid try result")))
 

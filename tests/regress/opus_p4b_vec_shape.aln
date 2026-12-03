@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Vector shape facts: repeated length/constant-index reads, bounds proven by length tests (and not by failed ones),
+;; negative and out-of-range indices, strings under `len`, functional `vec-set` (old reads stay), and a unique vector
+;; updated in place between reads.
+(def- hide (x) (car (list x)))
+(def- trio ((v vec)) (if (fx>= (vec-len v) 3) (list (vec-ref v 0) (vec-ref v 1) (vec-ref v 2) (vec-len v)) (list 'short (vec-len v))))
+(def- head2 ((v vec)) (if (fx< (vec-len v) 2) 'small (fx+ (vec-ref v 0) (vec-ref v 1))))
+(def- at2 (x) (if (fx> (len x) 1) (list (at x 0) (at x 1) (len x)) (list 'tiny (len x))))
+(def- oob ((v vec)) (if (fx>= (vec-len v) 1) (list (vec-ref v 0) (vec-ref v 0) (vec-ref v 3)) 'none))
+(def- neg ((v vec)) (list (vec-ref v 0) (vec-ref v -1) (vec-len v)))
+(def- keep ((v vec)) (let* ((a (vec-ref v 0)) (w (vec-set v 0 99)) (b (vec-ref v 0))) (list a b (vec-ref w 0) (vec-len w))))
+(def- bump ((v (!vec i64))) -> (!vec i64) (let ((x (vec-ref v 0))) (vec-set v 0 (+ x 1))))
+(def- twice ((v (!vec i64))) -> list (let* ((a (vec-ref v 0)) (w (bump v)) (b (vec-ref w 0))) (list a b)))
+(def main () (!try)
+  (list (trio (hide #(1 2 3 4))) (trio (hide #(1 2))) (head2 (hide #(5 6 7))) (head2 (hide #(5)))
+        (at2 (hide "xyz")) (at2 (hide #(8 9))) (at2 (hide "q")) (neg (hide #(1 2 3))) (keep (hide #(1 2)))
+        (twice (vec 10 20)) (xa-try (lambda () (oob (hide #(4 5)))))))

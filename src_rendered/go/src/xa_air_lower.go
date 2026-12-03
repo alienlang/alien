@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 662 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 742 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3554,7 +3554,15 @@ func xaAirLFinishVal(vres any, inTail any, wantMv any, st any) any {
 			}
 		}()
 		rguards := xaAirLStRetguards(st)
-		gr := func() any { if (rguards == nil) { return pr }; return xaAirLApplyRetguardsLoop(alHead(pr), rguards, alTail(pr), nil) }()
+		gr0 := func() any { if (rguards == nil) { return pr }; return xaAirLApplyRetguardsLoop(alHead(pr), rguards, alTail(pr), nil) }()
+		gr := func() any {
+			if ((rcnt == 1) && pairp(alHead(gr0)) && alEqual(xaAirLRccCurRty(alTail(gr0)), "f64")) {
+				u := xaAirLEmit1("ur", "f64", "h.f64.unbox", []any{[]any{alSym("var"), alHead(alHead(gr0))}}, alTail(gr0))
+				return alCons([]any{alHead(u)}, alTail(u))
+			} else {
+				return gr0
+			}
+		}()
 		rvars := alHead(gr)
 		st1 := alTail(gr)
 		attrs := func() any { if (rcnt < 0) { return func() any { if (nth(3, vres) == nil) { return nth(2, vres) }; return []any{[]any{"catch-result-count", nth(3, vres)}} }() }; return nil }()
@@ -4086,38 +4094,49 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		inTail := nth(3, data)
 		wantMv := nth(4, data)
 		calleeRg := nth(5, data)
-		st0 := xaAirLStAddCap(st, fcaps)
+		rcc := nth(7, data)
+		st00 := xaAirLStAddCap(st, fcaps)
 		effTail := alAnd(
 			inTail,
 			func() any {
-				return ((xaAirLStAdepth(st0) == 0) && (xaAirLStCstack(st0) == nil))
+				return ((xaAirLStAdepth(st00) == 0) && (xaAirLStCstack(st00) == nil))
 			},
 		)
-		hasRg := (!(alTruthy(xaAirLRetGuardsCoveredP(xaAirLStRetguards(st0), calleeRg))))
-		selfTgt := xaAirLStSelftgt(st0)
-		vargs := xaAirLMapVars(vnames, nil)
+		hasRg := (!(alTruthy(xaAirLRetGuardsCoveredP(xaAirLStRetguards(st00), calleeRg))))
+		selfTgt := xaAirLStSelftgt(st00)
+		selfP := alAnd(
+			effTail,
+			func() any {
+				return (alEqual(fname, xaAirLStFn(st00)) && (xaListLen(vnames) == xaAirLStArity(st00)))
+			},
+		)
+		cvr := func() any { if ((rcc == nil) || alTruthy(selfP)) { return alCons(xaAirLMapVars(vnames, nil), st00) }; return xaAirLRccConvArgs(vnames, alHead(rcc), st00, nil) }()
+		vargs := alHead(cvr)
+		st0 := alTail(cvr)
+		calleeRty := func() any { if (rcc == nil) { return "val" }; return alTail(rcc) }()
+		rtyOk := alEqual(calleeRty, xaAirLRccCurRty(st0))
 		tg := xaAirLTailRetguardKind(st0)
 		if (xaListLen(vnames) > 1030) {
 			return xaAirLCont([]any{alSym("err"), "Too many call arguments (max 1030)"}, kstk, st0)
 		} else if (retcnt > 8) {
 			return xaAirLCont([]any{alSym("err"), alCat("air-lower: call exceeds max 8 return values calling ", fname)}, kstk, st0)
-		} else if (alTruthy(effTail) &&
-			alEqual(fname, xaAirLStFn(st0)) &&
-			(xaListLen(vnames) == xaAirLStArity(st0))) {
+		} else if alTruthy(selfP) {
 			pguards := xaAirLStPguards(st0)
 			pgr := func() any { if (pguards == nil) { return alCons(vnames, st0) }; return xaAirLApplyPguardsLoop(vnames, pguards, st0, nil) }()
-			cvargs := xaAirLMapVars(alHead(pgr), nil)
-			__th_1 := alTail(pgr)
+			sr := func() any { if (rcc == nil) { return alCons(xaAirLMapVars(alHead(pgr), nil), alTail(pgr)) }; return xaAirLRccConvArgs(alHead(pgr), alHead(rcc), alTail(pgr), nil) }()
+			cvargs := alHead(sr)
+			__th_1 := alTail(sr)
 			__th_2 := xaAirLStSetLoophdr(__th_1)
 			__th_3 := xaAirLCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), selfTgt, cvargs}}, nil, nil), __th_2)
 			return xaAirLCont([]any{alSym("term")}, kstk, __th_3)
 		} else if (alTruthy(effTail) &&
 			(!alTruthy(hasRg)) &&
+			alTruthy(rtyOk) &&
 			((retcnt == xaAirLStRetcnt(st0)) ||
 				((retcnt >= 0) && ((xaAirLStRetcnt(st0) < 0) || (retcnt <= xaAirLStRetcnt(st0)))))) {
 			st1 := xaAirLCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), fname}, vargs), nil, nil), st0)
 			return xaAirLCont([]any{alSym("term")}, kstk, st1)
-		} else if (alTruthy(effTail) && stringp(tg)) {
+		} else if (alTruthy(effTail) && stringp(tg) && alTruthy(rtyOk)) {
 			st1 := xaAirLCloseBlk(xaAirMkTerm(
 				"tailcall",
 				alCons([]any{alSym("imm-sym"), fname}, vargs),
@@ -4128,6 +4147,10 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		} else if (retcnt == 0) {
 			st1 := xaAirLEmit0("call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
 			return xaAirLReturn([]any{alSym("mv"), nil}, inTail, wantMv, kstk, st1)
+		} else if ((retcnt == 1) && alEqual(calleeRty, "f64")) {
+			r := xaAirLEmit1("rf", "f64", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
+			b := xaAirLEmit1Facts("r", "val", "h.f64.box", []any{[]any{alSym("var"), alHead(r)}}, []any{[]any{"kind", "f64"}}, alTail(r))
+			return xaAirLReturn([]any{alSym("ok"), alHead(b)}, inTail, wantMv, kstk, alTail(b))
 		} else if (retcnt == 1) {
 			rfact := func() any {
 				if (pairp(calleeRg) && (alTail(calleeRg) == nil) && stringp(alHead(calleeRg))) {
@@ -4402,7 +4425,21 @@ func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inT
 		} else if (argc > 1030) {
 			return xaAirErr("Too many call arguments (max 1030)")
 		} else {
-			return xaAirOk([]any{alSym("call-fn"), []any{fnName, retcnt, fcaps, inTail, wantMv, nth(3, sig), nth(4, sig)}})
+			return xaAirOk(
+				[]any{
+					alSym("call-fn"),
+					[]any{
+						fnName,
+						retcnt,
+						fcaps,
+						inTail,
+						wantMv,
+						nth(3, sig),
+						nth(4, sig),
+						func() any { if (xaListLen(sig) > 5) { return nth(5, sig) }; return nil }(),
+					},
+				},
+			)
 		}
 	} else if (alEqual(fnName, "t") || alEqual(fnName, "nil")) {
 		if (argc > 1030) {
@@ -8172,6 +8209,83 @@ func xaAirLCopyParamFacts(bparams any, params any, acc any) any {
 	}
 }
 
+// Parameter specs with each raw-`f64` position (per `ptys`) retyped `f64` (facts dropped: the value is raw).
+func xaAirLRccParamSpecs(params any, ptys any, acc any) any {
+	if (params == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(params)
+		return xaAirLRccParamSpecs(alTail(params), func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(), alCons(func() any { if (pairp(ptys) && alEqual(alHead(ptys), "f64")) { return []any{nth(0, p), "f64", nil} }; return p }(), acc))
+	}
+}
+
+// `body_0` parameter specs under the original `bp_*` names (the bound names differ for raw positions).
+func xaAirLRccBpSpecs(bpnames any, bspecs any, acc any) any {
+	if (bpnames == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirLRccBpSpecs(alTail(bpnames), func() any { if pairp(bspecs) { return alTail(bspecs) }; return nil }(), alCons([]any{
+			alHead(bpnames),
+			"val",
+			func() any { if pairp(bspecs) { return nth(2, alHead(bspecs)) }; return nil }(),
+		}, acc))
+	}
+}
+
+// Names the body binds to `body_0` parameters: a fresh `pb_*` box name for each raw-`f64` position, else the
+// parameter itself. Returns `(names . st)`.
+func xaAirLRccBoxNames(bpnames any, ptys any, st any, acc any) any {
+	if (bpnames == nil) {
+		return alCons(reverse(acc), st)
+	} else if (pairp(ptys) && alEqual(alHead(ptys), "f64")) {
+		r := xaAirLFreshVal("pb_", st)
+		return xaAirLRccBoxNames(alTail(bpnames), alTail(ptys), alTail(r), alCons(alHead(r), acc))
+	} else {
+		return xaAirLRccBoxNames(alTail(bpnames), func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(), st, alCons(alHead(bpnames), acc))
+	}
+}
+
+// Box each raw-`f64` `body_0` parameter into its bound name at the top of `body_0` (a known boxed f64).
+func xaAirLRccEmitBoxes(bpnames any, bxnames any, ptys any, st any) any {
+	if (bpnames == nil) {
+		return st
+	} else if (pairp(ptys) && alEqual(alHead(ptys), "f64")) {
+		return xaAirLRccEmitBoxes(alTail(bpnames), alTail(bxnames), alTail(ptys), xaAirLEmitInst(xaAirMkInst(
+			[]any{[]any{alHead(bxnames), "val"}},
+			"h.f64.box",
+			[]any{[]any{alSym("var"), alHead(bpnames)}},
+			[]any{[]any{"kind", "f64"}},
+			nil,
+			nil,
+		), st))
+	} else {
+		return xaAirLRccEmitBoxes(alTail(bpnames), alTail(bxnames), func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(), st)
+	}
+}
+
+// Convert call arguments to a callee's representations: `h.f64.unbox` each raw-`f64` position. Returns
+// `(arg-operands . st)`.
+func xaAirLRccConvArgs(vnames any, ptys any, st any, acc any) any {
+	if (vnames == nil) {
+		return alCons(reverse(acc), st)
+	} else if (pairp(ptys) && alEqual(alHead(ptys), "f64")) {
+		r := xaAirLEmit1("ua", "f64", "h.f64.unbox", []any{[]any{alSym("var"), alHead(vnames)}}, st)
+		return xaAirLRccConvArgs(alTail(vnames), alTail(ptys), alTail(r), alCons([]any{alSym("var"), alHead(r)}, acc))
+	} else {
+		return xaAirLRccConvArgs(alTail(vnames), func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(), st, alCons([]any{alSym("var"), alHead(vnames)}, acc))
+	}
+}
+
+// Return representation of the function being lowered ("f64" for a raw `f64` return, else "val").
+func xaAirLRccCurRty(st any) any {
+	rcc := xaAirLRccOf(xaAirLStFn(st), xaAirLStFnsigs(st))
+	if (rcc == nil) {
+		return "val"
+	} else {
+		return alTail(rcc)
+	}
+}
+
 // Lower one top-level function definition into a complete AIR-H function record, including parameter
 // guards, body lowering, and block finalization.
 func xaAirLLowerDef(defItem any, st any) any {
@@ -8191,15 +8305,24 @@ func xaAirLLowerDef(defItem any, st any) any {
 	} else if (retcnt > 8) {
 		return alCons(xaAirErr("values: more than 8 return values not supported"), st)
 	} else {
+		rcc := xaAirLRccOf(fname, xaAirLStFnsigs(st))
+		ptys := func() any { if (rcc == nil) { return nil }; return alHead(rcc) }()
+		rawP := xaAirLRccAnyF64P(ptys)
+		eparams := func() any { if alTruthy(rawP) { return xaAirLRccParamSpecs(params, ptys, nil) }; return params }()
 		hasPguards := xaAirLHasNonnilP(pguards)
-		useBody0 := alOr(hasPguards, func() any { return xaAirLParamsHaveFactsP(params) })
+		useBody0 := alOr(
+			hasPguards,
+			func() any {
+				return alOr(rawP, func() any { return xaAirLParamsHaveFactsP(params) })
+			},
+		)
 		selfTgt := func() any { if alTruthy(useBody0) { return "body_0" }; return "entry" }()
 		sq := xaAirLScanSetqNames(body)
 		eu0 := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
 		used0 := alTail(eu0)
 		st0 := xaAirLStResetFn(st, fname, xaListLen(params), retcnt, used0, caps, rguards, selfTgt, func() any { if alTruthy(hasPguards) { return pguards }; return nil }())
 		st0a := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname)
-		stEnt := xaAirLOpenBlk("entry", params, nil, st0a)
+		stEnt := xaAirLOpenBlk("entry", eparams, nil, st0a)
 		prep := func() any {
 			if (!alTruthy(useBody0)) {
 				eu := xaAirLSeedParamEnvMut(params, rawPnames, map[any]any{}, used0, stEnt)
@@ -8215,10 +8338,13 @@ func xaAirLLowerDef(defItem any, st any) any {
 				), alTail(gr))
 				bvr := xaAirLFreshValsLoop("bp_", xaListLen(params), st1, nil)
 				bpnames := alHead(bvr)
-				st2 := alTail(bvr)
-				bb := xaAirLBindBodyParamsMut(rawPnames, bpnames, map[any]any{}, nil, st2)
-				st3 := xaAirLOpenBlk("body_0", xaAirLCopyParamFacts(nth(1, bb), params, nil), nil, nth(2, bb))
-				return alCons(nth(0, bb), st3)
+				bxr := func() any { if alTruthy(rawP) { return xaAirLRccBoxNames(bpnames, ptys, alTail(bvr), nil) }; return alCons(bpnames, alTail(bvr)) }()
+				st2 := alTail(bxr)
+				bb := xaAirLBindBodyParamsMut(rawPnames, alHead(bxr), map[any]any{}, nil, st2)
+				bspecs := xaAirLCopyParamFacts(nth(1, bb), params, nil)
+				st3 := xaAirLOpenBlk("body_0", func() any { if alTruthy(rawP) { return xaAirLRccParamSpecs(xaAirLRccBpSpecs(bpnames, bspecs, nil), ptys, nil) }; return bspecs }(), nil, nth(2, bb))
+				st4 := func() any { if alTruthy(rawP) { return xaAirLRccEmitBoxes(bpnames, alHead(bxr), ptys, st3) }; return st3 }()
+				return alCons(nth(0, bb), st4)
 			}
 		}()
 		stBody := func() any {
@@ -8241,11 +8367,11 @@ func xaAirLLowerDef(defItem any, st any) any {
 		} else {
 			rawBlks := reverse(xaAirLStFblks(st2))
 			bi := xaAirLBuildBlksLoop(rawBlks, 0, xaAirLStLoophdr(st2), selfTgt, nil, map[any]any{}, nil, 0, map[any]any{})
-			rets := xaAirLNVals(xaAirLRetcntCapacity(retcnt), nil)
+			rets := func() any { if ((!(rcc == nil)) && alEqual(alTail(rcc), "f64")) { return []any{"f64"} }; return xaAirLNVals(xaAirLRetcntCapacity(retcnt), nil) }()
 			finalCaps := func() any { if alTruthy(isMain) { return xaAirLStRcaps(st2) }; return caps }()
 			fn := xaAirMkFn(
 				fname,
-				params,
+				eparams,
 				rets,
 				0,
 				finalCaps,
@@ -8837,16 +8963,9 @@ func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
 					alSym("and"),
 					[]any{alSym("__xa_b_vecp"), varSym},
 					[]any{alSym("__xa_b_fx>="), []any{alSym("__xa_b_vec-len"), varSym}, 1},
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("__air_tag"), []any{alSym("__xa_b_vec-ref"), varSym, 0}}},
-						[]any{
-							alSym("and"),
-							[]any{alSym("__xa_b_numberp"), alSym("__air_tag")},
-							[]any{alSym("__xa_b_>="), alSym("__air_tag"), base},
-							[]any{alSym("__xa_b_<"), alSym("__air_tag"), (base + nvars)},
-						},
-					},
+					[]any{alSym("__xa_b_numberp"), []any{alSym("__xa_b_vec-ref"), varSym, 0}},
+					[]any{alSym("__xa_b_>="), []any{alSym("__xa_b_vec-ref"), varSym, 0}, base},
+					[]any{alSym("__xa_b_<"), []any{alSym("__xa_b_vec-ref"), varSym, 0}, (base + nvars)},
 				}
 			}
 		} else {
@@ -10280,25 +10399,10 @@ func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
 				}, ks)), vs, ctx)
 			}
 		} else if alEqual(hn, "__xa_raw_f64_ref") {
-			if (!(argc == 2)) {
-				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
-			} else if alTruthy(func() any {
-				ix := nth(1, args)
-				return alAnd(
-					numberp(ix),
-					func() any {
-						return alAnd(
-							(!f64p(ix)),
-							func() any {
-								return alAnd(xaAirLFixnumFits(ix), func() any { return (ix >= 1) })
-							},
-						)
-					},
-				)
-			}()) {
-				return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("rawref")}, ks)), vs, ctx)
+			if (argc == 2) {
+				return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("rawref"), nth(1, args)}, ks)), vs, ctx)
 			} else {
-				return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("popn"), 2, alSym("none")}, ks)), vs, ctx)
+				return xaAirLCwRun(ks, alCons(alSym("none"), vs), ctx)
 			}
 		} else if (alEqual(hn, "__xa_raw_i64_ref") ||
 			alEqual(hn, "__xa_raw_f64_struct_p") ||
@@ -10478,9 +10582,12 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 			return xaAirLCwRun(rem, alCons(alCons(alSym("mv"), xaAirLCwK1All(alHead(pr), nil)), alTail(pr)), ctx)
 		} else if alEq(tag, alSym("rawref")) {
 			obj := xaAirLCwK1(nth(1, vs))
+			idx := nth(1, fr)
 			return xaAirLCwRun(rem, alCons(func() any {
 				if alEq(obj, alSym("bot")) {
 					return alSym("bot")
+				} else if (!(numberp(idx) && (!f64p(idx)) && alTruthy(xaAirLFixnumFits(idx)) && (idx >= 1))) {
+					return alSym("none")
 				} else if (alEqual(obj, "raw-f64-struct") ||
 					(alTruthy(xaAirLCwStP(obj)) && alEqual(xaAirLCwStBase(obj), "raw-f64-struct"))) {
 					return "f64"
@@ -10687,22 +10794,22 @@ func xaAirLCwGuardsLoop(pg any, sd any, acc any) any {
 	}
 }
 
-// Candidates: non-entry, non-exported `def-` functions (never hook names) with at least one scalar or struct
-// parameter guard or a return guard, mapped to their guard kind lists.
-func xaAirLCwCands(defs any, locals any, exps any, tfn any, acc any) any {
+// Candidates: non-entry `def-` functions (never hook names, never named by an explicit `(export ...)`, which makes
+// them resolvable by `--call`) with at least one scalar or struct parameter guard, mapped to their guard kind lists.
+func xaAirLCwCands(defs any, locals any, exports any, tfn any, acc any) any {
 	if (defs == nil) {
 		return acc
 	} else {
 		d := alHead(defs)
 		nm := nth(0, d)
 		lhit := func() any { if stringp(nm) { return xaSbGet(nm, locals) }; return nil }()
-		return xaAirLCwCands(alTail(defs), locals, exps, tfn, func() any {
+		return xaAirLCwCands(alTail(defs), locals, exports, tfn, func() any {
 			if ((!(lhit == nil)) &&
 				(!(alTail(lhit) == nil)) &&
 				(nth(5, d) == nil) &&
 				(!(alEqual(nm, tfn))) &&
-				(!(alTruthy(xaSbHasP(nm, exps)))) &&
 				(!alTruthy(xaAirLCwHookNameP(nm))) &&
+				(!(alTruthy(xaSbHasP(nm, exports)))) &&
 				(alTruthy(xaAirLHasNonnilP(xaAirLCwGuards(d))) || pairp(nth(7, d))) &&
 				(!(alTruthy(xaSbHasP(nm, acc))))) {
 				return xaSbPut(nm, xaAirLCwGuards(d), acc)
@@ -10713,16 +10820,16 @@ func xaAirLCwCands(defs any, locals any, exps any, tfn any, acc any) any {
 	}
 }
 
-// Set of the string names in a list (the externally callable names of `xa-export-names-for`).
-func xaAirLCwNameSet(names any, acc any) any {
-	if (names == nil) {
+// Set of the explicitly exported function names (`(export ...)` entries, as strings).
+func xaAirLCwExportSet(names any, acc any) any {
+	if (!pairp(names)) {
 		return acc
 	} else if stringp(alHead(names)) {
-		return xaAirLCwNameSet(alTail(names), xaSbPut(alHead(names), true, acc))
-	} else if symbolp(alHead(names)) {
-		return xaAirLCwNameSet(alTail(names), xaSbPut(symbolToString(alHead(names)), true, acc))
+		return xaAirLCwExportSet(alTail(names), xaSbPut(alHead(names), true, acc))
+	} else if (symbolp(alHead(names)) && (!(alHead(names) == nil))) {
+		return xaAirLCwExportSet(alTail(names), xaSbPut(symbolToString(alHead(names)), true, acc))
 	} else {
-		return xaAirLCwNameSet(alTail(names), acc)
+		return xaAirLCwExportSet(alTail(names), acc)
 	}
 }
 
@@ -10888,6 +10995,651 @@ func xaAirLCwRewriteDefs(defs any, ctx any, bks any, cmod any, acc any) any {
 	}
 }
 
+// True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
+// `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
+func xaAirLRccBodyBadP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else if (!pairp(alHead(stk))) {
+		return xaAirLRccBodyBadP(alTail(stk))
+	} else {
+		e := alHead(stk)
+		hd := alHead(e)
+		if (symbolp(hd) &&
+			alTruthy(func() any {
+				hn := symbolToString(hd)
+				return (alEqual(hn, "catch-return") ||
+					alEqual(hn, "return-val") ||
+					alEqual(hn, "with-arena") ||
+					alEqual(hn, "__xa_setq") ||
+					alEqual(hn, "__xa_while"))
+			}())) {
+			return true
+		} else {
+			return xaAirLRccBodyBadP(xaAirLRccPushItems(e, alTail(stk)))
+		}
+	}
+}
+
+// Push the elements of a (possibly improper) list onto a worklist.
+func xaAirLRccPushItems(e any, stk any) any {
+	if pairp(e) {
+		return xaAirLRccPushItems(alTail(e), alCons(alHead(e), stk))
+	} else {
+		return stk
+	}
+}
+
+// Possibly-tail positions of an expression list body: push its last form.
+func xaAirLRccPushLast(body any, stk any) any {
+	if pairp(body) {
+		return alCons(alHead(reverse(body)), stk)
+	} else {
+		return stk
+	}
+}
+
+// Push the last body form of each `cond`/`case` clause (clauses with a body only).
+func xaAirLRccPushClauses(cls any, stk any) any {
+	if (!pairp(cls)) {
+		return stk
+	} else if (pairp(alHead(cls)) && pairp(alTail(alHead(cls)))) {
+		return xaAirLRccPushClauses(alTail(cls), xaAirLRccPushLast(alTail(alHead(cls)), stk))
+	} else {
+		return xaAirLRccPushClauses(alTail(cls), stk)
+	}
+}
+
+// Over-approximate the user functions an expression calls in tail position (`fn-sigs` names, shadowing ignored):
+// walks `if` branches, `cond`/`case` clause bodies, the last form of `let`/`let*`/`progn`/`bind`/`mv-let`/`and`/`or`/
+// `__xa_uniq`/`with-arena`/`catch-return` and the last `->>` step. Returns the name set.
+func xaAirLRccTails(stk any, fnSigs any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(e)) {
+			return xaAirLRccTails(rem, fnSigs, acc)
+		} else if (!symbolp(alHead(e))) {
+			return xaAirLRccTails(rem, fnSigs, acc)
+		} else {
+			hn := symbolToString(alHead(e))
+			args := alTail(e)
+			if alEqual(hn, "if") {
+				return xaAirLRccTails(func() any { if pairp(args) { return xaAirLRccPushItems(alTail(args), rem) }; return rem }(), fnSigs, acc)
+			} else if (alEqual(hn, "cond") || alEqual(hn, "case")) {
+				return xaAirLRccTails(xaAirLRccPushClauses(func() any { if alEqual(hn, "case") { return func() any { if pairp(args) { return alTail(args) }; return nil }() }; return args }(), rem), fnSigs, acc)
+			} else if (alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
+				return xaAirLRccTails(func() any { if pairp(args) { return xaAirLRccPushLast(alTail(args), rem) }; return rem }(), fnSigs, acc)
+			} else if (alEqual(hn, "progn") ||
+				alEqual(hn, "and") ||
+				alEqual(hn, "or") ||
+				alEqual(hn, "with-arena") ||
+				alEqual(hn, "catch-return") ||
+				alEqual(hn, "__xa_uniq")) {
+				return xaAirLRccTails(xaAirLRccPushLast(args, rem), fnSigs, acc)
+			} else if alEqual(hn, "->>") {
+				ls := func() any { if (pairp(args) && pairp(alTail(args))) { return alHead(reverse(args)) }; return nil }()
+				lh := func() any {
+					if symbolp(ls) {
+						return ls
+					} else if (pairp(ls) && symbolp(alHead(ls))) {
+						return alHead(ls)
+					} else {
+						return nil
+					}
+				}()
+				return xaAirLRccTails(rem, fnSigs, func() any { if ((!(lh == nil)) && alTruthy(xaSbHasP(symbolToString(lh), fnSigs))) { return xaSbPut(symbolToString(lh), true, acc) }; return acc }())
+			} else if alTruthy(xaSbHasP(hn, fnSigs)) {
+				return xaAirLRccTails(rem, fnSigs, xaSbPut(hn, true, acc))
+			} else {
+				return xaAirLRccTails(rem, fnSigs, acc)
+			}
+		}
+	}
+}
+
+// Every `lambda` form inside an AST (worklist walk), as a list.
+func xaAirLRccLambdas(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if (!pairp(alHead(stk))) {
+		return xaAirLRccLambdas(alTail(stk), acc)
+	} else {
+		e := alHead(stk)
+		return xaAirLRccLambdas(xaAirLRccPushItems(e, alTail(stk)), func() any { if (symbolp(alHead(e)) && alEqual(symbolToString(alHead(e)), "lambda")) { return alCons(e, acc) }; return acc }())
+	}
+}
+
+// Tail-call map `callee -> (caller-set)` over all definitions; lambda bodies count as the caller "" (never raw).
+func xaAirLRccTailMap(defs any, fnSigs any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		body := nth(4, d)
+		t1 := xaAirLRccTails(xaAirLRccPushLast(body, nil), fnSigs, map[any]any{})
+		acc1 := xaAirLRccAddCallers(func() any { if (t1 == nil) { return nil }; return mapKeys(t1) }(), func() any { if stringp(nm) { return nm }; return "" }(), acc)
+		lams := xaAirLRccLambdas([]any{body}, nil)
+		return xaAirLRccTailMap(alTail(defs), fnSigs, xaAirLRccLamTails(lams, fnSigs, acc1))
+	}
+}
+
+// Record each lambda body's tail callees with caller "".
+func xaAirLRccLamTails(lams any, fnSigs any, acc any) any {
+	if (lams == nil) {
+		return acc
+	} else {
+		lm := alHead(lams)
+		body := func() any { if (pairp(alTail(lm)) && pairp(alTail(alTail(lm)))) { return alTail(alTail(lm)) }; return nil }()
+		t1 := xaAirLRccTails(xaAirLRccPushLast(body, nil), fnSigs, map[any]any{})
+		return xaAirLRccLamTails(alTail(lams), fnSigs, xaAirLRccAddCallers(func() any { if (t1 == nil) { return nil }; return mapKeys(t1) }(), "", acc))
+	}
+}
+
+// Add `caller` to the caller set of every callee in `callees`.
+func xaAirLRccAddCallers(callees any, caller any, acc any) any {
+	if (callees == nil) {
+		return acc
+	} else {
+		cs := xaSbGetVal(alHead(callees), acc)
+		return xaAirLRccAddCallers(alTail(callees), caller, xaSbPut(
+			alHead(callees),
+			xaSbPut(caller, true, func() any { if (cs == nil) { return map[any]any{} }; return cs }()),
+			acc,
+		))
+	}
+}
+
+// True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
+func xaAirLRccBadCallerP(callers any, self any, rset any) any {
+	if (callers == nil) {
+		return nil
+	} else if ((!(alEqual(alHead(callers), self))) && (!(alTruthy(xaSbHasP(alHead(callers), rset))))) {
+		return true
+	} else {
+		return xaAirLRccBadCallerP(alTail(callers), self, rset)
+	}
+}
+
+// One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
+func xaAirLRccRetPass(names any, tmap any, rset any, changed any) any {
+	if (names == nil) {
+		return alCons(rset, changed)
+	} else {
+		nm := alHead(names)
+		cs := xaSbGetVal(nm, tmap)
+		if ((!(cs == nil)) && alTruthy(xaAirLRccBadCallerP(mapKeys(cs), nm, rset))) {
+			return xaAirLRccRetPass(alTail(names), tmap, alDel(rset, nm), true)
+		} else {
+			return xaAirLRccRetPass(alTail(names), tmap, rset, changed)
+		}
+	}
+}
+
+// Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
+func xaAirLRccRetFix(tmap any, rset any, iters any) any {
+	if (alLen(rset) == 0) {
+		return rset
+	} else if (iters <= 0) {
+		return map[any]any{}
+	} else {
+		r := xaAirLRccRetPass(mapKeys(rset), tmap, rset, nil)
+		if alTruthy(alTail(r)) {
+			return xaAirLRccRetFix(tmap, alHead(r), alWrap((iters - 1)))
+		} else {
+			return alHead(r)
+		}
+	}
+}
+
+// Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
+// the body never reassigns the parameter, else "val".
+func xaAirLRccPtys(cg any, proofs any, rnames any, sq any, acc any) any {
+	if (cg == nil) {
+		return reverse(acc)
+	} else {
+		ok := alAnd(
+			alEqual(alHead(cg), "f64"),
+			func() any {
+				return alAnd(
+					pairp(proofs),
+					func() any {
+						return alAnd(
+							alHead(proofs),
+							func() any {
+								return (pairp(rnames) &&
+									stringp(alHead(rnames)) &&
+									(!((!(sq == nil)) && alTruthy(xaSbHasP(alHead(rnames), sq)))))
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirLRccPtys(alTail(cg), func() any { if pairp(proofs) { return alTail(proofs) }; return nil }(), func() any { if pairp(rnames) { return alTail(rnames) }; return nil }(), sq, alCons(func() any { if alTruthy(ok) { return "f64" }; return "val" }(), acc))
+	}
+}
+
+// True when a representation list holds an "f64".
+func xaAirLRccAnyF64P(ptys any) any {
+	if (ptys == nil) {
+		return nil
+	} else if alEqual(alHead(ptys), "f64") {
+		return true
+	} else {
+		return xaAirLRccAnyF64P(alTail(ptys))
+	}
+}
+
+// First pass over the original definitions: parameter representations of live candidates with at most six
+// parameters, and the raw-return seed set (single `f64` return guard, one result, a body the lowering supports).
+// Returns `(ptys-map . rset)`.
+func xaAirLRccSeed(defs any, ctx any, pm any, rset any) any {
+	if (defs == nil) {
+		return alCons(pm, rset)
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		live := alAnd(
+			stringp(nm),
+			func() any {
+				return alAnd(
+					xaSbHasP(nm, nth(0, ctx)),
+					func() any {
+						return ((!(alTruthy(xaSbHasP(nm, nth(3, ctx))))) && (xaListLen(nth(1, d)) <= 6))
+					},
+				)
+			},
+		)
+		ptys := func() any { if alTruthy(live) { return xaAirLRccPtys(xaAirLCwGuards(d), xaSbGetVal(nm, nth(2, ctx)), nth(9, d), xaAirLScanSetqNames(nth(4, d)), nil) }; return nil }()
+		rg := nth(7, d)
+		rraw := alAnd(
+			live,
+			func() any {
+				return (alEqual(nth(2, d), 1) &&
+					pairp(rg) &&
+					(alTail(rg) == nil) &&
+					alEqual(alHead(rg), "f64") &&
+					(!(alTruthy(xaAirLRccBodyBadP(nth(4, d))))))
+			},
+		)
+		return xaAirLRccSeed(alTail(defs), ctx, func() any { if (alTruthy(live) && alTruthy(xaAirLRccAnyF64P(ptys))) { return xaSbPut(nm, ptys, pm) }; return pm }(), func() any { if alTruthy(rraw) { return xaSbPut(nm, true, rset) }; return rset }())
+	}
+}
+
+// Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
+func xaAirLRccHead(e any) any {
+	if (pairp(e) && symbolp(alHead(e))) {
+		return xaBiName(symbolToString(alHead(e)))
+	} else {
+		return nil
+	}
+}
+
+// 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+// (`f64sqrt`, `f64->str`), else 0 (user functions shadow builtins).
+func xaAirLRccF64OpClass(hn any, fnSigs any) any {
+	if alTruthy(xaSbHasP(hn, fnSigs)) {
+		return 0
+	} else if (alEqual(hn, "f64+") ||
+		alEqual(hn, "f64-") ||
+		alEqual(hn, "f64*") ||
+		alEqual(hn, "f64/") ||
+		alEqual(hn, "f64<") ||
+		alEqual(hn, "f64>") ||
+		alEqual(hn, "f64=")) {
+		return 2
+	} else if (alEqual(hn, "f64sqrt") || alEqual(hn, "f64->str")) {
+		return 1
+	} else {
+		return 0
+	}
+}
+
+// True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
+// a call to a function with a single `f64` return guard.
+func xaAirLRccKnownF64P(e any, fpar any, fnSigs any) any {
+	if f64p(e) {
+		return true
+	} else if symbolp(e) {
+		return xaSbHasP(symbolToString(e), fpar)
+	} else {
+		hn := xaAirLRccHead(e)
+		if (hn == nil) {
+			return nil
+		} else if alEqual(hn, "quote") {
+			return (pairp(alTail(e)) && f64p(alHead(alTail(e))))
+		} else if alTruthy(xaSbHasP(hn, fnSigs)) {
+			rg := nth(3, xaSbGetVal(hn, fnSigs))
+			return (pairp(rg) && (alTail(rg) == nil) && alEqual(alHead(rg), "f64"))
+		} else {
+			return (alEqual(hn, "f64+") ||
+				alEqual(hn, "f64-") ||
+				alEqual(hn, "f64*") ||
+				alEqual(hn, "f64/") ||
+				alEqual(hn, "f64sqrt") ||
+				alEqual(hn, "f64"))
+		}
+	}
+}
+
+// Push each form of a body: the last with context `ctx`, the others with 'none.
+func xaAirLRccPushBody(forms any, ctx any, stk any) any {
+	if (!pairp(forms)) {
+		return stk
+	} else if (!pairp(alTail(forms))) {
+		return alCons(alCons(alHead(forms), ctx), stk)
+	} else {
+		return xaAirLRccPushBody(alTail(forms), ctx, alCons(alCons(alHead(forms), alSym("none")), stk))
+	}
+}
+
+// Push every element of a (possibly improper) list with context 'none.
+func xaAirLRccPushNone(xs any, stk any) any {
+	if pairp(xs) {
+		return xaAirLRccPushNone(alTail(xs), alCons(alCons(alHead(xs), alSym("none")), stk))
+	} else {
+		return stk
+	}
+}
+
+// Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
+// `case-p` (keys are data).
+func xaAirLRccPushClausesCtx(cls any, ctx any, caseP any, stk any) any {
+	if (!pairp(cls)) {
+		return stk
+	} else if (!pairp(alHead(cls))) {
+		return xaAirLRccPushClausesCtx(alTail(cls), ctx, caseP, stk)
+	} else {
+		c := alHead(cls)
+		s1 := func() any { if alTruthy(caseP) { return stk }; return alCons(alCons(alHead(c), alSym("none")), stk) }()
+		return xaAirLRccPushClausesCtx(alTail(cls), ctx, caseP, xaAirLRccPushBody(alTail(c), ctx, s1))
+	}
+}
+
+// Push the arguments of a binary/unary f64 builtin, skipping a `p` operand the builtin consumes unboxed (a binary
+// operand needs the other operand statically f64).
+func xaAirLRccPushF64Args(args any, p any, cls any, fpar any, fnSigs any, stk any) any {
+	if ((cls == 2) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+		a := alHead(args)
+		b := alHead(alTail(args))
+		ap := (symbolp(a) && alEqual(symbolToString(a), p))
+		bp := (symbolp(b) && alEqual(symbolToString(b), p))
+		s1 := func() any { if (alTruthy(ap) && alTruthy(xaAirLRccKnownF64P(b, fpar, fnSigs))) { return stk }; return alCons(alCons(a, alSym("none")), stk) }()
+		if (alTruthy(bp) && alTruthy(xaAirLRccKnownF64P(a, fpar, fnSigs))) {
+			return s1
+		} else {
+			return alCons(alCons(b, alSym("none")), s1)
+		}
+	} else if ((cls == 1) &&
+		pairp(args) &&
+		(alTail(args) == nil) &&
+		symbolp(alHead(args)) &&
+		alEqual(symbolToString(alHead(args)), p)) {
+		return stk
+	} else {
+		return xaAirLRccPushNone(args, stk)
+	}
+}
+
+// Push the arguments of a raw-convention call, skipping a `p` argument at a raw-`f64` position.
+func xaAirLRccPushCallArgs(args any, ptys any, p any, stk any) any {
+	if (!pairp(args)) {
+		return stk
+	} else {
+		return xaAirLRccPushCallArgs(alTail(args), func() any { if pairp(ptys) { return alTail(ptys) }; return nil }(), p, func() any {
+			if (pairp(ptys) &&
+				alEqual(alHead(ptys), "f64") &&
+				symbolp(alHead(args)) &&
+				alEqual(symbolToString(alHead(args)), p)) {
+				return stk
+			} else {
+				return alCons(alCons(alHead(args), alSym("none")), stk)
+			}
+		}())
+	}
+}
+
+// Profitability check for a raw `f64` parameter `p`: true when every occurrence in the body is consumed unboxed (an f64
+// builtin operand, a raw-position argument of a raw-convention call in `pm`, or a tail result of a raw-return
+// function when `rraw`), so the callee never needs to box it. Worklist items are `(expr . ctx)`, ctx 'tail or 'none.
+// Correctness does not depend on this (H->L lowering boxes whenever a use needs the box).
+func xaAirLRccUsesOkP(stk any, p any, rraw any, fpar any, pm any, fnSigs any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		it := alHead(stk)
+		e := alHead(it)
+		tl := alTail(it)
+		rem := alTail(stk)
+		if symbolp(e) {
+			if (alEqual(symbolToString(e), p) && (!(alTruthy(rraw) && alEq(tl, alSym("tail"))))) {
+				return nil
+			} else {
+				return xaAirLRccUsesOkP(rem, p, rraw, fpar, pm, fnSigs)
+			}
+		} else if (!pairp(e)) {
+			return xaAirLRccUsesOkP(rem, p, rraw, fpar, pm, fnSigs)
+		} else if (!symbolp(alHead(e))) {
+			return xaAirLRccUsesOkP(xaAirLRccPushNone(e, rem), p, rraw, fpar, pm, fnSigs)
+		} else {
+			hn0 := symbolToString(alHead(e))
+			hn := xaBiName(hn0)
+			args := alTail(e)
+			cls := xaAirLRccF64OpClass(hn, fnSigs)
+			return xaAirLRccUsesOkP(func() any {
+				if alEqual(hn0, "quote") {
+					return rem
+				} else if alEqual(hn0, "if") {
+					if pairp(args) {
+						return alCons(alCons(alHead(args), alSym("none")), xaAirLRccPushNoneCtx(alTail(args), tl, rem))
+					} else {
+						return rem
+					}
+				} else if alEqual(hn0, "cond") {
+					return xaAirLRccPushClausesCtx(args, tl, nil, rem)
+				} else if alEqual(hn0, "case") {
+					if pairp(args) {
+						return alCons(alCons(alHead(args), alSym("none")), xaAirLRccPushClausesCtx(alTail(args), tl, true, rem))
+					} else {
+						return rem
+					}
+				} else if (alEqual(hn0, "let") || alEqual(hn0, "let*") || alEqual(hn0, "bind") || alEqual(hn0, "mv-let")) {
+					if pairp(args) {
+						return alCons(alCons(alHead(args), alSym("none")), xaAirLRccPushBody(alTail(args), tl, rem))
+					} else {
+						return rem
+					}
+				} else if (alEqual(hn0, "progn") || alEqual(hn0, "and") || alEqual(hn0, "or")) {
+					return xaAirLRccPushBody(args, tl, rem)
+				} else if alEqual(hn0, "lambda") {
+					return xaAirLRccPushNone(args, rem)
+				} else if (cls > 0) {
+					return xaAirLRccPushF64Args(args, p, cls, fpar, fnSigs, rem)
+				} else if alTruthy(xaSbHasP(hn0, pm)) {
+					return xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), p, rem)
+				} else {
+					return xaAirLRccPushNone(args, rem)
+				}
+			}(), p, rraw, fpar, pm, fnSigs)
+		}
+	}
+}
+
+// Push every element of a list with context `ctx` (the branches of an `if`).
+func xaAirLRccPushNoneCtx(xs any, ctx any, stk any) any {
+	if pairp(xs) {
+		return xaAirLRccPushNoneCtx(alTail(xs), ctx, alCons(alCons(alHead(xs), ctx), stk))
+	} else {
+		return stk
+	}
+}
+
+// Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
+func xaAirLRccFpar(names any, ptys any, acc any) any {
+	if ((names == nil) || (ptys == nil)) {
+		return acc
+	} else {
+		return xaAirLRccFpar(alTail(names), alTail(ptys), func() any { if (alEqual(alHead(ptys), "f64") && stringp(alHead(names))) { return xaSbPut(alHead(names), true, acc) }; return acc }())
+	}
+}
+
+// Re-check each raw position of one function's representation list; returns the new list.
+func xaAirLRccRecheck(names any, ptys any, body any, rraw any, fpar any, pm any, fnSigs any, acc any) any {
+	if (ptys == nil) {
+		return reverse(acc)
+	} else {
+		ok := alOr(
+			(!(alEqual(alHead(ptys), "f64"))),
+			func() any {
+				return xaAirLRccUsesOkP(xaAirLRccPushBody(body, alSym("tail"), nil), alHead(names), rraw, fpar, pm, fnSigs)
+			},
+		)
+		return xaAirLRccRecheck(alTail(names), alTail(ptys), body, rraw, fpar, pm, fnSigs, alCons(func() any { if alTruthy(ok) { return alHead(ptys) }; return "val" }(), acc))
+	}
+}
+
+// One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
+func xaAirLRccParamPass(defs any, pm0 any, pm any, rset any, fpars any, fnSigs any, changed any) any {
+	if (defs == nil) {
+		return alCons(pm, changed)
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		ptys := func() any { if stringp(nm) { return xaSbGetVal(nm, pm) }; return nil }()
+		if (ptys == nil) {
+			return xaAirLRccParamPass(alTail(defs), pm0, pm, rset, fpars, fnSigs, changed)
+		} else {
+			np := xaAirLRccRecheck(nth(9, d), ptys, nth(4, d), xaSbHasP(nm, rset), xaSbGetVal(nm, fpars), pm, fnSigs, nil)
+			same := alEqual(np, ptys)
+			return xaAirLRccParamPass(alTail(defs), pm0, func() any {
+				if alTruthy(same) {
+					return pm
+				} else if alTruthy(xaAirLRccAnyF64P(np)) {
+					return xaSbPut(nm, np, pm)
+				} else {
+					return alDel(pm, nm)
+				}
+			}(), rset, fpars, fnSigs, alOr(changed, func() any { return (!alTruthy(same)) }))
+		}
+	}
+}
+
+// Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
+func xaAirLRccParamFix(defs any, pm any, rset any, fpars any, fnSigs any, iters any) any {
+	if (alLen(pm) == 0) {
+		return pm
+	} else if (iters <= 0) {
+		return map[any]any{}
+	} else {
+		r := xaAirLRccParamPass(defs, pm, pm, rset, fpars, fnSigs, nil)
+		if alTruthy(alTail(r)) {
+			return xaAirLRccParamFix(defs, alHead(r), rset, fpars, fnSigs, alWrap((iters - 1)))
+		} else {
+			return alHead(r)
+		}
+	}
+}
+
+// Proven-f64 parameter name sets of every function in `pm`.
+func xaAirLRccFpars(defs any, pm any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		d := alHead(defs)
+		nm := nth(0, d)
+		ptys := func() any { if stringp(nm) { return xaSbGetVal(nm, pm) }; return nil }()
+		return xaAirLRccFpars(alTail(defs), pm, func() any { if (ptys == nil) { return acc }; return xaSbPut(nm, xaAirLRccFpar(nth(9, d), ptys, map[any]any{}), acc) }())
+	}
+}
+
+// Attach `(ptys . rty)` to the signature of every function with a raw parameter or a raw return.
+func xaAirLRccAttach(names any, pm any, rset any, arities any, fnSigs any) any {
+	if (names == nil) {
+		return fnSigs
+	} else {
+		nm := alHead(names)
+		sig := xaSbGetVal(nm, fnSigs)
+		ptys0 := xaSbGetVal(nm, pm)
+		ptys := func() any { if (ptys0 == nil) { return xaAirLNVals(xaSbGetVal(nm, arities), nil) }; return ptys0 }()
+		rty := func() any { if alTruthy(xaSbHasP(nm, rset)) { return "f64" }; return "val" }()
+		return xaAirLRccAttach(alTail(names), pm, rset, arities, func() any {
+			if ((!pairp(sig)) || (xaListLen(sig) < 5)) {
+				return fnSigs
+			} else {
+				return xaSbPut(
+					nm,
+					[]any{nth(0, sig), nth(1, sig), nth(2, sig), nth(3, sig), nth(4, sig), alCons(ptys, rty)},
+					fnSigs,
+				)
+			}
+		}())
+	}
+}
+
+// Arity map of definitions.
+func xaAirLRccArities(defs any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else {
+		return xaAirLRccArities(alTail(defs), func() any { if stringp(nth(0, alHead(defs))) { return xaSbPut(nth(0, alHead(defs)), xaListLen(nth(1, alHead(defs))), acc) }; return acc }())
+	}
+}
+
+// Choose the unboxed-f64 representations (original definitions `defs`, final closed-world context `ctx`) and return
+// the updated signature table.
+func xaAirLRccApply(defs any, ctx any, fnSigs any) any {
+	sr := xaAirLRccSeed(defs, ctx, map[any]any{}, map[any]any{})
+	pm0 := alHead(sr)
+	rset0 := alTail(sr)
+	rset := func() any { if (alLen(rset0) == 0) { return rset0 }; return xaAirLRccRetFix(xaAirLRccTailMap(defs, fnSigs, map[any]any{}), rset0, alWrap((alLen(rset0) + 2))) }()
+	pm := func() any { if (alLen(pm0) == 0) { return pm0 }; return xaAirLRccParamFix(defs, pm0, rset, xaAirLRccFpars(defs, pm0, map[any]any{}), fnSigs, alWrap((alLen(pm0) + 8))) }()
+	names := xaAirLRccUnion(mapKeys(pm), rset)
+	if (names == nil) {
+		return fnSigs
+	} else {
+		return xaAirLRccAttach(names, pm, rset, xaAirLRccArities(defs, map[any]any{}), fnSigs)
+	}
+}
+
+// Names of `xs` plus the keys of `m` not already in `xs`.
+func xaAirLRccUnion(xs any, m any) any {
+	return xaAirLRccUnionLoop(mapKeys(m), xaAirLRccNameSet(xs, map[any]any{}), xs)
+}
+
+// Set of names.
+func xaAirLRccNameSet(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaAirLRccNameSet(alTail(xs), xaSbPut(alHead(xs), true, acc))
+	}
+}
+
+// Append the names not in `seen`.
+func xaAirLRccUnionLoop(ks any, seen any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if alTruthy(xaSbHasP(alHead(ks), seen)) {
+		return xaAirLRccUnionLoop(alTail(ks), seen, acc)
+	} else {
+		return xaAirLRccUnionLoop(alTail(ks), xaSbPut(alHead(ks), true, seen), alCons(alHead(ks), acc))
+	}
+}
+
+// The `(ptys . rty)` representation of function `nm` in `fn-sigs`, or nil for the boxed convention.
+func xaAirLRccOf(nm any, fnSigs any) any {
+	sig := func() any { if stringp(nm) { return xaSbGetVal(nm, fnSigs) }; return nil }()
+	if (pairp(sig) && (xaListLen(sig) > 5)) {
+		return nth(5, sig)
+	} else {
+		return nil
+	}
+}
+
 // Closed-world guard elision over resolved `(fn-sigs defs)`: disabled under `--trace` and `--no-typecheck`.
 func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	fnSigs := nth(0, sd)
@@ -10895,7 +11647,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	if ((!(xaCmodTraceFn(cmod) == nil)) || alTruthy(xaCmodNoTypecheckP(cmod))) {
 		return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
 	} else {
-		cands := xaAirLCwCands(defs, xaCmodXcmlocals(cmod), xaAirLCwNameSet(xaExportNamesFor(cmod), map[any]any{}), tfn, map[any]any{})
+		cands := xaAirLCwCands(defs, xaCmodXcmlocals(cmod), xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{}), tfn, map[any]any{})
 		if (alLen(cands) == 0) {
 			return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
 		} else {
@@ -10920,7 +11672,10 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 				map[any]any{},
 				nil,
 			}, map[any]any{})
-			return []any{fnSigs, xaAirLCwRewriteDefs(defs, alHead(sr), alTail(sr), cmod, nil)}
+			return []any{
+				xaAirLRccApply(defs, alHead(sr), fnSigs),
+				xaAirLCwRewriteDefs(defs, alHead(sr), alTail(sr), cmod, nil),
+			}
 		}
 	}
 }
@@ -11062,14 +11817,16 @@ func xaAirLowerToText(modName any, src any) any {
 	}
 }
 
-// State vector: 4-slot hot (vec vid insts-rev blks cold) + 11-slot cold
+// State vector: 4-slot hot (vec vid insts-rev blks cold) + 13-slot cold
 // Hot slots:
-//  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: cold (11 slots)
+//  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: cold (13 slots)
 // Cold slots:
 //  0: next-bid       1: used-vals       2: used-blks       3: subst
 //  4: blk-hdr (nil or (vec bname bparams battrs))
 //  5: cur-src        6: kind-map        7: data-kind-map   8: f64-unbox-map
 //  9: elide-box-set 10: trap-type (nil or (cons bid src))
+// 11: vector shape facts (nil or `(vec skip inb hdr-cur hdr-ends idom)`, see xa-air-h2l-vs-*)
+// 12: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
 func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 	return []any{
 		0,
@@ -11086,6 +11843,8 @@ func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
+			nil,
+			nil,
 			nil,
 		},
 	}
@@ -11222,6 +11981,8 @@ func xaAirH2lStSetBid(st any, bid any) any {
 		alVecRef(c, 8),
 		alVecRef(c, 9),
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	})
 }
 
@@ -11241,6 +12002,8 @@ func xaAirH2lStSetBlk(st any, bname any, bparams any, binsts any, battrs any) an
 		alVecRef(c, 8),
 		alVecRef(c, 9),
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	}
 	return []any{alVecRef(st, 0), binsts, alVecRef(st, 2), nc}
 }
@@ -11260,6 +12023,8 @@ func xaAirH2lStAddFblk(st any, fblk any) any {
 		alVecRef(c, 8),
 		alVecRef(c, 9),
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	}
 	return []any{alVecRef(st, 0), nil, alCons(fblk, alVecRef(st, 2)), nc}
 }
@@ -11279,6 +12044,8 @@ func xaAirH2lStSetSrc(st any, src any) any {
 		alVecRef(c, 8),
 		alVecRef(c, 9),
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	})
 }
 
@@ -11297,6 +12064,8 @@ func xaAirH2lStSetKinds(st any, kindMap any, dataMap any) any {
 		alVecRef(c, 8),
 		alVecRef(c, 9),
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	})
 }
 
@@ -11315,6 +12084,8 @@ func xaAirH2lStSetF64map(st any, f64map any) any {
 		f64map,
 		alVecRef(c, 9),
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	})
 }
 
@@ -11333,6 +12104,8 @@ func xaAirH2lStSetElidebox(st any, elidebox any) any {
 		alVecRef(c, 8),
 		elidebox,
 		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
 	})
 }
 
@@ -11351,6 +12124,78 @@ func xaAirH2lStSetTraptype(st any, tt any) any {
 		alVecRef(c, 8),
 		alVecRef(c, 9),
 		tt,
+		alVecRef(c, 11),
+		alVecRef(c, 12),
+	})
+}
+
+// Read the set of block-local `h.f64.unbox` results.
+func xaAirH2lStLocalf(st any) any {
+	return alVecRef(alVecRef(st, 3), 12)
+}
+
+// Install the set of block-local `h.f64.unbox` results.
+func xaAirH2lStSetLocalf(st any, m any) any {
+	c := alVecRef(st, 3)
+	return xaAirH2lStWithCold(st, []any{
+		alVecRef(c, 0),
+		alVecRef(c, 1),
+		alVecRef(c, 2),
+		alVecRef(c, 3),
+		alVecRef(c, 4),
+		alVecRef(c, 5),
+		alVecRef(c, 6),
+		alVecRef(c, 7),
+		alVecRef(c, 8),
+		alVecRef(c, 9),
+		alVecRef(c, 10),
+		alVecRef(c, 11),
+		m,
+	})
+}
+
+// Replace the substitution map (block-local renames are added and dropped around one block).
+func xaAirH2lStSetSubst(st any, subst any) any {
+	c := alVecRef(st, 3)
+	return xaAirH2lStWithCold(st, []any{
+		alVecRef(c, 0),
+		alVecRef(c, 1),
+		alVecRef(c, 2),
+		subst,
+		alVecRef(c, 4),
+		alVecRef(c, 5),
+		alVecRef(c, 6),
+		alVecRef(c, 7),
+		alVecRef(c, 8),
+		alVecRef(c, 9),
+		alVecRef(c, 10),
+		alVecRef(c, 11),
+		alVecRef(c, 12),
+	})
+}
+
+// Read the per-function vector shape facts `(vec skip inb hdr-cur hdr-ends idom)`, or nil when disabled.
+func xaAirH2lStVs(st any) any {
+	return alVecRef(alVecRef(st, 3), 11)
+}
+
+// Replace the vector shape facts.
+func xaAirH2lStSetVs(st any, vs any) any {
+	c := alVecRef(st, 3)
+	return xaAirH2lStWithCold(st, []any{
+		alVecRef(c, 0),
+		alVecRef(c, 1),
+		alVecRef(c, 2),
+		alVecRef(c, 3),
+		alVecRef(c, 4),
+		alVecRef(c, 5),
+		alVecRef(c, 6),
+		alVecRef(c, 7),
+		alVecRef(c, 8),
+		alVecRef(c, 9),
+		alVecRef(c, 10),
+		vs,
+		alVecRef(c, 12),
 	})
 }
 
@@ -13223,9 +14068,8 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 		return xaAirH2lEmitDst(dst, "val", "l.fix.word", []any{[]any{alSym("var"), alHead(shr)}}, []any{[]any{"tag0", true}}, alTail(shr))
 	} else if alTruthy(knownVec) {
 		src := xaAirH2lStSrc(st)
-		hdrr := xaAirH2lEmitFresh("i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), -5}}, st)
-		subr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), alHead(hdrr)}, []any{alSym("imm-i"), 248}}, alTail(hdrr))
-		isr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), alHead(subr)}, []any{alSym("imm-i"), 104}}, alTail(subr))
+		hr := xaAirH2lVsHdr(vOp, st)
+		isr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 104}}, alTail(hr))
 		brf := xaAirH2lFreshBlk(alTail(isr))
 		fblk := alHead(brf)
 		brrb := xaAirH2lFreshBlk(alTail(brf))
@@ -13239,7 +14083,8 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 		fwr := xaAirH2lEmitFreshAttrs("val", "l.fix.word", []any{[]any{alSym("var"), alHead(shr)}}, []any{[]any{"tag0", true}}, alTail(shr))
 		st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr)}, src), alTail(fwr))
 		st4 := xaAirH2lOpenBlk(rblk, nil, []any{"cold"}, st3)
-		szr := xaAirH2lEmitFresh("i64", "l.shr", []any{[]any{alSym("var"), alHead(hdrr)}, []any{alSym("imm-i"), 8}}, st4)
+		hdrr := xaAirH2lEmitFresh("i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), -5}}, st4)
+		szr := xaAirH2lEmitFresh("i64", "l.shr", []any{[]any{alSym("var"), alHead(hdrr)}, []any{alSym("imm-i"), 8}}, alTail(hdrr))
 		sub8 := xaAirH2lEmitFresh("i64", "l.sub", []any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), 8}}, alTail(szr))
 		fwr0 := xaAirH2lEmitFreshAttrs("val", "l.fix.word", []any{[]any{alSym("var"), alHead(sub8)}}, []any{[]any{"tag0", true}}, alTail(sub8))
 		st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr0)}, src), alTail(fwr0))
@@ -13319,6 +14164,7 @@ func xaAirH2lBoxI64Idx(idxOp any, st any) any {
 // `rt_b_vec_ref` when unreachable).
 func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, knownVecNew any, knownVec any, constK any, dst any, st any) any {
 	src := xaAirH2lStSrc(st)
+	inb := alAnd((!(constK == nil)), func() any { return xaAirH2lVsInbP(dst, st) })
 	hasConstK := (!(constK == nil))
 	idxKnown := alOr(isI64Idx, func() any { return alOr(knownFixIdx, func() any { return hasConstK }) })
 	noSblk := alOr(
@@ -13350,9 +14196,8 @@ func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, known
 		} else if alTruthy(knownVec) {
 			brl := xaAirH2lFreshBlk(st1)
 			lblk := alHead(brl)
-			hdrr := xaAirH2lEmitFresh("i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), -5}}, alTail(brl))
-			subr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), alHead(hdrr)}, []any{alSym("imm-i"), 248}}, alTail(hdrr))
-			isr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), alHead(subr)}, []any{alSym("imm-i"), 104}}, alTail(subr))
+			hr := xaAirH2lVsHdr(vOp, alTail(brl))
+			isr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), alHead(hr)}, []any{alSym("imm-i"), 104}}, alTail(hr))
 			s2 := func() any {
 				if (alTruthy(hasConstK) && (constK == 0)) {
 					br0 := xaAirH2lFreshBlk(alTail(isr))
@@ -13434,19 +14279,25 @@ func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, known
 		}
 	}()
 	uiOp := alHead(uir)
-	lr := xaAirH2lEmitFresh("i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), 3}}, alTail(uir))
-	bndr := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
-	st5 := func() any {
-		if alTruthy(hasConstK) {
-			brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(bndr))
-			tblk := alHead(brt)
-			__th_1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), fblk, nil, tblk, nil, src), alTail(brt))
-			return xaAirH2lFinishLocalTrapBlk("bounds", tblk, src, __th_1)
+	st6 := func() any {
+		if alTruthy(inb) {
+			return alTail(uir)
 		} else {
-			return xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), fblk, nil, sblk, nil, src), alTail(bndr))
+			lr := xaAirH2lEmitFresh("i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), 3}}, alTail(uir))
+			bndr := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
+			st5 := func() any {
+				if alTruthy(hasConstK) {
+					brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(bndr))
+					tblk := alHead(brt)
+					__th_1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), fblk, nil, tblk, nil, src), alTail(brt))
+					return xaAirH2lFinishLocalTrapBlk("bounds", tblk, src, __th_1)
+				} else {
+					return xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), fblk, nil, sblk, nil, src), alTail(bndr))
+				}
+			}()
+			return xaAirH2lOpenBlk(fblk, nil, nil, st5)
 		}
 	}()
-	st6 := xaAirH2lOpenBlk(fblk, nil, nil, st5)
 	er := func() any {
 		if alTruthy(hasConstK) {
 			return xaAirH2lEmitFresh("val", "l.load", []any{[]any{alSym("imm-type"), "val"}, vOp, []any{alSym("imm-i"), (11 + (8 * constK))}}, st6)
@@ -14183,7 +15034,9 @@ func xaAirH2lEmitF64Cmp(pred any, rtn any, aOp any, bOp any, ka any, kb any, dst
 // with cold `rt_f64_unbox` fallback.
 func xaAirH2lEmitF64Unbox(xOp any, knownF64 any, dst any, st any) any {
 	uv := xaAirH2lLookupUnboxedF64(xOp, st)
-	if (!(uv == nil)) {
+	if ((!(uv == nil)) && (!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStLocalf(st)))) {
+		return xaAirH2lStSetSubst(st, xaSbPut(dst, uv, xaAirH2lStSubst(st)))
+	} else if (!(uv == nil)) {
 		return xaAirH2lEmitDst(dst, "f64", "l.fsub", []any{[]any{alSym("var"), uv}, []any{alSym("imm-f"), "0.0"}}, nil, st)
 	} else if alTruthy(knownF64) {
 		return xaAirH2lEmitDst(dst, "f64", "l.load", []any{[]any{alSym("imm-type"), "f64"}, xOp, []any{alSym("imm-i"), 3}}, nil, st)
@@ -14299,7 +15152,9 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 	src := xaAirInstSrc(ins)
 	attrs := xaAirInstAttrs(ins)
 	st0 := xaAirH2lStSetSrc(st, src)
-	if (((alLen(op) >= 2) && (alAt(op, 0) == 108) && (alAt(op, 1) == 46)) ||
+	if alTruthy(xaAirH2lVsSkipP(dsts, st0)) {
+		return st0
+	} else if (((alLen(op) >= 2) && (alAt(op, 0) == 108) && (alAt(op, 1) == 46)) ||
 		alEqual(op, "h.const") ||
 		alEqual(op, "call") ||
 		alEqual(op, "call.clo")) {
@@ -14505,7 +15360,12 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 						return alOr(
 							alAnd(pairp(origArgs), func() any { return xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "vec") }),
 							func() any {
-								return alAnd(hasA0, func() any { return xaAirH2lOpIsKindP(nth(0, args), kmap, "vec") })
+								return alOr(
+									alAnd(hasA0, func() any { return xaAirH2lOpIsKindP(nth(0, args), kmap, "vec") }),
+									func() any {
+										return alAnd(hasA0, func() any { return (!(xaAirH2lVsHdrGet(nth(0, args), st0) == nil)) })
+									},
+								)
 							},
 						)
 					},
@@ -14525,7 +15385,12 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 						return alOr(
 							alAnd(pairp(origArgs), func() any { return xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "vec") }),
 							func() any {
-								return alAnd(hasA0, func() any { return xaAirH2lOpIsKindP(nth(0, args), kmap, "vec") })
+								return alOr(
+									alAnd(hasA0, func() any { return xaAirH2lOpIsKindP(nth(0, args), kmap, "vec") }),
+									func() any {
+										return alAnd(hasA0, func() any { return (!(xaAirH2lVsHdrGet(nth(0, args), st0) == nil)) })
+									},
+								)
 							},
 						)
 					},
@@ -14689,7 +15554,12 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 							return alOr(
 								xaAirH2lOpIsKindP(oa0, kmap, "vec"),
 								func() any {
-									return xaAirH2lOpIsKindP(a0, kmap, "vec")
+									return alOr(
+										xaAirH2lOpIsKindP(a0, kmap, "vec"),
+										func() any {
+											return (!(xaAirH2lVsHdrGet(a0, st0) == nil))
+										},
+									)
 								},
 							)
 						},
@@ -14750,7 +15620,12 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 							return alOr(
 								xaAirH2lOpIsKindP(oa0, kmap, "vec"),
 								func() any {
-									return xaAirH2lOpIsKindP(a0, kmap, "vec")
+									return alOr(
+										xaAirH2lOpIsKindP(a0, kmap, "vec"),
+										func() any {
+											return (!(xaAirH2lVsHdrGet(a0, st0) == nil))
+										},
+									)
 								},
 							)
 						},
@@ -15069,7 +15944,7 @@ func xaAirH2lMarkVarsStk(stk any, subst any, mustBox any) any {
 
 // Mark an f64 consumer operand as `must-box` if it crosses a basic-block boundary, differs from its
 // substitution alias, or pairs with a non-f64 sibling.
-func xaAirH2lMarkF64Arg(opnd any, origOpnd any, b any, otherOp any, otherOrigOp any, isBin any, defBlk any, kmap any, mustBox any) any {
+func xaAirH2lMarkF64Arg(opnd any, origOpnd any, b any, otherOp any, otherOrigOp any, isBin any, defBlk any, kmap any, pbox any, mustBox any) any {
 	mb0 := func() any {
 		if (alEq(xaAirVOpTag(origOpnd), alSym("var")) &&
 			((!(alEq(xaAirVOpTag(opnd), alSym("var")))) ||
@@ -15084,7 +15959,7 @@ func xaAirH2lMarkF64Arg(opnd any, origOpnd any, b any, otherOp any, otherOrigOp 
 	} else {
 		vn := xaAirVOpArg1(opnd)
 		db := xaSbGetVal(vn, defBlk)
-		if ((db == nil) || (!(db == b))) {
+		if (((db == nil) || (!(db == b))) && (!(alTruthy(xaSbHasP(vn, pbox))))) {
 			return xaSbPut(vn, true, mb0)
 		} else if (alTruthy(isBin) &&
 			(!(alTruthy(xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64")) ||
@@ -15098,7 +15973,7 @@ func xaAirH2lMarkF64Arg(opnd any, origOpnd any, b any, otherOp any, otherOrigOp 
 
 // Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
 // as `must-box`.
-func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst any, defBlk any, kmap any, mustBox any) any {
+func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst any, defBlk any, kmap any, pbox any, mustBox any) any {
 	if (i >= n) {
 		return mustBox
 	} else {
@@ -15110,19 +15985,19 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 		ckind := xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
 		nmb := func() any {
 			if alEq(ckind, alSym("unbox")) {
-				return xaAirH2lMarkF64Arg(nth(0, args), nth(0, origArgs), b, nil, nil, nil, defBlk, kmap, mustBox)
+				return xaAirH2lMarkF64Arg(nth(0, args), nth(0, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mustBox)
 			} else if alEq(ckind, alSym("sqrt")) {
-				return xaAirH2lMarkF64Arg(nth(1, args), nth(1, origArgs), b, nil, nil, nil, defBlk, kmap, mustBox)
+				return xaAirH2lMarkF64Arg(nth(1, args), nth(1, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mustBox)
 			} else if alEq(ckind, alSym("f64-to-str")) {
-				return xaAirH2lMarkF64Arg(nth(1, args), nth(1, origArgs), b, nil, nil, nil, defBlk, kmap, mustBox)
+				return xaAirH2lMarkF64Arg(nth(1, args), nth(1, origArgs), b, nil, nil, nil, defBlk, kmap, pbox, mustBox)
 			} else if alEq(ckind, alSym("bin")) {
-				mb1 := xaAirH2lMarkF64Arg(nth(1, args), nth(1, origArgs), b, nth(2, args), nth(2, origArgs), true, defBlk, kmap, mustBox)
-				return xaAirH2lMarkF64Arg(nth(2, args), nth(2, origArgs), b, nth(1, args), nth(1, origArgs), true, defBlk, kmap, mb1)
+				mb1 := xaAirH2lMarkF64Arg(nth(1, args), nth(1, origArgs), b, nth(2, args), nth(2, origArgs), true, defBlk, kmap, pbox, mustBox)
+				return xaAirH2lMarkF64Arg(nth(2, args), nth(2, origArgs), b, nth(1, args), nth(1, origArgs), true, defBlk, kmap, pbox, mb1)
 			} else {
 				return xaAirH2lMarkVarsStk(origArgs, subst, mustBox)
 			}
 		}()
-		return xaAirH2lScanF64UsesInsts(insts, alWrap((i + 1)), n, b, valtbl, subst, defBlk, kmap, nmb)
+		return xaAirH2lScanF64UsesInsts(insts, alWrap((i + 1)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb)
 	}
 }
 
@@ -15168,13 +16043,13 @@ func xaAirH2lFpMarkTerm(ops any, b any, subst any, defBlk any, conv any, bpm any
 
 // Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
 // box-elision analysis.
-func xaAirH2lScanF64UsesBlks(blocks any, b any, nb any, valtbl any, subst any, defBlk any, kmap any, conv any, bpm any, mustBox any) any {
+func xaAirH2lScanF64UsesBlks(blocks any, b any, nb any, valtbl any, subst any, defBlk any, kmap any, conv any, bpm any, pbox any, mustBox any) any {
 	if (b >= nb) {
 		return mustBox
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
-		mb1 := xaAirH2lScanF64UsesInsts(insts, 0, alLen(insts), b, valtbl, subst, defBlk, kmap, mustBox)
+		mb1 := xaAirH2lScanF64UsesInsts(insts, 0, alLen(insts), b, valtbl, subst, defBlk, kmap, pbox, mustBox)
 		term := xaAirBlkTerm(blk)
 		mb2 := func() any {
 			if (term == nil) {
@@ -15185,7 +16060,7 @@ func xaAirH2lScanF64UsesBlks(blocks any, b any, nb any, valtbl any, subst any, d
 				return xaAirH2lFpMarkTerm(xaAirTermArgs(term), b, subst, defBlk, conv, bpm, mb1)
 			}
 		}()
-		return xaAirH2lScanF64UsesBlks(blocks, alWrap((b + 1)), nb, valtbl, subst, defBlk, kmap, conv, bpm, mb2)
+		return xaAirH2lScanF64UsesBlks(blocks, alWrap((b + 1)), nb, valtbl, subst, defBlk, kmap, conv, bpm, pbox, mb2)
 	}
 }
 
@@ -15201,14 +16076,134 @@ func xaAirH2lBuildElideSet(cands XaAirLStrList, mustBox XaAirLStrSet, acc XaAirL
 
 // Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers (and by
 // same-block edges into unboxed f64 parameters `conv`) so their heap boxing can be skipped.
-func xaAirH2lF64ElideSet(blocks []any, nb int64, valtbl any, subst any, kmap any, conv any, bpm any) XaAirLStrSet {
+func xaAirH2lF64ElideSet(blocks []any, nb int64, valtbl any, subst any, kmap any, conv any, bpm any, pbox any) XaAirLStrSet {
 	dr := xaAirH2lScanF64DefsBlks(blocks, 0, nb, valtbl, subst, kmap, map[any]any{}, nil)
 	cands := alTail(dr)
 	if (cands == nil) {
 		return map[any]any{}
 	} else {
-		mb := xaAirH2lScanF64UsesBlks(blocks, 0, nb, valtbl, subst, alHead(dr), kmap, conv, bpm, map[any]any{})
+		mb := xaAirH2lScanF64UsesBlks(blocks, 0, nb, valtbl, subst, alHead(dr), kmap, conv, bpm, pbox, map[any]any{})
 		return xaAirH2lBuildElideSet(cands, mb, map[any]any{})
+	}
+}
+
+// Boxes of raw `f64` block parameters: `box -> param` for each single-destination `h.f64.box` of an `f64`-typed block
+// parameter (the unboxed-f64 calling convention's `body_0` boxes). The parameter dominates every use of the box, so
+// each block may unbox the box from it.
+func xaAirH2lPboxMap(blocks any, b any, nb any, valtbl any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaAirH2lPboxMap(blocks, alWrap((b + 1)), nb, valtbl, xaAirH2lPboxInsts(xaAirBlkInsts(alVecRef(blocks, b)), 0, valtbl, acc))
+	}
+}
+
+// Collect the parameter boxes of one block's instructions.
+func xaAirH2lPboxInsts(insts any, i any, valtbl any, acc any) any {
+	if (i >= alLen(insts)) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		return xaAirH2lPboxInsts(insts, alWrap((i + 1)), valtbl, func() any {
+			if (alEqual(alStr(xaAirInstOp(ins)), "h.f64.box") &&
+				pairp(dsts) &&
+				(alTail(dsts) == nil) &&
+				pairp(args) &&
+				(alTail(args) == nil) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
+				alTruthy(func() any {
+					ve := xaAirVValEntry(xaAirVOpArg1(alHead(args)), valtbl)
+					return ((!(ve == nil)) && alEqual(alStr(nth(1, ve)), "f64") && alEqual(alStr(nth(5, ve)), "param"))
+				}())) {
+				return xaSbPut(alHead(alHead(dsts)), xaAirVOpArg1(alHead(args)), acc)
+			} else {
+				return acc
+			}
+		}())
+	}
+}
+
+// `h.f64.unbox` results used only in their defining block (`name -> block`), which lowering may rename to a live
+// raw register instead of copying.
+func xaAirH2lLocalfSet(blocks any, nb any) any {
+	cands := xaAirH2lLocalfCands(blocks, 0, nb, map[any]any{})
+	if (alLen(cands) == 0) {
+		return cands
+	} else {
+		return xaAirH2lLocalfPrune(blocks, 0, nb, cands)
+	}
+}
+
+// Collect `h.f64.unbox` results with their block index.
+func xaAirH2lLocalfCands(blocks any, b any, nb any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		return xaAirH2lLocalfCands(blocks, alWrap((b + 1)), nb, xaAirH2lLocalfCandsInsts(xaAirBlkInsts(alVecRef(blocks, b)), 0, b, acc))
+	}
+}
+
+// Collect one block's `h.f64.unbox` results.
+func xaAirH2lLocalfCandsInsts(insts any, i any, b any, acc any) any {
+	if (i >= alLen(insts)) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		return xaAirH2lLocalfCandsInsts(insts, alWrap((i + 1)), b, func() any { if (alEqual(alStr(xaAirInstOp(ins)), "h.f64.unbox") && pairp(dsts) && (alTail(dsts) == nil)) { return xaSbPut(alHead(alHead(dsts)), b, acc) }; return acc }())
+	}
+}
+
+// Drop candidates used by an instruction or terminator of another block.
+func xaAirH2lLocalfPrune(blocks any, b any, nb any, cands any) any {
+	if (b >= nb) {
+		return cands
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		c1 := xaAirH2lLocalfPruneInsts(xaAirBlkInsts(blk), 0, b, cands)
+		return xaAirH2lLocalfPrune(blocks, alWrap((b + 1)), nb, func() any { if (term == nil) { return c1 }; return xaAirH2lLocalfPruneOps(xaAirTermArgs(term), b, c1) }())
+	}
+}
+
+// Prune over one block's instruction operands.
+func xaAirH2lLocalfPruneInsts(insts any, i any, b any, cands any) any {
+	if (i >= alLen(insts)) {
+		return cands
+	} else {
+		return xaAirH2lLocalfPruneInsts(insts, alWrap((i + 1)), b, xaAirH2lLocalfPruneOps(xaAirInstArgs(alVecRef(insts, i)), b, cands))
+	}
+}
+
+// Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included).
+func xaAirH2lLocalfPruneOps(ops any, b any, cands any) any {
+	if (ops == nil) {
+		return cands
+	} else {
+		o := alHead(ops)
+		if (!pairp(o)) {
+			return xaAirH2lLocalfPruneOps(alTail(ops), b, cands)
+		} else if alEq(alHead(o), alSym("var")) {
+			db := xaSbGetVal(nth(1, o), cands)
+			return xaAirH2lLocalfPruneOps(alTail(ops), b, func() any { if ((db == nil) || (db == b)) { return cands }; return alDel(cands, nth(1, o)) }())
+		} else if alEq(alHead(o), alSym("blk-ref")) {
+			return xaAirH2lLocalfPruneOps(xaAppendFast(nth(2, o), alTail(ops)), b, cands)
+		} else if alEq(alHead(o), alSym("sw-arm")) {
+			return xaAirH2lLocalfPruneOps(alCons(nth(2, o), alTail(ops)), b, cands)
+		} else {
+			return xaAirH2lLocalfPruneOps(alTail(ops), b, cands)
+		}
+	}
+}
+
+// Union of two `name -> raw` maps (entries of `b` win).
+func xaAirH2lMergeMaps(ks any, b any, a any) any {
+	if (ks == nil) {
+		return a
+	} else {
+		return xaAirH2lMergeMaps(alTail(ks), b, xaSbPut(alHead(ks), xaSbGetVal(alHead(ks), b), a))
 	}
 }
 
@@ -15254,9 +16249,20 @@ func xaAirH2lFpCandParams(ps any, kmap any, acc any) any {
 	}
 }
 
-// Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names and whose
-// incoming edges all pass one variable per parameter.
-func xaAirH2lFpCands(blocks any, b any, nb any, emap any, irefs any, kmap any, acc any) any {
+// Set of blocks some conditional terminator (`br`, `switch`) targets: an edge argument unboxed for such a target would
+// be loaded before the branch, on the paths that do not take the edge too.
+func xaAirH2lFpCondTgts(blocks any, b any, nb any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		term := xaAirBlkTerm(alVecRef(blocks, b))
+		return xaAirH2lFpCondTgts(blocks, alWrap((b + 1)), nb, func() any { if ((term == nil) || alEqual(alStr(xaAirTermOp(term)), "jump")) { return acc }; return xaAirH2lMarkInstBlkrefs(xaAirTermArgs(term), acc) }())
+	}
+}
+
+// Candidate parameters of non-entry, non-handler `loop-header` blocks that no instruction operand names, that only
+// unconditional `jump`s enter, and whose incoming edges all pass one variable per parameter.
+func xaAirH2lFpCands(blocks any, b any, nb any, emap any, irefs any, ctgts any, kmap any, acc any) any {
 	if (b >= nb) {
 		return acc
 	} else {
@@ -15280,7 +16286,12 @@ func xaAirH2lFpCands(blocks any, b any, nb any, emap any, irefs any, kmap any, a
 										return alAnd(
 											(xaSbGetVal(bname, irefs) == nil),
 											func() any {
-												return xaAirH2lFpEdgesOkP(edges, xaListLen(ps))
+												return alAnd(
+													(xaSbGetVal(bname, ctgts) == nil),
+													func() any {
+														return xaAirH2lFpEdgesOkP(edges, xaListLen(ps))
+													},
+												)
 											},
 										)
 									},
@@ -15291,7 +16302,7 @@ func xaAirH2lFpCands(blocks any, b any, nb any, emap any, irefs any, kmap any, a
 				)
 			},
 		)
-		return xaAirH2lFpCands(blocks, alWrap((b + 1)), nb, emap, irefs, kmap, func() any { if alTruthy(ok) { return xaAirH2lFpCandParams(ps, kmap, acc) }; return acc }())
+		return xaAirH2lFpCands(blocks, alWrap((b + 1)), nb, emap, irefs, ctgts, kmap, func() any { if alTruthy(ok) { return xaAirH2lFpCandParams(ps, kmap, acc) }; return acc }())
 	}
 }
 
@@ -15392,49 +16403,6 @@ func xaAirH2lFpScanTerm(ops any, cands any, bpm any, bad any, deps any) any {
 	}
 }
 
-// Mark each candidate parameter of an edge's target that a conditional terminator feeds an argument not f64 on every
-// path (neither its original nor its substituted name has kind `f64`): unboxing that argument would load it before
-// the branch, where an edge-only refinement does not hold yet.
-func xaAirH2lFpCondArgs(args any, sargs any, qs any, cands any, kmap any, bad any) any {
-	if ((args == nil) || (!pairp(qs))) {
-		return bad
-	} else {
-		q := alHead(qs)
-		a := alHead(args)
-		sa := func() any { if pairp(sargs) { return alHead(sargs) }; return alHead(args) }()
-		return xaAirH2lFpCondArgs(alTail(args), func() any { if pairp(sargs) { return alTail(sargs) }; return nil }(), alTail(qs), cands, kmap, func() any {
-			if (pairp(q) &&
-				alTruthy(xaSbHasP(nth(0, q), cands)) &&
-				(!(alTruthy(xaAirH2lOpIsKindP(a, kmap, "f64")) || alTruthy(xaAirH2lOpIsKindP(sa, kmap, "f64"))))) {
-				return xaSbPut(nth(0, q), true, bad)
-			} else {
-				return bad
-			}
-		}())
-	}
-}
-
-// Apply `xa-air-h2l-fp-cond-args` to every `blk-ref` (or `sw-arm` target) of a `br`/`switch`, walking the original
-// and substituted operand lists in step.
-func xaAirH2lFpCondEdges(ops any, sops any, cands any, bpm any, kmap any, bad any) any {
-	if (ops == nil) {
-		return bad
-	} else {
-		o := alHead(ops)
-		so := func() any { if pairp(sops) { return alHead(sops) }; return alHead(ops) }()
-		if (pairp(o) &&
-			alEq(alHead(o), alSym("blk-ref")) &&
-			pairp(so) &&
-			alEq(alHead(so), alSym("blk-ref"))) {
-			return xaAirH2lFpCondEdges(alTail(ops), func() any { if pairp(sops) { return alTail(sops) }; return nil }(), cands, bpm, kmap, xaAirH2lFpCondArgs(nth(2, o), nth(2, so), xaSbGetVal(nth(1, o), bpm), cands, kmap, bad))
-		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm")) && pairp(so) && alEq(alHead(so), alSym("sw-arm"))) {
-			return xaAirH2lFpCondEdges(alCons(nth(2, o), alTail(ops)), alCons(nth(2, so), func() any { if pairp(sops) { return alTail(sops) }; return nil }()), cands, bpm, kmap, bad)
-		} else {
-			return xaAirH2lFpCondEdges(alTail(ops), func() any { if pairp(sops) { return alTail(sops) }; return nil }(), cands, bpm, kmap, bad)
-		}
-	}
-}
-
 // Scan every block for candidate uses, returning `((bad . deps) . rets)` where `rets` holds the candidates a
 // single-value `ret` returns.
 func xaAirH2lFpScanBlks(blocks any, b any, nb any, subst any, valtbl any, cands any, kmap any, bpm any, bad any, deps any, rets any) any {
@@ -15456,11 +16424,8 @@ func xaAirH2lFpScanBlks(blocks any, b any, nb any, subst any, valtbl any, cands 
 				return alCons(bad1, deps)
 			} else if alTruthy(ret1) {
 				return alCons(bad1, deps)
-			} else if alEqual(top, "jump") {
+			} else if (alEqual(top, "jump") || alEqual(top, "br") || alEqual(top, "switch")) {
 				return xaAirH2lFpScanTerm(targs, cands, bpm, bad1, deps)
-			} else if (alEqual(top, "br") || alEqual(top, "switch")) {
-				r0 := xaAirH2lFpScanTerm(targs, cands, bpm, bad1, deps)
-				return alCons(xaAirH2lFpCondEdges(xaAirTermArgs(term), targs, cands, bpm, kmap, alHead(r0)), alTail(r0))
 			} else {
 				return alCons(xaAirH2lFpBadOps(targs, cands, bad1), deps)
 			}
@@ -15564,7 +16529,7 @@ func xaAirH2lFpOnlyKept(names any, keep any, acc any) any {
 // The loop-carried f64 parameters to unbox in a function and the subset needing a memo, as `(conv . memo)` (empty
 // with regions or handlers, whose arena and unwind edges are not modeled here).
 func xaAirH2lFpSelect(blocks any, nb any, escan any, kmap any, subst any, valtbl any, bpm any) any {
-	cands := xaAirH2lFpCands(blocks, 1, nb, alHead(escan), alTail(escan), kmap, map[any]any{})
+	cands := xaAirH2lFpCands(blocks, 1, nb, alHead(escan), alTail(escan), xaAirH2lFpCondTgts(blocks, 0, nb, nil), kmap, map[any]any{})
 	if (alLen(cands) == 0) {
 		return alCons(cands, map[any]any{})
 	} else {
@@ -15714,7 +16679,7 @@ func xaAirH2lInstsLoop(insts any, i any, n any, valtbl any, blocks any, st any) 
 
 // Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
 // registers of unboxed f64 parameters, `fp` = `(conv seed bpm)` or nil) and substituting terminator operands.
-func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, st any) any {
+func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, seed any, st any) any {
 	if (b >= nb) {
 		return st
 	} else {
@@ -15725,8 +16690,8 @@ func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, st any) any
 		battrs := xaAirBlkAttrs(blk)
 		insts := xaAirBlkInsts(blk)
 		term := xaAirBlkTerm(blk)
-		st1 := xaAirH2lStSetF64map(xaAirH2lOpenBlk(bname, bparams, battrs, st), func() any { if (fp == nil) { return map[any]any{} }; return nth(1, fp) }())
-		st2 := xaAirH2lInstsLoop(insts, 0, alLen(insts), valtbl, blocks, st1)
+		st1 := xaAirH2lStSetF64map(xaAirH2lOpenBlk(bname, bparams, battrs, xaAirH2lVsEnter(b, st)), seed)
+		st2 := xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, alLen(insts), valtbl, blocks, st1))
 		nterm := func() any {
 			if (term == nil) {
 				return nil
@@ -15739,7 +16704,7 @@ func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, fp any, st any) any
 				)
 			}
 		}()
-		return xaAirH2lBlksLoop(blocks, alWrap((b + 1)), nb, valtbl, fp, func() any { if ((fp == nil) || (nterm == nil)) { return xaAirH2lCloseBlk(nterm, st2) }; return xaAirH2lFpClose(nterm, nth(0, fp), nth(2, fp), st2) }())
+		return xaAirH2lBlksLoop(blocks, alWrap((b + 1)), nb, valtbl, fp, seed, xaAirH2lStSetSubst(func() any { if ((fp == nil) || (nterm == nil)) { return xaAirH2lCloseBlk(nterm, st2) }; return xaAirH2lFpClose(nterm, nth(0, fp), nth(2, fp), st2) }(), xaAirH2lStSubst(st)))
 	}
 }
 
@@ -15787,6 +16752,464 @@ func xaAirH2lEmitSharedTrapBlks(ents any, st any) any {
 	}
 }
 
+// Root SSA name of a `var` operand through the refine/check substitution map, else nil.
+func xaAirH2lVsRoot(op any, subst any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		return xaAirH2lResolveVar(xaAirVOpArg1(op), subst, 0)
+	} else {
+		return nil
+	}
+}
+
+// Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum).
+func xaAirH2lVsConstIdx(io any, valtbl any, blocks any) any {
+	isI64 := alEqual(xaAirVOpType(io, valtbl), "i64")
+	return xaAirH2lConstNonnegIdx(io, isI64, func() any { if alTruthy(isI64) { return nil }; return xaAirH2lConstFixnum(io, valtbl, blocks) }(), 268435454)
+}
+
+// Vector-read descriptor `(tag root k)` of a single-destination AIR-H instruction: "L" `h.vec.len`, "N" `rt_b_len`,
+// "R" constant-index `h.vec.ref`, "A" constant-index `rt_b_at`, "V" `h.vec.new` (root = its result, k = its length).
+func xaAirH2lVsDesc(ins any, subst any, valtbl any, blocks any) any {
+	op0 := xaAirInstOp(ins)
+	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	if ((!pairp(dsts)) || pairp(alTail(dsts)) || (!(alEqual(xaAirVDstType(alHead(dsts)), "val")))) {
+		return nil
+	} else if alEqual(op, "h.vec.len") {
+		r := func() any { if pairp(args) { return xaAirH2lVsRoot(alHead(args), subst) }; return nil }()
+		if (r == nil) {
+			return nil
+		} else {
+			return []any{"L", r, nil}
+		}
+	} else if alEqual(op, "h.vec.ref") {
+		if (pairp(args) && pairp(alTail(args))) {
+			r := xaAirH2lVsRoot(alHead(args), subst)
+			k := xaAirH2lVsConstIdx(nth(1, args), valtbl, blocks)
+			if ((r == nil) || (k == nil)) {
+				return nil
+			} else {
+				return []any{"R", r, k}
+			}
+		} else {
+			return nil
+		}
+	} else if alEqual(op, "h.vec.new") {
+		return []any{"V", alHead(alHead(dsts)), xaListLen(args)}
+	} else if (alEqual(op, "call.rt") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) {
+		cn := alStr(xaAirVOpArg1(alHead(args)))
+		if (alEqual(cn, "rt_b_len") && (xaListLen(args) == 2)) {
+			r := xaAirH2lVsRoot(nth(1, args), subst)
+			if (r == nil) {
+				return nil
+			} else {
+				return []any{"N", r, nil}
+			}
+		} else if (alEqual(cn, "rt_b_at") && (xaListLen(args) == 3)) {
+			r := xaAirH2lVsRoot(nth(1, args), subst)
+			k := xaAirH2lVsConstIdx(nth(2, args), valtbl, blocks)
+			if ((r == nil) || (k == nil)) {
+				return nil
+			} else {
+				return []any{"A", r, k}
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Blocker class of an instruction: 'off when it names blocks through its operands (catch handlers, `h.case` arms:
+// edges the dominator tree would miss), 'fbip when it updates a container in place (`*.reuse` ops, `rt_fbip_*`
+// routines: no read reuse), else nil.
+func xaAirH2lVsBlocker(ins any) any {
+	op0 := xaAirInstOp(ins)
+	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+	args := xaAirInstArgs(ins)
+	if (!(xaAirH2lMarkInstBlkrefs(args, nil) == nil)) {
+		return alSym("off")
+	} else if ((alLen(op) >= 6) && alEqual(alSub(op, alWrap((alLen(op) - 6)), alLen(op)), ".reuse")) {
+		return alSym("fbip")
+	} else if (alEqual(op, "call.rt") &&
+		pairp(args) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+		alTruthy(func() any {
+			cn := alStr(xaAirVOpArg1(alHead(args)))
+			return ((alLen(cn) >= 8) && alEqual(alSub(cn, 0, 8), "rt_fbip_"))
+		}())) {
+		return alSym("fbip")
+	} else {
+		return nil
+	}
+}
+
+// Classify a function for vector shape facts: 'off (operand block references), 'none (no vector reads), 'fbip
+// (in-place updates: no read reuse), else 'ok. `cls` is the class so far ('none, 'ok or 'fbip).
+func xaAirH2lVsScanBlks(blocks any, b any, nb any, subst any, valtbl any, cls any) any {
+	if (b >= nb) {
+		return cls
+	} else {
+		r := xaAirH2lVsScanInsts(xaAirBlkInsts(alVecRef(blocks, b)), 0, subst, valtbl, blocks, cls)
+		if alEq(r, alSym("off")) {
+			return alSym("off")
+		} else {
+			return xaAirH2lVsScanBlks(blocks, alWrap((b + 1)), nb, subst, valtbl, r)
+		}
+	}
+}
+
+// Scan one block's instructions, updating the class ('fbip is sticky; a vector read turns 'none into 'ok).
+func xaAirH2lVsScanInsts(insts any, i any, subst any, valtbl any, blocks any, cls any) any {
+	if (i >= alLen(insts)) {
+		return cls
+	} else {
+		ins := alVecRef(insts, i)
+		bk := xaAirH2lVsBlocker(ins)
+		if alEq(bk, alSym("off")) {
+			return alSym("off")
+		} else if alEq(bk, alSym("fbip")) {
+			return xaAirH2lVsScanInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, alSym("fbip"))
+		} else if (alEq(cls, alSym("none")) && (!(xaAirH2lVsDesc(ins, subst, valtbl, blocks) == nil))) {
+			return xaAirH2lVsScanInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, alSym("ok"))
+		} else {
+			return xaAirH2lVsScanInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, cls)
+		}
+	}
+}
+
+// Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
+func xaAirH2lVsKey(tag any, root any, k any) any {
+	if (k == nil) {
+		return xaCat3(tag, "|", root)
+	} else {
+		return xaCat5(tag, "|", root, "|", alStr(k))
+	}
+}
+
+// Defining AIR-H instruction of SSA value `vn` (via the value table), or nil for parameters and unknown values.
+func xaAirH2lVsDefInst(vn any, valtbl any, blocks any) any {
+	ve := xaAirVValEntry(vn, valtbl)
+	if ((ve == nil) ||
+		(!(numberp(nth(3, ve)))) ||
+		(!(numberp(nth(4, ve)))) ||
+		(nth(3, ve) < 0) ||
+		(nth(4, ve) < 0) ||
+		(nth(3, ve) >= alLen(blocks))) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, nth(3, ve)))
+		if (nth(4, ve) >= alLen(insts)) {
+			return nil
+		} else {
+			return alVecRef(insts, nth(4, ve))
+		}
+	}
+}
+
+// Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil.
+func xaAirH2lVsRel(op any) any {
+	if (alEqual(op, "h.fx.ge") || alEqual(op, "h.ge")) {
+		return alSym("ge")
+	} else if (alEqual(op, "h.fx.gt") || alEqual(op, "h.gt")) {
+		return alSym("gt")
+	} else if (alEqual(op, "h.fx.le") || alEqual(op, "h.le")) {
+		return alSym("le")
+	} else if (alEqual(op, "h.fx.lt") || alEqual(op, "h.lt")) {
+		return alSym("lt")
+	} else if (alEqual(op, "h.fx.eq") || alEqual(op, "h.num.eq") || alEqual(op, "h.eq")) {
+		return alSym("eq")
+	} else {
+		return nil
+	}
+}
+
+// Relation with its operands swapped.
+func xaAirH2lVsFlip(rel any) any {
+	if alEq(rel, alSym("ge")) {
+		return alSym("le")
+	} else if alEq(rel, alSym("gt")) {
+		return alSym("lt")
+	} else if alEq(rel, alSym("le")) {
+		return alSym("ge")
+	} else if alEq(rel, alSym("lt")) {
+		return alSym("gt")
+	} else {
+		return rel
+	}
+}
+
+// Raise the proven minimum length of `root` in `ml` to `n` (bounds below 1 prove nothing).
+func xaAirH2lVsRaise(root any, n any, ml any) any {
+	old := xaSbGetVal(root, ml)
+	if ((n < 1) || ((!(old == nil)) && (old >= n))) {
+		return ml
+	} else {
+		return xaSbPut(root, n, ml)
+	}
+}
+
+// Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below).
+func xaAirH2lVsBound(rel any, truth any, k any) any {
+	if (alTruthy(truth) && (alEq(rel, alSym("ge")) || alEq(rel, alSym("eq")))) {
+		return k
+	} else if (alTruthy(truth) && alEq(rel, alSym("gt"))) {
+		return alWrap((k + 1))
+	} else if ((!alTruthy(truth)) && alEq(rel, alSym("lt"))) {
+		return k
+	} else if ((!alTruthy(truth)) && alEq(rel, alSym("le"))) {
+		return alWrap((k + 1))
+	} else {
+		return nil
+	}
+}
+
+// Add the length fact of branch condition `c-op` taking value `truth`: a comparison of a length read (`lenof` maps
+// length-read results to their roots) with a fixnum constant.
+func xaAirH2lVsCondFact(cOp any, truth any, valtbl any, blocks any, lenof any, ml any) any {
+	ins := func() any { if alEq(xaAirVOpTag(cOp), alSym("var")) { return xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks) }; return nil }()
+	if (ins == nil) {
+		return ml
+	} else {
+		rel := xaAirH2lVsRel(alStr(xaAirInstOp(ins)))
+		args := xaAirInstArgs(ins)
+		if ((rel == nil) || (!(xaListLen(args) == 2))) {
+			return ml
+		} else {
+			a := nth(0, args)
+			b := nth(1, args)
+			ra := func() any { if alEq(xaAirVOpTag(a), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(a), lenof) }; return nil }()
+			rb := func() any { if alEq(xaAirVOpTag(b), alSym("var")) { return xaSbGetVal(xaAirVOpArg1(b), lenof) }; return nil }()
+			kb := func() any { if (ra == nil) { return nil }; return xaAirH2lConstFixnum(b, valtbl, blocks) }()
+			ka := func() any { if ((!(ra == nil)) || (rb == nil)) { return nil }; return xaAirH2lConstFixnum(a, valtbl, blocks) }()
+			n := func() any {
+				if (!(kb == nil)) {
+					return xaAirH2lVsBound(rel, truth, alTail(kb))
+				} else if (!(ka == nil)) {
+					return xaAirH2lVsBound(xaAirH2lVsFlip(rel), truth, alTail(ka))
+				} else {
+					return nil
+				}
+			}()
+			if (n == nil) {
+				return ml
+			} else {
+				return xaAirH2lVsRaise(func() any { if (kb == nil) { return rb }; return ra }(), n, ml)
+			}
+		}
+	}
+}
+
+// Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
+func xaAirH2lVsEdgeFact(p any, b any, blocks any, valtbl any, lenof any, ml any) any {
+	term := xaAirBlkTerm(alVecRef(blocks, p))
+	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+	if ((term == nil) ||
+		(!(alEqual(alStr(xaAirTermOp(term)), "br"))) ||
+		(!(xaListLen(targs) == 3)) ||
+		(!(alEq(xaAirVOpTag(nth(1, targs)), alSym("blk-ref")))) ||
+		(!(alEq(xaAirVOpTag(nth(2, targs)), alSym("blk-ref"))))) {
+		return ml
+	} else {
+		bname := xaAirBlkName(alVecRef(blocks, b))
+		tn := nth(1, nth(1, targs))
+		fname := nth(1, nth(2, targs))
+		if (alEqual(tn, bname) && (!(alEqual(fname, bname)))) {
+			return xaAirH2lVsCondFact(nth(0, targs), true, valtbl, blocks, lenof, ml)
+		} else if (alEqual(fname, bname) && (!(alEqual(tn, bname)))) {
+			return xaAirH2lVsCondFact(nth(0, targs), nil, valtbl, blocks, lenof, ml)
+		} else {
+			return ml
+		}
+	}
+}
+
+// Walk one block's instructions with the reads available (`avail`: key -> result) and length bounds (`ml`) of its
+// dominators. `acc` is `(vec cse inb lenof)`: reused result per skipped read, in-bounds element reads, length-read roots.
+// Returns `((avail . ml) . acc)`.
+func xaAirH2lVsInsts(insts any, i any, subst any, valtbl any, blocks any, cseOk any, avail any, ml any, acc any) any {
+	if (i >= alLen(insts)) {
+		return alCons(alCons(avail, ml), acc)
+	} else {
+		ins := alVecRef(insts, i)
+		d := xaAirH2lVsDesc(ins, subst, valtbl, blocks)
+		if (d == nil) {
+			return xaAirH2lVsInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, cseOk, avail, ml, acc)
+		} else {
+			tag := nth(0, d)
+			root := nth(1, d)
+			k := nth(2, d)
+			dst := alHead(alHead(xaAirInstDsts(ins)))
+			key := xaAirH2lVsKey(tag, root, k)
+			prev := func() any { if ((!alTruthy(cseOk)) || alEqual(tag, "V")) { return nil }; return xaSbGetVal(key, avail) }()
+			lenof := func() any { if (alEqual(tag, "L") || alEqual(tag, "N")) { return xaSbPut(dst, root, alVecRef(acc, 2)) }; return alVecRef(acc, 2) }()
+			if alEqual(tag, "V") {
+				return xaAirH2lVsInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, cseOk, avail, xaAirH2lVsRaise(root, k, ml), acc)
+			} else if (!(prev == nil)) {
+				return xaAirH2lVsInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, cseOk, avail, ml, []any{xaSbPut(dst, prev, alVecRef(acc, 0)), alVecRef(acc, 1), lenof})
+			} else if (alEqual(tag, "L") || alEqual(tag, "N")) {
+				return xaAirH2lVsInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, cseOk, func() any { if alTruthy(cseOk) { return xaSbPut(key, dst, avail) }; return avail }(), ml, []any{alVecRef(acc, 0), alVecRef(acc, 1), lenof})
+			} else {
+				have := xaSbGetVal(root, ml)
+				inb := func() any { if ((!(have == nil)) && (have > k)) { return xaSbPut(dst, true, alVecRef(acc, 1)) }; return alVecRef(acc, 1) }()
+				return xaAirH2lVsInsts(insts, alWrap((i + 1)), subst, valtbl, blocks, cseOk, func() any { if alTruthy(cseOk) { return xaSbPut(key, dst, avail) }; return avail }(), xaAirH2lVsRaise(root, alWrap((k + 1)), ml), []any{alVecRef(acc, 0), inb, lenof})
+			}
+		}
+	}
+}
+
+// Walk the reachable blocks in reverse postorder, starting each from the facts at the end of its immediate dominator
+// plus its single-predecessor edge fact (the entry block starts empty). Returns `acc`.
+func xaAirH2lVsWalk(rpo any, blocks any, idom any, predsM any, subst any, valtbl any, cseOk any, ends any, acc any) any {
+	if (rpo == nil) {
+		return acc
+	} else {
+		b := alHead(rpo)
+		d := func() any { if (b == 0) { return nil }; return xaSbGetVal(b, idom) }()
+		base := func() any { if (d == nil) { return nil }; return xaSbGetVal(d, ends) }()
+		avail0 := func() any { if (base == nil) { return map[any]any{} }; return alHead(base) }()
+		ml0 := func() any { if (base == nil) { return map[any]any{} }; return alTail(base) }()
+		ps := func() any { if (base == nil) { return nil }; return xaSbGetVal(b, predsM) }()
+		ml1 := func() any { if (pairp(ps) && (alTail(ps) == nil) && (alHead(ps) == d)) { return xaAirH2lVsEdgeFact(d, b, blocks, valtbl, alVecRef(acc, 2), ml0) }; return ml0 }()
+		r := xaAirH2lVsInsts(xaAirBlkInsts(alVecRef(blocks, b)), 0, subst, valtbl, blocks, cseOk, avail0, ml1, acc)
+		return xaAirH2lVsWalk(alTail(rpo), blocks, idom, predsM, subst, valtbl, cseOk, xaSbPut(b, alHead(r), ends), alTail(r))
+	}
+}
+
+// Vector shape facts of a region-free AIR-H function: `(cse . vs)` where `cse` maps each skipped read's result to the
+// reused one (merged into the substitution map) and `vs` is the H->L state slot `(vec skip inb hdr-cur hdr-ends idom)`;
+// nil when the function has no vector reads.
+func xaAirH2lVsAnalyze(fn any, subst any, valtbl any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	cls := func() any { if (nb == 0) { return alSym("none") }; return xaAirH2lVsScanBlks(blocks, 0, nb, subst, valtbl, alSym("none")) }()
+	if (alEq(cls, alSym("none")) || alEq(cls, alSym("off"))) {
+		return nil
+	} else {
+		cr := xaAirOptBlksCfgRpo(blocks, xaAirFnBlkidx(fn))
+		predsM := nth(2, nth(0, cr))
+		idom := nth(3, cr)
+		acc := xaAirH2lVsWalk(nth(1, cr), blocks, idom, predsM, subst, valtbl, alEq(cls, alSym("ok")), map[any]any{}, []any{map[any]any{}, map[any]any{}, map[any]any{}})
+		cse := alVecRef(acc, 0)
+		return alCons(cse, []any{cse, alVecRef(acc, 1), map[any]any{}, map[any]any{}, idom})
+	}
+}
+
+// Published header subtag of vector root `v-op` visible in the current block, or nil.
+func xaAirH2lVsHdrGet(vOp any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if ((vs == nil) || (!(alEq(xaAirVOpTag(vOp), alSym("var"))))) {
+		return nil
+	} else {
+		return xaSbGetVal(xaAirVOpArg1(vOp), alVecRef(vs, 2))
+	}
+}
+
+// Header subtag of known vector `v-op`: the published subtag, else a fresh header load and mask whose subtag is
+// published for the reads this one dominates (only the masked subtag, so the full header word never stays live
+// across later safepoints). Returns `(sub . st)`.
+func xaAirH2lVsHdr(vOp any, st any) any {
+	hit := xaAirH2lVsHdrGet(vOp, st)
+	if (!(hit == nil)) {
+		return alCons(hit, st)
+	} else {
+		hdrr := xaAirH2lEmitFresh("i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), -5}}, st)
+		subr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), alHead(hdrr)}, []any{alSym("imm-i"), 248}}, alTail(hdrr))
+		vs := xaAirH2lStVs(alTail(subr))
+		return alCons(alHead(subr), func() any {
+			if ((vs == nil) || (!(alEq(xaAirVOpTag(vOp), alSym("var"))))) {
+				return alTail(subr)
+			} else {
+				return xaAirH2lStSetVs(alTail(subr), []any{
+					alVecRef(vs, 0),
+					alVecRef(vs, 1),
+					xaSbPut(xaAirVOpArg1(vOp), alHead(subr), alVecRef(vs, 2)),
+					alVecRef(vs, 3),
+					alVecRef(vs, 4),
+				})
+			}
+		}())
+	}
+}
+
+// True when element read `dst` was proven in bounds of the plain-vector length.
+func xaAirH2lVsInbP(dst any, st any) any {
+	vs := xaAirH2lStVs(st)
+	return alAnd(
+		(!(vs == nil)),
+		func() any {
+			return alAnd((!(dst == nil)), func() any { return xaSbHasP(dst, alVecRef(vs, 1)) })
+		},
+	)
+}
+
+// True when the instruction producing `dst` is a read replaced by a dominating one (emit nothing).
+func xaAirH2lVsSkipP(dsts any, st any) any {
+	vs := xaAirH2lStVs(st)
+	return alAnd(
+		(!(vs == nil)),
+		func() any {
+			return alAnd(
+				pairp(dsts),
+				func() any {
+					return alAnd(
+						(alTail(dsts) == nil),
+						func() any {
+							return xaSbHasP(alHead(alHead(dsts)), alVecRef(vs, 0))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
+// was already lowered (blocks lower in index order), else none.
+func xaAirH2lVsEnter(b any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if (vs == nil) {
+		return st
+	} else {
+		d := func() any { if (b == 0) { return nil }; return xaSbGetVal(b, alVecRef(vs, 4)) }()
+		cur := func() any { if (d == nil) { return nil }; return xaSbGetVal(d, alVecRef(vs, 3)) }()
+		return xaAirH2lStSetVs(st, []any{
+			alVecRef(vs, 0),
+			alVecRef(vs, 1),
+			func() any { if (cur == nil) { return map[any]any{} }; return cur }(),
+			alVecRef(vs, 3),
+			alVecRef(vs, 4),
+		})
+	}
+}
+
+// Add each skipped read's `result -> reused result` pair to the refine/check substitution map.
+func xaAirH2lVsMergeSubst(ks any, cse any, subst any) any {
+	if (ks == nil) {
+		return subst
+	} else {
+		return xaAirH2lVsMergeSubst(alTail(ks), cse, xaSbPut(alHead(ks), xaSbGetVal(alHead(ks), cse), subst))
+	}
+}
+
+// Finish lowering block `b`: remember its published headers for the blocks it dominates.
+func xaAirH2lVsLeave(b any, st any) any {
+	vs := xaAirH2lStVs(st)
+	if (vs == nil) {
+		return st
+	} else {
+		return xaAirH2lStSetVs(st, []any{
+			alVecRef(vs, 0),
+			alVecRef(vs, 1),
+			alVecRef(vs, 2),
+			xaSbPut(b, alVecRef(vs, 2), alVecRef(vs, 3)),
+			alVecRef(vs, 4),
+		})
+	}
+}
+
 // Legalize one AIR-H function into AIR-L using module data kinds: seed kinds/substs, compute f64 box
 // elision, lower all blocks, and rebuild indices.
 func xaAirH2lFnWithData(fn any, dataMap any) any {
@@ -15800,16 +17223,34 @@ func xaAirH2lFnWithData(fn any, dataMap any) any {
 	kmap1 := xaAirH2lPropMultiPred(blocks, nb, escan, xaAirH2lPropSinglePred(blocks, 1, nb, alHead(preds), alTail(preds), alTail(escan), nth(3, sr)))
 	valtbl := xaAirFnValtbl(fn)
 	hasReg := xaAirH2lFnHasRegionP(blocks, 0, nb)
+	vsr := func() any { if alTruthy(hasReg) { return nil }; return xaAirH2lVsAnalyze(fn, nth(2, sr), valtbl) }()
+	subst0 := func() any { if (vsr == nil) { return nth(2, sr) }; return xaAirH2lVsMergeSubst(mapKeys(alHead(vsr)), alHead(vsr), nth(2, sr)) }()
 	bpm := xaAirH2lFpBparams(blocks, 0, nb, map[any]any{})
-	fsel := func() any { if alTruthy(hasReg) { return alCons(map[any]any{}, map[any]any{}) }; return xaAirH2lFpSelect(blocks, nb, escan, kmap1, nth(2, sr), valtbl, bpm) }()
+	fsel := func() any { if alTruthy(hasReg) { return alCons(map[any]any{}, map[any]any{}) }; return xaAirH2lFpSelect(blocks, nb, escan, kmap1, subst0, valtbl, bpm) }()
 	conv0 := alHead(fsel)
-	elideM := xaAirH2lF64ElideSet(blocks, nb, valtbl, nth(2, sr), kmap1, conv0, bpm)
-	st0a := xaAirH2lStSetElidebox(xaAirH2lStSetKinds(xaAirH2lMkSt(nth(0, sr), nth(1, sr), nth(2, sr)), kmap1, dataMap), elideM)
-	st0b := func() any { if alTruthy(hasReg) { return xaAirH2lStSetTraptype(st0a, alSym("no-share")) }; return st0a }()
+	pbox := xaAirH2lPboxMap(blocks, 0, nb, valtbl, map[any]any{})
+	elideM := xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, pbox)
+	st0a := xaAirH2lStSetElidebox(xaAirH2lStSetKinds(xaAirH2lMkSt(nth(0, sr), nth(1, sr), subst0), kmap1, dataMap), elideM)
+	st0l := xaAirH2lStSetLocalf(st0a, xaAirH2lLocalfSet(blocks, nb))
+	st0v := func() any { if (vsr == nil) { return st0l }; return xaAirH2lStSetVs(st0l, alTail(vsr)) }()
+	st0b := func() any { if alTruthy(hasReg) { return xaAirH2lStSetTraptype(st0v, alSym("no-share")) }; return st0v }()
 	fpn := func() any { if (alLen(conv0) == 0) { return nil }; return xaAirH2lFpNames(mapKeys(conv0), alTail(fsel), map[any]any{}, map[any]any{}, st0b) }()
 	fp := func() any { if (fpn == nil) { return nil }; return []any{alHead(alHead(fpn)), alTail(alHead(fpn)), bpm} }()
 	st0 := func() any { if (fpn == nil) { return st0b }; return alTail(fpn) }()
-	st1 := xaAirH2lBlksLoop(blocks, 0, nb, valtbl, fp, st0)
+	seed := func() any {
+		if (alLen(pbox) == 0) {
+			if (fp == nil) {
+				return map[any]any{}
+			} else {
+				return nth(1, fp)
+			}
+		} else if (fp == nil) {
+			return pbox
+		} else {
+			return xaAirH2lMergeMaps(mapKeys(pbox), pbox, nth(1, fp))
+		}
+	}()
+	st1 := xaAirH2lBlksLoop(blocks, 0, nb, valtbl, fp, seed, st0)
 	tt := xaAirH2lStTraptype(st1)
 	st2 := func() any { if pairp(tt) { return xaAirH2lEmitSharedTrapBlks(tt, st1) }; return st1 }()
 	rawBlks := reverse(xaAirH2lStFblks(st2))

@@ -56,24 +56,20 @@
 
 ;; Scans ahead to the next byte needing string escaping so plain runs can be sliced verbatim.
 (def xa-std-esc-run (s idx lim)
-  (if (>= idx lim)
+  (if (fx>= idx lim)
     idx
     (let ((cc (char-code-at s idx)))
-      (if (or (equal cc 92)
-            (equal cc 34)
-            (equal cc 10)
-            (equal cc 9)
-            (equal cc 13))
+      (if (or (fx= cc 92) (fx= cc 34) (fx= cc 10) (fx= cc 9) (fx= cc 13))
         idx
-        (xa-std-esc-run s (+ idx 1) lim)))))
+        (xa-std-esc-run s (fx+ idx 1) lim)))))
 
 ;; Alternates raw string slices with escaped characters and appends the closing quote at lim.
 (def xa-std-esc-loop (s idx lim acc)
   (let* ((e (xa-std-esc-run s idx lim))
-         (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
-    (if (>= e lim)
+         (acc2 (if (fx> e idx) (cons (sub s idx e) acc) acc)))
+    (if (fx>= e lim)
       (xa-std-join-rev (cons "\"" acc2))
-      (xa-std-esc-loop s (+ e 1) lim (cons (xa-std-esc-char (char-code-at s e) (sub s e (+ e 1))) acc2)))))
+      (xa-std-esc-loop s (fx+ e 1) lim (cons (xa-std-esc-char (char-code-at s e) nil) acc2)))))
 
 ;; Formats a string as a double-quoted, backslash-escaped Lisp literal.
 (def xa-std-escape-str (s) (xa-std-esc-loop s 0 (len s) (list "\"")))
@@ -340,12 +336,12 @@
     ((equal ch "\\") "\\")
     (t ch)))
 
-;; Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+;; Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
 (def xa-std-scan-run (s idx n term)
-  (if (>= idx n)
+  (if (fx>= idx n)
     idx
     (let ((cc (char-code-at s idx)))
-      (if (or (equal cc term) (equal cc 92)) idx (xa-std-scan-run s (+ idx 1) n term)))))
+      (if (or (fx= cc term) (fx= cc 92)) idx (xa-std-scan-run s (fx+ idx 1) n term)))))
 
 ;; Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 (def xa-std-scan-str (s idx n acc term)
@@ -407,10 +403,10 @@
 
 ;; Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 (def xa-std-all-digits (s idx n)
-  (if (>= idx n)
+  (if (fx>= idx n)
     t
-    (let ((cc (char-code (string-ref s idx))))
-      (if (or (< cc 48) (> cc 57)) nil (xa-std-all-digits s (+ idx 1) n)))))
+    (let ((cc (char-code-at s idx)))
+      (if (or (fx< cc 48) (fx> cc 57)) nil (xa-std-all-digits s (fx+ idx 1) n)))))
 
 ;; Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
 (def xa-std-is-int-str (s)
@@ -1136,9 +1132,26 @@
     (xa-std-undeco-rev (if (fx= dir 1) (reverse (car runs)) (car runs)) nil)
     (xa-std-ms-loop (xa-std-ms-pass runs dir nil) (fx- 0 dir))))
 
-;; Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+;; Initializes tiny decorated sorts with singleton runs in the original reversed order.
 (def xa-std-ms-singles (ks acc)
   (if (null ks) acc (xa-std-ms-singles (cdr ks) (cons (cons (xa-std-deco (car ks)) nil) acc))))
+
+;; Seeds the decorated sort after its first merge pass, preserving that pass's tie order.
+(def xa-std-ms-pairs (ks acc)
+  (if (null ks)
+    (reverse acc)
+    (let* ((tail (cdr ks))
+           (a (xa-std-deco (car ks)))
+           (b (xa-std-deco (car tail)))
+           (run (if (fx<= (xa-std-dcmp b a) 0) (list a b) (list b a))))
+      (xa-std-ms-pairs (cdr tail) (cons run acc)))))
+
+;; With an odd count, the first merge pass would leave the original first key as a singleton.
+(def xa-std-sort-decorated (ks)
+  (let ((runs (if (fx= (fxand (length ks) 1) 0)
+                (xa-std-ms-pairs ks nil)
+                (xa-std-ms-pairs (cdr ks) (list (list (xa-std-deco (car ks))))))))
+    (xa-std-ms-loop runs -1)))
 
 ;; Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
 (def xa-std-all-str-p (xs)
@@ -1329,18 +1342,18 @@
               (if (null t3)
                 (if (and (stringp a) (stringp b) (stringp c))
                   (xa-std-sort3-str a b c ks)
-                  (xa-std-ms-loop (xa-std-ms-singles ks nil) 1))
+                  (xa-std-sort-decorated ks))
                 (let ((d (car t3))
                       (t4 (cdr t3)))
                   (cond
                     ((null t4)
                      (if (and (stringp a) (stringp b) (stringp c) (stringp d))
                        (xa-std-sort4-str a b c d)
-                       (xa-std-ms-loop (xa-std-ms-singles ks nil) 1)))
+                       (xa-std-sort-decorated ks)))
                     ((and (stringp a)
                           (stringp b)
                           (stringp c)
                           (stringp d)
                           (xa-std-all-str-p t4))
                      (xa-std-sort-str-keys a b c d t4))
-                    (t (xa-std-ms-loop (xa-std-ms-singles ks nil) 1))))))))))))
+                    (t (xa-std-sort-decorated ks))))))))))))

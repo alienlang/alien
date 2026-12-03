@@ -76,7 +76,7 @@ pub mod result {
             result::Result::Ok(v) => {
                 v
             }
-            result::Result::Err(_e) => {
+            result::Result::Err(_) => {
                 default
             }
         }
@@ -195,10 +195,10 @@ pub mod result {
     pub fn from_try(r: Val) -> Result<Val, String> {
         if (vecp(r) && (r.len() == 2)) {
             let tag = r[0];
-            let payload = r[1];
             if al_eq(tag, sym("ok")) {
-                result::Result::Ok(payload)
+                result::Result::Ok(r[1])
             } else if al_eq(tag, sym("err")) {
+                let payload = r[1];
                 result::Result::Err((if stringp(payload) { payload } else { format_sexp(payload) }))
             } else {
                 result::Result::Err("from-try: invalid try result")

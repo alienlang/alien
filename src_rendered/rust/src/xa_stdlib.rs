@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -102,7 +102,7 @@ pub fn xa_std_esc_run(s: Val, idx: Val, lim: Val) -> Val {
         if ((cc == 92) || (cc == 34) || (cc == 10) || (cc == 9) || (cc == 13)) {
             idx
         } else {
-            xa_std_esc_run(s, (idx + 1), lim)
+            xa_std_esc_run(s, al_wrap((idx + 1)), lim)
         }
     }
 }
@@ -118,10 +118,7 @@ pub fn xa_std_esc_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
     if (e >= lim) {
         xa_std_join_rev(cons("\"", acc2))
     } else {
-        xa_std_esc_loop(s, (e + 1), lim, cons(
-            xa_std_esc_char(al_at(s, e), (&s[e..(e + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-            acc2
-        ))
+        xa_std_esc_loop(s, al_wrap((e + 1)), lim, cons(xa_std_esc_char(al_at(s, e), None), acc2))
     }
 }
 
@@ -489,7 +486,7 @@ pub fn xa_std_unesc(ch: Val) -> Val {
     }
 }
 
-/// Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+/// Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
 pub fn xa_std_scan_run(s: Val, idx: Val, n: Val, term: Val) -> Val {
     if (idx >= n) {
         idx
@@ -498,7 +495,7 @@ pub fn xa_std_scan_run(s: Val, idx: Val, n: Val, term: Val) -> Val {
         if ((cc == term) || (cc == 92)) {
             idx
         } else {
-            xa_std_scan_run(s, (idx + 1), n, term)
+            xa_std_scan_run(s, al_wrap((idx + 1)), n, term)
         }
     }
 }
@@ -609,11 +606,11 @@ pub fn xa_std_all_digits(s: Val, idx: Val, n: Val) -> Val {
     if (idx >= n) {
         true
     } else {
-        let cc = char_code(string_ref(s, idx));
+        let cc = al_at(s, idx);
         if ((cc < 48) || (cc > 57)) {
             None
         } else {
-            xa_std_all_digits(s, (idx + 1), n)
+            xa_std_all_digits(s, al_wrap((idx + 1)), n)
         }
     }
 }
@@ -1790,13 +1787,36 @@ pub fn xa_std_ms_loop(runs: Val, dir: Val) -> Val {
     }
 }
 
-/// Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+/// Initializes tiny decorated sorts with singleton runs in the original reversed order.
 pub fn xa_std_ms_singles(ks: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
         xa_std_ms_singles(tail(ks), cons(cons(xa_std_deco(head(ks)), None), acc))
     }
+}
+
+/// Seeds the decorated sort after its first merge pass, preserving that pass's tie order.
+pub fn xa_std_ms_pairs(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let tail_2 = tail(ks);
+        let a = xa_std_deco(head(ks));
+        let b = xa_std_deco(head(tail_2));
+        let run = (if (xa_std_dcmp(b, a) <= 0) { vec![a, b] } else { vec![b, a] });
+        xa_std_ms_pairs(tail(tail_2), cons(run, acc))
+    }
+}
+
+/// With an odd count, the first merge pass would leave the original first key as a singleton.
+pub fn xa_std_sort_decorated(ks: Val) -> Val {
+    let runs = if ((ks.len() & 1) == 0) {
+        xa_std_ms_pairs(ks, None)
+    } else {
+        xa_std_ms_pairs(tail(ks), vec![vec![xa_std_deco(head(ks))]])
+    };
+    xa_std_ms_loop(runs, -1)
 }
 
 /// Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
@@ -2055,7 +2075,7 @@ pub fn xa_std_sort_keys(ks: Val) -> Val {
                     if (stringp(a) && stringp(b) && stringp(c)) {
                         xa_std_sort3_str(a, b, c, ks)
                     } else {
-                        xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                        xa_std_sort_decorated(ks)
                     }
                 } else {
                     let d = head(t3);
@@ -2064,12 +2084,12 @@ pub fn xa_std_sort_keys(ks: Val) -> Val {
                         if (stringp(a) && stringp(b) && stringp(c) && stringp(d)) {
                             xa_std_sort4_str(a, b, c, d)
                         } else {
-                            xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                            xa_std_sort_decorated(ks)
                         }
                     } else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xa_std_all_str_p(t4))) {
                         xa_std_sort_str_keys(a, b, c, d, t4)
                     } else {
-                        xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                        xa_std_sort_decorated(ks)
                     }
                 }
             }

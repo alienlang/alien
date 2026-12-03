@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 544 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 546 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -206,18 +206,24 @@ func xaJoinRev(revxs XaIrStrList) string {
 	return xaJoinChunks(reverse(revxs))
 }
 
-// Tail-recursively prepend elements of a list in reverse order onto an accumulator.
+// Prepend elements in reverse order, processing pairs of elements per tail-loop iteration.
 func xaRevPrepend(xs []any, acc any) any {
 	if (xs == nil) {
 		return acc
 	} else {
-		return xaRevPrepend(alTail(xs), alCons(alHead(xs), acc))
+		rest := alTail(xs)
+		out := alCons(alHead(xs), acc)
+		if (rest == nil) {
+			return out
+		} else {
+			return xaRevPrepend(alTail(rest), alCons(alHead(rest), out))
+		}
 	}
 }
 
-// Append two lists tail-recursively without non-tail recursion under Stage-0.
+// Append two lists, copying only the first rather than building and then copying its reversal.
 func xaAppendFast(xs []any, ys []any) []any {
-	return xaRevPrepend(reverse(xs), ys)
+	return append(xs, ys)
 }
 
 // Tail-recursive list-length counter used by IR and Alien-S validation.
@@ -6641,22 +6647,12 @@ func xaIdxTailLen(base int64) int64 {
 
 // Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
 func xaAlign8Pad(n int64) int64 {
-	rem := (n & 7)
-	if (rem == 0) {
-		return 0
-	} else {
-		return alWrap((8 - rem))
-	}
+	return (alWrap((0 - n)) & 7)
 }
 
 // Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
 func xaAlign16Pad(n int64) int64 {
-	rem := (n & 15)
-	if (rem == 0) {
-		return 0
-	} else {
-		return alWrap((16 - rem))
-	}
+	return (alWrap((0 - n)) & 15)
 }
 
 // Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
@@ -7081,11 +7077,16 @@ func xaPushAsciiRaw(s any, acc any) any {
 	}
 }
 
-// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-func xaEncMovrrRaw(dst any, src any, acc any) any {
+// Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+func xaEncRrWord(opc int64, dst int64, src int64) int64 {
 	rex := xaRexW1(xaRegHi(src), xaRegHi(dst))
 	mrm := xaModrm(3, xaRegLo(src), xaRegLo(dst))
-	return alCons(xaPk3(rex, 137, mrm), acc)
+	return (216172782113783808 | (rex | (alWrap((opc << 8)) | alWrap((mrm << 16)))))
+}
+
+// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+func xaEncMovrrRaw(dst any, src any, acc any) any {
+	return alCons(xaEncRrWord(137, dst, src), acc)
 }
 
 // Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
@@ -7827,14 +7828,10 @@ func xaEncVextractf128Raw(xdst any, ysrc any, imm8 any, acc any) any {
 	return alCons(xaPk6(196, b1, b2, 25, mrm, (imm8 & 255)), acc)
 }
 
-// Encode 64-bit register-register ALU/cmp/test instruction (REX.W opc ModRM).
+// Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
 func xaEncAlurrRaw(ins any, op any, acc any) any {
-	opc := xaAluRrOpcode(op)
-	dst := nth(1, ins)
-	src := nth(2, ins)
-	rex := xaRexW1(xaRegHi(src), xaRegHi(dst))
-	mrm := xaModrm(3, xaRegLo(src), xaRegLo(dst))
-	return alCons(xaPk3(rex, opc, mrm), acc)
+	operands := alTail(ins)
+	return alCons(xaEncRrWord(xaAluRrOpcode(op), alHead(operands), alHead(alTail(operands))), acc)
 }
 
 // Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
@@ -8254,54 +8251,68 @@ func xaPass1Loop(insts any, pos any, vbase any, tbl any) any {
 		return alCons(pos, tbl)
 	} else {
 		ins := alHead(insts)
+		rest := alTail(insts)
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
 		case 0:
-			return xaPass1Loop(alTail(insts), pos, vbase, xaLblPut(nth(1, ins), alWrap((vbase + pos)), tbl))
+			return xaPass1Loop(rest, pos, vbase, xaLblPut(alHead(alTail(ins)), alWrap((vbase + pos)), tbl))
 		case 46, 47:
-			return xaPass1Loop(alTail(insts), alWrap((pos + 8)), vbase, tbl)
+			return xaPass1Loop(rest, alWrap((pos + 8)), vbase, tbl)
 		case 48:
-			return xaPass1Loop(alTail(insts), alWrap((pos + alLen(nth(1, ins)))), vbase, tbl)
+			return xaPass1Loop(rest, alWrap((pos + alLen(alHead(alTail(ins))))), vbase, tbl)
 		case 49:
-			return xaPass1Loop(alTail(insts), alWrap((pos + nth(1, ins))), vbase, tbl)
+			return xaPass1Loop(rest, alWrap((pos + alHead(alTail(ins)))), vbase, tbl)
 		case 50:
-			return xaPass1Loop(alTail(insts), alWrap((pos + xaAlign8Pad(pos))), vbase, tbl)
+			return xaPass1Loop(rest, alWrap((pos + xaAlign8Pad(pos))), vbase, tbl)
 		default:
-			return xaPass1Loop(alTail(insts), alWrap((pos + xaInstSize(ins, pos))), vbase, tbl)
+			return xaPass1Loop(rest, alWrap((pos + xaInstSize(ins, pos))), vbase, tbl)
 		}
 	}
 }
 
-// Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks.
+// Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
+func xaPushDataU64Raw(n any, acc any) any {
+	if alEq(n, 0) {
+		return alCons(-8, acc)
+	} else if ((n >= -1152921504606846976) && (n <= 1152921504606846975)) {
+		return alCons(bytesU64(n), acc)
+	} else {
+		return xaPushU64Raw(n, acc)
+	}
+}
+
+// Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word.
 func xaPass2RawLoop(insts any, pos any, vbase any, lbls any, acc any) any {
 	if (insts == nil) {
 		return acc
 	} else {
 		ins := alHead(insts)
+		rest := alTail(insts)
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
 		case 0:
-			return xaPass2RawLoop(alTail(insts), pos, vbase, lbls, acc)
+			return xaPass2RawLoop(rest, pos, vbase, lbls, acc)
 		case 46:
-			return xaPass2RawLoop(alTail(insts), alWrap((pos + 8)), vbase, lbls, xaPushU64Raw(nth(1, ins), acc))
+			return xaPass2RawLoop(rest, alWrap((pos + 8)), vbase, lbls, xaPushDataU64Raw(alHead(alTail(ins)), acc))
 		case 47:
-			return xaPass2RawLoop(alTail(insts), alWrap((pos + 8)), vbase, lbls, xaPushU64Raw(xaLookupLabel(nth(1, ins), lbls), acc))
+			return xaPass2RawLoop(rest, alWrap((pos + 8)), vbase, lbls, xaPushDataU64Raw(xaLookupLabel(alHead(alTail(ins)), lbls), acc))
 		case 48:
-			s := nth(1, ins)
-			return xaPass2RawLoop(alTail(insts), alWrap((pos + alLen(s))), vbase, lbls, xaPushAsciiRaw(s, acc))
+			s := alHead(alTail(ins))
+			n := alLen(s)
+			return xaPass2RawLoop(rest, alWrap((pos + n)), vbase, lbls, func() any { if (n == 0) { return acc }; return alCons(s, acc) }())
 		case 49:
-			n := nth(1, ins)
-			return xaPass2RawLoop(alTail(insts), alWrap((pos + n)), vbase, lbls, xaPushZerosRaw(n, acc))
+			n := alHead(alTail(ins))
+			return xaPass2RawLoop(rest, alWrap((pos + n)), vbase, lbls, xaPushZerosRaw(n, acc))
 		case 50:
 			pad := xaAlign8Pad(pos)
-			return xaPass2RawLoop(alTail(insts), alWrap((pos + pad)), vbase, lbls, xaPushZerosRaw(xaAlign8Pad(alWrap((vbase + pos))), acc))
+			return xaPass2RawLoop(rest, alWrap((pos + pad)), vbase, lbls, xaPushZerosRaw(xaAlign8Pad(alWrap((vbase + pos))), acc))
 		default:
 			sz := xaInstSize(ins, pos)
 			va := alWrap((vbase + pos))
 			nacc := xaEncInstRaw(ins, va, lbls, acc)
-			return xaPass2RawLoop(alTail(insts), alWrap((pos + sz)), vbase, lbls, nacc)
+			return xaPass2RawLoop(rest, alWrap((pos + sz)), vbase, lbls, nacc)
 		}
 	}
 }
@@ -9404,16 +9415,16 @@ func xaStreamResolveParLoop(revacc any, tbl any, resVec any, vidx any, out any) 
 	}
 }
 
-// Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
-func xaStreamResolveAll(revacc any, tbl any) any {
+// Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
+func xaStreamResolveAll(revacc any, tbl any, out any) any {
 	vc := xaStreamCollectVecTasks(revacc, tbl, 0, nil)
 	cnt := alHead(vc)
 	if (cnt >= 4) {
 		tasks := xaStreamTasksToVec(reverse(alTail(vc)))
 		resVec := pmapVec(xaStreamResolveChunkTask, tasks)
-		return xaStreamResolveParLoop(revacc, tbl, resVec, 0, nil)
+		return xaStreamResolveParLoop(revacc, tbl, resVec, 0, out)
 	} else {
-		return xaStreamResolveLoop(revacc, tbl, nil)
+		return xaStreamResolveLoop(revacc, tbl, out)
 	}
 }
 
@@ -9455,10 +9466,10 @@ func xaStreamFinishElfOpts(sst any, rtdata any, udata any, bsssize any, noteDesc
 	entry := xaLookupLabel("_start", tbl3)
 	dmemsz := ((datasz + bsspad) + bsssize)
 	padlen := (dataoff - codeend)
-	r4 := xaPushZerosRaw(padlen, codeacc)
-	r5a := xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, r4)
+	r5a := xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, nil)
 	r5 := xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)
-	bodychunks := xaStreamResolveAll(r5, tbl3)
+	datachunks := reverse(r5)
+	bodychunks := xaStreamResolveAll(codeacc, tbl3, xaPushZerosRaw(padlen, datachunks))
 	noteP := (!(noteDesc == nil))
 	h0 := xaPushElfEhdrPhnumRaw(entry, func() any { if alTruthy(noteP) { return 3 }; return 2 }(), nil)
 	h1 := xaPushElfPhdrRaw(5, 0, vbase, codeend, codeend, h0)

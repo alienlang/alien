@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 544 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 546 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -129,16 +129,21 @@ def xa_join_chunks(xs: XaIrStrList) -> str:
 def xa_join_rev(revxs: XaIrStrList) -> str:
     return xa_join_chunks(reverse(revxs))
 
-# Tail-recursively prepend elements of a list in reverse order onto an accumulator.
+# Prepend elements in reverse order, processing pairs of elements per tail-loop iteration.
 def xa_rev_prepend(xs: list[Any], acc):
     if (xs is None):
         return acc
     else:
-        return xa_rev_prepend(tail(xs), cons(head(xs), acc))
+        rest = tail(xs)
+        out = cons(head(xs), acc)
+        if (rest is None):
+            return out
+        else:
+            return xa_rev_prepend(tail(rest), cons(head(rest), out))
 
-# Append two lists tail-recursively without non-tail recursion under Stage-0.
+# Append two lists, copying only the first rather than building and then copying its reversal.
 def xa_append_fast(xs: list[Any], ys: list[Any]) -> list[Any]:
-    return xa_rev_prepend(reverse(xs), ys)
+    return append(xs, ys)
 
 # Tail-recursive list-length counter used by IR and Alien-S validation.
 def xa_list_len_loop(xs: list[Any], acc: int) -> int:
@@ -5764,19 +5769,11 @@ def xa_idx_tail_len(base: int) -> int:
 
 # Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
 def xa_align8_pad(n: int) -> int:
-    rem = (n & 7)
-    if al_num_eq(rem, 0):
-        return 0
-    else:
-        return al_wrap((8 - rem))
+    return (al_wrap((0 - n)) & 7)
 
 # Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
 def xa_align16_pad(n: int) -> int:
-    rem = (n & 15)
-    if al_num_eq(rem, 0):
-        return 0
-    else:
-        return al_wrap((16 - rem))
+    return (al_wrap((0 - n)) & 15)
 
 # Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
 def xa_inst_size(ins, pos):
@@ -6139,11 +6136,15 @@ def xa_push_ascii_raw(s, acc):
     else:
         return cons(s, acc)
 
-# Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-def xa_enc_movrr_raw(dst, src, acc):
+# Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+def xa_enc_rr_word(opc: int, dst: int, src: int) -> int:
     rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst))
     mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
-    return cons(xa_pk3(rex, 137, mrm), acc)
+    return (216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16)))))
+
+# Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+def xa_enc_movrr_raw(dst, src, acc):
+    return cons(xa_enc_rr_word(137, dst, src), acc)
 
 # Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 def xa_enc_inst_raw(ins, vaddr, lbls, acc):
@@ -6819,14 +6820,10 @@ def xa_enc_vextractf128_raw(xdst, ysrc, imm8, acc):
     mrm = xa_modrm(3, xa_reg_lo(ysrc), xa_reg_lo(xdst))
     return cons(xa_pk6(196, b1, b2, 25, mrm, (imm8 & 255)), acc)
 
-# Encode 64-bit register-register ALU/cmp/test instruction (REX.W opc ModRM).
+# Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
 def xa_enc_alurr_raw(ins, op, acc):
-    opc = xa_alu_rr_opcode(op)
-    dst = nth(1, ins)
-    src = nth(2, ins)
-    rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst))
-    mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
-    return cons(xa_pk3(rex, opc, mrm), acc)
+    operands = tail(ins)
+    return cons(xa_enc_rr_word(xa_alu_rr_opcode(op), head(operands), head(tail(operands))), acc)
 
 # Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
 def xa_enc_ripop_dst(opc, r, lbl, dst, vaddr, acc):
@@ -7187,49 +7184,61 @@ def xa_pass1_loop(insts, pos, vbase, tbl):
         return cons(pos, tbl)
     else:
         ins = head(insts)
+        rest = tail(insts)
         op = head(ins)
         __xar_case_k = op
         if al_equal(__xar_case_k, 0):
-            return xa_pass1_loop(tail(insts), pos, vbase, xa_lbl_put(nth(1, ins), al_wrap((vbase + pos)), tbl))
+            return xa_pass1_loop(rest, pos, vbase, xa_lbl_put(head(tail(ins)), al_wrap((vbase + pos)), tbl))
         elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
-            return xa_pass1_loop(tail(insts), al_wrap((pos + 8)), vbase, tbl)
+            return xa_pass1_loop(rest, al_wrap((pos + 8)), vbase, tbl)
         elif al_equal(__xar_case_k, 48):
-            return xa_pass1_loop(tail(insts), al_wrap((pos + al_len(nth(1, ins)))), vbase, tbl)
+            return xa_pass1_loop(rest, al_wrap((pos + al_len(head(tail(ins))))), vbase, tbl)
         elif al_equal(__xar_case_k, 49):
-            return xa_pass1_loop(tail(insts), al_wrap((pos + nth(1, ins))), vbase, tbl)
+            return xa_pass1_loop(rest, al_wrap((pos + head(tail(ins)))), vbase, tbl)
         elif al_equal(__xar_case_k, 50):
-            return xa_pass1_loop(tail(insts), al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
+            return xa_pass1_loop(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
         else:
-            return xa_pass1_loop(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+            return xa_pass1_loop(rest, al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
 
-# Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks.
+# Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
+def xa_push_data_u64_raw(n, acc):
+    if al_eq(n, 0):
+        return cons(-8, acc)
+    elif ((n >= -1152921504606846976) and (n <= 1152921504606846975)):
+        return cons(bytes_u64(n), acc)
+    else:
+        return xa_push_u64_raw(n, acc)
+
+# Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word.
 def xa_pass2_raw_loop(insts, pos, vbase, lbls, acc):
     if (insts is None):
         return acc
     else:
         ins = head(insts)
+        rest = tail(insts)
         op = head(ins)
         __xar_case_k = op
         if al_equal(__xar_case_k, 0):
-            return xa_pass2_raw_loop(tail(insts), pos, vbase, lbls, acc)
+            return xa_pass2_raw_loop(rest, pos, vbase, lbls, acc)
         elif al_equal(__xar_case_k, 46):
-            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(nth(1, ins), acc))
+            return xa_pass2_raw_loop(rest, al_wrap((pos + 8)), vbase, lbls, xa_push_data_u64_raw(head(tail(ins)), acc))
         elif al_equal(__xar_case_k, 47):
-            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc))
+            return xa_pass2_raw_loop(rest, al_wrap((pos + 8)), vbase, lbls, xa_push_data_u64_raw(xa_lookup_label(head(tail(ins)), lbls), acc))
         elif al_equal(__xar_case_k, 48):
-            s = nth(1, ins)
-            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + al_len(s))), vbase, lbls, xa_push_ascii_raw(s, acc))
+            s = head(tail(ins))
+            n = al_len(s)
+            return xa_pass2_raw_loop(rest, al_wrap((pos + n)), vbase, lbls, (acc if al_num_eq(n, 0) else cons(s, acc)))
         elif al_equal(__xar_case_k, 49):
-            n = nth(1, ins)
-            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
+            n = head(tail(ins))
+            return xa_pass2_raw_loop(rest, al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
         elif al_equal(__xar_case_k, 50):
             pad = xa_align8_pad(pos)
-            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
+            return xa_pass2_raw_loop(rest, al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
         else:
             sz = xa_inst_size(ins, pos)
             va = al_wrap((vbase + pos))
             nacc = xa_enc_inst_raw(ins, va, lbls, acc)
-            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc)
+            return xa_pass2_raw_loop(rest, al_wrap((pos + sz)), vbase, lbls, nacc)
 
 # Round a byte offset up to the next 4096-byte Linux ELF page boundary.
 def xa_page_align(n):
@@ -8188,16 +8197,16 @@ def xa_stream_resolve_par_loop(revacc, tbl, res_vec, vidx, out):
         else:
             return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(el, out))
 
-# Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
-def xa_stream_resolve_all(revacc, tbl):
+# Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
+def xa_stream_resolve_all(revacc, tbl, out):
     vc = xa_stream_collect_vec_tasks(revacc, tbl, 0, None)
     cnt = head(vc)
     if (cnt >= 4):
         tasks = xa_stream_tasks_to_vec(reverse(tail(vc)))
         res_vec = pmap_vec(xa_stream_resolve_chunk_task, tasks)
-        return xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, None)
+        return xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, out)
     else:
-        return xa_stream_resolve_loop(revacc, tbl, None)
+        return xa_stream_resolve_loop(revacc, tbl, out)
 
 # Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 def xa_stream_resolve_loop(revacc, tbl, out):
@@ -8234,10 +8243,10 @@ def xa_stream_finish_elf_opts(sst, rtdata, udata, bsssize, note_desc):
     entry = xa_lookup_label("_start", tbl3)
     dmemsz = ((datasz + bsspad) + bsssize)
     padlen = (dataoff - codeend)
-    r4 = xa_push_zeros_raw(padlen, codeacc)
-    r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4)
+    r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, None)
     r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a)
-    bodychunks = xa_stream_resolve_all(r5, tbl3)
+    datachunks = reverse(r5)
+    bodychunks = xa_stream_resolve_all(codeacc, tbl3, xa_push_zeros_raw(padlen, datachunks))
     note_p = al_bool((not (note_desc is None)))
     h0 = xa_push_elf_ehdr_phnum_raw(entry, (3 if al_truthy(note_p) else 2), None)
     h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0)

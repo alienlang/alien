@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 904 fns, 0 structs | 136 effectful]
+// [Alien pure view (ts) | 929 fns, 0 structs | 137 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -18313,6 +18313,468 @@ export function xaAirM4bNoInlineP(cmod: unknown, prof: unknown): unknown {
   return (al_truthy(prof) ? prof : al_or(xaCmodTraceFn(cmod), () => xaCmodContractsP(cmod)));
 }
 
+/** Find private inlinees using the legacy 95-node AST screen, without admitting a self-recursive peel. */
+export function xaAirM4bInlineCandidates(names: unknown, funs: unknown, counts: unknown, utbl: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const name = head(names);
+    const count = xaO2CcGet(name, counts);
+    const rec = xaSbGetVal(name, funs);
+    const body = nth(3n, rec);
+    const uniq = tail(xaUqUtblGet(name, utbl));
+    const cost = (
+      ((count > 0n) &&
+        (count <= 3n) &&
+        (nth(1n, rec) <= 6n) &&
+        pairp(body) &&
+        (tail(body) === null) &&
+        (uniq === null))
+        ? xaO2InlineAstLoop(body, name, funs, 0n, 0n, 0n)
+        : null
+    );
+    return xaAirM4bInlineCandidates(tail(names), funs, counts, utbl, (
+      (al_truthy(cost) && (nth(1n, cost) === 0n) && ((count === 1n) || (head(cost) <= 35n)))
+        ? mapPut(acc, name, count)
+        : acc
+    ));
+  }
+}
+
+/** Reuse the legacy call-site cost estimate. Dead-definition removal separately proves there are no references. */
+export function xaAirM4bInlinePlan(cmod: unknown): unknown {
+  const locals = xaCmodXcmlocals(cmod);
+  const names = xaCmodXcmfunord(cmod);
+  const exports = xaBuildNameSet(xaCmodXcmexports(cmod), null);
+  const private_ = xaAirM4bInlinePrivate(names, locals, exports, null);
+  if ((private_ === null)) {
+    return new Map();
+  } else {
+    const funs = xaCmodXcmfuns(cmod);
+    const counts = xaO2CcDefuns(names, funs, xaO2CcScan(xaCmodXcmtops(cmod), "", funs, new Map()));
+    return xaAirM4bInlineCandidates(private_, funs, counts, xaCmodUtbl(cmod), new Map());
+  }
+}
+
+/** Collect only private definitions which are not named in an explicit export list. */
+export function xaAirM4bInlinePrivate(names: unknown, locals: unknown, exports: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const name = head(names);
+    return xaAirM4bInlinePrivate(tail(names), locals, exports, (
+      (al_truthy(xaSbGetVal(name, locals)) && (!(al_truthy(xaSbHasP(name, exports)))))
+        ? cons(name, acc)
+        : acc
+    ));
+  }
+}
+
+/** Reject context-sensitive ops and ownership facts before reusing the AIR-H instruction cloner. */
+export function xaAirM4bInlineSafeInsts(insts: unknown, i: unknown, n: unknown, vt: unknown, kinds: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_at(insts, i);
+    const op = xaAirInstOp(ins);
+    return (
+      (!(al_equal(op, "h.catch.enter") ||
+        al_equal(op, "h.catch.exit") ||
+        al_equal(op, "h.arena.enter") ||
+        al_equal(op, "h.arena.exit") ||
+        al_equal(op, "h.clo.new") ||
+        al_equal(op, "h.case") ||
+        al_equal(op, "call.clo") ||
+        al_equal(op, "h.mv.call") ||
+        (al_equal(op, "call.rt") && al_truthy(xaAirVFbipRtP(xaAirVCalleeName(xaAirInstArgs(ins)))))))
+        ? (
+          (!al_truthy(xaAirVIsConsumingP(ins)))
+            ? (
+              (!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique"))))
+                ? (
+                  (!(al_truthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt))))
+                    ? (
+                      al_truthy(xaAirOptHInlineDataOkP(xaAirInstArgs(ins), kinds))
+                        ? xaAirM4bInlineSafeInsts(insts, al_wrap((i + 1n)), n, vt, kinds)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation. */
+export function xaAirM4bInlineReturningBlock(blk: unknown, sigs: unknown, nrets: unknown, rets: unknown, used: unknown, next: unknown): unknown {
+  const term = xaAirBlkTerm(blk);
+  const args = xaAirTermArgs(term);
+  const op = xaAirTermOp(term);
+  const sig = (al_equal(op, "tailcall") ? xaSbGetVal(xaAirVCalleeName(args), sigs) : null);
+  const tret = ((al_truthy(sig) && (xaListLen(sig) > 5n) && pairp(nth(5n, sig))) ? tail(nth(5n, sig)) : "val");
+  if ((!al_truthy(xaAirVTailcallOpP(op)))) {
+    return cons(blk, next);
+  } else if ((al_truthy(sig) &&
+    (xaAirTermAttrs(term) === null) &&
+    (nth(1n, sig) === nrets) &&
+    (((nrets === 1n) && al_equal(tret, head(rets))) || ((nrets > 1n) && al_truthy(nth(4n, sig)))))) {
+    const fr = xaAirM4bInlineResults(rets, used, next, null);
+    const dsts = head(fr);
+    const c = xaAirMkInst(
+      dsts,
+      "call",
+      args,
+      null,
+      xaAirTermSrc(term),
+      ((nrets > 1n) ? [["mv-exact", true]] : null)
+    );
+    const insts = xaAirBlkInsts(blk);
+    const ni = xaAirListToVec(reverse(cons(c, xaAirOptVecToRevList(insts, 0n, al_len(insts), null))));
+    const ret = xaAirMkTerm("ret", xaAirM4bInlineResultOps(dsts, null), xaAirTermSrc(term), null);
+    return cons(
+      xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ni, ret, xaAirBlkAttrs(blk)),
+      tail(fr)
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Make collision-free AIR destinations preserving exact return types for a fixed-width tail call. */
+export function xaAirM4bInlineResults(rets: unknown, used: unknown, next: unknown, acc: unknown): unknown {
+  if ((rets === null)) {
+    return cons(reverse(acc), next);
+  } else {
+    const fr = xaAirOptFreshVar("inlret", next, used);
+    return xaAirM4bInlineResults(tail(rets), used, tail(fr), cons([head(fr), head(rets)], acc));
+  }
+}
+
+/** Project SSA variables from a fixed-width result list. */
+export function xaAirM4bInlineResultOps(dsts: unknown, acc: unknown): unknown {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirM4bInlineResultOps(tail(dsts), cons([sym("var"), head(head(dsts))], acc));
+  }
+}
+
+/** Validate an acyclic lowered body and normalize its fixed-width exits for the existing AIR cloner. */
+export function xaAirM4bInlineCalleeBlocks(blocks: unknown, i: unknown, n: unknown, vt: unknown, kinds: unknown, sigs: unknown, nrets: unknown, rets: unknown, next: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    const blk = al_at(blocks, i);
+    const ins = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const op = xaAirTermOp(term);
+    if (((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+      al_truthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), vt)) &&
+      al_truthy(xaAirM4bInlineSafeInsts(ins, 0n, al_len(ins), vt, kinds)) &&
+      al_truthy((
+        al_equal(op, "ret")
+          ? (
+            al_bool((xaAirTermAttrs(term) === null)) &&
+            al_bool((xaListLen(xaAirTermArgs(term)) === nrets))
+          )
+          : (
+            al_equal(op, "jump")
+              ? true
+              : (
+                al_equal(op, "br")
+                  ? true
+                  : (al_equal(op, "switch") ? true : (al_equal(op, "trap") ? true : xaAirVTailcallOpP(op)))
+              )
+          )
+      )))) {
+      const r = xaAirM4bInlineReturningBlock(blk, sigs, nrets, rets, vt, next);
+      if (al_truthy(r)) {
+        return xaAirM4bInlineCalleeBlocks(blocks, al_wrap((i + 1n)), n, vt, kinds, sigs, nrets, rets, tail(r), cons(head(r), acc));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks. */
+export function xaAirM4bInlineAirCandidates(fns: unknown, plan: unknown, sigs: unknown, kinds: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const name = xaAirFnName(fn);
+    const sig = (plan.has(name) ? xaSbGetVal(name, sigs) : null);
+    const blocks = xaAirFnBlocks(fn);
+    const nb = al_len(blocks);
+    const rets = xaAirFnRets(fn);
+    const nrets = (al_truthy(sig) ? nth(1n, sig) : 0n);
+    const new_ = (
+      (al_truthy(sig) &&
+        (nrets > 0n) &&
+        (xaListLen(rets) === nrets) &&
+        ((nrets === 1n) || al_truthy(nth(4n, sig))) &&
+        (nb <= 16n) &&
+        (xaAirFnCaps(fn) === 0n) &&
+        (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
+        al_truthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn))))
+        ? xaAirM4bInlineCalleeBlocks(blocks, 0n, nb, xaAirFnValtbl(fn), kinds, sigs, nrets, rets, 0n, null)
+        : null
+    );
+    return xaAirM4bInlineAirCandidates(tail(fns), plan, sigs, kinds, (al_truthy(new_) ? mapPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_))) : acc));
+  }
+}
+
+/** Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee. */
+export function xaAirM4bInlineCallCandidate(ins: unknown, caller: unknown, candidates: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  const name = (al_equal(xaAirInstOp(ins), "call") ? xaAirVCalleeName(args) : null);
+  const cand = ((al_truthy(name) && (!(al_equal(name, xaAirFnName(caller))))) ? candidates.get(name) : null);
+  const attrs = xaAirInstAttrs(ins);
+  const dsts = xaAirInstDsts(ins);
+  const vt = xaAirFnValtbl(caller);
+  if ((al_truthy(cand) &&
+    ((attrs === null) || al_equal(attrs, [["mv-exact", true]])) &&
+    (!(al_truthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
+    (!(al_truthy(xaAirOptHInlineDstsUniqueP(dsts, vt)))) &&
+    al_truthy(xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(cand))) &&
+    al_truthy(xaAirOptHInlineArgsMatchP(tail(args), xaAirFnParams(cand), vt)))) {
+    return cand;
+  } else {
+    return null;
+  }
+}
+
+/** Split the original block once per selected call. Never rescan a cloned body, including mutual recursion. */
+export function xaAirM4bInlineBlock(ins: unknown, i: unknown, n: unknown, curName: unknown, params: unknown, attrs: unknown, term: unknown, caller: unknown, candidates: unknown, acc: unknown, ctx: unknown): unknown {
+  if ((i >= n)) {
+    return [
+      cons(xaAirMkBlk(0n, curName, params, xaAirListToVec(reverse(acc)), term, attrs), nth(4n, ctx)),
+      nth(0n, ctx),
+      nth(1n, ctx),
+      nth(2n, ctx),
+      nth(3n, ctx),
+      nth(5n, ctx)
+    ];
+  } else {
+    const site = al_at(ins, i);
+    const cand = ((nth(5n, ctx) < 3n) ? xaAirM4bInlineCallCandidate(site, caller, candidates) : null);
+    if ((cand === null)) {
+      return xaAirM4bInlineBlock(ins, al_wrap((i + 1n)), n, curName, params, attrs, term, caller, candidates, cons(site, acc), ctx);
+    } else {
+      const blocks = xaAirFnBlocks(cand);
+      const src = xaAirInstSrc(site);
+      const abn = xaAirOptHInlineAllocBnames(blocks, 0n, al_len(blocks), nth(2n, ctx), nth(3n, ctx), new Map());
+      const bmap = nth(2n, abn);
+      const post = xaAirOptFreshVar("inljoin", nth(1n, abn), nth(0n, abn));
+      const entry = bmap.get(xaAirBlkName(al_at(blocks, 0n)));
+      const args = tail(xaAirInstArgs(site));
+      const bp = xaAirOptHInlineBindParams(
+        xaAirFnParams(cand),
+        args,
+        src,
+        nth(0n, ctx),
+        xaAirFnValtbl(caller),
+        nth(1n, ctx),
+        new Map(),
+        acc,
+        0n
+      );
+      const jmp = xaAirMkTerm("jump", [[sym("blk-ref"), entry, null]], src, null);
+      const pre = xaAirMkBlk(0n, curName, params, xaAirListToVec(reverse(nth(4n, bp))), jmp, attrs);
+      const crpo = head(xaAirOptBlksRpo(blocks, xaAirFnBlkidx(cand)));
+      const cl = xaAirOptHInlineCloneBlksRpo(
+        crpo,
+        blocks,
+        bmap,
+        head(post),
+        src,
+        nth(0n, bp),
+        nth(1n, bp),
+        nth(2n, bp),
+        nth(3n, bp),
+        0n,
+        new Map()
+      );
+      const out = xaAirM4bInlineClones(nth(5n, cl), 0n, nth(4n, cl), cons(pre, nth(4n, ctx)));
+      const postParams = xaAirM4bInlinePostParams(xaAirInstDsts(site), xaAirInstFacts(site), null);
+      const next = [
+        nth(0n, cl),
+        nth(2n, cl),
+        mapPut(nth(0n, abn), head(post), true),
+        tail(post),
+        out,
+        al_wrap((nth(5n, ctx) + 1n))
+      ];
+      return xaAirM4bInlineBlock(ins, al_wrap((i + 1n)), n, head(post), postParams, null, term, caller, candidates, null, next);
+    }
+  }
+}
+
+/** Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs. */
+export function xaAirM4bInlineClones(blks: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirM4bInlineClones(blks, al_wrap((i + 1n)), n, cons(blks.get(i), acc));
+  }
+}
+
+/** Bind the original call result names, including all MV slots, on the continuation block. */
+export function xaAirM4bInlinePostParams(dsts: unknown, facts: unknown, acc: unknown): unknown {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(dsts);
+    return xaAirM4bInlinePostParams(tail(dsts), facts, cons([xaAirVDstName(d), xaAirVDstType(d), facts], acc));
+  }
+}
+
+/** Walk only original blocks and preserve the original function when no call was changed. */
+export function xaAirM4bInlineBlocks(blocks: unknown, i: unknown, n: unknown, caller: unknown, candidates: unknown, ctx: unknown): unknown {
+  if ((i >= n)) {
+    if ((nth(5n, ctx) === 0n)) {
+      return caller;
+    } else {
+      return xaAirOptRebuildFn(caller, xaAirListToVec(reverse(nth(4n, ctx))));
+    }
+  } else {
+    const blk = al_at(blocks, i);
+    const ins = xaAirBlkInsts(blk);
+    const r = xaAirM4bInlineBlock(ins, 0n, al_len(ins), xaAirBlkName(blk), xaAirBlkParams(blk), xaAirBlkAttrs(blk), xaAirBlkTerm(blk), caller, candidates, null, ctx);
+    return xaAirM4bInlineBlocks(blocks, al_wrap((i + 1n)), n, caller, candidates, [nth(1n, r), nth(2n, r), nth(3n, r), nth(4n, r), nth(0n, r), nth(5n, r)]);
+  }
+}
+
+/** Rewrite callers with a small per-function expansion budget, retaining original exported definitions. */
+export function xaAirM4bInlineAirFns(fns: unknown, candidates: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    const blocks = xaAirFnBlocks(fn);
+    const nb = al_len(blocks);
+    const nf = xaAirM4bInlineBlocks(blocks, 0n, nb, fn, candidates, [xaAirFnValtbl(fn), 0n, xaAirOptHInlineSeedBnames(blocks, 0n, nb, new Map()), 0n, null, 0n]);
+    return xaAirM4bInlineAirFns(tail(fns), candidates, cons(nf, acc));
+  }
+}
+
+/** Lower the whole module once to make cross-worker call replacement and dead-definition removal agree. */
+export function xaAirM4bInlineModule(cmod: unknown, topFn: unknown, plan: unknown): unknown {
+  const sr = xaAirLScanCmod(cmod, topFn, null);
+  const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
+  const defs = nth(1n, tail(sr));
+  const n = xaListLen(defs);
+  const pureClo = xaAirLCmodPureCloP(cmod, true);
+  const hd = (
+    (n >= 64n)
+      ? xaAirMergeLowerChunks(pmapVec(
+        xaAirParLowerChunk,
+        xaAirSplitChunksLoop(defs, 0n, 8n, al_wrap(al_div(n, 8n)), al_mod(n, 8n), 0n, 1000000n, sigs, topFn, pureClo, null, null, null)
+      ), 0n, null, null)
+      : (() => {
+        const r = xaAirParLowerChunk([0n, defs, sigs, topFn, pureClo]);
+        if (al_truthy(xaAirErrP(r))) {
+          throw new Error(tail(r));
+        } else {
+          return tail(r);
+        }
+      })()
+  );
+  const fns = head(hd);
+  const data = tail(hd);
+  const kinds = xaAirOptHInlineBuildDataKinds(data, new Map());
+  const cands = xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, new Map());
+  if ((al_len(cands) === 0n)) {
+    return null;
+  } else {
+    const rw = xaAirM4bInlineAirFns(fns, cands, null);
+    const live = xaAirM4bInlineLiveFns(rw, cands, new Map());
+    const shaken = xaAirM4bInlineShakeFns(rw, cands, live, new Map(), null);
+    return cons(xaAirMkMod("module", data, head(shaken), ["target-independent"]), tail(shaken));
+  }
+}
+
+/** Prove a private definition has no remaining direct call, tail call, or closure reference. */
+export function xaAirM4bInlineLiveName(op: unknown, args: unknown, candidates: unknown, live: unknown): unknown {
+  if ((al_truthy(xaAirVCallOpP(op)) || al_equal(op, "h.clo.new"))) {
+    const name = xaAirVCalleeName(args);
+    if (candidates.has(name)) {
+      return mapPut(live, name, true);
+    } else {
+      return live;
+    }
+  } else {
+    return live;
+  }
+}
+
+/** Accumulate candidate references in one lowered instruction vector. */
+export function xaAirM4bInlineLiveInsts(ins: unknown, i: unknown, n: unknown, candidates: unknown, live: unknown): unknown {
+  if ((i >= n)) {
+    return live;
+  } else {
+    const in_ = al_at(ins, i);
+    return xaAirM4bInlineLiveInsts(ins, al_wrap((i + 1n)), n, candidates, xaAirM4bInlineLiveName(xaAirInstOp(in_), xaAirInstArgs(in_), candidates, live));
+  }
+}
+
+/** Include terminators so a surviving tail call keeps its target and closure metadata. */
+export function xaAirM4bInlineLiveBlocks(blocks: unknown, i: unknown, n: unknown, candidates: unknown, live: unknown): unknown {
+  if ((i >= n)) {
+    return live;
+  } else {
+    const b = al_at(blocks, i);
+    const ins = xaAirBlkInsts(b);
+    const term = xaAirBlkTerm(b);
+    const next = xaAirM4bInlineLiveName(xaAirTermOp(term), xaAirTermArgs(term), candidates, live);
+    return xaAirM4bInlineLiveBlocks(blocks, al_wrap((i + 1n)), n, candidates, xaAirM4bInlineLiveInsts(ins, 0n, al_len(ins), candidates, next));
+  }
+}
+
+/** Scan all rewritten functions, including top-level and lifted closures, before filtering any definitions. */
+export function xaAirM4bInlineLiveFns(fns: unknown, candidates: unknown, live: unknown): unknown {
+  if ((fns === null)) {
+    return live;
+  } else {
+    const blocks = xaAirFnBlocks(head(fns));
+    return xaAirM4bInlineLiveFns(tail(fns), candidates, xaAirM4bInlineLiveBlocks(blocks, 0n, al_len(blocks), candidates, live));
+  }
+}
+
+/** Keep emitted code in order; retain runtime hooks even when they have no source-level callers. */
+export function xaAirM4bInlineShakeFns(fns: unknown, candidates: unknown, live: unknown, dead: unknown, kept: unknown): unknown {
+  if ((fns === null)) {
+    return cons(reverse(kept), dead);
+  } else {
+    const fn = head(fns);
+    const name = xaAirFnName(fn);
+    if ((candidates.has(name) &&
+      (!live.has(name)) &&
+      (!al_truthy(xaFpStdHookP(name))) &&
+      (!al_truthy(xaAirRtJitFnNameP(name))))) {
+      return xaAirM4bInlineShakeFns(tail(fns), candidates, live, mapPut(dead, name, true), kept);
+    } else {
+      return xaAirM4bInlineShakeFns(tail(fns), candidates, live, dead, cons(fn, kept));
+    }
+  }
+}
+
+/** Drop closure and backtrace data for the private definitions removed from codegen. */
+export function xaAirM4bInlineKeepOrd(names: unknown, dead: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirM4bInlineKeepOrd(tail(names), dead, (dead.has(head(names)) ? acc : cons(head(names), acc)));
+  }
+}
+
 /** Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state. */
 export function xaAirM4bWorkerCmod(mod: unknown, prof: unknown): unknown {
   return makeXaCmod(
@@ -18675,14 +19137,52 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
 /**
  * Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
  * it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+ * Select the compiled image only when the inlining delta stays below 1% of the original ELF size.
  */
 /** @caps (!jit !try) */
-export function xaCompileAirM4bCmodElf(cmod0: unknown, prof: unknown): unknown {
+export function xaCompileAirM4bCmodElf(cmod: unknown, prof: unknown): unknown {
+  const verifyP = al_or(xaCmodSandboxP(cmod), () => al_bool((!(xaCmodCaps(cmod) === null))));
+  const enabled = (
+    al_truthy(xaCmodO2P(cmod))
+      ? (al_bool((!al_truthy(verifyP))) && al_bool((!(al_truthy(xaAirM4bNoInlineP(cmod, prof))))))
+      : null
+  );
+  const plan = (al_truthy(enabled) ? xaAirM4bInlinePlan(cmod) : new Map());
+  const baseline = xaCompileAirM4bCmodElfPlan(cmod, prof);
+  const alt = ((al_len(plan) === 0n) ? null : xaAirM4bInlineElf(cmod, plan));
+  if ((al_truthy(alt) && ((head(alt) * 100n) <= (head(baseline) * 101n)))) {
+    return alt;
+  } else {
+    return baseline;
+  }
+}
+
+/** Compile the rewritten module with the normal M4b runtime and codegen stages. */
+export function xaAirM4bInlineElf(cmod: unknown, plan: unknown): unknown {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+  const rw = xaAirM4bInlineModule(cmod, topFn, plan);
+  if ((rw === null)) {
+    return null;
+  } else {
+    const ord = xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), tail(rw), null);
+    const next = xaCmodUpd(cmod, _funord, ord);
+    return xaAirM4bFinishHmod(next, topFn, null, true, true, head(rw));
+  }
+}
+
+/** Emit the unchanged M4b pipeline for normal builds and as the size-guard reference. */
+/** @caps (!jit !try) */
+export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown): unknown {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
   const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
   const noInl = xaAirM4bNoInlineP(cmod0, prof);
+  const inlineP = (
+    al_truthy(xaCmodO2P(cmod0))
+      ? (al_bool((noInl === null)) && al_bool((verifyP === null)))
+      : null
+  );
   const parFusedP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 64n))));
   if (al_truthy(parFusedP)) {
     const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
@@ -18708,8 +19208,8 @@ export function xaCompileAirM4bCmodElf(cmod0: unknown, prof: unknown): unknown {
       const nworkers = ((nF0 >= 160n) ? 8n : 4n);
       const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
       const cmodw = xaAirM4bWorkerCmod(cmodp, prof);
-      const wopts = [preJitP, prof, (al_truthy(xaCmodO2P(cmod0)) ? al_bool((noInl === null)) : null)];
       const id0 = xaCmodXcmid(cmodp);
+      const wopts = [preJitP, prof, inlineP];
       const tasks = xaAirSplitFusedChunksLoop(defs, 0n, nworkers, 0n, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null);
       const rawVec = pmapVec(xaAirM4bParFusedChunk, tasks);
       const topRaw = (
@@ -18783,66 +19283,66 @@ export function xaCompileAirM4bCmodElf(cmod0: unknown, prof: unknown): unknown {
       );
     }
   } else {
-    const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
     const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
     const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-    const hfuncs0 = xaAirModFuncs(hmod);
-    const modData = xaAirModData(hmod);
-    const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-    const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
-    const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-    const inlineP = (
-      al_truthy(xaCmodO2P(cmod0))
-        ? (al_bool((noInl === null)) && al_bool((verifyP === null)))
-        : null
-    );
-    const hfuncs1 = (
-      al_truthy(inlineP)
-        ? xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, new Map()))
-        : hfuncs0
-    );
-    const hmod1 = (
-      al_truthy(inlineP)
-        ? xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod))
-        : hmod
-    );
-    const lmod0 = xaAirOptCompileHmodOpts(null, hmod1, (al_truthy(inlineP) ? inlineP : noInl));
-    const lmod = (
-      (prof === null)
-        ? lmod0
-        : xaAirMkMod(
-          xaAirModName(lmod0),
-          xaAirModData(lmod0),
-          xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null),
-          xaAirModAttrs(lmod0)
-        )
-    );
-    const usesJitP = xaAirRtModUsesJitP(lmod);
-    const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);
-    const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
-    const s2 = xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP);
-    const cmod0d = nth(0n, s2);
-    const sst2 = nth(1n, s2);
-    const bcloRefs = nth(2n, s2);
-    const jitSyms = nth(3n, s2);
-    const ipr = xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2);
-    const modf = head(ipr);
-    const sstf = tail(ipr);
-    const bcloRefsF = (
-      al_truthy(usesJitP)
-        ? bcloRefs
-        : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
-    );
-    const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
-    const udata = xaBuildUserData(modf);
-    return xaStreamFinishElfOpts(
-      sstf,
-      rtdata,
-      udata,
-      0n,
-      (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null)
-    );
+    return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod);
   }
+}
+
+/** Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data. */
+export function xaAirM4bFinishHmod(cmod0: unknown, topFn: unknown, prof: unknown, inlineP: unknown, noInl: unknown, hmod: unknown): unknown {
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const modData = xaAirModData(hmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const hfuncs1 = (
+    al_truthy(inlineP)
+      ? xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, new Map()))
+      : hfuncs0
+  );
+  const hmod1 = (
+    al_truthy(inlineP)
+      ? xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod))
+      : hmod
+  );
+  const lmod0 = xaAirOptCompileHmodOpts(null, hmod1, (al_truthy(inlineP) ? inlineP : noInl));
+  const lmod = (
+    (prof === null)
+      ? lmod0
+      : xaAirMkMod(
+        xaAirModName(lmod0),
+        xaAirModData(lmod0),
+        xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null),
+        xaAirModAttrs(lmod0)
+      )
+  );
+  const usesJitP = xaAirRtModUsesJitP(lmod);
+  const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);
+  const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
+  const s2 = xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP);
+  const cmod0d = nth(0n, s2);
+  const sst2 = nth(1n, s2);
+  const bcloRefs = nth(2n, s2);
+  const jitSyms = nth(3n, s2);
+  const ipr = xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2);
+  const modf = head(ipr);
+  const sstf = tail(ipr);
+  const bcloRefsF = (
+    al_truthy(usesJitP)
+      ? bcloRefs
+      : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+  );
+  const rtdata = xaAirM4bRtDataOpts(bcloRefsF, jitSyms);
+  const udata = xaBuildUserData(modf);
+  return xaStreamFinishElfOpts(
+    sstf,
+    rtdata,
+    udata,
+    0n,
+    (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null)
+  );
 }
 
 /** Default-option M4b build (no profiling, contracts, or tracing). */

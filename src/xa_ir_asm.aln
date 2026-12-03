@@ -69,12 +69,18 @@
 ;; Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
 (def xa-join-rev ((revxs xa-ir-str-list)) -> str (xa-join-chunks (reverse revxs)))
 
-;; Tail-recursively prepend elements of a list in reverse order onto an accumulator.
+;; Prepend elements in reverse order, processing pairs of elements per tail-loop iteration.
 (def xa-rev-prepend ((xs list) acc)
-  (if (null xs) acc (xa-rev-prepend (cdr xs) (cons (car xs) acc))))
+  (if (null xs)
+    acc
+    (let ((rest (cdr xs))
+          (out (cons (car xs) acc)))
+      (if (null rest)
+        out
+        (xa-rev-prepend (cdr rest) (cons (car rest) out))))))
 
-;; Append two lists tail-recursively without non-tail recursion under Stage-0.
-(def xa-append-fast ((xs list) (ys list)) -> list (xa-rev-prepend (reverse xs) ys))
+;; Append two lists, copying only the first rather than building and then copying its reversal.
+(def xa-append-fast ((xs list) (ys list)) -> list (append xs ys))
 
 ;; Tail-recursive list-length counter used by IR and Alien-S validation.
 (def xa-list-len-loop ((xs list) (acc i64)) -> i64
@@ -4026,10 +4032,10 @@
 (def xa-idx-tail-len ((base i64)) -> i64 (xa-idx-disp-tail-len base 0))
 
 ;; Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
-(def xa-align8-pad ((n i64)) -> i64 (let ((rem (fxand n 7))) (if (fx= rem 0) 0 (fx- 8 rem))))
+(def xa-align8-pad ((n i64)) -> i64 (fxand (fx- 0 n) 7))
 
 ;; Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
-(def xa-align16-pad ((n i64)) -> i64 (let ((rem (fxand n 15))) (if (fx= rem 0) 0 (fx- 16 rem))))
+(def xa-align16-pad ((n i64)) -> i64 (fxand (fx- 0 n) 15))
 
 ;; Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
 (def xa-inst-size (ins pos)
@@ -4222,11 +4228,15 @@
 ;; Push a non-empty raw byte string directly onto the packed machine-code chunk list.
 (def xa-push-ascii-raw (s acc) (if (fx= (len s) 0) acc (cons s acc)))
 
-;; Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-(def xa-enc-movrr-raw (dst src acc)
+;; Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+(def xa-enc-rr-word ((opc i64) (dst i64) (src i64)) -> i64
   (let* ((rex (xa-rex-w1 (xa-reg-hi src) (xa-reg-hi dst)))
          (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-    (cons (xa-pk3 rex 137 mrm) acc)))
+    (fxor 216172782113783808 (fxor rex (fxor (fxshl opc 8) (fxshl mrm 16))))))
+
+;; Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+(def xa-enc-movrr-raw (dst src acc)
+  (cons (xa-enc-rr-word 137 dst src) acc))
 
 ;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 (def xa-enc-inst-raw (ins vaddr lbls acc)
@@ -4709,14 +4719,10 @@
          (mrm (xa-modrm 3 (xa-reg-lo ysrc) (xa-reg-lo xdst))))
     (cons (xa-pk6 196 b1 b2 25 mrm (fxand imm8 255)) acc)))
 
-;; Encode 64-bit register-register ALU/cmp/test instruction (REX.W opc ModRM).
+;; Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
 (def xa-enc-alurr-raw (ins op acc)
-  (let* ((opc (xa-alu-rr-opcode op))
-         (dst (nth 1 ins))
-         (src (nth 2 ins))
-         (rex (xa-rex-w1 (xa-reg-hi src) (xa-reg-hi dst)))
-         (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-    (cons (xa-pk3 rex opc mrm) acc)))
+  (let ((operands (cdr ins)))
+    (cons (xa-enc-rr-word (xa-alu-rr-opcode op) (car operands) (car (cdr operands))) acc)))
 
 ;; Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
 (def xa-enc-ripop-dst (opc r lbl dst vaddr acc)
@@ -5028,39 +5034,48 @@
   (if (null insts)
     (cons pos tbl)
     (let* ((ins (car insts))
+           (rest (cdr insts))
            (op (car ins)))
       (case op
-        (0 (xa-pass1-loop (cdr insts) pos vbase (xa-lbl-put (nth 1 ins) (fx+ vbase pos) tbl)))
-        ((46 47) (xa-pass1-loop (cdr insts) (fx+ pos 8) vbase tbl))
-        (48 (xa-pass1-loop (cdr insts) (fx+ pos (len (nth 1 ins))) vbase tbl))
-        (49 (xa-pass1-loop (cdr insts) (fx+ pos (nth 1 ins)) vbase tbl))
-        (50 (xa-pass1-loop (cdr insts) (fx+ pos (xa-align8-pad pos)) vbase tbl))
-        (else (xa-pass1-loop (cdr insts) (fx+ pos (xa-inst-size ins pos)) vbase tbl))))))
+        (0 (xa-pass1-loop rest pos vbase (xa-lbl-put (car (cdr ins)) (fx+ vbase pos) tbl)))
+        ((46 47) (xa-pass1-loop rest (fx+ pos 8) vbase tbl))
+        (48 (xa-pass1-loop rest (fx+ pos (len (car (cdr ins)))) vbase tbl))
+        (49 (xa-pass1-loop rest (fx+ pos (car (cdr ins))) vbase tbl))
+        (50 (xa-pass1-loop rest (fx+ pos (xa-align8-pad pos)) vbase tbl))
+        (else (xa-pass1-loop rest (fx+ pos (xa-inst-size ins pos)) vbase tbl))))))
 
-;; Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks.
+;; Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
+(def xa-push-data-u64-raw (n acc)
+  (cond
+    ((eq n 0) (cons -8 acc))
+    ((and (>= n -1152921504606846976) (<= n 1152921504606846975)) (cons (bytes-u64 n) acc))
+    (t (xa-push-u64-raw n acc))))
+
+;; Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word.
 (def xa-pass2-raw-loop (insts pos vbase lbls acc)
   (if (null insts)
     acc
     (let* ((ins (car insts))
+           (rest (cdr insts))
            (op (car ins)))
       (case op
-        (0 (xa-pass2-raw-loop (cdr insts) pos vbase lbls acc))
-        (46 (xa-pass2-raw-loop (cdr insts) (fx+ pos 8) vbase lbls (xa-push-u64-raw (nth 1 ins) acc)))
-        (47 (xa-pass2-raw-loop (cdr insts) (fx+ pos 8) vbase lbls (xa-push-u64-raw (xa-lookup-label (nth 1 ins) lbls) acc)))
+        (0 (xa-pass2-raw-loop rest pos vbase lbls acc))
+        (46 (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (car (cdr ins)) acc)))
+        (47 (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (xa-lookup-label (car (cdr ins)) lbls) acc)))
         (48
-         (let ((s (nth 1 ins)))
-           (xa-pass2-raw-loop (cdr insts) (fx+ pos (len s)) vbase lbls (xa-push-ascii-raw s acc))))
+         (let* ((s (car (cdr ins))) (n (len s)))
+           (xa-pass2-raw-loop rest (fx+ pos n) vbase lbls (if (fx= n 0) acc (cons s acc)))))
         (49
-         (let ((n (nth 1 ins)))
-           (xa-pass2-raw-loop (cdr insts) (fx+ pos n) vbase lbls (xa-push-zeros-raw n acc))))
+         (let ((n (car (cdr ins))))
+           (xa-pass2-raw-loop rest (fx+ pos n) vbase lbls (xa-push-zeros-raw n acc))))
         (50
          (let ((pad (xa-align8-pad pos)))
-           (xa-pass2-raw-loop (cdr insts) (fx+ pos pad) vbase lbls (xa-push-zeros-raw (xa-align8-pad (fx+ vbase pos)) acc))))
+           (xa-pass2-raw-loop rest (fx+ pos pad) vbase lbls (xa-push-zeros-raw (xa-align8-pad (fx+ vbase pos)) acc))))
         (else
          (let* ((sz (xa-inst-size ins pos))
                 (va (fx+ vbase pos))
                 (nacc (xa-enc-inst-raw ins va lbls acc)))
-           (xa-pass2-raw-loop (cdr insts) (fx+ pos sz) vbase lbls nacc)))))))
+           (xa-pass2-raw-loop rest (fx+ pos sz) vbase lbls nacc)))))))
 
 ;; Round a byte offset up to the next 4096-byte Linux ELF page boundary.
 (def xa-page-align (n)
@@ -5872,15 +5887,15 @@
          (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec (fx+ vidx 1) (cons (at res-vec vidx) out)))
         (t (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons el out)))))))
 
-;; Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
-(def xa-stream-resolve-all (revacc tbl)
+;; Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
+(def xa-stream-resolve-all (revacc tbl out)
   (let* ((vc (xa-stream-collect-vec-tasks revacc tbl 0 nil))
          (cnt (car vc)))
     (if (fx>= cnt 4)
       (let* ((tasks (xa-stream-tasks-to-vec (reverse (cdr vc))))
              (res-vec (pmap-vec xa-stream-resolve-chunk-task tasks)))
-        (xa-stream-resolve-par-loop revacc tbl res-vec 0 nil))
-      (xa-stream-resolve-loop revacc tbl nil))))
+        (xa-stream-resolve-par-loop revacc tbl res-vec 0 out))
+      (xa-stream-resolve-loop revacc tbl out))))
 
 ;; Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 (def xa-stream-resolve-loop (revacc tbl out)
@@ -5914,10 +5929,10 @@
          (entry (xa-lookup-label "_start" tbl3))
          (dmemsz (+ (+ datasz bsspad) bsssize))
          (padlen (- dataoff codeend))
-         (r4 (xa-push-zeros-raw padlen codeacc))
-         (r5a (xa-pass2-raw-loop rtnorm 0 datavaddr tbl3 r4))
+         (r5a (xa-pass2-raw-loop rtnorm 0 datavaddr tbl3 nil))
          (r5 (xa-pass2-raw-loop unorm rtdsz datavaddr tbl3 r5a))
-         (bodychunks (xa-stream-resolve-all r5 tbl3))
+         (datachunks (reverse r5))
+         (bodychunks (xa-stream-resolve-all codeacc tbl3 (xa-push-zeros-raw padlen datachunks)))
          (note-p (not (null note-desc)))
          (h0 (xa-push-elf-ehdr-phnum-raw entry (if note-p 3 2) nil))
          (h1 (xa-push-elf-phdr-raw 5 0 vbase codeend codeend h0))

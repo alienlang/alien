@@ -1154,15 +1154,14 @@
                   (xat-audit-walk fn (xat-push-same-bound args bound rem)
                                   arities builtins specials issues))
                  (t
-                  (let* ((iss1 (cond
+                  (let* ((arity (get arities h))
+                         (iss1 (cond
                                  ((has bound h)
                                   (cons (cat fn ":call_local:" h) issues))
-                                 ((has arities h)
-                                  (let ((exp (get arities h))
-                                        (got (xat-list-len args)))
-                                    (if (fx= got exp)
-                                      issues
-                                      (cons (cat fn ":arity:" h) issues))))
+                                 ((not (null arity))
+                                  (if (fx= (xat-list-len args) arity)
+                                    issues
+                                    (cons (cat fn ":arity:" h) issues)))
                                  ((has builtins h) issues)
                                  (t (cons (cat fn ":unknown:" h) issues)))))
                     (xat-audit-walk fn (xat-push-same-bound args bound rem)
@@ -1203,11 +1202,12 @@
 
 ;;; 100% Self-Tail-Recursion Audit (explicit-stack, tail-recursive)
 
-;; Push a list of expressions onto the tail-recursion audit stack with a uniform tail-position flag.
+;; Push only compound expressions: the tail auditor cannot find a direct call in an atom.
 (def xat-tr-push-all (xs flag stk)
   (if (null (pairp xs))
     stk
-    (xat-tr-push-all (cdr xs) flag (cons (cons (car xs) flag) stk))))
+    (let ((expr (car xs)))
+      (xat-tr-push-all (cdr xs) flag (if (pairp expr) (cons (cons expr flag) stk) stk)))))
 
 ;; Push a sequential body onto the tail-recursion stack with only the final form inheriting tail position.
 (def xat-tr-push-seq (xs tail-flag stk)
@@ -1381,42 +1381,35 @@
       (xat-skip-sp s (fx+ i0 1) n)
       i0)))
 
-;; Scan newline-anchored `(kw name ...)` occurrences in a file string and record them in a HAMT map.
-(def xat-scan-kw-in-str (txt kw-nl kw-len pos n fname sib-map)
-  (let ((hit (string-find txt kw-nl pos)))
-    (if (fx< hit 0)
+;; Record a definition at `(`, recognizing the same four literal heads in one scan.
+(def xat-scan-def-at (txt pos n fname sib-map)
+  (let ((kw-len (cond
+                  ((string-eq-at txt pos "(def ") 5)
+                  ((string-eq-at txt pos "(defun ") 7)
+                  ((string-eq-at txt pos "(defun-local ") 13)
+                  ((string-eq-at txt pos "(def- ") 6)
+                  (t 0))))
+    (if (fx= kw-len 0)
       sib-map
-      (let* ((st (xat-scan-def-name-start txt (fx+ hit kw-len) n))
+      (let* ((st (xat-scan-def-name-start txt (fx+ pos kw-len) n))
              (en (xat-scan-sym-end txt st n)))
         (if (fx> en st)
           (let ((nm (string-downcase (sub txt st en))))
-            (xat-scan-kw-in-str txt kw-nl kw-len en n fname
-              (if (has sib-map nm) sib-map (put sib-map nm fname))))
-          (xat-scan-kw-in-str txt kw-nl kw-len (fx+ hit kw-len) n fname sib-map))))))
+            (if (has sib-map nm) sib-map (put sib-map nm fname)))
+          sib-map)))))
 
-;; Scan both offset-0 and newline-anchored `(kw name ...)` definitions in a tool `.aln` file.
-(def xat-scan-kw-in-file (txt kw fname sib-map)
-  (let* ((n (len txt))
-         (kw0 (cat "(" kw " "))
-         (kw0-len (len kw0))
-         (kw-nl (cat "\n" kw0))
-         (m0 (if (string-eq-at txt 0 kw0)
-               (let* ((st (xat-scan-def-name-start txt kw0-len n))
-                      (en (xat-scan-sym-end txt st n)))
-                 (if (fx> en st)
-                   (let ((nm (string-downcase (sub txt st en))))
-                     (if (has sib-map nm) sib-map (put sib-map nm fname)))
-                   sib-map))
-               sib-map)))
-    (xat-scan-kw-in-str txt kw-nl (fx+ kw0-len 1) 0 n fname m0)))
+;; Walk all newline-anchored definition candidates, preserving the first file for each name.
+(def xat-scan-def-lines (txt pos n fname sib-map)
+  (let ((hit (string-find txt "\n(def" pos)))
+    (if (fx< hit 0)
+      sib-map
+      (let ((start (fx+ hit 1)))
+        (xat-scan-def-lines txt start n fname (xat-scan-def-at txt start n fname sib-map))))))
 
-;; Harvest all top-level `defun`/`def`/`defun-local`/`def-` names from a tool source file.
+;; Harvest definition names at byte zero and after newlines without rescanning for each head.
 (def xat-scan-file-defuns (txt fname sib-map)
-  (->> sib-map
-    (xat-scan-kw-in-file txt "defun" fname)
-    (xat-scan-kw-in-file txt "def" fname)
-    (xat-scan-kw-in-file txt "defun-local" fname)
-    (xat-scan-kw-in-file txt "def-" fname)))
+  (let ((n (len txt)))
+    (xat-scan-def-lines txt 0 n fname (xat-scan-def-at txt 0 n fname sib-map))))
 
 ;; Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 (def xat-scan-siblings-loop (parent-dir files sib-map fcnt) !fs-ro
@@ -1464,20 +1457,20 @@
         f
         (xat-find-def-form (cdr forms) name)))))
 
-;; Decode backtick/dollar-escaped parens in embedded stdlib string chunks back into Lisp source.
-(def xat-decode-emb (s i n acc)
-  (if (fx>= i n)
-    (string-join (reverse acc) "")
-    (let ((c (char-code-at s i)))
-      (xat-decode-emb s
-        (fx+ i 1)
-        n
-        (cons
-          (cond
-            ((fx= c 96) "(")
-            ((fx= c 36) ")")
-            (t (sub s i (fx+ i 1))))
-          acc)))))
+;; Decode escaped parens in runs, allocating one substring per run rather than one per byte.
+(def xat-decode-emb (s i n tick dollar acc)
+  (let ((hit (cond
+               ((fx< tick 0) dollar)
+               ((or (fx< dollar 0) (fx< tick dollar)) tick)
+               (t dollar))))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub s i n) acc)))
+      (let* ((next (fx+ hit 1))
+             (tick-p (fx= hit tick))
+             (acc2 (cons (if tick-p "(" ")") (cons (sub s i hit) acc))))
+        (xat-decode-emb s next n
+          (if tick-p (bytes-find-byte s next 96) tick)
+          (if tick-p dollar (bytes-find-byte s next 36)) acc2)))))
 
 ;; Extract all `xa-std-*` definition names from parsed stdlib forms.
 (def xat-std-def-names (forms acc)
@@ -1507,7 +1500,8 @@
     (if (or (null c1) (null c2))
       "Phase 0 embedded-stdlib parity: chunk defs not found"
       (let* ((raw (string-join (reverse (xat-collect-strs c2 (xat-collect-strs c1 nil))) ""))
-             (dec (xat-decode-emb raw 0 (len raw) nil))
+             (dec (xat-decode-emb raw 0 (len raw)
+                    (bytes-find-byte raw 0 96) (bytes-find-byte raw 0 36) nil))
              (en (xat-std-def-names (xa-std-parse-lisp dec) nil))
              (sn (xat-std-def-names src-forms nil))
              (m1 (xat-first-missing en sn))
@@ -14861,35 +14855,35 @@
       (print (car lines))
       (xat-rg-print-lines (cdr lines) (if (xat-contains (car lines) "[KNOWN]") (fx+ kn 1) kn)))))
 
-;; Lexicographically compare two strings byte-by-byte for deterministic corpus ordering.
-(def xat-str-lt-loop (a b idx na nb)
-  (cond
-    ((fx>= idx na) (fx< na nb))
-    ((fx>= idx nb) nil)
-    ((fx< (at a idx) (at b idx)) t)
-    ((fx> (at a idx) (at b idx)) nil)
-    (t (xat-str-lt-loop a b (fx+ idx 1) na nb))))
+;; Check monotonic filename order before allocating merge runs.
+(def xat-sorted-strs-p (prev xs)
+  (or (null xs)
+      (and (not (xat-str-lt (car xs) prev)) (xat-sorted-strs-p (car xs) (cdr xs)))))
 
-;; Strict lexicographic string less-than comparator.
+;; Compare filename bytes using the same lexicographic order as canonical map keys.
 (def xat-str-lt (a b)
-  (xat-str-lt-loop a b 0 (len a) (len b)))
+  (fx< (xa-std-cmp-str a b) 0))
 
-;; Insert one string into an already-sorted list (insertion sort step).
-(def xat-insert-str (x xs acc)
+;; Take half of a filename list; reversing this prefix does not change the sort result.
+(def xat-sort-strs-split (xs n left)
+  (if (fx= n 0)
+    (values left xs)
+    (xat-sort-strs-split (cdr xs) (fx- n 1) (cons (car xs) left))))
+
+;; Merge two ordered runs, building the prefix reversed for a tail-recursive merge.
+(def xat-sort-strs-merge (a b acc)
   (cond
-    ((null xs) (xat-rev-prepend acc (list x)))
-    ((xat-str-lt x (car xs)) (xat-rev-prepend acc (cons x xs)))
-    (t (xat-insert-str x (cdr xs) (cons (car xs) acc)))))
+    ((null a) (xat-rev-prepend acc b))
+    ((null b) (xat-rev-prepend acc a))
+    ((xat-str-lt (car b) (car a)) (xat-sort-strs-merge a (cdr b) (cons (car b) acc)))
+    (t (xat-sort-strs-merge (cdr a) b (cons (car a) acc)))))
 
-;; Sort a list of corpus filenames lexicographically via insertion sort.
-(def xat-sort-strs-loop (xs sorted)
-  (if (null xs)
-    sorted
-    (xat-sort-strs-loop (cdr xs) (xat-insert-str (car xs) sorted nil))))
-
-;; Return a sorted copy of a string list for deterministic parallel regression reporting.
+;; Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 (def xat-sort-strs (xs)
-  (xat-sort-strs-loop xs nil))
+  (if (or (null xs) (xat-sorted-strs-p (car xs) (cdr xs)))
+    xs
+    (bind (left right) (xat-sort-strs-split xs (fx/ (xat-list-len xs) 2) nil)
+      (xat-sort-strs-merge (xat-sort-strs left) (xat-sort-strs right) nil))))
 
 ;; Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `air`, `air-o2`, `m4b`, `a64`, `noair`).
 (def xat-rg-mode-valid (m)
@@ -14913,10 +14907,10 @@
     ((equal (car modes) m) t)
     (t (xat-rg-has (cdr modes) m))))
 
-;; Filter a directory listing down to `.aln` regression case filenames.
+;; Filter to regression `.aln` names; reversing here tends to restore checkout order.
 (def xat-rg-collect-files (files acc)
   (if (null files)
-    (reverse acc)
+    acc
     (let ((f (car files)))
       (if (and (xat-endswith f ".aln") (fx> (len f) 4))
         (xat-rg-collect-files (cdr files) (cons f acc))
@@ -15049,7 +15043,7 @@
                     (xat-rg-prepare-loop (cdr files) dir kmap qemu
                       (cons spec specs-rev) b7))))))))))))
 
-;; Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
+;; Resolve the corpus and known divergences before dispatch so every worker sees the same order.
 (def xat-rg-prepare (cfg td) (!fs !exec)
   (let* ((dir (get cfg "regress-dir"))
          (st (sys-stat dir)))
@@ -15289,15 +15283,14 @@
         ((and (vecp msg) (fx= (len msg) 4) (eq (at msg 0) 'rg-ok))
          (let* ((wpid (at msg 1))
                 (name (at msg 2))
-                (nmap (xat-rg-store-pairs res-map name (at msg 3)))
-                (nactive (if (has active wpid) (del active wpid) active)))
+                (nmap (xat-rg-store-pairs res-map name (at msg 3))))
            (if (null rem-jobs)
              (progn
                (send wpid nil)
-               (xat-rg-pool-loop nil (fx- pending 1) alive nmap nactive))
+               (xat-rg-pool-loop nil (fx- pending 1) alive nmap (del active wpid)))
              (progn
                (send wpid (car rem-jobs))
-               (xat-rg-pool-loop (cdr rem-jobs) pending alive nmap (put nactive wpid (car rem-jobs)))))))
+               (xat-rg-pool-loop (cdr rem-jobs) pending alive nmap (put active wpid (car rem-jobs)))))))
         (t (xat-rg-pool-loop rem-jobs pending alive res-map active))))))
 
 ;; Canonical display mode order for one case: o1, o2, gc64k, eval, then AIR modes in header order (omitting a64 when qemu is missing).
@@ -15899,15 +15892,14 @@
         ((and (vecp msg) (fx= (len msg) 4) (eq (at msg 0) 'rg-ok))
          (let* ((wpid (at msg 1))
                 (name (at msg 2))
-                (nrg (xat-rg-store-pairs rg-map name (at msg 3)))
-                (nactive (if (has active wpid) (del active wpid) active)))
+                (nrg (xat-rg-store-pairs rg-map name (at msg 3))))
            (if (null rem-jobs)
              (progn
                (send wpid nil)
-               (xat-unified-pool-loop nil (fx- pending 1) alive ph-map nrg nactive))
+               (xat-unified-pool-loop nil (fx- pending 1) alive ph-map nrg (del active wpid)))
              (progn
                (send wpid (car rem-jobs))
-               (xat-unified-pool-loop (cdr rem-jobs) pending alive ph-map nrg (put nactive wpid (car rem-jobs)))))))
+               (xat-unified-pool-loop (cdr rem-jobs) pending alive ph-map nrg (put active wpid (car rem-jobs)))))))
         (t (xat-unified-pool-loop rem-jobs pending alive ph-map rg-map active))))))
 
 ;; Strip a single trailing newline before re-printing captured worker stdout/stderr.

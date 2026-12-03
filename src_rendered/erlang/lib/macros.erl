@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(macros).
 -export([]).
 
@@ -44,11 +44,11 @@ valid_sym_p(S) ->
                                                 true -> nil;
                                                 false -> case (Low =:= "unquote-splicing") of
                                                     true -> nil;
-                                                    false -> case ((N >= 5) andalso (al_sub(Low, 0, 5) =:= "__xa_")) of
+                                                    false -> case al_truthy(string_eq_at(Low, 0, "__xa_")) of
                                                         true -> nil;
-                                                        false -> case ((N >= 6) andalso (al_sub(Low, 0, 6) =:= "__xam_")) of
+                                                        false -> case al_truthy(string_eq_at(Low, 0, "__xam_")) of
                                                             true -> nil;
-                                                            false -> case ((N >= 7) andalso (al_sub(Low, 0, 7) =:= "xa-std-")) of
+                                                            false -> case al_truthy(string_eq_at(Low, 0, "xa-std-")) of
                                                                 true -> nil;
                                                                 false -> true
                                                             end
@@ -124,56 +124,43 @@ thread_first_loop(Acc, Steps) ->
         false -> thread_first_loop(thread_step(Acc, al_car(Steps), "->"), al_cdr(Steps))
     end.
 
-%% Rewrites each doto step to take the shared target gensym as its first argument in original order.
+%% Prepends the reversed steps to the final target form in a single pass.
+% local
+doto_body(Rev, Tail) ->
+    case (Rev =:= nil orelse Rev =:= []) of
+        true -> Tail;
+        false -> doto_body(al_cdr(Rev), [al_car(Rev) | Tail])
+    end.
+
+%% Rewrites each doto step in source order, then builds the body ending in the shared target.
 % local
 doto_steps(Vsym, Steps, Acc) ->
     case (Steps =:= nil orelse Steps =:= []) of
-        true -> lists:reverse(Acc);
+        true -> doto_body(Acc, [Vsym]);
         false -> doto_steps(Vsym, al_cdr(Steps), [thread_step(Vsym, al_car(Steps), "doto") | Acc])
     end.
 
-%% Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
-%% and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
+%% Classifies each legacy result once, preserving the original error and evaluating each initializer once.
 % local
 expand_let_ok(Bnds, Body, Rgs, Vgs, Idx) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> seq_body(Body);
         false ->
             B = al_car(Bnds),
-            Var = al_car(B),
-            Expr = al_nth(1, B),
-            Rsym = al_sym((al_str(Rgs) ++ ("_" ++ al_str(Idx)))),
-            Vsym = al_sym((al_str(Vgs) ++ ("_" ++ al_str(Idx)))),
+            Rsym = al_sym((al_str(Rgs) ++ "_" ++ al_str(Idx))),
             Rest = expand_let_ok(al_cdr(Bnds), Body, Rgs, Vgs, (Idx + 1)),
             [
                 'let',
-                [[Rsym, Expr]],
+                [[Rsym, al_car(al_cdr(B))]],
                 [
-                    'if',
-                    [
-                        match,
-                        Rsym,
-                        [['or', [cons, [quote, err], '_'], [cons, nil, '_'], [vec, [quote, err], '_']], [quote, true]],
-                        ['_', nil]
-                    ],
+                    match,
                     Rsym,
                     [
-                        'let',
-                        [
-                            [
-                                Var,
-                                [
-                                    match,
-                                    Rsym,
-                                    [[cons, [quote, ok], Vsym], Vsym],
-                                    [[cons, true, Vsym], Vsym],
-                                    [[vec, [quote, ok], Vsym], Vsym],
-                                    ['_', [error, "let-ok: expected ok/err result"]]
-                                ]
-                            ]
-                        ],
-                        Rest
-                    ]
+                        ['or', [cons, [quote, ok], Vgs], [cons, true, Vgs], [vec, [quote, ok], Vgs]],
+                        ['let', [[al_car(B), Vgs]], Rest]
+                    ],
+                    [['or', [cons, [quote, err], '_'], [cons, nil, '_'], [vec, [quote, err], '_']], Rsym],
+                    ['_', [error, "let-ok: expected ok/err result"]]
                 ]
             ]
     end.
@@ -503,24 +490,12 @@ expand_do_with(Bf, Bnds, Body, Dgs, Idx) ->
 %% Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
 % @macro
 when_(Cond, Body) ->
-    case (Body =:= nil orelse Body =:= []) of
-        true -> ['if', Cond, nil, nil];
-        false -> case al_null(al_cdr(Body)) of
-            true -> ['if', Cond, al_car(Body), nil];
-            false -> ['if', Cond, ([progn] ++ Body), nil]
-        end
-    end.
+    ['if', Cond, seq_body(Body), nil].
 
 %% Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
 % @macro
 unless(Cond, Body) ->
-    case (Body =:= nil orelse Body =:= []) of
-        true -> ['if', Cond, nil, nil];
-        false -> case al_null(al_cdr(Body)) of
-            true -> ['if', Cond, nil, al_car(Body)];
-            false -> ['if', Cond, nil, ([progn] ++ Body)]
-        end
-    end.
+    ['if', Cond, nil, seq_body(Body)].
 
 %% Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
 %% or evaluates the optional single else expression (default nil) otherwise.
@@ -541,13 +516,12 @@ if_let(Bnd, Then, Else) ->
 % @macro
 when_let(Bnd, Body) ->
     _Ok = check_binding_pair(Bnd, "when-let"),
-    case (Body =:= nil orelse Body =:= []) of
-        true -> ['let', [['val#', al_nth(1, Bnd)]], ['if', 'val#', nil, nil]];
-        false -> case al_null(al_cdr(Body)) of
-            true -> ['let', [['val#', al_nth(1, Bnd)]], ['if', 'val#', ['let', [[al_car(Bnd), 'val#']], al_car(Body)], nil]];
-            false -> ['let', [['val#', al_nth(1, Bnd)]], ['if', 'val#', ['let', [[al_car(Bnd), 'val#']], ([progn] ++ Body)], nil]]
-        end
-    end.
+    Val = 'val#',
+    Then = case (Body =:= nil orelse Body =:= []) of
+        true -> nil;
+        false -> ['let', [[al_car(Bnd), Val]], seq_body(Body)]
+    end,
+    ['let', [[Val, al_car(al_cdr(Bnd))]], ['if', Val, Then, nil]].
 
 %% Thread-first macro: pipes x as the first argument through each successive step form or symbol.
 % @macro
@@ -562,7 +536,7 @@ doto(Expr, Steps) ->
         false ->
             Vs = 'v#',
             Forms = doto_steps(Vs, Steps, nil),
-            (['let'] ++ [[[Vs, Expr]]] ++ Forms ++ [Vs])
+            ['let' | [[[Vs, Expr]] | Forms]]
     end.
 
 %% Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
@@ -730,9 +704,6 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
-
-al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
-al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

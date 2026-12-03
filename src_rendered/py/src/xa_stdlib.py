@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -136,14 +136,14 @@ def xa_std_esc_run(s, idx, lim):
         return idx
     else:
         cc = al_at(s, idx)
-        if (al_equal(cc, 92) or
-            al_equal(cc, 34) or
-            al_equal(cc, 10) or
-            al_equal(cc, 9) or
-            al_equal(cc, 13)):
+        if (al_num_eq(cc, 92) or
+            al_num_eq(cc, 34) or
+            al_num_eq(cc, 10) or
+            al_num_eq(cc, 9) or
+            al_num_eq(cc, 13)):
             return idx
         else:
-            return xa_std_esc_run(s, (idx + 1), lim)
+            return xa_std_esc_run(s, al_wrap((idx + 1)), lim)
 
 # Alternates raw string slices with escaped characters and appends the closing quote at lim.
 def xa_std_esc_loop(s, idx, lim, acc):
@@ -152,7 +152,7 @@ def xa_std_esc_loop(s, idx, lim, acc):
     if (e >= lim):
         return xa_std_join_rev(cons("\"", acc2))
     else:
-        return xa_std_esc_loop(s, (e + 1), lim, cons(xa_std_esc_char(al_at(s, e), al_sub(s, e, (e + 1))), acc2))
+        return xa_std_esc_loop(s, al_wrap((e + 1)), lim, cons(xa_std_esc_char(al_at(s, e), None), acc2))
 
 # Formats a string as a double-quoted, backslash-escaped Lisp literal.
 def xa_std_escape_str(s):
@@ -469,16 +469,16 @@ def xa_std_unesc(ch):
     else:
         return ch
 
-# Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+# Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
 def xa_std_scan_run(s, idx, n, term):
     if (idx >= n):
         return idx
     else:
         cc = al_at(s, idx)
-        if (al_equal(cc, term) or al_equal(cc, 92)):
+        if (al_num_eq(cc, term) or al_num_eq(cc, 92)):
             return idx
         else:
-            return xa_std_scan_run(s, (idx + 1), n, term)
+            return xa_std_scan_run(s, al_wrap((idx + 1)), n, term)
 
 # Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 def xa_std_scan_str(s, idx, n, acc, term):
@@ -560,11 +560,11 @@ def xa_std_all_digits(s, idx, n):
     if (idx >= n):
         return True
     else:
-        cc = char_code(string_ref(s, idx))
+        cc = al_at(s, idx)
         if ((cc < 48) or (cc > 57)):
             return None
         else:
-            return xa_std_all_digits(s, (idx + 1), n)
+            return xa_std_all_digits(s, al_wrap((idx + 1)), n)
 
 # Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
 def xa_std_is_int_str(s):
@@ -1540,12 +1540,32 @@ def xa_std_ms_loop(runs, dir):
     else:
         return xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), al_wrap((0 - dir)))
 
-# Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+# Initializes tiny decorated sorts with singleton runs in the original reversed order.
 def xa_std_ms_singles(ks, acc):
     if (ks is None):
         return acc
     else:
         return xa_std_ms_singles(tail(ks), cons(cons(xa_std_deco(head(ks)), None), acc))
+
+# Seeds the decorated sort after its first merge pass, preserving that pass's tie order.
+def xa_std_ms_pairs(ks, acc):
+    if (ks is None):
+        return reverse(acc)
+    else:
+        tail_2 = tail(ks)
+        a = xa_std_deco(head(ks))
+        b = xa_std_deco(head(tail_2))
+        run = ([a, b] if (xa_std_dcmp(b, a) <= 0) else [b, a])
+        return xa_std_ms_pairs(tail(tail_2), cons(run, acc))
+
+# With an odd count, the first merge pass would leave the original first key as a singleton.
+def xa_std_sort_decorated(ks):
+    runs = (
+        xa_std_ms_pairs(ks, None)
+        if al_num_eq((al_len(ks) & 1), 0)
+        else xa_std_ms_pairs(tail(ks), [[xa_std_deco(head(ks))]])
+    )
+    return xa_std_ms_loop(runs, -1)
 
 # Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
 def xa_std_all_str_p(xs):
@@ -1765,7 +1785,7 @@ def xa_std_sort_keys(ks):
                     if (stringp(a) and stringp(b) and stringp(c)):
                         return xa_std_sort3_str(a, b, c, ks)
                     else:
-                        return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                        return xa_std_sort_decorated(ks)
                 else:
                     d = head(t3)
                     t4 = tail(t3)
@@ -1773,9 +1793,9 @@ def xa_std_sort_keys(ks):
                         if (stringp(a) and stringp(b) and stringp(c) and stringp(d)):
                             return xa_std_sort4_str(a, b, c, d)
                         else:
-                            return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                            return xa_std_sort_decorated(ks)
                     elif (stringp(a) and stringp(b) and stringp(c) and stringp(d) and al_truthy(xa_std_all_str_p(t4))):
                         return xa_std_sort_str_keys(a, b, c, d, t4)
                     else:
-                        return xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                        return xa_std_sort_decorated(ks)
 

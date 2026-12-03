@@ -108,7 +108,6 @@ function result__resultUnwrapOr(r, default_) {
     return v;
   }
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Result__Err")) {
-    const _e = __xar_m.err;
     return default_;
   }
   return null;
@@ -248,10 +247,10 @@ function result__listHeadOpt(xs) {
 function result__fromTry(r) {
   if ((vecp(r) && (al_len(r) === 2n))) {
     const tag = al_vec_ref(r, 0n);
-    const payload = al_vec_ref(r, 1n);
     if (al_eq(tag, sym("ok"))) {
-      return Result__Ok(payload);
+      return Result__Ok(al_vec_ref(r, 1n));
     } else if (al_eq(tag, sym("err"))) {
+      const payload = al_vec_ref(r, 1n);
       return Result__Err((stringp(payload) ? payload : formatSexp(payload)));
     } else {
       return Result__Err("from-try: invalid try result");

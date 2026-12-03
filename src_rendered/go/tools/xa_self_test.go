@@ -1981,13 +1981,12 @@ func xatAuditWalk(fn any, stk any, arities any, builtins any, specials any, issu
 				} else if alHas(specials, h) {
 					return xatAuditWalk(fn, xatPushSameBound(args, bound, rem), arities, builtins, specials, issues)
 				} else {
+					arity := alGet(arities, h)
 					iss1 := func() any {
 						if alHas(bound, h) {
 							return alCons(alCat(fn, ":call_local:", h), issues)
-						} else if alHas(arities, h) {
-							exp := alGet(arities, h)
-							got := xatListLen(args)
-							if (got == exp) {
+						} else if (!(arity == nil)) {
+							if (xatListLen(args) == arity) {
 								return issues
 							} else {
 								return alCons(alCat(fn, ":arity:", h), issues)
@@ -2048,12 +2047,13 @@ func xatStaticAudit(forms any, arities any) any {
 	return xatStaticAuditLoop(forms, arities, xatStage0BuiltinsMap(), xatSpecialsMap(), nil)
 }
 
-// Push a list of expressions onto the tail-recursion audit stack with a uniform tail-position flag.
+// Push only compound expressions: the tail auditor cannot find a direct call in an atom.
 func xatTrPushAll(xs any, flag any, stk any) any {
 	if (pairp(xs) == nil) {
 		return stk
 	} else {
-		return xatTrPushAll(alTail(xs), flag, alCons(alCons(alHead(xs), flag), stk))
+		expr := alHead(xs)
+		return xatTrPushAll(alTail(xs), flag, func() any { if pairp(expr) { return alCons(alCons(expr, flag), stk) }; return stk }())
 	}
 }
 
@@ -2288,57 +2288,54 @@ func xatScanDefNameStart(s any, idx any, n any) any {
 	}
 }
 
-// Scan newline-anchored `(kw name ...)` occurrences in a file string and record them in a HAMT map.
-func xatScanKwInStr(txt any, kwNl any, kwLen any, pos any, n any, fname any, sibMap any) any {
-	hit := stringFind(txt, kwNl, pos)
-	if (hit < 0) {
+// Record a definition at `(`, recognizing the same four literal heads in one scan.
+func xatScanDefAt(txt any, pos any, n any, fname any, sibMap any) any {
+	kwLen := func() any {
+		if alTruthy(stringEqAt(txt, pos, "(def ")) {
+			return 5
+		} else if alTruthy(stringEqAt(txt, pos, "(defun ")) {
+			return 7
+		} else if alTruthy(stringEqAt(txt, pos, "(defun-local ")) {
+			return 13
+		} else if alTruthy(stringEqAt(txt, pos, "(def- ")) {
+			return 6
+		} else {
+			return 0
+		}
+	}()
+	if (kwLen == 0) {
 		return sibMap
 	} else {
-		st := xatScanDefNameStart(txt, alWrap((hit + kwLen)), n)
+		st := xatScanDefNameStart(txt, alWrap((pos + kwLen)), n)
 		en := xatScanSymEnd(txt, st, n)
 		if (en > st) {
 			nm := stringDowncase(alSub(txt, st, en))
-			return xatScanKwInStr(txt, kwNl, kwLen, en, n, fname, func() any { if alHas(sibMap, nm) { return sibMap }; return alPut(sibMap, nm, fname) }())
-		} else {
-			return xatScanKwInStr(txt, kwNl, kwLen, alWrap((hit + kwLen)), n, fname, sibMap)
-		}
-	}
-}
-
-// Scan both offset-0 and newline-anchored `(kw name ...)` definitions in a tool `.aln` file.
-func xatScanKwInFile(txt any, kw any, fname any, sibMap any) any {
-	n := alLen(txt)
-	kw0 := alCat("(", kw, " ")
-	kw0Len := alLen(kw0)
-	kwNl := alCat("\n", kw0)
-	m0 := func() any {
-		if alTruthy(stringEqAt(txt, 0, kw0)) {
-			st := xatScanDefNameStart(txt, kw0Len, n)
-			en := xatScanSymEnd(txt, st, n)
-			if (en > st) {
-				nm := stringDowncase(alSub(txt, st, en))
-				if alHas(sibMap, nm) {
-					return sibMap
-				} else {
-					return alPut(sibMap, nm, fname)
-				}
-			} else {
+			if alHas(sibMap, nm) {
 				return sibMap
+			} else {
+				return alPut(sibMap, nm, fname)
 			}
 		} else {
 			return sibMap
 		}
-	}()
-	return xatScanKwInStr(txt, kwNl, alWrap((kw0Len + 1)), 0, n, fname, m0)
+	}
 }
 
-// Harvest all top-level `defun`/`def`/`defun-local`/`def-` names from a tool source file.
+// Walk all newline-anchored definition candidates, preserving the first file for each name.
+func xatScanDefLines(txt any, pos any, n any, fname any, sibMap any) any {
+	hit := stringFind(txt, "\n(def", pos)
+	if (hit < 0) {
+		return sibMap
+	} else {
+		start := alWrap((hit + 1))
+		return xatScanDefLines(txt, start, n, fname, xatScanDefAt(txt, start, n, fname, sibMap))
+	}
+}
+
+// Harvest definition names at byte zero and after newlines without rescanning for each head.
 func xatScanFileDefuns(txt any, fname any, sibMap any) any {
-	__th_1 := sibMap
-	__th_2 := xatScanKwInFile(txt, "defun", fname, __th_1)
-	__th_3 := xatScanKwInFile(txt, "def", fname, __th_2)
-	__th_4 := xatScanKwInFile(txt, "defun-local", fname, __th_3)
-	return xatScanKwInFile(txt, "def-", fname, __th_4)
+	n := alLen(txt)
+	return xatScanDefLines(txt, 0, n, fname, xatScanDefAt(txt, 0, n, fname, sibMap))
 }
 
 // Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
@@ -2406,21 +2403,24 @@ func xatFindDefForm(forms any, name any) any {
 	}
 }
 
-// Decode backtick/dollar-escaped parens in embedded stdlib string chunks back into Lisp source.
-func xatDecodeEmb(s any, i any, n any, acc any) any {
-	if (i >= n) {
-		return stringJoin(reverse(acc), "")
+// Decode escaped parens in runs, allocating one substring per run rather than one per byte.
+func xatDecodeEmb(s any, i any, n any, tick any, dollar any, acc any) any {
+	hit := func() any {
+		if (tick < 0) {
+			return dollar
+		} else if ((dollar < 0) || (tick < dollar)) {
+			return tick
+		} else {
+			return dollar
+		}
+	}()
+	if (hit < 0) {
+		return bytesConcat(reverse(alCons(alSub(s, i, n), acc)))
 	} else {
-		c := alAt(s, i)
-		return xatDecodeEmb(s, alWrap((i + 1)), n, alCons(func() any {
-			if (c == 96) {
-				return "("
-			} else if (c == 36) {
-				return ")"
-			} else {
-				return alSub(s, i, alWrap((i + 1)))
-			}
-		}(), acc))
+		next := alWrap((hit + 1))
+		tickP := (hit == tick)
+		acc2 := alCons(func() any { if alTruthy(tickP) { return "(" }; return ")" }(), alCons(alSub(s, i, hit), acc))
+		return xatDecodeEmb(s, next, n, func() any { if alTruthy(tickP) { return bytesFindByte(s, next, 96) }; return tick }(), func() any { if alTruthy(tickP) { return dollar }; return bytesFindByte(s, next, 36) }(), acc2)
 	}
 }
 
@@ -2465,7 +2465,7 @@ func xatCheckStdEmbedParity(dir any) any {
 		return "Phase 0 embedded-stdlib parity: chunk defs not found"
 	} else {
 		raw := stringJoin(reverse(xatCollectStrs(c2, xatCollectStrs(c1, nil))), "")
-		dec := xatDecodeEmb(raw, 0, alLen(raw), nil)
+		dec := xatDecodeEmb(raw, 0, alLen(raw), bytesFindByte(raw, 0, 96), bytesFindByte(raw, 0, 36), nil)
 		en := xatStdDefNames(xaStdParseLisp(dec), nil)
 		sn := xatStdDefNames(srcForms, nil)
 		m1 := xatFirstMissing(en, sn)
@@ -19314,49 +19314,56 @@ func xatRgPrintLines(lines any, kn any) any {
 	}
 }
 
-// Lexicographically compare two strings byte-by-byte for deterministic corpus ordering.
-func xatStrLtLoop(a any, b any, idx any, na any, nb any) any {
-	if (idx >= na) {
-		return (na < nb)
-	} else if (idx >= nb) {
-		return nil
-	} else if (alAt(a, idx) < alAt(b, idx)) {
-		return true
-	} else if (alAt(a, idx) > alAt(b, idx)) {
-		return nil
-	} else {
-		return xatStrLtLoop(a, b, alWrap((idx + 1)), na, nb)
-	}
+// Check monotonic filename order before allocating merge runs.
+func xatSortedStrsP(prev any, xs any) any {
+	return alOr(
+		(xs == nil),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xatStrLt(alHead(xs), prev)))),
+				func() any {
+					return xatSortedStrsP(alHead(xs), alTail(xs))
+				},
+			)
+		},
+	)
 }
 
-// Strict lexicographic string less-than comparator.
+// Compare filename bytes using the same lexicographic order as canonical map keys.
 func xatStrLt(a any, b any) any {
-	return xatStrLtLoop(a, b, 0, alLen(a), alLen(b))
+	return (xaStdCmpStr(a, b) < 0)
 }
 
-// Insert one string into an already-sorted list (insertion sort step).
-func xatInsertStr(x any, xs any, acc any) any {
-	if (xs == nil) {
-		return xatRevPrepend(acc, []any{x})
-	} else if alTruthy(xatStrLt(x, alHead(xs))) {
-		return xatRevPrepend(acc, alCons(x, xs))
+// Take half of a filename list; reversing this prefix does not change the sort result.
+func xatSortStrsSplit(xs any, n any, left any) (any, any) {
+	if (n == 0) {
+		return left, xs
 	} else {
-		return xatInsertStr(x, alTail(xs), alCons(alHead(xs), acc))
+		return xatSortStrsSplit(alTail(xs), alWrap((n - 1)), alCons(alHead(xs), left))
 	}
 }
 
-// Sort a list of corpus filenames lexicographically via insertion sort.
-func xatSortStrsLoop(xs any, sorted any) any {
-	if (xs == nil) {
-		return sorted
+// Merge two ordered runs, building the prefix reversed for a tail-recursive merge.
+func xatSortStrsMerge(a any, b any, acc any) any {
+	if (a == nil) {
+		return xatRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xatRevPrepend(acc, a)
+	} else if alTruthy(xatStrLt(alHead(b), alHead(a))) {
+		return xatSortStrsMerge(a, alTail(b), alCons(alHead(b), acc))
 	} else {
-		return xatSortStrsLoop(alTail(xs), xatInsertStr(alHead(xs), sorted, nil))
+		return xatSortStrsMerge(alTail(a), b, alCons(alHead(a), acc))
 	}
 }
 
-// Return a sorted copy of a string list for deterministic parallel regression reporting.
+// Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 func xatSortStrs(xs any) any {
-	return xatSortStrsLoop(xs, nil)
+	if ((xs == nil) || alTruthy(xatSortedStrsP(alHead(xs), alTail(xs)))) {
+		return xs
+	} else {
+		left, right := xatSortStrsSplit(xs, alWrap(alDiv(xatListLen(xs), 2)), nil)
+		return xatSortStrsMerge(xatSortStrs(left), xatSortStrs(right), nil)
+	}
 }
 
 // Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `air`, `air-o2`, `m4b`, `a64`, `noair`).
@@ -19408,10 +19415,10 @@ func xatRgHas(modes any, m any) any {
 	}
 }
 
-// Filter a directory listing down to `.aln` regression case filenames.
+// Filter to regression `.aln` names; reversing here tends to restore checkout order.
 func xatRgCollectFiles(files any, acc any) any {
 	if (files == nil) {
-		return reverse(acc)
+		return acc
 	} else {
 		f := alHead(files)
 		if (alTruthy(xatEndswith(f, ".aln")) && (alLen(f) > 4)) {
@@ -19573,7 +19580,7 @@ func xatRgPrepareLoop(files any, dir any, kmap any, qemu any, specsRev any, bkts
 	}
 }
 
-// Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
+// Resolve the corpus and known divergences before dispatch so every worker sees the same order.
 // !caps: (!fs !exec)
 func xatRgPrepare(cfg any, td any) any {
 	dir := alGet(cfg, "regress-dir")
@@ -19898,13 +19905,12 @@ func xatRgPoolLoop(remJobs any, pending any, alive any, resMap any, active any) 
 			wpid := alAt(msg, 1)
 			name := alAt(msg, 2)
 			nmap := xatRgStorePairs(resMap, name, alAt(msg, 3))
-			nactive := func() any { if alHas(active, wpid) { return alDel(active, wpid) }; return active }()
 			if (remJobs == nil) {
 				send(wpid, nil)
-				return xatRgPoolLoop(nil, alWrap((pending - 1)), alive, nmap, nactive)
+				return xatRgPoolLoop(nil, alWrap((pending - 1)), alive, nmap, alDel(active, wpid))
 			} else {
 				send(wpid, alHead(remJobs))
-				return xatRgPoolLoop(alTail(remJobs), pending, alive, nmap, alPut(nactive, wpid, alHead(remJobs)))
+				return xatRgPoolLoop(alTail(remJobs), pending, alive, nmap, alPut(active, wpid, alHead(remJobs)))
 			}
 		} else {
 			return xatRgPoolLoop(remJobs, pending, alive, resMap, active)
@@ -20773,13 +20779,12 @@ func xatUnifiedPoolLoop(remJobs any, pending any, alive any, phMap any, rgMap an
 			wpid := alAt(msg, 1)
 			name := alAt(msg, 2)
 			nrg := xatRgStorePairs(rgMap, name, alAt(msg, 3))
-			nactive := func() any { if alHas(active, wpid) { return alDel(active, wpid) }; return active }()
 			if (remJobs == nil) {
 				send(wpid, nil)
-				return xatUnifiedPoolLoop(nil, alWrap((pending - 1)), alive, phMap, nrg, nactive)
+				return xatUnifiedPoolLoop(nil, alWrap((pending - 1)), alive, phMap, nrg, alDel(active, wpid))
 			} else {
 				send(wpid, alHead(remJobs))
-				return xatUnifiedPoolLoop(alTail(remJobs), pending, alive, phMap, nrg, alPut(nactive, wpid, alHead(remJobs)))
+				return xatUnifiedPoolLoop(alTail(remJobs), pending, alive, phMap, nrg, alPut(active, wpid, alHead(remJobs)))
 			}
 		} else {
 			return xatUnifiedPoolLoop(remJobs, pending, alive, phMap, rgMap, active)

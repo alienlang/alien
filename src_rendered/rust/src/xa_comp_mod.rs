@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 904 fns, 0 structs | 136 effectful]
+// [Alien pure view (rust) | 929 fns, 0 structs | 137 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -18280,6 +18280,500 @@ pub fn xa_air_m4b_no_inline_p(cmod: Val, prof: Val) -> Val {
     }
 }
 
+/// Find private inlinees using the legacy 95-node AST screen, without admitting a self-recursive peel.
+pub fn xa_air_m4b_inline_candidates(names: Val, funs: Val, counts: Val, utbl: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let name = head(names);
+        let count = xa_o2_cc_get(name, counts);
+        let rec = xa_sb_get_val(name, funs);
+        let body = nth(3, rec);
+        let uniq = tail(xa_uq_utbl_get(name, utbl));
+        let cost = if ((count > 0) &&
+                (count <= 3) &&
+                (nth(1, rec) <= 6) &&
+                pairp(body) &&
+                tail(body).is_none() &&
+                uniq.is_none()) {
+            xa_o2_inline_ast_loop(body, name, funs, 0, 0, 0)
+        } else {
+            None
+        };
+        xa_air_m4b_inline_candidates(tail(names), funs, counts, utbl, if (al_truthy(cost) && (nth(1, cost) == 0) && ((count == 1) || (head(cost) <= 35))) {
+            map_put(acc, name, count)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Reuse the legacy call-site cost estimate. Dead-definition removal separately proves there are no references.
+pub fn xa_air_m4b_inline_plan(cmod: Val) -> Val {
+    let locals = xa_cmod_xcmlocals(cmod);
+    let names = xa_cmod_xcmfunord(cmod);
+    let exports = xa_build_name_set(xa_cmod_xcmexports(cmod), None);
+    let private = xa_air_m4b_inline_private(names, locals, exports, None);
+    if private.is_none() {
+        HashMap::new()
+    } else {
+        let funs = xa_cmod_xcmfuns(cmod);
+        let counts = xa_o2_cc_defuns(names, funs, xa_o2_cc_scan(xa_cmod_xcmtops(cmod), "", funs, HashMap::new()));
+        xa_air_m4b_inline_candidates(private, funs, counts, xa_cmod_utbl(cmod), HashMap::new())
+    }
+}
+
+/// Collect only private definitions which are not named in an explicit export list.
+pub fn xa_air_m4b_inline_private(names: Val, locals: Val, exports: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let name = head(names);
+        xa_air_m4b_inline_private(tail(names), locals, exports, if (al_truthy(xa_sb_get_val(name, locals)) && (!(al_truthy(xa_sb_has_p(name, exports))))) {
+            cons(name, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Reject context-sensitive ops and ownership facts before reusing the AIR-H instruction cloner.
+pub fn xa_air_m4b_inline_safe_insts(insts: Val, i: Val, n: Val, vt: Val, kinds: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let ins = al_at(insts, i);
+        let op = xa_air_inst_op(ins);
+        if (!((op == "h.catch.enter") ||
+                (op == "h.catch.exit") ||
+                (op == "h.arena.enter") ||
+                (op == "h.arena.exit") ||
+                (op == "h.clo.new") ||
+                (op == "h.case") ||
+                (op == "call.clo") ||
+                (op == "h.mv.call") ||
+                ((op == "call.rt") &&
+                    al_truthy(xa_air_v_fbip_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins))))))) {
+            if (!al_truthy(xa_air_v_is_consuming_p(ins))) {
+                if (!(al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))) {
+                    if (!(al_truthy(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), vt)))) {
+                        if al_truthy(xa_air_opt_h_inline_data_ok_p(xa_air_inst_args(ins), kinds)) {
+                            xa_air_m4b_inline_safe_insts(insts, al_wrap((i + 1)), n, vt, kinds)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation.
+pub fn xa_air_m4b_inline_returning_block(blk: Val, sigs: Val, nrets: Val, rets: Val, used: Val, next: Val) -> Val {
+    let term = xa_air_blk_term(blk);
+    let args = xa_air_term_args(term);
+    let op = xa_air_term_op(term);
+    let sig = (if (op == "tailcall") { xa_sb_get_val(xa_air_v_callee_name(args), sigs) } else { None });
+    let tret = if (al_truthy(sig) && (xa_list_len(sig) > 5) && pairp(nth(5, sig))) {
+        tail(nth(5, sig))
+    } else {
+        "val"
+    };
+    if (!al_truthy(xa_air_v_tailcall_op_p(op))) {
+        cons(blk, next)
+    } else if (al_truthy(sig) &&
+        xa_air_term_attrs(term).is_none() &&
+        (nth(1, sig) == nrets) &&
+        (((nrets == 1) && (tret == head(rets))) || ((nrets > 1) && al_truthy(nth(4, sig))))) {
+        let fr = xa_air_m4b_inline_results(rets, used, next, None);
+        let dsts = head(fr);
+        let c = xa_air_mk_inst(
+            dsts,
+            "call",
+            args,
+            None,
+            xa_air_term_src(term),
+            (if (nrets > 1) { vec![vec!["mv-exact", true]] } else { None })
+        );
+        let insts = xa_air_blk_insts(blk);
+        let ni = xa_air_list_to_vec(reverse(cons(c, xa_air_opt_vec_to_rev_list(insts, 0, insts.len(), None))));
+        let ret = xa_air_mk_term("ret", xa_air_m4b_inline_result_ops(dsts, None), xa_air_term_src(term), None);
+        cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ni,
+                ret,
+                xa_air_blk_attrs(blk)
+            ),
+            tail(fr)
+        )
+    } else {
+        None
+    }
+}
+
+/// Make collision-free AIR destinations preserving exact return types for a fixed-width tail call.
+pub fn xa_air_m4b_inline_results(rets: Val, used: Val, next: Val, acc: Val) -> Val {
+    if rets.is_none() {
+        cons(reverse(acc), next)
+    } else {
+        let fr = xa_air_opt_fresh_var("inlret", next, used);
+        xa_air_m4b_inline_results(tail(rets), used, tail(fr), cons(vec![head(fr), head(rets)], acc))
+    }
+}
+
+/// Project SSA variables from a fixed-width result list.
+pub fn xa_air_m4b_inline_result_ops(dsts: Val, acc: Val) -> Val {
+    if dsts.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_m4b_inline_result_ops(tail(dsts), cons(vec![sym("var"), head(head(dsts))], acc))
+    }
+}
+
+/// Validate an acyclic lowered body and normalize its fixed-width exits for the existing AIR cloner.
+pub fn xa_air_m4b_inline_callee_blocks(blocks: Val, i: Val, n: Val, vt: Val, kinds: Val, sigs: Val, nrets: Val, rets: Val, next: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let blk = al_at(blocks, i);
+        let ins = xa_air_blk_insts(blk);
+        let term = xa_air_blk_term(blk);
+        let op = xa_air_term_op(term);
+        if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) &&
+            al_truthy(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), vt)) &&
+            al_truthy(xa_air_m4b_inline_safe_insts(ins, 0, ins.len(), vt, kinds)) &&
+            al_truthy(if (op == "ret") {
+                (xa_air_term_attrs(term).is_none() && (xa_list_len(xa_air_term_args(term)) == nrets))
+            } else {
+                if (op == "jump") {
+                    true
+                } else {
+                    if (op == "br") {
+                        true
+                    } else {
+                        if (op == "switch") {
+                            true
+                        } else {
+                            (if (op == "trap") { true } else { xa_air_v_tailcall_op_p(op) })
+                        }
+                    }
+                }
+            })) {
+            let r = xa_air_m4b_inline_returning_block(blk, sigs, nrets, rets, vt, next);
+            if al_truthy(r) {
+                xa_air_m4b_inline_callee_blocks(blocks, al_wrap((i + 1)), n, vt, kinds, sigs, nrets, rets, tail(r), cons(head(r), acc))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
+pub fn xa_air_m4b_inline_air_candidates(fns: Val, plan: Val, sigs: Val, kinds: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let name = xa_air_fn_name(fn_);
+        let sig = (if plan.contains_key(name) { xa_sb_get_val(name, sigs) } else { None });
+        let blocks = xa_air_fn_blocks(fn_);
+        let nb = blocks.len();
+        let rets = xa_air_fn_rets(fn_);
+        let nrets = (if al_truthy(sig) { nth(1, sig) } else { 0 });
+        let new = if (al_truthy(sig) &&
+                (nrets > 0) &&
+                (xa_list_len(rets) == nrets) &&
+                ((nrets == 1) || al_truthy(nth(4, sig))) &&
+                (nb <= 16) &&
+                (xa_air_fn_caps(fn_) == 0) &&
+                (!al_truthy(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_))) &&
+                al_truthy(xa_air_opt_h_inline_acyclic_p(blocks, xa_air_fn_blkidx(fn_)))) {
+            xa_air_m4b_inline_callee_blocks(blocks, 0, nb, xa_air_fn_valtbl(fn_), kinds, sigs, nrets, rets, 0, None)
+        } else {
+            None
+        };
+        xa_air_m4b_inline_air_candidates(tail(fns), plan, sigs, kinds, if al_truthy(new) {
+            map_put(acc, name, xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(new)))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
+pub fn xa_air_m4b_inline_call_candidate(ins: Val, caller: Val, candidates: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let name = (if (xa_air_inst_op(ins) == "call") { xa_air_v_callee_name(args) } else { None });
+    let cand = if (al_truthy(name) && (!(name == xa_air_fn_name(caller)))) {
+        candidates.get(name)
+    } else {
+        None
+    };
+    let attrs = xa_air_inst_attrs(ins);
+    let dsts = xa_air_inst_dsts(ins);
+    let vt = xa_air_fn_valtbl(caller);
+    if (al_truthy(cand) &&
+        (attrs.is_none() || (attrs == vec![vec!["mv-exact", true]])) &&
+        (!(al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique")))) &&
+        (!(al_truthy(xa_air_opt_h_inline_dsts_unique_p(dsts, vt)))) &&
+        al_truthy(xa_air_opt_h_inline_dsts_match_p(dsts, xa_air_fn_rets(cand))) &&
+        al_truthy(xa_air_opt_h_inline_args_match_p(tail(args), xa_air_fn_params(cand), vt))) {
+        cand
+    } else {
+        None
+    }
+}
+
+/// Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
+pub fn xa_air_m4b_inline_block(ins: Val, i: Val, n: Val, cur_name: Val, params: Val, attrs: Val, term: Val, caller: Val, candidates: Val, acc: Val, ctx: Val) -> Val {
+    if (i >= n) {
+        vec![
+            cons(xa_air_mk_blk(0, cur_name, params, xa_air_list_to_vec(reverse(acc)), term, attrs), nth(4, ctx)),
+            nth(0, ctx),
+            nth(1, ctx),
+            nth(2, ctx),
+            nth(3, ctx),
+            nth(5, ctx)
+        ]
+    } else {
+        let site = al_at(ins, i);
+        let cand = if (nth(5, ctx) < 3) {
+            xa_air_m4b_inline_call_candidate(site, caller, candidates)
+        } else {
+            None
+        };
+        if cand.is_none() {
+            xa_air_m4b_inline_block(ins, al_wrap((i + 1)), n, cur_name, params, attrs, term, caller, candidates, cons(site, acc), ctx)
+        } else {
+            let blocks = xa_air_fn_blocks(cand);
+            let src = xa_air_inst_src(site);
+            let abn = xa_air_opt_h_inline_alloc_bnames(blocks, 0, blocks.len(), nth(2, ctx), nth(3, ctx), HashMap::new());
+            let bmap = nth(2, abn);
+            let post = xa_air_opt_fresh_var("inljoin", nth(1, abn), nth(0, abn));
+            let entry = bmap.get(xa_air_blk_name(al_at(blocks, 0)));
+            let args = tail(xa_air_inst_args(site));
+            let bp = xa_air_opt_h_inline_bind_params(
+                xa_air_fn_params(cand),
+                args,
+                src,
+                nth(0, ctx),
+                xa_air_fn_valtbl(caller),
+                nth(1, ctx),
+                HashMap::new(),
+                acc,
+                0
+            );
+            let jmp = xa_air_mk_term("jump", vec![vec![sym("blk-ref"), entry, None]], src, None);
+            let pre = xa_air_mk_blk(0, cur_name, params, xa_air_list_to_vec(reverse(nth(4, bp))), jmp, attrs);
+            let crpo = head(xa_air_opt_blks_rpo(blocks, xa_air_fn_blkidx(cand)));
+            let cl = xa_air_opt_h_inline_clone_blks_rpo(
+                crpo,
+                blocks,
+                bmap,
+                head(post),
+                src,
+                nth(0, bp),
+                nth(1, bp),
+                nth(2, bp),
+                nth(3, bp),
+                0,
+                HashMap::new()
+            );
+            let out = xa_air_m4b_inline_clones(nth(5, cl), 0, nth(4, cl), cons(pre, nth(4, ctx)));
+            let post_params = xa_air_m4b_inline_post_params(xa_air_inst_dsts(site), xa_air_inst_facts(site), None);
+            let next = vec![
+                nth(0, cl),
+                nth(2, cl),
+                map_put(nth(0, abn), head(post), true),
+                tail(post),
+                out,
+                al_wrap((nth(5, ctx) + 1))
+            ];
+            xa_air_m4b_inline_block(ins, al_wrap((i + 1)), n, head(post), post_params, None, term, caller, candidates, None, next)
+        }
+    }
+}
+
+/// Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs.
+pub fn xa_air_m4b_inline_clones(blks: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_m4b_inline_clones(blks, al_wrap((i + 1)), n, cons(blks.get(i), acc))
+    }
+}
+
+/// Bind the original call result names, including all MV slots, on the continuation block.
+pub fn xa_air_m4b_inline_post_params(dsts: Val, facts: Val, acc: Val) -> Val {
+    if dsts.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(dsts);
+        xa_air_m4b_inline_post_params(tail(dsts), facts, cons(vec![xa_air_v_dst_name(d), xa_air_v_dst_type(d), facts], acc))
+    }
+}
+
+/// Walk only original blocks and preserve the original function when no call was changed.
+pub fn xa_air_m4b_inline_blocks(blocks: Val, i: Val, n: Val, caller: Val, candidates: Val, ctx: Val) -> Val {
+    if (i >= n) {
+        if (nth(5, ctx) == 0) {
+            caller
+        } else {
+            xa_air_opt_rebuild_fn(caller, xa_air_list_to_vec(reverse(nth(4, ctx))))
+        }
+    } else {
+        let blk = al_at(blocks, i);
+        let ins = xa_air_blk_insts(blk);
+        let r = xa_air_m4b_inline_block(ins, 0, ins.len(), xa_air_blk_name(blk), xa_air_blk_params(blk), xa_air_blk_attrs(blk), xa_air_blk_term(blk), caller, candidates, None, ctx);
+        xa_air_m4b_inline_blocks(blocks, al_wrap((i + 1)), n, caller, candidates, vec![nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(0, r), nth(5, r)])
+    }
+}
+
+/// Rewrite callers with a small per-function expansion budget, retaining original exported definitions.
+pub fn xa_air_m4b_inline_air_fns(fns: Val, candidates: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let blocks = xa_air_fn_blocks(fn_);
+        let nb = blocks.len();
+        let nf = xa_air_m4b_inline_blocks(blocks, 0, nb, fn_, candidates, vec![
+            xa_air_fn_valtbl(fn_),
+            0,
+            xa_air_opt_h_inline_seed_bnames(blocks, 0, nb, HashMap::new()),
+            0,
+            None,
+            0
+        ]);
+        xa_air_m4b_inline_air_fns(tail(fns), candidates, cons(nf, acc))
+    }
+}
+
+/// Lower the whole module once to make cross-worker call replacement and dead-definition removal agree.
+pub fn xa_air_m4b_inline_module(cmod: Val, top_fn: Val, plan: Val) -> Val {
+    let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
+    let sigs = (if al_truthy(xa_air_err_p(sr)) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
+    let defs = nth(1, tail(sr));
+    let n = xa_list_len(defs);
+    let pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
+    let hd = if (n >= 64) {
+        xa_air_merge_lower_chunks(pmap_vec(
+            xa_air_par_lower_chunk,
+            xa_air_split_chunks_loop(defs, 0, 8, al_wrap(al_div(n, 8)), al_mod(n, 8), 0, 1000000, sigs, top_fn, pure_clo, None, None, None)
+        ), 0, None, None)
+    } else {
+        {
+            let r = xa_air_par_lower_chunk(vec![0, defs, sigs, top_fn, pure_clo]);
+            if al_truthy(xa_air_err_p(r)) {
+                panic!("{}", tail(r));
+            } else {
+                tail(r)
+            }
+        }
+    };
+    let fns = head(hd);
+    let data = tail(hd);
+    let kinds = xa_air_opt_h_inline_build_data_kinds(data, HashMap::new());
+    let cands = xa_air_m4b_inline_air_candidates(fns, plan, sigs, kinds, HashMap::new());
+    if (cands.len() == 0) {
+        None
+    } else {
+        let rw = xa_air_m4b_inline_air_fns(fns, cands, None);
+        let live = xa_air_m4b_inline_live_fns(rw, cands, HashMap::new());
+        let shaken = xa_air_m4b_inline_shake_fns(rw, cands, live, HashMap::new(), None);
+        cons(xa_air_mk_mod("module", data, head(shaken), vec!["target-independent"]), tail(shaken))
+    }
+}
+
+/// Prove a private definition has no remaining direct call, tail call, or closure reference.
+pub fn xa_air_m4b_inline_live_name(op: Val, args: Val, candidates: Val, live: Val) -> Val {
+    if (al_truthy(xa_air_v_call_op_p(op)) || (op == "h.clo.new")) {
+        let name = xa_air_v_callee_name(args);
+        if candidates.contains_key(name) {
+            map_put(live, name, true)
+        } else {
+            live
+        }
+    } else {
+        live
+    }
+}
+
+/// Accumulate candidate references in one lowered instruction vector.
+pub fn xa_air_m4b_inline_live_insts(ins: Val, i: Val, n: Val, candidates: Val, live: Val) -> Val {
+    if (i >= n) {
+        live
+    } else {
+        let in_ = al_at(ins, i);
+        xa_air_m4b_inline_live_insts(ins, al_wrap((i + 1)), n, candidates, xa_air_m4b_inline_live_name(xa_air_inst_op(in_), xa_air_inst_args(in_), candidates, live))
+    }
+}
+
+/// Include terminators so a surviving tail call keeps its target and closure metadata.
+pub fn xa_air_m4b_inline_live_blocks(blocks: Val, i: Val, n: Val, candidates: Val, live: Val) -> Val {
+    if (i >= n) {
+        live
+    } else {
+        let b = al_at(blocks, i);
+        let ins = xa_air_blk_insts(b);
+        let term = xa_air_blk_term(b);
+        let next = xa_air_m4b_inline_live_name(xa_air_term_op(term), xa_air_term_args(term), candidates, live);
+        xa_air_m4b_inline_live_blocks(blocks, al_wrap((i + 1)), n, candidates, xa_air_m4b_inline_live_insts(ins, 0, ins.len(), candidates, next))
+    }
+}
+
+/// Scan all rewritten functions, including top-level and lifted closures, before filtering any definitions.
+pub fn xa_air_m4b_inline_live_fns(fns: Val, candidates: Val, live: Val) -> Val {
+    if fns.is_none() {
+        live
+    } else {
+        let blocks = xa_air_fn_blocks(head(fns));
+        xa_air_m4b_inline_live_fns(tail(fns), candidates, xa_air_m4b_inline_live_blocks(blocks, 0, blocks.len(), candidates, live))
+    }
+}
+
+/// Keep emitted code in order; retain runtime hooks even when they have no source-level callers.
+pub fn xa_air_m4b_inline_shake_fns(fns: Val, candidates: Val, live: Val, dead: Val, kept: Val) -> Val {
+    if fns.is_none() {
+        cons(reverse(kept), dead)
+    } else {
+        let fn_ = head(fns);
+        let name = xa_air_fn_name(fn_);
+        if (candidates.contains_key(name) &&
+            (!live.contains_key(name)) &&
+            (!al_truthy(xa_fp_std_hook_p(name))) &&
+            (!al_truthy(xa_air_rt_jit_fn_name_p(name)))) {
+            xa_air_m4b_inline_shake_fns(tail(fns), candidates, live, map_put(dead, name, true), kept)
+        } else {
+            xa_air_m4b_inline_shake_fns(tail(fns), candidates, live, dead, cons(fn_, kept))
+        }
+    }
+}
+
+/// Drop closure and backtrace data for the private definitions removed from codegen.
+pub fn xa_air_m4b_inline_keep_ord(names: Val, dead: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_m4b_inline_keep_ord(tail(names), dead, (if dead.contains_key(head(names)) { acc } else { cons(head(names), acc) }))
+    }
+}
+
 /// Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 pub fn xa_air_m4b_worker_cmod(mod_: Val, prof: Val) -> Val {
     make_xa_cmod(
@@ -18649,13 +19143,47 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
 
 /// Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 /// it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+/// Select the compiled image only when the inlining delta stays below 1% of the original ELF size.
 // !caps: (!jit !try)
-pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
+pub fn xa_compile_air_m4b_cmod_elf(cmod: Val, prof: Val) -> Val {
+    let verify_p = al_or(xa_cmod_sandbox_p(cmod), || (!xa_cmod_caps(cmod).is_none()));
+    let enabled = if al_truthy(xa_cmod_o2_p(cmod)) {
+        ((!al_truthy(verify_p)) && (!(al_truthy(xa_air_m4b_no_inline_p(cmod, prof)))))
+    } else {
+        None
+    };
+    let plan = (if al_truthy(enabled) { xa_air_m4b_inline_plan(cmod) } else { HashMap::new() });
+    let baseline = xa_compile_air_m4b_cmod_elf_plan(cmod, prof);
+    let alt = (if (plan.len() == 0) { None } else { xa_air_m4b_inline_elf(cmod, plan) });
+    if (al_truthy(alt) && ((head(alt) * 100) <= (head(baseline) * 101))) {
+        alt
+    } else {
+        baseline
+    }
+}
+
+/// Compile the rewritten module with the normal M4b runtime and codegen stages.
+pub fn xa_air_m4b_inline_elf(cmod: Val, plan: Val) -> Val {
+    let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
+    let rw = xa_air_m4b_inline_module(cmod, top_fn, plan);
+    if rw.is_none() {
+        None
+    } else {
+        let ord = xa_air_m4b_inline_keep_ord(xa_cmod_xcmfunord(cmod), tail(rw), None);
+        let next = xa_cmod_upd(cmod, _funord, ord);
+        xa_air_m4b_finish_hmod(next, top_fn, None, true, true, head(rw))
+    }
+}
+
+/// Emit the unchanged M4b pipeline for normal builds and as the size-guard reference.
+// !caps: (!jit !try)
+pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let sb = xa_cmod_sandbox_p(cmod0);
     let verify_p = (if al_truthy(sb) { sb } else { (!xa_cmod_caps(cmod0).is_none()) });
     let no_inl = xa_air_m4b_no_inline_p(cmod0, prof);
+    let inline_p = (if al_truthy(xa_cmod_o2_p(cmod0)) { (no_inl.is_none() && verify_p.is_none()) } else { None });
     let par_fused_p = (sb.is_none() && (verify_p.is_none() && (n_f0 >= 64)));
     if al_truthy(par_fused_p) {
         let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
@@ -18681,8 +19209,8 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
             let nworkers = (if (n_f0 >= 160) { 8 } else { 4 });
             let cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0));
             let cmodw = xa_air_m4b_worker_cmod(cmodp, prof);
-            let wopts = vec![pre_jit_p, prof, (if al_truthy(xa_cmod_o2_p(cmod0)) { no_inl.is_none() } else { None })];
             let id0 = xa_cmod_xcmid(cmodp);
+            let wopts = vec![pre_jit_p, prof, inline_p];
             let tasks = xa_air_split_fused_chunks_loop(defs, 0, nworkers, 0, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None);
             let raw_vec = pmap_vec(xa_air_m4b_par_fused_chunk, tasks);
             let top_raw = if top_defs.is_none() {
@@ -18756,62 +19284,66 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod0: Val, prof: Val) -> Val {
             )
         }
     } else {
-        let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
         let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
         let hmod = (if al_truthy(xa_air_err_p(lr)) { panic!("{}", tail(lr)) } else { tail(lr) });
-        let hfuncs0 = xa_air_mod_funcs(hmod);
-        let mod_data = xa_air_mod_data(hmod);
-        let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
-        let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
-        let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-        let inline_p = (if al_truthy(xa_cmod_o2_p(cmod0)) { (no_inl.is_none() && verify_p.is_none()) } else { None });
-        let hfuncs1 = if al_truthy(inline_p) {
-            xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, HashMap::new()))
-        } else {
-            hfuncs0
-        };
-        let hmod1 = if al_truthy(inline_p) {
-            xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod))
-        } else {
-            hmod
-        };
-        let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (if al_truthy(inline_p) { inline_p } else { no_inl }));
-        let lmod = if prof.is_none() {
-            lmod0
-        } else {
-            xa_air_mk_mod(
-                xa_air_mod_name(lmod0),
-                xa_air_mod_data(lmod0),
-                xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None),
-                xa_air_mod_attrs(lmod0)
-            )
-        };
-        let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
-        let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
-        let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
-        let s2 = xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p);
-        let cmod0d = nth(0, s2);
-        let sst2 = nth(1, s2);
-        let bclo_refs = nth(2, s2);
-        let jit_syms = nth(3, s2);
-        let ipr = xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2);
-        let modf = head(ipr);
-        let sstf = tail(ipr);
-        let bclo_refs_f = if al_truthy(uses_jit_p) {
-            bclo_refs
-        } else {
-            xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
-        };
-        let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
-        let udata = xa_build_user_data(modf);
-        xa_stream_finish_elf_opts(
-            sstf,
-            rtdata,
-            udata,
-            0,
-            (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None })
-        )
+        xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod)
     }
+}
+
+/// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
+pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val, no_inl: Val, hmod: Val) -> Val {
+    let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
+    let hfuncs0 = xa_air_mod_funcs(hmod);
+    let mod_data = xa_air_mod_data(hmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0);
+    let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
+    let hfuncs1 = if al_truthy(inline_p) {
+        xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, HashMap::new()))
+    } else {
+        hfuncs0
+    };
+    let hmod1 = if al_truthy(inline_p) {
+        xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod))
+    } else {
+        hmod
+    };
+    let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (if al_truthy(inline_p) { inline_p } else { no_inl }));
+    let lmod = if prof.is_none() {
+        lmod0
+    } else {
+        xa_air_mk_mod(
+            xa_air_mod_name(lmod0),
+            xa_air_mod_data(lmod0),
+            xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None),
+            xa_air_mod_attrs(lmod0)
+        )
+    };
+    let uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod);
+    let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
+    let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
+    let s2 = xa_air_m4b_stage2_rt_opts(lmod, cmod0b, uses_jit_p, bclo_refs0, jit_note_p);
+    let cmod0d = nth(0, s2);
+    let sst2 = nth(1, s2);
+    let bclo_refs = nth(2, s2);
+    let jit_syms = nth(3, s2);
+    let ipr = xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2);
+    let modf = head(ipr);
+    let sstf = tail(ipr);
+    let bclo_refs_f = if al_truthy(uses_jit_p) {
+        bclo_refs
+    } else {
+        xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
+    };
+    let rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, jit_syms);
+    let udata = xa_build_user_data(modf);
+    xa_stream_finish_elf_opts(
+        sstf,
+        rtdata,
+        udata,
+        0,
+        (if al_truthy(jit_note_p) { concat("M4B_X64_", "JIT_V01") } else { None })
+    )
 }
 
 /// Default-option M4b build (no profiling, contracts, or tracing).

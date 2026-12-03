@@ -13618,6 +13618,276 @@
 (def xa-air-m4b-no-inline-p (cmod prof)
   (or prof (xa-cmod-trace-fn cmod) (xa-cmod-contracts-p cmod)))
 
+;; Find private inlinees using the legacy 95-node AST screen, without admitting a self-recursive peel.
+(def xa-air-m4b-inline-candidates (names funs counts utbl acc)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (count (xa-o2-cc-get name counts))
+           (rec (xa-sb-get-val name funs))
+           (body (nth 3 rec))
+           (uniq (cdr (xa-uq-utbl-get name utbl)))
+           (cost (if (and (fx> count 0) (fx<= count 3) (fx<= (nth 1 rec) 6)
+                          (pairp body) (null (cdr body)) (null uniq))
+                   (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
+      (xa-air-m4b-inline-candidates (cdr names) funs counts utbl
+        (if (and cost (fx= (nth 1 cost) 0) (or (fx= count 1) (fx<= (car cost) 35)))
+          (put acc name count) acc)))))
+
+;; Reuse the legacy call-site cost estimate. Dead-definition removal separately proves there are no references.
+(def xa-air-m4b-inline-plan (cmod)
+  (let* ((locals (xa-cmod-xcmlocals cmod))
+         (names (xa-cmod-xcmfunord cmod))
+         (exports (xa-build-name-set (xa-cmod-xcmexports cmod) nil))
+         (private (xa-air-m4b-inline-private names locals exports nil)))
+    (if (null private)
+      (map)
+      (let* ((funs (xa-cmod-xcmfuns cmod))
+             (counts (xa-o2-cc-defuns names funs
+                       (xa-o2-cc-scan (xa-cmod-xcmtops cmod) "" funs (map)))))
+        (xa-air-m4b-inline-candidates private funs counts (xa-cmod-utbl cmod) (map))))))
+
+;; Collect only private definitions which are not named in an explicit export list.
+(def xa-air-m4b-inline-private (names locals exports acc)
+  (if (null names) (reverse acc)
+    (let ((name (car names)))
+      (xa-air-m4b-inline-private (cdr names) locals exports
+        (if (and (xa-sb-get-val name locals) (not (xa-sb-has-p name exports)))
+          (cons name acc) acc)))))
+
+;; Reject context-sensitive ops and ownership facts before reusing the AIR-H instruction cloner.
+(def xa-air-m4b-inline-safe-insts (insts i n vt kinds)
+  (if (fx>= i n) t
+    (let* ((ins (at insts i))
+           (op (xa-air-inst-op ins)))
+      (and (not (or (equal op "h.catch.enter") (equal op "h.catch.exit")
+                    (equal op "h.arena.enter") (equal op "h.arena.exit")
+                    (equal op "h.clo.new") (equal op "h.case")
+                    (equal op "call.clo") (equal op "h.mv.call")
+                    (and (equal op "call.rt") (xa-air-v-fbip-rt-p (xa-air-v-callee-name (xa-air-inst-args ins))))))
+           (not (xa-air-v-is-consuming-p ins))
+           (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
+           (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) vt))
+           (xa-air-opt-h-inline-data-ok-p (xa-air-inst-args ins) kinds)
+           (xa-air-m4b-inline-safe-insts insts (fx+ i 1) n vt kinds)))))
+
+;; Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation.
+(def xa-air-m4b-inline-returning-block (blk sigs nrets rets used next)
+  (let* ((term (xa-air-blk-term blk))
+         (args (xa-air-term-args term))
+         (op (xa-air-term-op term))
+         (sig (if (equal op "tailcall") (xa-sb-get-val (xa-air-v-callee-name args) sigs) nil))
+         (tret (if (and sig (fx> (xa-list-len sig) 5) (pairp (nth 5 sig))) (cdr (nth 5 sig)) "val")))
+    (cond
+      ((not (xa-air-v-tailcall-op-p op)) (cons blk next))
+      ((and sig (null (xa-air-term-attrs term)) (fx= (nth 1 sig) nrets)
+            (or (and (fx= nrets 1) (equal tret (car rets)))
+                (and (fx> nrets 1) (nth 4 sig))))
+       (let* ((fr (xa-air-m4b-inline-results rets used next nil))
+              (dsts (car fr))
+              (c (xa-air-mk-inst dsts "call" args nil (xa-air-term-src term)
+                   (if (fx> nrets 1) (list (list "mv-exact" t)) nil)))
+              (insts (xa-air-blk-insts blk))
+              (ni (xa-air-list-to-vec (reverse (cons c (xa-air-opt-vec-to-rev-list insts 0 (len insts) nil)))))
+              (ret (xa-air-mk-term "ret" (xa-air-m4b-inline-result-ops dsts nil) (xa-air-term-src term) nil)))
+         (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                 ni ret (xa-air-blk-attrs blk)) (cdr fr))))
+      (t nil))))
+
+;; Make collision-free AIR destinations preserving exact return types for a fixed-width tail call.
+(def xa-air-m4b-inline-results (rets used next acc)
+  (if (null rets) (cons (reverse acc) next)
+    (let ((fr (xa-air-opt-fresh-var "inlret" next used)))
+      (xa-air-m4b-inline-results (cdr rets) used (cdr fr) (cons (list (car fr) (car rets)) acc)))))
+
+;; Project SSA variables from a fixed-width result list.
+(def xa-air-m4b-inline-result-ops (dsts acc)
+  (if (null dsts) (reverse acc)
+    (xa-air-m4b-inline-result-ops (cdr dsts) (cons (list 'var (car (car dsts))) acc))))
+
+;; Validate an acyclic lowered body and normalize its fixed-width exits for the existing AIR cloner.
+(def xa-air-m4b-inline-callee-blocks (blocks i n vt kinds sigs nrets rets next acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((blk (at blocks i))
+           (ins (xa-air-blk-insts blk))
+           (term (xa-air-blk-term blk))
+           (op (xa-air-term-op term)))
+      (if (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+               (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) vt)
+               (xa-air-m4b-inline-safe-insts ins 0 (len ins) vt kinds)
+               (if (equal op "ret")
+                 (and (null (xa-air-term-attrs term)) (fx= (xa-list-len (xa-air-term-args term)) nrets))
+                 (or (equal op "jump") (equal op "br") (equal op "switch")
+                     (equal op "trap") (xa-air-v-tailcall-op-p op))))
+        (let ((r (xa-air-m4b-inline-returning-block blk sigs nrets rets vt next)))
+          (if r (xa-air-m4b-inline-callee-blocks blocks (fx+ i 1) n vt kinds sigs nrets rets (cdr r) (cons (car r) acc)) nil))
+        nil))))
+
+;; Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
+(def xa-air-m4b-inline-air-candidates (fns plan sigs kinds acc)
+  (if (null fns) acc
+    (let* ((fn (car fns))
+           (name (xa-air-fn-name fn))
+           (sig (if (has plan name) (xa-sb-get-val name sigs) nil))
+           (blocks (xa-air-fn-blocks fn))
+           (nb (len blocks))
+           (rets (xa-air-fn-rets fn))
+           (nrets (if sig (nth 1 sig) 0))
+           (new (if (and sig (fx> nrets 0) (fx= (xa-list-len rets) nrets) (or (fx= nrets 1) (nth 4 sig))
+                         (fx<= nb 16) (fx= (xa-air-fn-caps fn) 0)
+                         (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))
+                         (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn)))
+                  (xa-air-m4b-inline-callee-blocks blocks 0 nb (xa-air-fn-valtbl fn) kinds sigs nrets rets 0 nil) nil)))
+      (xa-air-m4b-inline-air-candidates (cdr fns) plan sigs kinds
+        (if new (put acc name (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec new))) acc)))))
+
+;; Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
+(def xa-air-m4b-inline-call-candidate (ins caller candidates)
+  (let* ((args (xa-air-inst-args ins))
+         (name (if (equal (xa-air-inst-op ins) "call") (xa-air-v-callee-name args) nil))
+         (cand (if (and name (not (equal name (xa-air-fn-name caller)))) (get candidates name) nil))
+         (attrs (xa-air-inst-attrs ins))
+         (dsts (xa-air-inst-dsts ins))
+         (vt (xa-air-fn-valtbl caller)))
+    (if (and cand (or (null attrs) (equal attrs '(("mv-exact" t))))
+             (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
+             (not (xa-air-opt-h-inline-dsts-unique-p dsts vt))
+             (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets cand))
+             (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params cand) vt)) cand nil)))
+
+;; Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
+(def xa-air-m4b-inline-block (ins i n cur-name params attrs term caller candidates acc ctx)
+  (if (fx>= i n)
+    (list (cons (xa-air-mk-blk 0 cur-name params (xa-air-list-to-vec (reverse acc)) term attrs) (nth 4 ctx))
+          (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) (nth 3 ctx) (nth 5 ctx))
+    (let* ((site (at ins i))
+           (cand (if (fx< (nth 5 ctx) 3) (xa-air-m4b-inline-call-candidate site caller candidates) nil)))
+      (if (null cand)
+        (xa-air-m4b-inline-block ins (fx+ i 1) n cur-name params attrs term caller candidates (cons site acc) ctx)
+        (let* ((blocks (xa-air-fn-blocks cand))
+               (src (xa-air-inst-src site))
+               (abn (xa-air-opt-h-inline-alloc-bnames blocks 0 (len blocks) (nth 2 ctx) (nth 3 ctx) (map)))
+               (bmap (nth 2 abn))
+               (post (xa-air-opt-fresh-var "inljoin" (nth 1 abn) (nth 0 abn)))
+               (entry (get bmap (xa-air-blk-name (at blocks 0))))
+               (args (cdr (xa-air-inst-args site)))
+               (bp (xa-air-opt-h-inline-bind-params (xa-air-fn-params cand) args src
+                     (nth 0 ctx) (xa-air-fn-valtbl caller) (nth 1 ctx) (map) acc 0))
+               (jmp (xa-air-mk-term "jump" (list (list 'blk-ref entry nil)) src nil))
+               (pre (xa-air-mk-blk 0 cur-name params (xa-air-list-to-vec (reverse (nth 4 bp))) jmp attrs))
+               (crpo (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx cand))))
+               (cl (xa-air-opt-h-inline-clone-blks-rpo crpo blocks bmap (car post) src
+                     (nth 0 bp) (nth 1 bp) (nth 2 bp) (nth 3 bp) 0 (map)))
+               (out (xa-air-m4b-inline-clones (nth 5 cl) 0 (nth 4 cl) (cons pre (nth 4 ctx))))
+               (post-params (xa-air-m4b-inline-post-params (xa-air-inst-dsts site) (xa-air-inst-facts site) nil))
+               (next (list (nth 0 cl) (nth 2 cl) (put (nth 0 abn) (car post) t) (cdr post) out (fx+ (nth 5 ctx) 1))))
+          (xa-air-m4b-inline-block ins (fx+ i 1) n (car post) post-params nil term caller candidates nil next))))))
+
+;; Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs.
+(def xa-air-m4b-inline-clones (blks i n acc)
+  (if (fx>= i n) acc
+    (xa-air-m4b-inline-clones blks (fx+ i 1) n (cons (get blks i) acc))))
+
+;; Bind the original call result names, including all MV slots, on the continuation block.
+(def xa-air-m4b-inline-post-params (dsts facts acc)
+  (if (null dsts) (reverse acc)
+    (let ((d (car dsts)))
+      (xa-air-m4b-inline-post-params (cdr dsts) facts
+        (cons (list (xa-air-v-dst-name d) (xa-air-v-dst-type d) facts) acc)))))
+
+;; Walk only original blocks and preserve the original function when no call was changed.
+(def xa-air-m4b-inline-blocks (blocks i n caller candidates ctx)
+  (if (fx>= i n)
+    (if (fx= (nth 5 ctx) 0) caller
+      (xa-air-opt-rebuild-fn caller (xa-air-list-to-vec (reverse (nth 4 ctx)))))
+    (let* ((blk (at blocks i))
+           (ins (xa-air-blk-insts blk))
+           (r (xa-air-m4b-inline-block ins 0 (len ins) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                (xa-air-blk-attrs blk) (xa-air-blk-term blk) caller candidates nil ctx)))
+      (xa-air-m4b-inline-blocks blocks (fx+ i 1) n caller candidates
+        (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r))))))
+
+;; Rewrite callers with a small per-function expansion budget, retaining original exported definitions.
+(def xa-air-m4b-inline-air-fns (fns candidates acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns))
+           (blocks (xa-air-fn-blocks fn))
+           (nb (len blocks))
+           (nf (xa-air-m4b-inline-blocks blocks 0 nb fn candidates
+                 (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0))))
+      (xa-air-m4b-inline-air-fns (cdr fns) candidates (cons nf acc)))))
+
+;; Lower the whole module once to make cross-worker call replacement and dead-definition removal agree.
+(def xa-air-m4b-inline-module (cmod top-fn plan)
+  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
+         (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
+         (defs (nth 1 (cdr sr)))
+         (n (xa-list-len defs))
+         (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
+         (hd (if (fx>= n 64)
+                (xa-air-merge-lower-chunks
+                  (pmap-vec xa-air-par-lower-chunk
+                    (xa-air-split-chunks-loop defs 0 8 (fx/ n 8) (fxmod n 8) 0 1000000 sigs top-fn pure-clo nil nil nil))
+                  0 nil nil)
+                (let ((r (xa-air-par-lower-chunk (list 0 defs sigs top-fn pure-clo))))
+                  (if (xa-air-err-p r) (error (cdr r)) (cdr r)))))
+         (fns (car hd))
+         (data (cdr hd))
+         (kinds (xa-air-opt-h-inline-build-data-kinds data (map)))
+         (cands (xa-air-m4b-inline-air-candidates fns plan sigs kinds (map))))
+    (if (fx= (map-len cands) 0) nil
+      (let* ((rw (xa-air-m4b-inline-air-fns fns cands nil))
+             (live (xa-air-m4b-inline-live-fns rw cands (map)))
+             (shaken (xa-air-m4b-inline-shake-fns rw cands live (map) nil)))
+        (cons (xa-air-mk-mod "module" data (car shaken) (list "target-independent")) (cdr shaken))))))
+
+;; Prove a private definition has no remaining direct call, tail call, or closure reference.
+(def xa-air-m4b-inline-live-name (op args candidates live)
+  (if (or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
+    (let ((name (xa-air-v-callee-name args)))
+      (if (has candidates name) (put live name t) live))
+    live))
+
+;; Accumulate candidate references in one lowered instruction vector.
+(def xa-air-m4b-inline-live-insts (ins i n candidates live)
+  (if (fx>= i n) live
+    (let ((in (at ins i)))
+      (xa-air-m4b-inline-live-insts ins (fx+ i 1) n candidates
+        (xa-air-m4b-inline-live-name (xa-air-inst-op in) (xa-air-inst-args in) candidates live)))))
+
+;; Include terminators so a surviving tail call keeps its target and closure metadata.
+(def xa-air-m4b-inline-live-blocks (blocks i n candidates live)
+  (if (fx>= i n) live
+    (let* ((b (at blocks i))
+           (ins (xa-air-blk-insts b))
+           (term (xa-air-blk-term b))
+           (next (xa-air-m4b-inline-live-name (xa-air-term-op term) (xa-air-term-args term) candidates live)))
+      (xa-air-m4b-inline-live-blocks blocks (fx+ i 1) n candidates
+        (xa-air-m4b-inline-live-insts ins 0 (len ins) candidates next)))))
+
+;; Scan all rewritten functions, including top-level and lifted closures, before filtering any definitions.
+(def xa-air-m4b-inline-live-fns (fns candidates live)
+  (if (null fns) live
+    (let ((blocks (xa-air-fn-blocks (car fns))))
+      (xa-air-m4b-inline-live-fns (cdr fns) candidates
+        (xa-air-m4b-inline-live-blocks blocks 0 (len blocks) candidates live)))))
+
+;; Keep emitted code in order; retain runtime hooks even when they have no source-level callers.
+(def xa-air-m4b-inline-shake-fns (fns candidates live dead kept)
+  (if (null fns) (cons (reverse kept) dead)
+    (let* ((fn (car fns))
+           (name (xa-air-fn-name fn)))
+      (if (and (has candidates name) (not (has live name))
+               (not (xa-fp-std-hook-p name)) (not (xa-air-rt-jit-fn-name-p name)))
+        (xa-air-m4b-inline-shake-fns (cdr fns) candidates live (put dead name t) kept)
+        (xa-air-m4b-inline-shake-fns (cdr fns) candidates live dead (cons fn kept))))))
+
+;; Drop closure and backtrace data for the private definitions removed from codegen.
+(def xa-air-m4b-inline-keep-ord (names dead acc)
+  (if (null names) (reverse acc)
+    (xa-air-m4b-inline-keep-ord (cdr names) dead
+      (if (has dead (car names)) acc (cons (car names) acc)))))
+
 ;; Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 (def xa-air-m4b-worker-cmod (mod prof)
   (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
@@ -13865,12 +14135,32 @@
 
 ;; Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 ;; it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
-(def xa-compile-air-m4b-cmod-elf (cmod0 prof) (!jit !try)
+;; Select the compiled image only when the inlining delta stays below 1% of the original ELF size.
+(def xa-compile-air-m4b-cmod-elf (cmod prof) (!jit !try)
+  (let* ((verify-p (or (xa-cmod-sandbox-p cmod) (not (null (xa-cmod-caps cmod)))))
+         (enabled (and (xa-cmod-o2-p cmod) (not verify-p) (not (xa-air-m4b-no-inline-p cmod prof))))
+         (plan (if enabled (xa-air-m4b-inline-plan cmod) (map)))
+         (baseline (xa-compile-air-m4b-cmod-elf-plan cmod prof))
+         (alt (if (fx= (map-len plan) 0) nil (xa-air-m4b-inline-elf cmod plan))))
+    (if (and alt (<= (* (car alt) 100) (* (car baseline) 101))) alt baseline)))
+
+;; Compile the rewritten module with the normal M4b runtime and codegen stages.
+(def xa-air-m4b-inline-elf (cmod plan)
+  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
+         (rw (xa-air-m4b-inline-module cmod top-fn plan)))
+    (if (null rw) nil
+      (let* ((ord (xa-air-m4b-inline-keep-ord (xa-cmod-xcmfunord cmod) (cdr rw) nil))
+             (next (xa-cmod-upd cmod :funord ord)))
+        (xa-air-m4b-finish-hmod next top-fn nil t t (car rw))))))
+
+;; Emit the unchanged M4b pipeline for normal builds and as the size-guard reference.
+(def xa-compile-air-m4b-cmod-elf-plan (cmod0 prof) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (sb (xa-cmod-sandbox-p cmod0))
          (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
+         (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null verify-p)))
          (par-fused-p (and (null sb) (null verify-p) (fx>= n-f0 64))))
     (if par-fused-p
       (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -13890,8 +14180,8 @@
                  (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
                  ;; Workers need `funs` only to tag profiler fids; the parent retains the full module.
                  (cmodw (xa-air-m4b-worker-cmod cmodp prof))
-                 (wopts (list pre-jit-p prof (and (xa-cmod-o2-p cmod0) (null no-inl))))
                  (id0 (xa-cmod-xcmid cmodp))
+                 (wopts (list pre-jit-p prof inline-p))
                  (tasks (xa-air-split-fused-chunks-loop defs 0 nworkers 0 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil))
                  (raw-vec (pmap-vec xa-air-m4b-par-fused-chunk tasks))
                  (top-raw (if (null top-defs)
@@ -13947,44 +14237,47 @@
                  (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
                  (udata (xa-build-user-data modf)))
             (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))))
-      (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-             (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
-             (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
-             (hfuncs0 (xa-air-mod-funcs hmod))
-             (mod-data (xa-air-mod-data hmod))
-             (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
-             (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
-             (data-map (xa-air-build-data-map-loop mod-data (map)))
-             (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null verify-p)))
-             (hfuncs1 (if inline-p
-                        (xa-air-opt-h-inline-m4b-fns hfuncs0 (xa-air-opt-h-inline-build-data-kinds mod-data (map)))
-                        hfuncs0))
-             (hmod1 (if inline-p
-                      (xa-air-mk-mod (xa-air-mod-name hmod) mod-data hfuncs1 (xa-air-mod-attrs hmod))
-                      hmod))
-             (lmod0 (xa-air-opt-compile-hmod-opts nil hmod1 (or inline-p no-inl)))
-             (lmod (if (null prof)
-                     lmod0
-                     (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
-                       (xa-air-attach-prof-fids-loop (xa-air-mod-funcs lmod0) (xa-cmod-xcmfuns cmod0b) top-fn nil)
-                       (xa-air-mod-attrs lmod0))))
-             (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
-             (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
-             (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
-             (s2 (xa-air-m4b-stage2-rt-opts lmod cmod0b uses-jit-p bclo-refs0 jit-note-p))
-             (cmod0d (nth 0 s2))
-             (sst2 (nth 1 s2))
-             (bclo-refs (nth 2 s2))
-             (jit-syms (nth 3 s2))
-             (ipr (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2))
-             (modf (car ipr))
-             (sstf (cdr ipr))
-             (bclo-refs-f (if uses-jit-p
-                            bclo-refs
-                            (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
-             (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
-             (udata (xa-build-user-data modf)))
-        (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))))
+      (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+             (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+        (xa-air-m4b-finish-hmod cmod0 top-fn prof inline-p no-inl hmod)))))
+
+;; Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
+(def xa-air-m4b-finish-hmod (cmod0 top-fn prof inline-p no-inl hmod)
+  (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (hfuncs0 (xa-air-mod-funcs hmod))
+         (mod-data (xa-air-mod-data hmod))
+         (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
+         (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
+         (data-map (xa-air-build-data-map-loop mod-data (map)))
+         (hfuncs1 (if inline-p
+                    (xa-air-opt-h-inline-m4b-fns hfuncs0 (xa-air-opt-h-inline-build-data-kinds mod-data (map)))
+                    hfuncs0))
+         (hmod1 (if inline-p
+                  (xa-air-mk-mod (xa-air-mod-name hmod) mod-data hfuncs1 (xa-air-mod-attrs hmod))
+                  hmod))
+         (lmod0 (xa-air-opt-compile-hmod-opts nil hmod1 (or inline-p no-inl)))
+         (lmod (if (null prof)
+                 lmod0
+                 (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
+                   (xa-air-attach-prof-fids-loop (xa-air-mod-funcs lmod0) (xa-cmod-xcmfuns cmod0b) top-fn nil)
+                   (xa-air-mod-attrs lmod0))))
+         (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
+         (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
+         (s2 (xa-air-m4b-stage2-rt-opts lmod cmod0b uses-jit-p bclo-refs0 jit-note-p))
+         (cmod0d (nth 0 s2))
+         (sst2 (nth 1 s2))
+         (bclo-refs (nth 2 s2))
+         (jit-syms (nth 3 s2))
+         (ipr (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map data-map cmod0d top-fn sst2))
+         (modf (car ipr))
+         (sstf (cdr ipr))
+         (bclo-refs-f (if uses-jit-p
+                        bclo-refs
+                        (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
+         (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
+         (udata (xa-build-user-data modf)))
+    (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
 
 ;; Default-option M4b build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) (!jit !io !try)

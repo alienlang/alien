@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 544 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 546 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -104,18 +104,24 @@ pub fn xa_join_rev(revxs: XaIrStrList) -> String {
     xa_join_chunks(reverse(revxs))
 }
 
-/// Tail-recursively prepend elements of a list in reverse order onto an accumulator.
+/// Prepend elements in reverse order, processing pairs of elements per tail-loop iteration.
 pub fn xa_rev_prepend(xs: Vec<Val>, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
-        xa_rev_prepend(tail(xs), cons(head(xs), acc))
+        let rest = tail(xs);
+        let out = cons(head(xs), acc);
+        if rest.is_none() {
+            out
+        } else {
+            xa_rev_prepend(tail(rest), cons(head(rest), out))
+        }
     }
 }
 
-/// Append two lists tail-recursively without non-tail recursion under Stage-0.
+/// Append two lists, copying only the first rather than building and then copying its reversal.
 pub fn xa_append_fast(xs: Vec<Val>, ys: Vec<Val>) -> Vec<Val> {
-    xa_rev_prepend(reverse(xs), ys)
+    append(xs, ys)
 }
 
 /// Tail-recursive list-length counter used by IR and Alien-S validation.
@@ -6901,22 +6907,12 @@ pub fn xa_idx_tail_len(base: i64) -> i64 {
 
 /// Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
 pub fn xa_align8_pad(n: i64) -> i64 {
-    let rem = (n & 7);
-    if (rem == 0) {
-        0
-    } else {
-        al_wrap((8 - rem))
-    }
+    (al_wrap((0 - n)) & 7)
 }
 
 /// Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
 pub fn xa_align16_pad(n: i64) -> i64 {
-    let rem = (n & 15);
-    if (rem == 0) {
-        0
-    } else {
-        al_wrap((16 - rem))
-    }
+    (al_wrap((0 - n)) & 15)
 }
 
 /// Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
@@ -7423,11 +7419,16 @@ pub fn xa_push_ascii_raw(s: Val, acc: Val) -> Val {
     }
 }
 
-/// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-pub fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
+/// Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
+pub fn xa_enc_rr_word(opc: i64, dst: i64, src: i64) -> i64 {
     let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
     let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
-    cons(xa_pk3(rex, 137, mrm), acc)
+    (216172782113783808 | (rex | (al_wrap((opc << 8)) | al_wrap((mrm << 16)))))
+}
+
+/// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+pub fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
+    cons(xa_enc_rr_word(137, dst, src), acc)
 }
 
 /// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
@@ -8329,14 +8330,10 @@ pub fn xa_enc_vextractf128_raw(xdst: Val, ysrc: Val, imm8: Val, acc: Val) -> Val
     cons(xa_pk6(196, b1, b2, 25, mrm, (imm8 & 255)), acc)
 }
 
-/// Encode 64-bit register-register ALU/cmp/test instruction (REX.W opc ModRM).
+/// Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
 pub fn xa_enc_alurr_raw(ins: Val, op: Val, acc: Val) -> Val {
-    let opc = xa_alu_rr_opcode(op);
-    let dst = nth(1, ins);
-    let src = nth(2, ins);
-    let rex = xa_rex_w1(xa_reg_hi(src), xa_reg_hi(dst));
-    let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
-    cons(xa_pk3(rex, opc, mrm), acc)
+    let operands = tail(ins);
+    cons(xa_enc_rr_word(xa_alu_rr_opcode(op), head(operands), head(tail(operands))), acc)
 }
 
 /// Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
@@ -8770,64 +8767,78 @@ pub fn xa_pass1_loop(insts: Val, pos: Val, vbase: Val, tbl: Val) -> Val {
         cons(pos, tbl)
     } else {
         let ins = head(insts);
+        let rest = tail(insts);
         let op = head(ins);
         match op {
             0 => {
-                xa_pass1_loop(tail(insts), pos, vbase, xa_lbl_put(nth(1, ins), al_wrap((vbase + pos)), tbl))
+                xa_pass1_loop(rest, pos, vbase, xa_lbl_put(head(tail(ins)), al_wrap((vbase + pos)), tbl))
             }
             46 | 47 => {
-                xa_pass1_loop(tail(insts), al_wrap((pos + 8)), vbase, tbl)
+                xa_pass1_loop(rest, al_wrap((pos + 8)), vbase, tbl)
             }
             48 => {
-                xa_pass1_loop(tail(insts), al_wrap((pos + (nth(1, ins)).len())), vbase, tbl)
+                xa_pass1_loop(rest, al_wrap((pos + head(tail(ins)).len())), vbase, tbl)
             }
             49 => {
-                xa_pass1_loop(tail(insts), al_wrap((pos + nth(1, ins))), vbase, tbl)
+                xa_pass1_loop(rest, al_wrap((pos + head(tail(ins)))), vbase, tbl)
             }
             50 => {
-                xa_pass1_loop(tail(insts), al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
+                xa_pass1_loop(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
             }
             _ => {
-                xa_pass1_loop(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+                xa_pass1_loop(rest, al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
             }
         }
     }
 }
 
-/// Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks.
+/// Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
+pub fn xa_push_data_u64_raw(n: Val, acc: Val) -> Val {
+    if al_eq(n, 0) {
+        cons(-8, acc)
+    } else if ((n >= -1152921504606846976) && (n <= 1152921504606846975)) {
+        cons(bytes_u64(n), acc)
+    } else {
+        xa_push_u64_raw(n, acc)
+    }
+}
+
+/// Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word.
 pub fn xa_pass2_raw_loop(insts: Val, pos: Val, vbase: Val, lbls: Val, acc: Val) -> Val {
     if insts.is_none() {
         acc
     } else {
         let ins = head(insts);
+        let rest = tail(insts);
         let op = head(ins);
         match op {
             0 => {
-                xa_pass2_raw_loop(tail(insts), pos, vbase, lbls, acc)
+                xa_pass2_raw_loop(rest, pos, vbase, lbls, acc)
             }
             46 => {
-                xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(nth(1, ins), acc))
+                xa_pass2_raw_loop(rest, al_wrap((pos + 8)), vbase, lbls, xa_push_data_u64_raw(head(tail(ins)), acc))
             }
             47 => {
-                xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc))
+                xa_pass2_raw_loop(rest, al_wrap((pos + 8)), vbase, lbls, xa_push_data_u64_raw(xa_lookup_label(head(tail(ins)), lbls), acc))
             }
             48 => {
-                let s = nth(1, ins);
-                xa_pass2_raw_loop(tail(insts), al_wrap((pos + s.len())), vbase, lbls, xa_push_ascii_raw(s, acc))
+                let s = head(tail(ins));
+                let n = s.len();
+                xa_pass2_raw_loop(rest, al_wrap((pos + n)), vbase, lbls, (if (n == 0) { acc } else { cons(s, acc) }))
             }
             49 => {
-                let n = nth(1, ins);
-                xa_pass2_raw_loop(tail(insts), al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
+                let n = head(tail(ins));
+                xa_pass2_raw_loop(rest, al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
             }
             50 => {
                 let pad = xa_align8_pad(pos);
-                xa_pass2_raw_loop(tail(insts), al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
+                xa_pass2_raw_loop(rest, al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
             }
             _ => {
                 let sz = xa_inst_size(ins, pos);
                 let va = al_wrap((vbase + pos));
                 let nacc = xa_enc_inst_raw(ins, va, lbls, acc);
-                xa_pass2_raw_loop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc)
+                xa_pass2_raw_loop(rest, al_wrap((pos + sz)), vbase, lbls, nacc)
             }
         }
     }
@@ -9991,16 +10002,16 @@ pub fn xa_stream_resolve_par_loop(revacc: Val, tbl: Val, res_vec: Val, vidx: Val
     }
 }
 
-/// Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
-pub fn xa_stream_resolve_all(revacc: Val, tbl: Val) -> Val {
+/// Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
+pub fn xa_stream_resolve_all(revacc: Val, tbl: Val, out: Val) -> Val {
     let vc = xa_stream_collect_vec_tasks(revacc, tbl, 0, None);
     let cnt = head(vc);
     if (cnt >= 4) {
         let tasks = xa_stream_tasks_to_vec(reverse(tail(vc)));
         let res_vec = pmap_vec(xa_stream_resolve_chunk_task, tasks);
-        xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, None)
+        xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, out)
     } else {
-        xa_stream_resolve_loop(revacc, tbl, None)
+        xa_stream_resolve_loop(revacc, tbl, out)
     }
 }
 
@@ -10042,10 +10053,10 @@ pub fn xa_stream_finish_elf_opts(sst: Val, rtdata: Val, udata: Val, bsssize: Val
     let entry = xa_lookup_label("_start", tbl3);
     let dmemsz = ((datasz + bsspad) + bsssize);
     let padlen = (dataoff - codeend);
-    let r4 = xa_push_zeros_raw(padlen, codeacc);
-    let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4);
+    let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, None);
     let r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);
-    let bodychunks = xa_stream_resolve_all(r5, tbl3);
+    let datachunks = reverse(r5);
+    let bodychunks = xa_stream_resolve_all(codeacc, tbl3, xa_push_zeros_raw(padlen, datachunks));
     let note_p = (!note_desc.is_none());
     let h0 = xa_push_elf_ehdr_phnum_raw(entry, (if al_truthy(note_p) { 3 } else { 2 }), None);
     let h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0);

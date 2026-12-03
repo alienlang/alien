@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_read_delimited/4, xa_std_tok_str/3, xa_std_tok_bar/3, xa_std_tok_comment/3, xa_std_unclosed_token/1, xa_std_tok_loop/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/4, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_parse_end/3, xa_std_attach/8, xa_std_parse_rparen/7, xa_std_parse_delimited/8, xa_std_parse_loop/7, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/4, xa_std_cmp_str_u32/4, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_all_str_p/1, xa_std_sort2/3, xa_std_sort3_str/4, xa_std_sort3_str_desc/3, xa_std_sort4_str/4, xa_std_sort4_str_desc/4, xa_std_sms_merge_asc/3, xa_std_sms_merge_desc/3, xa_std_sms_pass_asc/2, xa_std_sms_pass_desc/2, xa_std_sms_loop/2, xa_std_sms_runs4/2, xa_std_sort_str_keys/5, xa_std_sort_keys/1]).
+-export([xa_std_lparen/0, xa_std_rparen/0, xa_std_join_pass/2, xa_std_join_chunks/1, xa_std_join_rev/1, xa_std_spaces_loop/2, xa_std_spaces/1, xa_std_list_len_loop/2, xa_std_proper_list_p/1, xa_std_esc_char/2, xa_std_esc_run/3, xa_std_esc_loop/4, xa_std_escape_str/1, xa_std_is_quote_form/1, xa_std_collect_list/2, xa_std_push_rev_elems/2, xa_std_fmt_pair/5, xa_std_fmt_pair_tail/2, xa_std_fmt_loop/4, xa_std_format_sexp/1, xa_std_push_pretty_rev/4, xa_std_fmt_defun_flat/2, xa_std_pr_defun/6, xa_std_pr_params/3, xa_std_pr_let/6, xa_std_pr_if/6, xa_std_pr_if_alt/4, xa_std_pr_block/7, xa_std_pr_while/6, xa_std_pr_dispatch/6, xa_std_pr_loop/4, xa_std_format_prog_loop/4, xa_std_format_program/1, xa_std_is_ws/1, xa_std_is_delim/1, xa_std_skip_comment/3, xa_std_scan_atom/3, xa_std_unesc/1, xa_std_scan_run/4, xa_std_scan_str/5, xa_std_scan_str_esc/5, xa_std_read_delimited/4, xa_std_tok_str/3, xa_std_tok_bar/3, xa_std_tok_comment/3, xa_std_unclosed_token/1, xa_std_tok_loop/4, xa_std_all_digits/3, xa_std_is_int_str/1, xa_std_fl_exp_end/3, xa_std_fl_lit_p/1, xa_std_parse_atom/4, xa_std_wrap_quotes/2, xa_std_dot_marker/0, xa_std_dot_p/1, xa_std_undot/1, xa_std_fix_dots/2, xa_std_build_list_rev/2, xa_std_dot_penult_p/1, xa_std_close_list/1, xa_std_close_vec/1, xa_std_close_frame/2, xa_std_parse_end/3, xa_std_attach/8, xa_std_parse_rparen/7, xa_std_parse_delimited/8, xa_std_parse_loop/7, xa_std_parse_lisp_try/1, xa_std_parse_lisp/1, xa_std_sym_bad_char/1, xa_std_sym_scan/3, xa_std_sym_needs_bar/1, xa_std_sym_bar_run/3, xa_std_sym_bar_esc/4, xa_std_sym_repr/1, xa_std_pow/3, xa_std_f_two64/0, xa_std_bitlen_lo/2, xa_std_bitlen/3, xa_std_nd_scaled/3, xa_std_f64_ldexp/2, xa_std_f64_build/3, xa_std_f64_round/4, xa_std_f64_from_ratio/3, xa_std_f64_conv/4, xa_std_f64_skipws/3, xa_std_f64_scan_digits/3, xa_std_f64_exp_val/4, xa_std_f64_exp/3, xa_std_f64_lead0/3, xa_std_f64_any_nz/3, xa_std_f64_from_digits/4, xa_std_f64_parse/1, xa_std_jx_hex/1, xa_std_jx_u00/1, xa_std_jx_cont/3, xa_std_jx_in/5, xa_std_jx_seq4/4, xa_std_jx_seq3/4, xa_std_jx_seq/4, xa_std_jx_ascii/3, xa_std_jx_loop/4, xa_std_json_str/1, xa_std_f64v_name_p/1, xa_std_kr_tail/1, xa_std_kr/1, xa_std_cmp_num/2, xa_std_cmp_f64/2, xa_std_cmp_str_loop/4, xa_std_cmp_str_u32/4, xa_std_cmp_str/2, xa_std_pk_loop/5, xa_std_pk_cmp/3, xa_std_atom_cmp/3, xa_std_push_elems/4, xa_std_map_vals/3, xa_std_kcmp_vec/5, xa_std_kcmp_map/3, xa_std_fv_loop/5, xa_std_fv_cmp/3, xa_std_kcmp_raw/4, xa_std_kcmp_step/4, xa_std_kcmp_loop/1, xa_std_deco/1, xa_std_dcmp_aux/3, xa_std_dcmp/2, xa_std_ms_rev_onto/2, xa_std_ms_merge/4, xa_std_ms_pass/3, xa_std_undeco_rev/2, xa_std_ms_loop/2, xa_std_ms_singles/2, xa_std_ms_pairs/2, xa_std_sort_decorated/1, xa_std_all_str_p/1, xa_std_sort2/3, xa_std_sort3_str/4, xa_std_sort3_str_desc/3, xa_std_sort4_str/4, xa_std_sort4_str_desc/4, xa_std_sms_merge_asc/3, xa_std_sms_merge_desc/3, xa_std_sms_pass_asc/2, xa_std_sms_pass_desc/2, xa_std_sms_loop/2, xa_std_sms_runs4/2, xa_std_sort_str_keys/5, xa_std_sort_keys/1]).
 
 %% Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 xa_std_lparen() ->
@@ -87,7 +87,7 @@ xa_std_esc_run(S, Idx, Lim) ->
             Cc = al_at(S, Idx),
             case ((Cc =:= 92) orelse (Cc =:= 34) orelse (Cc =:= 10) orelse (Cc =:= 9) orelse (Cc =:= 13)) of
                 true -> Idx;
-                false -> xa_std_esc_run(S, (Idx + 1), Lim)
+                false -> xa_std_esc_run(S, al_wrap((Idx + 1)), Lim)
             end
     end.
 
@@ -100,7 +100,7 @@ xa_std_esc_loop(S, Idx, Lim, Acc) ->
     end,
     case (E >= Lim) of
         true -> xa_std_join_rev(["\"" | Acc2]);
-        false -> xa_std_esc_loop(S, (E + 1), Lim, [xa_std_esc_char(al_at(S, E), al_sub(S, E, (E + 1))) | Acc2])
+        false -> xa_std_esc_loop(S, al_wrap((E + 1)), Lim, [xa_std_esc_char(al_at(S, E), nil) | Acc2])
     end.
 
 %% Formats a string as a double-quoted, backslash-escaped Lisp literal.
@@ -452,7 +452,7 @@ xa_std_unesc(Ch) ->
         end
     end.
 
-%% Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk.
+%% Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
 xa_std_scan_run(S, Idx, N, Term) ->
     case (Idx >= N) of
         true -> Idx;
@@ -460,7 +460,7 @@ xa_std_scan_run(S, Idx, N, Term) ->
             Cc = al_at(S, Idx),
             case ((Cc =:= Term) orelse (Cc =:= 92)) of
                 true -> Idx;
-                false -> xa_std_scan_run(S, (Idx + 1), N, Term)
+                false -> xa_std_scan_run(S, al_wrap((Idx + 1)), N, Term)
             end
     end.
 
@@ -570,10 +570,10 @@ xa_std_all_digits(S, Idx, N) ->
     case (Idx >= N) of
         true -> true;
         false ->
-            Cc = char_code(string_ref(S, Idx)),
+            Cc = al_at(S, Idx),
             case ((Cc < 48) orelse (Cc > 57)) of
                 true -> nil;
-                false -> xa_std_all_digits(S, (Idx + 1), N)
+                false -> xa_std_all_digits(S, al_wrap((Idx + 1)), N)
             end
     end.
 
@@ -1828,12 +1828,35 @@ xa_std_ms_loop(Runs, Dir) ->
         false -> xa_std_ms_loop(xa_std_ms_pass(Runs, Dir, nil), al_wrap((0 - Dir)))
     end.
 
-%% Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort.
+%% Initializes tiny decorated sorts with singleton runs in the original reversed order.
 xa_std_ms_singles(Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false -> xa_std_ms_singles(al_cdr(Ks), [[xa_std_deco(al_car(Ks))] | Acc])
     end.
+
+%% Seeds the decorated sort after its first merge pass, preserving that pass's tie order.
+xa_std_ms_pairs(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Tail = al_cdr(Ks),
+            A = xa_std_deco(al_car(Ks)),
+            B = xa_std_deco(al_car(Tail)),
+            Run = case (xa_std_dcmp(B, A) =< 0) of
+                true -> [A, B];
+                false -> [B, A]
+            end,
+            xa_std_ms_pairs(al_cdr(Tail), [Run | Acc])
+    end.
+
+%% With an odd count, the first merge pass would leave the original first key as a singleton.
+xa_std_sort_decorated(Ks) ->
+    Runs = case ((al_len(Ks) band 1) =:= 0) of
+        true -> xa_std_ms_pairs(Ks, nil);
+        false -> xa_std_ms_pairs(al_cdr(Ks), [[xa_std_deco(al_car(Ks))]])
+    end,
+    xa_std_ms_loop(Runs, -1).
 
 %% Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
 xa_std_all_str_p(Xs) ->
@@ -2127,7 +2150,7 @@ xa_std_sort_keys(Ks) ->
                                 true ->
                                     case (is_list(A) andalso is_list(B) andalso is_list(C)) of
                                         true -> xa_std_sort3_str(A, B, C, Ks);
-                                        false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
+                                        false -> xa_std_sort_decorated(Ks)
                                     end;
                                 false ->
                                     D = al_car(T3),
@@ -2135,7 +2158,7 @@ xa_std_sort_keys(Ks) ->
                                     case (T4 =:= nil orelse T4 =:= []) of
                                         true -> case (is_list(A) andalso is_list(B) andalso is_list(C) andalso is_list(D)) of
                                             true -> xa_std_sort4_str(A, B, C, D);
-                                            false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
+                                            false -> xa_std_sort_decorated(Ks)
                                         end;
                                         false -> case (is_list(A) andalso
                                             is_list(B) andalso
@@ -2143,7 +2166,7 @@ xa_std_sort_keys(Ks) ->
                                             is_list(D) andalso
                                             al_truthy(xa_std_all_str_p(T4))) of
                                             true -> xa_std_sort_str_keys(A, B, C, D, T4);
-                                            false -> xa_std_ms_loop(xa_std_ms_singles(Ks, nil), 1)
+                                            false -> xa_std_sort_decorated(Ks)
                                         end
                                     end
                             end
