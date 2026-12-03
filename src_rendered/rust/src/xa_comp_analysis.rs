@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1846 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1848 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10210,7 +10210,7 @@ pub fn xa_mod_rw_expr_list(xs: Val, lex: Val, env: Val, kstk: Val) -> Val {
 
 /// Extends a module-rewriting lexical scope AVL set with a list of bare or typed parameter symbols.
 pub fn xa_mod_lex_add_list(syms: Val, set_2: Val) -> Val {
-    if syms.is_none() {
+    if (!pairp(syms)) {
         set_2
     } else {
         let s = head(syms);
@@ -10247,6 +10247,30 @@ pub fn xa_mod_bnds_pair_list_p(xs: Val) -> Val {
         } else {
             None
         }
+    }
+}
+
+/// Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+pub fn xa_mod_proper_list_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs).is_none() {
+        None
+    } else {
+        xa_mod_proper_list_p(tail(xs))
+    }
+}
+
+/// Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+pub fn xa_mod_all_proper_pairs_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs).is_none() {
+        None
+    } else if (pairp(head(xs)) && al_truthy(xa_mod_proper_list_p(tail(head(xs))))) {
+        xa_mod_all_proper_pairs_p(tail(xs))
+    } else {
+        None
     }
 }
 
@@ -11637,6 +11661,8 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
         } else {
             xa_mod_rw_expr_cont(expr, lex, env, kstk)
         }
+    } else if xa_mod_proper_list_p(tail(expr)).is_none() {
+        xa_mod_rw_expr_cont(expr, lex, env, kstk)
     } else {
         let hd = head(expr);
         let args = tail(expr);
@@ -11670,9 +11696,9 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 panic!("{}", "Module error: module must be at top level");
             } else if (hn == "import") {
                 panic!("{}", "Module error: (import ...) is only allowed at top level or inside (module ...)");
-            } else if ((hn == "let") ||
-                (hn == "let*") ||
-                ((hn == "par-let") && pairp(args) && al_truthy(xa_mod_bnds_pair_list_p(head(args))))) {
+            } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) &&
+                pairp(args) &&
+                al_truthy(xa_mod_bnds_pair_list_p(head(args)))) {
                 let bnds = head(args);
                 let body = tail(args);
                 if bnds.is_none() {
@@ -11682,22 +11708,23 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                     let nlhs = xa_mod_rw_bnd_pair(b0, lex, None, env);
                     xa_mod_rw_expr_eval(nth(1, b0), lex, env, cons(vec![2, hd, None, tail(bnds), body, nlhs, lex, (hn == "let*"), lex], kstk))
                 }
-            } else if ((hn == "mv-let") || (hn == "bind")) {
+            } else if (((hn == "mv-let") || (hn == "bind")) &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                al_truthy(xa_mod_proper_list_p(head(args)))) {
                 let nlex = xa_mod_lex_add_list(head(args), lex);
                 xa_mod_rw_expr_eval(nth(1, args), lex, env, cons(vec![3, hd, head(args), tail(tail(args)), nlex], kstk))
-            } else if (hn == "lambda") {
+            } else if ((hn == "lambda") && pairp(args) && al_truthy(xa_mod_proper_list_p(head(args)))) {
                 let pr = xa_mod_rw_params(head(args), lex, env);
                 xa_mod_rw_expr_list(tail(args), nth(1, pr), env, cons(vec![1, vec![hd, nth(0, pr)]], kstk))
-            } else if (hn == "case") {
+            } else if ((hn == "case") && pairp(args) && al_truthy(xa_mod_all_proper_pairs_p(tail(args)))) {
                 xa_mod_rw_expr_eval(head(args), lex, env, cons(vec![4, hd, tail(args), lex], kstk))
-            } else if (hn == "cond") {
+            } else if ((hn == "cond") && al_truthy(xa_mod_all_proper_pairs_p(args))) {
                 xa_mod_rw_expr_cond(args, lex, env, kstk)
-            } else if ((hn == "match") || (hn == "recv-match")) {
-                if (hn == "match") {
-                    xa_mod_rw_expr_eval(head(args), lex, env, cons(vec![6, hd, tail(args), lex], kstk))
-                } else {
-                    xa_mod_rw_expr_matchcls(args, true, lex, env, cons(vec![1, vec![hd]], kstk))
-                }
+            } else if ((hn == "match") && pairp(args) && al_truthy(xa_mod_all_proper_pairs_p(tail(args)))) {
+                xa_mod_rw_expr_eval(head(args), lex, env, cons(vec![6, hd, tail(args), lex], kstk))
+            } else if ((hn == "recv-match") && al_truthy(xa_mod_all_proper_pairs_p(args))) {
+                xa_mod_rw_expr_matchcls(args, true, lex, env, cons(vec![1, vec![hd]], kstk))
             } else if ((hn == "if") ||
                 (hn == "and") ||
                 (hn == "or") ||
@@ -11707,7 +11734,16 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
                 (hn == "return-val") ||
                 (hn == "values") ||
                 (hn == "with-arena") ||
+                (hn == "let") ||
+                (hn == "let*") ||
                 (hn == "par-let") ||
+                (hn == "mv-let") ||
+                (hn == "bind") ||
+                (hn == "lambda") ||
+                (hn == "case") ||
+                (hn == "cond") ||
+                (hn == "match") ||
+                (hn == "recv-match") ||
                 (hn == "future") ||
                 (hn == "->>")) {
                 xa_mod_rw_expr_list(args, lex, env, cons(vec![1, vec![hd]], kstk))
