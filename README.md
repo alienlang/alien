@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-lockup-light.svg">
+    <img alt="Alien — Agent Language: Immutable, Effect-safe, Native" src="docs/assets/alien-lockup-light.svg" width="520">
+  </picture>
+</p>
+
 # Alien — **A**gent **L**anguage: **I**mmutable, **E**ffect-safe, **N**ative
 
 **A minimalist, speed-obsessed, memory-safe, formally verifiable native language designed for AI agents — with zero human syntax overhead.**
@@ -358,7 +366,7 @@ For formal-verification and binary-footprint charts plus SIMD/FBIP/daemon microb
 - [`lib/`](lib/) — Standard pure, hygienic macro library ([`macros.aln`](lib/macros.aln): `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`).
 - [`examples/`](examples/) — 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
 - [`src_rendered/`](src_rendered/) — Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
-- [`docs/`](docs/) — User guides, API reference, verification & security specs, compiler internals, and AIR design.
+- [`docs/`](docs/) — User guides, API reference, verification & security specs, compiler internals, AIR design, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
 - [`bench/`](bench/) — 4-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
 - [`tests/regress/`](tests/regress/README) — Regression test corpus executed by the 24-phase `alien-test` suite.
 - [`bootstrap/`](bootstrap/) — Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
