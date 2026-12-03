@@ -2639,9 +2639,9 @@ def xaire_parse_blk_ref(form: Any) -> XaaeParseRes:
     else:
         return xaire_err("malformed block ref")
 
-# Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
+# Parse `(blk name ...)` specially; avoid walking other operand lists twice.
 def xaire_parse_operand(form: Any) -> XaaeParseRes:
-    if (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 2) and al_equal(xaire_ident_str(head(form)), "blk")):
+    if (pairp(form) and pairp(tail(form)) and al_equal(xaire_ident_str(head(form)), "blk") and al_truthy(xaire_proper_list_p(tail(form)))):
         return xaire_parse_blk_ref(tail(form))
     else:
         return xaire_parse_simple_op(form)
@@ -2773,16 +2773,16 @@ def xaire_parse_sw_arm(arm: Any) -> XaaeParseRes:
             else:
                 return xaire_ok([[sym("sw-arm"), tail(kr), tail(br)]])
 
-# Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
-def xaire_parse_sw_arms(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
+# Parses switch arms in order and accumulates their flattened keys in reverse for a single final reversal.
+def xaire_parse_sw_arms(xs: XaaeAnyList, rev_arms: XaaeAnyList) -> XaaeParseRes:
     if (xs is None):
-        return xaire_ok(acc)
+        return xaire_ok(reverse(rev_arms))
     else:
         ar = xaire_parse_sw_arm(head(xs))
         if al_truthy(xaire_err_p(ar)):
             return ar
         else:
-            return xaire_parse_sw_arms(tail(xs), xaire_append(acc, tail(ar)))
+            return xaire_parse_sw_arms(tail(xs), xaire_rev_append(tail(ar), rev_arms))
 
 # Checks whether every element of a list has the 2-element shape of a switch arm.
 def xaire_all_sw_arms_p(xs: XaaeAnyList) -> bool:
@@ -3490,101 +3490,104 @@ def xaire_parse_module(src: Any) -> XaaeParseRes:
                         info = tail(ir)
                         return xaire_ok([sym("mod"), xaire_ident_str(nth(1, m)), nth(0, info), nth(1, info), nth(2, info)])
 
+# Engine state is private to the interpreter; AIR values never observe this representation.
+type XaaeState = list[Any]
+
 # Reads slot 0 of engine state: the currently executing function record.
-def xaire_st_fn(st: XaaeAnyList) -> XaaeAnyList:
-    return nth(0, st)
+def xaire_st_fn(st: XaaeState) -> XaaeAnyList:
+    return st[0]
 
 # Reads slot 1 of engine state: the currently executing basic block record.
-def xaire_st_blk(st: XaaeAnyList) -> XaaeAnyList:
-    return nth(1, st)
+def xaire_st_blk(st: XaaeState) -> XaaeAnyList:
+    return st[1]
 
 # Reads slot 2 of engine state: the instruction index within the current block.
-def xaire_st_pc(st: XaaeAnyList) -> int:
-    return nth(2, st)
+def xaire_st_pc(st: XaaeState) -> int:
+    return st[2]
 
 # Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-def xaire_st_env(st: XaaeAnyList) -> XaaeEnvMap:
-    return nth(3, st)
+def xaire_st_env(st: XaaeState) -> XaaeEnvMap:
+    return st[3]
 
 # Reads slot 4 of engine state: the explicit call-return frame stack.
-def xaire_st_cstk(st: XaaeAnyList) -> XaaeAnyList:
-    return nth(4, st)
+def xaire_st_cstk(st: XaaeState) -> XaaeAnyList:
+    return st[4]
 
 # Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-def xaire_st_kstk(st: XaaeAnyList) -> XaaeAnyList:
-    return nth(5, st)
+def xaire_st_kstk(st: XaaeState) -> XaaeAnyList:
+    return st[5]
 
 # Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-def xaire_st_astk(st: XaaeAnyList) -> XaaeArenaStack:
-    return nth(6, st)
+def xaire_st_astk(st: XaaeState) -> XaaeArenaStack:
+    return st[6]
 
 # Reads slot 7 of engine state: the next monotonic arena generation counter.
-def xaire_st_ngen(st: XaaeAnyList) -> int:
-    return nth(7, st)
+def xaire_st_ngen(st: XaaeState) -> int:
+    return st[7]
 
 # Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-def xaire_st_dgen(st: XaaeAnyList) -> XaaeGenSet:
-    return nth(8, st)
+def xaire_st_dgen(st: XaaeState) -> XaaeGenSet:
+    return st[8]
 
 # Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-def xaire_st_agen(st: XaaeAnyList) -> XaaeIntMap:
-    return nth(9, st)
+def xaire_st_agen(st: XaaeState) -> XaaeIntMap:
+    return st[9]
 
 # Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-def xaire_st_mem(st: XaaeAnyList) -> XaaeMemMap:
-    return nth(10, st)
+def xaire_st_mem(st: XaaeState) -> XaaeMemMap:
+    return st[10]
 
 # Reads slot 11 of engine state: the virtual heap bump pointer.
-def xaire_st_hp(st: XaaeAnyList):
-    return nth(11, st)
+def xaire_st_hp(st: XaaeState):
+    return st[11]
 
 # Reads slot 12 of engine state: the simulated Thread Context slot map.
-def xaire_st_tc(st: XaaeAnyList) -> XaaeMemMap:
-    return nth(12, st)
+def xaire_st_tc(st: XaaeState) -> XaaeMemMap:
+    return st[12]
 
 # Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-def xaire_st_fuel(st: XaaeAnyList):
-    return nth(13, st)
+def xaire_st_fuel(st: XaaeState):
+    return st[13]
 
 # Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-def xaire_st_cyc(st: XaaeAnyList):
-    return nth(14, st)
+def xaire_st_cyc(st: XaaeState):
+    return st[14]
 
 # Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-def xaire_st_data(st: XaaeAnyList) -> XaaeStrMap:
-    return nth(15, st)
+def xaire_st_data(st: XaaeState) -> XaaeStrMap:
+    return st[15]
 
 # Reads slot 16 of engine state: the module function-name-to-record map.
-def xaire_st_fmap(st: XaaeAnyList) -> XaaeStrMap:
-    return nth(16, st)
+def xaire_st_fmap(st: XaaeState) -> XaaeStrMap:
+    return st[16]
 
 # Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-def xaire_st_chkf(st: XaaeAnyList) -> bool:
-    return nth(17, st)
+def xaire_st_chkf(st: XaaeState) -> bool:
+    return st[17]
 
 # Reads slot 18 of engine state: the next monotonic call frame id counter.
-def xaire_st_nfid(st: XaaeAnyList) -> int:
-    return nth(18, st)
+def xaire_st_nfid(st: XaaeState) -> int:
+    return st[18]
 
 # Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-def xaire_st_cfid(st: XaaeAnyList) -> int:
-    return nth(19, st)
+def xaire_st_cfid(st: XaaeState) -> int:
+    return st[19]
 
 # Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-def xaire_st_asize(st: XaaeAnyList) -> XaaeIntMap:
-    return nth(20, st)
+def xaire_st_asize(st: XaaeState) -> XaaeIntMap:
+    return st[20]
 
 # Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-def xaire_st_cur_clo(st: XaaeAnyList):
-    return nth(21, st)
+def xaire_st_cur_clo(st: XaaeState):
+    return st[21]
 
 # Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-def xaire_st_with_pc(st: XaaeAnyList, fn: XaaeAnyList, blk: XaaeAnyList, pc: int, env: XaaeEnvMap) -> XaaeAnyList:
-    return [fn, blk, pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+def xaire_st_with_pc(st: XaaeState, fn: XaaeAnyList, blk: XaaeAnyList, pc: int, env: XaaeEnvMap) -> XaaeState:
+    return [fn, blk, pc, env, st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12], (st[13] - 1), (st[14] + 1), st[15], st[16], st[17], st[18], st[19], st[20], st[21]]
 
 # Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-def xaire_st_with_mem(st: XaaeAnyList, pc: int, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: Any, tc: XaaeMemMap, fuel_cost: Any, asize: XaaeIntMap) -> XaaeAnyList:
-    return [nth(0, st), nth(1, st), pc, env, nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), agen, mem, hp, tc, (nth(13, st) - fuel_cost), (nth(14, st) + fuel_cost), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), asize, nth(21, st)]
+def xaire_st_with_mem(st: XaaeState, pc: int, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: Any, tc: XaaeMemMap, fuel_cost: Any, asize: XaaeIntMap) -> XaaeState:
+    return [st[0], st[1], pc, env, st[4], st[5], st[6], st[7], st[8], agen, mem, hp, tc, (st[13] - fuel_cost), (st[14] + fuel_cost), st[15], st[16], st[17], st[18], st[19], asize, st[21]]
 
 # Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
 def xaire_req_int(v: Any, op: str):
@@ -3607,8 +3610,9 @@ def xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtyp
     tag = head(op)
     if al_eq(tag, sym("var")):
         nm = nth(1, op)
-        if (nm in env):
-            return (True, env.get(nm))
+        v = env.get(nm)
+        if (al_truthy(v) or (nm in env)):
+            return (True, v)
         else:
             return (None, [sym("trap"), "user", ("undefined SSA variable: " + nm)])
     elif al_eq(tag, sym("imm-i")):
@@ -3718,7 +3722,7 @@ def xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, 
             return xaire_bind_dsts_loop(tail(dsts), tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
 
 # Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-def xaire_jump_to_blk(st: XaaeAnyList, fn: XaaeAnyList, bname: str, edge_arg_ops: XaaeAnyList):
+def xaire_jump_to_blk(st: XaaeState, fn: XaaeAnyList, bname: str, edge_arg_ops: XaaeAnyList):
     blk_map = nth(4, fn)
     tblk = blk_map.get(bname)
     if (tblk is None):
@@ -4109,7 +4113,7 @@ def xaire_packed_apply(f, args: XaaeAnyList, astk: XaaeArenaStack):
 
 # Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
 # !caps: !try
-def xaire_call_packed_rt(rname: str, spec, vals: XaaeAnyList, st: XaaeAnyList):
+def xaire_call_packed_rt(rname: str, spec, vals: XaaeAnyList, st: XaaeState):
     argc = head(spec)
     f = tail(spec)
     dgen = xaire_st_dgen(st)
@@ -4137,7 +4141,7 @@ def xaire_call_packed_rt(rname: str, spec, vals: XaaeAnyList, st: XaaeAnyList):
 
 # Runtime routine fallback for call.rt / tailcall.rt
 # !caps: !try
-def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeAnyList):
+def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
     astk = xaire_st_astk(st)
     dgen = xaire_st_dgen(st)
     agen = xaire_st_agen(st)
@@ -5423,7 +5427,7 @@ def xaire_cas_eq_p(mty: Any, cur: Any, expv: Any) -> bool:
         return (numberp(ic) and (numberp(ie) and al_bool(al_num_eq(xaire_uwrap(ic, w), xaire_uwrap(ie, w)))))
 
 # Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
-def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeAnyList):
+def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
     op = nth(2, inst)
     args = nth(3, inst)
     dsts = nth(1, inst)
@@ -5896,7 +5900,7 @@ def xaire_alloc_fill_loop(mem: XaaeMemMap, base: Any, off: Any, limit: Any, v: A
 
 # Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
 # `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
-def xaire_eval_simd(inst: XaaeAnyList, st: XaaeAnyList):
+def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
     op = nth(2, inst)
     args = nth(3, inst)
     dsts = nth(1, inst)
@@ -5975,7 +5979,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeAnyList):
                             return (None, eff1)
                         else:
                             nm = xaire_simd_store_loop(mem, eff, ety, xaire_type_bytes(ety), elems, 0)
-                            return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, nth(11, st), nth(12, st), 1, nth(20, st)))
+                            return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, agen, nm, st[11], st[12], 1, st[20]))
     elif al_equal(op, "v.broadcast"):
         mr = xaire_extract_mty_and_rest(args, d0ty)
         vty = head(mr)
@@ -6229,7 +6233,7 @@ def xaire_var_results_p(attrs: XaaeAnyList) -> bool:
         return xaire_var_results_p(tail(attrs))
 
 # Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-def xaire_call_fills_results_p(callee_fn: XaaeAnyList, st: XaaeAnyList) -> bool:
+def xaire_call_fills_results_p(callee_fn: XaaeAnyList, st: XaaeState) -> bool:
     ins = al_vec_ref(nth(3, xaire_st_blk(st)), xaire_st_pc(st))
     op = nth(2, ins)
     args = nth(3, ins)
@@ -6274,7 +6278,7 @@ def xaire_push_tail_rg(rg, st):
     else:
         cstk = xaire_st_cstk(st)
         ncstk = ([[sym("root-rg"), None, None, None, None, -1, None, None, [rg]]] if (cstk is None) else ((lambda fr: cons([sym("root-rg"), None, None, None, None, -1, None, None, xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk)) if al_eq(head(head(cstk)), sym("root-rg")) else ((lambda fr: cons([sym("try-frame"), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr)), nth(9, fr), nth(10, fr), nth(11, fr)], tail(cstk)))(head(cstk)) if al_eq(head(head(cstk)), sym("try-frame")) else (lambda fr: cons([nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk)))))
-        return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), ncstk, nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+        return [st[0], st[1], st[2], st[3], ncstk, st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15], st[16], st[17], st[18], st[19], st[20], st[21]]
 
 # Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
 def xaire_check_rgs_loop(rgs, v, dgen, mem):
@@ -6305,7 +6309,7 @@ def xaire_apply_frame_rgs(rgs, rvals, dgen, mem):
 
 # Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 # on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-def xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v: Any, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+def xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v: Any, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     cfid = xaire_st_cfid(st)
     kstk = xaire_st_kstk(st)
     astk = xaire_st_astk(st)
@@ -6324,19 +6328,19 @@ def xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v: An
             if (ok2 is None):
                 return (None, env2)
             elif al_truthy(is_tail):
-                return (True, [callee_fn, eblk, 0, env2, nth(4, st), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), cfid, nth(20, st), clo_v])
+                return (True, [callee_fn, eblk, 0, env2, st[4], kstk, astk, st[7], st[8], st[9], st[10], st[11], st[12], (st[13] - 1), (st[14] + 1), st[15], st[16], st[17], st[18], cfid, st[20], clo_v])
             else:
-                nfid = nth(18, st)
+                nfid = st[18]
                 ret_frame = [xaire_st_fn(st), xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), xaire_st_env(st), dsts, cfid, xaire_st_cur_clo(st), xaire_call_fills_results_p(callee_fn, st), None]
-                return (True, [callee_fn, eblk, 0, env2, cons(ret_frame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), clo_v])
+                return (True, [callee_fn, eblk, 0, env2, cons(ret_frame, st[4]), kstk, astk, st[7], st[8], st[9], st[10], st[11], st[12], (st[13] - 1), (st[14] + 1), st[15], st[16], st[17], (nfid + 1), nfid, st[20], clo_v])
 
 # Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-def xaire_exec_call(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+def xaire_exec_call(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     return xaire_exec_call_clo(callee_fn, arg_vals, None, dsts, is_tail, st)
 
 # Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
 # !caps: !try
-def xaire_fold_rt_binop(rname: str, acc: Any, rest: XaaeAnyList, st: XaaeAnyList):
+def xaire_fold_rt_binop(rname: str, acc: Any, rest: XaaeAnyList, st: XaaeState):
     if (rest is None):
         return (True, [acc])
     else:
@@ -6356,7 +6360,7 @@ def xaire_packed_builtin_label(name: str, i: int, acc: XaaeStrList) -> str:
 
 # Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
 # !caps: !try
-def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeAnyList):
+def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
     dgen = xaire_st_dgen(st)
     astk = xaire_st_astk(st)
     mem = xaire_st_mem(st)
@@ -6534,8 +6538,8 @@ def xaire_save_call_result_count(dsts: XaaeAnyList, rvals: XaaeAnyList, env: Xaa
         return xaire_save_result_count(env, sym("xaire-call-results"), nth(0, head(dsts)), xaire_list_len(rvals))
 
 # Returns engine state with its Thread Context slot map replaced, preserving all other fields.
-def xaire_st_with_tc(st: XaaeAnyList, ntc: XaaeMemMap) -> XaaeAnyList:
-    return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), ntc, nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+def xaire_st_with_tc(st: XaaeState, ntc: XaaeMemMap) -> XaaeState:
+    return [st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], ntc, st[13], st[14], st[15], st[16], st[17], st[18], st[19], st[20], st[21]]
 
 # Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones.
 def xaire_insts_has_clo_self_p(insts: XaaeAnyVec, i: int, n: int) -> bool:
@@ -6573,11 +6577,11 @@ def xaire_find_try_frame(cstk: XaaeAnyList):
         return xaire_find_try_frame(tail(cstk))
 
 # Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates.
-def xaire_restore_try_st(tf: XaaeAnyList, outer_cstk: XaaeAnyList, nastk: XaaeArenaStack, ndgen: XaaeGenSet, st: XaaeAnyList) -> XaaeAnyList:
+def xaire_restore_try_st(tf: XaaeAnyList, outer_cstk: XaaeAnyList, nastk: XaaeArenaStack, ndgen: XaaeGenSet, st: XaaeState) -> XaaeState:
     return [nth(1, tf), nth(2, tf), nth(3, tf), nth(4, tf), outer_cstk, nth(10, tf), nastk, xaire_st_ngen(st), ndgen, xaire_st_agen(st), xaire_st_mem(st), xaire_st_hp(st), xaire_st_tc(st), xaire_st_fuel(st), xaire_st_cyc(st), xaire_st_data(st), xaire_st_fmap(st), xaire_st_chkf(st), xaire_st_nfid(st), nth(5, tf), xaire_st_asize(st), nth(6, tf)]
 
 # Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
-def xaire_unwind_trap_frame(trap_res: XaaeAnyList, tf: XaaeAnyList, outer_cstk: XaaeAnyList, st: XaaeAnyList):
+def xaire_unwind_trap_frame(trap_res: XaaeAnyList, tf: XaaeAnyList, outer_cstk: XaaeAnyList, st: XaaeState):
     ua = xaire_unwind_arenas_to(xaire_st_astk(st), nth(11, tf), xaire_st_dgen(st))
     nastk = head(ua)
     ndgen = tail(ua)
@@ -6586,7 +6590,7 @@ def xaire_unwind_trap_frame(trap_res: XaaeAnyList, tf: XaaeAnyList, outer_cstk: 
     return xaire_return_rvals([err_vec], nth(7, tf), nth(9, tf), st_out)
 
 # Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
-def xaire_unwind_trap(res: XaaeAnyList, st: XaaeAnyList):
+def xaire_unwind_trap(res: XaaeAnyList, st: XaaeState):
     if (pairp(res) and al_eq(head(res), sym("trap")) and (not al_equal(nth(1, res), "fuel"))):
         tf, outer_cstk = xaire_find_try_frame(xaire_st_cstk(st))
         if (tf is None):
@@ -6598,7 +6602,7 @@ def xaire_unwind_trap(res: XaaeAnyList, st: XaaeAnyList):
 
 # Delivers runtime/builtin return values to the current call's destinations, or directly
 # to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
-def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     fn = xaire_st_fn(st)
     blk = xaire_st_blk(st)
     pc = xaire_st_pc(st)
@@ -6652,11 +6656,11 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
                 if (ok2 is None):
                     return xaire_unwind_trap(nenv, st)
                 else:
-                    return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
+                    return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, st[18], rfid, xaire_st_asize(st), rclo])
 
 # Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
 # !caps: !io
-def xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+def xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     if (not al_num_eq(xaire_list_len(vals), 1)):
         return (None, [sym("trap"), "arity", "rt_b_write_stdout expects 1 arg"])
     else:
@@ -6677,7 +6681,7 @@ def xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool,
 
 # Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
 # !caps: (!io !try)
-def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     if (not al_num_eq(xaire_list_len(vals), 1)):
         return (None, [sym("trap"), "arity", "rt_b_xa_try expects 1 arg"])
     else:
@@ -6702,7 +6706,7 @@ def xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: X
 # Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 # arity) or to `__xa_b_*` builtin routines.
 # !caps: (!io !try)
-def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList):
+def xaire_exec_clo_call(clo_v: Any, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeState):
     ok, dc = xaire_deref(clo_v, xaire_st_dgen(st))
     if (ok is None):
         return (None, dc)
@@ -6767,7 +6771,7 @@ def xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMa
 
 # Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
 # !caps: (!io !try)
-def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
+def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
     dsts = nth(1, inst)
     op = nth(2, inst)
     args = nth(3, inst)
@@ -7396,7 +7400,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
                 nenv = xaire_save_result_count(env, sym("xaire-catch-results"), hname, None)
                 cf = [xaire_st_cfid(st), fn, hname, nenv, xaire_list_len(astk), hargs, xaire_st_cur_clo(st)]
                 nkstk = cons(cf, xaire_st_kstk(st))
-                return (True, [fn, blk, al_wrap((pc + 1)), nenv, nth(4, st), nkstk, astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+                return (True, [fn, blk, al_wrap((pc + 1)), nenv, st[4], nkstk, astk, ngen, dgen, st[9], mem, st[11], st[12], (st[13] - 1), (st[14] + 1), mdata, fmap, chkf, st[18], st[19], st[20], st[21]])
     elif al_equal(op, "h.catch.exit"):
         kstk = xaire_st_kstk(st)
         if ((kstk is None) or (not al_num_eq(nth(0, head(kstk)), xaire_st_cfid(st)))):
@@ -7410,10 +7414,10 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
                 if (ok2 is None):
                     return (None, nenv)
                 else:
-                    return (True, [fn, blk, al_wrap((pc + 1)), xaire_save_result_count(nenv, sym("xaire-catch-results"), nth(2, head(kstk)), xaire_result_count_attr(nth(6, inst), args, env)), nth(4, st), tail(kstk), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+                    return (True, [fn, blk, al_wrap((pc + 1)), xaire_save_result_count(nenv, sym("xaire-catch-results"), nth(2, head(kstk)), xaire_result_count_attr(nth(6, inst), args, env)), st[4], tail(kstk), astk, ngen, dgen, st[9], mem, st[11], st[12], (st[13] - 1), (st[14] + 1), mdata, fmap, chkf, st[18], st[19], st[20], st[21]])
     elif al_equal(op, "h.arena.enter"):
         nastk = cons(cons(ngen, xaire_st_cfid(st)), astk)
-        return (True, [fn, blk, al_wrap((pc + 1)), env, nth(4, st), nth(5, st), nastk, (ngen + 1), dgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+        return (True, [fn, blk, al_wrap((pc + 1)), env, st[4], st[5], nastk, (ngen + 1), dgen, st[9], mem, st[11], st[12], (st[13] - 1), (st[14] + 1), mdata, fmap, chkf, st[18], st[19], st[20], st[21]])
     elif al_equal(op, "h.arena.exit"):
         if ((astk is None) or (not al_num_eq(tail(head(astk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.arena.exit without active arena in current frame"])
@@ -7443,7 +7447,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
                     if (ok2 is None):
                         return (None, nenv)
                     else:
-                        return (True, [fn, blk, al_wrap((pc + 1)), nenv, nth(4, st), nth(5, st), rest_astk, ngen, ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), nth(19, st), nasize, nth(21, st)])
+                        return (True, [fn, blk, al_wrap((pc + 1)), nenv, st[4], st[5], rest_astk, ngen, ndgen, nagen, nmem, nhp, st[12], (st[13] - 1), (st[14] + 1), mdata, fmap, chkf, st[18], st[19], nasize, st[21]])
     elif al_equal(op, "h.fuel"):
         ok1, amt = ((True, 1) if (args is None) else (lambda okv, fv: ((None, fv) if (okv is None) else (lambda iv: ((True, iv) if numberp(iv) else (None, [sym("trap"), "type", "h.fuel expects integer amount"])))(xaire_unwrap_strict_int(fv))))(*(xaire_eval_op(nth(0, args), env, mdata, vt))))
         if (ok1 is None):
@@ -7456,7 +7460,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList):
             if (nf < 0):
                 return (None, [sym("trap"), "fuel", "h.fuel exhausted"])
             else:
-                return (True, [fn, blk, al_wrap((pc + 1)), env, nth(4, st), nth(5, st), astk, ngen, dgen, nth(9, st), mem, nth(11, st), nth(12, st), nf, (nth(14, st) + cost), mdata, fmap, chkf, nth(18, st), nth(19, st), nth(20, st), nth(21, st)])
+                return (True, [fn, blk, al_wrap((pc + 1)), env, st[4], st[5], astk, ngen, dgen, st[9], mem, st[11], st[12], nf, (st[14] + cost), mdata, fmap, chkf, st[18], st[19], st[20], st[21]])
     elif al_equal(op, "h.case"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.case expects scrutinee"])
@@ -8069,7 +8073,7 @@ def xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap):
 # Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 # `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
 # !caps: (!io !try)
-def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
+def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
     op = nth(1, term)
     args = nth(2, term)
     fn = xaire_st_fn(st)
@@ -8158,7 +8162,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
                         if (ok2 is None):
                             return (None, nenv)
                         else:
-                            return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
+                            return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, st[7], ndgen, st[9], mem, st[11], st[12], (st[13] - 1), (st[14] + 1), mdata, fmap, chkf, st[18], rfid, st[20], rclo])
     elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", (op + " expects callee")])
@@ -8276,7 +8280,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
                         if (ok2 is None):
                             return (None, nenv)
                         else:
-                            return (True, [target_fn, hblk, 0, nenv, ncstk, nkstk, nastk, nth(7, st), ndgen, nagen, nmem, nhp, nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), target_fid, nasize, sclo])
+                            return (True, [target_fn, hblk, 0, nenv, ncstk, nkstk, nastk, st[7], ndgen, nagen, nmem, nhp, st[12], (st[13] - 1), (st[14] + 1), mdata, fmap, chkf, st[18], target_fid, nasize, sclo])
     elif al_equal(op, "trap"):
         kind = (nth(1, nth(0, args)) if (pairp(args) and stringp(nth(1, nth(0, args)))) else "user")
         ok, rvals = (xaire_eval_ops_loop(tail(args), env, mdata, vt, None) if pairp(args) else (True, None))
@@ -8341,7 +8345,7 @@ def xaire_fmt_trap_vals(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, ac
 
 # Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
 # !caps: (!io !try)
-def xaire_step_loop(st: XaaeAnyList):
+def xaire_step_loop(st: XaaeState):
     if (xaire_st_fuel(st) <= 0):
         return ([sym("trap"), "fuel", "fuel limit exhausted"], xaire_st_tc(st))
     else:

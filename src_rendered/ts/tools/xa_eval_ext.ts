@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 774 fns, 0 structs | 138 effectful]
+// [Alien pure view (ts) | 775 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -431,32 +431,42 @@ export function xaeGenvWithArenaDepth(genv: readonly unknown[], nad: bigint): re
   return mapPut(genv, 15n, nad);
 }
 
-/** Searches a lexical association list for a binding entry by pointer-equal key. */
+/** Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses. */
 export function xaeLenvFind<K, V>(sym_2: K, lenv: readonly [K, V][]): unknown {
   if ((lenv === null)) {
     return null;
   } else {
     const ent = head(lenv);
+    const rest = tail(lenv);
     if (al_eq(head(ent), sym_2)) {
       return ent;
+    } else if ((rest === null)) {
+      return null;
     } else {
-      return xaeLenvFind(sym_2, tail(lenv));
+      const next = head(rest);
+      if (al_eq(head(next), sym_2)) {
+        return next;
+      } else {
+        return xaeLenvFind(sym_2, tail(rest));
+      }
     }
   }
 }
 
-/** Resolves lexical bindings first and uses one HAMT lookup for non-nil globals. */
+/** Private missing-binding marker keeps bound nil distinct from an absent global. */
+export function xaeUnboundSentinel(): unknown {
+  return null;
+}
+
+/** Resolves lexical bindings first and tests absence with one global HAMT lookup. */
 export function xaeEnvLookup(sym_2: string, lenv: XaeLenv, genv: readonly unknown[]): unknown {
   const ent = xaeLenvFind(sym_2, lenv);
   if (al_truthy(ent)) {
     return tail(ent);
   } else {
-    const bm = xaeGenvBindings(genv);
-    const v = bm.get(sym_2);
-    if (al_truthy(v)) {
+    const v = al_map_get_or(xaeGenvBindings(genv), sym_2, xaeUnboundSentinel);
+    if ((!(al_eq(v, xaeUnboundSentinel)))) {
       return v;
-    } else if (bm.has(sym_2)) {
-      return null;
     } else if (al_eq(sym_2, true)) {
       return true;
     } else {
@@ -1856,8 +1866,12 @@ export function xaeEvalNtD(expr: unknown, lenv: unknown, genv: unknown, d: bigin
   if (symbolp(expr)) {
     return [xaeEnvLookup(expr, lenv, genv), genv];
   } else if (pairp(expr)) {
-    const [v, ng] = xaeEvalNtRawD(expr, lenv, genv, d);
-    return [xaeSingle(v), ng];
+    if ((d >= xaeMaxDepth(genv))) {
+      return xaeRaise("Maximum recursion depth exceeded");
+    } else {
+      const [v, ng] = xaeEvalRawD(expr, lenv, genv, al_wrap((d + 1n)));
+      return [xaeSingle(v), ng];
+    }
   } else {
     return [expr, genv];
   }
@@ -2014,13 +2028,12 @@ export function xaeEvalLetBnds(bnds: unknown, lenv: unknown, genv: unknown, acc:
   }
 }
 
-/** Prepends evaluated (key . value) binding pairs onto an association list. */
+/** Prepends evaluated binding pairs in order, reusing the immutable entries. */
 export function xaeBindPairs<K, V>(pairs: readonly [K, V][], lenv: readonly [K, V][]): readonly [K, V][] {
   if ((pairs === null)) {
     return lenv;
   } else {
-    const p = head(pairs);
-    return xaeBindPairs(tail(pairs), cons(cons(head(p), tail(p)), lenv));
+    return xaeBindPairs(tail(pairs), cons(head(pairs), lenv));
   }
 }
 
@@ -2451,6 +2464,31 @@ export function xaeDispatchBuiltinD(bname: string, argVals: unknown, genv: unkno
     case sym("cddr"):
     {
       return [xaeBCddr(argVals, genv), genv];
+    }
+    case sym("mod"):
+    {
+      return [xaeBMod(argVals, genv), genv];
+    }
+    case sym("get"):
+    case sym("map-get"):
+    {
+      return [xaeBMapGet(argVals, genv), genv];
+    }
+    case sym("put"):
+    {
+      return [xaeBPut(argVals, genv), genv];
+    }
+    case sym("map-put"):
+    {
+      return [xaeBMapPut(argVals, genv), genv];
+    }
+    case sym("numberp"):
+    {
+      return [xaeBNumberp(argVals, genv), genv];
+    }
+    case sym("symbolp"):
+    {
+      return [xaeBSymbolp(argVals, genv), genv];
     }
     default:
     {

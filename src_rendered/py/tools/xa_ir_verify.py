@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 403 fns, 0 structs | 57 effectful]
+# [Alien pure view (python) | 399 fns, 0 structs | 57 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -321,32 +321,14 @@ def xav_trunc(s: str, maxn: int) -> str:
     else:
         return al_sub(s, 0, maxn)
 
-# Byte-by-byte equality loop backing prefix and suffix predicates.
-def xav_match_at_loop(hay: str, pos: int, needle: str, j: int, nlen: int) -> bool:
-    if (j >= nlen):
-        return True
-    elif al_num_eq(al_at(hay, al_wrap((pos + j))), al_at(needle, j)):
-        return xav_match_at_loop(hay, pos, needle, al_wrap((j + 1)), nlen)
-    else:
-        return None
-
-# Return true if string starts with the given literal prefix.
+# Match a literal prefix without an interpreted per-byte loop.
 def xav_str_starts_with_p(s: str, pfx: str) -> bool:
-    slen = al_len(s)
-    plen = al_len(pfx)
-    if (slen < plen):
-        return None
-    else:
-        return xav_match_at_loop(s, 0, pfx, 0, plen)
+    return string_eq_at(s, 0, pfx)
 
-# Return true if string ends with the given literal suffix.
+# Match a literal suffix, rejecting shorter strings before computing the offset.
 def xav_str_ends_with_p(s: str, sfx: str) -> bool:
-    slen = al_len(s)
-    xlen = al_len(sfx)
-    if (slen < xlen):
-        return None
-    else:
-        return xav_match_at_loop(s, al_wrap((slen - xlen)), sfx, 0, xlen)
+    start = al_wrap((al_len(s) - al_len(sfx)))
+    return (string_eq_at(s, start, sfx) if (start >= 0) else None)
 
 # Return true if haystack contains the literal substring.
 def xav_str_contains_p(hay: str, needle: str) -> bool:
@@ -529,9 +511,11 @@ def xav_map_union_keys[K, V](ks: list[K], src: dict[K, V], dst: dict[K, V]) -> d
         key = head(ks)
         return xav_map_union_keys(tail(ks), src, (dst if (key in dst) else map_put(dst, key, src.get(key))))
 
-# Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
-def xav_map_union[K, V](a: dict[K, V], b: dict[K, V]) -> dict[K, V]:
-    if al_num_eq(al_len(a), 0):
+# Union the P1 sets, retaining either input unchanged when they already agree.
+def xav_map_union(a: XaiStrSet, b: XaiStrSet) -> XaiStrSet:
+    if al_eq(a, b):
+        return a
+    elif al_num_eq(al_len(a), 0):
         return b
     elif al_num_eq(al_len(b), 0):
         return a
@@ -540,27 +524,11 @@ def xav_map_union[K, V](a: dict[K, V], b: dict[K, V]) -> dict[K, V]:
     else:
         return xav_map_union_keys(map_keys(b), b, a)
 
-# Check that every key in a list exists in the comparison map.
-def xav_map_keys_eq_loop[K, V](ks: list[K], b: dict[K, V]) -> bool:
-    if (ks is None):
-        return True
-    elif (head(ks) in b):
-        return xav_map_keys_eq_loop(tail(ks), b)
-    else:
-        return None
+# Compare boolean sets without materializing and sorting their keys.
+def xav_set_eq_p[K](a: dict[K, bool], b: dict[K, bool]) -> bool:
+    return al_equal(a, b)
 
-# Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
-def xav_set_eq_p[K, V](a: dict[K, V], b: dict[K, V]) -> bool:
-    la = al_len(a)
-    lb = al_len(b)
-    if (not al_num_eq(la, lb)):
-        return None
-    elif al_num_eq(la, 0):
-        return True
-    else:
-        return xav_map_keys_eq_loop(map_keys(a), b)
-
-# rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit)
+# Join stack-slot taints. An allocation pointer survives only when both paths agree.
 def xav_rslots_merge_val(va, vb):
     if (al_eq(va, True) or al_eq(vb, True)):
         return True
@@ -575,43 +543,32 @@ def xav_rslots_merge_val(va, vb):
     else:
         return None
 
-# Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
-def xav_rslots_merge_keys(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap, acc: XaiRslotsMap) -> XaiRslotsMap:
+# Update only left-hand slots whose taint changes in the join.
+def xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
+    if (ks is None):
+        return a
+    else:
+        k = head(ks)
+        old = a.get(k)
+        v = xav_rslots_merge_val(old, b.get(k))
+        return xav_rslots_merge_left(tail(ks), (a if al_eq(v, old) else map_put(a, k, v)), b)
+
+# Add right-only slots, demoting allocation pointers that lack left-hand proof.
+def xav_rslots_merge_right(ks: XaiIntList, acc: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
     if (ks is None):
         return acc
     else:
         k = head(ks)
-        v = xav_rslots_merge_val(a.get(k), b.get(k))
-        return xav_rslots_merge_keys(tail(ks), a, b, (acc if (v is None) else map_put(acc, k, v)))
+        return xav_rslots_merge_right(tail(ks), (acc if (k in acc) else map_put(acc, k, xav_rslots_merge_val(None, b.get(k)))), b)
 
-# Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+# Reuse an equal slot map, or update a persistent input only at changed slots.
 def xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
-    if al_num_eq(al_len(a), 0):
-        return xav_rslots_merge_keys(map_keys(b), a, b, {})
-    elif al_num_eq(al_len(b), 0):
-        return xav_rslots_merge_keys(map_keys(a), a, b, {})
+    if al_equal(a, b):
+        return a
+    elif (al_len(a) < al_len(b)):
+        return xav_rslots_merge(b, a)
     else:
-        return xav_rslots_merge_keys(map_keys(b), a, b, xav_rslots_merge_keys(map_keys(a), a, b, {}))
-
-# Compare rslots lattice tags for every offset key in `ks` across two maps.
-def xav_rslots_eq_loop(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> bool:
-    if (ks is None):
-        return True
-    elif al_eq(a.get(head(ks)), b.get(head(ks))):
-        return xav_rslots_eq_loop(tail(ks), a, b)
-    else:
-        return None
-
-# Test exact equality of two raw-slot taint maps for fixed-point convergence.
-def xav_rslots_eq_p(a: XaiRslotsMap, b: XaiRslotsMap) -> bool:
-    la = al_len(a)
-    lb = al_len(b)
-    if (not al_num_eq(la, lb)):
-        return None
-    elif al_num_eq(la, 0):
-        return True
-    else:
-        return xav_rslots_eq_loop(map_keys(a), a, b)
+        return xav_rslots_merge_right(map_keys(b), xav_rslots_merge_left(map_keys(a), a, b), b)
 
 # Test whether GPR `r` is marked non-fixnum-tagged in the 16-bit `nfx` mask.
 def xav_nfx_p(nfx: int, r: int) -> bool:
@@ -1576,26 +1533,20 @@ def xav_vk_join1(a: int, b: int) -> int:
     else:
         return b
 
-# Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
-def xav_vk_join_loop(v1: int, v2: int, r: int, acc: int) -> int:
-    if (r >= 16):
-        return acc
-    else:
-        a = xav_vk_get(v1, r)
-        b = xav_vk_get(v2, r)
-        j = xav_vk_join1(a, b)
-        return xav_vk_join_loop(v1, v2, al_wrap((r + 1)), (acc | al_wrap((j << (al_wrap((r << 1)) & 63)))))
-
-# Join two packed 16-GPR value-kind words, short-circuiting when equal.
+# Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+# the original high bit is the low rank bit. Select the right lane only when its rank is larger.
 def xav_vk_join(v1: int, v2: int) -> int:
-    if al_num_eq(v1, v2):
-        return v1
-    else:
-        return xav_vk_join_loop(v1, v2, 0, 0)
+    diff = (v1 ^ v2)
+    hi_diff = (diff & 1431655765)
+    right_hi_wins = (v1 & hi_diff)
+    right_lo_wins = ((v2 >> 1) & (diff >> 1))
+    right = (right_hi_wins | (right_lo_wins & (1431655765 ^ hi_diff)))
+    lanes = (right | al_wrap((right << 1)))
+    return (v1 ^ (lanes & diff))
 
 # Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
 def xav_state_eq_p(s1: list[Any], s2: list[Any]) -> bool:
-    return (((((((((xav_rslots_eq_p(nth(6, s1), nth(6, s2)) if al_num_eq(nth(9, s1), nth(9, s2)) else None) if al_num_eq(nth(8, s1), nth(8, s2)) else None) if al_num_eq(nth(7, s1), nth(7, s2)) else None) if al_num_eq(nth(5, s1), nth(5, s2)) else None) if al_num_eq(nth(4, s1), nth(4, s2)) else None) if al_num_eq(nth(3, s1), nth(3, s2)) else None) if al_num_eq(nth(2, s1), nth(2, s2)) else None) if al_num_eq(nth(1, s1), nth(1, s2)) else None) if al_num_eq(nth(0, s1), nth(0, s2)) else None)
+    return (al_bool(al_num_eq(nth(0, s1), nth(0, s2))) and (al_bool(al_num_eq(nth(1, s1), nth(1, s2))) and (al_bool(al_num_eq(nth(2, s1), nth(2, s2))) and (al_bool(al_num_eq(nth(3, s1), nth(3, s2))) and (al_bool(al_num_eq(nth(4, s1), nth(4, s2))) and (al_bool(al_num_eq(nth(5, s1), nth(5, s2))) and (al_bool(al_num_eq(nth(7, s1), nth(7, s2))) and (al_bool(al_num_eq(nth(8, s1), nth(8, s2))) and (al_bool(al_num_eq(nth(9, s1), nth(9, s2))) and al_equal(nth(6, s1), nth(6, s2)))))))))))
 
 # Merge two abstract states at a CFG join point.
 # Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
@@ -4216,20 +4167,22 @@ def xav_air_reach_loop(wl: XaiIntList, succs_m: XaiIntListMap, seen: XaiIntSet) 
         else:
             return xav_air_reach_loop(xav_append_fast(al_map_get_or(succs_m, b, None), rem), succs_m, map_put(seen, b, True))
 
-# Iterative Dominator Computation on Reachable Blocks (map-set intersection)
-def xav_air_map_inter_keys[K, V](ks: list[K], b: dict[K, V], acc: dict[K, bool]) -> dict[K, bool]:
+# Remove keys absent from the other dominator set, reusing unchanged trie nodes.
+def xav_air_inter_keys(ks: XaiIntList, b: XaiIntSet, acc: XaiIntSet) -> XaiIntSet:
     if (ks is None):
         return acc
     else:
         key = head(ks)
-        return xav_air_map_inter_keys(tail(ks), b, (map_put(acc, key, True) if (key in b) else acc))
+        return xav_air_inter_keys(tail(ks), b, (acc if (key in b) else map_del(acc, key)))
 
-# Compute the set intersection of two maps by key, iterating over the smaller map for speed.
-def xav_air_map_inter[K, V](a: dict[K, V], b: dict[K, V]) -> dict[K, bool]:
-    if (al_len(a) <= al_len(b)):
-        return xav_air_map_inter_keys(map_keys(a), b, {})
+# Intersect the smaller dominator set with the larger one without rebuilding it.
+def xav_air_map_inter(a: XaiIntSet, b: XaiIntSet) -> XaiIntSet:
+    if al_eq(a, b):
+        return a
+    elif (al_len(a) <= al_len(b)):
+        return xav_air_inter_keys(map_keys(a), b, a)
     else:
-        return xav_air_map_inter_keys(map_keys(b), a, {})
+        return xav_air_inter_keys(map_keys(b), a, b)
 
 # Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
 def xav_air_init_dom_loop(rblks: XaiIntList, all_reach: XaiIntSet, dom_m: XaiDomMap) -> XaiDomMap:
@@ -5073,7 +5026,7 @@ def xav_amir_soffs_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
 
 # Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
 def xav_amir_st_eq_p(s1: list[Any], s2: list[Any]) -> bool:
-    return (((((((((xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) if al_truthy(xav_rslots_eq_p(nth(6, s1), nth(6, s2))) else None) if al_num_eq(nth(9, s1), nth(9, s2)) else None) if al_num_eq(nth(8, s1), nth(8, s2)) else None) if al_num_eq(nth(5, s1), nth(5, s2)) else None) if al_num_eq(nth(4, s1), nth(4, s2)) else None) if al_num_eq(nth(3, s1), nth(3, s2)) else None) if al_num_eq(nth(2, s1), nth(2, s2)) else None) if al_num_eq(nth(1, s1), nth(1, s2)) else None) if al_num_eq(nth(0, s1), nth(0, s2)) else None)
+    return (((((((((xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) if al_equal(nth(6, s1), nth(6, s2)) else None) if al_num_eq(nth(9, s1), nth(9, s2)) else None) if al_num_eq(nth(8, s1), nth(8, s2)) else None) if al_num_eq(nth(5, s1), nth(5, s2)) else None) if al_num_eq(nth(4, s1), nth(4, s2)) else None) if al_num_eq(nth(3, s1), nth(3, s2)) else None) if al_num_eq(nth(2, s1), nth(2, s2)) else None) if al_num_eq(nth(1, s1), nth(1, s2)) else None) if al_num_eq(nth(0, s1), nth(0, s2)) else None)
 
 # Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
 def xav_amir_st_merge(old: list[Any], new: list[Any], fn_name: str, blk: int):

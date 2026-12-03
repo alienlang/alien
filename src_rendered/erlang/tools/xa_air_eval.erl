@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 394 fns, 0 structs | 23 effectful]
 -module(alien_mod).
 -export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_deref_mem/3, xaire_reify_map_kvs/6, xaire_reify_list_items/5, xaire_reify_mem_val/4, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_rt_num_binop/4, xaire_rt_num_cmp/3, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/3, xaire_call_packed_rt/4, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_or_loop/4, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_rg_remove/3, xaire_rg_add/2, xaire_term_retguard/1, xaire_push_tail_rg/2, xaire_check_rgs_loop/4, xaire_apply_frame_rgs/4, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_packed_builtin_label/3, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_st_with_tc/2, xaire_insts_has_clo_self_p/3, xaire_fn_uses_clo_self_p/1, xaire_trap_err_msg/1, xaire_find_try_frame/1, xaire_restore_try_st/5, xaire_unwind_trap_frame/4, xaire_unwind_trap/2, xaire_return_rvals/4, xaire_exec_write_stdout/4, xaire_exec_xa_try/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_fmt_trap_vals/4, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_tc_captured_stdout/1, xaire_eval_module_opts/6, xaire_eval_module/5, xaire_run_src/5, xaire_run_src_io/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_st_check_io/10, xaire_run_all_self_tests/0, xaire_str_word/5, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xaire_read_cli_file/1, xa_cli_main/0]).
--export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0]).
+-export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0, xaae_state/0]).
 
 %% Homogeneous list of strings (formatted tokens, function order, CLI args).
 -type xaae_str_list() :: list(string()).
@@ -44,6 +44,9 @@
 
 %% Homogeneous flat vector of arbitrary runtime or AST values.
 -type xaae_any_vec() :: list(any()).
+
+%% Engine state is private to the interpreter; AIR values never observe this representation.
+-type xaae_state() :: list(any()).
 
 %% Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic.
 xaire_fx_min() ->
@@ -3412,10 +3415,10 @@ xaire_parse_blk_ref(Form) ->
         end
     end.
 
-%% Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands.
+%% Parse `(blk name ...)` specially; avoid walking other operand lists twice.
 % -spec xaire_parse_operand(any()) -> xaae_parse_res().
 xaire_parse_operand(Form) ->
-    case ((is_list(Form) andalso Form =/= []) andalso al_truthy(xaire_proper_list_p(Form)) andalso (xaire_list_len(Form) >= 2) andalso (xaire_ident_str(al_car(Form)) =:= "blk")) of
+    case ((is_list(Form) andalso Form =/= []) andalso al_pairp(al_cdr(Form)) andalso (xaire_ident_str(al_car(Form)) =:= "blk") andalso al_truthy(xaire_proper_list_p(al_cdr(Form)))) of
         true -> xaire_parse_blk_ref(al_cdr(Form));
         false -> xaire_parse_simple_op(Form)
     end.
@@ -3576,16 +3579,16 @@ xaire_parse_sw_arm(Arm) ->
             end
     end.
 
-%% Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence.
+%% Parses switch arms in order and accumulates their flattened keys in reverse for a single final reversal.
 % -spec xaire_parse_sw_arms(xaae_any_list(), xaae_any_list()) -> xaae_parse_res().
-xaire_parse_sw_arms(Xs, Acc) ->
+xaire_parse_sw_arms(Xs, RevArms) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> xaire_ok(Acc);
+        true -> xaire_ok(lists:reverse(RevArms));
         false ->
             Ar = xaire_parse_sw_arm(al_car(Xs)),
             case al_truthy(xaire_err_p(Ar)) of
                 true -> Ar;
-                false -> xaire_parse_sw_arms(al_cdr(Xs), xaire_append(Acc, al_cdr(Ar)))
+                false -> xaire_parse_sw_arms(al_cdr(Xs), xaire_rev_append(al_cdr(Ar), RevArms))
             end
     end.
 
@@ -4524,124 +4527,124 @@ xaire_parse_module(Src) ->
     end.
 
 %% Reads slot 0 of engine state: the currently executing function record.
-% -spec xaire_st_fn(xaae_any_list()) -> xaae_any_list().
+% -spec xaire_st_fn(xaae_state()) -> xaae_any_list().
 xaire_st_fn(St) ->
-    al_nth(0, St).
+    al_at(St, 0).
 
 %% Reads slot 1 of engine state: the currently executing basic block record.
-% -spec xaire_st_blk(xaae_any_list()) -> xaae_any_list().
+% -spec xaire_st_blk(xaae_state()) -> xaae_any_list().
 xaire_st_blk(St) ->
-    al_nth(1, St).
+    al_at(St, 1).
 
 %% Reads slot 2 of engine state: the instruction index within the current block.
-% -spec xaire_st_pc(xaae_any_list()) -> integer().
+% -spec xaire_st_pc(xaae_state()) -> integer().
 xaire_st_pc(St) ->
-    al_nth(2, St).
+    al_at(St, 2).
 
 %% Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables).
-% -spec xaire_st_env(xaae_any_list()) -> xaae_env_map().
+% -spec xaire_st_env(xaae_state()) -> xaae_env_map().
 xaire_st_env(St) ->
-    al_nth(3, St).
+    al_at(St, 3).
 
 %% Reads slot 4 of engine state: the explicit call-return frame stack.
-% -spec xaire_st_cstk(xaae_any_list()) -> xaae_any_list().
+% -spec xaire_st_cstk(xaae_state()) -> xaae_any_list().
 xaire_st_cstk(St) ->
-    al_nth(4, St).
+    al_at(St, 4).
 
 %% Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack.
-% -spec xaire_st_kstk(xaae_any_list()) -> xaae_any_list().
+% -spec xaire_st_kstk(xaae_state()) -> xaae_any_list().
 xaire_st_kstk(St) ->
-    al_nth(5, St).
+    al_at(St, 5).
 
 %% Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs.
-% -spec xaire_st_astk(xaae_any_list()) -> xaae_arena_stack().
+% -spec xaire_st_astk(xaae_state()) -> xaae_arena_stack().
 xaire_st_astk(St) ->
-    al_nth(6, St).
+    al_at(St, 6).
 
 %% Reads slot 7 of engine state: the next monotonic arena generation counter.
-% -spec xaire_st_ngen(xaae_any_list()) -> integer().
+% -spec xaire_st_ngen(xaae_state()) -> integer().
 xaire_st_ngen(St) ->
-    al_nth(7, St).
+    al_at(St, 7).
 
 %% Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection.
-% -spec xaire_st_dgen(xaae_any_list()) -> xaae_gen_set().
+% -spec xaire_st_dgen(xaae_state()) -> xaae_gen_set().
 xaire_st_dgen(St) ->
-    al_nth(8, St).
+    al_at(St, 8).
 
 %% Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations.
-% -spec xaire_st_agen(xaae_any_list()) -> xaae_int_map().
+% -spec xaire_st_agen(xaae_state()) -> xaae_int_map().
 xaire_st_agen(St) ->
-    al_nth(9, St).
+    al_at(St, 9).
 
 %% Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words.
-% -spec xaire_st_mem(xaae_any_list()) -> xaae_mem_map().
+% -spec xaire_st_mem(xaae_state()) -> xaae_mem_map().
 xaire_st_mem(St) ->
-    al_nth(10, St).
+    al_at(St, 10).
 
 %% Reads slot 11 of engine state: the virtual heap bump pointer.
-% -spec xaire_st_hp(xaae_any_list()) -> any().
+% -spec xaire_st_hp(xaae_state()) -> any().
 xaire_st_hp(St) ->
-    al_nth(11, St).
+    al_at(St, 11).
 
 %% Reads slot 12 of engine state: the simulated Thread Context slot map.
-% -spec xaire_st_tc(xaae_any_list()) -> xaae_mem_map().
+% -spec xaire_st_tc(xaae_state()) -> xaae_mem_map().
 xaire_st_tc(St) ->
-    al_nth(12, St).
+    al_at(St, 12).
 
 %% Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`.
-% -spec xaire_st_fuel(xaae_any_list()) -> any().
+% -spec xaire_st_fuel(xaae_state()) -> any().
 xaire_st_fuel(St) ->
-    al_nth(13, St).
+    al_at(St, 13).
 
 %% Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`.
-% -spec xaire_st_cyc(xaae_any_list()) -> any().
+% -spec xaire_st_cyc(xaae_state()) -> any().
 xaire_st_cyc(St) ->
-    al_nth(14, St).
+    al_at(St, 14).
 
 %% Reads slot 15 of engine state: the module `(data ...)` label-to-value map.
-% -spec xaire_st_data(xaae_any_list()) -> xaae_str_map().
+% -spec xaire_st_data(xaae_state()) -> xaae_str_map().
 xaire_st_data(St) ->
-    al_nth(15, St).
+    al_at(St, 15).
 
 %% Reads slot 16 of engine state: the module function-name-to-record map.
-% -spec xaire_st_fmap(xaae_any_list()) -> xaae_str_map().
+% -spec xaire_st_fmap(xaae_state()) -> xaae_str_map().
 xaire_st_fmap(St) ->
-    al_nth(16, St).
+    al_at(St, 16).
 
 %% Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle.
-% -spec xaire_st_chkf(xaae_any_list()) -> boolean().
+% -spec xaire_st_chkf(xaae_state()) -> boolean().
 xaire_st_chkf(St) ->
-    al_nth(17, St).
+    al_at(St, 17).
 
 %% Reads slot 18 of engine state: the next monotonic call frame id counter.
-% -spec xaire_st_nfid(xaae_any_list()) -> integer().
+% -spec xaire_st_nfid(xaae_state()) -> integer().
 xaire_st_nfid(St) ->
-    al_nth(18, St).
+    al_at(St, 18).
 
 %% Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO.
-% -spec xaire_st_cfid(xaae_any_list()) -> integer().
+% -spec xaire_st_cfid(xaae_state()) -> integer().
 xaire_st_cfid(St) ->
-    al_nth(19, St).
+    al_at(St, 19).
 
 %% Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation.
-% -spec xaire_st_asize(xaae_any_list()) -> xaae_int_map().
+% -spec xaire_st_asize(xaae_state()) -> xaae_int_map().
 xaire_st_asize(St) ->
-    al_nth(20, St).
+    al_at(St, 20).
 
 %% Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`.
-% -spec xaire_st_cur_clo(xaae_any_list()) -> any().
+% -spec xaire_st_cur_clo(xaae_state()) -> any().
 xaire_st_cur_clo(St) ->
-    al_nth(21, St).
+    al_at(St, 21).
 
 %% Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-% -spec xaire_st_with_pc(xaae_any_list(), xaae_any_list(), xaae_any_list(), integer(), xaae_env_map()) -> xaae_any_list().
+% -spec xaire_st_with_pc(xaae_state(), xaae_any_list(), xaae_any_list(), integer(), xaae_env_map()) -> xaae_state().
 xaire_st_with_pc(St, Fn, Blk, Pc, Env) ->
-    [Fn, Blk, Pc, Env, al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)].
+    al_vec([Fn, Blk, Pc, Env, al_at(St, 4), al_at(St, 5), al_at(St, 6), al_at(St, 7), al_at(St, 8), al_at(St, 9), al_at(St, 10), al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)]).
 
 %% Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost.
-% -spec xaire_st_with_mem(xaae_any_list(), integer(), xaae_env_map(), xaae_int_map(), xaae_mem_map(), any(), xaae_mem_map(), any(), xaae_int_map()) -> xaae_any_list().
+% -spec xaire_st_with_mem(xaae_state(), integer(), xaae_env_map(), xaae_int_map(), xaae_mem_map(), any(), xaae_mem_map(), any(), xaae_int_map()) -> xaae_state().
 xaire_st_with_mem(St, Pc, Env, Agen, Mem, Hp, Tc, FuelCost, Asize) ->
-    [al_nth(0, St), al_nth(1, St), Pc, Env, al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), Agen, Mem, Hp, Tc, (al_nth(13, St) - FuelCost), (al_nth(14, St) + FuelCost), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), al_nth(19, St), Asize, al_nth(21, St)].
+    al_vec([al_at(St, 0), al_at(St, 1), Pc, Env, al_at(St, 4), al_at(St, 5), al_at(St, 6), al_at(St, 7), al_at(St, 8), Agen, Mem, Hp, Tc, (al_at(St, 13) - FuelCost), (al_at(St, 14) + FuelCost), al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), al_at(St, 19), Asize, al_at(St, 21)]).
 
 %% Unwraps an integer/pointer operand or returns a `type` trap naming the instruction.
 % -spec xaire_req_int(any(), string()) -> any().
@@ -4667,8 +4670,9 @@ xaire_eval_op(Op, Env, ModData, Valtypes) ->
     Tag = al_car(Op),
     case (Tag =:= var) of
         true -> Nm = al_nth(1, Op),
-        case maps:is_key(Nm, Env) of
-            true -> {values, true, maps:get(Nm, Env, nil)};
+        V = maps:get(Nm, Env, nil),
+        case (al_truthy(V) orelse maps:is_key(Nm, Env)) of
+            true -> {values, true, V};
             false -> {values, nil, [trap, "user", ("undefined SSA variable: " ++ Nm)]}
         end;
         false -> case (Tag =:= 'imm-i') of
@@ -4801,7 +4805,7 @@ xaire_bind_dsts_loop(Dsts, Vals, Env, Facts, ChkFacts, DeadGens, Mem, Ctx) ->
     end.
 
 %% Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-% -spec xaire_jump_to_blk(xaae_any_list(), xaae_any_list(), string(), xaae_any_list()) -> any().
+% -spec xaire_jump_to_blk(xaae_state(), xaae_any_list(), string(), xaae_any_list()) -> any().
 xaire_jump_to_blk(St, Fn, Bname, EdgeArgOps) ->
     BlkMap = al_nth(4, Fn),
     Tblk = maps:get(Bname, BlkMap, nil),
@@ -5279,7 +5283,7 @@ end]};
 
 %% Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
 % !caps: !try
-% -spec xaire_call_packed_rt(string(), any(), xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_call_packed_rt(string(), any(), xaae_any_list(), xaae_state()) -> any().
 xaire_call_packed_rt(Rname, Spec, Vals, St) ->
     Argc = al_car(Spec),
     F = al_cdr(Spec),
@@ -5310,7 +5314,7 @@ xaire_call_packed_rt(Rname, Spec, Vals, St) ->
 
 %% Runtime routine fallback for call.rt / tailcall.rt
 % !caps: !try
-% -spec xaire_call_rt(string(), xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_call_rt(string(), xaae_any_list(), xaae_state()) -> any().
 xaire_call_rt(Rname, Vals, St) ->
     Astk = xaire_st_astk(St),
     Dgen = xaire_st_dgen(St),
@@ -7210,7 +7214,7 @@ xaire_cas_eq_p(Mty, Cur, Expv) ->
     end.
 
 %% Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
-% -spec xaire_eval_l_mem(xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_eval_l_mem(xaae_any_list(), xaae_state()) -> any().
 xaire_eval_l_mem(Inst, St) ->
     Op = al_nth(2, Inst),
     Args = al_nth(3, Inst),
@@ -7860,7 +7864,7 @@ xaire_alloc_fill_loop(Mem, Base, Off, Limit, V) ->
 
 %% Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
 %% `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
-% -spec xaire_eval_simd(xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_eval_simd(xaae_any_list(), xaae_state()) -> any().
 xaire_eval_simd(Inst, St) ->
     Op = al_nth(2, Inst),
     Args = al_nth(3, Inst),
@@ -7947,7 +7951,7 @@ xaire_eval_simd(Inst, St) ->
                                                 true -> {values, nil, Eff1_1};
                                                 false ->
                                                     Nm = xaire_simd_store_loop(Mem, Eff_1, Ety_1, xaire_type_bytes(Ety_1), Elems_1, 0),
-                                                    {values, true, xaire_st_with_mem(St, al_wrap((Pc + 1)), Env, Agen, Nm, al_nth(11, St), al_nth(12, St), 1, al_nth(20, St))}
+                                                    {values, true, xaire_st_with_mem(St, al_wrap((Pc + 1)), Env, Agen, Nm, al_at(St, 11), al_at(St, 12), 1, al_at(St, 20))}
                                             end
                                     end
                             end
@@ -8301,7 +8305,7 @@ xaire_var_results_p(Attrs) ->
     end.
 
 %% Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-% -spec xaire_call_fills_results_p(xaae_any_list(), xaae_any_list()) -> boolean().
+% -spec xaire_call_fills_results_p(xaae_any_list(), xaae_state()) -> boolean().
 xaire_call_fills_results_p(CalleeFn, St) ->
     Ins = al_at(al_nth(3, xaire_st_blk(St)), xaire_st_pc(St)),
     Op = al_nth(2, Ins),
@@ -8365,7 +8369,7 @@ xaire_push_tail_rg(Rg, St) ->
                     end
                 end
             end,
-            [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), Ncstk, al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), al_nth(13, St), al_nth(14, St), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)]
+            al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), al_at(St, 3), Ncstk, al_at(St, 5), al_at(St, 6), al_at(St, 7), al_at(St, 8), al_at(St, 9), al_at(St, 10), al_at(St, 11), al_at(St, 12), al_at(St, 13), al_at(St, 14), al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)])
     end.
 
 %% Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
@@ -8403,7 +8407,7 @@ xaire_apply_frame_rgs(Rgs, Rvals, Dgen, Mem) ->
 
 %% Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 %% on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-% -spec xaire_exec_call_clo(xaae_any_list(), xaae_any_list(), any(), xaae_any_list(), boolean(), xaae_any_list()) -> any().
+% -spec xaire_exec_call_clo(xaae_any_list(), xaae_any_list(), any(), xaae_any_list(), boolean(), xaae_state()) -> any().
 xaire_exec_call_clo(CalleeFn, ArgVals, CloV, Dsts, IsTail, St) ->
     Cfid = xaire_st_cfid(St),
     Kstk = xaire_st_kstk(St),
@@ -8423,23 +8427,23 @@ xaire_exec_call_clo(CalleeFn, ArgVals, CloV, Dsts, IsTail, St) ->
                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                         true -> {values, nil, Env2};
                         false -> case al_truthy(IsTail) of
-                            true -> {values, true, [CalleeFn, Eblk, 0, Env2, al_nth(4, St), Kstk, Astk, al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), Cfid, al_nth(20, St), CloV]};
-                            false -> Nfid = al_nth(18, St),
+                            true -> {values, true, al_vec([CalleeFn, Eblk, 0, Env2, al_at(St, 4), Kstk, Astk, al_at(St, 7), al_at(St, 8), al_at(St, 9), al_at(St, 10), al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), Cfid, al_at(St, 20), CloV])};
+                            false -> Nfid = al_at(St, 18),
                             RetFrame = [xaire_st_fn(St), xaire_st_blk(St), al_wrap((xaire_st_pc(St) + 1)), xaire_st_env(St), Dsts, Cfid, xaire_st_cur_clo(St), xaire_call_fills_results_p(CalleeFn, St), nil],
-                            {values, true, [CalleeFn, Eblk, 0, Env2, [RetFrame | al_nth(4, St)], Kstk, Astk, al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), al_nth(15, St), al_nth(16, St), al_nth(17, St), (Nfid + 1), Nfid, al_nth(20, St), CloV]}
+                            {values, true, al_vec([CalleeFn, Eblk, 0, Env2, [RetFrame | al_at(St, 4)], Kstk, Astk, al_at(St, 7), al_at(St, 8), al_at(St, 9), al_at(St, 10), al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), al_at(St, 15), al_at(St, 16), al_at(St, 17), (Nfid + 1), Nfid, al_at(St, 20), CloV])}
                         end
                     end
             end
     end.
 
 %% Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-% -spec xaire_exec_call(xaae_any_list(), xaae_any_list(), xaae_any_list(), boolean(), xaae_any_list()) -> any().
+% -spec xaire_exec_call(xaae_any_list(), xaae_any_list(), xaae_any_list(), boolean(), xaae_state()) -> any().
 xaire_exec_call(CalleeFn, ArgVals, Dsts, IsTail, St) ->
     xaire_exec_call_clo(CalleeFn, ArgVals, nil, Dsts, IsTail, St).
 
 %% Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
 % !caps: !try
-% -spec xaire_fold_rt_binop(string(), any(), xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_fold_rt_binop(string(), any(), xaae_any_list(), xaae_state()) -> any().
 xaire_fold_rt_binop(Rname, Acc, Rest, St) ->
     case (Rest =:= nil orelse Rest =:= []) of
         true -> {values, true, [Acc]};
@@ -8466,7 +8470,7 @@ end) | Acc])
 
 %% Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
 % !caps: !try
-% -spec xaire_call_builtin_vals(string(), xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_call_builtin_vals(string(), xaae_any_list(), xaae_state()) -> any().
 xaire_call_builtin_vals(Bname, Vals, St) ->
     Dgen = xaire_st_dgen(St),
     Astk = xaire_st_astk(St),
@@ -8745,9 +8749,9 @@ xaire_save_call_result_count(Dsts, Rvals, Env) ->
     end.
 
 %% Returns engine state with its Thread Context slot map replaced, preserving all other fields.
-% -spec xaire_st_with_tc(xaae_any_list(), xaae_mem_map()) -> xaae_any_list().
+% -spec xaire_st_with_tc(xaae_state(), xaae_mem_map()) -> xaae_state().
 xaire_st_with_tc(St, Ntc) ->
-    [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), Ntc, al_nth(13, St), al_nth(14, St), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)].
+    al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), al_at(St, 3), al_at(St, 4), al_at(St, 5), al_at(St, 6), al_at(St, 7), al_at(St, 8), al_at(St, 9), al_at(St, 10), al_at(St, 11), Ntc, al_at(St, 13), al_at(St, 14), al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)]).
 
 %% Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones.
 % -spec xaire_insts_has_clo_self_p(xaae_any_vec(), integer(), integer()) -> boolean().
@@ -8792,12 +8796,12 @@ xaire_find_try_frame(Cstk) ->
     end.
 
 %% Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates.
-% -spec xaire_restore_try_st(xaae_any_list(), xaae_any_list(), xaae_arena_stack(), xaae_gen_set(), xaae_any_list()) -> xaae_any_list().
+% -spec xaire_restore_try_st(xaae_any_list(), xaae_any_list(), xaae_arena_stack(), xaae_gen_set(), xaae_state()) -> xaae_state().
 xaire_restore_try_st(Tf, OuterCstk, Nastk, Ndgen, St) ->
-    [al_nth(1, Tf), al_nth(2, Tf), al_nth(3, Tf), al_nth(4, Tf), OuterCstk, al_nth(10, Tf), Nastk, xaire_st_ngen(St), Ndgen, xaire_st_agen(St), xaire_st_mem(St), xaire_st_hp(St), xaire_st_tc(St), xaire_st_fuel(St), xaire_st_cyc(St), xaire_st_data(St), xaire_st_fmap(St), xaire_st_chkf(St), xaire_st_nfid(St), al_nth(5, Tf), xaire_st_asize(St), al_nth(6, Tf)].
+    al_vec([al_nth(1, Tf), al_nth(2, Tf), al_nth(3, Tf), al_nth(4, Tf), OuterCstk, al_nth(10, Tf), Nastk, xaire_st_ngen(St), Ndgen, xaire_st_agen(St), xaire_st_mem(St), xaire_st_hp(St), xaire_st_tc(St), xaire_st_fuel(St), xaire_st_cyc(St), xaire_st_data(St), xaire_st_fmap(St), xaire_st_chkf(St), xaire_st_nfid(St), al_nth(5, Tf), xaire_st_asize(St), al_nth(6, Tf)]).
 
 %% Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
-% -spec xaire_unwind_trap_frame(xaae_any_list(), xaae_any_list(), xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_unwind_trap_frame(xaae_any_list(), xaae_any_list(), xaae_any_list(), xaae_state()) -> any().
 xaire_unwind_trap_frame(TrapRes, Tf, OuterCstk, St) ->
     Ua = xaire_unwind_arenas_to(xaire_st_astk(St), al_nth(11, Tf), xaire_st_dgen(St)),
     Nastk = al_car(Ua),
@@ -8807,7 +8811,7 @@ xaire_unwind_trap_frame(TrapRes, Tf, OuterCstk, St) ->
     xaire_return_rvals([ErrVec], al_nth(7, Tf), al_nth(9, Tf), StOut).
 
 %% Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
-% -spec xaire_unwind_trap(xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_unwind_trap(xaae_any_list(), xaae_state()) -> any().
 xaire_unwind_trap(Res, St) ->
     case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= trap) andalso (not (al_nth(1, Res) =:= "fuel"))) of
         true ->
@@ -8821,7 +8825,7 @@ xaire_unwind_trap(Res, St) ->
 
 %% Delivers runtime/builtin return values to the current call's destinations, or directly
 %% to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
-% -spec xaire_return_rvals(xaae_any_list(), xaae_any_list(), boolean(), xaae_any_list()) -> any().
+% -spec xaire_return_rvals(xaae_any_list(), xaae_any_list(), boolean(), xaae_state()) -> any().
 xaire_return_rvals(Rvals, Dsts, IsTail, St) ->
     Fn = xaire_st_fn(St),
     Blk = xaire_st_blk(St),
@@ -8886,7 +8890,7 @@ end, xaire_save_call_result_count(Rdsts, Rvals1, Renv), Rfacts, Chkf, Dgen, Mem,
                                 end,
                                 case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
                                     true -> xaire_unwind_trap(Nenv_1, St);
-                                    false -> {values, true, [Rfn, Rblk, Rpc, Nenv_1, al_cdr(Cstk), Nkstk, xaire_st_astk(St), xaire_st_ngen(St), Dgen, xaire_st_agen(St), Mem, xaire_st_hp(St), xaire_st_tc(St), (xaire_st_fuel(St) - 1), (xaire_st_cyc(St) + 1), xaire_st_data(St), xaire_st_fmap(St), Chkf, al_nth(18, St), Rfid, xaire_st_asize(St), Rclo]}
+                                    false -> {values, true, al_vec([Rfn, Rblk, Rpc, Nenv_1, al_cdr(Cstk), Nkstk, xaire_st_astk(St), xaire_st_ngen(St), Dgen, xaire_st_agen(St), Mem, xaire_st_hp(St), xaire_st_tc(St), (xaire_st_fuel(St) - 1), (xaire_st_cyc(St) + 1), xaire_st_data(St), xaire_st_fmap(St), Chkf, al_at(St, 18), Rfid, xaire_st_asize(St), Rclo])}
                                 end
                             end
                         end
@@ -8896,7 +8900,7 @@ end, xaire_save_call_result_count(Rdsts, Rvals1, Renv), Rfacts, Chkf, Dgen, Mem,
 
 %% Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
 % !caps: !io
-% -spec xaire_exec_write_stdout(xaae_any_list(), xaae_any_list(), boolean(), xaae_any_list()) -> any().
+% -spec xaire_exec_write_stdout(xaae_any_list(), xaae_any_list(), boolean(), xaae_state()) -> any().
 xaire_exec_write_stdout(Vals, Dsts, IsTail, St) ->
     case (not (xaire_list_len(Vals) == 1)) of
         true -> {values, nil, [trap, "arity", "rt_b_write_stdout expects 1 arg"]};
@@ -8925,7 +8929,7 @@ xaire_exec_write_stdout(Vals, Dsts, IsTail, St) ->
 
 %% Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
 % !caps: (!io !try)
-% -spec xaire_exec_xa_try(xaae_any_list(), xaae_any_list(), boolean(), xaae_any_list()) -> any().
+% -spec xaire_exec_xa_try(xaae_any_list(), xaae_any_list(), boolean(), xaae_state()) -> any().
 xaire_exec_xa_try(Vals, Dsts, IsTail, St) ->
     case (not (xaire_list_len(Vals) == 1)) of
         true -> {values, nil, [trap, "arity", "rt_b_xa_try expects 1 arg"]};
@@ -8940,7 +8944,7 @@ xaire_exec_xa_try(Vals, Dsts, IsTail, St) ->
                     TryFid = Nfid,
                     Astk = xaire_st_astk(St),
                     Tf = ['try-frame', xaire_st_fn(St), xaire_st_blk(St), xaire_st_pc(St), xaire_st_env(St), xaire_st_cfid(St), xaire_st_cur_clo(St), Dsts, nil, IsTail, xaire_st_kstk(St), xaire_list_len(Astk)],
-                    StTry = [xaire_st_fn(St), xaire_st_blk(St), xaire_st_pc(St), xaire_st_env(St), [Tf | xaire_st_cstk(St)], nil, Astk, xaire_st_ngen(St), xaire_st_dgen(St), xaire_st_agen(St), xaire_st_mem(St), xaire_st_hp(St), xaire_st_tc(St), xaire_st_fuel(St), xaire_st_cyc(St), xaire_st_data(St), xaire_st_fmap(St), xaire_st_chkf(St), (Nfid + 1), TryFid, xaire_st_asize(St), xaire_st_cur_clo(St)],
+                    StTry = al_vec([xaire_st_fn(St), xaire_st_blk(St), xaire_st_pc(St), xaire_st_env(St), [Tf | xaire_st_cstk(St)], nil, Astk, xaire_st_ngen(St), xaire_st_dgen(St), xaire_st_agen(St), xaire_st_mem(St), xaire_st_hp(St), xaire_st_tc(St), xaire_st_fuel(St), xaire_st_cyc(St), xaire_st_data(St), xaire_st_fmap(St), xaire_st_chkf(St), (Nfid + 1), TryFid, xaire_st_asize(St), xaire_st_cur_clo(St)]),
                     {values, Okc, Res} = xaire_exec_clo_call(CloV, nil, nil, true, StTry),
                     case (not (Okc =:= nil orelse Okc =:= [])) of
                         true -> {values, true, Res};
@@ -8953,7 +8957,7 @@ xaire_exec_xa_try(Vals, Dsts, IsTail, St) ->
 %% Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 %% arity) or to `__xa_b_*` builtin routines.
 % !caps: (!io !try)
-% -spec xaire_exec_clo_call(any(), xaae_any_list(), xaae_any_list(), boolean(), xaae_any_list()) -> any().
+% -spec xaire_exec_clo_call(any(), xaae_any_list(), xaae_any_list(), boolean(), xaae_state()) -> any().
 xaire_exec_clo_call(CloV, CallArgs, Dsts, IsTail, St) ->
     {values, Ok, Dc} = xaire_deref(CloV, xaire_st_dgen(St)),
     case (Ok =:= nil orelse Ok =:= []) of
@@ -9034,7 +9038,7 @@ xaire_flatten_apply_args(Args, Dgen, Mem, Acc) ->
 
 %% Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
 % !caps: (!io !try)
-% -spec xaire_exec_inst(xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_exec_inst(xaae_any_list(), xaae_state()) -> any().
 xaire_exec_inst(Inst, St) ->
     Dsts = al_nth(1, Inst),
     Op = al_nth(2, Inst),
@@ -9807,7 +9811,7 @@ xaire_exec_inst(Inst, St) ->
                                                                                                                             Nenv_35 = xaire_save_result_count(Env, 'xaire-catch-results', Hname, nil),
                                                                                                                             Cf = [xaire_st_cfid(St), Fn, Hname, Nenv_35, xaire_list_len(Astk), Hargs, xaire_st_cur_clo(St)],
                                                                                                                             Nkstk = [Cf | xaire_st_kstk(St)],
-                                                                                                                            {values, true, [Fn, Blk, al_wrap((Pc + 1)), Nenv_35, al_nth(4, St), Nkstk, Astk, Ngen, Dgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)]}
+                                                                                                                            {values, true, al_vec([Fn, Blk, al_wrap((Pc + 1)), Nenv_35, al_at(St, 4), Nkstk, Astk, Ngen, Dgen, al_at(St, 9), Mem, al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), Mdata, Fmap, Chkf, al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)])}
                                                                                                                     end
                                                                                                             end;
                                                                                                             false -> case (Op =:= "h.catch.exit") of
@@ -9825,13 +9829,13 @@ xaire_exec_inst(Inst, St) ->
                                                                                                                                 end,
                                                                                                                                 case (Ok2_33 =:= nil orelse Ok2_33 =:= []) of
                                                                                                                                     true -> {values, nil, Nenv_36};
-                                                                                                                                    false -> {values, true, [Fn, Blk, al_wrap((Pc + 1)), xaire_save_result_count(Nenv_36, 'xaire-catch-results', al_nth(2, al_car(Kstk)), xaire_result_count_attr(al_nth(6, Inst), Args, Env)), al_nth(4, St), al_cdr(Kstk), Astk, Ngen, Dgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)]}
+                                                                                                                                    false -> {values, true, al_vec([Fn, Blk, al_wrap((Pc + 1)), xaire_save_result_count(Nenv_36, 'xaire-catch-results', al_nth(2, al_car(Kstk)), xaire_result_count_attr(al_nth(6, Inst), Args, Env)), al_at(St, 4), al_cdr(Kstk), Astk, Ngen, Dgen, al_at(St, 9), Mem, al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), Mdata, Fmap, Chkf, al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)])}
                                                                                                                                 end
                                                                                                                         end
                                                                                                                 end;
                                                                                                                 false -> case (Op =:= "h.arena.enter") of
                                                                                                                     true -> Nastk = [[Ngen | xaire_st_cfid(St)] | Astk],
-                                                                                                                    {values, true, [Fn, Blk, al_wrap((Pc + 1)), Env, al_nth(4, St), al_nth(5, St), Nastk, (Ngen + 1), Dgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)]};
+                                                                                                                    {values, true, al_vec([Fn, Blk, al_wrap((Pc + 1)), Env, al_at(St, 4), al_at(St, 5), Nastk, (Ngen + 1), Dgen, al_at(St, 9), Mem, al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), Mdata, Fmap, Chkf, al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)])};
                                                                                                                     false -> case (Op =:= "h.arena.exit") of
                                                                                                                         true -> case ((Astk =:= nil orelse Astk =:= []) orelse (not (al_cdr(al_car(Astk)) == xaire_st_cfid(St)))) of
                                                                                                                             true -> {values, nil, [trap, "user", "h.arena.exit without active arena in current frame"]};
@@ -9866,7 +9870,7 @@ xaire_exec_inst(Inst, St) ->
                                                                                                                                                 {values, Ok2_34, Nenv_37} = xaire_bind_dsts_loop(Dsts, EvacVals, Renv, Facts, Chkf, Ndgen, Nmem, al_nth(1, Fn)),
                                                                                                                                                 case (Ok2_34 =:= nil orelse Ok2_34 =:= []) of
                                                                                                                                                     true -> {values, nil, Nenv_37};
-                                                                                                                                                    false -> {values, true, [Fn, Blk, al_wrap((Pc + 1)), Nenv_37, al_nth(4, St), al_nth(5, St), RestAstk, Ngen, Ndgen, Nagen, Nmem, Nhp, al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), al_nth(19, St), Nasize, al_nth(21, St)]}
+                                                                                                                                                    false -> {values, true, al_vec([Fn, Blk, al_wrap((Pc + 1)), Nenv_37, al_at(St, 4), al_at(St, 5), RestAstk, Ngen, Ndgen, Nagen, Nmem, Nhp, al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), Mdata, Fmap, Chkf, al_at(St, 18), al_at(St, 19), Nasize, al_at(St, 21)])}
                                                                                                                                                 end
                                                                                                                                         end
                                                                                                                                 end
@@ -9897,7 +9901,7 @@ xaire_exec_inst(Inst, St) ->
                                                                                                                                     Nf = (xaire_st_fuel(St) - Cost),
                                                                                                                                     case (Nf < 0) of
                                                                                                                                         true -> {values, nil, [trap, "fuel", "h.fuel exhausted"]};
-                                                                                                                                        false -> {values, true, [Fn, Blk, al_wrap((Pc + 1)), Env, al_nth(4, St), al_nth(5, St), Astk, Ngen, Dgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), Nf, (al_nth(14, St) + Cost), Mdata, Fmap, Chkf, al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)]}
+                                                                                                                                        false -> {values, true, al_vec([Fn, Blk, al_wrap((Pc + 1)), Env, al_at(St, 4), al_at(St, 5), Astk, Ngen, Dgen, al_at(St, 9), Mem, al_at(St, 11), al_at(St, 12), Nf, (al_at(St, 14) + Cost), Mdata, Fmap, Chkf, al_at(St, 18), al_at(St, 19), al_at(St, 20), al_at(St, 21)])}
                                                                                                                                     end
                                                                                                                                 end
                                                                                                                             end;
@@ -10815,7 +10819,7 @@ xaire_ret_result_count(Attrs, Env) ->
 %% Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 %% `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
 % !caps: (!io !try)
-% -spec xaire_exec_term(xaae_any_list(), xaae_any_list()) -> any().
+% -spec xaire_exec_term(xaae_any_list(), xaae_state()) -> any().
 xaire_exec_term(Term, St) ->
     Op = al_nth(1, Term),
     Args = al_nth(2, Term),
@@ -10925,7 +10929,7 @@ end, xaire_save_call_result_count(Rdsts, Rvals1, Renv), Rfacts, Chkf, Ndgen, Mem
                                                     end,
                                                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                                                         true -> {values, nil, Nenv};
-                                                        false -> {values, true, [Rfn, Rblk, Rpc, Nenv, al_cdr(Cstk), Nkstk, Nastk, al_nth(7, St), Ndgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), Rfid, al_nth(20, St), Rclo]}
+                                                        false -> {values, true, al_vec([Rfn, Rblk, Rpc, Nenv, al_cdr(Cstk), Nkstk, Nastk, al_at(St, 7), Ndgen, al_at(St, 9), Mem, al_at(St, 11), al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), Mdata, Fmap, Chkf, al_at(St, 18), Rfid, al_at(St, 20), Rclo])}
                                                     end
                                                 end
                                             end
@@ -11074,7 +11078,7 @@ end, xaire_save_call_result_count(Rdsts, Rvals1, Renv), Rfacts, Chkf, Ndgen, Mem
                                                                     {values, Ok2_1, Nenv_1} = xaire_bind_params_loop(Hparams, BindVals, Henv, Chkf, Ndgen_1, Nmem, (al_nth(1, TargetFn) ++ ":" ++ Hname)),
                                                                     case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
                                                                         true -> {values, nil, Nenv_1};
-                                                                        false -> {values, true, [TargetFn, Hblk, 0, Nenv_1, Ncstk, Nkstk_1, Nastk_1, al_nth(7, St), Ndgen_1, Nagen, Nmem, Nhp, al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), TargetFid, Nasize, Sclo]}
+                                                                        false -> {values, true, al_vec([TargetFn, Hblk, 0, Nenv_1, Ncstk, Nkstk_1, Nastk_1, al_at(St, 7), Ndgen_1, Nagen, Nmem, Nhp, al_at(St, 12), (al_at(St, 13) - 1), (al_at(St, 14) + 1), Mdata, Fmap, Chkf, al_at(St, 18), TargetFid, Nasize, Sclo])}
                                                                     end
                                                             end
                                                     end
@@ -11173,7 +11177,7 @@ xaire_fmt_trap_vals(Vals, Dgen, Mem, Acc) ->
 
 %% Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
 % !caps: (!io !try)
-% -spec xaire_step_loop(xaae_any_list()) -> any().
+% -spec xaire_step_loop(xaae_state()) -> any().
 xaire_step_loop(St) ->
     case (xaire_st_fuel(St) =< 0) of
         true -> {values, [trap, "fuel", "fuel limit exhausted"], xaire_st_tc(St)};
@@ -11360,7 +11364,7 @@ xaire_eval_module_opts(Mod, FnNameOpt, CliArgs, Fuel, CheckFacts, CaptureIo) ->
                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                         true -> {values, Env2, ""};
                         false ->
-                            {values, Res, FinalTc} = xaire_step_loop([EntryFn, Eblk, 0, Env2, nil, nil, nil, 1, #{}, #{}, Mem, xaire_hp_init(), Tc, Fuel, 0, Mdata, Fmap, CheckFacts, 1, 0, #{}, nil]),
+                            {values, Res, FinalTc} = xaire_step_loop(al_vec([EntryFn, Eblk, 0, Env2, nil, nil, nil, 1, #{}, #{}, Mem, xaire_hp_init(), Tc, Fuel, 0, Mdata, Fmap, CheckFacts, 1, 0, #{}, nil])),
                             Erets = al_nth(3, EntryFn),
                             En = xaire_list_len(Erets),
                             Fres = case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= done) andalso (not al_truthy(xaire_var_results_p(al_nth(7, EntryFn)))) andalso (En >= 1) andalso (xaire_list_len(al_cdr(Res)) < En)) of

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 81 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -227,7 +227,7 @@ pub fn xar_bad_ctrl_byte_p(cc: i64) -> bool {
     ((cc < 32) || (cc == 127))
 }
 
-/// Tail-recursively scan a string for disallowed ASCII control bytes.
+/// Reject ASCII control bytes without going through generic sequence indexing.
 pub fn xar_has_bad_ctrl_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
@@ -271,17 +271,6 @@ pub fn xar_ws_byte_p(cc: i64) -> bool {
     ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
 }
 
-/// Advance past leading ASCII whitespace to find the first non-blank index.
-pub fn xar_trim_left(s: String, i: i64, n: i64) -> i64 {
-    if (i >= n) {
-        i
-    } else if al_truthy(xar_ws_byte_p(al_at(s, i))) {
-        xar_trim_left(s, al_wrap((i + 1)), n)
-    } else {
-        i
-    }
-}
-
 /// Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
 pub fn xar_trim_right(s: String, lo: i64, hi: i64) -> i64 {
     if (hi <= lo) {
@@ -299,7 +288,7 @@ pub fn xar_trim(s: Val) -> String {
         ""
     } else {
         let n = s.len();
-        let lo = xar_trim_left(s, 0, n);
+        let lo = bytes_skip_ws(s, 0);
         let hi = xar_trim_right(s, lo, n);
         (&s[lo..hi] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     }
@@ -401,32 +390,9 @@ pub fn xar_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i6
     }
 }
 
-/// Linearly scan haystack positions for the first occurrence of needle.
-pub fn xar_str_find_loop(hay: String, pos: i64, maxpos: i64, needle: String, nlen: i64) -> i64 {
-    if (pos > maxpos) {
-        -1
-    } else if al_truthy(xar_match_at_loop(hay, pos, needle, 0, nlen)) {
-        pos
-    } else {
-        xar_str_find_loop(hay, al_wrap((pos + 1)), maxpos, needle, nlen)
-    }
-}
-
 /// Return true if needle occurs anywhere inside haystack.
 pub fn xar_str_contains_p(hay: Val, needle: Val) -> bool {
-    if (hay.is_none() || needle.is_none()) {
-        None
-    } else {
-        let hlen = hay.len();
-        let nlen = needle.len();
-        if (nlen == 0) {
-            true
-        } else if (nlen > hlen) {
-            None
-        } else {
-            (xar_str_find_loop(hay, 0, al_wrap((hlen - nlen)), needle, nlen) >= 0)
-        }
-    }
+    ((!hay.is_none()) && ((!needle.is_none()) && (string_find(hay, needle, 0) >= 0)))
 }
 
 /// Test list membership by structural equality.
@@ -458,23 +424,28 @@ pub fn xar_lc_first(msg: Val) -> Val {
     }
 }
 
-/// Tail-recursively split a path string on '/' into non-empty path segments.
-pub fn xar_split_slashes_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
-    if (i >= n) {
-        reverse((if (i > start) { cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
-    } else if (al_at(s, i) == 47) {
-        xar_split_slashes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (if (i > start) { cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
+/// Split a path into non-empty segments without allocating for repeated slashes.
+pub fn xar_split_slashes_loop(s: String, start: i64, n: i64, acc: XarStrList) -> XarStrList {
+    if (start >= n) {
+        reverse(acc)
     } else {
-        xar_split_slashes_loop(s, al_wrap((i + 1)), n, start, acc)
+        let hit = bytes_find_byte(s, start, 47);
+        if (hit < 0) {
+            reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        } else if (hit == start) {
+            xar_split_slashes_loop(s, al_wrap((start + 1)), n, acc)
+        } else {
+            xar_split_slashes_loop(s, al_wrap((hit + 1)), n, cons((&s[start..hit] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        }
     }
 }
 
 /// Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments.
 pub fn xar_split_slashes(s: Val) -> Val {
-    if (s.is_none() || (s.len() == 0)) {
+    if s.is_none() {
         None
     } else {
-        xar_split_slashes_loop(s, 0, s.len(), 0, None)
+        xar_split_slashes_loop(s, 0, s.len(), None)
     }
 }
 
@@ -536,7 +507,7 @@ pub fn xar_proc_env_find_loop(buf: Val, pos: Val, n: Val, name: Val, nlen: Val) 
         let nul = bytes_find_byte(buf, pos, 0);
         let end = (if (nul < 0) { n } else { nul });
         let elen = al_wrap((end - pos));
-        if ((elen > nlen) && (al_at(buf, al_wrap((pos + nlen))) == 61) && al_truthy(xar_match_at_loop(buf, pos, name, 0, nlen))) {
+        if ((elen > nlen) && (al_at(buf, al_wrap((pos + nlen))) == 61) && al_truthy(string_eq_at(buf, pos, name))) {
             cons(true, (&buf[al_wrap((pos + al_wrap((nlen + 1))))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         } else {
             xar_proc_env_find_loop(buf, al_wrap((end + 1)), n, name, nlen)
@@ -682,10 +653,11 @@ pub fn xar_mount_prefix_at_p(buf: Val, mp_s: Val, mp_e: Val, p: Val, plen: Val) 
     }
 }
 
-/// Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed.
-pub fn xar_mountinfo_tail_in_line(buf: Val, pos: Val, end: Val) -> Val {
-    let dash = xar_str_find_loop(buf, pos, al_wrap((end - 3)), " - ", 3);
-    if (dash < 0) {
+/// Locate the first matching mountinfo separator without accepting any hit past this line.
+/// Extract (fstype . super-options) from the same line, or return nil if malformed.
+pub fn xar_mountinfo_tail_in_line(buf: String, pos: i64, end: i64) -> Val {
+    let dash = string_find(buf, " - ", pos);
+    if ((dash < 0) || (dash > al_wrap((end - 3)))) {
         None
     } else {
         let ft_s = al_wrap((dash + 3));
@@ -1467,31 +1439,23 @@ pub fn xar_parse_hex_uint(s: Val) -> Val {
     }
 }
 
-/// Tail-recursively split string s on single byte delimiter sep, preserving empty fields.
-pub fn xar_split_byte_loop(s: String, i: i64, n: i64, sep: i64, start: i64, acc: XarStrList) -> XarStrList {
-    if (i >= n) {
-        reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-    } else if (al_at(s, i) == sep) {
-        xar_split_byte_loop(s, al_wrap((i + 1)), n, sep, al_wrap((i + 1)), cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+/// Split on a single byte, preserving empty fields (or omitting the last empty field for lines).
+pub fn xar_split_byte_loop(s: String, start: i64, n: i64, sep: i64, omit_final_empty: bool, acc: XarStrList) -> XarStrList {
+    if (start >= n) {
+        reverse((if al_truthy(omit_final_empty) { acc } else { cons("", acc) }))
     } else {
-        xar_split_byte_loop(s, al_wrap((i + 1)), n, sep, start, acc)
-    }
-}
-
-/// Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF.
-pub fn xar_split_lines_loop(s: String, i: i64, n: i64, start: i64, acc: XarStrList) -> XarStrList {
-    if (i >= n) {
-        reverse((if (i > start) { cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc }))
-    } else if (al_at(s, i) == 10) {
-        xar_split_lines_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons((&s[start..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-    } else {
-        xar_split_lines_loop(s, al_wrap((i + 1)), n, start, acc)
+        let hit = bytes_find_byte(s, start, sep);
+        if (hit < 0) {
+            reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        } else {
+            xar_split_byte_loop(s, al_wrap((hit + 1)), n, sep, omit_final_empty, cons((&s[start..hit] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
+        }
     }
 }
 
 /// Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
 pub fn xar_parse_stat_rec(line: String) -> Val {
-    let fs = xar_split_byte_loop(line, 0, line.len(), 124, 0, None);
+    let fs = xar_split_byte_loop(line, 0, line.len(), 124, None, None);
     if (!(fs.len() == 10)) {
         None
     } else {
@@ -1539,7 +1503,7 @@ pub fn xar_stat_batch(follow_p: bool, paths: XarStrList) -> XarResult {
     if (!(rc == 0)) {
         cons(None, "stat failed")
     } else {
-        let lines = xar_split_lines_loop(out, 0, out.len(), 0, None);
+        let lines = xar_split_byte_loop(out, 0, out.len(), 10, true, None);
         let recs = (if (lines.len() == paths.len()) { xar_parse_stat_lines_loop(lines, None) } else { None });
         if recs.is_none() {
             cons(None, "unexpected stat output")

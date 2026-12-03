@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 829 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 827 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -463,74 +463,19 @@ func xalCountLines(s string) int64 {
 	}
 }
 
-// Verifies byte-for-byte equality of a needle against a haystack starting at a given offset.
-func xalMatchAtLoop(hay string, pos int64, needle string, j int64, nlen int64) bool {
-	if (j >= nlen) {
-		return true
-	} else if (alAt(hay, alWrap((pos + j))) == alAt(needle, j)) {
-		return xalMatchAtLoop(hay, pos, needle, alWrap((j + 1)), nlen)
-	} else {
-		return nil
-	}
-}
-
-// Scans haystack positions up to maxpos looking for a literal substring match.
-func xalStrContainsLoop(hay string, pos int64, maxpos int64, needle string, nlen int64, b0 int64) bool {
-	if (pos > maxpos) {
-		return nil
-	} else {
-		hit := bytesFindByte(hay, pos, b0)
-		if ((hit < 0) || (hit > maxpos)) {
-			return nil
-		} else if alTruthy(xalMatchAtLoop(hay, hit, needle, 1, nlen)) {
-			return true
-		} else {
-			return xalStrContainsLoop(hay, alWrap((hit + 1)), maxpos, needle, nlen, b0)
-		}
-	}
-}
-
-// Reports whether a string contains a literal substring without regex overhead.
+// Reports whether a string contains a literal byte substring.
 func xalStrContainsP(hay string, needle string) bool {
-	hlen := alLen(hay)
-	nlen := alLen(needle)
-	if (nlen == 0) {
-		return true
-	} else if (hlen < nlen) {
-		return nil
-	} else {
-		return xalStrContainsLoop(hay, 0, alWrap((hlen - nlen)), needle, nlen, alAt(needle, 0))
-	}
+	return (stringFind(hay, needle, 0) >= 0)
 }
 
 // Reports whether a string starts with a given literal byte prefix.
 func xalStrStartsWithP(s string, pfx string) bool {
-	slen := alLen(s)
-	plen := alLen(pfx)
-	if (slen < plen) {
-		return nil
-	} else {
-		return xalMatchAtLoop(s, 0, pfx, 0, plen)
-	}
+	return stringEqAt(s, 0, pfx)
 }
 
-// Tail-recursively interleaves separator strings into an accumulator for linear-time joining.
-func xalJoinLoop(items XalStrList, sep string, first bool, acc XalStrList) string {
-	if (items == nil) {
-		return bytesConcat(reverse(acc))
-	} else {
-		acc1 := func() any { if alTruthy(first) { return acc }; return alCons(sep, acc) }()
-		return xalJoinLoop(alTail(items), sep, nil, alCons(alHead(items), acc1))
-	}
-}
-
-// Joins a list of strings with a separator string using a single final bytes-concat.
+// Joins Lean source fragments in one allocation without building an interleaved list.
 func xalJoin(items XalStrList, sep string) string {
-	if (items == nil) {
-		return ""
-	} else {
-		return xalJoinLoop(items, sep, true, nil)
-	}
+	return stringJoin(items, sep)
 }
 
 // Walks a vector backwards to construct its element list in original order.
@@ -3834,21 +3779,27 @@ func xalAvalCtorPats() any {
 	return []any{".nil", ".int _", ".float _", ".str _", ".sym _", ".pair _ _", ".vec _", ".i64vec _", ".f64vec _", ".f32vec _", ".i32vec _", ".u8vec _", ".map _", ".err _"}
 }
 
-// Emits `isFalse` disequality cases pairing one `AVal` constructor against every distinct constructor.
+// Prebuild the two fixed fragments of each disequality clause, sharing them across the matrix.
+func xalDecavalFragments(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		return xalDecavalFragments(alTail(ps), alCons(alCons(alCat("  | ", p, ", "), alCat(p, " => isFalse (by intro h; cases h)\n")), acc))
+	}
+}
+
+// Emit the off-diagonal clauses in constructor order, omitting the shared diagonal entry.
 func xalDecavalOffdiagInner(p1 any, all any, acc any) any {
 	if (all == nil) {
 		return acc
 	} else {
 		p2 := alHead(all)
-		if alEqual(p1, p2) {
-			return xalDecavalOffdiagInner(p1, alTail(all), acc)
-		} else {
-			return xalDecavalOffdiagInner(p1, alTail(all), alCons(alCat("  | ", p1, ", ", p2, " => isFalse (by intro h; cases h)\n"), acc))
-		}
+		return xalDecavalOffdiagInner(p1, alTail(all), func() any { if alEq(p1, p2) { return acc }; return alCons(alTail(p2), alCons(alHead(p1), acc)) }())
 	}
 }
 
-// Iterates over all `AVal` constructors to build the complete off-diagonal matrix for `DecidableEq AVal`.
+// Assemble the complete matrix in one final join to keep Lean branch order stable.
 func xalDecavalOffdiagLoop(ps any, all any, acc any) any {
 	if (ps == nil) {
 		return bytesConcat(reverse(acc))
@@ -3857,9 +3808,9 @@ func xalDecavalOffdiagLoop(ps any, all any, acc any) any {
 	}
 }
 
-// Generates all pairwise distinct constructor cases of `decAVal` so `DecidableEq AVal` has zero catch-all overlap.
+// Generate every distinct constructor case so `DecidableEq AVal` needs no overlapping catch-all.
 func xalEmitDecavalOffdiag() any {
-	ps := xalAvalCtorPats()
+	ps := xalDecavalFragments(xalAvalCtorPats(), nil)
 	return xalDecavalOffdiagLoop(ps, ps, nil)
 }
 
@@ -5551,25 +5502,25 @@ func xalTypeToLeanTop(ty any, smap any, dmap any) any {
 	return xalTypeToLeanInner(ty, nil, smap, dmap, true)
 }
 
-// Recursively checks whether a Lean type derived from an Alien type expression supports `DecidableEq` (no floats).
-func xalTypeDecidableEqPWith(ty any, tpset any, smap any, dmap any, depth any) any {
+// Check Lean `DecidableEq` eligibility, threading the memo through recursive declarations.
+func xalTypeDecidableEqMemo(ty any, tpset any, smap any, dmap any, depth any, memo any) any {
 	if (depth <= 0) {
-		return true
+		return alValues(true, memo)
 	} else if (ty == nil) {
-		return true
+		return alValues(true, memo)
 	} else if symbolp(ty) {
 		if ((!(tpset == nil)) && (!(member(ty, tpset) == nil))) {
-			return true
+			return alValues(true, memo)
 		} else {
 			s := xalUnbangTypeStr(ty)
 			if (alEqual(s, "f64") || alEqual(s, "float") || alEqual(s, "f32-vec") || alEqual(s, "f64-vec")) {
-				return nil
+				return alValues(nil, memo)
 			} else if ((!(smap == nil)) && alHas(smap, ty) && alTruthy(alAt(alGet(smap, ty), 3)) && (alAt(alGet(smap, ty), 4) == nil)) {
-				return xalAllDecidableEqPWith(alAt(alGet(smap, ty), 2), nil, smap, dmap, alWrap((depth - 1)))
+				return xalDeclDecidableEqMemo(alSym("struct"), alGet(smap, ty), smap, dmap, alWrap((depth - 1)), memo)
 			} else if ((!(dmap == nil)) && alHas(dmap, ty) && (alAt(alGet(dmap, ty), 2) == nil)) {
-				return xalDataDecidableEqPWith(alAt(alGet(dmap, ty), 1), nil, smap, dmap, alWrap((depth - 1)))
+				return xalDeclDecidableEqMemo(alSym("data"), alGet(dmap, ty), smap, dmap, alWrap((depth - 1)), memo)
 			} else {
-				return true
+				return alValues(true, memo)
 			}
 		}
 	} else if (pairp(ty) && alTruthy(xalProperListP(ty)) && symbolp(alHead(ty))) {
@@ -5578,40 +5529,62 @@ func xalTypeDecidableEqPWith(ty any, tpset any, smap any, dmap any, depth any) a
 		tlen := xalProperListLen(alTail(ty))
 		hs := xalUnbangTypeStr(alHead(ty))
 		if (alEqual(stringDowncase(alStr(hd)), "list") && (tlen == 1)) {
-			return xalTypeDecidableEqPWith(alHead(targs), tpset, smap, dmap, alWrap((depth - 1)))
+			return xalTypeDecidableEqMemo(alHead(targs), tpset, smap, dmap, alWrap((depth - 1)), memo)
 		} else if (((alEqual(hs, "vec") || alEqual(hs, "pvec")) && (tlen == 1)) || ((alEqual(hs, "map") || alEqual(hs, "pair")) && (tlen == 2))) {
-			return true
+			return alValues(true, memo)
 		} else if ((!(smap == nil)) && alHas(smap, hd) && alTruthy(alAt(alGet(smap, hd), 3)) && (tlen == xalProperListLen(alAt(alGet(smap, hd), 4)))) {
-			return alAnd(xalAllDecidableEqPWith(alAt(alGet(smap, hd), 2), alAt(alGet(smap, hd), 4), smap, dmap, alWrap((depth - 1))), func() any { return xalAllDecidableEqPWith(targs, tpset, smap, dmap, alWrap((depth - 1))) })
+			ok, next := xalDeclDecidableEqMemo(alSym("struct"), alGet(smap, hd), smap, dmap, alWrap((depth - 1)), memo)
+			if alTruthy(ok) {
+				return xalAllDecidableEqMemo(targs, tpset, smap, dmap, alWrap((depth - 1)), next)
+			} else {
+				return alValues(nil, next)
+			}
 		} else if ((!(dmap == nil)) && alHas(dmap, hd) && (tlen == xalProperListLen(alAt(alGet(dmap, hd), 2)))) {
-			return alAnd(xalDataDecidableEqPWith(alAt(alGet(dmap, hd), 1), alAt(alGet(dmap, hd), 2), smap, dmap, alWrap((depth - 1))), func() any { return xalAllDecidableEqPWith(targs, tpset, smap, dmap, alWrap((depth - 1))) })
+			ok, next := xalDeclDecidableEqMemo(alSym("data"), alGet(dmap, hd), smap, dmap, alWrap((depth - 1)), memo)
+			if alTruthy(ok) {
+				return xalAllDecidableEqMemo(targs, tpset, smap, dmap, alWrap((depth - 1)), next)
+			} else {
+				return alValues(nil, next)
+			}
 		} else {
-			return true
+			return alValues(true, memo)
 		}
 	} else {
-		return true
+		return alValues(true, memo)
 	}
 }
 
-// Checks whether a monomorphic Alien type expression can safely derive Lean's `DecidableEq`.
-func xalTypeDecidableEqP(ty any, smap any, dmap any, depth any) any {
-	return xalTypeDecidableEqPWith(ty, nil, smap, dmap, depth)
-}
-
-// Verifies `DecidableEq` eligibility across every field type of a struct or variant.
-func xalAllDecidableEqPWith(ftypes any, tpset any, smap any, dmap any, depth any) any {
-	if (ftypes == nil) {
-		return true
-	} else if alTruthy(xalTypeDecidableEqPWith(alHead(ftypes), tpset, smap, dmap, depth)) {
-		return xalAllDecidableEqPWith(alTail(ftypes), tpset, smap, dmap, depth)
+// Cache completed declaration checks only. Remaining depth preserves the original cycle cutoff.
+// Fields use the declaration's own type parameters; caller type arguments are checked separately.
+func xalDeclDecidableEqMemo(tag any, rec any, smap any, dmap any, depth any, memo any) (any, any) {
+	key := []any{tag, alAt(rec, 0), depth}
+	hit := alGet(memo, key)
+	if (hit == nil) {
+		ok, next := func() any { if alEq(tag, alSym("struct")) { return xalAllDecidableEqMemo(alAt(rec, 2), alAt(rec, 4), smap, dmap, depth, memo) }; return xalDataDecidableEqMemo(alAt(rec, 1), alAt(rec, 2), smap, dmap, depth, memo) }()
+		return ok, alPut(next, key, func() any { if alTruthy(ok) { return alSym("yes") }; return alSym("no") }())
 	} else {
-		return nil
+		return alEq(hit, alSym("yes")), memo
 	}
 }
 
-// Monomorphic wrapper checking `DecidableEq` eligibility across a list of field types.
-func xalAllDecidableEqP(ftypes any, smap any, dmap any, depth any) any {
-	return xalAllDecidableEqPWith(ftypes, nil, smap, dmap, depth)
+// Check every field in order, keeping memo entries from earlier siblings.
+func xalAllDecidableEqMemo(ftypes any, tpset any, smap any, dmap any, depth any, memo any) (any, any) {
+	if (ftypes == nil) {
+		return true, memo
+	} else {
+		ok, next := xalTypeDecidableEqMemo(alHead(ftypes), tpset, smap, dmap, depth, memo)
+		if alTruthy(ok) {
+			return xalAllDecidableEqMemo(alTail(ftypes), tpset, smap, dmap, depth, next)
+		} else {
+			return nil, next
+		}
+	}
+}
+
+// Check equality eligibility for the fields of a struct using a fresh memo.
+func xalAllDecidableEqPWith(ftypes any, tpset any, smap any, dmap any, depth any) any {
+	ok, _memo := xalAllDecidableEqMemo(ftypes, tpset, smap, dmap, depth, map[any]any{})
+	return ok
 }
 
 // Checks whether all instantiated type-argument kinds support faithful structural `DecidableEq` (excluding bool/float).
@@ -5868,20 +5841,24 @@ func xalDataVariantLines(tretStr any, vs any, tpset any, smap any, dmap any, acc
 	}
 }
 
-// Checks whether all variants of a `data` declaration are free of floats so `DecidableEq` can be derived.
-func xalDataDecidableEqPWith(vs any, tpset any, smap any, dmap any, depth any) any {
+// Check all variants, sharing completed type checks across their fields.
+func xalDataDecidableEqMemo(vs any, tpset any, smap any, dmap any, depth any, memo any) (any, any) {
 	if (vs == nil) {
-		return true
-	} else if alTruthy(xalAllDecidableEqPWith(alAt(alHead(vs), 2), tpset, smap, dmap, depth)) {
-		return xalDataDecidableEqPWith(alTail(vs), tpset, smap, dmap, depth)
+		return true, memo
 	} else {
-		return nil
+		ok, next := xalAllDecidableEqMemo(alAt(alHead(vs), 2), tpset, smap, dmap, depth, memo)
+		if alTruthy(ok) {
+			return xalDataDecidableEqMemo(alTail(vs), tpset, smap, dmap, depth, next)
+		} else {
+			return nil, next
+		}
 	}
 }
 
-// Monomorphic wrapper checking whether a `data` declaration can derive `DecidableEq`.
-func xalDataDecidableEqP(vs any, smap any, dmap any, depth any) any {
-	return xalDataDecidableEqPWith(vs, nil, smap, dmap, depth)
+// Check equality eligibility for an inductive type using a fresh memo.
+func xalDataDecidableEqPWith(vs any, tpset any, smap any, dmap any, depth any) any {
+	ok, _memo := xalDataDecidableEqMemo(vs, tpset, smap, dmap, depth, map[any]any{})
+	return ok
 }
 
 // Emits a Lean `inductive` declaration (with `Repr` and optional `DecidableEq`) for an Alien `data` type.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 403 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 399 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -453,37 +453,15 @@ func xavTrunc(s string, maxn int64) string {
 	}
 }
 
-// Byte-by-byte equality loop backing prefix and suffix predicates.
-func xavMatchAtLoop(hay string, pos int64, needle string, j int64, nlen int64) bool {
-	if (j >= nlen) {
-		return true
-	} else if (alAt(hay, alWrap((pos + j))) == alAt(needle, j)) {
-		return xavMatchAtLoop(hay, pos, needle, alWrap((j + 1)), nlen)
-	} else {
-		return nil
-	}
-}
-
-// Return true if string starts with the given literal prefix.
+// Match a literal prefix without an interpreted per-byte loop.
 func xavStrStartsWithP(s string, pfx string) bool {
-	slen := alLen(s)
-	plen := alLen(pfx)
-	if (slen < plen) {
-		return nil
-	} else {
-		return xavMatchAtLoop(s, 0, pfx, 0, plen)
-	}
+	return stringEqAt(s, 0, pfx)
 }
 
-// Return true if string ends with the given literal suffix.
+// Match a literal suffix, rejecting shorter strings before computing the offset.
 func xavStrEndsWithP(s string, sfx string) bool {
-	slen := alLen(s)
-	xlen := alLen(sfx)
-	if (slen < xlen) {
-		return nil
-	} else {
-		return xavMatchAtLoop(s, alWrap((slen - xlen)), sfx, 0, xlen)
-	}
+	start := alWrap((alLen(s) - alLen(sfx)))
+	return alAnd((start >= 0), func() any { return stringEqAt(s, start, sfx) })
 }
 
 // Return true if haystack contains the literal substring.
@@ -707,9 +685,11 @@ func xavMapUnionKeys[K any, V any](ks []K, src map[K]V, dst map[K]V) map[K]V {
 	}
 }
 
-// Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
-func xavMapUnion[K any, V any](a map[K]V, b map[K]V) map[K]V {
-	if (alLen(a) == 0) {
+// Union the P1 sets, retaining either input unchanged when they already agree.
+func xavMapUnion(a XaiStrSet, b XaiStrSet) XaiStrSet {
+	if alEq(a, b) {
+		return a
+	} else if (alLen(a) == 0) {
 		return b
 	} else if (alLen(b) == 0) {
 		return a
@@ -720,31 +700,12 @@ func xavMapUnion[K any, V any](a map[K]V, b map[K]V) map[K]V {
 	}
 }
 
-// Check that every key in a list exists in the comparison map.
-func xavMapKeysEqLoop[K any, V any](ks []K, b map[K]V) bool {
-	if (ks == nil) {
-		return true
-	} else if alHas(b, alHead(ks)) {
-		return xavMapKeysEqLoop(alTail(ks), b)
-	} else {
-		return nil
-	}
+// Compare boolean sets without materializing and sorting their keys.
+func xavSetEqP[K any](a map[K]bool, b map[K]bool) bool {
+	return alEqual(a, b)
 }
 
-// Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
-func xavSetEqP[K any, V any](a map[K]V, b map[K]V) bool {
-	la := alLen(a)
-	lb := alLen(b)
-	if (!(la == lb)) {
-		return nil
-	} else if (la == 0) {
-		return true
-	} else {
-		return xavMapKeysEqLoop(mapKeys(a), b)
-	}
-}
-
-// rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit)
+// Join stack-slot taints. An allocation pointer survives only when both paths agree.
 func xavRslotsMergeVal(va any, vb any) any {
 	if (alEq(va, true) || alEq(vb, true)) {
 		return true
@@ -761,49 +722,36 @@ func xavRslotsMergeVal(va any, vb any) any {
 	}
 }
 
-// Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
-func xavRslotsMergeKeys(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap, acc XaiRslotsMap) XaiRslotsMap {
+// Update only left-hand slots whose taint changes in the join.
+func xavRslotsMergeLeft(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
+	if (ks == nil) {
+		return a
+	} else {
+		k := alHead(ks)
+		old := alGet(a, k)
+		v := xavRslotsMergeVal(old, alGet(b, k))
+		return xavRslotsMergeLeft(alTail(ks), func() any { if alEq(v, old) { return a }; return alPut(a, k, v) }(), b)
+	}
+}
+
+// Add right-only slots, demoting allocation pointers that lack left-hand proof.
+func xavRslotsMergeRight(ks XaiIntList, acc XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
 	if (ks == nil) {
 		return acc
 	} else {
 		k := alHead(ks)
-		v := xavRslotsMergeVal(alGet(a, k), alGet(b, k))
-		return xavRslotsMergeKeys(alTail(ks), a, b, func() any { if (v == nil) { return acc }; return alPut(acc, k, v) }())
+		return xavRslotsMergeRight(alTail(ks), func() any { if alHas(acc, k) { return acc }; return alPut(acc, k, xavRslotsMergeVal(nil, alGet(b, k))) }(), b)
 	}
 }
 
-// Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+// Reuse an equal slot map, or update a persistent input only at changed slots.
 func xavRslotsMerge(a XaiRslotsMap, b XaiRslotsMap) XaiRslotsMap {
-	if (alLen(a) == 0) {
-		return xavRslotsMergeKeys(mapKeys(b), a, b, map[any]any{})
-	} else if (alLen(b) == 0) {
-		return xavRslotsMergeKeys(mapKeys(a), a, b, map[any]any{})
+	if alEqual(a, b) {
+		return a
+	} else if (alLen(a) < alLen(b)) {
+		return xavRslotsMerge(b, a)
 	} else {
-		return xavRslotsMergeKeys(mapKeys(b), a, b, xavRslotsMergeKeys(mapKeys(a), a, b, map[any]any{}))
-	}
-}
-
-// Compare rslots lattice tags for every offset key in `ks` across two maps.
-func xavRslotsEqLoop(ks XaiIntList, a XaiRslotsMap, b XaiRslotsMap) bool {
-	if (ks == nil) {
-		return true
-	} else if alEq(alGet(a, alHead(ks)), alGet(b, alHead(ks))) {
-		return xavRslotsEqLoop(alTail(ks), a, b)
-	} else {
-		return nil
-	}
-}
-
-// Test exact equality of two raw-slot taint maps for fixed-point convergence.
-func xavRslotsEqP(a XaiRslotsMap, b XaiRslotsMap) bool {
-	la := alLen(a)
-	lb := alLen(b)
-	if (!(la == lb)) {
-		return nil
-	} else if (la == 0) {
-		return true
-	} else {
-		return xavRslotsEqLoop(mapKeys(a), a, b)
+		return xavRslotsMergeRight(mapKeys(b), xavRslotsMergeLeft(mapKeys(a), a, b), b)
 	}
 }
 
@@ -1994,30 +1942,21 @@ func xavVkJoin1(a int64, b int64) int64 {
 	}
 }
 
-// Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
-func xavVkJoinLoop(v1 int64, v2 int64, r int64, acc int64) int64 {
-	if (r >= 16) {
-		return acc
-	} else {
-		a := xavVkGet(v1, r)
-		b := xavVkGet(v2, r)
-		j := xavVkJoin1(a, b)
-		return xavVkJoinLoop(v1, v2, alWrap((r + 1)), (acc | alWrap((j << alWrap((r << 1))))))
-	}
-}
-
-// Join two packed 16-GPR value-kind words, short-circuiting when equal.
+// Pointwise join of 16 two-bit value kinds. The inverted low bit is the high rank bit;
+// the original high bit is the low rank bit. Select the right lane only when its rank is larger.
 func xavVkJoin(v1 int64, v2 int64) int64 {
-	if (v1 == v2) {
-		return v1
-	} else {
-		return xavVkJoinLoop(v1, v2, 0, 0)
-	}
+	diff := (v1 ^ v2)
+	hiDiff := (diff & 1431655765)
+	rightHiWins := (v1 & hiDiff)
+	rightLoWins := ((v2 >> 1) & (diff >> 1))
+	right := (rightHiWins | (rightLoWins & (1431655765 ^ hiDiff)))
+	lanes := (right | alWrap((right << 1)))
+	return (v1 ^ (lanes & diff))
 }
 
 // Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
 func xavStateEqP(s1 []any, s2 []any) bool {
-	return alAnd((nth(0, s1) == nth(0, s2)), func() any { return alAnd((nth(1, s1) == nth(1, s2)), func() any { return alAnd((nth(2, s1) == nth(2, s2)), func() any { return alAnd((nth(3, s1) == nth(3, s2)), func() any { return alAnd((nth(4, s1) == nth(4, s2)), func() any { return alAnd((nth(5, s1) == nth(5, s2)), func() any { return alAnd((nth(7, s1) == nth(7, s2)), func() any { return alAnd((nth(8, s1) == nth(8, s2)), func() any { return alAnd((nth(9, s1) == nth(9, s2)), func() any { return xavRslotsEqP(nth(6, s1), nth(6, s2)) }) }) }) }) }) }) }) }) })
+	return ((nth(0, s1) == nth(0, s2)) && (nth(1, s1) == nth(1, s2)) && (nth(2, s1) == nth(2, s2)) && (nth(3, s1) == nth(3, s2)) && (nth(4, s1) == nth(4, s2)) && (nth(5, s1) == nth(5, s2)) && (nth(7, s1) == nth(7, s2)) && (nth(8, s1) == nth(8, s2)) && (nth(9, s1) == nth(9, s2)) && alEqual(nth(6, s1), nth(6, s2)))
 }
 
 // Merge two abstract states at a CFG join point.
@@ -5428,22 +5367,24 @@ func xavAirReachLoop(wl XaiIntList, succsM XaiIntListMap, seen XaiIntSet) XaiInt
 	}
 }
 
-// Iterative Dominator Computation on Reachable Blocks (map-set intersection)
-func xavAirMapInterKeys[K any, V any](ks []K, b map[K]V, acc map[K]bool) map[K]bool {
+// Remove keys absent from the other dominator set, reusing unchanged trie nodes.
+func xavAirInterKeys(ks XaiIntList, b XaiIntSet, acc XaiIntSet) XaiIntSet {
 	if (ks == nil) {
 		return acc
 	} else {
 		key := alHead(ks)
-		return xavAirMapInterKeys(alTail(ks), b, func() any { if alHas(b, key) { return alPut(acc, key, true) }; return acc }())
+		return xavAirInterKeys(alTail(ks), b, func() any { if alHas(b, key) { return acc }; return alDel(acc, key) }())
 	}
 }
 
-// Compute the set intersection of two maps by key, iterating over the smaller map for speed.
-func xavAirMapInter[K any, V any](a map[K]V, b map[K]V) map[K]bool {
-	if (alLen(a) <= alLen(b)) {
-		return xavAirMapInterKeys(mapKeys(a), b, map[any]any{})
+// Intersect the smaller dominator set with the larger one without rebuilding it.
+func xavAirMapInter(a XaiIntSet, b XaiIntSet) XaiIntSet {
+	if alEq(a, b) {
+		return a
+	} else if (alLen(a) <= alLen(b)) {
+		return xavAirInterKeys(mapKeys(a), b, a)
 	} else {
-		return xavAirMapInterKeys(mapKeys(b), a, map[any]any{})
+		return xavAirInterKeys(mapKeys(b), a, b)
 	}
 }
 
@@ -6541,7 +6482,7 @@ func xavAmirSoffsEqP(a XaiIntIntMap, b XaiIntIntMap) bool {
 
 // Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
 func xavAmirStEqP(s1 []any, s2 []any) bool {
-	return alAnd((nth(0, s1) == nth(0, s2)), func() any { return alAnd((nth(1, s1) == nth(1, s2)), func() any { return alAnd((nth(2, s1) == nth(2, s2)), func() any { return alAnd((nth(3, s1) == nth(3, s2)), func() any { return alAnd((nth(4, s1) == nth(4, s2)), func() any { return alAnd((nth(5, s1) == nth(5, s2)), func() any { return alAnd((nth(8, s1) == nth(8, s2)), func() any { return alAnd((nth(9, s1) == nth(9, s2)), func() any { return alAnd(xavRslotsEqP(nth(6, s1), nth(6, s2)), func() any { return xavAmirSoffsEqP(nth(7, s1), nth(7, s2)) }) }) }) }) }) }) }) }) })
+	return alAnd((nth(0, s1) == nth(0, s2)), func() any { return alAnd((nth(1, s1) == nth(1, s2)), func() any { return alAnd((nth(2, s1) == nth(2, s2)), func() any { return alAnd((nth(3, s1) == nth(3, s2)), func() any { return alAnd((nth(4, s1) == nth(4, s2)), func() any { return alAnd((nth(5, s1) == nth(5, s2)), func() any { return alAnd((nth(8, s1) == nth(8, s2)), func() any { return alAnd((nth(9, s1) == nth(9, s2)), func() any { return alAnd(alEqual(nth(6, s1), nth(6, s2)), func() any { return xavAmirSoffsEqP(nth(7, s1), nth(7, s2)) }) }) }) }) }) }) }) }) })
 }
 
 // Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!

@@ -182,11 +182,11 @@
 (def xar-bad-ctrl-byte-p ((cc i64)) -> bool
   (or (fx< cc 32) (fx= cc 127)))
 
-;; Tail-recursively scan a string for disallowed ASCII control bytes.
+;; Reject ASCII control bytes without going through generic sequence indexing.
 (def xar-has-bad-ctrl-loop ((s str) (i i64) (n i64)) -> bool
   (cond
     ((fx>= i n) nil)
-    ((xar-bad-ctrl-byte-p (at s i)) t)
+    ((xar-bad-ctrl-byte-p (byte s i)) t)
     (t (xar-has-bad-ctrl-loop s (fx+ i 1) n))))
 
 ;; Return true if a string contains any unsafe control byte.
@@ -214,13 +214,6 @@
 (def xar-ws-byte-p ((cc i64)) -> bool
   (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
 
-;; Advance past leading ASCII whitespace to find the first non-blank index.
-(def xar-trim-left ((s str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) i)
-    ((xar-ws-byte-p (at s i)) (xar-trim-left s (fx+ i 1) n))
-    (t i)))
-
 ;; Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
 (def xar-trim-right ((s str) (lo i64) (hi i64)) -> i64
   (cond
@@ -233,7 +226,7 @@
   (if (null s)
     ""
     (let* ((n (len s))
-           (lo (xar-trim-left s 0 n))
+           (lo (bytes-skip-ws s 0))
            (hi (xar-trim-right s lo n)))
       (sub s lo hi))))
 
@@ -303,23 +296,9 @@
      (xar-match-at-loop hay pos needle (fx+ j 1) nlen))
     (t nil)))
 
-;; Linearly scan haystack positions for the first occurrence of needle.
-(def xar-str-find-loop ((hay str) (pos i64) (maxpos i64) (needle str) (nlen i64)) -> i64
-  (cond
-    ((fx> pos maxpos) -1)
-    ((xar-match-at-loop hay pos needle 0 nlen) pos)
-    (t (xar-str-find-loop hay (fx+ pos 1) maxpos needle nlen))))
-
 ;; Return true if needle occurs anywhere inside haystack.
 (def xar-str-contains-p ((hay any) (needle any)) -> bool
-  (if (or (null hay) (null needle))
-    nil
-    (let ((hlen (len hay))
-          (nlen (len needle)))
-      (cond
-        ((fx= nlen 0) t)
-        ((fx> nlen hlen) nil)
-        (t (fx>= (xar-str-find-loop hay 0 (fx- hlen nlen) needle nlen) 0))))))
+  (and (not (null hay)) (not (null needle)) (fx>= (string-find hay needle 0) 0)))
 
 ;; Test list membership by structural equality.
 (def (xar-str-list-contains-p a) ((xs (list a)) (target a)) -> bool
@@ -342,21 +321,19 @@
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
 
-;; Tail-recursively split a path string on '/' into non-empty path segments.
-(def xar-split-slashes-loop (s i n start acc)
-  (cond
-    ((fx>= i n)
-     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
-    ((fx= (at s i) 47)
-     (xar-split-slashes-loop s (fx+ i 1) n (fx+ i 1)
-       (if (fx> i start) (cons (sub s start i) acc) acc)))
-    (t (xar-split-slashes-loop s (fx+ i 1) n start acc))))
+;; Split a path into non-empty segments without allocating for repeated slashes.
+(def xar-split-slashes-loop ((s str) (start i64) (n i64) (acc xar-StrList)) -> xar-StrList
+  (if (fx>= start n)
+    (reverse acc)
+    (let ((hit (bytes-find-byte s start 47)))
+      (cond
+        ((fx< hit 0) (reverse (cons (sub s start n) acc)))
+        ((fx= hit start) (xar-split-slashes-loop s (fx+ start 1) n acc))
+        (t (xar-split-slashes-loop s (fx+ hit 1) n (cons (sub s start hit) acc)))))))
 
 ;; Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments.
 (def xar-split-slashes (s)
-  (if (or (null s) (fx= (len s) 0))
-    nil
-    (xar-split-slashes-loop s 0 (len s) 0 nil)))
+  (if (null s) nil (xar-split-slashes-loop s 0 (len s) nil)))
 
 ;; Check whether a segment list contains "." or ".." dot-traversal segments.
 (def xar-has-dot-seg-p (segs)
@@ -399,7 +376,7 @@
            (elen (fx- end pos)))
       (if (and (fx> elen nlen)
                (fx= (at buf (fx+ pos nlen)) 61)
-               (xar-match-at-loop buf pos name 0 nlen))
+               (string-eq-at buf pos name))
         (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
         (xar-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
 
@@ -507,10 +484,11 @@
       ((fx= mlen plen) (xar-match-at-loop buf mp-s p 0 mlen))
       (t (and (fx= (at p mlen) 47) (xar-match-at-loop buf mp-s p 0 mlen))))))
 
-;; Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed.
-(def xar-mountinfo-tail-in-line (buf pos end)
-  (let ((dash (xar-str-find-loop buf pos (fx- end 3) " - " 3)))
-    (if (fx< dash 0)
+;; Locate the first matching mountinfo separator without accepting any hit past this line.
+;; Extract (fstype . super-options) from the same line, or return nil if malformed.
+(def xar-mountinfo-tail-in-line ((buf str) (pos i64) (end i64))
+  (let ((dash (string-find buf " - " pos)))
+    (if (or (fx< dash 0) (fx> dash (fx- end 3)))
       nil
       (let* ((ft-s (fx+ dash 3))
              (sp1 (bytes-find-byte buf ft-s 32))
@@ -1085,26 +1063,18 @@
       nil
       (xar-parse-hex-uint-loop s 0 n 0))))
 
-;; Tail-recursively split string s on single byte delimiter sep, preserving empty fields.
-(def xar-split-byte-loop ((s str) (i i64) (n i64) (sep i64) (start i64) (acc xar-StrList)) -> xar-StrList
-  (cond
-    ((fx>= i n) (reverse (cons (sub s start n) acc)))
-    ((fx= (at s i) sep)
-     (xar-split-byte-loop s (fx+ i 1) n sep (fx+ i 1) (cons (sub s start i) acc)))
-    (t (xar-split-byte-loop s (fx+ i 1) n sep start acc))))
-
-;; Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF.
-(def xar-split-lines-loop ((s str) (i i64) (n i64) (start i64) (acc xar-StrList)) -> xar-StrList
-  (cond
-    ((fx>= i n)
-     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
-    ((fx= (at s i) 10)
-     (xar-split-lines-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
-    (t (xar-split-lines-loop s (fx+ i 1) n start acc))))
+;; Split on a single byte, preserving empty fields (or omitting the last empty field for lines).
+(def xar-split-byte-loop ((s str) (start i64) (n i64) (sep i64) (omit-final-empty bool) (acc xar-StrList)) -> xar-StrList
+  (if (fx>= start n)
+    (reverse (if omit-final-empty acc (cons "" acc)))
+    (let ((hit (bytes-find-byte s start sep)))
+      (if (fx< hit 0)
+        (reverse (cons (sub s start n) acc))
+        (xar-split-byte-loop s (fx+ hit 1) n sep omit-final-empty (cons (sub s start hit) acc))))))
 
 ;; Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
 (def xar-parse-stat-rec ((line str)) -> any
-  (let ((fs (xar-split-byte-loop line 0 (len line) 124 0 nil)))
+  (let ((fs (xar-split-byte-loop line 0 (len line) 124 nil nil)))
     (if (not (fx= (length fs) 10))
       nil
       (let* ((mode-s (nth 0 fs))
@@ -1150,7 +1120,7 @@
          (out (nth 1 ex)))
     (if (not (fx= rc 0))
       (cons nil "stat failed")
-      (let* ((lines (xar-split-lines-loop out 0 (len out) 0 nil))
+      (let* ((lines (xar-split-byte-loop out 0 (len out) 10 t nil))
              (recs (if (fx= (length lines) (length paths))
                      (xar-parse-stat-lines-loop lines nil)
                      nil)))
