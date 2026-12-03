@@ -148,6 +148,16 @@ build/alien --lib-dir lib --file scores.aln --caps none --run demo
 # => ((42 . "ok") 42 -1)
 ```
 
+If you are coming from TypeScript, the declarations above read directly as (`--render ts` produces this view live):
+
+```ts
+export type Scores = ReadonlyMap<string, bigint>;
+export function swap<A, B>(p: [A, B]): [B, A] { ... }
+export function totalPair(scores: Scores, k1: string, k2: string): Result<bigint, string> { ... }
+```
+
+Notice that `(def (swap a b) ((p (pair a b))) ...)` attaches the **type parameters** `<A, B>` to the function name and places the value parameters in the next list. See [Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation](docs/language-guide.md#reading-alien-types-typescript-rust--lean-4-mental-translation) for the full mapping (including Rust ownership for `!T` unique handles and Lean 4 for verified refinements).
+
 ### 3. Human-Readable Code Review (`--render`)
 
 Agents write pure S-expressions; humans review familiar typed **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** (with `;;` docblocks preserved automatically) without maintaining a second source of truth. The same `unwrap.aln` above renders cleanly across paradigms:
