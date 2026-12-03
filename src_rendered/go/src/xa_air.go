@@ -3748,22 +3748,14 @@ func xaAirVOpTag(op any) any {
 	}
 }
 
-// Safely extracts the first payload field of a parsed operand.
+// Reads the first payload field, returning nil on a short or malformed operand.
 func xaAirVOpArg1(op any) any {
-	if (pairp(op) && pairp(alTail(op))) {
-		return nth(1, op)
-	} else {
-		return nil
-	}
+	return nth(1, op)
 }
 
-// Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target).
+// Reads the second payload field, returning nil on a short or malformed operand.
 func xaAirVOpArg2(op any) any {
-	if (pairp(op) && pairp(alTail(op)) && pairp(alTail(alTail(op)))) {
-		return nth(2, op)
-	} else {
-		return nil
-	}
+	return nth(2, op)
 }
 
 // Linearly tests whether a value is equal to any element of a list.
@@ -6418,16 +6410,14 @@ func xaAirVInstHandlerEdgesArgs(args any, blkidx any, acc any) any {
 	}
 }
 
-// Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs.
+// Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
 func xaAirVCatchEdgesInsts(insts any, i any, n any, blkidx any, acc any, targetsM any) any {
 	if (i >= n) {
 		return alCons(reverse(acc), targetsM)
 	} else {
 		inst := xaAirVInstAt(insts, i)
 		op := xaAirInstOp(inst)
-		opstr := alStr(op)
-		flags := xaAirVOpFlags(xaAirOpInfo(op))
-		if ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter")) {
+		if alEqual(func() any { if stringp(op) { return op }; return alStr(op) }(), "h.catch.enter") {
 			hes := xaAirVInstHandlerEdgesArgs(xaAirInstArgs(inst), blkidx, nil)
 			ntm := func() any { if pairp(hes) { return xaSbPut(alHead(alHead(hes)), true, targetsM) }; return targetsM }()
 			return xaAirVCatchEdgesInsts(insts, alWrap((i + 1)), n, blkidx, xaRevPrepend(hes, acc), ntm)

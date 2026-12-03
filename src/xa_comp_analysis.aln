@@ -3926,17 +3926,20 @@
            (vnames (reverse (xa-mac-avl-vals-stk (list (xa-mac-pat-flat-vars-loop fargs t stbl nil)) nil))))
       (xa-mac-or-bind-once fdisjs vsym t vnames hasg guard body next-acc stbl gid t))))
 
+;; Bounded AST node counter. Walk each cdr spine directly and queue only nested pair heads.
+(def xa-mac-count-nodes-spine (e stk cnt maxcnt)
+  (cond
+    ((> cnt maxcnt) cnt)
+    ((not (pairp e)) (xa-mac-count-nodes-lim stk (+ cnt 1) maxcnt))
+    ((pairp (car e)) (xa-mac-count-nodes-spine (cdr e) (cons (car e) stk) (+ cnt 1) maxcnt))
+    (t (xa-mac-count-nodes-spine (cdr e) stk (+ cnt 2) maxcnt))))
+
 ;; Bounded explicit-stack AST node counter used to short-circuit sandbox size checks.
 (def xa-mac-count-nodes-lim (stk cnt maxcnt)
   (cond
     ((null stk) cnt)
     ((> cnt maxcnt) cnt)
-    (t
-     (let* ((e (car stk))
-            (rem (cdr stk)))
-       (if (pairp e)
-         (xa-mac-count-nodes-lim (cons (car e) (cons (cdr e) rem)) (+ cnt 1) maxcnt)
-         (xa-mac-count-nodes-lim rem (+ cnt 1) maxcnt))))))
+    (t (xa-mac-count-nodes-spine (car stk) (cdr stk) cnt maxcnt))))
 
 ;; Enforces the sandbox expansion size limit (`__sbx_nodelim`) to block exponential macro-expansion bombs.
 (def xa-mac-sbx-chk (expr stbl)
@@ -4951,76 +4954,101 @@
                    acc)))
       (xa-mac-typed-params (cdr params) rebound nacc))))
 
-;; Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
-;; `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+;; Scopes a definition body's macro table with typed parameters that are never rebound. Untyped definitions
+;; cannot contribute an ADT type argument, so they do not need a whole-body binder scan.
 (def xa-mac-def-scope-stbl (params body stbl)
-  (xa-avl-put " ?mtparams" (xa-mac-typed-params params (xa-mac-body-binders body nil) nil) stbl))
+  (let* ((typed (xa-mac-typed-params params nil nil))
+         (scoped (if (null typed)
+                   nil
+                   (let ((rebound (xa-mac-body-binders body nil)))
+                     (if (null rebound) typed (xa-mac-typed-params params rebound nil))))))
+    (xa-avl-put " ?mtparams" scoped stbl)))
 
-;; Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
-;; `defun`/`defun-local`, and expanding bodies.
+;; Count only the new output spine cells and their forms. Its unchanged suffix is already counted.
+(def xa-mac-top-count-new (acc prev cnt lim)
+  (cond
+    ((> cnt lim) (error "Sandbox error: expanded expression too large"))
+    ((eq acc prev) cnt)
+    (t (xa-mac-top-count-new (cdr acc) prev
+         (xa-mac-count-nodes-spine (car acc) nil (+ cnt 1) lim) lim))))
+
+;; Check the size of newly emitted forms before expanding the next top-level form.
+(def xa-mac-top-next (forms stbl gid acc prev lim cnt)
+  (let ((n (if (null lim) cnt (xa-mac-top-count-new acc prev cnt lim))))
+    (xa-mac-expand-top-counted forms stbl gid acc lim n)))
+
+;; Iterate the top-level expansion, retaining the sandbox node count across steps.
+(def xa-mac-expand-top-counted (forms stbl gid acc lim cnt)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (symbolp (car f)))
+         (let ((hn (str (car f))))
+           (cond
+             ((or (equal hn "defstruct") (equal hn "struct"))
+              (xa-mac-top-next rem stbl gid (xa-mac-expand-defstruct f stbl acc) acc lim cnt))
+             ((equal hn "data")
+              (xa-mac-top-next rem stbl gid (xa-mac-expand-data f stbl acc) acc lim cnt))
+             ((or (equal hn "export") (equal hn "__xa_mod_priv_meta"))
+              (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
+             ((equal hn "__xa_mod_top")
+              (let ((inner (nth 2 f)))
+                (if (null (xa-mac-has-match-loop (list inner)))
+                  (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt)
+                  (let ((rw (xa-mac-rw-eval inner nil stbl gid)))
+                    (xa-mac-top-next rem stbl (cdr rw) (cons (list '__xa_mod_top (nth 1 f) (car rw)) acc) acc lim cnt)))))
+             ((or (equal hn "defun")
+                (equal hn "defun-local")
+                (equal hn "def")
+                (equal hn "def-"))
+              (let* ((normhd (if (or (equal hn "def") (equal hn "defun")) 'defun 'defun-local))
+                     (hdr (nth 1 f))
+                     (fnstbl (if (pairp hdr)
+                               (let ((hi (xa-parse-type-hdr hdr "Function error")))
+                                 (xa-avl-put "__fn_tparams" (xa-str-list-to-avl (nth 2 hi) nil) stbl))
+                               stbl))
+                     (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+                     (hasret (nth 0 sig))
+                     (rawret (nth 1 sig))
+                     (hascap (nth 2 sig))
+                     (rawcap (nth 3 sig))
+                     (body (nth 4 sig))
+                     (body-needs (xa-mac-has-match-loop body)))
+                (if (and (null body-needs)
+                      (null (xa-mac-params-need-p (nth 2 f)))
+                      (null (xa-mac-ret-needs-p hasret rawret)))
+                  (let ((nf (if (or (equal hn "def") (equal hn "def-")) (cons normhd (cdr f)) f)))
+                    (xa-mac-top-next rem stbl gid (cons nf acc) acc lim cnt))
+                  (let* ((rwp (xa-mac-rw-param-preds (nth 2 f) fnstbl gid nil))
+                         (rwr (xa-mac-rw-ret-pred hasret rawret fnstbl (cdr rwp)))
+                         (rw (if body-needs
+                               (xa-mac-rw-list body nil (xa-mac-def-scope-stbl (nth 2 f) body fnstbl) (cdr rwr))
+                               (cons body (cdr rwr))))
+                         (withcap (if hascap (cons rawcap (car rw)) (car rw)))
+                         (nrest (if hasret (cons '-> (cons (car rwr) withcap)) withcap))
+                         (nf (cons normhd (cons hdr (cons (car rwp) nrest)))))
+                    (xa-mac-top-next rem stbl (cdr rw) (cons nf acc) acc lim cnt)))))
+             ((null (xa-mac-has-match-loop (list f)))
+              (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
+             (t
+              (let ((rw (xa-mac-rw-eval f nil stbl gid)))
+                (xa-mac-top-next rem stbl (cdr rw) (cons (car rw) acc) acc lim cnt))))))
+        ((null (xa-mac-has-match-loop (list f)))
+         (xa-mac-top-next rem stbl gid (cons f acc) acc lim cnt))
+        (t
+         (let ((rw (xa-mac-rw-eval f nil stbl gid)))
+           (xa-mac-top-next rem stbl (cdr rw) (cons (car rw) acc) acc lim cnt)))))))
+
+;; Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 (def xa-mac-expand-top-loop (forms stbl gid acc)
-  (let ((_sbx (xa-mac-sbx-chk acc stbl)))
-    (if (null forms)
-      (reverse acc)
-      (let* ((f (car forms))
-             (rem (cdr forms)))
-        (cond
-          ((and (pairp f) (symbolp (car f)))
-           (let ((hn (str (car f))))
-             (cond
-               ((or (equal hn "defstruct") (equal hn "struct"))
-                (xa-mac-expand-top-loop rem stbl gid (xa-mac-expand-defstruct f stbl acc)))
-               ((equal hn "data")
-                (xa-mac-expand-top-loop rem stbl gid (xa-mac-expand-data f stbl acc)))
-               ((or (equal hn "export") (equal hn "__xa_mod_priv_meta"))
-                (xa-mac-expand-top-loop rem stbl gid (cons f acc)))
-               ((equal hn "__xa_mod_top")
-                (let ((inner (nth 2 f)))
-                  (if (null (xa-mac-has-match-loop (list inner)))
-                    (xa-mac-expand-top-loop rem stbl gid (cons f acc))
-                    (let ((rw (xa-mac-rw-eval inner nil stbl gid)))
-                      (xa-mac-expand-top-loop rem stbl (cdr rw) (cons (list '__xa_mod_top (nth 1 f) (car rw)) acc))))))
-               ((or (equal hn "defun")
-                  (equal hn "defun-local")
-                  (equal hn "def")
-                  (equal hn "def-"))
-                (let* ((normhd (if (or (equal hn "def") (equal hn "defun")) 'defun 'defun-local))
-                       (hdr (nth 1 f))
-                       (fnstbl (if (pairp hdr)
-                                 (let ((hi (xa-parse-type-hdr hdr "Function error")))
-                                   (xa-avl-put "__fn_tparams" (xa-str-list-to-avl (nth 2 hi) nil) stbl))
-                                 stbl))
-                       (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-                       (hasret (nth 0 sig))
-                       (rawret (nth 1 sig))
-                       (hascap (nth 2 sig))
-                       (rawcap (nth 3 sig))
-                       (body (nth 4 sig))
-                       (body-needs (xa-mac-has-match-loop body)))
-                  (if (and (null body-needs)
-                        (null (xa-mac-params-need-p (nth 2 f)))
-                        (null (xa-mac-ret-needs-p hasret rawret)))
-                    (let ((nf (if (or (equal hn "def") (equal hn "def-")) (cons normhd (cdr f)) f)))
-                      (xa-mac-expand-top-loop rem stbl gid (cons nf acc)))
-                    (let* ((rwp (xa-mac-rw-param-preds (nth 2 f) fnstbl gid nil))
-                           (rwr (xa-mac-rw-ret-pred hasret rawret fnstbl (cdr rwp)))
-                           (rw (if body-needs
-                                 (xa-mac-rw-list body nil (xa-mac-def-scope-stbl (nth 2 f) body fnstbl) (cdr rwr))
-                                 (cons body (cdr rwr))))
-                           (withcap (if hascap (cons rawcap (car rw)) (car rw)))
-                           (nrest (if hasret (cons '-> (cons (car rwr) withcap)) withcap))
-                           (nf (cons normhd (cons hdr (cons (car rwp) nrest)))))
-                      (xa-mac-expand-top-loop rem stbl (cdr rw) (cons nf acc))))))
-               ((null (xa-mac-has-match-loop (list f)))
-                (xa-mac-expand-top-loop rem stbl gid (cons f acc)))
-               (t
-                (let ((rw (xa-mac-rw-eval f nil stbl gid)))
-                  (xa-mac-expand-top-loop rem stbl (cdr rw) (cons (car rw) acc)))))))
-          ((null (xa-mac-has-match-loop (list f)))
-           (xa-mac-expand-top-loop rem stbl gid (cons f acc)))
-          (t
-           (let ((rw (xa-mac-rw-eval f nil stbl gid)))
-             (xa-mac-expand-top-loop rem stbl (cdr rw) (cons (car rw) acc)))))))))
+  (let* ((hit (xa-avl-get "__sbx_nodelim" stbl))
+         (lim (cdr hit))
+         (cnt (if (null hit) 0 (xa-mac-count-nodes-spine acc nil 0 lim))))
+    (if (and hit (> cnt lim))
+      (error "Sandbox error: expanded expression too large")
+      (xa-mac-expand-top-counted forms stbl gid acc lim cnt))))
 
 ;; Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 (def xa-internal-op-name-p (hn)

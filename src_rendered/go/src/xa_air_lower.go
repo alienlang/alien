@@ -2714,7 +2714,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 	st24 := xaAirLOpenBlk(alHead(br), nil, nil, st23)
 	c3 := xaAirLEmitInt(3, st24)
 	rtr := xaAirLEmit1("pvrt", "val", "h.vec.ref", []any{[]any{alSym("var"), v}, []any{alSym("var"), alHead(c3)}}, alTail(c3))
-	rtnil := xaAirLEmit1("pvrn", "b1", "h.is", []any{[]any{alSym("imm-kind"), "nil"}, []any{alSym("var"), alHead(rtr)}}, alTail(rtr))
+	rtnil := xaAirLEmit1("pvrn", "b1", "h.null?", []any{[]any{alSym("var"), alHead(rtr)}}, alTail(rtr))
 	st25 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtnil), alHead(bok), alHead(brv)), alTail(rtnil))
 	st26 := xaAirLOpenBlk(alHead(brv), nil, nil, st25)
 	rtvec := xaAirLEmit1("pvrv", "b1", "h.is", []any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), alHead(rtr)}}, st26)

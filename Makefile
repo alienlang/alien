@@ -343,7 +343,7 @@ air-m5a-selftest: build/alien-compiler build/alien build/alien-run
 air-m5b-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5b_selftest.aln
 
-# Portable-runtime (legacy-free) feature parity: contracts/trace/profile/driver flags/AIR XAO6/stage0 entry
+# Portable-runtime (legacy-free) feature parity: contracts/trace/profile/driver flags/AIR XAO7/stage0 entry
 air-m6-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/air_m6_features_test.aln
 

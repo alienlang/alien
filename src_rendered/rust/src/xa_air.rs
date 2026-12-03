@@ -3646,22 +3646,14 @@ pub fn xa_air_v_op_tag(op: Val) -> Val {
     }
 }
 
-/// Safely extracts the first payload field of a parsed operand.
+/// Reads the first payload field, returning nil on a short or malformed operand.
 pub fn xa_air_v_op_arg1(op: Val) -> Val {
-    if (pairp(op) && pairp(tail(op))) {
-        nth(1, op)
-    } else {
-        None
-    }
+    nth(1, op)
 }
 
-/// Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target).
+/// Reads the second payload field, returning nil on a short or malformed operand.
 pub fn xa_air_v_op_arg2(op: Val) -> Val {
-    if (pairp(op) && pairp(tail(op)) && pairp(tail(tail(op)))) {
-        nth(2, op)
-    } else {
-        None
-    }
+    nth(2, op)
 }
 
 /// Linearly tests whether a value is equal to any element of a list.
@@ -6178,16 +6170,14 @@ pub fn xa_air_v_inst_handler_edges_args(args: Val, blkidx: Val, acc: Val) -> Val
     }
 }
 
-/// Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs.
+/// Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
 pub fn xa_air_v_catch_edges_insts(insts: Val, i: Val, n: Val, blkidx: Val, acc: Val, targets_m: Val) -> Val {
     if (i >= n) {
         cons(reverse(acc), targets_m)
     } else {
         let inst = xa_air_v_inst_at(insts, i);
         let op = xa_air_inst_op(inst);
-        let opstr = op.to_string();
-        let flags = xa_air_v_op_flags(xa_air_op_info(op));
-        if ((!((flags & 128) == 0)) || (opstr == "h.catch.enter")) {
+        if ((if stringp(op) { op } else { op.to_string() }) == "h.catch.enter") {
             let hes = xa_air_v_inst_handler_edges_args(xa_air_inst_args(inst), blkidx, None);
             let ntm = (if pairp(hes) { xa_sb_put(head(head(hes)), true, targets_m) } else { targets_m });
             xa_air_v_catch_edges_insts(insts, al_wrap((i + 1)), n, blkidx, xa_rev_prepend(hes, acc), ntm)

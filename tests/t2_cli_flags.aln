@@ -749,7 +749,24 @@
          "R1-F1/F2/F3 alien-run resists BASH_FUNC_[%%, 0777 intermediate symlink hops, and SHELLOPTS=noexec/xtrace"
          f3)))
 
-;; Entry point creating an isolated scratch directory and executing all 15 CLI/tool regression groups.
+;; Check that evaluator CLI flags are parsed by position and invalid AIR input files fail cleanly.
+(def run-eval-cli-group (alien-eval air-eval tdir env-base fail) (!io !fs !exec)
+  (let* ((src "(def constrained ((x i64)) -> i64 (requires (> x 0)) x) (constrained -1)\n")
+         (_w (write-file (sh/path-join tdir "--check-contracts") src))
+         (literal (sh/exec-in-dir tdir env-base (list alien-eval "--eval-file" "--check-contracts") ""))
+         (after (sh/exec-env env-base (list alien-eval "--eval" src "--" "--check-contracts") ""))
+         (flag (sh/exec-in-dir tdir env-base (list alien-eval "--eval-file" "--check-contracts" "--check-contracts") ""))
+         (f1 (chk (and (fx= (at literal 0) 0) (equal (s/trim (at literal 1)) "-1")
+                       (fx= (at after 0) 0) (equal (s/trim (at after 1)) "-1")
+                       (fx= (at flag 0) 1) (s/contains (combined-out flag) "Contract violation"))
+                  "alien-eval only honors --check-contracts in flag position" fail))
+         (dir (sh/exec-env env-base (list air-eval "--file" tdir) ""))
+         (missing (sh/exec-env env-base (list air-eval "--file" (sh/path-join tdir "not-found.air")) "")))
+    (chk (and (fx= (at dir 0) 1) (s/contains (at dir 2) "not a regular file:")
+              (fx= (at missing 0) 1) (s/contains (at missing 2) "file not found:"))
+         "alien-air-eval reports non-regular and missing input paths separately" f1)))
+
+;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
          (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
@@ -773,6 +790,7 @@
              (alien-ir-verify (sh/path-join bin-dir "alien-ir-verify"))
              (alien-fuzz (sh/path-join bin-dir "alien-fuzz"))
              (alien-link (sh/path-join bin-dir "alien-link"))
+             (alien-eval (sh/path-join bin-dir "alien-eval"))
              (air-eval (sh/path-join bin-dir "alien-air-eval"))
              (f1 (run-group-1 alien io-aln env-base 0))
              (f2 (run-m4-out-elf-group alien comp io-aln tdir env-base f1))
@@ -790,6 +808,7 @@
              (f14 (run-m2-stat-diag-group alien alien-run tdir env-base f13))
              (f15 (run-spec-count-group alien tdir env-base f14))
              (f16 (run-exp-run-regress-group alien alien-run comp tdir env-base f15))
+             (f17 (run-eval-cli-group alien-eval air-eval tdir env-base f16))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f16 0) 0 1)))))
+        (if (fx= f17 0) 0 1)))))

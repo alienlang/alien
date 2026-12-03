@@ -2604,7 +2604,7 @@ func xavStaticDataTagP(lbl any, tag int64, codeLbls XaiStrSet) bool {
 	}
 }
 
-// Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals)
+// Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals)
 func xavRripNonfxLblP(lbl any) any {
 	return alAnd(stringp(lbl), func() any { return alOr(alEqual(lbl, "rt_val_t"), func() any { return alOr(alEqual(lbl, "rt_val_empty_str"), func() any { return alOr(xavStrStartsWithP(lbl, "xsym_"), func() any { return alOr(xavStrStartsWithP(lbl, "xbig_"), func() any { return alOr(xavStrStartsWithP(lbl, "xq_"), func() any { return alOr(xavStrContainsP(lbl, "_xsym_"), func() any { return alOr(xavStrContainsP(lbl, "_xbig_"), func() any { return xavStrContainsP(lbl, "_xq_") }) }) }) }) }) }) }) })
 }
@@ -3874,7 +3874,7 @@ func xavFmtIrLoop(insts []any, acc XaiStrList) string {
 	}
 }
 
-// Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
+// Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
 // Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 func xavGenMovRmMrDisps(base int64, disps XaiIntList, acc []any) []any {
 	if (disps == nil) {
@@ -4155,8 +4155,8 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	return xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_28)
 }
 
-// Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
-// plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+// Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+// reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 func xavBuildEncCodeIr() []any {
 	ccs := []any{"e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"}
 	trickyBases := []any{0, 3, 4, 5, 8, 12, 13, 15}
@@ -4248,7 +4248,7 @@ func xavBuildEncCodeIr() []any {
 	return reverse(a_77)
 }
 
-// Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
+// Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
 func xavBuildEncAll114Ir() []any {
 	var tail []any = []any{[]any{50}, []any{46, 123456789}, []any{47, "_start"}, []any{48, "hello_alien"}, []any{49, 13}, []any{50}, []any{51}}
 	return xavAppendFast(xavBuildEncCodeIr(), tail)
@@ -8218,7 +8218,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 // Print CLI usage and option descriptions for alien-ir-verify.
 // !caps: !io
 func xavPrintHelp() any {
-	print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 139+R5-Opcode Encoder Cross-Checker")
+	print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
 	print("")
 	print("Usage: alien-ir-verify [options]")
 	print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file")
@@ -8228,7 +8228,7 @@ func xavPrintHelp() any {
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
 	print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-	print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check")
+	print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check")
 	print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")

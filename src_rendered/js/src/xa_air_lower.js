@@ -2704,7 +2704,7 @@ function xaAirLEmitPvecRetguard(v, st) {
   const st24 = xaAirLOpenBlk(head(br), null, null, st23);
   const c3 = xaAirLEmitInt(3n, st24);
   const rtr = xaAirLEmit1("pvrt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c3)]], tail(c3));
-  const rtnil = xaAirLEmit1("pvrn", "b1", "h.is", [[sym("imm-kind"), "nil"], [sym("var"), head(rtr)]], tail(rtr));
+  const rtnil = xaAirLEmit1("pvrn", "b1", "h.null?", [[sym("var"), head(rtr)]], tail(rtr));
   const st25 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtnil), head(bok), head(brv)), tail(rtnil));
   const st26 = xaAirLOpenBlk(head(brv), null, null, st25);
   const rtvec = xaAirLEmit1("pvrv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(rtr)]], st26);

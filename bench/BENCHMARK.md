@@ -1,4 +1,4 @@
-# Alien vs Python vs C vs Rust — 5-Workload Mini-Alien & Formal Verifiability Benchmark
+# Alien vs Python vs C vs Rust: 5-Workload Mini-Alien & Formal Verifiability Benchmark
 
 Head-to-head benchmark implementing the **exact same 4-workload Mini-Alien core** (S-expression parser, static auditor, TCO symbolic evaluator with closures & persistent maps, 4-core parallel batch parser, and 20-function dynamic live codegen) plus **Workload 5: Formal Verifiability with Lean 4** across **Alien (`--pure` `-O1` / `-O2`)**, **Python 3.12**, **C11 (`gcc -O0`/`-O2`)**, and **Rust (`rustc 1.100.0 -O0`/`-O`)**.
 
@@ -23,8 +23,8 @@ Head-to-head benchmark implementing the **exact same 4-workload Mini-Alien core*
 | Rust (`rustc -O0`) | 762.7 ms | 5,131.4 KB | dynamic (2 libs) | 2,445 | 89.7 KB | ~22,433 |
 | Rust (`rustc -O`) | 3,135.1 ms | 4,704.8 KB | dynamic (2 libs) | 2,445 | 89.7 KB | ~22,433 |
 
-- **Compile speed**: Alien `--pure -O1` compiles **`6.9x` faster than `gcc -O0`**, **`31.5x` faster than `gcc -O2`**, and **`48.6x` faster than `rustc -O`**. Opt-in **Alien `-O2`** compiles in **`102.8 ms`** — **`19.8x` faster than `gcc -O2`** and **`30.5x` faster than `rustc -O`** while preserving 100% `--pure` + Lean 4 verifiability!
-- **Agent authoring / token cost**: Even *with* gradual type annotations across all 73 functions, Alien's 1-token defaults make it the **most compact implementation** (`1,187` LOC / `46.6 KB` / `~11.65k` est. tokens) — **`2.01x` fewer tokens than C** and **`1.93x` fewer tokens than Rust**, while enforcing `--pure` memory + race safety with zero borrow-checker annotations.
+- **Compile speed**: Alien `--pure -O1` compiles **`6.9x` faster than `gcc -O0`**, **`31.5x` faster than `gcc -O2`**, and **`48.6x` faster than `rustc -O`**. Opt-in **Alien `-O2`** compiles in **`102.8 ms`** (**`19.8x` faster than `gcc -O2`** and **`30.5x` faster than `rustc -O`**) while preserving 100% `--pure` + Lean 4 verifiability!
+- **Agent authoring / token cost**: Even *with* gradual type annotations across all 73 functions, Alien's 1-token defaults make it the **most compact implementation** (`1,187` LOC / `46.6 KB` / `~11.65k` est. tokens): **`2.01x` fewer tokens than C** and **`1.93x` fewer tokens than Rust**, while enforcing `--pure` memory + race safety with zero borrow-checker annotations.
 - **Binary footprint**: Alien produces a **`194.9 KB` (`-O1`) / `231.0 KB` (`-O2`) fully static zero-libc ELF64** (`20.4x–24.1x` smaller than Rust `-O`'s `4.70 MB`).
 
 ### 2. Steady-State Execution Time (Median of 5 Runs, Bit-for-Bit Identical Output)
@@ -49,7 +49,7 @@ Exact verified outputs across all 7 arms:
 
 ### 3. Workload 5: Formal Verifiability with Lean 4 (`bench/verify/`)
 
-AI-generated code is increasingly verified formally in **Lean 4**. Because Alien `--pure` statically bans mutable globals, heap mutation, pointer aliasing, `unsafe` blocks, FFI, and signed-overflow UB — and uses pure S-expression ASTs over exact integers — `build/alien-lean` (`tools/xa_lean.aln`) **mechanically translates unmodified `--pure` Alien source directly into kernel-checked Lean 4** (zero `partial`, zero Mathlib, zero `sorry`, zero `sorryAx`).
+AI-generated code is increasingly verified formally in **Lean 4**. Because Alien `--pure` statically bans mutable globals, heap mutation, pointer aliasing, `unsafe` blocks, FFI, and signed-overflow UB, and uses pure S-expression ASTs over exact integers, `build/alien-lean` (`tools/xa_lean.aln`) **mechanically translates unmodified `--pure` Alien source directly into kernel-checked Lean 4** (zero `partial`, zero Mathlib, zero `sorry`, zero `sorryAx`).
 
 #### A. Static Verification-Surface Audit of `bench/mini_alien.*`
 
@@ -69,7 +69,7 @@ AI-generated code is increasingly verified formally in **Lean 4**. Because Alien
 
 #### B. Live Lean `4.36.0` Kernel Proof Comparison (7/7 Universal Theorems)
 
-Proving the exact same **7 universally quantified (`∀`) theorems** (`opt_factor_sound`, `opt_cancel_sound`, `env_get_put_same`, `env_get_put_other`, `pure_audit_rejects_defvar`, `pure_audit_rejects_setq`, `list_rev_acc_spec` + corollary `list_rev_involutive`) live in Lean `4.36.0` — comparing **mechanically extracted Alien `--pure`** (`bench/verify/alien_extracted.lean` + `alien_proofs.lean`) against an apples-to-apples **C11 machine model** (`bench/verify/c_model_proofs.lean` with heap state, `validPtr`, `nonAliasing`, `MemFrame`, and signed `int64_t` `i64Ok` overflow guards):
+Proving the exact same **7 universally quantified (`∀`) theorems** (`opt_factor_sound`, `opt_cancel_sound`, `env_get_put_same`, `env_get_put_other`, `pure_audit_rejects_defvar`, `pure_audit_rejects_setq`, `list_rev_acc_spec` + corollary `list_rev_involutive`) live in Lean `4.36.0`, comparing **mechanically extracted Alien `--pure`** (`bench/verify/alien_extracted.lean` + `alien_proofs.lean`) against an apples-to-apples **C11 machine model** (`bench/verify/c_model_proofs.lean` with heap state, `validPtr`, `nonAliasing`, `MemFrame`, and signed `int64_t` `i64Ok` overflow guards):
 
 | Lean 4.36.0 Metric | **Alien `--pure`** | C11 Machine Model | Ratio (C11 / Alien) |
 |---|---:|---:|---:|
@@ -83,14 +83,14 @@ Proving the exact same **7 universally quantified (`∀`) theorems** (`opt_facto
 
 ## Honest Trade-Off Analysis
 
-- **Where C (`gcc -O2`) wins**: Steady-state byte-scanning & manual-arena loops (`parse-audit` `2.70x` and `parallel-batch` `2.32x` faster than Alien `-O2`), thanks to flat unboxed arena layout and GCC SSA global register allocation — at the cost of `19.8x–31.5x` slower compilation, `2.01x` more tokens/LOC, `715` raw pointer derefs, `230` signed-overflow UB sites, and `53x` more formal proof hypotheses.
+- **Where C (`gcc -O2`) wins**: Steady-state byte-scanning & manual-arena loops (`parse-audit` `2.70x` and `parallel-batch` `2.32x` faster than Alien `-O2`), thanks to flat unboxed arena layout and GCC SSA global register allocation, at the cost of `19.8x–31.5x` slower compilation, `2.01x` more tokens/LOC, `715` raw pointer derefs, `230` signed-overflow UB sites, and `53x` more formal proof hypotheses.
 - **Where Alien (`--pure -O2`) beats `gcc -O2` & `rustc -O`**:
-  - **Steady-state `eval-symbolic` (`33.44 ms` vs `gcc -O2` `39.82 ms` [`1.19x` faster!] and `rustc -O` `64.45 ms` [`1.93x` faster!])** — driven by flow-sensitive `pairp`/`vecp` narrowing, 1-instruction typed `car`/`cdr` & `mov rax, [rbx+off]` peepholes, inline nursery bump-alloc `vec`, and zero-TLS TCO — while compiling **`19.8x–30.5x` faster**, producing **`20.4x` smaller static zero-libc binaries (`231 KB` vs `4.70 MB`)**, using **`~2.0x` fewer tokens**, and exporting directly to Lean 4 with `0` `unsafe`/`RefCell`/FFI hazards!
+  - **Steady-state `eval-symbolic` (`33.44 ms` vs `gcc -O2` `39.82 ms` [`1.19x` faster!] and `rustc -O` `64.45 ms` [`1.93x` faster!])**, driven by flow-sensitive `pairp`/`vecp` narrowing, 1-instruction typed `car`/`cdr` & `mov rax, [rbx+off]` peepholes, inline nursery bump-alloc `vec`, and zero-TLS TCO, while compiling **`19.8x–30.5x` faster**, producing **`20.4x` smaller static zero-libc binaries (`231 KB` vs `4.70 MB`)**, using **`~2.0x` fewer tokens**, and exporting directly to Lean 4 with `0` `unsafe`/`RefCell`/FFI hazards!
   - **Typed unboxed SSE2 `f64` math (`vec3` 3D dot-product loop)**: **`22.19 ms`** (`min 20.14 ms`) vs untyped Alien `194.41 ms` (**`8.8x–9.6x` speedup**) via 1-instruction struct field loads and unboxed `xmm0..xmm7` SSE2 trees.
 - **Where Alien (`--pure -O1` / `-O2`) dominates**:
   - **Cold compilation speed**: **`64.5–102.8 ms`** (`19.8x–48.6x` faster than `gcc -O2` / `rustc -O`) with zero external toolchain dependencies.
-  - **Live runtime codegen (`xa-jit-call`)**: **`16.8 ms`** standalone (`47.5 ms` 1-shot from cold source) — **`30.1x` faster than Python `exec`**, **`79.4x` faster than C `gcc+dlopen`**, and **`147.9x` faster than Rust `rustc+dlopen`**!
-  - **Formal Verifiability (Lean 4)**: **`1.68 ms` mechanical AST -> Lean 4 extraction** (now supporting typed `struct` -> Lean `structure` and typed scalar `def`), **`5.3x` less handwritten proof LOC**, **`53x` fewer proof hypotheses**, **`0` `unsafe`/FFI/UB/aliasing hazards**, and **7/7 live kernel-checked theorems (`0 sorry`)** — 100% preserved by gradual typing and opt-in `-O2`!
+  - **Live runtime codegen (`xa-jit-call`)**: **`16.8 ms`** standalone (`47.5 ms` 1-shot from cold source): **`30.1x` faster than Python `exec`**, **`79.4x` faster than C `gcc+dlopen`**, and **`147.9x` faster than Rust `rustc+dlopen`**!
+  - **Formal Verifiability (Lean 4)**: **`1.68 ms` mechanical AST -> Lean 4 extraction** (now supporting typed `struct` -> Lean `structure` and typed scalar `def`), **`5.3x` less handwritten proof LOC**, **`53x` fewer proof hypotheses**, **`0` `unsafe`/FFI/UB/aliasing hazards**, and **7/7 live kernel-checked theorems (`0 sorry`)**, all 100% preserved by gradual typing and opt-in `-O2`!
 - **Where Python wins**: Zero compile step on throwaway scripts whose runtime is `< 50 ms` and where third-party ecosystem libraries matter more than throughput or formal verifiability.
 
 ---
@@ -99,6 +99,6 @@ Proving the exact same **7 universally quantified (`∀`) theorems** (`opt_facto
 
 ```bash
 make all
-make bench    # Workloads 1-4 (Alien vs Python vs C vs Rust)
+make bench    # Workloads 1-4 (6 languages: Alien vs Python vs C vs Rust vs Go vs Erlang)
 make verify   # Workload 5 (alien-lean extraction + Lean 4.36.0 kernel proofs + audit)
 ```

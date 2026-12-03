@@ -1,0 +1,7 @@
+;;; experiments/beam/tests/t08_reject_node.aln -- Negative fixture: node-listen must be rejected by alien-beam
+
+;; Entry point invoking unsupported node-listen so alien-beam fails closed at compile time.
+(def xa-cli-main () (!io !net)
+  (let ((ok (node-listen 1 0)))
+    (print (str ok))
+    0))

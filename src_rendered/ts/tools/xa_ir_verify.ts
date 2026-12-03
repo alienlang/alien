@@ -3021,7 +3021,7 @@ export function xavStaticDataTagP(lbl: unknown, tag: bigint, codeLbls: XaiStrSet
   }
 }
 
-/** Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals) */
+/** Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals) */
 export function xavRripNonfxLblP(lbl: unknown): unknown {
   return (stringp(lbl) ? (al_equal(lbl, "rt_val_t") ? true : (al_equal(lbl, "rt_val_empty_str") ? true : al_or(xavStrStartsWithP(lbl, "xsym_"), () => al_or(xavStrStartsWithP(lbl, "xbig_"), () => al_or(xavStrStartsWithP(lbl, "xq_"), () => al_or(xavStrContainsP(lbl, "_xsym_"), () => al_or(xavStrContainsP(lbl, "_xbig_"), () => xavStrContainsP(lbl, "_xq_")))))))) : null);
 }
@@ -4333,7 +4333,7 @@ export function xavFmtIrLoop(insts: readonly unknown[], acc: XaiStrList): string
 }
 
 /**
- * Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
+ * Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
  * Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
  */
 export function xavGenMovRmMrDisps(base: bigint, disps: XaiIntList, acc: readonly unknown[]): readonly unknown[] {
@@ -4618,8 +4618,8 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
 }
 
 /**
- * Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
- * plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+ * Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+ * reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
  */
 export function xavBuildEncCodeIr(): readonly unknown[] {
   const ccs = ["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"];
@@ -4712,7 +4712,7 @@ export function xavBuildEncCodeIr(): readonly unknown[] {
   return reverse(a_77);
 }
 
-/** Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!) */
+/** Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50). */
 export function xavBuildEncAll114Ir(): readonly unknown[] {
   const tail_2: readonly unknown[] = [[50n], [46n, 123456789n], [47n, "_start"], [48n, "hello_alien"], [49n, 13n], [50n], [51n]];
   return xavAppendFast(xavBuildEncCodeIr(), tail_2);
@@ -8667,7 +8667,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
 /** Print CLI usage and option descriptions for alien-ir-verify. */
 /** @caps !io */
 export function xavPrintHelp(): unknown {
-  print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 139+R5-Opcode Encoder Cross-Checker");
+  print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker");
   print("");
   print("Usage: alien-ir-verify [options]");
   print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file");
@@ -8677,7 +8677,7 @@ export function xavPrintHelp(): unknown {
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
   print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
-  print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check");
+  print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check");
   print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");

@@ -12205,6 +12205,7 @@ def xal_st_callgraph_cycles():
     pass_ = (al_bool(al_num_eq(al_len(xal_find_cycles(diamond, cg)), 0)) and (al_bool(al_num_eq(al_len(xal_find_cycles(reverse(diamond), cg)), 0)) and (al_bool(al_num_eq(al_len(forward), 3)) and (al_eq(forward.get(sym("first")), sym("mutual")) and (al_eq(forward.get(sym("second")), sym("mutual")) and (al_eq(forward.get(sym("self")), sym("self")) and (al_bool((forward.get(sym("wrapper")) is None)) and (al_bool((forward.get(sym("leaf")) is None)) and (al_bool(al_num_eq(al_len(backward), 3)) and (al_eq(backward.get(sym("first")), sym("mutual")) and (al_eq(backward.get(sym("second")), sym("mutual")) and (al_eq(backward.get(sym("self")), sym("self")) and (al_bool((backward.get(sym("wrapper")) is None)) and al_bool((backward.get(sym("leaf")) is None)))))))))))))))
     return xal_st_report("callgraph-cycles", pass_, ("diamond, mutual and self recursion in both declaration orders" if al_truthy(pass_) else "incorrect cycle membership"))
 
+# Regression suite covering R5 soundness fixes (match nil fallthrough, NaN equal/map guards, quoted #(...) vecs, and ->> parity).
 # !caps: !io
 def xal_st_r5_soundness():
     src1 = "(def match-fall (x) (if (match x (1 10)) 100 200)) (def match-fall-null (x) (null (match x (1 10))))"

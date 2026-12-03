@@ -1,8 +1,7 @@
-# AIR — the ALIEN Intermediate Representation
+# AIR: the ALIEN Intermediate Representation
 
-Status: **design draft v0.4** (2026-11-30). No code yet.
-Branch: `air-ir-design` (synced to `origin/main` `dae7b97`).
-v0.2–v0.4 fold in four reviews (Appendix C).
+Status: **implemented on `main`** (spec v0.4 + M0–M5b and M6 legacy-free `air-m4b` self-host, x86-64 AIR W^X JIT, AArch64 NEON SIMD, 100% M4b x86-64 runtime templates, `XAO7`/`XSG8` linking, and zero legacy call-graph edges landed through 2026-12-03; see Section 13 and [Internals: AIR Retirement Plan](internals.md#air-retirement-plan-airmd-milestone-m6) for remaining Phase C tool retargeting and default flip).
+Spec history: v0.2–v0.4 fold in four design reviews (Appendix C).
 
 AIR is a fresh, target-neutral IR between the ALIEN front
 end and machine code. It is designed from first principles
@@ -19,11 +18,12 @@ third target (e.g. `riscv64-linux`) a "backend kit" job.
 
 ## 0. Why, in one page
 
-Today the "IR" in `src/xa_ir_asm.aln` is x86-64 itself:
-139 opcodes that map 1:1 to x86 encodings, physical
-registers, 2-address form, flags + `jcc`, `gs:` TLS. The
+Historically, the legacy "IR" in `src/xa_ir_asm.aln` is x86-64 itself:
+139 original opcodes (since expanded to `0..176` with R5, SHA-NI, scalar FMA,
+and AIR SIMD extensions) that map 1:1 to x86 encodings, physical
+registers, 2-address form, flags + `jcc`, `gs:` TLS. The legacy
 front end emits raw opcode numbers (`(list 2 10 4 0)`) and
-the runtime is ~27K hand-written x86 instructions.
+the legacy runtime is ~27K hand-written x86 instructions.
 
 The `arm64` branch (77 commits, ~3.4K lines + 109 tests)
 shows the cost of porting without an IR: it re-implements
@@ -115,18 +115,19 @@ end, optimizer, runtime logic, GC and proofs are shared.
   lowering, opt, isel and allocation then run in today's
   deterministic 4-chunk `pmap-vec` codegen with per-
   function value/label ids.
-- **Separate compilation (`.xao2`/`XAO6`).** External
+- **Separate compilation (`.xao2`/`XAO7`).** External
   module calls default conservatively to `may-safepoint`,
   `div`, `trap`, `write` unless verified summaries
   (`noalloc`/`total`/`$u`/`$f64`) are exported in
-  `XIF`/`XAO`. `XAO6` and caches (`XSG7`/`XIF1`/`XPL2`)
-  carry an explicit target-arch tag so x64 and a64
-  artifacts can never be mixed.
+  `XIF`/`XAO`. `XAO7` (with `BTBL` backtrace tables) and caches
+  (`XSG8`/`XIF1`/`XPL2`) carry an explicit target-arch tag so
+  x64 and a64 artifacts can never be mixed.
 - Typed Alien-S for portable runtime leaf routines expands to `routine`
-  forms before AIR-L lowering; see [Typed Alien-S](ALIEN-S.md). The current
-  portable runtime lowers these alongside the existing runtime forms.
-  Pre-lowered per-target tables remain a future optimization here; the
-  legacy x86 `make lowered` path is unchanged.
+  forms before AIR-L lowering; see [Typed Alien-S](ALIEN-S.md). On x86-64
+  `air-m4b`, all 835/835 portable runtime routines (including Typed Alien-S
+  leaves) are preassembled into `src/xa_air_rt_x64_tmpl.aln` via
+  `make air-m4b-templates`; per-target AArch64 pre-lowered tables remain
+  a future optimization, and the legacy x86 `make lowered` path is unchanged.
 
 ---
 
@@ -302,8 +303,8 @@ Rules:
 - **`young`** means "allocated in this function by a
   constant-size `l.alloc` ≤ `YOUNG_MAX` (32 KiB, half
   the 64 KiB minimum nursery; the runtime asserts
-  `nursery-size >= 65536` on every thread kind — main,
-  actor and pool scratch heaps — so `nursery_size/2`
+  `nursery-size >= 65536` on every thread kind: main,
+  actor, and pool scratch heaps, so `nursery_size/2`
   never falls below `YOUNG_MAX`), with no safepoint and
   no arena boundary since". Coalescing keeps the merged
   size ≤ `YOUNG_MAX` or drops `young`. Every safepoint
@@ -510,8 +511,8 @@ Terminators: `jump B args`, `br c B1 B2`,
 - A trap may be deleted only by proving it cannot fire.
   Two different traps may not be reordered, and side
   effects may not move across a trap.
-- Every non-tail call—including frameless `$f64`
-  functions, which emit `xa-emit-prologue-stack-guard`—
+- Every non-tail call (including frameless `$f64`
+  functions, which emit `xa-emit-prologue-stack-guard`)
   may trap `stack` (prologue check against `stack-limit`).
 
 ### 5.5 Effects and memory ordering
@@ -1027,15 +1028,16 @@ AIR-L:
 - The collector itself (`rt_gc`, copy/scan loops) runs
   with no `val` locals (raw `ptr`/`i64` only) in an
   N=0 frame, as today.
-- **Pre-lowered artifacts (`make lowered`, planned for AIR).** `origin/main`
-  already ported prims, nsec/SHA/HMAC, cold syscall
-  wrappers, Ryu (`rt_ryu`) and Eisel-Lemire (`rt_el_scan`)
-  to legacy x86 Alien-S and ships pre-lowered tables (`make lowered`,
+- **Pre-lowered artifacts (`make lowered` & `make air-m4b-templates`).**
+  The legacy x86-64 runtime ships pre-lowered tables (`make lowered`,
   verified against live lowering by `tests/run_alien_s_selftest.aln`).
-  On the portable AIR runtime today, routines (including [Typed Alien-S](ALIEN-S.md) leaves)
-  lower at compile time (§2); per-target (`x64`, `a64`) pre-lowered tables remain
-  a future optimization so normal compiles and cold C-VM bootstrap never re-run
-  RA over the entire runtime.
+  On the portable x86-64 `air-m4b` backend, `src/xa_air_rt_x64_tmpl.aln`
+  (`make air-m4b-templates`, checked by `make air-m4b-templates-check`)
+  ships 100% (`835/835`) preassembled x86-64 templates covering every
+  portable runtime routine (including [Typed Alien-S](ALIEN-S.md) leaves
+  and `-O2` GC-slot variants), so normal `air-m4b` compiles and cold C-VM
+  bootstraps do not re-lower the runtime. Per-target AArch64 pre-lowered
+  tables remain a future optimization.
 - **Oracle rule change.** AGENTS.md currently requires
   byte-identical Alien-S ports. After register
   allocation that is impossible, so before M4 the rule
@@ -1146,12 +1148,11 @@ exists on x86-64:
   (`adrp`+`add`, inverted `b.cond`+`b`), ELF header
   (`EM_AARCH64`), the `stage0_vm.c --emit-elf` bridge, and
   its 109 tests as a conformance suite.
-- **XAO linker (`tools/xa_xao_linker.aln`):** bump object
-  magic/header (`XAO6` → arch-tagged, plus `XSG7`/`XIF1`/
-  `XPL2` caches), add a typed relocation record format so
-  A64 split-instruction `ADRP`+`ADD_LO12` and `CALL26`/
-  `JUMP26`/`ABS64` patch cleanly, and emit range-extension
-  veneers in the linker if `.text` exceeds ±128 MiB.
+- **XAO linker (`tools/xa_xao_linker.aln`):** object
+  magic/header upgraded to arch-tagged `XAO7` (with `BTBL` backtrace
+  tables, plus `XSG8`/`XIF1`/`XPL2` caches), typed relocation records
+  for A64 split-instruction `ADRP`+`ADD_LO12` and `CALL26`/`JUMP26`/`ABS64`,
+  and range-extension veneers in the linker if `.text` exceeds ±128 MiB.
 
 Isel rules are data (producing MIR + constraints), e.g.:
 
@@ -1210,17 +1211,17 @@ Isel rules are data (producing MIR + constraints), e.g.:
 Each milestone ends with adversarial review, `make
 check`, the Stage-2 == Stage-3 fixed point, and Lean.
 
-| # | Milestone |
-|---|---|
-| M0 | spec, data structs, printer, verifier |
-| M1 | interpreter, AST→AIR-H, RA + Stage-0 bench |
-| M2 | x64 backend from AIR (`--backend air`) |
-| M3 | full language on AIR, perf parity |
-| M4a | minimal portable runtime (core + GC) |
-| M5a | aarch64 backend kit + 109 `arm64` tests |
-| M4b | full runtime in Alien-S v2 (actors/I/O/num) |
-| M5b | full suite + XAO + JIT on aarch64 |
-| M6 | flip default, retire old backend |
+| # | Milestone | Status on `main` |
+|---|---|---|
+| M0 | spec, data structs, printer, verifier | Done |
+| M1 | interpreter, AST→AIR-H, RA + Stage-0 bench | Done |
+| M2 | x64 backend from AIR (`--backend air`) | Done (`make air-m2-selftest`) |
+| M3 | full language on AIR, perf parity | Done (`make air-m3-selftest`, `bench/air_perf_gate.aln`) |
+| M4a | minimal portable runtime (core + GC) | Done (`make air-m4a-selftest`) |
+| M5a | aarch64 backend kit + 109 `arm64` tests + 128-bit NEON SIMD | Done (`make air-m5a-selftest`) |
+| M4b | full runtime in Alien-S v2 (actors/I/O/num/SIMD/100% x64 templates) | Done (`make air-m4b-selftest`, `make air-m4b-templates-check`) |
+| M5b | full suite + `XAO7` + JIT on aarch64 | Done (`make air-m5b-selftest`, `make air-m4b-jit-selftest`) |
+| M6 | legacy-free self-host, flip default, retire old backend | In progress: legacy-free `air-m4b` Stage-2 == Stage-3 (`make air-m6-selfhost`), cold `stage0_vm.c --bootstrap-entry`, x86-64 AIR JIT, portable features (`make air-m6-selftest`), x64 AIR `XAO7`, and zero legacy call-graph edges (`make legacy-callgraph-check`) landed; Phase C tool retargeting, default flip, and legacy deletion remain |
 
 - **M0–M1** change no shipped output. M1 includes the
   measured compile-time prototype (§3.2) **including cold
@@ -1234,6 +1235,11 @@ check`, the Stage-2 == Stage-3 fixed point, and Lean.
   codegen and also on `xa-jit-compile-sandbox` (with
   hostile worst-case DoS inputs); the fixed point holds
   with AIR compiling itself.
+
+`--backend air-m4a` retains the minimal runtime for core-only programs. When
+an emitted reference needs a runtime symbol outside that core, the compile
+uses the full portable x86-64 runtime instead.
+
 - **M4a → M5a (early ARM64 validation):** instead of
   blocking ARM64 behind all ~27K runtime instructions,
   port the core runtime subset first (fixnums, pairs,
@@ -1247,15 +1253,18 @@ check`, the Stage-2 == Stage-3 fixed point, and Lean.
   TCP, seccomp, bignums, floats/SIMD, I/O) with the TSO
   list (§8) and syscall table (§9.1); keep hot routines
   as `(impl x86-64 ...)` / `(impl aarch64 ...)` bodies
-  (with per-target pre-lowered tables as a future optimization, §2); extend
-  `xa_xao_linker.aln` and run the full test suite on A64.
-- **M6:** delete the direct x86 emission paths.
+  (preassembled for x86-64 `air-m4b` in `src/xa_air_rt_x64_tmpl.aln`, §2); extend
+  `xa_xao_linker.aln` (`XAO7`/`XSG8`) and run the full test suite on A64.
+- **M6:** retarget remaining Phase C tool entrypoints (`tests/legacy_callgraph_check.aln`), flip default to `air-m4b`, and delete the direct x86 emission paths.
 
-New compiler modules (10 → 16, all Stage-0, every
-function `xa-` prefixed, cold-bootstrappable via
-`stage0_vm.c`; AGENTS.md updated at M0):
+Shipped AIR/runtime/backend compiler modules (23 total modules in
+`Makefile` `COMPILER_MODULES`, all Stage-0, every function `xa-`
+prefixed, cold-bootstrappable via `stage0_vm.c`):
 `xa_air.aln` (data, printer, verifier),
-`xa_air_lower.aln` (AST→H, H→L), `xa_air_opt.aln`,
+`xa_air_lower.aln` (AST→H, H→L),
+`xa_air_rt.aln` + `xa_air_rt_w1_{num,data,sys}.aln` +
+`xa_air_rt_w2_{sb,par}.aln` + `xa_air_rt_x64_tmpl.aln` (portable runtime & 100% x64 templates),
+`xa_air_opt.aln`,
 `xa_air_ra.aln` (liveness, linear scan, frames),
 `xa_be_x64.aln`, `xa_be_a64.aln`.
 
@@ -1286,7 +1295,7 @@ function `xa-` prefixed, cold-bootstrappable via
 
 ---
 
-## Appendix A — header kinds
+## Appendix A: Header kinds
 
 | Kind | Object |
 |---|---|
@@ -1311,7 +1320,7 @@ function `xa-` prefixed, cold-bootstrappable via
 | 232 | HAMT node |
 | 248 | u8-vec |
 
-## Appendix B — thread context slots
+## Appendix B: Thread context slots
 
 x86 offsets stay as they are (layout comment in
 `src/xa_rt_gc_io.aln` near the TLS init). Selected:
@@ -1343,7 +1352,7 @@ x86 offsets stay as they are (layout comment in
 `extra-argc`). Raw data must never be stored in scanned
 slots.
 
-## Appendix C — review log (v0.1 → v0.2)
+## Appendix C: Review log (v0.1 → v0.2)
 
 Two independent read-only adversarial reviews
 (compiler/optimizer and runtime/GC/ABI). Every valid

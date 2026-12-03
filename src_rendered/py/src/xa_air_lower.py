@@ -2257,7 +2257,7 @@ def xa_air_l_emit_pvec_retguard(v, st):
     st24 = xa_air_l_open_blk(head(br), None, None, st23)
     c3 = xa_air_l_emit_int(3, st24)
     rtr = xa_air_l_emit1("pvrt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c3)]], tail(c3))
-    rtnil = xa_air_l_emit1("pvrn", "b1", "h.is", [[sym("imm-kind"), "nil"], [sym("var"), head(rtr)]], tail(rtr))
+    rtnil = xa_air_l_emit1("pvrn", "b1", "h.null?", [[sym("var"), head(rtr)]], tail(rtr))
     st25 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtnil), head(bok), head(brv)), tail(rtnil))
     st26 = xa_air_l_open_blk(head(brv), None, None, st25)
     rtvec = xa_air_l_emit1("pvrv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(rtr)]], st26)

@@ -9540,6 +9540,7 @@ pub fn xan_vc_eval_vec_lit(st: Val, n: Val) -> Val {
     cons(true, vec![vec![vid, sym("vec"), s2]])
 }
 
+/// Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
 pub fn xan_vc_eval_or_split_brs(brs: Val, tbr_acc: Val, fst_acc: Val) -> Val {
     if brs.is_none() {
         cons(true, cons(reverse(tbr_acc), reverse(fst_acc)))
@@ -9559,6 +9560,7 @@ pub fn xan_vc_eval_or_split_brs(brs: Val, tbr_acc: Val, fst_acc: Val) -> Val {
     }
 }
 
+/// Evaluate remaining value-position `or` operands across every falsy path state.
 pub fn xan_vc_eval_or_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
     if sts.is_none() {
         cons(true, reverse(acc))
@@ -9567,6 +9569,7 @@ pub fn xan_vc_eval_or_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Va
     }
 }
 
+/// Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps.
 pub fn xan_vc_eval_or(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
     if args.is_none() {
         cons(true, vec![vec![xan_st_false_id(), sym("bool"), st]])
@@ -9577,6 +9580,7 @@ pub fn xan_vc_eval_or(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Va
     }
 }
 
+/// Evaluate remaining value-position `and` operands across every truthy path state.
 pub fn xan_vc_eval_and_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: Val, acc: Val) -> Val {
     if sts.is_none() {
         cons(true, reverse(acc))
@@ -9585,6 +9589,7 @@ pub fn xan_vc_eval_and_on_sts(args: Val, env: Val, sts: Val, genv: Val, exp_k: V
     }
 }
 
+/// Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit.
 pub fn xan_vc_eval_and(args: Val, env: Val, st: Val, genv: Val, exp_k: Val) -> Val {
     if args.is_none() {
         cons(true, vec![vec![xan_st_true_id(), sym("bool"), st]])

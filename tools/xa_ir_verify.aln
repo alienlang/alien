@@ -1,5 +1,5 @@
 ;;; xa_ir_verify.aln -- 100% Pure Native Alien Live IR CFG Verifier
-;;;                      + Exhaustive 139-Opcode x86-64 Encoder Cross-Checker
+;;;                      + Exhaustive 0..176 (174-Opcode) x86-64 Encoder Cross-Checker
 ;;;
 ;;; Strictly pure-by-default: ZERO defvar, ZERO setq, ZERO while, ZERO Python.
 ;;; Disjoint xav-* namespace + exported (xa-cli-main) returning 0 on pass / 1 on fail.
@@ -960,7 +960,7 @@
        (values 4038 1 65535 0)))))
 
 ;;; ============================================================================
-;;; Section 4: Analysis 1 -- All-138-Opcode Structural & Encoding Bounds Check
+;;; Section 4: Analysis 1 -- Legacy IR Opcode Structural & Encoding Bounds Check
 ;;; ============================================================================
 
 ;; Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
@@ -2093,7 +2093,7 @@
            (xav-str-contains-p lbl "_xbx_dtv_")))
       (else nil))))
 
-;; Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals)
+;; Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals)
 (def xav-rrip-nonfx-lbl-p (lbl)
   (and (stringp lbl)
        (or (equal lbl "rt_val_t")
@@ -3252,7 +3252,7 @@
   (xav-verify-lisp-opt-rt comp lisp-path td tag o2-p (xav-make-rt-tables)))
 
 ;;; ============================================================================
-;;; Section 9: Part B -- Exhaustive 138-Opcode x86-64 Encoder Cross-Checker
+;;; Section 9: Part B -- Exhaustive 0..176 (174-Opcode) x86-64 Encoder Cross-Checker
 ;;; ============================================================================
 
 ;; Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
@@ -3289,7 +3289,7 @@
     (bytes-concat (reverse acc))
     (xav-fmt-ir-loop (cdr insts) (cons (xav-fmt-inst-args (car insts) nil) acc))))
 
-;; Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
+;; Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
 ;; Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 (def xav-gen-mov-rm-mr-disps ((base i64) (disps xai-int-list) (acc list)) -> list
   (if (null disps)
@@ -3517,8 +3517,8 @@
       (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15))))))
 
-;; Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
-;; plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+;; Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+;; reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 (def xav-build-enc-code-ir () -> list
   (let* ((ccs (list "e" "ne" "l" "le" "g" "ge" "b" "be" "a" "ae" "o" "no" "s" "ns"))
          (tricky-bases (list 0 3 4 5 8 12 13 15))
@@ -3634,7 +3634,7 @@
          (a (xav-push-insts a (21) (0 ".Lfar"))))
     (reverse a)))
 
-;; Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
+;; Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
 (def xav-build-enc-all114-ir () -> list
   (let (((tail list)
          (list (list 50)
@@ -3972,7 +3972,7 @@
       (values ok msg))))
 
 ;;; ============================================================================
-;;; Section 10: Part C -- 29 Negative Fault-Injection Tests & --self-test Suite
+;;; Section 10: Part C -- 80 Negative Fault-Injection Tests & --self-test Suite
 ;;; ============================================================================
 
 ;; Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
@@ -7911,7 +7911,7 @@
 ;; Print CLI usage and option descriptions for alien-ir-verify.
 (def xav-print-help () !io
   (progn
-    (print "Alien Pure Native Live IR + AIR/MIR CFG Verifier & 139+R5-Opcode Encoder Cross-Checker")
+    (print "Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
     (print "")
     (print "Usage: alien-ir-verify [options]")
     (print "  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file")
@@ -7921,7 +7921,7 @@
     (print "  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     (print "  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-    (print "  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check")
+    (print "  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check")
     (print "  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
     (print "  --verbose, -v       Print per-target verification details")

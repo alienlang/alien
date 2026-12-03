@@ -853,7 +853,7 @@ xat_read_mods_loop(Dir, Mods, Acc) ->
 xat_stage0_vm_names() ->
     ["cons", "car", "cdr", "cadr", "cddr", "caar", "cdar", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "eq", "equal", "append", "reverse", "length", "nth", "elt", "assoc", "member", "+", "-", "*", "/", "mod", "<", ">", "<=", ">=", "=", "string-length", "string-ref", "substring", "string-append", "string-downcase", "char-code", "string-to-symbol", "symbol-to-string", "string-to-number", "number-to-string", "funcall", "apply", "read-file", "write-file", "read-line", "cli-args", "format-sexp", "format-program", "print", "print-err", "error", "vec", "vec-ref", "vec-set", "vec-len", "vecp", "make-map", "map-get", "map-put", "map-has", "map-del", "map-len", "map-keys", "mapp", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "string-eq-at", "string-find", "string-join", "len", "at", "put", "str", "sym", "int", "cat", "sub", "byte", "get", "has", "del", "map", "i64-vec-make", "i64-vec-from-list", "i64-vec-len", "i64-vec-ref", "i64-vec-set", "i64-vec-sum", "i64-vecp", "f64-vec-len", "f64-vec-ref", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-sum", "f64-vec-axpy", "f64-vec-set", "f64", "f64->int", "f64->str", "f64p", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "mmap-file", "xa-try", "xa-jit-sandbox", "xa-jit-sandbox-stats", "pmap", "pmap-vec", "pfold", "force", "futurep"].
 
-%% Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO6); must NOT be in the VM list.
+%% Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO7); must NOT be in the VM list.
 xat_stage0_native_only_names() ->
     ["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-argv", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "append-file", "write-stdout"].
 
@@ -8158,7 +8158,7 @@ xat_p21_xao_body_labels(Cfg, Td) ->
             case xat_expect_ok_tokens((Cmd ++ ["--out-elf", Cold]), ["\"user_misses\": 2"], "Phase21 XAO tail body labels cold build") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xat_call_ok(Cold, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels cold run") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xat_expect_ok_tokens((Cmd ++ ["--out-elf", Warm]), ["\"user_hits\": 2"], "Phase21 XAO tail body labels warm build") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> xat_call_ok(Warm, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels warm run") end end end
     end.
 
-%% Verify standard `lib/macros.aln` (12 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery.
+%% Verify standard `lib/macros.aln` (16 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery.
 % !caps: (!fs-rw !exec)
 xat_p21_xao_and_lib_macros_run(Cfg, Td) ->
     Comp = maps:get("compiler", Cfg, nil),
@@ -8170,11 +8170,16 @@ xat_p21_xao_and_lib_macros_run(Cfg, Td) ->
         false -> xat_path_join(Dir, "../lib")
     end,
     LibLp = xat_path_join(Td, "p21_lib_macros.aln"),
+    LibLp16 = xat_path_join(Td, "p21_lib_macros16.aln"),
     LibVn = xat_path_join(Td, "p21_lib_vn.aln"),
     LibPrnOk = xat_path_join(Td, "p21_prune_live.aln"),
     LibPrnDup = xat_path_join(Td, "p21_prune_dup.aln"),
     LibBad1 = xat_path_join(Td, "p21_lib_bad_cap.aln"),
     LibBad2 = xat_path_join(Td, "p21_lib_bad_qual.aln"),
+    LibBad3 = xat_path_join(Td, "p21_lib_bad_nt_nom.aln"),
+    LibBad4 = xat_path_join(Td, "p21_lib_bad_nt_fldp.aln"),
+    LibBad5 = xat_path_join(Td, "p21_lib_bad_nt_fldu.aln"),
+    LibBad6 = xat_path_join(Td, "p21_lib_bad_nt_duptp.aln"),
     Xdir = xat_path_join(Td, "p21_xao_mac"),
     Xcache = xat_path_join(Td, "p21_xao_cache"),
     Xm = xat_path_join(Xdir, "m.manifest"),
@@ -8193,6 +8198,11 @@ xat_p21_xao_and_lib_macros_run(Cfg, Td) ->
     _Wpd = write_file(LibPrnDup, ("(def- dup-h (x) (+ x 1))\n" ++ "(def- dup-h (x) (+ x 2))\n" ++ "(defmacro m-dup (a) (dup-h a))\n" ++ "(def test-dup () (m-dup 5))\n")),
     _Wlb1 = write_file(LibBad1, "(import macros)\n(def f () (if-let (!x 1) !x 0))\n"),
     _Wlb2 = write_file(LibBad2, "(import macros)\n(def f () (if-let (macros/when 1) 1 0))\n"),
+    _Wl16 = write_file(LibLp16, ("(import macros)\n" ++ "(import result)\n" ++ "(newtype UserId i64)\n" ++ "(newtype Price f64 amount)\n" ++ "(newtype (Tagged a) a)\n" ++ "(newtype Scores (vec i64))\n" ++ "(data MyRes (MOk (v i64)) (MErr (e str)))\n" ++ "(data MyOpt (MSome (v i64)) MNone)\n" ++ "(def add-uid ((u UserId) (d i64)) -> UserId (make-userid (+ (userid-val u) d)))\n" ++ "(def test-lib16 ()\n" ++ "  (let* ((u (add-uid (make-userid 40) 2))\n" ++ "         (p (make-price 3.5))\n" ++ "         (tg (make-tagged \"hi\"))\n" ++ "         (sc (make-scores (vec 10 20)))\n" ++ "         (r-ok (let-result ((a (Ok 10)) (b (Ok (+ a 5)))) (Ok (* a b))))\n" ++ "         (r-err (let-result ((a (Ok 10)) (_ (Err \"stop\")) (b (error \"never\"))) (Ok b)))\n" ++ "         (r-cust (let-result (MOk MErr) ((a (MOk 3)) (b (MOk (+ a 4)))) (MOk (+ a b))))\n" ++ "         (o-ok (let-some ((a (Some 6)) (b (Some (+ a 1)))) (Some (* a b))))\n" ++ "         (o-no (let-some ((a (Some 6)) (_ (None)) (b (error \"never\"))) (Some b)))\n" ++ "         (o-cust (let-some (MSome MNone) ((a (MSome 9)) (b (MSome (+ a 1)))) (MSome (+ a b))))\n" ++ "         (d1 (do-with option-and-then ((a (Some 3)) (_ (Some 99)) (b (Some (+ a 4)))) (Some (* a b))))\n" ++ "         (d2 (let ((my-b option-and-then)) (do-with my-b ((my-b (Some 10)) (y (Some (+ my-b 5)))) (Some (+ my-b y)))))\n" ++ "         (d3 (do-with (lambda (o k) (option-and-then o k)) ((x (Some 7))) (Some (+ x 1))))\n" ++ "         (d4 (do-with (lambda (o k) (error \"not-called\")) () (Some 123))))\n" ++ "    (list (userid-p u) (userid-val u) (price-amount p) (tagged-val tg) (at (scores-val sc) 1)\n" ++ "          (result-unwrap-or r-ok 0) (match r-err ((Ok _) \"ok\") ((Err e) e))\n" ++ "          (match r-cust ((MOk v) v) ((MErr _) 0))\n" ++ "          (option-unwrap-or o-ok 0) (none-p o-no) (match o-cust ((MSome v) v) (MNone 0))\n" ++ "          (option-unwrap-or d1 0) (option-unwrap-or d2 0) (option-unwrap-or d3 0) (option-unwrap-or d4 0))))\n")),
+    _Wlb3 = write_file(LibBad3, "(import macros)\n(newtype U i64)\n(def f ((u U)) -> i64 (u-val u))\n(def main () (f 42))\n"),
+    _Wlb4 = write_file(LibBad4, "(import macros)\n(newtype U i64 p)\n(def main () 0)\n"),
+    _Wlb5 = write_file(LibBad5, "(import macros)\n(newtype U i64 _)\n(def main () 0)\n"),
+    _Wlb6 = write_file(LibBad6, "(import macros)\n(newtype (Bad a a) a)\n(def main () 0)\n"),
     _W1 = write_file(XfMac, "(defmacro xmac-addk (x) `(+ ,x 10))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n"),
     _W2 = write_file(XfHlp, "(def xmac-base () 16)\n"),
     _W3 = write_file(XfMain, "(def main () (xmac-w2 (xmac-base)))\n"),
@@ -8240,7 +8250,7 @@ end, begin
             false -> nil
         end
     end
-end, xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad1, "--run", "f"], ["valid variable symbol"], "Phase21 lib/macros.aln rejects !x binder"), xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad2, "--run", "f"], ["valid variable symbol"], "Phase21 lib/macros.aln rejects m/x binder")])
+end, xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad1, "--run", "f"], ["valid variable symbol"], "Phase21 lib/macros.aln rejects !x binder"), xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad2, "--run", "f"], ["valid variable symbol"], "Phase21 lib/macros.aln rejects m/x binder"), xat_expect_ok_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibLp16, "--run", "test-lib16"], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O1"), xat_expect_ok_tokens([Cli, "--compiler", Comp, "-O2", "--lib-dir", Libd, "--file", LibLp16, "--run", "test-lib16"], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2"), xat_expect_ok_tokens([Cli, "--compiler", Comp, "--backend", "air-m4b", "--lib-dir", Libd, "--file", LibLp16, "--run", "test-lib16"], ["(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123)"], "Phase21 lib/macros.aln newtype/let-result/let-some/do-with air-m4b"), xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad3, "--run", "main"], ["Type error"], "Phase21 newtype rejects raw i64 for nominal wrapper"), xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad4, "--run", "main"], ["invalid field name p"], "Phase21 newtype rejects reserved field p"), xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad5, "--run", "main"], ["invalid field name _"], "Phase21 newtype rejects reserved field _"), xat_expect_fail_tokens([Cli, "--compiler", Comp, "--lib-dir", Libd, "--file", LibBad6, "--run", "main"], ["duplicate type parameter"], "Phase21 newtype rejects duplicate type parameter")])
 end, case (Linker =:= "") of
     true -> nil;
     false ->

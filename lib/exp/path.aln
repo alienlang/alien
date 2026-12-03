@@ -126,20 +126,25 @@
             ((null res-segs) ".")
             (t (join-parts res-segs "/")))))))
 
-  ;; Validates that relative path segments never traverse above starting directory depth.
-  (def segs-safe-p ((segs SegList) (depth i64)) -> bool
+  ;; Cancels descendants before spending the initial depth, so a child at the largest depth cannot overflow it.
+  (def- segs-safe-loop ((segs SegList) (depth i64) (children i64)) -> bool
     (if (null segs)
       t
       (let ((seg (car segs)))
         (cond
           ((or (equal seg "") (equal seg "."))
-           (segs-safe-p (cdr segs) depth))
+           (segs-safe-loop (cdr segs) depth children))
           ((equal seg "..")
-           (if (fx<= depth 0)
-             nil
-             (segs-safe-p (cdr segs) (fx- depth 1))))
+           (cond
+             ((fx> children 0) (segs-safe-loop (cdr segs) depth (fx- children 1)))
+             ((fx> depth 0) (segs-safe-loop (cdr segs) (fx- depth 1) 0))
+             (t nil)))
           (t
-           (segs-safe-p (cdr segs) (fx+ depth 1)))))))
+           (segs-safe-loop (cdr segs) depth (fx+ children 1)))))))
+
+  ;; Verifies that relative segments never traverse above depth zero, rejecting invalid negative starting depths.
+  (def segs-safe-p ((segs SegList) (depth i64)) -> bool
+    (and (fx>= depth 0) (segs-safe-loop segs depth 0)))
 
   ;; Verifies that relative path segments never escape root level starting from depth 0.
   (def segs-safe-root-p ((segs SegList)) -> bool

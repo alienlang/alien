@@ -747,9 +747,9 @@ func xrtAllDefDashP(kw any, i any, n any) any {
 	}
 }
 
-// Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
+// Test whether a column-0 form head matches def|defun|defun-local|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
 func xrtDefKeywordP(kw any) any {
-	return alOr(alEqual(kw, "def"), func() any { return alOr(alEqual(kw, "defun"), func() any { return alOr(alEqual(kw, "defmacro"), func() any { return alOr(alEqual(kw, "defvar"), func() any { return alOr(alEqual(kw, "defconst"), func() any { return alOr(alEqual(kw, "defstruct"), func() any { return alOr(alEqual(kw, "defn"), func() any { return alAnd((alLen(kw) >= 4), func() any { return alAnd(s.startsWith(kw, "def-"), func() any { return xrtAllDefDashP(kw, 4, alLen(kw)) }) }) }) }) }) }) }) }) })
+	return alOr(alEqual(kw, "def"), func() any { return alOr(alEqual(kw, "defun"), func() any { return alOr(alEqual(kw, "defun-local"), func() any { return alOr(alEqual(kw, "defmacro"), func() any { return alOr(alEqual(kw, "defvar"), func() any { return alOr(alEqual(kw, "defconst"), func() any { return alOr(alEqual(kw, "defstruct"), func() any { return alOr(alEqual(kw, "defn"), func() any { return alAnd((alLen(kw) >= 4), func() any { return alAnd(s.startsWith(kw, "def-"), func() any { return xrtAllDefDashP(kw, 4, alLen(kw)) }) }) }) }) }) }) }) }) }) })
 }
 
 // Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
@@ -784,7 +784,7 @@ func xrtScanNameEnd(ln any, i any, n any) any {
 	}
 }
 
-// Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition.
+// Extract the top-level defined symbol name from a column-0 source line (plain or generic header), or return nil if not a definition.
 func xrtExtractDefName(ln any) any {
 	n := alLen(ln)
 	if ((n < 5) || (!(alAt(ln, 0) == 40))) {
@@ -795,7 +795,8 @@ func xrtExtractDefName(ln any) any {
 		if ((!alTruthy(xrtDefKeywordP(kw))) || (kwEnd >= n) || (!(alTruthy(xrtHwsByteP(alAt(ln, kwEnd)))))) {
 			return nil
 		} else {
-			nmStart := xrtSkipHws(ln, kwEnd, n)
+			nm0 := xrtSkipHws(ln, kwEnd, n)
+			nmStart := func() any { if ((nm0 < n) && (alAt(ln, nm0) == 40)) { return xrtSkipHws(ln, alWrap((nm0 + 1)), n) }; return nm0 }()
 			nmEnd := xrtScanNameEnd(ln, nmStart, n)
 			if (nmEnd > nmStart) {
 				return alSub(ln, nmStart, nmEnd)
@@ -1749,7 +1750,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{"bench/mini_alien.aln", "bench/workload_eval.aln", "bench/f64_bench_run.aln", "bench/hmac_bench_run.aln", "bench/air_perf_gate.aln", "bench/run_bench.aln", "bench/verify/verif_targets.aln", "bench/verify/opt_law_obligations.aln", "bench/verify/audit_verif.aln", "bench/verify/run_verify.aln"}
 	scriptFs := []any{"scripts/render-src.aln", "scripts/update-bench-docs.aln"}
-	testFs := []any{"tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/legacy_callgraph_check.aln"}
+	testFs := []any{"tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/exp_sse_regress_test.aln", "tests/exp_jsonrpc_regress_test.aln", "tests/legacy_callgraph_check.aln"}
 	return append(srcFs, append(toolFs, append(libFs, append(expFs, append(exFs, append(benchFs, append(scriptFs, testFs)))))))
 }
 
@@ -2118,10 +2119,16 @@ func xrtCmdSummarySelftest(cfg any) any {
 		_w5 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
 		dd2 := xrtDupDefsCheck(ddRoot)
 		f13 := xrtStCheck((!(alAt(dd2, 0) == 0)), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12)
-		_w6 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n")
+		_w6 := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
+		dd2b := xrtDupDefsCheck(ddRoot)
+		f13b := xrtStCheck((!(alAt(dd2b, 0) == 0)), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13)
+		_w6b := writeFile(sh.pathJoin(ddTools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
 		_w7 := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
 		dd3 := xrtDupDefsCheck(ddRoot)
-		f14 := xrtStCheck((!(alAt(dd3, 0) == 0)), "case3b dup_defs_check missed a cross-module repeat in src/", f13)
+		f14a := xrtStCheck((!(alAt(dd3, 0) == 0)), "case3b dup_defs_check missed a cross-module repeat in src/", f13b)
+		_w7b := writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
+		dd3b := xrtDupDefsCheck(ddRoot)
+		f14 := xrtStCheck((!(alAt(dd3b, 0) == 0)), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a)
 		p4Log := sh.pathJoin(tdir, "p4.log")
 		s4a := xrtRunWave(xrtNewState(true), 2, []any{xrtCmdJob("fake-p1", "", []any{"/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"}, nil, nil, nil), xrtCmdJob("fake-p2", "", []any{"/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""}, nil, nil, nil), xrtCmdJob("fake-p3", "", []any{"/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""}, nil, nil, nil), xrtCmdJob("fake-p4", p4Log, []any{"/bin/sh", "-c", "echo saved-line; exit 0"}, nil, nil, nil)})
 		r4 := xrtSummary(s4a)

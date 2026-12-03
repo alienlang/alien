@@ -20,6 +20,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Static Binding & Well-Formedness Checks](#static-binding--well-formedness-checks)
 4. [Data Types, Generics, `struct`, `data`, and `match`](#data-types-generics-struct-data-and-match)
    - [Optional Gradual & Generic Type Hints](#optional-gradual--generic-type-hints)
+   - [Reading Alien Types: TypeScript, Rust & Lean 4 Mental Translation](#reading-alien-types-typescript-rust--lean-4-mental-translation)
    - [Parameterized Built-In Containers](#parameterized-built-in-containers)
    - [Explicit Function-Level Type Parameters](#explicit-function-level-type-parameters)
    - [Statically Checked Function Types](#statically-checked-function-types)
@@ -62,7 +63,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 
 ## Overview & Core Principles
 
-Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux x86-64 ELF64 executables, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs.
+Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux x86-64 and AArch64 ELF64 executables, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs.
 
 - **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with 12 type-directed polymorphic defaults (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
 - **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way `pvec` vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable `bytes-*`) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
@@ -130,7 +131,7 @@ Key rules for `f64` literals:
 - **Tooling behavior**:
   - `alien-opt` never rewrites `f64` expressions (all arithmetic laws require a proven integer/fixnum operand and constant folding only folds integers), preserves `0.0` vs `-0.0` as distinct, and prints float literals back as literals.
   - `alien-lean` fails closed: a float literal anywhere in a program is a parse error (`not modelled`), and the Lean `aPrint` model bars float-like symbols identically to the runtime.
-  - `alien-render` emits plain host float literals in Python/JS/TS/Rust and keeps them verbatim in `compact`.
+  - `alien-render` emits plain host float literals in Python/JS/TS/Rust/Go/Erlang and keeps them verbatim in `compact`.
 
 ### Exact `f64` Text Round-Tripping (Ryu & Eisel-Lemire)
 
@@ -172,6 +173,9 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
 - `alien-render` (code-review & compact renderer)
+- `alien-fmt` (source formatter)
+- `alien-verify` (native certifying formal verifier)
+- `alien-link` (incremental XAO linker & CLI pre-scanner)
 - `alien-lean` (agrees on all constructs except float literals, which fail closed as unmodeled)
 
 ---
@@ -433,7 +437,7 @@ Defining `(struct Point (x f64) (y f64))` generates:
 (def score-result ((opt (Option (Result i64 str)))) -> (i64 (>= result 0))
   (match opt
     (None 0)
-    ((Some (Ok n)) :when (> n 10) (* n 2))
+    ((Some (Ok n)) :when (and (> n 10) (<= n 1000)) (* n 2))
     ((Some (Ok n)) :when (> n 0) n)
     ((Some (Ok _)) 0)
     ((Some (Err _msg)) 0)))
@@ -454,7 +458,7 @@ pub enum Result<Ok, Err> { Ok(Ok), Err(Err) }
 pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
     match opt {
         Option::None => 0,
-        Option::Some(Result::Ok(n)) if n > 10 => n * 2,
+        Option::Some(Result::Ok(n)) if n > 10 && n <= 1000 => n * 2,
         Option::Some(Result::Ok(n)) if n > 0 => n,
         Option::Some(Result::Ok(_)) => 0,
         Option::Some(Result::Err(_msg)) => 0,
@@ -590,7 +594,7 @@ Alien organizes multi-file programs using `(module ...)` / `(export ...)` / `(im
 ```
 
 Module compilation and linking guarantees:
-- **Search & caching**: `--lib-dir <dir>` locates imported modules on disk; `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG7`/`XAO6`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
+- **Search & caching**: `--lib-dir <dir>` locates imported modules on disk; `--auto-xao` compiles and links changed modules incrementally via HMAC-SHA256-authenticated `XSG8`/`XAO7`/`XPL2`/`XIF1` caches. See [CLI & Tooling](cli-and-tooling.md) for cache directory permissions and `alien-link` flags.
 - **Path & export safety**: Strict symlink, path-traversal, and export-visibility checks prevent importing unexported or out-of-tree definitions.
 - **Compiler-derived cross-module interfaces**: Each module's interface (`struct`/`data` definitions, `type` aliases, `!` uniqueness, and explicitly typed or polymorphic signatures) is emitted by the compiler itself, so cross-module `struct`/ADT/`match` use, uniqueness (`UNIQ_EXPORT`/`UNIQ_CHECKED`), and static type/arity checks behave identically to whole-program builds. Inferred-only (unannotated) types are not exported.
 - **Cross-module capability soundness**: Capabilities are enforced across `.xao2` boundaries (`CAP_EXPORT`/`CAP_CHECKED`); for example, a pure function in module A calling an `!io` function in module B is rejected at link time with `Capability error ... requires !io`.
@@ -604,11 +608,11 @@ Every function without capability tags is **pure**. Functions performing side ef
 | Function Tag | `--caps` Token | Covers |
 |---|---|---|
 | *(none)* | — | Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`future`, `-O2` CSE/DCE/LICM, and Lean 4 extraction) |
-| `!io` | `io` | `print`, `print-err`, `read-line`, `cli-args`, `sys-argv`, `sys-time-ns` |
-| `!fs-ro` | `fs-ro` | Read-only filesystem: `read-file`, `mmap-file`, `sys-stat`, `sys-readdir` |
-| `!fs` *(or `!fs-rw`)* | `fs`, `fs-rw` | Filesystem writes (`write-file`, `bytes-write-file`, `xa-write-elf-raw`, `sys-mkdir`, `sys-rename`, `sys-unlink`). Note: `!fs` grants both `fs-ro` and `fs-rw`, and `fs-rw` implies `fs-ro`. |
+| `!io` | `io` | `print`, `print-err`, `write-stdout`, `read-line`, `cli-args`, `sys-argv`, `sys-time-ns` |
+| `!fs-ro` | `fs-ro` | Read-only filesystem: `read-file`, `mmap-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir` |
+| `!fs` *(or `!fs-rw`)* | `fs`, `fs-rw` | Filesystem writes (`write-file`, `append-file`, `bytes-write-file`, `xa-write-elf-raw`, `sys-mkdir`, `sys-rename`, `sys-unlink`). Note: `!fs` grants both `fs-ro` and `fs-rw`, and `fs-rw` implies `fs-ro`. |
 | `!net` | `net` | TCP actor nodes (`node-listen`, `node-connect`, `make-pid`) and `AF_UNIX` sockets (`unix-*`) |
-| `!exec` | `exec` | Subprocess execution (`sys-exec`) |
+| `!exec` | `exec` | Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`) |
 | `!actors` | `actors` | OS-thread actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`) |
 | `!jit` | `jit` | Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`) |
 | `!try` | `try` | Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`) |
@@ -662,7 +666,7 @@ For typed, composable error handling, import the standard modules with `--lib-di
   - Combinators: `option-unwrap-or`, `option-map`, `option-and-then`, `option-or`, `result-unwrap-or`, `result-map`, `result-map-err`, `result-and-then`, `result-to-option`, `option-to-result`.
   - Safe container lookups & wrappers: `map-get-opt`, `vec-get-opt`, `pvec-get-opt`, `list-head-opt`, `from-try` (adapts `#(ok v)` / `#(err msg)` into `Result`), and `parse-lisp-result`.
 - **Effectful `lib/result_io.aln`** (separated so pure callers of `lib/result.aln` stay `--caps none`):
-  - `try-result` macro (expands directly over `xa-try` so inline effectful lambdas check against caller capabilities), plus `try-read-file` (`!fs-ro !try`), `try-mmap-file` (`!fs-ro !try`), `try-write-file` (`!fs-rw !try`), and `try-sys-exec` (`!exec !try`).
+  - All five wrappers are **macros** (`try-result`, `try-read-file` needing `!fs-ro !try`, `try-mmap-file` needing `!fs-ro !try`, `try-write-file` needing `!fs-rw !try`, and `try-sys-exec` needing `!exec !try`) expanding directly over `xa-try` with typed bindings. Because the module compiles to zero functions, `(import result_io)` works under any `--caps` mask and each expansion's capabilities are checked against the caller (as macros, they are not first-class function values).
 - **Hygienic propagation macros (`lib/macros.aln`)**:
   - `let-result` and `let-some` short-circuit on `Err` / `None` using `result/Ok`/`result/Err` and `result/Some`/`result/None` by default, or accept an explicit leading constructor pair `(let-result (MyOk MyErr) ...)` / `(let-some (MySome MyNone) ...)` for custom or module-local ADTs.
   - `let-ok` propagates tuple/vector pairs `(cons 'ok v)` / `(cons t v)` / `#(ok v)` vs. `(cons 'err e)` / `(cons nil e)` / `#(err e)`.
@@ -809,6 +813,9 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
 - **Per-actor heaps & stacks**: Each actor runs on its own OS thread with a lean `256 KB` private `gs:` TLS nursery (zero global stop-the-world GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` with backtrace and exit code 1 rather than SIGSEGV; the main thread's stack limit comes from `RLIMIT_STACK`, capped at `1 GiB`).
 - **Lock-free MPSC mailboxes**: `send` enqueues into the target's lock-free MPSC mailbox (`lock cmpxchg`/`xchg`); `recv` and `(recv-timeout ms)` block via `futex`.
 - **Selective `recv-match`**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
+
+  **Alien:**
+
   ```lisp
   (def- collect-results ((k i64) (acc i64)) -> i64 !actors
     (if (<= k 0)
@@ -819,6 +826,26 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
         ((:after 5000)
          (error "Timed out waiting for actor worker result")))))
   ```
+
+  **Rendered Erlang (`build/alien --render erl`):**
+
+  ```erlang
+  % local
+  % !caps: !actors
+  % -spec collect_results(integer(), integer()) -> integer().
+  collect_results(K, Acc) ->
+      case (K =< 0) of
+          true -> Acc;
+          false ->
+              receive
+                  {workresult, Id, Val} when (Id > 0) -> collect_results((K - 1), (Acc + Val))
+              after 5000 ->
+                  error("Timed out waiting for actor worker result")
+              end
+      end.
+  ```
+
+  See full rendered Erlang views of the runnable actor demos in [`src_rendered/erlang/examples/multicore_actors.erl`](../src_rendered/erlang/examples/multicore_actors.erl) and [`src_rendered/erlang/examples/tcp_actors.erl`](../src_rendered/erlang/examples/tcp_actors.erl).
 - **Monitoring**: `(monitor pid)` notifies the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across OS threads with zero copies (`eq` preserves pointer identity across fan-out).
 - **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
@@ -852,7 +879,7 @@ The embedded standard library (including the 12 public stdlib functions: 6 persi
   - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`.
   - `<=`, `>=`, and unary `-` are **not** defined on `f64` and raise `Expected integer` in both modes. Negate a float with `(* a -1.0)` or `(* a (f64 "-1.0"))`.
 - **`f32-vec` reductions accumulate in `f64`**:
-  - `f32-vec-dot` and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus 40 elements of `1e30` produce `4.0e+61`, matching 3 elements giving `3.0e+60`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
+  - `f32-vec-dot` and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus `f32-vec-dot` on 40 elements of `1e30` produces `~4.0e+61` (`4.0000001203797307e+61`), matching 3 elements giving `~3.0e+60` (`3.000000090284798e+60`) rather than overflowing to `inf`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
   - `f32-vec-add` and `f32-vec-scale` are element-wise IEEE `f32` operations on every path (producing `inf` on `f32` overflow).
 - **`i32-vec` arithmetic**:
   - `i32-vec-add` wraps 32-bit lanes modulo `2^32`; `i32-vec-dot` and `i32-vec-sum` return exact arbitrary-precision integers.
@@ -872,13 +899,10 @@ The embedded standard library (including the 12 public stdlib functions: 6 persi
 
 ### Tail Calls
 
-Tail calls execute in constant stack space, including `funcall` and `apply` in tail position, so loops written with `(apply f (list ...))` can run for millions of iterations without growing the stack.
+Tail calls execute in constant stack space across all backends (legacy x86-64, AIR x86-64 `air-m4b`, and AIR AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack `rt_tail_guard` return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps on both legacy and AIR backends.
 
-> **Caveat (Declared Return Types `-> T`, including `-> any`)**:
-> Inside a function that declares a return type (`-> T`, including `-> any`), `funcall`, `apply`, and calls to callees that may return multiple values are **not** tail calls on either the default backend or AIR. The caller must keep its stack frame to check the returned value against `T` (or truncate to a single value for `-> any`) after the call returns, so millions of tail `funcall`s inside a `-> any` function (e.g., 3,000,000 iterations) will end in `LispError: Stack overflow`.
-> - A **direct** tail call to a known function with the same declared return guard (for instance, a `-> i64` function calling itself or another `-> i64` function) or to a callee that provably returns a single value remains a proper tail call.
-> - Functions with **no** declared return type are unaffected.
-> - On the AIR backends, a mutually recursive pair of functions returning a `struct` type is also not tail-called.
+> **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
+> Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.
 
 Additional `apply` and profiling rules:
 - **`apply` fast path**: Uses a fast path when the target is a fixed-arity closure called with `<= 6` arguments; all other cases (variadic builtins, `> 6` arguments, arity mismatch, improper list) fall back to the ordinary call path with exact diagnostics.

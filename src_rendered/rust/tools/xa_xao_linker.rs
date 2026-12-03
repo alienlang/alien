@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 628 fns, 0 structs | 166 effectful]
+// [Alien pure view (rust) | 627 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -54,8 +54,6 @@ pub type XalIdxObjPair = (i64, Vec<Val>);
 pub type XalStrAnyPair = (String, Val);
 
 pub type XalStrV256 = Vec<Vec<String>>;
-
-pub type XalIntV256 = Vec<Vec<i64>>;
 
 /// Return the smaller of two fixnum integers.
 pub fn xal_min2(a: i64, b: i64) -> i64 {
@@ -209,7 +207,7 @@ pub fn xal_check_range(buf: String, pos: i64, rlen: i64, what: String) -> Val {
     }
 }
 
-/// Validate that a decoded XAO6 section length is non-negative and within the 256 MiB cap.
+/// Validate that a decoded XAO7 section length is non-negative and within the 256 MiB cap.
 pub fn xal_check_sec_len(v: i64, what: String) -> i64 {
     if ((v < 0) || (v > 268435456)) {
         panic!("{}", concat("Invalid or oversized section length: ", what));
@@ -288,42 +286,30 @@ pub fn xal_v256_ref<A>(v: Vec<Vec<A>>, idx: i64) -> A {
     }
 }
 
-/// Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
-pub fn xal_u64bin_to_v256_loop(bin: String, pos: i64, n: i64, acc: XalIntList) -> XalIntV256 {
-    if (pos >= n) {
-        xal_list_to_v256(reverse(acc))
-    } else {
-        xal_u64bin_to_v256_loop(bin, al_wrap((pos + 8)), n, cons(xal_read_u64_at(bin, pos), acc))
-    }
-}
-
-/// Unpack a packed u64 address table binary into an O(1) 256-way vector.
-pub fn xal_u64bin_to_v256(bin: String) -> XalIntV256 {
-    let n = bin.len();
-    if (!((n & 7) == 0)) {
-        panic!("{}", "Truncated u64 table");
-    } else if (n == 0) {
-        vec![]
-    } else {
-        xal_u64bin_to_v256_loop(bin, 0, n, None)
-    }
-}
-
 /// String comparison & 100% tail-recursive natural bottom-up merge sort
-/// Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
-pub fn xal_str_cmp_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
+/// Compare bytes from the first nonmatching word or the remaining short suffix.
+pub fn xal_str_cmp_byte_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
     if (i >= lim) {
         0
     } else {
         let ca = al_at(a, i);
         let cb = al_at(b, i);
         if (ca == cb) {
-            xal_str_cmp_loop(a, b, al_wrap((i + 1)), lim)
+            xal_str_cmp_byte_loop(a, b, al_wrap((i + 1)), lim)
         } else if (ca < cb) {
             -1
         } else {
             1
         }
+    }
+}
+
+/// Skip equal four-byte chunks of shared prefixes without changing byte order on a mismatch.
+pub fn xal_str_cmp_loop(a: String, b: String, i: i64, lim: i64) -> i64 {
+    if ((al_wrap((i + 4)) <= lim) && (bytes_u32_at(a, i) == bytes_u32_at(b, i))) {
+        xal_str_cmp_loop(a, b, al_wrap((i + 4)), lim)
+    } else {
+        xal_str_cmp_byte_loop(a, b, i, lim)
     }
 }
 
@@ -740,17 +726,6 @@ pub fn xal_read_regular(path: String) -> Val {
     }
 }
 
-/// Read a non-directory file directly without !try for !actors worker contexts.
-// !caps: !fs-ro
-pub fn xal_read_regular_notry(path: String) -> Val {
-    let st = sys_stat(path);
-    if (st.is_none() || al_truthy(nth(3, st))) {
-        None
-    } else {
-        xal_read_input_notry(path)
-    }
-}
-
 /// Returns the file bytes only if a valid tag for exactly these bytes exists; else nil.
 // !caps: (!fs-ro !try)
 pub fn xal_read_authentic(key: String, path: String) -> Val {
@@ -766,8 +741,8 @@ pub fn xal_read_authentic(key: String, path: String) -> Val {
 /// Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
 // !caps: !fs-ro
 pub fn xal_read_authentic_notry(key: String, path: String) -> Val {
-    let data = xal_read_regular_notry(path);
-    let mac = xal_read_regular_notry(xal_mac_path(path));
+    let data = xal_read_input_notry(path);
+    let mac = xal_read_input_notry(xal_mac_path(path));
     if ((!data.is_none()) && (!mac.is_none()) && (mac.len() == 32) && (mac == hmac_sha256(key, xal_mac_msg(path, data)))) {
         data
     } else {
@@ -1459,7 +1434,7 @@ pub fn xal_pack_rel_pairs_loop(rps: Vec<XalIntPair>, acc: XalStrList) -> String 
     }
 }
 
-/// Sort x86-64 relocations by offset and pack them into the XAO6 binary relocation table.
+/// Sort x86-64 relocations by offset and pack them into the XAO7 binary relocation table.
 pub fn xal_pack_rel_pairs(rps: Vec<XalIntPair>) -> String {
     if rps.is_none() {
         ""
@@ -1487,7 +1462,7 @@ pub fn xal_untag_rel_pairs<V>(tagged: Vec<(i64, V)>, acc: Vec<V>) -> Vec<V> {
     }
 }
 
-/// Sort AArch64 relocations by low-29-bit offset and pack them into the XAO6 relocation table.
+/// Sort AArch64 relocations by low-29-bit offset and pack them into the XAO7 relocation table.
 pub fn xal_pack_rel_pairs_a64(rps: Vec<XalIntPair>) -> String {
     if rps.is_none() {
         ""
@@ -1576,7 +1551,7 @@ pub fn xal_pack_u64_map_loop(keys: XalStrList, mp: XalIntMap, acc: XalStrList) -
     }
 }
 
-/// Deterministically pack a uniqueness or capability bitmask map into canonical XAO6 binary form.
+/// Deterministically pack a uniqueness or capability bitmask map into canonical XAO7 binary form.
 pub fn xal_pack_u64_map(mp: XalIntMap) -> String {
     let keys = map_keys(mp);
     if keys.is_none() {
@@ -1597,7 +1572,7 @@ pub fn xal_unpack_u64_map_loop(bin: String, pos: i64, n: i64, mp: XalIntMap) -> 
     }
 }
 
-/// Unpack a binary uniqueness or capability bitmask table from an XAO6 object.
+/// Unpack a binary uniqueness or capability bitmask table from an XAO7 object.
 pub fn xal_unpack_u64_map(bin: String) -> XalIntMap {
     if (bin.len() == 0) {
         HashMap::new()
@@ -1711,44 +1686,44 @@ pub fn xal_encode_xao2(obj: Vec<Val>) -> String {
     bytes_concat(vec!["XAO7", bytes_u32(flags), bytes_u32(obj_id.len()), bytes_u32(init_s.len()), bytes_u32(tb.len()), bytes_u32(gb.len()), bytes_u32(mb.len()), bytes_u32(cb.len()), bytes_u32(td.len()), bytes_u32(gd.len()), bytes_u32(md.len()), bytes_u32(cd.len()), bytes_u32(tr.len()), bytes_u32(cr.len()), bytes_u32(rs.len()), bytes_u32(ex.len()), bytes_u32(xc.len()), bytes_u32(ue.len()), bytes_u32(uc.len()), bytes_u32(ce.len()), bytes_u32(cc.len()), bytes_u32(bt.len()), bytes_u32(ute_u32), obj_id, init_s, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc, bt])
 }
 
-/// Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+/// Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+pub fn xal_btbl_field_end(bin: String, pos: i64, n: i64, clen: i64, need: i64) -> i64 {
+    let p1 = al_wrap((pos + 4));
+    if (p1 > n) {
+        -1
+    } else {
+        let off = bytes_u32_at(bin, pos);
+        if (off == 4294967295) {
+            let p2 = al_wrap((p1 + 4));
+            if (p2 > n) {
+                -1
+            } else {
+                let end = al_wrap((p2 + bytes_u32_at(bin, p1)));
+                if (end <= n) {
+                    end
+                } else {
+                    -1
+                }
+            }
+        } else if (al_wrap((off + need)) <= clen) {
+            p1
+        } else {
+            -1
+        }
+    }
+}
+
+/// Validate packed BTBL framing and local .cdata bounds before exposing an XAO7 payload.
 pub fn xal_validate_btbl_bin(bin: String, pos: i64, n: i64, clen: i64) -> bool {
     if (pos == n) {
         true
-    } else if (al_wrap((pos + 4)) > n) {
-        None
     } else {
-        let o1 = xal_read_u32_at(bin, pos);
-        let (ok1, p1) = (if (o1 == 4294967295) { (if (al_wrap((pos + 8)) > n) { (None, 0) } else { {
-    let sl = xal_read_u32_at(bin, al_wrap((pos + 4)));
-    let np = al_wrap((pos + al_wrap((8 + sl))));
-    if ((sl >= 0) && (np <= n)) {
-        (true, np)
-    } else {
-        (None, 0)
-    }
-} }) } else { (if ((o1 >= 0) && (al_wrap((o1 + 16)) <= clen)) { (true, al_wrap((pos + 4))) } else { (None, 0) }) });
-        if ((!al_truthy(ok1)) || (al_wrap((p1 + 4)) > n)) {
+        let p1 = xal_btbl_field_end(bin, pos, n, clen, 16);
+        if (p1 < 0) {
             None
         } else {
-            let o2 = xal_read_u32_at(bin, p1);
-            if (o2 == 4294967295) {
-                if (al_wrap((p1 + 8)) > n) {
-                    None
-                } else {
-                    let sl2 = xal_read_u32_at(bin, al_wrap((p1 + 4)));
-                    let np2 = al_wrap((p1 + al_wrap((8 + sl2))));
-                    if ((sl2 >= 0) && (np2 <= n)) {
-                        xal_validate_btbl_bin(bin, np2, n, clen)
-                    } else {
-                        None
-                    }
-                }
-            } else if ((o2 >= 0) && (al_wrap((o2 + 1)) <= clen)) {
-                xal_validate_btbl_bin(bin, al_wrap((p1 + 4)), n, clen)
-            } else {
-                None
-            }
+            let p2 = xal_btbl_field_end(bin, p1, n, clen, 1);
+            (if (p2 >= 0) { xal_validate_btbl_bin(bin, p2, n, clen) } else { None })
         }
     }
 }
@@ -1840,7 +1815,7 @@ pub fn xal_unpack_syms_v256_loop(bin: String, pos: i64, n: i64, acc: XalStrList)
     }
 }
 
-/// Build an O(1) 256-way symbol lookup vector from an XAO6 object's rel-syms binary.
+/// Build an O(1) 256-way symbol lookup vector from an XAO7 object's rel-syms binary.
 pub fn xal_unpack_syms_v256(bin: String) -> XalStrV256 {
     xal_unpack_syms_v256_loop(bin, 0, bin.len(), None)
 }
@@ -2752,9 +2727,9 @@ pub fn xal_parse_xao1(text: String) -> Val {
     (al_at(r, 0), al_at(r, 1))
 }
 
-/// Check whether a byte is Lisp whitespace recognized by the signature scanner.
+/// Check whether a byte is Lisp whitespace recognized by the signature scanner (matches parse-lisp).
 pub fn xal_is_lisp_ws(c: i64) -> bool {
-    ((c == 32) || ((c == 10) || ((c == 9) || ((c == 13) || ((c == 12) || ((c == 11) || ((c >= 28) && (c <= 31))))))))
+    ((c == 32) || ((c == 10) || ((c == 9) || (c == 13))))
 }
 
 /// Check whether a byte delimits a Lisp atom token in the signature scanner.
@@ -3006,8 +2981,6 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
         let c = al_at(s, i);
         if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
             xal_scan_loop(s, bytes_skip_ws(s, al_wrap((i + 1))), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
-        } else if al_truthy(xal_is_lisp_ws(c)) {
-            xal_scan_loop(s, al_wrap((i + 1)), n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, mst)
         } else if (c == 59) {
             let nl = bytes_find_byte(s, al_wrap((i + 1)), 10);
             let ni = (if (nl < 0) { n } else { al_wrap((nl + 1)) });
@@ -3048,6 +3021,18 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                 let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
                 xal_scan_loop(s, ni, n, depth, None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
             }
+        } else if ((c == 35) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 40)) {
+            if (depth == bdepth) {
+                xal_scan_loop(s, al_wrap((i + 2)), n, al_wrap((depth + 1)), None, 0, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
+            } else if al_truthy(xal_scan_in_hdr_p(hst)) {
+                let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), 0, mst, defuns, ldefuns, top_ord);
+                xal_scan_loop(s, al_wrap((i + 2)), n, al_wrap((depth + 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else {
+                let nmst0 = (if ((hst == 7) || (hst == 8)) { xal_push_decl_tok(mst, "#(") } else { mst });
+                let nmst = (if ((hst == 4) && (depth == al_wrap((bdepth + 3)))) { map_put(nmst0, 8, al_wrap((al_at(nmst0, 8) + 1))) } else { nmst0 });
+                let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
+                xal_scan_loop(s, al_wrap((i + 2)), n, al_wrap((depth + 1)), None, nhst, hkind, hname, pc, defuns, ldefuns, top_ord, refs, nmst)
+            }
         } else if (c == 40) {
             if (depth == bdepth) {
                 if al_truthy(tq) {
@@ -3055,6 +3040,8 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                 } else {
                     xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 1, 0, "", 0, defuns, ldefuns, top_ord, refs, mst)
                 }
+            } else if ((depth == al_wrap((bdepth + 1))) && (hst == 2)) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 15, hkind, "", 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
             } else if ((depth == al_wrap((bdepth + 1))) && (hst == 3)) {
                 xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), None, 4, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
             } else if ((depth == al_wrap((bdepth + 2))) && (hst == 4)) {
@@ -3089,6 +3076,8 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                 let cm = (if (hst == 14) { al_at(mst, 10) } else { 0 });
                 let (d2, ld2, to2, nmst) = xal_rec_form_def(hkind, hname, pc, al_at(mst, 7), cm, mst, defuns, ldefuns, top_ord);
                 xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+            } else if ((depth == al_wrap((bdepth + 2))) && (hst == 16)) {
+                xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 3, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
             } else {
                 let nd = al_wrap((depth - 1));
                 let in_decl = ((hst == 6) || ((hst == 7) || (hst == 8)));
@@ -3121,7 +3110,7 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                     xal_scan_loop(s, e, n, depth, None, 6, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "import"))
                 } else if (al_truthy(in_mod) && (tok == "export")) {
                     xal_scan_loop(s, e, n, depth, None, 7, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, "export"))
-                } else if ((tok == "struct") || (tok == "defstruct") || (tok == "data") || (tok == "defmacro")) {
+                } else if ((tok == "struct") || (tok == "defstruct") || (tok == "data") || (tok == "type") || (tok == "defmacro")) {
                     xal_scan_loop(s, e, n, depth, None, 8, 0, "", 0, defuns, ldefuns, top_ord, nrefs, xal_decl_start(mst_tr, tok))
                 } else {
                     xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
@@ -3133,7 +3122,7 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                     xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
                 }
             } else if (hst == 3) {
-                if (tok == "nil") {
+                if ((!(c == 124)) && (tok == "nil")) {
                     xal_scan_loop(s, e, n, depth, None, 9, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
                 } else {
                     xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
@@ -3150,7 +3139,7 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
     let um0 = al_at(mst_tr, 7);
     let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << (k & 63)))) == 0)) { (um0 | al_wrap((1 << (k & 63)))) } else { um0 });
     map_put(map_put(mst_tr, 7, um1), 8, al_wrap((ptok + 1)))
-} } else { (if ((depth == al_wrap((bdepth + 4))) && al_truthy(is_sym) && (tok == "!unique") && (al_at(mst_tr, 8) == 2)) { {
+} } else { (if ((depth == al_wrap((bdepth + 4))) && al_truthy(is_sym) && ((tok == "!unique") || (tok == "!vec") || (tok == "!map")) && (al_at(mst_tr, 8) == 2)) { {
     let k = al_wrap((pc - 1));
     let um0 = al_at(mst_tr, 7);
     let um1 = (if ((k >= 0) && (k < 60) && ((um0 & al_wrap((1 << (k & 63)))) == 0)) { (um0 | al_wrap((1 << (k & 63)))) } else { um0 });
@@ -3202,6 +3191,14 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
             } else if (hst == 14) {
                 let cm = (if al_truthy(is_sym) { (al_at(mst_tr, 10) | xal_cap_tok_mask(tok)) } else { al_at(mst_tr, 10) });
                 xal_scan_loop(s, e, n, depth, None, 14, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(mst_tr, 10, cm))
+            } else if (hst == 15) {
+                if al_truthy(is_int) {
+                    xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
+                } else {
+                    xal_scan_loop(s, e, n, depth, None, 16, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
+                }
+            } else if (hst == 16) {
+                xal_scan_loop(s, e, n, depth, None, 16, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
             } else {
                 xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
             }
@@ -3508,10 +3505,16 @@ pub fn xal_read_manifest_loop(text: String, pos: i64, n: i64, man_dir: String, a
 /// The linker gives each file its own scope for `def-`/`defun-local` helpers (a private helper may shadow a public name of
 /// another file inside its own unit), so only two PUBLIC definitions of one name in different files are an error here
 /// (the whole-program CLI path rejects private collisions too, since it has one flat scope).
-/// Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil otherwise.
+/// Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil otherwise.
 pub fn xal_dup_def_name(f: Val) -> Val {
-    if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && symbolp(nth(1, f)) && ((head(f).to_string() == "def") || (head(f).to_string() == "defun") || (head(f).to_string() == "def-") || (head(f).to_string() == "defun-local"))) {
-        cons((nth(1, f)).to_string(), ((head(f).to_string() == "def") || (head(f).to_string() == "defun")))
+    if (pairp(f) && pairp(tail(f)) && symbolp(head(f)) && ((head(f).to_string() == "def") || (head(f).to_string() == "defun") || (head(f).to_string() == "def-") || (head(f).to_string() == "defun-local"))) {
+        let hdr = nth(1, f);
+        let nm = (if symbolp(hdr) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr))) { head(hdr) } else { None }) });
+        if al_truthy(nm) {
+            cons(nm.to_string(), ((head(f).to_string() == "def") || (head(f).to_string() == "defun")))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -3668,6 +3671,8 @@ pub fn xal_dup_fast_loop(s: Val, i: Val, n: Val, depth: Val, st: Val, is_pub: Va
         } else if (c == 40) {
             if (depth == 0) {
                 xal_dup_fast_loop(s, al_wrap((i + 1)), n, 1, 1, None, None, acc)
+            } else if (st == 2) {
+                cons(None, None)
             } else {
                 xal_dup_fast_loop(s, al_wrap((i + 1)), n, al_wrap((depth + 1)), 0, None, None, acc)
             }
@@ -4800,9 +4805,9 @@ pub fn xal_format_missing(miss_list: XalStrList) -> String {
     bytes_concat(vec!["Unresolved symbols (", tot.to_string(), "): ", prev, more])
 }
 
-/// Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
-/// Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
-pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_v256: XalIntV256) -> Val {
+/// Pass 2b: Per-object and split-slice relocation patching (local bit31 or packed external VA index)
+/// Resolve a local relocation from its section VA, or index the packed external VA table directly.
+pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_bin: String) -> Val {
     if (tc >= 2147483648) {
         let bva = al_at(base_vas, ((tc >> 29) & 3));
         if (bva == 0) {
@@ -4810,25 +4815,27 @@ pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_v256: XalIntV256) -> 
         } else {
             al_wrap((bva + (tc & 536870911)))
         }
+    } else if (tc < (vas_bin.len() >> 3)) {
+        bytes_u64_at(vas_bin, al_wrap((tc << 3)))
     } else {
-        xal_v256_ref(vas_v256, tc)
+        panic!("{}", "Relocation symbol index out of bounds");
     }
 }
 
 /// Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let rel_off = xal_read_u32_at(rel_bin, pos);
-        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let rel_off = bytes_u32_at(rel_bin, pos);
+        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
         if ((rel_off < 0) || (al_wrap((rel_off + 4)) > tlim)) {
             vec![None, concat("Object ", obj_id, ": TEXT_REL32 offset out of range")]
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted TEXT_REL32")]
         } else {
-            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
@@ -4838,7 +4845,7 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
                 } else {
                     let c1 = (if (rel_off > prev) { cons((&tbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
                     let c2 = cons(bytes_u32(rel), c1);
-                    xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, al_wrap((rel_off + 4)), c2, obj_id)
+                    xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, al_wrap((rel_off + 4)), c2, obj_id)
                 }
             }
         }
@@ -4846,13 +4853,13 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
 }
 
 /// Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, a64_cfg: Vec<Val>, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, a64_cfg: Vec<Val>, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = (if (prev < tlim) { cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let raw_off = xal_read_u32_at(rel_bin, pos);
-        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let raw_off = bytes_u32_at(rel_bin, pos);
+        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
         let kind = ((raw_off >> 29) & 7);
         let rel_off = (raw_off & 536870911);
         let rsize = (if (kind >= 2) { 8 } else { 4 });
@@ -4865,7 +4872,7 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted AArch64 text relocation")]
         } else {
-            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
@@ -4888,7 +4895,7 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                             let base_op = (if (kind == 0) { 2483027968 } else { 335544320 });
                             let word = (base_op | ((delta >> 2) & 67108863));
                             let c2 = cons(bytes_u32(word), c1);
-                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
                         }
                     }
                 } else if (kind == 2) {
@@ -4908,12 +4915,12 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                             let lo12 = (tva & 4095);
                             let add_w = (2432696320 | (al_wrap((lo12 << 10)) | (al_wrap((rd << 5)) | rd)));
                             let c2 = cons(concat(bytes_u32(adrp_w), bytes_u32(add_w)), c1);
-                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
                         }
                     }
                 } else {
                     let c2 = cons(bytes_u64(tva), c1);
-                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
                 }
             }
         }
@@ -4921,25 +4928,25 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
 }
 
 /// Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
-pub fn xal_patch_cdata_loop(cbytes: String, clen: i64, rel_bin: String, pos: i64, rlen: i64, base_vas: Vec<i64>, vas_v256: XalIntV256, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_cdata_loop(cbytes: String, clen: i64, rel_bin: String, pos: i64, rlen: i64, base_vas: Vec<i64>, vas_bin: String, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rlen) {
         let c2 = (if (prev < clen) { cons((&cbytes[prev..clen] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let rel_off = xal_read_u32_at(rel_bin, pos);
-        let tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)));
+        let rel_off = bytes_u32_at(rel_bin, pos);
+        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
         if ((rel_off < 0) || (al_wrap((rel_off + 8)) > clen)) {
             vec![None, concat("Object ", obj_id, ": CDATA_REL64 offset out of range")]
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted CDATA_REL64")]
         } else {
-            let tva = xal_resolve_target(tc, base_vas, vas_v256);
+            let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
                 let c1 = (if (rel_off > prev) { cons((&cbytes[prev..rel_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks) } else { chunks });
                 let c2 = cons(bytes_u64(tva), c1);
-                xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_v256, al_wrap((rel_off + 8)), c2, obj_id)
+                xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_bin, al_wrap((rel_off + 8)), c2, obj_id)
             }
         }
     }
@@ -4956,7 +4963,8 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
         let kind = al_at(job, 0);
         let key = al_at(job, 1);
         let bvas = al_at(job, 6);
-        let vas_v256 = xal_u64bin_to_v256(al_at(job, 7));
+        let vas_bin = al_at(job, 7);
+        let _vas_check = (if ((vas_bin.len() & 7) == 0) { None } else { panic!("{}", "Truncated u64 table") });
         let oid = al_at(job, 8);
         let a64_cfg = al_vec_get_or(job, 10, None);
         if (kind == 0) {
@@ -4964,11 +4972,11 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
             let tr = al_at(job, 3);
             let cb = al_at(job, 4);
             let cr = al_at(job, 5);
-            let pt_res = (if (tr.len() == 0) { vec![tb, None] } else { (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_v256, a64_cfg, 0, None, oid) } else { xal_patch_text_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_v256, 0, None, oid) }) });
+            let pt_res = (if (tr.len() == 0) { vec![tb, None] } else { (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_bin, a64_cfg, 0, None, oid) } else { xal_patch_text_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_bin, 0, None, oid) }) });
             if al_truthy(al_at(pt_res, 1)) {
                 vec![sym("err"), key, al_at(pt_res, 1)]
             } else {
-                let pc_res = (if (cr.len() == 0) { vec![cb, None] } else { xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_v256, 0, None, oid) });
+                let pc_res = (if (cr.len() == 0) { vec![cb, None] } else { xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_bin, 0, None, oid) });
                 if al_truthy(al_at(pc_res, 1)) {
                     vec![sym("err"), key, al_at(pc_res, 1)]
                 } else {
@@ -4979,7 +4987,7 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
             let tb = al_at(job, 2);
             let tr = al_at(job, 3);
             let rng = al_at(job, 4);
-            let pt_res = (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, a64_cfg, al_at(rng, 0), None, oid) } else { xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, al_at(rng, 0), None, oid) });
+            let pt_res = (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, a64_cfg, al_at(rng, 0), None, oid) } else { xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, al_at(rng, 0), None, oid) });
             if al_truthy(al_at(pt_res, 1)) {
                 vec![sym("err"), key, al_at(pt_res, 1)]
             } else {
@@ -4988,7 +4996,7 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
         } else {
             let cb = al_at(job, 4);
             let cr = al_at(job, 5);
-            let pc_res = xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_v256, 0, None, oid);
+            let pc_res = xal_patch_cdata_loop(cb, cb.len(), cr, 0, cr.len(), bvas, vas_bin, 0, None, oid);
             if al_truthy(al_at(pc_res, 1)) {
                 vec![sym("err"), key, al_at(pc_res, 1)]
             } else {
@@ -5980,7 +5988,7 @@ pub fn xal_hash_all_sources(paths: Val, workers: Val) -> Val {
     (fstats, err)
 }
 
-/// 8a2. Parallel Signature Scanning (workers read their own file path — zero main-heap src garbage!)
+/// 8a2. Parallel Signature Scanning (workers read their own file path, zero main-heap src garbage!)
 /// Re-read a source file under xa-try and verify its SHA-256 still matches the pre-hashed expected digest (TOCTOU guard).
 // !caps: (!fs-ro !try)
 pub fn xal_read_matching_source(path: String, expected: String) -> Val {
@@ -6124,7 +6132,7 @@ pub fn xal_run_scan_misses(misses: Val, workers: Val) -> Val {
     xal_run_scan_misses_with(misses, workers, None)
 }
 
-/// 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO6 -> atomic write)
+/// 8b. Parallel XAO Compilation (sys-exec -> parse XAO1 -> encode XAO7 -> atomic write)
 /// Return the last maxn bytes of compiler stdout/stderr for concise error diagnostics.
 pub fn xal_tail_str(s: String, maxn: i64) -> String {
     let n = s.len();
@@ -6160,7 +6168,7 @@ pub fn xal_xao6_entry_name(fn_: String) -> Val {
     }
 }
 
-/// Rewrite a compiler argv list to try the direct binary XAO6 entrypoint when available.
+/// Rewrite a compiler argv list to try the direct binary XAO7 entrypoint when available.
 pub fn xal_xao6_cmd(cmd: XalStrList) -> XalStrList {
     if (pairp(cmd) && pairp(tail(cmd)) && pairp(tail(tail(cmd))) && (head(tail(cmd)) == "--call")) {
         let x6 = xal_xao6_entry_name(nth(2, cmd));
@@ -6174,12 +6182,12 @@ pub fn xal_xao6_cmd(cmd: XalStrList) -> XalStrList {
     }
 }
 
-/// Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO6 entrypoints.
+/// Detect an 'Unknown exported/--call function' error indicating an older compiler lacking direct XAO7 entrypoints.
 pub fn xal_xao6_missing_err_p(out_s: String, err_s: String) -> bool {
     ((string_find(err_s, "Unknown exported function", 0) >= 0) || ((string_find(out_s, "Unknown exported function", 0) >= 0) || ((string_find(err_s, "Unknown --call function", 0) >= 0) || (string_find(out_s, "Unknown --call function", 0) >= 0))))
 }
 
-/// Execute the compiler to emit an object file, preferring direct XAO6 with automatic fallback to XAO1.
+/// Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
 // !caps: (!io !fs !exec)
 pub fn xal_compile_one_xao_exec(cmd: XalStrList, tmp_xao1: String) -> Val {
     let x6_cmd = xal_xao6_cmd(cmd);
@@ -6199,7 +6207,7 @@ pub fn xal_compile_one_xao_exec(cmd: XalStrList, tmp_xao1: String) -> Val {
     }
 }
 
-/// Invoke the compiler into a temp file, convert XAO1 to XAO6 if needed, and atomically write an HMAC-signed .xao2.
+/// Invoke the compiler into a temp file, convert XAO1 to XAO7 if needed, and atomically write an HMAC-signed .xao2.
 // !caps: (!io !fs !exec)
 pub fn xal_compile_one_xao_nt(cmd: XalStrList, out_xao2: String, label: String, cache_dir: String, tag: String, key: String, ts: String) -> Val {
     let tmp_xao1 = xal_path_join(cache_dir, concat(".tmp_x1_", tag, "_", ts, ".xao"));
@@ -10380,7 +10388,7 @@ pub fn xal_st_uniq_link_checks() -> Val {
         let (q2c, d2c) = xal_decode_xao2(xal_encode_xao2(o2c));
         let (q2k, d2k) = xal_decode_xao2(xal_encode_xao2(o2k));
         if (al_truthy(d1) || al_truthy(d2m) || al_truthy(d2b) || al_truthy(d2c) || al_truthy(d2k)) {
-            "Self-test failed: XAO6 round-trip error in !unique test"
+            "Self-test failed: XAO7 round-trip error in !unique test"
         } else {
             let s1 = xal_serialize_xao1(q1);
             if (string_find(s1, "UNIQ_EXPORT mut 1\n", 0) < 0) {
@@ -10478,7 +10486,7 @@ pub fn xal_st_dollar_u_checks() -> Val {
     }
 }
 
-/// Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO6 encode, and XAO6 decode.
+/// Self-test helper round-tripping an XAO1 snippet through XAO1 parse, XAO7 encode, and XAO7 decode.
 pub fn xal_st_cap_roundtrip(raw: String) -> Val {
     let (o, pe) = xal_parse_xao1(raw);
     if al_truthy(pe) {
@@ -10521,7 +10529,7 @@ pub fn xal_st_cap_link_checks() -> Val {
     let (qu1, eu1) = xal_st_cap_roundtrip(cdyn_u1_xao1);
     let (qu2, eu2) = xal_st_cap_roundtrip(cdyn_u2_xao1);
     if (al_truthy(e1) || al_truthy(e2m) || al_truthy(e2b) || al_truthy(e2c) || al_truthy(e2c2) || al_truthy(e2k) || al_truthy(e2ck) || al_truthy(eself) || al_truthy(epic) || al_truthy(ed1) || al_truthy(ed2b) || al_truthy(edsb) || al_truthy(eu1) || al_truthy(eu2)) {
-        "Self-test failed: XAO1/XAO6 round-trip error in cap test"
+        "Self-test failed: XAO1/XAO7 round-trip error in cap test"
     } else {
         let s1 = xal_serialize_xao1(q1);
         let s2ck = xal_serialize_xao1(q2ck);
@@ -10602,8 +10610,14 @@ pub fn xal_rm_temp_dir(dir: Val) -> Val {
 pub fn xal_rc_expected_defs(forms: Vec<Val>, acc: XalIntMap) -> XalIntMap {
     if forms.is_none() {
         acc
-    } else if (pairp(head(forms)) && symbolp(head(head(forms))) && (head(head(forms)).to_string() == "def") && pairp(tail(head(forms))) && symbolp(head(tail(head(forms)))) && pairp(tail(tail(head(forms))))) {
-        xal_rc_expected_defs(tail(forms), map_put(acc, head(tail(head(forms))).to_string(), head(tail(tail(head(forms)))).len()))
+    } else if (pairp(head(forms)) && symbolp(head(head(forms))) && (head(head(forms)).to_string() == "def") && pairp(tail(head(forms))) && pairp(tail(tail(head(forms))))) {
+        let hdr = head(tail(head(forms)));
+        let nm = (if symbolp(hdr) { hdr } else { (if (pairp(hdr) && symbolp(head(hdr))) { head(hdr) } else { None }) });
+        if al_truthy(nm) {
+            xal_rc_expected_defs(tail(forms), map_put(acc, nm.to_string(), head(tail(tail(head(forms)))).len()))
+        } else {
+            xal_rc_expected_defs(tail(forms), acc)
+        }
     } else {
         xal_rc_expected_defs(tail(forms), acc)
     }
@@ -10650,7 +10664,7 @@ pub fn xal_rc_corpus_path() -> Val {
 }
 
 /// Self-test checking signature-scanner parity with the compiler's reader on |...| escapes, strings, comments, and reader_corpus.aln.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xal_st_reader_parity() -> Val {
     let s1 = bytes_concat(vec!["(def f1 (x) (+ x 1) '|;| (+ x 1000))\n", "(def |g h| (a b) '|\"| (zz a))\n", "(def f3 () '|)| (def-not 1))\n", "(def f4 (q) (ref-after |a b| |;| q))\n", "(def f5 () \"(def in-str (a) a) |\" ; (def in-comment () 1) |\n", "  (def |f 6| () 1))\n"]);
     let e1 = xal_rc_check_text("sample", s1);
@@ -10663,6 +10677,15 @@ pub fn xal_st_reader_parity() -> Val {
     let e4 = xal_rc_check_text("shebang", sb_src);
     let sb_refs = al_at(xal_scan_sigs(sb_src), 3);
     let e5 = (if (sb_refs.contains_key("in-shebang") || sb_refs.contains_key("alien-run")) { "shebang: shebang line text leaked into references" } else { None });
+    let vec_src = "'#(def fake1 (x) x)\n#(def fake2 (x) x)\n(def real-v (x) (fake1 x))\n";
+    let e6 = xal_rc_check_text("vec-lit-top", vec_src);
+    let vt_sym = concat("a", bytes_byte(11), "b");
+    let vt_src = concat("(def ", vt_sym, " ((x i64)) -> i64 (+ x 1))\n");
+    let e7 = xal_rc_check_text("vt-sym", vt_src);
+    let gen_src = "(def (gfn a) ((x a) (v (!vec a))) -> (!vec a) !io (print x) v)\n(def- (gpriv a) ((x a)) -> a x)\n";
+    let e8 = xal_rc_check_text("generic-def", gen_src);
+    let gsig = xal_scan_sigs(gen_src);
+    let e9 = (if (!(al_map_get_or(al_at(gsig, 8), "gfn", 0) == 2)) { "generic-def: (!vec a) uniqueness mask missing" } else { (if (!(al_map_get_or(al_at(gsig, 9), "gfn", 0) == 1)) { "generic-def: !io capability mask missing" } else { (if (!(xal_dup_defs_for_src(gen_src) == vec![cons("gfn", true), cons("gpriv", None)])) { "generic-def: xal-dup-defs-for-src missed generic headers" } else { None }) }) });
     if (!e1.is_none()) {
         e1
     } else if (!e2.is_none()) {
@@ -10673,12 +10696,20 @@ pub fn xal_st_reader_parity() -> Val {
         e4
     } else if (!e5.is_none()) {
         e5
+    } else if (!e6.is_none()) {
+        e6
+    } else if (!e7.is_none()) {
+        e7
+    } else if (!e8.is_none()) {
+        e8
+    } else if (!e9.is_none()) {
+        e9
     } else {
         None
     }
 }
 
-/// Execute the full XAO1/XAO6/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.
+/// Execute the full XAO1/XAO7/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.
 // !caps: (!fs !exec !actors !try)
 pub fn xal_run_self_test() -> Val {
     let sig_err = xal_run_self_test_sigs();
@@ -10765,7 +10796,9 @@ pub fn xal_parse_cli(args: XalStrList, opts: Vec<Val>) -> Val {
     } else {
         let flag = head(args);
         let rem = tail(args);
-        if (flag == "--self-test") {
+        if ((flag == "--help") || (flag == "-h")) {
+            (sym("help"), None)
+        } else if (flag == "--self-test") {
             xal_parse_cli(rem, map_put(opts, 7, true))
         } else if (flag == "--json") {
             xal_parse_cli(rem, map_put(opts, 6, true))
@@ -10996,7 +11029,7 @@ pub fn xal_st_name_escape() -> Val {
         let defs = al_at(o1, 7);
         let (q1, d1) = xal_decode_xao2(xal_encode_xao2(o1));
         if al_truthy(d1) {
-            concat("name-escape XAO6 round trip: ", d1)
+            concat("name-escape XAO7 round trip: ", d1)
         } else {
             let s1 = xal_serialize_xao1(q1);
             if (string_find(s1, "TEXT_DEF xfn:a\\sb\\tc\\nd\\r\\\\e", 0) < 0) {
@@ -11404,7 +11437,7 @@ pub fn xal_st_cache_checks() -> Val {
     }
 }
 
-/// Self-test verifying AArch64 XAO1/XAO6 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
+/// Self-test verifying AArch64 XAO1/XAO7 round-trips, arch flag bit 4, and rejection of malformed/duplicate ARCH and OOB defs.
 pub fn xal_st_a64_xao6_and_parse() -> Val {
     let rt_txt = bytes_concat(vec!["XAO1 _runtime\nARCH aarch64\nINIT NONE\n", "TEXT_LEN 24\n", "TEXT_HEX 000000940000001401000090210000910000000000000000\n", "TEXT_DEF _start 0\n", "TEXT_REL_A64_CALL26 0 xa_init_program\n", "TEXT_REL_A64_JUMP26 4 obj2_fn\n", "TEXT_REL_A64_ADR21 8 rt_cval\n", "TEXT_REL_A64_ABS64 16 obj2_cval\n", "GDATA_LEN 0\nGDATA_HEX \n", "CDATA_LEN 8\nCDATA_HEX 7b00000000000000\n", "CDATA_DEF rt_cval 0\nEND\n"]);
     let (o1, e1) = xal_parse_xao1(rt_txt);
@@ -11414,7 +11447,7 @@ pub fn xal_st_a64_xao6_and_parse() -> Val {
         let enc = xal_encode_xao2(o1);
         let (o2, e2) = xal_decode_xao2(enc);
         if al_truthy(e2) {
-            concat("a64 XAO6 decode failed: ", e2)
+            concat("a64 XAO7 decode failed: ", e2)
         } else if ((xal_read_u32_at(enc, 4) & 16) == 0) {
             "a64 XAO7 flags bit 4 (16) not set"
         } else if (!((o2.len() == 25) && al_truthy(al_at(o2, 22)))) {
@@ -11471,7 +11504,7 @@ pub fn xal_st_a64_link_and_relocs() -> Val {
         let (q1, d1) = xal_decode_xao2(xal_encode_xao2(p1));
         let (q2, d2) = xal_decode_xao2(xal_encode_xao2(p2));
         if (al_truthy(d1) || al_truthy(d2)) {
-            concat("a64 link XAO6 failed: ", (if al_truthy(d1) { d1 } else { d2 }))
+            concat("a64 link XAO7 failed: ", (if al_truthy(d1) { d1 } else { d2 }))
         } else {
             let (td, td_err) = xal_mktemp_dir("xa_a64_linktest");
             if al_truthy(td_err) {
@@ -11986,6 +12019,9 @@ pub fn xa_cli_main() -> i64 {
         if al_truthy(perr) {
             print(concat("ERROR: ", perr));
             1
+        } else if al_eq(opts, sym("help")) {
+            print(xal_usage_line());
+            0
         } else if al_truthy(al_at(opts, 7)) {
             let (stats, serr) = xal_run_self_test_all();
             if al_truthy(serr) {
