@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 308 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 327 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2723,10 +2723,10 @@ func xaAirOptHDce(fn any) any {
 }
 
 // Bounded Leaf Inliner at AIR-H
-// Rejects AIR-H inline candidates carrying attributes that forbid inlining (noinline, entry, noguard, prof-fid, trace, noreturn).
+// Rejects AIR-H candidates with instrumentation, a special entry ABI, or dynamic return arity.
 func xaAirOptHInlineFnForbiddenAttrP(fn any) any {
 	attrs := xaAirFnAttrs(fn)
-	return alOr(xaAirVHasAttrP(attrs, "noinline"), func() any { return alOr(xaAirVHasAttrP(attrs, "entry"), func() any { return alOr(xaAirVHasAttrP(attrs, "noguard"), func() any { return alOr(xaAirVHasAttrP(attrs, "prof-fid"), func() any { return alOr(xaAirVHasAttrP(attrs, "trace"), func() any { return xaAirVHasAttrP(attrs, "noreturn") }) }) }) }) })
+	return alOr(xaAirVHasAttrP(attrs, "noinline"), func() any { return alOr(xaAirVHasAttrP(attrs, "entry"), func() any { return alOr(xaAirVHasAttrP(attrs, "noguard"), func() any { return alOr(xaAirVHasAttrP(attrs, "prof-fid"), func() any { return alOr(xaAirVHasAttrP(attrs, "trace"), func() any { return alOr(xaAirVHasAttrP(attrs, "noreturn"), func() any { return xaAirVHasAttrP(attrs, "var-results") }) }) }) }) }) })
 }
 
 // Checks whether any destination SSA value carries the "unique" FBIP ownership fact (blocking inlining).
@@ -2784,7 +2784,7 @@ func xaAirOptHInlineInstOkP(ins any, valtbl any, dataKinds any) any {
 		return nil
 	} else {
 		flags := xaAirVOpFlags(info)
-		if (alTruthy(xaAirVAnyCallOpP(opstr)) || alEqual(opstr, "h.mv.call")) {
+		if alTruthy(xaAirVAnyCallOpP(opstr)) {
 			return nil
 		} else if (alEqual(opstr, "h.catch.enter") || alEqual(opstr, "h.catch.exit") || alEqual(opstr, "h.arena.enter") || alEqual(opstr, "h.arena.exit") || alEqual(opstr, "h.clo.new") || alEqual(opstr, "h.refine") || alEqual(opstr, "h.case") || alEqual(opstr, "l.alloca") || alEqual(opstr, "l.clo.self") || alEqual(opstr, "l.sys") || alEqual(opstr, "l.tc.load") || alEqual(opstr, "l.tc.store")) {
 			return nil
@@ -3501,18 +3501,225 @@ func xaAirOptHInlineFnsLoop(fns any, candMap any, acc any) any {
 	}
 }
 
-// Module-level AIR-H inlining pass: builds the eligible callee table and inlines into all callers.
+// Inline bounded calls among functions sharing the same data namespace, including a fused worker slice.
+func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
+	candMap := xaAirOptHInlineBuildCands(funcs, dataKinds, map[any]any{})
+	if (alLen(candMap) == 0) {
+		return funcs
+	} else {
+		return xaAirOptHInlineFnsLoop(funcs, candMap, nil)
+	}
+}
+
+// Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
+func xaAirOptHKnownCloOrigin(opnd any, caller any) any {
+	if (!(alEq(xaAirVOpTag(opnd), alSym("var")))) {
+		return nil
+	} else {
+		ve := alGet(xaAirFnValtbl(caller), xaAirVOpArg1(opnd))
+		if ((ve == nil) || (!(alEqual(nth(5, ve), "h.clo.new")))) {
+			return nil
+		} else {
+			return alVecRef(xaAirBlkInsts(alVecRef(xaAirFnBlocks(caller), nth(3, ve))), nth(4, ve))
+		}
+	}
+}
+
+// Recognize the fixed-arity, capture-free, scalar closure ABI that is interchangeable with a direct call.
+func xaAirOptHKnownCloCall(args any, caller any, targets any) any {
+	origin := xaAirOptHKnownCloOrigin(alHead(args), caller)
+	ca := func() any { if (origin == nil) { return nil }; return xaAirInstArgs(origin) }()
+	if ((ca == nil) || pairp(alTail(ca))) {
+		return nil
+	} else {
+		callee := alGet(targets, xaAirVCalleeName(ca))
+		if ((!(callee == nil)) && alTruthy(xaAirOptHInlineArgsMatchP(alTail(args), xaAirFnParams(callee), xaAirFnValtbl(caller)))) {
+			return alCons(alHead(ca), alTail(args))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Keep only semantic-free dynamic call attributes; never bypass an explicit noinline or effect override.
+func xaAirOptHKnownCloAttrsP(attrs any) any {
+	return ((attrs == nil) || ((alTail(attrs) == nil) && pairp(alHead(attrs)) && (alEqual(alHead(alHead(attrs)), "pure") || alEqual(alHead(attrs), []any{"cap", "dyn"}))))
+}
+
+// Scan only instructions which might call a closure, avoiding operand/destination loads on other ops.
+func xaAirOptHKnownCloInst(ins any, caller any, targets any) any {
+	op := xaAirInstOp(ins)
+	if (alEqual(op, "call.clo") || (alEqual(op, "call.rt") && alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_b_funcall"))) {
+		args := xaAirInstArgs(ins)
+		dsts := xaAirInstDsts(ins)
+		cargs := func() any { if alEqual(op, "call.clo") { return args }; return alTail(args) }()
+		if (pairp(cargs) && pairp(dsts) && (alTail(dsts) == nil) && alEqual(xaAirVDstType(alHead(dsts)), "val") && alTruthy(xaAirOptHKnownCloAttrsP(xaAirInstAttrs(ins)))) {
+			direct := xaAirOptHKnownCloCall(cargs, caller, targets)
+			if (direct == nil) {
+				return ins
+			} else {
+				return xaAirMkInst(dsts, "call", direct, xaAirInstFacts(ins), xaAirInstSrc(ins), nil)
+			}
+		} else {
+			return ins
+		}
+	} else {
+		return ins
+	}
+}
+
+// A scalar closure target already clears the MV marker. Keep actual type guards and their error order.
+func xaAirOptHKnownCloTerm(term any, caller any, targets any) any {
+	if ((!(term == nil)) && alEqual(xaAirTermOp(term), "tailcall.clo")) {
+		attrs := xaAirTermAttrs(term)
+		guard := xaAirVGetAttr(attrs, "ret-guard")
+		rest := func() any { if (pairp(alHead(attrs)) && alEqual(alHead(alHead(attrs)), "ret-guard")) { return alTail(attrs) }; return attrs }()
+		direct := func() any { if alTruthy(xaAirOptHKnownCloAttrsP(rest)) { return xaAirOptHKnownCloCall(xaAirTermArgs(term), caller, targets) }; return nil }()
+		if (direct == nil) {
+			return term
+		} else {
+			return xaAirMkTerm("tailcall", direct, xaAirTermSrc(term), func() any { if ((guard == nil) || alEqual(alTail(guard), "any")) { return nil }; return []any{[]any{"ret-guard", alTail(guard)}} }())
+		}
+	} else {
+		return term
+	}
+}
+
+// Rewrite known closure dispatches in one block; preserve the original vector on no change.
+func xaAirOptHKnownCloInsts(insts any, i any, n any, caller any, targets any, acc any, changed any) any {
+	if (i >= n) {
+		if alTruthy(changed) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return insts
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		next := xaAirOptHKnownCloInst(ins, caller, targets)
+		return xaAirOptHKnownCloInsts(insts, alWrap((i + 1)), n, caller, targets, alCons(next, acc), alOr(changed, func() any { return (!(alEq(ins, next))) }))
+	}
+}
+
+// Find a local scalar tail target whose ABI already clears the multiple-value marker.
+func xaAirOptHScalarTailTarget(term any, targets any) any {
+	op := xaAirTermOp(term)
+	if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u")) {
+		return alGet(targets, xaAirVCalleeName(xaAirTermArgs(term)))
+	} else {
+		return nil
+	}
+}
+
+// Drop only the truncation-only guard on a fixed scalar target; preserve all real type guards.
+func xaAirOptHScalarTailTerm(term any, targets any) any {
+	if ((!(term == nil)) && alEqual(xaAirTermAttrs(term), []any{[]any{"ret-guard", "any"}}) && alTruthy(xaAirOptHScalarTailTarget(term, targets))) {
+		return xaAirMkTerm(xaAirTermOp(term), xaAirTermArgs(term), xaAirTermSrc(term), nil)
+	} else {
+		return term
+	}
+}
+
+// Collect only changed blocks so a function with no specialized calls needs no metadata rebuild.
+func xaAirOptHKnownCloBlks(blocks any, b any, nb any, caller any, targets any, changes any) any {
+	if (b >= nb) {
+		return changes
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		i1 := xaAirOptHKnownCloInsts(insts, 0, alLen(insts), caller, targets, nil, nil)
+		t1 := xaAirOptHScalarTailTerm(xaAirOptHKnownCloTerm(term, caller, targets), targets)
+		return xaAirOptHKnownCloBlks(blocks, alWrap((b + 1)), nb, caller, targets, func() any { if (alEq(insts, i1) && alEq(term, t1)) { return changes }; return alPut(changes, b, xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), i1, t1, xaAirBlkAttrs(blk))) }())
+	}
+}
+
+// Drop an unused known static closure. M4b materializes it as an address, not a heap allocation.
+func xaAirOptHKnownCloDeadP(ins any, uses any, targets any) any {
+	return alAnd(alEqual(xaAirInstOp(ins), "h.clo.new"), func() any { return alAnd((alTail(xaAirInstArgs(ins)) == nil), func() any { return alAnd(alHas(targets, xaAirVCalleeName(xaAirInstArgs(ins))), func() any { return xaAirOptAllDstsUnusedP(xaAirInstDsts(ins), uses) }) }) })
+}
+
+// Keep every live closure and all potentially allocating captured closures in the rebuilt block.
+func xaAirOptHKnownCloLiveInsts(insts any, i any, n any, uses any, targets any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := alVecRef(insts, i)
+		return xaAirOptHKnownCloLiveInsts(insts, alWrap((i + 1)), n, uses, targets, func() any { if alTruthy(xaAirOptHKnownCloDeadP(ins, uses, targets)) { return acc }; return alCons(ins, acc) }())
+	}
+}
+
+// Remove now-unused static closure materializations only after counting uses across the whole rewritten CFG.
+func xaAirOptHKnownCloLiveBlks(blocks any, b any, nb any, uses any, targets any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		next := xaAirOptHKnownCloLiveInsts(insts, 0, alLen(insts), uses, targets, nil)
+		return xaAirOptHKnownCloLiveBlks(blocks, alWrap((b + 1)), nb, uses, targets, alCons(xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), next, xaAirBlkTerm(blk), xaAirBlkAttrs(blk)), acc))
+	}
+}
+
+// Keep the original function when dispatch cannot be made direct.
+func xaAirOptHKnownCloFn(fn any, targets any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	changes := xaAirOptHKnownCloBlks(blocks, 0, nb, fn, targets, map[any]any{})
+	if (alLen(changes) == 0) {
+		return fn
+	} else {
+		rewritten := xaAirOptHMergeBlks(blocks, 0, nb, changes, nil)
+		uses := xaAirOptCountUsesBlks(rewritten, 0, nb, map[any]any{})
+		return xaAirOptRebuildFn(fn, xaAirOptHKnownCloLiveBlks(rewritten, 0, nb, uses, targets, nil))
+	}
+}
+
+// Index closure targets as well as non-variadic scalar direct callees in the current namespace.
+func xaAirOptHKnownCloTargets(funcs any, targets any) any {
+	if (funcs == nil) {
+		return targets
+	} else {
+		fn := alHead(funcs)
+		rets := xaAirFnRets(fn)
+		return xaAirOptHKnownCloTargets(alTail(funcs), func() any { if (alEqual(rets, []any{"val"}) && alEqual(xaAirFnCaps(fn), 0) && (!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn)))) { return alPut(targets, xaAirFnName(fn), fn) }; return targets }())
+	}
+}
+
+// Apply static dispatch before inlining so newly direct calls can also be spliced.
+func xaAirOptHKnownCloFns(funcs any, targets any, acc any) any {
+	if (funcs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHKnownCloFns(alTail(funcs), targets, alCons(xaAirOptHKnownCloFn(alHead(funcs), targets), acc))
+	}
+}
+
+// Specialize static closures among local AIR-H definitions.
+func xaAirOptHKnownCloLocal(funcs any) any {
+	targets := xaAirOptHKnownCloTargets(funcs, map[any]any{})
+	if (alLen(targets) == 0) {
+		return funcs
+	} else {
+		return xaAirOptHKnownCloFns(funcs, targets, nil)
+	}
+}
+
+// Specialize known scalar calls before the existing sequential AIR-H inliner.
+func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
+	return xaAirOptHInlineLocalFns(xaAirOptHKnownCloLocal(funcs), dataKinds)
+}
+
+// Module-level AIR-H inlining pass, sharing immutable data with every function.
 func xaAirOptHInlineMod(hmod any) any {
 	if (!(pairp(hmod) && alEq(alHead(hmod), alSym("air-mod")))) {
 		return hmod
 	} else {
 		funcs := xaAirModFuncs(hmod)
 		dataKinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
-		candMap := xaAirOptHInlineBuildCands(funcs, dataKinds, map[any]any{})
-		if (alLen(candMap) == 0) {
+		nfuns := xaAirOptHInlineLocalFns(funcs, dataKinds)
+		if alEq(nfuns, funcs) {
 			return hmod
 		} else {
-			nfuns := xaAirOptHInlineFnsLoop(funcs, candMap, nil)
 			return xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), nfuns, xaAirModAttrs(hmod))
 		}
 	}
@@ -5918,6 +6125,22 @@ func xaAirOptStCheck(ok any, name any) any {
 	}
 }
 
+// Exercises M4b static closure dispatch, scalar tail truncation, and dynamic-call fallbacks.
+func xaAirOptStCallSpecializationP() any {
+	r := xaAirLowerStr("call-test", alCat("(def s (x) (+ 1 (funcall (lambda (a) (fx+ a 2)) x)))\n", "(def tt (x) -> any (let ((f (lambda (a) (fx+ a 2)))) (funcall f x)))\n", "(def gg (x) -> i64 (funcall (lambda (a) (fx+ a 2)) x))\n", "(def cap (x) (funcall (lambda (a) (fx+ a x)) 1))\n", "(def bad (x) (funcall (lambda (a) (fx+ a 2)) x x))\n", "(def mv (x) (bind (a b c) (funcall (lambda (a) (values a 2)) x) (list a b c)))\n", "(def keep (x) (let ((f (lambda (a) (fx+ a 2)))) (list (funcall f x) f)))\n"))
+	fs := func() any { if alTruthy(xaAirErrP(r)) { return nil }; return xaAirModFuncs(alTail(r)) }()
+	f1 := xaAirOptHKnownCloLocal(fs)
+	m := xaAirMkMod("call-test", nil, f1, nil)
+	s := xaAirOptStFindFn(m, "s")
+	tt := xaAirOptStFindFn(m, "tt")
+	gg := xaAirOptStFindFn(m, "gg")
+	cap_2 := xaAirOptStFindFn(m, "cap")
+	bad := xaAirOptStFindFn(m, "bad")
+	mv := xaAirOptStFindFn(m, "mv")
+	keep := xaAirOptStFindFn(m, "keep")
+	return alAnd(s, func() any { return alAnd(tt, func() any { return alAnd(gg, func() any { return alAnd(cap_2, func() any { return alAnd(bad, func() any { return alAnd(mv, func() any { return alAnd(keep, func() any { return ((xaAirOptStCountOp(s, "call") == 1) && (xaAirOptStCountOp(s, "h.clo.new") == 0) && alEqual(xaAirTermOp(xaAirBlkTerm(alVecRef(xaAirFnBlocks(tt), 0))), "tailcall") && (xaAirTermAttrs(xaAirBlkTerm(alVecRef(xaAirFnBlocks(tt), 0))) == nil) && alEqual(xaAirTermAttrs(xaAirBlkTerm(alVecRef(xaAirFnBlocks(gg), 0))), []any{[]any{"ret-guard", "fix"}}) && (xaAirOptStCountOp(cap_2, "h.clo.new") == 1) && (xaAirOptStCountOp(bad, "h.clo.new") == 1) && (xaAirOptStCountOp(mv, "h.clo.new") == 1) && (xaAirOptStCountOp(keep, "h.clo.new") == 1)) }) }) }) }) }) }) })
+}
+
 // End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 // inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
 func xaAirOptSelftest() any {
@@ -5991,7 +6214,7 @@ func xaAirOptSelftest() any {
 	effO := func() any { if alTruthy(xaAirErrP(effP)) { return effP }; return xaAirOptLMod(alTail(effP)) }()
 	effV := func() any { if alTruthy(xaAirErrP(effO)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(effO)) }()
 	fnEffUnpriv := func() any { if alTruthy(xaAirErrP(effO)) { return nil }; return xaAirOptStFindFn(alTail(effO), "f") }()
-	checks := []any{xaAirOptStCheck((!(alHead(hver) == nil)), "h-verify"), xaAirOptStCheck(((!(fnHf == nil)) && (xaAirOptStCountOp(fnHf, "h.check") == 0)), "h-check-elided"), xaAirOptStCheck(((!(fnHf == nil)) && (alLen(xaAirFnBlocks(fnHf)) == 3)), "h-dead-blk-pruned"), xaAirOptStCheck(alAnd((!(fxInst == nil)), func() any { return xaAirVHasFactP(xaAirInstFacts(fxInst), "fix") }), "h-fact-fix"), xaAirOptStCheck(alAnd((!(consInst == nil)), func() any { return xaAirOptListHasEqP(xaAirInstFacts(consInst), []any{"kind", "pair"}) }), "h-fact-pair"), xaAirOptStCheck(alAnd((!(vecInst == nil)), func() any { return xaAirOptListHasEqP(xaAirInstFacts(vecInst), []any{"kind", "vec"}) }), "h-fact-vec"), xaAirOptStCheck(((!(fnHn == nil)) && (xaAirOptStCountOp(fnHn, "h.check") == 1)), "h-no-hoist-refine"), xaAirOptStCheck(alAnd((!(fnHc == nil)), func() any { return xaAirOptStHasConstIP(fnHc, -1152921504606846976) }), "h-fx-wrap-fold"), xaAirOptStCheck(((!(fnHc == nil)) && (xaAirOptStCountOp(fnHc, "h.add") == 1)), "h-bigint-kept"), xaAirOptStCheck(((!(fnHc == nil)) && (alLen(xaAirFnBlocks(fnHc)) == 2)), "h-br-folded"), xaAirOptStCheck(((!(fnHk == nil)) && (alLen(xaAirFnBlocks(fnHk)) == 3)), "h-catch-kept"), xaAirOptStCheck(alAnd((!(fnCl == nil)), func() any { return alAnd(clHndChkKept, func() any { return (xaAirOptStCountOp(fnCl, "h.check") == 2) }) }), "h-catch-no-leak"), xaAirOptStCheck(alAnd((!(fnVs == nil)), func() any { return alAnd((xaAirOptStCountOp(fnVs, "h.is") == 1), func() any { return alAnd((xaAirOptHFactsDisjointP([]any{[]any{"kind", "vec"}}, "raw-f64-struct") == nil), func() any { return alAnd(xaAirOptHFactsSatisfyP([]any{[]any{"kind", "raw-f64-struct"}}, "vec"), func() any { return alAnd(xaAirOptHFactsSatisfyP(refinedFlist, "raw-f64-struct"), func() any { return xaAirOptHFactsDisjointP(refinedFlist, "raw-i64-struct") }) }) }) }) }), "h-vec-subkind-sym"), xaAirOptStCheck(alAnd((!(fnEq == nil)), func() any { return alAnd((!(eqInsts == nil)), func() any { return alAnd((xaAirOptStCountOp(fnEq, "h.eq") == 2), func() any { return xaAirOptStAllHeqTrueP(eqInsts, 0, alLen(eqInsts)) }) }) }), "h-eq-t-sym-fold"), xaAirOptStCheck((!(alHead(lver) == nil)), "l-verify"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.mul") == 0)), "l-sr-mul-to-shl"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.shl") == 1)), "l-sr-shl-emitted"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountAttr(fnLs, "l.fix.word", "tag0", true) == 1)), "l-tag0-fixword"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.val.bits") == 1)), "l-roundtrip-valbits"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.fix.word") == 1)), "l-roundtrip-fixword"), xaAirOptStCheck(((!(fnLs == nil)) && (alLen(xaAirFnBlocks(fnLs)) == 2)), "l-jump-thread-prune"), xaAirOptStCheck(((!(fnLs == nil)) && ((xaAirFnEffects(fnLs) & 32) == 0)), "l-fix-effects"), xaAirOptStCheck(((!(fnLc == nil)) && (xaAirOptStCountAttr(fnLc, "l.alloc", "alloc-batch-total", 48) == 1)), "l-coalesce-leader"), xaAirOptStCheck(((!(fnLc == nil)) && (xaAirOptStCountAttr(fnLc, "l.alloc", "alloc-batch-member", true) == 1)), "l-coalesce-member"), xaAirOptStCheck(((!(fnLb == nil)) && (xaAirOptStCountAttr(fnLb, "l.alloc", "alloc-batch-member", true) == 0)), "l-coalesce-barrier"), xaAirOptStCheck(((!(fnLvc == nil)) && (xaAirOptStCountOp(fnLvc, "l.val.bits") == 0) && (xaAirOptStCountOp(fnLvc, "l.mul") == 0) && (xaAirOptStCountOp(fnLvc, "l.add") == 0)), "l-valbits-const-fold"), xaAirOptStCheck(((!(shlLvc == nil)) && alEqual(nth(1, xaAirInstArgs(shlLvc)), []any{alSym("imm-i"), 6})), "l-valbits-const-shl6"), xaAirOptStCheck(((!(fnLms == nil)) && (xaAirOptStCountOp(fnLms, "l.and") == 1) && alEqual(nth(1, xaAirInstArgs(xaAirOptStFindInst(fnLms, "l.shr"))), []any{alSym("var"), "n"}) && alEqual(nth(1, xaAirInstArgs(xaAirOptStFindInst(fnLms, "l.sar"))), []any{alSym("var"), "n"})), "l-bypass-mod64-shift-count-only"), xaAirOptStCheck(((!(fnLvc == nil)) && (alLen(xaAirFnBlocks(fnLvc)) == 2)), "l-valbits-nil-prune"), xaAirOptStCheck(((!(fnSum2 == nil)) && (xaAirOptStCountOp(fnSum2, "l.val.bits") == 3)), "e2e-sum2-const-valbits"), xaAirOptStCheck(((!(fnLud == nil)) && (xaAirOptStCountOp(fnLud, "l.udiv") == 2) && (xaAirOptStCountOp(fnLud, "l.urem") == 0) && (xaAirOptStCountOp(fnLud, "l.umulh") == 2) && (xaAirOptStCountOp(fnLud, "l.and") == 1)), "l-udivrem-sr"), xaAirOptStCheck(((!(fnCbr == nil)) && (xaAirOptStCountOp(fnCbr, "l.select") == 0) && (xaAirOptStCountOp(fnCbr, "l.val.bits") == 0)), "l-cbr-select-elim"), xaAirOptStCheck(((!(fnCbk == nil)) && (xaAirOptStCountOp(fnCbk, "l.select") == 1)), "l-cbr-keep-multi-use"), xaAirOptStCheck(((!(fnInlc == nil)) && (xaAirOptStCountOp(fnInlc, "call") == 1) && (alLen(xaAirFnBlocks(fnInlc)) >= 5) && (xaAirOptStCountOp(fnInlc, "h.fx.add") == 1)), "h-inline-leaf-multiblk"), xaAirOptStCheck(((!(fnInlrj == nil)) && (xaAirOptStCountOp(fnInlrj, "call") == 2)), "h-inline-reject-loop-mv"), xaAirOptStCheck(((!(fnFxshr == nil)) && (xaAirOptStCountOp(fnFxshr, "h.check") == 1)), "h-fxshr-add-fix"), xaAirOptStCheck(((!(fnInls == nil)) && (xaAirOptStCountOp(fnInls, "call") == 1)), "h-inline-no-self"), xaAirOptStCheck(((!(fnInlio == nil)) && (xaAirOptStCountOp(fnInlio, "call") == 0)), "h-inline-caps-ok"), xaAirOptStCheck(((!(fnCapRej == nil)) && (xaAirOptStCountOp(fnCapRej, "call") == 1)), "h-inline-caps-reject"), xaAirOptStCheck(((!(fnRtf == nil)) && (xaAirOptStCountOp(fnRtf, "h.check") == 0)), "h-rt-proven-facts"), xaAirOptStCheck(((!(fnLtg == nil)) && (xaAirOptStCountOp(fnLtg, "l.and") == 0) && (alLen(xaAirFnBlocks(fnLtg)) == 2)), "l-tag-valbits-and7"), xaAirOptStCheck(((!(fnLff == nil)) && (xaAirOptStCountOp(fnLff, "l.load") == 0)), "l-f64-box-fwd"), xaAirOptStCheck(((!(fnLfb == nil)) && (xaAirOptStCountOp(fnLfb, "l.load") == 1)), "l-f64-box-barrier"), xaAirOptStCheck(((!(fnLss == nil)) && (xaAirOptStCountOp(fnLss, "l.sar") == 1) && (xaAirOptStCountOp(fnLss, "l.shl") == 1)), "l-sar-shl-61"), xaAirOptStCheck(((!(fnLsd == nil)) && (xaAirOptStCountOp(fnLsd, "l.sdiv") == 0) && (xaAirOptStCountOp(fnLsd, "l.srem") == 0) && (xaAirOptStCountOp(fnLsd, "l.mulh") == 3) && (xaAirOptStCountOp(fnLsd, "l.and") == 0)), "l-sdivrem-sr-tag0"), xaAirOptStCheck(((!(fnLas == nil)) && (xaAirOptStCountOp(fnLas, "l.add") == 3) && (xaAirOptStCountOp(fnLas, "l.sub") == 1)), "l-add-sub-reassoc"), xaAirOptStCheck(((!(fnLtc == nil)) && (xaAirOptStCountOp(fnLtc, "l.val.bits") == 1) && (xaAirOptStCountOp(fnLtc, "l.and") == 1)), "l-tag-cse-at-join"), xaAirOptStCheck(alAnd(fnGvh, func() any { return (xaAirOptStCountOp(fnGvh, "h.car") == 1) }), "h-gvn-diamond"), xaAirOptStCheck(alAnd(fnGvf, func() any { return ((xaAirOptStCountOp(fnGvf, "h.is") == 1) && (xaAirOptStCountOp(fnGvf, "h.eq") == 1)) }), "h-gvn-false-edge"), xaAirOptStCheck(alAnd(fnGvg, func() any { return ((xaAirOptStCountOp(fnGvg, "l.ult") == 1) && (alGet(xaAirFnBlkidx(fnGvg), "wrong") == nil)) }), "l-gvn-both-bounds-edges"), xaAirOptStCheck(alAnd(fnGvs, func() any { return (xaAirOptStCountOp(fnGvs, "l.load") == 2) }), "l-gvn-mutable-load"), xaAirOptStCheck(alAnd(fnGva, func() any { return (xaAirOptStCountOp(fnGva, "l.val.bits") == 2) }), "l-gvn-safepoint-arm"), xaAirOptStCheck(alAnd(fnGvi, func() any { return (xaAirOptStCountOp(fnGvi, "l.load.imm") == 1) }), "l-gvn-immutable-load"), xaAirOptStCheck(alAnd(fnZb, func() any { return ((xaAirOptStCountOp(fnZb, "l.zext") == 0) && (xaAirOptStCountOp(fnZb, "l.eq") == 0)) }), "l-zext-b1-cmp"), xaAirOptStCheck((!(alHead(e2eHv) == nil)), "e2e-h-verify"), xaAirOptStCheck((!(alHead(e2eLv) == nil)), "e2e-l-verify"), xaAirOptStCheck(((!(alHead(effV) == nil)) && (!(fnEffUnpriv == nil)) && (xaAirFnEffects(fnEffUnpriv) == 127)), "l-unpriv-callrt-no-eff-forge")}
+	checks := []any{xaAirOptStCheck((!(alHead(hver) == nil)), "h-verify"), xaAirOptStCheck(((!(fnHf == nil)) && (xaAirOptStCountOp(fnHf, "h.check") == 0)), "h-check-elided"), xaAirOptStCheck(((!(fnHf == nil)) && (alLen(xaAirFnBlocks(fnHf)) == 3)), "h-dead-blk-pruned"), xaAirOptStCheck(alAnd((!(fxInst == nil)), func() any { return xaAirVHasFactP(xaAirInstFacts(fxInst), "fix") }), "h-fact-fix"), xaAirOptStCheck(alAnd((!(consInst == nil)), func() any { return xaAirOptListHasEqP(xaAirInstFacts(consInst), []any{"kind", "pair"}) }), "h-fact-pair"), xaAirOptStCheck(alAnd((!(vecInst == nil)), func() any { return xaAirOptListHasEqP(xaAirInstFacts(vecInst), []any{"kind", "vec"}) }), "h-fact-vec"), xaAirOptStCheck(((!(fnHn == nil)) && (xaAirOptStCountOp(fnHn, "h.check") == 1)), "h-no-hoist-refine"), xaAirOptStCheck(alAnd((!(fnHc == nil)), func() any { return xaAirOptStHasConstIP(fnHc, -1152921504606846976) }), "h-fx-wrap-fold"), xaAirOptStCheck(((!(fnHc == nil)) && (xaAirOptStCountOp(fnHc, "h.add") == 1)), "h-bigint-kept"), xaAirOptStCheck(((!(fnHc == nil)) && (alLen(xaAirFnBlocks(fnHc)) == 2)), "h-br-folded"), xaAirOptStCheck(((!(fnHk == nil)) && (alLen(xaAirFnBlocks(fnHk)) == 3)), "h-catch-kept"), xaAirOptStCheck(alAnd((!(fnCl == nil)), func() any { return alAnd(clHndChkKept, func() any { return (xaAirOptStCountOp(fnCl, "h.check") == 2) }) }), "h-catch-no-leak"), xaAirOptStCheck(alAnd((!(fnVs == nil)), func() any { return alAnd((xaAirOptStCountOp(fnVs, "h.is") == 1), func() any { return alAnd((xaAirOptHFactsDisjointP([]any{[]any{"kind", "vec"}}, "raw-f64-struct") == nil), func() any { return alAnd(xaAirOptHFactsSatisfyP([]any{[]any{"kind", "raw-f64-struct"}}, "vec"), func() any { return alAnd(xaAirOptHFactsSatisfyP(refinedFlist, "raw-f64-struct"), func() any { return xaAirOptHFactsDisjointP(refinedFlist, "raw-i64-struct") }) }) }) }) }), "h-vec-subkind-sym"), xaAirOptStCheck(alAnd((!(fnEq == nil)), func() any { return alAnd((!(eqInsts == nil)), func() any { return alAnd((xaAirOptStCountOp(fnEq, "h.eq") == 2), func() any { return xaAirOptStAllHeqTrueP(eqInsts, 0, alLen(eqInsts)) }) }) }), "h-eq-t-sym-fold"), xaAirOptStCheck((!(alHead(lver) == nil)), "l-verify"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.mul") == 0)), "l-sr-mul-to-shl"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.shl") == 1)), "l-sr-shl-emitted"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountAttr(fnLs, "l.fix.word", "tag0", true) == 1)), "l-tag0-fixword"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.val.bits") == 1)), "l-roundtrip-valbits"), xaAirOptStCheck(((!(fnLs == nil)) && (xaAirOptStCountOp(fnLs, "l.fix.word") == 1)), "l-roundtrip-fixword"), xaAirOptStCheck(((!(fnLs == nil)) && (alLen(xaAirFnBlocks(fnLs)) == 2)), "l-jump-thread-prune"), xaAirOptStCheck(((!(fnLs == nil)) && ((xaAirFnEffects(fnLs) & 32) == 0)), "l-fix-effects"), xaAirOptStCheck(((!(fnLc == nil)) && (xaAirOptStCountAttr(fnLc, "l.alloc", "alloc-batch-total", 48) == 1)), "l-coalesce-leader"), xaAirOptStCheck(((!(fnLc == nil)) && (xaAirOptStCountAttr(fnLc, "l.alloc", "alloc-batch-member", true) == 1)), "l-coalesce-member"), xaAirOptStCheck(((!(fnLb == nil)) && (xaAirOptStCountAttr(fnLb, "l.alloc", "alloc-batch-member", true) == 0)), "l-coalesce-barrier"), xaAirOptStCheck(((!(fnLvc == nil)) && (xaAirOptStCountOp(fnLvc, "l.val.bits") == 0) && (xaAirOptStCountOp(fnLvc, "l.mul") == 0) && (xaAirOptStCountOp(fnLvc, "l.add") == 0)), "l-valbits-const-fold"), xaAirOptStCheck(((!(shlLvc == nil)) && alEqual(nth(1, xaAirInstArgs(shlLvc)), []any{alSym("imm-i"), 6})), "l-valbits-const-shl6"), xaAirOptStCheck(((!(fnLms == nil)) && (xaAirOptStCountOp(fnLms, "l.and") == 1) && alEqual(nth(1, xaAirInstArgs(xaAirOptStFindInst(fnLms, "l.shr"))), []any{alSym("var"), "n"}) && alEqual(nth(1, xaAirInstArgs(xaAirOptStFindInst(fnLms, "l.sar"))), []any{alSym("var"), "n"})), "l-bypass-mod64-shift-count-only"), xaAirOptStCheck(((!(fnLvc == nil)) && (alLen(xaAirFnBlocks(fnLvc)) == 2)), "l-valbits-nil-prune"), xaAirOptStCheck(((!(fnSum2 == nil)) && (xaAirOptStCountOp(fnSum2, "l.val.bits") == 3)), "e2e-sum2-const-valbits"), xaAirOptStCheck(((!(fnLud == nil)) && (xaAirOptStCountOp(fnLud, "l.udiv") == 2) && (xaAirOptStCountOp(fnLud, "l.urem") == 0) && (xaAirOptStCountOp(fnLud, "l.umulh") == 2) && (xaAirOptStCountOp(fnLud, "l.and") == 1)), "l-udivrem-sr"), xaAirOptStCheck(((!(fnCbr == nil)) && (xaAirOptStCountOp(fnCbr, "l.select") == 0) && (xaAirOptStCountOp(fnCbr, "l.val.bits") == 0)), "l-cbr-select-elim"), xaAirOptStCheck(((!(fnCbk == nil)) && (xaAirOptStCountOp(fnCbk, "l.select") == 1)), "l-cbr-keep-multi-use"), xaAirOptStCheck(xaAirOptStCallSpecializationP(), "h-known-call-specialization"), xaAirOptStCheck(((!(fnInlc == nil)) && (xaAirOptStCountOp(fnInlc, "call") == 1) && (alLen(xaAirFnBlocks(fnInlc)) >= 5) && (xaAirOptStCountOp(fnInlc, "h.fx.add") == 1)), "h-inline-leaf-multiblk"), xaAirOptStCheck(((!(fnInlrj == nil)) && (xaAirOptStCountOp(fnInlrj, "call") == 2)), "h-inline-reject-loop-mv"), xaAirOptStCheck(((!(fnFxshr == nil)) && (xaAirOptStCountOp(fnFxshr, "h.check") == 1)), "h-fxshr-add-fix"), xaAirOptStCheck(((!(fnInls == nil)) && (xaAirOptStCountOp(fnInls, "call") == 1)), "h-inline-no-self"), xaAirOptStCheck(((!(fnInlio == nil)) && (xaAirOptStCountOp(fnInlio, "call") == 0)), "h-inline-caps-ok"), xaAirOptStCheck(((!(fnCapRej == nil)) && (xaAirOptStCountOp(fnCapRej, "call") == 1)), "h-inline-caps-reject"), xaAirOptStCheck(((!(fnRtf == nil)) && (xaAirOptStCountOp(fnRtf, "h.check") == 0)), "h-rt-proven-facts"), xaAirOptStCheck(((!(fnLtg == nil)) && (xaAirOptStCountOp(fnLtg, "l.and") == 0) && (alLen(xaAirFnBlocks(fnLtg)) == 2)), "l-tag-valbits-and7"), xaAirOptStCheck(((!(fnLff == nil)) && (xaAirOptStCountOp(fnLff, "l.load") == 0)), "l-f64-box-fwd"), xaAirOptStCheck(((!(fnLfb == nil)) && (xaAirOptStCountOp(fnLfb, "l.load") == 1)), "l-f64-box-barrier"), xaAirOptStCheck(((!(fnLss == nil)) && (xaAirOptStCountOp(fnLss, "l.sar") == 1) && (xaAirOptStCountOp(fnLss, "l.shl") == 1)), "l-sar-shl-61"), xaAirOptStCheck(((!(fnLsd == nil)) && (xaAirOptStCountOp(fnLsd, "l.sdiv") == 0) && (xaAirOptStCountOp(fnLsd, "l.srem") == 0) && (xaAirOptStCountOp(fnLsd, "l.mulh") == 3) && (xaAirOptStCountOp(fnLsd, "l.and") == 0)), "l-sdivrem-sr-tag0"), xaAirOptStCheck(((!(fnLas == nil)) && (xaAirOptStCountOp(fnLas, "l.add") == 3) && (xaAirOptStCountOp(fnLas, "l.sub") == 1)), "l-add-sub-reassoc"), xaAirOptStCheck(((!(fnLtc == nil)) && (xaAirOptStCountOp(fnLtc, "l.val.bits") == 1) && (xaAirOptStCountOp(fnLtc, "l.and") == 1)), "l-tag-cse-at-join"), xaAirOptStCheck(alAnd(fnGvh, func() any { return (xaAirOptStCountOp(fnGvh, "h.car") == 1) }), "h-gvn-diamond"), xaAirOptStCheck(alAnd(fnGvf, func() any { return ((xaAirOptStCountOp(fnGvf, "h.is") == 1) && (xaAirOptStCountOp(fnGvf, "h.eq") == 1)) }), "h-gvn-false-edge"), xaAirOptStCheck(alAnd(fnGvg, func() any { return ((xaAirOptStCountOp(fnGvg, "l.ult") == 1) && (alGet(xaAirFnBlkidx(fnGvg), "wrong") == nil)) }), "l-gvn-both-bounds-edges"), xaAirOptStCheck(alAnd(fnGvs, func() any { return (xaAirOptStCountOp(fnGvs, "l.load") == 2) }), "l-gvn-mutable-load"), xaAirOptStCheck(alAnd(fnGva, func() any { return (xaAirOptStCountOp(fnGva, "l.val.bits") == 2) }), "l-gvn-safepoint-arm"), xaAirOptStCheck(alAnd(fnGvi, func() any { return (xaAirOptStCountOp(fnGvi, "l.load.imm") == 1) }), "l-gvn-immutable-load"), xaAirOptStCheck(alAnd(fnZb, func() any { return ((xaAirOptStCountOp(fnZb, "l.zext") == 0) && (xaAirOptStCountOp(fnZb, "l.eq") == 0)) }), "l-zext-b1-cmp"), xaAirOptStCheck((!(alHead(e2eHv) == nil)), "e2e-h-verify"), xaAirOptStCheck((!(alHead(e2eLv) == nil)), "e2e-l-verify"), xaAirOptStCheck(((!(alHead(effV) == nil)) && (!(fnEffUnpriv == nil)) && (xaAirFnEffects(fnEffUnpriv) == 127)), "l-unpriv-callrt-no-eff-forge")}
 	fails := xaAirOptStCollectFails(checks, nil)
 	if (fails == nil) {
 		return []any{true, "xa-air-opt-selftest", xaListLen(checks)}

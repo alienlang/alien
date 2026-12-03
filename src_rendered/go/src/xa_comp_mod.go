@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 888 fns, 0 structs | 135 effectful]
+// [Alien pure view (go) | 889 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -13626,8 +13626,12 @@ func xaAirM4bParFusedChunkLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap 
 	}
 }
 
-// Fused M4b parallel worker: lowers a slice of defs to AIR, registers lifted lambdas, and compiles each function
-// into a packed x86-64 chunk; task slot 8 carries `(pre-jit-p . prof)`.
+// Whether source-level instrumentation requires preserving M4b calls as written.
+func xaAirM4bNoInlineP(cmod any, prof any) any {
+	return alOr(prof, func() any { return alOr(xaCmodTraceFn(cmod), func() any { return xaCmodContractsP(cmod) }) })
+}
+
+// Inline and specialize the user code in one parallel M4b worker's data namespace.
 func xaAirM4bParFusedChunk(task any) any {
 	k := nth(0, task)
 	baseId := nth(1, task)
@@ -13638,8 +13642,9 @@ func xaAirM4bParFusedChunk(task any) any {
 	fnLblMap0 := nth(6, task)
 	topFn := nth(7, task)
 	wopts := nth(8, task)
-	initJitP := alHead(wopts)
-	prof := alTail(wopts)
+	initJitP := nth(0, wopts)
+	prof := nth(1, wopts)
+	inlineP := nth(2, wopts)
 	st0 := xaAirLMkSt(fnSigs, map[any]any{}, nil, baseDid)
 	st0a := xaAirLStSetOpts(st0, true, nil, nil, topFn)
 	lr := xaAirLLowerDefsLoop(chunkDefs, st0a, nil)
@@ -13650,14 +13655,15 @@ func xaAirM4bParFusedChunk(task any) any {
 		chunkData := alTail(alTail(lr))
 		dataMap := xaAirBuildDataMapLoop(chunkData, map[any]any{})
 		dataKinds := xaAirH2lBuildDataKinds(chunkData, map[any]any{})
+		hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHKnownCloLocal(hfuncs) }; return hfuncs }()
 		objpfx := xaCat3("_c", alStr(k), "_")
-		fnLblMap := xaAirRegLiftedLamsPfxLoop(hfuncs, fnLblMap0, objpfx, 0)
+		fnLblMap := xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0)
 		m0a := xaCmodUpd(cmodp, _code, nil, _cold, nil, _id, baseId, _lams, nil, _symord, nil, _strord, nil, _bigord, nil, _quos, nil, _data, nil)
-		m0 := xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)))
+		m0 := xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)))
 		bcloTbl := func() any { if alTruthy(initJitP) { return map[any]any{} }; return xaAirRtBcloTable() }()
 		target := xaAirRaTargetX64()
 		pctx := func() any { if (prof == nil) { return nil }; return alCons(xaCmodXcmfuns(m0), topFn) }()
-		res := xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0, nil), nil, target, initJitP, map[any]any{}, nil, map[any]any{}, nil, pctx)
+		res := xaAirM4bParFusedChunkLoop(hfuncs1, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0, nil), nil, target, initJitP, map[any]any{}, nil, map[any]any{}, nil, pctx)
 		mf := nth(0, res)
 		csst := nth(1, res)
 		sdefs := nth(2, res)
@@ -13876,6 +13882,7 @@ func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	sb := xaCmodSandboxP(cmod0)
 	verifyP := alOr(sb, func() any { return (!(xaCmodCaps(cmod0) == nil)) })
+	noInl := xaAirM4bNoInlineP(cmod0, prof)
 	parFusedP := ((sb == nil) && (verifyP == nil) && (nF0 >= 64))
 	if alTruthy(parFusedP) {
 		fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -13892,7 +13899,7 @@ func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
 			nworkers := func() any { if (nF0 >= 160) { return 8 }; return 4 }()
 			cmodp := xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0))
 			cmodw := xaAirStripCmodWorker(cmodp, prof)
-			wopts := alCons(preJitP, prof)
+			wopts := []any{preJitP, prof, alAnd(xaCmodO2P(cmod0), func() any { return (noInl == nil) })}
 			id0 := xaCmodXcmid(cmodp)
 			tasks := xaAirSplitFusedChunksLoop(defs, 0, nworkers, 0, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil)
 			rawVec := pmapVec(xaAirM4bParFusedChunk, tasks)
@@ -13951,8 +13958,10 @@ func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
 		fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
 		cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
 		dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
-		noInl := ((!(prof == nil)) || (!(xaCmodTraceFn(cmod0) == nil)))
-		lmod0 := xaAirOptCompileHmodOpts(nil, hmod, noInl)
+		inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (verifyP == nil)) })
+		hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, map[any]any{})) }; return hfuncs0 }()
+		hmod1 := func() any { if alTruthy(inlineP) { return xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod)) }; return hmod }()
+		lmod0 := xaAirOptCompileHmodOpts(nil, hmod1, alOr(inlineP, func() any { return noInl }))
 		lmod := func() any { if (prof == nil) { return lmod0 }; return xaAirMkMod(xaAirModName(lmod0), xaAirModData(lmod0), xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, nil), xaAirModAttrs(lmod0)) }()
 		usesJitP := xaAirRtModUsesJitP(lmod)
 		jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
