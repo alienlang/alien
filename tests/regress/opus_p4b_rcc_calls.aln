@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Unboxed f64 def- calling convention: raw f64 parameters and returns across helper chains, mixed i64/f64/list
+;; parameters, unchanged-parameter returns, -0.0 and infinities, an MV caller, and raw results used as plain values.
+(def- sq ((x f64)) -> f64 (f64* x x))
+(def- lerp ((a f64) (b f64) (u f64)) -> f64 (f64+ a (f64* u (f64- b a))))
+(def- scale ((k i64) (x f64) (tag list)) -> f64 (f64* (f64 (fx+ k (len tag))) x))
+(def- pick ((c i64) (a f64) (b f64)) -> f64 (if (fx> c 0) a b))
+(def- negate ((x f64)) -> f64 (f64* x -1.0))
+(def- inv ((x f64)) -> f64 (f64/ 1.0 x))
+(def- fpair ((x f64)) (values (sq x) (negate x)))
+(def- fsum3 ((a f64) (b f64) (c f64)) -> f64 (f64+ a (f64+ b c)))
+(def- poly ((x f64)) -> f64 (fsum3 (sq x) (scale 3 x nil) 1.0))
+(def- side ((x f64) (acc list)) -> list (cons (str (sq x)) acc))
+(def main ()
+  (bind (s n) (fpair 3.0)
+    (list (sq 1.5) (lerp 0.25 1.75 0.5) (scale 2 0.5 (list 1 2)) (pick 1 1.25 2.5) (pick 0 1.25 2.5)
+          (negate 0.0) (negate -0.0) (inv 0.0) (inv -0.0) (sq (inv -0.0)) s n (poly 2.0)
+          (side (lerp 1.0 3.0 0.25) nil) (equal (sq 2.0) 4.0) (f64< (sq 0.5) (inv 2.0)))))

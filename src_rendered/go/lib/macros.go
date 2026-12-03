@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
 package macros
 
 // Alien semantics helpers used below
@@ -78,16 +78,6 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
-	}
-}
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
@@ -143,11 +133,11 @@ func validSymP(s any) any {
 			return nil
 		} else if alEqual(low, "unquote-splicing") {
 			return nil
-		} else if ((n >= 5) && alEqual(alSub(low, 0, 5), "__xa_")) {
+		} else if alTruthy(stringEqAt(low, 0, "__xa_")) {
 			return nil
-		} else if ((n >= 6) && alEqual(alSub(low, 0, 6), "__xam_")) {
+		} else if alTruthy(stringEqAt(low, 0, "__xam_")) {
 			return nil
-		} else if ((n >= 7) && alEqual(alSub(low, 0, 7), "xa-std-")) {
+		} else if alTruthy(stringEqAt(low, 0, "xa-std-")) {
 			return nil
 		} else {
 			return true
@@ -223,66 +213,60 @@ func threadFirstLoop(acc any, steps any) any {
 	}
 }
 
-// Rewrites each doto step to take the shared target gensym as its first argument in original order.
+// Prepends the reversed steps to the final target form in a single pass.
+// local
+func dotoBody(rev any, tail any) any {
+	if (rev == nil) {
+		return tail
+	} else {
+		return dotoBody(alTail(rev), alCons(alHead(rev), tail))
+	}
+}
+
+// Rewrites each doto step in source order, then builds the body ending in the shared target.
 // local
 func dotoSteps(vsym any, steps any, acc any) any {
 	if (steps == nil) {
-		return reverse(acc)
+		return dotoBody(acc, []any{vsym})
 	} else {
 		return dotoSteps(vsym, alTail(steps), alCons(threadStep(vsym, alHead(steps), "doto"), acc))
 	}
 }
 
-// Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
-// and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
+// Classifies each legacy result once, preserving the original error and evaluating each initializer once.
 // local
 func expandLetOk(bnds any, body any, rgs any, vgs any, idx any) any {
 	if (bnds == nil) {
 		return seqBody(body)
 	} else {
 		b := alHead(bnds)
-		var_ := alHead(b)
-		expr := nth(1, b)
-		rsym := alSym(alCat(alStr(rgs), alCat("_", alStr(idx))))
-		vsym := alSym(alCat(alStr(vgs), alCat("_", alStr(idx))))
+		rsym := alSym(alCat(alStr(rgs), "_", alStr(idx)))
 		rest := expandLetOk(alTail(bnds), body, rgs, vgs, (idx + 1))
 		return []any{
 			alSym("let"),
-			[]any{[]any{rsym, expr}},
+			[]any{[]any{rsym, alHead(alTail(b))}},
 			[]any{
-				alSym("if"),
-				[]any{
-					alSym("match"),
-					rsym,
-					[]any{
-						[]any{
-							alSym("or"),
-							[]any{alSym("cons"), []any{alSym("quote"), alSym("err")}, alSym("_")},
-							[]any{alSym("cons"), nil, alSym("_")},
-							[]any{alSym("vec"), []any{alSym("quote"), alSym("err")}, alSym("_")},
-						},
-						[]any{alSym("quote"), true},
-					},
-					[]any{alSym("_"), nil},
-				},
+				alSym("match"),
 				rsym,
 				[]any{
-					alSym("let"),
 					[]any{
-						[]any{
-							var_,
-							[]any{
-								alSym("match"),
-								rsym,
-								[]any{[]any{alSym("cons"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym},
-								[]any{[]any{alSym("cons"), true, vsym}, vsym},
-								[]any{[]any{alSym("vec"), []any{alSym("quote"), alSym("ok")}, vsym}, vsym},
-								[]any{alSym("_"), alQuasiquote(alList(alSym("error"), "let-ok: expected ok/err result"))},
-							},
-						},
+						alSym("or"),
+						[]any{alSym("cons"), []any{alSym("quote"), alSym("ok")}, vgs},
+						[]any{alSym("cons"), true, vgs},
+						[]any{alSym("vec"), []any{alSym("quote"), alSym("ok")}, vgs},
 					},
-					rest,
+					[]any{alSym("let"), []any{[]any{alHead(b), vgs}}, rest},
 				},
+				[]any{
+					[]any{
+						alSym("or"),
+						[]any{alSym("cons"), []any{alSym("quote"), alSym("err")}, alSym("_")},
+						[]any{alSym("cons"), nil, alSym("_")},
+						[]any{alSym("vec"), []any{alSym("quote"), alSym("err")}, alSym("_")},
+					},
+					rsym,
+				},
+				[]any{alSym("_"), alQuasiquote(alList(alSym("error"), "let-ok: expected ok/err result"))},
 			},
 		}
 	}
@@ -613,25 +597,13 @@ func expandDoWith(bf any, bnds any, body any, dgs any, idx any) any {
 // Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
 // macro
 func when(cond any, body ...any) any {
-	if (body == nil) {
-		return alQuasiquote(alList(alSym("if"), alUnquote(cond), nil, nil))
-	} else if (alTail(body) == nil) {
-		return alQuasiquote(alList(alSym("if"), alUnquote(cond), alUnquote(alHead(body)), nil))
-	} else {
-		return alQuasiquote(alList(alSym("if"), alUnquote(cond), alList(alSym("progn"), alUnquoteSplice(body)), nil))
-	}
+	return []any{alSym("if"), cond, seqBody(body), nil}
 }
 
 // Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
 // macro
 func unless(cond any, body ...any) any {
-	if (body == nil) {
-		return alQuasiquote(alList(alSym("if"), alUnquote(cond), nil, nil))
-	} else if (alTail(body) == nil) {
-		return alQuasiquote(alList(alSym("if"), alUnquote(cond), nil, alUnquote(alHead(body))))
-	} else {
-		return alQuasiquote(alList(alSym("if"), alUnquote(cond), nil, alList(alSym("progn"), alUnquoteSplice(body))))
-	}
+	return []any{alSym("if"), cond, nil, seqBody(body)}
 }
 
 // Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
@@ -651,13 +623,9 @@ func ifLet(bnd any, then any, else_ ...any) any {
 // macro
 func whenLet(bnd any, body ...any) any {
 	_ok := checkBindingPair(bnd, "when-let")
-	if (body == nil) {
-		return alQuasiquote(alList(alSym("let"), alList(alList(alSym("val#"), alUnquote(nth(1, bnd)))), alList(alSym("if"), alSym("val#"), nil, nil)))
-	} else if (alTail(body) == nil) {
-		return alQuasiquote(alList(alSym("let"), alList(alList(alSym("val#"), alUnquote(nth(1, bnd)))), alList(alSym("if"), alSym("val#"), alList(alSym("let"), alList(alList(alUnquote(alHead(bnd)), alSym("val#"))), alUnquote(alHead(body))), nil)))
-	} else {
-		return alQuasiquote(alList(alSym("let"), alList(alList(alSym("val#"), alUnquote(nth(1, bnd)))), alList(alSym("if"), alSym("val#"), alList(alSym("let"), alList(alList(alUnquote(alHead(bnd)), alSym("val#"))), alList(alSym("progn"), alUnquoteSplice(body))), nil)))
-	}
+	val := alQuasiquote(alSym("val#"))
+	then := func() any { if (body == nil) { return nil }; return []any{alSym("let"), []any{[]any{alHead(bnd), val}}, seqBody(body)} }()
+	return []any{alSym("let"), []any{[]any{val, alHead(alTail(bnd))}}, []any{alSym("if"), val, then, nil}}
 }
 
 // Thread-first macro: pipes x as the first argument through each successive step form or symbol.
@@ -674,7 +642,7 @@ func doto(expr any, steps ...any) any {
 	} else {
 		vs := alQuasiquote(alSym("v#"))
 		forms := dotoSteps(vs, steps, nil)
-		return alQuasiquote(alList(alSym("let"), alList(alList(alUnquote(vs), alUnquote(expr))), alUnquoteSplice(forms), alUnquote(vs)))
+		return alCons(alSym("let"), alCons([]any{[]any{vs, expr}}, forms))
 	}
 }
 

@@ -84,7 +84,7 @@ def result__result_unwrap_or[Ok, Err](r: Result__Result[Ok, Err], default: Ok) -
     match r:
         case Result__Ok(v):
             return v
-        case Result__Err(_e):
+        case Result__Err(_):
             return default
 
 # Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
@@ -170,10 +170,10 @@ def result__list_head_opt[A](xs: list[A]) -> Result__Option[A]:
 def result__from_try(r) -> Result__Result[Any, str]:
     if (vecp(r) and al_num_eq(al_len(r), 2)):
         tag = r[0]
-        payload = r[1]
         if al_eq(tag, sym("ok")):
-            return Result__Ok(payload)
+            return Result__Ok(r[1])
         elif al_eq(tag, sym("err")):
+            payload = r[1]
             return Result__Err((payload if stringp(payload) else format_sexp(payload)))
         else:
             return Result__Err("from-try: invalid try result")

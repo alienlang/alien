@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 627 fns, 0 structs | 165 effectful]
+// [Alien pure view (go) | 631 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 package alien
 
@@ -2017,13 +2017,26 @@ func xalBtblFieldEnd(bin string, pos int64, n int64, clen int64, need int64) int
 func xalValidateBtblBin(bin string, pos int64, n int64, clen int64) bool {
 	if (pos == n) {
 		return true
+	} else if (alWrap((pos + 8)) > n) {
+		return nil
 	} else {
-		p1 := xalBtblFieldEnd(bin, pos, n, clen, 16)
-		if (p1 < 0) {
-			return nil
+		clo := bytesU32At(bin, pos)
+		name := bytesU32At(bin, alWrap((pos + 4)))
+		if ((!(clo == 4294967295)) && (!(name == 4294967295))) {
+			return alAnd(
+				(alWrap((clo + 16)) <= clen),
+				func() any {
+					return alAnd((name < clen), func() any { return xalValidateBtblBin(bin, alWrap((pos + 8)), n, clen) })
+				},
+			)
 		} else {
-			p2 := xalBtblFieldEnd(bin, p1, n, clen, 1)
-			return alAnd((p2 >= 0), func() any { return xalValidateBtblBin(bin, p2, n, clen) })
+			p1 := xalBtblFieldEnd(bin, pos, n, clen, 16)
+			if (p1 < 0) {
+				return nil
+			} else {
+				p2 := xalBtblFieldEnd(bin, p1, n, clen, 1)
+				return alAnd((p2 >= 0), func() any { return xalValidateBtblBin(bin, p2, n, clen) })
+			}
 		}
 	}
 }
@@ -2034,29 +2047,29 @@ func xalDecodeXao2(raw string) any {
 	if ((n < 92) || (!(alTruthy(stringEqAt(raw, 0, "XAO7"))))) {
 		panic("Invalid XAO7 magic or truncated header")
 	} else {
-		flags := xalReadU32At(raw, 4)
+		flags := bytesU32At(raw, 4)
 		isA64 := (!((flags & 16) == 0))
-		lId := xalCheckSecLen(xalReadU32At(raw, 8), "obj_id")
-		lIn := xalCheckSecLen(xalReadU32At(raw, 12), "init_sym")
-		lTb := xalCheckSecLen(xalReadU32At(raw, 16), "text")
-		lGb := xalCheckSecLen(xalReadU32At(raw, 20), "gdata")
-		lMb := xalCheckSecLen(xalReadU32At(raw, 24), "mdata")
-		lCb := xalCheckSecLen(xalReadU32At(raw, 28), "cdata")
-		lTd := xalCheckSecLen(xalReadU32At(raw, 32), "text_defs")
-		lGd := xalCheckSecLen(xalReadU32At(raw, 36), "gdata_defs")
-		lMd := xalCheckSecLen(xalReadU32At(raw, 40), "mdata_defs")
-		lCd := xalCheckSecLen(xalReadU32At(raw, 44), "cdata_defs")
-		lTr := xalCheckSecLen(xalReadU32At(raw, 48), "text_rel32")
-		lCr := xalCheckSecLen(xalReadU32At(raw, 52), "cdata_rel64")
-		lRs := xalCheckSecLen(xalReadU32At(raw, 56), "rel_syms")
-		lEx := xalCheckSecLen(xalReadU32At(raw, 60), "exports")
-		lXc := xalCheckSecLen(xalReadU32At(raw, 64), "xclo_defs")
-		lUe := xalCheckSecLen(xalReadU32At(raw, 68), "uexp")
-		lUc := xalCheckSecLen(xalReadU32At(raw, 72), "uchk")
-		lCe := xalCheckSecLen(xalReadU32At(raw, 76), "cexp")
-		lCc := xalCheckSecLen(xalReadU32At(raw, 80), "cchk")
-		lBt := xalCheckSecLen(xalReadU32At(raw, 84), "btbl")
-		uteRaw := xalReadU32At(raw, 88)
+		lId := xalCheckSecLen(bytesU32At(raw, 8), "obj_id")
+		lIn := xalCheckSecLen(bytesU32At(raw, 12), "init_sym")
+		lTb := xalCheckSecLen(bytesU32At(raw, 16), "text")
+		lGb := xalCheckSecLen(bytesU32At(raw, 20), "gdata")
+		lMb := xalCheckSecLen(bytesU32At(raw, 24), "mdata")
+		lCb := xalCheckSecLen(bytesU32At(raw, 28), "cdata")
+		lTd := xalCheckSecLen(bytesU32At(raw, 32), "text_defs")
+		lGd := xalCheckSecLen(bytesU32At(raw, 36), "gdata_defs")
+		lMd := xalCheckSecLen(bytesU32At(raw, 40), "mdata_defs")
+		lCd := xalCheckSecLen(bytesU32At(raw, 44), "cdata_defs")
+		lTr := xalCheckSecLen(bytesU32At(raw, 48), "text_rel32")
+		lCr := xalCheckSecLen(bytesU32At(raw, 52), "cdata_rel64")
+		lRs := xalCheckSecLen(bytesU32At(raw, 56), "rel_syms")
+		lEx := xalCheckSecLen(bytesU32At(raw, 60), "exports")
+		lXc := xalCheckSecLen(bytesU32At(raw, 64), "xclo_defs")
+		lUe := xalCheckSecLen(bytesU32At(raw, 68), "uexp")
+		lUc := xalCheckSecLen(bytesU32At(raw, 72), "uchk")
+		lCe := xalCheckSecLen(bytesU32At(raw, 76), "cexp")
+		lCc := xalCheckSecLen(bytesU32At(raw, 80), "cchk")
+		lBt := xalCheckSecLen(bytesU32At(raw, 84), "btbl")
+		uteRaw := bytesU32At(raw, 88)
 		ute := func() any { if (uteRaw == 4294967295) { return nil }; return uteRaw }()
 		p0 := 92
 		p1 := alWrap((p0 + lId))
@@ -4448,23 +4461,29 @@ func xalPackPhdr(flags int64, off int64, vaddr int64, filesz int64, memsz int64)
 	return xalPackPhdrAlign(flags, off, vaddr, filesz, memsz, 4096)
 }
 
-// Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds
+// Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 func xalRegDefsLoop(defsBin string, pos int64, n int64, baseVa int64, secLen int64, objId string, kind string, symVa XalIntMap) []any {
 	if (pos >= n) {
 		return []any{symVa, nil}
+	} else if (alWrap((pos + 8)) > n) {
+		panic("Truncated or malformed binary u32")
 	} else {
-		defOff := xalReadU32At(defsBin, pos)
-		slen := xalReadU32At(defsBin, alWrap((pos + 4)))
+		defOff := bytesU32At(defsBin, pos)
+		slen := bytesU32At(defsBin, alWrap((pos + 4)))
 		s0 := alWrap((pos + 8))
-		sym := xalReadSliceAt(defsBin, s0, slen, "def sym")
 		s1 := alWrap((s0 + slen))
-		if ((defOff < 0) || (defOff > secLen)) {
-			return []any{
-				nil,
-				bytesConcat([]any{"Object ", objId, ": ", kind, " ", sym, " offset ", alStr(defOff), " out of range"}),
-			}
+		if ((s1 > n) || (slen > 268435456)) {
+			panic("Truncated or malformed binary def sym")
 		} else {
-			return xalRegDefsLoop(defsBin, s1, n, baseVa, secLen, objId, kind, alPut(symVa, sym, alWrap((baseVa + defOff))))
+			sym := alSub(defsBin, s0, s1)
+			if (defOff > secLen) {
+				return []any{
+					nil,
+					bytesConcat([]any{"Object ", objId, ": ", kind, " ", sym, " offset ", alStr(defOff), " out of range"}),
+				}
+			} else {
+				return xalRegDefsLoop(defsBin, s1, n, baseVa, secLen, objId, kind, alPut(symVa, sym, alWrap((baseVa + defOff))))
+			}
 		}
 	}
 }
@@ -4639,59 +4658,65 @@ func xalP1TextStart(iobjs []XalIdxObjPair, isA64 bool, venCounts any) []any {
 
 // AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 // Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
-func xalA64AddVeneer(tva int64, pc int64, thresh int64, vmap XalIdxIntMap, vlistRev XalIntList, nextVoff int64) (any, any, any) {
-	delta := alWrap((tva - pc))
-	absD := func() any { if (delta < 0) { return alWrap((0 - delta)) }; return delta }()
-	if ((absD >= thresh) && (alGet(vmap, tva) == nil)) {
+func xalA64AddVeneer(tva int64, vmap XalIdxIntMap, vlistRev XalIntList, nextVoff int64) (any, any, any) {
+	if alTruthy(alGet(vmap, tva)) {
+		return vmap, vlistRev, nextVoff
+	} else {
 		vva := alWrap((4194304 + nextVoff))
 		return alPut(vmap, tva, vva), alCons(tva, vlistRev), alWrap((nextVoff + 16))
-	} else {
-		return vmap, vlistRev, nextVoff
 	}
 }
 
-// Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
-func xalA64ScanObjRels(tr string, pos int64, rlen int64, objOff int64, symV256 XalStrV256, symVa XalIntMap, thresh int64, vmap XalIdxIntMap, vlistRev XalIntList, nextVoff int64) (any, any, any) {
+// Test the inclusive veneer threshold in either direction without taking an absolute value.
+func xalA64OutsideThresh(delta int64, thresh int64) bool {
+	return ((delta >= thresh) || (delta <= alWrap((0 - thresh))))
+}
+
+// Pack the current text addresses for an object's external symbols. Zero means unresolved at layout time.
+func xalA64TextVasLoop(bin string, pos int64, n int64, symVa XalIntMap, chunks XalStrList) string {
+	if (pos >= n) {
+		return bytesConcat(reverse(chunks))
+	} else {
+		sym, next := xalReadStrAt(bin, pos)
+		va := alGet(symVa, sym)
+		return xalA64TextVasLoop(bin, next, n, symVa, alCons(bytesU64(func() any { if alTruthy(va) { return va }; return 0 }()), chunks))
+	}
+}
+
+// Plan out-of-range CALL26/JUMP26 veneer slots using one packed text-address lookup per branch.
+func xalA64ScanObjRels(tr string, pos int64, rlen int64, textVa int64, textVas string, thresh int64, vmap XalIdxIntMap, vlistRev XalIntList, nextVoff int64) (any, any, any) {
 	if (pos >= rlen) {
 		return vmap, vlistRev, nextVoff
 	} else {
-		rawOff := xalReadU32At(tr, pos)
-		tc := xalReadU32At(tr, alWrap((pos + 4)))
-		kind := ((rawOff >> 29) & 7)
-		relOff := (rawOff & 536870911)
-		if ((kind == 0) || (kind == 1)) {
-			tva := func() any { if (tc >= 2147483648) { return func() any { if (((tc >> 29) & 3) == 0) { return alWrap((4194304 + alWrap((objOff + (tc & 536870911))))) }; return nil }() }; return alGet(symVa, xalV256Ref(symV256, tc)) }()
-			if (tva == nil) {
-				return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, objOff, symV256, symVa, thresh, vmap, vlistRev, nextVoff)
+		rawOff := bytesU32At(tr, pos)
+		if (rawOff < 1073741824) {
+			tc := bytesU32At(tr, alWrap((pos + 4)))
+			tva := func() any {
+				if (tc >= 2684354560) {
+					return 0
+				} else if (tc >= 2147483648) {
+					return alWrap((textVa + (tc & 536870911)))
+				} else if (tc < (alLen(textVas) >> 3)) {
+					return bytesU64At(textVas, alWrap((tc << 3)))
+				} else {
+					panic("Relocation symbol index out of bounds")
+				}
+			}()
+			pc := alWrap((textVa + (rawOff & 536870911)))
+			if ((!(tva == 0)) && alTruthy(xalA64OutsideThresh(alWrap((tva - pc)), thresh))) {
+				vm2, vl2, nv2 := xalA64AddVeneer(tva, vmap, vlistRev, nextVoff)
+				return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, textVa, textVas, thresh, vm2, vl2, nv2)
 			} else {
-				pc := alWrap((4194304 + alWrap((objOff + relOff))))
-				vm2, vl2, nv2 := xalA64AddVeneer(tva, pc, thresh, vmap, vlistRev, nextVoff)
-				return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, objOff, symV256, symVa, thresh, vm2, vl2, nv2)
+				return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, textVa, textVas, thresh, vmap, vlistRev, nextVoff)
 			}
 		} else {
-			return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, objOff, symV256, symVa, thresh, vmap, vlistRev, nextVoff)
-		}
-	}
-}
-
-// Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
-func xalBuildSymV256Map(iobjs []XalIdxObjPair, acc map[int64]XalStrV256) map[int64]XalStrV256 {
-	if (iobjs == nil) {
-		return acc
-	} else {
-		pair := alHead(iobjs)
-		idx := alHead(pair)
-		obj := alTail(pair)
-		if (alLen(alAt(obj, 11)) > 0) {
-			return xalBuildSymV256Map(alTail(iobjs), alPut(acc, idx, xalUnpackSymsV256(alAt(obj, 13))))
-		} else {
-			return xalBuildSymV256Map(alTail(iobjs), acc)
+			return xalA64ScanObjRels(tr, alWrap((pos + 8)), rlen, textVa, textVas, thresh, vmap, vlistRev, nextVoff)
 		}
 	}
 }
 
 // Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-func xalA64ScanObjs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, symV256Map map[int64]XalStrV256, symVa XalIntMap, thresh int64, objVmaps map[int64]XalIdxIntMap, objVlists map[int64]XalIntList, venCounts XalIdxIntMap) (any, any, any) {
+func xalA64ScanObjs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, symVa XalIntMap, thresh int64, objVmaps map[int64]XalIdxIntMap, objVlists map[int64]XalIntList, venCounts XalIdxIntMap) (any, any, any) {
 	if (iobjs == nil) {
 		return objVmaps, objVlists, venCounts
 	} else {
@@ -4701,17 +4726,18 @@ func xalA64ScanObjs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, symV256Map map
 		tr := alAt(obj, 11)
 		rlen := alLen(tr)
 		if (rlen == 0) {
-			return xalA64ScanObjs(alTail(iobjs), toffsMap, symV256Map, symVa, thresh, objVmaps, objVlists, venCounts)
+			return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, objVmaps, objVlists, venCounts)
 		} else {
-			symV256 := alGet(symV256Map, idx)
+			rs := alAt(obj, 13)
+			textVas := xalA64TextVasLoop(rs, 0, alLen(rs), symVa, nil)
 			objOff := alGet(toffsMap, idx)
 			venStart := alWrap((objOff + alLen(alAt(obj, 3))))
-			vm2, vlRev, _nv2 := xalA64ScanObjRels(tr, 0, rlen, objOff, symV256, symVa, thresh, map[any]any{}, nil, venStart)
+			vm2, vlRev, _nv2 := xalA64ScanObjRels(tr, 0, rlen, alWrap((4194304 + objOff)), textVas, thresh, map[any]any{}, nil, venStart)
 			if (vlRev == nil) {
-				return xalA64ScanObjs(alTail(iobjs), toffsMap, symV256Map, symVa, thresh, objVmaps, objVlists, venCounts)
+				return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, objVmaps, objVlists, venCounts)
 			} else {
 				vl := reverse(vlRev)
-				return xalA64ScanObjs(alTail(iobjs), toffsMap, symV256Map, symVa, thresh, alPut(objVmaps, idx, vm2), alPut(objVlists, idx, vl), alPut(venCounts, idx, xalListLen(vl)))
+				return xalA64ScanObjs(alTail(iobjs), toffsMap, symVa, thresh, alPut(objVmaps, idx, vm2), alPut(objVlists, idx, vl), alPut(venCounts, idx, xalListLen(vl)))
 			}
 		}
 	}
@@ -4724,18 +4750,18 @@ func xalA64ScanInits(initSyms XalStrList, curOff int64, symVa XalIntMap, thresh 
 	} else {
 		tva := alGet(symVa, alHead(initSyms))
 		pc := alWrap((4194304 + curOff))
-		if (tva == nil) {
-			return xalA64ScanInits(alTail(initSyms), alWrap((curOff + 4)), symVa, thresh, vmap, vlistRev, nextVoff)
-		} else {
-			vm2, vl2, nv2 := xalA64AddVeneer(tva, pc, thresh, vmap, vlistRev, nextVoff)
+		if (alTruthy(tva) && alTruthy(xalA64OutsideThresh(alWrap((tva - pc)), thresh))) {
+			vm2, vl2, nv2 := xalA64AddVeneer(tva, vmap, vlistRev, nextVoff)
 			return xalA64ScanInits(alTail(initSyms), alWrap((curOff + 4)), symVa, thresh, vm2, vl2, nv2)
+		} else {
+			return xalA64ScanInits(alTail(initSyms), alWrap((curOff + 4)), symVa, thresh, vmap, vlistRev, nextVoff)
 		}
 	}
 }
 
 // Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-func xalCollectA64Veneers(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, symV256Map map[int64]XalStrV256, symVa XalIntMap, initOff int64, initSyms XalStrList, initEnd int64, thresh int64) []any {
-	objVmaps, objVlists, vc1 := xalA64ScanObjs(iobjs, toffsMap, symV256Map, symVa, thresh, map[any]any{}, map[any]any{}, map[any]any{})
+func xalCollectA64Veneers(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, symVa XalIntMap, initOff int64, initSyms XalStrList, initEnd int64, thresh int64) []any {
+	objVmaps, objVlists, vc1 := xalA64ScanObjs(iobjs, toffsMap, symVa, thresh, map[any]any{}, map[any]any{}, map[any]any{})
 	initVmap, initVlRev, codeend := xalA64ScanInits(initSyms, alWrap((initOff + 16)), symVa, thresh, map[any]any{}, nil, initEnd)
 	initVl := reverse(initVlRev)
 	vc2 := func() any { if (initVl == nil) { return vc1 }; return alPut(vc1, -1, xalListLen(initVl)) }()
@@ -4762,7 +4788,7 @@ func xalMapFxEq(m1 XalIdxIntMap, m2 XalIdxIntMap) bool {
 }
 
 // Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-func xalP1LayoutA64Loop(iobjs []XalIdxObjPair, symV256Map map[int64]XalStrV256, thresh int64, venCounts XalIdxIntMap, iter int64) []any {
+func xalP1LayoutA64Loop(iobjs []XalIdxObjPair, thresh int64, venCounts XalIdxIntMap, iter int64) []any {
 	if (iter >= 64) {
 		return []any{
 			nil,
@@ -4793,7 +4819,7 @@ func xalP1LayoutA64Loop(iobjs []XalIdxObjPair, symV256Map map[int64]XalStrV256, 
 			rtIobjs := alAt(r, 5)
 			nonrtIobjs := alAt(r, 6)
 			codeend0 := alAt(r, 8)
-			vres := xalCollectA64Veneers(iobjs, toffsMap, symV256Map, symVa1, initOff, initSyms, initEnd, thresh)
+			vres := xalCollectA64Veneers(iobjs, toffsMap, symVa1, initOff, initSyms, initEnd, thresh)
 			newVc := alAt(vres, 5)
 			if alTruthy(xalMapFxEq(venCounts, newVc)) {
 				return []any{
@@ -4812,7 +4838,7 @@ func xalP1LayoutA64Loop(iobjs []XalIdxObjPair, symV256Map map[int64]XalStrV256, 
 					nil,
 				}
 			} else {
-				return xalP1LayoutA64Loop(iobjs, symV256Map, thresh, newVc, alWrap((iter + 1)))
+				return xalP1LayoutA64Loop(iobjs, thresh, newVc, alWrap((iter + 1)))
 			}
 		}
 	}
@@ -4821,8 +4847,7 @@ func xalP1LayoutA64Loop(iobjs []XalIdxObjPair, symV256Map map[int64]XalStrV256, 
 // Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 func xalP1LayoutText(iobjs []XalIdxObjPair, isA64 bool, veneerThresh int64) []any {
 	if alTruthy(isA64) {
-		symV256Map := xalBuildSymV256Map(iobjs, map[any]any{})
-		return xalP1LayoutA64Loop(iobjs, symV256Map, veneerThresh, map[any]any{}, 0)
+		return xalP1LayoutA64Loop(iobjs, veneerThresh, map[any]any{}, 0)
 	} else {
 		r := xalP1TextStart(iobjs, nil, nil)
 		return []any{
@@ -5017,18 +5042,29 @@ func xalObjBarrierVa(obj []any, idx int64, toffsMap XalIdxIntMap, isA64 bool, ob
 	}
 }
 
-// Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
-func xalCollectBtblBin(bin string, pos int64, n int64, cinfo XalIntPair, hasExt bool, nBt int64, chunks XalStrList) []any {
+// Emit fixed-width local BTBL rows directly and fall back to the symbolic decoder for external fields.
+func xalCollectBtblBin(bin string, pos int64, n int64, cinfo XalIntPair, hasExt bool, nBt int64, chunks XalStrList, zero string) []any {
 	if (pos >= n) {
 		return []any{hasExt, nBt, chunks}
+	} else if (alWrap((pos + 8)) > n) {
+		panic("Truncated or malformed binary u32")
 	} else {
-		cdataVa := alHead(cinfo)
-		cdataLen := alTail(cinfo)
-		cloV, p1 := xalReadBtblVaOrSym(bin, pos, cdataVa, cdataLen, 16)
-		cstrV, p2 := xalReadBtblVaOrSym(bin, p1, cdataVa, cdataLen, 1)
-		extNow := alOr(hasExt, func() any { return (stringp(cloV) || stringp(cstrV)) })
-		nch := func() any { if alTruthy(extNow) { return nil }; return alCons(bytesU64(0), alCons(bytesU64(cloV), alCons(bytesU64(cstrV), chunks))) }()
-		return xalCollectBtblBin(bin, p2, n, cinfo, extNow, alWrap((nBt + 1)), nch)
+		clo := bytesU32At(bin, pos)
+		name := bytesU32At(bin, alWrap((pos + 4)))
+		cva := alHead(cinfo)
+		clen := alTail(cinfo)
+		if ((!(clo == 4294967295)) && (!(name == 4294967295))) {
+			if ((alWrap((clo + 16)) > clen) || (name >= clen)) {
+				panic("btbl cdata offset out of range")
+			} else {
+				nch := func() any { if alTruthy(hasExt) { return nil }; return alCons(zero, alCons(bytesU64(alWrap((cva + clo))), alCons(bytesU64(alWrap((cva + name))), chunks))) }()
+				return xalCollectBtblBin(bin, alWrap((pos + 8)), n, cinfo, hasExt, alWrap((nBt + 1)), nch, zero)
+			}
+		} else {
+			_clo, p1 := xalReadBtblVaOrSym(bin, pos, cva, clen, 16)
+			_name, p2 := xalReadBtblVaOrSym(bin, p1, cva, clen, 1)
+			return xalCollectBtblBin(bin, p2, n, cinfo, true, alWrap((nBt + 1)), nil, zero)
+		}
 	}
 }
 
@@ -5073,7 +5109,7 @@ func xalCollectBtblAll(iobjs []XalIdxObjPair, cvaMap XalIdxIntMap, toffsMap XalI
 		elen := alLen(ebin)
 		r := func() any {
 			if (btlen > 0) {
-				return xalCollectBtblBin(btbin, 0, btlen, cinfo, hasExt, nBt, chunks)
+				return xalCollectBtblBin(btbin, 0, btlen, cinfo, hasExt, nBt, chunks, bytesU64(0))
 			} else if ((!(alTruthy(alAt(obj, 2)))) && (elen > 0)) {
 				return xalCollectBtblExpFallback(ebin, 0, elen, cinfo, hasExt, nBt, chunks)
 			} else {
@@ -5496,30 +5532,31 @@ func xalResolveTarget(tc int64, baseVas []int64, vasBin string) any {
 	}
 }
 
-// Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-func xalPatchTextLoop(tbytes string, tlim int64, textVa int64, relBin string, pos int64, rend int64, baseVas []int64, vasBin string, prev int64, chunks XalStrList, objId string) []any {
+// Apply sorted x86-64 PC-relative relocations. The bias translates object offsets into a job's text slice.
+func xalPatchTextLoop(tbytes string, tlim int64, pcBase int64, relBin string, pos int64, rend int64, baseVas []int64, vasBin string, bias int64, prev int64, chunks XalStrList, objId string) []any {
 	if (pos >= rend) {
 		c2 := func() any { if (prev < tlim) { return alCons(alSub(tbytes, prev, tlim), chunks) }; return chunks }()
 		return []any{bytesConcat(reverse(c2)), nil}
 	} else {
-		relOff := bytesU32At(relBin, pos)
-		tc := bytesU32At(relBin, alWrap((pos + 4)))
-		if ((relOff < 0) || (alWrap((relOff + 4)) > tlim)) {
+		relOff := alWrap((bytesU32At(relBin, pos) - bias))
+		end := alWrap((relOff + 4))
+		if (end > tlim) {
 			return []any{nil, alCat("Object ", objId, ": TEXT_REL32 offset out of range")}
 		} else if (relOff < prev) {
 			return []any{nil, alCat("Object ", objId, ": overlapping or unsorted TEXT_REL32")}
 		} else {
+			tc := bytesU32At(relBin, alWrap((pos + 4)))
 			tva := xalResolveTarget(tc, baseVas, vasBin)
 			if (tva == nil) {
 				return []any{nil, alCat("Object ", objId, ": local relocation targets unallocated section")}
 			} else {
-				rel := alWrap((tva - alWrap((textVa + alWrap((relOff + 4))))))
+				rel := alWrap((tva - alWrap((pcBase + relOff))))
 				if ((rel < -2147483648) || (rel > 2147483647)) {
 					return []any{nil, alCat("Object ", objId, ": TEXT_REL32 overflow")}
 				} else {
 					c1 := func() any { if (relOff > prev) { return alCons(alSub(tbytes, prev, relOff), chunks) }; return chunks }()
 					c2 := alCons(bytesU32(rel), c1)
-					return xalPatchTextLoop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, alWrap((relOff + 4)), c2, objId)
+					return xalPatchTextLoop(tbytes, tlim, pcBase, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, bias, end, c2, objId)
 				}
 			}
 		}
@@ -5527,54 +5564,51 @@ func xalPatchTextLoop(tbytes string, tlim int64, textVa int64, relBin string, po
 }
 
 // Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-func xalPatchTextA64Loop(tbytes string, tlim int64, textVa int64, relBin string, pos int64, rend int64, baseVas []int64, vasBin string, a64Cfg []any, prev int64, chunks XalStrList, objId string) []any {
+func xalPatchTextA64Loop(tbytes string, tlim int64, textVa int64, relBin string, pos int64, rend int64, baseVas []int64, vasBin string, veneerMap any, thresh int64, bias int64, prev int64, chunks XalStrList, objId string) []any {
 	if (pos >= rend) {
 		c2 := func() any { if (prev < tlim) { return alCons(alSub(tbytes, prev, tlim), chunks) }; return chunks }()
 		return []any{bytesConcat(reverse(c2)), nil}
 	} else {
 		rawOff := bytesU32At(relBin, pos)
-		tc := bytesU32At(relBin, alWrap((pos + 4)))
-		kind := ((rawOff >> 29) & 7)
-		relOff := (rawOff & 536870911)
-		rsize := func() any { if (kind >= 2) { return 8 }; return 4 }()
-		if ((kind < 0) || (kind > 3)) {
+		kind := (rawOff >> 29)
+		relOff := alWrap(((rawOff & 536870911) - bias))
+		end := alWrap((relOff + func() any { if (kind >= 2) { return 8 }; return 4 }()))
+		if (kind > 3) {
 			return []any{nil, alCat("Object ", objId, ": unknown AArch64 relocation kind")}
-		} else if ((kind < 3) && (!((relOff & 3) == 0))) {
+		} else if ((kind < 3) && (!(((rawOff & 536870911) & 3) == 0))) {
 			return []any{nil, alCat("Object ", objId, ": unaligned AArch64 text relocation")}
-		} else if ((relOff < 0) || (alWrap((relOff + rsize)) > tlim)) {
+		} else if (end > tlim) {
 			return []any{nil, alCat("Object ", objId, ": AArch64 text relocation offset out of range")}
 		} else if (relOff < prev) {
 			return []any{nil, alCat("Object ", objId, ": overlapping or unsorted AArch64 text relocation")}
 		} else {
+			tc := bytesU32At(relBin, alWrap((pos + 4)))
 			tva := xalResolveTarget(tc, baseVas, vasBin)
 			if (tva == nil) {
 				return []any{nil, alCat("Object ", objId, ": local relocation targets unallocated section")}
 			} else {
 				pc := alWrap((textVa + relOff))
 				c1 := func() any { if (relOff > prev) { return alCons(alSub(tbytes, prev, relOff), chunks) }; return chunks }()
-				if ((kind == 0) || (kind == 1)) {
-					veneerMap := alAt(a64Cfg, 0)
-					thresh := alAt(a64Cfg, 1)
+				if (kind < 2) {
 					rawD := alWrap((tva - pc))
-					absD := func() any { if (rawD < 0) { return alWrap((0 - rawD)) }; return rawD }()
-					useV := (absD >= thresh)
+					useV := xalA64OutsideThresh(rawD, thresh)
 					effTva := func() any { if alTruthy(useV) { return alAnd(veneerMap, func() any { return alGet(veneerMap, tva) }) }; return tva }()
 					if (effTva == nil) {
 						return []any{nil, alCat("Object ", objId, ": missing AArch64 veneer for target")}
 					} else {
-						delta := alWrap((effTva - pc))
+						delta := func() any { if alTruthy(useV) { return alWrap((effTva - pc)) }; return rawD }()
 						if ((!((delta & 3) == 0)) || (delta < -134217728) || (delta > 134217724)) {
 							return []any{nil, alCat("Object ", objId, ": AArch64 CALL26/JUMP26 overflow")}
 						} else {
 							baseOp := func() any { if (kind == 0) { return 2483027968 }; return 335544320 }()
 							word := (baseOp | ((delta >> 2) & 67108863))
 							c2 := alCons(bytesU32(word), c1)
-							return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, a64Cfg, alWrap((relOff + 4)), c2, objId)
+							return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, veneerMap, thresh, bias, end, c2, objId)
 						}
 					}
 				} else if (kind == 2) {
-					w0 := xalReadU32At(tbytes, relOff)
-					w1 := xalReadU32At(tbytes, alWrap((relOff + 4)))
+					w0 := bytesU32At(tbytes, relOff)
+					w1 := bytesU32At(tbytes, alWrap((relOff + 4)))
 					rd := (w0 & 31)
 					if (!(((w0 & 2667577344) == 2415919104) &&
 						((w1 & 4290772992) == 2432696320) &&
@@ -5593,12 +5627,12 @@ func xalPatchTextA64Loop(tbytes string, tlim int64, textVa int64, relBin string,
 							lo12 := (tva & 4095)
 							addW := (2432696320 | (alWrap((lo12 << 10)) | (alWrap((rd << 5)) | rd)))
 							c2 := alCons(alCat(bytesU32(adrpW), bytesU32(addW)), c1)
-							return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, a64Cfg, alWrap((relOff + 8)), c2, objId)
+							return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, veneerMap, thresh, bias, end, c2, objId)
 						}
 					}
 				} else {
 					c2 := alCons(bytesU64(tva), c1)
-					return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, a64Cfg, alWrap((relOff + 8)), c2, objId)
+					return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, alWrap((pos + 8)), rend, baseVas, vasBin, veneerMap, thresh, bias, end, c2, objId)
 				}
 			}
 		}
@@ -5630,9 +5664,24 @@ func xalPatchCdataLoop(cbytes string, clen int64, relBin string, pos int64, rlen
 	}
 }
 
+// Patch a job's private .text slice using object-relative relocation offsets and the original section bases.
+func xalPatchJobText(tb string, tr string, rstart int64, rend int64, bias int64, bvas []int64, vasBin string, a64Cfg any, oid string) []any {
+	if (rstart == rend) {
+		return []any{tb, nil}
+	} else {
+		textVa := alWrap((alAt(bvas, 0) + bias))
+		tlim := alLen(tb)
+		if alTruthy(a64Cfg) {
+			return xalPatchTextA64Loop(tb, tlim, textVa, tr, rstart, rend, bvas, vasBin, alAt(a64Cfg, 0), alAt(a64Cfg, 1), bias, 0, nil, oid)
+		} else {
+			return xalPatchTextLoop(tb, tlim, alWrap((textVa + 4)), tr, rstart, rend, bvas, vasBin, bias, 0, nil, oid)
+		}
+	}
+}
+
 // Patch job vec (11 slots):
 // kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
-// kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
+// kind=1 (text slice): #(1 key tb tr (vec text-bias r0 r1) nil bvas vbin oid work-size a64-cfg)
 // kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
 // Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
 func xalExecPatchJob(job []any) []any {
@@ -5649,15 +5698,7 @@ func xalExecPatchJob(job []any) []any {
 		tr := alAt(job, 3)
 		cb := alAt(job, 4)
 		cr := alAt(job, 5)
-		ptRes := func() any {
-			if (alLen(tr) == 0) {
-				return []any{tb, nil}
-			} else if alTruthy(a64Cfg) {
-				return xalPatchTextA64Loop(tb, alLen(tb), alAt(bvas, 0), tr, 0, alLen(tr), bvas, vasBin, a64Cfg, 0, nil, oid)
-			} else {
-				return xalPatchTextLoop(tb, alLen(tb), alAt(bvas, 0), tr, 0, alLen(tr), bvas, vasBin, 0, nil, oid)
-			}
-		}()
+		ptRes := xalPatchJobText(tb, tr, 0, alLen(tr), 0, bvas, vasBin, a64Cfg, oid)
 		if alTruthy(alAt(ptRes, 1)) {
 			return []any{alSym("err"), key, alAt(ptRes, 1)}
 		} else {
@@ -5672,7 +5713,7 @@ func xalExecPatchJob(job []any) []any {
 		tb := alAt(job, 2)
 		tr := alAt(job, 3)
 		rng := alAt(job, 4)
-		ptRes := func() any { if alTruthy(a64Cfg) { return xalPatchTextA64Loop(tb, alAt(rng, 1), alAt(bvas, 0), tr, alAt(rng, 2), alAt(rng, 3), bvas, vasBin, a64Cfg, alAt(rng, 0), nil, oid) }; return xalPatchTextLoop(tb, alAt(rng, 1), alAt(bvas, 0), tr, alAt(rng, 2), alAt(rng, 3), bvas, vasBin, alAt(rng, 0), nil, oid) }()
+		ptRes := xalPatchJobText(tb, tr, alAt(rng, 1), alAt(rng, 2), alAt(rng, 0), bvas, vasBin, a64Cfg, oid)
 		if alTruthy(alAt(ptRes, 1)) {
 			return []any{alSym("err"), key, alAt(ptRes, 1)}
 		} else {
@@ -5821,13 +5862,25 @@ func xalBuildPatchJobs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, gvaMap XalI
 				o2 := func() any { if alTruthy(a64Cfg) { return (r2 & 536870911) }; return r2 }()
 				o3 := func() any { if alTruthy(a64Cfg) { return (r3 & 536870911) }; return r3 }()
 				if ((o1 <= o2) && (o2 <= o3) && (o3 <= tlen)) {
-					j0 := []any{1, alWrap((basek + 1)), tb, tr, []any{0, o1, 0, q1}, nil, bvas, vbin, oid, q1, jobA64}
+					j0 := []any{
+						1,
+						alWrap((basek + 1)),
+						alSub(tb, 0, o1),
+						alSub(tr, 0, q1),
+						[]any{0, 0, q1},
+						nil,
+						bvas,
+						vbin,
+						oid,
+						q1,
+						jobA64,
+					}
 					j1 := []any{
 						1,
 						alWrap((basek + 2)),
-						tb,
-						tr,
-						[]any{o1, o2, q1, q2},
+						alSub(tb, o1, o2),
+						alSub(tr, q1, q2),
+						[]any{o1, 0, alWrap((q2 - q1))},
 						nil,
 						bvas,
 						vbin,
@@ -5838,9 +5891,9 @@ func xalBuildPatchJobs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, gvaMap XalI
 					j2 := []any{
 						1,
 						alWrap((basek + 3)),
-						tb,
-						tr,
-						[]any{o2, o3, q2, q3},
+						alSub(tb, o2, o3),
+						alSub(tr, q2, q3),
+						[]any{o2, 0, alWrap((q3 - q2))},
 						nil,
 						bvas,
 						vbin,
@@ -5851,9 +5904,9 @@ func xalBuildPatchJobs(iobjs []XalIdxObjPair, toffsMap XalIdxIntMap, gvaMap XalI
 					j3 := []any{
 						1,
 						alWrap((basek + 4)),
-						tb,
-						tr,
-						[]any{o3, tlen, q3, trlen},
+						alSub(tb, o3, tlen),
+						alSub(tr, q3, trlen),
+						[]any{o3, 0, alWrap((trlen - q3))},
 						nil,
 						bvas,
 						vbin,
@@ -6411,7 +6464,7 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVecList, outElf string, bssSize i
 										if alTruthy(mr4) {
 											return alValues(nil, xalFormatMissing(reverse(mr4)))
 										} else {
-											expBytes := func() any { if alTruthy(hasBtbl) { return bytesConcat([]any{pubExpBytes, btBytes}) }; return pubExpBytes }()
+											elfTables := alCons(pubExpBytes, btBytes)
 											pjobs := xalBuildPatchJobs(iobjs, toffsMap, gvaMap, mvaMap, cvaMap, vasMap, workers, a64Cfg, nil)
 											pmap, perr := xalRunPatchJobs(pjobs, workers)
 											if alTruthy(perr) {
@@ -6432,7 +6485,7 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVecList, outElf string, bssSize i
 													symVa,
 													rtIobjs,
 													nonrtIobjs,
-													expBytes,
+													elfTables,
 													nExps,
 													needProf,
 													objs,
@@ -6493,7 +6546,7 @@ func xalLinkEmitElf64(st []any) (any, any) {
 	symVa := alAt(st, 11)
 	rtIobjs := alAt(st, 12)
 	nonrtIobjs := alAt(st, 13)
-	expBytes := alAt(st, 14)
+	tables := alAt(st, 14)
 	nExps := alAt(st, 15)
 	needProf := alAt(st, 16)
 	objs := alAt(st, 17)
@@ -6533,8 +6586,8 @@ func xalLinkEmitElf64(st []any) (any, any) {
 		dl4, ch9 := xalEmitCdatasPatched(nonrtIobjs, alWrap((dl3 + np0)), pmap, ch8a)
 		ep0 := xalAlignPad(dl4, 8)
 		ch9a := func() any { if (ep0 > 0) { return alCons(xalZeros(ep0), ch9) }; return ch9 }()
-		ch10 := alCons(expBytes, ch9a)
-		dl5 := alWrap((dl4 + alWrap((ep0 + alLen(expBytes)))))
+		ch10 := alCons(alTail(tables), alCons(alHead(tables), ch9a))
+		dl5 := alWrap((dl4 + alWrap((ep0 + alWrap((alLen(alHead(tables)) + alLen(alTail(tables))))))))
 		pp1 := xalAlignPad(dl5, 8)
 		ch10a := func() any { if (pp1 > 0) { return alCons(xalZeros(pp1), ch10) }; return ch10 }()
 		ch11 := func() any { if alTruthy(needProf) { return alCons(bytesU64(0), ch10a) }; return ch10a }()
@@ -14174,10 +14227,69 @@ func xalStBtblAndXao7() any {
 	}
 }
 
+// A nonzero .text slice bias must not change branch PCs or local target bases on either architecture.
+func xalStRelocSliceBias() any {
+	tb := xalZeros(16)
+	base := 4194304
+	bvas := []any{base, 0, 0, 0}
+	vas := bytesU64(alWrap((base + 32)))
+	tr := bytesConcat([]any{bytesU32(0), bytesU32(0), bytesU32(8), bytesU32(2147483648)})
+	x64 := xalPatchJobText(tb, tr, 0, 16, 0, bvas, vas, nil, "bias")
+	a64Cfg := []any{nil, 134217728}
+	a64 := xalPatchJobText(tb, tr, 0, 16, 0, bvas, vas, a64Cfg, "bias")
+	xb := xalPatchJobText(alSub(tb, 8, 16), alSub(tr, 8, 16), 0, 8, 8, bvas, vas, nil, "bias")
+	ab := xalPatchJobText(alSub(tb, 8, 16), alSub(tr, 8, 16), 0, 8, 8, bvas, vas, a64Cfg, "bias")
+	xo := xalPatchJobText(alSub(tb, 8, 16), alSub(tr, 0, 8), 0, 8, 8, bvas, vas, nil, "bias")
+	ao := xalPatchJobText(alSub(tb, 8, 16), alSub(tr, 0, 8), 0, 8, 8, bvas, vas, a64Cfg, "bias")
+	if (alTruthy(alAt(x64, 1)) ||
+		alTruthy(alAt(a64, 1)) ||
+		alTruthy(alAt(xb, 1)) ||
+		alTruthy(alAt(ab, 1))) {
+		return "Relocation slice patch failed"
+	} else if (!(alEqual(alAt(xb, 0), alSub(alAt(x64, 0), 8, 16)))) {
+		return "x86-64 relocation slice changed PC displacement"
+	} else if (!(alEqual(alAt(ab, 0), alSub(alAt(a64, 0), 8, 16)))) {
+		return "AArch64 relocation slice changed PC displacement"
+	} else if (!(alTruthy(alAt(xo, 1)) && alTruthy(alAt(ao, 1)))) {
+		return "Relocation before the slice was not rejected"
+	} else {
+		return nil
+	}
+}
+
+// Check local BTBL boundary offsets and both orders of mixed local/external fields.
+func xalStBtblFraming() any {
+	clo := bytesU32(0)
+	name := bytesU32(15)
+	ext := alCat(bytesU32(4294967295), bytesU32(1), "n")
+	local := alCat(clo, name)
+	extFirst := alCat(ext, name, local)
+	extLast := alCat(local, clo, ext)
+	if (!(alTruthy(xalValidateBtblBin(local, 0, 8, 16)))) {
+		return "Local BTBL boundary offsets were rejected"
+	} else if (alTruthy(xalValidateBtblBin(local, 0, 8, 15)) ||
+		alTruthy(xalValidateBtblBin(alCat(clo, bytesU32(16)), 0, 8, 16)) ||
+		alTruthy(xalValidateBtblBin(local, 0, 7, 16))) {
+		return "Invalid local BTBL framing or offset was accepted"
+	} else if (!(alTruthy(xalValidateBtblBin(extFirst, 0, alLen(extFirst), 16)) &&
+		alTruthy(xalValidateBtblBin(extLast, 0, alLen(extLast), 16)))) {
+		return "Mixed local/external BTBL framing was rejected"
+	} else if alTruthy(xalValidateBtblBin(extLast, 0, alWrap((alLen(extLast) - 1)), 16)) {
+		return "Truncated external BTBL field was accepted"
+	} else {
+		return nil
+	}
+}
+
 // Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 func xalStA64Tests() any {
-	e0 := xalStInitFreezeTopOrder()
+	e0 := alOr(
+		xalStRelocSliceBias(),
+		func() any {
+			return alOr(xalStBtblFraming(), func() any { return xalStInitFreezeTopOrder() })
+		},
+	)
 	e1 := func() any { if alTruthy(e0) { return e0 }; return xalStA64Xao6AndParse() }()
 	e2 := func() any { if alTruthy(e1) { return e1 }; return xalStA64LinkAndRelocs() }()
 	e3 := func() any { if alTruthy(e2) { return e2 }; return xalStA64VeneerAndGuards() }()

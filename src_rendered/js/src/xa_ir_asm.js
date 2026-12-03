@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 544 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 546 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -175,20 +175,26 @@ function xaJoinRev(revxs) {
   return xaJoinChunks(reverse(revxs));
 }
 
-/** Tail-recursively prepend elements of a list in reverse order onto an accumulator. */
+/** Prepend elements in reverse order, processing pairs of elements per tail-loop iteration. */
 /** @param {readonly unknown[]} xs */
 function xaRevPrepend(xs, acc) {
   if ((xs === null)) {
     return acc;
   } else {
-    return xaRevPrepend(tail(xs), cons(head(xs), acc));
+    const rest = tail(xs);
+    const out = cons(head(xs), acc);
+    if ((rest === null)) {
+      return out;
+    } else {
+      return xaRevPrepend(tail(rest), cons(head(rest), out));
+    }
   }
 }
 
-/** Append two lists tail-recursively without non-tail recursion under Stage-0. */
+/** Append two lists, copying only the first rather than building and then copying its reversal. */
 /** @param {readonly unknown[]} xs @param {readonly unknown[]} ys @returns {readonly unknown[]} */
 function xaAppendFast(xs, ys) {
-  return xaRevPrepend(reverse(xs), ys);
+  return append(xs, ys);
 }
 
 /** Tail-recursive list-length counter used by IR and Alien-S validation. */
@@ -8134,23 +8140,13 @@ function xaIdxTailLen(base) {
 /** Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary. */
 /** @param {bigint} n @returns {bigint} */
 function xaAlign8Pad(n) {
-  const rem = (n & 7n);
-  if ((rem === 0n)) {
-    return 0n;
-  } else {
-    return al_wrap((8n - rem));
-  }
+  return (al_wrap((0n - n)) & 7n);
 }
 
 /** Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary. */
 /** @param {bigint} n @returns {bigint} */
 function xaAlign16Pad(n) {
-  const rem = (n & 15n);
-  if ((rem === 0n)) {
-    return 0n;
-  } else {
-    return al_wrap((16n - rem));
-  }
+  return (al_wrap((0n - n)) & 15n);
 }
 
 /** Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw). */
@@ -8836,11 +8832,17 @@ function xaPushAsciiRaw(s, acc) {
   }
 }
 
-/** Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk. */
-function xaEncMovrrRaw(dst, src, acc) {
+/** Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte. */
+/** @param {bigint} opc @param {bigint} dst @param {bigint} src @returns {bigint} */
+function xaEncRrWord(opc, dst, src) {
   const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
   const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
-  return cons(xaPk3(rex, 137n, mrm), acc);
+  return (216172782113783808n | (rex | (al_wrap((opc << 8n)) | al_wrap((mrm << 16n)))));
+}
+
+/** Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk. */
+function xaEncMovrrRaw(dst, src, acc) {
+  return cons(xaEncRrWord(137n, dst, src), acc);
 }
 
 /** Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks. */
@@ -9913,14 +9915,10 @@ function xaEncVextractf128Raw(xdst, ysrc, imm8, acc) {
   return cons(xaPk6(196n, b1, b2, 25n, mrm, (imm8 & 255n)), acc);
 }
 
-/** Encode 64-bit register-register ALU/cmp/test instruction (REX.W opc ModRM). */
+/** Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields. */
 function xaEncAlurrRaw(ins, op, acc) {
-  const opc = xaAluRrOpcode(op);
-  const dst = nth(1n, ins);
-  const src = nth(2n, ins);
-  const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
-  const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
-  return cons(xaPk3(rex, opc, mrm), acc);
+  const operands = tail(ins);
+  return cons(xaEncRrWord(xaAluRrOpcode(op), head(operands), head(tail(operands))), acc);
 }
 
 /** Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address. */
@@ -10358,78 +10356,92 @@ function xaPass1Loop(insts, pos, vbase, tbl) {
     return cons(pos, tbl);
   } else {
     const ins = head(insts);
+    const rest = tail(insts);
     const op = head(ins);
     switch (op) {
       case 0n:
       {
-        return xaPass1Loop(tail(insts), pos, vbase, xaLblPut(nth(1n, ins), al_wrap((vbase + pos)), tbl));
+        return xaPass1Loop(rest, pos, vbase, xaLblPut(head(tail(ins)), al_wrap((vbase + pos)), tbl));
       }
       case 46n:
       case 47n:
       {
-        return xaPass1Loop(tail(insts), al_wrap((pos + 8n)), vbase, tbl);
+        return xaPass1Loop(rest, al_wrap((pos + 8n)), vbase, tbl);
       }
       case 48n:
       {
-        return xaPass1Loop(tail(insts), al_wrap((pos + al_len(nth(1n, ins)))), vbase, tbl);
+        return xaPass1Loop(rest, al_wrap((pos + al_len(head(tail(ins))))), vbase, tbl);
       }
       case 49n:
       {
-        return xaPass1Loop(tail(insts), al_wrap((pos + nth(1n, ins))), vbase, tbl);
+        return xaPass1Loop(rest, al_wrap((pos + head(tail(ins)))), vbase, tbl);
       }
       case 50n:
       {
-        return xaPass1Loop(tail(insts), al_wrap((pos + xaAlign8Pad(pos))), vbase, tbl);
+        return xaPass1Loop(rest, al_wrap((pos + xaAlign8Pad(pos))), vbase, tbl);
       }
       default:
       {
-        return xaPass1Loop(tail(insts), al_wrap((pos + xaInstSize(ins, pos))), vbase, tbl);
+        return xaPass1Loop(rest, al_wrap((pos + xaInstSize(ins, pos))), vbase, tbl);
       }
     }
   }
 }
 
-/** Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks. */
+/** Use one chunk for common data words. The generic encoder handles arbitrary-precision integers. */
+function xaPushDataU64Raw(n, acc) {
+  if (al_eq(n, 0n)) {
+    return cons(-8n, acc);
+  } else if (((n >= -1152921504606846976n) && (n <= 1152921504606846975n))) {
+    return cons(bytesU64(n), acc);
+  } else {
+    return xaPushU64Raw(n, acc);
+  }
+}
+
+/** Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word. */
 function xaPass2RawLoop(insts, pos, vbase, lbls, acc) {
   if ((insts === null)) {
     return acc;
   } else {
     const ins = head(insts);
+    const rest = tail(insts);
     const op = head(ins);
     switch (op) {
       case 0n:
       {
-        return xaPass2RawLoop(tail(insts), pos, vbase, lbls, acc);
+        return xaPass2RawLoop(rest, pos, vbase, lbls, acc);
       }
       case 46n:
       {
-        return xaPass2RawLoop(tail(insts), al_wrap((pos + 8n)), vbase, lbls, xaPushU64Raw(nth(1n, ins), acc));
+        return xaPass2RawLoop(rest, al_wrap((pos + 8n)), vbase, lbls, xaPushDataU64Raw(head(tail(ins)), acc));
       }
       case 47n:
       {
-        return xaPass2RawLoop(tail(insts), al_wrap((pos + 8n)), vbase, lbls, xaPushU64Raw(xaLookupLabel(nth(1n, ins), lbls), acc));
+        return xaPass2RawLoop(rest, al_wrap((pos + 8n)), vbase, lbls, xaPushDataU64Raw(xaLookupLabel(head(tail(ins)), lbls), acc));
       }
       case 48n:
       {
-        const s = nth(1n, ins);
-        return xaPass2RawLoop(tail(insts), al_wrap((pos + al_len(s))), vbase, lbls, xaPushAsciiRaw(s, acc));
+        const s = head(tail(ins));
+        const n = al_len(s);
+        return xaPass2RawLoop(rest, al_wrap((pos + n)), vbase, lbls, ((n === 0n) ? acc : cons(s, acc)));
       }
       case 49n:
       {
-        const n = nth(1n, ins);
-        return xaPass2RawLoop(tail(insts), al_wrap((pos + n)), vbase, lbls, xaPushZerosRaw(n, acc));
+        const n = head(tail(ins));
+        return xaPass2RawLoop(rest, al_wrap((pos + n)), vbase, lbls, xaPushZerosRaw(n, acc));
       }
       case 50n:
       {
         const pad = xaAlign8Pad(pos);
-        return xaPass2RawLoop(tail(insts), al_wrap((pos + pad)), vbase, lbls, xaPushZerosRaw(xaAlign8Pad(al_wrap((vbase + pos))), acc));
+        return xaPass2RawLoop(rest, al_wrap((pos + pad)), vbase, lbls, xaPushZerosRaw(xaAlign8Pad(al_wrap((vbase + pos))), acc));
       }
       default:
       {
         const sz = xaInstSize(ins, pos);
         const va = al_wrap((vbase + pos));
         const nacc = xaEncInstRaw(ins, va, lbls, acc);
-        return xaPass2RawLoop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc);
+        return xaPass2RawLoop(rest, al_wrap((pos + sz)), vbase, lbls, nacc);
       }
     }
   }
@@ -11724,16 +11736,16 @@ function xaStreamResolveParLoop(revacc, tbl, resVec, vidx, out) {
   }
 }
 
-/** Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist. */
-function xaStreamResolveAll(revacc, tbl) {
+/** Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist. */
+function xaStreamResolveAll(revacc, tbl, out) {
   const vc = xaStreamCollectVecTasks(revacc, tbl, 0n, null);
   const cnt = head(vc);
   if ((cnt >= 4n)) {
     const tasks = xaStreamTasksToVec(reverse(tail(vc)));
     const resVec = pmapVec(xaStreamResolveChunkTask, tasks);
-    return xaStreamResolveParLoop(revacc, tbl, resVec, 0n, null);
+    return xaStreamResolveParLoop(revacc, tbl, resVec, 0n, out);
   } else {
-    return xaStreamResolveLoop(revacc, tbl, null);
+    return xaStreamResolveLoop(revacc, tbl, out);
   }
 }
 
@@ -11777,10 +11789,10 @@ function xaStreamFinishElfOpts(sst, rtdata, udata, bsssize, noteDesc) {
   const entry = xaLookupLabel("_start", tbl3);
   const dmemsz = ((datasz + bsspad) + bsssize);
   const padlen = (dataoff - codeend);
-  const r4 = xaPushZerosRaw(padlen, codeacc);
-  const r5a = xaPass2RawLoop(rtnorm, 0n, datavaddr, tbl3, r4);
+  const r5a = xaPass2RawLoop(rtnorm, 0n, datavaddr, tbl3, null);
   const r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a);
-  const bodychunks = xaStreamResolveAll(r5, tbl3);
+  const datachunks = reverse(r5);
+  const bodychunks = xaStreamResolveAll(codeacc, tbl3, xaPushZerosRaw(padlen, datachunks));
   const noteP = al_bool((!(noteDesc === null)));
   const h0 = xaPushElfEhdrPhnumRaw(entry, (al_truthy(noteP) ? 3n : 2n), null);
   const h1 = xaPushElfPhdrRaw(5n, 0n, vbase, codeend, codeend, h0);

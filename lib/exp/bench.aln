@@ -78,12 +78,18 @@
       ((fx= (at a (fx- (len a) 1)) 47) (cat a b))
       (t (cat a "/" b))))
 
-  ;; Strip trailing '/' bytes while keeping root "/".
+  ;; Normalizes each trailing slash run with one substring copy and preserves root "/".
+  (def- strip-slashes-loop ((s str) (i i64) (n i64)) -> str
+    (cond
+      ((and (fx> i 1) (fx= (at s (fx- i 1)) 47))
+       (strip-slashes-loop s (fx- i 1) n))
+      ((fx= i n) s)
+      (t (sub s 0 i))))
+
+  ;; Strips trailing '/' bytes without copying the path on each iteration.
   (def- strip-slashes ((s str)) -> str
     (let ((n (len s)))
-      (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47))
-        (strip-slashes (sub s 0 (fx- n 1)))
-        s)))
+      (strip-slashes-loop s n n)))
 
   ;; Find the last '/' byte at or before idx, or -1 if absent.
   (def- last-slash ((s str) (idx i64)) -> i64
@@ -142,11 +148,17 @@
       (cons a-acc b-acc)
       (split-alt (cdr xs) b-acc (cons (car xs) a-acc))))
 
+  ;; Reverses a prefix directly onto the untouched suffix of a merge.
+  (def- (finish-merge a) ((acc (list a)) (tail (list a))) -> (list a)
+    (if (null acc)
+      tail
+      (finish-merge (cdr acc) (cons (car acc) tail))))
+
   ;; Merge two ascending integer lists tail-recursively.
   (def- merge-i64 ((xs (list any)) (ys (list any)) (acc (list any))) -> (list any)
     (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
+      ((null xs) (finish-merge acc ys))
+      ((null ys) (finish-merge acc xs))
       ((<= (car xs) (car ys)) (merge-i64 (cdr xs) ys (cons (car xs) acc)))
       (t (merge-i64 xs (cdr ys) (cons (car ys) acc)))))
 
@@ -167,8 +179,8 @@
   ;; Merge two ascending f64 lists tail-recursively in IEEE order (NaNs last).
   (def- merge-f64 ((xs F64List) (ys F64List) (acc F64List)) -> F64List
     (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
+      ((null xs) (finish-merge acc ys))
+      ((null ys) (finish-merge acc xs))
       ((f64-le-sort (car xs) (car ys)) (merge-f64 (cdr xs) ys (cons (car xs) acc)))
       (t (merge-f64 xs (cdr ys) (cons (car ys) acc)))))
 

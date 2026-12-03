@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 27 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -39,10 +39,6 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
-}
-function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
-  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
-  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 
 // module macros
@@ -92,11 +88,11 @@ function macros__validSymP(s) {
       return null;
     } else if (al_equal(low, "unquote-splicing")) {
       return null;
-    } else if (((n >= 5n) && al_equal(al_sub(low, 0n, 5n), "__xa_"))) {
+    } else if (al_truthy(stringEqAt(low, 0n, "__xa_"))) {
       return null;
-    } else if (((n >= 6n) && al_equal(al_sub(low, 0n, 6n), "__xam_"))) {
+    } else if (al_truthy(stringEqAt(low, 0n, "__xam_"))) {
       return null;
-    } else if (((n >= 7n) && al_equal(al_sub(low, 0n, 7n), "xa-std-"))) {
+    } else if (al_truthy(stringEqAt(low, 0n, "xa-std-"))) {
       return null;
     } else {
       return true;
@@ -172,68 +168,60 @@ function macros__threadFirstLoop(acc, steps) {
   }
 }
 
-/** Rewrites each doto step to take the shared target gensym as its first argument in original order. */
+/** Prepends the reversed steps to the final target form in a single pass. */
+// local
+function macros__dotoBody(rev, tail_2) {
+  if ((rev === null)) {
+    return tail_2;
+  } else {
+    return macros__dotoBody(tail(rev), cons(head(rev), tail_2));
+  }
+}
+
+/** Rewrites each doto step in source order, then builds the body ending in the shared target. */
 // local
 function macros__dotoSteps(vsym, steps, acc) {
   if ((steps === null)) {
-    return reverse(acc);
+    return macros__dotoBody(acc, [vsym]);
   } else {
     return macros__dotoSteps(vsym, tail(steps), cons(macros__threadStep(vsym, head(steps), "doto"), acc));
   }
 }
 
-/**
- * Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
- * and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
- */
+/** Classifies each legacy result once, preserving the original error and evaluating each initializer once. */
 // local
 function macros__expandLetOk(bnds, body, rgs, vgs, idx) {
   if ((bnds === null)) {
     return macros__seqBody(body);
   } else {
     const b = head(bnds);
-    const var_ = head(b);
-    const expr = nth(1n, b);
-    const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
-    const vsym = stringToSymbol((String(vgs) + ("_" + String(idx))));
+    const rsym = stringToSymbol((String(rgs) + "_" + String(idx)));
     const rest = macros__expandLetOk(tail(bnds), body, rgs, vgs, (idx + 1n));
     return [
       sym("let"),
-      [[rsym, expr]],
+      [[rsym, head(tail(b))]],
       [
-        sym("if"),
-        [
-          sym("match"),
-          rsym,
-          [
-            [
-              sym("or"),
-              [sym("cons"), [sym("quote"), sym("err")], sym("_")],
-              [sym("cons"), null, sym("_")],
-              [sym("vec"), [sym("quote"), sym("err")], sym("_")]
-            ],
-            [sym("quote"), true]
-          ],
-          [sym("_"), null]
-        ],
+        sym("match"),
         rsym,
         [
-          sym("let"),
           [
-            [
-              var_,
-              [
-                sym("match"),
-                rsym,
-                [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym],
-                [[sym("cons"), true, vsym], vsym],
-                [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym],
-                [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]
-              ]
-            ]
+            sym("or"),
+            [sym("cons"), [sym("quote"), sym("ok")], vgs],
+            [sym("cons"), true, vgs],
+            [sym("vec"), [sym("quote"), sym("ok")], vgs]
           ],
-          rest
-        ]
+          [sym("let"), [[head(b), vgs]], rest]
+        ],
+        [
+          [
+            sym("or"),
+            [sym("cons"), [sym("quote"), sym("err")], sym("_")],
+            [sym("cons"), null, sym("_")],
+            [sym("vec"), [sym("quote"), sym("err")], sym("_")]
+          ],
+          rsym
+        ],
+        [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]
       ]
     ];
   }
@@ -576,25 +564,13 @@ function macros__expandDoWith(bf, bnds, body, dgs, idx) {
 /** Evaluates body forms in sequence when cond is truthy and returns nil otherwise. */
 // macro
 function macros__when(cond, ...body) {
-  if ((body === null)) {
-    return [sym("if"), cond, null, null];
-  } else if ((tail(body) === null)) {
-    return [sym("if"), cond, head(body), null];
-  } else {
-    return [sym("if"), cond, [sym("progn"), ...body], null];
-  }
+  return [sym("if"), cond, macros__seqBody(body), null];
 }
 
 /** Evaluates body forms in sequence only when cond is nil, returning nil when truthy. */
 // macro
 function macros__unless(cond, ...body) {
-  if ((body === null)) {
-    return [sym("if"), cond, null, null];
-  } else if ((tail(body) === null)) {
-    return [sym("if"), cond, null, head(body)];
-  } else {
-    return [sym("if"), cond, null, [sym("progn"), ...body]];
-  }
+  return [sym("if"), cond, null, macros__seqBody(body)];
 }
 
 /**
@@ -616,13 +592,9 @@ function macros__ifLet(bnd, then, ...else_) {
 // macro
 function macros__whenLet(bnd, ...body) {
   const _ok = macros__checkBindingPair(bnd, "when-let");
-  if ((body === null)) {
-    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), null, null]];
-  } else if ((tail(body) === null)) {
-    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], head(body)], null]];
-  } else {
-    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], [sym("progn"), ...body]], null]];
-  }
+  const val = sym("val#");
+  const then = ((body === null) ? null : [sym("let"), [[head(bnd), val]], macros__seqBody(body)]);
+  return [sym("let"), [[val, head(tail(bnd))]], [sym("if"), val, then, null]];
 }
 
 /** Thread-first macro: pipes x as the first argument through each successive step form or symbol. */
@@ -639,7 +611,7 @@ function macros__doto(expr, ...steps) {
   } else {
     const vs = sym("v#");
     const forms = macros__dotoSteps(vs, steps, null);
-    return [sym("let"), [[vs, expr]], ...forms, vs];
+    return cons(sym("let"), cons([[vs, expr]], forms));
   }
 }
 

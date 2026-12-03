@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 627 fns, 0 structs | 165 effectful]
+# [Alien pure view (python) | 631 fns, 0 structs | 165 effectful]
 # effects: sys-exec=31, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1591,13 +1591,24 @@ def xal_btbl_field_end(bin: str, pos: int, n: int, clen: int, need: int) -> int:
 def xal_validate_btbl_bin(bin: str, pos: int, n: int, clen: int) -> bool:
     if al_num_eq(pos, n):
         return True
+    elif (al_wrap((pos + 8)) > n):
+        return None
     else:
-        p1 = xal_btbl_field_end(bin, pos, n, clen, 16)
-        if (p1 < 0):
-            return None
+        clo = bytes_u32_at(bin, pos)
+        name = bytes_u32_at(bin, al_wrap((pos + 4)))
+        if ((not al_num_eq(clo, 4294967295)) and (not al_num_eq(name, 4294967295))):
+            return (
+                (xal_validate_btbl_bin(bin, al_wrap((pos + 8)), n, clen) if (name < clen) else None)
+                if (al_wrap((clo + 16)) <= clen)
+                else None
+            )
         else:
-            p2 = xal_btbl_field_end(bin, p1, n, clen, 1)
-            return (xal_validate_btbl_bin(bin, p2, n, clen) if (p2 >= 0) else None)
+            p1 = xal_btbl_field_end(bin, pos, n, clen, 16)
+            if (p1 < 0):
+                return None
+            else:
+                p2 = xal_btbl_field_end(bin, p1, n, clen, 1)
+                return (xal_validate_btbl_bin(bin, p2, n, clen) if (p2 >= 0) else None)
 
 # Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 def xal_decode_xao2(raw: str):
@@ -1605,29 +1616,29 @@ def xal_decode_xao2(raw: str):
     if ((n < 92) or (not al_truthy(string_eq_at(raw, 0, "XAO7")))):
         raise RuntimeError("Invalid XAO7 magic or truncated header")
     else:
-        flags = xal_read_u32_at(raw, 4)
+        flags = bytes_u32_at(raw, 4)
         is_a64 = al_bool((not al_num_eq((flags & 16), 0)))
-        l_id = xal_check_sec_len(xal_read_u32_at(raw, 8), "obj_id")
-        l_in = xal_check_sec_len(xal_read_u32_at(raw, 12), "init_sym")
-        l_tb = xal_check_sec_len(xal_read_u32_at(raw, 16), "text")
-        l_gb = xal_check_sec_len(xal_read_u32_at(raw, 20), "gdata")
-        l_mb = xal_check_sec_len(xal_read_u32_at(raw, 24), "mdata")
-        l_cb = xal_check_sec_len(xal_read_u32_at(raw, 28), "cdata")
-        l_td = xal_check_sec_len(xal_read_u32_at(raw, 32), "text_defs")
-        l_gd = xal_check_sec_len(xal_read_u32_at(raw, 36), "gdata_defs")
-        l_md = xal_check_sec_len(xal_read_u32_at(raw, 40), "mdata_defs")
-        l_cd = xal_check_sec_len(xal_read_u32_at(raw, 44), "cdata_defs")
-        l_tr = xal_check_sec_len(xal_read_u32_at(raw, 48), "text_rel32")
-        l_cr = xal_check_sec_len(xal_read_u32_at(raw, 52), "cdata_rel64")
-        l_rs = xal_check_sec_len(xal_read_u32_at(raw, 56), "rel_syms")
-        l_ex = xal_check_sec_len(xal_read_u32_at(raw, 60), "exports")
-        l_xc = xal_check_sec_len(xal_read_u32_at(raw, 64), "xclo_defs")
-        l_ue = xal_check_sec_len(xal_read_u32_at(raw, 68), "uexp")
-        l_uc = xal_check_sec_len(xal_read_u32_at(raw, 72), "uchk")
-        l_ce = xal_check_sec_len(xal_read_u32_at(raw, 76), "cexp")
-        l_cc = xal_check_sec_len(xal_read_u32_at(raw, 80), "cchk")
-        l_bt = xal_check_sec_len(xal_read_u32_at(raw, 84), "btbl")
-        ute_raw = xal_read_u32_at(raw, 88)
+        l_id = xal_check_sec_len(bytes_u32_at(raw, 8), "obj_id")
+        l_in = xal_check_sec_len(bytes_u32_at(raw, 12), "init_sym")
+        l_tb = xal_check_sec_len(bytes_u32_at(raw, 16), "text")
+        l_gb = xal_check_sec_len(bytes_u32_at(raw, 20), "gdata")
+        l_mb = xal_check_sec_len(bytes_u32_at(raw, 24), "mdata")
+        l_cb = xal_check_sec_len(bytes_u32_at(raw, 28), "cdata")
+        l_td = xal_check_sec_len(bytes_u32_at(raw, 32), "text_defs")
+        l_gd = xal_check_sec_len(bytes_u32_at(raw, 36), "gdata_defs")
+        l_md = xal_check_sec_len(bytes_u32_at(raw, 40), "mdata_defs")
+        l_cd = xal_check_sec_len(bytes_u32_at(raw, 44), "cdata_defs")
+        l_tr = xal_check_sec_len(bytes_u32_at(raw, 48), "text_rel32")
+        l_cr = xal_check_sec_len(bytes_u32_at(raw, 52), "cdata_rel64")
+        l_rs = xal_check_sec_len(bytes_u32_at(raw, 56), "rel_syms")
+        l_ex = xal_check_sec_len(bytes_u32_at(raw, 60), "exports")
+        l_xc = xal_check_sec_len(bytes_u32_at(raw, 64), "xclo_defs")
+        l_ue = xal_check_sec_len(bytes_u32_at(raw, 68), "uexp")
+        l_uc = xal_check_sec_len(bytes_u32_at(raw, 72), "uchk")
+        l_ce = xal_check_sec_len(bytes_u32_at(raw, 76), "cexp")
+        l_cc = xal_check_sec_len(bytes_u32_at(raw, 80), "cchk")
+        l_bt = xal_check_sec_len(bytes_u32_at(raw, 84), "btbl")
+        ute_raw = bytes_u32_at(raw, 88)
         ute = (None if al_num_eq(ute_raw, 4294967295) else ute_raw)
         p0 = 92
         p1 = al_wrap((p0 + l_id))
@@ -3822,23 +3833,28 @@ def xal_pack_phdr_align(flags: int, off: int, vaddr: int, filesz: int, memsz: in
 def xal_pack_phdr(flags: int, off: int, vaddr: int, filesz: int, memsz: int) -> str:
     return xal_pack_phdr_align(flags, off, vaddr, filesz, memsz, 4096)
 
-# Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds
+# Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 def xal_reg_defs_loop(defs_bin: str, pos: int, n: int, base_va: int, sec_len: int, obj_id: str, kind: str, sym_va: XalIntMap) -> list[Any]:
     if (pos >= n):
         return [sym_va, None]
+    elif (al_wrap((pos + 8)) > n):
+        raise RuntimeError("Truncated or malformed binary u32")
     else:
-        def_off = xal_read_u32_at(defs_bin, pos)
-        slen = xal_read_u32_at(defs_bin, al_wrap((pos + 4)))
+        def_off = bytes_u32_at(defs_bin, pos)
+        slen = bytes_u32_at(defs_bin, al_wrap((pos + 4)))
         s0 = al_wrap((pos + 8))
-        sym_2 = xal_read_slice_at(defs_bin, s0, slen, "def sym")
         s1 = al_wrap((s0 + slen))
-        if ((def_off < 0) or (def_off > sec_len)):
-            return [
-                None,
-                bytes_concat(["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", str(def_off), " out of range"])
-            ]
+        if ((s1 > n) or (slen > 268435456)):
+            raise RuntimeError("Truncated or malformed binary def sym")
         else:
-            return xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
+            sym_2 = al_sub(defs_bin, s0, s1)
+            if (def_off > sec_len):
+                return [
+                    None,
+                    bytes_concat(["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", str(def_off), " out of range"])
+                ]
+            else:
+                return xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
 
 # Register a section's packed global definitions into the global symbol-to-VA map.
 def xal_reg_defs(defs_bin: str, base_va: int, sec_len: int, meta: list[Any], sym_va: XalIntMap):
@@ -3987,58 +4003,46 @@ def xal_p1_text_start(iobjs: list[XalIdxObjPair], is_a64: bool, ven_counts) -> l
 
 # AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 # Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
-def xal_a64_add_veneer(tva: int, pc: int, thresh: int, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: int):
-    delta = al_wrap((tva - pc))
-    abs_d = (al_wrap((0 - delta)) if (delta < 0) else delta)
-    if ((abs_d >= thresh) and (vmap.get(tva) is None)):
+def xal_a64_add_veneer(tva: int, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: int):
+    if al_truthy(vmap.get(tva)):
+        return (vmap, vlist_rev, next_voff)
+    else:
         vva = al_wrap((4194304 + next_voff))
         return (map_put(vmap, tva, vva), cons(tva, vlist_rev), al_wrap((next_voff + 16)))
-    else:
-        return (vmap, vlist_rev, next_voff)
 
-# Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
-def xal_a64_scan_obj_rels(tr: str, pos: int, rlen: int, obj_off: int, sym_v256: XalStrV256, sym_va: XalIntMap, thresh: int, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: int):
+# Test the inclusive veneer threshold in either direction without taking an absolute value.
+def xal_a64_outside_thresh(delta: int, thresh: int) -> bool:
+    return (al_bool((delta >= thresh)) or al_bool((delta <= al_wrap((0 - thresh)))))
+
+# Pack the current text addresses for an object's external symbols. Zero means unresolved at layout time.
+def xal_a64_text_vas_loop(bin: str, pos: int, n: int, sym_va: XalIntMap, chunks: XalStrList) -> str:
+    if (pos >= n):
+        return bytes_concat(reverse(chunks))
+    else:
+        sym_2, next = xal_read_str_at(bin, pos)
+        va = sym_va.get(sym_2)
+        return xal_a64_text_vas_loop(bin, next, n, sym_va, cons(bytes_u64((va if al_truthy(va) else 0)), chunks))
+
+# Plan out-of-range CALL26/JUMP26 veneer slots using one packed text-address lookup per branch.
+def xal_a64_scan_obj_rels(tr: str, pos: int, rlen: int, text_va: int, text_vas: str, thresh: int, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: int):
     if (pos >= rlen):
         return (vmap, vlist_rev, next_voff)
     else:
-        raw_off = xal_read_u32_at(tr, pos)
-        tc = xal_read_u32_at(tr, al_wrap((pos + 4)))
-        kind = ((raw_off >> 29) & 7)
-        rel_off = (raw_off & 536870911)
-        if (al_num_eq(kind, 0) or al_num_eq(kind, 1)):
-            tva = (
-                (
-                    al_wrap((4194304 + al_wrap((obj_off + (tc & 536870911)))))
-                    if al_num_eq(((tc >> 29) & 3), 0)
-                    else None
-                )
-                if (tc >= 2147483648)
-                else sym_va.get(xal_v256_ref(sym_v256, tc))
-            )
-            if (tva is None):
-                return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
+        raw_off = bytes_u32_at(tr, pos)
+        if (raw_off < 1073741824):
+            tc = bytes_u32_at(tr, al_wrap((pos + 4)))
+            tva = (0 if (tc >= 2684354560) else (al_wrap((text_va + (tc & 536870911))) if (tc >= 2147483648) else (bytes_u64_at(text_vas, al_wrap((tc << 3))) if (tc < (al_len(text_vas) >> 3)) else raise_err("Relocation symbol index out of bounds"))))
+            pc = al_wrap((text_va + (raw_off & 536870911)))
+            if ((not al_num_eq(tva, 0)) and al_truthy(xal_a64_outside_thresh(al_wrap((tva - pc)), thresh))):
+                vm2, vl2, nv2 = xal_a64_add_veneer(tva, vmap, vlist_rev, next_voff)
+                return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vm2, vl2, nv2)
             else:
-                pc = al_wrap((4194304 + al_wrap((obj_off + rel_off))))
-                vm2, vl2, nv2 = xal_a64_add_veneer(tva, pc, thresh, vmap, vlist_rev, next_voff)
-                return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vm2, vl2, nv2)
+                return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vmap, vlist_rev, next_voff)
         else:
-            return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
-
-# Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
-def xal_build_sym_v256_map(iobjs: list[XalIdxObjPair], acc: dict[int, XalStrV256]) -> dict[int, XalStrV256]:
-    if (iobjs is None):
-        return acc
-    else:
-        pair = head(iobjs)
-        idx = head(pair)
-        obj = tail(pair)
-        if (al_len(al_at(obj, 11)) > 0):
-            return xal_build_sym_v256_map(tail(iobjs), map_put(acc, idx, xal_unpack_syms_v256(al_at(obj, 13))))
-        else:
-            return xal_build_sym_v256_map(tail(iobjs), acc)
+            return xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vmap, vlist_rev, next_voff)
 
 # Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-def xal_a64_scan_objs(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, sym_v256_map: dict[int, XalStrV256], sym_va: XalIntMap, thresh: int, obj_vmaps: dict[int, XalIdxIntMap], obj_vlists: dict[int, XalIntList], ven_counts: XalIdxIntMap):
+def xal_a64_scan_objs(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, sym_va: XalIntMap, thresh: int, obj_vmaps: dict[int, XalIdxIntMap], obj_vlists: dict[int, XalIntList], ven_counts: XalIdxIntMap):
     if (iobjs is None):
         return (obj_vmaps, obj_vlists, ven_counts)
     else:
@@ -4048,17 +4052,18 @@ def xal_a64_scan_objs(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, sym_v
         tr = al_at(obj, 11)
         rlen = al_len(tr)
         if al_num_eq(rlen, 0):
-            return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+            return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
         else:
-            sym_v256 = sym_v256_map.get(idx)
+            rs = al_at(obj, 13)
+            text_vas = xal_a64_text_vas_loop(rs, 0, al_len(rs), sym_va, None)
             obj_off = toffs_map.get(idx)
             ven_start = al_wrap((obj_off + al_len(al_at(obj, 3))))
-            vm2, vl_rev, _nv2 = xal_a64_scan_obj_rels(tr, 0, rlen, obj_off, sym_v256, sym_va, thresh, {}, None, ven_start)
+            vm2, vl_rev, _nv2 = xal_a64_scan_obj_rels(tr, 0, rlen, al_wrap((4194304 + obj_off)), text_vas, thresh, {}, None, ven_start)
             if (vl_rev is None):
-                return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+                return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
             else:
                 vl = reverse(vl_rev)
-                return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, map_put(obj_vmaps, idx, vm2), map_put(obj_vlists, idx, vl), map_put(ven_counts, idx, xal_list_len(vl)))
+                return xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, map_put(obj_vmaps, idx, vm2), map_put(obj_vlists, idx, vl), map_put(ven_counts, idx, xal_list_len(vl)))
 
 # Scan synthesized xa_init_program AArch64 BL calls and reserve veneer slots for out-of-range init targets.
 def xal_a64_scan_inits(init_syms: XalStrList, cur_off: int, sym_va: XalIntMap, thresh: int, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: int):
@@ -4067,15 +4072,15 @@ def xal_a64_scan_inits(init_syms: XalStrList, cur_off: int, sym_va: XalIntMap, t
     else:
         tva = sym_va.get(head(init_syms))
         pc = al_wrap((4194304 + cur_off))
-        if (tva is None):
-            return xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vmap, vlist_rev, next_voff)
-        else:
-            vm2, vl2, nv2 = xal_a64_add_veneer(tva, pc, thresh, vmap, vlist_rev, next_voff)
+        if (al_truthy(tva) and al_truthy(xal_a64_outside_thresh(al_wrap((tva - pc)), thresh))):
+            vm2, vl2, nv2 = xal_a64_add_veneer(tva, vmap, vlist_rev, next_voff)
             return xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vm2, vl2, nv2)
+        else:
+            return xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vmap, vlist_rev, next_voff)
 
 # Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-def xal_collect_a64_veneers(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, sym_v256_map: dict[int, XalStrV256], sym_va: XalIntMap, init_off: int, init_syms: XalStrList, init_end: int, thresh: int) -> list[Any]:
-    obj_vmaps, obj_vlists, vc1 = xal_a64_scan_objs(iobjs, toffs_map, sym_v256_map, sym_va, thresh, {}, {}, {})
+def xal_collect_a64_veneers(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, sym_va: XalIntMap, init_off: int, init_syms: XalStrList, init_end: int, thresh: int) -> list[Any]:
+    obj_vmaps, obj_vlists, vc1 = xal_a64_scan_objs(iobjs, toffs_map, sym_va, thresh, {}, {}, {})
     init_vmap, init_vl_rev, codeend = xal_a64_scan_inits(init_syms, al_wrap((init_off + 16)), sym_va, thresh, {}, None, init_end)
     init_vl = reverse(init_vl_rev)
     vc2 = (vc1 if (init_vl is None) else map_put(vc1, -1, xal_list_len(init_vl)))
@@ -4097,7 +4102,7 @@ def xal_map_fx_eq(m1: XalIdxIntMap, m2: XalIdxIntMap) -> bool:
     return (xal_map_fx_keys_eq(map_keys(m1), m1, m2) if al_num_eq(al_len(m1), al_len(m2)) else None)
 
 # Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-def xal_p1_layout_a64_loop(iobjs: list[XalIdxObjPair], sym_v256_map: dict[int, XalStrV256], thresh: int, ven_counts: XalIdxIntMap, iter: int) -> list[Any]:
+def xal_p1_layout_a64_loop(iobjs: list[XalIdxObjPair], thresh: int, ven_counts: XalIdxIntMap, iter: int) -> list[Any]:
     if (iter >= 64):
         return [
             None,
@@ -4128,7 +4133,7 @@ def xal_p1_layout_a64_loop(iobjs: list[XalIdxObjPair], sym_v256_map: dict[int, X
             rt_iobjs = al_at(r, 5)
             nonrt_iobjs = al_at(r, 6)
             codeend0 = al_at(r, 8)
-            vres = xal_collect_a64_veneers(iobjs, toffs_map, sym_v256_map, sym_va1, init_off, init_syms, init_end, thresh)
+            vres = xal_collect_a64_veneers(iobjs, toffs_map, sym_va1, init_off, init_syms, init_end, thresh)
             new_vc = al_at(vres, 5)
             if al_truthy(xal_map_fx_eq(ven_counts, new_vc)):
                 return [
@@ -4147,13 +4152,12 @@ def xal_p1_layout_a64_loop(iobjs: list[XalIdxObjPair], sym_v256_map: dict[int, X
                     None
                 ]
             else:
-                return xal_p1_layout_a64_loop(iobjs, sym_v256_map, thresh, new_vc, al_wrap((iter + 1)))
+                return xal_p1_layout_a64_loop(iobjs, thresh, new_vc, al_wrap((iter + 1)))
 
 # Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 def xal_p1_layout_text(iobjs: list[XalIdxObjPair], is_a64: bool, veneer_thresh: int) -> list[Any]:
     if al_truthy(is_a64):
-        sym_v256_map = xal_build_sym_v256_map(iobjs, {})
-        return xal_p1_layout_a64_loop(iobjs, sym_v256_map, veneer_thresh, {}, 0)
+        return xal_p1_layout_a64_loop(iobjs, veneer_thresh, {}, 0)
     else:
         r = xal_p1_text_start(iobjs, None, None)
         return [
@@ -4322,22 +4326,31 @@ def xal_obj_barrier_va(obj: list[Any], idx: int, toffs_map: XalIdxIntMap, is_a64
     else:
         return None
 
-# Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
-def xal_collect_btbl_bin(bin: str, pos: int, n: int, cinfo: XalIntPair, has_ext: bool, n_bt: int, chunks: XalStrList) -> list[Any]:
+# Emit fixed-width local BTBL rows directly and fall back to the symbolic decoder for external fields.
+def xal_collect_btbl_bin(bin: str, pos: int, n: int, cinfo: XalIntPair, has_ext: bool, n_bt: int, chunks: XalStrList, zero: str) -> list[Any]:
     if (pos >= n):
         return [has_ext, n_bt, chunks]
+    elif (al_wrap((pos + 8)) > n):
+        raise RuntimeError("Truncated or malformed binary u32")
     else:
-        cdata_va = head(cinfo)
-        cdata_len = tail(cinfo)
-        clo_v, p1 = xal_read_btbl_va_or_sym(bin, pos, cdata_va, cdata_len, 16)
-        cstr_v, p2 = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 1)
-        ext_now = (has_ext if al_truthy(has_ext) else (stringp(clo_v) or stringp(cstr_v)))
-        nch = (
-            None
-            if al_truthy(ext_now)
-            else cons(bytes_u64(0), cons(bytes_u64(clo_v), cons(bytes_u64(cstr_v), chunks)))
-        )
-        return xal_collect_btbl_bin(bin, p2, n, cinfo, ext_now, al_wrap((n_bt + 1)), nch)
+        clo = bytes_u32_at(bin, pos)
+        name = bytes_u32_at(bin, al_wrap((pos + 4)))
+        cva = head(cinfo)
+        clen = tail(cinfo)
+        if ((not al_num_eq(clo, 4294967295)) and (not al_num_eq(name, 4294967295))):
+            if ((al_wrap((clo + 16)) > clen) or (name >= clen)):
+                raise RuntimeError("btbl cdata offset out of range")
+            else:
+                nch = (
+                    None
+                    if al_truthy(has_ext)
+                    else cons(zero, cons(bytes_u64(al_wrap((cva + clo))), cons(bytes_u64(al_wrap((cva + name))), chunks)))
+                )
+                return xal_collect_btbl_bin(bin, al_wrap((pos + 8)), n, cinfo, has_ext, al_wrap((n_bt + 1)), nch, zero)
+        else:
+            _clo, p1 = xal_read_btbl_va_or_sym(bin, pos, cva, clen, 16)
+            _name, p2 = xal_read_btbl_va_or_sym(bin, p1, cva, clen, 1)
+            return xal_collect_btbl_bin(bin, p2, n, cinfo, True, al_wrap((n_bt + 1)), None, zero)
 
 # Scan a legacy non-runtime object's EXPORT table as fallback BTBL entries when the object carries no BTBL section.
 def xal_collect_btbl_exp_fallback(bin: str, pos: int, n: int, cinfo: XalIntPair, has_ext: bool, n_bt: int, chunks: XalStrList) -> list[Any]:
@@ -4372,7 +4385,7 @@ def xal_collect_btbl_all(iobjs: list[XalIdxObjPair], cva_map: XalIdxIntMap, toff
         btlen = al_len(btbin)
         ebin = al_at(obj, 14)
         elen = al_len(ebin)
-        r = (xal_collect_btbl_bin(btbin, 0, btlen, cinfo, has_ext, n_bt, chunks) if (btlen > 0) else (xal_collect_btbl_exp_fallback(ebin, 0, elen, cinfo, has_ext, n_bt, chunks) if ((not al_truthy(al_at(obj, 2))) and (elen > 0)) else [has_ext, n_bt, chunks]))
+        r = (xal_collect_btbl_bin(btbin, 0, btlen, cinfo, has_ext, n_bt, chunks, bytes_u64(0)) if (btlen > 0) else (xal_collect_btbl_exp_fallback(ebin, 0, elen, cinfo, has_ext, n_bt, chunks) if ((not al_truthy(al_at(obj, 2))) and (elen > 0)) else [has_ext, n_bt, chunks]))
         ext1 = al_at(r, 0)
         n1 = al_at(r, 1)
         ch1 = al_at(r, 2)
@@ -4766,78 +4779,76 @@ def xal_resolve_target(tc: int, base_vas: list[int], vas_bin: str):
     else:
         raise RuntimeError("Relocation symbol index out of bounds")
 
-# Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-def xal_patch_text_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_bin: str, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
+# Apply sorted x86-64 PC-relative relocations. The bias translates object offsets into a job's text slice.
+def xal_patch_text_loop(tbytes: str, tlim: int, pc_base: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_bin: str, bias: int, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
     if (pos >= rend):
         c2 = (cons(al_sub(tbytes, prev, tlim), chunks) if (prev < tlim) else chunks)
         return [bytes_concat(reverse(c2)), None]
     else:
-        rel_off = bytes_u32_at(rel_bin, pos)
-        tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
-        if ((rel_off < 0) or (al_wrap((rel_off + 4)) > tlim)):
+        rel_off = al_wrap((bytes_u32_at(rel_bin, pos) - bias))
+        end = al_wrap((rel_off + 4))
+        if (end > tlim):
             return [None, ("Object " + obj_id + ": TEXT_REL32 offset out of range")]
         elif (rel_off < prev):
             return [None, ("Object " + obj_id + ": overlapping or unsorted TEXT_REL32")]
         else:
+            tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
             tva = xal_resolve_target(tc, base_vas, vas_bin)
             if (tva is None):
                 return [None, ("Object " + obj_id + ": local relocation targets unallocated section")]
             else:
-                rel = al_wrap((tva - al_wrap((text_va + al_wrap((rel_off + 4))))))
+                rel = al_wrap((tva - al_wrap((pc_base + rel_off))))
                 if ((rel < -2147483648) or (rel > 2147483647)):
                     return [None, ("Object " + obj_id + ": TEXT_REL32 overflow")]
                 else:
                     c1 = (cons(al_sub(tbytes, prev, rel_off), chunks) if (rel_off > prev) else chunks)
                     c2 = cons(bytes_u32(rel), c1)
-                    return xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, al_wrap((rel_off + 4)), c2, obj_id)
+                    return xal_patch_text_loop(tbytes, tlim, pc_base, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, bias, end, c2, obj_id)
 
 # Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_bin: str, a64_cfg: list[Any], prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
+def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_bin: str, veneer_map, thresh: int, bias: int, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
     if (pos >= rend):
         c2 = (cons(al_sub(tbytes, prev, tlim), chunks) if (prev < tlim) else chunks)
         return [bytes_concat(reverse(c2)), None]
     else:
         raw_off = bytes_u32_at(rel_bin, pos)
-        tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
-        kind = ((raw_off >> 29) & 7)
-        rel_off = (raw_off & 536870911)
-        rsize = (8 if (kind >= 2) else 4)
-        if ((kind < 0) or (kind > 3)):
+        kind = (raw_off >> 29)
+        rel_off = al_wrap(((raw_off & 536870911) - bias))
+        end = al_wrap((rel_off + (8 if (kind >= 2) else 4)))
+        if (kind > 3):
             return [None, ("Object " + obj_id + ": unknown AArch64 relocation kind")]
-        elif ((kind < 3) and (not al_num_eq((rel_off & 3), 0))):
+        elif ((kind < 3) and (not al_num_eq(((raw_off & 536870911) & 3), 0))):
             return [None, ("Object " + obj_id + ": unaligned AArch64 text relocation")]
-        elif ((rel_off < 0) or (al_wrap((rel_off + rsize)) > tlim)):
+        elif (end > tlim):
             return [None, ("Object " + obj_id + ": AArch64 text relocation offset out of range")]
         elif (rel_off < prev):
             return [None, ("Object " + obj_id + ": overlapping or unsorted AArch64 text relocation")]
         else:
+            tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
             tva = xal_resolve_target(tc, base_vas, vas_bin)
             if (tva is None):
                 return [None, ("Object " + obj_id + ": local relocation targets unallocated section")]
             else:
                 pc = al_wrap((text_va + rel_off))
                 c1 = (cons(al_sub(tbytes, prev, rel_off), chunks) if (rel_off > prev) else chunks)
-                if (al_num_eq(kind, 0) or al_num_eq(kind, 1)):
-                    veneer_map = al_at(a64_cfg, 0)
-                    thresh = al_at(a64_cfg, 1)
+                if (kind < 2):
                     raw_d = al_wrap((tva - pc))
-                    abs_d = (al_wrap((0 - raw_d)) if (raw_d < 0) else raw_d)
-                    use_v = al_bool((abs_d >= thresh))
+                    use_v = xal_a64_outside_thresh(raw_d, thresh)
                     eff_tva = ((veneer_map.get(tva) if al_truthy(veneer_map) else None) if al_truthy(use_v) else tva)
                     if (eff_tva is None):
                         return [None, ("Object " + obj_id + ": missing AArch64 veneer for target")]
                     else:
-                        delta = al_wrap((eff_tva - pc))
+                        delta = (al_wrap((eff_tva - pc)) if al_truthy(use_v) else raw_d)
                         if ((not al_num_eq((delta & 3), 0)) or (delta < -134217728) or (delta > 134217724)):
                             return [None, ("Object " + obj_id + ": AArch64 CALL26/JUMP26 overflow")]
                         else:
                             base_op = (2483027968 if al_num_eq(kind, 0) else 335544320)
                             word = (base_op | ((delta >> 2) & 67108863))
                             c2 = cons(bytes_u32(word), c1)
-                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
+                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, veneer_map, thresh, bias, end, c2, obj_id)
                 elif al_num_eq(kind, 2):
-                    w0 = xal_read_u32_at(tbytes, rel_off)
-                    w1 = xal_read_u32_at(tbytes, al_wrap((rel_off + 4)))
+                    w0 = bytes_u32_at(tbytes, rel_off)
+                    w1 = bytes_u32_at(tbytes, al_wrap((rel_off + 4)))
                     rd = (w0 & 31)
                     if (not (al_num_eq((w0 & 2667577344), 2415919104) and
                         al_num_eq((w1 & 4290772992), 2432696320) and
@@ -4856,10 +4867,10 @@ def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, 
                             lo12 = (tva & 4095)
                             add_w = (2432696320 | (al_wrap((lo12 << 10)) | (al_wrap((rd << 5)) | rd)))
                             c2 = cons((bytes_u32(adrp_w) + bytes_u32(add_w)), c1)
-                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, veneer_map, thresh, bias, end, c2, obj_id)
                 else:
                     c2 = cons(bytes_u64(tva), c1)
-                    return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                    return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, veneer_map, thresh, bias, end, c2, obj_id)
 
 # Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
 def xal_patch_cdata_loop(cbytes: str, clen: int, rel_bin: str, pos: int, rlen: int, base_vas: list[int], vas_bin: str, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
@@ -4882,9 +4893,21 @@ def xal_patch_cdata_loop(cbytes: str, clen: int, rel_bin: str, pos: int, rlen: i
                 c2 = cons(bytes_u64(tva), c1)
                 return xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_bin, al_wrap((rel_off + 8)), c2, obj_id)
 
+# Patch a job's private .text slice using object-relative relocation offsets and the original section bases.
+def xal_patch_job_text(tb: str, tr: str, rstart: int, rend: int, bias: int, bvas: list[int], vas_bin: str, a64_cfg, oid: str) -> list[Any]:
+    if al_num_eq(rstart, rend):
+        return [tb, None]
+    else:
+        text_va = al_wrap((al_at(bvas, 0) + bias))
+        tlim = al_len(tb)
+        if al_truthy(a64_cfg):
+            return xal_patch_text_a64_loop(tb, tlim, text_va, tr, rstart, rend, bvas, vas_bin, al_at(a64_cfg, 0), al_at(a64_cfg, 1), bias, 0, None, oid)
+        else:
+            return xal_patch_text_loop(tb, tlim, al_wrap((text_va + 4)), tr, rstart, rend, bvas, vas_bin, bias, 0, None, oid)
+
 # Patch job vec (11 slots):
 # kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
-# kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
+# kind=1 (text slice): #(1 key tb tr (vec text-bias r0 r1) nil bvas vbin oid work-size a64-cfg)
 # kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
 # Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
 def xal_exec_patch_job(job: list[Any]) -> list[Any]:
@@ -4901,7 +4924,7 @@ def xal_exec_patch_job(job: list[Any]) -> list[Any]:
         tr = al_at(job, 3)
         cb = al_at(job, 4)
         cr = al_at(job, 5)
-        pt_res = ([tb, None] if al_num_eq(al_len(tr), 0) else (xal_patch_text_a64_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_bin, a64_cfg, 0, None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_bin, 0, None, oid)))
+        pt_res = xal_patch_job_text(tb, tr, 0, al_len(tr), 0, bvas, vas_bin, a64_cfg, oid)
         if al_truthy(al_at(pt_res, 1)):
             return [sym("err"), key, al_at(pt_res, 1)]
         else:
@@ -4918,11 +4941,7 @@ def xal_exec_patch_job(job: list[Any]) -> list[Any]:
         tb = al_at(job, 2)
         tr = al_at(job, 3)
         rng = al_at(job, 4)
-        pt_res = (
-            xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, a64_cfg, al_at(rng, 0), None, oid)
-            if al_truthy(a64_cfg)
-            else xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, al_at(rng, 0), None, oid)
-        )
+        pt_res = xal_patch_job_text(tb, tr, al_at(rng, 1), al_at(rng, 2), al_at(rng, 0), bvas, vas_bin, a64_cfg, oid)
         if al_truthy(al_at(pt_res, 1)):
             return [sym("err"), key, al_at(pt_res, 1)]
         else:
@@ -5047,13 +5066,25 @@ def xal_build_patch_jobs(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, gv
                 o2 = ((r2 & 536870911) if al_truthy(a64_cfg) else r2)
                 o3 = ((r3 & 536870911) if al_truthy(a64_cfg) else r3)
                 if ((o1 <= o2) and (o2 <= o3) and (o3 <= tlen)):
-                    j0 = [1, al_wrap((basek + 1)), tb, tr, [0, o1, 0, q1], None, bvas, vbin, oid, q1, job_a64]
+                    j0 = [
+                        1,
+                        al_wrap((basek + 1)),
+                        al_sub(tb, 0, o1),
+                        al_sub(tr, 0, q1),
+                        [0, 0, q1],
+                        None,
+                        bvas,
+                        vbin,
+                        oid,
+                        q1,
+                        job_a64
+                    ]
                     j1 = [
                         1,
                         al_wrap((basek + 2)),
-                        tb,
-                        tr,
-                        [o1, o2, q1, q2],
+                        al_sub(tb, o1, o2),
+                        al_sub(tr, q1, q2),
+                        [o1, 0, al_wrap((q2 - q1))],
                         None,
                         bvas,
                         vbin,
@@ -5064,9 +5095,9 @@ def xal_build_patch_jobs(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, gv
                     j2 = [
                         1,
                         al_wrap((basek + 3)),
-                        tb,
-                        tr,
-                        [o2, o3, q2, q3],
+                        al_sub(tb, o2, o3),
+                        al_sub(tr, q2, q3),
+                        [o2, 0, al_wrap((q3 - q2))],
                         None,
                         bvas,
                         vbin,
@@ -5077,9 +5108,9 @@ def xal_build_patch_jobs(iobjs: list[XalIdxObjPair], toffs_map: XalIdxIntMap, gv
                     j3 = [
                         1,
                         al_wrap((basek + 4)),
-                        tb,
-                        tr,
-                        [o3, tlen, q3, trlen],
+                        al_sub(tb, o3, tlen),
+                        al_sub(tr, q3, trlen),
+                        [o3, 0, al_wrap((trlen - q3))],
                         None,
                         bvas,
                         vbin,
@@ -5573,7 +5604,7 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVecList, out_elf: str, bss_
                                         if al_truthy(mr4):
                                             return (None, xal_format_missing(reverse(mr4)))
                                         else:
-                                            exp_bytes = (bytes_concat([pub_exp_bytes, bt_bytes]) if al_truthy(has_btbl) else pub_exp_bytes)
+                                            elf_tables = cons(pub_exp_bytes, bt_bytes)
                                             pjobs = xal_build_patch_jobs(iobjs, toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, None)
                                             pmap, perr = xal_run_patch_jobs(pjobs, workers)
                                             if al_truthy(perr):
@@ -5594,7 +5625,7 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVecList, out_elf: str, bss_
                                                     sym_va,
                                                     rt_iobjs,
                                                     nonrt_iobjs,
-                                                    exp_bytes,
+                                                    elf_tables,
                                                     n_exps,
                                                     need_prof,
                                                     objs,
@@ -5640,7 +5671,7 @@ def xal_link_emit_elf64(st: list[Any]):
     sym_va = al_at(st, 11)
     rt_iobjs = al_at(st, 12)
     nonrt_iobjs = al_at(st, 13)
-    exp_bytes = al_at(st, 14)
+    tables = al_at(st, 14)
     n_exps = al_at(st, 15)
     need_prof = al_at(st, 16)
     objs = al_at(st, 17)
@@ -5699,8 +5730,8 @@ def xal_link_emit_elf64(st: list[Any]):
         dl4, ch9 = xal_emit_cdatas_patched(nonrt_iobjs, al_wrap((dl3 + np0)), pmap, ch8a)
         ep0 = xal_align_pad(dl4, 8)
         ch9a = (cons(xal_zeros(ep0), ch9) if (ep0 > 0) else ch9)
-        ch10 = cons(exp_bytes, ch9a)
-        dl5 = al_wrap((dl4 + al_wrap((ep0 + al_len(exp_bytes)))))
+        ch10 = cons(tail(tables), cons(head(tables), ch9a))
+        dl5 = al_wrap((dl4 + al_wrap((ep0 + al_wrap((al_len(head(tables)) + al_len(tail(tables))))))))
         pp1 = xal_align_pad(dl5, 8)
         ch10a = (cons(xal_zeros(pp1), ch10) if (pp1 > 0) else ch10)
         ch11 = (cons(bytes_u64(0), ch10a) if al_truthy(need_prof) else ch10a)
@@ -12198,10 +12229,63 @@ def xal_st_btbl_and_xao7():
                                         else:
                                             return xal_st_check_btbl_elf(ba, 65624, 4259840, 4194480, 4194508, "a64 btbl")
 
+# A nonzero .text slice bias must not change branch PCs or local target bases on either architecture.
+def xal_st_reloc_slice_bias():
+    tb = xal_zeros(16)
+    base = 4194304
+    bvas = [base, 0, 0, 0]
+    vas = bytes_u64(al_wrap((base + 32)))
+    tr = bytes_concat([bytes_u32(0), bytes_u32(0), bytes_u32(8), bytes_u32(2147483648)])
+    x64 = xal_patch_job_text(tb, tr, 0, 16, 0, bvas, vas, None, "bias")
+    a64_cfg = [None, 134217728]
+    a64 = xal_patch_job_text(tb, tr, 0, 16, 0, bvas, vas, a64_cfg, "bias")
+    xb = xal_patch_job_text(al_sub(tb, 8, 16), al_sub(tr, 8, 16), 0, 8, 8, bvas, vas, None, "bias")
+    ab = xal_patch_job_text(al_sub(tb, 8, 16), al_sub(tr, 8, 16), 0, 8, 8, bvas, vas, a64_cfg, "bias")
+    xo = xal_patch_job_text(al_sub(tb, 8, 16), al_sub(tr, 0, 8), 0, 8, 8, bvas, vas, None, "bias")
+    ao = xal_patch_job_text(al_sub(tb, 8, 16), al_sub(tr, 0, 8), 0, 8, 8, bvas, vas, a64_cfg, "bias")
+    if (al_truthy(al_at(x64, 1)) or
+        al_truthy(al_at(a64, 1)) or
+        al_truthy(al_at(xb, 1)) or
+        al_truthy(al_at(ab, 1))):
+        return "Relocation slice patch failed"
+    elif (not al_equal(al_at(xb, 0), al_sub((al_at(x64, 0)), 8, 16))):
+        return "x86-64 relocation slice changed PC displacement"
+    elif (not al_equal(al_at(ab, 0), al_sub((al_at(a64, 0)), 8, 16))):
+        return "AArch64 relocation slice changed PC displacement"
+    elif (not (al_truthy(al_at(xo, 1)) and al_truthy(al_at(ao, 1)))):
+        return "Relocation before the slice was not rejected"
+    else:
+        return None
+
+# Check local BTBL boundary offsets and both orders of mixed local/external fields.
+def xal_st_btbl_framing():
+    clo = bytes_u32(0)
+    name = bytes_u32(15)
+    ext = (bytes_u32(4294967295) + bytes_u32(1) + "n")
+    local = (clo + name)
+    ext_first = (ext + name + local)
+    ext_last = (local + clo + ext)
+    if (not al_truthy(xal_validate_btbl_bin(local, 0, 8, 16))):
+        return "Local BTBL boundary offsets were rejected"
+    elif (al_truthy(xal_validate_btbl_bin(local, 0, 8, 15)) or
+        al_truthy(xal_validate_btbl_bin((clo + bytes_u32(16)), 0, 8, 16)) or
+        al_truthy(xal_validate_btbl_bin(local, 0, 7, 16))):
+        return "Invalid local BTBL framing or offset was accepted"
+    elif (not (al_truthy(xal_validate_btbl_bin(ext_first, 0, al_len(ext_first), 16)) and
+        al_truthy(xal_validate_btbl_bin(ext_last, 0, al_len(ext_last), 16)))):
+        return "Mixed local/external BTBL framing was rejected"
+    elif al_truthy(xal_validate_btbl_bin(ext_last, 0, al_wrap((al_len(ext_last) - 1)), 16)):
+        return "Truncated external BTBL field was accepted"
+    else:
+        return None
+
 # Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 # !caps: (!fs !exec !actors !try)
 def xal_st_a64_tests():
-    e0 = xal_st_init_freeze_top_order()
+    e0 = al_or(
+        xal_st_reloc_slice_bias(),
+        lambda: al_or(xal_st_btbl_framing(), lambda: xal_st_init_freeze_top_order())
+    )
     e1 = (e0 if al_truthy(e0) else xal_st_a64_xao6_and_parse())
     e2 = (e1 if al_truthy(e1) else xal_st_a64_link_and_relocs())
     e3 = (e2 if al_truthy(e2) else xal_st_a64_veneer_and_guards())

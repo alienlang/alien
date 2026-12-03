@@ -242,11 +242,11 @@ function xaoListLenEq(xs, n) {
 /** Operator index mapping operator symbols to lists of directed rewrite rule vectors. */
 /** @typedef {ReadonlyMap<string, readonly (readonly unknown[])[]>} XaoOpRulesMap */
 
-/** Bellman-Ford extraction cost table mapping root class IDs to (cost . best-nid) pairs. */
-/** @typedef {ReadonlyMap<bigint, [bigint, bigint]>} XaoCostMap */
+/** Sparse extraction costs for graphs too large for the packed table. */
+/** @typedef {ReadonlyMap<bigint, [bigint, bigint]>} XaoSparseCosts */
 
-/** Unique linear builder for extraction cost tables. */
-/** @typedef {ReadonlyMap<bigint, [bigint, bigint]>} XaoUniqCostMap */
+/** Unique builder preserves the same cost and node tie-breaks beyond the packed capacity. */
+/** @typedef {ReadonlyMap<bigint, [bigint, bigint]>} XaoUniqSparseCosts */
 
 /** Proof-graph adjacency table mapping e-node IDs to incident edge records. */
 /** @typedef {ReadonlyMap<bigint, readonly (readonly unknown[])[]>} XaoAdjMap */
@@ -618,26 +618,41 @@ function xaoPushVecElems(v, idx, stk) {
   }
 }
 
-/** Iterative AST leaf-and-node counter treating quoted forms as atomic leaves (a dotted tail counts as one more leaf). */
-function xaoAstSizeLoop(stk, acc) {
-  if ((stk === null)) {
-    return acc;
+/** Count atom children directly and queue only nested lists, treating a dotted tail as another atom. */
+/** @param {bigint} acc @returns {bigint} */
+function xaoAstSizeSpine(xs, stk, acc) {
+  if ((xs === null)) {
+    return xaoAstSizeLoop(stk, acc);
+  } else if ((!pairp(xs))) {
+    return xaoAstSizeLoop(stk, al_wrap((acc + 1n)));
   } else {
-    const cur = head(stk);
-    const rem = tail(stk);
-    if ((!pairp(cur))) {
-      return xaoAstSizeLoop(rem, al_wrap((acc + 1n)));
-    } else if ((symbolp(head(cur)) && al_eq(head(cur), sym("quote")))) {
-      return xaoAstSizeLoop(rem, al_wrap((acc + 1n)));
+    const e = head(xs);
+    if ((pairp(e) && (!(al_eq(head(e), sym("quote")))))) {
+      return xaoAstSizeSpine(tail(xs), cons(e, stk), acc);
     } else {
-      return xaoAstSizeLoop(xaoPushVecOrPair(cur, rem), acc);
+      return xaoAstSizeSpine(tail(xs), stk, al_wrap((acc + 1n)));
     }
   }
 }
 
+/** Count queued, unquoted lists without allocating worklist cells for their atoms. */
+/** @param {bigint} acc @returns {bigint} */
+function xaoAstSizeLoop(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    return xaoAstSizeSpine(head(stk), tail(stk), acc);
+  }
+}
+
 /** Compute the AST node count of a single expression for cost and stats reporting. */
+/** @returns {bigint} */
 function xaoAstSize(expr) {
-  return xaoAstSizeLoop([expr], 0n);
+  if ((pairp(expr) && (!(al_eq(head(expr), sym("quote")))))) {
+    return xaoAstSizeSpine(expr, null, 0n);
+  } else {
+    return 1n;
+  }
 }
 
 /** Sum AST node counts across a list of top-level forms. */
@@ -1177,7 +1192,7 @@ function xaoImproperPushClauses(cls, kind, stk) {
 }
 
 /** Check one quasiquote template node at depth d >= 1: dotted data is fine, (unquote x) at depth 1 is code again. */
-/** @param {bigint} d @param {XaoSymSet} macros */
+/** @param {bigint} d @param {unknown} macros */
 function xaoImproperQq(x, d, rest, macros) {
   const hd = head(x);
   if (al_eq(hd, sym("quasiquote"))) {
@@ -1202,7 +1217,7 @@ function xaoImproperQq(x, d, rest, macros) {
  * quasiquote template data (dotted allowed). Data slots are skipped: quote, case keys, match patterns, defmacro rest
  * params and the arguments of calls headed by a name in `macros`.
  */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoImproperLoop(stack, macros) {
   if ((stack === null)) {
     return null;
@@ -1251,7 +1266,7 @@ function xaoImproperLoop(stack, macros) {
           return tail(pc);
         }
       }
-    } else if ((symbolp(head(x)) && macros.has(head(x)))) {
+    } else if ((symbolp(head(x)) && al_truthy(xaoReaderMacroP(head(x), macros)))) {
       if (al_truthy(xaoCodeSpineOkP(x))) {
         return xaoImproperLoop(rest, macros);
       } else {
@@ -1264,7 +1279,7 @@ function xaoImproperLoop(stack, macros) {
 }
 
 /** Traverse one code list spine looking for a non-nil dotted tail outside quote. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoImproperWalk(l, rest, whole, macros) {
   if (pairp(l)) {
     if (al_truthy(xaoFlFormP(l))) {
@@ -1280,7 +1295,7 @@ function xaoImproperWalk(l, rest, whole, macros) {
 }
 
 /** Return the first improper (dotted) code form in a program treating calls to `macros` as data, or nil if none. */
-/** @param {readonly unknown[]} forms @param {XaoSymSet} macros */
+/** @param {readonly unknown[]} forms @param {unknown} macros */
 function xaoImproperCodeM(forms, macros) {
   return xaoImproperLoop(xaoImproperPush(forms, 0n, null), macros);
 }
@@ -1431,7 +1446,7 @@ function xaoThreadBadHeadP(hn) {
 }
 
 /** Validate ->> steps across a list of expressions, returning the first error string or nil. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadList(xs, macros) {
   if ((xs === null)) {
     return null;
@@ -1446,7 +1461,7 @@ function xaoCheckThreadList(xs, macros) {
 }
 
 /** Validate ->> steps inside unquoted expressions nested within a quasiquoted vector literal. */
-/** @param {bigint} i @param {bigint} n @param {bigint} depth @param {XaoSymSet} macros */
+/** @param {bigint} i @param {bigint} n @param {bigint} depth @param {unknown} macros */
 function xaoCheckThreadQqVec(v, i, n, depth, macros) {
   if ((i >= n)) {
     return null;
@@ -1461,7 +1476,7 @@ function xaoCheckThreadQqVec(v, i, n, depth, macros) {
 }
 
 /** Validate ->> steps inside unquoted expressions nested within a quasiquoted list. */
-/** @param {bigint} depth @param {XaoSymSet} macros */
+/** @param {bigint} depth @param {unknown} macros */
 function xaoCheckThreadQqList(xs, depth, macros) {
   if ((xs === null)) {
     return null;
@@ -1476,7 +1491,7 @@ function xaoCheckThreadQqList(xs, depth, macros) {
 }
 
 /** Track quasiquote nesting depth and validate ->> forms only when unquoted back to depth 0. */
-/** @param {bigint} depth @param {XaoSymSet} macros */
+/** @param {bigint} depth @param {unknown} macros */
 function xaoCheckThreadQq(e, depth, macros) {
   if (vecp(e)) {
     return xaoCheckThreadQqVec(e, 0n, al_len(e), depth, macros);
@@ -1515,7 +1530,7 @@ function xaoCheckThreadQq(e, depth, macros) {
  * Validate every pipeline step of a ->> form against forbidden heads and malformed step shapes. The compiler never
  * macro-expands a step head, so step arguments are code even when the head names a macro.
  */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadSteps(steps, macros) {
   if ((steps === null)) {
     return null;
@@ -1549,7 +1564,7 @@ function xaoCheckThreadSteps(steps, macros) {
 }
 
 /** Validate ->> steps in the RHS expressions of let/let* /par-let bindings. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadBnds(bnds, macros) {
   if ((bnds === null)) {
     return null;
@@ -1569,7 +1584,7 @@ function xaoCheckThreadBnds(bnds, macros) {
 }
 
 /** Validate ->> steps across all clauses of a cond form. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadCond(cls, macros) {
   if ((cls === null)) {
     return null;
@@ -1589,7 +1604,7 @@ function xaoCheckThreadCond(cls, macros) {
 }
 
 /** Validate ->> steps across case branch bodies while skipping match key lists. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadCase(cls, macros) {
   if ((cls === null)) {
     return null;
@@ -1609,7 +1624,7 @@ function xaoCheckThreadCase(cls, macros) {
 }
 
 /** Validate ->> steps across match :when guards and clause bodies while skipping patterns. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadMatch(cls, macros) {
   if ((cls === null)) {
     return null;
@@ -1647,7 +1662,7 @@ function xaoCheckThreadMatch(cls, macros) {
 }
 
 /** Validate ->> steps across recv-match timeout expressions, :when guards, and branch bodies. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadRecv(cls, macros) {
   if ((cls === null)) {
     return null;
@@ -1687,7 +1702,7 @@ function xaoCheckThreadRecv(cls, macros) {
  * Validate ->> forms recursively within an expression, respecting quoting and special binding forms; the
  * arguments of a known macro call are unevaluated syntax handed to the macro, so they are never checked.
  */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadExpr(expr, macros) {
   if ((!pairp(expr))) {
     return null;
@@ -1700,7 +1715,7 @@ function xaoCheckThreadExpr(expr, macros) {
     const args = tail(expr);
     if ((!symbolp(hd))) {
       return xaoCheckThreadList(expr, macros);
-    } else if (macros.has(hd)) {
+    } else if (al_truthy(xaoReaderMacroP(hd, macros))) {
       return null;
     } else {
       const hn = stringDowncase(String(hd));
@@ -1767,7 +1782,7 @@ function xaoCheckThreadExpr(expr, macros) {
 }
 
 /** Validate ->> steps inside inline parameter refinement predicates. */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadParams(ps, macros) {
   if ((ps === null)) {
     return null;
@@ -1790,7 +1805,7 @@ function xaoCheckThreadParams(ps, macros) {
  * Validate ->> steps in a defun tail: at most one `-> ret` (its refinement predicate checked) and one capability slot
  * are skipped exactly like xao-split-def-parts, then the whole remaining tail (contracts and body) is code.
  */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadDefRestWith(rest, tpset, macros) {
   const hasRet = (
     pairp(rest) &&
@@ -1817,7 +1832,7 @@ function xaoCheckThreadDefRestWith(rest, tpset, macros) {
  * Validate ->> steps across all top-level and module forms, skipping type/struct/data/import/export declarations
  * and the unevaluated arguments of calls to the known macros in `macros`.
  */
-/** @param {XaoSymSet} macros */
+/** @param {unknown} macros */
 function xaoCheckThreadTop(forms, macros) {
   if ((forms === null)) {
     return null;
@@ -1877,10 +1892,17 @@ function xaoImproperMsg(bad) {
   }
 }
 
-/** Every non-reserved symbol of the program as a macro set: when unseen macros are possible, any such head may be one. */
-/** @param {readonly unknown[]} forms @returns {XaoSymSet} */
-function xaoPossibleMacros(forms) {
-  return xaoPossibleMacrosLoop(mapKeys(xaoMgAddAtoms([forms], new Map())), new Map());
+/**
+ * The lenient reader treats every non-reserved symbol in the input as a possible macro head.
+ * Check that case on demand rather than collecting, sorting and filtering the whole symbol set.
+ */
+/** @param {unknown} macros @returns {boolean} */
+function xaoReaderMacroP(hd, macros) {
+  if ((macros === null)) {
+    return (al_bool((!(hd === null))) && al_bool((!al_truthy(xaoMacroReservedP(hd)))));
+  } else {
+    return al_bool(macros.has(hd));
+  }
 }
 
 /**
@@ -1893,7 +1915,7 @@ function xaoParseProgramRaw(src) {
   if ((head(r) === null)) {
     return r;
   } else {
-    const bad = xaoImproperCodeM(tail(r), xaoPossibleMacros(tail(r)));
+    const bad = xaoImproperCodeM(tail(r), null);
     if ((bad === null)) {
       return r;
     } else {
@@ -2057,18 +2079,6 @@ function xaoMacroReservedP(s) {
   );
 }
 
-/** Keep the symbols that could still name a macro (drop compiler-reserved names) as a macro set. */
-/** @param {readonly unknown[]} ks @param {XaoSymSet} acc @returns {XaoSymSet} */
-function xaoPossibleMacrosLoop(ks, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else if (al_truthy(xaoMacroReservedP(head(ks)))) {
-    return xaoPossibleMacrosLoop(tail(ks), acc);
-  } else {
-    return xaoPossibleMacrosLoop(tail(ks), mapPut(acc, head(ks), true));
-  }
-}
-
 /**
  * Post-resolution source checks (dotted code, then ->> shapes) outside macro-call arguments; returns an error or nil.
  * When the guard keeps the program verbatim (unresolved import, external or local strict mode) any non-reserved head
@@ -2078,7 +2088,7 @@ function xaoPossibleMacrosLoop(ks, acc) {
 function xaoCheckRes(forms, src, res) {
   const sc = xaoMgScanToplevel(forms, null, al_at(res, 0n));
   const fc = al_or(al_at(res, 1n), () => al_or(al_at(res, 4n), () => head(sc)));
-  const macros = (al_truthy(fc) ? xaoPossibleMacros(forms) : tail(sc));
+  const macros = (al_truthy(fc) ? null : tail(sc));
   const bad = (al_truthy(fc) ? null : xaoImproperCodeM(forms, macros));
   if ((!(bad === null))) {
     return xaoImproperMsg(bad);
@@ -4405,84 +4415,47 @@ function xaoLoadLawsFile(path) {
   }
 }
 
-/** Return the sound built-in rewrite suite (identity-safe arithmetic, fixnum strength reduction, algebraic, boolean, list laws). */
-function xaoBuiltinLaws() {
-  const rxFix = [cons(sym("x"), sym("fix"))];
-  const rxTint = [cons(sym("x"), sym("total-int"))];
-  const rxTfix = [cons(sym("x"), sym("total-fix"))];
-  const rxyFixInt = [cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-int"))];
-  const rxyTint = [cons(sym("x"), sym("total-int")), cons(sym("y"), sym("total-int"))];
-  const rxyFix = [cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-fix"))];
-  const rxyTfix = [cons(sym("x"), sym("total-fix")), cons(sym("y"), sym("total-fix"))];
-  const rxyzTint = [
-    cons(sym("x"), sym("total-int")),
-    cons(sym("y"), sym("total-int")),
-    cons(sym("z"), sym("total-int"))
-  ];
-  const rxyzTfix = [
-    cons(sym("x"), sym("total-fix")),
-    cons(sym("y"), sym("total-fix")),
-    cons(sym("z"), sym("total-fix"))
-  ];
-  const rcTotal = [cons(sym("c"), sym("total"))];
-  const rxsTotal = [cons(sym("xs"), sym("total"))];
-  const rabTotal = [cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))];
-  return [
-    xaoDefLaw(addZeroR, null, x(), (x + 0n), x, null, null, rxFix),
-    xaoDefLaw(addZeroL, null, x(), (0n + x), x, null, null, rxFix),
-    xaoDefLaw(subZeroR, null, x(), (x - 0n), x, null, null, rxFix),
-    xaoDefLaw(subSelf, null, x(), (x - x), 0n, x(), null, rxTint),
-    xaoDefLaw(mulOneR, null, x(), (x * 1n), x, null, null, rxFix),
-    xaoDefLaw(mulOneL, null, x(), (1n * x), x, null, null, rxFix),
-    xaoDefLaw(mulZeroR, null, x(), (x * 0n), 0n, x(), null, rxTint),
-    xaoDefLaw(mulZeroL, null, x(), (0n * x), 0n, x(), null, rxTint),
-    xaoDefLaw(addSubCancel, null, x(y), ((x - y) + y), x, y(), null, rxyFixInt),
-    xaoDefLaw(subAddCancel, null, x(y), ((x + y) - y), x, y(), null, rxyFixInt),
-    xaoDefLaw(fxaddZeroR, null, x(), al_wrap((x + 0n)), x, null, null, rxFix),
-    xaoDefLaw(fxaddZeroL, null, x(), al_wrap((0n + x)), x, null, null, rxFix),
-    xaoDefLaw(fxsubZeroR, null, x(), al_wrap((x - 0n)), x, null, null, rxFix),
-    xaoDefLaw(fxsubSelf, null, x(), al_wrap((x - x)), 0n, x(), null, rxTfix),
-    xaoDefLaw(fxaddSubCancel, null, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), null, rxyFix),
-    xaoDefLaw(fxsubAddCancel, null, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), null, rxyFix),
-    xaoDefLaw(fxmulOneR, null, x(), al_wrap((x * 1n)), x, null, null, rxFix),
-    xaoDefLaw(fxmulOneL, null, x(), al_wrap((1n * x)), x, null, null, rxFix),
-    xaoDefLaw(fxmulZeroR, null, x(), al_wrap((x * 0n)), 0n, x(), null, rxTfix),
-    xaoDefLaw(fxmulZeroL, null, x(), al_wrap((0n * x)), 0n, x(), null, rxTfix),
-    xaoDefLaw(fxmul2R, null, x(), al_wrap((x * 2n)), al_wrap((x << 1n))),
-    xaoDefLaw(fxmul4R, null, x(), al_wrap((x * 4n)), al_wrap((x << 2n))),
-    xaoDefLaw(fxmul8R, null, x(), al_wrap((x * 8n)), al_wrap((x << 3n))),
-    xaoDefLaw(fxmul2L, null, x(), al_wrap((2n * x)), al_wrap((x << 1n))),
-    xaoDefLaw(fxmul4L, null, x(), al_wrap((4n * x)), al_wrap((x << 2n))),
-    xaoDefLaw(fxmul8L, null, x(), al_wrap((8n * x)), al_wrap((x << 3n))),
-    xaoDefLaw(fxandZeroR, null, x(), (x & 0n), 0n, x(), null, rxTfix),
-    xaoDefLaw(fxandZeroL, null, x(), (0n & x), 0n, x(), null, rxTfix),
-    xaoDefLaw(fxorZeroR, null, x(), (x | 0n), x, null, null, rxFix),
-    xaoDefLaw(fxorZeroL, null, x(), (0n | x), x, null, null, rxFix),
-    xaoDefLaw(fxxorZeroR, null, x(), (x ^ 0n), x, null, null, rxFix),
-    xaoDefLaw(fxxorZeroL, null, x(), (0n ^ x), x, null, null, rxFix),
-    xaoDefLaw(fxxorSelf, null, x(), (x ^ x), 0n, x(), null, rxTfix),
-    xaoDefLaw(fxshlZero, null, x(), al_wrap((x << 0n)), x, null, null, rxFix),
-    xaoDefLaw(fxshrZero, null, x(), (x >> 0n), x, null, null, rxFix),
-    xaoDefLaw(addComm, true, x(y), (x + y), (y + x), x(y), x(y), rxyTint, rxyTint),
-    xaoDefLaw(addAssoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyzTint, rxyzTint),
-    xaoDefLaw(mulComm, true, x(y), (x * y), (y * x), x(y), x(y), rxyTint, rxyTint),
-    xaoDefLaw(mulDistrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyzTint, rxyzTint),
-    xaoDefLaw(fxaddComm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxyTfix, rxyTfix),
-    xaoDefLaw(fxaddAssoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix),
-    xaoDefLaw(fxmulComm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxyTfix, rxyTfix),
-    xaoDefLaw(fxmulDistrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix),
-    xaoDefLaw(ifTrue, null, a(b), (true ? a : b), a),
-    xaoDefLaw(ifFalse, null, a(b), (al_truthy(null) ? a : b), b),
-    xaoDefLaw(ifSame, null, c(a), (al_truthy(c) ? a : a), a, c(a), null, rcTotal),
-    xaoDefLaw(andTrue, null, x(), (true ? x : null), x),
-    xaoDefLaw(andFalse, null, x(), (al_truthy(null) ? x : null), null),
-    xaoDefLaw(orFalse, null, x(), (al_truthy(null) ? null : x), x),
-    xaoDefLaw(orTrue, null, x(), (true ? true : x), true),
-    xaoDefLaw(appendNilL, null, xs(), append(null, xs), xs, null, null, rxsTotal),
-    xaoDefLaw(carCons, null, a(b), head(cons(a, b)), a, b(), null, rabTotal),
-    xaoDefLaw(cdrCons, null, a(b), tail(cons(a, b)), b, a(), null, rabTotal)
-  ];
+/** Emit the name-only view from the same declarations without expanding the law forms. */
+// macro
+function xaoLawSuiteNames(...laws) {
+  if ((laws === null)) {
+    return null;
+  } else {
+    return [sym("cons"), [sym("quote"), head(tail(head(laws)))], [sym("xao-law-suite-names"), ...tail(laws)]];
+  }
 }
+
+/** Preserve the original law construction while deriving the name list from the same declarations. */
+// macro
+function xaoBuiltinLawSuite(bindings, ...laws) {
+  return [sym("progn"), [sym("def"), sym("xao-builtin-law-names"), null, [sym("xao-law-suite-names"), ...laws]], [sym("def"), sym("xao-builtin-laws"), null, [sym("let"), bindings, [sym("list"), ...laws]]]];
+}
+
+xaoBuiltinLawSuite((rxFix([cons(sym("x"), sym("fix"))]))(
+  rxTint([cons(sym("x"), sym("total-int"))]),
+  rxTfix([cons(sym("x"), sym("total-fix"))]),
+  rxyFixInt([cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-int"))]),
+  rxyTint([cons(sym("x"), sym("total-int")), cons(sym("y"), sym("total-int"))]),
+  rxyFix([cons(sym("x"), sym("fix")), cons(sym("y"), sym("total-fix"))]),
+  rxyTfix([cons(sym("x"), sym("total-fix")), cons(sym("y"), sym("total-fix"))]),
+  rxyzTint(
+    [
+      cons(sym("x"), sym("total-int")),
+      cons(sym("y"), sym("total-int")),
+      cons(sym("z"), sym("total-int"))
+    ]
+  ),
+  rxyzTfix(
+    [
+      cons(sym("x"), sym("total-fix")),
+      cons(sym("y"), sym("total-fix")),
+      cons(sym("z"), sym("total-fix"))
+    ]
+  ),
+  rcTotal([cons(sym("c"), sym("total"))]),
+  rxsTotal([cons(sym("xs"), sym("total"))]),
+  rabTotal([cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))])
+), xaoDefLaw(addZeroR, null, x(), (x + 0n), x, null, null, rxFix), xaoDefLaw(addZeroL, null, x(), (0n + x), x, null, null, rxFix), xaoDefLaw(subZeroR, null, x(), (x - 0n), x, null, null, rxFix), xaoDefLaw(subSelf, null, x(), (x - x), 0n, x(), null, rxTint), xaoDefLaw(mulOneR, null, x(), (x * 1n), x, null, null, rxFix), xaoDefLaw(mulOneL, null, x(), (1n * x), x, null, null, rxFix), xaoDefLaw(mulZeroR, null, x(), (x * 0n), 0n, x(), null, rxTint), xaoDefLaw(mulZeroL, null, x(), (0n * x), 0n, x(), null, rxTint), xaoDefLaw(addSubCancel, null, x(y), ((x - y) + y), x, y(), null, rxyFixInt), xaoDefLaw(subAddCancel, null, x(y), ((x + y) - y), x, y(), null, rxyFixInt), xaoDefLaw(fxaddZeroR, null, x(), al_wrap((x + 0n)), x, null, null, rxFix), xaoDefLaw(fxaddZeroL, null, x(), al_wrap((0n + x)), x, null, null, rxFix), xaoDefLaw(fxsubZeroR, null, x(), al_wrap((x - 0n)), x, null, null, rxFix), xaoDefLaw(fxsubSelf, null, x(), al_wrap((x - x)), 0n, x(), null, rxTfix), xaoDefLaw(fxaddSubCancel, null, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), null, rxyFix), xaoDefLaw(fxsubAddCancel, null, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), null, rxyFix), xaoDefLaw(fxmulOneR, null, x(), al_wrap((x * 1n)), x, null, null, rxFix), xaoDefLaw(fxmulOneL, null, x(), al_wrap((1n * x)), x, null, null, rxFix), xaoDefLaw(fxmulZeroR, null, x(), al_wrap((x * 0n)), 0n, x(), null, rxTfix), xaoDefLaw(fxmulZeroL, null, x(), al_wrap((0n * x)), 0n, x(), null, rxTfix), xaoDefLaw(fxmul2R, null, x(), al_wrap((x * 2n)), al_wrap((x << 1n))), xaoDefLaw(fxmul4R, null, x(), al_wrap((x * 4n)), al_wrap((x << 2n))), xaoDefLaw(fxmul8R, null, x(), al_wrap((x * 8n)), al_wrap((x << 3n))), xaoDefLaw(fxmul2L, null, x(), al_wrap((2n * x)), al_wrap((x << 1n))), xaoDefLaw(fxmul4L, null, x(), al_wrap((4n * x)), al_wrap((x << 2n))), xaoDefLaw(fxmul8L, null, x(), al_wrap((8n * x)), al_wrap((x << 3n))), xaoDefLaw(fxandZeroR, null, x(), (x & 0n), 0n, x(), null, rxTfix), xaoDefLaw(fxandZeroL, null, x(), (0n & x), 0n, x(), null, rxTfix), xaoDefLaw(fxorZeroR, null, x(), (x | 0n), x, null, null, rxFix), xaoDefLaw(fxorZeroL, null, x(), (0n | x), x, null, null, rxFix), xaoDefLaw(fxxorZeroR, null, x(), (x ^ 0n), x, null, null, rxFix), xaoDefLaw(fxxorZeroL, null, x(), (0n ^ x), x, null, null, rxFix), xaoDefLaw(fxxorSelf, null, x(), (x ^ x), 0n, x(), null, rxTfix), xaoDefLaw(fxshlZero, null, x(), al_wrap((x << 0n)), x, null, null, rxFix), xaoDefLaw(fxshrZero, null, x(), (x >> 0n), x, null, null, rxFix), xaoDefLaw(addComm, true, x(y), (x + y), (y + x), x(y), x(y), rxyTint, rxyTint), xaoDefLaw(addAssoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyzTint, rxyzTint), xaoDefLaw(mulComm, true, x(y), (x * y), (y * x), x(y), x(y), rxyTint, rxyTint), xaoDefLaw(mulDistrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyzTint, rxyzTint), xaoDefLaw(fxaddComm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxyTfix, rxyTfix), xaoDefLaw(fxaddAssoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix), xaoDefLaw(fxmulComm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxyTfix, rxyTfix), xaoDefLaw(fxmulDistrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix), xaoDefLaw(ifTrue, null, a(b), (true ? a : b), a), xaoDefLaw(ifFalse, null, a(b), (al_truthy(null) ? a : b), b), xaoDefLaw(ifSame, null, c(a), (al_truthy(c) ? a : a), a, c(a), null, rcTotal), xaoDefLaw(andTrue, null, x(), (true ? x : null), x), xaoDefLaw(andFalse, null, x(), (al_truthy(null) ? x : null), null), xaoDefLaw(orFalse, null, x(), (al_truthy(null) ? null : x), x), xaoDefLaw(orTrue, null, x(), (true ? true : x), true), xaoDefLaw(appendNilL, null, xs(), append(null, xs), xs, null, null, rxsTotal), xaoDefLaw(carCons, null, a(b), head(cons(a, b)), a, b(), null, rabTotal), xaoDefLaw(cdrCons, null, a(b), tail(cons(a, b)), b, a(), null, rabTotal));
 
 /**
  * Return true if an operator supports constant folding in the e-graph and proof verifier: fixnum ops only, since the
@@ -6163,8 +6136,8 @@ function xaoNdPure(nd) {
 /** Follow union-find parent links in the HAMT to find an e-class's canonical root ID. */
 /** @param {bigint} cid @param {XaoIntMap} uf @returns {bigint} */
 function xaoFind(cid, uf) {
-  const par = al_map_get_or(uf, cid, -1n);
-  if ((par < 0n)) {
+  const par = uf.get(cid);
+  if ((par === null)) {
     return cid;
   } else {
     return xaoFind(par, uf);
@@ -6218,11 +6191,11 @@ function xaoCanonEnode(enode, uf) {
   if (al_eq(head(enode), sym("leaf"))) {
     return enode;
   } else {
-    const args = nth(2n, enode);
-    if (al_truthy(xaoCanonArgsSameP(args, uf))) {
+    const args = head(tail(tail(enode)));
+    if (((al_len(uf) === 0n) || al_truthy(xaoCanonArgsSameP(args, uf)))) {
       return enode;
     } else {
-      return [sym("app"), nth(1n, enode), xaoCanonArgsLoop(args, uf, null)];
+      return [sym("app"), head(tail(enode)), xaoCanonArgsLoop(args, uf, null)];
     }
   }
 }
@@ -6499,7 +6472,26 @@ function xaoAddExpr(expr, eg, impureFns, shadow) {
   }
 }
 
-/** Merge two e-classes in the union-find HAMT and prepend the justifying proof edge. */
+/** Link distinct, already resolved roots without repeating union-find lookups. Keep the lowest root ID. */
+/** @param {bigint} r1 @param {bigint} r2 @param {readonly unknown[]} eg @returns {readonly unknown[]} */
+function xaoUnionRoots(r1, r2, edge, eg) {
+  const uf = xaoEgUf(eg);
+  const nuf = ((r1 < r2) ? mapPut(uf, r2, r1) : mapPut(uf, r1, r2));
+  const npf = cons(edge, xaoEgPedges(eg));
+  return [
+    xaoEgNext(eg),
+    nuf,
+    xaoEgRaw(eg),
+    xaoEgHcons(eg),
+    xaoEgClasses(eg),
+    npf,
+    xaoEgReduced(eg),
+    xaoEgOpnids(eg)
+  ];
+}
+
+/** Merge congruent nodes unless an earlier merge in the same batch already linked their roots. */
+/** @param {bigint} u @param {bigint} v @param {readonly unknown[]} eg @returns {readonly unknown[]} */
 function xaoUnion(u, v, edge, eg) {
   const uf = xaoEgUf(eg);
   const r1 = xaoFind(u, uf);
@@ -6507,18 +6499,7 @@ function xaoUnion(u, v, edge, eg) {
   if ((r1 === r2)) {
     return eg;
   } else {
-    const nuf = ((r1 < r2) ? mapPut(uf, r2, r1) : mapPut(uf, r1, r2));
-    const npf = cons(edge, xaoEgPedges(eg));
-    return [
-      xaoEgNext(eg),
-      nuf,
-      xaoEgRaw(eg),
-      xaoEgHcons(eg),
-      xaoEgClasses(eg),
-      npf,
-      xaoEgReduced(eg),
-      xaoEgOpnids(eg)
-    ];
+    return xaoUnionRoots(r1, r2, edge, eg);
   }
 }
 
@@ -6553,29 +6534,30 @@ function xaoMaybeQueueMerge(kept, dup, uf, merges) {
   }
 }
 
-/** Re-canonicalize hash-cons entries, propagating reduced flags and collecting congruence collisions. */
-/** @param {readonly unknown[]} keys @param {XaoHconsMap} oldhc @param {XaoIntMap} uf @param {XaoRawTable} rawtbl @param {XaoUniqHconsMap} newhc @param {readonly [bigint, bigint][]} merges @param {XaoIntSet} red @returns {[XaoHconsMap, readonly [bigint, bigint][], XaoIntSet]} */
-function xaoRebuildScanLoop(keys, oldhc, uf, rawtbl, newhc, merges, red) {
+/**
+ * Re-canonicalize old keys, propagating reduced flags and collecting collisions in the same order.
+ * Resolving a previously resolved child is equivalent because unions only link roots.
+ */
+/** @param {readonly unknown[]} keys @param {XaoHconsMap} oldhc @param {XaoIntMap} uf @param {XaoUniqHconsMap} newhc @param {readonly [bigint, bigint][]} merges @param {XaoIntSet} red @returns {[XaoHconsMap, readonly [bigint, bigint][], XaoIntSet]} */
+function xaoRebuildScanLoop(keys, oldhc, uf, newhc, merges, red) {
   if ((keys === null)) {
     return [newhc, merges, red];
   } else {
     const k = head(keys);
     const nid = oldhc.get(k);
-    const nd = rawtbl.get(nid);
-    const en = xaoNdEnode(nd);
-    const cn = (al_eq(head(en), sym("leaf")) ? en : xaoCanonEnode(en, uf));
-    const hit = al_map_get_or(newhc, cn, -1n);
-    if ((hit < 0n)) {
-      return xaoRebuildScanLoop(tail(keys), oldhc, uf, rawtbl, mapPut(newhc, cn, nid), merges, red);
+    const cn = xaoCanonEnode(k, uf);
+    const hit = newhc.get(cn);
+    if ((hit === null)) {
+      return xaoRebuildScanLoop(tail(keys), oldhc, uf, mapPut(newhc, cn, nid), merges, red);
     } else if ((nid < hit)) {
       const newhc2 = mapPut(newhc, cn, nid);
       const nred = (red.has(hit) ? mapPut(red, nid, true) : red);
       const nmerges = xaoMaybeQueueMerge(nid, hit, uf, merges);
-      return xaoRebuildScanLoop(tail(keys), oldhc, uf, rawtbl, newhc2, nmerges, nred);
+      return xaoRebuildScanLoop(tail(keys), oldhc, uf, newhc2, nmerges, nred);
     } else {
       const nred = (red.has(nid) ? mapPut(red, hit, true) : red);
       const nmerges = xaoMaybeQueueMerge(hit, nid, uf, merges);
-      return xaoRebuildScanLoop(tail(keys), oldhc, uf, rawtbl, newhc, nmerges, nred);
+      return xaoRebuildScanLoop(tail(keys), oldhc, uf, newhc, nmerges, nred);
     }
   }
 }
@@ -6595,20 +6577,19 @@ function xaoApplyCongMerges(merges, eg) {
   }
 }
 
-/** Rebuild the root-to-members class table and operator index from the deduplicated hash-cons map. */
-/** @param {readonly unknown[]} keys @param {XaoHconsMap} hc @param {XaoIntMap} uf @param {XaoRawTable} rawtbl @param {XaoUniqClassMap} cls @param {XaoUniqOpnidsMap} opnids @returns {[XaoClassMap, XaoOpnidsMap]} */
-function xaoBuildClassesLoop(keys, hc, uf, rawtbl, cls, opnids) {
+/** Rebuild class and operator buckets directly from canonical keys, keeping their member order. */
+/** @param {readonly unknown[]} keys @param {XaoHconsMap} hc @param {XaoIntMap} uf @param {XaoUniqClassMap} cls @param {XaoUniqOpnidsMap} opnids @returns {[XaoClassMap, XaoOpnidsMap]} */
+function xaoBuildClassesLoop(keys, hc, uf, cls, opnids) {
   if ((keys === null)) {
     return [cls, opnids];
   } else {
     const k = head(keys);
     const nid = hc.get(k);
     const cid = xaoFind(nid, uf);
-    const oldC = al_map_get_or(cls, cid, null);
+    const oldC = cls.get(cid);
     const ncls = mapPut(cls, cid, cons(nid, oldC));
-    const enode = xaoNdEnode(rawtbl.get(nid));
-    const nop = (al_eq(head(enode), sym("app")) ? xaoAddOpnidLin(nth(1n, enode), nid, opnids) : opnids);
-    return xaoBuildClassesLoop(tail(keys), hc, uf, rawtbl, ncls, nop);
+    const nop = (al_eq(head(k), sym("app")) ? xaoAddOpnidLin(head(tail(k)), nid, opnids) : opnids);
+    return xaoBuildClassesLoop(tail(keys), hc, uf, ncls, nop);
   }
 }
 
@@ -6618,13 +6599,13 @@ function xaoRebuild(eg) {
   const uf = xaoEgUf(eg);
   const hc = xaoEgHcons(eg);
   const rawtbl = xaoEgRaw(eg);
-  const [newhc, merges, nred] = xaoRebuildScanLoop(mapKeys(hc), hc, uf, rawtbl, new Map(), null, xaoEgReduced(eg));
+  const [newhc, merges, nred] = xaoRebuildScanLoop(mapKeys(hc), hc, uf, new Map(), null, xaoEgReduced(eg));
   const eg1 = [xaoEgNext(eg), uf, rawtbl, newhc, xaoEgClasses(eg), xaoEgPedges(eg), nred, xaoEgOpnids(eg)];
   if ((!(merges === null))) {
     return xaoRebuild(xaoApplyCongMerges(merges, eg1));
   } else {
     const flatuf = xaoFlattenUfLoop(mapKeys(uf), uf, new Map());
-    const [ncls, nop] = xaoBuildClassesLoop(mapKeys(newhc), newhc, flatuf, rawtbl, new Map(), new Map());
+    const [ncls, nop] = xaoBuildClassesLoop(mapKeys(newhc), newhc, flatuf, new Map(), new Map());
     return [xaoEgNext(eg1), flatuf, rawtbl, newhc, ncls, xaoEgPedges(eg1), nred, nop];
   }
 }
@@ -6635,8 +6616,8 @@ function xaoRebuild(eg) {
  */
 /** @param {string} v @param {bigint} cid @param {XaoSymIntMap} env @returns {readonly XaoSymIntMap[]} */
 function xaoEmatchPvar(v, cid, env) {
-  const hit = al_map_get_or(env, v, -1n);
-  if ((hit < 0n)) {
+  const hit = env.get(v);
+  if ((hit === null)) {
     return [mapPut(env, v, cid)];
   } else if ((hit === cid)) {
     return [env];
@@ -6684,8 +6665,8 @@ function xaoEmatchArgs(pats, cids, envs, eg) {
     const rc = xaoFind(head(cids), uf);
     if (al_eq(tag, sym("pvar"))) {
       const v = tail(pat);
-      const hit = al_map_get_or(env, v, -1n);
-      if ((hit < 0n)) {
+      const hit = env.get(v);
+      if ((hit === null)) {
         return xaoEmatchArgs(tail(pats), tail(cids), [mapPut(env, v, rc)], eg);
       } else if ((hit === rc)) {
         return xaoEmatchArgs(tail(pats), tail(cids), envs, eg);
@@ -6820,9 +6801,10 @@ function xaoEmatchRootNids(nids, pargs, parglen, pat, repl, rname, dir, isBidi, 
   } else {
     const nid = head(nids);
     const enode = xaoNdEnode(xaoEgRaw(eg).get(nid));
-    if (al_truthy(xaoListLenEqFast(nth(2n, enode), parglen))) {
+    const args = head(tail(tail(enode)));
+    if (al_truthy(xaoListLenEqFast(args, parglen))) {
       const cid = xaoFind(nid, xaoEgUf(eg));
-      const envs = xaoEmatchArgs(pargs, nth(2n, enode), [emptyEnv], eg);
+      const envs = xaoEmatchArgs(pargs, args, [emptyEnv], eg);
       const nacc = xaoQueueEnvs(envs, cid, pat, repl, rname, dir, isBidi, pureVars, reqs, eg, acc);
       return xaoEmatchRootNids(tail(nids), pargs, parglen, pat, repl, rname, dir, isBidi, pureVars, reqs, emptyEnv, eg, nacc);
     } else {
@@ -6831,30 +6813,32 @@ function xaoEmatchRootNids(nids, pargs, parglen, pat, repl, rname, dir, isBidi, 
   }
 }
 
-/** Collect all non-redundant e-graph matches for one direction of a law, respecting lexical shadowing. */
-/** @param {string} rname @param {string} dir @param {boolean} isBidi @param {XaoSymList} pureVars @param {XaoReqList} reqs @param {bigint} parglen @param {XaoSymIntMap} emptyEnv @param {readonly unknown[]} eg @param {XaoShadowSet} shadow @returns {readonly (readonly unknown[])[]} */
-function xaoEmatchRuleDir(pat, repl, rname, dir, isBidi, pureVars, reqs, parglen, emptyEnv, eg, shadow) {
+/** Collect non-redundant matches, skipping unavailable heads or literals before scanning e-classes. */
+/** @param {readonly unknown[]} dr @param {XaoSymIntMap} emptyEnv @param {readonly unknown[]} eg @param {XaoShadowSet} shadow @returns {readonly (readonly unknown[])[]} */
+function xaoEmatchRuleDir(dr, emptyEnv, eg, shadow) {
+  const pat = al_at(dr, 2n);
   const tag = head(pat);
+  const hc = xaoEgHcons(eg);
+  const repl = al_at(dr, 3n);
   if (al_eq(tag, sym("papp"))) {
-    const op = nth(1n, pat);
-    const nids = al_map_get_or(xaoEgOpnids(eg), op, null);
+    const nids = xaoEgOpnids(eg).get(head(tail(pat)));
     if (((nids === null) ||
+      (!(al_truthy(xaoAllMatchLiteralsP(al_at(dr, 10n), hc)))) ||
       al_truthy(xaoPatUsesShadowP(pat, shadow)) ||
       al_truthy(xaoPatUsesShadowP(repl, shadow)))) {
       return null;
     } else {
-      const pargs = nth(2n, pat);
-      return xaoEmatchRootNids(nids, pargs, parglen, pat, repl, rname, dir, isBidi, pureVars, reqs, emptyEnv, eg, null);
+      return xaoEmatchRootNids(nids, head(tail(tail(pat))), al_at(dr, 9n), pat, repl, al_at(dr, 4n), al_at(dr, 5n), al_at(dr, 6n), al_at(dr, 7n), al_at(dr, 8n), emptyEnv, eg, null);
     }
   } else if (al_eq(tag, sym("plit"))) {
-    const hit = al_map_get_or(xaoEgHcons(eg), cons(sym("leaf"), tail(pat)), -1n);
-    if (((hit < 0n) ||
+    const hit = hc.get(cons(sym("leaf"), tail(pat)));
+    if (((hit === null) ||
       al_truthy(xaoPatUsesShadowP(pat, shadow)) ||
       al_truthy(xaoPatUsesShadowP(repl, shadow)))) {
       return null;
     } else {
       const cid = xaoFind(hit, xaoEgUf(eg));
-      return xaoQueueEnvs([emptyEnv], cid, pat, repl, rname, dir, isBidi, pureVars, reqs, eg, null);
+      return xaoQueueEnvs([emptyEnv], cid, pat, repl, al_at(dr, 4n), al_at(dr, 5n), al_at(dr, 6n), al_at(dr, 7n), al_at(dr, 8n), eg, null);
     }
   } else {
     return null;
@@ -6904,11 +6888,61 @@ function xaoRuleTier(isBidi, lsz, rsz) {
   }
 }
 
-/** Pack one directed rewrite rule with its priority tier, precomputed pattern arity, purity constraints, and preconditions into a rule vector. */
+/**
+ * Record cheap atomic literal keys that must exist before an application pattern can match.
+ * Leave compound literals to the matcher so a precheck cannot force a deep structural lookup.
+ */
+/** @param {readonly unknown[]} pats @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaoDirLiteralKeys(pats, acc) {
+  if ((pats === null)) {
+    return acc;
+  } else {
+    const p = head(pats);
+    switch (head(p)) {
+      case sym("plit"):
+      {
+        const v = tail(p);
+        return xaoDirLiteralKeys(tail(pats), (
+          (symbolp(v) || numberp(v) || (v === null) || al_eq(v, true))
+            ? cons(cons(sym("leaf"), v), acc)
+            : acc
+        ));
+      }
+      case sym("papp"):
+      {
+        return xaoDirLiteralKeys(tail(pats), xaoDirLiteralKeys(head(tail(tail(p))), acc));
+      }
+      default:
+      {
+        return xaoDirLiteralKeys(tail(pats), acc);
+      }
+    }
+  }
+}
+
+/** A missing literal prevents all matches; present literals still need the normal class and shadow checks. */
+/** @param {readonly unknown[]} keys @param {XaoHconsMap} hc @returns {boolean} */
+function xaoAllMatchLiteralsP(keys, hc) {
+  return ((keys === null) ? true : (hc.has(head(keys)) ? xaoAllMatchLiteralsP(tail(keys), hc) : null));
+}
+
+/** Pack one directed rewrite rule with its precomputed arity and literal keys for fast dispatch. */
 /** @param {bigint} ridx @param {bigint} tier @param {string} rname @param {string} dir @param {boolean} isBidi @param {XaoSymList} pureVars @param {XaoReqList} reqs @returns {readonly unknown[]} */
 function xaoMakeDirRule(ridx, tier, pat, repl, rname, dir, isBidi, pureVars, reqs) {
-  const parglen = (al_eq(head(pat), sym("papp")) ? xaoProperListLen(nth(2n, pat)) : 0n);
-  return [ridx, tier, pat, repl, rname, dir, isBidi, pureVars, reqs, parglen];
+  const pargs = (al_eq(head(pat), sym("papp")) ? head(tail(tail(pat))) : null);
+  return [
+    ridx,
+    tier,
+    pat,
+    repl,
+    rname,
+    dir,
+    isBidi,
+    pureVars,
+    reqs,
+    xaoProperListLen(pargs),
+    xaoDirLiteralKeys(pargs, null)
+  ];
 }
 
 /** Insert a directed rule into the operator-keyed map (for `'papp` patterns) or literal-rule list (for `'plit` patterns) and mark its head op relevant. */
@@ -7045,7 +7079,7 @@ function xaoMatchActiveDrs(drs, emptyEnv, eg, shadow, t1, t2, t3) {
   } else {
     const dr = head(drs);
     const tier = al_at(dr, 1n);
-    const hits = xaoEmatchRuleDir(al_at(dr, 2n), al_at(dr, 3n), al_at(dr, 4n), al_at(dr, 5n), al_at(dr, 6n), al_at(dr, 7n), al_at(dr, 8n), al_at(dr, 9n), emptyEnv, eg, shadow);
+    const hits = xaoEmatchRuleDir(dr, emptyEnv, eg, shadow);
     if ((hits === null)) {
       return xaoMatchActiveDrs(tail(drs), emptyEnv, eg, shadow, t1, t2, t3);
     } else if ((tier === 1n)) {
@@ -7295,7 +7329,7 @@ function xaoApplyOneMatch(m, nodeCap, eg, impureFns, shadow, intVars, rctx) {
           return [null, eg3];
         } else {
           const edge = [nidl, nidr, sym("rule"), rname, dir];
-          return [true, xaoUnion(nidl, nidr, edge, eg3)];
+          return [true, xaoUnionRoots(rl, rr, edge, eg3)];
         }
       }
     }
@@ -7381,7 +7415,7 @@ function xaoTryFoldNidG(op, nid, nodeCap, eg, impureFns, shadow, gen) {
               return [null, eg3];
             } else {
               const edge = [nidl, nidr, sym("const-fold"), sym("const-fold"), sym("fwd")];
-              return [true, xaoUnion(nidl, nidr, edge, eg3)];
+              return [true, xaoUnionRoots(rl, rr, edge, eg3)];
             }
           }
         }
@@ -7603,51 +7637,24 @@ function xaoOpCost(op) {
   }
 }
 
-/** Sum the current Bellman-Ford extraction costs of an e-node's child e-classes. */
-/** @param {XaoIntList} args @param {XaoCostMap} costs @param {XaoIntMap} uf @param {bigint} acc */
-function xaoSumChildCosts(args, costs, uf, acc) {
-  if ((args === null)) {
-    return acc;
-  } else {
-    const rc = xaoFind(head(args), uf);
-    const entry = costs.get(rc);
-    if ((entry === null)) {
-      return null;
-    } else {
-      return xaoSumChildCosts(tail(args), costs, uf, al_wrap((acc + head(entry))));
-    }
-  }
-}
-
-/** Compute one e-node's total cost (operator cost + reduced tie-break penalty + child costs). */
-/** @param {bigint} nid @param {XaoCostMap} costs @param {XaoIntMap} uf @param {XaoRawTable} rawtbl @param {XaoIntSet} red */
-function xaoNodeCost(nid, costs, uf, rawtbl, red) {
-  const enode = xaoNdEnode(rawtbl.get(nid));
-  const pen = (red.has(nid) ? 1n : 0n);
-  if (al_eq(head(enode), sym("leaf"))) {
-    return al_wrap((10n + pen));
-  } else {
-    const base = al_wrap((xaoOpCost(nth(1n, enode)) + pen));
-    const tot = xaoSumChildCosts(nth(2n, enode), costs, uf, base);
-    return tot;
-  }
-}
-
-/** Single tail-recursive Bellman-Ford relaxation loop that computes minimum-cost e-node choices per e-class with deterministic lowest-node-ID tie-breaking. */
-/** @param {XaoIntList} allCkeys @param {XaoIntList} ckeys @param {XaoIntList} nids @param {bigint} cid @param {bigint} curNid @param {XaoIntList} curArgs @param {bigint} curAcc @param {XaoClassMap} cls @param {XaoUniqCostMap} costs @param {XaoIntMap} uf @param {XaoRawTable} rawtbl @param {XaoIntSet} red @param {boolean} chg @param {bigint} lim @returns {XaoUniqCostMap} */
+/** Relax in the original class/member order, indexing each class's cost and chosen node in two packed slots. */
+/** @param {XaoIntList} allCkeys @param {XaoIntList} ckeys @param {XaoIntList} nids @param {bigint} cid @param {bigint} curNid @param {XaoIntList} curArgs @param {bigint} curAcc @param {XaoClassMap} cls @param {bigint[]} costs @param {XaoIntMap} uf @param {XaoRawTable} rawtbl @param {XaoIntSet} red @param {boolean} chg @param {bigint} lim @unique costs: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, curArgs, curAcc, cls, costs, uf, rawtbl, red, chg, lim) {
   if ((!(curArgs === null))) {
     const rc = xaoFind(head(curArgs), uf);
-    const entry = costs.get(rc);
-    if ((entry === null)) {
+    const cost = al_at(costs, al_wrap((rc * 2n)));
+    if ((cost < 0n)) {
       return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
     } else {
-      return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), al_wrap((curAcc + head(entry))), cls, costs, uf, rawtbl, red, chg, lim);
+      return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), al_wrap((curAcc + cost)), cls, costs, uf, rawtbl, red, chg, lim);
     }
   } else if ((curAcc >= 0n)) {
-    const cur = costs.get(cid);
-    if (((cur === null) || (curAcc < head(cur)) || ((curAcc === head(cur)) && (curNid < tail(cur))))) {
-      return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, mapPut(costs, cid, cons(curAcc, curNid)), uf, rawtbl, red, true, lim);
+    const slot = al_wrap((cid * 2n));
+    const cur = al_at(costs, slot);
+    const bestSlot = al_wrap((slot + 1n));
+    if (((cur < 0n) || (curAcc < cur) || ((curAcc === cur) && (curNid < al_at(costs, bestSlot))))) {
+      const c1 = mapPut(costs, slot, curAcc); // !unique
+      return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, mapPut(c1, bestSlot, curNid), uf, rawtbl, red, true, lim);
     } else {
       return xaoCostRelaxAll(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
     }
@@ -7658,12 +7665,12 @@ function xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, curArgs, curAcc, cl
     if (al_eq(head(enode), sym("leaf"))) {
       return xaoCostRelaxAll(allCkeys, ckeys, tail(nids), cid, nid, null, al_wrap((10n + pen)), cls, costs, uf, rawtbl, red, chg, lim);
     } else {
-      const base = al_wrap((xaoOpCost(nth(1n, enode)) + pen));
-      return xaoCostRelaxAll(allCkeys, ckeys, tail(nids), cid, nid, nth(2n, enode), base, cls, costs, uf, rawtbl, red, chg, lim);
+      const base = al_wrap((xaoOpCost(head(tail(enode))) + pen));
+      return xaoCostRelaxAll(allCkeys, ckeys, tail(nids), cid, nid, head(tail(tail(enode))), base, cls, costs, uf, rawtbl, red, chg, lim);
     }
   } else if ((!(ckeys === null))) {
     const ncid = head(ckeys);
-    return xaoCostRelaxAll(allCkeys, tail(ckeys), al_map_get_or(cls, ncid, null), ncid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
+    return xaoCostRelaxAll(allCkeys, tail(ckeys), cls.get(ncid), ncid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
   } else if (((chg === null) || (lim <= 1n))) {
     return costs;
   } else {
@@ -7671,16 +7678,79 @@ function xaoCostRelaxAll(allCkeys, ckeys, nids, cid, curNid, curArgs, curAcc, cl
   }
 }
 
-/** Compute minimum extraction cost and optimal e-node for every e-class in a saturated e-graph. */
-/** @param {readonly unknown[]} eg @returns {XaoCostMap} */
+/** Relax extraction costs for very large graphs without requiring one contiguous vector. */
+/** @param {XaoIntList} allCkeys @param {XaoIntList} ckeys @param {XaoIntList} nids @param {bigint} cid @param {bigint} curNid @param {XaoIntList} curArgs @param {bigint} curAcc @param {XaoClassMap} cls @param {XaoUniqSparseCosts} costs @param {XaoIntMap} uf @param {XaoRawTable} rawtbl @param {XaoIntSet} red @param {boolean} chg @param {bigint} lim @returns {XaoUniqSparseCosts} */
+function xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, curNid, curArgs, curAcc, cls, costs, uf, rawtbl, red, chg, lim) {
+  if ((!(curArgs === null))) {
+    const rc = xaoFind(head(curArgs), uf);
+    const entry = costs.get(rc);
+    if ((entry === null)) {
+      return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
+    } else {
+      return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, curNid, tail(curArgs), al_wrap((curAcc + head(entry))), cls, costs, uf, rawtbl, red, chg, lim);
+    }
+  } else if ((curAcc >= 0n)) {
+    const cur = costs.get(cid);
+    if (((cur === null) || (curAcc < head(cur)) || ((curAcc === head(cur)) && (curNid < tail(cur))))) {
+      return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, mapPut(costs, cid, cons(curAcc, curNid)), uf, rawtbl, red, true, lim);
+    } else {
+      return xaoCostRelaxSparse(allCkeys, ckeys, nids, cid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
+    }
+  } else if ((!(nids === null))) {
+    const nid = head(nids);
+    const enode = xaoNdEnode(rawtbl.get(nid));
+    const pen = (red.has(nid) ? 1n : 0n);
+    if (al_eq(head(enode), sym("leaf"))) {
+      return xaoCostRelaxSparse(allCkeys, ckeys, tail(nids), cid, nid, null, al_wrap((10n + pen)), cls, costs, uf, rawtbl, red, chg, lim);
+    } else {
+      const base = al_wrap((xaoOpCost(head(tail(enode))) + pen));
+      return xaoCostRelaxSparse(allCkeys, ckeys, tail(nids), cid, nid, head(tail(tail(enode))), base, cls, costs, uf, rawtbl, red, chg, lim);
+    }
+  } else if ((!(ckeys === null))) {
+    const ncid = head(ckeys);
+    return xaoCostRelaxSparse(allCkeys, tail(ckeys), cls.get(ncid), ncid, 0n, null, -1n, cls, costs, uf, rawtbl, red, chg, lim);
+  } else if (((chg === null) || (lim <= 1n))) {
+    return costs;
+  } else {
+    return xaoCostRelaxSparse(allCkeys, allCkeys, null, 0n, 0n, null, -1n, cls, costs, uf, rawtbl, red, null, al_wrap((lim - 1n)));
+  }
+}
+
+/** Use two packed slots per node ID for ordinary graphs; keep a sparse fallback for large inputs. */
+/** @param {readonly unknown[]} eg @returns {unknown} */
 function xaoComputeCosts(eg) {
   const cls = xaoEgClasses(eg);
   const ckeys = mapKeys(cls);
   const lim = al_wrap((al_len(cls) + 2n));
-  if (((ckeys === null) || (lim <= 0n))) {
-    return new Map();
+  const n = xaoEgNext(eg);
+  const uf = xaoEgUf(eg);
+  const raw = xaoEgRaw(eg);
+  const red = xaoEgReduced(eg);
+  if ((n > 65536n)) {
+    return xaoCostRelaxSparse(ckeys, ckeys, null, 0n, 0n, null, -1n, cls, new Map(), uf, raw, red, null, lim);
   } else {
-    return xaoCostRelaxAll(ckeys, ckeys, null, 0n, 0n, null, -1n, cls, new Map(), xaoEgUf(eg), xaoEgRaw(eg), xaoEgReduced(eg), null, lim);
+    const costs = new Array(al_idx(al_wrap((n * 2n)))).fill(-1n); // !unique
+    return xaoCostRelaxAll(ckeys, ckeys, null, 0n, 0n, null, -1n, cls, costs, uf, raw, red, null, lim);
+  }
+}
+
+/** Read the chosen node from either representation, or -1 when no candidate resolved. */
+/** @param {bigint} cid @returns {bigint} */
+function xaoCostBestNid(costs, cid) {
+  if (Array.isArray(costs)) {
+    const slot = al_wrap((al_wrap((cid * 2n)) + 1n));
+    if ((slot < al_len(costs))) {
+      return al_at(costs, slot);
+    } else {
+      return -1n;
+    }
+  } else {
+    const entry = costs.get(cid);
+    if ((entry === null)) {
+      return -1n;
+    } else {
+      return tail(entry);
+    }
   }
 }
 
@@ -7688,7 +7758,7 @@ function xaoComputeCosts(eg) {
  * Cycle-safe recursive extraction (interns best concrete node into eg for explanation)
  * Recursively extract optimal concrete child node IDs for an extracted operator application.
  */
-/** @param {XaoIntList} args @param {XaoCostMap} costs @param {readonly unknown[]} eg @param {XaoIntSet} vis @param {XaoShadowSet} shadow @param {XaoIntList} acc @returns {[XaoIntList, readonly unknown[]]} */
+/** @param {XaoIntList} args @param {unknown} costs @param {readonly unknown[]} eg @param {XaoIntSet} vis @param {XaoShadowSet} shadow @param {XaoIntList} acc @returns {[XaoIntList, readonly unknown[]]} */
 function xaoExtractArgsLoop(args, costs, eg, vis, impureFns, shadow, acc) {
   if ((args === null)) {
     return [reverse(acc), eg];
@@ -7699,14 +7769,13 @@ function xaoExtractArgsLoop(args, costs, eg, vis, impureFns, shadow, acc) {
 }
 
 /** Extract a cycle-safe minimum-cost concrete node from an e-class and intern it for proof explanation. */
-/** @param {bigint} cid @param {XaoCostMap} costs @param {readonly unknown[]} eg @param {XaoIntSet} vis @param {XaoShadowSet} shadow @returns {[bigint, readonly unknown[]]} */
+/** @param {bigint} cid @param {unknown} costs @param {readonly unknown[]} eg @param {XaoIntSet} vis @param {XaoShadowSet} shadow @returns {[bigint, readonly unknown[]]} */
 function xaoExtractBest(cid, costs, eg, vis, impureFns, shadow) {
   const rcid = xaoFind(cid, xaoEgUf(eg));
-  const best = costs.get(rcid);
-  if (((best === null) || vis.has(rcid))) {
+  const bnid = xaoCostBestNid(costs, rcid);
+  if (((bnid < 0n) || vis.has(rcid))) {
     return [xaoPickMinNid(rcid, eg), eg];
   } else {
-    const bnid = tail(best);
     const nd = xaoEgRaw(eg).get(bnid);
     if ((nd === null)) {
       return [xaoPickMinNid(rcid, eg), eg];
@@ -9714,71 +9783,22 @@ function xaoOptimizeProgram(forms, laws, maxIters, nodeCap) {
   return [oforms, al_at(sv, 0n), al_at(sv, 1n), al_at(sv, 2n), al_at(sv, 3n), al_at(sv, 4n)];
 }
 
-/** Byte-by-byte match loop backing substring and prefix checks for Lean identifier sanitization and tests. */
-function xaoMatchAtLoop(hay, pos, needle, j, nlen) {
-  if ((j >= nlen)) {
-    return true;
-  } else if ((al_at(hay, al_wrap((pos + j))) === al_at(needle, j))) {
-    return xaoMatchAtLoop(hay, pos, needle, al_wrap((j + 1n)), nlen);
-  } else {
-    return null;
-  }
-}
-
-/** Scan haystack offsets for a literal needle substring. */
-function xaoStrContainsLoop(hay, pos, maxpos, needle, nlen) {
-  if ((pos > maxpos)) {
-    return null;
-  } else if (al_truthy(xaoMatchAtLoop(hay, pos, needle, 0n, nlen))) {
-    return true;
-  } else {
-    return xaoStrContainsLoop(hay, al_wrap((pos + 1n)), maxpos, needle, nlen);
-  }
-}
-
-/** Return true if haystack contains the literal substring needle. */
+/** Search byte strings with the native scanner rather than walking candidate offsets in Alien. */
+/** @param {string} hay @param {string} needle @returns {boolean} */
 function xaoStrContainsP(hay, needle) {
-  const hlen = al_len(hay);
-  const nlen = al_len(needle);
-  if ((nlen === 0n)) {
-    return true;
-  } else if ((hlen < nlen)) {
-    return null;
-  } else {
-    return xaoStrContainsLoop(hay, 0n, al_wrap((hlen - nlen)), needle, nlen);
-  }
+  return (al_bool((al_len(needle) === 0n)) || al_bool((stringFind(hay, needle, 0n) >= 0n)));
 }
 
-/** Return true if string starts with the literal prefix. */
+/** Test a literal prefix without slicing or walking its bytes in Alien. */
+/** @param {string} s @param {string} pfx @returns {boolean} */
 function xaoStrStartsWithP(s, pfx) {
-  const slen = al_len(s);
-  const plen = al_len(pfx);
-  if ((slen < plen)) {
-    return null;
-  } else {
-    return xaoMatchAtLoop(s, 0n, pfx, 0n, plen);
-  }
+  return stringEqAt(s, 0n, pfx);
 }
 
-/** Accumulate strings interleaved with a separator into a byte buffer. */
-/** @param {XaoStrList} items @param {string} sep @param {boolean} first @param {XaoStrList} acc @returns {string} */
-function xaoJoinLoop(items, sep, first, acc) {
-  if ((items === null)) {
-    return bytesConcat(reverse(acc));
-  } else {
-    const acc1 = (al_truthy(first) ? acc : cons(sep, acc));
-    return xaoJoinLoop(tail(items), sep, null, cons(head(items), acc1));
-  }
-}
-
-/** Concatenate a list of strings with a separator. */
+/** Concatenate certificate fragments with the native separator-aware builder. */
 /** @param {XaoStrList} items @param {string} sep @returns {string} */
 function xaoJoin(items, sep) {
-  if ((items === null)) {
-    return "";
-  } else {
-    return xaoJoinLoop(items, sep, true, null);
-  }
+  return stringJoin(items, sep);
 }
 
 /** Identify Lean 4 reserved keywords and forbidden proof tokens (sorry, axiom, native_decide) for identifier escaping. */
@@ -10180,20 +10200,20 @@ function xaoCollectCrecsRules(crecs, lawsAcc, stepsAcc) {
   }
 }
 
-/** Insert built-in law names into a linear lookup map. */
-/** @param {readonly (readonly unknown[])[]} laws @param {XaoUniqSymSet} m @returns {XaoUniqSymSet} */
-function xaoBuiltinLawNamesMapLoop(laws, m) {
-  if ((laws === null)) {
+/** Insert the declared built-in law names into a linear lookup map. */
+/** @param {XaoSymList} names @param {XaoUniqSymSet} m @returns {XaoUniqSymSet} */
+function xaoBuiltinLawNamesMapLoop(names, m) {
+  if ((names === null)) {
     return m;
   } else {
-    return xaoBuiltinLawNamesMapLoop(tail(laws), mapPut(m, xaoLawName(head(laws)), true));
+    return xaoBuiltinLawNamesMapLoop(tail(names), mapPut(m, head(names), true));
   }
 }
 
-/** Build the membership map of kernel-certified built-in law names. */
+/** Build the membership map of kernel-certified built-in law names without recompiling the law suite. */
 /** @returns {XaoSymSet} */
 function xaoBuiltinLawNamesMap() {
-  return xaoBuiltinLawNamesMapLoop(xaoBuiltinLaws(), new Map());
+  return xaoBuiltinLawNamesMapLoop(xaoBuiltinLawNames(), new Map());
 }
 
 /** Map each Alien operator supported by AlienOptRules to its arity and Lean 4 evaluator function name. */
@@ -10946,19 +10966,30 @@ function xaoEmitCertOneStep(sfrom, sto, srule, sdir, vmap, shadow, intVars, lawM
   }
 }
 
-/** Chain multiple Lean 4 rewrite step proofs via explicit Eq.trans intermediate terms. */
+/** Accumulate Eq.trans prefixes in order, sharing one closing parenthesis per preceding step. */
+/** @param {XaoStrList} prefix @param {XaoStrList} suffix */
+function xaoEmitCertStepChainLoop(steps, vmap, shadow, intVars, lawMap, ctr, prefix, suffix) {
+  const st = head(steps);
+  const from = head(st);
+  const to_2 = head(tail(st));
+  const rule = head(tail(tail(st)));
+  const dir = head(tail(tail(tail(st))));
+  if ((tail(steps) === null)) {
+    const [last, c1] = xaoEmitCertOneStep(from, to_2, rule, dir, vmap, shadow, intVars, lawMap, ctr);
+    return [((prefix === null) ? last : bytesConcat(xaoRevAppend(prefix, cons(last, suffix)))), c1];
+  } else {
+    const [midS, c1] = xaoEmitCertExpr(to_2, vmap, ctr);
+    const [proof, c2] = xaoEmitCertOneStep(from, to_2, rule, dir, vmap, shadow, intVars, lawMap, c1);
+    return xaoEmitCertStepChainLoop(tail(steps), vmap, shadow, intVars, lawMap, c2, cons(") (by ", cons(proof, cons(") (by ", cons(midS, cons("exact Eq.trans (b := ", prefix))))), cons(")", suffix));
+  }
+}
+
+/** Chain Lean rewrite steps in one pass without repeatedly copying the remaining proof string. */
 function xaoEmitCertStepChain(steps, vmap, shadow, intVars, lawMap, ctr) {
   if ((steps === null)) {
     return ["rfl", ctr];
-  } else if ((tail(steps) === null)) {
-    const st = head(steps);
-    return xaoEmitCertOneStep(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), vmap, shadow, intVars, lawMap, ctr);
   } else {
-    const st = head(steps);
-    const [midS, c1] = xaoEmitCertExpr(nth(1n, st), vmap, ctr);
-    const [t1, c2] = xaoEmitCertOneStep(nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), vmap, shadow, intVars, lawMap, c1);
-    const [trest, c3] = xaoEmitCertStepChain(tail(steps), vmap, shadow, intVars, lawMap, c2);
-    return [("exact Eq.trans (b := " + midS + ") (by " + t1 + ") (by " + trest + ")"), c3];
+    return xaoEmitCertStepChainLoop(steps, vmap, shadow, intVars, lawMap, ctr, null, null);
   }
 }
 
@@ -15408,7 +15439,7 @@ function xaoMgImportLoop(imps, forms, searchRoots, m, unres, modExps, extTop, ex
  * Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
  * is also a case/cond/match clause or a binding named quote, and over-approximating only keeps more defs verbatim.
  */
-/** @param {readonly unknown[]} stk @param {XaoSymSet} macros @returns {boolean} */
+/** @param {readonly unknown[]} stk @param {unknown} macros @returns {boolean} */
 function xaoMgWalk(stk, macros) {
   if ((stk === null)) {
     return null;
@@ -15447,7 +15478,7 @@ function xaoOptModuleFormP(f) {
 }
 
 /** Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim. */
-/** @param {XaoSymSet} macros @returns {boolean} */
+/** @param {unknown} macros @returns {boolean} */
 function xaoMgGuardedDefP(f, macros) {
   return (
     pairp(f)
@@ -15472,7 +15503,7 @@ function xaoMgGuardedDefP(f, macros) {
  * Swap each guarded def for a same-header placeholder with an atom body (never rewritten, still shadows its name);
  * returns (values forms count). Nothing in-band marks it: the restore pass matches forms by position.
  */
-/** @param {readonly unknown[]} forms @param {XaoSymSet} macros @param {readonly unknown[]} acc @param {bigint} n @returns {[readonly unknown[], bigint]} */
+/** @param {readonly unknown[]} forms @param {unknown} macros @param {readonly unknown[]} acc @param {bigint} n @returns {[readonly unknown[], bigint]} */
 function xaoMgProtectLoop(forms, macros, acc, n) {
   if ((forms === null)) {
     return [reverse(acc), n];
@@ -15493,7 +15524,7 @@ function xaoMgProtectLoop(forms, macros, acc, n) {
  * Walk original and optimized forms in lockstep (the optimizer keeps form count and order), putting every guarded
  * def back verbatim; returns (ok . forms), ok = nil on any shape mismatch so the caller can fail closed.
  */
-/** @param {readonly unknown[]} forms @param {readonly unknown[]} oforms @param {XaoSymSet} macros @param {readonly unknown[]} acc @returns {[boolean, unknown]} */
+/** @param {readonly unknown[]} forms @param {readonly unknown[]} oforms @param {unknown} macros @param {readonly unknown[]} acc @returns {[boolean, unknown]} */
 function xaoMgRestoreLoop(forms, oforms, macros, acc) {
   if ((forms === null)) {
     if ((oforms === null)) {

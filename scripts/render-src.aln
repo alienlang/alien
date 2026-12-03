@@ -2,7 +2,7 @@
 ;;; scripts/render-src.aln -- Incremental native source renderer for Alien
 ;;; Renders modular Alien sources (src/xa_*.aln except src/xa_compiler_all.aln,
 ;;; tools/xa_*.aln, lib/*.aln, examples/*.aln) into <out-dir>/<lang>/<rel>.<ext>
-;;; using pure Alien SHA-256, LPT wave scheduling, and OS-thread worker pools.
+;;; using pure Alien SHA-256 and a bounded LPT worker pool.
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -337,7 +337,7 @@
     ((rs-dir-symlink-p raw stripped)
      (cli/err (cat "refusing symlinked stamp directory: " raw)))
     (t
-     (let* ((script "umask 077 && mkdir -p -- \"$1\" && chmod u=rwx,go=,u-s,g-s,-t -- \"$1\"")
+     (let* ((script "umask 077 && { [ -d \"$1\" ] || mkdir -p -- \"$1\"; } && exec chmod u=rwx,go=,u-s,g-s,-t -- \"$1\"")
             (ex (sys-exec (list "/bin/sh" "-c" script "_" stripped) "")))
        (cond
          ((not (fx= (car ex) 0))
@@ -586,26 +586,33 @@
             (let ((t2 (rs-append-job-tasks fidx src rel out-dir langs tasks-rev)))
               (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 failed t2))))))))
 
-;; Takes up to wave-sz active tasks for the next bounded wave, skipping tasks whose file already failed.
-(def rs-take-wave-loop (tasks n failed acc)
-  (cond
-    ((or (null tasks) (fx<= n 0))
-     (cons (reverse acc) tasks))
-    ((has failed (at (car tasks) 0))
-     (rs-take-wave-loop (cdr tasks) n failed acc))
-    (t
-     (rs-take-wave-loop (cdr tasks) (fx- n 1) failed (cons (car tasks) acc)))))
+;; Spawn and monitor the bounded render pool; each worker handles one output at a time.
+(def rs-spawn-workers (parent render-exec n acc) (!exec !fs !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((pid (spawn rs-render-worker (list parent render-exec))))
+      (monitor pid)
+      (rs-spawn-workers parent render-exec (fx- n 1) (cons pid acc)))))
 
-;; Converts a wave's task descriptors into exp.sh/run-parallel 5-element execution specs.
-(def rs-tasks-to-specs-loop (tasks tid render-exec acc)
-  (if (null tasks)
-    (reverse acc)
-    (let* ((tk (car tasks))
-           (src (at tk 1))
-           (lflag (at tk 3))
-           (argv (list render-exec "--lang" lflag "--file" src))
-           (spec (vec tid argv nil nil nil)))
-      (rs-tasks-to-specs-loop (cdr tasks) (fx+ tid 1) render-exec (cons spec acc)))))
+;; Drop queued languages of a source whose output or stamp has already failed.
+(def rs-next-task (tasks failed)
+  (if (and (pairp tasks) (has failed (at (car tasks) 0)))
+    (rs-next-task (cdr tasks) failed)
+    tasks))
+
+;; Give an idle worker one task (or stop it) and return the remaining queue and assignments.
+(def rs-dispatch (pid tasks failed active) !actors
+  (let ((ready (rs-next-task tasks failed)))
+    (if (null ready)
+      (progn (send pid nil) (values nil (del active pid)))
+      (progn (send pid (car ready)) (values (cdr ready) (put active pid (car ready)))))))
+
+;; Seed the pool with at most one render per worker, in LPT order.
+(def rs-dispatch-initial (pids tasks failed active) !actors
+  (if (null pids)
+    (values tasks active)
+    (bind (rest assigned) (rs-dispatch (car pids) tasks failed active)
+      (rs-dispatch-initial (cdr pids) rest failed assigned))))
 
 ;; Atomically writes a source file's stamp once all target languages succeed, refusing symlinked stamps.
 (def rs-commit-file-stamp (fidx job-info failed updated) (!io !fs !exec !try)
@@ -624,55 +631,84 @@
          (print-err (cat "[RENDER-SRC] ERROR: failed to write stamp " stamp-path))
          (cons (put failed fidx t) updated))))))
 
-;; Verifies and atomically writes one wave's rendered outputs, committing file stamps as each file completes.
-(def rs-process-wave-loop (tasks results lang-count job-info ok-counts failed updated) (!io !fs !exec !try)
-  (if (or (null tasks) (null results))
-    (vec ok-counts failed updated)
-    (let* ((tk (car tasks))
-           (res (car results))
-           (fidx (at tk 0))
-           (src (at tk 1))
-           (lflag (at tk 3))
-           (out-path (at tk 4))
-           (rc (at res 1))
-           (out-txt (at res 2))
-           (err-txt (at res 3)))
-      (cond
-        ((not (fx= rc 0))
-         (progn
-           (print-err (cat "render failed (rc=" (str rc) ") for " src " [--lang " lflag "]:"))
-           (if (fx> (len err-txt) 0)
-             (print-err (s/rstrip-nl err-txt))
-             nil)
-           (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok-counts (put failed fidx t) updated)))
-        ((fs/symlink-p out-path)
-         (progn
-           (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " out-path))
-           (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok-counts (put failed fidx t) updated)))
-        ((not (sh/write-atomic out-path out-txt 420))
-         (progn
-           (print-err (cat "[RENDER-SRC] ERROR: failed to install " out-path))
-           (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok-counts (put failed fidx t) updated)))
-        (t
-         (let* ((cur (if (has ok-counts fidx) (get ok-counts fidx) 0))
-                (nxt (fx+ cur 1))
-                (ok2 (put ok-counts fidx nxt)))
-           (if (and (fx= nxt lang-count) (not (has failed fidx)))
-             (let ((st (rs-commit-file-stamp fidx job-info failed updated)))
-               (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok2 (car st) (cdr st)))
-             (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok2 failed updated))))))))
+;; Run one renderer and atomically install its bytes without sending large output through the mailbox.
+(def rs-render-task (render-exec task) (!exec !fs !try)
+  (let* ((src (at task 1))
+         (lflag (at task 3))
+         (out-path (at task 4))
+         (tr (xa-try (lambda () (sh/exec-cmd (list render-exec "--lang" lflag "--file" src) "")))))
+    (if (not (eq (at tr 0) 'ok))
+      (list (cat "[RENDER-SRC] ERROR: " out-path ": " (str (at tr 1))))
+      (let* ((res (at tr 1))
+             (rc (at res 0))
+             (err (at res 2)))
+        (cond
+          ((not (fx= rc 0))
+           (list (cat "render failed (rc=" (str rc) ") for " src " [--lang " lflag "]:")
+                 (if (fx> (len err) 0) (s/rstrip-nl err) nil)))
+          ((fs/symlink-p out-path)
+           (list (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " out-path)))
+          ((not (sh/write-atomic out-path (at res 1) 420))
+           (list (cat "[RENDER-SRC] ERROR: failed to install " out-path)))
+          (t nil))))))
 
-;; Dispatches bounded LPT waves through exp.sh/run-parallel to keep peak actor memory tightly bounded.
-(def rs-run-waves-loop (tasks eff-jobs wave-sz render-exec lang-count job-info ok-counts failed updated) (!io !fs !exec !actors !try)
-  (let* ((split (rs-take-wave-loop tasks wave-sz failed nil))
-         (wave (car split))
-         (rem (cdr split)))
-    (if (null wave)
-      (cons failed updated)
-      (let* ((specs (rs-tasks-to-specs-loop wave 0 render-exec nil))
-             (results (sh/run-parallel eff-jobs specs))
-             (st (rs-process-wave-loop wave results lang-count job-info ok-counts failed updated)))
-        (rs-run-waves-loop rem eff-jobs wave-sz render-exec lang-count job-info (at st 0) (at st 1) (at st 2))))))
+;; Return just the outcome to the coordinator, then wait for another assignment.
+(def rs-render-worker (parent render-exec) (!exec !fs !actors !try)
+  (let ((task (recv)))
+    (if (null task)
+      nil
+      (let ((errors (rs-render-task render-exec task)))
+        (send parent (vec 'rs-done (self) errors))
+        (rs-render-worker parent render-exec)))))
+
+;; Report diagnostics together in the coordinator so concurrent renders cannot interleave them.
+(def rs-print-render-errors (errors) !io
+  (if (null errors)
+    nil
+    (progn
+      (if (car errors) (print-err (car errors)) nil)
+      (rs-print-render-errors (cdr errors)))))
+
+;; Refill each worker immediately after committing its result; wait for all monitored workers to exit.
+(def rs-run-pool-loop (tasks alive active lang-count job-info ok-counts failed updated) (!io !fs !exec !actors !try)
+  (if (fx= alive 0)
+    (cons failed updated)
+    (let ((msg (recv)))
+      (cond
+        ((and (pairp msg) (eq (car msg) 'down))
+         (let* ((pid (cadr msg))
+                (task (get active pid)))
+           (if task
+             (progn
+               (print-err (cat "[RENDER-SRC] ERROR: render worker crashed for " (at task 4) ": " (str (nth 2 msg))))
+               (rs-run-pool-loop tasks (fx- alive 1) (del active pid) lang-count job-info ok-counts
+                                 (put failed (at task 0) t) updated))
+             (rs-run-pool-loop tasks (fx- alive 1) active lang-count job-info ok-counts failed updated))))
+        ((and (vecp msg) (eq (at msg 0) 'rs-done))
+         (let* ((pid (at msg 1))
+                (task (get active pid))
+                (fidx (at task 0))
+                (errors (at msg 2))
+                (count (if errors 0 (fx+ (get-or ok-counts fidx 0) 1)))
+                (ok2 (if errors ok-counts (put ok-counts fidx count)))
+                (st (cond
+                      (errors
+                       (rs-print-render-errors errors)
+                       (cons (put failed fidx t) updated))
+                      ((and (fx= count lang-count) (not (has failed fidx)))
+                       (rs-commit-file-stamp fidx job-info failed updated))
+                      (t (cons failed updated)))))
+           (bind (rest assigned) (rs-dispatch pid tasks (car st) active)
+             (rs-run-pool-loop rest alive assigned lang-count job-info ok2 (car st) (cdr st)))))
+        (t (rs-run-pool-loop tasks alive active lang-count job-info ok-counts failed updated))))))
+
+;; Keep at most one in-flight render per worker, with no barrier between groups of jobs.
+(def rs-run-pool (tasks jobs render-exec lang-count job-info failed) (!io !fs !exec !actors !try)
+  (let* ((ntasks (length tasks))
+         (nw (if (fx< jobs ntasks) jobs ntasks))
+         (pids (rs-spawn-workers (self) render-exec nw nil)))
+    (bind (rest active) (rs-dispatch-initial pids tasks failed (make-map))
+      (rs-run-pool-loop rest nw active lang-count job-info (make-map) failed 0))))
 
 ;; ---------------------------------------------------------------------------
 ;; Stale Output & Stamp Pruning
@@ -688,16 +724,13 @@
                (not (s/starts-with ent "."))
                (fx> (len ent) nsuf)
                (s/ends-with ent suffix))
-        (let ((full (sh/path-join sdir ent)))
-          (if (rs-lstat-reg-p full)
-            (let* ((stem (sub ent 0 (fx- (len ent) nsuf)))
-                   (orig (cat sub-dir "/" stem ".aln")))
-              (progn
-                (if (not (has sources-set orig))
-                  (sys-unlink full)
-                  nil)
-                (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))
-            (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))
+        (let* ((stem (sub ent 0 (fx- (len ent) nsuf)))
+               (orig (cat sub-dir "/" stem ".aln")))
+          (if (not (has sources-set orig))
+            (let ((full (sh/path-join sdir ent)))
+              (if (rs-lstat-reg-p full) (sys-unlink full) nil))
+            nil)
+          (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set))
         (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))))
 
 ;; Prunes stale rendered files across the four known source subdirectories of one target language.
@@ -735,15 +768,12 @@
                (not (s/starts-with ent "."))
                (fx> (len ent) 7)
                (s/ends-with ent ".sha256"))
-        (let ((full (sh/path-join stamp-dir ent)))
-          (if (rs-lstat-reg-p full)
-            (let ((skey (sub ent 0 (fx- (len ent) 7))))
-              (progn
-                (if (not (has keys-set skey))
-                  (sys-unlink full)
-                  nil)
-                (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))
-            (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))
+        (let ((skey (sub ent 0 (fx- (len ent) 7))))
+          (if (not (has keys-set skey))
+            (let ((full (sh/path-join stamp-dir ent)))
+              (if (rs-lstat-reg-p full) (sys-unlink full) nil))
+            nil)
+          (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set))
         (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))))
 
 ;; Removes stale rendered files inside known subdirs and stale stamp files after a clean run.
@@ -759,22 +789,13 @@
 ;; Main Execution Pipeline & CLI Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Computes the bounded LPT wave size from the clamped worker count to cap in-flight memory.
-(def rs-wave-size (eff-jobs)
-  (let ((w (fx* eff-jobs 3)))
-    (cond
-      ((fx< w 12) 12)
-      ((fx> w 24) 24)
-      (t w))))
-
-;; Executes the validated render pipeline: directory setup, hashing, LPT waves, optional pruning, and summary.
+;; Executes the validated render pipeline: directory setup, hashing, bounded LPT rendering, pruning, and summary.
 (def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet) (!io !fs !exec !actors !try)
   (let* ((out-dir (path/strip-trailing-slash out-dir-raw))
          (stamp-dir (path/strip-trailing-slash stamp-dir-raw))
          (langs-canon (string-join langs " "))
          (lang-count (length langs))
          (eff-jobs (if (> jobs 16) 16 jobs))
-         (wave-sz (rs-wave-size eff-jobs))
          (render-exec (if (fx< (s/index-of render-bin "/") 0) (cat "./" render-bin) render-bin))
          (r-st (rs-ensure-stamp-dir stamp-dir-raw stamp-dir)))
     (cond
@@ -806,7 +827,7 @@
                                                 (job-info (at pf 0))
                                                 (failed0 (at pf 1))
                                                 (tasks (at pf 2)))
-                                           (rs-run-waves-loop tasks eff-jobs wave-sz render-exec lang-count job-info (make-map) failed0 0))))
+                                           (rs-run-pool tasks eff-jobs render-exec lang-count job-info failed0))))
                               (failed-map (car run-res))
                               (updated (cdr run-res))
                               (failed-count (fx- need-count updated)))

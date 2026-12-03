@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 26 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -32,9 +32,6 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
-    if not isinstance(s, str): return s[i:j]
-    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 
 # module macros
 
@@ -79,11 +76,11 @@ def macros__valid_sym_p(s):
             return None
         elif al_equal(low, "unquote-splicing"):
             return None
-        elif ((n >= 5) and al_equal(al_sub(low, 0, 5), "__xa_")):
+        elif al_truthy(string_eq_at(low, 0, "__xa_")):
             return None
-        elif ((n >= 6) and al_equal(al_sub(low, 0, 6), "__xam_")):
+        elif al_truthy(string_eq_at(low, 0, "__xam_")):
             return None
-        elif ((n >= 7) and al_equal(al_sub(low, 0, 7), "xa-std-")):
+        elif al_truthy(string_eq_at(low, 0, "xa-std-")):
             return None
         else:
             return True
@@ -144,64 +141,56 @@ def macros__thread_first_loop(acc, steps):
     else:
         return macros__thread_first_loop(macros__thread_step(acc, head(steps), "->"), tail(steps))
 
-# Rewrites each doto step to take the shared target gensym as its first argument in original order.
+# Prepends the reversed steps to the final target form in a single pass.
+# local
+def macros__doto_body(rev, tail_2):
+    if (rev is None):
+        return tail_2
+    else:
+        return macros__doto_body(tail(rev), cons(head(rev), tail_2))
+
+# Rewrites each doto step in source order, then builds the body ending in the shared target.
 # local
 def macros__doto_steps(vsym, steps, acc):
     if (steps is None):
-        return reverse(acc)
+        return macros__doto_body(acc, [vsym])
     else:
         return macros__doto_steps(vsym, tail(steps), cons(macros__thread_step(vsym, head(steps), "doto"), acc))
 
-# Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
-# and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
+# Classifies each legacy result once, preserving the original error and evaluating each initializer once.
 # local
 def macros__expand_let_ok(bnds, body, rgs, vgs, idx):
     if (bnds is None):
         return macros__seq_body(body)
     else:
         b = head(bnds)
-        var = head(b)
-        expr = nth(1, b)
-        rsym = string_to_symbol((str(rgs) + ("_" + str(idx))))
-        vsym = string_to_symbol((str(vgs) + ("_" + str(idx))))
+        rsym = string_to_symbol((str(rgs) + "_" + str(idx)))
         rest = macros__expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1))
         return [
             sym("let"),
-            [[rsym, expr]],
+            [[rsym, head(tail(b))]],
             [
-                sym("if"),
-                [
-                    sym("match"),
-                    rsym,
-                    [
-                        [
-                            sym("or"),
-                            [sym("cons"), [sym("quote"), sym("err")], sym("_")],
-                            [sym("cons"), None, sym("_")],
-                            [sym("vec"), [sym("quote"), sym("err")], sym("_")]
-                        ],
-                        [sym("quote"), True]
-                    ],
-                    [sym("_"), None]
-                ],
+                sym("match"),
                 rsym,
                 [
-                    sym("let"),
                     [
-                        [
-                            var,
-                            [
-                                sym("match"),
-                                rsym,
-                                [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym],
-                                [[sym("cons"), True, vsym], vsym],
-                                [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym],
-                                [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]
-                            ]
-                        ]
+                        sym("or"),
+                        [sym("cons"), [sym("quote"), sym("ok")], vgs],
+                        [sym("cons"), True, vgs],
+                        [sym("vec"), [sym("quote"), sym("ok")], vgs]
                     ],
-                    rest
-                ]
+                    [sym("let"), [[head(b), vgs]], rest]
+                ],
+                [
+                    [
+                        sym("or"),
+                        [sym("cons"), [sym("quote"), sym("err")], sym("_")],
+                        [sym("cons"), None, sym("_")],
+                        [sym("vec"), [sym("quote"), sym("err")], sym("_")]
+                    ],
+                    rsym
+                ],
+                [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]
             ]
         ]
 
@@ -497,22 +486,12 @@ def macros__expand_do_with(bf, bnds, body, dgs, idx):
 # Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
 # macro
 def macros__when(cond, *body):
-    if (body is None):
-        return [sym("if"), cond, None, None]
-    elif (tail(body) is None):
-        return [sym("if"), cond, head(body), None]
-    else:
-        return [sym("if"), cond, [sym("progn"), *body], None]
+    return [sym("if"), cond, macros__seq_body(body), None]
 
 # Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
 # macro
 def macros__unless(cond, *body):
-    if (body is None):
-        return [sym("if"), cond, None, None]
-    elif (tail(body) is None):
-        return [sym("if"), cond, None, head(body)]
-    else:
-        return [sym("if"), cond, None, [sym("progn"), *body]]
+    return [sym("if"), cond, None, macros__seq_body(body)]
 
 # Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
 # or evaluates the optional single else expression (default nil) otherwise.
@@ -529,12 +508,9 @@ def macros__if_let(bnd, then, *else_):
 # macro
 def macros__when_let(bnd, *body):
     _ok = macros__check_binding_pair(bnd, "when-let")
-    if (body is None):
-        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), None, None]]
-    elif (tail(body) is None):
-        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], head(body)], None]]
-    else:
-        return [sym("let"), [[sym("val#"), nth(1, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], [sym("progn"), *body]], None]]
+    val = sym("val#")
+    then = (None if (body is None) else [sym("let"), [[head(bnd), val]], macros__seq_body(body)])
+    return [sym("let"), [[val, head(tail(bnd))]], [sym("if"), val, then, None]]
 
 # Thread-first macro: pipes x as the first argument through each successive step form or symbol.
 # macro
@@ -549,7 +525,7 @@ def macros__doto(expr, *steps):
     else:
         vs = sym("v#")
         forms = macros__doto_steps(vs, steps, None)
-        return [sym("let"), [[vs, expr]], *forms, vs]
+        return cons(sym("let"), cons([[vs, expr]], forms))
 
 # Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
 # macro
