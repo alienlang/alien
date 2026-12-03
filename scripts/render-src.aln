@@ -1,0 +1,874 @@
+#!/usr/bin/env alien-run
+;;; scripts/render-src.aln -- Incremental native source renderer for Alien
+;;; Renders modular Alien sources (src/xa_*.aln except src/xa_compiler_all.aln,
+;;; tools/xa_*.aln, lib/*.aln, examples/*.aln) into <out-dir>/<lang>/<rel>.<ext>
+;;; using pure Alien SHA-256, LPT wave scheduling, and OS-thread worker pools.
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.fs_safe :as fs)
+(import exp.path :as path)
+(import exp.cli :as cli)
+
+;; ---------------------------------------------------------------------------
+;; Diagnostics, Usage & Language Mapping
+;; ---------------------------------------------------------------------------
+
+;; Returns the full CLI help banner printed for -h and --help.
+(def rs-usage-text ()
+  (string-join
+    (list "Usage: scripts/render-src.aln [options]"
+          ""
+          "Incrementally render modular Alien source files (.aln) into human-readable"
+          "languages using build/alien-render."
+          ""
+          "Options:"
+          "  -j, --jobs <N>         Parallel render workers (default: 4, or $RENDER_JOBS)"
+          "  --langs \"<list>\"       Space/comma-separated target list from:"
+          "                         py js ts rust go erlang (default: all 6)"
+          "  --out-dir <dir>        Output root directory (default: src_rendered, or $OUT_DIR)"
+          "  --stamp-dir <dir>      Incremental stamp cache directory"
+          "                         (default: .build_cache/render-stamps, or $STAMP_DIR)"
+          "  --render-bin <path>    Path to alien-render binary"
+          "                         (default: build/alien-render, or $RENDER_BIN)"
+          "  -f, --force            Re-render all sources ignoring incremental stamps"
+          "  --prune                Remove stale rendered files for deleted .aln sources (default)"
+          "  --no-prune             Do not remove stale rendered files"
+          "  -q, --quiet            Suppress summary output (errors still go to stderr)"
+          "  -h, --help             Show this help message")
+    "\n"))
+
+;; Emits a standardized fatal error message to stderr and returns exit status 1.
+(def rs-die (msg) !io
+  (progn
+    (print-err (cat "[RENDER-SRC] ERROR: " msg))
+    1))
+
+;; Normalizes a language token or alias to its canonical directory name, or nil if unsupported.
+(def rs-lang-canon (tok)
+  (cond
+    ((or (equal tok "py") (equal tok "python")) "py")
+    ((or (equal tok "js") (equal tok "javascript")) "js")
+    ((or (equal tok "ts") (equal tok "typescript")) "ts")
+    ((or (equal tok "rust") (equal tok "rs")) "rust")
+    ((or (equal tok "go") (equal tok "golang")) "go")
+    ((or (equal tok "erlang") (equal tok "erl")) "erlang")
+    (t nil)))
+
+;; Maps a canonical language name to the --lang flag accepted by alien-render.
+(def rs-lang-flag (lang)
+  (cond
+    ((equal lang "py") "py")
+    ((equal lang "js") "js")
+    ((equal lang "ts") "ts")
+    ((equal lang "rust") "rust")
+    ((equal lang "go") "go")
+    ((equal lang "erlang") "erl")
+    (t nil)))
+
+;; Maps a canonical language name to its rendered output file extension without leading dot.
+(def rs-lang-ext (lang)
+  (cond
+    ((equal lang "py") "py")
+    ((equal lang "js") "js")
+    ((equal lang "ts") "ts")
+    ((equal lang "rust") "rs")
+    ((equal lang "go") "go")
+    ((equal lang "erlang") "erl")
+    (t nil)))
+
+;; Tests whether an ASCII byte code is a valid --langs delimiter (space, comma, or tab).
+(def rs-lang-sep-p (b)
+  (or (fx= b 32) (fx= b 44) (fx= b 9)))
+
+;; Advances past consecutive space, comma, and tab delimiters in a raw --langs string.
+(def rs-skip-lang-seps (raw i n)
+  (cond
+    ((fx>= i n) n)
+    ((rs-lang-sep-p (byte raw i)) (rs-skip-lang-seps raw (fx+ i 1) n))
+    (t i)))
+
+;; Advances to the end of the current non-delimiter language token.
+(def rs-scan-lang-tok (raw i n)
+  (cond
+    ((fx>= i n) n)
+    ((rs-lang-sep-p (byte raw i)) i)
+    (t (rs-scan-lang-tok raw (fx+ i 1) n))))
+
+;; Tail-recursively splits a raw --langs string on spaces, commas, and tabs, skipping empty entries.
+(def rs-split-langs-loop (raw pos n acc)
+  (let ((start (rs-skip-lang-seps raw pos n)))
+    (if (fx>= start n)
+      (reverse acc)
+      (let ((end (rs-scan-lang-tok raw start n)))
+        (rs-split-langs-loop raw end n (cons (sub raw start end) acc))))))
+
+;; Validates, canonicalizes, and deduplicates parsed language tokens while preserving first-seen order.
+(def rs-parse-langs-loop (toks seen acc)
+  (if (null toks)
+    (if (null acc)
+      (cli/err "--langs must specify at least one language")
+      (cli/ok (reverse acc)))
+    (let* ((tok (car toks))
+           (canon (rs-lang-canon tok)))
+      (cond
+        ((null canon)
+         (cli/err (cat "unsupported language in --langs: '" tok "' (expected py, js, ts, rust, go, erlang)")))
+        ((has seen canon)
+         (rs-parse-langs-loop (cdr toks) seen acc))
+        (t
+         (rs-parse-langs-loop (cdr toks) (put seen canon t) (cons canon acc)))))))
+
+;; Parses a raw --langs specification into (ok . canonical-list) or (err . message).
+(def rs-parse-langs (raw)
+  (let ((toks (rs-split-langs-loop raw 0 (len raw) nil)))
+    (rs-parse-langs-loop toks (make-map) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Environment & CLI Option Parsing
+;; ---------------------------------------------------------------------------
+
+;; Reads an environment value from a fetched map, falling back when absent or empty (POSIX :- semantics).
+(def rs-env-or (env-map key default)
+  (if (has env-map key)
+    (let ((v (get env-map key)))
+      (if (and (stringp v) (fx> (len v) 0)) v default))
+    default))
+
+;; Tail-recursively parses render-src CLI flags, enforcing non-empty option values and last-flag-wins pruning.
+(def rs-parse-args-loop (args opts)
+  (if (null args)
+    (cli/ok opts)
+    (let* ((tok (car args))
+           (rest (cdr args))
+           (nt (len tok)))
+      (cond
+        ((or (equal tok "-h") (equal tok "--help"))
+         (cli/ok (put opts "help" t)))
+        ((or (equal tok "-f") (equal tok "--force"))
+         (rs-parse-args-loop rest (put opts "force" t)))
+        ((equal tok "--prune")
+         (rs-parse-args-loop rest (put opts "prune" t)))
+        ((equal tok "--no-prune")
+         (rs-parse-args-loop rest (put opts "prune" nil)))
+        ((or (equal tok "-q") (equal tok "--quiet"))
+         (rs-parse-args-loop rest (put opts "quiet" t)))
+        ((or (equal tok "-j") (equal tok "--jobs"))
+         (if (or (null rest) (fx= (len (car rest)) 0))
+           (cli/err (cat "missing value for " tok))
+           (rs-parse-args-loop (cdr rest) (put opts "jobs" (car rest)))))
+        ((s/starts-with tok "--jobs=")
+         (let ((v (sub tok 7 nt)))
+           (if (fx= (len v) 0)
+             (cli/err "missing value for --jobs")
+             (rs-parse-args-loop rest (put opts "jobs" v)))))
+        ((and (s/starts-with tok "-j") (fx> nt 2))
+         (rs-parse-args-loop rest (put opts "jobs" (sub tok 2 nt))))
+        ((equal tok "--langs")
+         (if (or (null rest) (fx= (len (car rest)) 0))
+           (cli/err "missing value for --langs")
+           (rs-parse-args-loop (cdr rest) (put opts "langs" (car rest)))))
+        ((s/starts-with tok "--langs=")
+         (let ((v (sub tok 8 nt)))
+           (if (fx= (len v) 0)
+             (cli/err "missing value for --langs")
+             (rs-parse-args-loop rest (put opts "langs" v)))))
+        ((equal tok "--out-dir")
+         (if (or (null rest) (fx= (len (car rest)) 0))
+           (cli/err "missing value for --out-dir")
+           (rs-parse-args-loop (cdr rest) (put opts "out-dir" (car rest)))))
+        ((s/starts-with tok "--out-dir=")
+         (let ((v (sub tok 10 nt)))
+           (if (fx= (len v) 0)
+             (cli/err "missing value for --out-dir")
+             (rs-parse-args-loop rest (put opts "out-dir" v)))))
+        ((equal tok "--stamp-dir")
+         (if (or (null rest) (fx= (len (car rest)) 0))
+           (cli/err "missing value for --stamp-dir")
+           (rs-parse-args-loop (cdr rest) (put opts "stamp-dir" (car rest)))))
+        ((s/starts-with tok "--stamp-dir=")
+         (let ((v (sub tok 12 nt)))
+           (if (fx= (len v) 0)
+             (cli/err "missing value for --stamp-dir")
+             (rs-parse-args-loop rest (put opts "stamp-dir" v)))))
+        ((equal tok "--render-bin")
+         (if (or (null rest) (fx= (len (car rest)) 0))
+           (cli/err "missing value for --render-bin")
+           (rs-parse-args-loop (cdr rest) (put opts "render-bin" (car rest)))))
+        ((s/starts-with tok "--render-bin=")
+         (let ((v (sub tok 13 nt)))
+           (if (fx= (len v) 0)
+             (cli/err "missing value for --render-bin")
+             (rs-parse-args-loop rest (put opts "render-bin" v)))))
+        ((s/starts-with tok "-")
+         (cli/err (cat "unknown option: " tok " (use --help for usage)")))
+        (t
+         (cli/err (cat "unexpected argument: " tok " (use --help for usage)")))))))
+
+;; Initializes default options from environment variables and parses command-line tokens.
+(def rs-parse-args (args env-map)
+  (let* ((m0 (make-map))
+         (m1 (put m0 "jobs" (rs-env-or env-map "RENDER_JOBS" "4")))
+         (m2 (put m1 "langs" "py js ts rust go erlang"))
+         (m3 (put m2 "out-dir" (rs-env-or env-map "OUT_DIR" "src_rendered")))
+         (m4 (put m3 "stamp-dir" (rs-env-or env-map "STAMP_DIR" ".build_cache/render-stamps")))
+         (m5 (put m4 "render-bin" (rs-env-or env-map "RENDER_BIN" "build/alien-render")))
+         (m6 (put m5 "force" nil))
+         (m7 (put m6 "prune" t))
+         (m8 (put m7 "quiet" nil))
+         (defaults (put m8 "help" nil)))
+    (rs-parse-args-loop args defaults)))
+
+;; Rejects empty, NUL-containing, root "/", or lexically root-equivalent directory targets.
+(def rs-unsafe-dir-path-p (p)
+  (or (not (stringp p))
+      (fx= (len p) 0)
+      (path/has-nul-p p)
+      (equal (path/strip-trailing-slash p) "/")
+      (equal (path/normalize-lexical p) "/")))
+
+;; ---------------------------------------------------------------------------
+;; Filesystem Safety, Source Discovery & Pure Alien SHA-256
+;; ---------------------------------------------------------------------------
+
+;; Tests via sys-lstat that a path exists as a regular non-symlink file (S_IFREG).
+(def rs-lstat-reg-p (p) !fs-ro
+  (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
+    nil
+    (let ((st (sys-lstat p)))
+      (and (not (null st))
+           (fx= (fxand (nth 2 st) 61440) 32768)))))
+
+;; Tests via sys-lstat that a path exists as a real non-symlink directory (S_IFDIR).
+(def rs-lstat-dir-p (p) !fs-ro
+  (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
+    nil
+    (let ((st (sys-lstat p)))
+      (and (not (null st))
+           (fx= (fxand (nth 2 st) 61440) 16384)))))
+
+;; Walks raw path prefix components segment-by-segment checking each with sys-lstat for symlinks.
+(def rs-walk-symlink-prefixes (cur segs) !fs-ro
+  (if (null segs)
+    nil
+    (let* ((seg (car segs))
+           (nxt (cond
+                  ((equal cur "") seg)
+                  ((equal cur "/") (cat "/" seg))
+                  (t (cat cur "/" seg)))))
+      (if (and (not (equal seg "."))
+               (not (equal seg ".."))
+               (fs/symlink-p nxt))
+        t
+        (rs-walk-symlink-prefixes nxt (cdr segs))))))
+
+;; Checks whether any path prefix component of p (absolute or relative) is a symlink via sys-lstat.
+(def rs-path-has-symlink-p (p) !fs-ro
+  (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
+    nil
+    (let ((init (if (fx= (byte p 0) 47) "/" "")))
+      (rs-walk-symlink-prefixes init (path/split-segments p)))))
+
+;; Checks whether a directory path, its lexical normalization, or any ancestor component is a symlink.
+(def rs-dir-symlink-p (raw stripped) !fs-ro
+  (let ((lex (path/normalize-lexical raw)))
+    (or (rs-path-has-symlink-p raw)
+        (fs/symlink-p stripped)
+        (and (not (equal lex raw)) (rs-path-has-symlink-p lex))
+        (and (not (equal lex stripped)) (fs/symlink-p lex)))))
+
+;; Tests effective regular-file and execute permission for the current user via [ -f "$1" ] && [ -x "$1" ].
+(def rs-exec-ok-p (p) !exec
+  (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
+    nil
+    (fx= (car (sys-exec (list "/bin/sh" "-c" "[ -f \"$1\" ] && [ -x \"$1\" ]" "_" p) "")) 0)))
+
+;; Tests via sys-lstat that a directory exists (non-symlink) with exact permission mode 0700 (no suid/sgid/sticky).
+(def rs-lstat-dir-mode-0700-p (p) !fs-ro
+  (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
+    nil
+    (let ((st (sys-lstat p)))
+      (and (not (null st))
+           (fx= (fxand (nth 2 st) 61440) 16384)
+           (fx= (fxand (nth 2 st) 4095) 448)))))
+
+;; Reads a file under single-depth xa-try, returning (ok . bytes) or (err . message).
+(def rs-try-read-file (p) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (read-file p)))))
+    (if (eq (at tr 0) 'ok)
+      (cli/ok (at tr 1))
+      (cli/err (cat "failed to read " p ": " (str (at tr 1)))))))
+
+;; Computes lowercase 64-hex SHA-256 of a file using builtin sha256 without spawning sha256sum.
+(def rs-sha256-file (p) (!fs-ro !try)
+  (let ((rd (rs-try-read-file p)))
+    (if (not (cli/ok-p rd))
+      rd
+      (cli/ok (s/bytes-to-hex (sha256 (cdr rd)))))))
+
+;; Creates a directory safely, refusing symlinks before and after mkdir-p and failing closed on realpath errors.
+(def rs-ensure-dir (raw stripped label) !fs
+  (cond
+    ((rs-dir-symlink-p raw stripped)
+     (cli/err (cat "refusing symlinked " label ": " raw)))
+    ((not (sh/mkdir-p stripped))
+     (cli/err (cat "invalid " label ": " raw)))
+    ((or (rs-dir-symlink-p raw stripped)
+         (not (rs-lstat-dir-p stripped))
+         (not (sh/dir-p stripped)))
+     (cli/err (cat "invalid " label ": " raw)))
+    (t
+     (let ((rc (fs/realpath-m stripped)))
+       (cond
+         ((not (car rc))
+          (cli/err (cat "invalid " label ": " raw " (" (cdr rc) ")")))
+         ((equal (cdr rc) "/")
+          (cli/err (cat "refusing unsafe " label ": '" raw "'")))
+         (t (cli/ok t)))))))
+
+;; Creates stamp-dir under umask 077, clears suid/sgid/sticky bits, and verifies exact mode 0700 without symlinks.
+(def rs-ensure-stamp-dir (raw stripped) (!fs !exec)
+  (cond
+    ((rs-dir-symlink-p raw stripped)
+     (cli/err (cat "refusing symlinked stamp directory: " raw)))
+    (t
+     (let* ((script "umask 077 && mkdir -p -- \"$1\" && chmod u=rwx,go=,u-s,g-s,-t -- \"$1\"")
+            (ex (sys-exec (list "/bin/sh" "-c" script "_" stripped) "")))
+       (cond
+         ((not (fx= (car ex) 0))
+          (cli/err (cat "failed to prepare mode 0700 stamp directory: " raw)))
+         ((rs-dir-symlink-p raw stripped)
+          (cli/err (cat "refusing symlinked stamp directory: " raw)))
+         ((not (rs-lstat-dir-mode-0700-p stripped))
+          (cli/err (cat "failed to set mode 0700 on stamp directory: " raw)))
+         (t
+          (let ((rc (fs/realpath-m stripped)))
+            (cond
+              ((not (car rc))
+               (cli/err (cat "invalid stamp directory: " raw " (" (cdr rc) ")")))
+              ((equal (cdr rc) "/")
+               (cli/err (cat "refusing unsafe stamp directory: '" raw "'")))
+              (t (cli/ok t))))))))))
+
+;; Pre-creates and symlink-validates the fixed output subdirectories under one language directory.
+(def rs-ensure-subdirs-loop (ldir subs) !fs
+  (if (null subs)
+    (cli/ok t)
+    (let* ((sdir (sh/path-join ldir (car subs)))
+           (r (rs-ensure-dir sdir sdir "output subdir")))
+      (if (not (cli/ok-p r))
+        r
+        (rs-ensure-subdirs-loop ldir (cdr subs))))))
+
+;; Pre-creates and symlink-validates <out-dir>/<lang> and its {src,tools,lib,examples} tree for all langs.
+(def rs-ensure-lang-dirs-loop (out-dir langs) !fs
+  (if (null langs)
+    (cli/ok t)
+    (let* ((ldir (sh/path-join out-dir (car langs)))
+           (r1 (rs-ensure-dir ldir ldir "language directory")))
+      (if (not (cli/ok-p r1))
+        r1
+        (let ((r2 (rs-ensure-subdirs-loop ldir (list "src" "tools" "lib" "examples"))))
+          (if (not (cli/ok-p r2))
+            r2
+            (rs-ensure-lang-dirs-loop out-dir (cdr langs))))))))
+
+;; Collects regular non-symlink .aln source entries matching prefix/exclusion rules from one directory.
+(def rs-discover-dir-loop (dir prefix exclude entries acc) !fs-ro
+  (if (null entries)
+    acc
+    (let ((ent (car entries)))
+      (if (and (not (equal ent "."))
+               (not (equal ent ".."))
+               (not (s/starts-with ent "."))
+               (s/starts-with ent prefix)
+               (s/ends-with ent ".aln")
+               (or (null exclude) (not (equal ent exclude))))
+        (let ((rel (cat dir "/" ent)))
+          (if (rs-lstat-reg-p rel)
+            (rs-discover-dir-loop dir prefix exclude (cdr entries) (cons rel acc))
+            (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))
+        (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))))
+
+;; Walks all configured source directory specs to gather modular Alien source paths.
+(def rs-discover-specs-loop (specs acc) !fs-ro
+  (if (null specs)
+    acc
+    (let* ((sp (car specs))
+           (dir (at sp 0))
+           (prefix (at sp 1))
+           (exclude (at sp 2))
+           (entries (if (rs-lstat-dir-p dir) (sys-readdir dir) nil)))
+      (rs-discover-specs-loop (cdr specs)
+        (rs-discover-dir-loop dir prefix exclude entries acc)))))
+
+;; Discovers and deterministically sorts all regular non-symlink modular Alien .aln sources.
+(def rs-discover-sources () !fs-ro
+  (let* ((specs (list (vec "src" "xa_" "xa_compiler_all.aln")
+                      (vec "tools" "xa_" nil)
+                      (vec "lib" "" nil)
+                      (vec "examples" "" nil)))
+         (raw (rs-discover-specs-loop specs nil)))
+    (s/uniq-sorted (s/sort-strings raw))))
+
+;; Builds HAMT lookup sets of active source paths and flattened stamp keys for O(1) pruning checks.
+(def rs-build-active-sets-loop (sources src-set key-set)
+  (if (null sources)
+    (cons src-set key-set)
+    (let* ((src (car sources))
+           (skey (s/replace-all src "/" "__")))
+      (rs-build-active-sets-loop (cdr sources)
+        (put src-set src t)
+        (put key-set skey t)))))
+
+;; ---------------------------------------------------------------------------
+;; Incremental Stamp Partitioning & LPT Merge Sort
+;; ---------------------------------------------------------------------------
+
+;; Verifies that every target language output for a source file exists as a regular non-symlink file.
+(def rs-all-outputs-present-p (out-dir rel langs) !fs-ro
+  (if (null langs)
+    t
+    (let* ((lang (car langs))
+           (ext (rs-lang-ext lang))
+           (out-path (sh/path-join (sh/path-join out-dir lang) (cat rel "." ext))))
+      (if (rs-lstat-reg-p out-path)
+        (rs-all-outputs-present-p out-dir rel (cdr langs))
+        nil))))
+
+;; Checks whether a source file can be skipped based on non-symlink stamp parity and output presence.
+(def rs-up-to-date-p (force stamp-path expected out-dir rel langs) (!fs-ro !try)
+  (if (or force (not (rs-lstat-reg-p stamp-path)))
+    nil
+    (let ((rd (rs-try-read-file stamp-path)))
+      (if (and (cli/ok-p rd) (equal (s/rstrip-nl (cdr rd)) expected))
+        (rs-all-outputs-present-p out-dir rel langs)
+        nil))))
+
+;; Hashes each source in pure Alien and partitions sources into skipped count and jobs needing render.
+(def rs-partition-sources-loop (sources render-sha langs langs-canon out-dir stamp-dir force skipped need-acc) (!fs-ro !try)
+  (if (null sources)
+    (cli/ok (cons skipped need-acc))
+    (let* ((src (car sources))
+           (rd (rs-try-read-file src)))
+      (if (not (cli/ok-p rd))
+        rd
+        (let* ((bytes (cdr rd))
+               (sz (len bytes))
+               (src-sha (s/bytes-to-hex (sha256 bytes)))
+               (skey (s/replace-all src "/" "__"))
+               (stamp-path (sh/path-join stamp-dir (cat skey ".sha256")))
+               (expected (cat "render-src-v1 " render-sha " " src-sha " " langs-canon))
+               (rel (sub src 0 (fx- (len src) 4))))
+          (if (rs-up-to-date-p force stamp-path expected out-dir rel langs)
+            (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force (fx+ skipped 1) need-acc)
+            (let ((job (vec sz src stamp-path expected rel)))
+              (rs-partition-sources-loop (cdr sources) render-sha langs langs-canon out-dir stamp-dir force skipped (cons job need-acc)))))))))
+
+;; Compares two strings bytewise at offset i for deterministic ascending tie-breaking.
+(def rs-str-le-loop (a b i na nb)
+  (cond
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    (t
+     (let ((ba (byte a i))
+           (bb (byte b i)))
+       (cond
+         ((fx< ba bb) t)
+         ((fx> ba bb) nil)
+         (t (rs-str-le-loop a b (fx+ i 1) na nb)))))))
+
+;; Bytewise <= predicate for deterministic tie-breaking on source paths.
+(def rs-str-le-p (a b)
+  (rs-str-le-loop a b 0 (len a) (len b)))
+
+;; LPT ordering comparator: larger source byte size first, tie-breaking by ascending source path.
+(def rs-job-lpt-le-p (a b)
+  (let ((sa (at a 0))
+        (sb (at b 0)))
+    (cond
+      ((> sa sb) t)
+      ((< sa sb) nil)
+      (t (rs-str-le-p (at a 1) (at b 1))))))
+
+;; Reverses a reversed accumulator onto a tail list in O(n) time and O(1) stack.
+(def rs-rev-append (rev tail)
+  (if (null rev)
+    tail
+    (rs-rev-append (cdr rev) (cons (car rev) tail))))
+
+;; Wraps each job into a 1-element sorted run for bottom-up merge sort.
+(def rs-msort-init (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (rs-msort-init (cdr xs) (cons (list (car xs)) acc))))
+
+;; Tail-recursively merges two LPT-sorted job lists.
+(def rs-merge-jobs-two (a b acc)
+  (cond
+    ((null a) (rs-rev-append acc b))
+    ((null b) (rs-rev-append acc a))
+    ((rs-job-lpt-le-p (car a) (car b))
+     (rs-merge-jobs-two (cdr a) b (cons (car a) acc)))
+    (t
+     (rs-merge-jobs-two a (cdr b) (cons (car b) acc)))))
+
+;; Merges adjacent pairs of sorted job runs in a single bottom-up pass.
+(def rs-merge-jobs-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t
+     (rs-merge-jobs-pass (cddr runs)
+       (cons (rs-merge-jobs-two (car runs) (cadr runs) nil) acc)))))
+
+;; Repeats bottom-up merge passes until one LPT-sorted list of jobs remains.
+(def rs-merge-jobs-all (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (rs-merge-jobs-all (rs-merge-jobs-pass runs nil)))))
+
+;; Stably sorts jobs largest-first (LPT) in O(n log n) time and O(1) stack.
+(def rs-sort-jobs-lpt (jobs)
+  (rs-merge-jobs-all (rs-msort-init jobs nil)))
+
+;; ---------------------------------------------------------------------------
+;; Preflight Symlink Checks, Bounded LPT Waves & Atomic Writes
+;; ---------------------------------------------------------------------------
+
+;; Checks all target output paths of one job for symlinks before dispatching render work.
+(def rs-find-symlink-output (out-dir rel langs) !fs-ro
+  (if (null langs)
+    nil
+    (let* ((lang (car langs))
+           (ext (rs-lang-ext lang))
+           (out-path (sh/path-join (sh/path-join out-dir lang) (cat rel "." ext))))
+      (if (fs/symlink-p out-path)
+        out-path
+        (rs-find-symlink-output out-dir rel (cdr langs))))))
+
+;; Appends one task descriptor #(fidx src lang lflag out-path) per language for a validated source job.
+(def rs-append-job-tasks (fidx src rel out-dir langs acc)
+  (if (null langs)
+    acc
+    (let* ((lang (car langs))
+           (lflag (rs-lang-flag lang))
+           (ext (rs-lang-ext lang))
+           (out-path (sh/path-join (sh/path-join out-dir lang) (cat rel "." ext))))
+      (rs-append-job-tasks fidx src rel out-dir (cdr langs)
+        (cons (vec fidx src lang lflag out-path) acc)))))
+
+;; Preflights jobs for symlinked stamps/outputs and flattens valid jobs into LPT-ordered per-lang tasks.
+(def rs-preflight-jobs-loop (jobs fidx out-dir langs job-info failed tasks-rev) (!io !fs-ro)
+  (if (null jobs)
+    (vec job-info failed (reverse tasks-rev))
+    (let* ((job (car jobs))
+           (src (at job 1))
+           (stamp-path (at job 2))
+           (expected (at job 3))
+           (rel (at job 4))
+           (ji2 (put job-info fidx (cons stamp-path expected))))
+      (if (fs/symlink-p stamp-path)
+        (progn
+          (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked stamp file: " stamp-path))
+          (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 (put failed fidx t) tasks-rev))
+        (let ((bad-out (rs-find-symlink-output out-dir rel langs)))
+          (if (not (null bad-out))
+            (progn
+              (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " bad-out))
+              (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 (put failed fidx t) tasks-rev))
+            (let ((t2 (rs-append-job-tasks fidx src rel out-dir langs tasks-rev)))
+              (rs-preflight-jobs-loop (cdr jobs) (fx+ fidx 1) out-dir langs ji2 failed t2))))))))
+
+;; Takes up to wave-sz active tasks for the next bounded wave, skipping tasks whose file already failed.
+(def rs-take-wave-loop (tasks n failed acc)
+  (cond
+    ((or (null tasks) (fx<= n 0))
+     (cons (reverse acc) tasks))
+    ((has failed (at (car tasks) 0))
+     (rs-take-wave-loop (cdr tasks) n failed acc))
+    (t
+     (rs-take-wave-loop (cdr tasks) (fx- n 1) failed (cons (car tasks) acc)))))
+
+;; Converts a wave's task descriptors into exp.sh/run-parallel 5-element execution specs.
+(def rs-tasks-to-specs-loop (tasks tid render-exec acc)
+  (if (null tasks)
+    (reverse acc)
+    (let* ((tk (car tasks))
+           (src (at tk 1))
+           (lflag (at tk 3))
+           (argv (list render-exec "--lang" lflag "--file" src))
+           (spec (vec tid argv nil nil nil)))
+      (rs-tasks-to-specs-loop (cdr tasks) (fx+ tid 1) render-exec (cons spec acc)))))
+
+;; Atomically writes a source file's stamp once all target languages succeed, refusing symlinked stamps.
+(def rs-commit-file-stamp (fidx job-info failed updated) (!io !fs !exec !try)
+  (let* ((info (get job-info fidx))
+         (stamp-path (car info))
+         (expected (cdr info)))
+    (cond
+      ((fs/symlink-p stamp-path)
+       (progn
+         (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked stamp file: " stamp-path))
+         (cons (put failed fidx t) updated)))
+      ((sh/write-atomic stamp-path (cat expected "\n") 384)
+       (cons failed (fx+ updated 1)))
+      (t
+       (progn
+         (print-err (cat "[RENDER-SRC] ERROR: failed to write stamp " stamp-path))
+         (cons (put failed fidx t) updated))))))
+
+;; Verifies and atomically writes one wave's rendered outputs, committing file stamps as each file completes.
+(def rs-process-wave-loop (tasks results lang-count job-info ok-counts failed updated) (!io !fs !exec !try)
+  (if (or (null tasks) (null results))
+    (vec ok-counts failed updated)
+    (let* ((tk (car tasks))
+           (res (car results))
+           (fidx (at tk 0))
+           (src (at tk 1))
+           (lflag (at tk 3))
+           (out-path (at tk 4))
+           (rc (at res 1))
+           (out-txt (at res 2))
+           (err-txt (at res 3)))
+      (cond
+        ((not (fx= rc 0))
+         (progn
+           (print-err (cat "render failed (rc=" (str rc) ") for " src " [--lang " lflag "]:"))
+           (if (fx> (len err-txt) 0)
+             (print-err (s/rstrip-nl err-txt))
+             nil)
+           (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok-counts (put failed fidx t) updated)))
+        ((fs/symlink-p out-path)
+         (progn
+           (print-err (cat "[RENDER-SRC] ERROR: refusing symlinked output file: " out-path))
+           (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok-counts (put failed fidx t) updated)))
+        ((not (sh/write-atomic out-path out-txt 420))
+         (progn
+           (print-err (cat "[RENDER-SRC] ERROR: failed to install " out-path))
+           (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok-counts (put failed fidx t) updated)))
+        (t
+         (let* ((cur (if (has ok-counts fidx) (get ok-counts fidx) 0))
+                (nxt (fx+ cur 1))
+                (ok2 (put ok-counts fidx nxt)))
+           (if (and (fx= nxt lang-count) (not (has failed fidx)))
+             (let ((st (rs-commit-file-stamp fidx job-info failed updated)))
+               (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok2 (car st) (cdr st)))
+             (rs-process-wave-loop (cdr tasks) (cdr results) lang-count job-info ok2 failed updated))))))))
+
+;; Dispatches bounded LPT waves through exp.sh/run-parallel to keep peak actor memory tightly bounded.
+(def rs-run-waves-loop (tasks eff-jobs wave-sz render-exec lang-count job-info ok-counts failed updated) (!io !fs !exec !actors !try)
+  (let* ((split (rs-take-wave-loop tasks wave-sz failed nil))
+         (wave (car split))
+         (rem (cdr split)))
+    (if (null wave)
+      (cons failed updated)
+      (let* ((specs (rs-tasks-to-specs-loop wave 0 render-exec nil))
+             (results (sh/run-parallel eff-jobs specs))
+             (st (rs-process-wave-loop wave results lang-count job-info ok-counts failed updated)))
+        (rs-run-waves-loop rem eff-jobs wave-sz render-exec lang-count job-info (at st 0) (at st 1) (at st 2))))))
+
+;; ---------------------------------------------------------------------------
+;; Stale Output & Stamp Pruning
+;; ---------------------------------------------------------------------------
+
+;; Unlinks stale regular non-symlink rendered files inside one <out-dir>/<lang>/<sub-dir> directory.
+(def rs-prune-subdir-loop (sdir sub-dir suffix nsuf entries sources-set) !fs
+  (if (null entries)
+    nil
+    (let ((ent (car entries)))
+      (if (and (not (equal ent "."))
+               (not (equal ent ".."))
+               (not (s/starts-with ent "."))
+               (fx> (len ent) nsuf)
+               (s/ends-with ent suffix))
+        (let ((full (sh/path-join sdir ent)))
+          (if (rs-lstat-reg-p full)
+            (let* ((stem (sub ent 0 (fx- (len ent) nsuf)))
+                   (orig (cat sub-dir "/" stem ".aln")))
+              (progn
+                (if (not (has sources-set orig))
+                  (sys-unlink full)
+                  nil)
+                (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))
+            (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))
+        (rs-prune-subdir-loop sdir sub-dir suffix nsuf (cdr entries) sources-set)))))
+
+;; Prunes stale rendered files across the four known source subdirectories of one target language.
+(def rs-prune-lang-subdirs-loop (ldir suffix nsuf subs sources-set) !fs
+  (if (null subs)
+    nil
+    (let* ((sub-dir (car subs))
+           (sdir (sh/path-join ldir sub-dir)))
+      (progn
+        (if (rs-lstat-dir-p sdir)
+          (rs-prune-subdir-loop sdir sub-dir suffix nsuf (sys-readdir sdir) sources-set)
+          nil)
+        (rs-prune-lang-subdirs-loop ldir suffix nsuf (cdr subs) sources-set)))))
+
+;; Prunes stale rendered outputs across every selected target language without touching <out-dir> root files.
+(def rs-prune-langs-loop (out-dir langs sources-set) !fs
+  (if (null langs)
+    nil
+    (let* ((lang (car langs))
+           (suffix (cat "." (rs-lang-ext lang)))
+           (ldir (sh/path-join out-dir lang)))
+      (progn
+        (if (rs-lstat-dir-p ldir)
+          (rs-prune-lang-subdirs-loop ldir suffix (len suffix) (list "src" "tools" "lib" "examples") sources-set)
+          nil)
+        (rs-prune-langs-loop out-dir (cdr langs) sources-set)))))
+
+;; Unlinks stale regular non-symlink *.sha256 files in <stamp-dir> whose key is no longer active.
+(def rs-prune-stamps-loop (stamp-dir entries keys-set) !fs
+  (if (null entries)
+    nil
+    (let ((ent (car entries)))
+      (if (and (not (equal ent "."))
+               (not (equal ent ".."))
+               (not (s/starts-with ent "."))
+               (fx> (len ent) 7)
+               (s/ends-with ent ".sha256"))
+        (let ((full (sh/path-join stamp-dir ent)))
+          (if (rs-lstat-reg-p full)
+            (let ((skey (sub ent 0 (fx- (len ent) 7))))
+              (progn
+                (if (not (has keys-set skey))
+                  (sys-unlink full)
+                  nil)
+                (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))
+            (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))
+        (rs-prune-stamps-loop stamp-dir (cdr entries) keys-set)))))
+
+;; Removes stale rendered files inside known subdirs and stale stamp files after a clean run.
+(def rs-prune-stale (out-dir stamp-dir langs sources-set keys-set) !fs
+  (progn
+    (rs-prune-langs-loop out-dir langs sources-set)
+    (if (rs-lstat-dir-p stamp-dir)
+      (rs-prune-stamps-loop stamp-dir (sys-readdir stamp-dir) keys-set)
+      nil)
+    nil))
+
+;; ---------------------------------------------------------------------------
+;; Main Execution Pipeline & CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Computes the bounded LPT wave size from the clamped worker count to cap in-flight memory.
+(def rs-wave-size (eff-jobs)
+  (let ((w (fx* eff-jobs 3)))
+    (cond
+      ((fx< w 12) 12)
+      ((fx> w 24) 24)
+      (t w))))
+
+;; Executes the validated render pipeline: directory setup, hashing, LPT waves, optional pruning, and summary.
+(def rs-run-pipeline (jobs langs out-dir-raw stamp-dir-raw render-bin force prune quiet) (!io !fs !exec !actors !try)
+  (let* ((out-dir (path/strip-trailing-slash out-dir-raw))
+         (stamp-dir (path/strip-trailing-slash stamp-dir-raw))
+         (langs-canon (string-join langs " "))
+         (lang-count (length langs))
+         (eff-jobs (if (> jobs 16) 16 jobs))
+         (wave-sz (rs-wave-size eff-jobs))
+         (render-exec (if (fx< (s/index-of render-bin "/") 0) (cat "./" render-bin) render-bin))
+         (r-st (rs-ensure-stamp-dir stamp-dir-raw stamp-dir)))
+    (cond
+      ((not (cli/ok-p r-st)) (rs-die (cdr r-st)))
+      (t
+       (let ((r-out (rs-ensure-dir out-dir-raw out-dir "output directory")))
+         (if (not (cli/ok-p r-out))
+           (rs-die (cdr r-out))
+           (let ((r-ld (rs-ensure-lang-dirs-loop out-dir langs)))
+             (if (not (cli/ok-p r-ld))
+               (rs-die (cdr r-ld))
+               (let ((r-bsha (rs-sha256-file render-bin)))
+                 (if (not (cli/ok-p r-bsha))
+                   (rs-die (cdr r-bsha))
+                   (let* ((render-sha (cdr r-bsha))
+                          (sources (rs-discover-sources))
+                          (total (length sources))
+                          (sets (rs-build-active-sets-loop sources (make-map) (make-map)))
+                          (sources-set (car sets))
+                          (keys-set (cdr sets))
+                          (part (rs-partition-sources-loop sources render-sha langs langs-canon out-dir stamp-dir force 0 nil)))
+                     (if (not (cli/ok-p part))
+                       (rs-die (cdr part))
+                       (let* ((skipped (car (cdr part)))
+                              (need-jobs (rs-sort-jobs-lpt (cdr (cdr part))))
+                              (need-count (length need-jobs))
+                              (run-res (if (fx= need-count 0)
+                                         (cons (make-map) 0)
+                                         (let* ((pf (rs-preflight-jobs-loop need-jobs 0 out-dir langs (make-map) (make-map) nil))
+                                                (job-info (at pf 0))
+                                                (failed0 (at pf 1))
+                                                (tasks (at pf 2)))
+                                           (rs-run-waves-loop tasks eff-jobs wave-sz render-exec lang-count job-info (make-map) failed0 0))))
+                              (failed-map (car run-res))
+                              (updated (cdr run-res))
+                              (failed-count (fx- need-count updated)))
+                         (if (or (fx> (map-len failed-map) 0) (not (fx= failed-count 0)))
+                           (progn
+                             (print-err (cat "[RENDER-SRC] FAILED: updated=" (str updated)
+                                             " failed=" (str failed-count)
+                                             " skipped=" (str skipped)
+                                             " total=" (str total)
+                                             " (" (str lang-count) " langs)"))
+                             1)
+                           (progn
+                             (if prune
+                               (rs-prune-stale out-dir stamp-dir langs sources-set keys-set)
+                               nil)
+                             (if (not quiet)
+                               (let ((lword (if (fx= lang-count 1) "lang" "langs")))
+                                 (print (cat "[RENDER-SRC] updated=" (str updated)
+                                             " skipped=" (str skipped)
+                                             " total=" (str total)
+                                             " (" (str lang-count) " " lword ")")))
+                               nil)
+                             0)))))))))))))))
+
+;; Validates parsed CLI options and dispatches the incremental source rendering pipeline.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (env-map (sh/getenv-many (list "OUT_DIR" "STAMP_DIR" "RENDER_BIN" "RENDER_JOBS")))
+         (parsed (rs-parse-args args env-map)))
+    (if (not (cli/ok-p parsed))
+      (rs-die (cdr parsed))
+      (let ((opts (cdr parsed)))
+        (if (get opts "help")
+          (progn
+            (print (rs-usage-text))
+            0)
+          (let* ((jobs-raw (get opts "jobs"))
+                 (jobs (s/parse-pos-int jobs-raw))
+                 (out-dir-raw (get opts "out-dir"))
+                 (stamp-dir-raw (get opts "stamp-dir"))
+                 (render-bin (get opts "render-bin"))
+                 (langs-res (rs-parse-langs (get opts "langs"))))
+            (cond
+              ((null jobs)
+               (rs-die (cat "invalid -j/--jobs value: '" jobs-raw "' (expected positive integer)")))
+              ((rs-unsafe-dir-path-p out-dir-raw)
+               (rs-die (cat "refusing unsafe --out-dir: '" out-dir-raw "'")))
+              ((rs-unsafe-dir-path-p stamp-dir-raw)
+               (rs-die (cat "refusing unsafe --stamp-dir: '" stamp-dir-raw "'")))
+              ((rs-dir-symlink-p out-dir-raw (path/strip-trailing-slash out-dir-raw))
+               (rs-die (cat "refusing symlinked --out-dir: " out-dir-raw)))
+              ((rs-dir-symlink-p stamp-dir-raw (path/strip-trailing-slash stamp-dir-raw))
+               (rs-die (cat "refusing symlinked --stamp-dir: " stamp-dir-raw)))
+              ((or (not (stringp render-bin))
+                   (fx= (len render-bin) 0)
+                   (path/has-nul-p render-bin)
+                   (not (rs-exec-ok-p render-bin)))
+               (rs-die (cat "alien-render binary not found or not executable: " render-bin)))
+              ((not (cli/ok-p langs-res))
+               (rs-die (cdr langs-res)))
+              (t
+               (rs-run-pipeline jobs
+                                (cdr langs-res)
+                                out-dir-raw
+                                stamp-dir-raw
+                                render-bin
+                                (get opts "force")
+                                (get opts "prune")
+                                (get opts "quiet"))))))))))

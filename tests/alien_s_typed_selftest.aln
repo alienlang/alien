@@ -1,4 +1,4 @@
-;; Appended to the compiler by alien_s_selftest.sh. The generated leaf is
+;; Appended to the compiler by tests/run_alien_s_selftest.aln. The generated leaf is
 ;; called directly from a tiny native test ELF, with just the thread context
 ;; the current AIR calling convention uses to clear its multiple-value count.
 ;; Lower, AIR-verify (unoptimized and AIR-L optimized), and check effects/caps/ABI/shaker refs for a typed routine.

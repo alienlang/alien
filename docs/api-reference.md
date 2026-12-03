@@ -499,12 +499,12 @@ build/alien --lib-dir lib --file examples/macros_demo.aln --run demo
 
 ## 12. Opt-in Experimental Package Tier (`lib/exp/`)
 
-The [`lib/exp/`](../lib/exp/README.md) directory provides an **opt-in experimental package tier** (designed for practical application needs such as JSON interchange, path sandboxing, and structured logging).
+The [`lib/exp/`](../lib/exp/README.md) directory provides **12 opt-in experimental modules**: 6 data/protocol/confinement modules (`exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`) and 6 scripting modules (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
-- **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)`. Unimported packages are never compiled into user binaries.
-- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, `exp.jsonl`, `exp.sse`, and `exp.jsonrpc` require zero capabilities and are safe inside sandboxes. `exp.fs_safe` requires `!fs-ro` for Linux syscalls (`sys-lstat`, `sys-readlink`, `sys-getcwd`).
+- **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)` (auto-detected by `build/alien-run`). Unimported packages are never compiled into user binaries.
+- **Pure & static capabilities**: `exp.json`, `exp.path`, `exp.jsonl`, `exp.sse`, `exp.jsonrpc`, `exp.str`, `exp.sjson`, and `exp.cli` are `pure` (`--caps none` compatible). OS-facing modules (`exp.fs_safe`, `exp.sh`, `exp.bench`, `exp.testkit`) declare minimal per-function capabilities.
 
 ```bash
 # Compile and run with experimental libraries enabled
@@ -606,5 +606,18 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, and single-line encoder (`--c
 | `encode-result` | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame. |
 | `encode-error` | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null`. |
 | `encode-error-data` | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload. |
+
+### Scripting Extensions (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`)
+
+See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide.
+
+| Module | File | Capabilities (max) | Key Exports & Role |
+|---|---|---|---|
+| `exp.str` | [`lib/exp/str.aln`](../lib/exp/str.aln) | `pure` | String predicates/search (`starts-with`, `ends-with`, `contains`, `index-of`, `blank-p`, `digits-p`), trimming/splitting/replacing (`trim`, `split-lines`, `split-char`, `split-ws`, `replace-all`, `join-nonempty`), formatting (`fmt-commas`, `fmt-f64-1`, `fmt-f64-2`, `fmt-ms-from-ns`, `fmt-table`), strict int parsing, sorting/dedup/stats (`sort-*`, `median-*`, `min-*`, `max-*`), and hex (`bytes-to-hex`, `hex-to-bytes`). |
+| `exp.sjson` | [`lib/exp/sjson.aln`](../lib/exp/sjson.aln) | `pure` | Strict RFC 8259 JSON sentinels (`SJsonAtom`, `SJNull`/`SJTrue`/`SJFalse`, `json-null`/`true`/`false`), encoding/decoding (`json-escape`, `encode`, `encode-pretty`, `decode`), and safe typed map accessors (`jget-str`, `jget-int`, `jget-f64`, `jget-bool`, `jget-map`, `jget-vec`). |
+| `exp.cli` | [`lib/exp/cli.aln`](../lib/exp/cli.aln) | `pure` | Result helpers (`ok`, `err`, `ok-p`, `unwrap-or`), declarative typed CLI argument parsing (`parse-args` for `flag`, `str`, `int`, `pos-int`, `f64`, `multi-str`, `--`, `_pos`, `-h`/`--help`), and usage formatting (`format-usage`). |
+| `exp.sh` | [`lib/exp/sh.aln`](../lib/exp/sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Pure path helpers (`dirname`, `basename`, `path-join`), zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` atomic writes (`write-atomic`), env/temp/copy/chmod/tool discovery (`getenv*`, `which`, `nproc`, `find-*`, `mktemp-*`, `with-temp-dir`), and process execution / parallel actor waves (`exec-*`, `run-parallel`). |
+| `exp.bench` | [`lib/exp/bench.aln`](../lib/exp/bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics (`median-*`, `min-*`, `max-*`), Ryu-backed formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`). |
+| `exp.testkit` | [`lib/exp/testkit.aln`](../lib/exp/testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork assembly freshness checks (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`), and structured test assertions (`expect-eq`, `expect-contains`, `expect-rc`). |
 
 

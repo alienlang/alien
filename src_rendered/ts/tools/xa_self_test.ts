@@ -964,7 +964,7 @@ export function xatReadModsLoop(dir: unknown, mods: unknown, acc: unknown): unkn
 /**
  * Names the compiler source may call that bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
  * the compiler source, so a name missing from the VM only fails ~minutes into `make bootstrap`.
- * tools/run_tests.sh (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
+ * build/alien-runner (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
  */
 export function xatStage0VmNames(): unknown {
   return ["cons", "car", "cdr", "cadr", "cddr", "caar", "cdar", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "eq", "equal", "append", "reverse", "length", "nth", "elt", "assoc", "member", "+", "-", "*", "/", "mod", "<", ">", "<=", ">=", "=", "string-length", "string-ref", "substring", "string-append", "string-downcase", "char-code", "string-to-symbol", "symbol-to-string", "string-to-number", "number-to-string", "funcall", "apply", "read-file", "write-file", "read-line", "cli-args", "format-sexp", "format-program", "print", "print-err", "error", "vec", "vec-ref", "vec-set", "vec-len", "vecp", "make-map", "map-get", "map-put", "map-has", "map-del", "map-len", "map-keys", "mapp", "fx+", "fx-", "fx*", "fx/", "fxmod", "fx<", "fx>", "fx<=", "fx>=", "fx=", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "string-eq-at", "string-find", "string-join", "len", "at", "put", "str", "sym", "int", "cat", "sub", "byte", "get", "has", "del", "map", "i64-vec-make", "i64-vec-from-list", "i64-vec-len", "i64-vec-ref", "i64-vec-set", "i64-vec-sum", "i64-vecp", "f64-vec-len", "f64-vec-ref", "f64-vec-add", "f64-vec-mul", "f64-vec-scale", "f64-vec-sum", "f64-vec-axpy", "f64-vec-set", "f64", "f64->int", "f64->str", "f64p", "f64+", "f64-", "f64*", "f64/", "f64sqrt", "f64<", "f64>", "f64=", "mmap-file", "xa-try", "xa-jit-sandbox", "xa-jit-sandbox-stats", "pmap", "pmap-vec", "pfold", "force", "futurep"];
@@ -5811,11 +5811,11 @@ export function xatSecToolchainA4(comp: unknown, td: unknown): unknown {
 /** @caps (!fs-ro !exec) */
 export function xatSecToolchainA5(cliBin: unknown): unknown {
   const mk = readFile("Makefile");
-  const rb = readFile("bench/run_bench.sh");
-  const rv = readFile("bench/verify/run_verify.sh");
+  const rb = readFile("bench/run_bench.aln");
+  const rv = readFile("bench/verify/run_verify.aln");
   if (al_truthy(xatContains(mk, "/tmp/english32_x86_cache"))) {
     return "SecA5 Makefile still falls back to a fixed /tmp bootstrap binary";
-  } else if ((al_truthy(xatContains(rb, "_$$")) || (!(al_truthy(xatContains(rb, "mktemp -d")))) || al_truthy(xatContains(rv, "_$$")) || (!(al_truthy(xatContains(rv, "mktemp -d")))))) {
+  } else if ((al_truthy(xatContains(rb, "_$$")) || (!(al_truthy(xatContains(rb, "mktemp-dir")))) || al_truthy(xatContains(rv, "_$$")) || (!(al_truthy(xatContains(rv, "mktemp-dir")))))) {
     return "SecA5 bench scripts still use predictable /tmp dirs";
   } else {
     return xatFirstErr([xatExpectFailTokens([cliBin, "--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-bytes", "0", "--json"], ["positive decimal"], "SecA5 --max-bytes 0"), xatExpectFailTokens([cliBin, "--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-steps", "00", "--json"], ["positive decimal"], "SecA5 --max-steps 00"), xatExpectFailTokens([cliBin, "--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-bytes", "99999999999999999999", "--json"], ["positive decimal"], "SecA5 --max-bytes huge")]);
@@ -10128,7 +10128,7 @@ export function xatRunParallelPhases(cfg: unknown, td: unknown): unknown {
 
 /** Return the CLI usage and environment help text for `alien-test`. */
 export function xatUsageLine(): unknown {
-  return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/run_tests.sh set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test";
+  return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test";
 }
 
 /** Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish. */
@@ -10265,7 +10265,7 @@ export function xaCliMain(): unknown {
     return 0n;
   } else if (((cfg.get("worker") === null) && al_truthy(xatSelectedHas6(cfg)) && (!al_truthy(xatCookieOk())))) {
     print("[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.");
-    print("  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and tools/run_tests.sh set this automatically; or skip with --phases excluding 6)");
+    print("  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)");
     return 2n;
   } else {
     return xatMainRun(t0, cfg);

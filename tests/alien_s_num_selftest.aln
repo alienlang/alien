@@ -1,4 +1,4 @@
-;; Appended to an assembled compiler source by tests/alien_s_num_selftest.sh.
+;; Appended to an assembled compiler source by tests/run_alien_s_num_selftest.aln.
 ;; Verifies typed Alien-S numeric leaves (`rt_w1n_parse_fixnum_fast`, `rt_w1n_scan_dec_exp`):
 ;; AIR metadata, direct native x86-64/AArch64 leaf execution, and hot-path IR parity.
 

@@ -340,7 +340,7 @@
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
   ;; -------------------------------------------------------------------------
-  ;; [SKIP] log scanning & missing-tool extraction (parity with tools/run_tests.sh)
+  ;; [SKIP] log scanning & missing-tool extraction (parity with tools/xa_run_tests.aln)
   ;; -------------------------------------------------------------------------
 
   ;; Scan past one `/tmp/<seg>/` prefix starting at pos+5, returning index after trailing '/' or -1.
@@ -389,7 +389,7 @@
             (let ((msg (cat "[SKIP] elf_vs_gas cross-check: " (sub text inner-start close))))
               (collect-gas-skips-loop text (fx+ close 1) n (cons msg acc))))))))
 
-  ;; Extract sorted, unique, normalized `[SKIP]` lines from test output, matching tools/run_tests.sh.
+  ;; Extract sorted, unique, normalized `[SKIP]` lines from test output, matching tools/xa_run_tests.aln.
   (def skip-scan (text)
     (if (not (stringp text))
       nil

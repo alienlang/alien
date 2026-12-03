@@ -29,7 +29,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/).
 - **Hardened Sandboxing**: Run untrusted agent code in-process with W^X, fuel, and memory limits, or inside an OS-isolated `seccomp-bpf` subprocess.
-- **Self-Hosted & Verified**: The entire compiler and toolchain are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 504 Lean 4 theorems.
+- **Self-Hosted & Verified**: All 22 compiler modules and 14 native tools are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 504 Lean 4 theorems.
 
 ---
 
@@ -290,7 +290,7 @@ build/alien --daemon-stop
 On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`):
 
 ```bash
-make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3) + all 12 native tools
+make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3) + all 14 native tools
 make examples     # Compile & run all runnable examples
 make test         # Run all 24 test phases + tool self-tests (zero Python)
 make check        # Full gate: test + examples + verify (Lean 4 proofs)
@@ -324,7 +324,7 @@ build/alien-link --manifest app.manifest --out-elf build/app \
 build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 ```
 
-> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs `python3` + `lean` (failing closed without them). Run `./scripts/setup-deps.sh --check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
+> **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs only `lean` (zero `python3`; failing closed if `lean` is missing). Run `./scripts/setup-deps.sh --check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
 
 ---
 
@@ -384,8 +384,8 @@ For full 6-language steady-state, verification-surface, token, and binary-footpr
 ## Repository Layout
 
 - [`src/`](src/): 22 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled `xa_compiler_all.aln`.
-- [`tools/`](tools/): 12 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`) + POSIX-sh runner [`run_tests.sh`](tools/run_tests.sh).
-- [`lib/`](lib/): Standard pure, hygienic macro library ([`macros.aln`](lib/macros.aln): `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`).
+- [`tools/`](tools/): 14 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`, `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`).
+- [`lib/`](lib/): Standard pure, hygienic macro library ([`macros.aln`](lib/macros.aln): `when`, `unless`, `if-let`, `when-let`, `->`, `doto`, `let-ok`, `cond-let`, `some->`, `as->`, `cond->`, `and-let*`) and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions `exp.{str,sjson,cli,sh,bench,testkit}`; see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
 - [`examples/`](examples/): 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
 - [`src_rendered/`](src_rendered/): Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
 - [`docs/`](docs/): User guides, API reference, verification & security specs, compiler internals, AIR design, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
