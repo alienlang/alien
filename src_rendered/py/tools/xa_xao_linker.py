@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 466 fns, 0 structs | 116 effectful]
+# [Alien pure view (python) | 467 fns, 0 structs | 116 effectful]
 # effects: sys-exec=21, spawn=5, pmap=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2261,10 +2261,22 @@ def xal_scan_loop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns, to
             else:
                 return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
 
+# Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+def xal_skip_shebang(s, n):
+    if ((n >= 2) and al_num_eq(al_at(s, 0), 35) and al_num_eq(al_at(s, 1), 33)):
+        nl = bytes_find_byte(s, 2, 10)
+        if (nl < 0):
+            return n
+        else:
+            return al_wrap((nl + 1))
+    else:
+        return 0
+
 # Run the single-pass signature scanner over a source string to produce module/signature metadata.
 # !caps: !try
 def xal_scan_sigs(src):
-    return xal_scan_loop(src, 0, al_len(src), 0, None, 0, 0, "", 0, {}, {}, None, {}, ["", {}, None, {}, {}, {}, None, 0, 0, {}, 0, {}, {}, {}])
+    n = al_len(src)
+    return xal_scan_loop(src, xal_skip_shebang(src, n), n, 0, None, 0, 0, "", 0, {}, {}, None, {}, ["", {}, None, {}, {}, {}, None, 0, 0, {}, 0, {}, {}, {}])
 
 # Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 def xal_pack_top_ord_loop(xs, acc):
@@ -5258,7 +5270,8 @@ def xal_may_have_defmacro_p(s):
     if (s is None):
         return None
     else:
-        return xal_may_have_defmacro_loop(s, 0, al_len(s), True)
+        n = al_len(s)
+        return xal_may_have_defmacro_loop(s, xal_skip_shebang(s, n), n, True)
 
 # Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
 # !caps: (!fs-ro !try)
@@ -6150,12 +6163,20 @@ def xal_st_reader_parity():
     e2 = ("sample: code after |;| |\"| |)| tokens was not scanned as code" if (not (("zz" in refs1) and ("def-not" in refs1) and ("ref-after" in refs1) and ("g h" in refs1))) else ("sample: string/comment/bar-token text leaked into references" if (("in-str" in refs1) or ("in-comment" in refs1) or ("|g h|" in refs1)) else None))
     cp = xal_rc_corpus_path()
     e3 = (None if (cp is None) else xal_rc_check_text("corpus", read_file(cp)))
+    sb_src = "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n"
+    e4 = xal_rc_check_text("shebang", sb_src)
+    sb_refs = al_at(xal_scan_sigs(sb_src), 3)
+    e5 = ("shebang: shebang line text leaked into references" if (("in-shebang" in sb_refs) or ("alien-run" in sb_refs)) else None)
     if (not (e1 is None)):
         return e1
     elif (not (e2 is None)):
         return e2
     elif (not (e3 is None)):
         return e3
+    elif (not (e4 is None)):
+        return e4
+    elif (not (e5 is None)):
+        return e5
     else:
         return None
 

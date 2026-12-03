@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 466 fns, 0 structs | 116 effectful]
+// [Alien pure view (go) | 467 fns, 0 structs | 116 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 package alien
 
@@ -2855,10 +2855,25 @@ func xalScanLoop(s any, i any, n any, depth any, tq any, hst any, hkind any, hna
 	}
 }
 
+// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+func xalSkipShebang(s any, n any) any {
+	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
+		nl := bytesFindByte(s, 2, 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return alWrap((nl + 1))
+		}
+	} else {
+		return 0
+	}
+}
+
 // Run the single-pass signature scanner over a source string to produce module/signature metadata.
 // !caps: !try
 func xalScanSigs(src any) any {
-	return xalScanLoop(src, 0, alLen(src), 0, nil, 0, 0, "", 0, map[any]any{}, map[any]any{}, nil, map[any]any{}, []any{"", map[any]any{}, nil, map[any]any{}, map[any]any{}, map[any]any{}, nil, 0, 0, map[any]any{}, 0, map[any]any{}, map[any]any{}, map[any]any{}})
+	n := alLen(src)
+	return xalScanLoop(src, xalSkipShebang(src, n), n, 0, nil, 0, 0, "", 0, map[any]any{}, map[any]any{}, nil, map[any]any{}, []any{"", map[any]any{}, nil, map[any]any{}, map[any]any{}, map[any]any{}, nil, 0, 0, map[any]any{}, 0, map[any]any{}, map[any]any{}, map[any]any{}})
 }
 
 // Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
@@ -6563,7 +6578,8 @@ func xalMayHaveDefmacroP(s any) any {
 	if (s == nil) {
 		return nil
 	} else {
-		return xalMayHaveDefmacroLoop(s, 0, alLen(s), true)
+		n := alLen(s)
+		return xalMayHaveDefmacroLoop(s, xalSkipShebang(s, n), n, true)
 	}
 }
 
@@ -7619,12 +7635,20 @@ func xalStReaderParity() any {
 }()
 	cp := xalRcCorpusPath()
 	e3 := func() any { if (cp == nil) { return nil }; return xalRcCheckText("corpus", readFile(cp)) }()
+	sbSrc := "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n"
+	e4 := xalRcCheckText("shebang", sbSrc)
+	sbRefs := alAt(xalScanSigs(sbSrc), 3)
+	e5 := func() any { if (alHas(sbRefs, "in-shebang") || alHas(sbRefs, "alien-run")) { return "shebang: shebang line text leaked into references" }; return nil }()
 	if (!(e1 == nil)) {
 		return e1
 	} else if (!(e2 == nil)) {
 		return e2
 	} else if (!(e3 == nil)) {
 		return e3
+	} else if (!(e4 == nil)) {
+		return e4
+	} else if (!(e5 == nil)) {
+		return e5
 	} else {
 		return nil
 	}

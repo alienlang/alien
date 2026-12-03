@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 330 fns, 0 structs | 30 effectful]
+// [Alien pure view (ts) | 331 fns, 0 structs | 30 effectful]
 // effects: sys-exec=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -908,9 +908,24 @@ export function xavParseLoop(s: unknown, idx: unknown, n: unknown, stk: unknown,
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+export function xavSkipShebang(s: unknown, n: unknown): unknown {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = bytesFindByte(s, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Parse an IR dump source string into a list of S-expression forms or an error pair. */
 export function xavParseSexps(src: unknown): unknown {
-  return xavParseLoop(src, 0n, al_len(src), [null], [0n], new Map());
+  const n = al_len(src);
+  return xavParseLoop(src, xavSkipShebang(src, n), n, [null], [0n], new Map());
 }
 
 /** Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics. */

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 367 fns, 0 structs | 146 effectful]
+# [Alien pure view (python) | 368 fns, 0 structs | 146 effectful]
 # effects: sys-exec=63, io=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2685,12 +2685,24 @@ def xac_may_have_defmacro_loop(s, i, n, prev_delim):
         else:
             return xac_may_have_defmacro_loop(s, al_wrap((i + 1)), n, None)
 
+# Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+def xac_skip_shebang(s, n):
+    if ((n >= 2) and al_num_eq(al_at(s, 0), 35) and al_num_eq(al_at(s, 1), 33)):
+        nl = bytes_find_byte(s, 2, 10)
+        if (nl < 0):
+            return n
+        else:
+            return al_wrap((nl + 1))
+    else:
+        return 0
+
 # Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 def xac_may_have_defmacro_p(s):
     if (s is None):
         return None
     else:
-        return xac_may_have_defmacro_loop(s, 0, al_len(s), True)
+        n = al_len(s)
+        return xac_may_have_defmacro_loop(s, xac_skip_shebang(s, n), n, True)
 
 # Remove the temporary directory created for macro-expanded source.
 # !caps: !exec
@@ -3126,15 +3138,19 @@ def xac_resolve_entry_deps(opts, entry_path):
         else:
             return xac_let_ok_with(e(cons(sym("err"), e)), (info(xac_scan_file_imports(entry_path, src)))(), (lambda inlines: (lambda imps: (lambda ext_imps: (cons(sym("direct"), cons(entry_path, src)) if (ext_imps is None) else (lambda entry_dir: (lambda lib_dir: (lambda init_st: xac_let_ok_with(e(cons(sym("err"), e)), (mods(xac_resolve_dfs_loop(init_st, {}, None, {}, 0, None, entry_dir, lib_dir)))(), (cons(sym("err"), "output aliases an imported source") if (al_truthy(xac_module_output_alias_p(opts.get("bin"), mods)) or al_truthy(xac_module_output_alias_p(xac_gas_assembly_destination(opts), mods)) or (al_truthy(opts.get("expand-macros")) and al_truthy(xac_module_output_alias_p(opts.get("lean-out"), mods)))) else cons(sym("mods"), append(mods, [cons(entry_path, src)])))))(xac_push_visit_frames(reverse(ext_imps), 1, None)))(opts.get("lib-dir")))(xac_dirname(entry_path))))(xac_filter_ext_imports_loop(imps, inlines, None)))(al_at(info, 1)))(al_at(info, 0)))
 
-# Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string.
+# Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
+# stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
 def xac_concat_pair_contents_loop(pairs, acc):
     if (pairs is None):
         return bytes_concat(reverse(acc))
     else:
-        txt = tail(head(pairs))
-        n = al_len(txt)
+        raw = tail(head(pairs))
+        n = al_len(raw)
+        sb = xac_skip_shebang(raw, n)
+        txt = (("\n" + al_sub(raw, sb, n)) if (sb > 0) else raw)
+        tn = al_len(txt)
         acc1 = cons(txt, acc)
-        acc2 = (acc1 if ((n > 0) and al_num_eq(al_at(txt, -1), 10)) else cons("\n", acc1))
+        acc2 = (acc1 if ((tn > 0) and al_num_eq(al_at(txt, -1), 10)) else cons("\n", acc1))
         return xac_concat_pair_contents_loop(tail(pairs), acc2)
 
 # Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
@@ -4324,15 +4340,16 @@ def xac_dispatch_build(opts, self_dir, t0):
     else:
         return xac_do_compile(opts, self_dir, t0)
 
-# Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test.
+# Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
 def xac_rc_snippets():
-    return ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", ("(a" + bytes_byte(12) + "b" + bytes_byte(11) + "c " + bytes_byte(194) + bytes_byte(160) + "d " + bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "e)"), (bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "(a) (b)"), ("(a) ; c" + bytes_byte(13) + "(b)" + bytes_byte(10) + "(d)"), ("(a) ; c" + bytes_byte(12) + "(b)" + bytes_byte(11) + "(c)" + bytes_byte(10) + "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"]
+    return ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", " #!/bin/sh\n(a)", "(a)\n#!/bin/sh", (bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "#!/bin/sh\n(a)"), " #!/bin/sh (\n1", "(a)\n#!/bin/sh (\n", ("(a" + bytes_byte(12) + "b" + bytes_byte(11) + "c " + bytes_byte(194) + bytes_byte(160) + "d " + bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "e)"), (bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "(a) (b)"), ("(a) ; c" + bytes_byte(13) + "(b)" + bytes_byte(10) + "(d)"), ("(a) ; c" + bytes_byte(12) + "(b)" + bytes_byte(11) + "(c)" + bytes_byte(10) + "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"]
 
 # Agreed behaviour (readers review): these must be ACCEPTED by the native reader (agreement alone would also
-# pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n.
+# pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n;
+# `#!` at byte offset 0 skips to `\n` or EOF.
 # !caps: !try
 def xac_rc_must_parse_p():
-    return xac_rc_must_parse_loop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", ("(a" + bytes_byte(12) + "b" + bytes_byte(11) + "c)"), ("(" + bytes_byte(194) + bytes_byte(160) + "d)"), (bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "(a) (b)"), ("(a) ; c" + bytes_byte(13) + "(b)" + bytes_byte(10) + "(d)")])
+    return xac_rc_must_parse_loop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", ("(a" + bytes_byte(12) + "b" + bytes_byte(11) + "c)"), ("(" + bytes_byte(194) + bytes_byte(160) + "d)"), (bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "(a) (b)"), ("(a) ; c" + bytes_byte(13) + "(b)" + bytes_byte(10) + "(d)")])
 
 # Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp.
 # !caps: !try
@@ -4344,13 +4361,20 @@ def xac_rc_must_parse_loop(items):
     else:
         return None
 
-# Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases.
+# Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases.
 # !caps: !try
 def xac_rc_form_count_ok_p():
     a = xa_try((lambda : parse_lisp(("(a" + bytes_byte(12) + "b)"))))
     c = xa_try((lambda : parse_lisp(("(a) ; c" + bytes_byte(13) + "(b)" + bytes_byte(10) + "(d)"))))
     q = xa_try((lambda : parse_lisp("'(a,b)")))
-    return (al_eq(al_at(a, 0), sym("ok")) and (al_eq(al_at(c, 0), sym("ok")) and (al_eq(al_at(q, 0), sym("ok")) and (al_bool(al_num_eq(al_len(head(al_at(a, 1))), 1)) and (al_bool(al_num_eq(al_len(al_at(c, 1)), 2)) and al_bool(al_num_eq(al_len(head(tail(head(al_at(q, 1))))), 2)))))))
+    sb1 = xa_try((lambda : parse_lisp("#!/usr/bin/env alien-run\n(+ 1 2)")))
+    sb0 = xa_try((lambda : parse_lisp("#!/bin/sh")))
+    sbs = xa_try((lambda : parse_lisp(" #!/bin/sh\n(a)")))
+    sb2 = xa_try((lambda : parse_lisp("(a)\n#!/bin/sh")))
+    sbb = xa_try((lambda : parse_lisp((bytes_byte(239) + bytes_byte(187) + bytes_byte(191) + "#!/bin/sh\n(a)"))))
+    sbe1 = xa_try((lambda : parse_lisp(" #!/bin/sh (\n1")))
+    sbe2 = xa_try((lambda : parse_lisp("(a)\n#!/bin/sh (\n")))
+    return (al_eq(al_at(a, 0), sym("ok")) and (al_eq(al_at(c, 0), sym("ok")) and (al_eq(al_at(q, 0), sym("ok")) and (al_eq(al_at(sb1, 0), sym("ok")) and (al_eq(al_at(sb0, 0), sym("ok")) and (al_eq(al_at(sbs, 0), sym("ok")) and (al_eq(al_at(sb2, 0), sym("ok")) and (al_eq(al_at(sbb, 0), sym("ok")) and (al_bool((not al_eq(al_at(sbe1, 0), sym("ok")))) and (al_bool((not al_eq(al_at(sbe2, 0), sym("ok")))) and (al_bool(al_num_eq(al_len(head(al_at(a, 1))), 1)) and (al_bool(al_num_eq(al_len(al_at(c, 1)), 2)) and (al_bool(al_num_eq(al_len(head(tail(head(al_at(q, 1))))), 2)) and (al_bool(al_num_eq(al_len(al_at(sb1, 1)), 1)) and (al_equal(head(al_at(sb1, 1)), [sym("+"), 1, 2]) and (al_bool((al_at(sb0, 1) is None)) and (al_bool(al_num_eq(al_len(al_at(sbs, 1)), 2)) and (al_bool(al_num_eq(al_len(al_at(sb2, 1)), 2)) and al_bool(al_num_eq(al_len(al_at(sbb, 1)), 2))))))))))))))))))))
 
 # Check that two parsed ASTs are structurally equal and format identically via format-program.
 def xac_rc_same(a, b):
@@ -4403,6 +4427,7 @@ def xac_reader_self_test():
     cp = xac_rc_corpus_path()
     e2 = (None if (cp is None) else xac_rc_check(read_file(cp)))
     e3 = (None if (al_truthy(xac_rc_must_parse_p()) and al_truthy(xac_rc_form_count_ok_p())) else "agreed reader syntax or whitespace bytes not accepted")
+    b_ok = (lambda b1: (lambda p1: (lambda b2: (lambda p2: (al_eq(al_at(p1, 0), sym("ok")) and (al_bool(al_num_eq(al_len(al_at(p1, 1)), 3)) and (al_eq(al_at(p2, 0), sym("ok")) and al_bool(al_num_eq(al_len(al_at(p2, 1)), 2))))))(xa_try((lambda : parse_lisp(b2)))))(xac_concat_pair_contents_loop([cons("a.aln", "#!/bin/sh\n#!/not-a-shebang\n(a)")], None)))(xa_try((lambda : parse_lisp(b1)))))(xac_concat_pair_contents_loop([cons("a.aln", "(module a (export f) (def f () 1))"), cons("b.aln", "#!/usr/bin/env alien\n(import a)\n(def main () (a/f))")], None))
     if (cp is None):
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     else:
@@ -4410,7 +4435,8 @@ def xac_reader_self_test():
     print((("[PASS] " if (e1 is None) else "[FAIL] ") + "reader-snippets" + ("" if (e1 is None) else (": " + e1))))
     print((("[PASS] " if (e3 is None) else "[FAIL] ") + "reader-agreed-syntax" + ("" if (e3 is None) else (": " + e3))))
     print((("[PASS] " if al_truthy(imp_ok) else "[FAIL] ") + "import-prescan sees import after |...| tokens"))
-    if ((e1 is None) and (e2 is None) and (e3 is None) and al_truthy(imp_ok)):
+    print((("[PASS] " if al_truthy(b_ok) else "[FAIL] ") + "bundle-concat strips per-file byte-0 shebangs safely"))
+    if ((e1 is None) and (e2 is None) and (e3 is None) and al_truthy(imp_ok) and al_truthy(b_ok)):
         return 0
     else:
         return 1

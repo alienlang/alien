@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 913 fns, 0 structs | 74 effectful]
+// [Alien pure view (ts) | 914 fns, 0 structs | 74 effectful]
 // effects: sys-exec=27, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -704,6 +704,20 @@ export function xarAnnotateLine(form: unknown, lang: unknown): unknown {
   const raw = formatSexp(form);
   const cmp = xarCompactStrLoop(raw, 0n, al_len(raw), 0n, null, null);
   return (pfx + cmp + "\n");
+}
+
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+export function xarSkipShebang(s: unknown, n: unknown): unknown {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = bytesFindByte(s, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
 }
 
 /** Advance past ASCII whitespace and `;`-to-newline comments during raw-source scanning. */
@@ -2625,7 +2639,8 @@ export function xarScanDeclCases(src: unknown): unknown {
   if (((src === null) || (!stringp(src)))) {
     return new Map();
   } else {
-    return xarScanDeclCasesLoop(src, 0n, al_len(src), 0n, 0n, null, null, new Map());
+    const n = al_len(src);
+    return xarScanDeclCasesLoop(src, xarSkipShebang(src, n), n, 0n, 0n, null, null, new Map());
   }
 }
 
@@ -2821,7 +2836,8 @@ export function xarScanDocblocks(src: unknown): unknown {
   if (((src === null) || (!stringp(src)))) {
     return new Map();
   } else {
-    return xarScanDocblocksLoop(src, 0n, al_len(src), 0n, 0n, 0n, 0n, null, true, null, new Map());
+    const n = al_len(src);
+    return xarScanDocblocksLoop(src, xarSkipShebang(src, n), n, 0n, 0n, 0n, 0n, null, true, null, new Map());
   }
 }
 
@@ -9568,7 +9584,8 @@ export function xarCsLoop(src: unknown, idx: unknown, n: unknown, topfns: unknow
  * canonicalization.
  */
 export function xarCompactSrcRewrite(src: unknown, forms: unknown): unknown {
-  return xarCsLoop(src, 0n, al_len(src), xarCsCollectTopfns(forms), null, null, 0n, null);
+  const n = al_len(src);
+  return xarCsLoop(src, xarSkipShebang(src, n), n, xarCsCollectTopfns(forms), null, null, 0n, null);
 }
 
 /**

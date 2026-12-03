@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 670 fns, 0 structs | 116 effectful]
+// [Alien pure view (ts) | 671 fns, 0 structs | 116 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1342,9 +1342,25 @@ export function xaeInternToks(toks: unknown, m: unknown, acc: unknown): unknown 
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+export function xaeSkipShebang(s: unknown, n: unknown): unknown {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = xaeSkipComment(s, 2n, n);
+    if ((nl < n)) {
+      return al_wrap((nl + 1n));
+    } else {
+      return n;
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list. */
 export function xaeParseLisp(src: unknown): unknown {
-  const toks = xaeInternToks(xaeTokLoop(src, 0n, al_len(src), null), new Map(), null);
+  const n = al_len(src);
+  const start = xaeSkipShebang(src, n);
+  const toks = xaeInternToks(xaeTokLoop(src, start, n, null), new Map(), null);
   return xaeParseLoop(toks, [null], [0n], [null]);
 }
 

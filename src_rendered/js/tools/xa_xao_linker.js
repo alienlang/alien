@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 466 fns, 0 structs | 116 effectful]
+// [Alien pure view (js) | 467 fns, 0 structs | 116 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2817,10 +2817,25 @@ function xalScanLoop(s, i, n, depth, tq, hst, hkind, hname, pc, defuns, ldefuns,
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+function xalSkipShebang(s, n) {
+  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
+    const nl = bytesFindByte(s, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Run the single-pass signature scanner over a source string to produce module/signature metadata. */
 /** @caps !try */
 function xalScanSigs(src) {
-  return xalScanLoop(src, 0n, al_len(src), 0n, null, 0n, 0n, "", 0n, new Map(), new Map(), null, new Map(), ["", new Map(), null, new Map(), new Map(), new Map(), null, 0n, 0n, new Map(), 0n, new Map(), new Map(), new Map()]);
+  const n = al_len(src);
+  return xalScanLoop(src, xalSkipShebang(src, n), n, 0n, null, 0n, 0n, "", 0n, new Map(), new Map(), null, new Map(), ["", new Map(), null, new Map(), new Map(), new Map(), null, 0n, 0n, new Map(), 0n, new Map(), new Map(), new Map()]);
 }
 
 /** Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records. */
@@ -6533,7 +6548,8 @@ function xalMayHaveDefmacroP(s) {
   if ((s === null)) {
     return null;
   } else {
-    return xalMayHaveDefmacroLoop(s, 0n, al_len(s), true);
+    const n = al_len(s);
+    return xalMayHaveDefmacroLoop(s, xalSkipShebang(s, n), n, true);
   }
 }
 
@@ -7569,12 +7585,20 @@ function xalStReaderParity() {
   const e2 = ((!(refs1.has("zz") && refs1.has("def-not") && refs1.has("ref-after") && refs1.has("g h"))) ? "sample: code after |;| |\"| |)| tokens was not scanned as code" : ((refs1.has("in-str") || refs1.has("in-comment") || refs1.has("|g h|")) ? "sample: string/comment/bar-token text leaked into references" : null));
   const cp = xalRcCorpusPath();
   const e3 = ((cp === null) ? null : xalRcCheckText("corpus", readFile(cp)));
+  const sbSrc = "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n";
+  const e4 = xalRcCheckText("shebang", sbSrc);
+  const sbRefs = al_at(xalScanSigs(sbSrc), 3n);
+  const e5 = ((sbRefs.has("in-shebang") || sbRefs.has("alien-run")) ? "shebang: shebang line text leaked into references" : null);
   if ((!(e1 === null))) {
     return e1;
   } else if ((!(e2 === null))) {
     return e2;
   } else if ((!(e3 === null))) {
     return e3;
+  } else if ((!(e4 === null))) {
+    return e4;
+  } else if ((!(e5 === null))) {
+    return e5;
   } else {
     return null;
   }

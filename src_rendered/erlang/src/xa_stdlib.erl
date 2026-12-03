@@ -792,7 +792,17 @@ xa_std_parse_rparen(Rem, Stk, Kstk, Qstk) ->
 
 %% Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 xa_std_parse_lisp(Src) ->
-    Toks = xa_std_tok_loop(Src, 0, al_len(Src), nil),
+    N = al_len(Src),
+    Start = case ((N >= 2) andalso (char_code(string_ref(Src, 0)) =:= 35) andalso (char_code(string_ref(Src, 1)) =:= 33)) of
+        true ->
+            Nl = xa_std_skip_comment(Src, 2, N),
+            case (Nl < N) of
+                true -> (Nl + 1);
+                false -> N
+            end;
+        false -> 0
+    end,
+    Toks = xa_std_tok_loop(Src, Start, N, nil),
     xa_std_parse_loop(Toks, [nil], [0], [nil]).
 
 %% ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----

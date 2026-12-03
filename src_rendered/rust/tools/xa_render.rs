@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 913 fns, 0 structs | 74 effectful]
+// [Alien pure view (rust) | 914 fns, 0 structs | 74 effectful]
 // effects: sys-exec=27, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -597,6 +597,20 @@ pub fn xar_annotate_line(form: Val, lang: Val) -> Val {
     let raw = format_sexp(form);
     let cmp = xar_compact_str_loop(raw, 0, raw.len(), 0, None, None);
     concat(pfx, cmp, "\n")
+}
+
+/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+pub fn xar_skip_shebang(s: Val, n: Val) -> Val {
+    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
+        let nl = bytes_find_byte(s, 2, 10);
+        if (nl < 0) {
+            n
+        } else {
+            al_wrap((nl + 1))
+        }
+    } else {
+        0
+    }
 }
 
 /// Advance past ASCII whitespace and `;`-to-newline comments during raw-source scanning.
@@ -2367,7 +2381,8 @@ pub fn xar_scan_decl_cases(src: Val) -> Val {
     if (src.is_none() || (!stringp(src))) {
         HashMap::new()
     } else {
-        xar_scan_decl_cases_loop(src, 0, src.len(), 0, 0, None, None, HashMap::new())
+        let n = src.len();
+        xar_scan_decl_cases_loop(src, xar_skip_shebang(src, n), n, 0, 0, None, None, HashMap::new())
     }
 }
 
@@ -2561,7 +2576,8 @@ pub fn xar_scan_docblocks(src: Val) -> Val {
     if (src.is_none() || (!stringp(src))) {
         HashMap::new()
     } else {
-        xar_scan_docblocks_loop(src, 0, src.len(), 0, 0, 0, 0, None, true, None, HashMap::new())
+        let n = src.len();
+        xar_scan_docblocks_loop(src, xar_skip_shebang(src, n), n, 0, 0, 0, 0, None, true, None, HashMap::new())
     }
 }
 
@@ -8930,7 +8946,8 @@ pub fn xar_cs_loop(src: Val, idx: Val, n: Val, topfns: Val, stk: Val, pending: V
 /// Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 /// canonicalization.
 pub fn xar_compact_src_rewrite(src: Val, forms: Val) -> Val {
-    xar_cs_loop(src, 0, src.len(), xar_cs_collect_topfns(forms), None, None, 0, None)
+    let n = src.len();
+    xar_cs_loop(src, xar_skip_shebang(src, n), n, xar_cs_collect_topfns(forms), None, None, 0, None)
 }
 
 /// Render compact Alien by preserving original layout/comments via `xar-compact-src-rewrite` inside a

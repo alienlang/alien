@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 330 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 331 fns, 0 structs | 30 effectful]
 // effects: sys-exec=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -840,9 +840,24 @@ pub fn xav_parse_loop(s: Val, idx: Val, n: Val, stk: Val, qstk: Val, symtab: Val
     }
 }
 
+/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+pub fn xav_skip_shebang(s: Val, n: Val) -> Val {
+    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
+        let nl = bytes_find_byte(s, 2, 10);
+        if (nl < 0) {
+            n
+        } else {
+            al_wrap((nl + 1))
+        }
+    } else {
+        0
+    }
+}
+
 /// Parse an IR dump source string into a list of S-expression forms or an error pair.
 pub fn xav_parse_sexps(src: Val) -> Val {
-    xav_parse_loop(src, 0, src.len(), vec![None], vec![0], HashMap::new())
+    let n = src.len();
+    xav_parse_loop(src, xav_skip_shebang(src, n), n, vec![None], vec![0], HashMap::new())
 }
 
 /// Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 913 fns, 0 structs | 74 effectful]
+# [Alien pure view (python) | 914 fns, 0 structs | 74 effectful]
 # effects: sys-exec=27, spawn=1
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -499,6 +499,17 @@ def xar_annotate_line(form, lang):
     raw = format_sexp(form)
     cmp = xar_compact_str_loop(raw, 0, al_len(raw), 0, None, None)
     return (pfx + cmp + "\n")
+
+# Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+def xar_skip_shebang(s, n):
+    if ((n >= 2) and al_num_eq(al_at(s, 0), 35) and al_num_eq(al_at(s, 1), 33)):
+        nl = bytes_find_byte(s, 2, 10)
+        if (nl < 0):
+            return n
+        else:
+            return al_wrap((nl + 1))
+    else:
+        return 0
 
 # Advance past ASCII whitespace and `;`-to-newline comments during raw-source scanning.
 def xar_skip_ws(s, idx, n):
@@ -1945,7 +1956,8 @@ def xar_scan_decl_cases(src):
     if ((src is None) or (not stringp(src))):
         return {}
     else:
-        return xar_scan_decl_cases_loop(src, 0, al_len(src), 0, 0, None, None, {})
+        n = al_len(src)
+        return xar_scan_decl_cases_loop(src, xar_skip_shebang(src, n), n, 0, 0, None, None, {})
 
 # Advance past leading `;` comment delimiters so extracted docblock text begins at the comment body.
 def xar_doc_strip_semi(s, i, end):
@@ -2109,7 +2121,8 @@ def xar_scan_docblocks(src):
     if ((src is None) or (not stringp(src))):
         return {}
     else:
-        return xar_scan_docblocks_loop(src, 0, al_len(src), 0, 0, 0, 0, None, True, None, {})
+        n = al_len(src)
+        return xar_scan_docblocks_loop(src, xar_skip_shebang(src, n), n, 0, 0, 0, 0, None, True, None, {})
 
 # Compute the base PascalCase identifier for a type or variant, honoring original source casing when
 # scanned.
@@ -7471,7 +7484,8 @@ def xar_cs_loop(src, idx, n, topfns, stk, pending, span_start, out):
 # Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 # canonicalization.
 def xar_compact_src_rewrite(src, forms):
-    return xar_cs_loop(src, 0, al_len(src), xar_cs_collect_topfns(forms), None, None, 0, None)
+    n = al_len(src)
+    return xar_cs_loop(src, xar_skip_shebang(src, n), n, xar_cs_collect_topfns(forms), None, None, 0, None)
 
 # Render compact Alien by preserving original layout/comments via `xar-compact-src-rewrite` inside a
 # temporary arena.

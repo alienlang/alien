@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 670 fns, 0 structs | 116 effectful]
+# [Alien pure view (python) | 671 fns, 0 structs | 116 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1056,9 +1056,22 @@ def xae_intern_toks(toks, m, acc):
         else:
             return xae_intern_toks(tail(toks), m, cons(tok, acc))
 
+# Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+def xae_skip_shebang(s, n):
+    if ((n >= 2) and al_num_eq(al_at(s, 0), 35) and al_num_eq(al_at(s, 1), 33)):
+        nl = xae_skip_comment(s, 2, n)
+        if (nl < n):
+            return al_wrap((nl + 1))
+        else:
+            return n
+    else:
+        return 0
+
 # Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
 def xae_parse_lisp(src):
-    toks = xae_intern_toks(xae_tok_loop(src, 0, al_len(src), None), {}, None)
+    n = al_len(src)
+    start = xae_skip_shebang(src, n)
+    toks = xae_intern_toks(xae_tok_loop(src, start, n, None), {}, None)
     return xae_parse_loop(toks, [None], [0], [None])
 
 # Pushes vector elements onto the iterative immutability-check work stack.

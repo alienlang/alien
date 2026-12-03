@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 330 fns, 0 structs | 30 effectful]
+# [Alien pure view (python) | 331 fns, 0 structs | 30 effectful]
 # effects: sys-exec=5
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -715,9 +715,21 @@ def xav_parse_loop(s, idx, n, stk, qstk, symtab):
             else:
                 return xav_parse_loop(s, end, n, cons(cons(xav_wrap_quotes(val, q), head(stk)), tail(stk)), cons(0, tail(qstk)), symtab2)
 
+# Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+def xav_skip_shebang(s, n):
+    if ((n >= 2) and al_num_eq(al_at(s, 0), 35) and al_num_eq(al_at(s, 1), 33)):
+        nl = bytes_find_byte(s, 2, 10)
+        if (nl < 0):
+            return n
+        else:
+            return al_wrap((nl + 1))
+    else:
+        return 0
+
 # Parse an IR dump source string into a list of S-expression forms or an error pair.
 def xav_parse_sexps(src):
-    return xav_parse_loop(src, 0, al_len(src), [None], [0], {})
+    n = al_len(src)
+    return xav_parse_loop(src, xav_skip_shebang(src, n), n, [None], [0], {})
 
 # Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
 def xav_reg_name(r):
