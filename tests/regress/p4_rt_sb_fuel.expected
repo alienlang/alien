@@ -1,0 +1,1 @@
+(#(err "Sandbox fuel limit exceeded") #(err "Sandbox fuel limit exceeded") #(ok "") #(ok "a") #(err "Sandbox fuel limit exceeded") #(err "Sandbox fuel limit exceeded") #(ok "") #(err "Sandbox fuel limit exceeded") #(ok "hi") #(ok 42))
