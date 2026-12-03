@@ -2186,10 +2186,10 @@
          (d8b (xa-rev-prepend (reverse (xa-cmod-xcmdata mod)) d8))
          (d9 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod) mod d8b))
          (d10 (xa-asm d9 (label "xa_exports_table")))
-         (expnames (xa-export-names-for mod))
-         (d11 (xa-emit-data-exports-body expnames mod d10))
-         (d12 (xa-emit-exports-btbl-term-onto d11)))
-    (->> d12
+         (expnames (xa-export-names-for mod)))
+    (->> d10
+      (xa-emit-data-exports-body expnames mod)
+      xa-emit-exports-btbl-term-onto
       (xa-emit-data-exports-body (xa-cmod-xcmfunord mod) mod)
       (xa-emit-data-lam-btbl-loop (xa-cmod-xcmdata mod) mod)
       xa-emit-exports-term-onto
