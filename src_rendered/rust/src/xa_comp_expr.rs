@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 779 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 782 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -473,10 +473,34 @@ pub fn xa_emit_atom_into(expr: Val, reg: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
-/// Evaluate a two-argument expression pair into rdi (7) and rsi (6), spilling the first only when the second is non-atomic.
+/// Test whether an atomic expression is pure and immutable across subexpression evaluation.
+pub fn xa_cg_atom_pure_p(expr: Val, ctx: Val) -> Val {
+    if expr.is_none() {
+        true
+    } else if numberp(expr) {
+        true
+    } else if stringp(expr) {
+        true
+    } else if symbolp(expr) {
+        (xa_avl_get(expr.to_string(), xa_fnctx_xfcmut(ctx))).is_none()
+    } else if (pairp(expr) && symbolp(head(expr)) && (head(expr).to_string() == "quote")) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Evaluate a two-argument expression pair into rdi (7) and rsi (6), spilling the first only when both operands are non-atomic.
 pub fn xa_cg_pair_args(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
     if al_truthy(xa_atom_in_p(e2, ctx)) {
         xa_cg_pair_args_atom(e1, e2, ctx, mod_)
+    } else if (al_truthy(xa_atom_in_p(e1, ctx)) && al_truthy(xa_cg_atom_pure_p(e1, ctx))) {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let r2 = xa_cg_expr(e2, None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, r2);
+        let __th_1 = xa_emit(tail(r2), mov_rr(6, 0));
+        let __th_2 = xa_emit_atom_into(e1, 7, ctx1, __th_1);
+        cons(ctx1, __th_2)
     } else {
         let saved = xa_fnctx_xfcslot(ctx);
         let sp = xa_ctx_alloc_slot(ctx);
@@ -488,6 +512,42 @@ pub fn xa_cg_pair_args(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
         let r2 = xa_cg_expr(e2, None, ctx2, m1);
         let ctx3 = xa_ctx_restore_car(saved, r2);
         cons(ctx3, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rm(7, 5, xa_slot_off(s0))))
+    }
+}
+
+/// Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
+pub fn xa_cg_pair_args_alu(e1: Val, e2: Val, ctx: Val, mod_: Val) -> Val {
+    if al_truthy(xa_atom_in_p(e2, ctx)) {
+        if al_truthy(xa_atom_p(e1)) {
+            let __th_1 = mod_;
+            let __th_2 = xa_emit_atom_into(e1, 0, ctx, __th_1);
+            let __th_3 = xa_emit_atom_into(e2, 6, ctx, __th_2);
+            cons(ctx, __th_3)
+        } else {
+            let saved = xa_fnctx_xfcslot(ctx);
+            let r1 = xa_cg_expr(e1, None, ctx, mod_);
+            let ctx1 = xa_ctx_restore_car(saved, r1);
+            let m1 = xa_emit_atom_into(e2, 6, ctx1, tail(r1));
+            cons(ctx1, m1)
+        }
+    } else if (al_truthy(xa_atom_in_p(e1, ctx)) && al_truthy(xa_cg_atom_pure_p(e1, ctx))) {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let r2 = xa_cg_expr(e2, None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, r2);
+        let __th_1 = xa_emit(tail(r2), mov_rr(6, 0));
+        let __th_2 = xa_emit_atom_into(e1, 0, ctx1, __th_1);
+        cons(ctx1, __th_2)
+    } else {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let sp = xa_ctx_alloc_slot(ctx);
+        let s0 = head(sp);
+        let ctx1 = tail(sp);
+        let r1 = xa_cg_expr(e1, None, ctx1, mod_);
+        let ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), r1);
+        let m1 = xa_emit(tail(r1), mov_mr(5, xa_slot_off(s0), 0));
+        let r2 = xa_cg_expr(e2, None, ctx2, m1);
+        let ctx3 = xa_ctx_restore_car(saved, r2);
+        cons(ctx3, xa_emit(xa_emit(tail(r2), mov_rr(6, 0)), mov_rm(0, 5, xa_slot_off(s0))))
     }
 }
 
@@ -6989,6 +7049,10 @@ pub fn xa_cg_builtin_checked(hname: Val, binfo: Val, args: Val, argc: Val, intai
         xa_cg_inline_sliceref_over(args, intail, ctx, mod_)
     } else if ((argc == 2) && (hname == "char-code-at")) {
         xa_cg_inline_cca_over(args, intail, ctx, mod_)
+    } else if ((argc == 3) && (hname == "string-eq-at")) {
+        xa_cg_fixed3("rt_b_string_eq_at", args, intail, ctx, mod_)
+    } else if ((argc == 2) && (hname == "slice-eq")) {
+        xa_cg_fixed2("rt_b_slice_eq", args, intail, ctx, mod_)
     } else if ((hname == "fx+") && (argc == 2)) {
         xa_cg_inline_fxaddsub(23, 11, head(args), nth(1, args), intail, ctx, mod_)
     } else if ((hname == "fx-") && (argc == 1)) {
@@ -10428,14 +10492,19 @@ pub fn xa_cg_inline_tag5len(sub: Val, slowlbl: Val, arg: Val, intail: Val, ctx: 
 
 /// Emit an inline tag-5 length load from a caller-specified payload offset (e.g., `+19` for `slice-len`) with cold fallback.
 pub fn xa_cg_inline_tag5len_off(sub: Val, off: Val, slowlbl: Val, arg: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let isslice = ((sub == 200) && (xa_expr_type(arg, ctx, mod_) == "slice"));
     let saved = xa_fnctx_xfcslot(ctx);
     let r1 = xa_cg_expr(arg, None, ctx, mod_);
     let ctx1 = xa_ctx_restore_car(saved, r1);
-    let lp1 = xa_cmod_label(".Ls", tail(r1));
-    let lslow = head(lp1);
-    let lp2 = xa_cmod_label(".Ld", tail(lp1));
-    let ldone = head(lp2);
-    cons(ctx1, xa_emit(xa_emit(tail(lp2), lea_rm(1, 0, -5)), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow), mov_rm(0, 0, off), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![9, slowlbl]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+    if al_truthy(isslice) {
+        cons(ctx1, xa_emit(xa_emit(tail(r1), mov_rm(0, 0, off)), shl_ri(0, 3), xa_finish_tail(intail, ctx1)))
+    } else {
+        let lp1 = xa_cmod_label(".Ls", tail(r1));
+        let lslow = head(lp1);
+        let lp2 = xa_cmod_label(".Ld", tail(lp1));
+        let ldone = head(lp2);
+        cons(ctx1, xa_emit(xa_emit(tail(lp2), lea_rm(1, 0, -5)), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow), mov_rm(0, 0, off), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![9, slowlbl]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+    }
 }
 
 /// Emit a fixnum tag check on index register `rsi` unless statically proven a fixnum.
@@ -10712,6 +10781,19 @@ pub fn xa_cg_chk_fix2(isf1: Val, isf2: Val, mod_: Val) -> Val {
     }
 }
 
+/// Emit fixnum tag checks for binary ALU operands residing in `rax` (0) and `rsi` (6).
+pub fn xa_cg_chk_fix_alu(isf1: Val, isf2: Val, mod_: Val) -> Val {
+    if (al_truthy(isf1) && al_truthy(isf2)) {
+        mod_
+    } else if al_truthy(isf1) {
+        xa_cg_chk_fix_reg(6, None, mod_)
+    } else if al_truthy(isf2) {
+        xa_cg_chk_fix_reg(0, None, mod_)
+    } else {
+        xa_emit(mod_, xa_cg_chk_fix_reg(0, None), xa_cg_chk_fix_reg(6, None))
+    }
+}
+
 /// Emit a fused branch for `fx<`/`fx<=`/`fx>`/`fx>=`/`fx=` with inline fixnum tag guards (erroring on non-fixnums).
 pub fn xa_cg_branch_fx_cmp(cc: Val, e1: Val, e2: Val, wanttrue: Val, lbl: Val, ctx: Val, mod_: Val) -> Val {
     let jccuse = xa_pick_cc(cc, wanttrue);
@@ -10791,11 +10873,10 @@ pub fn xa_cg_inline_fxaddsub(rrop: Val, riop: Val, e1: Val, e2: Val, intail: Val
     } else {
         let isf1 = xa_expr_fixnum_p(e1, ctx, mod_);
         let isf2 = xa_expr_fixnum_p(e2, ctx, mod_);
-        let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr));
-        let m1 = xa_emit(m0, mov_rr(0, 7));
-        let m2 = xa_cmod_emit(vec![rrop, 0, 6], m1);
-        cons(head(pr), xa_finish_tail(intail, head(pr), m2))
+        let pr = xa_cg_pair_args_alu(e1, e2, ctx, mod_);
+        let m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr));
+        let m1 = xa_cmod_emit(vec![rrop, 0, 6], m0);
+        cons(head(pr), xa_finish_tail(intail, head(pr), m1))
     }
 }
 
@@ -10824,11 +10905,10 @@ pub fn xa_cg_inline_fxbit(rrop: Val, riop: Val, e1: Val, e2: Val, intail: Val, c
     } else {
         let isf1 = xa_expr_fixnum_p(e1, ctx, mod_);
         let isf2 = xa_expr_fixnum_p(e2, ctx, mod_);
-        let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr));
-        let m1 = xa_emit(m0, mov_rr(0, 7));
-        let m2 = xa_cmod_emit(vec![rrop, 0, 6], m1);
-        cons(head(pr), xa_finish_tail(intail, head(pr), m2))
+        let pr = xa_cg_pair_args_alu(e1, e2, ctx, mod_);
+        let m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr));
+        let m1 = xa_cmod_emit(vec![rrop, 0, 6], m0);
+        cons(head(pr), xa_finish_tail(intail, head(pr), m1))
     }
 }
 
@@ -10841,12 +10921,11 @@ pub fn xa_cg_inline_fxmul_on(e1: Val, e2: Val, intail: Val, ctx: Val, mod_: Val)
     } else {
         let isf1 = xa_expr_fixnum_p(e1, ctx, mod_);
         let isf2 = xa_expr_fixnum_p(e2, ctx, mod_);
-        let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-        let m0 = xa_cg_chk_fix2(isf1, isf2, tail(pr));
-        let m1 = xa_emit(m0, mov_rr(0, 7));
-        let m2 = xa_emit(m1, sar_ri(0, 3));
-        let m3 = xa_emit(m2, imul_rr(0, 6));
-        cons(head(pr), xa_finish_tail(intail, head(pr), m3))
+        let pr = xa_cg_pair_args_alu(e1, e2, ctx, mod_);
+        let m0 = xa_cg_chk_fix_alu(isf1, isf2, tail(pr));
+        let m1 = xa_emit(m0, sar_ri(0, 3));
+        let m2 = xa_emit(m1, imul_rr(0, 6));
+        cons(head(pr), xa_finish_tail(intail, head(pr), m2))
     }
 }
 
