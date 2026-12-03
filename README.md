@@ -388,6 +388,8 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 ## Benchmarks at a Glance
 
+> **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
+
 Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Pure compile time** and **pure steady-state runtime** (compile time excluded) are reported separately:
 
 ![Pure Compile Time: Cold Build Only](docs/assets/bench-compile-time.svg)
