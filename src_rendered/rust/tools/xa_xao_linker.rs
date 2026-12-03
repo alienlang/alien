@@ -2540,7 +2540,7 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
     let k = al_wrap((pc - 1));
     let is_bang = ((ptok == 1) && ((al_wrap((ni - i)) >= 4) && ((al_at(s, al_wrap((i + 1))) == 33) && ((k >= 0) && (k < 60)))));
     let um0 = al_at(nmst0, 7);
-    let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << k))) == 0)) { (um0 | al_wrap((1 << k))) } else { um0 });
+    let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << (k & 63)))) == 0)) { (um0 | al_wrap((1 << (k & 63)))) } else { um0 });
     map_put(map_put(nmst0, 7, um1), 8, al_wrap((ptok + 1)))
 } } else { nmst0 });
                 let nhst = (if ((hst == 4) || (hst == 7) || (hst == 8) || (hst == 11)) { hst } else { 0 });
@@ -2656,12 +2656,12 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
     let k = al_wrap((pc - 1));
     let is_bang = (if (ptok == 1) { (if al_truthy(is_sym) { ((tok.len() >= 2) && ((al_at(tok, 0) == 33) && ((k >= 0) && (k < 60)))) } else { None }) } else { None });
     let um0 = al_at(mst_tr, 7);
-    let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << k))) == 0)) { (um0 | al_wrap((1 << k))) } else { um0 });
+    let um1 = (if (al_truthy(is_bang) && ((um0 & al_wrap((1 << (k & 63)))) == 0)) { (um0 | al_wrap((1 << (k & 63)))) } else { um0 });
     map_put(map_put(mst_tr, 7, um1), 8, al_wrap((ptok + 1)))
 } } else { (if ((depth == al_wrap((bdepth + 4))) && al_truthy(is_sym) && (tok == "!unique") && (al_at(mst_tr, 8) == 2)) { {
     let k = al_wrap((pc - 1));
     let um0 = al_at(mst_tr, 7);
-    let um1 = (if ((k >= 0) && (k < 60) && ((um0 & al_wrap((1 << k))) == 0)) { (um0 | al_wrap((1 << k))) } else { um0 });
+    let um1 = (if ((k >= 0) && (k < 60) && ((um0 & al_wrap((1 << (k & 63)))) == 0)) { (um0 | al_wrap((1 << (k & 63)))) } else { um0 });
     map_put(mst_tr, 7, um1)
 } } else { mst_tr }) });
                     xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
@@ -4768,10 +4768,10 @@ pub fn xal_recv_hash_batches(rem: Val, hmap: Val, first_err: Val) -> Val {
     } else {
         let res = {
     let __xar_msg = recv(); // recv-match
-    if (Array.isArray(__xar_msg) && __xar_msg.length === 2 && (__xar_msg[0] === sym("err")) && true) {
+    if (is_vec(__xar_msg) && __xar_msg.len() == 2 && (__xar_msg[0] == sym("err"))) {
         let msg = __xar_msg[1];
         cons(None, msg)
-    } else if (Array.isArray(__xar_msg) && __xar_msg.length === 2 && (__xar_msg[0] === sym("ok")) && true) {
+    } else if (is_vec(__xar_msg) && __xar_msg.len() == 2 && (__xar_msg[0] == sym("ok"))) {
         let items = __xar_msg[1];
         cons(true, items)
     } else {
@@ -4901,7 +4901,7 @@ pub fn xal_scan_pool_loop(rem_jobs: Val, pending: Val, res_map: Val) -> Val {
     } else {
         let msg = {
     let __xar_msg = recv(); // recv-match
-    if (Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("ok")) && true && true && true) {
+    if (is_vec(__xar_msg) && __xar_msg.len() == 4 && (__xar_msg[0] == sym("ok"))) {
         let wpid = __xar_msg[1];
         let idx = __xar_msg[2];
         let sum_2 = __xar_msg[3];
@@ -5339,11 +5339,11 @@ pub fn xal_comp_pool_loop(rem_jobs: Val, pending: Val, first_err: Val) -> Val {
     } else {
         let msg = {
     let __xar_msg = recv(); // recv-match
-    if (Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("err")) && true && true) {
+    if (is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("err"))) {
         let wpid = __xar_msg[1];
         let err = __xar_msg[2];
         cons(wpid, err)
-    } else if (Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("ok")) && true && true) {
+    } else if (is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("ok"))) {
         let wpid = __xar_msg[1];
         let _ok = __xar_msg[2];
         cons(wpid, None)
@@ -6834,7 +6834,7 @@ pub fn xal_join_rt_actor(rt_pid: Val) -> Val {
         None
     } else {
         let __xar_msg = recv(); // recv-match
-        if (Array.isArray(__xar_msg) && __xar_msg.length === 3 && (__xar_msg[0] === sym("rt-done")) && true && true) && (|pid, err| (pid == rt_pid))(__xar_msg[1], __xar_msg[2]) {
+        if (is_vec(__xar_msg) && __xar_msg.len() == 3 && (__xar_msg[0] == sym("rt-done"))) && (|pid, err| (pid == rt_pid))(__xar_msg[1], __xar_msg[2]) {
             let pid = __xar_msg[1];
             let err = __xar_msg[2];
             err

@@ -5259,9 +5259,9 @@ pub fn xaire_eval_h_fx_op(op: Val, a: Val, b: Val) -> Val {
     } else if (op == "h.fx.xor") {
         (true, (a ^ b))
     } else if (op == "h.fx.shl") {
-        (true, al_wrap((a << (b & 63))))
+        (true, al_wrap((a << ((b & 63) & 63))))
     } else if (op == "h.fx.shr") {
-        (true, (a >> (b & 63)))
+        (true, (a >> ((b & 63) & 63)))
     } else {
         (None, vec![sym("trap"), "user", concat("unknown h.fx op ", op)])
     }

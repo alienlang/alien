@@ -7,6 +7,43 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
+def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+    if type(x) is int: return x
+    if type(x) is float:
+        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
+        return int(x)
+    if type(x) is str:
+        i, n = 0, len(x)
+        while i < n and x[i] in " \t\n\r": i += 1
+        j = i + 1 if i < n and x[i] in "+-" else i
+        k = j
+        while k < n and "0" <= x[k] <= "9": k += 1
+        return int(x[i:k]) if k > j else 0
+    raise TypeError("int: unsupported operand")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -80,15 +117,15 @@ def xa_std_proper_list_p(v):
 
 # Maps backslash, quote, newline, tab, and CR byte codes to Lisp string escapes; passes others through.
 def xa_std_esc_char(cc, ch):
-    if (cc == 92):
+    if al_equal(cc, 92):
         return "\\\\"
-    elif (cc == 34):
+    elif al_equal(cc, 34):
         return "\\\""
-    elif (cc == 10):
+    elif al_equal(cc, 10):
         return "\\n"
-    elif (cc == 9):
+    elif al_equal(cc, 9):
         return "\\t"
-    elif (cc == 13):
+    elif al_equal(cc, 13):
         return "\\r"
     else:
         return ch
@@ -99,7 +136,7 @@ def xa_std_esc_run(s, idx, lim):
         return idx
     else:
         cc = al_at(s, idx)
-        if ((cc == 92) or (cc == 34) or (cc == 10) or (cc == 9) or (cc == 13)):
+        if (al_equal(cc, 92) or al_equal(cc, 34) or al_equal(cc, 10) or al_equal(cc, 9) or al_equal(cc, 13)):
             return idx
         else:
             return xa_std_esc_run(s, (idx + 1), lim)
@@ -123,14 +160,14 @@ def xa_std_is_quote_form(v):
         return None
     else:
         hd = head(v)
-        if (not (hd == sym("quote"))):
+        if (not al_equal(hd, sym("quote"))):
             return None
         else:
             tl = tail(v)
             if (pairp(tl) is None):
                 return None
             else:
-                return (tail(tl) is None)
+                return al_bool((tail(tl) is None))
 
 # Splits a proper or improper list into (reversed-elements . final-tail) iteratively.
 def xa_std_collect_list(cur, acc):
@@ -184,7 +221,7 @@ def xa_std_fmt_loop(stk, out, lp, rp):
         rem = tail(stk)
         tag = head(top)
         item = tail(top)
-        if (tag == 0):
+        if al_equal(tag, 0):
             return xa_std_fmt_loop(rem, cons(item, out), lp, rp)
         elif (item is None):
             return xa_std_fmt_loop(rem, cons("nil", out), lp, rp)
@@ -318,30 +355,30 @@ def xa_std_pr_while(val, ind, stk, out, lp, rp):
 def xa_std_pr_dispatch(val, ind, stk, out, lp, rp):
     hd = head(val)
     n = xa_std_list_len_loop(val, 0)
-    if ((hd == sym("defun")) and (n >= 4)):
+    if (al_equal(hd, sym("defun")) and (n >= 4)):
         return xa_std_pr_defun(val, ind, stk, out, lp, rp)
     else:
         flat = xa_std_format_sexp(val)
         totlen = (al_len(flat) + ind)
         if (totlen <= 88):
             return xa_std_pr_loop(stk, cons(flat, out), lp, rp)
-        elif ((hd == sym("let")) and (n >= 3) and pairp(nth(1, val))):
+        elif (al_equal(hd, sym("let")) and (n >= 3) and pairp(nth(1, val))):
             return xa_std_pr_let(val, ind, stk, out, lp, rp)
-        elif ((hd == sym("if")) and (n == 3)):
+        elif (al_equal(hd, sym("if")) and al_equal(n, 3)):
             return xa_std_pr_if(val, ind, stk, out, lp, rp)
-        elif ((hd == sym("if")) and (n == 4)):
+        elif (al_equal(hd, sym("if")) and al_equal(n, 4)):
             return xa_std_pr_if(val, ind, stk, out, lp, rp)
-        elif ((hd == sym("list")) and (n >= 4)):
+        elif (al_equal(hd, sym("list")) and (n >= 4)):
             return xa_std_pr_block("list", tail(val), ind, stk, out, lp, rp)
-        elif ((hd == sym("catch-return")) and (n >= 2)):
+        elif (al_equal(hd, sym("catch-return")) and (n >= 2)):
             return xa_std_pr_block("catch-return", tail(val), ind, stk, out, lp, rp)
-        elif ((hd == sym("while")) and (n >= 3)):
+        elif (al_equal(hd, sym("while")) and (n >= 3)):
             return xa_std_pr_while(val, ind, stk, out, lp, rp)
-        elif ((hd == sym("progn")) and (n >= 2)):
+        elif (al_equal(hd, sym("progn")) and (n >= 2)):
             return xa_std_pr_block("progn", tail(val), ind, stk, out, lp, rp)
-        elif ((hd == sym("and")) and (n >= 3)):
+        elif (al_equal(hd, sym("and")) and (n >= 3)):
             return xa_std_pr_block("and", tail(val), ind, stk, out, lp, rp)
-        elif ((hd == sym("or")) and (n >= 3)):
+        elif (al_equal(hd, sym("or")) and (n >= 3)):
             return xa_std_pr_block("or", tail(val), ind, stk, out, lp, rp)
         else:
             return xa_std_pr_loop(stk, cons(flat, out), lp, rp)
@@ -356,7 +393,7 @@ def xa_std_pr_loop(stk, out, lp, rp):
         tag = head(top)
         val = nth(1, top)
         ind = nth(2, top)
-        if (tag == 0):
+        if al_equal(tag, 0):
             return xa_std_pr_loop(rem, cons(val, out), lp, rp)
         elif (pairp(val) is None):
             return xa_std_pr_loop(rem, cons(xa_std_format_sexp(val), out), lp, rp)
@@ -389,14 +426,14 @@ def xa_std_format_program(forms):
 
 # Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
 def xa_std_is_ws(cc):
-    return ((cc == 32) or ((cc == 9) or ((cc == 10) or (cc == 13))))
+    return (al_equal(cc, 32) or (al_equal(cc, 9) or (al_equal(cc, 10) or al_equal(cc, 13))))
 
 # Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
 def xa_std_is_delim(cc):
     if al_truthy(xa_std_is_ws(cc)):
         return True
     else:
-        return ((cc == 40) or ((cc == 41) or ((cc == 59) or ((cc == 34) or ((cc == 39) or ((cc == 44) or (cc == 96)))))))
+        return (al_equal(cc, 40) or (al_equal(cc, 41) or (al_equal(cc, 59) or (al_equal(cc, 34) or (al_equal(cc, 39) or (al_equal(cc, 44) or al_equal(cc, 96)))))))
 
 # Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 def xa_std_skip_comment(s, idx, n):
@@ -404,7 +441,7 @@ def xa_std_skip_comment(s, idx, n):
         return idx
     else:
         cc = char_code(string_ref(s, idx))
-        if (cc == 10):
+        if al_equal(cc, 10):
             return idx
         else:
             return xa_std_skip_comment(s, (idx + 1), n)
@@ -422,15 +459,15 @@ def xa_std_scan_atom(s, idx, n):
 
 # Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 def xa_std_unesc(ch):
-    if (ch == "n"):
+    if al_equal(ch, "n"):
         return "\n"
-    elif (ch == "t"):
+    elif al_equal(ch, "t"):
         return "\t"
-    elif (ch == "r"):
+    elif al_equal(ch, "r"):
         return "\r"
-    elif (ch == "\""):
+    elif al_equal(ch, "\""):
         return "\""
-    elif (ch == "\\"):
+    elif al_equal(ch, "\\"):
         return "\\"
     else:
         return ch
@@ -441,7 +478,7 @@ def xa_std_scan_run(s, idx, n, term):
         return idx
     else:
         cc = al_at(s, idx)
-        if ((cc == term) or (cc == 92)):
+        if (al_equal(cc, term) or al_equal(cc, 92)):
             return idx
         else:
             return xa_std_scan_run(s, (idx + 1), n, term)
@@ -451,11 +488,11 @@ def xa_std_scan_str(s, idx, n, acc, term):
     e = xa_std_scan_run(s, idx, n, term)
     acc2 = (cons(al_sub(s, idx, e), acc) if (e > idx) else acc)
     if ((e + 1) >= n):
-        if ((e < n) and (al_at(s, e) == term)):
+        if ((e < n) and al_equal(al_at(s, e), term)):
             return cons((e + 1), xa_std_join_rev(acc2))
         else:
-            raise RuntimeError(("Unterminated string literal" if (term == 34) else "Unterminated |symbol|"))
-    elif (al_at(s, e) == term):
+            raise RuntimeError(("Unterminated string literal" if al_equal(term, 34) else "Unterminated |symbol|"))
+    elif al_equal(al_at(s, e), term):
         return cons((e + 1), xa_std_join_rev(acc2))
     else:
         return xa_std_scan_str_esc(s, e, n, acc2, term)
@@ -474,26 +511,26 @@ def xa_std_tok_loop(s, idx, n, acc):
         cc = char_code(string_ref(s, idx))
         if al_truthy(xa_std_is_ws(cc)):
             return xa_std_tok_loop(s, (idx + 1), n, acc)
-        elif (cc == 59):
+        elif al_equal(cc, 59):
             return xa_std_tok_comment(s, (idx + 1), n, acc)
-        elif ((cc == 35) and ((idx + 1) < n) and (char_code(string_ref(s, (idx + 1))) == 40)):
+        elif (al_equal(cc, 35) and ((idx + 1) < n) and al_equal(char_code(string_ref(s, (idx + 1))), 40)):
             return xa_std_tok_loop(s, (idx + 2), n, cons(cons(6, None), acc))
-        elif (cc == 40):
+        elif al_equal(cc, 40):
             return xa_std_tok_loop(s, (idx + 1), n, cons(cons(1, None), acc))
-        elif (cc == 41):
+        elif al_equal(cc, 41):
             return xa_std_tok_loop(s, (idx + 1), n, cons(cons(2, None), acc))
-        elif (cc == 39):
+        elif al_equal(cc, 39):
             return xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quote")), acc))
-        elif (cc == 96):
+        elif al_equal(cc, 96):
             return xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quasiquote")), acc))
-        elif (cc == 44):
-            if (((idx + 1) < n) and (char_code(string_ref(s, (idx + 1))) == 64)):
+        elif al_equal(cc, 44):
+            if (((idx + 1) < n) and al_equal(char_code(string_ref(s, (idx + 1))), 64)):
                 return xa_std_tok_loop(s, (idx + 2), n, cons(cons(3, sym("unquote-splicing")), acc))
             else:
                 return xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("unquote")), acc))
-        elif (cc == 34):
+        elif al_equal(cc, 34):
             return xa_std_tok_str(s, (idx + 1), n, acc)
-        elif (cc == 124):
+        elif al_equal(cc, 124):
             return xa_std_tok_bar(s, (idx + 1), n, acc)
         else:
             end = xa_std_scan_atom(s, idx, n)
@@ -533,11 +570,11 @@ def xa_std_all_digits(s, idx, n):
 # Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
 def xa_std_is_int_str(s):
     n = al_len(s)
-    if (n == 0):
+    if al_equal(n, 0):
         return None
     else:
         c0 = char_code(string_ref(s, 0))
-        if ((c0 == 45) and (n > 1)):
+        if (al_equal(c0, 45) and (n > 1)):
             return xa_std_all_digits(s, 1, n)
         else:
             return xa_std_all_digits(s, 0, n)
@@ -548,10 +585,10 @@ def xa_std_is_int_str(s):
 # "1.2.3" "0x1f" "a.b" "1/2" stay symbols; inf / nan have no literal.  Value: xa-std-f64-parse (correctly rounded).
 # Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
 def xa_std_fl_exp_end(s, i, n):
-    if ((i < n) and ((al_at(s, i) == 101) or (al_at(s, i) == 69))):
-        j = ((i + 2) if (((i + 1) < n) and ((al_at(s, (i + 1)) == 45) or (al_at(s, (i + 1)) == 43))) else (i + 1))
+    if ((i < n) and (al_equal(al_at(s, i), 101) or al_equal(al_at(s, i), 69))):
+        j = ((i + 2) if (((i + 1) < n) and (al_equal(al_at(s, (i + 1)), 45) or al_equal(al_at(s, (i + 1)), 43))) else (i + 1))
         k = xa_std_f64_scan_digits(s, j, n)
-        if (k == j):
+        if al_equal(k, j):
             return -1
         else:
             return k
@@ -562,31 +599,31 @@ def xa_std_fl_exp_end(s, i, n):
 def xa_std_fl_lit_p(s):
     n = al_len(s)
     c0 = (al_at(s, 0) if (n > 0) else 0)
-    i1 = (1 if ((c0 == 45) or (c0 == 43)) else 0)
+    i1 = (1 if (al_equal(c0, 45) or al_equal(c0, 43)) else 0)
     e1 = xa_std_f64_scan_digits(s, i1, n)
-    if (e1 == i1):
+    if al_equal(e1, i1):
         return None
     else:
-        dot = ((e1 < n) and (al_at(s, e1) == 46))
+        dot = (al_bool((e1 < n)) and al_equal(al_at(s, e1), 46))
         e2 = (xa_std_f64_scan_digits(s, (e1 + 1), n) if al_truthy(dot) else e1)
-        if (al_truthy(dot) and (e2 == (e1 + 1))):
+        if (al_truthy(dot) and al_equal(e2, (e1 + 1))):
             return None
         else:
             e3 = xa_std_fl_exp_end(s, e2, n)
-            return ((dot if al_truthy(dot) else (e3 > e2)) if (e3 == n) else None)
+            return ((dot if al_truthy(dot) else al_bool((e3 > e2))) if al_equal(e3, n) else None)
 
 # Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
 def xa_std_parse_atom(s):
     low = string_downcase(s)
-    if (low == "nil"):
+    if al_equal(low, "nil"):
         return None
-    elif (low == "t"):
+    elif al_equal(low, "t"):
         return True
     elif al_truthy(xa_std_is_int_str(s)):
-        return int(s)
+        return al_int(s)
     elif al_truthy(xa_std_fl_lit_p(s)):
         return xa_std_f64_parse(s)
-    elif (s == "."):
+    elif al_equal(s, "."):
         return xa_std_dot_marker()
     else:
         return string_to_symbol(s)
@@ -607,7 +644,7 @@ def xa_std_dot_marker():
 # Identifies the NaN dotted-pair sentinel via x != x (unique because NaN has no reader literal).
 def xa_std_dot_p(x):
     if f64p(x):
-        return (not (x == x))
+        return al_bool((not al_num_eq(x, x)))
     else:
         return None
 
@@ -652,7 +689,7 @@ def xa_std_close_vec(ritems):
 
 # Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
 def xa_std_close_frame(fkind, ritems):
-    if (fkind == 2):
+    if al_equal(fkind, 2):
         return xa_std_close_vec(ritems)
     else:
         return xa_std_close_list(ritems)
@@ -681,17 +718,17 @@ def xa_std_parse_loop(toks, stk, kstk, qstk):
         rem = tail(toks)
         kind = head(tok)
         val = tail(tok)
-        if (kind == 3):
+        if al_equal(kind, 3):
             return xa_std_parse_loop(rem, stk, kstk, cons(cons(val, head(qstk)), tail(qstk)))
-        elif (kind == 1):
+        elif al_equal(kind, 1):
             return xa_std_parse_loop(rem, cons(None, stk), cons(1, kstk), cons(None, qstk))
-        elif (kind == 6):
+        elif al_equal(kind, 6):
             return xa_std_parse_loop(rem, cons(None, stk), cons(2, kstk), cons(None, qstk))
-        elif (kind == 2):
+        elif al_equal(kind, 2):
             return xa_std_parse_rparen(rem, stk, kstk, qstk)
-        elif (kind == 4):
+        elif al_equal(kind, 4):
             return xa_std_attach(val, stk, kstk, qstk, rem)
-        elif (kind == 7):
+        elif al_equal(kind, 7):
             return xa_std_attach(string_to_symbol(val), stk, kstk, qstk, rem)
         else:
             atom = xa_std_parse_atom(val)
@@ -718,7 +755,7 @@ def xa_std_parse_lisp(src):
 # as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
 # Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
 def xa_std_sym_bad_char(cc):
-    return ((cc == 32) or ((cc == 9) or ((cc == 10) or ((cc == 13) or ((cc == 40) or ((cc == 41) or ((cc == 59) or ((cc == 39) or ((cc == 34) or ((cc == 96) or ((cc == 44) or ((cc == 124) or (cc == 92)))))))))))))
+    return (al_equal(cc, 32) or (al_equal(cc, 9) or (al_equal(cc, 10) or (al_equal(cc, 13) or (al_equal(cc, 40) or (al_equal(cc, 41) or (al_equal(cc, 59) or (al_equal(cc, 39) or (al_equal(cc, 34) or (al_equal(cc, 96) or (al_equal(cc, 44) or (al_equal(cc, 124) or al_equal(cc, 92)))))))))))))
 
 # Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 def xa_std_sym_scan(s, i, n):
@@ -732,13 +769,13 @@ def xa_std_sym_scan(s, i, n):
 # Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
 def xa_std_sym_needs_bar(s):
     n = al_len(s)
-    if (n == 0):
+    if al_equal(n, 0):
         return True
-    elif (s == "nil"):
+    elif al_equal(s, "nil"):
         return True
-    elif (s == "."):
+    elif al_equal(s, "."):
         return True
-    elif (al_at(s, 0) == 35):
+    elif al_equal(al_at(s, 0), 35):
         return True
     elif al_truthy(xa_std_is_int_str(s)):
         return True
@@ -753,7 +790,7 @@ def xa_std_sym_bar_run(s, i, n):
         return i
     else:
         cc = al_at(s, i)
-        if ((cc == 124) or (cc == 92)):
+        if (al_equal(cc, 124) or al_equal(cc, 92)):
             return i
         else:
             return xa_std_sym_bar_run(s, (i + 1), n)
@@ -765,7 +802,7 @@ def xa_std_sym_bar_esc(s, i, n, acc):
     if (e >= n):
         return xa_std_join_rev(cons("|", acc2))
     else:
-        return xa_std_sym_bar_esc(s, (e + 1), n, cons(("\\|" if (al_at(s, e) == 124) else "\\\\"), acc2))
+        return xa_std_sym_bar_esc(s, (e + 1), n, cons(("\\|" if al_equal(al_at(s, e), 124) else "\\\\"), acc2))
 
 # Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse.
 def xa_std_sym_repr(s):
@@ -779,10 +816,10 @@ def xa_std_sym_repr(s):
 def xa_std_pow(b, n, acc):
     if (n <= 0):
         return acc
-    elif ((n % 2) == 1):
-        return xa_std_pow((b * b), (n // 2), (acc * b))
+    elif al_equal((n % 2), 1):
+        return xa_std_pow((b * b), al_div(n, 2), (acc * b))
     else:
-        return xa_std_pow((b * b), (n // 2), acc)
+        return xa_std_pow((b * b), al_div(n, 2), acc)
 
 # Returns exact 2^64 as an f64 for 64-bit exponent steps in xa-std-f64-ldexp.
 def xa_std_f_two64():
@@ -797,12 +834,12 @@ def xa_std_bitlen_lo(n, acc):
     if (n < 1):
         return acc
     else:
-        return xa_std_bitlen_lo((n // 2), (acc + 1))
+        return xa_std_bitlen_lo(al_div(n, 2), (acc + 1))
 
 # Computes exact BigInt bit-length in 64-bit chunks before falling through to xa-std-bitlen-lo.
 def xa_std_bitlen(n, acc, p64):
     if (n >= p64):
-        return xa_std_bitlen((n // p64), (acc + 64), p64)
+        return xa_std_bitlen(al_div(n, p64), (acc + 64), p64)
     else:
         return xa_std_bitlen_lo(n, acc)
 
@@ -839,16 +876,16 @@ def xa_std_f64_round(num, den, k, neg):
     nd = xa_std_nd_scaled(num, den, k)
     nn = head(nd)
     dd = tail(nd)
-    q = (nn // dd)
+    q = al_div(nn, dd)
     r2 = ((nn % dd) * 2)
-    return xa_std_f64_build(((q + 1) if (r2 > dd) else (q if (r2 < dd) else ((q + 1) if ((q % 2) == 1) else q))), k, neg)
+    return xa_std_f64_build(((q + 1) if (r2 > dd) else (q if (r2 < dd) else ((q + 1) if al_equal((q % 2), 1) else q))), k, neg)
 
 # Picks the binary shift placing num/den into the 53-bit normal significand band (clamping at subnormal 1074).
 def xa_std_f64_from_ratio(num, den, neg):
     p64 = xa_std_pow(2, 64, 1)
     k0 = (52 - (xa_std_bitlen(num, 0, p64) - xa_std_bitlen(den, 0, p64)))
     nd = xa_std_nd_scaled(num, den, k0)
-    k1 = ((k0 + 1) if ((head(nd) // tail(nd)) < 4503599627370496) else k0)
+    k1 = ((k0 + 1) if (al_div(head(nd), tail(nd)) < 4503599627370496) else k0)
     return xa_std_f64_round(num, den, (1074 if (k1 > 1074) else k1), neg)
 
 # Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
@@ -874,7 +911,7 @@ def xa_std_f64_skipws(s, i, n):
         return i
     else:
         c = al_at(s, i)
-        if ((c == 32) or (c == 9) or (c == 10) or (c == 13)):
+        if (al_equal(c, 32) or al_equal(c, 9) or al_equal(c, 10) or al_equal(c, 13)):
             return xa_std_f64_skipws(s, (i + 1), n)
         else:
             return i
@@ -903,11 +940,11 @@ def xa_std_f64_exp_val(s, i, n, acc):
 
 # Parses an optional signed [eE][+-]?DIGITS exponent suffix, returning 0 if absent.
 def xa_std_f64_exp(s, i, n):
-    if ((i < n) and ((al_at(s, i) == 101) or (al_at(s, i) == 69))):
+    if ((i < n) and (al_equal(al_at(s, i), 101) or al_equal(al_at(s, i), 69))):
         c = (al_at(s, (i + 1)) if ((i + 1) < n) else 0)
-        if (c == 45):
+        if al_equal(c, 45):
             return (0 - xa_std_f64_exp_val(s, (i + 2), n, 0))
-        elif (c == 43):
+        elif al_equal(c, 43):
             return xa_std_f64_exp_val(s, (i + 2), n, 0)
         else:
             return xa_std_f64_exp_val(s, (i + 1), n, 0)
@@ -916,7 +953,7 @@ def xa_std_f64_exp(s, i, n):
 
 # Advances past leading '0' characters in the concatenated decimal significand.
 def xa_std_f64_lead0(s, i, n):
-    if ((i < n) and (al_at(s, i) == 48)):
+    if ((i < n) and al_equal(al_at(s, i), 48)):
         return xa_std_f64_lead0(s, (i + 1), n)
     else:
         return i
@@ -925,7 +962,7 @@ def xa_std_f64_lead0(s, i, n):
 def xa_std_f64_any_nz(s, i, n):
     if (i >= n):
         return None
-    elif (al_at(s, i) == 48):
+    elif al_equal(al_at(s, i), 48):
         return xa_std_f64_any_nz(s, (i + 1), n)
     else:
         return True
@@ -942,22 +979,22 @@ def xa_std_f64_from_digits(all, f, ex, neg):
     else:
         sig = (nl - z)
         if (sig > 800):
-            d = int((al_sub(all, z, (z + 800)) + ("1" if al_truthy(xa_std_f64_any_nz(all, (z + 800), nl)) else "0")))
+            d = al_int((al_sub(all, z, (z + 800)) + ("1" if al_truthy(xa_std_f64_any_nz(all, (z + 800), nl)) else "0")))
             return xa_std_f64_conv(d, ((ex - f) + (sig - 801)), 801, neg)
         else:
-            return xa_std_f64_conv(int(al_sub(all, z, nl)), (ex - f), sig, neg)
+            return xa_std_f64_conv(al_int(al_sub(all, z, nl)), (ex - f), sig, neg)
 
 # Exact round-to-nearest-even decimal string to f64 parser backing parse-lisp and runtime hook xfn___xa_f64_parse.
 def xa_std_f64_parse(s):
     n = al_len(s)
     i0 = xa_std_f64_skipws(s, 0, n)
     c0 = (al_at(s, i0) if (i0 < n) else 0)
-    i1 = ((i0 + 1) if ((c0 == 45) or (c0 == 43)) else i0)
+    i1 = ((i0 + 1) if (al_equal(c0, 45) or al_equal(c0, 43)) else i0)
     e1 = xa_std_f64_scan_digits(s, i1, n)
-    dot = ((e1 < n) and (al_at(s, e1) == 46))
+    dot = (al_bool((e1 < n)) and al_equal(al_at(s, e1), 46))
     e2 = (xa_std_f64_scan_digits(s, (e1 + 1), n) if al_truthy(dot) else e1)
     fs = (al_sub(s, (e1 + 1), e2) if al_truthy(dot) else "")
-    return xa_std_f64_from_digits((al_sub(s, i1, e1) + fs), al_len(fs), xa_std_f64_exp(s, e2, n), ((c0 == 45) and ((e1 > i1) or (e2 > (e1 + 1)))))
+    return xa_std_f64_from_digits((al_sub(s, i1, e1) + fs), al_len(fs), xa_std_f64_exp(s, e2, n), (al_equal(c0, 45) and (al_bool((e1 > i1)) or al_bool((e2 > (e1 + 1))))))
 
 # Maps a 4-bit nibble (0..15) to its lowercase hex digit for JSON \u00xx escapes.
 def xa_std_jx_hex(d):
@@ -971,7 +1008,7 @@ def xa_std_jx_u00(c):
 def xa_std_jx_cont(s, i, n):
     if (i < n):
         b = al_at(s, i)
-        return ((b >= 128) and (b < 192))
+        return (al_bool((b >= 128)) and al_bool((b < 192)))
     else:
         return None
 
@@ -979,19 +1016,19 @@ def xa_std_jx_cont(s, i, n):
 def xa_std_jx_in(s, i, n, lo, hi):
     if (i < n):
         b = al_at(s, i)
-        return ((b >= lo) and (b <= hi))
+        return (al_bool((b >= lo)) and al_bool((b <= hi)))
     else:
         return None
 
 # Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 def xa_std_jx_seq4(s, i, n, c):
-    return ((xa_std_jx_cont(s, al_wrap((i + 3)), n) if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) else None) if al_truthy((xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) if (c == 240) else (xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) if (c == 244) else xa_std_jx_cont(s, al_wrap((i + 1)), n)))) else None)
+    return ((xa_std_jx_cont(s, al_wrap((i + 3)), n) if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) else None) if al_truthy((xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) if al_num_eq(c, 240) else (xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) if al_num_eq(c, 244) else xa_std_jx_cont(s, al_wrap((i + 1)), n)))) else None)
 
 # Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 def xa_std_jx_seq3(s, i, n, c):
-    if (c == 224):
+    if al_num_eq(c, 224):
         return (xa_std_jx_cont(s, al_wrap((i + 2)), n) if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191)) else None)
-    elif (c == 237):
+    elif al_num_eq(c, 237):
         return (xa_std_jx_cont(s, al_wrap((i + 2)), n) if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159)) else None)
     else:
         return (xa_std_jx_cont(s, al_wrap((i + 2)), n) if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) else None)
@@ -1015,15 +1052,15 @@ def xa_std_jx_seq(s, i, n, c):
 
 # Escapes JSON-special ASCII bytes and control characters (< 0x20) while passing printable ASCII raw.
 def xa_std_jx_ascii(s, i, c):
-    if (c == 34):
+    if al_num_eq(c, 34):
         return "\\\""
-    elif (c == 92):
+    elif al_num_eq(c, 92):
         return "\\\\"
-    elif (c == 10):
+    elif al_num_eq(c, 10):
         return "\\n"
-    elif (c == 13):
+    elif al_num_eq(c, 13):
         return "\\r"
-    elif (c == 9):
+    elif al_num_eq(c, 9):
         return "\\t"
     elif (c < 32):
         return xa_std_jx_u00(c)
@@ -1061,7 +1098,7 @@ def xa_std_json_str(s):
 # Identifies an f64-vec by its "#<f64-vec:" printed prefix where no dedicated Lisp predicate exists.
 def xa_std_f64v_name_p(s):
     if (al_len(s) >= 10):
-        return (al_sub(s, 0, 10) == "#<f64-vec:")
+        return al_equal(al_sub(s, 0, 10), "#<f64-vec:")
     else:
         return None
 
@@ -1070,16 +1107,16 @@ def xa_std_kr_tail(v):
     s = format_sexp(v)
     c = al_at(s, 0)
     n = al_len(s)
-    if (c == 34):
+    if al_equal(c, 34):
         return 8
-    elif (c == 35):
+    elif al_equal(c, 35):
         if al_truthy(xa_std_f64v_name_p(s)):
             return 11
-        elif ((n >= 10) and (al_sub(s, 0, 10) == "#<f32-vec:")):
+        elif ((n >= 10) and al_equal(al_sub(s, 0, 10), "#<f32-vec:")):
             return 12
-        elif ((n >= 10) and (al_sub(s, 0, 10) == "#<i32-vec:")):
+        elif ((n >= 10) and al_equal(al_sub(s, 0, 10), "#<i32-vec:")):
             return 13
-        elif ((n >= 9) and (al_sub(s, 0, 9) == "#<u8-vec:")):
+        elif ((n >= 9) and al_equal(al_sub(s, 0, 9), "#<u8-vec:")):
             return 14
         else:
             return 10
@@ -1122,8 +1159,8 @@ def xa_std_cmp_f64(a, b):
         return -1
     elif (a > b):
         return 1
-    elif (a == b):
-        if (a == f64(0)):
+    elif al_num_eq(a, b):
+        if al_num_eq(a, f64(0)):
             ra = (f64(1) / a)
             rb = (f64(1) / b)
             if (ra < rb):
@@ -1134,9 +1171,9 @@ def xa_std_cmp_f64(a, b):
                 return 0
         else:
             return 0
-    elif (a == a):
+    elif al_num_eq(a, a):
         return -1
-    elif (b == b):
+    elif al_num_eq(b, b):
         return 1
     else:
         return 0
@@ -1169,18 +1206,18 @@ def xa_std_pk_loop(r, a, b, i, n):
     if (i >= n):
         return 0
     else:
-        va = (al_vec_ref(a, i) if (r == 9) else al_at(a, i))
-        vb = (al_vec_ref(b, i) if (r == 9) else al_at(b, i))
+        va = (al_vec_ref(a, i) if al_equal(r, 9) else al_at(a, i))
+        vb = (al_vec_ref(b, i) if al_equal(r, 9) else al_at(b, i))
         c = xa_std_cmp_num(va, vb)
-        if (c == 0):
+        if al_equal(c, 0):
             return xa_std_pk_loop(r, a, b, (i + 1), n)
         else:
             return c
 
 # Compares packed integer vectors by length first, then element-wise.
 def xa_std_pk_cmp(r, a, b):
-    la = (al_len(a) if (r == 9) else al_len(a))
-    lb = (al_len(b) if (r == 9) else al_len(b))
+    la = (al_len(a) if al_equal(r, 9) else al_len(a))
+    lb = (al_len(b) if al_equal(r, 9) else al_len(b))
     if (la < lb):
         return -1
     elif (la > lb):
@@ -1190,13 +1227,13 @@ def xa_std_pk_cmp(r, a, b):
 
 # Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 def xa_std_atom_cmp(r, a, b):
-    if (r == 0):
+    if al_equal(r, 0):
         return xa_std_cmp_num(a, b)
-    elif (r == 1):
+    elif al_equal(r, 1):
         return xa_std_cmp_f64(a, b)
-    elif (r == 2):
+    elif al_equal(r, 2):
         return xa_std_cmp_str(a, b)
-    elif (r == 3):
+    elif al_equal(r, 3):
         return xa_std_cmp_str(str(a), str(b))
     else:
         return 0
@@ -1242,18 +1279,18 @@ def xa_std_fv_loop(r, a, b, i, n):
     if (i >= n):
         return 0
     else:
-        va = (f64_vec_ref(a, i) if (r == 11) else al_at(a, i))
-        vb = (f64_vec_ref(b, i) if (r == 11) else al_at(b, i))
+        va = (f64_vec_ref(a, i) if al_equal(r, 11) else al_at(a, i))
+        vb = (f64_vec_ref(b, i) if al_equal(r, 11) else al_at(b, i))
         c = xa_std_cmp_f64(va, vb)
-        if (c == 0):
+        if al_equal(c, 0):
             return xa_std_fv_loop(r, a, b, (i + 1), n)
         else:
             return c
 
 # Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 def xa_std_fv_cmp(r, a, b):
-    la = (f64_vec_len(a) if (r == 11) else al_len(a))
-    lb = (f64_vec_len(b) if (r == 11) else al_len(b))
+    la = (f64_vec_len(a) if al_equal(r, 11) else al_len(a))
+    lb = (f64_vec_len(b) if al_equal(r, 11) else al_len(b))
     if (la < lb):
         return -1
     elif (la > lb):
@@ -1263,19 +1300,19 @@ def xa_std_fv_cmp(r, a, b):
 
 # Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
 def xa_std_kcmp_raw(r, a, b, rest):
-    c = (xa_std_pk_cmp(r, a, b) if ((r == 9) or (r == 13) or (r == 14)) else (xa_std_fv_cmp(r, a, b) if ((r == 11) or (r == 12)) else xa_std_cmp_str(str(a), str(b))))
-    if (c == 0):
+    c = (xa_std_pk_cmp(r, a, b) if (al_equal(r, 9) or al_equal(r, 13) or al_equal(r, 14)) else (xa_std_fv_cmp(r, a, b) if (al_equal(r, 11) or al_equal(r, 12)) else xa_std_cmp_str(str(a), str(b))))
+    if al_equal(c, 0):
         return xa_std_kcmp_loop(rest)
     else:
         return c
 
 # Expands same-rank compound keys (pair, vec, map) onto the worklist or delegates to xa-std-kcmp-raw.
 def xa_std_kcmp_step(r, a, b, rest):
-    if (r == 5):
+    if al_equal(r, 5):
         return xa_std_kcmp_loop(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rest)))
-    elif (r == 6):
+    elif al_equal(r, 6):
         return xa_std_kcmp_vec(a, b, al_len(a), al_len(b), rest)
-    elif (r == 7):
+    elif al_equal(r, 7):
         return xa_std_kcmp_map(a, b, rest)
     else:
         return xa_std_kcmp_raw(r, a, b, rest)
@@ -1296,7 +1333,7 @@ def xa_std_kcmp_loop(stk):
             return 1
         elif (ra < 5):
             c = xa_std_atom_cmp(ra, a, b)
-            if (c == 0):
+            if al_equal(c, 0):
                 return xa_std_kcmp_loop(tail(stk))
             else:
                 return c
@@ -1307,25 +1344,25 @@ def xa_std_kcmp_loop(stk):
 # merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
 def xa_std_deco(k):
     r = xa_std_kr(k)
-    return cons(r, cons((str(k) if (r == 3) else (str(k) if (r == 8) else (str(k) if (r == 10) else k))), k))
+    return cons(r, cons((str(k) if al_equal(r, 3) else (str(k) if al_equal(r, 8) else (str(k) if al_equal(r, 10) else k))), k))
 
 # Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
 def xa_std_dcmp_aux(r, x, y):
     a = head(tail(x))
     b = head(tail(y))
-    if (r == 0):
+    if al_equal(r, 0):
         return xa_std_cmp_num(a, b)
-    elif (r == 2):
+    elif al_equal(r, 2):
         return xa_std_cmp_str(a, b)
-    elif (r == 1):
+    elif al_equal(r, 1):
         return xa_std_cmp_f64(a, b)
-    elif (r == 4):
+    elif al_equal(r, 4):
         return 0
-    elif (r == 3):
+    elif al_equal(r, 3):
         return xa_std_cmp_str(a, b)
-    elif (r == 8):
+    elif al_equal(r, 8):
         return xa_std_cmp_str(a, b)
-    elif (r == 10):
+    elif al_equal(r, 10):
         return xa_std_cmp_str(a, b)
     else:
         return xa_std_kcmp_loop([cons(tail(tail(x)), tail(tail(y)))])
@@ -1380,7 +1417,7 @@ def xa_std_undeco_rev(xs, acc):
 # Iterates alternating-direction bottom-up merge passes until one run remains, then undecorates to ascending order.
 def xa_std_ms_loop(runs, dir):
     if (tail(runs) is None):
-        return xa_std_undeco_rev((reverse(head(runs)) if (dir == 1) else head(runs)), None)
+        return xa_std_undeco_rev((reverse(head(runs)) if al_equal(dir, 1) else head(runs)), None)
     else:
         return xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), (0 - dir))
 

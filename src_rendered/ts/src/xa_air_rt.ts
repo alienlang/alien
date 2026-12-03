@@ -4,16 +4,19 @@
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -137,7 +140,7 @@ export function xaAirRtMkSt(target: unknown, fnSigs: unknown, fnRets: unknown): 
 
 /** Reports whether the lowerer currently has an open basic block accepting instructions. */
 export function xaAirRtStOpenP(st: unknown): unknown {
-  return (!(al_vec_ref(al_vec_ref(st, 3n), 0n) === null));
+  return al_bool((!(al_vec_ref(al_vec_ref(st, 3n), 0n) === null)));
 }
 
 /** Returns the label name of the currently open basic block, or nil when closed. */
@@ -579,7 +582,7 @@ export function xaAirRtScanModSigs(forms: unknown, sigs: unknown): unknown {
 
 /** Returns true if form x is a proper list of exact length n. */
 export function xaAirRtSFormP(x: unknown, n: unknown): unknown {
-  return (pairp(x) ? (al_truthy(xaAirProperListP(x)) ? (xaListLen(x) === n) : null) : null);
+  return (pairp(x) ? (al_truthy(xaAirProperListP(x)) ? al_bool((xaListLen(x) === n)) : null) : null);
 }
 
 /** Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names. */
@@ -1027,14 +1030,14 @@ export function xaAirRtCloseWithJump(bname: unknown, args: unknown, st: unknown)
 
 /** Distinguishes integer literals from f64 constants during condition and memory-address folding. */
 export function xaAirRtIntLitP(x: unknown): unknown {
-  return (numberp(x) && (!f64p(x)));
+  return (numberp(x) && al_bool((!f64p(x))));
 }
 
 /** Detects statically true integer `==`/`!=` literal comparisons so `while` and `step-cond` can elide dead tests. */
 export function xaAirRtConstTrueP(form: unknown): unknown {
   if ((pairp(form) && al_truthy(xaAirProperListP(form)) && al_equal(xaListLen(form), 3n) && al_truthy(xaAirRtIntLitP(nth(1n, form))) && al_truthy(xaAirRtIntLitP(nth(2n, form))))) {
     const hd = xaAirRtKwStr(head(form));
-    return ((al_equal(hd, "==") && (nth(1n, form) === nth(2n, form))) || (al_equal(hd, "!=") && (!(nth(1n, form) === nth(2n, form)))));
+    return ((al_equal(hd, "==") && al_bool((nth(1n, form) === nth(2n, form)))) || (al_equal(hd, "!=") && al_bool((!(nth(1n, form) === nth(2n, form))))));
   } else {
     return null;
   }
@@ -1109,7 +1112,7 @@ export function xaAirRtScanBreakLoop(wl: unknown, target: unknown): unknown {
 
 /** Guards folded memory displacements within +/-1 MiB so combined offsets stay safely within native addressing-mode limits. */
 export function xaAirRtDispOkP(d: unknown): unknown {
-  return ((d >= -1048576n) && (d <= 1048576n));
+  return (al_bool((d >= -1048576n)) && al_bool((d <= 1048576n)));
 }
 
 /**
@@ -2213,7 +2216,7 @@ export function xaAirRtStepStmt(form: unknown, kstk: unknown, st: unknown): unkn
       const n = xaListLen(form);
       const condE = nth(1n, form);
       const thenS = nth(2n, form);
-      const hasElse = (n >= 4n);
+      const hasElse = al_bool((n >= 4n));
       const elseS = (al_truthy(hasElse) ? nth(3n, form) : null);
       const preSids = xaAirRtStAsids(st);
       const preVals = xaAirRtStSvals(st);

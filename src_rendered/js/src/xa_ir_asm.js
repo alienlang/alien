@@ -4,16 +4,19 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -706,7 +709,7 @@ function xaAsmIsXaSymP(s) {
     return null;
   } else {
     const st = stringDowncase(String(s));
-    return ((al_len(st) >= 3n) && al_equal(al_sub(st, 0n, 3n), "xa-"));
+    return (al_bool((al_len(st) >= 3n)) && al_equal(al_sub(st, 0n, 3n), "xa-"));
   }
 }
 
@@ -942,32 +945,32 @@ function xaSysSymName(x) {
 
 /** Check that an Alien-S numeric literal is a non-float fixnum within the 63-bit signed range. */
 function xaSysIntP(v) {
-  return (numberp(v) && ((!f64p(v)) && ((v >= -4611686018427387904n) && (v <= 4611686018427387903n))));
+  return (numberp(v) && (al_bool((!f64p(v))) && (al_bool((v >= -4611686018427387904n)) && al_bool((v <= 4611686018427387903n)))));
 }
 
 /** Validate that an Alien-S immediate or displacement fits in a signed 32-bit x86-64 encoding. */
 function xaSysI32P(v) {
-  return (al_truthy(xaSysIntP(v)) ? ((v >= -2147483648n) && (v <= 2147483647n)) : null);
+  return (al_truthy(xaSysIntP(v)) ? (al_bool((v >= -2147483648n)) && al_bool((v <= 2147483647n))) : null);
 }
 
 /** Validate that an Alien-S 64-bit shift count is an integer in 0..63. */
 function xaSysShiftP(v) {
-  return (al_truthy(xaSysIntP(v)) ? ((v >= 0n) && (v <= 63n)) : null);
+  return (al_truthy(xaSysIntP(v)) ? (al_bool((v >= 0n)) && al_bool((v <= 63n))) : null);
 }
 
 /** Validate that an integer register operand is a valid x86-64 GPR index 0..15. */
 function xaSysRegP(v) {
-  return (al_truthy(xaSysIntP(v)) ? ((v >= 0n) && (v <= 15n)) : null);
+  return (al_truthy(xaSysIntP(v)) ? (al_bool((v >= 0n)) && al_bool((v <= 15n))) : null);
 }
 
 /** Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64. */
 function xaSysI64P(v) {
-  return (numberp(v) && ((!f64p(v)) && ((v >= (0n - (2147483648n * 4294967296n))) && (v < (4294967296n * 4294967296n)))));
+  return (numberp(v) && (al_bool((!f64p(v))) && (al_bool((v >= (0n - (2147483648n * 4294967296n)))) && al_bool((v < (4294967296n * 4294967296n))))));
 }
 
 /** Test whether a string begins with a given prefix without allocating slices when too short. */
 function xaSysPrefixP(str1, pfx) {
-  return ((al_len(str1) >= al_len(pfx)) && al_equal(al_sub(str1, 0n, al_len(pfx)), pfx));
+  return (al_bool((al_len(str1) >= al_len(pfx))) && al_equal(al_sub(str1, 0n, al_len(pfx)), pfx));
 }
 
 /** Linear substring search used to classify Alien-S label names and allocator patterns. */
@@ -1387,23 +1390,23 @@ function xaSysSpec2(mn) {
 /** Validate one lowered operand against its single-character role code (r/i/I/d/s/k/t/l/c). */
 function xaSysArgBad(c, a) {
   if (al_equal(c, "r")) {
-    return (!al_truthy(xaSysRegP(a)));
+    return al_bool((!al_truthy(xaSysRegP(a))));
   } else if (al_equal(c, "i")) {
-    return (!al_truthy(xaSysI32P(a)));
+    return al_bool((!al_truthy(xaSysI32P(a))));
   } else if (al_equal(c, "I")) {
-    return (!al_truthy(xaSysI64P(a)));
+    return al_bool((!al_truthy(xaSysI64P(a))));
   } else if (al_equal(c, "d")) {
-    return (!al_truthy(xaSysI32P(a)));
+    return al_bool((!al_truthy(xaSysI32P(a))));
   } else if (al_equal(c, "s")) {
-    return (!al_truthy(xaSysShiftP(a)));
+    return al_bool((!al_truthy(xaSysShiftP(a))));
   } else if (al_equal(c, "k")) {
-    return (!(al_truthy(xaSysShiftP(a)) && (a <= 31n)));
+    return al_bool((!(al_truthy(xaSysShiftP(a)) && (a <= 31n))));
   } else if (al_equal(c, "t")) {
-    return (!al_truthy(xaSysI32P(a)));
+    return al_bool((!al_truthy(xaSysI32P(a))));
   } else if (al_equal(c, "l")) {
-    return (!stringp(a));
+    return al_bool((!stringp(a)));
   } else if (al_equal(c, "c")) {
-    return (!(stringp(a) && al_truthy(xaSysCcRawP(a))));
+    return al_bool((!(stringp(a) && al_truthy(xaSysCcRawP(a)))));
   } else {
     return true;
   }
@@ -1935,7 +1938,7 @@ function xaSysHIndirect(mn, f, st) {
  * routine would leave or restart the frame without the epilogue
  */
 function xaSysLeavesFrameP(x, st) {
-  return (al_truthy(nth(9n, st)) ? (stringp(x) && ((!(al_truthy(xaSysLocalP(x, st)))) && (!(al_equal(xaSysAbiOf(x, st), "fatal"))))) : null);
+  return (al_truthy(nth(9n, st)) ? (stringp(x) && (al_bool((!(al_truthy(xaSysLocalP(x, st))))) && al_bool((!(al_equal(xaSysAbiOf(x, st), "fatal")))))) : null);
 }
 
 /** Mark subsequent straight-line Alien-S statements unreachable until the next label or entry. */
@@ -2338,7 +2341,7 @@ function xaSysJccInv(c, l, st) {
 
 /** Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf. */
 function xaSysCondOkP(c) {
-  return (al_equal(xaListLen(c), 3n) && ((!(xaSysCc(xaSysHead(c)) === null)) && (!(al_equal(xaSysHead(c), "ovf")))));
+  return (al_equal(xaListLen(c), 3n) && (al_bool((!(xaSysCc(xaSysHead(c)) === null))) && al_bool((!(al_equal(xaSysHead(c), "ovf"))))));
 }
 
 /** Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri. */
@@ -2355,7 +2358,7 @@ function xaSysIfShapeOkP(f) {
   const th = nth(2n, f);
   const el = nth(3n, f);
   const n = xaListLen(f);
-  return ((n >= 3n) && ((n <= 4n) && (al_equal(xaSysHead(th), "then") && (al_equal(n, 3n) || al_equal(xaSysHead(el), "else")))));
+  return (al_bool((n >= 3n)) && (al_bool((n <= 4n)) && (al_equal(xaSysHead(th), "then") && (al_equal(n, 3n) || al_equal(xaSysHead(el), "else")))));
 }
 
 /** merge the two arms of an if: unreachable arms do not contribute a depth */
@@ -2744,7 +2747,7 @@ function xaSysRegList(xs, acc) {
 
 /** Identify x86-64 callee-saved / runtime-pinned registers (rbx, rsp, rbp, r12-r15). */
 function xaSysCalleeSavedP(r) {
-  return (al_equal(r, 3n) || (al_equal(r, 4n) || (al_equal(r, 5n) || ((r >= 12n) && (r <= 15n)))));
+  return (al_equal(r, 3n) || (al_equal(r, 4n) || (al_equal(r, 5n) || (al_bool((r >= 12n)) && al_bool((r <= 15n))))));
 }
 
 /** Detect whether a (clobbers ...) register list mistakenly names caller-saved registers. */
@@ -3094,7 +3097,7 @@ function xaSbHasP(s, sb) {
   if ((sb === null)) {
     return null;
   } else {
-    return sb.has(s);
+    return al_bool(sb.has(s));
   }
 }
 
@@ -3606,12 +3609,12 @@ function xaPushNopsRaw(cnt, acc) {
 
 /** Test whether an integer fits in unsigned 32-bit range [0, 2^32 - 1] (enables shorter mov r32, imm32). */
 function xaU32Fits(n) {
-  return ((n >= 0n) && (n <= 4294967295n));
+  return (al_bool((n >= 0n)) && al_bool((n <= 4294967295n)));
 }
 
 /** Test whether an integer fits in signed 32-bit range [-2^31, 2^31 - 1]. */
 function xaI32Fits(n) {
-  return ((n >= -2147483648n) && (n <= 2147483647n));
+  return (al_bool((n >= -2147483648n)) && al_bool((n <= 2147483647n)));
 }
 
 /** Assert that a displacement, immediate, or branch offset fits in signed 32-bit range. */
@@ -3634,7 +3637,7 @@ function xaChkI32Lbl(n, lbl) {
 
 /** Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127]. */
 function xaI8Fits(n) {
-  return ((n >= -128n) && (n <= 127n));
+  return (al_bool((n >= -128n)) && al_bool((n <= 127n)));
 }
 
 /** Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding. */
@@ -3853,7 +3856,7 @@ function xaPeepNopP(ins) {
     case 1n:
     case 94n:
     {
-      return (nth(1n, ins) === nth(2n, ins));
+      return al_bool((nth(1n, ins) === nth(2n, ins)));
     }
     case 11n:
     case 12n:
@@ -3922,12 +3925,12 @@ function xaPeephole(insts) {
 
 /** Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2. */
 function xaO2PseudoP(op) {
-  return ((op >= 46n) && (op <= 51n));
+  return (al_bool((op >= 46n)) && al_bool((op <= 51n)));
 }
 
 /** Identify unconditional control-flow terminators (jmp, jmp-s, ret, jmp-r) that start dead-code regions at O2. */
 function xaO2TermP(op) {
-  return ((op === 7n) || ((op === 8n) || ((op === 21n) || (op === 60n))));
+  return (al_bool((op === 7n)) || (al_bool((op === 8n)) || (al_bool((op === 21n)) || al_bool((op === 60n)))));
 }
 
 /** Test whether an instruction is a direct jmp or jcc targeting a specific label. */
@@ -3949,13 +3952,13 @@ function xaO2OverwritesRegP(ins, reg) {
     case 4n:
     case 16n:
     {
-      return (nth(1n, ins) === reg);
+      return al_bool((nth(1n, ins) === reg));
     }
     case 1n:
     case 2n:
     case 14n:
     {
-      return ((nth(1n, ins) === reg) && (!(nth(2n, ins) === reg)));
+      return (al_bool((nth(1n, ins) === reg)) && al_bool((!(nth(2n, ins) === reg))));
     }
     default:
     {
@@ -4235,7 +4238,7 @@ function xaPeepO2EmitLbl(ins, acc) {
 
 /** Identify single-destination producer ops (mov/lea/mov-rrip) eligible for O2 3-instruction copy retargeting. */
 function xaPeepO2Copy3SrcP(op) {
-  return ((op === 1n) || ((op === 2n) || ((op === 14n) || ((op === 4n) || (op === 16n)))));
+  return (al_bool((op === 1n)) || (al_bool((op === 2n)) || (al_bool((op === 14n)) || (al_bool((op === 4n)) || al_bool((op === 16n))))));
 }
 
 /** Retarget a producer instruction directly to the final destination register in O2 copy3 folding. */
@@ -4328,10 +4331,10 @@ function xaPeepO2Loop(xs, acc, ftbl, dead, chg) {
     if (al_truthy(dead)) {
       if ((op0 === 0n)) {
         const a1 = xaPeepO2Emit(i0, acc);
-        return xaPeepO2Loop(r1, a1, ftbl, null, (al_truthy(chg) ? chg : (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))));
+        return xaPeepO2Loop(r1, a1, ftbl, null, (al_truthy(chg) ? chg : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))));
       } else if (al_truthy(xaO2PseudoP(op0))) {
         const a1 = xaPeepO2Emit(i0, acc);
-        return xaPeepO2Loop(r1, a1, ftbl, true, (al_truthy(chg) ? chg : (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))));
+        return xaPeepO2Loop(r1, a1, ftbl, true, (al_truthy(chg) ? chg : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))));
       } else {
         return xaPeepO2Loop(r1, acc, ftbl, true, true);
       }
@@ -4341,7 +4344,7 @@ function xaPeepO2Loop(xs, acc, ftbl, dead, chg) {
       const ti = (((!(ftbl === null)) && ((op0 === 7n) || (op0 === 8n) || (op0 === 5n) || (op0 === 6n))) ? xaO2ThreadInst(i0, ftbl) : i0);
       const top = head(ti);
       const a1 = xaPeepO2Emit(ti, acc);
-      const nchg = (al_truthy(chg) ? chg : (!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))));
+      const nchg = (al_truthy(chg) ? chg : al_bool((!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))));
       return xaPeepO2Loop(r1, a1, ftbl, xaO2TermP(top), nchg);
     }
   }
@@ -5011,7 +5014,7 @@ function xaGasInst(ins) {
     }
     case 148n:
     {
-      return xaCat5("  lea ", xaRegName(nth(1n, ins)), ", ", xaGasIdxmemDisp(nth(2n, ins), nth(3n, ins), al_wrap((1n << nth(4n, ins))), nth(5n, ins)), "\n");
+      return xaCat5("  lea ", xaRegName(nth(1n, ins)), ", ", xaGasIdxmemDisp(nth(2n, ins), nth(3n, ins), al_wrap((1n << (nth(4n, ins) & 63n))), nth(5n, ins)), "\n");
     }
     case 150n:
     {
@@ -5574,7 +5577,7 @@ function xaPushiSize(imm) {
 
 /** Test whether an indexed IR opcode is a store (41/43/45) rather than a load. */
 function xaOpIsXr(op) {
-  return ((op === 41n) || ((op === 43n) || (op === 45n)));
+  return (al_bool((op === 41n)) || (al_bool((op === 43n)) || al_bool((op === 45n))));
 }
 
 /** Compute zero-displacement indexed load/store byte size by selecting the base register operand. */
@@ -7265,7 +7268,7 @@ function xaCanShortBrP(lbl, va, acnt, tbl) {
     const ddelta = al_wrap((dstac - acnt));
     const dac = xaAbsVal(ddelta);
     const pad = al_wrap((dac * 15n));
-    return (al_wrap((dist + pad)) <= 120n);
+    return al_bool((al_wrap((dist + pad)) <= 120n));
   }
 }
 
@@ -7571,7 +7574,7 @@ function xaCanShortBrPosP(lbl, pos, acnt, tbl) {
     const ddelta = al_wrap((dstac - acnt));
     const dac = ((ddelta < 0n) ? al_wrap((0n - ddelta)) : ddelta);
     const pad = al_wrap((dac * 15n));
-    return (al_wrap((dist + pad)) <= 120n);
+    return al_bool((al_wrap((dist + pad)) <= 120n));
   }
 }
 
@@ -7913,7 +7916,7 @@ function xaStreamFnP2Memop(w, opc, r, base, disp, rest, pos, vbase, gtbl, ltbl, 
   const rex = xaRexRb(w, xaRegHi(r), xaRegHi(base));
   const rl = xaRegLo(r);
   const bl = xaRegLo(base);
-  const hassib = (bl === 4n);
+  const hassib = al_bool((bl === 4n));
   if (((disp === 0n) && (!(bl === 5n)))) {
     if (al_truthy(hassib)) {
       return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, cons(xaPk4(rex, opc, xaModrm(0n, rl, bl), 36n), acc));
@@ -8182,7 +8185,7 @@ function xaStreamAddFnIrNorm(ninsts, pos, vbase, gtbl, acc) {
       return [endpos, gtbl, xaStreamFnPass2Loop(ninsts, pos, vbase, gtbl, null, null, acc)];
     } else if ((hasbr === null)) {
       const fevts = reverse(evts);
-      const usemap = (nlbls > 8n);
+      const usemap = al_bool((nlbls > 8n));
       const tp = xaApplyEvtsNobr(fevts, vbase, usemap, gtbl, (al_truthy(usemap) ? new Map() : null));
       const gtbl1 = head(tp);
       const ltbl1 = tail(tp);
@@ -8190,7 +8193,7 @@ function xaStreamAddFnIrNorm(ninsts, pos, vbase, gtbl, acc) {
       return [endpos, gtbl1, nacc];
     } else {
       const fevts = reverse(evts);
-      const usemap = (nlbls > 8n);
+      const usemap = al_bool((nlbls > 8n));
       const tbla = (al_truthy(usemap) ? xaBuildTblaMap(fevts, new Map()) : xaBuildTblaAlist(fevts, null));
       const rel = xaRelaxFnEvents(fevts, pos, vbase, tbla, usemap, gtbl, (al_truthy(usemap) ? new Map() : null), null);
       const newpos = al_wrap((head(rel) + tailrun));
@@ -8355,7 +8358,7 @@ function xaPvecChunkHexLoop(pvec, plen, rvec, rlen, pi, ri, acc) {
   if ((pi >= plen)) {
     return xaJoinRev(acc);
   } else {
-    const hasRel = ((ri < rlen) && (pi === al_vec_ref(rvec, ri)));
+    const hasRel = (al_bool((ri < rlen)) && al_bool((pi === al_vec_ref(rvec, ri))));
     const v = (al_truthy(hasRel) ? al_vec_ref(rvec, al_wrap((ri + 1n))) : al_vec_ref(pvec, pi));
     const nri = (al_truthy(hasRel) ? al_wrap((ri + 2n)) : ri);
     const h = ((v < 0n) ? xaHexZerosLoop((0n - v), null) : xaPkHexLoop(v, (v >> 56n), null));

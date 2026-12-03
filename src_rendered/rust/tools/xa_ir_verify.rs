@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 313 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 330 fns, 0 structs | 30 effectful]
 // effects: sys-exec=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -494,6 +494,112 @@ pub fn xav_set_eq_p(a: Val, b: Val) -> Val {
     }
 }
 
+/// rslots value lattice: absent < 'nfx (known non-fixnum tagged, GC-safe) < 'alloc (raw alloc ptr) < t (raw/uninit)
+pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
+    if (al_eq(va, true) || al_eq(vb, true)) {
+        true
+    } else if (al_eq(va, sym("alloc")) && al_eq(vb, sym("alloc"))) {
+        sym("alloc")
+    } else if (al_eq(va, sym("alloc")) || al_eq(vb, sym("alloc"))) {
+        true
+    } else if (al_eq(va, sym("nfx")) || al_eq(vb, sym("nfx"))) {
+        sym("nfx")
+    } else {
+        None
+    }
+}
+
+pub fn xav_rslots_merge_keys(ks: Val, a: Val, b: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let v = xav_rslots_merge_val(a.get(k), b.get(k));
+        xav_rslots_merge_keys(tail(ks), a, b, (if v.is_none() { acc } else { map_put(acc, k, v) }))
+    }
+}
+
+pub fn xav_rslots_merge(a: Val, b: Val) -> Val {
+    if (a.len() == 0) {
+        xav_rslots_merge_keys(map_keys(b), a, b, HashMap::new())
+    } else if (b.len() == 0) {
+        xav_rslots_merge_keys(map_keys(a), a, b, HashMap::new())
+    } else {
+        xav_rslots_merge_keys(map_keys(b), a, b, xav_rslots_merge_keys(map_keys(a), a, b, HashMap::new()))
+    }
+}
+
+pub fn xav_rslots_eq_loop(ks: Val, a: Val, b: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if al_eq(a.get(head(ks)), b.get(head(ks))) {
+        xav_rslots_eq_loop(tail(ks), a, b)
+    } else {
+        None
+    }
+}
+
+pub fn xav_rslots_eq_p(a: Val, b: Val) -> Val {
+    let la = a.len();
+    let lb = b.len();
+    if (!(la == lb)) {
+        None
+    } else if (la == 0) {
+        true
+    } else {
+        xav_rslots_eq_loop(map_keys(a), a, b)
+    }
+}
+
+pub fn xav_nfx_p(nfx: Val, r: Val) -> Val {
+    (!((nfx & xav_bit(r)) == 0))
+}
+
+pub fn xav_nfx_set(nfx: Val, r: Val) -> Val {
+    (nfx | xav_bit(r))
+}
+
+pub fn xav_nfx_clr(nfx: Val, r: Val) -> Val {
+    (nfx & ((xav_bit(r) ^ 65535) & 65535))
+}
+
+pub fn xav_nfx_put(nfx: Val, r: Val, flag: Val) -> Val {
+    if al_truthy(flag) {
+        xav_nfx_set(nfx, r)
+    } else {
+        xav_nfx_clr(nfx, r)
+    }
+}
+
+/// Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
+pub fn xav_collect_code_lbls_insts(insts: Val, m: Val) -> Val {
+    if insts.is_none() {
+        m
+    } else {
+        let ins = head(insts);
+        xav_collect_code_lbls_insts(tail(insts), (if (pairp(ins) && (head(ins) == 0) && pairp(tail(ins))) { map_put(m, xav_lbl_key(nth(1, ins)), true) } else { m }))
+    }
+}
+
+pub fn xav_collect_code_lbls_fns(fns: Val, m: Val) -> Val {
+    if fns.is_none() {
+        m
+    } else {
+        xav_collect_code_lbls_fns(tail(fns), xav_collect_code_lbls_insts(tail(head(fns)), m))
+    }
+}
+
+pub fn xav_amir_collect_code_lbls(fents: Val, m: Val) -> Val {
+    if fents.is_none() {
+        m
+    } else {
+        let fe = head(fents);
+        let m1 = (if (pairp(fe) && (!(nth(0, fe)).is_none())) { map_put(m, xav_lbl_key((nth(0, fe)).to_string()), true) } else { m });
+        let m2 = (if (pairp(fe) && (xav_list_len(fe) == 5)) { xav_collect_code_lbls_insts(nth(4, fe), m1) } else { m1 });
+        xav_amir_collect_code_lbls(tail(fents), m2)
+    }
+}
+
 /// Advance past SSE2-scanned whitespace and semicolon line comments in S-expression input.
 pub fn xav_skip_ws(s: Val, idx: Val, n: Val) -> Val {
     let p = bytes_skip_ws(s, idx);
@@ -886,7 +992,7 @@ pub fn xav_make_rt_tables() -> Val {
 
 /// Convert a register index 0..15 into its single-bit 16-bit mask.
 pub fn xav_bit(r: Val) -> Val {
-    al_wrap((1 << r))
+    al_wrap((1 << (r & 63)))
 }
 
 /// Normalize a callee label: strip "$u" suffix so xfn_12$u resolves to xfn_12
@@ -1577,13 +1683,13 @@ pub fn xav_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: V
 }
 
 /// Pack the 9 components of the unified CFG abstract state into a fixed-layout list.
-pub fn xav_mk_st(rsp: Val, nslots: Val, flags: Val, r12c: Val, r12b: Val, vk: Val, rslots: Val, gcl: Val, xcl: Val) -> Val {
-    vec![rsp, nslots, flags, r12c, r12b, vk, rslots, gcl, xcl]
+pub fn xav_mk_st(rsp: Val, nslots: Val, flags: Val, r12c: Val, r12b: Val, vk: Val, rslots: Val, gcl: Val, xcl: Val, nfx: Val) -> Val {
+    vec![rsp, nslots, flags, r12c, r12b, vk, rslots, gcl, xcl, nfx]
 }
 
 /// Initial reg-vkind: all 16 GPRs start tagged (1 = 0b01 -> 0x55555555 = 1431655765)
 pub fn xav_entry_state() -> Val {
-    xav_mk_st(0, 0, 0, 4096, 0, 1431655765, HashMap::new(), 0, 0)
+    xav_mk_st(0, 0, 0, 4096, 0, 1431655765, HashMap::new(), 0, 0, 0)
 }
 
 /// Test whether a bit is set in the abstract state's frame/provenance flags word.
@@ -1603,14 +1709,14 @@ pub fn xav_flag_clr(flags: Val, bit: Val) -> Val {
 
 /// Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
 pub fn xav_vk_get(vk: Val, r: Val) -> Val {
-    ((vk >> al_wrap((r << 1))) & 3)
+    ((vk >> (al_wrap((r << 1)) & 63)) & 3)
 }
 
 /// Update a single GPR's 2-bit value-kind tag inside the packed 32-bit value-kind word.
 pub fn xav_vk_set(vk: Val, r: Val, v: Val) -> Val {
     let sh = al_wrap((r << 1));
-    let clr = ((al_wrap((3 << sh)) ^ 4294967295) & 4294967295);
-    ((vk & clr) | al_wrap(((v & 3) << sh)))
+    let clr = ((al_wrap((3 << (sh & 63))) ^ 4294967295) & 4294967295);
+    ((vk & clr) | al_wrap(((v & 3) << (sh & 63))))
 }
 
 /// Lattice total order: tagged(1) < any(3) < uninit(0) < raw(2)
@@ -1650,7 +1756,7 @@ pub fn xav_vk_join_loop(v1: Val, v2: Val, r: Val, acc: Val) -> Val {
         let a = xav_vk_get(v1, r);
         let b = xav_vk_get(v2, r);
         let j = xav_vk_join1(a, b);
-        xav_vk_join_loop(v1, v2, al_wrap((r + 1)), (acc | al_wrap((j << al_wrap((r << 1))))))
+        xav_vk_join_loop(v1, v2, al_wrap((r + 1)), (acc | al_wrap((j << (al_wrap((r << 1)) & 63)))))
     }
 }
 
@@ -1665,7 +1771,7 @@ pub fn xav_vk_join(v1: Val, v2: Val) -> Val {
 
 /// Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
 pub fn xav_state_eq_p(s1: Val, s2: Val) -> Val {
-    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(7, s1) == nth(7, s2)) { (if (nth(8, s1) == nth(8, s2)) { xav_set_eq_p(nth(6, s1), nth(6, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(7, s1) == nth(7, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { xav_rslots_eq_p(nth(6, s1), nth(6, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Merge two abstract states at a CFG join point.
@@ -1692,10 +1798,11 @@ pub fn xav_state_merge(old: Val, new: Val, fn_name: Val, blk: Val) -> Val {
         let mr12c = (nth(3, old) & nth(3, new));
         let mr12b = (nth(4, old) & nth(4, new));
         let mvk = xav_vk_join(nth(5, old), nth(5, new));
-        let mrslots = xav_map_union(nth(6, old), nth(6, new));
+        let mrslots = xav_rslots_merge(nth(6, old), nth(6, new));
         let mgcl = (nth(7, old) | nth(7, new));
         let mxcl = (nth(8, old) | nth(8, new));
-        (true, xav_mk_st(rsp1, ns1, mfl, mr12c, mr12b, mvk, mrslots, mgcl, mxcl))
+        let mnfx = (nth(9, old) | nth(9, new));
+        (true, xav_mk_st(rsp1, ns1, mfl, mr12c, mr12b, mvk, mrslots, mgcl, mxcl, mnfx))
     }
 }
 
@@ -1859,7 +1966,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
 pub fn xav_first_bit_loop(mask: Val, i: Val) -> Val {
     if (i >= 16) {
         -1
-    } else if (!((mask & al_wrap((1 << i))) == 0)) {
+    } else if (!((mask & al_wrap((1 << (i & 63)))) == 0)) {
         i
     } else {
         xav_first_bit_loop(mask, al_wrap((i + 1)))
@@ -2075,14 +2182,15 @@ pub fn xav_rslots_clear_alloc(rslots: Val) -> Val {
     }
 }
 
-/// Check whether rslots contains any tainted offset inside GC-root window [-8*(nslots+1), -40]
-pub fn xav_rslots_has_gc_loop(ks: Val, framed: Val, nslots: Val) -> Val {
+/// Check whether rslots contains any raw/uninit tainted offset inside GC-root window [-8*(nslots+1), -40]
+/// ('nfx marks known non-fixnum tagged values like nil/ptrs, which are valid GC roots!)
+pub fn xav_rslots_has_gc_loop(ks: Val, rslots: Val, framed: Val, nslots: Val) -> Val {
     if ks.is_none() {
         None
-    } else if al_truthy(xav_is_gc_slot_p(framed, nslots, head(ks))) {
+    } else if ((!(al_eq(rslots.get(head(ks)), sym("nfx")))) && al_truthy(xav_is_gc_slot_p(framed, nslots, head(ks)))) {
         true
     } else {
-        xav_rslots_has_gc_loop(tail(ks), framed, nslots)
+        xav_rslots_has_gc_loop(tail(ks), rslots, framed, nslots)
     }
 }
 
@@ -2091,69 +2199,110 @@ pub fn xav_rslots_has_gc_p(rslots: Val, framed: Val, nslots: Val) -> Val {
     if ((!al_truthy(framed)) || (nslots <= 3) || (rslots.len() == 0)) {
         None
     } else {
-        xav_rslots_has_gc_loop(map_keys(rslots), framed, nslots)
+        xav_rslots_has_gc_loop(map_keys(rslots), rslots, framed, nslots)
     }
 }
 
-/// Update reg-vkind and raw-slots for a non-call instruction.
+/// Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag).
+/// Excludes all defined .text code labels (code-lbls) and xfn_* / xfn:* prefixes so raw code pointers cannot be laundered!
+pub fn xav_static_data_tag_p(lbl: Val, tag: Val, code_lbls: Val) -> Val {
+    if ((!stringp(lbl)) || ((!code_lbls.is_none()) && code_lbls.contains_key(xav_lbl_key(lbl))) || al_truthy(xav_str_starts_with_p(lbl, "xfn_")) || al_truthy(xav_str_starts_with_p(lbl, "xfn:")) || al_truthy(xav_str_contains_p(lbl, "_xfn_")) || al_truthy(xav_str_contains_p(lbl, "_xfn:"))) {
+        None
+    } else {
+        match tag {
+            2 => {
+                al_or(xav_str_starts_with_p(lbl, "xstr_"), || al_or(xav_str_starts_with_p(lbl, "xbx_db_"), || al_or(xav_str_contains_p(lbl, "_xstr_"), || xav_str_contains_p(lbl, "_xbx_db_"))))
+            }
+            4 => {
+                al_or(xav_str_starts_with_p(lbl, "xclo_"), || al_or(xav_str_starts_with_p(lbl, "xclo:"), || al_or(xav_str_starts_with_p(lbl, "rt_clo_"), || al_or(xav_str_contains_p(lbl, "_xclo_"), || xav_str_contains_p(lbl, "_xclo:")))))
+            }
+            5 => {
+                al_or(xav_str_starts_with_p(lbl, "xbx_df64_"), || al_or(xav_str_starts_with_p(lbl, "xbx_dtv_"), || al_or(xav_str_contains_p(lbl, "_xbx_df64_"), || xav_str_contains_p(lbl, "_xbx_dtv_"))))
+            }
+            _ => {
+                None
+            }
+        }
+    }
+}
+
+/// Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals)
+pub fn xav_rrip_nonfx_lbl_p(lbl: Val) -> Val {
+    (if stringp(lbl) { (if (lbl == "rt_val_t") { true } else { (if (lbl == "rt_val_empty_str") { true } else { al_or(xav_str_starts_with_p(lbl, "xsym_"), || al_or(xav_str_starts_with_p(lbl, "xbig_"), || al_or(xav_str_starts_with_p(lbl, "xq_"), || al_or(xav_str_contains_p(lbl, "_xsym_"), || al_or(xav_str_contains_p(lbl, "_xbig_"), || xav_str_contains_p(lbl, "_xq_")))))) }) }) } else { None })
+}
+
+/// Runtime helpers known to return non-fixnum tagged pointers (never fixnums)
+pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
+    (stringp(tgt) && ((tgt == "rt_b_cons") || ((tgt == "rt_alloc_clo") || ((tgt == "rt_make_clo") || ((tgt == "rt_b_vec") || ((tgt == "rt_b_cat") || ((tgt == "rt_b_str") || ((tgt == "rt_b_list") || ((tgt == "rt_b_map") || (tgt == "rt_b_f64_box"))))))))))
+}
+
+/// Update reg-vkind, raw-slots, and non-fixnum mask (nfx) for a non-call instruction.
 /// raw (2) is STICKY through arithmetic/bitwise/shift/lea/mul ops so raw cannot be laundered to any (3)!
-pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed: Val, nslots: Val, vk: Val, rslots: Val, r10_alloc: Val) -> Val {
+/// Non-fixnum tagged values (nil=7, heap/static pointers) are tracked in nfx so tag-forging ALU ops yield raw (2)!
+pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val, rsp: Val, framed: Val, nslots: Val, vk: Val, rslots: Val, r10_alloc: Val, nfx: Val, code_lbls: Val) -> Val {
     let op = head(ins);
     let gc_lo = al_wrap((-8 * al_wrap((nslots + 1))));
     match op {
         38 | 40 | 42 | 56 | 69 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 => {
-            (xav_vk_set(vk, nth(1, ins), 2), rslots)
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         53 => {
-            (xav_vk_set(vk, 0, 2), rslots)
+            (xav_vk_set(vk, 0, 2), rslots, xav_nfx_clr(nfx, 0))
         }
         35 | 36 => {
             let dst = nth(1, ins);
             let cnt = nth(2, ins);
-            let is_pow2_mod = ((op == 35) && ((!prev_ins.is_none()) && ((head(prev_ins) == 34) && ((nth(1, prev_ins) == dst) && ((nth(2, prev_ins) == cnt) && (xav_vk_get(prev_vk, dst) == 1))))));
+            let is_pow2_mod = ((op == 35) && ((!prev_ins.is_none()) && ((head(prev_ins) == 34) && ((nth(1, prev_ins) == dst) && ((nth(2, prev_ins) == cnt) && ((xav_vk_get(prev_vk, dst) == 1) && (!(al_truthy(xav_nfx_p(prev_nfx, dst))))))))));
             if (cnt == 0) {
-                (vk, rslots)
+                (vk, rslots, nfx)
             } else if al_truthy(is_pow2_mod) {
-                (xav_vk_set(vk, dst, 1), rslots)
+                (xav_vk_set(vk, dst, 1), rslots, xav_nfx_clr(nfx, dst))
             } else {
-                (xav_vk_set(vk, dst, 2), rslots)
+                (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
             }
         }
         58 | 67 => {
-            (xav_vk_set(vk, nth(1, ins), 2), rslots)
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         34 => {
             let dst = nth(1, ins);
-            let cnt = nth(2, ins);
+            let cnt = (nth(2, ins) & 63);
             let cur = xav_vk_get(vk, dst);
-            let k = (if (cnt == 3) { 1 } else { (if (cur == 2) { 2 } else { (if (cur == 1) { 1 } else { 3 }) }) });
-            (xav_vk_set(vk, dst, k), rslots)
+            let k = (if (cnt == 0) { cur } else { (if (cnt >= 3) { 1 } else { (if ((cur == 2) || al_truthy(xav_nfx_p(nfx, dst))) { 2 } else { (if (cur == 1) { 1 } else { 3 }) }) }) });
+            let nnfx = (if (cnt == 0) { nfx } else { xav_nfx_clr(nfx, dst) });
+            (xav_vk_set(vk, dst, k), rslots, nnfx)
         }
         52 => {
-            (xav_vk_set(vk, 2, 2), rslots)
+            (xav_vk_set(vk, 2, 2), rslots, xav_nfx_clr(nfx, 2))
         }
         65 | 66 | 68 => {
-            (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots)
+            (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
         }
         77 => {
             let dst = nth(1, ins);
             let src = nth(2, ins);
             let imm = nth(3, ins);
             let sk = xav_vk_get(vk, src);
-            let k = (if (imm == 8) { 1 } else { (if (sk == 2) { 2 } else { (if (sk == 1) { 1 } else { 3 }) }) });
-            (xav_vk_set(vk, dst, k), rslots)
+            let k = (if ((imm & 7) == 0) { 1 } else { (if ((sk == 2) || al_truthy(xav_nfx_p(nfx, src))) { 2 } else { (if (sk == 1) { 1 } else { 3 }) }) });
+            (xav_vk_set(vk, dst, k), rslots, xav_nfx_clr(nfx, dst))
         }
         4 => {
             let dst = nth(1, ins);
             let imm = nth(2, ins);
-            let k = (if ((imm == 7) || (al_mod(imm, 8) == 0)) { 1 } else { 2 });
-            (xav_vk_set(vk, dst, k), rslots)
+            let is_nil = (imm == 7);
+            let k = (if (al_truthy(is_nil) || (al_mod(imm, 8) == 0)) { 1 } else { 2 });
+            (xav_vk_set(vk, dst, k), rslots, xav_nfx_put(nfx, dst, is_nil))
         }
         16 => {
-            (xav_vk_set(vk, nth(1, ins), 1), rslots)
+            let dst = nth(1, ins);
+            let lbl = nth(2, ins);
+            (xav_vk_set(vk, dst, 1), rslots, xav_nfx_put(nfx, dst, xav_rrip_nonfx_lbl_p(lbl)))
         }
         15 => {
-            (xav_vk_set(vk, nth(1, ins), 3), rslots)
+            let dst = nth(1, ins);
+            (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
         }
         14 => {
             let dst = nth(1, ins);
@@ -2161,11 +2310,16 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed:
             let disp = nth(3, ins);
             let lo = (disp & 7);
             let bk = xav_vk_get(vk, base);
-            let k = (if ((base == 12) && (!(lo == 0))) { 1 } else { (if ((base == 12) && (lo == 0)) { 2 } else { (if ((base == 10) && (!(lo == 0)) && al_truthy(r10_alloc)) { 1 } else { (if (bk == 2) { 2 } else { (if ((bk == 1) && (lo == 0)) { 1 } else { 3 }) }) }) }) });
-            (xav_vk_set(vk, dst, k), rslots)
+            let bnfx = xav_nfx_p(nfx, base);
+            let is_ptr_tag = (if ((base == 12) && (!(lo == 0))) { true } else { (if (base == 10) { (if (!(lo == 0)) { r10_alloc } else { None }) } else { None }) });
+            let k = (if al_truthy(is_ptr_tag) { 1 } else { (if ((base == 12) && (lo == 0)) { 2 } else { (if (bk == 2) { 2 } else { (if (!(lo == 0)) { 2 } else { (if (al_truthy(bnfx) && (!(disp == 0))) { 2 } else { (if (bk == 1) { 1 } else { 3 }) }) }) }) }) });
+            let dnfx = (if al_truthy(is_ptr_tag) { is_ptr_tag } else { (if al_truthy(bnfx) { ((disp == 0) && (!(k == 2))) } else { None }) });
+            (xav_vk_set(vk, dst, k), rslots, xav_nfx_put(nfx, dst, dnfx))
         }
         1 => {
-            (xav_vk_set(vk, nth(1, ins), xav_vk_get(vk, nth(2, ins))), rslots)
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            (xav_vk_set(vk, d, xav_vk_get(vk, s)), rslots, xav_nfx_put(nfx, d, xav_nfx_p(nfx, s)))
         }
         2 => {
             let dst = nth(1, ins);
@@ -2174,12 +2328,13 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed:
             if (al_truthy(framed) && ((base == 5) || (base == 4))) {
                 let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
                 if (((roff & 7) == 0) && (roff <= -40)) {
-                    (xav_vk_set(vk, dst, (if rslots.contains_key(roff) { 2 } else { (if al_truthy(xav_is_gc_slot_p(framed, nslots, roff)) { 1 } else { 3 }) })), rslots)
+                    let rtag = rslots.get(roff);
+                    (xav_vk_set(vk, dst, (if al_eq(rtag, sym("nfx")) { 1 } else { (if (!rtag.is_none()) { 2 } else { (if al_truthy(xav_is_gc_slot_p(framed, nslots, roff)) { 1 } else { 3 }) }) })), rslots, xav_nfx_put(nfx, dst, al_eq(rtag, sym("nfx"))))
                 } else {
-                    (xav_vk_set(vk, dst, 3), rslots)
+                    (xav_vk_set(vk, dst, 3), rslots, xav_nfx_clr(nfx, dst))
                 }
             } else {
-                (xav_vk_set(vk, dst, 3), rslots)
+                (xav_vk_set(vk, dst, 3), rslots, xav_nfx_clr(nfx, dst))
             }
         }
         3 => {
@@ -2191,17 +2346,19 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed:
                 if (((roff & 7) == 0) && (roff <= -40)) {
                     let sk = xav_vk_get(vk, src);
                     if ((sk == 2) || (sk == 0)) {
-                        (vk, map_put(rslots, roff, true))
+                        (vk, map_put(rslots, roff, true), nfx)
+                    } else if al_truthy(xav_nfx_p(nfx, src)) {
+                        (vk, map_put(rslots, roff, sym("nfx")), nfx)
                     } else {
-                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }))
+                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }), nfx)
                     }
                 } else if (nslots > 3) {
-                    (vk, xav_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots))
+                    (vk, xav_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots), nfx)
                 } else {
-                    (vk, rslots)
+                    (vk, rslots, nfx)
                 }
             } else {
-                (vk, rslots)
+                (vk, rslots, nfx)
             }
         }
         39 | 136 => {
@@ -2210,9 +2367,9 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed:
             let width = (if (op == 136) { 4 } else { 1 });
             if (al_truthy(framed) && (nslots > 3) && ((base == 5) || (base == 4))) {
                 let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
-                (vk, xav_taint_gc_range(roff, al_wrap((roff + width)), gc_lo, rslots))
+                (vk, xav_taint_gc_range(roff, al_wrap((roff + width)), gc_lo, rslots), nfx)
             } else {
-                (vk, rslots)
+                (vk, rslots, nfx)
             }
         }
         72 | 73 | 74 => {
@@ -2223,39 +2380,46 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed:
     let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
     xav_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots)
 } } else { rslots });
-            (xav_vk_set(vk, d, 3), nrslots)
+            (xav_vk_set(vk, d, 3), nrslots, xav_nfx_clr(nfx, d))
         }
         11 | 12 | 32 | 33 => {
             let dst = nth(1, ins);
             let imm = nth(2, ins);
             let cur = xav_vk_get(vk, dst);
-            let k = (if (cur == 2) { 2 } else { (if ((imm & 7) == 0) { cur } else { 3 }) });
-            (xav_vk_set(vk, dst, k), rslots)
+            let dnfx = xav_nfx_p(nfx, dst);
+            let is_static_tag = (if (op == 11) { (if (!prev_ins.is_none()) { (if (head(prev_ins) == 15) { (if (nth(1, prev_ins) == dst) { xav_static_data_tag_p(nth(2, prev_ins), imm, code_lbls) } else { None }) } else { None }) } else { None }) } else { None });
+            let is_alloc_tag = (if (op == 11) { (if (dst == 10) { (if al_truthy(r10_alloc) { ((imm >= 1) && (imm <= 6)) } else { None }) } else { None }) } else { None });
+            let k = (if (al_truthy(is_static_tag) || al_truthy(is_alloc_tag)) { 1 } else { (if (cur == 2) { 2 } else { (if (!((imm & 7) == 0)) { 2 } else { (if (al_truthy(dnfx) && (!(imm == 0))) { 2 } else { cur }) }) }) });
+            let nnfx = (if (al_truthy(is_static_tag) || al_truthy(is_alloc_tag)) { xav_nfx_set(nfx, dst) } else { (if (al_truthy(dnfx) && (imm == 0) && (!(k == 2))) { nfx } else { xav_nfx_clr(nfx, dst) }) });
+            (xav_vk_set(vk, dst, k), rslots, nnfx)
         }
         31 => {
             let dst = nth(1, ins);
             let imm = nth(2, ins);
-            let cur = xav_vk_get(vk, dst);
-            let k = (if ((imm & 7) == 0) { 1 } else { (if (cur == 2) { 2 } else { 3 }) });
-            (xav_vk_set(vk, dst, k), rslots)
+            let k = (if ((imm & 7) == 0) { 1 } else { 2 });
+            (xav_vk_set(vk, dst, k), rslots, xav_nfx_clr(nfx, dst))
         }
         24 | 27 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             if (d == s) {
-                (xav_vk_set(vk, d, 1), rslots)
+                (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
             } else {
                 let dk = xav_vk_get(vk, d);
                 let sk = xav_vk_get(vk, s);
-                (xav_vk_set(vk, d, (if ((dk == 2) || (sk == 2)) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) })), rslots)
+                (xav_vk_set(vk, d, (if ((dk == 2) || (sk == 2) || al_truthy(xav_nfx_p(nfx, d)) || al_truthy(xav_nfx_p(nfx, s))) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) })), rslots, xav_nfx_clr(nfx, d))
             }
         }
-        23 | 25 | 26 | 29 | 30 => {
+        23 | 25 | 26 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             let dk = xav_vk_get(vk, d);
             let sk = xav_vk_get(vk, s);
-            (xav_vk_set(vk, d, (if ((dk == 2) || (sk == 2)) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) })), rslots)
+            (xav_vk_set(vk, d, (if ((dk == 2) || (sk == 2) || al_truthy(xav_nfx_p(nfx, d)) || al_truthy(xav_nfx_p(nfx, s))) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) })), rslots, xav_nfx_clr(nfx, d))
+        }
+        29 | 30 => {
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         37 => {
             let d = nth(1, ins);
@@ -2264,48 +2428,54 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, rsp: Val, framed:
             let sk = xav_vk_get(vk, s);
             let is_fx_mul = (if (!prev_ins.is_none()) { (if (head(prev_ins) == 36) { (if (nth(2, prev_ins) == 3) { al_or((if (nth(1, prev_ins) == d) { {
     let pk = xav_vk_get(prev_vk, d);
-    (((pk == 1) || (pk == 3)) && ((sk == 1) || (sk == 3)))
+    (((pk == 1) || (pk == 3)) && ((!(al_truthy(xav_nfx_p(prev_nfx, d)))) && (((sk == 1) || (sk == 3)) && (!(al_truthy(xav_nfx_p(nfx, s)))))))
 } } else { None }), || (if (nth(1, prev_ins) == s) { {
     let pk = xav_vk_get(prev_vk, s);
-    (((pk == 1) || (pk == 3)) && ((dk == 1) || (dk == 3)))
+    (((pk == 1) || (pk == 3)) && ((!(al_truthy(xav_nfx_p(prev_nfx, s)))) && (((dk == 1) || (dk == 3)) && (!(al_truthy(xav_nfx_p(nfx, d)))))))
 } } else { None })) } else { None }) } else { None }) } else { None });
-            (xav_vk_set(vk, d, (if al_truthy(is_fx_mul) { 1 } else { (if ((dk == 2) || (sk == 2)) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) }) })), rslots)
+            (xav_vk_set(vk, d, (if al_truthy(is_fx_mul) { 1 } else { (if ((dk == 2) || (sk == 2) || al_truthy(xav_nfx_p(nfx, d)) || al_truthy(xav_nfx_p(nfx, s))) { 2 } else { (if ((dk == 1) && (sk == 1)) { 1 } else { 3 }) }) })), rslots, xav_nfx_clr(nfx, d))
         }
-        57 | 61 | 62 => {
+        57 | 61 => {
             let d = nth(1, ins);
             let dk = xav_vk_get(vk, d);
-            let k = (if (dk == 2) { 2 } else { (if (((op == 57) || (op == 61)) && (dk == 1)) { 1 } else { 3 }) });
-            (xav_vk_set(vk, d, k), rslots)
+            let k = (if ((dk == 2) || al_truthy(xav_nfx_p(nfx, d))) { 2 } else { (if (dk == 1) { 1 } else { 3 }) });
+            (xav_vk_set(vk, d, k), rslots, xav_nfx_clr(nfx, d))
+        }
+        62 => {
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         44 => {
-            (xav_vk_set(vk, nth(1, ins), 3), rslots)
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 3), rslots, xav_nfx_clr(nfx, d))
         }
         19 => {
-            (xav_vk_set(vk, nth(1, ins), 3), rslots)
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 3), rslots, xav_nfx_clr(nfx, d))
         }
         70 => {
             let dst = nth(1, ins);
             let off = nth(2, ins);
-            (xav_vk_set(vk, dst, (if ((off >= 232) && (off <= 256)) { 1 } else { 3 })), rslots)
+            (xav_vk_set(vk, dst, (if ((off >= 232) && (off <= 256)) { 1 } else { 3 })), rslots, xav_nfx_clr(nfx, dst))
         }
         76 => {
             let d = nth(2, ins);
             let s = nth(3, ins);
-            (xav_vk_set(vk, d, xav_vk_join1(xav_vk_get(vk, d), xav_vk_get(vk, s))), rslots)
+            (xav_vk_set(vk, d, xav_vk_join1(xav_vk_get(vk, d), xav_vk_get(vk, s))), rslots, xav_nfx_put(nfx, d, al_or(xav_nfx_p(nfx, d), || xav_nfx_p(nfx, s))))
         }
         63 | 64 => {
             let r = nth(1, ins);
-            let k = (if ((xav_vk_get(vk, 0) == 2) || (xav_vk_get(vk, r) == 2)) { 2 } else { 3 });
-            (xav_vk_set(xav_vk_set(vk, 0, k), 2, k), rslots)
+            let k = (if ((xav_vk_get(vk, 0) == 2) || (xav_vk_get(vk, r) == 2) || al_truthy(xav_nfx_p(nfx, 0)) || al_truthy(xav_nfx_p(nfx, r))) { 2 } else { 3 });
+            (xav_vk_set(xav_vk_set(vk, 0, k), 2, k), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
         }
         104 => {
-            (xav_vk_set(xav_vk_set(vk, 0, 3), 2, 3), rslots)
+            (xav_vk_set(xav_vk_set(vk, 0, 3), 2, 3), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
         }
         103 => {
-            (xav_vk_set(xav_vk_set(xav_vk_set(xav_vk_set(vk, 0, 3), 1, 3), 2, 3), 3, 3), rslots)
+            (xav_vk_set(xav_vk_set(xav_vk_set(xav_vk_set(vk, 0, 3), 1, 3), 2, 3), 3, 3), rslots, (nfx & 65520))
         }
         _ => {
-            (vk, rslots)
+            (vk, rslots, nfx)
         }
     }
 }
@@ -2321,7 +2491,7 @@ pub fn xav_is_mv_guarded_cmov_p(prev_ins: Val, ins: Val, flags: Val) -> Val {
 
 /// Step a single instruction on abstract state st.
 /// Returns (values ok-p next-st err-msg)
-pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Val, idx: Val, is_jtbl_last: Val, l2b: Val, rt_tbls: Val, fn_mv_min: Val) -> Val {
+pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val, st: Val, fn_name: Val, idx: Val, is_jtbl_last: Val, l2b: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val) -> Val {
     let op = head(ins);
     let rsp = nth(0, st);
     let nslots = nth(1, st);
@@ -2332,6 +2502,7 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
     let rslots = nth(6, st);
     let gcl = nth(7, st);
     let xcl = nth(8, st);
+    let nfx = nth(9, st);
     let framed = xav_flag_p(flags, 1);
     let pro_done = xav_flag_p(flags, 2);
     let rbp_saved = xav_flag_p(flags, 4);
@@ -2376,20 +2547,26 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
                 let xcl1 = (xcl & ((xwmask ^ 65535) & 65535));
                 if (op == 18) {
                     let r = nth(1, ins);
+                    let nrsp = al_wrap((rsp - 8));
+                    let poff = al_wrap((nrsp + 8));
                     if ((r == 5) && (al_truthy(framed) || (!(rsp == 0)) || al_truthy(rbp_saved))) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": non-canonical push rbp (must occur unframed at rsp_delta=0)"))
                     } else if (al_truthy(framed) && (!al_truthy(pro_done)) && (rsp == -8)) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": framed prologue must initialize [rbp-8] nslots via push-i"))
+                    } else if (al_truthy(framed) && (!al_truthy(pro_done)) && (!(((r == 3) && (rsp == -16)) || ((r == 14) && (rsp == -24) && al_truthy(xav_flag_p(fl_w, 8))) || ((r == 15) && (rsp == -32) && al_truthy(xav_flag_p(fl_w, 8)) && al_truthy(xav_flag_p(fl_w, 16)))))) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": non-canonical push inside incomplete framed prologue (rsp_delta=", rsp.to_string(), ")"))
+                    } else if (al_truthy(framed) && al_truthy(pro_done) && (poff > -40)) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": push overwrites protected frame slot [rbp-32..+inf) (poff=", poff.to_string(), ")"))
                     } else {
-                        let nrsp = al_wrap((rsp - 8));
-                        let nfl = (if ((r == 5) && (!al_truthy(framed)) && (rsp == 0) && (!al_truthy(rbp_saved))) { xav_flag_set(fl_w, 4) } else { (if (al_truthy(framed) && (!al_truthy(pro_done)) && (r == 3) && (rsp == -16)) { xav_flag_set(fl_w, 8) } else { (if (al_truthy(framed) && (!al_truthy(pro_done)) && (r == 14) && (rsp == -24)) { xav_flag_set(fl_w, 16) } else { (if (al_truthy(framed) && (!al_truthy(pro_done)) && (r == 15) && (rsp == -32)) { xav_flag_set(xav_flag_set(fl_w, 32), 2) } else { fl_w }) }) }) });
-                        let poff = al_wrap((nrsp + 8));
+                        let nfl = (if ((r == 5) && (!al_truthy(framed)) && (rsp == 0) && (!al_truthy(rbp_saved))) { xav_flag_set(fl_w, 4) } else { (if (al_truthy(framed) && (!al_truthy(pro_done)) && (r == 3) && (rsp == -16)) { xav_flag_set(fl_w, 8) } else { (if (al_truthy(framed) && (!al_truthy(pro_done)) && (r == 14) && (rsp == -24) && al_truthy(xav_flag_p(fl_w, 8))) { xav_flag_set(fl_w, 16) } else { (if (al_truthy(framed) && (!al_truthy(pro_done)) && (r == 15) && (rsp == -32) && al_truthy(xav_flag_p(fl_w, 8)) && al_truthy(xav_flag_p(fl_w, 16))) { xav_flag_set(xav_flag_set(fl_w, 32), 2) } else { fl_w }) }) }) });
                         let nrslots = (if (al_truthy(framed) && (poff <= -40)) { {
     let rk = xav_vk_get(vk, r);
     if ((r == 10) && al_truthy(xav_flag_p(fl_w, 2048))) {
         map_put(rslots, poff, sym("alloc"))
     } else if ((rk == 2) || (rk == 0)) {
         map_put(rslots, poff, true)
+    } else if al_truthy(xav_nfx_p(nfx, r)) {
+        map_put(rslots, poff, sym("nfx"))
     } else {
         if rslots.contains_key(poff) {
             map_del(rslots, poff)
@@ -2398,22 +2575,26 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
         }
     }
 } } else { rslots });
-                        (true, xav_mk_st(nrsp, nslots, nfl, r12c_w, r12b_w, vk, nrslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(nrsp, nslots, nfl, r12c_w, r12b_w, vk, nrslots, gcl1, xcl1, nfx), None)
                     }
                 } else if (op == 20) {
                     let imm = nth(1, ins);
                     let nrsp = al_wrap((rsp - 8));
+                    let poff = al_wrap((nrsp + 8));
                     if (al_truthy(framed) && (!al_truthy(pro_done)) && (rsp == -8)) {
                         if (imm < 0) {
                             (None, st, concat(fn_name, "@", idx.to_string(), ": negative prologue nslots ", imm.to_string()))
                         } else {
                             let nfl = (if (imm == 0) { xav_flag_set(fl_w, 512) } else { fl_w });
-                            (true, xav_mk_st(nrsp, imm, nfl, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                            (true, xav_mk_st(nrsp, imm, nfl, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                         }
+                    } else if (al_truthy(framed) && (!al_truthy(pro_done))) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": non-canonical push-i inside incomplete framed prologue (rsp_delta=", rsp.to_string(), ")"))
+                    } else if (al_truthy(framed) && al_truthy(pro_done) && (poff > -40)) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": push-i overwrites protected frame slot [rbp-32..+inf) (poff=", poff.to_string(), ")"))
                     } else {
-                        let poff = al_wrap((nrsp + 8));
-                        let nrslots = (if al_truthy(xav_is_gc_slot_p(framed, nslots, poff)) { (if ((imm == 7) || (al_mod(imm, 8) == 0)) { (if rslots.contains_key(poff) { map_del(rslots, poff) } else { rslots }) } else { map_put(rslots, poff, true) }) } else { rslots });
-                        (true, xav_mk_st(nrsp, nslots, fl_w, r12c_w, r12b_w, vk, nrslots, gcl1, xcl1), None)
+                        let nrslots = (if (al_truthy(framed) && (poff <= -40)) { (if (imm == 7) { map_put(rslots, poff, sym("nfx")) } else { (if (al_mod(imm, 8) == 0) { (if rslots.contains_key(poff) { map_del(rslots, poff) } else { rslots }) } else { map_put(rslots, poff, true) }) }) } else { rslots });
+                        (true, xav_mk_st(nrsp, nslots, fl_w, r12c_w, r12b_w, vk, nrslots, gcl1, xcl1, nfx), None)
                     }
                 } else if (op == 19) {
                     let r = nth(1, ins);
@@ -2424,43 +2605,48 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
                         (None, st, concat(fn_name, "@", idx.to_string(), ": pop underflow (rsp_delta > 0)"))
                     } else if ((r == 5) && ((!al_truthy(rbp_saved)) || (!(rsp == -8)))) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": non-canonical pop rbp"))
+                    } else if (al_truthy(framed) && (nrsp > -40)) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": pop rises into protected frame [rbp-32..+inf)"))
+                    } else if (al_truthy(rbp_saved) && (!(r == 5)) && (nrsp > -8)) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": pop rises above saved rbp slot"))
                     } else {
                         let poff = al_wrap((rsp + 8));
                         let rtag = (if (al_truthy(framed) && (poff <= -40)) { rslots.get(poff) } else { None });
                         let nfl0 = (if (r == 5) { xav_flag_clr(fl_w, 63) } else { fl_w });
                         let nfl = (if ((r == 10) && al_eq(rtag, sym("alloc"))) { xav_flag_set(nfl0, 2048) } else { nfl0 });
-                        let pop_vk = (if (!rtag.is_none()) { 2 } else { 3 });
+                        let pop_vk = (if al_eq(rtag, sym("nfx")) { 1 } else { (if (!rtag.is_none()) { 2 } else { 3 }) });
+                        let nnfx = xav_nfx_put(nfx, r, al_eq(rtag, sym("nfx")));
                         let nrslots = (if (al_truthy(framed) && rslots.contains_key(poff)) { map_del(rslots, poff) } else { rslots });
                         let nvk = xav_vk_set(vk, r, pop_vk);
-                        (true, xav_mk_st(nrsp, nslots, nfl, r12c_w, r12b_w, nvk, nrslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(nrsp, nslots, nfl, r12c_w, r12b_w, nvk, nrslots, gcl1, xcl1, nnfx), None)
                     }
                 } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
-                    (true, xav_mk_st(rsp, nslots, xav_flag_set(fl_w, 1), r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                    (true, xav_mk_st(rsp, nslots, xav_flag_set(fl_w, 1), r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                 } else if ((op == 1) && (nth(1, ins) == 4) && (nth(2, ins) == 5)) {
                     if (!(al_truthy(framed) && al_truthy(rbp_saved))) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": illegal mov rsp, rbp (requires framed & rbp-saved)"))
                     } else {
                         let nfl = xav_flag_clr(fl_w, 59);
-                        (true, xav_mk_st(-8, nslots, nfl, r12c_w, r12b_w, vk, HashMap::new(), gcl1, xcl1), None)
+                        (true, xav_mk_st(-8, nslots, nfl, r12c_w, r12b_w, vk, HashMap::new(), gcl1, xcl1, nfx), None)
                     }
                 } else if ((op == 12) && (nth(1, ins) == 4)) {
                     let k = nth(2, ins);
-                    if (al_truthy(framed) && (!al_truthy(pro_done)) && (rsp == -8)) {
-                        (None, st, concat(fn_name, "@", idx.to_string(), ": framed prologue must initialize [rbp-8] nslots via push-i"))
+                    if (al_truthy(framed) && (!al_truthy(pro_done))) {
+                        (None, st, concat(fn_name, "@", idx.to_string(), ": sub rsp inside incomplete framed prologue (rsp_delta=", rsp.to_string(), ")"))
                     } else if ((k < 0) || (!((k & 7) == 0))) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": invalid sub rsp, ", k.to_string()))
                     } else {
                         let nrsp = al_wrap((rsp - k));
                         let nrslots = (if (al_truthy(framed) && (nslots > 3)) { xav_taint_gc_range(al_wrap((nrsp + 8)), al_wrap((rsp + 8)), gc_lo, rslots) } else { rslots });
-                        (true, xav_mk_st(nrsp, nslots, fl_w, r12c_w, r12b_w, vk, nrslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(nrsp, nslots, fl_w, r12c_w, r12b_w, vk, nrslots, gcl1, xcl1, nfx), None)
                     }
                 } else if ((op == 11) && (nth(1, ins) == 4)) {
                     let k = nth(2, ins);
                     let nrsp = al_wrap((rsp + k));
-                    if ((k < 0) || (!((k & 7) == 0)) || (nrsp > 0)) {
+                    if ((k < 0) || (!((k & 7) == 0)) || (nrsp > 0) || (al_truthy(framed) && (nrsp > -40)) || (al_truthy(rbp_saved) && (nrsp > -8))) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": invalid add rsp, ", k.to_string()))
                     } else {
-                        (true, xav_mk_st(nrsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(nrsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                     }
                 } else if ((op == 9) || (op == 59)) {
                     let tgt = (if (op == 9) { nth(1, ins) } else { None });
@@ -2494,7 +2680,9 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
                             let nr12c = (if al_truthy(is_gc_call) { 4096 } else { ((r12c_w & 53256) | 4096) });
                             let nr12b = (if al_truthy(is_gc_call) { 0 } else { (r12b_w & 53256) });
                             let nrslots = (if al_truthy(is_gc_call) { xav_rslots_clear_alloc(rslots) } else { rslots });
-                            (true, xav_mk_st(rsp, nslots, nfl, nr12c, nr12b, vk2, nrslots, ngcl, nxcl), None)
+                            let nnfx0 = (nfx & ((gset ^ 65535) & 65535));
+                            let nnfx = xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt));
+                            (true, xav_mk_st(rsp, nslots, nfl, nr12c, nr12b, vk2, nrslots, ngcl, nxcl, nnfx), None)
                         }
                     }
                 } else if (op == 21) {
@@ -2509,12 +2697,12 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
                     } else if ((!(al_truthy(xav_str_ends_with_p(fn_name, "$f64")))) && (!((gcl1 & 1) == 0))) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": ret with clobbered rax"))
                     } else {
-                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                     }
                 } else if ((op == 7) || (op == 8)) {
                     let tgt = nth(1, ins);
                     if (l2b.contains_key(xav_lbl_key(tgt)) || al_truthy(xav_trap_label_p(tgt))) {
-                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                     } else if (!(rsp == 0)) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": tail jmp to ", tgt.to_string(), " with non-zero rsp_delta=", rsp.to_string()))
                     } else if al_truthy(xav_flag_p(fl_w, 4)) {
@@ -2522,11 +2710,11 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
                     } else if (!((fl_w & 448) == 0)) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": tail jmp to ", tgt.to_string(), " with dirty callee-saved reg not restored"))
                     } else {
-                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                     }
                 } else if (op == 60) {
                     if al_truthy(is_jtbl_last) {
-                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                     } else if (!(rsp == 0)) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": indirect tail jmp-r with non-zero rsp_delta=", rsp.to_string()))
                     } else if al_truthy(xav_flag_p(fl_w, 4)) {
@@ -2534,14 +2722,14 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
                     } else if (!((fl_w & 448) == 0)) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": indirect tail jmp-r with dirty callee-saved reg not restored"))
                     } else {
-                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1), None)
+                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, vk, rslots, gcl1, xcl1, nfx), None)
                     }
                 } else {
                     if (!((wmask & 16) == 0)) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": unauthorized write to stack pointer rsp"))
                     } else {
-                        let (nvk, nrslots) = xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, xav_flag_p(fl_w, 2048));
-                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, nvk, nrslots, gcl1, xcl1), None)
+                        let (nvk, nrslots, nnfx) = xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, xav_flag_p(fl_w, 2048), nfx, code_lbls);
+                        (true, xav_mk_st(rsp, nslots, fl_w, r12c_w, r12b_w, nvk, nrslots, gcl1, xcl1, nnfx), None)
                     }
                 }
             }
@@ -2551,23 +2739,24 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, st: Val, fn_name: Va
 
 /// Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 /// Returns (values ok-p out-st catch-edges err-msg)
-pub fn xav_exec_block_loop(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, is_jtbl: Val, l2b: Val, rt_tbls: Val, fn_mv_min: Val, catch_edges: Val, prev_ins: Val, prev_vk: Val) -> Val {
+pub fn xav_exec_block_loop(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, is_jtbl: Val, l2b: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val, catch_edges: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else {
         let ins = imap.get(idx);
         let is_last = (idx == al_wrap((end - 1)));
         let cur_vk = nth(5, st);
-        let (ok, nst, err) = xav_step_inst(ins, prev_ins, prev_vk, st, fn_name, idx, (if al_truthy(is_last) { is_jtbl } else { None }), l2b, rt_tbls, fn_mv_min);
+        let cur_nfx = nth(9, st);
+        let (ok, nst, err) = xav_step_inst(ins, prev_ins, prev_vk, prev_nfx, st, fn_name, idx, (if al_truthy(is_last) { is_jtbl } else { None }), l2b, rt_tbls, fn_mv_min, code_lbls);
         if ok.is_none() {
             (None, st, catch_edges, err)
         } else {
             let ce2 = (if ((head(ins) == 15) && l2b.contains_key(xav_lbl_key(nth(2, ins)))) { {
     let hblk = l2b.get(xav_lbl_key(nth(2, ins)));
-    let hst = xav_mk_st(nth(0, nst), nth(1, nst), xav_flag_clr(nth(2, nst), 1024), 4096, 0, xav_vk_set(nth(5, nst), 0, 1), nth(6, nst), 4038, 65535);
+    let hst = xav_mk_st(nth(0, nst), nth(1, nst), xav_flag_clr(nth(2, nst), 1024), 4096, 0, xav_vk_set(nth(5, nst), 0, 1), nth(6, nst), 4038, 65535, (nth(9, nst) & 53256));
     cons(cons(hblk, hst), catch_edges)
 } } else { catch_edges });
-            xav_exec_block_loop(al_wrap((idx + 1)), end, imap, nst, fn_name, is_jtbl, l2b, rt_tbls, fn_mv_min, ce2, ins, cur_vk)
+            xav_exec_block_loop(al_wrap((idx + 1)), end, imap, nst, fn_name, is_jtbl, l2b, rt_tbls, fn_mv_min, code_lbls, ce2, ins, cur_vk, cur_nfx)
         }
     }
 }
@@ -2598,17 +2787,56 @@ pub fn xav_propagate_edges(edges: Val, in_states: Val, wl: Val, fn_name: Val) ->
 }
 
 /// Pair a block's outgoing abstract state with each CFG successor block for edge propagation.
-pub fn xav_pair_succs(succs: Val, st: Val, acc: Val) -> Val {
+/// Legacy fixnum guard on block exit:
+///   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
+///   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
+/// Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
+pub fn xav_legacy_fallthrough_fx_mask(imap: Val, s: Val, e: Val, l2b: Val, fall_blk: Val) -> Val {
+    let i0 = al_wrap((e - 1));
+    if (i0 < al_wrap((s + 1))) {
+        0
+    } else {
+        let ins0 = imap.get(i0);
+        let ins1 = imap.get(al_wrap((i0 - 1)));
+        if ((head(ins0) == 5) && (nth(1, ins0) == "ne") && al_truthy({
+    let tgt = nth(2, ins0);
+    al_or(xav_trap_label_p(tgt), || {
+    let tk = xav_lbl_key(tgt);
+    (l2b.contains_key(tk) && (!(l2b.get(tk) == fall_blk)))
+})
+}) && (head(ins1) == 13) && (nth(2, ins1) == 7)) {
+            let tr = nth(1, ins1);
+            let m0 = xav_bit(tr);
+            if (al_wrap((i0 - 3)) >= s) {
+                let ins2 = imap.get(al_wrap((i0 - 2)));
+                let ins3 = imap.get(al_wrap((i0 - 3)));
+                if ((head(ins2) == 25) && (nth(1, ins2) == tr) && (head(ins3) == 1) && (nth(1, ins3) == tr)) {
+                    (m0 | (xav_bit(nth(2, ins2)) | xav_bit(nth(2, ins3))))
+                } else {
+                    m0
+                }
+            } else {
+                m0
+            }
+        } else {
+            0
+        }
+    }
+}
+
+pub fn xav_pair_succs_fx(succs: Val, st: Val, fall_blk: Val, fx_clr: Val, acc: Val) -> Val {
     if succs.is_none() {
         acc
     } else {
-        xav_pair_succs(tail(succs), st, cons(cons(head(succs), st), acc))
+        let sb = head(succs);
+        let est = (if ((!(fx_clr == 0)) && (sb == fall_blk)) { xav_mk_st(nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), (nth(9, st) & ((fx_clr ^ 65535) & 65535))) } else { st });
+        xav_pair_succs_fx(tail(succs), st, fall_blk, fx_clr, cons(cons(sb, est), acc))
     }
 }
 
 /// Worklist fixed-point loop over CFG blocks
 /// Returns (values ok-p in-states fn-is-noalloc err-msg)
-pub fn xav_cfg_worklist(wl: Val, in_states: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, fn_name: Val, rt_tbls: Val, fn_mv_min: Val, fn_noalloc: Val) -> Val {
+pub fn xav_cfg_worklist(wl: Val, in_states: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, fn_name: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val, fn_noalloc: Val) -> Val {
     if wl.is_none() {
         (true, in_states, fn_noalloc, None)
     } else {
@@ -2622,17 +2850,18 @@ pub fn xav_cfg_worklist(wl: Val, in_states: Val, nb: Val, bmap: Val, imap: Val, 
         if (!fall_err.is_none()) {
             (None, in_states, fn_noalloc, fall_err)
         } else {
-            let (ok, out_st, catch_edges, err) = xav_exec_block_loop(s, e, imap, st0, fn_name, is_jtbl, l2b, rt_tbls, fn_mv_min, None, None, nth(5, st0));
+            let (ok, out_st, catch_edges, err) = xav_exec_block_loop(s, e, imap, st0, fn_name, is_jtbl, l2b, rt_tbls, fn_mv_min, code_lbls, None, None, nth(5, st0), nth(9, st0));
             if ok.is_none() {
                 (None, in_states, fn_noalloc, err)
             } else {
                 let na2 = (if al_truthy(fn_noalloc) { fn_noalloc } else { xav_flag_p(nth(2, out_st), 512) });
-                let all_edges = xav_pair_succs(succs, out_st, catch_edges);
+                let fx_clr = xav_legacy_fallthrough_fx_mask(imap, s, e, l2b, al_wrap((b + 1)));
+                let all_edges = xav_pair_succs_fx(succs, out_st, al_wrap((b + 1)), fx_clr, catch_edges);
                 let (pok, in2, wl2, perr) = xav_propagate_edges(all_edges, in_states, rem, fn_name);
                 if pok.is_none() {
                     (None, in2, na2, perr)
                 } else {
-                    xav_cfg_worklist(wl2, in2, nb, bmap, imap, llist, l2b, fn_name, rt_tbls, fn_mv_min, na2)
+                    xav_cfg_worklist(wl2, in2, nb, bmap, imap, llist, l2b, fn_name, rt_tbls, fn_mv_min, code_lbls, na2)
                 }
             }
         }
@@ -2690,7 +2919,7 @@ pub fn xav_check_fn_bounds_loop(idx: Val, n: Val, imap: Val, fn_name: Val, l2i: 
 
 /// Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 /// Returns (values ok-p summary-or-err inst-count)
-pub fn xav_verify_fn(fn_name: Val, insts: Val, fn_entries: Val, rt_tbls: Val, fn_mv_min: Val) -> Val {
+pub fn xav_verify_fn(fn_name: Val, insts: Val, fn_entries: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val) -> Val {
     let idxed = xav_index_fn_loop(insts, 0, HashMap::new(), HashMap::new(), None, HashMap::new());
     let n = nth(0, idxed);
     let imap = nth(1, idxed);
@@ -2717,7 +2946,7 @@ pub fn xav_verify_fn(fn_name: Val, insts: Val, fn_entries: Val, rt_tbls: Val, fn
             let in0 = map_put(HashMap::new(), 0, est);
             let in1 = (if (al_truthy(has_u) && (!(u_blk == 0))) { map_put(in0, u_blk, est) } else { in0 });
             let wl0 = (if (al_truthy(has_u) && (!(u_blk == 0))) { vec![0, u_blk] } else { vec![0] });
-            let (ok, _in_final, fn_noalloc, err) = xav_cfg_worklist(wl0, in1, nb, bmap, imap, llist, l2b, fn_name, rt_tbls, fn_mv_min, None);
+            let (ok, _in_final, fn_noalloc, err) = xav_cfg_worklist(wl0, in1, nb, bmap, imap, llist, l2b, fn_name, rt_tbls, fn_mv_min, code_lbls, None);
             if ok.is_none() {
                 (None, err, n)
             } else {
@@ -2791,18 +3020,18 @@ pub fn xav_check_all_noalloc_loop(fn_names: Val, summaries: Val, strict_noalloc:
 }
 
 /// Run intraprocedural Analyses 1..5 over every function in a module and accumulate call-graph summaries.
-pub fn xav_verify_fn_list_loop(fns: Val, fn_entries: Val, rt_tbls: Val, fn_mv_min: Val, summaries: Val, fn_names: Val, tot_insts: Val) -> Val {
+pub fn xav_verify_fn_list_loop(fns: Val, fn_entries: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val, summaries: Val, fn_names: Val, tot_insts: Val) -> Val {
     if fns.is_none() {
         (true, summaries, reverse(fn_names), tot_insts, None)
     } else {
         let ent = head(fns);
         let fname = head(ent);
         let finsts = tail(ent);
-        let (ok, res, cnt) = xav_verify_fn(fname, finsts, fn_entries, rt_tbls, fn_mv_min);
+        let (ok, res, cnt) = xav_verify_fn(fname, finsts, fn_entries, rt_tbls, fn_mv_min, code_lbls);
         if ok.is_none() {
             (None, summaries, fn_names, tot_insts, res)
         } else {
-            xav_verify_fn_list_loop(tail(fns), fn_entries, rt_tbls, fn_mv_min, map_put(summaries, fname, res), cons(fname, fn_names), al_wrap((tot_insts + cnt)))
+            xav_verify_fn_list_loop(tail(fns), fn_entries, rt_tbls, fn_mv_min, code_lbls, map_put(summaries, fname, res), cons(fname, fn_names), al_wrap((tot_insts + cnt)))
         }
     }
 }
@@ -2822,12 +3051,13 @@ pub fn xav_verify_ir_forms(forms: Val) -> Val {
         let usr_fns = xav_split_fns(usr_insts);
         let all_fns = xav_append_fast(std_fns, usr_fns);
         let fn_entries = xav_collect_fn_entries_loop(all_fns, HashMap::new());
+        let code_lbls = xav_collect_code_lbls_fns(all_fns, HashMap::new());
         let fn_mv_min = xav_compute_fn_mv_min(all_fns);
         let rt_tbls = xav_make_rt_tables();
         if all_fns.is_none() {
             (None, "no functions found in IR", 0, 0)
         } else {
-            let (ok, summaries, fn_names, tot_insts, err) = xav_verify_fn_list_loop(all_fns, fn_entries, rt_tbls, fn_mv_min, HashMap::new(), None, 0);
+            let (ok, summaries, fn_names, tot_insts, err) = xav_verify_fn_list_loop(all_fns, fn_entries, rt_tbls, fn_mv_min, code_lbls, HashMap::new(), None, 0);
             if ok.is_none() {
                 (None, err, xav_list_len(all_fns), tot_insts)
             } else {
@@ -3655,7 +3885,7 @@ pub fn xav_run_check_encoder(comp: Val, td: Val) -> Val {
 
 /// Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
 pub fn xav_negative_tests() -> Val {
-    vec![xav_neg_case("neg-stack-unbalanced", None, vec![0, "xfn_neg1"], vec![10, 7, 0], vec![5, "e", ".L1"], vec![18, 0], vec![0, ".L1"], vec![21]), xav_neg_case("neg-stack-ret-non0", None, vec![0, "xfn_neg2"], vec![18, 0], vec![21]), xav_neg_case("neg-leaf-clobber-rbx", None, vec![0, "xfn_neg3"], vec![4, 3, 8], vec![21]), xav_neg_case("neg-framed-missing-r14-restore", None, vec![0, "xfn_neg4"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 14, 16], vec![2, 15, 5, -32], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-float-in-gc-slot", None, "xfn_neg5", 4, vec![20, 7], vec![92, 0, 7], vec![96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", None, "xfn_neg6", 4, vec![20, 7], vec![92, 0, 7], vec![93, 0, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", None, "xfn_neg6b", 4, vec![20, 7], vec![135, 0, 7, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", None, "xfn_neg6c", 4, vec![20, 7], vec![4, 0, 8], vec![137, 0, 3], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", None, "xfn_neg6d", 4, vec![20, 7], vec![4, 0, 8], vec![138, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", None, "xfn_neg6e", 4, vec![20, 7], vec![4, 0, 8], vec![3, 5, -40, 0], vec![136, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg8"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 9, 8], vec![9, "xfn_foo"], vec![23, 0, 9], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-caller-saved-xmm12-clobber", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg9"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![92, 12, 7], vec![9, "xfn_foo"], vec![92, 0, 0], vec![86, 0, 12], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-sib-idx-rsp", None, vec![0, "xfn_neg10"], vec![44, 0, 3, 4], vec![21]), xav_neg_framed("neg-write-retaddr", None, "xfn_neg11", 3, vec![4, 0, 0], vec![3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", None, "xfn_neg12", 3, vec![9, "rt_sandbox_tick"], vec![4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", None, vec![0, "xfn_neg13"], vec![4, 5, 8], vec![21]), xav_neg_case("neg-c2-unsaved-rbx-restore", None, vec![0, "xfn_neg14"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 0], vec![18, 14], vec![18, 15], vec![4, 3, 16], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c2-push-before-rbp", None, vec![0, "xfn_neg15"], vec![18, 0], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c3-pre-prodone-retaddr", None, vec![0, "xfn_neg16"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![4, 0, 0], vec![3, 5, 8, 0], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-c3-sib-retaddr", None, "xfn_neg17", 3, vec![4, 1, 1], vec![4, 0, 0], vec![45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", None, "xfn_neg18", 3, vec![4, 0, 0], vec![3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", None, "xfn_neg19", 3, vec![12, 4, 8], vec![113, 0, 0, 0], vec![107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", None, "xfn_neg20", 100, vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", None, "xfn_neg21", 4, vec![92, 0, 7], vec![93, 0, 0], vec![18, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", None, "xfn_neg22", 4, vec![20, 7], vec![92, 0, 7], vec![93, 0, 0], vec![11, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, vec![0, "xfn_neg23"], vec![18, 5], vec![1, 5, 4], vec![4, 0, 0], vec![20, 0], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c6-fallthrough-eof", None, vec![0, "xfn_neg24"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", None, vec![0, "xfn_victim"], vec![4, 0, 8], vec![21], vec![0, ".Lsecret"], vec![4, 13, 0], vec![21], vec![0, "xfn_neg25"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![9, ".Lsecret"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-h1-axpy-xmm8", None, "xfn_neg26", 3, vec![92, 8, 7], vec![9, "rt_b_f64_vec_axpy"], vec![92, 0, 0], vec![86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg27"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 2, 16], vec![9, "xfn_foo"], vec![23, 0, 2], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-h3-r12-rewind", None, vec![0, "xfn_neg28"], vec![12, 12, 65536], vec![21]), xav_neg_framed("neg-h3-r12-stale-gc", None, "xfn_neg29", 3, vec![1, 3, 12], vec![11, 3, 16], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", None, vec![0, "xfn_neg30"], vec![12, 4, 8], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![11, 4, 8], vec![21]), xav_neg_case("neg-f1-f64-at-call", true, vec![0, "xfn_neg31$f64"], vec![12, 4, 8], vec![9, "rt_b_at"], vec![11, 4, 8], vec![21]), xav_neg_framed("neg-f2-rt-at-xmm0", None, "xfn_neg32", 3, vec![92, 0, 7], vec![9, "rt_b_at"], vec![86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", None, "xfn_neg33", 4, vec![20, 7], vec![4, 0, 5], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", None, "xfn_neg34", 4, vec![20, 7], vec![36, 3, 1], vec![18, 3], vec![19, 3], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", None, "xfn_neg35", 4, vec![20, 7], vec![4, 0, 24], vec![53], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", None, vec![0, "xfn_neg36"], vec![4, 0, 8], vec![21], vec![0, "rt_evil"], vec![4, 13, 0], vec![21]), xav_neg_case("neg-f4-empty-jtbl-spoof", None, vec![0, "xfn_neg37"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![15, 10, "xfn_other.Lctbl_0"], vec![44, 0, 10, 1], vec![60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", None, "xfn_neg38", 4, vec![20, 7], vec![36, 10, 3], vec![14, 3, 10, 1], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", None, "xfn_neg39", 4, vec![20, 7], vec![4, 0, 13], vec![4, 1, 5], vec![36, 0, 3], vec![37, 0, 1], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", None, "xfn_neg40", 3, vec![92, 0, 7], vec![9, "rt_b_map_keys"], vec![86, 0, 0])]
+    vec![xav_neg_case("neg-stack-unbalanced", None, vec![0, "xfn_neg1"], vec![10, 7, 0], vec![5, "e", ".L1"], vec![18, 0], vec![0, ".L1"], vec![21]), xav_neg_case("neg-stack-ret-non0", None, vec![0, "xfn_neg2"], vec![18, 0], vec![21]), xav_neg_case("neg-leaf-clobber-rbx", None, vec![0, "xfn_neg3"], vec![4, 3, 8], vec![21]), xav_neg_case("neg-framed-missing-r14-restore", None, vec![0, "xfn_neg4"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 14, 16], vec![2, 15, 5, -32], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-float-in-gc-slot", None, "xfn_neg5", 4, vec![20, 7], vec![92, 0, 7], vec![96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", None, "xfn_neg6", 4, vec![20, 7], vec![92, 0, 7], vec![93, 0, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", None, "xfn_neg6b", 4, vec![20, 7], vec![135, 0, 7, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", None, "xfn_neg6c", 4, vec![20, 7], vec![4, 0, 8], vec![137, 0, 3], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", None, "xfn_neg6d", 4, vec![20, 7], vec![4, 0, 8], vec![138, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", None, "xfn_neg6e", 4, vec![20, 7], vec![4, 0, 8], vec![3, 5, -40, 0], vec![136, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg8"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 9, 8], vec![9, "xfn_foo"], vec![23, 0, 9], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-caller-saved-xmm12-clobber", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg9"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![92, 12, 7], vec![9, "xfn_foo"], vec![92, 0, 0], vec![86, 0, 12], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-sib-idx-rsp", None, vec![0, "xfn_neg10"], vec![44, 0, 3, 4], vec![21]), xav_neg_framed("neg-write-retaddr", None, "xfn_neg11", 3, vec![4, 0, 0], vec![3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", None, "xfn_neg12", 3, vec![9, "rt_sandbox_tick"], vec![4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", None, vec![0, "xfn_neg13"], vec![4, 5, 8], vec![21]), xav_neg_case("neg-c2-unsaved-rbx-restore", None, vec![0, "xfn_neg14"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 0], vec![18, 14], vec![18, 15], vec![4, 3, 16], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c2-push-before-rbp", None, vec![0, "xfn_neg15"], vec![18, 0], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c3-pre-prodone-retaddr", None, vec![0, "xfn_neg16"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![4, 0, 0], vec![3, 5, 8, 0], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-c3-sib-retaddr", None, "xfn_neg17", 3, vec![4, 1, 1], vec![4, 0, 0], vec![45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", None, "xfn_neg18", 3, vec![4, 0, 0], vec![3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", None, "xfn_neg19", 3, vec![12, 4, 8], vec![113, 0, 0, 0], vec![107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", None, "xfn_neg20", 100, vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", None, "xfn_neg21", 4, vec![92, 0, 7], vec![93, 0, 0], vec![18, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", None, "xfn_neg22", 4, vec![20, 7], vec![92, 0, 7], vec![93, 0, 0], vec![11, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, vec![0, "xfn_neg23"], vec![18, 5], vec![1, 5, 4], vec![4, 0, 0], vec![20, 0], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c6-fallthrough-eof", None, vec![0, "xfn_neg24"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", None, vec![0, "xfn_victim"], vec![4, 0, 8], vec![21], vec![0, ".Lsecret"], vec![4, 13, 0], vec![21], vec![0, "xfn_neg25"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![9, ".Lsecret"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-h1-axpy-xmm8", None, "xfn_neg26", 3, vec![92, 8, 7], vec![9, "rt_b_f64_vec_axpy"], vec![92, 0, 0], vec![86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg27"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 2, 16], vec![9, "xfn_foo"], vec![23, 0, 2], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-h3-r12-rewind", None, vec![0, "xfn_neg28"], vec![12, 12, 65536], vec![21]), xav_neg_framed("neg-h3-r12-stale-gc", None, "xfn_neg29", 3, vec![1, 3, 12], vec![11, 3, 16], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", None, vec![0, "xfn_neg30"], vec![12, 4, 8], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![11, 4, 8], vec![21]), xav_neg_case("neg-f1-f64-at-call", true, vec![0, "xfn_neg31$f64"], vec![12, 4, 8], vec![9, "rt_b_at"], vec![11, 4, 8], vec![21]), xav_neg_framed("neg-f2-rt-at-xmm0", None, "xfn_neg32", 3, vec![92, 0, 7], vec![9, "rt_b_at"], vec![86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", None, "xfn_neg33", 4, vec![20, 7], vec![4, 0, 5], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", None, "xfn_neg34", 4, vec![20, 7], vec![36, 3, 1], vec![18, 3], vec![19, 3], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", None, "xfn_neg35", 4, vec![20, 7], vec![4, 0, 24], vec![53], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", None, vec![0, "xfn_neg36"], vec![4, 0, 8], vec![21], vec![0, "rt_evil"], vec![4, 13, 0], vec![21]), xav_neg_case("neg-f4-empty-jtbl-spoof", None, vec![0, "xfn_neg37"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![15, 10, "xfn_other.Lctbl_0"], vec![44, 0, 10, 1], vec![60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", None, "xfn_neg38", 4, vec![20, 7], vec![36, 10, 3], vec![14, 3, 10, 1], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", None, "xfn_neg39", 4, vec![20, 7], vec![4, 0, 13], vec![4, 1, 5], vec![36, 0, 3], vec![37, 0, 1], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", None, "xfn_neg40", 3, vec![92, 0, 7], vec![9, "rt_b_map_keys"], vec![86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", None, vec![0, "xfn_clobber_r15_via_push"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![11, 4, 8], vec![4, 0, 7992], vec![18, 0], vec![4, 15, 0], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-r5-8-nslots-smash", None, vec![0, "xfn_smash_nslots"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![11, 4, 40], vec![20, 999999], vec![12, 4, 24], vec![20, 7], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-r5-8-pop-protected", None, "xfn_pop_prot", 3, vec![19, 0], vec![18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", None, "xfn_corrupt_gc_ptr", 4, vec![20, 7], vec![4, 0, 0], vec![11, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", None, vec![0, "xfn_other"], vec![4, 0, 0], vec![21], vec![0, "xfn_codeptr_gc"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![15, 0, "xfn_other"], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", None, vec![0, "xfn_other2"], vec![4, 0, 0], vec![21], vec![0, "xfn_codeptr_add4_gc"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![15, 0, "xfn_other2"], vec![11, 0, 4], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", None, "xfn_lea_rm_forge", 4, vec![20, 7], vec![4, 0, 0], vec![14, 0, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", None, vec![0, "xfn_rev_h1a"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![11, 4, 8], vec![4, 0, 0], vec![18, 0], vec![19, 5], vec![21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", None, vec![0, "xfn_rev_h1b"], vec![18, 5], vec![19, 0], vec![18, 0], vec![19, 5], vec![21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", None, vec![0, "xfn_rev_h2a"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![20, 1], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", None, vec![0, "xfn_rev_h2b"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 0], vec![18, 15], vec![2, 15, 5, -32], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", None, "xfn_rev_h3a", 4, vec![20, 7], vec![4, 0, 7], vec![31, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", None, "xfn_rev_h3b", 4, vec![20, 7], vec![4, 0, 8], vec![62, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", None, "xfn_rev_h3c", 4, vec![20, 7], vec![4, 0, 7], vec![61, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", None, "xfn_rev_h3d", 4, vec![20, 7], vec![4, 0, 8], vec![4, 1, 7], vec![24, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", None, vec![0, "xstr_fake_code"], vec![4, 0, 0], vec![21], vec![0, "xfn_rev_m2a"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![15, 0, "xstr_fake_code"], vec![11, 0, 2], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", None, "xfn_rev_m2b", 4, vec![20, 7], vec![0, "xstr_local_code"], vec![15, 0, "xstr_local_code"], vec![11, 0, 2], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"])]
 }
 
 /// Execute every negative fault-injection case and fail if any malformed IR is accepted.
@@ -5073,7 +5303,7 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
     }
 }
 
-/// AIR MIR abstract state (8-element list):
+/// AIR MIR abstract state (10-element list):
 ///   0: rsp           (int <= 0, multiple of 8)
 ///   1: nslots        (int >= 0 from prologue push-i)
 ///   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
@@ -5081,16 +5311,17 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
 ///   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
 ///   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
 ///   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
-///   6: raw-slots     (HAMT map of rbp-off -> t for raw/uninit stack slots)
+///   6: raw-slots     (HAMT map of rbp-off -> t|'nfx for raw/uninit or non-fixnum stack slots)
 ///   7: saved-offs    (HAMT map of reg-id -> rbp-off where callee-saved reg was saved)
 ///   8: aux           (32-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask)
-pub fn xav_amir_mk_st(rsp: Val, nslots: Val, flags: Val, amask: Val, r12b: Val, vk: Val, rslots: Val, soffs: Val, aux: Val) -> Val {
-    vec![rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux]
+///   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
+pub fn xav_amir_mk_st(rsp: Val, nslots: Val, flags: Val, amask: Val, r12b: Val, vk: Val, rslots: Val, soffs: Val, aux: Val, nfx: Val) -> Val {
+    vec![rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx]
 }
 
 /// Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, all GPRs tagged, and empty raw/saved slot maps.
 pub fn xav_amir_entry_st() -> Val {
-    xav_amir_mk_st(0, 0, 0, 4096, 0, 1431655765, HashMap::new(), HashMap::new(), 0)
+    xav_amir_mk_st(0, 0, 0, 4096, 0, 1431655765, HashMap::new(), HashMap::new(), 0, 0)
 }
 
 /// Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
@@ -5172,13 +5403,13 @@ pub fn xav_amir_taint_gc_range(lo: Val, hi: Val, gc_lo: Val, rslots: Val) -> Val
 }
 
 /// Check whether any tainted stack offset in `ks` falls inside the active GC root-slot range.
-pub fn xav_amir_rslots_has_gc_loop(ks: Val, framed: Val, has_pushi: Val, nslots: Val) -> Val {
+pub fn xav_amir_rslots_has_gc_loop(ks: Val, rslots: Val, framed: Val, has_pushi: Val, nslots: Val) -> Val {
     if ks.is_none() {
         None
-    } else if al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, head(ks))) {
+    } else if ((!(al_eq(rslots.get(head(ks)), sym("nfx")))) && al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, head(ks)))) {
         true
     } else {
-        xav_amir_rslots_has_gc_loop(tail(ks), framed, has_pushi, nslots)
+        xav_amir_rslots_has_gc_loop(tail(ks), rslots, framed, has_pushi, nslots)
     }
 }
 
@@ -5187,7 +5418,7 @@ pub fn xav_amir_rslots_has_gc_p(rslots: Val, framed: Val, has_pushi: Val, nslots
     if ((!al_truthy(framed)) || (!al_truthy(has_pushi)) || (nslots <= 0) || (rslots.len() == 0)) {
         None
     } else {
-        xav_amir_rslots_has_gc_loop(map_keys(rslots), framed, has_pushi, nslots)
+        xav_amir_rslots_has_gc_loop(map_keys(rslots), rslots, framed, has_pushi, nslots)
     }
 }
 
@@ -5202,6 +5433,17 @@ pub fn xav_amir_soffs_overlap_p(ks: Val, soffs: Val, lo: Val, hi: Val) -> Val {
         } else {
             xav_amir_soffs_overlap_p(tail(ks), soffs, lo, hi)
         }
+    }
+}
+
+/// True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
+pub fn xav_amir_soffs_popped_p(ks: Val, soffs: Val, nrsp_rbp: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else if (soffs.get(head(ks)) < nrsp_rbp) {
+        true
+    } else {
+        xav_amir_soffs_popped_p(tail(ks), soffs, nrsp_rbp)
     }
 }
 
@@ -5223,7 +5465,7 @@ pub fn xav_amir_soffs_eq_p(a: Val, b: Val) -> Val {
 
 /// Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
 pub fn xav_amir_st_eq_p(s1: Val, s2: Val) -> Val {
-    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if al_truthy(xav_set_eq_p(nth(6, s1), nth(6, s2))) { xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { (if al_truthy(xav_rslots_eq_p(nth(6, s1), nth(6, s2))) { xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
@@ -5247,23 +5489,26 @@ pub fn xav_amir_st_merge(old: Val, new: Val, fn_name: Val, blk: Val) -> Val {
         let dirty_fl = ((fl1 | fl2) & 448);
         let pro_fl = ((fl1 & fl2) & 512);
         let mfl = (struct_fl | (dirty_fl | pro_fl));
-        (true, xav_amir_mk_st(rsp1, ns1, mfl, (nth(3, old) & nth(3, new)), (nth(4, old) & nth(4, new)), xav_vk_join(nth(5, old), nth(5, new)), xav_map_union(nth(6, old), nth(6, new)), nth(7, old), (nth(8, old) & nth(8, new))))
+        (true, xav_amir_mk_st(rsp1, ns1, mfl, (nth(3, old) & nth(3, new)), (nth(4, old) & nth(4, new)), xav_vk_join(nth(5, old), nth(5, new)), xav_rslots_merge(nth(6, old), nth(6, new)), nth(7, old), (nth(8, old) & nth(8, new)), (nth(9, old) | nth(9, new))))
     }
 }
 
-/// Update value-kind & raw-slots for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
-pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, rsp: Val, framed: Val, has_pushi: Val, nslots: Val, amask: Val, aux: Val, vk: Val, rslots: Val) -> Val {
+/// Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
+pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, prev_nfx: Val, rsp: Val, framed: Val, has_pushi: Val, nslots: Val, amask: Val, aux: Val, vk: Val, rslots: Val, nfx: Val, code_lbls: Val) -> Val {
     let op = head(ins);
     let gc_lo = al_wrap((-8 * al_wrap((nslots + 1))));
     match op {
         140 => {
-            (xav_vk_set(vk, nth(2, ins), 2), rslots)
+            let d = nth(2, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         141 | 143 => {
-            (xav_vk_set(vk, nth(1, ins), 2), rslots)
+            let d = nth(1, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         145 => {
-            (xav_vk_set(vk, nth(2, ins), 2), rslots)
+            let d = nth(2, ins);
+            (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
         142 => {
             let base = nth(1, ins);
@@ -5272,18 +5517,20 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
             if (al_truthy(framed) && ((base == 5) || (base == 4))) {
                 let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
                 if (((roff & 7) == 0) && (roff <= -16)) {
-                    if ((imm == 7) || (al_mod(imm, 8) == 0)) {
-                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }))
+                    if (imm == 7) {
+                        (vk, map_put(rslots, roff, sym("nfx")), nfx)
+                    } else if (al_mod(imm, 8) == 0) {
+                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }), nfx)
                     } else {
-                        (vk, map_put(rslots, roff, true))
+                        (vk, map_put(rslots, roff, true), nfx)
                     }
                 } else if (al_truthy(has_pushi) && (nslots > 0)) {
-                    (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots))
+                    (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots), nfx)
                 } else {
-                    (vk, rslots)
+                    (vk, rslots, nfx)
                 }
             } else {
-                (vk, rslots)
+                (vk, rslots, nfx)
             }
         }
         144 => {
@@ -5291,24 +5538,31 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
             let off = nth(2, ins);
             if (al_truthy(framed) && al_truthy(has_pushi) && (nslots > 0) && ((base == 5) || (base == 4))) {
                 let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
-                (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + 2)), gc_lo, rslots))
+                (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + 2)), gc_lo, rslots), nfx)
             } else {
-                (vk, rslots)
+                (vk, rslots, nfx)
             }
         }
         148 => {
-            (xav_vk_set(vk, nth(1, ins), 3), rslots)
+            let dst = nth(1, ins);
+            let base = nth(2, ins);
+            let idx = nth(3, ins);
+            let disp = nth(5, ins);
+            let bk = xav_vk_get(vk, base);
+            let ik = xav_vk_get(vk, idx);
+            let k = (if ((bk == 2) || (ik == 2) || al_truthy(xav_nfx_p(nfx, base)) || al_truthy(xav_nfx_p(nfx, idx)) || (!((disp & 7) == 0))) { 2 } else { (if ((bk == 1) && (ik == 1)) { 1 } else { 3 }) });
+            (xav_vk_set(vk, dst, k), rslots, xav_nfx_clr(nfx, dst))
         }
         150 => {
-            (vk, rslots)
+            (vk, rslots, nfx)
         }
         12 => {
             let dst = nth(1, ins);
             let imm = nth(2, ins);
             if ((imm == 8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == dst) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, dst))) {
-                (xav_vk_set(vk, dst, 1), rslots)
+                (xav_vk_set(vk, dst, 1), rslots, xav_nfx_clr(nfx, dst))
             } else {
-                xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
+                xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)
             }
         }
         37 => {
@@ -5316,28 +5570,30 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
             let s = nth(2, ins);
             let is_const_fx = (if (!prev_ins.is_none()) { (if (head(prev_ins) == 4) { al_or((if (nth(1, prev_ins) == s) { xav_amir_fx_has_p(aux, d) } else { None }), || (if (nth(1, prev_ins) == d) { xav_amir_fx_has_p(aux, s) } else { None })) } else { None }) } else { None });
             if al_truthy(is_const_fx) {
-                (xav_vk_set(vk, d, 1), rslots)
+                (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
             } else {
-                xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
+                xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)
             }
         }
         11 => {
             let dst = nth(1, ins);
             let imm = nth(2, ins);
             if ((!((amask & xav_bit(dst)) == 0)) && (imm >= 1) && (imm <= 6)) {
-                (xav_vk_set(vk, dst, 1), rslots)
+                (xav_vk_set(vk, dst, 1), rslots, xav_nfx_set(nfx, dst))
             } else {
-                xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
+                xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)
             }
         }
         14 => {
             let dst = nth(1, ins);
             let base = nth(2, ins);
             let disp = nth(3, ins);
-            if (((!((amask & xav_bit(base)) == 0)) && (!((disp & 7) == 0))) || ((disp == -8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == base) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, base)))) {
-                (xav_vk_set(vk, dst, 1), rslots)
+            if ((!((amask & xav_bit(base)) == 0)) && (!((disp & 7) == 0))) {
+                (xav_vk_set(vk, dst, 1), rslots, xav_nfx_set(nfx, dst))
+            } else if ((disp == -8) && (!prev_ins.is_none()) && (head(prev_ins) == 35) && (nth(1, prev_ins) == base) && (nth(2, prev_ins) == 8) && al_truthy(xav_amir_hdr_has_p(prev_aux, base))) {
+                (xav_vk_set(vk, dst, 1), rslots, xav_nfx_clr(nfx, dst))
             } else {
-                xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
+                xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)
             }
         }
         2 => {
@@ -5347,12 +5603,13 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
             if (al_truthy(framed) && ((base == 5) || (base == 4))) {
                 let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
                 if (((roff & 7) == 0) && (roff <= -16)) {
-                    (xav_vk_set(vk, dst, (if rslots.contains_key(roff) { 2 } else { (if al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, roff)) { 1 } else { 3 }) })), rslots)
+                    let rtag = rslots.get(roff);
+                    (xav_vk_set(vk, dst, (if al_eq(rtag, sym("nfx")) { 1 } else { (if (!rtag.is_none()) { 2 } else { (if al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, roff)) { 1 } else { 3 }) }) })), rslots, xav_nfx_put(nfx, dst, al_eq(rtag, sym("nfx"))))
                 } else {
-                    (xav_vk_set(vk, dst, 3), rslots)
+                    (xav_vk_set(vk, dst, 3), rslots, xav_nfx_clr(nfx, dst))
                 }
             } else {
-                (xav_vk_set(vk, dst, 3), rslots)
+                (xav_vk_set(vk, dst, 3), rslots, xav_nfx_clr(nfx, dst))
             }
         }
         3 => {
@@ -5364,17 +5621,19 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
                 if (((roff & 7) == 0) && (roff <= -16)) {
                     let sk = xav_vk_get(vk, src);
                     if ((sk == 2) || (sk == 0)) {
-                        (vk, map_put(rslots, roff, true))
+                        (vk, map_put(rslots, roff, true), nfx)
+                    } else if al_truthy(xav_nfx_p(nfx, src)) {
+                        (vk, map_put(rslots, roff, sym("nfx")), nfx)
                     } else {
-                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }))
+                        (vk, (if rslots.contains_key(roff) { map_del(rslots, roff) } else { rslots }), nfx)
                     }
                 } else if (al_truthy(has_pushi) && (nslots > 0)) {
-                    (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots))
+                    (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots), nfx)
                 } else {
-                    (vk, rslots)
+                    (vk, rslots, nfx)
                 }
             } else {
-                (vk, rslots)
+                (vk, rslots, nfx)
             }
         }
         39 | 136 => {
@@ -5383,9 +5642,9 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
             let width = (if (op == 136) { 4 } else { 1 });
             if (al_truthy(framed) && al_truthy(has_pushi) && (nslots > 0) && ((base == 5) || (base == 4))) {
                 let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
-                (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + width)), gc_lo, rslots))
+                (vk, xav_amir_taint_gc_range(roff, al_wrap((roff + width)), gc_lo, rslots), nfx)
             } else {
-                (vk, rslots)
+                (vk, rslots, nfx)
             }
         }
         72 | 73 | 74 => {
@@ -5396,16 +5655,16 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
     let roff = (if (base == 5) { off } else { al_wrap((al_wrap((rsp + 8)) + off)) });
     xav_amir_taint_gc_range(roff, al_wrap((roff + 8)), gc_lo, rslots)
 } } else { rslots });
-            (xav_vk_set(vk, d, 3), nrslots)
+            (xav_vk_set(vk, d, 3), nrslots, xav_nfx_clr(nfx, d))
         }
         _ => {
-            xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
+            xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)
         }
     }
 }
 
 /// Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
-pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, st: Val, fn_name: Val, idx: Val, meta_ngc: Val, is_jtbl_last: Val, l2b: Val, rt_tbls: Val) -> Val {
+pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, prev_nfx: Val, st: Val, fn_name: Val, idx: Val, meta_ngc: Val, is_jtbl_last: Val, l2b: Val, rt_tbls: Val, code_lbls: Val) -> Val {
     let op = head(ins);
     let rsp = nth(0, st);
     let nslots = nth(1, st);
@@ -5416,6 +5675,7 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
     let rslots = nth(6, st);
     let soffs = nth(7, st);
     let aux = nth(8, st);
+    let nfx = nth(9, st);
     let framed = xav_flag_p(flags, 1);
     let has_pushi = xav_flag_p(flags, 2);
     let rbp_saved = xav_flag_p(flags, 4);
@@ -5494,12 +5754,14 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
             if (op == 18) {
                 let r = nth(1, ins);
                 let nrsp = al_wrap((rsp - 8));
+                let poff = al_wrap((nrsp + 8));
                 if ((r == 5) && (al_truthy(framed) || (!(rsp == 0)) || al_truthy(rbp_saved))) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": non-canonical push rbp"))
                 } else if (al_truthy(framed) && (!al_truthy(has_pushi)) && (rsp == -8)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": R4 violation: framed prologue must start with push-i nslots"))
+                } else if (al_truthy(framed) && al_truthy(has_pushi) && ((poff > -16) || al_truthy(xav_amir_soffs_overlap_p(map_keys(soffs1), soffs1, poff, al_wrap((poff + 8)))))) {
+                    (None, st, concat(fn_name, "@", idx.to_string(), ": R3/R4 violation: push overwrites protected frame slot"))
                 } else {
-                    let poff = al_wrap((nrsp + 8));
                     let csb = xav_amir_cs_saved_bit(r);
                     let is_pro_save = (if al_truthy(framed) { (if al_truthy(has_pushi) { (if al_truthy(in_gc_pro) { (if (nslots > 0) { (if (!(csb == 0)) { (if (!(al_truthy(xav_flag_p(f4, csb)))) { xav_amir_is_gc_slot_p(framed, has_pushi, nslots, poff) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
                     let nfl = (if ((r == 5) && (!al_truthy(framed)) && (rsp == 0) && (!al_truthy(rbp_saved))) { xav_flag_set(f4, 4) } else { (if al_truthy(is_pro_save) { xav_flag_set(f4, csb) } else { xav_flag_clr(f4, 512) }) });
@@ -5508,28 +5770,32 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
     let rk = xav_vk_get(vk, r);
     if ((rk == 2) || (rk == 0)) {
         map_put(rslots, poff, true)
+    } else if al_truthy(xav_nfx_p(nfx, r)) {
+        map_put(rslots, poff, sym("nfx"))
     } else if rslots.contains_key(poff) {
         map_del(rslots, poff)
     } else {
         rslots
     }
 } } else { rslots });
-                    (true, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs2, aux1), None)
+                    (true, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs2, aux1, nfx), None)
                 }
             } else if (op == 20) {
                 let imm = nth(1, ins);
                 let nrsp = al_wrap((rsp - 8));
+                let poff = al_wrap((nrsp + 8));
                 if (al_truthy(framed) && (!al_truthy(has_pushi)) && (rsp == -8)) {
                     if (imm < 0) {
                         (None, st, concat(fn_name, "@", idx.to_string(), ": negative prologue nslots ", imm.to_string()))
                     } else {
-                        (true, xav_amir_mk_st(nrsp, imm, xav_flag_set(xav_flag_set(f4, 2), 512), am1, b1, vk, rslots, soffs1, aux1), None)
+                        (true, xav_amir_mk_st(nrsp, imm, xav_flag_set(xav_flag_set(f4, 2), 512), am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                     }
+                } else if (al_truthy(framed) && al_truthy(has_pushi) && ((poff > -16) || al_truthy(xav_amir_soffs_overlap_p(map_keys(soffs1), soffs1, poff, al_wrap((poff + 8)))))) {
+                    (None, st, concat(fn_name, "@", idx.to_string(), ": R3/R4 violation: push-i overwrites protected frame slot"))
                 } else {
-                    let poff = al_wrap((nrsp + 8));
                     let nfl = xav_flag_clr(f4, 512);
-                    let nrslots = (if al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, poff)) { (if ((imm == 7) || (al_mod(imm, 8) == 0)) { (if rslots.contains_key(poff) { map_del(rslots, poff) } else { rslots }) } else { map_put(rslots, poff, true) }) } else { rslots });
-                    (true, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs1, aux1), None)
+                    let nrslots = (if (al_truthy(framed) && (poff <= -16)) { (if (imm == 7) { map_put(rslots, poff, sym("nfx")) } else { (if (al_mod(imm, 8) == 0) { (if rslots.contains_key(poff) { map_del(rslots, poff) } else { rslots }) } else { map_put(rslots, poff, true) }) }) } else { rslots });
+                    (true, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs1, aux1, nfx), None)
                 }
             } else if (op == 19) {
                 let r = nth(1, ins);
@@ -5540,21 +5806,27 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
                     (None, st, concat(fn_name, "@", idx.to_string(), ": pop underflow (rsp > 0)"))
                 } else if ((r == 5) && ((!al_truthy(rbp_saved)) || (!(rsp == -8)))) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": non-canonical pop rbp"))
+                } else if (al_truthy(framed) && al_truthy((if al_truthy(has_pushi) { (if (nrsp > -16) { true } else { xav_amir_soffs_popped_p(map_keys(soffs1), soffs1, al_wrap((nrsp + 8))) }) } else { (nrsp > -8) }))) {
+                    (None, st, concat(fn_name, "@", idx.to_string(), ": R3/R4 violation: pop rises into protected frame slot"))
+                } else if (al_truthy(rbp_saved) && (!(r == 5)) && (nrsp > -8)) {
+                    (None, st, concat(fn_name, "@", idx.to_string(), ": R3/R4 violation: pop rises above saved rbp slot"))
                 } else {
                     let poff = al_wrap((rsp + 8));
+                    let rtag = (if (al_truthy(framed) && (poff <= -16)) { rslots.get(poff) } else { None });
                     let nfl = (if (r == 5) { xav_flag_clr(f4, 575) } else { xav_flag_clr(f4, 512) });
                     let nsoffs = (if (r == 5) { HashMap::new() } else { soffs1 });
                     let nrslots = (if (al_truthy(framed) && rslots.contains_key(poff)) { map_del(rslots, poff) } else { rslots });
-                    let pop_vk = (if (al_truthy(framed) && rslots.contains_key(poff)) { 2 } else { 3 });
-                    (true, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, xav_vk_set(vk, r, pop_vk), nrslots, nsoffs, aux1), None)
+                    let pop_vk = (if al_eq(rtag, sym("nfx")) { 1 } else { (if (!rtag.is_none()) { 2 } else { 3 }) });
+                    let nnfx = xav_nfx_put(nfx, r, al_eq(rtag, sym("nfx")));
+                    (true, xav_amir_mk_st(nrsp, nslots, nfl, am1, b1, xav_vk_set(vk, r, pop_vk), nrslots, nsoffs, aux1, nnfx), None)
                 }
             } else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
-                (true, xav_amir_mk_st(rsp, nslots, xav_flag_set(f4, 1), am1, b1, vk, rslots, soffs1, aux1), None)
+                (true, xav_amir_mk_st(rsp, nslots, xav_flag_set(f4, 1), am1, b1, vk, rslots, soffs1, aux1, nfx), None)
             } else if ((op == 1) && (nth(1, ins) == 4) && (nth(2, ins) == 5)) {
                 if (!(al_truthy(framed) && al_truthy(rbp_saved))) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": illegal mov rsp, rbp"))
                 } else {
-                    (true, xav_amir_mk_st(-8, nslots, xav_flag_clr(f4, 571), am1, b1, vk, HashMap::new(), HashMap::new(), aux1), None)
+                    (true, xav_amir_mk_st(-8, nslots, xav_flag_clr(f4, 571), am1, b1, vk, HashMap::new(), HashMap::new(), aux1, nfx), None)
                 }
             } else if ((op == 12) && (nth(1, ins) == 4)) {
                 let k = nth(2, ins);
@@ -5565,15 +5837,15 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
                 } else {
                     let nrsp = al_wrap((rsp - k));
                     let nrslots = (if (al_truthy(framed) && al_truthy(has_pushi) && (nslots > 0)) { xav_amir_taint_gc_range(al_wrap((nrsp + 8)), al_wrap((rsp + 8)), gc_lo, rslots) } else { rslots });
-                    (true, xav_amir_mk_st(nrsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, nrslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(nrsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, nrslots, soffs1, aux1, nfx), None)
                 }
             } else if ((op == 11) && (nth(1, ins) == 4)) {
                 let k = nth(2, ins);
                 let nrsp = al_wrap((rsp + k));
-                if ((k < 0) || (!((k & 7) == 0)) || (nrsp > 0)) {
+                if ((k < 0) || (!((k & 7) == 0)) || (nrsp > 0) || (al_truthy(rbp_saved) && (nrsp > -8)) || (al_truthy(framed) && al_truthy((if al_truthy(has_pushi) { (if (nrsp > -16) { true } else { xav_amir_soffs_popped_p(map_keys(soffs1), soffs1, al_wrap((nrsp + 8))) }) } else { (nrsp > -8) })))) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": invalid add rsp, ", k.to_string()))
                 } else {
-                    (true, xav_amir_mk_st(nrsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(nrsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                 }
             } else if ((op == 9) || (op == 59)) {
                 let tgt = (if (op == 9) { nth(1, ins) } else { None });
@@ -5605,7 +5877,9 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
                     let nam = (if al_truthy(is_gc_call) { (if al_truthy(is_alloc_call) { 4097 } else { 4096 }) } else { ((am1 & 53256) | 4096) });
                     let nb1 = (if al_truthy(is_gc_call) { 0 } else { (b1 & 53256) });
                     let naux = xav_amir_pack_aux(0, ((aux1 >> 16) & 49160));
-                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), nam, nb1, vk1, rslots, soffs1, naux), None)
+                    let nnfx0 = (nfx & ((gset ^ 65535) & 65535));
+                    let nnfx = xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt));
+                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), nam, nb1, vk1, rslots, soffs1, naux, nnfx), None)
                 }
             } else if (op == 21) {
                 if (!(rsp == 0)) {
@@ -5615,12 +5889,12 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
                 } else if (!((f4 & 448) == 0)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": R3 violation: ret with unrestored callee-saved reg"))
                 } else {
-                    (true, xav_amir_mk_st(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                 }
             } else if ((op == 7) || (op == 8)) {
                 let tgt = nth(1, ins);
                 if (l2b.contains_key(xav_lbl_key(tgt)) || al_truthy(xav_trap_label_p(tgt))) {
-                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                 } else if (!(rsp == 0)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": R3 violation: tail jmp to ", tgt.to_string(), " with rsp=", rsp.to_string()))
                 } else if (al_truthy(framed) || al_truthy(rbp_saved)) {
@@ -5628,11 +5902,11 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
                 } else if (!((f4 & 448) == 0)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": R3 violation: tail jmp to ", tgt.to_string(), " with dirty callee-saved reg"))
                 } else {
-                    (true, xav_amir_mk_st(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                 }
             } else if (op == 60) {
                 if al_truthy(is_jtbl_last) {
-                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                 } else if (!(rsp == 0)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": R3 violation: indirect tail jmp-r with rsp=", rsp.to_string()))
                 } else if (al_truthy(framed) || al_truthy(rbp_saved)) {
@@ -5640,14 +5914,14 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
                 } else if (!((f4 & 448) == 0)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": R3 violation: indirect tail jmp-r with dirty callee-saved reg"))
                 } else {
-                    (true, xav_amir_mk_st(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1), None)
+                    (true, xav_amir_mk_st(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx), None)
                 }
             } else {
                 if (!((wmask & 16) == 0)) {
                     (None, st, concat(fn_name, "@", idx.to_string(), ": unauthorized write to rsp"))
                 } else {
-                    let (nvk, nrslots) = xav_amir_update_vkind(ins, prev_ins, prev_vk, prev_aux, rsp, framed, has_pushi, nslots, amask, aux, vk, rslots);
-                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, nvk, nrslots, soffs1, aux1), None)
+                    let (nvk, nrslots, nnfx) = xav_amir_update_vkind(ins, prev_ins, prev_vk, prev_aux, prev_nfx, rsp, framed, has_pushi, nslots, amask, aux, vk, rslots, nfx, code_lbls);
+                    (true, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, nvk, nrslots, soffs1, aux1, nnfx), None)
                 }
             }
         }
@@ -5665,7 +5939,7 @@ pub fn xav_vk_clobber_mask_loop(vk: Val, mask: Val, r: Val) -> Val {
 }
 
 /// Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-pub fn xav_amir_exec_blk(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, meta_ngc: Val, is_jtbl: Val, l2b: Val, rt_tbls: Val, catch_edges: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val) -> Val {
+pub fn xav_amir_exec_blk(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, meta_ngc: Val, is_jtbl: Val, l2b: Val, rt_tbls: Val, code_lbls: Val, catch_edges: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, prev_nfx: Val) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else {
@@ -5673,17 +5947,18 @@ pub fn xav_amir_exec_blk(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, m
         let is_last = (idx == al_wrap((end - 1)));
         let cur_vk = nth(5, st);
         let cur_aux = nth(8, st);
-        let (ok, nst, err) = xav_amir_step_inst(ins, prev_ins, prev_vk, prev_aux, st, fn_name, idx, meta_ngc, (if al_truthy(is_last) { is_jtbl } else { None }), l2b, rt_tbls);
+        let cur_nfx = nth(9, st);
+        let (ok, nst, err) = xav_amir_step_inst(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (if al_truthy(is_last) { is_jtbl } else { None }), l2b, rt_tbls, code_lbls);
         if ok.is_none() {
             (None, st, catch_edges, err)
         } else {
             let ce2 = (if ((head(ins) == 15) && l2b.contains_key(xav_lbl_key(nth(2, ins)))) { {
     let hblk = l2b.get(xav_lbl_key(nth(2, ins)));
     let hvk = xav_vk_set(xav_vk_clobber_mask_loop(nth(5, nst), 4038, 0), 0, 1);
-    let hst = xav_amir_mk_st(nth(0, nst), nth(1, nst), xav_flag_clr(nth(2, nst), 512), 4096, 0, hvk, nth(6, nst), nth(7, nst), xav_amir_pack_aux(0, ((nth(8, nst) >> 16) & 49160)));
+    let hst = xav_amir_mk_st(nth(0, nst), nth(1, nst), xav_flag_clr(nth(2, nst), 512), 4096, 0, hvk, nth(6, nst), nth(7, nst), xav_amir_pack_aux(0, ((nth(8, nst) >> 16) & 49160)), (nth(9, nst) & 53256));
     cons(cons(hblk, hst), catch_edges)
 } } else { catch_edges });
-            xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, ce2, ins, cur_vk, cur_aux)
+            xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, code_lbls, ce2, ins, cur_vk, cur_aux, cur_nfx)
         }
     }
 }
@@ -5789,66 +6064,83 @@ pub fn xav_amir_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l
     }
 }
 
-/// Path-sensitive fixnum tag-guard check: if block ends in
-///   (13 r 7) (5 "ne" slow)
-///   OR [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
-/// AND the taken target block `slow` is strictly distinct from `fall-blk` (b+1),
-/// then on the fallthrough successor (b+1), (r & 7) == 0 is proven (r is a fixnum!).
-pub fn xav_amir_fallthrough_fx_reg(imap: Val, s: Val, e: Val, l2b: Val, fall_blk: Val) -> Val {
+/// Path-sensitive fixnum tag-guard check on block exit -> 16-bit mask of regs proven fixnum on fall-blk:
+///   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
+///   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
+/// Requires slow != fall-blk (either a trap label or a distinct local block)!
+pub fn xav_amir_fallthrough_fx_mask(imap: Val, s: Val, e: Val, l2b: Val, fall_blk: Val) -> Val {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
-        -1
+        0
     } else {
         let ins0 = imap.get(i0);
         let ins1 = imap.get(al_wrap((i0 - 1)));
-        let ne_ok = (if (head(ins0) == 5) { (if (nth(1, ins0) == "ne") { {
-    let tk = xav_lbl_key(nth(2, ins0));
+        let jne_ok = (if (head(ins0) == 5) { (if (nth(1, ins0) == "ne") { {
+    let tgt = nth(2, ins0);
+    al_or(xav_trap_label_p(tgt), || {
+    let tk = xav_lbl_key(tgt);
     (l2b.contains_key(tk) && (!(l2b.get(tk) == fall_blk)))
+})
 } } else { None }) } else { None });
-        if (!al_truthy(ne_ok)) {
-            -1
+        if (!al_truthy(jne_ok)) {
+            0
         } else if ((head(ins1) == 13) && (nth(2, ins1) == 7)) {
-            nth(1, ins1)
-        } else if (i0 >= al_wrap((s + 2))) {
-            let ins2 = imap.get(al_wrap((i0 - 2)));
-            if ((((head(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((head(ins1) == 10) && (nth(2, ins1) == 0))) && (head(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)) {
-                let tmp = nth(1, ins2);
-                if (al_wrap((i0 - 3)) >= s) {
-                    let ins3 = imap.get(al_wrap((i0 - 3)));
-                    if ((head(ins3) == 1) && (nth(1, ins3) == tmp)) {
-                        nth(2, ins3)
-                    } else {
-                        tmp
-                    }
+            let r = nth(1, ins1);
+            let m0 = xav_bit(r);
+            if ((al_wrap((i0 - 3)) >= s) && al_truthy({
+    let ins2 = imap.get(al_wrap((i0 - 2)));
+    let ins3 = imap.get(al_wrap((i0 - 3)));
+    ((head(ins2) == 25) && ((nth(1, ins2) == r) && ((head(ins3) == 1) && (nth(1, ins3) == r))))
+})) {
+                let ins2 = imap.get(al_wrap((i0 - 2)));
+                let ins3 = imap.get(al_wrap((i0 - 3)));
+                (m0 | (xav_bit(nth(2, ins2)) | xav_bit(nth(2, ins3))))
+            } else if ((al_wrap((i0 - 2)) >= s) && al_truthy({
+    let ins2 = imap.get(al_wrap((i0 - 2)));
+    ((head(ins2) == 1) && (nth(1, ins2) == r))
+})) {
+                (m0 | xav_bit(nth(2, imap.get(al_wrap((i0 - 2))))))
+            } else {
+                m0
+            }
+        } else if ((i0 >= al_wrap((s + 2))) && (((head(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((head(ins1) == 10) && (nth(2, ins1) == 0))) && al_truthy({
+    let ins2 = imap.get(al_wrap((i0 - 2)));
+    ((head(ins2) == 31) && ((nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)))
+})) {
+            let tmp = nth(1, imap.get(al_wrap((i0 - 2))));
+            if (al_wrap((i0 - 3)) >= s) {
+                let ins3 = imap.get(al_wrap((i0 - 3)));
+                if ((head(ins3) == 1) && (nth(1, ins3) == tmp)) {
+                    xav_bit(nth(2, ins3))
                 } else {
-                    tmp
+                    xav_bit(tmp)
                 }
             } else {
-                -1
+                xav_bit(tmp)
             }
         } else {
-            -1
+            0
         }
     }
 }
 
-/// Build successor state edges for a block while marking `fx-reg` as a proven fixnum on the fallthrough edge after a validated fixnum tag guard.
-pub fn xav_amir_make_edges_fx(succs: Val, st: Val, fall_blk: Val, fx_reg: Val, acc: Val) -> Val {
+pub fn xav_amir_make_edges_fx(succs: Val, st: Val, fall_blk: Val, fx_mask: Val, acc: Val) -> Val {
     if succs.is_none() {
         acc
     } else {
         let sb = head(succs);
-        let est = (if ((fx_reg >= 0) && (sb == fall_blk)) { {
+        let est = (if ((!(fx_mask == 0)) && (sb == fall_blk)) { {
     let aux = nth(8, st);
-    let naux = xav_amir_pack_aux((aux & 65535), ((aux >> 16) | xav_bit(fx_reg)));
-    xav_amir_mk_st(nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), naux)
+    let naux = xav_amir_pack_aux((aux & 65535), ((aux >> 16) | fx_mask));
+    let nnfx = (nth(9, st) & ((fx_mask ^ 65535) & 65535));
+    xav_amir_mk_st(nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), naux, nnfx)
 } } else { st });
-        xav_amir_make_edges_fx(tail(succs), st, fall_blk, fx_reg, cons(cons(sb, est), acc))
+        xav_amir_make_edges_fx(tail(succs), st, fall_blk, fx_mask, cons(cons(sb, est), acc))
     }
 }
 
 /// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
-pub fn xav_amir_wl_loop(wl: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, in_states: Val, fn_name: Val, meta_ngc: Val, rt_tbls: Val, steps: Val) -> Val {
+pub fn xav_amir_wl_loop(wl: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, in_states: Val, fn_name: Val, meta_ngc: Val, rt_tbls: Val, code_lbls: Val, steps: Val) -> Val {
     if wl.is_none() {
         (true, "OK")
     } else if (steps <= 0) {
@@ -5863,17 +6155,17 @@ pub fn xav_amir_wl_loop(wl: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b:
         if (!fall_err.is_none()) {
             (None, fall_err)
         } else {
-            let (ok_b, out_st, cedges, err_b) = xav_amir_exec_blk(s, e, imap, in_states.get(b), fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, None, None, 0, 0);
+            let (ok_b, out_st, cedges, err_b) = xav_amir_exec_blk(s, e, imap, in_states.get(b), fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, code_lbls, None, None, 0, 0, 0);
             if ok_b.is_none() {
                 (None, err_b)
             } else {
-                let fx_reg = xav_amir_fallthrough_fx_reg(imap, s, e, l2b, al_wrap((b + 1)));
-                let all_edges = xav_append_fast(xav_amir_make_edges_fx(succs, out_st, al_wrap((b + 1)), fx_reg, None), cedges);
+                let fx_mask = xav_amir_fallthrough_fx_mask(imap, s, e, l2b, al_wrap((b + 1)));
+                let all_edges = xav_append_fast(xav_amir_make_edges_fx(succs, out_st, al_wrap((b + 1)), fx_mask, None), cedges);
                 let (ok_p, is2, wl2, err_p) = xav_amir_prop_edges(all_edges, in_states, rem, fn_name);
                 if ok_p.is_none() {
                     (None, err_p)
                 } else {
-                    xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, al_wrap((steps - 1)))
+                    xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, code_lbls, al_wrap((steps - 1)))
                 }
             }
         }
@@ -5892,7 +6184,7 @@ pub fn xav_amir_has_guard_p(insts: Val) -> Val {
 }
 
 /// Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts)
-pub fn xav_amir_verify_fn(fent: Val, fn_entries: Val, rt_tbls: Val) -> Val {
+pub fn xav_amir_verify_fn(fent: Val, fn_entries: Val, rt_tbls: Val, code_lbls: Val) -> Val {
     if (!(pairp(fent) && (xav_list_len(fent) == 5))) {
         (None, "malformed AIR MIR function entry", 0)
     } else {
@@ -5922,7 +6214,7 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: Val, rt_tbls: Val) -> Val {
                 let i2b = nth(2, blk_res);
                 let l2b = xav_map_lbls_to_blks(map_keys(l2i), l2i, i2b, HashMap::new());
                 let in0 = map_put(HashMap::new(), 0, xav_amir_entry_st());
-                let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, 40000);
+                let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, 40000);
                 if al_truthy(ok) {
                     (true, "OK", n)
                 } else {
@@ -5945,15 +6237,15 @@ pub fn xav_amir_collect_entries(fents: Val, m: Val) -> Val {
 }
 
 /// Verify every lowered x86-64 MIR function in a module dump, accumulating total function and instruction counts.
-pub fn xav_amir_verify_fns_loop(fents: Val, fn_entries: Val, rt_tbls: Val, nf: Val, ni: Val) -> Val {
+pub fn xav_amir_verify_fns_loop(fents: Val, fn_entries: Val, rt_tbls: Val, code_lbls: Val, nf: Val, ni: Val) -> Val {
     if fents.is_none() {
         (true, "OK", nf, ni)
     } else {
-        let (ok, msg, cnt) = xav_amir_verify_fn(head(fents), fn_entries, rt_tbls);
+        let (ok, msg, cnt) = xav_amir_verify_fn(head(fents), fn_entries, rt_tbls, code_lbls);
         if ok.is_none() {
             (None, msg, nf, ni)
         } else {
-            xav_amir_verify_fns_loop(tail(fents), fn_entries, rt_tbls, al_wrap((nf + 1)), al_wrap((ni + cnt)))
+            xav_amir_verify_fns_loop(tail(fents), fn_entries, rt_tbls, code_lbls, al_wrap((nf + 1)), al_wrap((ni + cnt)))
         }
     }
 }
@@ -5983,8 +6275,9 @@ pub fn xav_verify_air_form(form: Val) -> Val {
                     (None, concat("[", mode.to_string(), " AIR-L] ", msg_l), nf_h, 0, 0)
                 } else {
                     let fn_entries = xav_amir_collect_entries(mir_fns, HashMap::new());
+                    let code_lbls = xav_amir_collect_code_lbls(mir_fns, HashMap::new());
                     let rt_tbls = xav_make_rt_tables();
-                    let (ok_m, msg_m, m_fns, m_insts) = (if mir_fns.is_none() { (true, "OK", 0, 0) } else { xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls, 0, 0) });
+                    let (ok_m, msg_m, m_fns, m_insts) = (if mir_fns.is_none() { (true, "OK", 0, 0) } else { xav_amir_verify_fns_loop(mir_fns, fn_entries, rt_tbls, code_lbls, 0, 0) });
                     if ok_m.is_none() {
                         (None, concat("[", mode.to_string(), " MIR] ", msg_m), al_wrap((nf_h + nf_l)), m_fns, m_insts)
                     } else {
@@ -6038,7 +6331,7 @@ defmacro(xav_amir_neg, name(fn_lbl, meta_ngc, noguard, _rest, insts), quasiquote
 
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 pub fn xav_air_negative_tests() -> Val {
-    vec![cons("air-neg-missing-term", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]]]]]), cons("air-neg-mid-block-term", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-bad-jump-target", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("jump"), sym("nonexistent_blk")]]]]), cons("air-neg-bad-br-target", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.eq"), vec![sym("i"), 1], vec![sym("i"), 1]]], vec![sym("br"), sym("c"), sym("ok_blk"), sym("missing_else")]], vec![sym("block"), sym("ok_blk"), None, vec![sym("ret"), sym("x")]]]]), cons("air-neg-bad-block-arity", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("jump"), sym("join"), sym("x"), sym("x")]], vec![sym("block"), sym("join"), vec![vec![sym("y"), sym("val")]], vec![sym("ret"), sym("y")]]]]), cons("air-neg-dup-ssa-def", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.add"), sym("v0"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-undef-ssa-use", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.add"), sym("ghost_var"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-non-dom-use", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.eq"), vec![sym("i"), 1], vec![sym("i"), 1]]], vec![sym("br"), sym("c"), sym("left"), sym("right")]], vec![sym("block"), sym("left"), None, vec![sym("="), vec![sym("lv"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("jump"), sym("merge")]], vec![sym("block"), sym("right"), None, vec![sym("jump"), sym("merge")]], vec![sym("block"), sym("merge"), None, vec![sym("="), vec![sym("bad"), sym("i64")], vec![sym("l.add"), sym("lv"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-p1-ptr-across-safepoint", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], vec![sym("="), vec![sym("w"), sym("i64")], vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("p"), vec![sym("i"), 0]]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-untagged-alloc", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.alloc"), vec![sym("i"), 24], vec![sym("i"), 0]]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-passed-to-call", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_print")], sym("p")]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-tailcall", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_print")], sym("p")]]]]), cons("air-neg-p1-lying-callee-attrs", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("g"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("val")], vec![sym("h.cons"), sym("x"), sym("x")]], vec![sym("ret"), sym("c")]]], vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call"), vec![sym("sym"), sym("g")], sym("x")]], vec![sym("="), vec![sym("w"), sym("i64")], vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("p"), vec![sym("i"), 0]]], vec![sym("ret"), sym("r")]]]]), xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, vec![0, "xfn_aneg12"], vec![4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, vec![0, "xfn_aneg13"], vec![7, 9999], vec![21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, None, vec![0, "xfn_aneg14"], vec![4, 0, 8], vec![21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, vec![0, "xfn_aneg15"], vec![10, 7, 0], vec![5, "e", 1], vec![18, 0], vec![0, 1], vec![21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, vec![0, "xfn_aneg16"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![92, 0, 7], vec![93, 0, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, vec![0, "xfn_aneg17"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![140, "e", 3], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, vec![0, "xfn_aneg18"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![92, 0, 7], vec![96, 5, -24, 0], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, vec![0, "xfn_aneg19"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![4, 3, 16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, vec![0, "xfn_aneg20"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![4, 0, 0], vec![3, 5, 8, 0], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, vec![0, "xfn_aneg21"], vec![12, 4, 8], vec![9, "rt_b_cons"], vec![11, 4, 8], vec![21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, vec![0, "xfn_aneg22"], vec![18, 5], vec![1, 5, 4], vec![20, 40], vec![18, 3], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, vec![0, "xfn_aneg23"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 7, 0], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, vec![0, "xfn_aneg24"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![4, 11, 2], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, vec![0, "xfn_aneg25"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![15, 11, "xjtbl_0"], vec![44, 11, 11, 0], vec![4, 11, 12345], vec![60, 11], vec![0, "xjta_0"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, vec![0, "xfn_aneg26"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![1, 11, 0], vec![31, 11, 7], vec![28, 11, 11], vec![5, "ne", 1], vec![0, 1], vec![4, 11, 2], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, vec![0, "xfn_aneg27"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 1], vec![72, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, vec![0, "xfn_aneg28"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -1], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, vec![0, "xfn_aneg29"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![14, 10, 12, 16], vec![9, "rt_b_equal"], vec![1, 12, 10], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, vec![0, "xfn_aneg30"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 10, 12], vec![9, "rt_b_equal"], vec![11, 10, 1], vec![3, 5, -24, 10], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, vec![0, "xfn_aneg31"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![9, "rt_b_cons"], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, vec![0, "xfn_aneg32"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![14, 10, 12, -4096], vec![14, 12, 10, 8], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])]
+    vec![cons("air-neg-missing-term", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]]]]]), cons("air-neg-mid-block-term", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-bad-jump-target", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("jump"), sym("nonexistent_blk")]]]]), cons("air-neg-bad-br-target", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.eq"), vec![sym("i"), 1], vec![sym("i"), 1]]], vec![sym("br"), sym("c"), sym("ok_blk"), sym("missing_else")]], vec![sym("block"), sym("ok_blk"), None, vec![sym("ret"), sym("x")]]]]), cons("air-neg-bad-block-arity", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("jump"), sym("join"), sym("x"), sym("x")]], vec![sym("block"), sym("join"), vec![vec![sym("y"), sym("val")]], vec![sym("ret"), sym("y")]]]]), cons("air-neg-dup-ssa-def", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.add"), sym("v0"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-undef-ssa-use", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.add"), sym("ghost_var"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-non-dom-use", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.eq"), vec![sym("i"), 1], vec![sym("i"), 1]]], vec![sym("br"), sym("c"), sym("left"), sym("right")]], vec![sym("block"), sym("left"), None, vec![sym("="), vec![sym("lv"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("jump"), sym("merge")]], vec![sym("block"), sym("right"), None, vec![sym("jump"), sym("merge")]], vec![sym("block"), sym("merge"), None, vec![sym("="), vec![sym("bad"), sym("i64")], vec![sym("l.add"), sym("lv"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-p1-ptr-across-safepoint", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], vec![sym("="), vec![sym("w"), sym("i64")], vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("p"), vec![sym("i"), 0]]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-untagged-alloc", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.alloc"), vec![sym("i"), 24], vec![sym("i"), 0]]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-passed-to-call", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_print")], sym("p")]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-tailcall", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_print")], sym("p")]]]]), cons("air-neg-p1-lying-callee-attrs", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("g"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("val")], vec![sym("h.cons"), sym("x"), sym("x")]], vec![sym("ret"), sym("c")]]], vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call"), vec![sym("sym"), sym("g")], sym("x")]], vec![sym("="), vec![sym("w"), sym("i64")], vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("p"), vec![sym("i"), 0]]], vec![sym("ret"), sym("r")]]]]), xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, vec![0, "xfn_aneg12"], vec![4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, vec![0, "xfn_aneg13"], vec![7, 9999], vec![21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, None, vec![0, "xfn_aneg14"], vec![4, 0, 8], vec![21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, vec![0, "xfn_aneg15"], vec![10, 7, 0], vec![5, "e", 1], vec![18, 0], vec![0, 1], vec![21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, vec![0, "xfn_aneg16"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![92, 0, 7], vec![93, 0, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, vec![0, "xfn_aneg17"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![140, "e", 3], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, vec![0, "xfn_aneg18"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![92, 0, 7], vec![96, 5, -24, 0], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, vec![0, "xfn_aneg19"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![4, 3, 16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, vec![0, "xfn_aneg20"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![4, 0, 0], vec![3, 5, 8, 0], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, vec![0, "xfn_aneg21"], vec![12, 4, 8], vec![9, "rt_b_cons"], vec![11, 4, 8], vec![21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, vec![0, "xfn_aneg22"], vec![18, 5], vec![1, 5, 4], vec![20, 40], vec![18, 3], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, vec![0, "xfn_aneg23"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 7, 0], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, vec![0, "xfn_aneg24"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![4, 11, 2], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, vec![0, "xfn_aneg25"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![15, 11, "xjtbl_0"], vec![44, 11, 11, 0], vec![4, 11, 12345], vec![60, 11], vec![0, "xjta_0"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, vec![0, "xfn_aneg26"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![1, 11, 0], vec![31, 11, 7], vec![28, 11, 11], vec![5, "ne", 1], vec![0, 1], vec![4, 11, 2], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, vec![0, "xfn_aneg27"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 1], vec![72, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, vec![0, "xfn_aneg28"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -1], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, vec![0, "xfn_aneg29"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![14, 10, 12, 16], vec![9, "rt_b_equal"], vec![1, 12, 10], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, vec![0, "xfn_aneg30"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 10, 12], vec![9, "rt_b_equal"], vec![11, 10, 1], vec![3, 5, -24, 10], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, vec![0, "xfn_aneg31"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![9, "rt_b_cons"], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, vec![0, "xfn_aneg32"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![14, 10, 12, -4096], vec![14, 12, 10, 8], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, vec![0, "xfn_aneg33"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![11, 4, 88], vec![20, 999999], vec![12, 4, 80], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, vec![0, "xfn_aneg34"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 0], vec![11, 0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, vec![0, "xfn_aneg35"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![15, 0, "xfn_aneg35"], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, vec![0, "xfn_aneg36"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![2, 3, 5, -16], vec![1, 4, 5], vec![11, 4, 8], vec![18, 0], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, vec![0, "xfn_aneg37"], vec![18, 5], vec![19, 0], vec![18, 0], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, vec![0, "xfn_aneg38"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![31, 0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, vec![0, "xfn_aneg39"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 8], vec![62, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, vec![0, "xfn_aneg40"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![61, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, vec![0, "xfn_aneg41"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![148, 0, 0, 0, 0, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, vec![0, "xfn_aneg42"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![0, "xstr_mir_code"], vec![15, 0, "xstr_mir_code"], vec![11, 0, 2], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])]
 }
 
 /// Run every AIR/MIR negative fault-injection test and fail if any malformed module is erroneously accepted.
@@ -6141,7 +6434,7 @@ pub fn xav_print_help() -> Val {
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
     print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150) size + ELF64 vs GAS cross-check");
-    print("  --self-test         Run legacy (4x2 + 44 neg), AIR/MIR (4x2 + 22 neg) & encoder cross-check");
+    print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --verbose, -v       Print per-target verification details");
     print("  --help, -h          Show this help message");
