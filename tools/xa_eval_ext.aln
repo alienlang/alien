@@ -149,6 +149,8 @@
 (def xae-genv-fcache (genv) (at genv 11))
 ;; 12: task barrier flag (t while evaluating a pmap/pmap-vec/pfold/force/par-let task body outside any catch-return of that body)
 (def xae-genv-barrier (genv) (at genv 12))
+;; Reads the active with-arena nesting depth (capped at 64 for compiled-runtime parity).
+(def xae-genv-arena-depth (genv) (at genv 13))
 
 ;; Returns updated evaluator state with a replaced global binding map.
 (def xae-genv-with-bindings (genv nb) (put genv 0 nb))
@@ -172,6 +174,8 @@
 (def xae-genv-with-fcache (genv nfc) (put genv 11 nfc))
 ;; Returns updated evaluator state with the parallel-task catch-return barrier flag updated.
 (def xae-genv-with-barrier (genv nb) (put genv 12 nb))
+;; Returns updated evaluator state with the active with-arena nesting depth updated.
+(def xae-genv-with-arena-depth (genv nad) (put genv 13 nad))
 
 ;; Searches the lexical association list for a binding entry by pointer-equal symbol.
 (def xae-lenv-find (sym lenv)
@@ -1381,11 +1385,12 @@
          (values v ng)
          (xae-eval-or (cdr args) lenv ng))))))
 
-;; Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier state on exit.
+;; Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 (def xae-eval-catch (body lenv genv) (!io !fs !net !exec !actors !jit !try)
   (let* ((d0 (xae-genv-depth genv))
          (c0 (xae-genv-chk genv))
          (b0 (xae-genv-barrier genv))
+         (a0 (xae-genv-arena-depth genv))
          (caught
            (catch-return
              (bind (v ng) (xae-eval-nt-raw (cons 'progn body) lenv (xae-genv-with-barrier genv nil))
@@ -1393,8 +1398,20 @@
     (if (and (vecp caught) (fx= (len caught) 3)
              (or (eq (at caught 0) xae-ok-sentinel)
                  (eq (at caught 0) xae-ret-sentinel)))
-      (values (at caught 1) (xae-genv-with-barrier (xae-genv-with-chk (xae-genv-with-depth (at caught 2) d0) c0) b0))
+      (values (at caught 1)
+        (xae-genv-with-arena-depth
+          (xae-genv-with-barrier (xae-genv-with-chk (xae-genv-with-depth (at caught 2) d0) c0) b0)
+          a0))
       (return-val caught))))
+
+;; Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit.
+(def xae-eval-with-arena (args lenv genv) (!io !fs !net !exec !actors !jit !try)
+  (let ((ad (xae-genv-arena-depth genv)))
+    (if (fx>= ad 64)
+      (xae-raise-nonl "with-arena nesting depth exceeded")
+      (let ((deeper (xae-genv-with-arena-depth genv (fx+ ad 1))))
+        (bind (v ng) (xae-eval-seq args lenv deeper)
+          (values v (if (eq ng deeper) genv (xae-genv-with-arena-depth ng ad))))))))
 
 ;; Binds positional call arguments to parameter names while enforcing exact arity.
 (def xae-bind-params-loop (params args lenv fn-name n-done)
@@ -1511,7 +1528,12 @@
                (ptypes (if (fx>= (len desc) 11) (at desc 9) nil))
                (rt (if (fx>= (len desc) 11) (at desc 10) nil))
                (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv)))
-               (use-genv (if same-env genv (xae-genv-with-depth cgenv (xae-genv-depth genv))))
+               (use-genv
+                 (if same-env
+                   genv
+                   (xae-genv-with-arena-depth
+                     (xae-genv-with-depth cgenv (xae-genv-depth genv))
+                     (xae-genv-arena-depth genv))))
                (chk-ctr (xae-genv-ctr use-genv))
                (has-rt (or (equal rt "any") (equal rt "bool") (not (xae-pt-trivial-p rt))))
                (call-lenv (xae-bind-params params arg-vals clenv cname)))
@@ -2675,8 +2697,10 @@
      (xae-eval-or args lenv genv))
     ((eq hd 'cond)
      (xae-eval-cond-clauses args lenv genv))
-    ((or (eq hd 'progn) (eq hd 'with-arena))
+    ((eq hd 'progn)
      (xae-eval-seq args lenv genv))
+    ((eq hd 'with-arena)
+     (xae-eval-with-arena args lenv genv))
     ((eq hd 'let*)
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "let* requires bindings and body")
@@ -3273,7 +3297,7 @@
 ;; --- 8c. Strings & Conversions ---
 
 (xae-def-b xae-b-string-length "string-length" len str)
-(xae-def-b-ref xae-b-string-ref "string-ref" str int len string-ref)
+(xae-def-b-ref xae-b-string-ref "string-ref" str idx len string-ref)
 (xae-def-b xae-b-substring "substring" sub str idx idx)
 
 ;; Builtin handler for string-append using compiler-parity >1030-arg diagnostics and bytes-concat.
@@ -3300,7 +3324,7 @@
 
 (xae-def-b xae-b-string-to-number "string-to-number" int str)
 (xae-def-b xae-b-number-to-string "number-to-string" str int)
-(xae-def-b-ref xae-b-char-code-at "char-code-at" str int len at)
+(xae-def-b-ref xae-b-char-code-at "char-code-at" str idx len at)
 
 ;; Builtin handler for string-eq-at returning nil for negative or BigInt offsets instead of trapping.
 (def xae-b-string-eq-at (args genv)
@@ -7932,7 +7956,7 @@
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64< f64> f64=
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
                  map len at put str sym int cat sub byte xa-try get has del))))
-    (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil)))
+    (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0)))
 
 ;; Removes a list of symbol keys from a binding map (used to strip impure builtins from macro environments).
 (def xae-del-syms (m syms)
@@ -9008,6 +9032,23 @@
       "(def f (g x) (!io !dyn) (funcall g x)) (f (lambda (u) (+ u 1)) 41)" 42 (xae-make-env))
     (xae-assert-err "sp234-bad-bang"
       "(def f ((x !i64)) x)" (xae-make-env))
+    (xae-assert-run "sp234-bigint-str-idx-and-arena-depth"
+      "(def arena-n (n) (if (= n 0) 7 (with-arena (arena-n (- n 1)))))
+       (def arena-esc (n) (if (= n 0) (return-val 9) (with-arena (arena-esc (- n 1)))))
+       (list
+         (xa-try (lambda () (string-ref \"abc\" 18446744073709551616)))
+         (xa-try (lambda () (char-code-at \"abc\" -9223372036854775809)))
+         (arena-n 64)
+         (xa-try (lambda () (arena-n 65)))
+         (catch-return (arena-esc 40))
+         (arena-n 64))"
+      (list (vec 'err "Expected integer\n")
+            (vec 'err "Expected integer\n")
+            7
+            (vec 'err "with-arena nesting depth exceeded")
+            9
+            7)
+      (xae-make-env))
     (xae-assert-run "sp234-recv-match"
       "(data Msg (Ping (n i64)) (Pong (s str)))
        (defun sender (p)

@@ -1173,14 +1173,14 @@ func xaStdF64ScanDigits(s any, i any, n any) any {
 	}
 }
 
-// Parses an unsigned exponent, saturating past 10^6 to avoid huge BigInt exponents while preserving overflow/underflow.
+// Parses an unsigned exponent, saturating past 10^14 to avoid huge BigInt exponents while preserving overflow/underflow.
 func xaStdF64ExpVal(s any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
 		c := alAt(s, i)
 		if ((c >= 48) && (c <= 57)) {
-			return xaStdF64ExpVal(s, (i + 1), n, func() any { if (acc > 1000000) { return acc }; return ((acc * 10) + (c - 48)) }())
+			return xaStdF64ExpVal(s, (i + 1), n, func() any { if (acc > 100000000000000) { return acc }; return ((acc * 10) + (c - 48)) }())
 		} else {
 			return acc
 		}
