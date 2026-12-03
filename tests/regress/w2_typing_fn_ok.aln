@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k
+;; Positive tests for statically checked (fn (A B ...) R) types, lambda inference,
+;; bidirectional checking, top-level fn refs, funcall/local calls, pmap-vec/pfold, and gradual bare fn.
+
+(def add1 ((x i64)) -> i64 (fx+ x 1))
+
+(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b
+  (funcall f x))
+
+(def (apply-direct a b) ((f (fn (a) b)) (x a)) -> b
+  (f x))
+
+(def (compose a b c) ((g (fn (b) c)) (f (fn (a) b)) (x a)) -> c
+  (g (f x)))
+
+(def- (map-list-acc a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs)
+    (reverse acc)
+    (map-list-acc f (cdr xs) (cons (f (car xs)) acc))))
+
+(def (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (map-list-acc f xs nil))
+
+(def- (filter-list-acc a) ((p (fn (a) bool)) (xs (list a)) (acc (list a))) -> (list a)
+  (if (null xs)
+    (reverse acc)
+    (filter-list-acc p (cdr xs) (if (p (car xs)) (cons (car xs) acc) acc))))
+
+(def (filter-list a) ((p (fn (a) bool)) (xs (list a))) -> (list a)
+  (filter-list-acc p xs nil))
+
+(def (fold-list a b) ((f (fn (b a) b)) (acc b) (xs (list a))) -> b
+  (if (null xs)
+    acc
+    (fold-list f (f acc (car xs)) (cdr xs))))
+
+(def make-adder ((n i64)) -> (fn (i64) i64)
+  (lambda (x) (fx+ x n)))
+
+(def gradual-call ((f fn) (x i64)) (funcall f x))
+
+(def main ()
+  (let* ((r1 (apply-fn add1 41))
+         (r2 (apply-direct (lambda (x) (fx* x 2)) 21))
+         (r3 (apply-fn (lambda (x) x) 99))
+         (r4 (apply-fn string-length "hello"))
+         (r5 (compose add1 (lambda (s) (string-length s)) "abc"))
+         (r6 (map-list (lambda (x) (fx+ x 1)) (list 1 2 3)))
+         (r7 (map-list (lambda (x) (+ x 10)) (list 1 2)))
+         (r8 (map-list (lambda (p) (car p)) (list (cons 10 "a") (cons 20 "b"))))
+         (r9 (filter-list (lambda (x) (fx> x 2)) (list 1 2 3 4)))
+         (r10 (fold-list (lambda (acc x) (fx+ acc x)) 0 (list 1 2 3 4)))
+         (r11 ((make-adder 5) 37))
+         ((f (fn (i64) i64)) (lambda (x) (fx+ x 100)))
+         (r12 (f 23))
+         (pv (pmap-vec (lambda (x) (fx+ x 1)) (vec 10 20)))
+         (r13 (fx+ (vec-ref pv 0) (vec-ref pv 1)))
+         (r14 (pfold (lambda (x) (fx* x 2)) (lambda (a b) (fx+ a b)) 0 (vec 1 2 3)))
+         (r15 (gradual-call add1 7)))
+    (list r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15)))
