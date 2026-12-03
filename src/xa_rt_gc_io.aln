@@ -1,18 +1,6 @@
 ;;; xa_rt_gc_io.aln -- Zero-libc Linux syscall runtime, gs: TLS, const-frozen 2-Gen Cheney GC, weak-sym GC, native parser, W^X JIT & REPL
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;; Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl.
-(def xa-rt-data-cstr (lbl text acc)
-  (xa-asm acc
-    (label lbl)
-    (ascii text)
-    (zero-bytes 1)
-    (align8)))
-
-;; Emit a labeled 64-bit integer scalar word into .data.
-(def xa-rt-data-q (lbl val acc)
-  (let ((buf (xa-asm acc (label lbl)))) (xa-asm buf (quad-data val))))
-
 ;; Emit n zero-initialized 64-bit .data words (used for rt_hs_slots and rt_conn_pend tables).
 (def xa-rt-data-hs-slots-onto (n acc)
   (if (equal n 0) acc (xa-rt-data-hs-slots-onto (- n 1) (xa-op1 "quad-data" 0 acc))))

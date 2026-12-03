@@ -4623,14 +4623,20 @@ def xal_xao6_entry_name(fn: str):
         return "xa-compile-xao6"
     elif al_equal(fn, "xa-compile-xao-a64"):
         return "xa-compile-xao6-a64"
+    elif al_equal(fn, "xa-compile-xao-air-x64"):
+        return "xa-compile-xao6-air-x64"
     elif al_equal(fn, "xa-compile-stdlib-xao"):
         return "xa-compile-stdlib-xao6"
     elif al_equal(fn, "xa-compile-stdlib-xao-a64"):
         return "xa-compile-stdlib-xao6-a64"
+    elif al_equal(fn, "xa-compile-stdlib-xao-air-x64"):
+        return "xa-compile-stdlib-xao6-air-x64"
     elif al_equal(fn, "xa-compile-rt-xao"):
         return "xa-compile-rt-xao6"
     elif al_equal(fn, "xa-compile-rt-xao-a64"):
         return "xa-compile-rt-xao6-a64"
+    elif al_equal(fn, "xa-compile-rt-xao-air-x64"):
+        return "xa-compile-rt-xao6-air-x64"
     else:
         return None
 
@@ -4813,8 +4819,8 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         cdir = al_at(meta, 2)
         idx = al_at(meta, 3)
         orig_path = al_vec_get_or(meta, 5, src_path)
-        is_a64 = al_vec_get_or(meta, 6, None)
-        call_fn = ("xa-compile-xao-a64" if al_truthy(is_a64) else "xa-compile-xao")
+        mode_tag = al_vec_get_or(meta, 6, None)
+        call_fn = ("xa-compile-xao-a64" if (al_eq(mode_tag, True) or al_equal(mode_tag, "aarch64-linux")) else ("xa-compile-xao-air-x64" if al_equal(mode_tag, "x86_64-linux-air") else "xa-compile-xao"))
         source = xal_read_matching_source_notry(src_path, al_at(meta, 4))
         tag = ("u" + str(idx))
         suffix = (tag + "_" + ts + "_" + obj_id + stem + ".aln")
@@ -6430,7 +6436,7 @@ def xal_prepare_macro_fstats(user_paths: XalStrList, fstats: XalVecList, comp_ke
 
 # Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
 # !caps: (!fs-ro !try)
-def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, used_ids, x2paths_rev, jobs_rev, uhits, umisses, raws_map):
+def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, tgt_tag, used_ids, x2paths_rev, jobs_rev, uhits, umisses, raws_map):
     if (paths is None):
         return [reverse(x2paths_rev), reverse(jobs_rev), uhits, umisses, raws_map]
     else:
@@ -6455,10 +6461,10 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
         x2path = xal_path_join(cache_dir, (stem + "_" + key16 + ".xao2"))
         raw_hit = xal_read_authentic(secret, x2path)
         if al_truthy(raw_hit):
-            return xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, nused, cons(x2path, x2paths_rev), jobs_rev, al_wrap((uhits + 1)), umisses, map_put(raws_map, x2path, raw_hit))
+            return xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, tgt_tag, nused, cons(x2path, x2paths_rev), jobs_rev, al_wrap((uhits + 1)), umisses, map_put(raws_map, x2path, raw_hit))
         else:
-            job = [sym("user"), compiler_bin, src_path, obj_id, [stem, ext_bytes, cache_dir, idx, src_h16, orig_path, is_a64], x2path, src_sz, secret]
-            return xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, nused, cons(x2path, x2paths_rev), cons(job, jobs_rev), uhits, al_wrap((umisses + 1)), raws_map)
+            job = [sym("user"), compiler_bin, src_path, obj_id, [stem, ext_bytes, cache_dir, idx, src_h16, orig_path, tgt_tag], x2path, src_sz, secret]
+            return xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, tgt_tag, nused, cons(x2path, x2paths_rev), cons(job, jobs_rev), uhits, al_wrap((umisses + 1)), raws_map)
 
 # Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context, returning hit raw bytes in raws-map.
 # !caps: (!fs-ro !try)
@@ -6466,10 +6472,10 @@ def xal_plan_all_objs(orig_paths, paths, hashes, sizes, sums, cfg, raws_map):
     gmap = al_at(cfg, 3)
     umap = al_at(cfg, 4)
     cmap = al_at(cfg, 5)
-    is_a64 = al_vec_get_or(cfg, 8, None)
+    tgt_tag = al_vec_get_or(cfg, 8, None)
     mod_sig_map = xal_build_mod_sig_map(sums, gmap, umap, cmap)
     gdecls = xal_collect_global_decls_h16(sums, None, None)
-    r = xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, 0, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 6), gmap, umap, cmap, mod_sig_map, gdecls, al_at(cfg, 7), is_a64, {}, None, None, 0, 0, raws_map)
+    r = xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, 0, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 6), gmap, umap, cmap, mod_sig_map, gdecls, al_at(cfg, 7), tgt_tag, {}, None, None, 0, 0, raws_map)
     return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
 # Convert nanoseconds to rounded tenths of a millisecond for build timing summaries.
@@ -7175,6 +7181,8 @@ def xal_output_input_alias(output, inputs):
 def xal_norm_target(tgt: str):
     if (al_equal(tgt, "x86_64-linux") or al_equal(tgt, "x86-64-linux")):
         return "x86_64-linux"
+    elif (al_equal(tgt, "x86_64-linux-air") or al_equal(tgt, "x86-64-linux-air")):
+        return "x86_64-linux-air"
     elif (al_equal(tgt, "aarch64-linux") or al_equal(tgt, "arm64-linux")):
         return "aarch64-linux"
     else:
@@ -7241,7 +7249,7 @@ def xal_preflight_build(cache_dir, out_elf):
 def xal_build_manifest_target(manifest_path, out_elf, compiler_bin, cache_dir, wb_pair, target):
     ntgt = xal_norm_target(("x86_64-linux" if ((target is None) or al_equal(target, "")) else target))
     if (ntgt is None):
-        return (None, ("Invalid target (expected x86_64-linux or aarch64-linux): " + target))
+        return (None, ("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " + target))
     else:
         bytes = xal_read_input(compiler_bin)
         if (bytes is None):
@@ -7332,7 +7340,7 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
             std_x2 = xal_path_join(cache_dir, ("_stdlib_" + comp_key + ".xao2"))
             std_raw0 = (xal_read_authentic(secret, std_x2) if al_truthy(include_stdlib) else None)
             std_hit = (al_bool((not (std_raw0 is None))) if al_truthy(include_stdlib) else True)
-            std_entry = ("xa-compile-stdlib-xao-a64" if al_truthy(is_a64) else "xa-compile-stdlib-xao")
+            std_entry = ("xa-compile-stdlib-xao-a64" if al_equal(target, "aarch64-linux") else ("xa-compile-stdlib-xao-air-x64" if al_equal(target, "x86_64-linux-air") else "xa-compile-stdlib-xao"))
             bj0 = ([[sym("base"), compiler_bin, std_entry, "_stdlib", cache_dir, std_x2, 500000, secret]] if (al_truthy(include_stdlib) and (not al_truthy(std_hit))) else None)
             base_jobs = (cons(rt_seq_job, bj0) if al_truthy(rt_seq_job) else bj0)
             xif_jobs, xif_xps = xal_xif_collect_loop_with(user_paths, eff_paths, hashes, sizes, 0, comp_key, cache_dir, compiler_bin, secret, eff_src_map, None, None)
@@ -7360,7 +7368,7 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
                             ictx = xal_xif_context(imap, n_user)
                             gmap = xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1)
                             raws0 = (lambda m0: (map_put(m0, std_x2, std_raw) if al_truthy(std_raw) else m0))((map_put({}, rt_x2, rt_raw) if al_truthy(rt_raw) else {}))
-                            user_x2s, comp_jobs, uhits, umisses, raws_map = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, [compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, is_a64], raws0)
+                            user_x2s, comp_jobs, uhits, umisses, raws_map = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, [compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, target], raws0)
                             uerr = xal_run_compile_jobs(comp_jobs, nw)
                             if al_truthy(uerr):
                                 return [None, None, 0, 0, uerr, None]
@@ -7379,7 +7387,7 @@ def xal_run_miss_build(user_paths, fstats, src_map, mkey, plan_path, manifest_pa
     rt_x2 = xal_path_join(cache_dir, ("_runtime_" + comp_key + ".xao2"))
     rt_raw = xal_read_authentic(secret, rt_x2)
     rt_hit = al_bool((not (rt_raw is None)))
-    rt_entry = ("xa-compile-rt-xao-a64" if al_truthy(is_a64) else "xa-compile-rt-xao")
+    rt_entry = ("xa-compile-rt-xao-a64" if al_equal(target, "aarch64-linux") else ("xa-compile-rt-xao-air-x64" if al_equal(target, "x86_64-linux-air") else "xa-compile-rt-xao"))
     rt_job = ([sym("base"), compiler_bin, rt_entry, "_runtime", cache_dir, rt_x2, 200000, secret] if (not al_truthy(rt_hit)) else None)
     rt_pid = (spawn(xal_rt_compile_worker, [self(), rt_job]) if (al_truthy(rt_job) and (nw > 1)) else None)
     rt_seq_job = (rt_job if (al_truthy(rt_job) and (nw <= 1)) else None)
@@ -7464,7 +7472,7 @@ def xal_build_manifest_private(manifest_path: str, out_elf: str, compiler: list[
     is_a64 = al_equal(target, "aarch64-linux")
     if (target is None):
         xal_cleanup_stage_info(stage_info)
-        return (None, ("Invalid target (expected x86_64-linux or aarch64-linux): " + raw_target))
+        return (None, ("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " + raw_target))
     elif ((workers < 0) or (workers > 64)):
         xal_cleanup_stage_info(stage_info)
         return (None, "Invalid workers (must be 0..64)")
@@ -7601,11 +7609,11 @@ def xal_run_self_test_sigs():
             if al_truthy(ok_ov):
                 return "Self-test failed: integer overflow was not rejected"
             else:
-                _o1, e_w = xal_parse_cli(["--workers", "65"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
+                _o1, e_w = xal_parse_cli(["--workers", "65"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
                 if (e_w is None):
                     return "Self-test failed: --workers 65 was not rejected"
                 else:
-                    _o2, e_b = xal_parse_cli(["--bss-size", "268435457"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
+                    _o2, e_b = xal_parse_cli(["--bss-size", "268435457"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
                     if (e_b is None):
                         return "Self-test failed: --bss-size > 256MiB was not rejected"
                     else:
@@ -8105,7 +8113,16 @@ def xal_parse_cli(args: XalStrList, opts: list[Any]):
                 if al_truthy(ntgt):
                     return xal_parse_cli(tail(rem), map_put(opts, 8, ntgt))
                 else:
-                    return (None, ("Invalid --target (expected x86_64-linux or aarch64-linux): " + head(rem)))
+                    return (None, ("Invalid --target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " + head(rem)))
+        elif al_equal(flag, "--backend"):
+            if (rem is None):
+                return (None, "Missing value for --backend")
+            else:
+                be = head(rem)
+                if (al_equal(be, "elf") or al_equal(be, "air") or al_equal(be, "air-m4b")):
+                    return xal_parse_cli(tail(rem), (map_put(opts, 9, be) if (al_len(opts) > 9) else opts))
+                else:
+                    return (None, ("Invalid --backend (expected elf, air, or air-m4b): " + be))
         elif al_equal(flag, "--workers"):
             if (rem is None):
                 return (None, "Missing value for --workers")
@@ -8688,10 +8705,13 @@ def xal_st_a64_veneer_and_guards():
                 exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)))
                 exp_v3 = 3592356352
                 k_x64 = xal_compiler_cache_key("x86_64-linux", "same")
+                k_air = xal_compiler_cache_key("x86_64-linux-air", "same")
                 k_a64 = xal_compiler_cache_key("aarch64-linux", "same")
                 fake_fs = [[0, "a.aln", 1, 0, xal_hash16("x")]]
-                cli_a64, cli_err1 = xal_parse_cli(["--target", "arm64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
-                _cli_bad, cli_err2 = xal_parse_cli(["--target", "riscv64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
+                cli_a64, cli_err1 = xal_parse_cli(["--target", "arm64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
+                _cli_bad, cli_err2 = xal_parse_cli(["--target", "riscv64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
+                cli_be, cli_err3 = xal_parse_cli(["--backend", "air-m4b"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
+                _cli_be2, cli_err4 = xal_parse_cli(["--backend", "bogus"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
                 if (not al_num_eq(w_far_bl, 2483027972)):
                     return ("a64 veneer bl mismatch: " + str(w_far_bl))
                 elif (not al_num_eq(w_far_b, 335544323)):
@@ -8702,18 +8722,22 @@ def xal_st_a64_veneer_and_guards():
                     return "a64 x16 veneer instruction words mismatch"
                 elif (not al_num_eq(xal_read_u64_at(elf, al_wrap((64 + 32))), 316)):
                     return "a64 veneer island codeend / deduplication mismatch"
-                elif al_equal(k_x64, k_a64):
-                    return "cache key collided between x86_64-linux and aarch64-linux"
-                elif al_equal(xal_plan_file_name_for("x86_64-linux"), xal_plan_file_name_for("aarch64-linux")):
-                    return "plan file name collided between x86_64-linux and aarch64-linux"
-                elif al_equal(xal_sig_file_name_for("x86_64-linux"), xal_sig_file_name_for("aarch64-linux")):
-                    return "sig file name collided between x86_64-linux and aarch64-linux"
-                elif al_equal(xal_manifest_key(k_x64, fake_fs), xal_manifest_key(k_a64, fake_fs)):
-                    return "manifest key collided between x86_64-linux and aarch64-linux"
+                elif (al_equal(k_x64, k_a64) or al_equal(k_x64, k_air) or al_equal(k_air, k_a64)):
+                    return "cache key collided between x86_64-linux, x86_64-linux-air, and aarch64-linux"
+                elif (al_equal(xal_plan_file_name_for("x86_64-linux"), xal_plan_file_name_for("aarch64-linux")) or al_equal(xal_plan_file_name_for("x86_64-linux"), xal_plan_file_name_for("x86_64-linux-air")) or al_equal(xal_plan_file_name_for("x86_64-linux-air"), xal_plan_file_name_for("aarch64-linux"))):
+                    return "plan file name collided across targets"
+                elif (al_equal(xal_sig_file_name_for("x86_64-linux"), xal_sig_file_name_for("aarch64-linux")) or al_equal(xal_sig_file_name_for("x86_64-linux"), xal_sig_file_name_for("x86_64-linux-air")) or al_equal(xal_sig_file_name_for("x86_64-linux-air"), xal_sig_file_name_for("aarch64-linux"))):
+                    return "sig file name collided across targets"
+                elif (al_equal(xal_manifest_key(k_x64, fake_fs), xal_manifest_key(k_a64, fake_fs)) or al_equal(xal_manifest_key(k_x64, fake_fs), xal_manifest_key(k_air, fake_fs))):
+                    return "manifest key collided across targets"
                 elif (al_truthy(cli_err1) or (not al_equal(al_at(cli_a64, 8), "aarch64-linux"))):
                     return "alien-link --target arm64-linux normalization failed"
                 elif (cli_err2 is None):
                     return "alien-link invalid --target was not rejected"
+                elif (al_truthy(cli_err3) or (not al_equal(al_at(cli_be, 9), "air-m4b"))):
+                    return "alien-link --backend air-m4b parsing failed"
+                elif (cli_err4 is None):
+                    return "alien-link invalid --backend was not rejected"
                 else:
                     return None
 
@@ -8841,7 +8865,7 @@ def xal_run_self_test_all():
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrList) -> bool:
@@ -8857,7 +8881,7 @@ def xa_cli_main() -> int:
         print(xal_usage_line())
         return 0
     else:
-        opts, perr = xal_parse_cli(cli_args, ["", "", "", "", 4, 180224, None, None, "x86_64-linux"])
+        opts, perr = xal_parse_cli(cli_args, ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
         if al_truthy(perr):
             print(("ERROR: " + perr))
             return 1
@@ -8877,8 +8901,14 @@ def xa_cli_main() -> int:
             workers = al_at(opts, 4)
             bss_sz = al_at(opts, 5)
             as_json = al_at(opts, 6)
-            target = al_at(opts, 8)
-            if (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
+            raw_target = al_at(opts, 8)
+            be = (al_at(opts, 9) if (al_len(opts) > 9) else "")
+            be_conflict = ((al_equal(be, "elf") and (al_equal(raw_target, "aarch64-linux") or al_equal(raw_target, "x86_64-linux-air"))) or (al_equal(be, "air-m4b") and al_equal(raw_target, "aarch64-linux")))
+            target = ("x86_64-linux-air" if (al_equal(raw_target, "x86_64-linux") and (al_equal(be, "air") or al_equal(be, "air-m4b"))) else raw_target)
+            if al_truthy(be_conflict):
+                print(("ERROR: --backend " + be + " is incompatible with --target " + raw_target))
+                return 1
+            elif (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
                 return 1
             else:

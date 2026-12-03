@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 396 fns, 0 structs | 160 effectful]
+// [Alien pure view (rust) | 395 fns, 0 structs | 160 effectful]
 // effects: sys-exec=57, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2195,15 +2195,19 @@ pub fn xac_air_backend_p(b: Val) -> bool {
     ((b == "air") || ((b == "air-m4a") || (b == "air-m4b")))
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --no-typecheck, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode.
+/// Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air-m4a, aarch64 + air-m4b, -O2, --shake,
+/// --profile, --trace) unsupported by XAO linker mode (`--backend air|air-m4b` link x86-64 AIR XAO6 objects).
 pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     let sec_err = xac_unsupported_sec_flags_err(opts, mode);
+    let b = opts.get("backend");
     if (!sec_err.is_none()) {
         sec_err
     } else if al_truthy(opts.get("no-typecheck")) {
         concat(mode, " does not support --no-typecheck")
-    } else if al_truthy(xac_air_backend_p(opts.get("backend"))) {
-        concat(mode, " does not support --backend ", opts.get("backend"))
+    } else if (b == "air-m4a") {
+        concat(mode, " does not support --backend ", b)
+    } else if (al_truthy(xac_a64_target_p(opts)) && (b == "air-m4b")) {
+        concat(mode, " does not support --target aarch64-linux with --backend ", b)
     } else if al_truthy(opts.get("o2")) {
         concat(mode, " does not support -O2")
     } else if al_truthy(opts.get("shake")) {
@@ -2521,7 +2525,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
     let workers_s = opts.get("workers");
     let r0 = reverse(vec![linker, "--manifest", man_path, "--out-elf", bin_path, "--compiler", compiler, "--cache-dir", xao_dir]);
     let r1 = (if al_truthy(xac_pos_uint_str(workers_s)) { xac_push_opt_kv(r0, "--workers", workers_s) } else { r0 });
-    let r2 = (if al_truthy(xac_a64_target_p(opts)) { xac_push_opt_kv(r1, "--target", "aarch64-linux") } else { r1 });
+    let r2 = (if al_truthy(xac_a64_target_p(opts)) { xac_push_opt_kv(r1, "--target", "aarch64-linux") } else { (if ((opts.get("backend") == "air") || (opts.get("backend") == "air-m4b")) { xac_push_opt_kv(r1, "--backend", opts.get("backend")) } else { r1 }) });
     let cmd = reverse(r2);
     let ex = sys_exec(cmd, "");
     let rc = nth(0, ex);
@@ -2567,24 +2571,13 @@ pub fn xac_elf_full_prof_args(opts: XacOpts) -> String {
     xac_elf_args_str(opts, true)
 }
 
-/// Build the argument S-expression for AIR M4a/M4b full compilation (caps, shake, packed, O2).
-pub fn xac_m4_full_args(opts: XacOpts) -> String {
-    concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(opts.get("shake")) { "t " } else { "nil " }), "t ", (if al_truthy(opts.get("o2")) { "t)" } else { "nil)" }))
-}
-
-/// Reject --trace, --profile, and --check-contracts when targeting the air-m4a or air-m4b backends.
-pub fn xac_m4_option_error(opts: XacOpts) -> Val {
-    let b = opts.get("backend");
-    if ((b == "air-m4a") || (b == "air-m4b")) {
-        let flag = (if al_truthy(opts.get("trace")) { "--trace" } else { (if al_truthy(opts.get("profile")) { "--profile / --profile-json" } else { (if al_truthy(opts.get("check-contracts")) { "--check-contracts" } else { None }) }) });
-        if al_truthy(flag) {
-            concat("--backend ", b, " does not support ", flag)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+/// Build the argument S-expression for the AArch64 and air-m4b `*-full-prof` entrypoints: caps, shake unless
+/// `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target. air-m4a keeps
+/// `xac-elf-full-prof-args` (shake only with `--shake`): its fixed core runtime cannot back every shaken instrumented build.
+pub fn xac_air_full_prof_args(opts: XacOpts) -> String {
+    let trace_raw = opts.get("trace");
+    let trace_enc = (if trace_raw.is_none() { "nil" } else { xac_lisp_str(trace_raw) });
+    concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), " ", (if al_truthy(opts.get("no-shake")) { "nil " } else { "t " }), (if al_truthy(opts.get("profile")) { "t " } else { "nil " }), "t ", (if al_truthy(opts.get("o2")) { "t " } else { "nil " }), (if al_truthy(opts.get("check-contracts")) { "t " } else { "nil " }), trace_enc, ")")
 }
 
 /// Dispatch ELF compilation to the matching compiler entrypoint for AArch64, AIR, AIR-M4a/b, or native x86-64 backends.
@@ -2604,13 +2597,8 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         let gcsz_s = opts.get("gc-size");
         let tail0 = (if al_truthy(xac_pos_uint_str(gcsz_s)) { vec!["--out-elf", bin_path, "--gc-size", gcsz_s] } else { vec!["--out-elf", bin_path] });
         let tail_2 = (if al_truthy(opts.get("no-typecheck")) { append(tail0, vec!["--no-typecheck"]) } else { tail0 });
-        let cmd = (if al_truthy(is_a64) { (if ((!opts.get("caps").is_none()) || al_truthy(opts.get("no-shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-a64-to-elf-full"], in_flags, vec!["--args", concat("(", xac_lisp_str(al_map_get_or(opts, "caps", "all")), (if al_truthy(opts.get("no-shake")) { " nil t " } else { " t t " }), (if al_truthy(opts.get("o2")) { "t)" } else { "nil)" }))], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-a64-to-elf-packed"], in_flags, tail_2) }) } else { (if al_truthy(is_air_m4b) { (if (al_truthy(use_full) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-m4b-elf-full"], in_flags, vec!["--args", xac_m4_full_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-m4b-elf-packed"], in_flags, tail_2) }) } else { (if al_truthy(is_air_m4a) { (if (al_truthy(use_full) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-m4a-elf-full"], in_flags, vec!["--args", xac_m4_full_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-m4a-elf-packed"], in_flags, tail_2) }) } else { (if al_truthy(is_air) { (if al_truthy(prof) { append(vec![compiler, "--call", "xa-compile-air-to-elf-full-prof"], in_flags, vec!["--args", xac_elf_full_prof_args(opts)], tail_2) } else { (if (al_truthy(use_full) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-to-elf-full"], in_flags, vec!["--args", xac_elf_full_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-to-elf-packed"], in_flags, tail_2) }) }) } else { (if al_truthy(prof) { append(vec![compiler, "--call", "xa-compile-to-elf-full-prof"], in_flags, vec!["--args", xac_elf_full_prof_args(opts)], tail_2) } else { (if al_truthy(use_full) { append(vec![compiler, "--call", "xa-compile-to-elf-full"], in_flags, vec!["--args", xac_elf_full_args(opts)], tail_2) } else { append(vec![compiler, "--call", xac_select_elf_entry(opts)], in_flags, tail_2) }) }) }) }) }) });
-        let unsupported = xac_m4_option_error(opts);
-        if al_truthy(unsupported) {
-            vec![1, "", unsupported]
-        } else {
-            sys_exec(cmd, "")
-        }
+        let cmd = (if al_truthy(is_a64) { (if (al_truthy(prof) || al_truthy(use_full) || al_truthy(opts.get("no-shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-a64-to-elf-full-prof"], in_flags, vec!["--args", xac_air_full_prof_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-a64-to-elf-packed"], in_flags, tail_2) }) } else { (if al_truthy(is_air_m4b) { (if (al_truthy(prof) || al_truthy(use_full) || al_truthy(opts.get("shake")) || al_truthy(opts.get("no-shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-m4b-elf-full-prof"], in_flags, vec!["--args", xac_air_full_prof_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-m4b-elf-packed"], in_flags, tail_2) }) } else { (if al_truthy(is_air_m4a) { (if (al_truthy(prof) || al_truthy(use_full) || al_truthy(opts.get("shake")) || al_truthy(opts.get("no-shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-m4a-elf-full-prof"], in_flags, vec!["--args", xac_elf_full_prof_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-m4a-elf-packed"], in_flags, tail_2) }) } else { (if al_truthy(is_air) { (if al_truthy(prof) { append(vec![compiler, "--call", "xa-compile-air-to-elf-full-prof"], in_flags, vec!["--args", xac_elf_full_prof_args(opts)], tail_2) } else { (if (al_truthy(use_full) || al_truthy(opts.get("shake")) || al_truthy(opts.get("o2"))) { append(vec![compiler, "--call", "xa-compile-air-to-elf-full"], in_flags, vec!["--args", xac_elf_full_args(opts)], tail_2) } else { append(vec![compiler, "--call", "xa-compile-air-to-elf-packed"], in_flags, tail_2) }) }) } else { (if al_truthy(prof) { append(vec![compiler, "--call", "xa-compile-to-elf-full-prof"], in_flags, vec!["--args", xac_elf_full_prof_args(opts)], tail_2) } else { (if al_truthy(use_full) { append(vec![compiler, "--call", "xa-compile-to-elf-full"], in_flags, vec!["--args", xac_elf_full_args(opts)], tail_2) } else { append(vec![compiler, "--call", xac_select_elf_entry(opts)], in_flags, tail_2) }) }) }) }) }) });
+        sys_exec(cmd, "")
     }
 }
 
@@ -2845,10 +2833,10 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
     let staged = (if al_truthy(xao_destination) { xao_destination } else { xac_path_join(tmp_dir, "out_bin") });
     let fast_staged = (if al_truthy(tmp_dir) { xac_path_join(tmp_dir, "out_fast") } else { None });
     let emit_ok = (opts.get("json").is_none() || opts.get("run").is_none());
-    let res = (if al_truthy(opts.get("xao-cache")) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(xac_a64_target_p(opts)) { (if (opts.get("backend") == "gas") { cons(xac_err_opts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1, t0), "air-a64") } else { (if al_truthy(opts.get("profile")) { cons(xac_err_opts(opts, "compile", "--target aarch64-linux does not support --profile / --profile-json", 1, t0), "air-a64") } else { (if al_truthy(opts.get("check-contracts")) { cons(xac_err_opts(opts, "compile", "--target aarch64-linux does not support --check-contracts", 1, t0), "air-a64") } else { (if (!opts.get("trace").is_none()) { cons(xac_err_opts(opts, "compile", "--target aarch64-linux does not support --trace", 1, t0), "air-a64") } else { cons(xac_build_elf_as(opts, compiler, staged, "air-a64", t0, emit_ok), "air-a64") }) }) }) }) } else { (if (((opts.get("backend") == "air-m4a") || (opts.get("backend") == "air-m4b")) && (al_truthy(opts.get("profile")) || al_truthy(opts.get("check-contracts")) || (!opts.get("trace").is_none()))) { cons(xac_err_opts(opts, "compile", concat("--backend ", opts.get("backend"), " does not support ", (if al_truthy(opts.get("profile")) { "--profile / --profile-json" } else { (if al_truthy(opts.get("check-contracts")) { "--check-contracts" } else { "--trace" }) })), 1, t0), opts.get("backend")) } else { (if (opts.get("backend") == "gas") { cons(xac_build_gas(opts, compiler, staged, t0, emit_ok), "gas") } else { (if (al_truthy(xac_fast_eligible_p(opts)) && al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) { cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") } else { {
+    let res = (if al_truthy(opts.get("xao-cache")) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(xac_a64_target_p(opts)) { (if (opts.get("backend") == "gas") { cons(xac_err_opts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1, t0), "air-a64") } else { cons(xac_build_elf_as(opts, compiler, staged, "air-a64", t0, emit_ok), "air-a64") }) } else { (if (opts.get("backend") == "gas") { cons(xac_build_gas(opts, compiler, staged, t0, emit_ok), "gas") } else { (if (al_truthy(xac_fast_eligible_p(opts)) && al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) { cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") } else { {
     let bname = opts.get("backend");
     cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
-} }) }) }) }) });
+} }) }) }) });
     let brc = head(res);
     let used_backend = tail(res);
     let run_path = (if al_truthy(destination) { destination } else { (if (used_backend == "daemon") { fast_staged } else { staged }) });

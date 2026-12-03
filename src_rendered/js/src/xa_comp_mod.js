@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 802 fns, 0 structs | 108 effectful]
+// [Alien pure view (js) | 825 fns, 0 structs | 118 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5338,17 +5338,17 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const mod1s = (al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) ? mod1s0 : xaCheckFnCapsMod(mod1s0, null));
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaInferTypesMod(mod1f);
-  const topFn = ("xa_top_" + objid);
   const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
   const extalist1 = ((!(xaSbGet("xa-std-proper-list-p", localSet) === null)) ? extalist : cons(cons("xa-std-proper-list-p", 1n), extalist));
   const mvRetMap = xaXaoA64MvRetMap(ifitems, new Map());
   const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());
+  const fnLblMapExt = xaXaoA64ExtLblsLoop(extalist1, localSet, new Map());
+  const topFn = xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, ("xa_top_" + objid), 0n);
   const lr = xaAirLLowerModCmodOpts(mod1ty, topFn, [("xao_" + objid), true, extSigs]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
   const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
   const fnLblMapLoc = xaAirBuildFnLblMap(mod1ty, topFn);
-  const fnLblMapExt = xaXaoA64ExtLblsLoop(extalist1, localSet, new Map());
   const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
   const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs0, fnLblMap0, objid, 0n);
   const lamDacc = xaAirEmitLamClosLoop(hfuncs0, fnLblMap, topFn, xaCmodXcmfuns(mod1ty), xaCmodXcmdata(mod1ty));
@@ -5468,6 +5468,291 @@ function xaCompileXaoA64(forms, objid, extforms) {
 function xaCompileXao6A64(forms, objid, extforms) {
   const u = xaXaoUnpackExtforms(extforms);
   return xaCompileXao6A64Core(forms, objid, head(u), null, tail(u));
+}
+
+/**
+ * Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
+ * when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
+ */
+function xaXaoOptHooksAirX64(localSet, force_2) {
+  if ((!(al_truthy(force_2) || (!(xaSbGet("xa-std-parse-lisp", localSet) === null))))) {
+    return null;
+  } else {
+    return reverse(xaAsm(null, label("xfn___xa_parse_lisp"), jmp("xfn:xa-std-parse-lisp"), label("xfn___xa_format_sexp"), jmp("xfn:xa-std-format-sexp"), label("xfn___xa_format_program"), jmp("xfn:xa-std-format-program"), label("xfn___xa_sort_keys"), jmp("xfn:xa-std-sort-keys"), label("xfn___xa_f64_parse"), jmp("xfn:xa-std-f64-parse")));
+  }
+}
+
+/** Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator. */
+function xaAirXaoX64FlattenIrs(irs, mod, acc) {
+  if ((irs === null)) {
+    return acc;
+  } else {
+    const opt = xaPeepholeForMod(head(irs), mod);
+    return xaAirXaoX64FlattenIrs(tail(irs), mod, xaRevPrepend(opt, acc));
+  }
+}
+
+/**
+ * Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
+ * accumulator, using M4b's buffer-based quote emitter so AIR XAO6 init never reaches the legacy code generator.
+ */
+function xaAirXaoX64QuotesBuf(wquos, qenv, acc) {
+  if ((wquos === null)) {
+    return acc;
+  } else {
+    const ent = tail(head(wquos));
+    const qlbl = xaInitQenvLbl("xq_", head(ent), al_at(qenv, 3n));
+    const a1 = xaInitEmitQvalBuf(tail(ent), 0n, qenv, acc);
+    return xaAirXaoX64QuotesBuf(tail(wquos), qenv, xaAsm(a1, movRipr(qlbl, 0n)));
+  }
+}
+
+/**
+ * Build an XAO unit's `initlbl` routine (symbol/bignum interning and quoted data) and, when top-level forms exist,
+ * a separate `xa_top_<objpfx>` routine calling the synthetic top-level function (skipped under `--sandbox-worker`), so
+ * the linker runs every unit's init, then `rt_freeze_const_globals`, then every `xa_top_*` (constants freeze before
+ * any top-level form runs). Returns `(cmod . ir)` as one peepholed IR list; slot counts stay odd so calls are
+ * 16-byte aligned. Sandboxed units keep the top-level call inside `initlbl`.
+ */
+function xaAirXaoX64InitIrAs(initlbl, allowskip, cmod, topFn, fnLblMap) {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  const pi = xaInitPreinternQuotes(reverse(xaCmodXcmquos(qmod0)), 0n, 0n, 0n, null, qmod0);
+  const smod2 = nth(3n, pi);
+  const objpfx = xaCmodXcmobjpfx(smod2);
+  const qenv = [xaCmodXcmsyms(smod2), xaCmodXcmstrs(smod2), xaCmodXcmbigs(smod2), objpfx];
+  const nslots0 = (3n + nth(0n, pi));
+  const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+  const buf = xaAsm(null, label(initlbl));
+  const buf_2 = xaRtProWith(nslots, 0n, buf);
+  const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
+  const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
+  const buf_5 = xaAirXaoX64QuotesBuf(nth(2n, pi), qenv, buf_4);
+  const hasTop = ((!(xaCmodXcmtops(smod2) === null)) ? true : xaSbHasP(topFn, fnLblMap));
+  const topcode = (al_truthy(hasTop) ? xaAsm(null, call(xaBeX64FnLbl(topFn, fnLblMap))) : null);
+  const splitP = (al_truthy(allowskip) ? al_bool((xaCmodSandboxP(smod2) === null)) : null);
+  const tpr = ((!al_truthy(splitP)) ? xaEmitInitTopcode(topcode, allowskip, smod2, buf_5) : ((topcode === null) ? cons(buf_5, smod2) : xaEmitInitTopcode(topcode, true, smod2, xaRtProWith(nslots, 0n, xaAsm(xaRtEpiOnto(buf_5), label(("xa_top_" + objpfx)))))));
+  const smod2b = tail(tpr);
+  const buf_6 = xaRtEpiOnto(head(tpr));
+  const opt = xaPeepholeForMod(reverse(buf_6), smod2b);
+  const smod3 = xaCmodUpd(smod2b, _code, null);
+  return cons(smod3, opt);
+}
+
+/**
+ * Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
+ * the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
+ */
+function xaAirXaoX64ParChunk(task) {
+  const baseId = nth(0n, task);
+  const chunkFuncs = nth(1n, task);
+  const cmod = nth(2n, task);
+  const fnLblMap = nth(3n, task);
+  const dataMap = nth(4n, task);
+  const m0 = xaCmodUpd(cmod, _code, null, _cold, null, _id, baseId, _lams, null, _symord, null, _strord, null, _bigord, null, _quos, null, _data, null);
+  return xaBeX64CompileModLoopOpts(chunkFuncs, fnLblMap, dataMap, m0, null, null, null);
+}
+
+/**
+ * Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
+ * symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
+ */
+function xaAirXaoX64ParMerge(resVec, idx, nchunks, cmod, newId, irsRev, syms, symord, strs, strord, bigs, bigord, quos, data) {
+  if ((idx >= nchunks)) {
+    return xaAirOk([reverse(irsRev), xaCmodUpd(cmod, _code, null, _cold, null, _id, newId, _syms, syms, _symord, symord, _strs, strs, _strord, strord, _bigs, bigs, _bigord, bigord, _quos, quos, _data, data)]);
+  } else {
+    const cr = al_at(resVec, idx);
+    if (al_truthy(xaAirErrP(cr))) {
+      return cr;
+    } else {
+      const pl = tail(cr);
+      const cirs = nth(0n, pl);
+      const cm = nth(1n, pl);
+      const csymord = xaCmodXcmsymord(cm);
+      const cstrord = xaCmodXcmstrord(cm);
+      const cbigord = xaCmodXcmbigord(cm);
+      return xaAirXaoX64ParMerge(resVec, al_wrap((idx + 1n)), nchunks, cmod, newId, xaRevPrepend(cirs, irsRev), xaParMergeInternMap(csymord, syms), xaAppendFast(csymord, symord), xaParMergeInternMap(cstrord, strs), xaAppendFast(cstrord, strord), xaParMergeInternMap(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(xaCmodXcmquos(cm), quos), xaAppendFast(xaCmodXcmdata(cm), data));
+    }
+  }
+}
+
+/**
+ * Compile AIR-L functions to per-function x86-64 IR lists for an XAO object: sequentially below 32 functions,
+ * else in 8 `pmap-vec` workers over a pre-interned module (label ids stay disjoint per worker).
+ */
+function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod) {
+  const nfuncs = xaListLen(funcs);
+  if ((nfuncs < 32n)) {
+    return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, null, null);
+  } else {
+    const cmodp = ((modData === null) ? cmod : xaAirPreinternDataLoop(modData, cmod));
+    const nworkers = 8n;
+    const q = al_div(nfuncs, nworkers);
+    const r = al_mod(nfuncs, nworkers);
+    const id0 = xaCmodXcmid(cmodp);
+    const tasks = xaAirSplitChunksLoop(funcs, 0n, nworkers, q, r, id0, 10000000n, cmodp, fnLblMap, dataMap, null, null, null);
+    const resVec = pmapVec(xaAirXaoX64ParChunk, tasks);
+    const newId = (id0 + ((nworkers + 1n) * 10000000n));
+    return xaAirXaoX64ParMerge(resVec, 0n, nworkers, cmodp, newId, null, xaCmodXcmsyms(cmodp), xaCmodXcmsymord(cmodp), xaCmodXcmstrs(cmodp), xaCmodXcmstrord(cmodp), xaCmodXcmbigs(cmodp), xaCmodXcmbigord(cmodp), xaCmodXcmquos(cmodp), xaCmodXcmdata(cmodp));
+  }
+}
+
+/**
+ * Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
+ * x86-64 codegen for the portable runtime) into `XAO1` text or `XAO6` binary, with externs and interface items.
+ */
+/** @caps (!jit !io !try) */
+function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao6P) {
+  const mforms = xaExpandProgram(forms0);
+  const _pchk = xaCheckPureSyntax(mforms);
+  const mod0a = xaCmodNew();
+  const mod0 = xaCmodUpd(mod0a, _objpfx, objid);
+  const mod0e = xaXaoSeedExterns(extalist, mod0);
+  const ifm = xaXifPickItemMetas(ifitems, null);
+  const mod0m = xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e));
+  const mod1a = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod1 = ((!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null)) ? mod1a : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a));
+  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
+  const mod1s0 = xaShakeMod(mod1u, null);
+  const mod1s = (al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) ? mod1s0 : xaCheckFnCapsMod(mod1s0, null));
+  const mod1f = xaInferFixparams(mod1s);
+  const mod1ty = xaInferTypesMod(mod1f);
+  const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
+  const extalist1 = ((!(xaSbGet("xa-std-proper-list-p", localSet) === null)) ? extalist : cons(cons("xa-std-proper-list-p", 1n), extalist));
+  const mvRetMap = xaXaoA64MvRetMap(ifitems, new Map());
+  const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());
+  const fnLblMapExt = xaXaoA64ExtLblsLoop(extalist1, localSet, new Map());
+  const topFn = xaAirPickTopFnPfx(xaCmodXcmfuns(mod1ty), fnLblMapExt, ("xa_top_" + objid), 0n);
+  const lr = xaAirLLowerModCmodOpts(mod1ty, topFn, [("xao_" + objid), true, extSigs]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const modData = xaAirModData(hmod);
+  const fnLblMapLoc = xaAirBuildFnLblMap(mod1ty, topFn);
+  const fnLblMap0 = xaXaoA64OverlayMap(mapKeys(fnLblMapLoc), fnLblMapLoc, fnLblMapExt);
+  const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs0, fnLblMap0, objid, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, mod1ty);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const lmod = xaAirOptCompileHmod(null, hmod);
+  const uRes = xaAirXaoX64CompilePar(xaAirModFuncs(lmod), modData, fnLblMap, dataMap, cmod0b);
+  const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
+  const uIrs = nth(0n, uPl);
+  const cmod0c = xaCmodUpd(nth(1n, uPl), _code, null);
+  const hookIr = xaXaoOptHooksAirX64(localSet, forcehooks);
+  const initlbl = ("xa_init_" + objid);
+  const ipr = xaAirXaoX64InitIrAs(initlbl, true, cmod0c, topFn, fnLblMap);
+  const mod5 = head(ipr);
+  const initIr = tail(ipr);
+  const codeForms = reverse(xaRevPrepend(initIr, xaRevPrepend(hookIr, xaAirXaoX64FlattenIrs(uIrs, mod5, null))));
+  const tres = (al_truthy(xao6P) ? xaXaoEncTextBin(codeForms) : xaXaoEncText(codeForms));
+  const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(mod5)), mod5, null);
+  const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod5)), mod5, g2);
+  const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(mod5)), mod5, g3);
+  const gres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4)));
+  const m1 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod5)), mod5, null);
+  const mres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(m1)) : xaXaoEncData(reverse(m1)));
+  const c1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(mod5)), mod5, null);
+  const c2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(mod5)), mod5, c1);
+  const c3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod5)), mod5, c2);
+  const c4 = xaRevPrepend(reverse(xaCmodXcmdata(mod5)), c3);
+  const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
+  const cres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
+  const expnames = xaExportNamesFor(mod5);
+  if (al_truthy(xao6P)) {
+    return xaXao6Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null);
+  } else {
+    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5);
+  }
+}
+
+/** Compile one x86-64 AIR module into text-format `XAO1`. */
+/** @caps (!jit !io !try) */
+function xaCompileXaoAirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
+  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null);
+}
+
+/** Compile one x86-64 AIR module into binary `XAO6`. */
+/** @caps (!jit !io !try) */
+function xaCompileXao6AirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
+  return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true);
+}
+
+/**
+ * Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
+ * a linkable x86-64 `_runtime` `XAO1`/`XAO6` object (plus an `xa_init__rt_` routine if it interns literals).
+ */
+function xaCompileRtXaoAirX64Fmt(xao6P) {
+  const rtPr = xaAirRtFullModAndLblMap("x86-64");
+  const rtMod = head(rtPr);
+  const rtFnLblMap = tail(rtPr);
+  const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
+  const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
+  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0);
+  const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
+  const rtIrs = nth(0n, rtPl);
+  const cmod1 = xaCmodUpd(nth(1n, rtPl), _code, null);
+  const needInit = (al_bool((!(xaCmodXcmquos(cmod1) === null))) || (al_bool((!(xaCmodXcmsymord(cmod1) === null))) || al_bool((!(xaCmodXcmbigord(cmod1) === null)))));
+  const ipr = (al_truthy(needInit) ? xaAirXaoX64InitIrAs("xa_init__rt_", null, cmod1, "", new Map()) : cons(cmod1, null));
+  const cmod2 = head(ipr);
+  const initIr = tail(ipr);
+  const trampCode = xaAppendFast(xaAirM4bTrampolineIr(), xaAirM4bJitCompatIr());
+  const rtCode0 = xaAirXaoX64FlattenIrs(rtIrs, cmod2, xaRevPrepend(trampCode, null));
+  const rtCode = reverse((al_truthy(needInit) ? xaRevPrepend(initIr, rtCode0) : rtCode0));
+  const bcloRefs = mapKeys(xaAirRtBcloTable());
+  const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(cmod2)), cmod2, null);
+  const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(cmod2)), cmod2, g2);
+  const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(cmod2)), cmod2, g3);
+  const ec1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(cmod2)), cmod2, null);
+  const ec2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(cmod2)), cmod2, ec1);
+  const ec3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(cmod2)), cmod2, ec2);
+  const extraC = reverse(xaRevPrepend(reverse(xaCmodXcmdata(cmod2)), ec3));
+  const rtData0 = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, null), extraC);
+  const defLbls = xaAirM4bCollectDataLbls(rtCode, xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, null)));
+  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
+  const rtData = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC);
+  const tres = (al_truthy(xao6P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
+  const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));
+  const mres = [0n, "", null, null];
+  const cres = (al_truthy(xao6P) ? xaXaoEncDataBin(rtData) : xaXaoEncData(rtData));
+  if (al_truthy(xao6P)) {
+    return xaXao6Format("_runtime", (al_truthy(needInit) ? "xa_init__rt_" : null), true, tres, gres, mres, cres, null, xaCmodNew(), null);
+  } else {
+    return xaXaoFormat("_runtime", (al_truthy(needInit) ? "xa_init__rt_" : "NONE"), tres, gres, mres, cres, null, xaCmodNew());
+  }
+}
+
+/** Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object. */
+function xaCompileRtXaoAirX64() {
+  return xaCompileRtXaoAirX64Fmt(null);
+}
+
+/** Compile the x86-64 portable runtime into a `_runtime` `XAO6` binary object. */
+function xaCompileRtXao6AirX64() {
+  return xaCompileRtXaoAirX64Fmt(true);
+}
+
+/** Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled. */
+/** @caps (!jit !io !try) */
+function xaCompileStdlibXaoAirX64() {
+  return xaCompileXaoAirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
+}
+
+/** Compile the embedded standard library into an x86-64 AIR `std_` `XAO6` object with stdlib hooks enabled. */
+/** @caps (!jit !io !try) */
+function xaCompileStdlibXao6AirX64() {
+  return xaCompileXao6AirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
+}
+
+/** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO1`. */
+/** @caps (!jit !io !try) */
+function xaCompileXaoAirX64(forms, objid, extforms) {
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXaoAirX64Core(forms, objid, head(u), null, tail(u));
+}
+
+/** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO6`. */
+/** @caps (!jit !io !try) */
+function xaCompileXao6AirX64(forms, objid, extforms) {
+  const u = xaXaoUnpackExtforms(extforms);
+  return xaCompileXao6AirX64Core(forms, objid, head(u), null, tail(u));
 }
 
 /** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
@@ -10551,6 +10836,19 @@ function xaAirPickTopFn(funs, idx) {
   }
 }
 
+/**
+ * Pick a collision-free XAO top-level init name (`pfx`, then `pfx_N`) absent from both the module's own `funs`
+ * and the external-label map, so a user def or import named like the synthetic `xa_top_<obj>` never aliases it.
+ */
+function xaAirPickTopFnPfx(funs, extMap, pfx, idx) {
+  const cand = ((idx === 0n) ? pfx : (pfx + ("_" + String(idx))));
+  if (((xaSbGet(cand, funs) === null) && ((extMap === null) || (xaSbGet(cand, extMap) === null)))) {
+    return cand;
+  } else {
+    return xaAirPickTopFnPfx(funs, extMap, pfx, al_wrap((idx + 1n)));
+  }
+}
+
 /** Reattach non-struct/non-ADT type annotations onto parameter names for AIR frontend reconstruction. */
 function xaAirRebuildParams(params, ptypes, allowbig, acc) {
   if ((params === null)) {
@@ -11965,20 +12263,35 @@ function xaCompileAirToElfPacked(forms) {
   return xaCompileAirToElfFull(forms, "all", null, true, null, null, null);
 }
 
-/** Frontend preparation for Milestone 4a minimal AIR-runtime builds (with stdlib hooks disabled). */
-/** @caps (!jit !io !try) */
-function xaAirM4aPrepCmod(forms, capsStr, shk, pure, o2) {
-  return xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true);
-}
-
 /** Emit minimal static runtime `.data` symbols (`rt_str_empty`, `rt_val_empty_str`, `rt_val_t`) for M4a ELF binaries. */
 function xaAirM4aRtData() {
-  return reverse(xaAsm(null, align8(), label("m4a_str_t_raw"), ascii("t"), zeroBytes(7n), label("rt_str_empty"), quadData(6160n), quadData(0n), quadData(0n), label("rt_val_empty_str"), quadData(7n), label("m4a_static_roots_start"), label("rt_val_t"), quadData(7n)));
+  return reverse((() => {
+  const __th_1 = xaAsm(null, align8(), label("m4a_str_t_raw"), ascii("t"), zeroBytes(7n));
+  const __th_2 = xaRtDataCstr("m4a_fl_dashdash", "--", __th_1);
+  const __th_3 = xaRtDataCstr("m4a_fl_gcsize", "--gc-size", __th_2);
+  const __th_4 = xaRtDataCstr("m4a_fl_gcs", "-s", __th_3);
+  const __th_5 = xaRtDataCstr("m4a_fl_call", "--call", __th_4);
+  const __th_6 = xaRtDataCstr("m4a_fl_profile", "--profile", __th_5);
+  const __th_7 = xaRtDataCstr("m4a_fl_profjson", "--profile-json", __th_6);
+  const __th_8 = xaAirM4bDataTstr("m4a_msg_nl", "\n", __th_7);
+  const __th_9 = xaAirM4bDataTstr("m4a_msg_bad_call", "Unknown exported function", __th_8);
+  const __th_10 = xaAirM4bDataTstr("m4a_msg_bad_cli", "Invalid CLI option\n", __th_9);
+  const __th_11 = xaRtDataQ("rt_cli_envp", 0n, __th_10);
+  const __th_12 = xaRtDataQ("m4a_opt_call_cstr", 0n, __th_11);
+  const __th_13 = xaRtDataQ("m4a_opt_profile", 0n, __th_12);
+  const __th_14 = xaRtDataQ("m4a_opt_profjson", 0n, __th_13);
+  return xaAsmM4aTail(__th_14);
+})());
+}
+
+/** Append the M4a static GC-root region (`rt_str_empty`, `rt_val_empty_str`, `m4a_static_roots_start`, `rt_val_t`). */
+function xaAsmM4aTail(acc) {
+  return xaAsm(acc, align8(), label("rt_str_empty"), quadData(6160n), quadData(0n), quadData(0n), label("rt_val_empty_str"), quadData(7n), label("m4a_static_roots_start"), label("rt_val_t"), quadData(7n));
 }
 
 /** Emit the minimal M4a `_start` bootstrap (parsing `-s`/`--gc-size`, mmap TC+nursery, init, exit) and `rt_gc_entry`. */
 function xaAirM4aTrampolineIr() {
-  return reverse(xaAsm(null, label("_start"), movRm(14n, 4n, 0n), leaRm(15n, 4n, 8n), andRi(4n, -16n), movRi(3n, 4194304n), movRi(8n, 1n), label(".Lm4a_arg_lp"), cmpRr(8n, 14n), jcc("ge", ".Lm4a_arg_dn"), movRx64(9n, 15n, 8n), cmpRi(9n, 0n), jcc("e", ".Lm4a_arg_dn"), movzxRm8(0n, 9n, 0n), cmpRi(0n, 45n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 1n), cmpRi(0n, 45n), jcc("e", ".Lm4a_arg_dd"), cmpRi(0n, 115n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 2n), cmpRi(0n, 0n), jcc("e", ".Lm4a_arg_sz"), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_dd"), movzxRm8(0n, 9n, 2n), cmpRi(0n, 0n), jcc("e", ".Lm4a_arg_dn"), cmpRi(0n, 103n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 3n), cmpRi(0n, 99n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 4n), cmpRi(0n, 45n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 5n), cmpRi(0n, 115n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 6n), cmpRi(0n, 105n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 7n), cmpRi(0n, 122n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 8n), cmpRi(0n, 101n), jcc("ne", ".Lm4a_arg_nx"), movzxRm8(0n, 9n, 9n), cmpRi(0n, 0n), jcc("ne", ".Lm4a_arg_nx"), label(".Lm4a_arg_sz"), addRi(8n, 1n), cmpRr(8n, 14n), jcc("ge", ".Lm4a_arg_dn"), movRx64(9n, 15n, 8n), cmpRi(9n, 0n), jcc("e", ".Lm4a_arg_dn"), movRi(0n, 0n), movRi(1n, 0n), label(".Lm4a_num_lp"), movzxRx8(2n, 9n, 1n), subRi(2n, 48n), cmpRi(2n, 0n), jcc("l", ".Lm4a_num_dn"), cmpRi(2n, 9n), jcc("g", ".Lm4a_num_dn"), imulRri(0n, 0n, 10n), addRr(0n, 2n), cmpRi(0n, 1073741824n), jcc("le", ".Lm4a_num_nx"), movRi(0n, 1073741824n), label(".Lm4a_num_nx"), addRi(1n, 1n), jmp(".Lm4a_num_lp"), label(".Lm4a_num_dn"), cmpRi(1n, 0n), jcc("e", ".Lm4a_arg_nx"), cmpRi(0n, 65536n), jcc("ae", ".Lm4a_num_ok"), movRi(0n, 65536n), label(".Lm4a_num_ok"), addRi(0n, 4095n), andRi(0n, -4096n), movRr(3n, 0n), label(".Lm4a_arg_nx"), addRi(8n, 1n), jmp(".Lm4a_arg_lp"), label(".Lm4a_arg_dn"), movRi(7n, 0n), movRi(6n, 131072n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), movRi(0n, 9n), syscall(), cmpRi(0n, 0n), jcc("le", ".Lm4a_oom"), movRr(14n, 0n), movRi(7n, 4097n), movRr(6n, 14n), movRi(0n, 158n), syscall(), cmpRi(0n, 0n), jcc("l", ".Lm4a_oom"), movGsr(0n, 14n), movRi(7n, 0n), movRr(6n, 3n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), movRi(0n, 9n), syscall(), cmpRi(0n, 0n), jcc("le", ".Lm4a_oom"), movRr(2n, 0n), addRr(2n, 3n), movGsr(16n, 0n), movGsr(24n, 2n), movGsr(32n, 3n), movRr(12n, 0n), movRr(13n, 2n), movRr(0n, 4n), subRi(0n, 6291456n), movGsr(504n, 0n), leaRip(0n, "m4a_static_roots_start"), movGsr(280n, 0n), leaRip(0n, "xa_const_globals_end"), movGsr(288n, 0n), leaRip(0n, "rt_str_empty"), addRi(0n, 2n), movRipr("rt_val_empty_str", 0n), movRi(5n, 0n), movRi(3n, 7n), movRi(14n, 7n), movRi(15n, 7n), leaRip(7n, "m4a_str_t_raw"), movRi(6n, 1n), call("rt_intern_buf"), movRipr("rt_val_t", 0n), call("xa_init_program"), movRi(7n, 0n), movRi(0n, 231n), syscall(), label(".Lm4a_oom"), movRi(7n, 1n), movRi(0n, 231n), syscall(), label("rt_gc_entry"), push(5n), movRr(5n, 4n), pushI(3n), push(3n), push(14n), push(15n), call("rt_gc_run"), pop(15n), pop(14n), pop(3n), addRi(4n, 8n), pop(5n), ret(), xaAirRtEmitTailGuardX64Onto));
+  return reverse(xaAsm(null, label("_start"), movRm(14n, 4n, 0n), leaRm(15n, 4n, 8n), movRr(2n, 14n), addRi(2n, 1n), shlRi(2n, 3n), addRr(2n, 15n), movRipr("rt_cli_envp", 2n), andRi(4n, -16n), movRi(3n, 4194304n), movRi(8n, 1n), label(".Lm4a_arg_lp"), cmpRr(8n, 14n), jcc("ge", ".Lm4a_arg_dn"), movRx64(9n, 15n, 8n), cmpRi(9n, 0n), jcc("e", ".Lm4a_arg_dn"), movRr(7n, 9n), leaRip(6n, "m4a_fl_dashdash"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4a_arg_dn"), movRr(7n, 9n), leaRip(6n, "m4a_fl_profile"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4a_arg_pj"), movRi(0n, 1n), movRipr("m4a_opt_profile", 0n), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_pj"), movRr(7n, 9n), leaRip(6n, "m4a_fl_profjson"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4a_arg_cl"), movRi(0n, 1n), movRipr("m4a_opt_profile", 0n), movRipr("m4a_opt_profjson", 0n), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_cl"), movRr(7n, 9n), leaRip(6n, "m4a_fl_call"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4a_arg_gc"), addRi(8n, 1n), cmpRr(8n, 14n), jcc("ge", ".Lm4a_bad_cli"), movRx64(0n, 15n, 8n), movRipr("m4a_opt_call_cstr", 0n), jmp(".Lm4a_arg_nx"), label(".Lm4a_arg_gc"), movRr(7n, 9n), leaRip(6n, "m4a_fl_gcsize"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4a_arg_sz"), movRr(7n, 9n), leaRip(6n, "m4a_fl_gcs"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4a_arg_nx"), label(".Lm4a_arg_sz"), addRi(8n, 1n), cmpRr(8n, 14n), jcc("ge", ".Lm4a_bad_cli"), movRx64(9n, 15n, 8n), cmpRi(9n, 0n), jcc("e", ".Lm4a_arg_dn"), movRi(0n, 0n), movRi(1n, 0n), label(".Lm4a_num_lp"), movzxRx8(2n, 9n, 1n), subRi(2n, 48n), cmpRi(2n, 0n), jcc("l", ".Lm4a_num_dn"), cmpRi(2n, 9n), jcc("g", ".Lm4a_num_dn"), imulRri(0n, 0n, 10n), addRr(0n, 2n), cmpRi(0n, 1073741824n), jcc("le", ".Lm4a_num_nx"), movRi(0n, 1073741824n), label(".Lm4a_num_nx"), addRi(1n, 1n), jmp(".Lm4a_num_lp"), label(".Lm4a_num_dn"), cmpRi(1n, 0n), jcc("e", ".Lm4a_arg_nx"), cmpRi(0n, 65536n), jcc("ae", ".Lm4a_num_ok"), movRi(0n, 65536n), label(".Lm4a_num_ok"), addRi(0n, 4095n), andRi(0n, -4096n), movRr(3n, 0n), label(".Lm4a_arg_nx"), addRi(8n, 1n), jmp(".Lm4a_arg_lp"), label(".Lm4a_arg_dn"), movRi(7n, 0n), movRi(6n, 131072n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), movRi(0n, 9n), syscall(), cmpRi(0n, 0n), jcc("le", ".Lm4a_oom"), movRr(14n, 0n), movRi(7n, 4097n), movRr(6n, 14n), movRi(0n, 158n), syscall(), cmpRi(0n, 0n), jcc("l", ".Lm4a_oom"), movGsr(0n, 14n), movRi(7n, 0n), movRr(6n, 3n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), movRi(0n, 9n), syscall(), cmpRi(0n, 0n), jcc("le", ".Lm4a_oom"), movRr(2n, 0n), addRr(2n, 3n), movGsr(16n, 0n), movGsr(24n, 2n), movGsr(32n, 3n), movRr(12n, 0n), movRr(13n, 2n), movRr(0n, 4n), subRi(0n, 6291456n), movGsr(504n, 0n), leaRip(0n, "m4a_static_roots_start"), movGsr(280n, 0n), leaRip(0n, "xa_const_globals_end"), movGsr(288n, 0n), leaRip(0n, "rt_str_empty"), addRi(0n, 2n), movRipr("rt_val_empty_str", 0n), movRi(5n, 0n), movRi(3n, 7n), movRi(14n, 7n), movRi(15n, 7n), call("rt_cli_env_telemetry"), testRi(0n, 2n), jcc("e", ".Lm4a_env_noprof"), movRi(1n, 1n), movRipr("m4a_opt_profile", 1n), movRipr("m4a_opt_profjson", 1n), label(".Lm4a_env_noprof"), leaRip(7n, "m4a_str_t_raw"), movRi(6n, 1n), call("rt_intern_buf"), movRipr("rt_val_t", 0n), call("xa_init_program"), movRrip(0n, "m4a_opt_call_cstr"), cmpRi(0n, 0n), jcc("e", ".Lm4a_after_call"), call("m4a_run_call"), label(".Lm4a_after_call"), movRrip(0n, "m4a_opt_profile"), movRrip(1n, "m4a_opt_profjson"), orRr(0n, 1n), cmpRi(0n, 0n), jcc("e", ".Lm4a_exit0"), movRr(7n, 1n), call("rt_print_profile"), label(".Lm4a_exit0"), movRi(7n, 0n), movRi(0n, 231n), syscall(), label(".Lm4a_bad_cli"), movRi(7n, 2n), leaRip(6n, "m4a_msg_bad_cli"), addRi(6n, 16n), movRi(2n, 19n), movRi(0n, 1n), syscall(), movRi(7n, 2n), movRi(0n, 231n), syscall(), label(".Lm4a_oom"), movRi(7n, 1n), movRi(0n, 231n), syscall(), label("m4a_cstr_eq"), movRi(2n, 0n), label(".Lm4a_ce_lp"), movzxRx8(0n, 7n, 2n), movzxRx8(1n, 6n, 2n), cmpRr(0n, 1n), jcc("ne", ".Lm4a_ce_no"), cmpRi(0n, 0n), jcc("e", ".Lm4a_ce_yes"), addRi(2n, 1n), jmp(".Lm4a_ce_lp"), label(".Lm4a_ce_yes"), movRi(0n, 1n), ret(), label(".Lm4a_ce_no"), movRi(0n, 0n), ret(), label("m4a_run_call"), push(5n), movRr(5n, 4n), pushI(0n), subRi(4n, 8n), leaRip(8n, "xa_exports_table"), label(".Lm4a_fe_lp"), movRm(7n, 8n, 0n), cmpRi(7n, 0n), jcc("e", ".Lm4a_fe_miss"), movRrip(6n, "m4a_opt_call_cstr"), call("m4a_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4a_fe_hit"), addRi(8n, 24n), jmp(".Lm4a_fe_lp"), label(".Lm4a_fe_miss"), leaRip(7n, "m4a_msg_bad_call"), addRi(7n, 2n), call("rt_fatal_str"), label(".Lm4a_fe_hit"), movRm(0n, 8n, 16n), cmpRi(0n, 0n), jcc("e", ".Lm4a_fe_ar_ok"), call("rt_err_arity"), label(".Lm4a_fe_ar_ok"), movRm(10n, 8n, 8n), movRm(11n, 10n, 8n), addRi(10n, 4n), callR(11n), movRr(7n, 0n), call("rt_b_format_sexp"), movRi(7n, 1n), movRr(6n, 0n), call("rt_write_cstr"), movRi(7n, 1n), leaRip(6n, "m4a_msg_nl"), addRi(6n, 2n), call("rt_write_cstr"), movRr(4n, 5n), pop(5n), ret(), label("rt_gc_entry"), push(5n), movRr(5n, 4n), pushI(3n), push(3n), push(14n), push(15n), call("rt_gc_run"), pop(15n), pop(14n), pop(3n), addRi(4n, 8n), pop(5n), ret(), xaAirRtEmitTailGuardX64Onto));
 }
 
 /** Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler. */
@@ -12021,10 +12334,13 @@ function xaAirM4aCompileInitProgram(cmod, topFn, sst) {
   return cons(smod3, sst2);
 }
 
-/** Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime. */
+/**
+ * Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime, honoring
+ * `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
+ */
 /** @caps (!jit !io !try) */
-function xaCompileAirM4aElfFull(forms, capsStr, shk, pure, o2) {
-  const cmod0 = xaAirM4aPrepCmod(forms, capsStr, shk, pure, o2);
+function xaCompileAirM4aElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
+  const cmod0 = xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
@@ -12046,8 +12362,11 @@ function xaCompileAirM4aElfFull(forms, capsStr, shk, pure, o2) {
   const cmod0d = head(rpr);
   const sst2 = tail(rpr);
   const rtdata = xaAirM4aRtData();
-  const lmod = xaAirOptCompileHmod(null, hmod);
-  const fSp = xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0d), null, null);
+  const noInl = (al_bool((!(prof === null))) || al_bool((!(xaCmodTraceFn(cmod0) === null))));
+  const lmod = xaAirOptCompileHmodOpts(null, hmod, noInl);
+  const lfuncs0 = xaAirModFuncs(lmod);
+  const lfuncs = ((prof === null) ? lfuncs0 : xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0d), topFn, null));
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0d), null, null);
   const fpr = xaAirCompileFnsLoop(head(fSp), fnLblMap, dataMap, cmod0d, null, sst2);
   const cmod1 = xaCmodUpd(head(fpr), _code, null);
   const sst3 = tail(fpr);
@@ -12057,6 +12376,12 @@ function xaCompileAirM4aElfFull(forms, capsStr, shk, pure, o2) {
   const sstf = xaAirStreamIrs(tail(tpr), tail(ipr));
   const udata = xaBuildUserData(modf);
   return xaStreamFinishElf(sstf, rtdata, udata, 0n);
+}
+
+/** Default-option M4a build (no profiling, contracts, or tracing). */
+/** @caps (!jit !io !try) */
+function xaCompileAirM4aElfFull(forms, capsStr, shk, pure, o2) {
+  return xaCompileAirM4aElfFullProf(forms, capsStr, shk, null, pure, o2, null, null);
 }
 
 /** Compile forms into a packed shaken M4a AIR-runtime ELF64 binary. */
@@ -12070,6 +12395,12 @@ function xaCompileAirM4aElfPacked(forms) {
 function xaCompileAirM4aElf(forms) {
   const packed = xaCompileAirM4aElfPacked(forms);
   return xaChunksToHexLoop(tail(packed), null);
+}
+
+/** Compile forms through the AIR AArch64 backend with full flags plus `--profile`, `--check-contracts`, and `--trace`. */
+/** @caps (!jit !io !try) */
+function xaCompileAirA64ToElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
+  return xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn);
 }
 
 /** Compile forms through the AIR AArch64 backend into an AArch64 ELF64 binary with full option flags. */
@@ -12185,10 +12516,19 @@ function xaAirM4bRtDataScalars(acc) {
   const __th_61 = xaRtDataQ("m4b_opt_bench", 0n, __th_60);
   const __th_62 = xaRtDataQ("m4b_opt_gcstats", 0n, __th_61);
   const __th_63 = xaRtDataQ("m4b_opt_raw", 0n, __th_62);
-  const __th_64 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_63);
-  const __th_65 = xaRtDataQ("rt_has_sha_ni", 0n, __th_64);
-  const __th_66 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_65);
-  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_66);
+  const __th_64 = xaRtDataQ("m4b_opt_fmtprog", 0n, __th_63);
+  const __th_65 = xaRtDataQ("m4b_opt_profile", 0n, __th_64);
+  const __th_66 = xaRtDataQ("m4b_opt_profjson", 0n, __th_65);
+  const __th_67 = xaRtDataQ("m4b_opt_compd", 0n, __th_66);
+  const __th_68 = xaRtDataQ("m4b_opt_rinit", 0n, __th_67);
+  const __th_69 = xaRtDataQ("m4b_opt_rstep", 0n, __th_68);
+  const __th_70 = xaRtDataQ("m4b_opt_rreply", 0n, __th_69);
+  const __th_71 = xaRtDataQ("m4b_opt_tsep", 0n, __th_70);
+  const __th_72 = xaRtDataQ("m4b_opt_sfile", 0n, __th_71);
+  const __th_73 = xaRtDataQ("rt_has_avx2_fma", 0n, __th_72);
+  const __th_74 = xaRtDataQ("rt_has_sha_ni", 0n, __th_73);
+  const __th_75 = xaRtDataQ("rt_nur_rsv_base", 0n, __th_74);
+  return xaRtDataQ("rt_nur_rsv_end", 0n, __th_75);
 }
 
 /** Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b. */
@@ -12208,29 +12548,40 @@ function xaAirM4bRtDataCstrs(acc) {
   const __th_13 = xaRtDataCstr("m4b_fl_intarg", "--int-arg", __th_12);
   const __th_14 = xaRtDataCstr("m4b_fl_args", "--args", __th_13);
   const __th_15 = xaRtDataCstr("m4b_fl_filearg", "--file-arg", __th_14);
-  const __th_16 = xaRtDataCstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_15);
-  const __th_17 = xaRtDataCstr("m4b_fl_out", "--out", __th_16);
-  const __th_18 = xaRtDataCstr("m4b_fl_outelf", "--out-elf", __th_17);
-  const __th_19 = xaRtDataCstr("m4b_fl_outelfhex", "--out-elf-hex", __th_18);
-  const __th_20 = xaRtDataCstr("m4b_fl_jitaln", "--jit-aln", __th_19);
-  const __th_21 = xaRtDataCstr("m4b_fl_bench", "--bench", __th_20);
-  const __th_22 = xaRtDataCstr("m4b_fl_gcstats", "--gc-stats", __th_21);
-  const __th_23 = xaRtDataCstr("m4b_fl_raw", "--raw", __th_22);
-  const __th_24 = xaRtDataCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_23);
-  const __th_25 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_24);
-  const __th_26 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_25);
-  const __th_27 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_26);
-  const __th_28 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_27);
-  const __th_29 = xaAirM4bDataTstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_28);
-  const __th_30 = xaAirM4bDataTstr("m4b_msg_nl", "\n", __th_29);
-  const __th_31 = xaAirM4bDataTstr("m4b_msg_dot", ".", __th_30);
-  const __th_32 = xaAirM4bDataTstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_31);
-  const __th_33 = xaAirM4bDataTstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_32);
-  const __th_34 = xaAirM4bDataTstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_33);
-  const __th_35 = xaAirM4bDataTstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_34);
-  const __th_36 = xaAirM4bDataTstr("m4b_msg_gc_minor", " MINOR=", __th_35);
-  const __th_37 = xaAirM4bDataTstr("m4b_msg_gc_major", " MAJOR=", __th_36);
-  return xaAirM4bDataTstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_37);
+  const __th_16 = xaRtDataCstr("m4b_fl_filearg2", "--file-arg2", __th_15);
+  const __th_17 = xaRtDataCstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_16);
+  const __th_18 = xaRtDataCstr("m4b_fl_alnmanifest", "--aln-manifest", __th_17);
+  const __th_19 = xaRtDataCstr("m4b_fl_out", "--out", __th_18);
+  const __th_20 = xaRtDataCstr("m4b_fl_outelf", "--out-elf", __th_19);
+  const __th_21 = xaRtDataCstr("m4b_fl_outelfhex", "--out-elf-hex", __th_20);
+  const __th_22 = xaRtDataCstr("m4b_fl_jitaln", "--jit-aln", __th_21);
+  const __th_23 = xaRtDataCstr("m4b_fl_bench", "--bench", __th_22);
+  const __th_24 = xaRtDataCstr("m4b_fl_gcstats", "--gc-stats", __th_23);
+  const __th_25 = xaRtDataCstr("m4b_fl_raw", "--raw", __th_24);
+  const __th_26 = xaRtDataCstr("m4b_fl_fmtprog", "--format-program", __th_25);
+  const __th_27 = xaRtDataCstr("m4b_fl_profile", "--profile", __th_26);
+  const __th_28 = xaRtDataCstr("m4b_fl_profjson", "--profile-json", __th_27);
+  const __th_29 = xaRtDataCstr("m4b_fl_compd", "--compile-daemon", __th_28);
+  const __th_30 = xaRtDataCstr("m4b_fl_rinit", "--repl-init", __th_29);
+  const __th_31 = xaRtDataCstr("m4b_fl_rstep", "--repl-step", __th_30);
+  const __th_32 = xaRtDataCstr("m4b_fl_rreply", "--repl-reply", __th_31);
+  const __th_33 = xaRtDataCstr("m4b_fl_tsep", "--turn-sep", __th_32);
+  const __th_34 = xaRtDataCstr("m4b_fl_sfile", "--script-file", __th_33);
+  const __th_35 = xaRtDataCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_34);
+  const __th_36 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_35);
+  const __th_37 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_36);
+  const __th_38 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_37);
+  const __th_39 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_38);
+  const __th_40 = xaAirM4bDataTstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_39);
+  const __th_41 = xaAirM4bDataTstr("m4b_msg_nl", "\n", __th_40);
+  const __th_42 = xaAirM4bDataTstr("m4b_msg_dot", ".", __th_41);
+  const __th_43 = xaAirM4bDataTstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_42);
+  const __th_44 = xaAirM4bDataTstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_43);
+  const __th_45 = xaAirM4bDataTstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_44);
+  const __th_46 = xaAirM4bDataTstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_45);
+  const __th_47 = xaAirM4bDataTstr("m4b_msg_gc_minor", " MINOR=", __th_46);
+  const __th_48 = xaAirM4bDataTstr("m4b_msg_gc_major", " MAJOR=", __th_47);
+  return xaAirM4bDataTstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_48);
 }
 
 /** Emit NUL-terminated symbol-name C-strings (`rt_js_<idx>`) for the M4b W^X JIT symbol table. */
@@ -12300,7 +12651,7 @@ function xaAirM4bRtData(bcloRefs) {
 
 /** Emit the M4b `_start` entry: pre-scan GC/worker flags, mmap TC+nursery, detect CPU features, run init, dispatch `xa-cli-main` or `--call`. */
 function xaAirM4bTrampStartIr(acc) {
-  return xaAsm(acc, label("_start"), movRm(7n, 4n, 0n), leaRm(6n, 4n, 8n), movRipr("rt_cli_argc", 7n), movRipr("rt_cli_argv", 6n), movRr(2n, 7n), addRi(2n, 1n), shlRi(2n, 3n), addRr(2n, 6n), movRipr("rt_cli_envp", 2n), andRi(4n, -16n), movRi(15n, 1n), label(".Lm4b_pre_lp"), movRrip(8n, "rt_cli_argc"), cmpRr(15n, 8n), jcc("ge", ".Lm4b_pre_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), cmpRi(7n, 0n), jcc("e", ".Lm4b_pre_dn"), leaRip(6n, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_pre_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_pre_gc"), movRi(0n, 1n), movRipr("rt_opt_sbworker", 0n), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), addRi(15n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(15n, 8n), jcc("ge", ".Lm4b_pre_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), cmpRi(7n, 0n), jcc("e", ".Lm4b_pre_dn"), movRi(0n, 0n), movRi(1n, 0n), label(".Lm4b_num_lp"), movzxRx8(2n, 7n, 1n), cmpRi(2n, 0n), jcc("e", ".Lm4b_num_dn"), subRi(2n, 48n), cmpRi(2n, 0n), jcc("l", ".Lm4b_pre_nx"), cmpRi(2n, 9n), jcc("g", ".Lm4b_pre_nx"), imulRri(0n, 0n, 10n), addRr(0n, 2n), cmpRi(0n, 1073741824n), jcc("le", ".Lm4b_num_nx"), movRi(0n, 1073741824n), label(".Lm4b_num_nx"), addRi(1n, 1n), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmpRi(1n, 0n), jcc("e", ".Lm4b_pre_nx"), cmpRi(0n, 65536n), jcc("ae", ".Lm4b_num_ok"), movRi(0n, 65536n), label(".Lm4b_num_ok"), addRi(0n, 4095n), andRi(0n, -4096n), movRipr("rt_semi_size", 0n), label(".Lm4b_pre_nx"), addRi(15n, 1n), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), movRi(7n, 0n), movRi(6n, 131072n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), movRi(0n, 9n), syscall(), cmpRi(0n, 0n), jcc("le", ".Lm4b_oom"), movRr(14n, 0n), movRi(7n, 4097n), movRr(6n, 14n), movRi(0n, 158n), syscall(), cmpRi(0n, 0n), jcc("l", ".Lm4b_oom"), movGsr(0n, 14n), movRi(11n, 7n), movGsr(65480n, 11n), movRrip(3n, "rt_semi_size"), movRr(7n, 3n), call("rt_w1s_init_heap"), cmpRi(0n, 0n), jcc("le", ".Lm4b_oom"), movRr(2n, 0n), addRr(2n, 3n), movGsr(16n, 0n), movGsr(24n, 2n), movGsr(32n, 3n), movRr(12n, 0n), movRr(13n, 2n), movRr(0n, 4n), subRi(0n, 6291456n), movGsr(504n, 0n), leaRip(0n, "rt_str_empty"), addRi(0n, 2n), movRipr("rt_val_empty_str", 0n), movRi(5n, 0n), movRi(3n, 7n), movRi(14n, 7n), movRi(15n, 7n), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), leaRip(7n, "m4b_str_t_raw"), movRi(6n, 1n), call("rt_intern_buf"), movRipr("rt_val_t", 0n), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), movRrip(0n, "rt_opt_sbworker"), cmpRi(0n, 0n), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), leaRip(7n, "xa_exports_table"), leaRip(6n, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmpRi(0n, 0n), jcc("e", ".Lm4b_nocli"), movRr(7n, 0n), movRi(6n, 0n), movRr(2n, 4n), call("rt_call_clo"), movRr(14n, 0n), movRrip(0n, "m4b_opt_gcstats"), cmpRi(0n, 0n), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), movRi(7n, 0n), testRi(14n, 7n), jcc("ne", ".Lm4b_do_exit"), movRr(7n, 14n), sarRi(7n, 3n), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("m4b_run_cli_call"), movRrip(0n, "m4b_opt_gcstats"), cmpRi(0n, 0n), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), movRi(7n, 0n), label(".Lm4b_do_exit"), movRi(0n, 231n), syscall(), label(".Lm4b_oom"), movRi(7n, 1n), movRi(0n, 231n), syscall());
+  return xaAsm(acc, label("_start"), movRm(7n, 4n, 0n), leaRm(6n, 4n, 8n), movRipr("rt_cli_argc", 7n), movRipr("rt_cli_argv", 6n), movRr(2n, 7n), addRi(2n, 1n), shlRi(2n, 3n), addRr(2n, 6n), movRipr("rt_cli_envp", 2n), andRi(4n, -16n), movRi(15n, 1n), label(".Lm4b_pre_lp"), movRrip(8n, "rt_cli_argc"), cmpRr(15n, 8n), jcc("ge", ".Lm4b_pre_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), cmpRi(7n, 0n), jcc("e", ".Lm4b_pre_dn"), leaRip(6n, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_pre_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_sbworker"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_pre_gc"), movRi(0n, 1n), movRipr("rt_opt_sbworker", 0n), jmp(".Lm4b_pre_nx"), label(".Lm4b_pre_gc"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_pre_gcsz"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), leaRip(6n, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_pre_nx"), label(".Lm4b_pre_gcsz"), addRi(15n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(15n, 8n), jcc("ge", ".Lm4b_pre_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 15n), cmpRi(7n, 0n), jcc("e", ".Lm4b_pre_dn"), movRi(0n, 0n), movRi(1n, 0n), label(".Lm4b_num_lp"), movzxRx8(2n, 7n, 1n), cmpRi(2n, 0n), jcc("e", ".Lm4b_num_dn"), subRi(2n, 48n), cmpRi(2n, 0n), jcc("l", ".Lm4b_pre_nx"), cmpRi(2n, 9n), jcc("g", ".Lm4b_pre_nx"), imulRri(0n, 0n, 10n), addRr(0n, 2n), cmpRi(0n, 1073741824n), jcc("le", ".Lm4b_num_nx"), movRi(0n, 1073741824n), label(".Lm4b_num_nx"), addRi(1n, 1n), jmp(".Lm4b_num_lp"), label(".Lm4b_num_dn"), cmpRi(1n, 0n), jcc("e", ".Lm4b_pre_nx"), cmpRi(0n, 65536n), jcc("ae", ".Lm4b_num_ok"), movRi(0n, 65536n), label(".Lm4b_num_ok"), addRi(0n, 4095n), andRi(0n, -4096n), movRipr("rt_semi_size", 0n), label(".Lm4b_pre_nx"), addRi(15n, 1n), jmp(".Lm4b_pre_lp"), label(".Lm4b_pre_dn"), movRi(7n, 0n), movRi(6n, 131072n), movRi(2n, 3n), movRi(10n, 34n), movRi(8n, -1n), movRi(9n, 0n), movRi(0n, 9n), syscall(), cmpRi(0n, 0n), jcc("le", ".Lm4b_oom"), movRr(14n, 0n), movRi(7n, 4097n), movRr(6n, 14n), movRi(0n, 158n), syscall(), cmpRi(0n, 0n), jcc("l", ".Lm4b_oom"), movGsr(0n, 14n), movRi(11n, 7n), movGsr(65480n, 11n), movRrip(3n, "rt_semi_size"), movRr(7n, 3n), call("rt_w1s_init_heap"), cmpRi(0n, 0n), jcc("le", ".Lm4b_oom"), movRr(2n, 0n), addRr(2n, 3n), movGsr(16n, 0n), movGsr(24n, 2n), movGsr(32n, 3n), movRr(12n, 0n), movRr(13n, 2n), movRr(0n, 4n), subRi(0n, 6291456n), movGsr(504n, 0n), leaRip(0n, "rt_str_empty"), addRi(0n, 2n), movRipr("rt_val_empty_str", 0n), movRi(5n, 0n), movRi(3n, 7n), movRi(14n, 7n), movRi(15n, 7n), call("rt_sigaction_ign_pipe"), call("rt_init_main_stk"), call("m4b_detect_cpu_features"), call("rt_cli_env_telemetry"), testRi(0n, 1n), jcc("e", ".Lm4b_env_nogc"), movRi(1n, 1n), movRipr("m4b_opt_gcstats", 1n), label(".Lm4b_env_nogc"), testRi(0n, 2n), jcc("e", ".Lm4b_env_noprof"), movRi(1n, 1n), movRipr("m4b_opt_profile", 1n), movRipr("m4b_opt_profjson", 1n), label(".Lm4b_env_noprof"), leaRip(7n, "m4b_str_t_raw"), movRi(6n, 1n), call("rt_intern_buf"), movRipr("rt_val_t", 0n), call("m4b_parse_cli_dashdash"), call("xa_init_program"), call("rt_freeze_const_globals"), movRrip(0n, "rt_opt_sbworker"), cmpRi(0n, 0n), jcc("e", ".Lm4b_chk_climain"), jmp("rt_sandbox_worker_main"), label(".Lm4b_chk_climain"), leaRip(7n, "xa_exports_table"), leaRip(6n, "m4b_cstr_xa_cli_main"), call("rt_find_export"), cmpRi(0n, 0n), jcc("e", ".Lm4b_nocli"), movRr(7n, 0n), movRi(6n, 0n), movRr(2n, 4n), call("rt_call_clo"), movRr(14n, 0n), movRrip(0n, "m4b_opt_profile"), movRrip(1n, "m4b_opt_profjson"), orRr(0n, 1n), cmpRi(0n, 0n), jcc("e", ".Lm4b_climain_gc"), movRr(7n, 1n), call("rt_print_profile"), label(".Lm4b_climain_gc"), movRrip(0n, "m4b_opt_gcstats"), cmpRi(0n, 0n), jcc("e", ".Lm4b_climain_exit"), call("m4b_print_gc_stats"), label(".Lm4b_climain_exit"), movRi(7n, 0n), testRi(14n, 7n), jcc("ne", ".Lm4b_do_exit"), movRr(7n, 14n), sarRi(7n, 3n), jmp(".Lm4b_do_exit"), label(".Lm4b_nocli"), call("rt_cli_validate_flags"), call("m4b_run_cli_call"), movRrip(0n, "m4b_opt_profile"), movRrip(1n, "m4b_opt_profjson"), orRr(0n, 1n), cmpRi(0n, 0n), jcc("e", ".Lm4b_nocli_gc"), movRr(7n, 1n), call("rt_print_profile"), label(".Lm4b_nocli_gc"), movRrip(0n, "m4b_opt_gcstats"), cmpRi(0n, 0n), jcc("e", ".Lm4b_exit0"), call("m4b_print_gc_stats"), label(".Lm4b_exit0"), movRi(7n, 0n), label(".Lm4b_do_exit"), movRi(0n, 231n), syscall(), label(".Lm4b_oom"), movRi(7n, 1n), movRi(0n, 231n), syscall());
 }
 
 /** Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser). */
@@ -12310,7 +12661,7 @@ function xaAirM4bTrampCliHelpersIr(acc) {
 
 /** Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports. */
 function xaAirM4bTrampCliCallIr(acc) {
-  return xaAsm(acc, label("m4b_run_cli_call"), push(5n), movRr(5n, 4n), pushI(3n), pushI(7n), pushI(7n), pushI(7n), subRi(4n, 48n), movRi(0n, 1n), movMr(5n, -40n, 0n), label(".Lm4b_cf_lp"), movRm(1n, 5n, -40n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_dn"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_call"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_arg"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_call_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_arg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_intarg"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_w1s_str_from_cstr"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_args"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), movMr(5n, -48n, 7n), call("m4b_cstr_len"), movRm(7n, 5n, -48n), movRr(6n, 0n), call("rt_cstr_to_num"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_args"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_bench"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_w1s_str_from_cstr"), movRr(7n, 0n), call("rt_b_parse_lisp"), movRr(7n, 0n), call("rt_cli_args_list"), movMr(5n, -24n, 0n), label(".Lm4b_cfa_lp"), movRm(0n, 5n, -24n), movRr(1n, 0n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", ".Lm4b_cf_nx"), movRm(7n, 0n, 7n), movRm(2n, 0n, 15n), movMr(5n, -24n, 2n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_bench"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_gcs"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), movRi(0n, 0n), movRi(1n, 0n), label(".Lm4b_bn_lp"), movzxRx8(2n, 7n, 1n), cmpRi(2n, 0n), jcc("e", ".Lm4b_bn_dn"), subRi(2n, 48n), cmpRi(2n, 0n), jcc("l", ".Lm4b_cf_bad"), cmpRi(2n, 9n), jcc("g", ".Lm4b_cf_bad"), imulRri(0n, 0n, 10n), addRr(0n, 2n), addRi(1n, 1n), cmpRi(1n, 12n), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmpRi(1n, 0n), jcc("e", ".Lm4b_cf_bad"), movRipr("m4b_opt_bench", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_raw"), movRi(0n, 1n), movRipr("m4b_opt_gcstats", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_raw"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_skipgc"), movRi(0n, 1n), movRipr("m4b_opt_raw", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_alnfilearg"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_cli_file_arg"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_out"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_cli_aln_file_arg"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_out"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_outelf"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_out_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_outelfhex"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_outelf_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_jitaln"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_outelfhex_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_skgc2"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_jit_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_sk1"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_sk1"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), label(".Lm4b_cf_nx"), movRm(1n, 5n, -40n), addRi(1n, 1n), movMr(5n, -40n, 1n), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), movRm(7n, 5n, -16n), call("rt_b_reverse"), movRipr("rt_cli_call_args", 0n), movRrip(7n, "m4b_opt_jit_cstr"), cmpRi(7n, 0n), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), movRr(7n, 0n), movRrip(6n, "m4b_opt_call_cstr"), movRrip(2n, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), movMr(5n, -32n, 0n), movRrip(6n, "m4b_opt_call_cstr"), cmpRi(6n, 0n), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), movRrip(6n, "m4b_opt_call_cstr"), cmpRi(6n, 0n), jcc("e", ".Lm4b_rc_ret"), leaRip(7n, "xa_exports_table"), call("rt_find_export"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_rc_found"), leaRip(7n, "m4b_msg_bad_call"), addRi(7n, 2n), jmp("rt_fatal_str"), label(".Lm4b_rc_found"), movMr(5n, -64n, 0n), movRrip(1n, "m4b_opt_bench"), cmpRi(1n, 0n), jcc("g", ".Lm4b_rc_hi"), movRi(1n, 1n), label(".Lm4b_rc_hi"), movMr(5n, -48n, 1n), movMr(5n, -56n, 1n), movRrip(0n, "m4b_opt_bench"), cmpRi(0n, 0n), jcc("le", ".Lm4b_rc_blp"), movRi(0n, 228n), movRi(7n, 1n), leaRip(6n, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), movRm(7n, 5n, -64n), movRrip(6n, "rt_cli_call_args"), call("rt_apply_list"), movMr(5n, -32n, 0n), movRm(1n, 5n, -56n), subRi(1n, 1n), movMr(5n, -56n, 1n), cmpRi(1n, 0n), jcc("g", ".Lm4b_rc_blp"), movRrip(0n, "m4b_opt_bench"), cmpRi(0n, 0n), jcc("le", ".Lm4b_rc_out"), movRi(0n, 228n), movRi(7n, 1n), leaRip(6n, "m4b_bench_ts1"), syscall(), movRrip(0n, "m4b_bench_ts1"), movRrip(1n, "m4b_bench_ts0"), subRr(0n, 1n), movRi(2n, 1000000000n), imulRr(0n, 2n), leaRip(8n, "m4b_bench_ts1"), movRm(1n, 8n, 8n), addRr(0n, 1n), leaRip(8n, "m4b_bench_ts0"), movRm(1n, 8n, 8n), subRr(0n, 1n), movRm(1n, 5n, -48n), movRi(2n, 1000n), imulRr(1n, 2n), movRi(2n, 0n), divR(1n), movRi(1n, 1000n), movRi(2n, 0n), divR(1n), movMr(5n, -72n, 0n), movMr(5n, -80n, 2n), movRi(7n, 2n), leaRip(6n, "m4b_msg_bench_pfx"), addRi(6n, 2n), call("rt_write_cstr"), movRm(6n, 5n, -72n), movRi(7n, 2n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_dot"), addRi(6n, 2n), call("rt_write_cstr"), movRm(6n, 5n, -80n), movRi(7n, 2n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_nl"), addRi(6n, 2n), call("rt_write_cstr"), label(".Lm4b_rc_out"), movRm(7n, 5n, -32n), movRrip(6n, "m4b_opt_raw"), movRrip(2n, "m4b_opt_out_cstr"), movRrip(1n, "m4b_opt_outelf_cstr"), movRrip(8n, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), movRr(4n, 5n), pop(5n), ret(), label(".Lm4b_cf_bad"), movRi(7n, 2n), leaRip(6n, "m4b_msg_bad_cli"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRi(0n, 231n), syscall());
+  return xaAsm(acc, label("m4b_run_cli_call"), push(5n), movRr(5n, 4n), pushI(3n), pushI(7n), pushI(7n), pushI(7n), subRi(4n, 48n), movRi(0n, 1n), movMr(5n, -40n, 0n), label(".Lm4b_cf_lp"), movRm(1n, 5n, -40n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_dn"), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_dashdash"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_dn"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_call"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_arg"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_call_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_arg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_arg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_intarg"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_w1s_str_from_cstr"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_intarg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_intarg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_args"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), movMr(5n, -48n, 7n), call("m4b_cstr_len"), movRm(7n, 5n, -48n), movRr(6n, 0n), call("rt_cstr_to_num"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_args"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_args"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_bench"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_w1s_str_from_cstr"), movRr(7n, 0n), call("rt_b_parse_lisp"), movRr(7n, 0n), call("rt_cli_args_list"), movMr(5n, -24n, 0n), label(".Lm4b_cfa_lp"), movRm(0n, 5n, -24n), movRr(1n, 0n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("ne", ".Lm4b_cf_nx"), movRm(7n, 0n, 7n), movRm(2n, 0n, 15n), movMr(5n, -24n, 2n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cfa_lp"), label(".Lm4b_cf_bench"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_bench"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_gcs"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), movRi(0n, 0n), movRi(1n, 0n), label(".Lm4b_bn_lp"), movzxRx8(2n, 7n, 1n), cmpRi(2n, 0n), jcc("e", ".Lm4b_bn_dn"), subRi(2n, 48n), cmpRi(2n, 0n), jcc("l", ".Lm4b_cf_bad"), cmpRi(2n, 9n), jcc("g", ".Lm4b_cf_bad"), imulRri(0n, 0n, 10n), addRr(0n, 2n), addRi(1n, 1n), cmpRi(1n, 18n), jcc("g", ".Lm4b_cf_bad"), jmp(".Lm4b_bn_lp"), label(".Lm4b_bn_dn"), cmpRi(1n, 0n), jcc("e", ".Lm4b_cf_bad"), movRipr("m4b_opt_bench", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_gcs"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcstats"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_raw"), movRi(0n, 1n), movRipr("m4b_opt_gcstats", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_raw"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_raw"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_skipgc"), movRi(0n, 1n), movRipr("m4b_opt_raw", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skipgc"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_filearg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_do_filearg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_filearg2"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_alnfilearg"), label(".Lm4b_cf_do_filearg"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_cli_file_arg"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnfilearg"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_alnfilearg"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_alnmanifest"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_cli_aln_file_arg"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_alnmanifest"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_alnmanifest"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_out"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), call("rt_cli_aln_manifest"), movRr(7n, 0n), movRm(6n, 5n, -16n), call("rt_b_cons"), movMr(5n, -16n, 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_out"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_out"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_outelf"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_out_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelf"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_outelf"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_outelfhex"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_outelf_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_outelfhex"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_outelfhex"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_jitaln"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_outelfhex_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_jitaln"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_jitaln"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_prof"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_jit_cstr", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_prof"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_profile"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_profj"), movRi(0n, 1n), movRipr("m4b_opt_profile", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_profj"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_profjson"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_fmtp"), movRi(0n, 1n), movRipr("m4b_opt_profile", 0n), movRipr("m4b_opt_profjson", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_fmtp"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_fmtprog"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_compd"), movRi(0n, 1n), movRipr("m4b_opt_fmtprog", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_compd"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_compd"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_rinit"), movRi(0n, 1n), movRipr("m4b_opt_compd", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rinit"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_rinit"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_rstep"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_rinit", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rstep"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_rstep"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_rreply"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_rstep", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_rreply"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_rreply"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_tsep"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_rreply", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_tsep"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_tsep"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_sfile"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_tsep", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_sfile"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_sfile"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_skgc2"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), movRrip(9n, "rt_cli_argv"), movRx64(0n, 9n, 1n), movRipr("m4b_opt_sfile", 0n), jmp(".Lm4b_cf_nx"), label(".Lm4b_cf_skgc2"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcsize"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_sk1"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcthresh"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_cf_sk1"), movRm(1n, 5n, -40n), movRrip(9n, "rt_cli_argv"), movRx64(7n, 9n, 1n), leaRip(6n, "m4b_fl_gcs"), call("m4b_cstr_eq"), cmpRi(0n, 0n), jcc("e", ".Lm4b_cf_nx"), label(".Lm4b_cf_sk1"), movRm(1n, 5n, -40n), addRi(1n, 1n), movRrip(8n, "rt_cli_argc"), cmpRr(1n, 8n), jcc("ge", ".Lm4b_cf_bad"), movMr(5n, -40n, 1n), label(".Lm4b_cf_nx"), movRm(1n, 5n, -40n), addRi(1n, 1n), movMr(5n, -40n, 1n), jmp(".Lm4b_cf_lp"), label(".Lm4b_cf_dn"), movRm(7n, 5n, -16n), call("rt_b_reverse"), movRipr("rt_cli_call_args", 0n), movRrip(0n, "m4b_opt_compd"), cmpRi(0n, 0n), jcc("e", ".Lm4b_rc_chkrepl"), call("rt_cli_run_comp_daemon"), jmp(".Lm4b_rc_ret"), label(".Lm4b_rc_chkrepl"), movRrip(7n, "m4b_opt_rinit"), cmpRi(7n, 0n), jcc("e", ".Lm4b_rc_chkjit"), movRrip(6n, "m4b_opt_rstep"), movRrip(2n, "m4b_opt_rreply"), movRrip(1n, "m4b_opt_tsep"), movRrip(8n, "m4b_opt_sfile"), movRrip(9n, "m4b_opt_raw"), call("rt_cli_run_repl"), jmp(".Lm4b_rc_ret"), label(".Lm4b_rc_chkjit"), movRrip(7n, "m4b_opt_jit_cstr"), cmpRi(7n, 0n), jcc("e", ".Lm4b_rc_nojit"), call("rt_cli_aln_file_arg"), movRr(7n, 0n), movRrip(6n, "m4b_opt_call_cstr"), movRrip(2n, "rt_cli_call_args"), call("rt_w2s_jit_cli_exec"), movMr(5n, -32n, 0n), movRrip(6n, "m4b_opt_call_cstr"), cmpRi(6n, 0n), jcc("e", ".Lm4b_rc_ret"), jmp(".Lm4b_rc_out"), label(".Lm4b_rc_nojit"), movRrip(6n, "m4b_opt_call_cstr"), cmpRi(6n, 0n), jcc("e", ".Lm4b_rc_ret"), leaRip(7n, "xa_exports_table"), call("rt_find_export"), cmpRi(0n, 0n), jcc("ne", ".Lm4b_rc_found"), leaRip(7n, "m4b_msg_bad_call"), addRi(7n, 2n), call("rt_fatal_str"), label(".Lm4b_rc_found"), movMr(5n, -64n, 0n), movRrip(1n, "m4b_opt_bench"), cmpRi(1n, 0n), jcc("g", ".Lm4b_rc_hi"), movRi(1n, 1n), label(".Lm4b_rc_hi"), movMr(5n, -48n, 1n), movMr(5n, -56n, 1n), movRrip(0n, "m4b_opt_bench"), cmpRi(0n, 0n), jcc("le", ".Lm4b_rc_blp"), movRi(0n, 228n), movRi(7n, 1n), leaRip(6n, "m4b_bench_ts0"), syscall(), label(".Lm4b_rc_blp"), movRm(7n, 5n, -64n), movRrip(6n, "rt_cli_call_args"), call("rt_apply_list"), movMr(5n, -32n, 0n), movRm(1n, 5n, -56n), subRi(1n, 1n), movMr(5n, -56n, 1n), cmpRi(1n, 0n), jcc("g", ".Lm4b_rc_blp"), movRrip(0n, "m4b_opt_bench"), cmpRi(0n, 0n), jcc("le", ".Lm4b_rc_out"), movRi(0n, 228n), movRi(7n, 1n), leaRip(6n, "m4b_bench_ts1"), syscall(), movRrip(0n, "m4b_bench_ts1"), movRrip(1n, "m4b_bench_ts0"), subRr(0n, 1n), movRi(2n, 1000000000n), imulRr(0n, 2n), leaRip(8n, "m4b_bench_ts1"), movRm(1n, 8n, 8n), addRr(0n, 1n), leaRip(8n, "m4b_bench_ts0"), movRm(1n, 8n, 8n), subRr(0n, 1n), movRm(1n, 5n, -48n), movRi(2n, 1000n), imulRr(1n, 2n), movRi(2n, 0n), divR(1n), movRi(1n, 1000n), movRi(2n, 0n), divR(1n), movMr(5n, -72n, 0n), movMr(5n, -80n, 2n), movRi(7n, 2n), leaRip(6n, "m4b_msg_bench_pfx"), addRi(6n, 2n), call("rt_write_cstr"), movRm(6n, 5n, -72n), movRi(7n, 2n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_dot"), addRi(6n, 2n), call("rt_write_cstr"), movRm(6n, 5n, -80n), movRi(7n, 2n), call("m4b_write_u64"), movRi(7n, 2n), leaRip(6n, "m4b_msg_nl"), addRi(6n, 2n), call("rt_write_cstr"), label(".Lm4b_rc_out"), movRm(7n, 5n, -32n), movRrip(6n, "m4b_opt_fmtprog"), cmpRi(6n, 0n), jcc("e", ".Lm4b_rc_raw"), movRi(6n, 2n), jmp(".Lm4b_rc_emit"), label(".Lm4b_rc_raw"), movRrip(6n, "m4b_opt_raw"), label(".Lm4b_rc_emit"), movRrip(2n, "m4b_opt_out_cstr"), movRrip(1n, "m4b_opt_outelf_cstr"), movRrip(8n, "m4b_opt_outelfhex_cstr"), call("rt_cli_emit_result"), call("rt_w2s_jit_cli_cleanup"), label(".Lm4b_rc_ret"), movRr(4n, 5n), pop(5n), ret(), label(".Lm4b_cf_bad"), movRi(7n, 2n), leaRip(6n, "m4b_msg_bad_cli"), addRi(6n, 2n), call("rt_write_cstr"), movRi(7n, 2n), movRi(0n, 231n), syscall());
 }
 
 /** Emit M4b assembly trampolines `rt_gc_entry`, `rt_call_clo` (with 6+ arg unpacker), and `rt_call_clo_vec`. */
@@ -12440,7 +12791,7 @@ function xaAirM4bMergeBclos(a, b) {
 
 /** Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking. */
 function xaAirM4bExtraRootsOpts(cmod, bcloRefs, bcloTbl, usesJitP) {
-  const r0a = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_i64_val", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"];
+  const r0a = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_i64_val", "rt_err_catch_depth", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_write_all", "rt_b_string_to_number", "rt_b_number_to_string", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_apply_list", "rt_cstr_to_num", "rt_w2s_cstr_len", "rt_prim_oob", "rt_sb_stack_err", "rt_alloc", "rt_alloc_slow", "rt_rem_slot", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_aln_manifest", "rt_cli_env_telemetry", "rt_cli_validate_flags", "rt_cli_run_repl", "rt_cli_run_comp_daemon", "rt_cli_emit_result", "rt_print_profile"];
   const r0 = (al_truthy(usesJitP) ? cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", r0a))) : r0a);
   const r1 = ((xaCmodXcmbigord(cmod) === null) ? r0 : cons("rt_cstr_to_num", r0));
   const r2 = ((xaCmodXcmquos(cmod) === null) ? r1 : cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", r1)))));
@@ -12475,7 +12826,7 @@ function xaAirM4bJitErrI64Stubs(i, acc) {
 
 /** Emit legacy-JIT runtime compatibility bridges (`rt_bytes_notstr`, `rt_cons_slow`, `rt_f64_xmm0_to_int`, `rt_err_i64_r*`) for M4b. */
 function xaAirM4bJitCompatIr() {
-  return reverse(xaAirM4bJitErrI64Stubs(0n, xaAsm(null, label("rt_bytes_notstr"), jmp("rt_err_not_str"), label("rt_cons_slow"), jmp("rt_b_cons"), label("rt_f64_xmm0_to_int"), movqRx(1n, 0n), shrRi(1n, 52n), andRi(1n, 2047n), cmpRi(1n, 2047n), jcc("e", "rt_err_type"), cvttsd2siRx(7n, 0n), movRi(1n, 1n), shlRi(1n, 63n), cmpRr(7n, 1n), jcc("ne", "rt_i64_to_val"), movqRx(1n, 0n), movRi(2n, 50144n), shlRi(2n, 48n), cmpRr(1n, 2n), jcc("ne", "rt_err_type"), jmp("rt_i64_to_val"))));
+  return reverse(xaAirM4bJitErrI64Stubs(0n, xaAsm(null, label("rt_bytes_notstr"), jmp("rt_err_not_str"), label("rt_f64_xmm0_to_int"), movqRx(1n, 0n), shrRi(1n, 52n), andRi(1n, 2047n), cmpRi(1n, 2047n), jcc("e", "rt_err_type"), cvttsd2siRx(7n, 0n), movRi(1n, 1n), shlRi(1n, 63n), cmpRr(7n, 1n), jcc("ne", "rt_i64_to_val"), movqRx(1n, 0n), movRi(2n, 50144n), shlRi(2n, 48n), cmpRr(1n, 2n), jcc("ne", "rt_err_type"), jmp("rt_i64_to_val"))));
 }
 
 function xaAirM4bDedupRefsLoop(xs, seen, acc) {
@@ -12491,13 +12842,18 @@ function xaAirM4bDedupRefsLoop(xs, seen, acc) {
   }
 }
 
-function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc) {
+/**
+ * Fused M4b worker inner loop: H-opt -> H2L -> L-opt -> optional `--profile` fid tag (`pctx` = `(funs . top-fn)`)
+ * -> x86-64 codegen -> peephole -> stream, collecting runtime-shaker refs, builtin-closure refs, and JIT use.
+ */
+function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx) {
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
     const afn1 = xaAirOptHFn(head(hfuncs));
     const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
     const afn3 = xaAirOptLFn(afn2);
+    const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
     const nb = xaAirVNblks(blks);
     const fnRefs = (al_truthy(jitP) ? null : xaAirRtShakeScanBlks(blks, 0n, nb, null));
@@ -12506,7 +12862,7 @@ function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl
     const nbAcc = tail(br);
     const jit1 = (al_truthy(jitP) ? jitP : al_or(xaAirRtJitFnNameP(xaAirFnName(afn3)), () => al_or(xaAirRtAnyJitRefP(fnRefs), () => xaAirRtAnyJitRefP(nbAcc))));
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
-    const res = xaBeX64CompileFnWithTgt(afn3, fnLblMap, dataMap, mod, null, null, target);
+    const res = xaBeX64CompileFnWithTgt(afn4, fnLblMap, dataMap, mod, null, null, target);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
@@ -12516,11 +12872,15 @@ function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl
       const opt = xaPeepholeO2(irList);
       const nsst = xaStreamAddFnIr(opt, 0n, sst);
       const nsdefs = xaParCollectStrDefs(opt, nth(1n, nsst), sdefs);
-      return xaAirM4bParFusedChunkLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, jit1, nbSeen, nbAcc, head(rr), tail(rr));
+      return xaAirM4bParFusedChunkLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx);
     }
   }
 }
 
+/**
+ * Fused M4b parallel worker: lowers a slice of defs to AIR, registers lifted lambdas, and compiles each function
+ * into a packed x86-64 chunk; task slot 8 carries `(pre-jit-p . prof)`.
+ */
 function xaAirM4bParFusedChunk(task) {
   const k = nth(0n, task);
   const baseId = nth(1n, task);
@@ -12530,7 +12890,9 @@ function xaAirM4bParFusedChunk(task) {
   const fnSigs = nth(5n, task);
   const fnLblMap0 = nth(6n, task);
   const topFn = nth(7n, task);
-  const initJitP = nth(8n, task);
+  const wopts = nth(8n, task);
+  const initJitP = head(wopts);
+  const prof = tail(wopts);
   const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
   const st0a = xaAirLStSetOpts(st0, true, null, null, topFn);
   const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
@@ -12547,7 +12909,8 @@ function xaAirM4bParFusedChunk(task) {
     const m0 = xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)));
     const bcloTbl = (al_truthy(initJitP) ? new Map() : xaAirRtBcloTable());
     const target = xaAirRaTargetX64();
-    const res = xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null);
+    const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
+    const res = xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
     const mf = nth(0n, res);
     const csst = nth(1n, res);
     const sdefs = nth(2n, res);
@@ -12718,10 +13081,13 @@ function xaAirM4bStage3Compile(lfuncs, fnLblMap, dataMap, cmod0d, topFn, sst2) {
   return cons(modf, sstf);
 }
 
-/** Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime. */
+/**
+ * Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
+ * `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
+ */
 /** @caps (!jit !io !try) */
-function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
-  const cmod0 = xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true);
+function xaCompileAirM4bElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
+  const cmod0 = xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
@@ -12741,11 +13107,12 @@ function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
       const preJitP = (al_bool((!(xaSbGet("xa-jit-compile", funs0) === null))) || (al_bool((!(xaSbGet("xa-jit-compile-sandbox", funs0) === null))) || (al_bool((!(xaSbGet("xa_jit_compile", funs0) === null))) || al_bool((!(xaSbGet("xa_jit_compile_sandbox", funs0) === null))))));
       const nworkers = ((nF0 >= 160n) ? 8n : 4n);
       const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
-      const cmodw = xaAirStripCmodWorker(cmodp, null);
+      const cmodw = xaAirStripCmodWorker(cmodp, prof);
+      const wopts = cons(preJitP, prof);
       const id0 = xaCmodXcmid(cmodp);
-      const tasks = xaAirSplitFusedChunksLoop(defs, 0n, nworkers, 0n, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, preJitP, null);
+      const tasks = xaAirSplitFusedChunksLoop(defs, 0n, nworkers, 0n, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null);
       const rawVec = pmapVec(xaAirM4bParFusedChunk, tasks);
-      const topRaw = ((topDefs === null) ? null : xaAirM4bParFusedChunk([nworkers, (id0 + ((nworkers + 1n) * 10000000n)), ((nworkers + 1n) * 1000000n), topDefs, cmodw, fnSigs, fnLblMap0, topFn, preJitP]));
+      const topRaw = ((topDefs === null) ? null : xaAirM4bParFusedChunk([nworkers, (id0 + ((nworkers + 1n) * 10000000n)), ((nworkers + 1n) * 1000000n), topDefs, cmodw, fnSigs, fnLblMap0, topFn, wopts]));
       const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, al_len(rawVec), null, preJitP, new Map(), null, new Map(), null, null);
       const unp = ((topRaw === null) ? unp0 : (() => {
   const tUnp = xaAirM4bUnpackFusedLoop([topRaw], 0n, 1n, null, nth(1n, unp0), new Map(), null, new Map(), null, nth(4n, unp0));
@@ -12795,7 +13162,9 @@ function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
     const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
     const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
     const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-    const lmod = xaAirOptCompileHmod(null, hmod);
+    const noInl = (al_bool((!(prof === null))) || al_bool((!(xaCmodTraceFn(cmod0) === null))));
+    const lmod0 = xaAirOptCompileHmodOpts(null, hmod, noInl);
+    const lmod = ((prof === null) ? lmod0 : xaAirMkMod(xaAirModName(lmod0), xaAirModData(lmod0), xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null), xaAirModAttrs(lmod0)));
     const usesJitP = xaAirRtModUsesJitP(lmod);
     const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
     const s2 = xaAirM4bStage2Rt(lmod, cmod0b, usesJitP, bcloRefs0);
@@ -12813,6 +13182,12 @@ function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
   }
 }
 
+/** Default-option M4b build (no profiling, contracts, or tracing). */
+/** @caps (!jit !io !try) */
+function xaCompileAirM4bElfFull(forms, capsStr, shk, pure, o2) {
+  return xaCompileAirM4bElfFullProf(forms, capsStr, shk, null, pure, o2, null, null);
+}
+
 /** Compile forms into a packed shaken M4b AIR-runtime ELF64 binary. */
 /** @caps (!jit !io !try) */
 function xaCompileAirM4bElfPacked(forms) {
@@ -12824,5 +13199,22 @@ function xaCompileAirM4bElfPacked(forms) {
 function xaCompileAirM4bElf(forms) {
   const packed = xaCompileAirM4bElfPacked(forms);
   return xaChunksToHexLoop(tail(packed), null);
+}
+
+/**
+ * Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
+ * no prebuilt runtime prefix, so the cached per-daemon prefix is nil.
+ */
+function xaDaemonPrefix() {
+  return null;
+}
+
+/**
+ * Portable `--compile-daemon` compile hook: build one packed, shaken M4b x86-64 ELF64 per request (the
+ * prefix is unused), so a portable-runtime compiler's daemon never reaches the legacy x86-64 pipeline.
+ */
+/** @caps (!jit !io !try) */
+function xaDaemonCompile(forms, _pfx) {
+  return xaCompileAirM4bElfPacked(forms);
 }
 

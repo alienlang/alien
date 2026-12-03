@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 809 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 808 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -106,12 +106,6 @@ type XaCompExprRegList = []int64
 type XaCompExprStrList = []string
 
 type XaCompExprPairList[A any, B any] = []struct{ Head A; Tail B }
-
-// Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers.
-func xaSlotOff(slot int64) int64 {
-	s8 := (slot * 8)
-	return (-40 - s8)
-}
 
 // Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
 func xaCtxAllocSlot(ctx any) any {

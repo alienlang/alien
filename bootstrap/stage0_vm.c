@@ -9166,7 +9166,10 @@ static void bootstrap_atexit_cleanup(void) {
     }
 }
 
-static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stress) {
+static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stress, const char *entry_name) {
+    if (!entry_name || entry_name[0] == '\0') {
+        entry_name = "xa-compile-to-elf-packed";
+    }
     double t0 = now_sec();
 
     /* Validate the output location and create the staging dir BEFORE the heavy work. */
@@ -9218,15 +9221,15 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
     vm_run_source(&vm, prog, src_len, &forms);
     free(prog);
     double t_load = now_sec();
-    printf("[Stage-0] Loaded in %.2fs; compiling Stage-1 standalone Linux x86-64 ELF64 (0 gcc/as/ld/libc after Stage-1)...\n",
-           t_load - t0);
+    printf("[Stage-0] Loaded in %.2fs; compiling Stage-1 via %s (0 gcc/as/ld/libc after Stage-1)...\n",
+           t_load - t0, entry_name);
     fflush(stdout);
 
     root_push(&vm, forms);
-    uint32_t entry_sym = intern_sym(&vm, "xa-compile-to-elf-packed");
+    uint32_t entry_sym = intern_sym(&vm, entry_name);
     Val entry_fn = vm.globals[entry_sym];
     if (entry_fn == VAL_UNDEF) {
-        fprintf(stderr, "Missing xa-compile-to-elf-packed in %s\n", src_path);
+        fprintf(stderr, "Missing %s in %s\n", entry_name, src_path);
         vm_destroy(&vm);
         goto cleanup;
     }
@@ -9249,7 +9252,7 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
 
     double t1 = now_sec();
     char *argv2[] = {
-        (char *)stage1, "--call", "xa-compile-to-elf-packed",
+        (char *)stage1, "--call", (char *)entry_name,
         "--aln-file-arg", (char *)src_path, "--out-elf", (char *)stage2, NULL
     };
     if (run_child_exec(argv2) != 0) {
@@ -9271,7 +9274,7 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
     }
 
     char *argv3[] = {
-        (char *)stage2, "--call", "xa-compile-to-elf-packed",
+        (char *)stage2, "--call", (char *)entry_name,
         "--aln-file-arg", (char *)src_path, "--out-elf", (char *)stage3, NULL
     };
     if (run_child_exec(argv3) != 0) {
@@ -9803,20 +9806,63 @@ static int run_self_test(bool gc_stress) {
 
 int main(int argc, char **argv) {
     bool gc_stress = false;
+    bool saw_bootstrap_entry = false;
+    const char *bootstrap_entry = getenv("ALIEN_BOOTSTRAP_ENTRY");
+    if (bootstrap_entry && bootstrap_entry[0] == '\0') bootstrap_entry = NULL;
     int argi = 1;
-    while (argi < argc && strcmp(argv[argi], "--gc-stress") == 0) {
-        gc_stress = true;
-        argi++;
+    while (argi < argc) {
+        if (strcmp(argv[argi], "--gc-stress") == 0) {
+            gc_stress = true;
+            argi++;
+        } else if (strcmp(argv[argi], "--bootstrap-entry") == 0) {
+            if (argi + 1 >= argc || argv[argi + 1][0] == '\0') {
+                fprintf(stderr, "Missing value for --bootstrap-entry\n");
+                return 2;
+            }
+            bootstrap_entry = argv[argi + 1];
+            saw_bootstrap_entry = true;
+            argi += 2;
+        } else {
+            break;
+        }
     }
     if (argi < argc && strcmp(argv[argi], "--self-test") == 0) {
+        if (saw_bootstrap_entry) {
+            fprintf(stderr, "--bootstrap-entry is only valid with --bootstrap\n");
+            return 2;
+        }
         return run_self_test(gc_stress);
     }
     if (argi < argc && strcmp(argv[argi], "--bootstrap") == 0) {
-        if (argc - argi != 3) {
-            fprintf(stderr, "Usage: stage0_vm [--gc-stress] --bootstrap <src/xa_compiler_all.aln> <out_bin>\n");
+        const char *src_arg = NULL;
+        const char *out_arg = NULL;
+        int j = argi + 1;
+        while (j < argc) {
+            if (strcmp(argv[j], "--bootstrap-entry") == 0) {
+                if (j + 1 >= argc || argv[j + 1][0] == '\0') {
+                    fprintf(stderr, "Missing value for --bootstrap-entry\n");
+                    return 2;
+                }
+                bootstrap_entry = argv[j + 1];
+                j += 2;
+            } else if (!src_arg) {
+                src_arg = argv[j++];
+            } else if (!out_arg) {
+                out_arg = argv[j++];
+            } else {
+                src_arg = NULL;
+                break;
+            }
+        }
+        if (!src_arg || !out_arg) {
+            fprintf(stderr, "Usage: stage0_vm [--gc-stress] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>\n");
             return 2;
         }
-        return do_bootstrap(argv[argi + 1], argv[argi + 2], gc_stress);
+        return do_bootstrap(src_arg, out_arg, gc_stress, bootstrap_entry);
+    }
+    if (saw_bootstrap_entry) {
+        fprintf(stderr, "--bootstrap-entry is only valid with --bootstrap\n");
+        return 2;
     }
 
     /* Standalone runner mode: stage0_vm [--gc-stress] <file.aln> [expr] [-- args...] */
@@ -9828,7 +9874,7 @@ int main(int argc, char **argv) {
     if (npos < 1 || npos > 2) {
         fprintf(stderr,
                 "Usage:\n"
-                "  stage0_vm [--gc-stress] --bootstrap <src/xa_compiler_all.aln> <out_bin>\n"
+                "  stage0_vm [--gc-stress] [--bootstrap-entry <fn>] --bootstrap <src/xa_compiler_all.aln> <out_bin>\n"
                 "  stage0_vm [--gc-stress] --self-test\n"
                 "  stage0_vm [--gc-stress] <file.aln> [expr] [-- args...]\n");
         return 2;
