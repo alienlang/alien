@@ -36,9 +36,9 @@
           ((equal low "quasiquote") nil)
           ((equal low "unquote") nil)
           ((equal low "unquote-splicing") nil)
-          ((and (>= n 5) (equal (sub low 0 5) "__xa_")) nil)
-          ((and (>= n 6) (equal (sub low 0 6) "__xam_")) nil)
-          ((and (>= n 7) (equal (sub low 0 7) "xa-std-")) nil)
+          ((string-eq-at low 0 "__xa_") nil)
+          ((string-eq-at low 0 "__xam_") nil)
+          ((string-eq-at low 0 "xa-std-") nil)
           (t t)))))
 
   ;; Restricts valid-sym-p to unqualified local variable names by forbidding module-qualified '/'.
@@ -85,37 +85,31 @@
       acc
       (thread-first-loop (thread-step acc (car steps) "->") (cdr steps))))
 
-  ;; Rewrites each doto step to take the shared target gensym as its first argument in original order.
+  ;; Prepends the reversed steps to the final target form in a single pass.
+  (def- doto-body (rev tail)
+    (if (null rev)
+      tail
+      (doto-body (cdr rev) (cons (car rev) tail))))
+
+  ;; Rewrites each doto step in source order, then builds the body ending in the shared target.
   (def- doto-steps (vsym steps acc)
     (if (null steps)
-      (reverse acc)
+      (doto-body acc (list vsym))
       (doto-steps vsym (cdr steps) (cons (thread-step vsym (car steps) "doto") acc))))
 
-  ;; Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
-  ;; and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
+  ;; Classifies each legacy result once, preserving the original error and evaluating each initializer once.
   (def- expand-let-ok (bnds body rgs vgs idx)
     (if (null bnds)
       (seq-body body)
       (let* ((b (car bnds))
-             (var (car b))
-             (expr (nth 1 b))
-             (rsym (sym (cat (str rgs) (cat "_" (str idx)))))
-             (vsym (sym (cat (str vgs) (cat "_" (str idx)))))
+             (rsym (sym (cat (str rgs) "_" (str idx))))
              (rest (expand-let-ok (cdr bnds) body rgs vgs (+ idx 1))))
-        (list 'let (list (list rsym expr))
-          (list 'if
-            (list 'match rsym
-              (list (list 'or (list 'cons ''err '_) (list 'cons 'nil '_) (list 'vec ''err '_)) (list 'quote t))
-              (list '_ nil))
-            rsym
-            (list 'let
-              (list (list var
-                      (list 'match rsym
-                        (list (list 'cons ''ok vsym) vsym)
-                        (list (list 'cons t vsym) vsym)
-                        (list (list 'vec ''ok vsym) vsym)
-                        (list '_ `(error "let-ok: expected ok/err result")))))
-              rest))))))
+        (list 'let (list (list rsym (cadr b)))
+          (list 'match rsym
+            (list (list 'or (list 'cons ''ok vgs) (list 'cons t vgs) (list 'vec ''ok vgs))
+              (list 'let (list (list (car b) vgs)) rest))
+            (list '(or (cons 'err _) (cons nil _) (vec 'err _)) rsym)
+            (list '_ `(error "let-ok: expected ok/err result")))))))
 
   ;; Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
   ;; and returning the tested value directly when a clause has no body forms.
@@ -326,17 +320,11 @@
 
   ;; Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
   (defmacro when (cond &rest body)
-    (cond
-      ((null body) `(if ,cond nil nil))
-      ((null (cdr body)) `(if ,cond ,(car body) nil))
-      (t `(if ,cond (progn ,@body) nil))))
+    (list 'if cond (seq-body body) nil))
 
   ;; Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
   (defmacro unless (cond &rest body)
-    (cond
-      ((null body) `(if ,cond nil nil))
-      ((null (cdr body)) `(if ,cond nil ,(car body)))
-      (t `(if ,cond nil (progn ,@body)))))
+    (list 'if cond nil (seq-body body)))
 
   ;; Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
   ;; or evaluates the optional single else expression (default nil) otherwise.
@@ -352,17 +340,10 @@
 
   ;; Evaluates the binding expression once and runs body with the var bound when truthy, else nil.
   (defmacro when-let (bnd &rest body)
-    (let ((_ok (check-binding-pair bnd "when-let")))
-      (cond
-        ((null body)
-         `(let ((val# ,(nth 1 bnd)))
-            (if val# nil nil)))
-        ((null (cdr body))
-         `(let ((val# ,(nth 1 bnd)))
-            (if val# (let ((,(car bnd) val#)) ,(car body)) nil)))
-        (t
-         `(let ((val# ,(nth 1 bnd)))
-            (if val# (let ((,(car bnd) val#)) (progn ,@body)) nil))))))
+    (let* ((_ok (check-binding-pair bnd "when-let"))
+           (val `val#)
+           (then (if (null body) nil (list 'let (list (list (car bnd) val)) (seq-body body)))))
+      (list 'let (list (list val (cadr bnd))) (list 'if val then nil))))
 
   ;; Thread-first macro: pipes x as the first argument through each successive step form or symbol.
   (defmacro -> (x &rest steps)
@@ -374,9 +355,7 @@
       expr
       (let* ((vs `v#)
              (forms (doto-steps vs steps nil)))
-        `(let ((,vs ,expr))
-           ,@forms
-           ,vs))))
+        (cons 'let (cons (list (list vs expr)) forms)))))
 
   ;; Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values.
   (defmacro let-ok (bnds &rest body)

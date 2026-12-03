@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 627 fns, 0 structs | 165 effectful]
+// [Alien pure view (rust) | 631 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1870,13 +1870,25 @@ pub fn xal_btbl_field_end(bin: String, pos: i64, n: i64, clen: i64, need: i64) -
 pub fn xal_validate_btbl_bin(bin: String, pos: i64, n: i64, clen: i64) -> bool {
     if (pos == n) {
         true
+    } else if (al_wrap((pos + 8)) > n) {
+        None
     } else {
-        let p1 = xal_btbl_field_end(bin, pos, n, clen, 16);
-        if (p1 < 0) {
-            None
+        let clo = bytes_u32_at(bin, pos);
+        let name = bytes_u32_at(bin, al_wrap((pos + 4)));
+        if ((!(clo == 4294967295)) && (!(name == 4294967295))) {
+            if (al_wrap((clo + 16)) <= clen) {
+                (if (name < clen) { xal_validate_btbl_bin(bin, al_wrap((pos + 8)), n, clen) } else { None })
+            } else {
+                None
+            }
         } else {
-            let p2 = xal_btbl_field_end(bin, p1, n, clen, 1);
-            (if (p2 >= 0) { xal_validate_btbl_bin(bin, p2, n, clen) } else { None })
+            let p1 = xal_btbl_field_end(bin, pos, n, clen, 16);
+            if (p1 < 0) {
+                None
+            } else {
+                let p2 = xal_btbl_field_end(bin, p1, n, clen, 1);
+                (if (p2 >= 0) { xal_validate_btbl_bin(bin, p2, n, clen) } else { None })
+            }
         }
     }
 }
@@ -1887,29 +1899,29 @@ pub fn xal_decode_xao2(raw: String) -> Val {
     if ((n < 92) || (!(al_truthy(string_eq_at(raw, 0, "XAO7"))))) {
         panic!("{}", "Invalid XAO7 magic or truncated header");
     } else {
-        let flags = xal_read_u32_at(raw, 4);
+        let flags = bytes_u32_at(raw, 4);
         let is_a64 = (!((flags & 16) == 0));
-        let l_id = xal_check_sec_len(xal_read_u32_at(raw, 8), "obj_id");
-        let l_in = xal_check_sec_len(xal_read_u32_at(raw, 12), "init_sym");
-        let l_tb = xal_check_sec_len(xal_read_u32_at(raw, 16), "text");
-        let l_gb = xal_check_sec_len(xal_read_u32_at(raw, 20), "gdata");
-        let l_mb = xal_check_sec_len(xal_read_u32_at(raw, 24), "mdata");
-        let l_cb = xal_check_sec_len(xal_read_u32_at(raw, 28), "cdata");
-        let l_td = xal_check_sec_len(xal_read_u32_at(raw, 32), "text_defs");
-        let l_gd = xal_check_sec_len(xal_read_u32_at(raw, 36), "gdata_defs");
-        let l_md = xal_check_sec_len(xal_read_u32_at(raw, 40), "mdata_defs");
-        let l_cd = xal_check_sec_len(xal_read_u32_at(raw, 44), "cdata_defs");
-        let l_tr = xal_check_sec_len(xal_read_u32_at(raw, 48), "text_rel32");
-        let l_cr = xal_check_sec_len(xal_read_u32_at(raw, 52), "cdata_rel64");
-        let l_rs = xal_check_sec_len(xal_read_u32_at(raw, 56), "rel_syms");
-        let l_ex = xal_check_sec_len(xal_read_u32_at(raw, 60), "exports");
-        let l_xc = xal_check_sec_len(xal_read_u32_at(raw, 64), "xclo_defs");
-        let l_ue = xal_check_sec_len(xal_read_u32_at(raw, 68), "uexp");
-        let l_uc = xal_check_sec_len(xal_read_u32_at(raw, 72), "uchk");
-        let l_ce = xal_check_sec_len(xal_read_u32_at(raw, 76), "cexp");
-        let l_cc = xal_check_sec_len(xal_read_u32_at(raw, 80), "cchk");
-        let l_bt = xal_check_sec_len(xal_read_u32_at(raw, 84), "btbl");
-        let ute_raw = xal_read_u32_at(raw, 88);
+        let l_id = xal_check_sec_len(bytes_u32_at(raw, 8), "obj_id");
+        let l_in = xal_check_sec_len(bytes_u32_at(raw, 12), "init_sym");
+        let l_tb = xal_check_sec_len(bytes_u32_at(raw, 16), "text");
+        let l_gb = xal_check_sec_len(bytes_u32_at(raw, 20), "gdata");
+        let l_mb = xal_check_sec_len(bytes_u32_at(raw, 24), "mdata");
+        let l_cb = xal_check_sec_len(bytes_u32_at(raw, 28), "cdata");
+        let l_td = xal_check_sec_len(bytes_u32_at(raw, 32), "text_defs");
+        let l_gd = xal_check_sec_len(bytes_u32_at(raw, 36), "gdata_defs");
+        let l_md = xal_check_sec_len(bytes_u32_at(raw, 40), "mdata_defs");
+        let l_cd = xal_check_sec_len(bytes_u32_at(raw, 44), "cdata_defs");
+        let l_tr = xal_check_sec_len(bytes_u32_at(raw, 48), "text_rel32");
+        let l_cr = xal_check_sec_len(bytes_u32_at(raw, 52), "cdata_rel64");
+        let l_rs = xal_check_sec_len(bytes_u32_at(raw, 56), "rel_syms");
+        let l_ex = xal_check_sec_len(bytes_u32_at(raw, 60), "exports");
+        let l_xc = xal_check_sec_len(bytes_u32_at(raw, 64), "xclo_defs");
+        let l_ue = xal_check_sec_len(bytes_u32_at(raw, 68), "uexp");
+        let l_uc = xal_check_sec_len(bytes_u32_at(raw, 72), "uchk");
+        let l_ce = xal_check_sec_len(bytes_u32_at(raw, 76), "cexp");
+        let l_cc = xal_check_sec_len(bytes_u32_at(raw, 80), "cchk");
+        let l_bt = xal_check_sec_len(bytes_u32_at(raw, 84), "btbl");
+        let ute_raw = bytes_u32_at(raw, 88);
         let ute = (if (ute_raw == 4294967295) { None } else { ute_raw });
         let p0 = 92;
         let p1 = al_wrap((p0 + l_id));
@@ -4385,23 +4397,29 @@ pub fn xal_pack_phdr(flags: i64, off: i64, vaddr: i64, filesz: i64, memsz: i64) 
     xal_pack_phdr_align(flags, off, vaddr, filesz, memsz, 4096)
 }
 
-/// Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds
+/// Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 pub fn xal_reg_defs_loop(defs_bin: String, pos: i64, n: i64, base_va: i64, sec_len: i64, obj_id: String, kind: String, sym_va: XalIntMap) -> Vec<Val> {
     if (pos >= n) {
         vec![sym_va, None]
+    } else if (al_wrap((pos + 8)) > n) {
+        panic!("{}", "Truncated or malformed binary u32");
     } else {
-        let def_off = xal_read_u32_at(defs_bin, pos);
-        let slen = xal_read_u32_at(defs_bin, al_wrap((pos + 4)));
+        let def_off = bytes_u32_at(defs_bin, pos);
+        let slen = bytes_u32_at(defs_bin, al_wrap((pos + 4)));
         let s0 = al_wrap((pos + 8));
-        let sym_2 = xal_read_slice_at(defs_bin, s0, slen, "def sym");
         let s1 = al_wrap((s0 + slen));
-        if ((def_off < 0) || (def_off > sec_len)) {
-            vec![
-                None,
-                bytes_concat(vec!["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", def_off.to_string(), " out of range"])
-            ]
+        if ((s1 > n) || (slen > 268435456)) {
+            panic!("{}", "Truncated or malformed binary def sym");
         } else {
-            xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
+            let sym_2 = (&defs_bin[s0..s1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if (def_off > sec_len) {
+                vec![
+                    None,
+                    bytes_concat(vec!["Object ", obj_id, ": ", kind, " ", sym_2, " offset ", def_off.to_string(), " out of range"])
+                ]
+            } else {
+                xal_reg_defs_loop(defs_bin, s1, n, base_va, sec_len, obj_id, kind, map_put(sym_va, sym_2, al_wrap((base_va + def_off))))
+            }
         }
     }
 }
@@ -4578,67 +4596,55 @@ pub fn xal_p1_text_start(iobjs: Vec<XalIdxObjPair>, is_a64: bool, ven_counts: Va
 
 /// AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 /// Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
-pub fn xal_a64_add_veneer(tva: i64, pc: i64, thresh: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
-    let delta = al_wrap((tva - pc));
-    let abs_d = (if (delta < 0) { al_wrap((0 - delta)) } else { delta });
-    if ((abs_d >= thresh) && vmap.get(tva).is_none()) {
+pub fn xal_a64_add_veneer(tva: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
+    if al_truthy(vmap.get(tva)) {
+        (vmap, vlist_rev, next_voff)
+    } else {
         let vva = al_wrap((4194304 + next_voff));
         (map_put(vmap, tva, vva), cons(tva, vlist_rev), al_wrap((next_voff + 16)))
-    } else {
-        (vmap, vlist_rev, next_voff)
     }
 }
 
-/// Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
-pub fn xal_a64_scan_obj_rels(tr: String, pos: i64, rlen: i64, obj_off: i64, sym_v256: XalStrV256, sym_va: XalIntMap, thresh: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
+/// Test the inclusive veneer threshold in either direction without taking an absolute value.
+pub fn xal_a64_outside_thresh(delta: i64, thresh: i64) -> bool {
+    ((delta >= thresh) || (delta <= al_wrap((0 - thresh))))
+}
+
+/// Pack the current text addresses for an object's external symbols. Zero means unresolved at layout time.
+pub fn xal_a64_text_vas_loop(bin: String, pos: i64, n: i64, sym_va: XalIntMap, chunks: XalStrList) -> String {
+    if (pos >= n) {
+        bytes_concat(reverse(chunks))
+    } else {
+        let (sym_2, next) = xal_read_str_at(bin, pos);
+        let va = sym_va.get(sym_2);
+        xal_a64_text_vas_loop(bin, next, n, sym_va, cons(bytes_u64((if al_truthy(va) { va } else { 0 })), chunks))
+    }
+}
+
+/// Plan out-of-range CALL26/JUMP26 veneer slots using one packed text-address lookup per branch.
+pub fn xal_a64_scan_obj_rels(tr: String, pos: i64, rlen: i64, text_va: i64, text_vas: String, thresh: i64, vmap: XalIdxIntMap, vlist_rev: XalIntList, next_voff: i64) -> Val {
     if (pos >= rlen) {
         (vmap, vlist_rev, next_voff)
     } else {
-        let raw_off = xal_read_u32_at(tr, pos);
-        let tc = xal_read_u32_at(tr, al_wrap((pos + 4)));
-        let kind = ((raw_off >> 29) & 7);
-        let rel_off = (raw_off & 536870911);
-        if ((kind == 0) || (kind == 1)) {
-            let tva = if (tc >= 2147483648) {
-                if (((tc >> 29) & 3) == 0) {
-                    al_wrap((4194304 + al_wrap((obj_off + (tc & 536870911)))))
-                } else {
-                    None
-                }
+        let raw_off = bytes_u32_at(tr, pos);
+        if (raw_off < 1073741824) {
+            let tc = bytes_u32_at(tr, al_wrap((pos + 4)));
+            let tva = (if (tc >= 2684354560) { 0 } else { (if (tc >= 2147483648) { al_wrap((text_va + (tc & 536870911))) } else { (if (tc < (text_vas.len() >> 3)) { bytes_u64_at(text_vas, al_wrap((tc << 3))) } else { panic!("{}", "Relocation symbol index out of bounds") }) }) });
+            let pc = al_wrap((text_va + (raw_off & 536870911)));
+            if ((!(tva == 0)) && al_truthy(xal_a64_outside_thresh(al_wrap((tva - pc)), thresh))) {
+                let (vm2, vl2, nv2) = xal_a64_add_veneer(tva, vmap, vlist_rev, next_voff);
+                xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vm2, vl2, nv2)
             } else {
-                sym_va.get(xal_v256_ref(sym_v256, tc))
-            };
-            if tva.is_none() {
-                xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
-            } else {
-                let pc = al_wrap((4194304 + al_wrap((obj_off + rel_off))));
-                let (vm2, vl2, nv2) = xal_a64_add_veneer(tva, pc, thresh, vmap, vlist_rev, next_voff);
-                xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vm2, vl2, nv2)
+                xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vmap, vlist_rev, next_voff)
             }
         } else {
-            xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, obj_off, sym_v256, sym_va, thresh, vmap, vlist_rev, next_voff)
-        }
-    }
-}
-
-/// Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
-pub fn xal_build_sym_v256_map(iobjs: Vec<XalIdxObjPair>, acc: HashMap<i64, XalStrV256>) -> HashMap<i64, XalStrV256> {
-    if iobjs.is_none() {
-        acc
-    } else {
-        let pair = head(iobjs);
-        let idx = head(pair);
-        let obj = tail(pair);
-        if ((al_at(obj, 11)).len() > 0) {
-            xal_build_sym_v256_map(tail(iobjs), map_put(acc, idx, xal_unpack_syms_v256(al_at(obj, 13))))
-        } else {
-            xal_build_sym_v256_map(tail(iobjs), acc)
+            xal_a64_scan_obj_rels(tr, al_wrap((pos + 8)), rlen, text_va, text_vas, thresh, vmap, vlist_rev, next_voff)
         }
     }
 }
 
 /// Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-pub fn xal_a64_scan_objs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym_v256_map: HashMap<i64, XalStrV256>, sym_va: XalIntMap, thresh: i64, obj_vmaps: HashMap<i64, XalIdxIntMap>, obj_vlists: HashMap<i64, XalIntList>, ven_counts: XalIdxIntMap) -> Val {
+pub fn xal_a64_scan_objs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym_va: XalIntMap, thresh: i64, obj_vmaps: HashMap<i64, XalIdxIntMap>, obj_vlists: HashMap<i64, XalIntList>, ven_counts: XalIdxIntMap) -> Val {
     if iobjs.is_none() {
         (obj_vmaps, obj_vlists, ven_counts)
     } else {
@@ -4648,17 +4654,18 @@ pub fn xal_a64_scan_objs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym
         let tr = al_at(obj, 11);
         let rlen = tr.len();
         if (rlen == 0) {
-            xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+            xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
         } else {
-            let sym_v256 = sym_v256_map.get(idx);
+            let rs = al_at(obj, 13);
+            let text_vas = xal_a64_text_vas_loop(rs, 0, rs.len(), sym_va, None);
             let obj_off = toffs_map.get(idx);
             let ven_start = al_wrap((obj_off + (al_at(obj, 3)).len()));
-            let (vm2, vl_rev, _nv2) = xal_a64_scan_obj_rels(tr, 0, rlen, obj_off, sym_v256, sym_va, thresh, HashMap::new(), None, ven_start);
+            let (vm2, vl_rev, _nv2) = xal_a64_scan_obj_rels(tr, 0, rlen, al_wrap((4194304 + obj_off)), text_vas, thresh, HashMap::new(), None, ven_start);
             if vl_rev.is_none() {
-                xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
+                xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, obj_vmaps, obj_vlists, ven_counts)
             } else {
                 let vl = reverse(vl_rev);
-                xal_a64_scan_objs(tail(iobjs), toffs_map, sym_v256_map, sym_va, thresh, map_put(obj_vmaps, idx, vm2), map_put(obj_vlists, idx, vl), map_put(ven_counts, idx, xal_list_len(vl)))
+                xal_a64_scan_objs(tail(iobjs), toffs_map, sym_va, thresh, map_put(obj_vmaps, idx, vm2), map_put(obj_vlists, idx, vl), map_put(ven_counts, idx, xal_list_len(vl)))
             }
         }
     }
@@ -4671,18 +4678,18 @@ pub fn xal_a64_scan_inits(init_syms: XalStrList, cur_off: i64, sym_va: XalIntMap
     } else {
         let tva = sym_va.get(head(init_syms));
         let pc = al_wrap((4194304 + cur_off));
-        if tva.is_none() {
-            xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vmap, vlist_rev, next_voff)
-        } else {
-            let (vm2, vl2, nv2) = xal_a64_add_veneer(tva, pc, thresh, vmap, vlist_rev, next_voff);
+        if (al_truthy(tva) && al_truthy(xal_a64_outside_thresh(al_wrap((tva - pc)), thresh))) {
+            let (vm2, vl2, nv2) = xal_a64_add_veneer(tva, vmap, vlist_rev, next_voff);
             xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vm2, vl2, nv2)
+        } else {
+            xal_a64_scan_inits(tail(init_syms), al_wrap((cur_off + 4)), sym_va, thresh, vmap, vlist_rev, next_voff)
         }
     }
 }
 
 /// Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-pub fn xal_collect_a64_veneers(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym_v256_map: HashMap<i64, XalStrV256>, sym_va: XalIntMap, init_off: i64, init_syms: XalStrList, init_end: i64, thresh: i64) -> Vec<Val> {
-    let (obj_vmaps, obj_vlists, vc1) = xal_a64_scan_objs(iobjs, toffs_map, sym_v256_map, sym_va, thresh, HashMap::new(), HashMap::new(), HashMap::new());
+pub fn xal_collect_a64_veneers(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, sym_va: XalIntMap, init_off: i64, init_syms: XalStrList, init_end: i64, thresh: i64) -> Vec<Val> {
+    let (obj_vmaps, obj_vlists, vc1) = xal_a64_scan_objs(iobjs, toffs_map, sym_va, thresh, HashMap::new(), HashMap::new(), HashMap::new());
     let (init_vmap, init_vl_rev, codeend) = xal_a64_scan_inits(init_syms, al_wrap((init_off + 16)), sym_va, thresh, HashMap::new(), None, init_end);
     let init_vl = reverse(init_vl_rev);
     let vc2 = (if init_vl.is_none() { vc1 } else { map_put(vc1, -1, xal_list_len(init_vl)) });
@@ -4709,7 +4716,7 @@ pub fn xal_map_fx_eq(m1: XalIdxIntMap, m2: XalIdxIntMap) -> bool {
 }
 
 /// Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-pub fn xal_p1_layout_a64_loop(iobjs: Vec<XalIdxObjPair>, sym_v256_map: HashMap<i64, XalStrV256>, thresh: i64, ven_counts: XalIdxIntMap, iter: i64) -> Vec<Val> {
+pub fn xal_p1_layout_a64_loop(iobjs: Vec<XalIdxObjPair>, thresh: i64, ven_counts: XalIdxIntMap, iter: i64) -> Vec<Val> {
     if (iter >= 64) {
         vec![
             None,
@@ -4740,7 +4747,7 @@ pub fn xal_p1_layout_a64_loop(iobjs: Vec<XalIdxObjPair>, sym_v256_map: HashMap<i
             let rt_iobjs = al_at(r, 5);
             let nonrt_iobjs = al_at(r, 6);
             let codeend0 = al_at(r, 8);
-            let vres = xal_collect_a64_veneers(iobjs, toffs_map, sym_v256_map, sym_va1, init_off, init_syms, init_end, thresh);
+            let vres = xal_collect_a64_veneers(iobjs, toffs_map, sym_va1, init_off, init_syms, init_end, thresh);
             let new_vc = al_at(vres, 5);
             if al_truthy(xal_map_fx_eq(ven_counts, new_vc)) {
                 vec![
@@ -4759,7 +4766,7 @@ pub fn xal_p1_layout_a64_loop(iobjs: Vec<XalIdxObjPair>, sym_v256_map: HashMap<i
                     None
                 ]
             } else {
-                xal_p1_layout_a64_loop(iobjs, sym_v256_map, thresh, new_vc, al_wrap((iter + 1)))
+                xal_p1_layout_a64_loop(iobjs, thresh, new_vc, al_wrap((iter + 1)))
             }
         }
     }
@@ -4768,8 +4775,7 @@ pub fn xal_p1_layout_a64_loop(iobjs: Vec<XalIdxObjPair>, sym_v256_map: HashMap<i
 /// Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 pub fn xal_p1_layout_text(iobjs: Vec<XalIdxObjPair>, is_a64: bool, veneer_thresh: i64) -> Vec<Val> {
     if al_truthy(is_a64) {
-        let sym_v256_map = xal_build_sym_v256_map(iobjs, HashMap::new());
-        xal_p1_layout_a64_loop(iobjs, sym_v256_map, veneer_thresh, HashMap::new(), 0)
+        xal_p1_layout_a64_loop(iobjs, veneer_thresh, HashMap::new(), 0)
     } else {
         let r = xal_p1_text_start(iobjs, None, None);
         vec![
@@ -4962,22 +4968,33 @@ pub fn xal_obj_barrier_va(obj: Vec<Val>, idx: i64, toffs_map: XalIdxIntMap, is_a
     }
 }
 
-/// Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
-pub fn xal_collect_btbl_bin(bin: String, pos: i64, n: i64, cinfo: XalIntPair, has_ext: bool, n_bt: i64, chunks: XalStrList) -> Vec<Val> {
+/// Emit fixed-width local BTBL rows directly and fall back to the symbolic decoder for external fields.
+pub fn xal_collect_btbl_bin(bin: String, pos: i64, n: i64, cinfo: XalIntPair, has_ext: bool, n_bt: i64, chunks: XalStrList, zero: String) -> Vec<Val> {
     if (pos >= n) {
         vec![has_ext, n_bt, chunks]
+    } else if (al_wrap((pos + 8)) > n) {
+        panic!("{}", "Truncated or malformed binary u32");
     } else {
-        let cdata_va = head(cinfo);
-        let cdata_len = tail(cinfo);
-        let (clo_v, p1) = xal_read_btbl_va_or_sym(bin, pos, cdata_va, cdata_len, 16);
-        let (cstr_v, p2) = xal_read_btbl_va_or_sym(bin, p1, cdata_va, cdata_len, 1);
-        let ext_now = (if al_truthy(has_ext) { has_ext } else { (stringp(clo_v) || stringp(cstr_v)) });
-        let nch = if al_truthy(ext_now) {
-            None
+        let clo = bytes_u32_at(bin, pos);
+        let name = bytes_u32_at(bin, al_wrap((pos + 4)));
+        let cva = head(cinfo);
+        let clen = tail(cinfo);
+        if ((!(clo == 4294967295)) && (!(name == 4294967295))) {
+            if ((al_wrap((clo + 16)) > clen) || (name >= clen)) {
+                panic!("{}", "btbl cdata offset out of range");
+            } else {
+                let nch = if al_truthy(has_ext) {
+                    None
+                } else {
+                    cons(zero, cons(bytes_u64(al_wrap((cva + clo))), cons(bytes_u64(al_wrap((cva + name))), chunks)))
+                };
+                xal_collect_btbl_bin(bin, al_wrap((pos + 8)), n, cinfo, has_ext, al_wrap((n_bt + 1)), nch, zero)
+            }
         } else {
-            cons(bytes_u64(0), cons(bytes_u64(clo_v), cons(bytes_u64(cstr_v), chunks)))
-        };
-        xal_collect_btbl_bin(bin, p2, n, cinfo, ext_now, al_wrap((n_bt + 1)), nch)
+            let (_clo, p1) = xal_read_btbl_va_or_sym(bin, pos, cva, clen, 16);
+            let (_name, p2) = xal_read_btbl_va_or_sym(bin, p1, cva, clen, 1);
+            xal_collect_btbl_bin(bin, p2, n, cinfo, true, al_wrap((n_bt + 1)), None, zero)
+        }
     }
 }
 
@@ -5016,7 +5033,7 @@ pub fn xal_collect_btbl_all(iobjs: Vec<XalIdxObjPair>, cva_map: XalIdxIntMap, to
         let btlen = btbin.len();
         let ebin = al_at(obj, 14);
         let elen = ebin.len();
-        let r = (if (btlen > 0) { xal_collect_btbl_bin(btbin, 0, btlen, cinfo, has_ext, n_bt, chunks) } else { (if ((!(al_truthy(al_at(obj, 2)))) && (elen > 0)) { xal_collect_btbl_exp_fallback(ebin, 0, elen, cinfo, has_ext, n_bt, chunks) } else { vec![has_ext, n_bt, chunks] }) });
+        let r = (if (btlen > 0) { xal_collect_btbl_bin(btbin, 0, btlen, cinfo, has_ext, n_bt, chunks, bytes_u64(0)) } else { (if ((!(al_truthy(al_at(obj, 2)))) && (elen > 0)) { xal_collect_btbl_exp_fallback(ebin, 0, elen, cinfo, has_ext, n_bt, chunks) } else { vec![has_ext, n_bt, chunks] }) });
         let ext1 = al_at(r, 0);
         let n1 = al_at(r, 1);
         let ch1 = al_at(r, 2);
@@ -5477,8 +5494,8 @@ pub fn xal_resolve_target(tc: i64, base_vas: Vec<i64>, vas_bin: String) -> Val {
     }
 }
 
-/// Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+/// Apply sorted x86-64 PC-relative relocations. The bias translates object offsets into a job's text slice.
+pub fn xal_patch_text_loop(tbytes: String, tlim: i64, pc_base: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, bias: i64, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = if (prev < tlim) {
             cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks)
@@ -5487,18 +5504,19 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
         };
         vec![bytes_concat(reverse(c2)), None]
     } else {
-        let rel_off = bytes_u32_at(rel_bin, pos);
-        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
-        if ((rel_off < 0) || (al_wrap((rel_off + 4)) > tlim)) {
+        let rel_off = al_wrap((bytes_u32_at(rel_bin, pos) - bias));
+        let end = al_wrap((rel_off + 4));
+        if (end > tlim) {
             vec![None, concat("Object ", obj_id, ": TEXT_REL32 offset out of range")]
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted TEXT_REL32")]
         } else {
+            let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
             let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
             } else {
-                let rel = al_wrap((tva - al_wrap((text_va + al_wrap((rel_off + 4))))));
+                let rel = al_wrap((tva - al_wrap((pc_base + rel_off))));
                 if ((rel < -2147483648) || (rel > 2147483647)) {
                     vec![None, concat("Object ", obj_id, ": TEXT_REL32 overflow")]
                 } else {
@@ -5511,7 +5529,7 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
                         chunks
                     };
                     let c2 = cons(bytes_u32(rel), c1);
-                    xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, al_wrap((rel_off + 4)), c2, obj_id)
+                    xal_patch_text_loop(tbytes, tlim, pc_base, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, bias, end, c2, obj_id)
                 }
             }
         }
@@ -5519,7 +5537,7 @@ pub fn xal_patch_text_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: Str
 }
 
 /// Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, a64_cfg: Vec<Val>, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
+pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin: String, pos: i64, rend: i64, base_vas: Vec<i64>, vas_bin: String, veneer_map: Val, thresh: i64, bias: i64, prev: i64, chunks: XalStrList, obj_id: String) -> Vec<Val> {
     if (pos >= rend) {
         let c2 = if (prev < tlim) {
             cons((&tbytes[prev..tlim] /* approximate: byte-string sub, panics off a UTF-8 boundary */), chunks)
@@ -5529,19 +5547,19 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
         vec![bytes_concat(reverse(c2)), None]
     } else {
         let raw_off = bytes_u32_at(rel_bin, pos);
-        let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
-        let kind = ((raw_off >> 29) & 7);
-        let rel_off = (raw_off & 536870911);
-        let rsize = (if (kind >= 2) { 8 } else { 4 });
-        if ((kind < 0) || (kind > 3)) {
+        let kind = (raw_off >> 29);
+        let rel_off = al_wrap(((raw_off & 536870911) - bias));
+        let end = al_wrap((rel_off + (if (kind >= 2) { 8 } else { 4 })));
+        if (kind > 3) {
             vec![None, concat("Object ", obj_id, ": unknown AArch64 relocation kind")]
-        } else if ((kind < 3) && (!((rel_off & 3) == 0))) {
+        } else if ((kind < 3) && (!(((raw_off & 536870911) & 3) == 0))) {
             vec![None, concat("Object ", obj_id, ": unaligned AArch64 text relocation")]
-        } else if ((rel_off < 0) || (al_wrap((rel_off + rsize)) > tlim)) {
+        } else if (end > tlim) {
             vec![None, concat("Object ", obj_id, ": AArch64 text relocation offset out of range")]
         } else if (rel_off < prev) {
             vec![None, concat("Object ", obj_id, ": overlapping or unsorted AArch64 text relocation")]
         } else {
+            let tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)));
             let tva = xal_resolve_target(tc, base_vas, vas_bin);
             if tva.is_none() {
                 vec![None, concat("Object ", obj_id, ": local relocation targets unallocated section")]
@@ -5555,12 +5573,9 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                 } else {
                     chunks
                 };
-                if ((kind == 0) || (kind == 1)) {
-                    let veneer_map = al_at(a64_cfg, 0);
-                    let thresh = al_at(a64_cfg, 1);
+                if (kind < 2) {
                     let raw_d = al_wrap((tva - pc));
-                    let abs_d = (if (raw_d < 0) { al_wrap((0 - raw_d)) } else { raw_d });
-                    let use_v = (abs_d >= thresh);
+                    let use_v = xal_a64_outside_thresh(raw_d, thresh);
                     let eff_tva = if al_truthy(use_v) {
                         (if al_truthy(veneer_map) { veneer_map.get(tva) } else { None })
                     } else {
@@ -5569,19 +5584,19 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                     if eff_tva.is_none() {
                         vec![None, concat("Object ", obj_id, ": missing AArch64 veneer for target")]
                     } else {
-                        let delta = al_wrap((eff_tva - pc));
+                        let delta = (if al_truthy(use_v) { al_wrap((eff_tva - pc)) } else { raw_d });
                         if ((!((delta & 3) == 0)) || (delta < -134217728) || (delta > 134217724)) {
                             vec![None, concat("Object ", obj_id, ": AArch64 CALL26/JUMP26 overflow")]
                         } else {
                             let base_op = (if (kind == 0) { 2483027968 } else { 335544320 });
                             let word = (base_op | ((delta >> 2) & 67108863));
                             let c2 = cons(bytes_u32(word), c1);
-                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, veneer_map, thresh, bias, end, c2, obj_id)
                         }
                     }
                 } else if (kind == 2) {
-                    let w0 = xal_read_u32_at(tbytes, rel_off);
-                    let w1 = xal_read_u32_at(tbytes, al_wrap((rel_off + 4)));
+                    let w0 = bytes_u32_at(tbytes, rel_off);
+                    let w1 = bytes_u32_at(tbytes, al_wrap((rel_off + 4)));
                     let rd = (w0 & 31);
                     if (!(((w0 & 2667577344) == 2415919104) &&
                         ((w1 & 4290772992) == 2432696320) &&
@@ -5600,12 +5615,12 @@ pub fn xal_patch_text_a64_loop(tbytes: String, tlim: i64, text_va: i64, rel_bin:
                             let lo12 = (tva & 4095);
                             let add_w = (2432696320 | (al_wrap((lo12 << 10)) | (al_wrap((rd << 5)) | rd)));
                             let c2 = cons(concat(bytes_u32(adrp_w), bytes_u32(add_w)), c1);
-                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                            xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, veneer_map, thresh, bias, end, c2, obj_id)
                         }
                     }
                 } else {
                     let c2 = cons(bytes_u64(tva), c1);
-                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                    xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, veneer_map, thresh, bias, end, c2, obj_id)
                 }
             }
         }
@@ -5648,9 +5663,24 @@ pub fn xal_patch_cdata_loop(cbytes: String, clen: i64, rel_bin: String, pos: i64
     }
 }
 
+/// Patch a job's private .text slice using object-relative relocation offsets and the original section bases.
+pub fn xal_patch_job_text(tb: String, tr: String, rstart: i64, rend: i64, bias: i64, bvas: Vec<i64>, vas_bin: String, a64_cfg: Val, oid: String) -> Vec<Val> {
+    if (rstart == rend) {
+        vec![tb, None]
+    } else {
+        let text_va = al_wrap((al_at(bvas, 0) + bias));
+        let tlim = tb.len();
+        if al_truthy(a64_cfg) {
+            xal_patch_text_a64_loop(tb, tlim, text_va, tr, rstart, rend, bvas, vas_bin, al_at(a64_cfg, 0), al_at(a64_cfg, 1), bias, 0, None, oid)
+        } else {
+            xal_patch_text_loop(tb, tlim, al_wrap((text_va + 4)), tr, rstart, rend, bvas, vas_bin, bias, 0, None, oid)
+        }
+    }
+}
+
 /// Patch job vec (11 slots):
 /// kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
-/// kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
+/// kind=1 (text slice): #(1 key tb tr (vec text-bias r0 r1) nil bvas vbin oid work-size a64-cfg)
 /// kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
 /// Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
 pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
@@ -5668,7 +5698,7 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
             let tr = al_at(job, 3);
             let cb = al_at(job, 4);
             let cr = al_at(job, 5);
-            let pt_res = (if (tr.len() == 0) { vec![tb, None] } else { (if al_truthy(a64_cfg) { xal_patch_text_a64_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_bin, a64_cfg, 0, None, oid) } else { xal_patch_text_loop(tb, tb.len(), al_at(bvas, 0), tr, 0, tr.len(), bvas, vas_bin, 0, None, oid) }) });
+            let pt_res = xal_patch_job_text(tb, tr, 0, tr.len(), 0, bvas, vas_bin, a64_cfg, oid);
             if al_truthy(al_at(pt_res, 1)) {
                 vec![sym("err"), key, al_at(pt_res, 1)]
             } else {
@@ -5687,11 +5717,7 @@ pub fn xal_exec_patch_job(job: Vec<Val>) -> Vec<Val> {
             let tb = al_at(job, 2);
             let tr = al_at(job, 3);
             let rng = al_at(job, 4);
-            let pt_res = if al_truthy(a64_cfg) {
-                xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, a64_cfg, al_at(rng, 0), None, oid)
-            } else {
-                xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, al_at(rng, 0), None, oid)
-            };
+            let pt_res = xal_patch_job_text(tb, tr, al_at(rng, 1), al_at(rng, 2), al_at(rng, 0), bvas, vas_bin, a64_cfg, oid);
             if al_truthy(al_at(pt_res, 1)) {
                 vec![sym("err"), key, al_at(pt_res, 1)]
             } else {
@@ -5839,13 +5865,25 @@ pub fn xal_build_patch_jobs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, 
                 let o2 = (if al_truthy(a64_cfg) { (r2 & 536870911) } else { r2 });
                 let o3 = (if al_truthy(a64_cfg) { (r3 & 536870911) } else { r3 });
                 if ((o1 <= o2) && (o2 <= o3) && (o3 <= tlen)) {
-                    let j0 = vec![1, al_wrap((basek + 1)), tb, tr, vec![0, o1, 0, q1], None, bvas, vbin, oid, q1, job_a64];
+                    let j0 = vec![
+                        1,
+                        al_wrap((basek + 1)),
+                        (&tb[0..o1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        (&tr[0..q1] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        vec![0, 0, q1],
+                        None,
+                        bvas,
+                        vbin,
+                        oid,
+                        q1,
+                        job_a64
+                    ];
                     let j1 = vec![
                         1,
                         al_wrap((basek + 2)),
-                        tb,
-                        tr,
-                        vec![o1, o2, q1, q2],
+                        (&tb[o1..o2] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        (&tr[q1..q2] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        vec![o1, 0, al_wrap((q2 - q1))],
                         None,
                         bvas,
                         vbin,
@@ -5856,9 +5894,9 @@ pub fn xal_build_patch_jobs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, 
                     let j2 = vec![
                         1,
                         al_wrap((basek + 3)),
-                        tb,
-                        tr,
-                        vec![o2, o3, q2, q3],
+                        (&tb[o2..o3] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        (&tr[q2..q3] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        vec![o2, 0, al_wrap((q3 - q2))],
                         None,
                         bvas,
                         vbin,
@@ -5869,9 +5907,9 @@ pub fn xal_build_patch_jobs(iobjs: Vec<XalIdxObjPair>, toffs_map: XalIdxIntMap, 
                     let j3 = vec![
                         1,
                         al_wrap((basek + 4)),
-                        tb,
-                        tr,
-                        vec![o3, tlen, q3, trlen],
+                        (&tb[o3..tlen] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        (&tr[q3..trlen] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        vec![o3, 0, al_wrap((trlen - q3))],
                         None,
                         bvas,
                         vbin,
@@ -6470,7 +6508,7 @@ pub fn xal_link_xao_objects_with_thresh_staged(objs: XalVecList, out_elf: String
                                         if al_truthy(mr4) {
                                             (None, xal_format_missing(reverse(mr4)))
                                         } else {
-                                            let exp_bytes = (if al_truthy(has_btbl) { bytes_concat(vec![pub_exp_bytes, bt_bytes]) } else { pub_exp_bytes });
+                                            let elf_tables = cons(pub_exp_bytes, bt_bytes);
                                             let pjobs = xal_build_patch_jobs(iobjs, toffs_map, gva_map, mva_map, cva_map, vas_map, workers, a64_cfg, None);
                                             let (pmap, perr) = xal_run_patch_jobs(pjobs, workers);
                                             if al_truthy(perr) {
@@ -6491,7 +6529,7 @@ pub fn xal_link_xao_objects_with_thresh_staged(objs: XalVecList, out_elf: String
                                                     sym_va,
                                                     rt_iobjs,
                                                     nonrt_iobjs,
-                                                    exp_bytes,
+                                                    elf_tables,
                                                     n_exps,
                                                     need_prof,
                                                     objs,
@@ -6552,7 +6590,7 @@ pub fn xal_link_emit_elf64(st: Vec<Val>) -> Val {
     let sym_va = al_at(st, 11);
     let rt_iobjs = al_at(st, 12);
     let nonrt_iobjs = al_at(st, 13);
-    let exp_bytes = al_at(st, 14);
+    let tables = al_at(st, 14);
     let n_exps = al_at(st, 15);
     let need_prof = al_at(st, 16);
     let objs = al_at(st, 17);
@@ -6611,8 +6649,8 @@ pub fn xal_link_emit_elf64(st: Vec<Val>) -> Val {
         let (dl4, ch9) = xal_emit_cdatas_patched(nonrt_iobjs, al_wrap((dl3 + np0)), pmap, ch8a);
         let ep0 = xal_align_pad(dl4, 8);
         let ch9a = (if (ep0 > 0) { cons(xal_zeros(ep0), ch9) } else { ch9 });
-        let ch10 = cons(exp_bytes, ch9a);
-        let dl5 = al_wrap((dl4 + al_wrap((ep0 + exp_bytes.len()))));
+        let ch10 = cons(tail(tables), cons(head(tables), ch9a));
+        let dl5 = al_wrap((dl4 + al_wrap((ep0 + al_wrap((head(tables).len() + tail(tables).len()))))));
         let pp1 = xal_align_pad(dl5, 8);
         let ch10a = (if (pp1 > 0) { cons(xal_zeros(pp1), ch10) } else { ch10 });
         let ch11 = (if al_truthy(need_prof) { cons(bytes_u64(0), ch10a) } else { ch10a });
@@ -14179,10 +14217,67 @@ pub fn xal_st_btbl_and_xao7() -> Val {
     }
 }
 
+/// A nonzero .text slice bias must not change branch PCs or local target bases on either architecture.
+pub fn xal_st_reloc_slice_bias() -> Val {
+    let tb = xal_zeros(16);
+    let base = 4194304;
+    let bvas = vec![base, 0, 0, 0];
+    let vas = bytes_u64(al_wrap((base + 32)));
+    let tr = bytes_concat(vec![bytes_u32(0), bytes_u32(0), bytes_u32(8), bytes_u32(2147483648)]);
+    let x64 = xal_patch_job_text(tb, tr, 0, 16, 0, bvas, vas, None, "bias");
+    let a64_cfg = vec![None, 134217728];
+    let a64 = xal_patch_job_text(tb, tr, 0, 16, 0, bvas, vas, a64_cfg, "bias");
+    let xb = xal_patch_job_text((&tb[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&tr[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 8, 8, bvas, vas, None, "bias");
+    let ab = xal_patch_job_text((&tb[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&tr[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 8, 8, bvas, vas, a64_cfg, "bias");
+    let xo = xal_patch_job_text((&tb[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&tr[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 8, 8, bvas, vas, None, "bias");
+    let ao = xal_patch_job_text((&tb[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (&tr[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 8, 8, bvas, vas, a64_cfg, "bias");
+    if (al_truthy(al_at(x64, 1)) ||
+        al_truthy(al_at(a64, 1)) ||
+        al_truthy(al_at(xb, 1)) ||
+        al_truthy(al_at(ab, 1))) {
+        "Relocation slice patch failed"
+    } else if (!(al_at(xb, 0) == (&(al_at(x64, 0))[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        "x86-64 relocation slice changed PC displacement"
+    } else if (!(al_at(ab, 0) == (&(al_at(a64, 0))[8..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+        "AArch64 relocation slice changed PC displacement"
+    } else if (!(al_truthy(al_at(xo, 1)) && al_truthy(al_at(ao, 1)))) {
+        "Relocation before the slice was not rejected"
+    } else {
+        None
+    }
+}
+
+/// Check local BTBL boundary offsets and both orders of mixed local/external fields.
+pub fn xal_st_btbl_framing() -> Val {
+    let clo = bytes_u32(0);
+    let name = bytes_u32(15);
+    let ext = concat(bytes_u32(4294967295), bytes_u32(1), "n");
+    let local = concat(clo, name);
+    let ext_first = concat(ext, name, local);
+    let ext_last = concat(local, clo, ext);
+    if (!(al_truthy(xal_validate_btbl_bin(local, 0, 8, 16)))) {
+        "Local BTBL boundary offsets were rejected"
+    } else if (al_truthy(xal_validate_btbl_bin(local, 0, 8, 15)) ||
+        al_truthy(xal_validate_btbl_bin(concat(clo, bytes_u32(16)), 0, 8, 16)) ||
+        al_truthy(xal_validate_btbl_bin(local, 0, 7, 16))) {
+        "Invalid local BTBL framing or offset was accepted"
+    } else if (!(al_truthy(xal_validate_btbl_bin(ext_first, 0, ext_first.len(), 16)) &&
+        al_truthy(xal_validate_btbl_bin(ext_last, 0, ext_last.len(), 16)))) {
+        "Mixed local/external BTBL framing was rejected"
+    } else if al_truthy(xal_validate_btbl_bin(ext_last, 0, al_wrap((ext_last.len() - 1)), 16)) {
+        "Truncated external BTBL field was accepted"
+    } else {
+        None
+    }
+}
+
 /// Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 pub fn xal_st_a64_tests() -> Val {
-    let e0 = xal_st_init_freeze_top_order();
+    let e0 = al_or(
+        xal_st_reloc_slice_bias(),
+        || al_or(xal_st_btbl_framing(), || xal_st_init_freeze_top_order())
+    );
     let e1 = (if al_truthy(e0) { e0 } else { xal_st_a64_xao6_and_parse() });
     let e2 = (if al_truthy(e1) { e1 } else { xal_st_a64_link_and_relocs() });
     let e3 = (if al_truthy(e2) { e2 } else { xal_st_a64_veneer_and_guards() });

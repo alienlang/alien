@@ -145,8 +145,7 @@ func resultUnwrapOr[Ok any, Err any](r Result[Ok, Err], default_ Ok) Ok {
 		v := __xar_v.Val
 		return v
 	}
-	if __xar_v, ok := __xar_m.(Err); ok {
-		_e := __xar_v.Err
+	if _, ok := __xar_m.(Err); ok {
 		return default_
 	}
 	return nil
@@ -274,10 +273,10 @@ func listHeadOpt[A any](xs []A) Option[A] {
 func fromTry(r any) Result[any, string] {
 	if (vecp(r) && (alLen(r) == 2)) {
 		tag := alVecRef(r, 0)
-		payload := alVecRef(r, 1)
 		if alEq(tag, alSym("ok")) {
-			return Ok{Val: payload}
+			return Ok{Val: alVecRef(r, 1)}
 		} else if alEq(tag, alSym("err")) {
+			payload := alVecRef(r, 1)
 			return Err{Err: func() any { if stringp(payload) { return payload }; return formatSexp(payload) }()}
 		} else {
 			return Err{Err: "from-try: invalid try result"}

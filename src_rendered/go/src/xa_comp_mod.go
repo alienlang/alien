@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 904 fns, 0 structs | 136 effectful]
+// [Alien pure view (go) | 929 fns, 0 structs | 137 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -108,6 +108,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // List of strings used across compiler-driver symbol, export, and path tables.
 type XaCompStrList = []string
@@ -17829,6 +17830,472 @@ func xaAirM4bNoInlineP(cmod any, prof any) any {
 	)
 }
 
+// Find private inlinees using the legacy 95-node AST screen, without admitting a self-recursive peel.
+func xaAirM4bInlineCandidates(names any, funs any, counts any, utbl any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		name := alHead(names)
+		count := xaO2CcGet(name, counts)
+		rec := xaSbGetVal(name, funs)
+		body := nth(3, rec)
+		uniq := alTail(xaUqUtblGet(name, utbl))
+		cost := func() any {
+			if ((count > 0) &&
+				(count <= 3) &&
+				(nth(1, rec) <= 6) &&
+				pairp(body) &&
+				(alTail(body) == nil) &&
+				(uniq == nil)) {
+				return xaO2InlineAstLoop(body, name, funs, 0, 0, 0)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirM4bInlineCandidates(alTail(names), funs, counts, utbl, func() any { if (alTruthy(cost) && (nth(1, cost) == 0) && ((count == 1) || (alHead(cost) <= 35))) { return alPut(acc, name, count) }; return acc }())
+	}
+}
+
+// Reuse the legacy call-site cost estimate. Dead-definition removal separately proves there are no references.
+func xaAirM4bInlinePlan(cmod any) any {
+	locals := xaCmodXcmlocals(cmod)
+	names := xaCmodXcmfunord(cmod)
+	exports := xaBuildNameSet(xaCmodXcmexports(cmod), nil)
+	private := xaAirM4bInlinePrivate(names, locals, exports, nil)
+	if (private == nil) {
+		return map[any]any{}
+	} else {
+		funs := xaCmodXcmfuns(cmod)
+		counts := xaO2CcDefuns(names, funs, xaO2CcScan(xaCmodXcmtops(cmod), "", funs, map[any]any{}))
+		return xaAirM4bInlineCandidates(private, funs, counts, xaCmodUtbl(cmod), map[any]any{})
+	}
+}
+
+// Collect only private definitions which are not named in an explicit export list.
+func xaAirM4bInlinePrivate(names any, locals any, exports any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		name := alHead(names)
+		return xaAirM4bInlinePrivate(alTail(names), locals, exports, func() any { if (alTruthy(xaSbGetVal(name, locals)) && (!(alTruthy(xaSbHasP(name, exports))))) { return alCons(name, acc) }; return acc }())
+	}
+}
+
+// Reject context-sensitive ops and ownership facts before reusing the AIR-H instruction cloner.
+func xaAirM4bInlineSafeInsts(insts any, i any, n any, vt any, kinds any) any {
+	if (i >= n) {
+		return true
+	} else {
+		ins := alAt(insts, i)
+		op := xaAirInstOp(ins)
+		return alAnd(
+			(!(alEqual(op, "h.catch.enter") ||
+				alEqual(op, "h.catch.exit") ||
+				alEqual(op, "h.arena.enter") ||
+				alEqual(op, "h.arena.exit") ||
+				alEqual(op, "h.clo.new") ||
+				alEqual(op, "h.case") ||
+				alEqual(op, "call.clo") ||
+				alEqual(op, "h.mv.call") ||
+				(alEqual(op, "call.rt") && alTruthy(xaAirVFbipRtP(xaAirVCalleeName(xaAirInstArgs(ins))))))),
+			func() any {
+				return alAnd(
+					(!alTruthy(xaAirVIsConsumingP(ins))),
+					func() any {
+						return alAnd(
+							(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))),
+							func() any {
+								return alAnd(
+									(!(alTruthy(xaAirOptHInlineDstsUniqueP(xaAirInstDsts(ins), vt)))),
+									func() any {
+										return alAnd(
+											xaAirOptHInlineDataOkP(xaAirInstArgs(ins), kinds),
+											func() any {
+												return xaAirM4bInlineSafeInsts(insts, alWrap((i + 1)), n, vt, kinds)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Normalize a fixed-width forwarding tail call so each cloned exit can jump to the caller's continuation.
+func xaAirM4bInlineReturningBlock(blk any, sigs any, nrets any, rets any, used any, next any) any {
+	term := xaAirBlkTerm(blk)
+	args := xaAirTermArgs(term)
+	op := xaAirTermOp(term)
+	sig := func() any { if alEqual(op, "tailcall") { return xaSbGetVal(xaAirVCalleeName(args), sigs) }; return nil }()
+	tret := func() any { if (alTruthy(sig) && (xaListLen(sig) > 5) && pairp(nth(5, sig))) { return alTail(nth(5, sig)) }; return "val" }()
+	if (!alTruthy(xaAirVTailcallOpP(op))) {
+		return alCons(blk, next)
+	} else if (alTruthy(sig) &&
+		(xaAirTermAttrs(term) == nil) &&
+		(nth(1, sig) == nrets) &&
+		(((nrets == 1) && alEqual(tret, alHead(rets))) || ((nrets > 1) && alTruthy(nth(4, sig))))) {
+		fr := xaAirM4bInlineResults(rets, used, next, nil)
+		dsts := alHead(fr)
+		c := xaAirMkInst(
+			dsts,
+			"call",
+			args,
+			nil,
+			xaAirTermSrc(term),
+			func() any { if (nrets > 1) { return []any{[]any{"mv-exact", true}} }; return nil }(),
+		)
+		insts := xaAirBlkInsts(blk)
+		ni := xaAirListToVec(reverse(alCons(c, xaAirOptVecToRevList(insts, 0, alLen(insts), nil))))
+		ret := xaAirMkTerm("ret", xaAirM4bInlineResultOps(dsts, nil), xaAirTermSrc(term), nil)
+		return alCons(xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ni, ret, xaAirBlkAttrs(blk)), alTail(fr))
+	} else {
+		return nil
+	}
+}
+
+// Make collision-free AIR destinations preserving exact return types for a fixed-width tail call.
+func xaAirM4bInlineResults(rets any, used any, next any, acc any) any {
+	if (rets == nil) {
+		return alCons(reverse(acc), next)
+	} else {
+		fr := xaAirOptFreshVar("inlret", next, used)
+		return xaAirM4bInlineResults(alTail(rets), used, alTail(fr), alCons([]any{alHead(fr), alHead(rets)}, acc))
+	}
+}
+
+// Project SSA variables from a fixed-width result list.
+func xaAirM4bInlineResultOps(dsts any, acc any) any {
+	if (dsts == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirM4bInlineResultOps(alTail(dsts), alCons([]any{alSym("var"), alHead(alHead(dsts))}, acc))
+	}
+}
+
+// Validate an acyclic lowered body and normalize its fixed-width exits for the existing AIR cloner.
+func xaAirM4bInlineCalleeBlocks(blocks any, i any, n any, vt any, kinds any, sigs any, nrets any, rets any, next any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		blk := alAt(blocks, i)
+		ins := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		op := xaAirTermOp(term)
+		if ((!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))) &&
+			alTruthy(xaAirOptHInlineParamsOkP(xaAirBlkParams(blk), vt)) &&
+			alTruthy(xaAirM4bInlineSafeInsts(ins, 0, alLen(ins), vt, kinds)) &&
+			alTruthy(func() any {
+				if alEqual(op, "ret") {
+					return ((xaAirTermAttrs(term) == nil) && (xaListLen(xaAirTermArgs(term)) == nrets))
+				} else {
+					return alOr(
+						alEqual(op, "jump"),
+						func() any {
+							return alOr(
+								alEqual(op, "br"),
+								func() any {
+									return alOr(
+										alEqual(op, "switch"),
+										func() any {
+											return alOr(alEqual(op, "trap"), func() any { return xaAirVTailcallOpP(op) })
+										},
+									)
+								},
+							)
+						},
+					)
+				}
+			}())) {
+			r := xaAirM4bInlineReturningBlock(blk, sigs, nrets, rets, vt, next)
+			if alTruthy(r) {
+				return xaAirM4bInlineCalleeBlocks(blocks, alWrap((i + 1)), n, vt, kinds, sigs, nrets, rets, alTail(r), alCons(alHead(r), acc))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Index private fixed-width callees with bounded, acyclic AIR bodies; keep all of their lowered type checks.
+func xaAirM4bInlineAirCandidates(fns any, plan any, sigs any, kinds any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		fn := alHead(fns)
+		name := xaAirFnName(fn)
+		sig := func() any { if alHas(plan, name) { return xaSbGetVal(name, sigs) }; return nil }()
+		blocks := xaAirFnBlocks(fn)
+		nb := alLen(blocks)
+		rets := xaAirFnRets(fn)
+		nrets := func() any { if alTruthy(sig) { return nth(1, sig) }; return 0 }()
+		new_2 := func() any {
+			if (alTruthy(sig) &&
+				(nrets > 0) &&
+				(xaListLen(rets) == nrets) &&
+				((nrets == 1) || alTruthy(nth(4, sig))) &&
+				(nb <= 16) &&
+				(xaAirFnCaps(fn) == 0) &&
+				(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
+				alTruthy(xaAirOptHInlineAcyclicP(blocks, xaAirFnBlkidx(fn)))) {
+				return xaAirM4bInlineCalleeBlocks(blocks, 0, nb, xaAirFnValtbl(fn), kinds, sigs, nrets, rets, 0, nil)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirM4bInlineAirCandidates(alTail(fns), plan, sigs, kinds, func() any { if alTruthy(new_2) { return alPut(acc, name, xaAirOptRebuildFn(fn, xaAirListToVec(new_2))) }; return acc }())
+	}
+}
+
+// Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.
+func xaAirM4bInlineCallCandidate(ins any, caller any, candidates any) any {
+	args := xaAirInstArgs(ins)
+	name := func() any { if alEqual(xaAirInstOp(ins), "call") { return xaAirVCalleeName(args) }; return nil }()
+	cand := func() any { if (alTruthy(name) && (!(alEqual(name, xaAirFnName(caller))))) { return alGet(candidates, name) }; return nil }()
+	attrs := xaAirInstAttrs(ins)
+	dsts := xaAirInstDsts(ins)
+	vt := xaAirFnValtbl(caller)
+	if (alTruthy(cand) &&
+		((attrs == nil) || alEqual(attrs, []any{[]any{"mv-exact", true}})) &&
+		(!(alTruthy(xaAirVHasFactP(xaAirInstFacts(ins), "unique")))) &&
+		(!(alTruthy(xaAirOptHInlineDstsUniqueP(dsts, vt)))) &&
+		alTruthy(xaAirOptHInlineDstsMatchP(dsts, xaAirFnRets(cand))) &&
+		alTruthy(xaAirOptHInlineArgsMatchP(alTail(args), xaAirFnParams(cand), vt))) {
+		return cand
+	} else {
+		return nil
+	}
+}
+
+// Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
+func xaAirM4bInlineBlock(ins any, i any, n any, curName any, params any, attrs any, term any, caller any, candidates any, acc any, ctx any) any {
+	if (i >= n) {
+		return []any{
+			alCons(xaAirMkBlk(0, curName, params, xaAirListToVec(reverse(acc)), term, attrs), nth(4, ctx)),
+			nth(0, ctx),
+			nth(1, ctx),
+			nth(2, ctx),
+			nth(3, ctx),
+			nth(5, ctx),
+		}
+	} else {
+		site := alAt(ins, i)
+		cand := func() any { if (nth(5, ctx) < 3) { return xaAirM4bInlineCallCandidate(site, caller, candidates) }; return nil }()
+		if (cand == nil) {
+			return xaAirM4bInlineBlock(ins, alWrap((i + 1)), n, curName, params, attrs, term, caller, candidates, alCons(site, acc), ctx)
+		} else {
+			blocks := xaAirFnBlocks(cand)
+			src := xaAirInstSrc(site)
+			abn := xaAirOptHInlineAllocBnames(blocks, 0, alLen(blocks), nth(2, ctx), nth(3, ctx), map[any]any{})
+			bmap := nth(2, abn)
+			post := xaAirOptFreshVar("inljoin", nth(1, abn), nth(0, abn))
+			entry := alGet(bmap, xaAirBlkName(alAt(blocks, 0)))
+			args := alTail(xaAirInstArgs(site))
+			bp := xaAirOptHInlineBindParams(
+				xaAirFnParams(cand),
+				args,
+				src,
+				nth(0, ctx),
+				xaAirFnValtbl(caller),
+				nth(1, ctx),
+				map[any]any{},
+				acc,
+				0,
+			)
+			jmp := xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), entry, nil}}, src, nil)
+			pre := xaAirMkBlk(0, curName, params, xaAirListToVec(reverse(nth(4, bp))), jmp, attrs)
+			crpo := alHead(xaAirOptBlksRpo(blocks, xaAirFnBlkidx(cand)))
+			cl := xaAirOptHInlineCloneBlksRpo(
+				crpo,
+				blocks,
+				bmap,
+				alHead(post),
+				src,
+				nth(0, bp),
+				nth(1, bp),
+				nth(2, bp),
+				nth(3, bp),
+				0,
+				map[any]any{},
+			)
+			out := xaAirM4bInlineClones(nth(5, cl), 0, nth(4, cl), alCons(pre, nth(4, ctx)))
+			postParams := xaAirM4bInlinePostParams(xaAirInstDsts(site), xaAirInstFacts(site), nil)
+			next := []any{
+				nth(0, cl),
+				nth(2, cl),
+				alPut(nth(0, abn), alHead(post), true),
+				alTail(post),
+				out,
+				alWrap((nth(5, ctx) + 1)),
+			}
+			return xaAirM4bInlineBlock(ins, alWrap((i + 1)), n, alHead(post), postParams, nil, term, caller, candidates, nil, next)
+		}
+	}
+}
+
+// Append cloned CFG blocks in RPO to the reversed output; rebuild assigns the final block IDs.
+func xaAirM4bInlineClones(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirM4bInlineClones(blks, alWrap((i + 1)), n, alCons(alGet(blks, i), acc))
+	}
+}
+
+// Bind the original call result names, including all MV slots, on the continuation block.
+func xaAirM4bInlinePostParams(dsts any, facts any, acc any) any {
+	if (dsts == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(dsts)
+		return xaAirM4bInlinePostParams(alTail(dsts), facts, alCons([]any{xaAirVDstName(d), xaAirVDstType(d), facts}, acc))
+	}
+}
+
+// Walk only original blocks and preserve the original function when no call was changed.
+func xaAirM4bInlineBlocks(blocks any, i any, n any, caller any, candidates any, ctx any) any {
+	if (i >= n) {
+		if (nth(5, ctx) == 0) {
+			return caller
+		} else {
+			return xaAirOptRebuildFn(caller, xaAirListToVec(reverse(nth(4, ctx))))
+		}
+	} else {
+		blk := alAt(blocks, i)
+		ins := xaAirBlkInsts(blk)
+		r := xaAirM4bInlineBlock(ins, 0, alLen(ins), xaAirBlkName(blk), xaAirBlkParams(blk), xaAirBlkAttrs(blk), xaAirBlkTerm(blk), caller, candidates, nil, ctx)
+		return xaAirM4bInlineBlocks(blocks, alWrap((i + 1)), n, caller, candidates, []any{nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(0, r), nth(5, r)})
+	}
+}
+
+// Rewrite callers with a small per-function expansion budget, retaining original exported definitions.
+func xaAirM4bInlineAirFns(fns any, candidates any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		blocks := xaAirFnBlocks(fn)
+		nb := alLen(blocks)
+		nf := xaAirM4bInlineBlocks(blocks, 0, nb, fn, candidates, []any{xaAirFnValtbl(fn), 0, xaAirOptHInlineSeedBnames(blocks, 0, nb, map[any]any{}), 0, nil, 0})
+		return xaAirM4bInlineAirFns(alTail(fns), candidates, alCons(nf, acc))
+	}
+}
+
+// Lower the whole module once to make cross-worker call replacement and dead-definition removal agree.
+func xaAirM4bInlineModule(cmod any, topFn any, plan any) any {
+	sr := xaAirLScanCmod(cmod, topFn, nil)
+	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
+	defs := nth(1, alTail(sr))
+	n := xaListLen(defs)
+	pureClo := xaAirLCmodPureCloP(cmod, true)
+	hd := func() any {
+		if (n >= 64) {
+			return xaAirMergeLowerChunks(pmapVec(
+				xaAirParLowerChunk,
+				xaAirSplitChunksLoop(defs, 0, 8, alWrap(alDiv(n, 8)), alMod(n, 8), 0, 1000000, sigs, topFn, pureClo, nil, nil, nil),
+			), 0, nil, nil)
+		} else {
+			r := xaAirParLowerChunk([]any{0, defs, sigs, topFn, pureClo})
+			if alTruthy(xaAirErrP(r)) {
+				panic(alTail(r))
+			} else {
+				return alTail(r)
+			}
+		}
+	}()
+	fns := alHead(hd)
+	data := alTail(hd)
+	kinds := xaAirOptHInlineBuildDataKinds(data, map[any]any{})
+	cands := xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, map[any]any{})
+	if (alLen(cands) == 0) {
+		return nil
+	} else {
+		rw := xaAirM4bInlineAirFns(fns, cands, nil)
+		live := xaAirM4bInlineLiveFns(rw, cands, map[any]any{})
+		shaken := xaAirM4bInlineShakeFns(rw, cands, live, map[any]any{}, nil)
+		return alCons(xaAirMkMod("module", data, alHead(shaken), []any{"target-independent"}), alTail(shaken))
+	}
+}
+
+// Prove a private definition has no remaining direct call, tail call, or closure reference.
+func xaAirM4bInlineLiveName(op any, args any, candidates any, live any) any {
+	if (alTruthy(xaAirVCallOpP(op)) || alEqual(op, "h.clo.new")) {
+		name := xaAirVCalleeName(args)
+		if alHas(candidates, name) {
+			return alPut(live, name, true)
+		} else {
+			return live
+		}
+	} else {
+		return live
+	}
+}
+
+// Accumulate candidate references in one lowered instruction vector.
+func xaAirM4bInlineLiveInsts(ins any, i any, n any, candidates any, live any) any {
+	if (i >= n) {
+		return live
+	} else {
+		in := alAt(ins, i)
+		return xaAirM4bInlineLiveInsts(ins, alWrap((i + 1)), n, candidates, xaAirM4bInlineLiveName(xaAirInstOp(in), xaAirInstArgs(in), candidates, live))
+	}
+}
+
+// Include terminators so a surviving tail call keeps its target and closure metadata.
+func xaAirM4bInlineLiveBlocks(blocks any, i any, n any, candidates any, live any) any {
+	if (i >= n) {
+		return live
+	} else {
+		b := alAt(blocks, i)
+		ins := xaAirBlkInsts(b)
+		term := xaAirBlkTerm(b)
+		next := xaAirM4bInlineLiveName(xaAirTermOp(term), xaAirTermArgs(term), candidates, live)
+		return xaAirM4bInlineLiveBlocks(blocks, alWrap((i + 1)), n, candidates, xaAirM4bInlineLiveInsts(ins, 0, alLen(ins), candidates, next))
+	}
+}
+
+// Scan all rewritten functions, including top-level and lifted closures, before filtering any definitions.
+func xaAirM4bInlineLiveFns(fns any, candidates any, live any) any {
+	if (fns == nil) {
+		return live
+	} else {
+		blocks := xaAirFnBlocks(alHead(fns))
+		return xaAirM4bInlineLiveFns(alTail(fns), candidates, xaAirM4bInlineLiveBlocks(blocks, 0, alLen(blocks), candidates, live))
+	}
+}
+
+// Keep emitted code in order; retain runtime hooks even when they have no source-level callers.
+func xaAirM4bInlineShakeFns(fns any, candidates any, live any, dead any, kept any) any {
+	if (fns == nil) {
+		return alCons(reverse(kept), dead)
+	} else {
+		fn := alHead(fns)
+		name := xaAirFnName(fn)
+		if (alHas(candidates, name) &&
+			(!(alHas(live, name))) &&
+			(!alTruthy(xaFpStdHookP(name))) &&
+			(!alTruthy(xaAirRtJitFnNameP(name)))) {
+			return xaAirM4bInlineShakeFns(alTail(fns), candidates, live, alPut(dead, name, true), kept)
+		} else {
+			return xaAirM4bInlineShakeFns(alTail(fns), candidates, live, dead, alCons(fn, kept))
+		}
+	}
+}
+
+// Drop closure and backtrace data for the private definitions removed from codegen.
+func xaAirM4bInlineKeepOrd(names any, dead any, acc any) any {
+	if (names == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirM4bInlineKeepOrd(alTail(names), dead, func() any { if alHas(dead, alHead(names)) { return acc }; return alCons(alHead(names), acc) }())
+	}
+}
+
 // Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 func xaAirM4bWorkerCmod(mod any, prof any) any {
 	return makeXaCmod(
@@ -18170,13 +18637,48 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 
 // Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 // it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.
+// Select the compiled image only when the inlining delta stays below 1% of the original ELF size.
 // !caps: (!jit !try)
-func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
+func xaCompileAirM4bCmodElf(cmod any, prof any) any {
+	verifyP := alOr(xaCmodSandboxP(cmod), func() any { return (!(xaCmodCaps(cmod) == nil)) })
+	enabled := alAnd(
+		xaCmodO2P(cmod),
+		func() any {
+			return ((!alTruthy(verifyP)) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
+		},
+	)
+	plan := func() any { if alTruthy(enabled) { return xaAirM4bInlinePlan(cmod) }; return map[any]any{} }()
+	baseline := xaCompileAirM4bCmodElfPlan(cmod, prof)
+	alt := func() any { if (alLen(plan) == 0) { return nil }; return xaAirM4bInlineElf(cmod, plan) }()
+	if (alTruthy(alt) && ((alHead(alt) * 100) <= (alHead(baseline) * 101))) {
+		return alt
+	} else {
+		return baseline
+	}
+}
+
+// Compile the rewritten module with the normal M4b runtime and codegen stages.
+func xaAirM4bInlineElf(cmod any, plan any) any {
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	rw := xaAirM4bInlineModule(cmod, topFn, plan)
+	if (rw == nil) {
+		return nil
+	} else {
+		ord := xaAirM4bInlineKeepOrd(xaCmodXcmfunord(cmod), alTail(rw), nil)
+		next := xaCmodUpd(cmod, _funord, ord)
+		return xaAirM4bFinishHmod(next, topFn, nil, true, true, alHead(rw))
+	}
+}
+
+// Emit the unchanged M4b pipeline for normal builds and as the size-guard reference.
+// !caps: (!jit !try)
+func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	sb := xaCmodSandboxP(cmod0)
 	verifyP := alOr(sb, func() any { return (!(xaCmodCaps(cmod0) == nil)) })
 	noInl := xaAirM4bNoInlineP(cmod0, prof)
+	inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (verifyP == nil)) })
 	parFusedP := ((sb == nil) && (verifyP == nil) && (nF0 >= 64))
 	if alTruthy(parFusedP) {
 		fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
@@ -18196,8 +18698,8 @@ func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
 			nworkers := func() any { if (nF0 >= 160) { return 8 }; return 4 }()
 			cmodp := xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0))
 			cmodw := xaAirM4bWorkerCmod(cmodp, prof)
-			wopts := []any{preJitP, prof, alAnd(xaCmodO2P(cmod0), func() any { return (noInl == nil) })}
 			id0 := xaCmodXcmid(cmodp)
+			wopts := []any{preJitP, prof, inlineP}
 			tasks := xaAirSplitFusedChunksLoop(defs, 0, nworkers, 0, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil)
 			rawVec := pmapVec(xaAirM4bParFusedChunk, tasks)
 			topRaw := func() any {
@@ -18269,52 +18771,56 @@ func xaCompileAirM4bCmodElf(cmod0 any, prof any) any {
 			)
 		}
 	} else {
-		fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 		lr := xaAirLLowerModCmodOpts(cmod0, topFn, []any{"module", true, nil})
 		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
-		hfuncs0 := xaAirModFuncs(hmod)
-		modData := xaAirModData(hmod)
-		fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
-		cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
-		dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
-		inlineP := alAnd(xaCmodO2P(cmod0), func() any { return ((noInl == nil) && (verifyP == nil)) })
-		hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, map[any]any{})) }; return hfuncs0 }()
-		hmod1 := func() any { if alTruthy(inlineP) { return xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod)) }; return hmod }()
-		lmod0 := xaAirOptCompileHmodOpts(nil, hmod1, alOr(inlineP, func() any { return noInl }))
-		lmod := func() any {
-			if (prof == nil) {
-				return lmod0
-			} else {
-				return xaAirMkMod(
-					xaAirModName(lmod0),
-					xaAirModData(lmod0),
-					xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, nil),
-					xaAirModAttrs(lmod0),
-				)
-			}
-		}()
-		usesJitP := xaAirRtModUsesJitP(lmod)
-		jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
-		bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
-		s2 := xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP)
-		cmod0d := nth(0, s2)
-		sst2 := nth(1, s2)
-		bcloRefs := nth(2, s2)
-		jitSyms := nth(3, s2)
-		ipr := xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2)
-		modf := alHead(ipr)
-		sstf := alTail(ipr)
-		bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
-		rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
-		udata := xaBuildUserData(modf)
-		return xaStreamFinishElfOpts(
-			sstf,
-			rtdata,
-			udata,
-			0,
-			func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
-		)
+		return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod)
 	}
+}
+
+// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
+func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, hmod any) any {
+	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
+	hfuncs0 := xaAirModFuncs(hmod)
+	modData := xaAirModData(hmod)
+	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0)
+	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
+	hfuncs1 := func() any { if alTruthy(inlineP) { return xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, map[any]any{})) }; return hfuncs0 }()
+	hmod1 := func() any { if alTruthy(inlineP) { return xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod)) }; return hmod }()
+	lmod0 := xaAirOptCompileHmodOpts(nil, hmod1, alOr(inlineP, func() any { return noInl }))
+	lmod := func() any {
+		if (prof == nil) {
+			return lmod0
+		} else {
+			return xaAirMkMod(
+				xaAirModName(lmod0),
+				xaAirModData(lmod0),
+				xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, nil),
+				xaAirModAttrs(lmod0),
+			)
+		}
+	}()
+	usesJitP := xaAirRtModUsesJitP(lmod)
+	jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
+	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
+	s2 := xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP)
+	cmod0d := nth(0, s2)
+	sst2 := nth(1, s2)
+	bcloRefs := nth(2, s2)
+	jitSyms := nth(3, s2)
+	ipr := xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2)
+	modf := alHead(ipr)
+	sstf := alTail(ipr)
+	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
+	rtdata := xaAirM4bRtDataOpts(bcloRefsF, jitSyms)
+	udata := xaBuildUserData(modf)
+	return xaStreamFinishElfOpts(
+		sstf,
+		rtdata,
+		udata,
+		0,
+		func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
+	)
 }
 
 // Default-option M4b build (no profiling, contracts, or tracing).

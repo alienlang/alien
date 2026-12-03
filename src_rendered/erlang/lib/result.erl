@@ -51,7 +51,7 @@ option_or(O, Alt) ->
 result_unwrap_or(R, Default) ->
     case R of
         {ok, V} -> V;
-        {err, _E} -> Default;
+        {err, _} -> Default;
         _ -> nil
     end.
 
@@ -154,14 +154,14 @@ list_head_opt(Xs) ->
 %% Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
 % -spec from_try(any()) -> result(any(), string()).
 from_try(R) ->
-    case ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_len(R) == 2)) of
+    case ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_len(R) =:= 2)) of
         true ->
             Tag = al_at(R, 0),
-            Payload = al_at(R, 1),
             case (Tag =:= ok) of
-                true -> {ok, Payload};
+                true -> {ok, al_at(R, 1)};
                 false -> case (Tag =:= err) of
-                    true -> {err, case is_list(Payload) of
+                    true -> Payload = al_at(R, 1),
+                    {err, case is_list(Payload) of
     true -> Payload;
     false -> format_sexp(Payload)
 end};

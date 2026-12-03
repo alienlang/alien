@@ -1973,15 +1973,8 @@ pub fn xat_audit_walk(fn_: Val, stk: Val, arities: Val, builtins: Val, specials:
                 } else if specials.contains_key(h) {
                     xat_audit_walk(fn_, xat_push_same_bound(args, bound, rem), arities, builtins, specials, issues)
                 } else {
-                    let iss1 = (if bound.contains_key(h) { cons(concat(fn_, ":call_local:", h), issues) } else { (if arities.contains_key(h) { {
-                        let exp = arities.get(h);
-                        let got = xat_list_len(args);
-                        if (got == exp) {
-                            issues
-                        } else {
-                            cons(concat(fn_, ":arity:", h), issues)
-                        }
-                    } } else { (if builtins.contains_key(h) { issues } else { cons(concat(fn_, ":unknown:", h), issues) }) }) });
+                    let arity = arities.get(h);
+                    let iss1 = (if bound.contains_key(h) { cons(concat(fn_, ":call_local:", h), issues) } else { (if (!arity.is_none()) { (if (xat_list_len(args) == arity) { issues } else { cons(concat(fn_, ":arity:", h), issues) }) } else { (if builtins.contains_key(h) { issues } else { cons(concat(fn_, ":unknown:", h), issues) }) }) });
                     xat_audit_walk(fn_, xat_push_same_bound(args, bound, rem), arities, builtins, specials, iss1)
                 }
             }
@@ -2036,12 +2029,13 @@ pub fn xat_static_audit(forms: Val, arities: Val) -> Val {
     xat_static_audit_loop(forms, arities, xat_stage0_builtins_map(), xat_specials_map(), None)
 }
 
-/// Push a list of expressions onto the tail-recursion audit stack with a uniform tail-position flag.
+/// Push only compound expressions: the tail auditor cannot find a direct call in an atom.
 pub fn xat_tr_push_all(xs: Val, flag: Val, stk: Val) -> Val {
     if pairp(xs).is_none() {
         stk
     } else {
-        xat_tr_push_all(tail(xs), flag, cons(cons(head(xs), flag), stk))
+        let expr = head(xs);
+        xat_tr_push_all(tail(xs), flag, (if pairp(expr) { cons(cons(expr, flag), stk) } else { stk }))
     }
 }
 
@@ -2276,57 +2270,42 @@ pub fn xat_scan_def_name_start(s: Val, idx: Val, n: Val) -> Val {
     }
 }
 
-/// Scan newline-anchored `(kw name ...)` occurrences in a file string and record them in a HAMT map.
-pub fn xat_scan_kw_in_str(txt: Val, kw_nl: Val, kw_len: Val, pos: Val, n: Val, fname: Val, sib_map: Val) -> Val {
-    let hit = string_find(txt, kw_nl, pos);
-    if (hit < 0) {
+/// Record a definition at `(`, recognizing the same four literal heads in one scan.
+pub fn xat_scan_def_at(txt: Val, pos: Val, n: Val, fname: Val, sib_map: Val) -> Val {
+    let kw_len = (if al_truthy(string_eq_at(txt, pos, "(def ")) { 5 } else { (if al_truthy(string_eq_at(txt, pos, "(defun ")) { 7 } else { (if al_truthy(string_eq_at(txt, pos, "(defun-local ")) { 13 } else { (if al_truthy(string_eq_at(txt, pos, "(def- ")) { 6 } else { 0 }) }) }) });
+    if (kw_len == 0) {
         sib_map
     } else {
-        let st = xat_scan_def_name_start(txt, al_wrap((hit + kw_len)), n);
+        let st = xat_scan_def_name_start(txt, al_wrap((pos + kw_len)), n);
         let en = xat_scan_sym_end(txt, st, n);
         if (en > st) {
             let nm = string_downcase((&txt[st..en] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            xat_scan_kw_in_str(txt, kw_nl, kw_len, en, n, fname, (if sib_map.contains_key(nm) { sib_map } else { map_put(sib_map, nm, fname) }))
+            if sib_map.contains_key(nm) {
+                sib_map
+            } else {
+                map_put(sib_map, nm, fname)
+            }
         } else {
-            xat_scan_kw_in_str(txt, kw_nl, kw_len, al_wrap((hit + kw_len)), n, fname, sib_map)
+            sib_map
         }
     }
 }
 
-/// Scan both offset-0 and newline-anchored `(kw name ...)` definitions in a tool `.aln` file.
-pub fn xat_scan_kw_in_file(txt: Val, kw: Val, fname: Val, sib_map: Val) -> Val {
-    let n = txt.len();
-    let kw0 = concat("(", kw, " ");
-    let kw0_len = kw0.len();
-    let kw_nl = concat("\n", kw0);
-    let m0 = if al_truthy(string_eq_at(txt, 0, kw0)) {
-        {
-            let st = xat_scan_def_name_start(txt, kw0_len, n);
-            let en = xat_scan_sym_end(txt, st, n);
-            if (en > st) {
-                let nm = string_downcase((&txt[st..en] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-                if sib_map.contains_key(nm) {
-                    sib_map
-                } else {
-                    map_put(sib_map, nm, fname)
-                }
-            } else {
-                sib_map
-            }
-        }
-    } else {
+/// Walk all newline-anchored definition candidates, preserving the first file for each name.
+pub fn xat_scan_def_lines(txt: Val, pos: Val, n: Val, fname: Val, sib_map: Val) -> Val {
+    let hit = string_find(txt, "\n(def", pos);
+    if (hit < 0) {
         sib_map
-    };
-    xat_scan_kw_in_str(txt, kw_nl, al_wrap((kw0_len + 1)), 0, n, fname, m0)
+    } else {
+        let start = al_wrap((hit + 1));
+        xat_scan_def_lines(txt, start, n, fname, xat_scan_def_at(txt, start, n, fname, sib_map))
+    }
 }
 
-/// Harvest all top-level `defun`/`def`/`defun-local`/`def-` names from a tool source file.
+/// Harvest definition names at byte zero and after newlines without rescanning for each head.
 pub fn xat_scan_file_defuns(txt: Val, fname: Val, sib_map: Val) -> Val {
-    let __th_1 = sib_map;
-    let __th_2 = xat_scan_kw_in_file(txt, "defun", fname, __th_1);
-    let __th_3 = xat_scan_kw_in_file(txt, "def", fname, __th_2);
-    let __th_4 = xat_scan_kw_in_file(txt, "defun-local", fname, __th_3);
-    xat_scan_kw_in_file(txt, "def-", fname, __th_4)
+    let n = txt.len();
+    xat_scan_def_lines(txt, 0, n, fname, xat_scan_def_at(txt, 0, n, fname, sib_map))
 }
 
 /// Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
@@ -2398,16 +2377,19 @@ pub fn xat_find_def_form(forms: Val, name: Val) -> Val {
     }
 }
 
-/// Decode backtick/dollar-escaped parens in embedded stdlib string chunks back into Lisp source.
-pub fn xat_decode_emb(s: Val, i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        string_join(reverse(acc), "")
+/// Decode escaped parens in runs, allocating one substring per run rather than one per byte.
+pub fn xat_decode_emb(s: Val, i: Val, n: Val, tick: Val, dollar: Val, acc: Val) -> Val {
+    let hit = (if (tick < 0) { dollar } else { (if ((dollar < 0) || (tick < dollar)) { tick } else { dollar }) });
+    if (hit < 0) {
+        bytes_concat(reverse(cons((&s[i..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)))
     } else {
-        let c = al_at(s, i);
-        xat_decode_emb(s, al_wrap((i + 1)), n, cons(
-            (if (c == 96) { "(" } else { (if (c == 36) { ")" } else { (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) }) }),
-            acc
-        ))
+        let next = al_wrap((hit + 1));
+        let tick_p = (hit == tick);
+        let acc2 = cons(
+            (if al_truthy(tick_p) { "(" } else { ")" }),
+            cons((&s[i..hit] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+        );
+        xat_decode_emb(s, next, n, (if al_truthy(tick_p) { bytes_find_byte(s, next, 96) } else { tick }), (if al_truthy(tick_p) { dollar } else { bytes_find_byte(s, next, 36) }), acc2)
     }
 }
 
@@ -2452,7 +2434,7 @@ pub fn xat_check_std_embed_parity(dir: Val) -> Val {
         "Phase 0 embedded-stdlib parity: chunk defs not found"
     } else {
         let raw = string_join(reverse(xat_collect_strs(c2, xat_collect_strs(c1, None))), "");
-        let dec = xat_decode_emb(raw, 0, raw.len(), None);
+        let dec = xat_decode_emb(raw, 0, raw.len(), bytes_find_byte(raw, 0, 96), bytes_find_byte(raw, 0, 36), None);
         let en = xat_std_def_names(xa_std_parse_lisp(dec), None);
         let sn = xat_std_def_names(src_forms, None);
         let m1 = xat_first_missing(en, sn);
@@ -19068,49 +19050,54 @@ pub fn xat_rg_print_lines(lines: Val, kn: Val) -> Val {
     }
 }
 
-/// Lexicographically compare two strings byte-by-byte for deterministic corpus ordering.
-pub fn xat_str_lt_loop(a: Val, b: Val, idx: Val, na: Val, nb: Val) -> Val {
-    if (idx >= na) {
-        (na < nb)
-    } else if (idx >= nb) {
-        None
-    } else if (al_at(a, idx) < al_at(b, idx)) {
+/// Check monotonic filename order before allocating merge runs.
+pub fn xat_sorted_strs_p(prev: Val, xs: Val) -> Val {
+    if xs.is_none() {
         true
-    } else if (al_at(a, idx) > al_at(b, idx)) {
-        None
     } else {
-        xat_str_lt_loop(a, b, al_wrap((idx + 1)), na, nb)
+        if (!(al_truthy(xat_str_lt(head(xs), prev)))) {
+            xat_sorted_strs_p(head(xs), tail(xs))
+        } else {
+            None
+        }
     }
 }
 
-/// Strict lexicographic string less-than comparator.
+/// Compare filename bytes using the same lexicographic order as canonical map keys.
 pub fn xat_str_lt(a: Val, b: Val) -> Val {
-    xat_str_lt_loop(a, b, 0, a.len(), b.len())
+    (xa_std_cmp_str(a, b) < 0)
 }
 
-/// Insert one string into an already-sorted list (insertion sort step).
-pub fn xat_insert_str(x: Val, xs: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        xat_rev_prepend(acc, vec![x])
-    } else if al_truthy(xat_str_lt(x, head(xs))) {
-        xat_rev_prepend(acc, cons(x, xs))
+/// Take half of a filename list; reversing this prefix does not change the sort result.
+pub fn xat_sort_strs_split(xs: Val, n: Val, left: Val) -> Val {
+    if (n == 0) {
+        (left, xs)
     } else {
-        xat_insert_str(x, tail(xs), cons(head(xs), acc))
+        xat_sort_strs_split(tail(xs), al_wrap((n - 1)), cons(head(xs), left))
     }
 }
 
-/// Sort a list of corpus filenames lexicographically via insertion sort.
-pub fn xat_sort_strs_loop(xs: Val, sorted: Val) -> Val {
-    if xs.is_none() {
-        sorted
+/// Merge two ordered runs, building the prefix reversed for a tail-recursive merge.
+pub fn xat_sort_strs_merge(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xat_rev_prepend(acc, b)
+    } else if b.is_none() {
+        xat_rev_prepend(acc, a)
+    } else if al_truthy(xat_str_lt(head(b), head(a))) {
+        xat_sort_strs_merge(a, tail(b), cons(head(b), acc))
     } else {
-        xat_sort_strs_loop(tail(xs), xat_insert_str(head(xs), sorted, None))
+        xat_sort_strs_merge(tail(a), b, cons(head(a), acc))
     }
 }
 
-/// Return a sorted copy of a string list for deterministic parallel regression reporting.
+/// Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 pub fn xat_sort_strs(xs: Val) -> Val {
-    xat_sort_strs_loop(xs, None)
+    if (xs.is_none() || al_truthy(xat_sorted_strs_p(head(xs), tail(xs)))) {
+        xs
+    } else {
+        let (left, right) = xat_sort_strs_split(xs, al_wrap(al_div(xat_list_len(xs), 2)), None);
+        xat_sort_strs_merge(xat_sort_strs(left), xat_sort_strs(right), None)
+    }
 }
 
 /// Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `air`, `air-o2`, `m4b`, `a64`, `noair`).
@@ -19161,10 +19148,10 @@ pub fn xat_rg_has(modes: Val, m: Val) -> Val {
     }
 }
 
-/// Filter a directory listing down to `.aln` regression case filenames.
+/// Filter to regression `.aln` names; reversing here tends to restore checkout order.
 pub fn xat_rg_collect_files(files: Val, acc: Val) -> Val {
     if files.is_none() {
-        reverse(acc)
+        acc
     } else {
         let f = head(files);
         if (al_truthy(xat_endswith(f, ".aln")) && (f.len() > 4)) {
@@ -19345,7 +19332,7 @@ pub fn xat_rg_prepare_loop(files: Val, dir: Val, kmap: Val, qemu: Val, specs_rev
     }
 }
 
-/// Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
+/// Resolve the corpus and known divergences before dispatch so every worker sees the same order.
 // !caps: (!fs !exec)
 pub fn xat_rg_prepare(cfg: Val, td: Val) -> Val {
     let dir = cfg.get("regress-dir");
@@ -19668,13 +19655,12 @@ pub fn xat_rg_pool_loop(rem_jobs: Val, pending: Val, alive: Val, res_map: Val, a
             let wpid = al_at(msg, 1);
             let name = al_at(msg, 2);
             let nmap = xat_rg_store_pairs(res_map, name, al_at(msg, 3));
-            let nactive = (if active.contains_key(wpid) { map_del(active, wpid) } else { active });
             if rem_jobs.is_none() {
                 send(wpid, None);
-                xat_rg_pool_loop(None, al_wrap((pending - 1)), alive, nmap, nactive)
+                xat_rg_pool_loop(None, al_wrap((pending - 1)), alive, nmap, map_del(active, wpid))
             } else {
                 send(wpid, head(rem_jobs));
-                xat_rg_pool_loop(tail(rem_jobs), pending, alive, nmap, map_put(nactive, wpid, head(rem_jobs)))
+                xat_rg_pool_loop(tail(rem_jobs), pending, alive, nmap, map_put(active, wpid, head(rem_jobs)))
             }
         } else {
             xat_rg_pool_loop(rem_jobs, pending, alive, res_map, active)
@@ -20571,13 +20557,12 @@ pub fn xat_unified_pool_loop(rem_jobs: Val, pending: Val, alive: Val, ph_map: Va
             let wpid = al_at(msg, 1);
             let name = al_at(msg, 2);
             let nrg = xat_rg_store_pairs(rg_map, name, al_at(msg, 3));
-            let nactive = (if active.contains_key(wpid) { map_del(active, wpid) } else { active });
             if rem_jobs.is_none() {
                 send(wpid, None);
-                xat_unified_pool_loop(None, al_wrap((pending - 1)), alive, ph_map, nrg, nactive)
+                xat_unified_pool_loop(None, al_wrap((pending - 1)), alive, ph_map, nrg, map_del(active, wpid))
             } else {
                 send(wpid, head(rem_jobs));
-                xat_unified_pool_loop(tail(rem_jobs), pending, alive, ph_map, nrg, map_put(nactive, wpid, head(rem_jobs)))
+                xat_unified_pool_loop(tail(rem_jobs), pending, alive, ph_map, nrg, map_put(active, wpid, head(rem_jobs)))
             }
         } else {
             xat_unified_pool_loop(rem_jobs, pending, alive, ph_map, rg_map, active)

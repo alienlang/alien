@@ -1341,42 +1341,51 @@
 
 ;; Validate packed BTBL framing and local .cdata bounds before exposing an XAO7 payload.
 (def xal-validate-btbl-bin ((bin str) (pos i64) (n i64) (clen i64)) -> bool
-  (if (fx= pos n)
-    t
-    (let ((p1 (xal-btbl-field-end bin pos n clen 16)))
-      (if (fx< p1 0)
-        nil
-        (let ((p2 (xal-btbl-field-end bin p1 n clen 1)))
-          (and (fx>= p2 0) (xal-validate-btbl-bin bin p2 n clen)))))))
+  (cond
+    ((fx= pos n) t)
+    ((fx> (fx+ pos 8) n) nil)
+    (t
+     (let* ((clo (bytes-u32-at bin pos))
+            (name (bytes-u32-at bin (fx+ pos 4))))
+       (if (and (not (fx= clo 4294967295)) (not (fx= name 4294967295)))
+         (and (fx<= (fx+ clo 16) clen)
+              (fx< name clen)
+              (xal-validate-btbl-bin bin (fx+ pos 8) n clen))
+         (let ((p1 (xal-btbl-field-end bin pos n clen 16)))
+           (if (fx< p1 0)
+             nil
+             (let ((p2 (xal-btbl-field-end bin p1 n clen 1)))
+               (and (fx>= p2 0) (xal-validate-btbl-bin bin p2 n clen))))))))))
 
 ;; Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 (def xal-decode-xao2 ((raw str))
   (let ((n (len raw)))
     (if (or (fx< n 92) (not (string-eq-at raw 0 "XAO7")))
       (error "Invalid XAO7 magic or truncated header")
-      (let* ((flags (xal-read-u32-at raw 4))
+      ;; All fixed-offset reads below fit in the checked 92-byte header.
+      (let* ((flags (bytes-u32-at raw 4))
              (is-a64 (not (fx= (fxand flags 16) 0)))
-             (l-id (xal-check-sec-len (xal-read-u32-at raw 8) "obj_id"))
-             (l-in (xal-check-sec-len (xal-read-u32-at raw 12) "init_sym"))
-             (l-tb (xal-check-sec-len (xal-read-u32-at raw 16) "text"))
-             (l-gb (xal-check-sec-len (xal-read-u32-at raw 20) "gdata"))
-             (l-mb (xal-check-sec-len (xal-read-u32-at raw 24) "mdata"))
-             (l-cb (xal-check-sec-len (xal-read-u32-at raw 28) "cdata"))
-             (l-td (xal-check-sec-len (xal-read-u32-at raw 32) "text_defs"))
-             (l-gd (xal-check-sec-len (xal-read-u32-at raw 36) "gdata_defs"))
-             (l-md (xal-check-sec-len (xal-read-u32-at raw 40) "mdata_defs"))
-             (l-cd (xal-check-sec-len (xal-read-u32-at raw 44) "cdata_defs"))
-             (l-tr (xal-check-sec-len (xal-read-u32-at raw 48) "text_rel32"))
-             (l-cr (xal-check-sec-len (xal-read-u32-at raw 52) "cdata_rel64"))
-             (l-rs (xal-check-sec-len (xal-read-u32-at raw 56) "rel_syms"))
-             (l-ex (xal-check-sec-len (xal-read-u32-at raw 60) "exports"))
-             (l-xc (xal-check-sec-len (xal-read-u32-at raw 64) "xclo_defs"))
-             (l-ue (xal-check-sec-len (xal-read-u32-at raw 68) "uexp"))
-             (l-uc (xal-check-sec-len (xal-read-u32-at raw 72) "uchk"))
-             (l-ce (xal-check-sec-len (xal-read-u32-at raw 76) "cexp"))
-             (l-cc (xal-check-sec-len (xal-read-u32-at raw 80) "cchk"))
-             (l-bt (xal-check-sec-len (xal-read-u32-at raw 84) "btbl"))
-             (ute-raw (xal-read-u32-at raw 88))
+             (l-id (xal-check-sec-len (bytes-u32-at raw 8) "obj_id"))
+             (l-in (xal-check-sec-len (bytes-u32-at raw 12) "init_sym"))
+             (l-tb (xal-check-sec-len (bytes-u32-at raw 16) "text"))
+             (l-gb (xal-check-sec-len (bytes-u32-at raw 20) "gdata"))
+             (l-mb (xal-check-sec-len (bytes-u32-at raw 24) "mdata"))
+             (l-cb (xal-check-sec-len (bytes-u32-at raw 28) "cdata"))
+             (l-td (xal-check-sec-len (bytes-u32-at raw 32) "text_defs"))
+             (l-gd (xal-check-sec-len (bytes-u32-at raw 36) "gdata_defs"))
+             (l-md (xal-check-sec-len (bytes-u32-at raw 40) "mdata_defs"))
+             (l-cd (xal-check-sec-len (bytes-u32-at raw 44) "cdata_defs"))
+             (l-tr (xal-check-sec-len (bytes-u32-at raw 48) "text_rel32"))
+             (l-cr (xal-check-sec-len (bytes-u32-at raw 52) "cdata_rel64"))
+             (l-rs (xal-check-sec-len (bytes-u32-at raw 56) "rel_syms"))
+             (l-ex (xal-check-sec-len (bytes-u32-at raw 60) "exports"))
+             (l-xc (xal-check-sec-len (bytes-u32-at raw 64) "xclo_defs"))
+             (l-ue (xal-check-sec-len (bytes-u32-at raw 68) "uexp"))
+             (l-uc (xal-check-sec-len (bytes-u32-at raw 72) "uchk"))
+             (l-ce (xal-check-sec-len (bytes-u32-at raw 76) "cexp"))
+             (l-cc (xal-check-sec-len (bytes-u32-at raw 80) "cchk"))
+             (l-bt (xal-check-sec-len (bytes-u32-at raw 84) "btbl"))
+             (ute-raw (bytes-u32-at raw 88))
              (ute (if (fx= ute-raw 4294967295) nil ute-raw))
              (p0 92)
              (p1 (fx+ p0 l-id))
@@ -3125,18 +3134,22 @@
 (def xal-pack-phdr ((flags i64) (off i64) (vaddr i64) (filesz i64) (memsz i64)) -> str
   (xal-pack-phdr-align flags off vaddr filesz memsz 4096))
 
-;;; Register packed global defs-bin into sym-va HAMT, checking [0, sec-len] bounds
+;; Register packed definitions into the symbol map, preserving wire order and offset diagnostics.
 (def xal-reg-defs-loop ((defs-bin str) (pos i64) (n i64) (base-va i64) (sec-len i64) (obj-id str) (kind str) (sym-va xal-IntMap)) -> vec
-  (if (fx>= pos n)
-    (vec sym-va nil)
-    (let* ((def-off (xal-read-u32-at defs-bin pos))
-           (slen (xal-read-u32-at defs-bin (fx+ pos 4)))
-           (s0 (fx+ pos 8))
-           (sym (xal-read-slice-at defs-bin s0 slen "def sym"))
-           (s1 (fx+ s0 slen)))
-      (if (or (fx< def-off 0) (fx> def-off sec-len))
-        (vec nil (bytes-concat (list "Object " obj-id ": " kind " " sym " offset " (str def-off) " out of range")))
-        (xal-reg-defs-loop defs-bin s1 n base-va sec-len obj-id kind (put sym-va sym (fx+ base-va def-off)))))))
+  (cond
+    ((fx>= pos n) (vec sym-va nil))
+    ((fx> (fx+ pos 8) n) (error "Truncated or malformed binary u32"))
+    (t
+     (let* ((def-off (bytes-u32-at defs-bin pos))
+            (slen (bytes-u32-at defs-bin (fx+ pos 4)))
+            (s0 (fx+ pos 8))
+            (s1 (fx+ s0 slen)))
+       (if (or (fx> s1 n) (fx> slen 268435456))
+         (error "Truncated or malformed binary def sym")
+         (let ((sym (sub defs-bin s0 s1)))
+           (if (fx> def-off sec-len)
+             (vec nil (bytes-concat (list "Object " obj-id ": " kind " " sym " offset " (str def-off) " out of range")))
+             (xal-reg-defs-loop defs-bin s1 n base-va sec-len obj-id kind (put sym-va sym (fx+ base-va def-off))))))))))
 
 ;; Register a section's packed global definitions into the global symbol-to-VA map.
 (def xal-reg-defs ((defs-bin str) (base-va i64) (sec-len i64) (meta vec) (sym-va xal-IntMap))
@@ -3245,48 +3258,47 @@
 
 ;;; AArch64 per-object x16 veneer island planner (deduplicated by target VA per object)
 ;; Reserve a 16-byte deduplicated x16 branch veneer slot when an AArch64 branch target exceeds threshold distance.
-(def xal-a64-add-veneer ((tva i64) (pc i64) (thresh i64) (vmap xal-IdxIntMap) (vlist-rev xal-IntList) (next-voff i64))
-  (let* ((delta (fx- tva pc))
-         (abs-d (if (fx< delta 0) (fx- 0 delta) delta)))
-    (if (and (fx>= abs-d thresh) (null (get vmap tva)))
-      (let ((vva (fx+ 4194304 next-voff)))
-        (values (put vmap tva vva) (cons tva vlist-rev) (fx+ next-voff 16)))
-      (values vmap vlist-rev next-voff))))
+(def xal-a64-add-veneer ((tva i64) (vmap xal-IdxIntMap) (vlist-rev xal-IntList) (next-voff i64))
+  (if (get vmap tva)
+    (values vmap vlist-rev next-voff)
+    (let ((vva (fx+ 4194304 next-voff)))
+      (values (put vmap tva vva) (cons tva vlist-rev) (fx+ next-voff 16)))))
 
-;; Scan an object's AArch64 CALL26/JUMP26 relocations to plan out-of-range x16 veneer slots.
-(def xal-a64-scan-obj-rels ((tr str) (pos i64) (rlen i64) (obj-off i64) (sym-v256 xal-StrV256) (sym-va xal-IntMap) (thresh i64) (vmap xal-IdxIntMap) (vlist-rev xal-IntList) (next-voff i64))
+;; Test the inclusive veneer threshold in either direction without taking an absolute value.
+(def xal-a64-outside-thresh ((delta i64) (thresh i64)) -> bool
+  (or (fx>= delta thresh) (fx<= delta (fx- 0 thresh))))
+
+;; Pack the current text addresses for an object's external symbols. Zero means unresolved at layout time.
+(def xal-a64-text-vas-loop ((bin str) (pos i64) (n i64) (sym-va xal-IntMap) (chunks xal-StrList)) -> str
+  (if (fx>= pos n)
+    (bytes-concat (reverse chunks))
+    (bind (sym next) (xal-read-str-at bin pos)
+      (let ((va (get sym-va sym)))
+        (xal-a64-text-vas-loop bin next n sym-va (cons (bytes-u64 (if va va 0)) chunks))))))
+
+;; Plan out-of-range CALL26/JUMP26 veneer slots using one packed text-address lookup per branch.
+(def xal-a64-scan-obj-rels ((tr str) (pos i64) (rlen i64) (text-va i64) (text-vas str) (thresh i64) (vmap xal-IdxIntMap) (vlist-rev xal-IntList) (next-voff i64))
   (if (fx>= pos rlen)
     (values vmap vlist-rev next-voff)
-    (let* ((raw-off (xal-read-u32-at tr pos))
-           (tc (xal-read-u32-at tr (fx+ pos 4)))
-           (kind (fxand (fxshr raw-off 29) 7))
-           (rel-off (fxand raw-off 536870911)))
-      (if (or (fx= kind 0) (fx= kind 1))
-        (let ((tva (if (fx>= tc 2147483648)
-                     (if (fx= (fxand (fxshr tc 29) 3) 0)
-                       (fx+ 4194304 (fx+ obj-off (fxand tc 536870911)))
-                       nil)
-                     (get sym-va (xal-v256-ref sym-v256 tc)))))
-          (if (null tva)
-            (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen obj-off sym-v256 sym-va thresh vmap vlist-rev next-voff)
-            (let ((pc (fx+ 4194304 (fx+ obj-off rel-off))))
-              (bind (vm2 vl2 nv2) (xal-a64-add-veneer tva pc thresh vmap vlist-rev next-voff)
-                (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen obj-off sym-v256 sym-va thresh vm2 vl2 nv2)))))
-        (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen obj-off sym-v256 sym-va thresh vmap vlist-rev next-voff)))))
-
-;; Pre-unpack external relocation symbol vectors for all objects with .text relocations before AArch64 veneer layout.
-(def xal-build-sym-v256-map ((iobjs (list xal-IdxObjPair)) (acc (map i64 xal-StrV256))) -> (map i64 xal-StrV256)
-  (if (null iobjs)
-    acc
-    (let* ((pair (car iobjs))
-           (idx (car pair))
-           (obj (cdr pair)))
-      (if (fx> (len (at obj 11)) 0)
-        (xal-build-sym-v256-map (cdr iobjs) (put acc idx (xal-unpack-syms-v256 (at obj 13))))
-        (xal-build-sym-v256-map (cdr iobjs) acc)))))
+    ;; XAO7 decoding and XAO1 packing guarantee 8-byte records. Read the
+    ;; target only for CALL26/JUMP26; other kinds are checked during patching.
+    (let ((raw-off (bytes-u32-at tr pos)))
+      (if (fx< raw-off 1073741824)
+        (let* ((tc (bytes-u32-at tr (fx+ pos 4)))
+               (tva (cond
+                      ((fx>= tc 2684354560) 0)
+                      ((fx>= tc 2147483648) (fx+ text-va (fxand tc 536870911)))
+                      ((fx< tc (fxshr (len text-vas) 3)) (bytes-u64-at text-vas (fxshl tc 3)))
+                      (t (error "Relocation symbol index out of bounds"))))
+               (pc (fx+ text-va (fxand raw-off 536870911))))
+          (if (and (not (fx= tva 0)) (xal-a64-outside-thresh (fx- tva pc) thresh))
+            (bind (vm2 vl2 nv2) (xal-a64-add-veneer tva vmap vlist-rev next-voff)
+              (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen text-va text-vas thresh vm2 vl2 nv2))
+            (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen text-va text-vas thresh vmap vlist-rev next-voff)))
+        (xal-a64-scan-obj-rels tr (fx+ pos 8) rlen text-va text-vas thresh vmap vlist-rev next-voff)))))
 
 ;; Compute per-object AArch64 veneer tables and slot counts across all linked objects.
-(def xal-a64-scan-objs ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (sym-v256-map (map i64 xal-StrV256)) (sym-va xal-IntMap) (thresh i64) (obj-vmaps (map i64 xal-IdxIntMap)) (obj-vlists (map i64 xal-IntList)) (ven-counts xal-IdxIntMap))
+(def xal-a64-scan-objs ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (sym-va xal-IntMap) (thresh i64) (obj-vmaps (map i64 xal-IdxIntMap)) (obj-vlists (map i64 xal-IntList)) (ven-counts xal-IdxIntMap))
   (if (null iobjs)
     (values obj-vmaps obj-vlists ven-counts)
     (let* ((pair (car iobjs))
@@ -3295,16 +3307,17 @@
            (tr (at obj 11))
            (rlen (len tr)))
       (if (fx= rlen 0)
-        (xal-a64-scan-objs (cdr iobjs) toffs-map sym-v256-map sym-va thresh obj-vmaps obj-vlists ven-counts)
-        (let* ((sym-v256 (get sym-v256-map idx))
+        (xal-a64-scan-objs (cdr iobjs) toffs-map sym-va thresh obj-vmaps obj-vlists ven-counts)
+        (let* ((rs (at obj 13))
+               (text-vas (xal-a64-text-vas-loop rs 0 (len rs) sym-va nil))
                (obj-off (get toffs-map idx))
                (ven-start (fx+ obj-off (len (at obj 3)))))
-          (bind (vm2 vl-rev _nv2) (xal-a64-scan-obj-rels tr 0 rlen obj-off sym-v256 sym-va thresh (map) nil ven-start)
+          (bind (vm2 vl-rev _nv2) (xal-a64-scan-obj-rels tr 0 rlen (fx+ 4194304 obj-off) text-vas thresh (map) nil ven-start)
             (if (null vl-rev)
-              (xal-a64-scan-objs (cdr iobjs) toffs-map sym-v256-map sym-va thresh obj-vmaps obj-vlists ven-counts)
+              (xal-a64-scan-objs (cdr iobjs) toffs-map sym-va thresh obj-vmaps obj-vlists ven-counts)
               (let ((vl (reverse vl-rev)))
                 (xal-a64-scan-objs
-                  (cdr iobjs) toffs-map sym-v256-map sym-va thresh
+                  (cdr iobjs) toffs-map sym-va thresh
                   (put obj-vmaps idx vm2)
                   (put obj-vlists idx vl)
                   (put ven-counts idx (xal-list-len vl)))))))))))
@@ -3315,14 +3328,14 @@
     (values vmap vlist-rev next-voff)
     (let* ((tva (get sym-va (car init-syms)))
            (pc (fx+ 4194304 cur-off)))
-      (if (null tva)
-        (xal-a64-scan-inits (cdr init-syms) (fx+ cur-off 4) sym-va thresh vmap vlist-rev next-voff)
-        (bind (vm2 vl2 nv2) (xal-a64-add-veneer tva pc thresh vmap vlist-rev next-voff)
-          (xal-a64-scan-inits (cdr init-syms) (fx+ cur-off 4) sym-va thresh vm2 vl2 nv2))))))
+      (if (and tva (xal-a64-outside-thresh (fx- tva pc) thresh))
+        (bind (vm2 vl2 nv2) (xal-a64-add-veneer tva vmap vlist-rev next-voff)
+          (xal-a64-scan-inits (cdr init-syms) (fx+ cur-off 4) sym-va thresh vm2 vl2 nv2))
+        (xal-a64-scan-inits (cdr init-syms) (fx+ cur-off 4) sym-va thresh vmap vlist-rev next-voff)))))
 
 ;; Plan all per-object and xa_init_program AArch64 veneers for the current .text layout iteration.
-(def xal-collect-a64-veneers ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (sym-v256-map (map i64 xal-StrV256)) (sym-va xal-IntMap) (init-off i64) (init-syms xal-StrList) (init-end i64) (thresh i64)) -> vec
-  (bind (obj-vmaps obj-vlists vc1) (xal-a64-scan-objs iobjs toffs-map sym-v256-map sym-va thresh (map) (map) (map))
+(def xal-collect-a64-veneers ((iobjs (list xal-IdxObjPair)) (toffs-map xal-IdxIntMap) (sym-va xal-IntMap) (init-off i64) (init-syms xal-StrList) (init-end i64) (thresh i64)) -> vec
+  (bind (obj-vmaps obj-vlists vc1) (xal-a64-scan-objs iobjs toffs-map sym-va thresh (map) (map) (map))
     (bind (init-vmap init-vl-rev codeend) (xal-a64-scan-inits init-syms (fx+ init-off 16) sym-va thresh (map) nil init-end)
       (let* ((init-vl (reverse init-vl-rev))
              (vc2 (if (null init-vl) vc1 (put vc1 -1 (xal-list-len init-vl)))))
@@ -3343,7 +3356,7 @@
        (xal-map-fx-keys-eq (map-keys m1) m1 m2)))
 
 ;; Iterate AArch64 .text layout and veneer planning (up to 64 rounds) until veneer counts reach a fixed point.
-(def xal-p1-layout-a64-loop ((iobjs (list xal-IdxObjPair)) (sym-v256-map (map i64 xal-StrV256)) (thresh i64) (ven-counts xal-IdxIntMap) (iter i64)) -> vec
+(def xal-p1-layout-a64-loop ((iobjs (list xal-IdxObjPair)) (thresh i64) (ven-counts xal-IdxIntMap) (iter i64)) -> vec
   (if (fx>= iter 64)
     (vec nil nil 0 0 nil nil nil nil nil nil nil 0 "AArch64 veneer layout failed to converge")
     (let* ((r (xal-p1-text-start iobjs t ven-counts))
@@ -3358,18 +3371,17 @@
                (rt-iobjs (at r 5))
                (nonrt-iobjs (at r 6))
                (codeend0 (at r 8))
-               (vres (xal-collect-a64-veneers iobjs toffs-map sym-v256-map sym-va1 init-off init-syms init-end thresh))
+               (vres (xal-collect-a64-veneers iobjs toffs-map sym-va1 init-off init-syms init-end thresh))
                (new-vc (at vres 5)))
           (if (xal-map-fx-eq ven-counts new-vc)
             (vec toffs-map init-syms init-off init-end sym-va1 rt-iobjs nonrt-iobjs
                  (at vres 0) (at vres 1) (at vres 2) (at vres 3) codeend0 nil)
-            (xal-p1-layout-a64-loop iobjs sym-v256-map thresh new-vc (fx+ iter 1))))))))
+            (xal-p1-layout-a64-loop iobjs thresh new-vc (fx+ iter 1))))))))
 
 ;; Execute Pass 1a .text layout, running iterative veneer convergence on AArch64 or a single pass on x86-64.
 (def xal-p1-layout-text ((iobjs (list xal-IdxObjPair)) (is-a64 bool) (veneer-thresh i64)) -> vec
   (if is-a64
-    (let ((sym-v256-map (xal-build-sym-v256-map iobjs (map))))
-      (xal-p1-layout-a64-loop iobjs sym-v256-map veneer-thresh (map) 0))
+    (xal-p1-layout-a64-loop iobjs veneer-thresh (map) 0)
     (let ((r (xal-p1-text-start iobjs nil nil)))
       (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) nil nil nil nil (at r 8) (at r 7)))))
 
@@ -3513,19 +3525,26 @@
       (fx+ 4194304 (fx+ (get toffs-map idx) eff-ute))
       nil)))
 
-;; Scan one object's packed BTBL table, emitting 24-byte backtrace entries on the fast path when all refs are local.
-(def xal-collect-btbl-bin ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
-  (if (fx>= pos n)
-    (vec has-ext n-bt chunks)
-    (let ((cdata-va (car cinfo))
-          (cdata-len (cdr cinfo)))
-      (bind (clo-v p1) (xal-read-btbl-va-or-sym bin pos cdata-va cdata-len 16)
-        (bind (cstr-v p2) (xal-read-btbl-va-or-sym bin p1 cdata-va cdata-len 1)
-          (let* ((ext-now (or has-ext (stringp clo-v) (stringp cstr-v)))
-                 (nch (if ext-now
-                        nil
-                        (cons (bytes-u64 0) (cons (bytes-u64 clo-v) (cons (bytes-u64 cstr-v) chunks))))))
-            (xal-collect-btbl-bin bin p2 n cinfo ext-now (fx+ n-bt 1) nch)))))))
+;; Emit fixed-width local BTBL rows directly and fall back to the symbolic decoder for external fields.
+(def xal-collect-btbl-bin ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (has-ext bool) (n-bt i64) (chunks xal-StrList) (zero str)) -> vec
+  (cond
+    ((fx>= pos n) (vec has-ext n-bt chunks))
+    ((fx> (fx+ pos 8) n) (error "Truncated or malformed binary u32"))
+    (t
+     (let* ((clo (bytes-u32-at bin pos))
+            (name (bytes-u32-at bin (fx+ pos 4)))
+            (cva (car cinfo))
+            (clen (cdr cinfo)))
+       (if (and (not (fx= clo 4294967295)) (not (fx= name 4294967295)))
+         (if (or (fx> (fx+ clo 16) clen) (fx>= name clen))
+           (error "btbl cdata offset out of range")
+           (let ((nch (if has-ext nil
+                        (cons zero (cons (bytes-u64 (fx+ cva clo)) (cons (bytes-u64 (fx+ cva name)) chunks))))))
+             (xal-collect-btbl-bin bin (fx+ pos 8) n cinfo has-ext (fx+ n-bt 1) nch zero)))
+         (bind (_clo p1) (xal-read-btbl-va-or-sym bin pos cva clen 16)
+           (bind (_name p2) (xal-read-btbl-va-or-sym bin p1 cva clen 1)
+             ;; One or both fields are external, so the entire table needs the slow path.
+             (xal-collect-btbl-bin bin p2 n cinfo t (fx+ n-bt 1) nil zero))))))))
 
 ;; Scan a legacy non-runtime object's EXPORT table as fallback BTBL entries when the object carries no BTBL section.
 (def xal-collect-btbl-exp-fallback ((bin str) (pos i64) (n i64) (cinfo xal-IntPair) (has-ext bool) (n-bt i64) (chunks xal-StrList)) -> vec
@@ -3562,7 +3581,7 @@
            (elen (len ebin))
            (r (cond
                 ((fx> btlen 0)
-                 (xal-collect-btbl-bin btbin 0 btlen cinfo has-ext n-bt chunks))
+                 (xal-collect-btbl-bin btbin 0 btlen cinfo has-ext n-bt chunks (bytes-u64 0)))
                 ((and (not (at obj 2)) (fx> elen 0))
                  (xal-collect-btbl-exp-fallback ebin 0 elen cinfo has-ext n-bt chunks))
                 (t (vec has-ext n-bt chunks))))
@@ -3904,66 +3923,64 @@
     ((fx< tc (fxshr (len vas-bin) 3)) (bytes-u64-at vas-bin (fxshl tc 3)))
     (t (error "Relocation symbol index out of bounds"))))
 
-;; Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-(def xal-patch-text-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-bin str) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
+;; Apply sorted x86-64 PC-relative relocations. The bias translates object offsets into a job's text slice.
+(def xal-patch-text-loop ((tbytes str) (tlim i64) (pc-base i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-bin str) (bias i64) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
   (if (fx>= pos rend)
     (let ((c2 (if (fx< prev tlim) (cons (sub tbytes prev tlim) chunks) chunks)))
       (vec (bytes-concat (reverse c2)) nil))
     ;; The XAO7 decoder and XAO1 packer guarantee 8-byte records; the primitive still checks bounds.
-    (let* ((rel-off (bytes-u32-at rel-bin pos))
-           (tc (bytes-u32-at rel-bin (fx+ pos 4))))
+    (let* ((rel-off (fx- (bytes-u32-at rel-bin pos) bias))
+           (end (fx+ rel-off 4)))
       (cond
-        ((or (fx< rel-off 0) (fx> (fx+ rel-off 4) tlim))
+        ((fx> end tlim)
          (vec nil (cat "Object " obj-id ": TEXT_REL32 offset out of range")))
         ((fx< rel-off prev)
          (vec nil (cat "Object " obj-id ": overlapping or unsorted TEXT_REL32")))
         (t
-         (let ((tva (xal-resolve-target tc base-vas vas-bin)))
+         (let* ((tc (bytes-u32-at rel-bin (fx+ pos 4)))
+                (tva (xal-resolve-target tc base-vas vas-bin)))
            (if (null tva)
              (vec nil (cat "Object " obj-id ": local relocation targets unallocated section"))
-             (let ((rel (fx- tva (fx+ text-va (fx+ rel-off 4)))))
+             (let ((rel (fx- tva (fx+ pc-base rel-off))))
                (if (or (fx< rel -2147483648) (fx> rel 2147483647))
                  (vec nil (cat "Object " obj-id ": TEXT_REL32 overflow"))
                  (let* ((c1 (if (fx> rel-off prev) (cons (sub tbytes prev rel-off) chunks) chunks))
                         (c2 (cons (bytes-u32 rel) c1)))
-                   (xal-patch-text-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin (fx+ rel-off 4) c2 obj-id)))))))))))
+                   (xal-patch-text-loop tbytes tlim pc-base rel-bin (fx+ pos 8) rend base-vas vas-bin bias end c2 obj-id)))))))))))
 
 ;; Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-(def xal-patch-text-a64-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-bin str) (a64-cfg vec) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
+(def xal-patch-text-a64-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-bin str) veneer-map (thresh i64) (bias i64) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
   (if (fx>= pos rend)
     (let ((c2 (if (fx< prev tlim) (cons (sub tbytes prev tlim) chunks) chunks)))
       (vec (bytes-concat (reverse c2)) nil))
     (let* ((raw-off (bytes-u32-at rel-bin pos))
-           (tc (bytes-u32-at rel-bin (fx+ pos 4)))
-           (kind (fxand (fxshr raw-off 29) 7))
-           (rel-off (fxand raw-off 536870911))
-           (rsize (if (fx>= kind 2) 8 4)))
+           (kind (fxshr raw-off 29))
+           (rel-off (fx- (fxand raw-off 536870911) bias))
+           (end (fx+ rel-off (if (fx>= kind 2) 8 4))))
       (cond
-        ((or (fx< kind 0) (fx> kind 3))
+        ((fx> kind 3)
          (vec nil (cat "Object " obj-id ": unknown AArch64 relocation kind")))
-        ((and (fx< kind 3) (not (fx= (fxand rel-off 3) 0)))
+        ((and (fx< kind 3) (not (fx= (fxand (fxand raw-off 536870911) 3) 0)))
          (vec nil (cat "Object " obj-id ": unaligned AArch64 text relocation")))
-        ((or (fx< rel-off 0) (fx> (fx+ rel-off rsize) tlim))
+        ((fx> end tlim)
          (vec nil (cat "Object " obj-id ": AArch64 text relocation offset out of range")))
         ((fx< rel-off prev)
          (vec nil (cat "Object " obj-id ": overlapping or unsorted AArch64 text relocation")))
         (t
-         (let ((tva (xal-resolve-target tc base-vas vas-bin)))
+         (let* ((tc (bytes-u32-at rel-bin (fx+ pos 4)))
+                (tva (xal-resolve-target tc base-vas vas-bin)))
            (if (null tva)
              (vec nil (cat "Object " obj-id ": local relocation targets unallocated section"))
              (let ((pc (fx+ text-va rel-off))
                    (c1 (if (fx> rel-off prev) (cons (sub tbytes prev rel-off) chunks) chunks)))
                (cond
-                 ((or (fx= kind 0) (fx= kind 1))
-                  (let* ((veneer-map (at a64-cfg 0))
-                         (thresh (at a64-cfg 1))
-                         (raw-d (fx- tva pc))
-                         (abs-d (if (fx< raw-d 0) (fx- 0 raw-d) raw-d))
-                         (use-v (fx>= abs-d thresh))
+                 ((fx< kind 2)
+                  (let* ((raw-d (fx- tva pc))
+                         (use-v (xal-a64-outside-thresh raw-d thresh))
                          (eff-tva (if use-v (and veneer-map (get veneer-map tva)) tva)))
                     (if (null eff-tva)
                       (vec nil (cat "Object " obj-id ": missing AArch64 veneer for target"))
-                      (let ((delta (fx- eff-tva pc)))
+                      (let ((delta (if use-v (fx- eff-tva pc) raw-d)))
                         (if (or (not (fx= (fxand delta 3) 0))
                                 (fx< delta -134217728)
                                 (fx> delta 134217724))
@@ -3971,10 +3988,10 @@
                           (let* ((base-op (if (fx= kind 0) 2483027968 335544320))
                                  (word (fxor base-op (fxand (fxshr delta 2) 67108863)))
                                  (c2 (cons (bytes-u32 word) c1)))
-                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin a64-cfg (fx+ rel-off 4) c2 obj-id)))))))
+                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin veneer-map thresh bias end c2 obj-id)))))))
                  ((fx= kind 2)
-                  (let* ((w0 (xal-read-u32-at tbytes rel-off))
-                         (w1 (xal-read-u32-at tbytes (fx+ rel-off 4)))
+                  (let* ((w0 (bytes-u32-at tbytes rel-off))
+                         (w1 (bytes-u32-at tbytes (fx+ rel-off 4)))
                          (rd (fxand w0 31)))
                     (if (not (and (fx= (fxand w0 2667577344) 2415919104)
                                   (fx= (fxand w1 4290772992) 2432696320)
@@ -3991,10 +4008,10 @@
                                  (lo12 (fxand tva 4095))
                                  (add-w (fxor 2432696320 (fxor (fxshl lo12 10) (fxor (fxshl rd 5) rd))))
                                  (c2 (cons (cat (bytes-u32 adrp-w) (bytes-u32 add-w)) c1)))
-                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin a64-cfg (fx+ rel-off 8) c2 obj-id)))))))
+                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin veneer-map thresh bias end c2 obj-id)))))))
                  (t
                   (let ((c2 (cons (bytes-u64 tva) c1)))
-                    (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin a64-cfg (fx+ rel-off 8) c2 obj-id))))))))))))
+                    (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin veneer-map thresh bias end c2 obj-id))))))))))))
 
 ;; Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
 (def xal-patch-cdata-loop ((cbytes str) (clen i64) (rel-bin str) (pos i64) (rlen i64) (base-vas (vec i64)) (vas-bin str) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
@@ -4017,9 +4034,19 @@
                     (c2 (cons (bytes-u64 tva) c1)))
                (xal-patch-cdata-loop cbytes clen rel-bin (fx+ pos 8) rlen base-vas vas-bin (fx+ rel-off 8) c2 obj-id)))))))))
 
+;; Patch a job's private .text slice using object-relative relocation offsets and the original section bases.
+(def xal-patch-job-text ((tb str) (tr str) (rstart i64) (rend i64) (bias i64) (bvas (vec i64)) (vas-bin str) a64-cfg (oid str)) -> vec
+  (if (fx= rstart rend)
+    (vec tb nil)
+    (let* ((text-va (fx+ (at bvas 0) bias))
+           (tlim (len tb)))
+      (if a64-cfg
+        (xal-patch-text-a64-loop tb tlim text-va tr rstart rend bvas vas-bin (at a64-cfg 0) (at a64-cfg 1) bias 0 nil oid)
+        (xal-patch-text-loop tb tlim (fx+ text-va 4) tr rstart rend bvas vas-bin bias 0 nil oid)))))
+
 ;;; Patch job vec (11 slots):
 ;;; kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
-;;; kind=1 (text slice): #(1 key tb tr (vec t0 t1 r0 r1) nil bvas vbin oid work-size a64-cfg)
+;;; kind=1 (text slice): #(1 key tb tr (vec text-bias r0 r1) nil bvas vbin oid work-size a64-cfg)
 ;;; kind=2 (cdata only): #(2 key nil nil cb cr bvas vbin oid work-size a64-cfg)
 ;; Execute one relocation-patching job (whole object, split .text slice, or .cdata-only) inside a temporary arena.
 (def xal-exec-patch-job ((job vec)) -> vec
@@ -4037,10 +4064,7 @@
                 (tr (at job 3))
                 (cb (at job 4))
                 (cr (at job 5))
-                (pt-res (cond
-                          ((fx= (len tr) 0) (vec tb nil))
-                          (a64-cfg (xal-patch-text-a64-loop tb (len tb) (at bvas 0) tr 0 (len tr) bvas vas-bin a64-cfg 0 nil oid))
-                          (t (xal-patch-text-loop tb (len tb) (at bvas 0) tr 0 (len tr) bvas vas-bin 0 nil oid)))))
+                (pt-res (xal-patch-job-text tb tr 0 (len tr) 0 bvas vas-bin a64-cfg oid)))
            (if (at pt-res 1)
              (vec 'err key (at pt-res 1))
              (let ((pc-res (if (fx= (len cr) 0)
@@ -4053,9 +4077,7 @@
          (let* ((tb (at job 2))
                 (tr (at job 3))
                 (rng (at job 4))
-                (pt-res (if a64-cfg
-                          (xal-patch-text-a64-loop tb (at rng 1) (at bvas 0) tr (at rng 2) (at rng 3) bvas vas-bin a64-cfg (at rng 0) nil oid)
-                          (xal-patch-text-loop tb (at rng 1) (at bvas 0) tr (at rng 2) (at rng 3) bvas vas-bin (at rng 0) nil oid))))
+                (pt-res (xal-patch-job-text tb tr (at rng 1) (at rng 2) (at rng 0) bvas vas-bin a64-cfg oid)))
            (if (at pt-res 1)
              (vec 'err key (at pt-res 1))
              (vec 'ok key (at pt-res 0)))))
@@ -4165,10 +4187,12 @@
                    (o2 (if a64-cfg (fxand r2 536870911) r2))
                    (o3 (if a64-cfg (fxand r3 536870911) r3)))
               (if (and (fx<= o1 o2) (fx<= o2 o3) (fx<= o3 tlen))
-                (let* ((j0 (vec 1 (fx+ basek 1) tb tr (vec 0 o1 0 q1) nil bvas vbin oid q1 job-a64))
-                       (j1 (vec 1 (fx+ basek 2) tb tr (vec o1 o2 q1 q2) nil bvas vbin oid (fx- q2 q1) job-a64))
-                       (j2 (vec 1 (fx+ basek 3) tb tr (vec o2 o3 q2 q3) nil bvas vbin oid (fx- q3 q2) job-a64))
-                       (j3 (vec 1 (fx+ basek 4) tb tr (vec o3 tlen q3 trlen) nil bvas vbin oid (fx- trlen q3) job-a64))
+                ;; Send each worker only its own text and relocation bytes instead of four copies
+                ;; of each object. The relocation offsets on the wire remain object-relative.
+                (let* ((j0 (vec 1 (fx+ basek 1) (sub tb 0 o1) (sub tr 0 q1) (vec 0 0 q1) nil bvas vbin oid q1 job-a64))
+                       (j1 (vec 1 (fx+ basek 2) (sub tb o1 o2) (sub tr q1 q2) (vec o1 0 (fx- q2 q1)) nil bvas vbin oid (fx- q2 q1) job-a64))
+                       (j2 (vec 1 (fx+ basek 3) (sub tb o2 o3) (sub tr q2 q3) (vec o2 0 (fx- q3 q2)) nil bvas vbin oid (fx- q3 q2) job-a64))
+                       (j3 (vec 1 (fx+ basek 4) (sub tb o3 tlen) (sub tr q3 trlen) (vec o3 0 (fx- trlen q3)) nil bvas vbin oid (fx- trlen q3) job-a64))
                        (a1 (cons j3 (cons j2 (cons j1 (cons j0 acc)))))
                        (a2 (if (fx> crlen 0) (cons (vec 2 (fx+ basek 5) nil nil cb cr bvas vbin oid crlen job-a64) a1) a1)))
                   (xal-build-patch-jobs (cdr iobjs) toffs-map gva-map mva-map cva-map vas-map workers a64-cfg a2))
@@ -4620,7 +4644,7 @@
                                                                       (xal-build-btbl-slow iobjs (vec cva-map toffs-map is-a64 obj-vlists) sym-va mm4a mr4a)))
                                                                    (if mr4
                                                                      (values nil (xal-format-missing (reverse mr4)))
-                                                                     (let* ((exp-bytes (if has-btbl (bytes-concat (list pub-exp-bytes bt-bytes)) pub-exp-bytes))
+                                                                     (let* ((elf-tables (cons pub-exp-bytes bt-bytes))
                                                                             ;; Pass 2: Multicore Parallel Relocation Patching (huge .text split 4-way!)
                                                                             (pjobs (xal-build-patch-jobs iobjs toffs-map gva-map mva-map cva-map vas-map workers a64-cfg nil)))
                                                                        (bind (pmap perr)
@@ -4630,7 +4654,7 @@
                                                                            (xal-link-emit-elf64
                                                                              (vec start-va codeend dataoff datavaddr datasz dmemsz
                                                                                   iobjs toffs-map pmap init-off init-syms sym-va
-                                                                                  rt-iobjs nonrt-iobjs exp-bytes n-exps need-prof
+                                                                                  rt-iobjs nonrt-iobjs elf-tables n-exps need-prof
                                                                                   objs bss-size out-elf is-a64 obj-vlists init-vmap init-vlist veneer-thresh stage-info))))))))))))))))))))))))))))))))))))))))
 
 ;; Link XaoObjects into an ELF64 executable (verify arch/!unique/caps, Pass 1 layout, lazy xclo, Pass 2 parallel patch, emit).
@@ -4661,7 +4685,7 @@
          (sym-va (at st 11))
          (rt-iobjs (at st 12))
          (nonrt-iobjs (at st 13))
-         (exp-bytes (at st 14))
+         (tables (at st 14))
          (n-exps (at st 15))
          (need-prof (at st 16))
          (objs (at st 17))
@@ -4711,8 +4735,8 @@
                           (bind (dl4 ch9) (xal-emit-cdatas-patched nonrt-iobjs (fx+ dl3 np0) pmap ch8a)
                             (let* ((ep0 (xal-align-pad dl4 8))
                                    (ch9a (if (fx> ep0 0) (cons (xal-zeros ep0) ch9) ch9))
-                                   (ch10 (cons exp-bytes ch9a))
-                                   (dl5 (fx+ dl4 (fx+ ep0 (len exp-bytes))))
+                                   (ch10 (cons (cdr tables) (cons (car tables) ch9a)))
+                                   (dl5 (fx+ dl4 (fx+ ep0 (fx+ (len (car tables)) (len (cdr tables))))))
                                    (pp1 (xal-align-pad dl5 8))
                                    (ch10a (if (fx> pp1 0) (cons (xal-zeros pp1) ch10) ch10))
                                    (ch11 (if need-prof (cons (bytes-u64 0) ch10a) ch10a))
@@ -9998,9 +10022,51 @@
                                                                            cx
                                                                            (xal-st-check-btbl-elf ba 65624 4259840 4194480 4194508 "a64 btbl"))))))))))))))))))))))))))))))))))))))))
 
+;; A nonzero .text slice bias must not change branch PCs or local target bases on either architecture.
+(def xal-st-reloc-slice-bias ()
+  (let* ((tb (xal-zeros 16))
+         (base 4194304)
+         (bvas (vec base 0 0 0))
+         (vas (bytes-u64 (fx+ base 32)))
+         (tr (bytes-concat (list (bytes-u32 0) (bytes-u32 0) (bytes-u32 8) (bytes-u32 2147483648))))
+         (x64 (xal-patch-job-text tb tr 0 16 0 bvas vas nil "bias"))
+         (a64-cfg (vec nil 134217728))
+         (a64 (xal-patch-job-text tb tr 0 16 0 bvas vas a64-cfg "bias"))
+         (xb (xal-patch-job-text (sub tb 8 16) (sub tr 8 16) 0 8 8 bvas vas nil "bias"))
+         (ab (xal-patch-job-text (sub tb 8 16) (sub tr 8 16) 0 8 8 bvas vas a64-cfg "bias"))
+         (xo (xal-patch-job-text (sub tb 8 16) (sub tr 0 8) 0 8 8 bvas vas nil "bias"))
+         (ao (xal-patch-job-text (sub tb 8 16) (sub tr 0 8) 0 8 8 bvas vas a64-cfg "bias")))
+    (cond
+      ((or (at x64 1) (at a64 1) (at xb 1) (at ab 1)) "Relocation slice patch failed")
+      ((not (equal (at xb 0) (sub (at x64 0) 8 16))) "x86-64 relocation slice changed PC displacement")
+      ((not (equal (at ab 0) (sub (at a64 0) 8 16))) "AArch64 relocation slice changed PC displacement")
+      ((not (and (at xo 1) (at ao 1))) "Relocation before the slice was not rejected")
+      (t nil))))
+
+;; Check local BTBL boundary offsets and both orders of mixed local/external fields.
+(def xal-st-btbl-framing ()
+  (let* ((clo (bytes-u32 0))
+         (name (bytes-u32 15))
+         (ext (cat (bytes-u32 4294967295) (bytes-u32 1) "n"))
+         (local (cat clo name))
+         (ext-first (cat ext name local))
+         (ext-last (cat local clo ext)))
+    (cond
+      ((not (xal-validate-btbl-bin local 0 8 16)) "Local BTBL boundary offsets were rejected")
+      ((or (xal-validate-btbl-bin local 0 8 15)
+           (xal-validate-btbl-bin (cat clo (bytes-u32 16)) 0 8 16)
+           (xal-validate-btbl-bin local 0 7 16))
+       "Invalid local BTBL framing or offset was accepted")
+      ((not (and (xal-validate-btbl-bin ext-first 0 (len ext-first) 16)
+                 (xal-validate-btbl-bin ext-last 0 (len ext-last) 16)))
+       "Mixed local/external BTBL framing was rejected")
+      ((xal-validate-btbl-bin ext-last 0 (fx- (len ext-last) 1) 16)
+       "Truncated external BTBL field was accepted")
+      (t nil))))
+
 ;; Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 (def xal-st-a64-tests () (!fs !exec !actors !try)
-  (let* ((e0 (xal-st-init-freeze-top-order))
+  (let* ((e0 (or (xal-st-reloc-slice-bias) (xal-st-btbl-framing) (xal-st-init-freeze-top-order)))
          (e1 (if e0 e0 (xal-st-a64-xao6-and-parse)))
          (e2 (if e1 e1 (xal-st-a64-link-and-relocs)))
          (e3 (if e2 e2 (xal-st-a64-veneer-and-guards)))

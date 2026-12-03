@@ -110,13 +110,6 @@
 
   ;; ---- Spec indexing & validation ----
 
-  ;; Tests whether xs is a nil-terminated proper list.
-  (def- proper-list-p (xs) -> bool
-    (cond
-      ((null xs) t)
-      ((pairp xs) (proper-list-p (cdr xs)))
-      (t nil)))
-
   ;; Validates that args is a proper list containing only string tokens.
   (def- validate-args-strings (xs) -> bool
     (cond
@@ -164,28 +157,35 @@
        (ok (cat "-" short)))
       (t (err (cat "invalid short flag for --" name ": " short)))))
 
-  ;; Validates an option default against its kind, returning (ok . normalized) or (err . msg): flags take nil/t,
-  ;; str a string, multi-str a list of strings, and int/pos-int/f64 a value of that kind or a string its parser
-  ;; accepts (an exact-integer f64 default is widened to f64); nil is always allowed.
-  (def- check-default ((name str) (kind sym) default) -> CliResult
-    (let ((bad (err (cat "invalid default for --" name ": " (format-sexp default)))))
-      (cond
-        ((null default) (ok nil))
-        ((eq kind 'flag) (if (eq default t) (ok t) bad))
-        ((eq kind 'str) (if (stringp default) (ok default) bad))
-        ((eq kind 'multi-str) (if (validate-args-strings default) (ok default) bad))
-        ((stringp default)
-         (let ((pr (parse-typed-val (cat "--" name " default") kind default)))
-           (if (ok-p pr) pr bad)))
-        ((eq kind 'int) (if (numberp default) (ok default) bad))
-        ((eq kind 'pos-int) (if (and (numberp default) (>= default 1)) (ok default) bad))
-        ((eq kind 'f64)
-         (let ((v (cond
-                    ((f64p default) default)
-                    ((numberp default) (f64 default))
-                    (t nil))))
-           (if (and v (f64= (f64- v v) (f64- v v))) (ok v) bad)))
-        (t bad))))
+  ;; Checks a default without formatting diagnostics on success. A bare nil means invalid.
+  (def- valid-default ((name str) (kind sym) default)
+    (cond
+      ((null default) (ok nil))
+      ((eq kind 'flag) (if (eq default t) (ok t) nil))
+      ((eq kind 'str) (if (stringp default) (ok default) nil))
+      ((eq kind 'multi-str) (if (validate-args-strings default) (ok default) nil))
+      ((stringp default)
+       (let ((pr (parse-typed-val (cat "--" name " default") kind default)))
+         (if (ok-p pr) pr nil)))
+      ((eq kind 'int) (if (numberp default) (ok default) nil))
+      ((eq kind 'pos-int) (if (and (numberp default) (>= default 1)) (ok default) nil))
+      ((eq kind 'f64)
+       (let ((v (cond
+                  ((f64p default) default)
+                  ((numberp default) (f64 default))
+                  (t nil))))
+         (and v (let ((d (f64- v v))) (if (f64= d d) (ok v) nil)))))
+      (t nil)))
+
+  ;; Checks the bounded option spec shape without walking arbitrary-length or dotted input.
+  (def- valid-spec-shape-p (sp) -> bool
+    (and (pairp sp)
+         (pairp (cdr sp))
+         (let ((rest (cddr sp)))
+           (and (pairp rest)
+                (pairp (cdr rest))
+                (let ((tail (cddr rest)))
+                  (or (null tail) (and (pairp tail) (null (cdr tail)))))))))
 
   ;; Validates and indexes option specs into (by-long by-short init-vals) maps.
   (def- index-specs-loop (specs (by-long SpecMap) (by-short SpecMap) (vals ValMap)) -> CliResult
@@ -197,7 +197,7 @@
        (err "invalid option specs: expected a proper list"))
       (t
        (let ((sp (car specs)))
-         (if (or (not (pairp sp)) (not (proper-list-p sp)) (fx< (length sp) 4) (fx> (length sp) 5))
+         (if (not (valid-spec-shape-p sp))
            (err "invalid option spec: expected (list name kind short default [desc])")
            (let ((name (nth 0 sp))
                  (kind (nth 1 sp))
@@ -215,10 +215,10 @@
                   (if (not (ok-p sr))
                     sr
                     (let ((sh (cdr sr))
-                          (dr (check-default name kind default)))
+                          (dr (valid-default name kind default)))
                       (cond
                         ((and sh (has by-short sh)) (err (cat "duplicate short flag: " sh)))
-                        ((not (ok-p dr)) dr)
+                        ((null dr) (err (cat "invalid default for --" name ": " (format-sexp default))))
                         (t
                          (let* ((entry (vec name kind sh (cdr dr)))
                                 (bl2 (put by-long name entry))
@@ -451,7 +451,7 @@
              (kind (nth 1 sp))
              (sh-norm (usage-short-norm (nth 2 sp)))
              (default (nth 3 sp))
-             (opt-desc (if (fx>= (length sp) 5) (nth 4 sp) nil))
+             (opt-desc (car (cddr (cddr sp))))
              (row (cons (fmt-opt-lhs name kind sh-norm)
                         (fmt-opt-rhs name kind default opt-desc by-long))))
         (build-usage-rows (cdr specs) by-long

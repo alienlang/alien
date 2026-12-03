@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -163,14 +163,10 @@ function xaStdEscRun(s, idx, lim) {
     return idx;
   } else {
     const cc = al_at(s, idx);
-    if ((al_equal(cc, 92n) ||
-      al_equal(cc, 34n) ||
-      al_equal(cc, 10n) ||
-      al_equal(cc, 9n) ||
-      al_equal(cc, 13n))) {
+    if (((cc === 92n) || (cc === 34n) || (cc === 10n) || (cc === 9n) || (cc === 13n))) {
       return idx;
     } else {
-      return xaStdEscRun(s, (idx + 1n), lim);
+      return xaStdEscRun(s, al_wrap((idx + 1n)), lim);
     }
   }
 }
@@ -182,7 +178,7 @@ function xaStdEscLoop(s, idx, lim, acc) {
   if ((e >= lim)) {
     return xaStdJoinRev(cons("\"", acc2));
   } else {
-    return xaStdEscLoop(s, (e + 1n), lim, cons(xaStdEscChar(al_at(s, e), al_sub(s, e, (e + 1n))), acc2));
+    return xaStdEscLoop(s, al_wrap((e + 1n)), lim, cons(xaStdEscChar(al_at(s, e), null), acc2));
   }
 }
 
@@ -557,16 +553,16 @@ function xaStdUnesc(ch) {
   }
 }
 
-/** Scans a string or |symbol| body up to its closing delimiter or backslash so plain spans slice in bulk. */
+/** Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices. */
 function xaStdScanRun(s, idx, n, term) {
   if ((idx >= n)) {
     return idx;
   } else {
     const cc = al_at(s, idx);
-    if ((al_equal(cc, term) || al_equal(cc, 92n))) {
+    if (((cc === term) || (cc === 92n))) {
       return idx;
     } else {
-      return xaStdScanRun(s, (idx + 1n), n, term);
+      return xaStdScanRun(s, al_wrap((idx + 1n)), n, term);
     }
   }
 }
@@ -668,11 +664,11 @@ function xaStdAllDigits(s, idx, n) {
   if ((idx >= n)) {
     return true;
   } else {
-    const cc = charCode(stringRef(s, idx));
+    const cc = al_at(s, idx);
     if (((cc < 48n) || (cc > 57n))) {
       return null;
     } else {
-      return xaStdAllDigits(s, (idx + 1n), n);
+      return xaStdAllDigits(s, al_wrap((idx + 1n)), n);
     }
   }
 }
@@ -1838,13 +1834,36 @@ function xaStdMsLoop(runs, dir) {
   }
 }
 
-/** Decorates each key once and wraps it as a singleton run to initialize bottom-up merge sort. */
+/** Initializes tiny decorated sorts with singleton runs in the original reversed order. */
 function xaStdMsSingles(ks, acc) {
   if ((ks === null)) {
     return acc;
   } else {
     return xaStdMsSingles(tail(ks), cons(cons(xaStdDeco(head(ks)), null), acc));
   }
+}
+
+/** Seeds the decorated sort after its first merge pass, preserving that pass's tie order. */
+function xaStdMsPairs(ks, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    const tail_2 = tail(ks);
+    const a = xaStdDeco(head(ks));
+    const b = xaStdDeco(head(tail_2));
+    const run = ((xaStdDcmp(b, a) <= 0n) ? [a, b] : [b, a]);
+    return xaStdMsPairs(tail(tail_2), cons(run, acc));
+  }
+}
+
+/** With an odd count, the first merge pass would leave the original first key as a singleton. */
+function xaStdSortDecorated(ks) {
+  const runs = (
+    ((al_len(ks) & 1n) === 0n)
+      ? xaStdMsPairs(ks, null)
+      : xaStdMsPairs(tail(ks), [[xaStdDeco(head(ks))]])
+  );
+  return xaStdMsLoop(runs, -1n);
 }
 
 /** Tests whether every key in ks is a string so map-keys can use the undecorated string fast path. */
@@ -2103,7 +2122,7 @@ function xaStdSortKeys(ks) {
           if ((stringp(a) && stringp(b) && stringp(c))) {
             return xaStdSort3Str(a, b, c, ks);
           } else {
-            return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+            return xaStdSortDecorated(ks);
           }
         } else {
           const d = head(t3);
@@ -2112,12 +2131,12 @@ function xaStdSortKeys(ks) {
             if ((stringp(a) && stringp(b) && stringp(c) && stringp(d))) {
               return xaStdSort4Str(a, b, c, d);
             } else {
-              return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+              return xaStdSortDecorated(ks);
             }
           } else if ((stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xaStdAllStrP(t4)))) {
             return xaStdSortStrKeys(a, b, c, d, t4);
           } else {
-            return xaStdMsLoop(xaStdMsSingles(ks, null), 1n);
+            return xaStdSortDecorated(ks);
           }
         }
       }

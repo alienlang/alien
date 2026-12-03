@@ -2014,15 +2014,8 @@ export function xatAuditWalk(fn: unknown, stk: unknown, arities: unknown, builti
         } else if (specials.has(h)) {
           return xatAuditWalk(fn, xatPushSameBound(args, bound, rem), arities, builtins, specials, issues);
         } else {
-          const iss1 = (bound.has(h) ? cons((fn + ":call_local:" + h), issues) : (arities.has(h) ? (() => {
-            const exp = arities.get(h);
-            const got = xatListLen(args);
-            if ((got === exp)) {
-              return issues;
-            } else {
-              return cons((fn + ":arity:" + h), issues);
-            }
-          })() : (builtins.has(h) ? issues : cons((fn + ":unknown:" + h), issues))));
+          const arity = arities.get(h);
+          const iss1 = (bound.has(h) ? cons((fn + ":call_local:" + h), issues) : ((!(arity === null)) ? ((xatListLen(args) === arity) ? issues : cons((fn + ":arity:" + h), issues)) : (builtins.has(h) ? issues : cons((fn + ":unknown:" + h), issues))));
           return xatAuditWalk(fn, xatPushSameBound(args, bound, rem), arities, builtins, specials, iss1);
         }
       }
@@ -2077,12 +2070,13 @@ export function xatStaticAudit(forms: unknown, arities: unknown): unknown {
   return xatStaticAuditLoop(forms, arities, xatStage0BuiltinsMap(), xatSpecialsMap(), null);
 }
 
-/** Push a list of expressions onto the tail-recursion audit stack with a uniform tail-position flag. */
+/** Push only compound expressions: the tail auditor cannot find a direct call in an atom. */
 export function xatTrPushAll(xs: unknown, flag: unknown, stk: unknown): unknown {
   if ((pairp(xs) === null)) {
     return stk;
   } else {
-    return xatTrPushAll(tail(xs), flag, cons(cons(head(xs), flag), stk));
+    const expr = head(xs);
+    return xatTrPushAll(tail(xs), flag, (pairp(expr) ? cons(cons(expr, flag), stk) : stk));
   }
 }
 
@@ -2317,57 +2311,42 @@ export function xatScanDefNameStart(s: unknown, idx: unknown, n: unknown): unkno
   }
 }
 
-/** Scan newline-anchored `(kw name ...)` occurrences in a file string and record them in a HAMT map. */
-export function xatScanKwInStr(txt: unknown, kwNl: unknown, kwLen: unknown, pos: unknown, n: unknown, fname: unknown, sibMap: unknown): unknown {
-  const hit = stringFind(txt, kwNl, pos);
-  if ((hit < 0n)) {
+/** Record a definition at `(`, recognizing the same four literal heads in one scan. */
+export function xatScanDefAt(txt: unknown, pos: unknown, n: unknown, fname: unknown, sibMap: unknown): unknown {
+  const kwLen = (al_truthy(stringEqAt(txt, pos, "(def ")) ? 5n : (al_truthy(stringEqAt(txt, pos, "(defun ")) ? 7n : (al_truthy(stringEqAt(txt, pos, "(defun-local ")) ? 13n : (al_truthy(stringEqAt(txt, pos, "(def- ")) ? 6n : 0n))));
+  if ((kwLen === 0n)) {
     return sibMap;
   } else {
-    const st = xatScanDefNameStart(txt, al_wrap((hit + kwLen)), n);
+    const st = xatScanDefNameStart(txt, al_wrap((pos + kwLen)), n);
     const en = xatScanSymEnd(txt, st, n);
     if ((en > st)) {
       const nm = stringDowncase(al_sub(txt, st, en));
-      return xatScanKwInStr(txt, kwNl, kwLen, en, n, fname, (sibMap.has(nm) ? sibMap : mapPut(sibMap, nm, fname)));
+      if (sibMap.has(nm)) {
+        return sibMap;
+      } else {
+        return mapPut(sibMap, nm, fname);
+      }
     } else {
-      return xatScanKwInStr(txt, kwNl, kwLen, al_wrap((hit + kwLen)), n, fname, sibMap);
+      return sibMap;
     }
   }
 }
 
-/** Scan both offset-0 and newline-anchored `(kw name ...)` definitions in a tool `.aln` file. */
-export function xatScanKwInFile(txt: unknown, kw: unknown, fname: unknown, sibMap: unknown): unknown {
-  const n = al_len(txt);
-  const kw0 = ("(" + kw + " ");
-  const kw0Len = al_len(kw0);
-  const kwNl = ("\n" + kw0);
-  const m0 = (
-    al_truthy(stringEqAt(txt, 0n, kw0))
-      ? (() => {
-        const st = xatScanDefNameStart(txt, kw0Len, n);
-        const en = xatScanSymEnd(txt, st, n);
-        if ((en > st)) {
-          const nm = stringDowncase(al_sub(txt, st, en));
-          if (sibMap.has(nm)) {
-            return sibMap;
-          } else {
-            return mapPut(sibMap, nm, fname);
-          }
-        } else {
-          return sibMap;
-        }
-      })()
-      : sibMap
-  );
-  return xatScanKwInStr(txt, kwNl, al_wrap((kw0Len + 1n)), 0n, n, fname, m0);
+/** Walk all newline-anchored definition candidates, preserving the first file for each name. */
+export function xatScanDefLines(txt: unknown, pos: unknown, n: unknown, fname: unknown, sibMap: unknown): unknown {
+  const hit = stringFind(txt, "\n(def", pos);
+  if ((hit < 0n)) {
+    return sibMap;
+  } else {
+    const start = al_wrap((hit + 1n));
+    return xatScanDefLines(txt, start, n, fname, xatScanDefAt(txt, start, n, fname, sibMap));
+  }
 }
 
-/** Harvest all top-level `defun`/`def`/`defun-local`/`def-` names from a tool source file. */
+/** Harvest definition names at byte zero and after newlines without rescanning for each head. */
 export function xatScanFileDefuns(txt: unknown, fname: unknown, sibMap: unknown): unknown {
-  const __th_1 = sibMap;
-  const __th_2 = xatScanKwInFile(txt, "defun", fname, __th_1);
-  const __th_3 = xatScanKwInFile(txt, "def", fname, __th_2);
-  const __th_4 = xatScanKwInFile(txt, "defun-local", fname, __th_3);
-  return xatScanKwInFile(txt, "def-", fname, __th_4);
+  const n = al_len(txt);
+  return xatScanDefLines(txt, 0n, n, fname, xatScanDefAt(txt, 0n, n, fname, sibMap));
 }
 
 /** Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`. */
@@ -2441,13 +2420,16 @@ export function xatFindDefForm(forms: unknown, name: unknown): unknown {
   }
 }
 
-/** Decode backtick/dollar-escaped parens in embedded stdlib string chunks back into Lisp source. */
-export function xatDecodeEmb(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return stringJoin(reverse(acc), "");
+/** Decode escaped parens in runs, allocating one substring per run rather than one per byte. */
+export function xatDecodeEmb(s: unknown, i: unknown, n: unknown, tick: unknown, dollar: unknown, acc: unknown): unknown {
+  const hit = ((tick < 0n) ? dollar : (((dollar < 0n) || (tick < dollar)) ? tick : dollar));
+  if ((hit < 0n)) {
+    return bytesConcat(reverse(cons(al_sub(s, i, n), acc)));
   } else {
-    const c = al_at(s, i);
-    return xatDecodeEmb(s, al_wrap((i + 1n)), n, cons(((c === 96n) ? "(" : ((c === 36n) ? ")" : al_sub(s, i, al_wrap((i + 1n))))), acc));
+    const next = al_wrap((hit + 1n));
+    const tickP = al_bool((hit === tick));
+    const acc2 = cons((al_truthy(tickP) ? "(" : ")"), cons(al_sub(s, i, hit), acc));
+    return xatDecodeEmb(s, next, n, (al_truthy(tickP) ? bytesFindByte(s, next, 96n) : tick), (al_truthy(tickP) ? dollar : bytesFindByte(s, next, 36n)), acc2);
   }
 }
 
@@ -2492,7 +2474,7 @@ export function xatCheckStdEmbedParity(dir: unknown): unknown {
     return "Phase 0 embedded-stdlib parity: chunk defs not found";
   } else {
     const raw = stringJoin(reverse(xatCollectStrs(c2, xatCollectStrs(c1, null))), "");
-    const dec = xatDecodeEmb(raw, 0n, al_len(raw), null);
+    const dec = xatDecodeEmb(raw, 0n, al_len(raw), bytesFindByte(raw, 0n, 96n), bytesFindByte(raw, 0n, 36n), null);
     const en = xatStdDefNames(xaStdParseLisp(dec), null);
     const sn = xatStdDefNames(srcForms, null);
     const m1 = xatFirstMissing(en, sn);
@@ -18897,49 +18879,50 @@ export function xatRgPrintLines(lines: unknown, kn: unknown): unknown {
   }
 }
 
-/** Lexicographically compare two strings byte-by-byte for deterministic corpus ordering. */
-export function xatStrLtLoop(a: unknown, b: unknown, idx: unknown, na: unknown, nb: unknown): unknown {
-  if ((idx >= na)) {
-    return al_bool((na < nb));
-  } else if ((idx >= nb)) {
-    return null;
-  } else if ((al_at(a, idx) < al_at(b, idx))) {
-    return true;
-  } else if ((al_at(a, idx) > al_at(b, idx))) {
-    return null;
-  } else {
-    return xatStrLtLoop(a, b, al_wrap((idx + 1n)), na, nb);
-  }
+/** Check monotonic filename order before allocating merge runs. */
+export function xatSortedStrsP(prev: unknown, xs: unknown): unknown {
+  return (
+    (xs === null)
+      ? true
+      : ((!(al_truthy(xatStrLt(head(xs), prev)))) ? xatSortedStrsP(head(xs), tail(xs)) : null)
+  );
 }
 
-/** Strict lexicographic string less-than comparator. */
+/** Compare filename bytes using the same lexicographic order as canonical map keys. */
 export function xatStrLt(a: unknown, b: unknown): unknown {
-  return xatStrLtLoop(a, b, 0n, al_len(a), al_len(b));
+  return al_bool((xaStdCmpStr(a, b) < 0n));
 }
 
-/** Insert one string into an already-sorted list (insertion sort step). */
-export function xatInsertStr(x: unknown, xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xatRevPrepend(acc, [x]);
-  } else if (al_truthy(xatStrLt(x, head(xs)))) {
-    return xatRevPrepend(acc, cons(x, xs));
+/** Take half of a filename list; reversing this prefix does not change the sort result. */
+export function xatSortStrsSplit(xs: unknown, n: unknown, left: unknown): unknown {
+  if ((n === 0n)) {
+    return [left, xs];
   } else {
-    return xatInsertStr(x, tail(xs), cons(head(xs), acc));
+    return xatSortStrsSplit(tail(xs), al_wrap((n - 1n)), cons(head(xs), left));
   }
 }
 
-/** Sort a list of corpus filenames lexicographically via insertion sort. */
-export function xatSortStrsLoop(xs: unknown, sorted: unknown): unknown {
-  if ((xs === null)) {
-    return sorted;
+/** Merge two ordered runs, building the prefix reversed for a tail-recursive merge. */
+export function xatSortStrsMerge(a: unknown, b: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return xatRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xatRevPrepend(acc, a);
+  } else if (al_truthy(xatStrLt(head(b), head(a)))) {
+    return xatSortStrsMerge(a, tail(b), cons(head(b), acc));
   } else {
-    return xatSortStrsLoop(tail(xs), xatInsertStr(head(xs), sorted, null));
+    return xatSortStrsMerge(tail(a), b, cons(head(a), acc));
   }
 }
 
-/** Return a sorted copy of a string list for deterministic parallel regression reporting. */
+/** Sort a filename list in O(n log n), or reuse a run already in bytewise order. */
 export function xatSortStrs(xs: unknown): unknown {
-  return xatSortStrsLoop(xs, null);
+  if (((xs === null) || al_truthy(xatSortedStrsP(head(xs), tail(xs))))) {
+    return xs;
+  } else {
+    const [left, right] = xatSortStrsSplit(xs, al_wrap(al_div(xatListLen(xs), 2n)), null);
+    return xatSortStrsMerge(xatSortStrs(left), xatSortStrs(right), null);
+  }
 }
 
 /** Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `air`, `air-o2`, `m4b`, `a64`, `noair`). */
@@ -18986,10 +18969,10 @@ export function xatRgHas(modes: unknown, m: unknown): unknown {
   }
 }
 
-/** Filter a directory listing down to `.aln` regression case filenames. */
+/** Filter to regression `.aln` names; reversing here tends to restore checkout order. */
 export function xatRgCollectFiles(files: unknown, acc: unknown): unknown {
   if ((files === null)) {
-    return reverse(acc);
+    return acc;
   } else {
     const f = head(files);
     if ((al_truthy(xatEndswith(f, ".aln")) && (al_len(f) > 4n))) {
@@ -19166,7 +19149,7 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qe
   }
 }
 
-/** Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr). */
+/** Resolve the corpus and known divergences before dispatch so every worker sees the same order. */
 /** @caps (!fs !exec) */
 export function xatRgPrepare(cfg: unknown, td: unknown): unknown {
   const dir = cfg.get("regress-dir");
@@ -19484,13 +19467,12 @@ export function xatRgPoolLoop(remJobs: unknown, pending: unknown, alive: unknown
       const wpid = al_at(msg, 1n);
       const name = al_at(msg, 2n);
       const nmap = xatRgStorePairs(resMap, name, al_at(msg, 3n));
-      const nactive = (active.has(wpid) ? mapDel(active, wpid) : active);
       if ((remJobs === null)) {
         send(wpid, null);
-        return xatRgPoolLoop(null, al_wrap((pending - 1n)), alive, nmap, nactive);
+        return xatRgPoolLoop(null, al_wrap((pending - 1n)), alive, nmap, mapDel(active, wpid));
       } else {
         send(wpid, head(remJobs));
-        return xatRgPoolLoop(tail(remJobs), pending, alive, nmap, mapPut(nactive, wpid, head(remJobs)));
+        return xatRgPoolLoop(tail(remJobs), pending, alive, nmap, mapPut(active, wpid, head(remJobs)));
       }
     } else {
       return xatRgPoolLoop(remJobs, pending, alive, resMap, active);
@@ -20401,13 +20383,12 @@ export function xatUnifiedPoolLoop(remJobs: unknown, pending: unknown, alive: un
       const wpid = al_at(msg, 1n);
       const name = al_at(msg, 2n);
       const nrg = xatRgStorePairs(rgMap, name, al_at(msg, 3n));
-      const nactive = (active.has(wpid) ? mapDel(active, wpid) : active);
       if ((remJobs === null)) {
         send(wpid, null);
-        return xatUnifiedPoolLoop(null, al_wrap((pending - 1n)), alive, phMap, nrg, nactive);
+        return xatUnifiedPoolLoop(null, al_wrap((pending - 1n)), alive, phMap, nrg, mapDel(active, wpid));
       } else {
         send(wpid, head(remJobs));
-        return xatUnifiedPoolLoop(tail(remJobs), pending, alive, phMap, nrg, mapPut(nactive, wpid, head(remJobs)));
+        return xatUnifiedPoolLoop(tail(remJobs), pending, alive, phMap, nrg, mapPut(active, wpid, head(remJobs)));
       }
     } else {
       return xatUnifiedPoolLoop(remJobs, pending, alive, phMap, rgMap, active);

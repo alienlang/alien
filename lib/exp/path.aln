@@ -93,25 +93,29 @@
   (def split-segments ((p str)) -> SegList
     (split-segs-loop p 0 (len p) 0 nil))
 
-  ;; Collapses '.' and '..' components against segment stack, preventing absolute root escapes.
-  (def- norm-loop ((segs SegList) (is-abs bool) (stack SegList)) -> SegList
-    (if (null segs)
+  ;; Scans to the next separator or end so normalization can consume segments without a temporary list.
+  (def- segment-end ((p str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (char-code-at p i) 47))
+      i
+      (segment-end p (fx+ i 1) n)))
+
+  ;; Normalizes segments directly onto the stack, allocating strings only for components that need them.
+  (def- norm-loop ((p str) (start i64) (n i64) (is-abs bool) (stack SegList)) -> SegList
+    (if (fx>= start n)
       (reverse stack)
-      (let ((seg (car segs)))
+      (let* ((end (segment-end p start n))
+             (width (fx- end start))
+             (next (fx+ end 1)))
         (cond
-          ((or (equal seg "") (equal seg "."))
-           (norm-loop (cdr segs) is-abs stack))
-          ((equal seg "..")
+          ((fx= width 0) (norm-loop p next n is-abs stack))
+          ((and (fx= width 1) (fx= (char-code-at p start) 46))
+           (norm-loop p next n is-abs stack))
+          ((and (fx= width 2) (fx= (char-code-at p start) 46) (fx= (char-code-at p (fx+ start 1)) 46))
            (cond
-             (is-abs
-              (if (null stack)
-                (norm-loop (cdr segs) is-abs stack)
-                (norm-loop (cdr segs) is-abs (cdr stack))))
-             ((not (equal (list-head-or stack "..") ".."))
-              (norm-loop (cdr segs) is-abs (cdr stack)))
-             (t (norm-loop (cdr segs) is-abs (cons ".." stack)))))
-          (t
-           (norm-loop (cdr segs) is-abs (cons seg stack)))))))
+             (is-abs (norm-loop p next n is-abs (if (null stack) stack (cdr stack))))
+             ((equal (list-head-or stack "..") "..") (norm-loop p next n is-abs (cons ".." stack)))
+             (t (norm-loop p next n is-abs (cdr stack)))))
+          (t (norm-loop p next n is-abs (cons (sub p start end) stack)))))))
 
   ;; Lexically canonicalizes a path, collapsing '.', '..', and duplicate slashes without I/O.
   (def normalize-lexical ((p str)) -> str
@@ -119,8 +123,7 @@
       (if (fx= n 0)
         "."
         (let* ((is-abs (fx= (char-code-at p 0) 47))
-               (segs (split-segments p))
-               (res-segs (norm-loop segs is-abs nil)))
+               (res-segs (norm-loop p (if is-abs 1 0) n is-abs nil)))
           (cond
             (is-abs
              (if (null res-segs)

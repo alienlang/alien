@@ -1746,10 +1746,8 @@ def xat_audit_walk(fn, stk, arities, builtins, specials, issues):
                 elif (h in specials):
                     return xat_audit_walk(fn, xat_push_same_bound(args, bound, rem), arities, builtins, specials, issues)
                 else:
-                    iss1 = (cons((fn + ":call_local:" + h), issues) if (h in bound) else ((
-                        lambda exp, got:
-                            (issues if al_num_eq(got, exp) else cons((fn + ":arity:" + h), issues))
-                    )(arities.get(h), xat_list_len(args)) if (h in arities) else (issues if (h in builtins) else cons((fn + ":unknown:" + h), issues))))
+                    arity = arities.get(h)
+                    iss1 = (cons((fn + ":call_local:" + h), issues) if (h in bound) else ((issues if al_num_eq(xat_list_len(args), arity) else cons((fn + ":arity:" + h), issues)) if (not (arity is None)) else (issues if (h in builtins) else cons((fn + ":unknown:" + h), issues))))
                     return xat_audit_walk(fn, xat_push_same_bound(args, bound, rem), arities, builtins, specials, iss1)
 
 # Run `xat-audit-walk` across every top-level function body in the assembled compiler source and validate `type` declarations.
@@ -1792,12 +1790,13 @@ def xat_static_audit_loop(forms, arities, builtins, specials, issues):
 def xat_static_audit(forms, arities):
     return xat_static_audit_loop(forms, arities, xat_stage0_builtins_map(), xat_specials_map(), None)
 
-# Push a list of expressions onto the tail-recursion audit stack with a uniform tail-position flag.
+# Push only compound expressions: the tail auditor cannot find a direct call in an atom.
 def xat_tr_push_all(xs, flag, stk):
     if (pairp(xs) is None):
         return stk
     else:
-        return xat_tr_push_all(tail(xs), flag, cons(cons(head(xs), flag), stk))
+        expr = head(xs)
+        return xat_tr_push_all(tail(xs), flag, (cons(cons(expr, flag), stk) if pairp(expr) else stk))
 
 # Push a sequential body onto the tail-recursion stack with only the final form inheriting tail position.
 def xat_tr_push_seq(xs, tail_flag, stk):
@@ -1996,53 +1995,36 @@ def xat_scan_def_name_start(s, idx, n):
     else:
         return i0
 
-# Scan newline-anchored `(kw name ...)` occurrences in a file string and record them in a HAMT map.
-def xat_scan_kw_in_str(txt, kw_nl, kw_len, pos, n, fname, sib_map):
-    hit = string_find(txt, kw_nl, pos)
-    if (hit < 0):
+# Record a definition at `(`, recognizing the same four literal heads in one scan.
+def xat_scan_def_at(txt, pos, n, fname, sib_map):
+    kw_len = (5 if al_truthy(string_eq_at(txt, pos, "(def ")) else (7 if al_truthy(string_eq_at(txt, pos, "(defun ")) else (13 if al_truthy(string_eq_at(txt, pos, "(defun-local ")) else (6 if al_truthy(string_eq_at(txt, pos, "(def- ")) else 0))))
+    if al_num_eq(kw_len, 0):
         return sib_map
     else:
-        st = xat_scan_def_name_start(txt, al_wrap((hit + kw_len)), n)
+        st = xat_scan_def_name_start(txt, al_wrap((pos + kw_len)), n)
         en = xat_scan_sym_end(txt, st, n)
         if (en > st):
             nm = string_downcase(al_sub(txt, st, en))
-            return xat_scan_kw_in_str(txt, kw_nl, kw_len, en, n, fname, (sib_map if (nm in sib_map) else map_put(sib_map, nm, fname)))
+            if (nm in sib_map):
+                return sib_map
+            else:
+                return map_put(sib_map, nm, fname)
         else:
-            return xat_scan_kw_in_str(txt, kw_nl, kw_len, al_wrap((hit + kw_len)), n, fname, sib_map)
+            return sib_map
 
-# Scan both offset-0 and newline-anchored `(kw name ...)` definitions in a tool `.aln` file.
-def xat_scan_kw_in_file(txt, kw, fname, sib_map):
-    n = al_len(txt)
-    kw0 = ("(" + kw + " ")
-    kw0_len = al_len(kw0)
-    kw_nl = ("\n" + kw0)
-    m0 = (
-        (
-            lambda st:
-                (
-                    lambda en:
-                        (
-                            (
-                                lambda nm:
-                                    (sib_map if (nm in sib_map) else map_put(sib_map, nm, fname))
-                            )(string_downcase(al_sub(txt, st, en)))
-                            if (en > st)
-                            else sib_map
-                        )
-                )(xat_scan_sym_end(txt, st, n))
-        )(xat_scan_def_name_start(txt, kw0_len, n))
-        if al_truthy(string_eq_at(txt, 0, kw0))
-        else sib_map
-    )
-    return xat_scan_kw_in_str(txt, kw_nl, al_wrap((kw0_len + 1)), 0, n, fname, m0)
+# Walk all newline-anchored definition candidates, preserving the first file for each name.
+def xat_scan_def_lines(txt, pos, n, fname, sib_map):
+    hit = string_find(txt, "\n(def", pos)
+    if (hit < 0):
+        return sib_map
+    else:
+        start = al_wrap((hit + 1))
+        return xat_scan_def_lines(txt, start, n, fname, xat_scan_def_at(txt, start, n, fname, sib_map))
 
-# Harvest all top-level `defun`/`def`/`defun-local`/`def-` names from a tool source file.
+# Harvest definition names at byte zero and after newlines without rescanning for each head.
 def xat_scan_file_defuns(txt, fname, sib_map):
-    __th_1 = sib_map
-    __th_2 = xat_scan_kw_in_file(txt, "defun", fname, __th_1)
-    __th_3 = xat_scan_kw_in_file(txt, "def", fname, __th_2)
-    __th_4 = xat_scan_kw_in_file(txt, "defun-local", fname, __th_3)
-    return xat_scan_kw_in_file(txt, "def-", fname, __th_4)
+    n = al_len(txt)
+    return xat_scan_def_lines(txt, 0, n, fname, xat_scan_def_at(txt, 0, n, fname, sib_map))
 
 # Scan every `tools/*.aln` file into a map of tool defun names to detect collisions with `src/`.
 # !caps: !fs-ro
@@ -2101,16 +2083,16 @@ def xat_find_def_form(forms, name):
         else:
             return xat_find_def_form(tail(forms), name)
 
-# Decode backtick/dollar-escaped parens in embedded stdlib string chunks back into Lisp source.
-def xat_decode_emb(s, i, n, acc):
-    if (i >= n):
-        return string_join(reverse(acc), "")
+# Decode escaped parens in runs, allocating one substring per run rather than one per byte.
+def xat_decode_emb(s, i, n, tick, dollar, acc):
+    hit = (dollar if (tick < 0) else (tick if ((dollar < 0) or (tick < dollar)) else dollar))
+    if (hit < 0):
+        return bytes_concat(reverse(cons(al_sub(s, i, n), acc)))
     else:
-        c = al_at(s, i)
-        return xat_decode_emb(s, al_wrap((i + 1)), n, cons(
-            ("(" if al_num_eq(c, 96) else (")" if al_num_eq(c, 36) else al_sub(s, i, al_wrap((i + 1))))),
-            acc
-        ))
+        next = al_wrap((hit + 1))
+        tick_p = al_bool(al_num_eq(hit, tick))
+        acc2 = cons(("(" if al_truthy(tick_p) else ")"), cons(al_sub(s, i, hit), acc))
+        return xat_decode_emb(s, next, n, (bytes_find_byte(s, next, 96) if al_truthy(tick_p) else tick), (dollar if al_truthy(tick_p) else bytes_find_byte(s, next, 36)), acc2)
 
 # Extract all `xa-std-*` definition names from parsed stdlib forms.
 def xat_std_def_names(forms, acc):
@@ -2147,7 +2129,7 @@ def xat_check_std_embed_parity(dir):
         return "Phase 0 embedded-stdlib parity: chunk defs not found"
     else:
         raw = string_join(reverse(xat_collect_strs(c2, xat_collect_strs(c1, None))), "")
-        dec = xat_decode_emb(raw, 0, al_len(raw), None)
+        dec = xat_decode_emb(raw, 0, al_len(raw), bytes_find_byte(raw, 0, 96), bytes_find_byte(raw, 0, 36), None)
         en = xat_std_def_names(xa_std_parse_lisp(dec), None)
         sn = xat_std_def_names(src_forms, None)
         m1 = xat_first_missing(en, sn)
@@ -17488,42 +17470,43 @@ def xat_rg_print_lines(lines, kn):
         print(head(lines))
         return xat_rg_print_lines(tail(lines), (al_wrap((kn + 1)) if al_truthy(xat_contains(head(lines), "[KNOWN]")) else kn))
 
-# Lexicographically compare two strings byte-by-byte for deterministic corpus ordering.
-def xat_str_lt_loop(a, b, idx, na, nb):
-    if (idx >= na):
-        return al_bool((na < nb))
-    elif (idx >= nb):
-        return None
-    elif (al_at(a, idx) < al_at(b, idx)):
-        return True
-    elif (al_at(a, idx) > al_at(b, idx)):
-        return None
-    else:
-        return xat_str_lt_loop(a, b, al_wrap((idx + 1)), na, nb)
+# Check monotonic filename order before allocating merge runs.
+def xat_sorted_strs_p(prev, xs):
+    return (
+        True
+        if (xs is None)
+        else (xat_sorted_strs_p(head(xs), tail(xs)) if (not al_truthy(xat_str_lt(head(xs), prev))) else None)
+    )
 
-# Strict lexicographic string less-than comparator.
+# Compare filename bytes using the same lexicographic order as canonical map keys.
 def xat_str_lt(a, b):
-    return xat_str_lt_loop(a, b, 0, al_len(a), al_len(b))
+    return al_bool((xa_std_cmp_str(a, b) < 0))
 
-# Insert one string into an already-sorted list (insertion sort step).
-def xat_insert_str(x, xs, acc):
-    if (xs is None):
-        return xat_rev_prepend(acc, [x])
-    elif al_truthy(xat_str_lt(x, head(xs))):
-        return xat_rev_prepend(acc, cons(x, xs))
+# Take half of a filename list; reversing this prefix does not change the sort result.
+def xat_sort_strs_split(xs, n, left):
+    if al_num_eq(n, 0):
+        return (left, xs)
     else:
-        return xat_insert_str(x, tail(xs), cons(head(xs), acc))
+        return xat_sort_strs_split(tail(xs), al_wrap((n - 1)), cons(head(xs), left))
 
-# Sort a list of corpus filenames lexicographically via insertion sort.
-def xat_sort_strs_loop(xs, sorted):
-    if (xs is None):
-        return sorted
+# Merge two ordered runs, building the prefix reversed for a tail-recursive merge.
+def xat_sort_strs_merge(a, b, acc):
+    if (a is None):
+        return xat_rev_prepend(acc, b)
+    elif (b is None):
+        return xat_rev_prepend(acc, a)
+    elif al_truthy(xat_str_lt(head(b), head(a))):
+        return xat_sort_strs_merge(a, tail(b), cons(head(b), acc))
     else:
-        return xat_sort_strs_loop(tail(xs), xat_insert_str(head(xs), sorted, None))
+        return xat_sort_strs_merge(tail(a), b, cons(head(a), acc))
 
-# Return a sorted copy of a string list for deterministic parallel regression reporting.
+# Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 def xat_sort_strs(xs):
-    return xat_sort_strs_loop(xs, None)
+    if ((xs is None) or al_truthy(xat_sorted_strs_p(head(xs), tail(xs)))):
+        return xs
+    else:
+        left, right = xat_sort_strs_split(xs, al_wrap((xat_list_len(xs) // 2)), None)
+        return xat_sort_strs_merge(xat_sort_strs(left), xat_sort_strs(right), None)
 
 # Validate a regression header mode token (`o1`, `o2`, `gc64k`, `eval`, `air`, `air-o2`, `m4b`, `a64`, `noair`).
 def xat_rg_mode_valid(m):
@@ -17564,10 +17547,10 @@ def xat_rg_has(modes, m):
     else:
         return xat_rg_has(tail(modes), m)
 
-# Filter a directory listing down to `.aln` regression case filenames.
+# Filter to regression `.aln` names; reversing here tends to restore checkout order.
 def xat_rg_collect_files(files, acc):
     if (files is None):
-        return reverse(acc)
+        return acc
     else:
         f = head(files)
         if (al_truthy(xat_endswith(f, ".aln")) and (al_len(f) > 4)):
@@ -17712,7 +17695,7 @@ def xat_rg_prepare_loop(files, dir, kmap, qemu, specs_rev, bkts):
                     )
                     return xat_rg_prepare_loop(tail(files), dir, kmap, qemu, cons(spec, specs_rev), b7)
 
-# Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
+# Resolve the corpus and known divergences before dispatch so every worker sees the same order.
 # !caps: (!fs !exec)
 def xat_rg_prepare(cfg, td):
     dir = cfg.get("regress-dir")
@@ -17984,13 +17967,12 @@ def xat_rg_pool_loop(rem_jobs, pending, alive, res_map, active):
             wpid = al_at(msg, 1)
             name = al_at(msg, 2)
             nmap = xat_rg_store_pairs(res_map, name, al_at(msg, 3))
-            nactive = (map_del(active, wpid) if (wpid in active) else active)
             if (rem_jobs is None):
                 send(wpid, None)
-                return xat_rg_pool_loop(None, al_wrap((pending - 1)), alive, nmap, nactive)
+                return xat_rg_pool_loop(None, al_wrap((pending - 1)), alive, nmap, map_del(active, wpid))
             else:
                 send(wpid, head(rem_jobs))
-                return xat_rg_pool_loop(tail(rem_jobs), pending, alive, nmap, map_put(nactive, wpid, head(rem_jobs)))
+                return xat_rg_pool_loop(tail(rem_jobs), pending, alive, nmap, map_put(active, wpid, head(rem_jobs)))
         else:
             return xat_rg_pool_loop(rem_jobs, pending, alive, res_map, active)
 
@@ -18752,13 +18734,12 @@ def xat_unified_pool_loop(rem_jobs, pending, alive, ph_map, rg_map, active):
             wpid = al_at(msg, 1)
             name = al_at(msg, 2)
             nrg = xat_rg_store_pairs(rg_map, name, al_at(msg, 3))
-            nactive = (map_del(active, wpid) if (wpid in active) else active)
             if (rem_jobs is None):
                 send(wpid, None)
-                return xat_unified_pool_loop(None, al_wrap((pending - 1)), alive, ph_map, nrg, nactive)
+                return xat_unified_pool_loop(None, al_wrap((pending - 1)), alive, ph_map, nrg, map_del(active, wpid))
             else:
                 send(wpid, head(rem_jobs))
-                return xat_unified_pool_loop(tail(rem_jobs), pending, alive, ph_map, nrg, map_put(nactive, wpid, head(rem_jobs)))
+                return xat_unified_pool_loop(tail(rem_jobs), pending, alive, ph_map, nrg, map_put(active, wpid, head(rem_jobs)))
         else:
             return xat_unified_pool_loop(rem_jobs, pending, alive, ph_map, rg_map, active)
 

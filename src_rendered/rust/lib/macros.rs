@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -49,14 +49,11 @@ pub mod macros {
                 None
             } else if (low == "unquote-splicing") {
                 None
-            } else if ((n >= 5) &&
-                ((&low[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")) {
+            } else if al_truthy(string_eq_at(low, 0, "__xa_")) {
                 None
-            } else if ((n >= 6) &&
-                ((&low[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) {
+            } else if al_truthy(string_eq_at(low, 0, "__xam_")) {
                 None
-            } else if ((n >= 7) &&
-                ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) {
+            } else if al_truthy(string_eq_at(low, 0, "xa-std-")) {
                 None
             } else {
                 true
@@ -132,66 +129,60 @@ pub mod macros {
         }
     }
 
-    /// Rewrites each doto step to take the shared target gensym as its first argument in original order.
+    /// Prepends the reversed steps to the final target form in a single pass.
+    // local
+    fn doto_body(rev: Val, tail_2: Val) -> Val {
+        if rev.is_none() {
+            tail_2
+        } else {
+            doto_body(tail(rev), cons(head(rev), tail_2))
+        }
+    }
+
+    /// Rewrites each doto step in source order, then builds the body ending in the shared target.
     // local
     fn doto_steps(vsym: Val, steps: Val, acc: Val) -> Val {
         if steps.is_none() {
-            reverse(acc)
+            doto_body(acc, vec![vsym])
         } else {
             doto_steps(vsym, tail(steps), cons(thread_step(vsym, head(steps), "doto"), acc))
         }
     }
 
-    /// Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
-    /// and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
+    /// Classifies each legacy result once, preserving the original error and evaluating each initializer once.
     // local
     fn expand_let_ok(bnds: Val, body: Val, rgs: Val, vgs: Val, idx: Val) -> Val {
         if bnds.is_none() {
             seq_body(body)
         } else {
             let b = head(bnds);
-            let var = head(b);
-            let expr = nth(1, b);
-            let rsym = string_to_symbol(concat(rgs.to_string(), concat("_", idx.to_string())));
-            let vsym = string_to_symbol(concat(vgs.to_string(), concat("_", idx.to_string())));
+            let rsym = string_to_symbol(concat(rgs.to_string(), "_", idx.to_string()));
             let rest = expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1));
             vec![
                 sym("let"),
-                vec![vec![rsym, expr]],
+                vec![vec![rsym, head(tail(b))]],
                 vec![
-                    sym("if"),
-                    vec![
-                        sym("match"),
-                        rsym,
-                        vec![
-                            vec![
-                                sym("or"),
-                                vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")],
-                                vec![sym("cons"), None, sym("_")],
-                                vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]
-                            ],
-                            vec![sym("quote"), true]
-                        ],
-                        vec![sym("_"), None]
-                    ],
+                    sym("match"),
                     rsym,
                     vec![
-                        sym("let"),
                         vec![
-                            vec![
-                                var,
-                                vec![
-                                    sym("match"),
-                                    rsym,
-                                    vec![vec![sym("cons"), vec![sym("quote"), sym("ok")], vsym], vsym],
-                                    vec![vec![sym("cons"), true, vsym], vsym],
-                                    vec![vec![sym("vec"), vec![sym("quote"), sym("ok")], vsym], vsym],
-                                    vec![sym("_"), vec![sym("error"), "let-ok: expected ok/err result"]]
-                                ]
-                            ]
+                            sym("or"),
+                            vec![sym("cons"), vec![sym("quote"), sym("ok")], vgs],
+                            vec![sym("cons"), true, vgs],
+                            vec![sym("vec"), vec![sym("quote"), sym("ok")], vgs]
                         ],
-                        rest
-                    ]
+                        vec![sym("let"), vec![vec![head(b), vgs]], rest]
+                    ],
+                    vec![
+                        vec![
+                            sym("or"),
+                            vec![sym("cons"), vec![sym("quote"), sym("err")], sym("_")],
+                            vec![sym("cons"), None, sym("_")],
+                            vec![sym("vec"), vec![sym("quote"), sym("err")], sym("_")]
+                        ],
+                        rsym
+                    ],
+                    vec![sym("_"), vec![sym("error"), "let-ok: expected ok/err result"]]
                 ]
             ]
         }
@@ -538,25 +529,13 @@ pub mod macros {
     /// Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
     // macro
     pub fn when(cond: Val, body: Val) -> Val {
-        if body.is_none() {
-            vec![sym("if"), cond, None, None]
-        } else if tail(body).is_none() {
-            vec![sym("if"), cond, head(body), None]
-        } else {
-            vec![sym("if"), cond, vec![sym("progn"), unquote_splicing(body)], None]
-        }
+        vec![sym("if"), cond, seq_body(body), None]
     }
 
     /// Evaluates body forms in sequence only when cond is nil, returning nil when truthy.
     // macro
     pub fn unless(cond: Val, body: Val) -> Val {
-        if body.is_none() {
-            vec![sym("if"), cond, None, None]
-        } else if tail(body).is_none() {
-            vec![sym("if"), cond, None, head(body)]
-        } else {
-            vec![sym("if"), cond, None, vec![sym("progn"), unquote_splicing(body)]]
-        }
+        vec![sym("if"), cond, None, seq_body(body)]
     }
 
     /// Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
@@ -576,13 +555,13 @@ pub mod macros {
     // macro
     pub fn when_let(bnd: Val, body: Val) -> Val {
         let _ok = check_binding_pair(bnd, "when-let");
-        if body.is_none() {
-            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), None, None]]
-        } else if tail(body).is_none() {
-            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), vec![sym("let"), vec![vec![head(bnd), sym("val#")]], head(body)], None]]
+        let val = sym("val#");
+        let then = if body.is_none() {
+            None
         } else {
-            vec![sym("let"), vec![vec![sym("val#"), nth(1, bnd)]], vec![sym("if"), sym("val#"), vec![sym("let"), vec![vec![head(bnd), sym("val#")]], vec![sym("progn"), unquote_splicing(body)]], None]]
-        }
+            vec![sym("let"), vec![vec![head(bnd), val]], seq_body(body)]
+        };
+        vec![sym("let"), vec![vec![val, head(tail(bnd))]], vec![sym("if"), val, then, None]]
     }
 
     /// Thread-first macro: pipes x as the first argument through each successive step form or symbol.
@@ -599,7 +578,7 @@ pub mod macros {
         } else {
             let vs = sym("v#");
             let forms = doto_steps(vs, steps, None);
-            vec![sym("let"), vec![vec![vs, expr]], unquote_splicing(forms), vs]
+            cons(sym("let"), cons(vec![vec![vs, expr]], forms))
         }
     }
 
