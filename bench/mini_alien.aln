@@ -407,7 +407,8 @@
       (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)))
         (let ((hd (car f)))
           (cond
-            ((and (or (eq hd 'defun) (eq hd 'defun-local) (eq hd 'def) (eq hd 'def-)) (pairp (cddr f)))
+            ((and (or (eq hd 'defun) (eq hd 'defun-local) (eq hd 'def) (eq hd 'def-))
+                  (symbolp (cadr f)) (pairp (cddr f)))
              (let* ((nm (cadr f))
                     (params (car (cddr f)))
                     (body (cdr (cddr f)))
