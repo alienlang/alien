@@ -8846,9 +8846,11 @@
 (def xa-emit-air-l-text (forms caps-str shk o2) (!jit !io !try)
   (let* ((cmod (xa-air-prep-cmod forms caps-str shk nil t o2 nil nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
-         (rforms (xa-air-reconstruct-forms cmod))
-         (lmod (xa-air-lower-and-opt cmod rforms top-fn)))
-    (xa-air-print-mod lmod)))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))))
+    (if (xa-air-err-p lr)
+      (error (cdr lr))
+      (let ((lmod (xa-air-opt-verify-hmod (xa-cmod-sandbox-p cmod) (cdr lr))))
+        (xa-air-print-mod lmod)))))
 
 ;; Parse textual AIR-H, verify it, lower to AIR-L, verify AIR-L, and print the resulting AIR-L text.
 (def xa-air-h2l-text (src)
@@ -9355,6 +9357,22 @@
              (mpr (xa-air-merge-lower-chunks res-vec 0 nil nil)))
         (cons (if fix-eff-p (xa-air-l-fix-effects (car mpr)) (car mpr)) (cdr mpr))))))
 
+;; Scan a compiled module (`cmod0`) directly and lower definitions in 8-way parallel into AIR-H with optional effect fixpoint.
+(def xa-air-par-lower-cmod-opts (cmod0 top-fn fix-eff-p)
+  (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
+    (if (xa-air-err-p sr)
+      (error (cdr sr))
+      (let* ((fn-sigs (nth 0 (cdr sr)))
+             (defs (nth 1 (cdr sr)))
+             (n-defs (xa-list-len defs))
+             (nworkers 8)
+             (qd (/ n-defs nworkers))
+             (rd (mod n-defs nworkers))
+             (tasks (xa-air-split-chunks-loop defs 0 nworkers qd rd 0 1000000 fn-sigs top-fn nil nil nil nil))
+             (res-vec (pmap-vec xa-air-par-lower-chunk tasks))
+             (mpr (xa-air-merge-lower-chunks res-vec 0 nil nil)))
+        (cons (if fix-eff-p (xa-air-l-fix-effects (car mpr)) (car mpr)) (cdr mpr))))))
+
 ;; Parallel AIR-H module lowering wrapper with cross-function effect fixpoint enabled.
 (def xa-air-par-lower-mod (rforms top-fn)
   (xa-air-par-lower-mod-opts rforms top-fn t))
@@ -9575,7 +9593,7 @@
                         (cm1 (if (null top-cres) (car mpr) (xa-air-merge-chunk-cmod top-cres (car mpr)))))
                    (list cm1 (cdr mpr) (if (null top-cres) nil 'chunk) top-cres))))
              (let* ((lres (if par-lower-p
-                            (let ((pr (xa-air-par-lower-mod-opts (xa-air-reconstruct-forms cmod0) top-fn verify-p)))
+                            (let ((pr (xa-air-par-lower-cmod-opts cmod0 top-fn verify-p)))
                               (list nil (car pr) (cdr pr)))
                             (let ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil))))
                               (if (xa-air-err-p lr)
@@ -9871,7 +9889,8 @@
       (pop 3)
       (add-ri 4 8)
       (pop 5)
-      (ret))))
+      (ret)
+      xa-air-rt-emit-tail-guard-x64-onto)))
 
 ;; Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler.
 (def xa-air-m4a-stream-rt-irs (irs cmod sst)
@@ -9913,9 +9932,8 @@
 (def xa-compile-air-m4a-elf-full (forms caps-str shk pure o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-m4a-prep-cmod forms caps-str shk pure o2))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
-         (rforms (xa-air-reconstruct-forms cmod0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (lr (xa-air-lower-mod-forms-opts "module" rforms top-fn t))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
          (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hfuncs0 (xa-air-mod-funcs hmod))
          (mod-data (xa-air-mod-data hmod))
@@ -11191,6 +11209,7 @@
     (mov-rm 1 0 24)
     (label ".Lm4b_cclo_go")
     (jmp-r 11)
+    xa-air-rt-emit-tail-guard-x64-onto
     ;; rt_call_clo_vec(rdi=clo, rsi=args_vec)
     (label "rt_call_clo_vec")
     (mov-rr 0 7)
@@ -11992,7 +12011,7 @@
 ;; Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 (def xa-air-m4b-extra-roots-opts (cmod bclo-refs bclo-tbl uses-jit-p)
   (let* ((r0a (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                    "rt_err_type" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
+                    "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
                     "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
                     "rt_w1s_init_heap"
                     "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"

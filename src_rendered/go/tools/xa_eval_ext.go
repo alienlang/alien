@@ -4254,23 +4254,25 @@ func xaePtTrivialP(pt any) bool {
 	return ((pt == nil) || alEqual(pt, 0) || alEqual(pt, "bool"))
 }
 
-// Tests whether a value is already present (by equal) in a proper list.
-func xaePtIn[A any](pt A, xs []A) bool {
+// Removes existing occurrences of `pt` from a tail frame's pending return-type list for move-to-front dedup.
+func xaePtRemove(pt any, xs []any, acc []any) []any {
 	if (xs == nil) {
-		return nil
+		return reverse(acc)
 	} else if alEqual(pt, alHead(xs)) {
-		return true
+		return xaePtRemove(pt, alTail(xs), acc)
 	} else {
-		return xaePtIn(pt, alTail(xs))
+		return xaePtRemove(pt, alTail(xs), alCons(alHead(xs), acc))
 	}
 }
 
-// Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies.
+// Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies,
+// moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalSeqRtD(body any, lenv any, cgenv any, rt any, cname any, d int64) any {
 	cur := xaeGenvChk(cgenv)
 	if ((!(cur == nil)) && (alHead(cur) == d)) {
-		g1 := func() any { if alTruthy(xaePtIn(rt, alTail(cur))) { return cgenv }; return xaeGenvWithChk(cgenv, alCons(d, alCons(rt, alTail(cur)))) }()
+		ps := alTail(cur)
+		g1 := func() any { if (pairp(ps) && alEqual(rt, alHead(ps))) { return cgenv }; return xaeGenvWithChk(cgenv, alCons(d, alCons(rt, xaePtRemove(rt, ps, nil)))) }()
 		return xaeEvalSeqD(body, lenv, g1, d)
 	} else if (d >= xaeMaxDepth(cgenv)) {
 		return xaeRaise("Maximum recursion depth exceeded")

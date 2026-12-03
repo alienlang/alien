@@ -882,6 +882,30 @@
       ((or (null name) lexical-p (equal name "funcall") (equal name "apply")) -1)
       (t 1))))
 
+;; Infer the return-value count of a call with arguments, resolving unshadowed known-fn/builtin `funcall`/`apply` targets.
+(def xa-air-l-infer-call-retcnt-args (hn args env fn-ret-map)
+  (let* ((alias-p (and (not (null hn)) (xa-bi-alias-p hn)))
+         (name (if alias-p (xa-bi-name hn) hn))
+         (lexical-p (and (not alias-p) (not (null name)) (xa-sb-has-p name env)))
+         (rc (if (or alias-p lexical-p (null name)) nil (xa-sb-get-val name fn-ret-map))))
+    (cond
+      ((not (null rc)) rc)
+      ((and (not lexical-p) (or (equal name "funcall") (equal name "apply")))
+       (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
+         (let* ((tnm (symbol-to-string (car args)))
+                (t-alias (xa-bi-alias-p tnm))
+                (t-base (if t-alias (xa-bi-name tnm) tnm)))
+           (cond
+             ((or (equal t-base "funcall") (equal t-base "apply")) -1)
+             ((and (not t-alias) (xa-sb-has-p t-base env)) -1)
+             ((and (not t-alias) (xa-sb-has-p t-base fn-ret-map))
+              (xa-sb-get-val t-base fn-ret-map))
+             ((xa-air-l-builtin-sym-p t-base) 1)
+             (t -1)))
+         -1))
+      ((or (null name) lexical-p) -1)
+      (t 1))))
+
 ;; Worklist-driven analyzer inferring a function body's return arity (1, N, or -1 for callee-forwarded
 ;; dynamic arity).
 (def xa-air-l-infer-retcnt-loop (stk fn-ret-map has-mv max-cnt)
@@ -1041,11 +1065,13 @@
                              (xa-air-l-infer-retcnt-loop s3 fn-ret-map t (if (fx> rc max-cnt) rc max-cnt)))))))))))
              (t
               (let* ((s1 (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem))
-                     (rc (xa-air-l-infer-call-retcnt hn env fn-ret-map)))
+                     (rc (xa-air-l-infer-call-retcnt-args hn args env fn-ret-map))
+                     (bn (if (xa-bi-alias-p hn) (xa-bi-name hn) hn)))
                 (cond
                   ;; A call below catch-return can hit its handler even when
                   ;; the call occurs before the catch body's final expression.
-                  ((and in-catch (or (fx< rc 0) (xa-sb-has-p hn fn-ret-map))) -1)
+                  ((and in-catch (or (fx< rc 0) (xa-sb-has-p hn fn-ret-map)
+                                     (equal bn "funcall") (equal bn "apply"))) -1)
                   ((not (eq mode 'tail))
                    (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv max-cnt))
                   ((fx< rc 0) -1)
@@ -1082,6 +1108,16 @@
 (def xa-air-l-call-can-mv-p (hn env mv-set fn-ret-map)
   (or (not (fx= (xa-air-l-infer-call-retcnt hn env fn-ret-map) 1))
       (and (not (null hn)) (not (xa-bi-alias-p hn)) (xa-sb-has-p hn mv-set))))
+
+;; Prefilter helper checking whether a call (including `funcall`/`apply` of a candidate callee) may yield multiple values.
+(def xa-air-l-call-can-mv-p-args (hn args env mv-set fn-ret-map)
+  (or (not (fx= (xa-air-l-infer-call-retcnt-args hn args env fn-ret-map) 1))
+      (and (not (null hn)) (not (xa-bi-alias-p hn)) (xa-sb-has-p hn mv-set))
+      (let ((bn (if (and (not (null hn)) (xa-bi-alias-p hn)) (xa-bi-name hn) hn)))
+        (and (or (equal bn "funcall") (equal bn "apply"))
+             (pairp args) (symbolp (car args))
+             (let ((tnm (symbol-to-string (car args))))
+               (and (not (xa-bi-alias-p tnm)) (xa-sb-has-p tnm mv-set)))))))
 
 ;; Fast prefilter worklist checking whether an expression can return multiple values or forward a dynamic
 ;; multi-value tail call.
@@ -1189,12 +1225,14 @@
                        (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map))))
                 (t (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map))))
              (t
-              (or (and (or in-catch (eq mode 'tail))
-                       (xa-air-l-call-can-mv-p hn env mv-set fn-ret-map))
-                  (and in-catch (xa-sb-has-p hn fn-ret-map))
-                  (xa-air-l-expr-can-mv-loop
-                    (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
-                    mv-set fn-ret-map))))))))))
+              (let ((bn (if (xa-bi-alias-p hn) (xa-bi-name hn) hn)))
+                (or (and (or in-catch (eq mode 'tail))
+                         (xa-air-l-call-can-mv-p-args hn args env mv-set fn-ret-map))
+                    (and in-catch (or (xa-sb-has-p hn fn-ret-map)
+                                      (equal bn "funcall") (equal bn "apply")))
+                    (xa-air-l-expr-can-mv-loop
+                      (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
+                      mv-set fn-ret-map)))))))))))
 
 ;; Collect top-level functions lacking explicit return annotations as candidates for multi-value arity widening.
 (def xa-air-l-build-mv-cand-set (defs acc)
@@ -1297,7 +1335,7 @@
                   (let* ((retcnt (if has-ret (xa-air-l-ret-count-from-type rawret) 1))
                          (rguards (if has-ret (xa-air-l-ret-guards-from-type rawret) nil)))
                     (if (fx> retcnt 8)
-                      (xa-air-err (cat "air-lower: too many return values (max 8) in " fname))
+                      (xa-air-err "values: more than 8 return values not supported")
                       (xa-air-ok (list fname params retcnt (cdr cr) body nil pguards rguards has-ret raw-pnames))))))))))))))
 
 ;; Run the multi-value prefilter and fixpoint return-arity inference across all module definitions.
@@ -1771,7 +1809,86 @@
                 (list (list 'imm-kind (car pguards)) (list 'var (car vnames))) st)))
        (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))))
 
-;; Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
+;; Build a plain conditional `br` terminator without mutable-variable block arguments for local guard checks.
+(def xa-air-l-emit-br-plain (cvar t-blk f-blk)
+  (xa-air-mk-term "br"
+    (list (list 'var cvar) (list 'blk-ref t-blk nil) (list 'blk-ref f-blk nil))
+    nil nil))
+
+;; Emit one return-type guard (scalar `h.check`, boxed/raw struct kind+len+tag check, or ADT tag-range check) on `v`.
+(def xa-air-l-emit-one-retguard (v gk st)
+  (cond
+    ((stringp gk)
+     (xa-air-l-emit1 "rg" "val" "h.check"
+       (list (list 'imm-kind gk) (list 'var v)) st))
+    ((and (pairp gk) (eq (car gk) 'adt))
+     (let* ((base (nth 1 gk))
+            (nvars (nth 2 gk))
+            (kr (xa-air-l-emit1 "agk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
+            (bl (xa-air-l-fresh-blk "agl_" (cdr kr)))
+            (bt (xa-air-l-fresh-blk "agt_" (cdr bl)))
+            (blo (xa-air-l-fresh-blk "aglo_" (cdr bt)))
+            (bhi (xa-air-l-fresh-blk "aghi_" (cdr blo)))
+            (bok (xa-air-l-fresh-blk "agok_" (cdr bhi)))
+            (btr (xa-air-l-fresh-blk "agtr_" (cdr bok)))
+            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+            (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+            (vvr (xa-air-l-emit1 "agv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
+            (lnr (xa-air-l-emit1 "agln" "val" "h.vec.len" (list (list 'var (car vvr))) (cdr vvr)))
+            (c1r (xa-air-l-emit-int 1 (cdr lnr)))
+            (lck (xa-air-l-emit1 "aglk" "b1" "h.fx.ge" (list (list 'var (car lnr)) (list 'var (car c1r))) (cdr c1r)))
+            (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) (car btr)) (cdr lck)))
+            (st4 (xa-air-l-open-blk (car bt) nil nil st3))
+            (z0r (xa-air-l-emit-int 0 st4))
+            (t0r (xa-air-l-emit1 "agtg" "val" "h.vec.ref" (list (list 'var (car vvr)) (list 'var (car z0r))) (cdr z0r)))
+            (fkr (xa-air-l-emit1 "agfk" "b1" "h.is" (list (list 'imm-kind "fix") (list 'var (car t0r))) (cdr t0r)))
+            (st5 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car fkr) (car blo) (car btr)) (cdr fkr)))
+            (st6 (xa-air-l-open-blk (car blo) nil nil st5))
+            (tfr (xa-air-l-emit1 "agtf" "val" "h.refine" (list (list 'var (car t0r)) (list 'imm-fact "fix")) st6))
+            (cbr (xa-air-l-emit-int base (cdr tfr)))
+            (g1r (xa-air-l-emit1 "agg1" "b1" "h.fx.ge" (list (list 'var (car tfr)) (list 'var (car cbr))) (cdr cbr)))
+            (st7 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car g1r) (car bhi) (car btr)) (cdr g1r)))
+            (st8 (xa-air-l-open-blk (car bhi) nil nil st7))
+            (cer (xa-air-l-emit-int (fx+ base nvars) st8))
+            (g2r (xa-air-l-emit1 "agg2" "b1" "h.fx.lt" (list (list 'var (car tfr)) (list 'var (car cer))) (cdr cer))))
+       (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car g2r) (car bok) (car btr)) (cdr g2r))
+         (xa-air-l-open-blk (car btr) nil (list "cold"))
+         (xa-air-l-close-blk
+           (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+         (xa-air-l-open-blk (car bok) nil nil)
+         (cons (car vvr)))))
+    ((and (pairp gk) (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct)))
+     (let* ((kstr (cond
+                    ((eq (car gk) 'raw-f64-struct) "raw-f64-struct")
+                    ((eq (car gk) 'raw-i64-struct) "raw-i64-struct")
+                    (t "vec")))
+            (nf (nth 1 gk))
+            (tsym-str (nth 2 gk))
+            (kr (xa-air-l-emit1 "sgk" "b1" "h.is" (list (list 'imm-kind kstr) (list 'var v)) st))
+            (bl (xa-air-l-fresh-blk "sgl_" (cdr kr)))
+            (bt (xa-air-l-fresh-blk "sgt_" (cdr bl)))
+            (bok (xa-air-l-fresh-blk "sgok_" (cdr bt)))
+            (btr (xa-air-l-fresh-blk "sgtr_" (cdr bok)))
+            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+            (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+            (lnr (xa-air-l-emit1 "sgln" "val" "h.vec.len" (list (list 'var v)) st2))
+            (exr (xa-air-l-emit-int (fx+ nf 1) (cdr lnr)))
+            (lck (xa-air-l-emit1 "sglk" "b1" "h.fx.eq" (list (list 'var (car lnr)) (list 'var (car exr))) (cdr exr)))
+            (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) (car btr)) (cdr lck)))
+            (st4 (xa-air-l-open-blk (car bt) nil nil st3))
+            (z0r (xa-air-l-emit-int 0 st4))
+            (t0r (xa-air-l-emit1 "sgt0" "val" "h.vec.ref" (list (list 'var v) (list 'var (car z0r))) (cdr z0r)))
+            (tgr (xa-air-l-quote-eval (string-to-symbol tsym-str) (cdr t0r)))
+            (tck (xa-air-l-emit1 "sgtk" "b1" "h.eq" (list (list 'var (car t0r)) (list 'var (car tgr))) (cdr tgr))))
+       (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car tck) (car bok) (car btr)) (cdr tck))
+         (xa-air-l-open-blk (car btr) nil (list "cold"))
+         (xa-air-l-close-blk
+           (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+         (xa-air-l-open-blk (car bok) nil nil)
+         (cons v))))
+    (t (cons v st))))
+
+;; Emit return type guards for each non-nil guard slot before a function returns.
 (def xa-air-l-apply-retguards-loop (rvars rguards st acc)
   (cond
     ((or (null rvars) (null rguards))
@@ -1779,9 +1896,27 @@
     ((null (car rguards))
      (xa-air-l-apply-retguards-loop (cdr rvars) (cdr rguards) st (cons (car rvars) acc)))
     (t
-     (let ((r (xa-air-l-emit1 "rg" "val" "h.check"
-                (list (list 'imm-kind (car rguards)) (list 'var (car rvars))) st)))
+     (let ((r (xa-air-l-emit-one-retguard (car rvars) (car rguards) st)))
        (xa-air-l-apply-retguards-loop (cdr rvars) (cdr rguards) (cdr r) (cons (car r) acc))))))
+
+;; Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
+;; `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation), or `'unsupported` (struct/ADT/MV).
+(def xa-air-l-tail-retguard-kind (st)
+  (let ((rcnt (xa-air-l-st-retcnt st))
+        (rguards (xa-air-l-st-retguards st)))
+    (cond
+      ((and (fx< rcnt 0) (null rguards)) nil)
+      ((fx= rcnt 1)
+       (cond
+         ((null rguards) "any")
+         ((null (cdr rguards))
+          (let ((g0 (car rguards)))
+            (cond
+              ((null g0) "any")
+              ((stringp g0) g0)
+              (t 'unsupported))))
+         (t 'unsupported)))
+      (t 'unsupported))))
 
 ;; Extract the static or dynamic (`"call"` / join / handler) result-count metadata carried by a lowered
 ;; value result.
@@ -2225,24 +2360,26 @@
             (eff-mv (if (and in-tail (fx> (xa-air-l-retcnt-capacity rcnt) want-mv))
                       (xa-air-l-retcnt-capacity rcnt)
                       want-mv))
-            (call-args (cons (list 'imm-sym rt-name) (xa-air-l-map-vars vnames nil))))
+            (call-args (cons (list 'imm-sym rt-name) (xa-air-l-map-vars vnames nil)))
+            (tg (xa-air-l-tail-retguard-kind st1))
+            (tg-ok (or (null tg) (stringp tg))))
        (cond
          ((and (equal rt-name "rt_b_funcall") (pairp vnames) (fx> (xa-list-len (cdr vnames)) 1030))
-          (xa-air-l-cont (list 'err "air-lower: Too many call arguments (max 1030)") kstk st1))
-         ;; Tail funcall in a function whose result arity follows its tail callee: a guaranteed tail call into the
-         ;; closure (constant stack; the callee's values are forwarded). Same attrs as a non-tail clo call: pure when
-         ;; no dyn cap is needed. A scalar (retcnt 1) function returns exactly one value, so it never tail-calls here.
-         ((and (equal rt-name "rt_b_funcall") (pairp vnames) in-tail (fx< rcnt 0)
-               (fx= (xa-air-l-st-adepth st1) 0) (null (xa-air-l-st-cstack st1))
-               (null (xa-air-l-st-retguards st1)))
-          (let ((st2 (xa-air-l-close-blk
-                       (xa-air-mk-term "tailcall.clo" (xa-air-l-map-vars vnames nil) nil
-                         (if (null cap) (list (list "pure" t)) nil))
-                       st1)))
+          (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st1))
+         ;; Tail funcall: direct tailcall.clo for var-results, or guarded tailcall.clo (attr ret-guard tg)
+         ;; for scalar (-> any / -> T) functions so loops stay O(1) stack while enforcing truncation & type checks.
+         ((and (equal rt-name "rt_b_funcall") (pairp vnames) in-tail tg-ok
+               (fx= (xa-air-l-st-adepth st1) 0) (null (xa-air-l-st-cstack st1)))
+          (let* ((a0 (if (null cap) (list (list "pure" t)) nil))
+                 (a1 (if (stringp tg) (cons (list "ret-guard" tg) a0) a0))
+                 (st2 (xa-air-l-close-blk
+                        (xa-air-mk-term "tailcall.clo" (xa-air-l-map-vars vnames nil) nil a1)
+                        st1)))
             (xa-air-l-cont (list 'term) kstk st2)))
-         ((and mv-rt-p in-tail (fx< rcnt 0) (fx= (xa-air-l-st-adepth st1) 0)
-               (null (xa-air-l-st-cstack st1)) (null (xa-air-l-st-retguards st1)))
-          (let ((st2 (xa-air-l-close-blk (xa-air-mk-term "tailcall.rt" call-args nil attrs) st1)))
+         ((and mv-rt-p in-tail tg-ok (fx= (xa-air-l-st-adepth st1) 0)
+               (null (xa-air-l-st-cstack st1)))
+          (let* ((a1 (if (stringp tg) (cons (list "ret-guard" tg) attrs) attrs))
+                 (st2 (xa-air-l-close-blk (xa-air-mk-term "tailcall.rt" call-args nil a1) st1)))
             (xa-air-l-cont (list 'term) kstk st2)))
          ((and mv-rt-p (fx> eff-mv 8))
           (xa-air-l-cont (list 'err "air-lower: call.rt exceeds max 8 return values") kstk st1))
@@ -2300,10 +2437,11 @@
             (eff-tail (and in-tail (fx= (xa-air-l-st-adepth st0) 0) (null (xa-air-l-st-cstack st0))))
             (has-rg (not (xa-air-l-ret-guards-covered-p (xa-air-l-st-retguards st0) callee-rg)))
             (self-tgt (xa-air-l-st-selftgt st0))
-            (vargs (xa-air-l-map-vars vnames nil)))
+            (vargs (xa-air-l-map-vars vnames nil))
+            (tg (xa-air-l-tail-retguard-kind st0)))
        (cond
          ((fx> (xa-list-len vnames) 1030)
-          (xa-air-l-cont (list 'err "air-lower: Too many call arguments (max 1030)") kstk st0))
+          (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st0))
          ((fx> retcnt 8)
           (xa-air-l-cont (list 'err (cat "air-lower: call exceeds max 8 return values calling " fname)) kstk st0))
          ((and eff-tail (equal fname (xa-air-l-st-fn st0)) (fx= (xa-list-len vnames) (xa-air-l-st-arity st0)))
@@ -2317,8 +2455,18 @@
               (xa-air-l-close-blk
                 (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
               (xa-air-l-cont (list 'term) kstk))))
-         ((and eff-tail (not has-rg) (fx= retcnt (xa-air-l-st-retcnt st0)))
+         ((and eff-tail (not has-rg)
+               (or (fx= retcnt (xa-air-l-st-retcnt st0))
+                   (and (fx>= retcnt 0)
+                        (or (fx< (xa-air-l-st-retcnt st0) 0)
+                            (fx<= retcnt (xa-air-l-st-retcnt st0))))))
           (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil nil) st0)))
+            (xa-air-l-cont (list 'term) kstk st1)))
+         ((and eff-tail (stringp tg))
+          (let ((st1 (xa-air-l-close-blk
+                       (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil
+                         (list (list "ret-guard" tg)))
+                       st0)))
             (xa-air-l-cont (list 'term) kstk st1)))
          ((fx= retcnt 0)
           (let ((st1 (xa-air-l-emit-0 "call" (cons (list 'imm-sym fname) vargs) st0)))
@@ -2346,16 +2494,17 @@
             (pure-ok (xa-air-l-pure-clo-ok-p st))
             (st0 (if pure-ok st (xa-air-l-st-add-cap st 256)))
             (eff-tail (and in-tail (fx= (xa-air-l-st-adepth st0) 0) (null (xa-air-l-st-cstack st0))))
-            (has-rg (not (null (xa-air-l-st-retguards st0))))
+            (tg (xa-air-l-tail-retguard-kind st0))
             (vargs (xa-air-l-map-vars vnames nil))
             (cattrs (xa-air-l-clo-call-attrs st0)))
        (cond
          ((and (pairp vnames) (fx> (xa-list-len (cdr vnames)) 1030))
-          (xa-air-l-cont (list 'err "air-lower: Too many call arguments (max 1030)") kstk st0))
+          (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st0))
          ((fx> want-mv 8)
           (xa-air-l-cont (list 'err "air-lower: h.mv.call exceeds max 8 return values") kstk st0))
-         ((and eff-tail (not has-rg) (fx< (xa-air-l-st-retcnt st0) 0))
-          (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall.clo" vargs nil cattrs) st0)))
+         ((and eff-tail (or (null tg) (stringp tg)))
+          (let* ((tattrs (if (stringp tg) (cons (list "ret-guard" tg) cattrs) cattrs))
+                 (st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall.clo" vargs nil tattrs) st0)))
             (xa-air-l-cont (list 'term) kstk st1)))
          ((fx> want-mv 1)
           (let ((r (xa-air-l-emit-mv "r" want-mv "h.mv.call" vargs cattrs st0)))
@@ -2398,53 +2547,69 @@
                 (if (null bi) t (null (nth 3 bi))))))
         (t nil)))))
 
+;; Format a compile-time call arity mismatch error matching legacy compiler wording.
+(def xa-air-l-arity-err (name lo hi argc)
+  (xa-air-err
+    (cat "Arity mismatch: "
+      (cat name
+        (cat " expects "
+          (cat
+            (cond
+              ((fx= lo hi)
+               (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments")))
+              ((fx< hi 0)
+               (cat "at least " (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments"))))
+              (t
+               (cat (number-to-string lo) (cat " to " (cat (number-to-string hi) " arguments")))))
+            (cat ", got " (number-to-string argc))))))))
+
 ;; Validate arity and select the AIR-H lowering plan (tag + metadata) for a builtin or runtime primitive call.
 (def xa-air-l-plan-builtin-opts (fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok)
   (cond
     ((or (equal fn-name "not") (equal fn-name "null"))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok (list 'prim-null (list in-tail want-mv)))))
     ((not (null (xa-air-l-pred-kind fn-name)))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok (list 'prim-is (list (xa-air-l-pred-kind fn-name) in-tail want-mv)))))
     ((not (null (xa-air-l-cmp-op fn-name)))
      (if (not (fx= argc 2))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok (list 'val-cmp (list (xa-air-l-cmp-op fn-name) in-tail want-mv)))))
     ((equal fn-name "+")
      (xa-air-ok (list 'prim-add (list in-tail want-mv))))
     ((equal fn-name "-")
      (if (fx= argc 0)
-       (xa-air-err "air-lower: - expects at least 1 arg")
+       (xa-air-l-arity-err fn-name 1 -1 argc)
        (xa-air-ok (list 'prim-sub (list in-tail want-mv)))))
     ((equal fn-name "*")
      (xa-air-ok (list 'prim-mul (list in-tail want-mv))))
     ((equal fn-name "/")
      (if (not (fx= argc 2))
-       (xa-air-err "air-lower: / expects 2 args")
+       (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok (list 'prim-div (list in-tail want-mv)))))
     ((equal fn-name "fx-")
      (if (or (fx< argc 1) (fx> argc 2))
-       (xa-air-err "air-lower: fx- expects 1 or 2 args")
+       (xa-air-l-arity-err fn-name 1 2 argc)
        (xa-air-ok (list 'prim-fxsub (list in-tail want-mv)))))
     ((not (null (xa-air-l-unary-h-op fn-name)))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok (list 'prim-h (list (xa-air-l-unary-h-op fn-name) in-tail want-mv)))))
     ((not (null (xa-air-l-compound-pair-ops fn-name)))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (let ((ops (xa-air-l-compound-pair-ops fn-name)))
          (xa-air-ok (list 'prim-pair2 (list (car ops) (cdr ops) in-tail want-mv))))))
     ((not (null (xa-air-l-binary-h-op fn-name)))
      (if (not (fx= argc 2))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok (list 'prim-h (list (xa-air-l-binary-h-op fn-name) in-tail want-mv)))))
     ((not (null (xa-air-l-ternary-h-op fn-name)))
      (if (not (fx= argc 3))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 3 3 argc)
        (xa-air-ok (list 'prim-h (list (xa-air-l-ternary-h-op fn-name) in-tail want-mv)))))
     ((equal fn-name "list")
      (xa-air-ok (list 'prim-list (list in-tail want-mv))))
@@ -2471,9 +2636,9 @@
                    cap0)))
        (cond
          ((or (fx< argc mn) (and (fx>= mx 0) (fx> argc mx)))
-          (xa-air-err (cat "air-lower: arity mismatch for " fn-name)))
+          (xa-air-l-arity-err fn-name mn mx argc))
          ((and (equal rtn "rt_b_funcall") (fx> (fx- argc 1) 1030))
-          (xa-air-err "air-lower: Too many call arguments (max 1030)"))
+          (xa-air-err "Too many call arguments (max 1030)"))
          (t
           (xa-air-ok (list 'prim-call-rt (list rtn cap in-tail want-mv)))))))
     (t
@@ -2496,7 +2661,7 @@
     ;; 1. Lexical binding shadows functions and builtins
     ((xa-sb-has-p fn-name env)
      (if (fx> argc 1030)
-       (xa-air-err "air-lower: Too many call arguments (max 1030)")
+       (xa-air-err "Too many call arguments (max 1030)")
        (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
     ;; 2. User-defined functions shadow builtins
     ((xa-sb-has-p fn-name fn-sigs)
@@ -2506,9 +2671,9 @@
             (fcaps (nth 2 sig)))
        (cond
          ((not (fx= argc arity))
-          (xa-air-err (cat "air-lower: arity mismatch calling " fn-name)))
+          (xa-air-l-arity-err fn-name arity arity argc))
          ((fx> argc 1030)
-          (xa-air-err "air-lower: Too many call arguments (max 1030)"))
+          (xa-air-err "Too many call arguments (max 1030)"))
          (t
           (xa-air-ok (list 'call-fn (list fn-name retcnt fcaps in-tail want-mv (nth 3 sig))))))))
     ;; 3. Builtins & primitives LAST
@@ -2874,7 +3039,7 @@
                     (retcnt (xa-air-l-infer-fn-retcnt body (xa-append-fast raw-pnames caps)
                               (xa-air-l-fnsigs-to-retmap fn-sigs0))))
                (if (fx> retcnt 8)
-                 (cons (xa-air-err (cat "air-lower: too many return values (max 8) in " lam-name)) st)
+                 (cons (xa-air-err "values: more than 8 return values not supported") st)
                  (let* ((has-pguards (xa-air-l-has-nonnil-p pguards))
                    (self-tgt (if has-pguards "body_0" "entry"))
                    (sq (xa-air-l-scan-setq-names body))
@@ -3449,7 +3614,7 @@
                     (cons (list 'or-next (cdr args) env in-tail want-mv jblk 0) kstk) st1)))))
             ((equal hn "values")
              (if (fx> argc 8)
-               (xa-air-l-cont (list 'err "air-lower: values exceeds max 8 return values") kstk st)
+               (xa-air-l-cont (list 'err "values: more than 8 return values not supported") kstk st)
                (xa-air-l-eval-args args env 'values (list in-tail want-mv) kstk st)))
             ((or (equal hn "mv-let") (equal hn "bind"))
              (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
@@ -3526,6 +3691,17 @@
                      ((eq tag 'call-clo-sym)
                       (xa-air-l-eval-args (cons hd args) env 'call-clo data kstk st))
                      ((and (eq tag 'prim-call-rt)
+                           (equal (nth 0 data) "rt_b_funcall")
+                           (pairp args) (symbolp (car args))
+                           (not (null (car args))) (not (eq (car args) t))
+                           (let* ((fnm (symbol-to-string (car args)))
+                                  (sig (if (or (xa-bi-alias-p fnm) (xa-sb-has-p fnm env)) nil (xa-sb-get-val fnm fn-sigs))))
+                             (and (not (null sig)) (fx= (xa-list-len (cdr args)) (nth 0 sig)))))
+                      (let* ((fnm (symbol-to-string (car args)))
+                             (sig (xa-sb-get-val fnm fn-sigs)))
+                        (xa-air-l-eval-args (cdr args) env 'call-fn
+                          (list fnm (nth 1 sig) (nth 2 sig) in-tail want-mv (nth 3 sig)) kstk st)))
+                     ((and (eq tag 'prim-call-rt)
                            (equal (nth 0 data) "rt_b_apply")
                            in-tail
                            (xa-air-l-apply-spread-p args env fn-sigs))
@@ -3538,7 +3714,8 @@
                            (pairp args) (pairp (cdr args)) (xa-air-proper-list-p args)
                            (fx<= (xa-list-len args) 7)
                            (fx= (xa-air-l-st-adepth st) 0) (null (xa-air-l-st-cstack st))
-                           (null (xa-air-l-st-retguards st)) (fx< (xa-air-l-st-retcnt st) 0))
+                           (let ((tg (xa-air-l-tail-retguard-kind st)))
+                             (or (null tg) (stringp tg))))
                       ;; tail (apply f p... L) with a runtime list: dispatch on the list shape (0..6 total args ->
                       ;; tail call with spread args); anything else takes the ordinary apply (identical errors)
                       (xa-air-l-eval (xa-air-l-apply-dispatch args env fn-sigs) env in-tail want-mv kstk st))
@@ -3774,7 +3951,7 @@
           (let ((r (xa-air-l-emit-nil st)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          (t
-          (xa-air-l-cont (list 'err (cat "air-lower: unbound variable " nm)) kstk st)))))
+          (xa-air-l-cont (list 'err (cat "Unbound variable: " nm)) kstk st)))))
     ((pairp expr)
      (xa-air-l-eval-call expr env in-tail want-mv kstk st))
     (t
@@ -4728,7 +4905,7 @@
       ((fx> (xa-list-len params) 1030)
        (cons (xa-air-err (cat "air-lower: Too many call arguments (max 1030) in " fname)) st))
       ((fx> retcnt 8)
-       (cons (xa-air-err (cat "air-lower: too many return values (max 8) in " fname)) st))
+       (cons (xa-air-err "values: more than 8 return values not supported") st))
       (t
        (let* ((has-pguards (xa-air-l-has-nonnil-p pguards))
               (self-tgt (if has-pguards "body_0" "entry"))
@@ -4799,12 +4976,14 @@
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
          (op-eff (xa-air-v-op-eff info))
-         (attr-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil))))
+         (attr-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil)))
+         (rg-attr (xa-air-v-get-attr attrs "ret-guard"))
+         (rg-trap (if (and (not (null rg-attr)) (not (equal (cdr rg-attr) "any"))) 32 0)))
     (cond
       ((xa-air-v-call-op-p opstr)
        (let* ((cname (xa-air-v-callee-name args))
               (is-nontail (or (equal opstr "call") (equal opstr "call.u")))
-              (call-trap (if is-nontail 32 0))
+              (call-trap (fxor (if is-nontail 32 0) rg-trap))
               (rec-div (if (equal cname fn-name) 64 0))
               (ch (if (null cname) nil (xa-sb-has-p cname fn-map))))
          (if (null ch)
@@ -4812,14 +4991,14 @@
            (cons (fxor (fxor (fxor acc-eff attr-eff) call-trap) rec-div)
              (cons cname callees)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
-       (let* ((call-trap (if (equal opstr "call.rt") 32 0))
+       (let* ((call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
               (ae (xa-air-v-attr-eff-mask attrs 0 nil))
               (use-eff (if (and priv-p (car ae)) (cdr ae) (fxor op-eff (cdr ae)))))
          (cons (fxor (fxor acc-eff use-eff) call-trap) callees)))
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
        (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) 32) callees))
       (t
-       (cons (fxor (fxor acc-eff op-eff) attr-eff) callees)))))
+       (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) rg-trap) callees)))))
 
 ;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
 (def xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
@@ -5345,6 +5524,34 @@
          (xa-air-err (cat "air-lower: unknown capability !" raw)))
         (t (xa-air-l-cmod-caps-mask (cdr dcaps) (fxor mask bit)))))))
 
+;; Build a structured return-guard descriptor for a struct (`struct`/`raw-f64-struct`/`raw-i64-struct`),
+;; persistent vector (`pvec`), or ADT return type.
+(def xa-air-l-cmod-struct-ret-guard (pt cmod)
+  (cond
+    ((not (stringp pt)) nil)
+    ((equal pt "pvec") (list 'struct 4 "__pvec"))
+    (t
+     (let ((nf (xa-typ-struct-nf pt cmod)))
+       (cond
+         ((numberp nf)
+          (let ((tsym (xa-air-l-cmod-tag-sym-name pt)))
+            (cond
+              ((and (xa-typ-struct-all-f64-p pt cmod) (fx>= nf 1))
+               (list 'raw-f64-struct nf tsym))
+              ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
+               (list 'raw-i64-struct nf tsym))
+              (t (list 'struct nf tsym)))))
+         ((or (not (null (xa-typ-data-rec pt cmod)))
+              (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
+          (let* ((dpt (if (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
+                        (cat "data:" (sub pt 4 (len pt)))
+                        pt))
+                 (drec (xa-typ-data-rec dpt cmod)))
+            (if (null drec)
+              nil
+              (list 'adt (car drec) (xa-list-len (nth 1 drec))))))
+         (t nil))))))
+
 ;; Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 ;; guards, tracing, and caps.
 (def xa-air-l-cmod-build-def (fname frec cmod ftypes fncaps tfn)
@@ -5360,16 +5567,15 @@
             (fthit (if (null ftypes) nil (xa-sb-get fname ftypes)))
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
-            (guard-p (or (xa-air-l-cmod-has-struct-param-p ptypes cmod)
-                         (not (null (xa-air-l-cmod-struct-guard-expr '__air_ret rtype cmod)))))
+            (sguard (xa-air-l-cmod-struct-ret-guard rtype cmod))
+            (guard-p (xa-air-l-cmod-has-struct-param-p ptypes cmod))
             (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
             (params0 (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
             (body1 (if rename-p
                      (list (cons 'let (cons (xa-trace-param-bnds oparams0 params0 nil) obody1)))
                      obody1))
-            (body2 (xa-air-l-cmod-wrap-ret-guard body1 rtype cmod))
             (traced-p (and (not (null tfn)) (xa-trace-matches-p tfn fname)))
-            (tr (if traced-p (xa-maybe-trace-fn fname params0 body2 cmod) (cons params0 body2)))
+            (tr (if traced-p (xa-maybe-trace-fn fname params0 body1 cmod) (cons params0 body1)))
             (use-params (car tr))
             (body3 (cdr tr))
             (body4 (if (null (xa-air-l-cmod-has-struct-param-p ptypes cmod))
@@ -5399,11 +5605,15 @@
               cr
               (let* ((pinfo (xa-air-l-finalize-params-loop (car (cdr pr)) (cdr (cdr pr)) 0 nil nil nil))
                      (rsym-str (cond
+                                 ((not (null sguard)) nil)
                                  ((and (equal rtype 1) (xa-air-l-cmod-raw-i64-ref-p obody1)) nil)
                                  ((and (or (equal rtype 0) (equal rtype "bool")) (equal (xa-cmod-declared-retcnt fname cmod) 1)) "any")
                                  (t (xa-air-l-cmod-type-sym-name rtype nil))))
-                     (has-ret (not (null rsym-str)))
-                     (rgk (if has-ret (xa-air-l-cmod-guard-kind-str rsym-str) nil))
+                     (has-ret (or (not (null sguard)) (not (null rsym-str))))
+                     (rgk (cond
+                            ((not (null sguard)) sguard)
+                            (has-ret (xa-air-l-cmod-guard-kind-str rsym-str))
+                            (t nil)))
                      (rguards (if (null rgk) nil (list rgk)))
                      (fbip-pn (if (xa-cmod-o2-p cmod)
                                 (xa-air-l-cmod-fbip-pnames-loop fname (nth 2 pinfo) cmod nil nil)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1715 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1716 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -32087,15 +32087,15 @@ func xaO2ExactMvP(expr any, nvals any, mod any, env any) any {
 // leaf of the (transitively inlined) body yields exactly one value. Forms that
 // may return several values (funcall, apply, nonlocal returns, ...) and
 // unknown shapes fail closed.
-// Forms (`funcall`, `apply`, `catch-return`, `return-val`, `with-arena`, `->>`, `bind`) treated as
-// opaque/multi-value in single-return inference.
+// Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 func xaO2SingleRetOpaqueP(hn any) any {
-	return (alEqual(hn, "funcall") || alEqual(hn, "apply") || alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "with-arena") || alEqual(hn, "->>") || alEqual(hn, "bind"))
+	bn := xaBiName(hn)
+	return (alEqual(bn, "funcall") || alEqual(bn, "apply") || alEqual(bn, "catch-return") || alEqual(bn, "return-val"))
 }
 
-// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-// body inspection with cycle guard.
-func xaO2SingleRetCall(hn any, args any, stk any, seen any, tables any) any {
+// Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+// declared arity or transitive body inspection with cycle guard.
+func xaO2SingleRetCallTarget(hn any, checkArity any, argc any, stk any, seen any, tables any) any {
 	frec := xaSbGetVal(hn, alHead(tables))
 	declared := xaSbGetVal(hn, nth(2, tables))
 	if (frec == nil) {
@@ -32108,11 +32108,17 @@ func xaO2SingleRetCall(hn any, args any, stk any, seen any, tables any) any {
 		}
 	} else if (!(xaSbHasP(hn, seen) == nil)) {
 		return xaO2SingleRetLoop(stk, seen, tables)
-	} else if (alEqual(xaListLen(args), nth(1, frec)) && pairp(nth(3, frec))) {
+	} else if (((checkArity == nil) || alEqual(argc, nth(1, frec))) && pairp(nth(3, frec))) {
 		return xaO2SingleRetLoop(alCons([]any{xaO2MvLastExpr(nth(3, frec)), hn, 0, xaSymSetAddList(nth(2, frec), nil)}, stk), xaAvlPut(hn, true, seen), tables)
 	} else {
 		return nil
 	}
+}
+
+// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+// body inspection with cycle guard.
+func xaO2SingleRetCall(hn any, args any, stk any, seen any, tables any) any {
+	return xaO2SingleRetCallTarget(hn, true, xaListLen(args), stk, seen, tables)
 }
 
 // Check every operand that short-circuit evaluation may return.
@@ -32141,6 +32147,7 @@ func xaO2SingleRetLoop(stk any, seen any, tables any) any {
 			return nil
 		} else {
 			hn := alStr(alHead(expr))
+			bn := xaBiName(hn)
 			args := alTail(expr)
 			if (!(xaSbHasP(hn, shad) == nil)) {
 				return nil
@@ -32149,6 +32156,37 @@ func xaO2SingleRetLoop(stk any, seen any, tables any) any {
 			} else if alEqual(hn, "values") {
 				if alEqual(xaListLen(args), 1) {
 					return xaO2SingleRetLoop(rem, seen, tables)
+				} else {
+					return nil
+				}
+			} else if alEqual(hn, "__xa_uniq") {
+				if pairp(alTail(args)) {
+					return xaO2SingleRetLoop(alCons([]any{nth(1, args), curfn, 0, shad}, rem), seen, tables)
+				} else {
+					return nil
+				}
+			} else if ((alEqual(bn, "funcall") || alEqual(bn, "apply")) && (xaSbHasP(hn, alHead(tables)) == nil)) {
+				if (pairp(args) && symbolp(alHead(args)) && (!(alHead(args) == nil)) && (!(alEq(alHead(args), true)))) {
+					tnm := alStr(alHead(args))
+					ta := xaBiAliasP(tnm)
+					tb := func() any { if alTruthy(ta) { return xaBiName(tnm) }; return tnm }()
+					if (alEqual(tb, "funcall") || alEqual(tb, "apply")) {
+						return nil
+					} else if ((!alTruthy(ta)) && (!(xaSbHasP(tb, shad) == nil))) {
+						return nil
+					} else if alTruthy(ta) {
+						if (!(xaBuiltinInfo(tb) == nil)) {
+							return xaO2SingleRetLoop(rem, seen, tables)
+						} else {
+							return nil
+						}
+					} else if alTruthy(xaSbHasP(tb, alHead(tables))) {
+						return xaO2SingleRetCallTarget(tb, nil, 0, rem, seen, tables)
+					} else if ((!(alTruthy(xaSbHasP(stringDowncase(tb), nth(1, tables))))) && (!(xaBuiltinInfo(tb) == nil))) {
+						return xaO2SingleRetLoop(rem, seen, tables)
+					} else {
+						return nil
+					}
 				} else {
 					return nil
 				}
@@ -32164,7 +32202,7 @@ func xaO2SingleRetLoop(stk any, seen any, tables any) any {
 				}
 			} else if (alEqual(hn, "and") || alEqual(hn, "or")) {
 				return xaO2SingleRetLoop(xaO2SingleRetPush(args, curfn, shad, rem), seen, tables)
-			} else if alEqual(hn, "progn") {
+			} else if (alEqual(hn, "progn") || alEqual(hn, "with-arena")) {
 				if (pairp(args) == nil) {
 					return xaO2SingleRetLoop(rem, seen, tables)
 				} else {
@@ -32177,7 +32215,7 @@ func xaO2SingleRetLoop(stk any, seen any, tables any) any {
 					nshad := xaSymSetAddList(xaO2LetBndNames(alHead(args), nil), shad)
 					return xaO2SingleRetLoop(alCons([]any{xaO2MvLastExpr(alTail(args)), curfn, 0, nshad}, rem), seen, tables)
 				}
-			} else if alEqual(hn, "mv-let") {
+			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
 					return nil
 				} else {
@@ -32200,6 +32238,31 @@ func xaO2SingleRetLoop(stk any, seen any, tables any) any {
 						return nil
 					} else {
 						return xaO2SingleRetLoop(alTail(res), seen, tables)
+					}
+				}
+			} else if alEqual(hn, "->>") {
+				if (pairp(args) == nil) {
+					return nil
+				} else if (alTail(args) == nil) {
+					return xaO2SingleRetLoop(alCons([]any{alHead(args), curfn, 0, shad}, rem), seen, tables)
+				} else {
+					ls := xaO2MvLastExpr(alTail(args))
+					if symbolp(ls) {
+						lhn := alStr(ls)
+						if ((!(xaSbHasP(lhn, shad) == nil)) || (alTruthy(xaO2SingleRetOpaqueP(lhn)) && (xaSbHasP(lhn, alHead(tables)) == nil))) {
+							return nil
+						} else {
+							return xaO2SingleRetCallTarget(lhn, nil, 0, rem, seen, tables)
+						}
+					} else if (pairp(ls) && symbolp(alHead(ls))) {
+						lhn := alStr(alHead(ls))
+						if ((!(xaSbHasP(lhn, shad) == nil)) || (alTruthy(xaO2SingleRetOpaqueP(lhn)) && (xaSbHasP(lhn, alHead(tables)) == nil))) {
+							return nil
+						} else {
+							return xaO2SingleRetCallTarget(lhn, nil, 0, rem, seen, tables)
+						}
+					} else {
+						return nil
 					}
 				}
 			} else {

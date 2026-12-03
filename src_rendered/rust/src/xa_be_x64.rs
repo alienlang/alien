@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 389 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 390 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7341,9 +7341,66 @@ pub fn xa_be_x64_emit_mv_fwd_epilogue(fr: Val, st: Val) -> Val {
     xa_be_x64_emit(vec![21], __th_9)
 }
 
-/// Lower tailcall.clo: inline tag-4/arity check + true tail jump for matching closures,
-/// falling back to GC-staged rt_call_clo + MV-forwarding epilogue for variadic or mismatched calls.
-pub fn xa_be_x64_emit_tailcall_clo(args: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
+/// Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its x86-64 `rt_tail_guard` descriptor code (0..21), or nil.
+pub fn xa_be_x64_retguard_code(attrs: Val) -> Val {
+    let a = xa_air_v_get_attr(attrs, "ret-guard");
+    if a.is_none() {
+        None
+    } else {
+        let k = tail(a);
+        if (k == "any") {
+            0
+        } else if (k == "fix") {
+            1
+        } else if (k == "f64") {
+            2
+        } else if ((k == "string") || (k == "str")) {
+            3
+        } else if ((k == "symbol") || (k == "sym")) {
+            4
+        } else if (k == "pair") {
+            5
+        } else if (k == "list") {
+            6
+        } else if (k == "vec") {
+            7
+        } else if (k == "map") {
+            8
+        } else if ((k == "closure") || (k == "clo") || (k == "fn")) {
+            9
+        } else if (k == "slice") {
+            10
+        } else if (k == "pid") {
+            11
+        } else if (k == "i64-vec") {
+            12
+        } else if (k == "f64-vec") {
+            13
+        } else if (k == "f32-vec") {
+            14
+        } else if (k == "i32-vec") {
+            15
+        } else if (k == "u8-vec") {
+            16
+        } else if (k == "number") {
+            17
+        } else if (k == "bigint") {
+            18
+        } else if (k == "future") {
+            19
+        } else if (k == "raw-f64-struct") {
+            20
+        } else if (k == "raw-i64-struct") {
+            21
+        } else {
+            None
+        }
+    }
+}
+
+/// Lower tailcall.clo: inline tag-4/arity check + true tail jump (or rt_tail_guard) for matching closures,
+/// falling back to GC-staged rt_call_clo + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
+pub fn xa_be_x64_emit_tailcall_clo(args: Val, attrs: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
     let op_clo = head(args);
     let cargs = tail(args);
     let argc = xa_list_len(cargs);
@@ -7352,6 +7409,7 @@ pub fn xa_be_x64_emit_tailcall_clo(args: Val, air_fn: Val, ctx: Val, st: Val) ->
     let vmap = al_at(ctx, 3);
     let data_map = al_at(ctx, 1);
     let valtbl = xa_air_fn_valtbl(air_fn);
+    let tg = xa_be_x64_retguard_code(attrs);
     let lslow_r = xa_be_x64_new_lbl(".Ltcslw_", st);
     let lslow = head(lslow_r);
     let st0 = tail(lslow_r);
@@ -7369,13 +7427,17 @@ pub fn xa_be_x64_emit_tailcall_clo(args: Val, air_fn: Val, ctx: Val, st: Val) ->
     let clo_pair = (if al_eq(xa_air_v_op_tag(op_clo), sym("var")) { vec![cons("r10", loc_map.get(vmap.get(xa_air_v_op_arg1(op_clo))))] } else { None });
     let st2 = xa_be_x64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st1);
     let st3 = (if al_eq(xa_air_v_op_tag(op_clo), sym("var")) { st2 } else { xa_be_x64_load_op_gpr(op_clo, 10, loc_map, vmap, fr, None, data_map, st2) });
-    let st4 = {
+    let st4a = {
     let __th_1 = st3;
     let __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1);
     let __th_3 = xa_be_x64_emit_epilogue(fr, __th_2);
-    let __th_4 = xa_be_x64_emit(vec![2, 11, 10, 4], __th_3);
-    xa_be_x64_emit(vec![60, 11], __th_4)
+    xa_be_x64_emit(vec![2, 11, 10, 4], __th_3)
 };
+    let st4 = (if tg.is_none() { xa_be_x64_emit(vec![60, 11], st4a) } else { {
+    let __th_1 = st4a;
+    let __th_2 = xa_be_x64_emit(vec![4, 0, tg], __th_1);
+    xa_be_x64_emit(vec![7, "rt_tail_guard"], __th_2)
+} });
     let st5 = {
     let __th_1 = st4;
     let __th_2 = xa_be_x64_emit(vec![0, lslow], __th_1);
@@ -7388,7 +7450,16 @@ pub fn xa_be_x64_emit_tailcall_clo(args: Val, air_fn: Val, ctx: Val, st: Val) ->
     let __th_9 = xa_be_x64_emit(vec![9, "rt_call_clo"], __th_8);
     xa_be_x64_scrub_stage_slots(argc, fr, __th_9)
 };
-    xa_be_x64_emit_mv_fwd_epilogue(fr, st5)
+    if tg.is_none() {
+        xa_be_x64_emit_mv_fwd_epilogue(fr, st5)
+    } else {
+        let __th_1 = st5;
+        let __th_2 = xa_be_x64_emit(vec![4, 11, tg], __th_1);
+        let __th_3 = xa_be_x64_emit(vec![9, "rt_tail_guard_chk"], __th_2);
+        let __th_4 = xa_be_x64_emit_prof_exit(fr, __th_3);
+        let __th_5 = xa_be_x64_emit_epilogue(fr, __th_4);
+        xa_be_x64_emit(vec![21], __th_5)
+    }
 }
 
 /// Lower a sparse `switch` terminator as a linear chain of compare-and-branch arm checks.
@@ -8140,33 +8211,64 @@ pub fn xa_be_x64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
         } else if ((opstr == "tailcall") || (opstr == "tailcall.u")) {
             let cname = xa_air_v_callee_name(args);
             let flbl = xa_be_x64_fn_lbl(cname, fn_lbl_map);
-            let __th_1 = st;
-            let __th_2 = xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-            let __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2);
-            let __th_4 = xa_be_x64_emit_epilogue(fr, __th_3);
-            xa_be_x64_emit(vec![7, flbl], __th_4)
+            let tg = xa_be_x64_retguard_code(xa_air_term_attrs(term));
+            let st1 = {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1);
+    let __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2);
+    xa_be_x64_emit_epilogue(fr, __th_3)
+};
+            if tg.is_none() {
+                xa_be_x64_emit(vec![7, flbl], st1)
+            } else {
+                let __th_1 = st1;
+                let __th_2 = xa_be_x64_emit(vec![15, 11, flbl], __th_1);
+                let __th_3 = xa_be_x64_emit(vec![4, 0, tg], __th_2);
+                xa_be_x64_emit(vec![7, "rt_tail_guard"], __th_3)
+            }
         } else if (opstr == "tailcall.clo") {
-            xa_be_x64_emit_tailcall_clo(args, air_fn, ctx, st)
+            xa_be_x64_emit_tailcall_clo(args, xa_air_term_attrs(term), air_fn, ctx, st)
         } else if (opstr == "tailcall.rt") {
             let rt_name = xa_air_v_callee_name(args);
             let cargs = tail(args);
             let var_p = xa_be_x64_rt_variadic_p(rt_name);
+            let tg = xa_be_x64_retguard_code(xa_air_term_attrs(term));
             if al_truthy(var_p) {
                 let argc = xa_list_len(cargs);
-                let __th_1 = st;
-                let __th_2 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, __th_1);
-                let __th_3 = xa_be_x64_emit(vec![4, 7, argc], __th_2);
-                let __th_4 = xa_be_x64_emit((if (argc == 0) { vec![4, 6, 0] } else { vec![14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)] }), __th_3);
-                let __th_5 = xa_be_x64_emit(vec![150, 224, 0], __th_4);
-                let __th_6 = xa_be_x64_emit(vec![9, rt_name], __th_5);
-                let __th_7 = xa_be_x64_scrub_stage_slots(argc, fr, __th_6);
-                xa_be_x64_emit_mv_fwd_epilogue(fr, __th_7)
+                let st1 = {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, __th_1);
+    let __th_3 = xa_be_x64_emit(vec![4, 7, argc], __th_2);
+    let __th_4 = xa_be_x64_emit((if (argc == 0) { vec![4, 6, 0] } else { vec![14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)] }), __th_3);
+    let __th_5 = xa_be_x64_emit(vec![150, 224, 0], __th_4);
+    let __th_6 = xa_be_x64_emit(vec![9, rt_name], __th_5);
+    xa_be_x64_scrub_stage_slots(argc, fr, __th_6)
+};
+                if tg.is_none() {
+                    xa_be_x64_emit_mv_fwd_epilogue(fr, st1)
+                } else {
+                    let __th_1 = st1;
+                    let __th_2 = xa_be_x64_emit(vec![4, 11, tg], __th_1);
+                    let __th_3 = xa_be_x64_emit(vec![9, "rt_tail_guard_chk"], __th_2);
+                    let __th_4 = xa_be_x64_emit_prof_exit(fr, __th_3);
+                    let __th_5 = xa_be_x64_emit_epilogue(fr, __th_4);
+                    xa_be_x64_emit(vec![21], __th_5)
+                }
             } else {
-                let __th_1 = st;
-                let __th_2 = xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-                let __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2);
-                let __th_4 = xa_be_x64_emit_epilogue(fr, __th_3);
-                xa_be_x64_emit(vec![7, rt_name], __th_4)
+                let st1 = {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1);
+    let __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2);
+    xa_be_x64_emit_epilogue(fr, __th_3)
+};
+                if tg.is_none() {
+                    xa_be_x64_emit(vec![7, rt_name], st1)
+                } else {
+                    let __th_1 = st1;
+                    let __th_2 = xa_be_x64_emit(vec![15, 11, rt_name], __th_1);
+                    let __th_3 = xa_be_x64_emit(vec![4, 0, tg], __th_2);
+                    xa_be_x64_emit(vec![7, "rt_tail_guard"], __th_3)
+                }
             }
         } else if (opstr == "h.catch-ret") {
             let m = xa_list_len(args);

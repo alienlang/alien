@@ -27020,6 +27020,7 @@
     (label "rt_err_arity")
     (lea-rip 7 "rt_msg_arity")
     (jmp "rt_fatal")
+    xa-air-rt-emit-tail-guard-x64-onto
     xa-rt-emit-funcall-apply-unwind-onto))
 
 ;; Increments the rt_apply_list argument counter and diverts to the streaming rt_ap_big path above 1030 args.
@@ -33196,6 +33197,7 @@
     "rt_sandbox_mem_err" "rt_sandbox_tick" "rt_sb_stack_err"
     "rt_sandbox_stack_err" "rt_sb_cap_err" "rt_sb_chk_cap" "rt_cell_set"
     "rt_rem_slot" "rt_memcpy_fast" "rt_alloc_clo" "rt_call_clo"
+    "rt_tail_guard" "rt_tail_guard_chk"
     "rt_unwind_return" "rt_intern_buf" "rt_cstr_to_num" "rt_add2" "rt_sub2"
     "rt_mul2" "rt_div2" "rt_mod2" "rt_neg" "rt_cmp" "rt_cmp_i" "rt_equal_bool"
     "rt_str_append2" "rt_parse_lisp" "rt_parse_lisp_val" "rt_val_to_i64" "rt_val_to_raw_i64"
@@ -56615,7 +56617,11 @@
            (b8 (if (xa-air-v-is-consuming-p inst) 8 0))
            (b16 (if (xa-air-v-has-fact-p facts "unique") 16 0))
            (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) b16))))
-           (e4 (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3))
+           (e4a (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3))
+           (e4 (if (null (xa-air-v-get-attr attrs "ret-guard"))
+                 e4a
+                 (xa-air-v-push-err e4a fn-name blk-name src
+                   (cat "ret-guard attribute is only valid on tailcall terminators, not " opstr))))
            (is-catch-ent (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
            (e5 (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src is-catch-ent e4))
            (e6 (cond
@@ -56676,6 +56682,34 @@
           blk-name
           priv-p)))))
 
+;; Returns true when every element of a return/parameter type list is tagged `val`.
+(def xa-air-v-all-val-types-p (ts)
+  (cond
+    ((null ts) t)
+    ((xa-air-v-type-is-p (car ts) "val") (xa-air-v-all-val-types-p (cdr ts)))
+    (t nil)))
+
+;; Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
+(def xa-air-v-ret-guard-kind-valid-p (k)
+  (and (stringp k)
+       (or (equal k "any") (equal k "fix") (equal k "f64") (equal k "string")
+           (equal k "symbol") (equal k "pair") (equal k "list") (equal k "vec")
+           (equal k "map") (equal k "closure") (equal k "slice") (equal k "pid")
+           (equal k "i64-vec") (equal k "f64-vec") (equal k "f32-vec") (equal k "i32-vec")
+           (equal k "u8-vec") (equal k "number") (equal k "bigint") (equal k "future")
+           (equal k "raw-f64-struct") (equal k "raw-i64-struct"))))
+
+;; Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
+(def xa-air-v-rt-returns-val-p (cname fn-map)
+  (let ((callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
+    (cond
+      ((not (null callee))
+       (xa-air-v-all-val-types-p (xa-air-fn-rets callee)))
+      ((not (stringp cname)) nil)
+      ((or (equal cname "rt_call_clo") (equal cname "rt_call_clo_vec")) t)
+      ((and (fx>= (len cname) 5) (equal (sub cname 0 5) "rt_b_")) t)
+      (t nil))))
+
 ;; Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 (def xa-air-v-check-term-struct (term blocks blkidx valtbl data-map fn-map fn-rets fn-name blk-name errs)
   (if (null term)
@@ -56702,7 +56736,12 @@
                                 (xa-cat5 "Terminator arg count mismatch for " opstr ": got " (str nargs)
                                   (xa-cat5 ", expected [" (str min-a) ".." (str max-a) "]"))))))
                    eb)))
-           (e2 (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src nil e1))
+           (e2a (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src nil e1))
+           (e2 (if (and (not (xa-air-v-tailcall-op-p opstr))
+                        (not (null (xa-air-v-get-attr (xa-air-term-attrs term) "ret-guard"))))
+                 (xa-air-v-push-err e2a fn-name blk-name src
+                   (cat "ret-guard attribute is only valid on tailcall terminators, not " opstr))
+                 e2a))
            (e3 (cond
                  ((equal opstr "ret")
                   (let* ((mvc (xa-air-v-count-mv-ops args valtbl 0 0))
@@ -56757,17 +56796,49 @@
                                   ((pairp args) (cdr args))
                                   (t nil)))
                          (exqw (if (null xargs) 0 (xa-air-v-extra-qwords-ops xargs valtbl 0 0 0)))
-                         (ea (xa-air-v-check-extra-args exqw opstr fn-name blk-name src e2)))
-                    (if (or (equal opstr "tailcall") (equal opstr "tailcall.u"))
-                      (let* ((cname (xa-air-v-callee-name args))
-                             (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
-                        (if (null callee)
-                          ea
-                          (let ((eb (xa-air-v-check-call-sig-args (cdr args) (xa-air-fn-params callee) 0
-                                      cname valtbl fn-name blk-name src opstr ea)))
-                            (xa-air-v-check-type-lists-match (xa-air-fn-rets callee) fn-rets 0
-                              cname fn-name blk-name src opstr eb))))
-                      ea)))
+                         (ea0 (xa-air-v-check-extra-args exqw opstr fn-name blk-name src e2))
+                         (rg-a (xa-air-v-get-attr (xa-air-term-attrs term) "ret-guard"))
+                         (ea (if (null rg-a)
+                               ea0
+                               (let* ((rk (cdr rg-a))
+                                      (cur-fn (xa-sb-get-val fn-name fn-map))
+                                      (vr-p (if (null cur-fn) nil (xa-air-v-has-attr-p (xa-air-fn-attrs cur-fn) "var-results"))))
+                                 (cond
+                                   ((not (xa-air-v-ret-guard-kind-valid-p rk))
+                                    (xa-air-v-push-err ea0 fn-name blk-name src
+                                      (cat "Invalid ret-guard kind on " opstr)))
+                                   ((or vr-p (not (and (pairp fn-rets) (null (cdr fn-rets))
+                                                       (xa-air-v-type-is-p (car fn-rets) "val"))))
+                                    (xa-air-v-push-err ea0 fn-name blk-name src
+                                      (cat opstr " ret-guard requires single val return signature")))
+                                   (t ea0))))))
+                    (cond
+                      ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+                       (let* ((cname (xa-air-v-callee-name args))
+                              (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
+                         (if (null callee)
+                           ea
+                           (let ((eb (xa-air-v-check-call-sig-args (cdr args) (xa-air-fn-params callee) 0
+                                       cname valtbl fn-name blk-name src opstr ea)))
+                             (if (not (null rg-a))
+                               (if (xa-air-v-all-val-types-p (xa-air-fn-rets callee))
+                                 eb
+                                 (xa-air-v-push-err eb fn-name blk-name src
+                                   (xa-cat4 opstr " to " cname " ret-guard callee must return val results")))
+                               (let ((cre-ts (xa-air-fn-rets callee)))
+                                 (if (and (xa-air-v-all-val-types-p cre-ts)
+                                          (xa-air-v-all-val-types-p fn-rets)
+                                          (fx<= (xa-list-len cre-ts) (xa-list-len fn-rets)))
+                                   eb
+                                   (xa-air-v-check-type-lists-match cre-ts fn-rets 0
+                                     cname fn-name blk-name src opstr eb))))))))
+                      ((and (equal opstr "tailcall.rt") (not (null rg-a)))
+                       (let ((cname (xa-air-v-callee-name args)))
+                         (if (xa-air-v-rt-returns-val-p cname fn-map)
+                           ea
+                           (xa-air-v-push-err ea fn-name blk-name src
+                             (cat "tailcall.rt ret-guard target must return tagged val: " (str cname))))))
+                      (t ea))))
                  (t e2))))
       e3)))
 
@@ -59078,12 +59149,14 @@
                         ec
                         (xa-air-v-check-cap-allowed (xa-air-fn-caps (xa-sb-get-val cname fn-map)) fn-caps
                           fn-name blk-name src (xa-cat3 opstr " " cname) ec))))
-                   (t ec))))))
+                   (t ec)))))
+         (rg-a (xa-air-v-get-attr attrs "ret-guard"))
+         (rg-trap (if (and (not (null rg-a)) (not (equal (cdr rg-a) "any"))) 32 0)))
     (cond
       ((xa-air-v-call-op-p opstr)
        (let* ((cname (xa-air-v-callee-name args))
               (is-nontail (or (equal opstr "call") (equal opstr "call.u")))
-              (call-trap (if is-nontail 32 0))
+              (call-trap (fxor (if is-nontail 32 0) rg-trap))
               (callee (if (null cname) nil (xa-sb-get-val cname fn-map)))
               (rec-div (if (equal cname fn-name) 64 0)))
          (if (null callee)
@@ -59096,7 +59169,7 @@
                           fn-name blk-name src (xa-cat3 opstr " " cname) e1))))
              (cons u2 e2)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
-       (let* ((call-trap (if (equal opstr "call.rt") 32 0))
+       (let* ((call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
               (u1 (if (and priv-p has-attr-eff)
                     (fxor (fxor used-eff attr-eff) call-trap)
                     (fxor (fxor (fxor used-eff op-eff) attr-eff) call-trap))))
@@ -59104,7 +59177,7 @@
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
        (cons (fxor (fxor (fxor used-eff op-eff) attr-eff) 32) e1))
       (t
-       (cons (fxor (fxor used-eff op-eff) attr-eff) e1)))))
+       (cons (fxor (fxor (fxor used-eff op-eff) attr-eff) rg-trap) e1)))))
 
 ;; Accumulates effect masks and checks privilege/capability rules across all instructions in a block.
 (def xa-air-v-caps-eff-insts (insts i n priv-p fn-caps fn-map fn-name blk-name used-eff errs)
@@ -60894,6 +60967,30 @@
       ((or (null name) lexical-p (equal name "funcall") (equal name "apply")) -1)
       (t 1))))
 
+;; Infer the return-value count of a call with arguments, resolving unshadowed known-fn/builtin `funcall`/`apply` targets.
+(def xa-air-l-infer-call-retcnt-args (hn args env fn-ret-map)
+  (let* ((alias-p (and (not (null hn)) (xa-bi-alias-p hn)))
+         (name (if alias-p (xa-bi-name hn) hn))
+         (lexical-p (and (not alias-p) (not (null name)) (xa-sb-has-p name env)))
+         (rc (if (or alias-p lexical-p (null name)) nil (xa-sb-get-val name fn-ret-map))))
+    (cond
+      ((not (null rc)) rc)
+      ((and (not lexical-p) (or (equal name "funcall") (equal name "apply")))
+       (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
+         (let* ((tnm (symbol-to-string (car args)))
+                (t-alias (xa-bi-alias-p tnm))
+                (t-base (if t-alias (xa-bi-name tnm) tnm)))
+           (cond
+             ((or (equal t-base "funcall") (equal t-base "apply")) -1)
+             ((and (not t-alias) (xa-sb-has-p t-base env)) -1)
+             ((and (not t-alias) (xa-sb-has-p t-base fn-ret-map))
+              (xa-sb-get-val t-base fn-ret-map))
+             ((xa-air-l-builtin-sym-p t-base) 1)
+             (t -1)))
+         -1))
+      ((or (null name) lexical-p) -1)
+      (t 1))))
+
 ;; Worklist-driven analyzer inferring a function body's return arity (1, N, or -1 for callee-forwarded
 ;; dynamic arity).
 (def xa-air-l-infer-retcnt-loop (stk fn-ret-map has-mv max-cnt)
@@ -61053,11 +61150,13 @@
                              (xa-air-l-infer-retcnt-loop s3 fn-ret-map t (if (fx> rc max-cnt) rc max-cnt)))))))))))
              (t
               (let* ((s1 (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem))
-                     (rc (xa-air-l-infer-call-retcnt hn env fn-ret-map)))
+                     (rc (xa-air-l-infer-call-retcnt-args hn args env fn-ret-map))
+                     (bn (if (xa-bi-alias-p hn) (xa-bi-name hn) hn)))
                 (cond
                   ;; A call below catch-return can hit its handler even when
                   ;; the call occurs before the catch body's final expression.
-                  ((and in-catch (or (fx< rc 0) (xa-sb-has-p hn fn-ret-map))) -1)
+                  ((and in-catch (or (fx< rc 0) (xa-sb-has-p hn fn-ret-map)
+                                     (equal bn "funcall") (equal bn "apply"))) -1)
                   ((not (eq mode 'tail))
                    (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv max-cnt))
                   ((fx< rc 0) -1)
@@ -61094,6 +61193,16 @@
 (def xa-air-l-call-can-mv-p (hn env mv-set fn-ret-map)
   (or (not (fx= (xa-air-l-infer-call-retcnt hn env fn-ret-map) 1))
       (and (not (null hn)) (not (xa-bi-alias-p hn)) (xa-sb-has-p hn mv-set))))
+
+;; Prefilter helper checking whether a call (including `funcall`/`apply` of a candidate callee) may yield multiple values.
+(def xa-air-l-call-can-mv-p-args (hn args env mv-set fn-ret-map)
+  (or (not (fx= (xa-air-l-infer-call-retcnt-args hn args env fn-ret-map) 1))
+      (and (not (null hn)) (not (xa-bi-alias-p hn)) (xa-sb-has-p hn mv-set))
+      (let ((bn (if (and (not (null hn)) (xa-bi-alias-p hn)) (xa-bi-name hn) hn)))
+        (and (or (equal bn "funcall") (equal bn "apply"))
+             (pairp args) (symbolp (car args))
+             (let ((tnm (symbol-to-string (car args))))
+               (and (not (xa-bi-alias-p tnm)) (xa-sb-has-p tnm mv-set)))))))
 
 ;; Fast prefilter worklist checking whether an expression can return multiple values or forward a dynamic
 ;; multi-value tail call.
@@ -61201,12 +61310,14 @@
                        (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map))))
                 (t (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map))))
              (t
-              (or (and (or in-catch (eq mode 'tail))
-                       (xa-air-l-call-can-mv-p hn env mv-set fn-ret-map))
-                  (and in-catch (xa-sb-has-p hn fn-ret-map))
-                  (xa-air-l-expr-can-mv-loop
-                    (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
-                    mv-set fn-ret-map))))))))))
+              (let ((bn (if (xa-bi-alias-p hn) (xa-bi-name hn) hn)))
+                (or (and (or in-catch (eq mode 'tail))
+                         (xa-air-l-call-can-mv-p-args hn args env mv-set fn-ret-map))
+                    (and in-catch (or (xa-sb-has-p hn fn-ret-map)
+                                      (equal bn "funcall") (equal bn "apply")))
+                    (xa-air-l-expr-can-mv-loop
+                      (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
+                      mv-set fn-ret-map)))))))))))
 
 ;; Collect top-level functions lacking explicit return annotations as candidates for multi-value arity widening.
 (def xa-air-l-build-mv-cand-set (defs acc)
@@ -61309,7 +61420,7 @@
                   (let* ((retcnt (if has-ret (xa-air-l-ret-count-from-type rawret) 1))
                          (rguards (if has-ret (xa-air-l-ret-guards-from-type rawret) nil)))
                     (if (fx> retcnt 8)
-                      (xa-air-err (cat "air-lower: too many return values (max 8) in " fname))
+                      (xa-air-err "values: more than 8 return values not supported")
                       (xa-air-ok (list fname params retcnt (cdr cr) body nil pguards rguards has-ret raw-pnames))))))))))))))
 
 ;; Run the multi-value prefilter and fixpoint return-arity inference across all module definitions.
@@ -61783,7 +61894,86 @@
                 (list (list 'imm-kind (car pguards)) (list 'var (car vnames))) st)))
        (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))))
 
-;; Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
+;; Build a plain conditional `br` terminator without mutable-variable block arguments for local guard checks.
+(def xa-air-l-emit-br-plain (cvar t-blk f-blk)
+  (xa-air-mk-term "br"
+    (list (list 'var cvar) (list 'blk-ref t-blk nil) (list 'blk-ref f-blk nil))
+    nil nil))
+
+;; Emit one return-type guard (scalar `h.check`, boxed/raw struct kind+len+tag check, or ADT tag-range check) on `v`.
+(def xa-air-l-emit-one-retguard (v gk st)
+  (cond
+    ((stringp gk)
+     (xa-air-l-emit1 "rg" "val" "h.check"
+       (list (list 'imm-kind gk) (list 'var v)) st))
+    ((and (pairp gk) (eq (car gk) 'adt))
+     (let* ((base (nth 1 gk))
+            (nvars (nth 2 gk))
+            (kr (xa-air-l-emit1 "agk" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var v)) st))
+            (bl (xa-air-l-fresh-blk "agl_" (cdr kr)))
+            (bt (xa-air-l-fresh-blk "agt_" (cdr bl)))
+            (blo (xa-air-l-fresh-blk "aglo_" (cdr bt)))
+            (bhi (xa-air-l-fresh-blk "aghi_" (cdr blo)))
+            (bok (xa-air-l-fresh-blk "agok_" (cdr bhi)))
+            (btr (xa-air-l-fresh-blk "agtr_" (cdr bok)))
+            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+            (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+            (vvr (xa-air-l-emit1 "agv" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "vec"))) st2))
+            (lnr (xa-air-l-emit1 "agln" "val" "h.vec.len" (list (list 'var (car vvr))) (cdr vvr)))
+            (c1r (xa-air-l-emit-int 1 (cdr lnr)))
+            (lck (xa-air-l-emit1 "aglk" "b1" "h.fx.ge" (list (list 'var (car lnr)) (list 'var (car c1r))) (cdr c1r)))
+            (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) (car btr)) (cdr lck)))
+            (st4 (xa-air-l-open-blk (car bt) nil nil st3))
+            (z0r (xa-air-l-emit-int 0 st4))
+            (t0r (xa-air-l-emit1 "agtg" "val" "h.vec.ref" (list (list 'var (car vvr)) (list 'var (car z0r))) (cdr z0r)))
+            (fkr (xa-air-l-emit1 "agfk" "b1" "h.is" (list (list 'imm-kind "fix") (list 'var (car t0r))) (cdr t0r)))
+            (st5 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car fkr) (car blo) (car btr)) (cdr fkr)))
+            (st6 (xa-air-l-open-blk (car blo) nil nil st5))
+            (tfr (xa-air-l-emit1 "agtf" "val" "h.refine" (list (list 'var (car t0r)) (list 'imm-fact "fix")) st6))
+            (cbr (xa-air-l-emit-int base (cdr tfr)))
+            (g1r (xa-air-l-emit1 "agg1" "b1" "h.fx.ge" (list (list 'var (car tfr)) (list 'var (car cbr))) (cdr cbr)))
+            (st7 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car g1r) (car bhi) (car btr)) (cdr g1r)))
+            (st8 (xa-air-l-open-blk (car bhi) nil nil st7))
+            (cer (xa-air-l-emit-int (fx+ base nvars) st8))
+            (g2r (xa-air-l-emit1 "agg2" "b1" "h.fx.lt" (list (list 'var (car tfr)) (list 'var (car cer))) (cdr cer))))
+       (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car g2r) (car bok) (car btr)) (cdr g2r))
+         (xa-air-l-open-blk (car btr) nil (list "cold"))
+         (xa-air-l-close-blk
+           (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+         (xa-air-l-open-blk (car bok) nil nil)
+         (cons (car vvr)))))
+    ((and (pairp gk) (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct)))
+     (let* ((kstr (cond
+                    ((eq (car gk) 'raw-f64-struct) "raw-f64-struct")
+                    ((eq (car gk) 'raw-i64-struct) "raw-i64-struct")
+                    (t "vec")))
+            (nf (nth 1 gk))
+            (tsym-str (nth 2 gk))
+            (kr (xa-air-l-emit1 "sgk" "b1" "h.is" (list (list 'imm-kind kstr) (list 'var v)) st))
+            (bl (xa-air-l-fresh-blk "sgl_" (cdr kr)))
+            (bt (xa-air-l-fresh-blk "sgt_" (cdr bl)))
+            (bok (xa-air-l-fresh-blk "sgok_" (cdr bt)))
+            (btr (xa-air-l-fresh-blk "sgtr_" (cdr bok)))
+            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) (car btr)) (cdr btr)))
+            (st2 (xa-air-l-open-blk (car bl) nil nil st1))
+            (lnr (xa-air-l-emit1 "sgln" "val" "h.vec.len" (list (list 'var v)) st2))
+            (exr (xa-air-l-emit-int (fx+ nf 1) (cdr lnr)))
+            (lck (xa-air-l-emit1 "sglk" "b1" "h.fx.eq" (list (list 'var (car lnr)) (list 'var (car exr))) (cdr exr)))
+            (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) (car btr)) (cdr lck)))
+            (st4 (xa-air-l-open-blk (car bt) nil nil st3))
+            (z0r (xa-air-l-emit-int 0 st4))
+            (t0r (xa-air-l-emit1 "sgt0" "val" "h.vec.ref" (list (list 'var v) (list 'var (car z0r))) (cdr z0r)))
+            (tgr (xa-air-l-quote-eval (string-to-symbol tsym-str) (cdr t0r)))
+            (tck (xa-air-l-emit1 "sgtk" "b1" "h.eq" (list (list 'var (car t0r)) (list 'var (car tgr))) (cdr tgr))))
+       (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car tck) (car bok) (car btr)) (cdr tck))
+         (xa-air-l-open-blk (car btr) nil (list "cold"))
+         (xa-air-l-close-blk
+           (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+         (xa-air-l-open-blk (car bok) nil nil)
+         (cons v))))
+    (t (cons v st))))
+
+;; Emit return type guards for each non-nil guard slot before a function returns.
 (def xa-air-l-apply-retguards-loop (rvars rguards st acc)
   (cond
     ((or (null rvars) (null rguards))
@@ -61791,9 +61981,27 @@
     ((null (car rguards))
      (xa-air-l-apply-retguards-loop (cdr rvars) (cdr rguards) st (cons (car rvars) acc)))
     (t
-     (let ((r (xa-air-l-emit1 "rg" "val" "h.check"
-                (list (list 'imm-kind (car rguards)) (list 'var (car rvars))) st)))
+     (let ((r (xa-air-l-emit-one-retguard (car rvars) (car rguards) st)))
        (xa-air-l-apply-retguards-loop (cdr rvars) (cdr rguards) (cdr r) (cons (car r) acc))))))
+
+;; Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
+;; `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation), or `'unsupported` (struct/ADT/MV).
+(def xa-air-l-tail-retguard-kind (st)
+  (let ((rcnt (xa-air-l-st-retcnt st))
+        (rguards (xa-air-l-st-retguards st)))
+    (cond
+      ((and (fx< rcnt 0) (null rguards)) nil)
+      ((fx= rcnt 1)
+       (cond
+         ((null rguards) "any")
+         ((null (cdr rguards))
+          (let ((g0 (car rguards)))
+            (cond
+              ((null g0) "any")
+              ((stringp g0) g0)
+              (t 'unsupported))))
+         (t 'unsupported)))
+      (t 'unsupported))))
 
 ;; Extract the static or dynamic (`"call"` / join / handler) result-count metadata carried by a lowered
 ;; value result.
@@ -62237,24 +62445,26 @@
             (eff-mv (if (and in-tail (fx> (xa-air-l-retcnt-capacity rcnt) want-mv))
                       (xa-air-l-retcnt-capacity rcnt)
                       want-mv))
-            (call-args (cons (list 'imm-sym rt-name) (xa-air-l-map-vars vnames nil))))
+            (call-args (cons (list 'imm-sym rt-name) (xa-air-l-map-vars vnames nil)))
+            (tg (xa-air-l-tail-retguard-kind st1))
+            (tg-ok (or (null tg) (stringp tg))))
        (cond
          ((and (equal rt-name "rt_b_funcall") (pairp vnames) (fx> (xa-list-len (cdr vnames)) 1030))
-          (xa-air-l-cont (list 'err "air-lower: Too many call arguments (max 1030)") kstk st1))
-         ;; Tail funcall in a function whose result arity follows its tail callee: a guaranteed tail call into the
-         ;; closure (constant stack; the callee's values are forwarded). Same attrs as a non-tail clo call: pure when
-         ;; no dyn cap is needed. A scalar (retcnt 1) function returns exactly one value, so it never tail-calls here.
-         ((and (equal rt-name "rt_b_funcall") (pairp vnames) in-tail (fx< rcnt 0)
-               (fx= (xa-air-l-st-adepth st1) 0) (null (xa-air-l-st-cstack st1))
-               (null (xa-air-l-st-retguards st1)))
-          (let ((st2 (xa-air-l-close-blk
-                       (xa-air-mk-term "tailcall.clo" (xa-air-l-map-vars vnames nil) nil
-                         (if (null cap) (list (list "pure" t)) nil))
-                       st1)))
+          (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st1))
+         ;; Tail funcall: direct tailcall.clo for var-results, or guarded tailcall.clo (attr ret-guard tg)
+         ;; for scalar (-> any / -> T) functions so loops stay O(1) stack while enforcing truncation & type checks.
+         ((and (equal rt-name "rt_b_funcall") (pairp vnames) in-tail tg-ok
+               (fx= (xa-air-l-st-adepth st1) 0) (null (xa-air-l-st-cstack st1)))
+          (let* ((a0 (if (null cap) (list (list "pure" t)) nil))
+                 (a1 (if (stringp tg) (cons (list "ret-guard" tg) a0) a0))
+                 (st2 (xa-air-l-close-blk
+                        (xa-air-mk-term "tailcall.clo" (xa-air-l-map-vars vnames nil) nil a1)
+                        st1)))
             (xa-air-l-cont (list 'term) kstk st2)))
-         ((and mv-rt-p in-tail (fx< rcnt 0) (fx= (xa-air-l-st-adepth st1) 0)
-               (null (xa-air-l-st-cstack st1)) (null (xa-air-l-st-retguards st1)))
-          (let ((st2 (xa-air-l-close-blk (xa-air-mk-term "tailcall.rt" call-args nil attrs) st1)))
+         ((and mv-rt-p in-tail tg-ok (fx= (xa-air-l-st-adepth st1) 0)
+               (null (xa-air-l-st-cstack st1)))
+          (let* ((a1 (if (stringp tg) (cons (list "ret-guard" tg) attrs) attrs))
+                 (st2 (xa-air-l-close-blk (xa-air-mk-term "tailcall.rt" call-args nil a1) st1)))
             (xa-air-l-cont (list 'term) kstk st2)))
          ((and mv-rt-p (fx> eff-mv 8))
           (xa-air-l-cont (list 'err "air-lower: call.rt exceeds max 8 return values") kstk st1))
@@ -62312,10 +62522,11 @@
             (eff-tail (and in-tail (fx= (xa-air-l-st-adepth st0) 0) (null (xa-air-l-st-cstack st0))))
             (has-rg (not (xa-air-l-ret-guards-covered-p (xa-air-l-st-retguards st0) callee-rg)))
             (self-tgt (xa-air-l-st-selftgt st0))
-            (vargs (xa-air-l-map-vars vnames nil)))
+            (vargs (xa-air-l-map-vars vnames nil))
+            (tg (xa-air-l-tail-retguard-kind st0)))
        (cond
          ((fx> (xa-list-len vnames) 1030)
-          (xa-air-l-cont (list 'err "air-lower: Too many call arguments (max 1030)") kstk st0))
+          (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st0))
          ((fx> retcnt 8)
           (xa-air-l-cont (list 'err (cat "air-lower: call exceeds max 8 return values calling " fname)) kstk st0))
          ((and eff-tail (equal fname (xa-air-l-st-fn st0)) (fx= (xa-list-len vnames) (xa-air-l-st-arity st0)))
@@ -62329,8 +62540,18 @@
               (xa-air-l-close-blk
                 (xa-air-mk-term "jump" (list (list 'blk-ref self-tgt cvargs)) nil nil))
               (xa-air-l-cont (list 'term) kstk))))
-         ((and eff-tail (not has-rg) (fx= retcnt (xa-air-l-st-retcnt st0)))
+         ((and eff-tail (not has-rg)
+               (or (fx= retcnt (xa-air-l-st-retcnt st0))
+                   (and (fx>= retcnt 0)
+                        (or (fx< (xa-air-l-st-retcnt st0) 0)
+                            (fx<= retcnt (xa-air-l-st-retcnt st0))))))
           (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil nil) st0)))
+            (xa-air-l-cont (list 'term) kstk st1)))
+         ((and eff-tail (stringp tg))
+          (let ((st1 (xa-air-l-close-blk
+                       (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil
+                         (list (list "ret-guard" tg)))
+                       st0)))
             (xa-air-l-cont (list 'term) kstk st1)))
          ((fx= retcnt 0)
           (let ((st1 (xa-air-l-emit-0 "call" (cons (list 'imm-sym fname) vargs) st0)))
@@ -62358,16 +62579,17 @@
             (pure-ok (xa-air-l-pure-clo-ok-p st))
             (st0 (if pure-ok st (xa-air-l-st-add-cap st 256)))
             (eff-tail (and in-tail (fx= (xa-air-l-st-adepth st0) 0) (null (xa-air-l-st-cstack st0))))
-            (has-rg (not (null (xa-air-l-st-retguards st0))))
+            (tg (xa-air-l-tail-retguard-kind st0))
             (vargs (xa-air-l-map-vars vnames nil))
             (cattrs (xa-air-l-clo-call-attrs st0)))
        (cond
          ((and (pairp vnames) (fx> (xa-list-len (cdr vnames)) 1030))
-          (xa-air-l-cont (list 'err "air-lower: Too many call arguments (max 1030)") kstk st0))
+          (xa-air-l-cont (list 'err "Too many call arguments (max 1030)") kstk st0))
          ((fx> want-mv 8)
           (xa-air-l-cont (list 'err "air-lower: h.mv.call exceeds max 8 return values") kstk st0))
-         ((and eff-tail (not has-rg) (fx< (xa-air-l-st-retcnt st0) 0))
-          (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall.clo" vargs nil cattrs) st0)))
+         ((and eff-tail (or (null tg) (stringp tg)))
+          (let* ((tattrs (if (stringp tg) (cons (list "ret-guard" tg) cattrs) cattrs))
+                 (st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall.clo" vargs nil tattrs) st0)))
             (xa-air-l-cont (list 'term) kstk st1)))
          ((fx> want-mv 1)
           (let ((r (xa-air-l-emit-mv "r" want-mv "h.mv.call" vargs cattrs st0)))
@@ -62410,53 +62632,69 @@
                 (if (null bi) t (null (nth 3 bi))))))
         (t nil)))))
 
+;; Format a compile-time call arity mismatch error matching legacy compiler wording.
+(def xa-air-l-arity-err (name lo hi argc)
+  (xa-air-err
+    (cat "Arity mismatch: "
+      (cat name
+        (cat " expects "
+          (cat
+            (cond
+              ((fx= lo hi)
+               (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments")))
+              ((fx< hi 0)
+               (cat "at least " (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments"))))
+              (t
+               (cat (number-to-string lo) (cat " to " (cat (number-to-string hi) " arguments")))))
+            (cat ", got " (number-to-string argc))))))))
+
 ;; Validate arity and select the AIR-H lowering plan (tag + metadata) for a builtin or runtime primitive call.
 (def xa-air-l-plan-builtin-opts (fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok)
   (cond
     ((or (equal fn-name "not") (equal fn-name "null"))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok (list 'prim-null (list in-tail want-mv)))))
     ((not (null (xa-air-l-pred-kind fn-name)))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok (list 'prim-is (list (xa-air-l-pred-kind fn-name) in-tail want-mv)))))
     ((not (null (xa-air-l-cmp-op fn-name)))
      (if (not (fx= argc 2))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok (list 'val-cmp (list (xa-air-l-cmp-op fn-name) in-tail want-mv)))))
     ((equal fn-name "+")
      (xa-air-ok (list 'prim-add (list in-tail want-mv))))
     ((equal fn-name "-")
      (if (fx= argc 0)
-       (xa-air-err "air-lower: - expects at least 1 arg")
+       (xa-air-l-arity-err fn-name 1 -1 argc)
        (xa-air-ok (list 'prim-sub (list in-tail want-mv)))))
     ((equal fn-name "*")
      (xa-air-ok (list 'prim-mul (list in-tail want-mv))))
     ((equal fn-name "/")
      (if (not (fx= argc 2))
-       (xa-air-err "air-lower: / expects 2 args")
+       (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok (list 'prim-div (list in-tail want-mv)))))
     ((equal fn-name "fx-")
      (if (or (fx< argc 1) (fx> argc 2))
-       (xa-air-err "air-lower: fx- expects 1 or 2 args")
+       (xa-air-l-arity-err fn-name 1 2 argc)
        (xa-air-ok (list 'prim-fxsub (list in-tail want-mv)))))
     ((not (null (xa-air-l-unary-h-op fn-name)))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok (list 'prim-h (list (xa-air-l-unary-h-op fn-name) in-tail want-mv)))))
     ((not (null (xa-air-l-compound-pair-ops fn-name)))
      (if (not (fx= argc 1))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 1 1 argc)
        (let ((ops (xa-air-l-compound-pair-ops fn-name)))
          (xa-air-ok (list 'prim-pair2 (list (car ops) (cdr ops) in-tail want-mv))))))
     ((not (null (xa-air-l-binary-h-op fn-name)))
      (if (not (fx= argc 2))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok (list 'prim-h (list (xa-air-l-binary-h-op fn-name) in-tail want-mv)))))
     ((not (null (xa-air-l-ternary-h-op fn-name)))
      (if (not (fx= argc 3))
-       (xa-air-err (cat "air-lower: arity mismatch for " fn-name))
+       (xa-air-l-arity-err fn-name 3 3 argc)
        (xa-air-ok (list 'prim-h (list (xa-air-l-ternary-h-op fn-name) in-tail want-mv)))))
     ((equal fn-name "list")
      (xa-air-ok (list 'prim-list (list in-tail want-mv))))
@@ -62483,9 +62721,9 @@
                    cap0)))
        (cond
          ((or (fx< argc mn) (and (fx>= mx 0) (fx> argc mx)))
-          (xa-air-err (cat "air-lower: arity mismatch for " fn-name)))
+          (xa-air-l-arity-err fn-name mn mx argc))
          ((and (equal rtn "rt_b_funcall") (fx> (fx- argc 1) 1030))
-          (xa-air-err "air-lower: Too many call arguments (max 1030)"))
+          (xa-air-err "Too many call arguments (max 1030)"))
          (t
           (xa-air-ok (list 'prim-call-rt (list rtn cap in-tail want-mv)))))))
     (t
@@ -62508,7 +62746,7 @@
     ;; 1. Lexical binding shadows functions and builtins
     ((xa-sb-has-p fn-name env)
      (if (fx> argc 1030)
-       (xa-air-err "air-lower: Too many call arguments (max 1030)")
+       (xa-air-err "Too many call arguments (max 1030)")
        (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
     ;; 2. User-defined functions shadow builtins
     ((xa-sb-has-p fn-name fn-sigs)
@@ -62518,9 +62756,9 @@
             (fcaps (nth 2 sig)))
        (cond
          ((not (fx= argc arity))
-          (xa-air-err (cat "air-lower: arity mismatch calling " fn-name)))
+          (xa-air-l-arity-err fn-name arity arity argc))
          ((fx> argc 1030)
-          (xa-air-err "air-lower: Too many call arguments (max 1030)"))
+          (xa-air-err "Too many call arguments (max 1030)"))
          (t
           (xa-air-ok (list 'call-fn (list fn-name retcnt fcaps in-tail want-mv (nth 3 sig))))))))
     ;; 3. Builtins & primitives LAST
@@ -62886,7 +63124,7 @@
                     (retcnt (xa-air-l-infer-fn-retcnt body (xa-append-fast raw-pnames caps)
                               (xa-air-l-fnsigs-to-retmap fn-sigs0))))
                (if (fx> retcnt 8)
-                 (cons (xa-air-err (cat "air-lower: too many return values (max 8) in " lam-name)) st)
+                 (cons (xa-air-err "values: more than 8 return values not supported") st)
                  (let* ((has-pguards (xa-air-l-has-nonnil-p pguards))
                    (self-tgt (if has-pguards "body_0" "entry"))
                    (sq (xa-air-l-scan-setq-names body))
@@ -63461,7 +63699,7 @@
                     (cons (list 'or-next (cdr args) env in-tail want-mv jblk 0) kstk) st1)))))
             ((equal hn "values")
              (if (fx> argc 8)
-               (xa-air-l-cont (list 'err "air-lower: values exceeds max 8 return values") kstk st)
+               (xa-air-l-cont (list 'err "values: more than 8 return values not supported") kstk st)
                (xa-air-l-eval-args args env 'values (list in-tail want-mv) kstk st)))
             ((or (equal hn "mv-let") (equal hn "bind"))
              (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
@@ -63538,6 +63776,17 @@
                      ((eq tag 'call-clo-sym)
                       (xa-air-l-eval-args (cons hd args) env 'call-clo data kstk st))
                      ((and (eq tag 'prim-call-rt)
+                           (equal (nth 0 data) "rt_b_funcall")
+                           (pairp args) (symbolp (car args))
+                           (not (null (car args))) (not (eq (car args) t))
+                           (let* ((fnm (symbol-to-string (car args)))
+                                  (sig (if (or (xa-bi-alias-p fnm) (xa-sb-has-p fnm env)) nil (xa-sb-get-val fnm fn-sigs))))
+                             (and (not (null sig)) (fx= (xa-list-len (cdr args)) (nth 0 sig)))))
+                      (let* ((fnm (symbol-to-string (car args)))
+                             (sig (xa-sb-get-val fnm fn-sigs)))
+                        (xa-air-l-eval-args (cdr args) env 'call-fn
+                          (list fnm (nth 1 sig) (nth 2 sig) in-tail want-mv (nth 3 sig)) kstk st)))
+                     ((and (eq tag 'prim-call-rt)
                            (equal (nth 0 data) "rt_b_apply")
                            in-tail
                            (xa-air-l-apply-spread-p args env fn-sigs))
@@ -63550,7 +63799,8 @@
                            (pairp args) (pairp (cdr args)) (xa-air-proper-list-p args)
                            (fx<= (xa-list-len args) 7)
                            (fx= (xa-air-l-st-adepth st) 0) (null (xa-air-l-st-cstack st))
-                           (null (xa-air-l-st-retguards st)) (fx< (xa-air-l-st-retcnt st) 0))
+                           (let ((tg (xa-air-l-tail-retguard-kind st)))
+                             (or (null tg) (stringp tg))))
                       ;; tail (apply f p... L) with a runtime list: dispatch on the list shape (0..6 total args ->
                       ;; tail call with spread args); anything else takes the ordinary apply (identical errors)
                       (xa-air-l-eval (xa-air-l-apply-dispatch args env fn-sigs) env in-tail want-mv kstk st))
@@ -63786,7 +64036,7 @@
           (let ((r (xa-air-l-emit-nil st)))
             (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
          (t
-          (xa-air-l-cont (list 'err (cat "air-lower: unbound variable " nm)) kstk st)))))
+          (xa-air-l-cont (list 'err (cat "Unbound variable: " nm)) kstk st)))))
     ((pairp expr)
      (xa-air-l-eval-call expr env in-tail want-mv kstk st))
     (t
@@ -64740,7 +64990,7 @@
       ((fx> (xa-list-len params) 1030)
        (cons (xa-air-err (cat "air-lower: Too many call arguments (max 1030) in " fname)) st))
       ((fx> retcnt 8)
-       (cons (xa-air-err (cat "air-lower: too many return values (max 8) in " fname)) st))
+       (cons (xa-air-err "values: more than 8 return values not supported") st))
       (t
        (let* ((has-pguards (xa-air-l-has-nonnil-p pguards))
               (self-tgt (if has-pguards "body_0" "entry"))
@@ -64811,12 +65061,14 @@
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
          (op-eff (xa-air-v-op-eff info))
-         (attr-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil))))
+         (attr-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil)))
+         (rg-attr (xa-air-v-get-attr attrs "ret-guard"))
+         (rg-trap (if (and (not (null rg-attr)) (not (equal (cdr rg-attr) "any"))) 32 0)))
     (cond
       ((xa-air-v-call-op-p opstr)
        (let* ((cname (xa-air-v-callee-name args))
               (is-nontail (or (equal opstr "call") (equal opstr "call.u")))
-              (call-trap (if is-nontail 32 0))
+              (call-trap (fxor (if is-nontail 32 0) rg-trap))
               (rec-div (if (equal cname fn-name) 64 0))
               (ch (if (null cname) nil (xa-sb-has-p cname fn-map))))
          (if (null ch)
@@ -64824,14 +65076,14 @@
            (cons (fxor (fxor (fxor acc-eff attr-eff) call-trap) rec-div)
              (cons cname callees)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
-       (let* ((call-trap (if (equal opstr "call.rt") 32 0))
+       (let* ((call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
               (ae (xa-air-v-attr-eff-mask attrs 0 nil))
               (use-eff (if (and priv-p (car ae)) (cdr ae) (fxor op-eff (cdr ae)))))
          (cons (fxor (fxor acc-eff use-eff) call-trap) callees)))
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
        (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) 32) callees))
       (t
-       (cons (fxor (fxor acc-eff op-eff) attr-eff) callees)))))
+       (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) rg-trap) callees)))))
 
 ;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
 (def xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
@@ -65357,6 +65609,34 @@
          (xa-air-err (cat "air-lower: unknown capability !" raw)))
         (t (xa-air-l-cmod-caps-mask (cdr dcaps) (fxor mask bit)))))))
 
+;; Build a structured return-guard descriptor for a struct (`struct`/`raw-f64-struct`/`raw-i64-struct`),
+;; persistent vector (`pvec`), or ADT return type.
+(def xa-air-l-cmod-struct-ret-guard (pt cmod)
+  (cond
+    ((not (stringp pt)) nil)
+    ((equal pt "pvec") (list 'struct 4 "__pvec"))
+    (t
+     (let ((nf (xa-typ-struct-nf pt cmod)))
+       (cond
+         ((numberp nf)
+          (let ((tsym (xa-air-l-cmod-tag-sym-name pt)))
+            (cond
+              ((and (xa-typ-struct-all-f64-p pt cmod) (fx>= nf 1))
+               (list 'raw-f64-struct nf tsym))
+              ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
+               (list 'raw-i64-struct nf tsym))
+              (t (list 'struct nf tsym)))))
+         ((or (not (null (xa-typ-data-rec pt cmod)))
+              (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
+          (let* ((dpt (if (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
+                        (cat "data:" (sub pt 4 (len pt)))
+                        pt))
+                 (drec (xa-typ-data-rec dpt cmod)))
+            (if (null drec)
+              nil
+              (list 'adt (car drec) (xa-list-len (nth 1 drec))))))
+         (t nil))))))
+
 ;; Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 ;; guards, tracing, and caps.
 (def xa-air-l-cmod-build-def (fname frec cmod ftypes fncaps tfn)
@@ -65372,16 +65652,15 @@
             (fthit (if (null ftypes) nil (xa-sb-get fname ftypes)))
             (ptypes (if (null fthit) nil (car (cdr fthit))))
             (rtype (if (null fthit) 0 (cdr (cdr fthit))))
-            (guard-p (or (xa-air-l-cmod-has-struct-param-p ptypes cmod)
-                         (not (null (xa-air-l-cmod-struct-guard-expr '__air_ret rtype cmod)))))
+            (sguard (xa-air-l-cmod-struct-ret-guard rtype cmod))
+            (guard-p (xa-air-l-cmod-has-struct-param-p ptypes cmod))
             (rename-p (and guard-p (xa-air-l-cmod-any-reserved-param-p oparams0)))
             (params0 (if rename-p (xa-air-l-cmod-guard-fresh-params oparams0 0 nil) oparams0))
             (body1 (if rename-p
                      (list (cons 'let (cons (xa-trace-param-bnds oparams0 params0 nil) obody1)))
                      obody1))
-            (body2 (xa-air-l-cmod-wrap-ret-guard body1 rtype cmod))
             (traced-p (and (not (null tfn)) (xa-trace-matches-p tfn fname)))
-            (tr (if traced-p (xa-maybe-trace-fn fname params0 body2 cmod) (cons params0 body2)))
+            (tr (if traced-p (xa-maybe-trace-fn fname params0 body1 cmod) (cons params0 body1)))
             (use-params (car tr))
             (body3 (cdr tr))
             (body4 (if (null (xa-air-l-cmod-has-struct-param-p ptypes cmod))
@@ -65411,11 +65690,15 @@
               cr
               (let* ((pinfo (xa-air-l-finalize-params-loop (car (cdr pr)) (cdr (cdr pr)) 0 nil nil nil))
                      (rsym-str (cond
+                                 ((not (null sguard)) nil)
                                  ((and (equal rtype 1) (xa-air-l-cmod-raw-i64-ref-p obody1)) nil)
                                  ((and (or (equal rtype 0) (equal rtype "bool")) (equal (xa-cmod-declared-retcnt fname cmod) 1)) "any")
                                  (t (xa-air-l-cmod-type-sym-name rtype nil))))
-                     (has-ret (not (null rsym-str)))
-                     (rgk (if has-ret (xa-air-l-cmod-guard-kind-str rsym-str) nil))
+                     (has-ret (or (not (null sguard)) (not (null rsym-str))))
+                     (rgk (cond
+                            ((not (null sguard)) sguard)
+                            (has-ret (xa-air-l-cmod-guard-kind-str rsym-str))
+                            (t nil)))
                      (rguards (if (null rgk) nil (list rgk)))
                      (fbip-pn (if (xa-cmod-o2-p cmod)
                                 (xa-air-l-cmod-fbip-pnames-loop fname (nth 2 pinfo) cmod nil nil)
@@ -73778,7 +74061,7 @@
                            "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
                            "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
                            "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                           "rt_err_type" "rt_err_catch_depth"
+                           "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
                            "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
                            "rt_alloc_clo"))
          (u-refs (if (null user-mod)
@@ -73937,7 +74220,7 @@
                            "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
                            "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
                            "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                           "rt_err_type" "rt_err_catch_depth"
+                           "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"
                            "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_arena_unwind_to"
                            "rt_alloc_clo"))
          (wl0 (xa-rev-prepend err-roots
@@ -74030,10 +74313,201 @@
         (xa-air-rt-jit-syms-dedup (cdr xs) (xa-sb-put s t seen) (cons s acc))
         (xa-air-rt-jit-syms-dedup (cdr xs) seen acc)))))
 
+;; Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
+;; `rt_tail_guard_chk`) onto an xa-asm accumulator, shared by portable AIR (m4b/m4a) and legacy ELF with zero legacy deps.
+;; Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
+;; rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
+;; Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):
+;;   bits  2..21: mask_B  (non-fix guards inner to the most recent fix guard)
+;;   bit   22   : has_fix (whether code 1 / i64 guard is active)
+;;   bits 23..44: mask_A  (non-fix guards outer to the most recent fix guard, shifted by 23)
+(def xa-air-rt-emit-tail-guard-x64-onto (acc)
+  (xa-asm acc
+    (label "rt_tail_guard")
+    (push 0)
+    (push 1)
+    (push 7)
+    (lea-rip 7 "rt_tail_guard_ret")
+    (mov-rm 1 4 24)
+    (cmp-rr 1 7)
+    (jcc "ne" ".Lrt_tg_push_new")
+    (cmp-ri 0 0)
+    (jcc "e" ".Lrt_tg_go")
+    (cmp-ri 0 1)
+    (jcc "ne" ".Lrt_tg_upd_b")
+    (mov-rm 1 4 32)
+    (mov-rr 7 1)
+    (and-ri 7 4194300)
+    (shl-ri 7 23)
+    (and-ri 1 -4194304)
+    (or-rr 1 7)
+    (or-ri 1 4194304)
+    (mov-mr 4 32 1)
+    (jmp ".Lrt_tg_go")
+    (label ".Lrt_tg_upd_b")
+    (mov-rr 1 0)
+    (mov-ri 7 1)
+    (shl-rcl 7)
+    (mov-rm 1 4 32)
+    (or-rr 1 7)
+    (mov-mr 4 32 1)
+    (label ".Lrt_tg_go")
+    (pop 7)
+    (pop 1)
+    (pop 0)
+    (jmp-r 11)
+    (label ".Lrt_tg_push_new")
+    (cmp-ri 0 0)
+    (jcc "e" ".Lrt_tg_push")
+    (cmp-ri 0 1)
+    (jcc "ne" ".Lrt_tg_init_b")
+    (mov-ri 0 4194304)
+    (jmp ".Lrt_tg_push")
+    (label ".Lrt_tg_init_b")
+    (mov-rr 1 0)
+    (mov-ri 0 1)
+    (shl-rcl 0)
+    (label ".Lrt_tg_push")
+    (pop 7)
+    (pop 1)
+    (add-ri 4 8)
+    (push 5)
+    (mov-rr 5 4)
+    (push-i 0)
+    (push 0)
+    (call-r 11)
+    (label "rt_tail_guard_ret")
+    (mov-rm 11 5 -16)
+    (and-ri 11 4194300)
+    (call ".Lrt_tg_chk_mask")
+    (mov-rm 11 5 -16)
+    (test-ri 11 4194304)
+    (jcc "e" ".Lrt_tg_p3")
+    (mov-ri 11 1)
+    (call "rt_tail_guard_chk")
+    (label ".Lrt_tg_p3")
+    (mov-rm 11 5 -16)
+    (shr-ri 11 23)
+    (call ".Lrt_tg_chk_mask")
+    (mov-gsi64 224 0)
+    (mov-rr 4 5)
+    (pop 5)
+    (ret)
+    (label ".Lrt_tg_chk_mask")
+    (cmp-ri 11 0)
+    (jcc "e" ".Lrt_tg_cm_done")
+    (push 11)
+    (bsf-rr 11 11)
+    (call "rt_tail_guard_chk")
+    (pop 11)
+    (lea-rm 10 11 -1)
+    (and-rr 11 10)
+    (jmp ".Lrt_tg_chk_mask")
+    (label ".Lrt_tg_cm_done")
+    (ret)
+    ;; Standalone check helper: rax = return value (preserved), r11 = guard code (0..21).
+    ;; Clears gs:224 (MV marker) and checks rax against guard code; clobbers only r10/r11.
+    (label "rt_tail_guard_chk")
+    (mov-gsi64 224 0)
+    (cmp-ri 11 0)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 11 1)
+    (jcc "ne" ".Lrt_tg_c6")
+    (test-ri 0 7)
+    (jcc "e" ".Lrt_tg_ok")
+    (mov-rr 7 0)
+    (mov-rr 6 0)
+    (jmp "rt_err_i64_val")
+    (label ".Lrt_tg_c6")
+    (cmp-ri 11 6)
+    (jcc "ne" ".Lrt_tg_c17")
+    (cmp-ri 0 7)
+    (jcc "e" ".Lrt_tg_ok")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 10 1)
+    (jcc "e" ".Lrt_tg_ok")
+    (jmp "rt_err_type")
+    (label ".Lrt_tg_c17")
+    (cmp-ri 11 17)
+    (jcc "ne" ".Lrt_tg_c7")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 10 0)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 6)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 5)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 10 0 -5)
+    (and-ri 10 248)
+    (cmp-ri 10 216)
+    (jcc "e" ".Lrt_tg_ok")
+    (jmp "rt_err_type")
+    (label ".Lrt_tg_c7")
+    (cmp-ri 11 7)
+    (jcc "ne" ".Lrt_tg_tags")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 10 5)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 10 0 -5)
+    (and-ri 10 248)
+    (cmp-ri 10 104)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 120)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 152)
+    (jcc "e" ".Lrt_tg_ok")
+    (jmp "rt_err_type")
+    (label ".Lrt_tg_tags")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 11 3) (jcc "ne" ".Lrt_tg_t4") (cmp-ri 10 2) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t4")
+    (cmp-ri 11 4) (jcc "ne" ".Lrt_tg_t5") (cmp-ri 10 3) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t5")
+    (cmp-ri 11 5) (jcc "ne" ".Lrt_tg_t9") (cmp-ri 10 1) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t9")
+    (cmp-ri 11 9) (jcc "ne" ".Lrt_tg_t18") (cmp-ri 10 4) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t18")
+    (cmp-ri 11 18) (jcc "ne" ".Lrt_tg_sub") (cmp-ri 10 6) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_sub")
+    (cmp-ri 10 5)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 10 0 -5)
+    (and-ri 10 248)
+    (cmp-ri 11 2)  (jcc "ne" ".Lrt_tg_s8")  (cmp-ri 10 216) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s8")
+    (cmp-ri 11 8)  (jcc "ne" ".Lrt_tg_s10") (cmp-ri 10 168) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s10")
+    (cmp-ri 11 10) (jcc "ne" ".Lrt_tg_s11") (cmp-ri 10 200) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s11")
+    (cmp-ri 11 11) (jcc "ne" ".Lrt_tg_s12") (cmp-ri 10 72)  (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s12")
+    (cmp-ri 11 12) (jcc "ne" ".Lrt_tg_s13") (cmp-ri 10 136) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s13")
+    (cmp-ri 11 13) (jcc "ne" ".Lrt_tg_s14") (cmp-ri 10 56)  (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s14")
+    (cmp-ri 11 14) (jcc "ne" ".Lrt_tg_s15") (cmp-ri 10 88)  (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s15")
+    (cmp-ri 11 15) (jcc "ne" ".Lrt_tg_s16") (cmp-ri 10 184) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s16")
+    (cmp-ri 11 16) (jcc "ne" ".Lrt_tg_s19") (cmp-ri 10 248) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s19")
+    (cmp-ri 11 19) (jcc "ne" ".Lrt_tg_s20") (cmp-ri 10 176) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s20")
+    (cmp-ri 11 20) (jcc "ne" ".Lrt_tg_s21") (cmp-ri 10 120) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s21")
+    (cmp-ri 11 21) (jcc "ne" "rt_err_type") (cmp-ri 10 152) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_ok")
+    (ret)))
+
 ;; Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 (def xa-air-rt-jit-syms-from (lmap)
   (let* ((bclo (xa-air-rt-bclo-table))
          (tramps (list "_start" "rt_gc_entry" "rt_call_clo" "rt_call_clo_vec"
+                       "rt_tail_guard" "rt_tail_guard_chk"
                        "rt_b_xa_try" "rt_unwind_return" "rt_bad_ret" "rt_try_catch"
                        "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
                        "rt_sha256_blocks_shani"
@@ -112245,9 +112719,40 @@
       (xa-be-x64-emit-epilogue fr)
       (xa-be-x64-emit (list 21)))))
 
-;; Lower tailcall.clo: inline tag-4/arity check + true tail jump for matching closures,
-;; falling back to GC-staged rt_call_clo + MV-forwarding epilogue for variadic or mismatched calls.
-(def xa-be-x64-emit-tailcall-clo (args air-fn ctx st)
+;; Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its x86-64 `rt_tail_guard` descriptor code (0..21), or nil.
+(def xa-be-x64-retguard-code (attrs)
+  (let ((a (xa-air-v-get-attr attrs "ret-guard")))
+    (if (null a)
+      nil
+      (let ((k (cdr a)))
+        (cond
+          ((equal k "any") 0)
+          ((equal k "fix") 1)
+          ((equal k "f64") 2)
+          ((or (equal k "string") (equal k "str")) 3)
+          ((or (equal k "symbol") (equal k "sym")) 4)
+          ((equal k "pair") 5)
+          ((equal k "list") 6)
+          ((equal k "vec") 7)
+          ((equal k "map") 8)
+          ((or (equal k "closure") (equal k "clo") (equal k "fn")) 9)
+          ((equal k "slice") 10)
+          ((equal k "pid") 11)
+          ((equal k "i64-vec") 12)
+          ((equal k "f64-vec") 13)
+          ((equal k "f32-vec") 14)
+          ((equal k "i32-vec") 15)
+          ((equal k "u8-vec") 16)
+          ((equal k "number") 17)
+          ((equal k "bigint") 18)
+          ((equal k "future") 19)
+          ((equal k "raw-f64-struct") 20)
+          ((equal k "raw-i64-struct") 21)
+          (t nil))))))
+
+;; Lower tailcall.clo: inline tag-4/arity check + true tail jump (or rt_tail_guard) for matching closures,
+;; falling back to GC-staged rt_call_clo + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
+(def xa-be-x64-emit-tailcall-clo (args attrs air-fn ctx st)
   (let* ((op-clo (car args))
          (cargs (cdr args))
          (argc (xa-list-len cargs))
@@ -112256,6 +112761,7 @@
          (vmap (at ctx 3))
          (data-map (at ctx 1))
          (valtbl (xa-air-fn-valtbl air-fn))
+         (tg (xa-be-x64-retguard-code attrs))
          (lslow-r (xa-be-x64-new-lbl ".Ltcslw_" st))
          (lslow (car lslow-r))
          (st0 (cdr lslow-r))
@@ -112269,7 +112775,7 @@
                 (xa-be-x64-emit (list 2 11 11 12))
                 (xa-be-x64-emit (list 10 11 argc))
                 (xa-be-x64-emit (list 5 "ne" lslow))))
-         ;; Fast path: parcopy (clo -> r10, a0..a5 -> rdi..r9), load [r10+4], teardown, jmp-r 11
+         ;; Fast path: parcopy (clo -> r10, a0..a5 -> rdi..r9), load [r10+4], teardown, jmp-r 11 (or rt_tail_guard)
          (clo-pair (if (eq (xa-air-v-op-tag op-clo) 'var)
                      (list (cons "r10" (get loc-map (get vmap (xa-air-v-op-arg1 op-clo)))))
                      nil))
@@ -112277,12 +112783,16 @@
          (st3 (if (eq (xa-air-v-op-tag op-clo) 'var)
                 st2
                 (xa-be-x64-load-op-gpr op-clo 10 loc-map vmap fr nil data-map st2)))
-         (st4 (->> st3
-                (xa-be-x64-emit-prof-exit fr)
-                (xa-be-x64-emit-epilogue fr)
-                (xa-be-x64-emit (list 2 11 10 4))
-                (xa-be-x64-emit (list 60 11))))
-         ;; Slow path (variadic closure or error): stage in GC slots, call rt_call_clo, scrub, MV epilogue
+         (st4a (->> st3
+                 (xa-be-x64-emit-prof-exit fr)
+                 (xa-be-x64-emit-epilogue fr)
+                 (xa-be-x64-emit (list 2 11 10 4))))
+         (st4 (if (null tg)
+                (xa-be-x64-emit (list 60 11) st4a)
+                (->> st4a
+                  (xa-be-x64-emit (list 4 0 tg))
+                  (xa-be-x64-emit (list 7 "rt_tail_guard")))))
+         ;; Slow path (variadic closure or error): stage in GC slots, call rt_call_clo, scrub, MV or ret-guard epilogue
          (st5 (->> st4
                 (xa-be-x64-emit (list 0 lslow))
                 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
@@ -112296,7 +112806,14 @@
                 (xa-be-x64-emit (list 71 224 11))
                 (xa-be-x64-emit (list 9 "rt_call_clo"))
                 (xa-be-x64-scrub-stage-slots argc fr))))
-    (xa-be-x64-emit-mv-fwd-epilogue fr st5)))
+    (if (null tg)
+      (xa-be-x64-emit-mv-fwd-epilogue fr st5)
+      (->> st5
+        (xa-be-x64-emit (list 4 11 tg))
+        (xa-be-x64-emit (list 9 "rt_tail_guard_chk"))
+        (xa-be-x64-emit-prof-exit fr)
+        (xa-be-x64-emit-epilogue fr)
+        (xa-be-x64-emit (list 21))))))
 
 ;; Lower a sparse `switch` terminator as a linear chain of compare-and-branch arm checks.
 (def xa-be-x64-emit-switch-arms (src-bid op-scrut scrut-val-p arms def-bref next-bid air-fn ctx st)
@@ -112944,36 +113461,55 @@
          (xa-be-x64-emit-ret args air-fn ctx st))
         ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
          (let* ((cname (xa-air-v-callee-name args))
-                (flbl (xa-be-x64-fn-lbl cname fn-lbl-map)))
-           (->> st
-             (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
-             (xa-be-x64-emit-prof-exit fr)
-             (xa-be-x64-emit-epilogue fr)
-             (xa-be-x64-emit (list 7 flbl)))))
+                (flbl (xa-be-x64-fn-lbl cname fn-lbl-map))
+                (tg (xa-be-x64-retguard-code (xa-air-term-attrs term)))
+                (st1 (->> st
+                       (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                       (xa-be-x64-emit-prof-exit fr)
+                       (xa-be-x64-emit-epilogue fr))))
+           (if (null tg)
+             (xa-be-x64-emit (list 7 flbl) st1)
+             (->> st1
+               (xa-be-x64-emit (list 15 11 flbl))
+               (xa-be-x64-emit (list 4 0 tg))
+               (xa-be-x64-emit (list 7 "rt_tail_guard"))))))
         ((equal opstr "tailcall.clo")
-         (xa-be-x64-emit-tailcall-clo args air-fn ctx st))
+         (xa-be-x64-emit-tailcall-clo args (xa-air-term-attrs term) air-fn ctx st))
         ((equal opstr "tailcall.rt")
          (let* ((rt-name (xa-air-v-callee-name args))
                 (cargs (cdr args))
-                (var-p (xa-be-x64-rt-variadic-p rt-name)))
+                (var-p (xa-be-x64-rt-variadic-p rt-name))
+                (tg (xa-be-x64-retguard-code (xa-air-term-attrs term))))
            (if var-p
-             (let* ((argc (xa-list-len cargs)))
-               (->> st
-                 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
-                 (xa-be-x64-emit (list 4 7 argc))
-                 (xa-be-x64-emit
-                   (if (fx= argc 0)
-                     (list 4 6 0)
-                     (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
-                 (xa-be-x64-emit (list 150 224 0))
-                 (xa-be-x64-emit (list 9 rt-name))
-                 (xa-be-x64-scrub-stage-slots argc fr)
-                 (xa-be-x64-emit-mv-fwd-epilogue fr)))
-             (->> st
-               (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
-               (xa-be-x64-emit-prof-exit fr)
-               (xa-be-x64-emit-epilogue fr)
-               (xa-be-x64-emit (list 7 rt-name))))))
+             (let* ((argc (xa-list-len cargs))
+                    (st1 (->> st
+                           (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
+                           (xa-be-x64-emit (list 4 7 argc))
+                           (xa-be-x64-emit
+                             (if (fx= argc 0)
+                               (list 4 6 0)
+                               (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
+                           (xa-be-x64-emit (list 150 224 0))
+                           (xa-be-x64-emit (list 9 rt-name))
+                           (xa-be-x64-scrub-stage-slots argc fr))))
+               (if (null tg)
+                 (xa-be-x64-emit-mv-fwd-epilogue fr st1)
+                 (->> st1
+                   (xa-be-x64-emit (list 4 11 tg))
+                   (xa-be-x64-emit (list 9 "rt_tail_guard_chk"))
+                   (xa-be-x64-emit-prof-exit fr)
+                   (xa-be-x64-emit-epilogue fr)
+                   (xa-be-x64-emit (list 21)))))
+             (let ((st1 (->> st
+                          (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
+                          (xa-be-x64-emit-prof-exit fr)
+                          (xa-be-x64-emit-epilogue fr))))
+               (if (null tg)
+                 (xa-be-x64-emit (list 7 rt-name) st1)
+                 (->> st1
+                   (xa-be-x64-emit (list 15 11 rt-name))
+                   (xa-be-x64-emit (list 4 0 tg))
+                   (xa-be-x64-emit (list 7 "rt_tail_guard"))))))))
         ((equal opstr "h.catch-ret")
          (let ((m (xa-list-len args)))
            (cond
@@ -123006,9 +123542,40 @@
       (xa-be-a64-emit-epilogue fr)
       (xa-be-a64-emit (list 'ret)))))
 
-;; Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` for matching closures,
-;; falling back to GC-staged `rt_call_clo` + MV-forwarding epilogue for variadic or mismatched calls.
-(def xa-be-a64-emit-tailcall-clo (args air-fn ctx st)
+;; Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its AArch64 `rt_tail_guard` descriptor code (0..21), or nil.
+(def xa-be-a64-retguard-code (attrs)
+  (let ((a (xa-air-v-get-attr attrs "ret-guard")))
+    (if (null a)
+      nil
+      (let ((k (cdr a)))
+        (cond
+          ((equal k "any") 0)
+          ((equal k "fix") 1)
+          ((equal k "f64") 2)
+          ((or (equal k "string") (equal k "str")) 3)
+          ((or (equal k "symbol") (equal k "sym")) 4)
+          ((equal k "pair") 5)
+          ((equal k "list") 6)
+          ((equal k "vec") 7)
+          ((equal k "map") 8)
+          ((or (equal k "closure") (equal k "clo") (equal k "fn")) 9)
+          ((equal k "slice") 10)
+          ((equal k "pid") 11)
+          ((equal k "i64-vec") 12)
+          ((equal k "f64-vec") 13)
+          ((equal k "f32-vec") 14)
+          ((equal k "i32-vec") 15)
+          ((equal k "u8-vec") 16)
+          ((equal k "number") 17)
+          ((equal k "bigint") 18)
+          ((equal k "future") 19)
+          ((equal k "raw-f64-struct") 20)
+          ((equal k "raw-i64-struct") 21)
+          (t nil))))))
+
+;; Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` (or `rt_tail_guard`) for matching closures,
+;; falling back to GC-staged `rt_call_clo` + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
+(def xa-be-a64-emit-tailcall-clo (args attrs air-fn ctx st)
   (let* ((op-clo (car args))
          (cargs (cdr args))
          (argc (xa-list-len cargs))
@@ -123017,6 +123584,7 @@
          (vmap (at ctx 3))
          (data-map (at ctx 1))
          (valtbl (xa-air-fn-valtbl air-fn))
+         (tg (xa-be-a64-retguard-code attrs))
          (lslow-r (xa-be-a64-new-lbl ".Ltcslw_" st))
          (lslow (car lslow-r))
          (st1 (->> (cdr lslow-r)
@@ -123035,11 +123603,17 @@
          (st3 (if (eq (xa-air-v-op-tag op-clo) 'var)
                 st2
                 (xa-be-a64-load-op-gpr op-clo 9 loc-map vmap fr nil data-map st2)))
-         (st4 (->> st3
-                (xa-be-a64-emit-prof-exit fr)
-                (xa-be-a64-emit-epilogue fr)
-                (xa-be-a64-emit (list 'ldur-x 16 9 4))
-                (xa-be-a64-emit (list 'br 16))))
+         (st4a (->> st3
+                 (xa-be-a64-emit-prof-exit fr)
+                 (xa-be-a64-emit-epilogue fr)))
+         (st4 (if (null tg)
+                (->> st4a
+                  (xa-be-a64-emit (list 'ldur-x 16 9 4))
+                  (xa-be-a64-emit (list 'br 16)))
+                (->> st4a
+                  (xa-be-a64-emit (list 'ldur-x 10 9 4))
+                  (xa-be-a64-emit (list 'movz 11 tg 0))
+                  (xa-be-a64-emit (list 'b "rt_tail_guard")))))
          (st5 (->> st4
                 (xa-be-a64-emit (list 'lbl lslow))
                 (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
@@ -123049,7 +123623,14 @@
                 (xa-be-a64-emit (list 'str-x 31 28 224))
                 (xa-be-a64-emit (list 'bl "rt_call_clo"))
                 (xa-be-a64-scrub-stage-slots argc fr))))
-    (xa-be-a64-emit-mv-fwd-epilogue fr st5)))
+    (if (null tg)
+      (xa-be-a64-emit-mv-fwd-epilogue fr st5)
+      (->> st5
+        (xa-be-a64-emit (list 'movz 11 tg 0))
+        (xa-be-a64-emit (list 'bl "rt_tail_guard_chk"))
+        (xa-be-a64-emit-prof-exit fr)
+        (xa-be-a64-emit-epilogue fr)
+        (xa-be-a64-emit (list 'ret))))))
 
 ;; Lower a sparse `switch` terminator as a linear chain of `cmp` + `b.eq` arm checks.
 (def xa-be-a64-emit-switch-arms (src-bid op-scrut scrut-val-p arms def-bref next-bid air-fn ctx st)
@@ -123813,33 +124394,52 @@
          (xa-be-a64-emit-ret args air-fn ctx st))
         ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
          (let* ((cname (xa-air-v-callee-name args))
-                (flbl (xa-be-a64-fn-lbl cname fn-lbl-map)))
-           (->> st
-             (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
-             (xa-be-a64-emit-prof-exit fr)
-             (xa-be-a64-emit-epilogue fr)
-             (xa-be-a64-emit (list 'b flbl)))))
+                (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
+                (tg (xa-be-a64-retguard-code (xa-air-term-attrs term)))
+                (st1 (->> st
+                       (xa-be-a64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                       (xa-be-a64-emit-prof-exit fr)
+                       (xa-be-a64-emit-epilogue fr))))
+           (if (null tg)
+             (xa-be-a64-emit (list 'b flbl) st1)
+             (->> st1
+               (xa-be-a64-emit (list 'adr-lbl 10 flbl))
+               (xa-be-a64-emit (list 'movz 11 tg 0))
+               (xa-be-a64-emit (list 'b "rt_tail_guard"))))))
         ((equal opstr "tailcall.clo")
-         (xa-be-a64-emit-tailcall-clo args air-fn ctx st))
+         (xa-be-a64-emit-tailcall-clo args (xa-air-term-attrs term) air-fn ctx st))
         ((equal opstr "tailcall.rt")
          (let* ((rt-name (xa-air-v-callee-name args))
                 (cargs (cdr args))
-                (var-p (xa-be-a64-rt-variadic-p rt-name)))
+                (var-p (xa-be-a64-rt-variadic-p rt-name))
+                (tg (xa-be-a64-retguard-code (xa-air-term-attrs term))))
            (if var-p
-             (let* ((argc (xa-list-len cargs)))
-               (->> st
-                 (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
-                 (xa-be-a64-emit-imm64 0 argc)
-                 (xa-be-a64-emit-argv-ptr 1 argc fr)
-                 (xa-be-a64-emit (list 'str-x 31 28 224))
-                 (xa-be-a64-emit (list 'bl rt-name))
-                 (xa-be-a64-scrub-stage-slots argc fr)
-                 (xa-be-a64-emit-mv-fwd-epilogue fr)))
-             (->> st
-               (xa-be-a64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
-               (xa-be-a64-emit-prof-exit fr)
-               (xa-be-a64-emit-epilogue fr)
-               (xa-be-a64-emit (list 'b rt-name))))))
+             (let* ((argc (xa-list-len cargs))
+                    (st1 (->> st
+                           (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
+                           (xa-be-a64-emit-imm64 0 argc)
+                           (xa-be-a64-emit-argv-ptr 1 argc fr)
+                           (xa-be-a64-emit (list 'str-x 31 28 224))
+                           (xa-be-a64-emit (list 'bl rt-name))
+                           (xa-be-a64-scrub-stage-slots argc fr))))
+               (if (null tg)
+                 (xa-be-a64-emit-mv-fwd-epilogue fr st1)
+                 (->> st1
+                   (xa-be-a64-emit (list 'movz 11 tg 0))
+                   (xa-be-a64-emit (list 'bl "rt_tail_guard_chk"))
+                   (xa-be-a64-emit-prof-exit fr)
+                   (xa-be-a64-emit-epilogue fr)
+                   (xa-be-a64-emit (list 'ret)))))
+             (let ((st1 (->> st
+                          (xa-be-a64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
+                          (xa-be-a64-emit-prof-exit fr)
+                          (xa-be-a64-emit-epilogue fr))))
+               (if (null tg)
+                 (xa-be-a64-emit (list 'b rt-name) st1)
+                 (->> st1
+                   (xa-be-a64-emit (list 'adr-lbl 10 rt-name))
+                   (xa-be-a64-emit (list 'movz 11 tg 0))
+                   (xa-be-a64-emit (list 'b "rt_tail_guard"))))))))
         ((equal opstr "h.catch-ret")
          (let ((m (xa-list-len args)))
            (cond
@@ -126223,6 +126823,180 @@
     (list 'ldr-x 7 12 56)
     (list 'lbl ".La_cclo_go")
     (list 'br 10)
+    ;; Constant-stack return-guard / MV-truncation trampoline:
+    ;; x0..x7 = args, x9 = clo, x10 = target code addr (veneer-safe), x11 = guard code (0..21, veneer-safe).
+    ;; Pushes at most one 0-GC-slot frame ([x29-8]=0, [x29-16]=45-bit (mask_B, has_fix, mask_A) state).
+    (list 'lbl "rt_tail_guard")
+    (list 'adr-lbl 12 "rt_tail_guard_ret")
+    (list 'cmp-r 30 12)
+    (list 'bcond "ne" ".La_tg_push_new")
+    (list 'cbz 11 ".La_tg_go")
+    (list 'cmp-i 11 1)
+    (list 'bcond "ne" ".La_tg_upd_b")
+    ;; code == 1 ("fix"): A |= B, B = 0, has_fix = 1
+    (list 'ldur-x 14 29 -16)
+    (list 'movz 15 65532 0)
+    (list 'movk 15 63 1)
+    (list 'and-r 13 14 15)
+    (list 'ubfm 13 13 41 40)
+    (list 'ubfm 14 14 22 63)
+    (list 'ubfm 14 14 42 41)
+    (list 'orr-r 14 14 13)
+    (list 'movz 15 64 1)
+    (list 'orr-r 14 14 15)
+    (list 'stur-x 14 29 -16)
+    (list 'b ".La_tg_go")
+    (list 'lbl ".La_tg_upd_b")
+    ;; code in 2..21: set bit `code` in mask_B
+    (list 'movz 13 1 0)
+    (list 'lslv 13 13 11)
+    (list 'ldur-x 14 29 -16)
+    (list 'orr-r 14 14 13)
+    (list 'stur-x 14 29 -16)
+    (list 'lbl ".La_tg_go")
+    (list 'br 10)
+    (list 'lbl ".La_tg_push_new")
+    (list 'cbz 11 ".La_tg_push")
+    (list 'cmp-i 11 1)
+    (list 'bcond "ne" ".La_tg_init_b")
+    (list 'movz 11 64 1)
+    (list 'b ".La_tg_push")
+    (list 'lbl ".La_tg_init_b")
+    (list 'movz 13 1 0)
+    (list 'lslv 11 13 11)
+    (list 'lbl ".La_tg_push")
+    (list 'stp-pre 29 30 31 -2)
+    (list 'mov-rr 29 31)
+    (list 'sub-i 31 31 16)
+    (list 'movz 16 0 0)
+    (list 'stur-x 16 29 -8)
+    (list 'stur-x 11 29 -16)
+    (list 'blr 10)
+    (list 'lbl "rt_tail_guard_ret")
+    ;; Phase 1: check mask_B (bits 2..21); rt_tail_guard_chk preserves x0, x11..x15!
+    (list 'ldur-x 14 29 -16)
+    (list 'movz 15 65532 0)
+    (list 'movk 15 63 1)
+    (list 'and-r 12 14 15)
+    (list 'movz 11 0 0)
+    (list 'lbl ".La_tg_p1_lp")
+    (list 'cbz 12 ".La_tg_p2")
+    (list 'tbz 12 0 ".La_tg_p1_sk")
+    (list 'bl "rt_tail_guard_chk")
+    (list 'lbl ".La_tg_p1_sk")
+    (list 'ubfm 12 12 1 63)
+    (list 'add-i 11 11 1)
+    (list 'b ".La_tg_p1_lp")
+    ;; Phase 2: check has_fix (bit 22)
+    (list 'lbl ".La_tg_p2")
+    (list 'tbz 14 22 ".La_tg_p3")
+    (list 'movz 11 1 0)
+    (list 'bl "rt_tail_guard_chk")
+    ;; Phase 3: check mask_A (bits 23..44 -> lsr 23)
+    (list 'lbl ".La_tg_p3")
+    (list 'ubfm 12 14 23 63)
+    (list 'movz 11 0 0)
+    (list 'lbl ".La_tg_p3_lp")
+    (list 'cbz 12 ".La_tg_done")
+    (list 'tbz 12 0 ".La_tg_p3_sk")
+    (list 'bl "rt_tail_guard_chk")
+    (list 'lbl ".La_tg_p3_sk")
+    (list 'ubfm 12 12 1 63)
+    (list 'add-i 11 11 1)
+    (list 'b ".La_tg_p3_lp")
+    (list 'lbl ".La_tg_done")
+    (list 'str-x 31 28 224)
+    (list 'mov-rr 31 29)
+    (list 'ldp-post 29 30 31 2)
+    (list 'ret)
+    ;; Standalone check helper: x0 = return value (preserved), x11 = guard code (0..21, veneer-safe).
+    (list 'lbl "rt_tail_guard_chk")
+    (list 'str-x 31 28 224)
+    (list 'cbz 11 ".La_tg_ok")
+    (list 'cmp-i 11 1)
+    (list 'bcond "ne" ".La_tg_c6")
+    (list 'and-bm 17 0 0 2)
+    (list 'cbz 17 ".La_tg_ok")
+    (list 'b "rt_err_i64_val")
+    (list 'lbl ".La_tg_c6")
+    (list 'cmp-i 11 6)
+    (list 'bcond "ne" ".La_tg_c17")
+    (list 'cmp-i 0 7)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'and-bm 17 0 0 2)
+    (list 'cmp-i 17 1)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_c17")
+    (list 'cmp-i 11 17)
+    (list 'bcond "ne" ".La_tg_c7")
+    (list 'and-bm 17 0 0 2)
+    (list 'cbz 17 ".La_tg_ok")
+    (list 'cmp-i 17 6)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'cmp-i 17 5)
+    (list 'bcond "ne" "rt_err_type")
+    (list 'ldur-x 17 0 -5)
+    (list 'and-bm 17 17 61 4)
+    (list 'cmp-i 17 216)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_c7")
+    (list 'cmp-i 11 7)
+    (list 'bcond "ne" ".La_tg_tags")
+    (list 'and-bm 17 0 0 2)
+    (list 'cmp-i 17 5)
+    (list 'bcond "ne" "rt_err_type")
+    (list 'ldur-x 17 0 -5)
+    (list 'and-bm 17 17 61 4)
+    (list 'cmp-i 17 104)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'cmp-i 17 120)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'cmp-i 17 152)
+    (list 'bcond "eq" ".La_tg_ok")
+    (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_tags")
+    (list 'and-bm 17 0 0 2)
+    (list 'cmp-i 11 3)  (list 'bcond "ne" ".La_tg_t4")  (list 'cmp-i 17 2) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_t4")
+    (list 'cmp-i 11 4)  (list 'bcond "ne" ".La_tg_t5")  (list 'cmp-i 17 3) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_t5")
+    (list 'cmp-i 11 5)  (list 'bcond "ne" ".La_tg_t9")  (list 'cmp-i 17 1) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_t9")
+    (list 'cmp-i 11 9)  (list 'bcond "ne" ".La_tg_t18") (list 'cmp-i 17 4) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_t18")
+    (list 'cmp-i 11 18) (list 'bcond "ne" ".La_tg_sub") (list 'cmp-i 17 6) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_sub")
+    (list 'cmp-i 17 5)
+    (list 'bcond "ne" "rt_err_type")
+    (list 'ldur-x 17 0 -5)
+    (list 'and-bm 17 17 61 4)
+    (list 'cmp-i 11 2)  (list 'bcond "ne" ".La_tg_s8")  (list 'cmp-i 17 216) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s8")
+    (list 'cmp-i 11 8)  (list 'bcond "ne" ".La_tg_s10") (list 'cmp-i 17 168) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s10")
+    (list 'cmp-i 11 10) (list 'bcond "ne" ".La_tg_s11") (list 'cmp-i 17 200) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s11")
+    (list 'cmp-i 11 11) (list 'bcond "ne" ".La_tg_s12") (list 'cmp-i 17 72)  (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s12")
+    (list 'cmp-i 11 12) (list 'bcond "ne" ".La_tg_s13") (list 'cmp-i 17 136) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s13")
+    (list 'cmp-i 11 13) (list 'bcond "ne" ".La_tg_s14") (list 'cmp-i 17 56)  (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s14")
+    (list 'cmp-i 11 14) (list 'bcond "ne" ".La_tg_s15") (list 'cmp-i 17 88)  (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s15")
+    (list 'cmp-i 11 15) (list 'bcond "ne" ".La_tg_s16") (list 'cmp-i 17 184) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s16")
+    (list 'cmp-i 11 16) (list 'bcond "ne" ".La_tg_s19") (list 'cmp-i 17 248) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s19")
+    (list 'cmp-i 11 19) (list 'bcond "ne" ".La_tg_s20") (list 'cmp-i 17 176) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s20")
+    (list 'cmp-i 11 20) (list 'bcond "ne" ".La_tg_s21") (list 'cmp-i 17 120) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_s21")
+    (list 'cmp-i 11 21) (list 'bcond "ne" "rt_err_type") (list 'cmp-i 17 152) (list 'bcond "eq" ".La_tg_ok") (list 'b "rt_err_type")
+    (list 'lbl ".La_tg_ok")
+    (list 'ret)
     ;; Vector closure trampoline: rt_call_clo_vec(x0=clo, x1=args_vec) -> x0=val
     (list 'lbl "rt_call_clo_vec")
     (list 'and-bm 16 0 0 2)
@@ -127527,7 +128301,7 @@
                            "rt_intern_buf" "rt_b_string_to_symbol" "rt_str_alloc"
                            "rt_sb_stack_err" "rt_div_zero" "rt_prim_oob"
                            "rt_b_error" "rt_fatal_str" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                           "rt_err_type" "rt_err_catch_depth"))
+                           "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"))
          (u-refs (xa-be-a64-shake-scan-mod-fns (xa-air-mod-funcs user-lmod) nil))
          (wl0 (xa-rev-prepend err-roots
                 (xa-rev-prepend core-roots
@@ -127570,6 +128344,7 @@
 ;; Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT.
 (def xa-be-a64-extra-roots (cmod0c bclo-flbls uses-jit-p)
   (let* ((base-roots (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
+                           "rt_err_type" "rt_err_i64_val"
                            "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
                            "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
                            "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
@@ -128582,6 +129357,8 @@
              (list 'lbl "rt_err_notfn") (list 'ret)
              (list 'lbl "rt_err_arity") (list 'ret)
              (list 'lbl "rt_err_arity_clo") (list 'ret)
+             (list 'lbl "rt_err_type") (list 'ret)
+             (list 'lbl "rt_err_i64_val") (list 'ret)
              (list 'lbl "rt_err_not_vec") (list 'ret)
              (list 'lbl "rt_sb_stack_err") (list 'ret)
              (list 'lbl "rt_err_catch_depth") (list 'ret)
@@ -128619,6 +129396,8 @@
                 (xa-be-a64-ir-has-op-p ir-sy 'svc)
                 (car (xa-be-a64-check-ir-opts ir-sy nil 0 nil))
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_call_clo")
+                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_tail_guard")
+                (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_tail_guard_chk")
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_call_clo_vec")
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_clone_thread")
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_jit_invoke_tramp")
@@ -154636,16 +155415,15 @@
 ;; leaf of the (transitively inlined) body yields exactly one value. Forms that
 ;; may return several values (funcall, apply, nonlocal returns, ...) and
 ;; unknown shapes fail closed.
-;; Forms (`funcall`, `apply`, `catch-return`, `return-val`, `with-arena`, `->>`, `bind`) treated as
-;; opaque/multi-value in single-return inference.
+;; Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 (def xa-o2-single-ret-opaque-p (hn)
-  (or (equal hn "funcall") (equal hn "apply") (equal hn "catch-return")
-      (equal hn "return-val") (equal hn "with-arena") (equal hn "->>")
-      (equal hn "bind")))
+  (let ((bn (xa-bi-name hn)))
+    (or (equal bn "funcall") (equal bn "apply") (equal bn "catch-return")
+        (equal bn "return-val"))))
 
-;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-;; body inspection with cycle guard.
-(def xa-o2-single-ret-call (hn args stk seen tables)
+;; Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+;; declared arity or transitive body inspection with cycle guard.
+(def xa-o2-single-ret-call-target (hn check-arity argc stk seen tables)
   (let ((frec (xa-sb-get-val hn (car tables)))
         (declared (xa-sb-get-val hn (nth 2 tables))))
     (cond
@@ -154656,12 +155434,17 @@
       ((not (null declared))
        (if (equal declared 1) (xa-o2-single-ret-loop stk seen tables) nil))
       ((not (null (xa-sb-has-p hn seen))) (xa-o2-single-ret-loop stk seen tables))
-      ((and (equal (xa-list-len args) (nth 1 frec)) (pairp (nth 3 frec)))
+      ((and (or (null check-arity) (equal argc (nth 1 frec))) (pairp (nth 3 frec)))
        (xa-o2-single-ret-loop
          (cons (list (xa-o2-mv-last-expr (nth 3 frec)) hn 0 (xa-sym-set-add-list (nth 2 frec) nil)) stk)
          (xa-avl-put hn t seen)
          tables))
       (t nil))))
+
+;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+;; body inspection with cycle guard.
+(def xa-o2-single-ret-call (hn args stk seen tables)
+  (xa-o2-single-ret-call-target hn t (xa-list-len args) stk seen tables))
 
 ;; Check every operand that short-circuit evaluation may return.
 (def xa-o2-single-ret-push (args curfn shad stk)
@@ -154684,6 +155467,7 @@
         ((null (symbolp (car expr))) nil)
         (t
          (let* ((hn (str (car expr)))
+                (bn (xa-bi-name hn))
                 (args (cdr expr)))
            (cond
              ((not (null (xa-sb-has-p hn shad))) nil)
@@ -154691,6 +155475,27 @@
               (xa-o2-single-ret-loop rem seen tables))
              ((equal hn "values")
               (if (equal (xa-list-len args) 1) (xa-o2-single-ret-loop rem seen tables) nil))
+             ((equal hn "__xa_uniq")
+              (if (pairp (cdr args))
+                (xa-o2-single-ret-loop (cons (list (nth 1 args) curfn 0 shad) rem) seen tables)
+                nil))
+             ((and (or (equal bn "funcall") (equal bn "apply"))
+                   (null (xa-sb-has-p hn (car tables))))
+              (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
+                (let* ((tnm (str (car args)))
+                       (ta (xa-bi-alias-p tnm))
+                       (tb (if ta (xa-bi-name tnm) tnm)))
+                  (cond
+                    ((or (equal tb "funcall") (equal tb "apply")) nil)
+                    ((and (not ta) (not (null (xa-sb-has-p tb shad)))) nil)
+                    (ta (if (not (null (xa-builtin-info tb))) (xa-o2-single-ret-loop rem seen tables) nil))
+                    ((xa-sb-has-p tb (car tables))
+                     (xa-o2-single-ret-call-target tb nil 0 rem seen tables))
+                    ((and (not (xa-sb-has-p (string-downcase tb) (nth 1 tables)))
+                          (not (null (xa-builtin-info tb))))
+                     (xa-o2-single-ret-loop rem seen tables))
+                    (t nil)))
+                nil))
              ((and (xa-o2-single-ret-opaque-p hn)
                    (null (xa-sb-has-p hn (car tables))))
               nil)
@@ -154704,7 +155509,7 @@
                   (xa-o2-single-ret-loop s2 seen tables))))
              ((or (equal hn "and") (equal hn "or"))
               (xa-o2-single-ret-loop (xa-o2-single-ret-push args curfn shad rem) seen tables))
-             ((equal hn "progn")
+             ((or (equal hn "progn") (equal hn "with-arena"))
               (if (null (pairp args))
                 (xa-o2-single-ret-loop rem seen tables)
                 (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr args) curfn 0 shad) rem) seen tables)))
@@ -154713,7 +155518,7 @@
                 nil
                 (let ((nshad (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) shad)))
                   (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr (cdr args)) curfn 0 nshad) rem) seen tables))))
-             ((equal hn "mv-let")
+             ((or (equal hn "mv-let") (equal hn "bind"))
               (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
                 nil
                 (let ((nshad (xa-sym-set-add-list (car args) shad)))
@@ -154726,6 +155531,27 @@
                 nil
                 (let ((res (xa-o2-mv-push-case (cdr args) nil curfn 0 shad rem)))
                   (if (null res) nil (xa-o2-single-ret-loop (cdr res) seen tables)))))
+             ((equal hn "->>")
+              (cond
+                ((null (pairp args)) nil)
+                ((null (cdr args))
+                 (xa-o2-single-ret-loop (cons (list (car args) curfn 0 shad) rem) seen tables))
+                (t
+                 (let ((ls (xa-o2-mv-last-expr (cdr args))))
+                   (cond
+                     ((symbolp ls)
+                      (let ((lhn (str ls)))
+                        (if (or (not (null (xa-sb-has-p lhn shad)))
+                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
+                          nil
+                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
+                     ((and (pairp ls) (symbolp (car ls)))
+                      (let ((lhn (str (car ls))))
+                        (if (or (not (null (xa-sb-has-p lhn shad)))
+                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
+                          nil
+                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
+                     (t nil))))))
              (t (xa-o2-single-ret-call hn args rem seen tables)))))))))
 
 ;; Proves a direct call can replace its primary value with a scalar temporary without losing secondary values.
@@ -156673,12 +157499,53 @@
 (def xa-cg-scalar-return-p (ctx mod)
   (equal (xa-cmod-declared-retcnt (xa-fnctx-xfcfn ctx) mod) 1))
 
-;; Downgrade tail calls to scalar-tail when a single-return caller invokes a callee that may yield multiple values.
+;; Map legacy return-guard + scalar-return flag to rt_tail_guard descriptor code:
+;; nil (plain tail jump), 0..16 (O(1)-stack trampoline), or 'unsupported (struct/ADT guard).
+(def xa-cg-tail-guard-code (rg scalar-p)
+  (cond
+    ((null rg) (if scalar-p 0 nil))
+    ((equal rg 1) 1)
+    ((equal rg "f64") 2)
+    ((equal rg "str") 3)
+    ((equal rg "sym") 4)
+    ((equal rg "pair") 5)
+    ((equal rg "list") 6)
+    ((equal rg "vec") 7)
+    ((equal rg "map") 8)
+    ((equal rg "fn") 9)
+    ((equal rg "slice") 10)
+    ((equal rg "pid") 11)
+    ((equal rg "i64-vec") 12)
+    ((equal rg "f64-vec") 13)
+    ((equal rg "f32-vec") 14)
+    ((equal rg "i32-vec") 15)
+    ((equal rg "u8-vec") 16)
+    (t 'unsupported)))
+
+;; True when a direct callee already enforces caller's return type guard `rg` itself.
+(def xa-cg-callee-covers-retguard-p (callee rg mod)
+  (if (null rg)
+    t
+    (let ((crt (xa-typ-fn-ret callee mod)))
+      (if (and (equal crt rg) (equal (xa-cmod-declared-retcnt callee mod) 1))
+        (if (equal rg 1)
+          (let ((frec (xa-sb-get-val callee (xa-cmod-xcmfuns mod))))
+            (and (not (null frec)) (null (xa-body-is-raw-i64-ref-p (nth 3 frec)))))
+          t)
+        nil))))
+
+;; Classify a direct tail call as `'tail-jmp` (covered single-return) or `'scalar-tail` (needs truncation/guard).
 (def xa-cg-call-tail-mode (callee intail ctx mod)
-  (if (and (equal intail t) (xa-cg-scalar-return-p ctx mod)
-           (not (xa-o2-callee-single-ret-p callee mod)))
-    'scalar-tail
-    intail))
+  (if (not (equal intail t))
+    intail
+    (let* ((rg (xa-cmod-retguard mod))
+           (need-trunc (and (xa-cg-scalar-return-p ctx mod)
+                            (not (xa-o2-callee-single-ret-p callee mod))))
+           (need-rg (and (not (null rg))
+                         (not (xa-cg-callee-covers-retguard-p callee rg mod)))))
+      (if (and (null need-trunc) (null need-rg))
+        'tail-jmp
+        'scalar-tail))))
 
 ;; Finalize expression codegen in tail or mv-let mode by clearing MV state, checking return guards, and emitting epilogue/ret.
 (def xa-finish-tail (intail ctx mod)
@@ -161390,13 +162257,28 @@
               (t (xa-cg-self-tco-spill-std cargs clocs chg ctx mod))))
           (xa-cg-self-tco-spill-std cargs clocs chg ctx mod))))))
 
+;; Tear down the callee-saved frame and jump through `rt_tail_guard` with target label `flbl` and guard code `tg`.
+(def xa-emit-tail-guard-jmp-to (flbl tg mod)
+  (xa-emit mod
+    (mov-rm 15 5 -32)
+    (mov-rm 14 5 -24)
+    (mov-rm 3 5 -16)
+    (mov-rr 4 5)
+    (pop 5)
+    (lea-rip 11 flbl)
+    (mov-ri 0 tg)
+    (jmp "rt_tail_guard")))
+
 ;; Emit the final call or tail-call jump (restoring callee-saved frame) to a direct user function label.
 (def xa-cg-defun-finish (flbl intail ctx mod)
   (cond
-    ((and (equal intail t) (null (xa-cmod-retguard mod)))
+    ((or (eq intail 'tail-jmp) (and (equal intail t) (null (xa-cmod-retguard mod))))
      (cons ctx (xa-emit-tail-jmp-to flbl (xa-emit-prof-exit-in ctx mod))))
     ((or (equal intail t) (eq intail 'scalar-tail))
-     (cons ctx (xa-finish-tail t ctx (xa-emit mod (call flbl)))))
+     (let ((tg (xa-cg-tail-guard-code (xa-cmod-retguard mod) (xa-cg-scalar-return-p ctx mod))))
+       (if (and (numberp tg) (null (xa-fnctx-xfcleaf ctx)))
+         (cons ctx (xa-emit-tail-guard-jmp-to flbl tg (xa-emit-prof-exit-in ctx mod)))
+         (cons ctx (xa-finish-tail t ctx (xa-emit mod (call flbl)))))))
     (t
      (let ((m0 (xa-clear-mv-if2 intail mod))) (cons ctx (xa-emit m0 (call flbl)))))))
 
@@ -161802,60 +162684,75 @@
     (pop 5)
     (jmp flbl)))
 
-;; Compile a higher-order closure call, staging the closure and reverse-order args for `rt_call_clo` or fast fixed-arity tail jump.
+;; Compile a higher-order closure call, lowering unshadowed known-fn tail calls directly and using `rt_tail_guard` for O(1) tail calls.
 (def xa-cg-indirect-call (fnexpr args intail ctx mod)
-  (let* ((argc (xa-list-len args))
-         (saved (xa-fnctx-xfcslot ctx))
-         (tot (+ argc 1))
-         (sp (xa-ctx-alloc-slots tot ctx))
-         (base (car sp))
-         (ctx1 (cdr sp))
-         (fnslot (+ base argc))
-         (arg0sl (- fnslot 1))
-         (rfn (xa-cg-expr fnexpr nil ctx1 mod))
-         (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) rfn))
-         (m1 (xa-emit (cdr rfn) (mov-mr 5 (xa-slot-off fnslot) 0)))
-         (ev (xa-cg-eval-args-rev-slots args arg0sl ctx2 m1))
-         (ctx3 (xa-ctx-restore-car saved ev))
-         (m2 (cdr ev))
-         (m3 (xa-emit m2 (mov-rm 7 5 (xa-slot-off fnslot))))
-         (m4 (xa-emit m3 (mov-ri 6 argc)))
-         (aoff (xa-slot-off arg0sl))
-         (m5 (xa-emit m4 (lea-rm 2 5 aoff))))
-    (if (equal intail t)
-      (if (and (null (xa-cmod-retguard m5)) (not (xa-cg-scalar-return-p ctx3 m5)) (<= argc 1030))
-        (xa-cg-indirect-tail argc fnslot ctx3 m5)
-        (let ((m6 (xa-emit m5 (call "rt_call_clo"))))
-          (cons ctx3 (xa-finish-tail t ctx3 m6))))
-      (cons ctx3
-        (xa-emit m5
-          (xa-clear-mv-if2 intail)
-          (call "rt_call_clo"))))))
+  (if (and (equal intail t)
+           (symbolp fnexpr) (not (null fnexpr)) (not (eq fnexpr t))
+           (let ((fnm (str fnexpr)))
+             (and (not (xa-bi-alias-p fnm))
+                  (null (xa-lex-lookup fnm (xa-fnctx-xfcenv ctx)))
+                  (let ((frec (xa-sb-get-val fnm (xa-cmod-xcmfuns mod))))
+                    (and (not (null frec)) (equal (xa-list-len args) (nth 1 frec)))))))
+    (let ((fnm (str fnexpr)))
+      (xa-cg-defun-call fnm (xa-sb-get-val fnm (xa-cmod-xcmfuns mod)) args intail ctx mod))
+    (let* ((argc (xa-list-len args))
+           (saved (xa-fnctx-xfcslot ctx))
+           (tot (+ argc 1))
+           (sp (xa-ctx-alloc-slots tot ctx))
+           (base (car sp))
+           (ctx1 (cdr sp))
+           (fnslot (+ base argc))
+           (arg0sl (- fnslot 1))
+           (rfn (xa-cg-expr fnexpr nil ctx1 mod))
+           (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) rfn))
+           (m1 (xa-emit (cdr rfn) (mov-mr 5 (xa-slot-off fnslot) 0)))
+           (ev (xa-cg-eval-args-rev-slots args arg0sl ctx2 m1))
+           (ctx3 (xa-ctx-restore-car saved ev))
+           (m2 (cdr ev))
+           (m3 (xa-emit m2 (mov-rm 7 5 (xa-slot-off fnslot))))
+           (m4 (xa-emit m3 (mov-ri 6 argc)))
+           (aoff (xa-slot-off arg0sl))
+           (m5 (xa-emit m4 (lea-rm 2 5 aoff))))
+      (if (equal intail t)
+        (let ((tg (xa-cg-tail-guard-code (xa-cmod-retguard m5) (xa-cg-scalar-return-p ctx3 m5))))
+          (if (and (not (eq tg 'unsupported)) (<= argc 1030) (null (xa-fnctx-xfcleaf ctx3)))
+            (xa-cg-indirect-tail argc fnslot tg ctx3 m5)
+            (let ((m6 (xa-emit m5 (call "rt_call_clo"))))
+              (cons ctx3 (xa-finish-tail t ctx3 m6)))))
+        (cons ctx3
+          (xa-emit m5
+            (xa-clear-mv-if2 intail)
+            (call "rt_call_clo")))))))
 
-;; Emit tail-call dispatch for indirect calls: jump directly to closure code on tag-4 exact-arity match, else call `rt_call_clo`.
-(def xa-cg-indirect-tail (argc fnslot ctx mod)
+;; Emit tail-call dispatch for indirect calls: jump directly (or via `rt_tail_guard`) on tag-4 exact-arity match, else call `rt_call_clo`.
+(def xa-cg-indirect-tail (argc fnslot tg ctx mod)
   (let* ((lp (xa-cmod-label ".Lit_v_" mod))
-         (lvar (car lp)))
-    (->> lp
-      cdr
-      (xa-cmod-emit (list 1 0 7))
-      (xa-cmod-emit (list 31 0 7))
-      (xa-cmod-emit (list 10 0 4))
-      (xa-cmod-emit (list 5 "ne" lvar))
-      (xa-cmod-emit (list 2 0 7 12))
-      (xa-cmod-emit (list 10 0 argc))
-      (xa-cmod-emit (list 5 "ne" lvar))
-      (xa-emit-prof-exit-in ctx)
-      (xa-cmod-emit (list 1 10 7))
-      (xa-cg-ind-tail-extra argc fnslot)
-      (xa-cg-ind-tail-regs argc fnslot 0)
-      (xa-cmod-emit (list 2 11 10 4))
-      (xa-cmod-emit (list 2 15 5 -32))
-      (xa-cmod-emit (list 2 14 5 -24))
-      (xa-cmod-emit (list 2 3 5 -16))
-      (xa-cmod-emit (list 1 4 5))
-      (xa-cmod-emit (list 19 5))
-      (xa-cmod-emit (list 60 11))
+         (lvar (car lp))
+         (m1 (->> lp
+               cdr
+               (xa-cmod-emit (list 1 0 7))
+               (xa-cmod-emit (list 31 0 7))
+               (xa-cmod-emit (list 10 0 4))
+               (xa-cmod-emit (list 5 "ne" lvar))
+               (xa-cmod-emit (list 2 0 7 12))
+               (xa-cmod-emit (list 10 0 argc))
+               (xa-cmod-emit (list 5 "ne" lvar))
+               (xa-emit-prof-exit-in ctx)
+               (xa-cmod-emit (list 1 10 7))
+               (xa-cg-ind-tail-extra argc fnslot)
+               (xa-cg-ind-tail-regs argc fnslot 0)
+               (xa-cmod-emit (list 2 11 10 4))
+               (xa-cmod-emit (list 2 15 5 -32))
+               (xa-cmod-emit (list 2 14 5 -24))
+               (xa-cmod-emit (list 2 3 5 -16))
+               (xa-cmod-emit (list 1 4 5))
+               (xa-cmod-emit (list 19 5))))
+         (m2 (if (null tg)
+               (xa-cmod-emit (list 60 11) m1)
+               (->> m1
+                 (xa-cmod-emit (list 4 0 tg))
+                 (xa-cmod-emit (list 7 "rt_tail_guard"))))))
+    (->> m2
       (xa-cmod-emit (list 0 lvar))
       (xa-cmod-emit (list 9 "rt_call_clo"))
       (xa-finish-tail t ctx)
@@ -163850,64 +164747,95 @@
       ((equal argc 1) (xa-cg-fixed1 (nth 1 binfo) args intail ctx mod))
       (t (xa-cg-fixed2 (nth 1 binfo) args intail ctx mod)))))
 
-;; Compile `(apply fn arg ... list)`, staging reverse-order arguments and using `xa-cg-apply-tail` for constant-stack tail calls.
+;; Flatten prefix arguments and trailing `(list ...)` elements from an `apply` call into a direct argument list.
+(def xa-cg-apply-spread-args (args acc)
+  (if (null (cdr args))
+    (xa-append-fast (reverse acc) (cdr (car args)))
+    (xa-cg-apply-spread-args (cdr args) (cons (car args) acc))))
+
+;; True when `(apply fn p... (list ...))` targets an unshadowed known user function with matching spread arity.
+(def xa-cg-apply-direct-fn-p (args ctx mod)
+  (if (and (pairp args) (pairp (cdr args)) (xa-proper-list-p args)
+           (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
+    (let* ((fnm (str (car args)))
+           (l (car (reverse args))))
+      (and (not (xa-bi-alias-p fnm))
+           (null (xa-lex-lookup fnm (xa-fnctx-xfcenv ctx)))
+           (pairp l) (xa-proper-list-p l) (symbolp (car l))
+           (equal (str (car l)) "list")
+           (xa-unshadowed-builtin-p "list" ctx mod)
+           (let ((frec (xa-sb-get-val fnm (xa-cmod-xcmfuns mod))))
+             (and (not (null frec))
+                  (equal (xa-list-len (xa-cg-apply-spread-args (cdr args) nil)) (nth 1 frec))))))
+    nil))
+
+;; Compile `(apply fn arg ... list)`, lowering known-fn `(list ...)` tail calls directly and using `xa-cg-apply-tail` for O(1) tail calls.
 (def xa-cg-apply-builtin-over (args intail ctx mod)
-  (let* ((argc (xa-list-len args))
-         (saved (xa-fnctx-xfcslot ctx))
-         (sp (xa-ctx-alloc-slots argc ctx))
-         (base (car sp))
-         (ctx1 (cdr sp))
-         (topsl (- (+ base argc) 1))
-         (ev (xa-cg-eval-args-rev-slots args topsl ctx1 mod))
-         (ctx2 (xa-ctx-restore-car saved ev))
-         (m0 (xa-clear-mv-if2 intail (cdr ev)))
-         (m1 (xa-emit m0 (mov-ri 7 argc)))
-         (m2 (xa-emit m1 (lea-rm 6 5 (xa-slot-off topsl)))))
-    (if (and (equal intail t)
-          (>= argc 2)
-          (null (xa-cmod-retguard m2))
-          (not (xa-cg-scalar-return-p ctx2 m2))
-          (null (xa-cmod-xcmprof m2)))
-      (xa-cg-apply-tail argc topsl ctx2 m2)
-      (let ((m3 (xa-emit m2 (call "rt_b_apply"))))
-        (if (equal intail 2)
-          (cons ctx2 m3)
-          (cons ctx2 (xa-finish-tail intail ctx2 m3)))))))
+  (if (and (equal intail t) (xa-cg-apply-direct-fn-p args ctx mod))
+    (let* ((fnm (str (car args)))
+           (frec (xa-sb-get-val fnm (xa-cmod-xcmfuns mod)))
+           (sargs (xa-cg-apply-spread-args (cdr args) nil)))
+      (xa-cg-defun-call fnm frec sargs intail ctx mod))
+    (let* ((argc (xa-list-len args))
+           (saved (xa-fnctx-xfcslot ctx))
+           (sp (xa-ctx-alloc-slots argc ctx))
+           (base (car sp))
+           (ctx1 (cdr sp))
+           (topsl (- (+ base argc) 1))
+           (ev (xa-cg-eval-args-rev-slots args topsl ctx1 mod))
+           (ctx2 (xa-ctx-restore-car saved ev))
+           (m0 (xa-clear-mv-if2 intail (cdr ev)))
+           (m1 (xa-emit m0 (mov-ri 7 argc)))
+           (m2 (xa-emit m1 (lea-rm 6 5 (xa-slot-off topsl))))
+           (tg (xa-cg-tail-guard-code (xa-cmod-retguard m2) (xa-cg-scalar-return-p ctx2 m2))))
+      (if (and (equal intail t)
+            (>= argc 2)
+            (not (eq tg 'unsupported))
+            (null (xa-cmod-xcmprof m2))
+            (null (xa-fnctx-xfcleaf ctx2)))
+        (xa-cg-apply-tail argc topsl tg ctx2 m2)
+        (let ((m3 (xa-emit m2 (call "rt_b_apply"))))
+          (if (equal intail 2)
+            (cons ctx2 m3)
+            (cons ctx2 (xa-finish-tail intail ctx2 m3))))))))
 
 ;; Tail-position apply: rt_apply_tp stages a fixed-arity closure call into the argument registers (r10 = closure);
-;; the frame is then torn down exactly like xa-cg-indirect-tail and the callee is entered with a jump, so apply in tail
-;; position runs in constant stack. Anything it declines (variadic/builtin-variadic target, arity mismatch, improper or
-;; long list, non-closure) takes the ordinary rt_b_apply call, which also raises the precise error. Under --profile the
-;; ordinary call is always used (the profiler exit sequence would clobber the staged argument registers).
-(def xa-cg-apply-tail (argc topsl ctx mod)
+;; the frame is then torn down and entered with a jump (or via rt_tail_guard when a return-type guard or
+;; single-value truncation applies), keeping tail apply O(1) stack. Anything declined falls back to rt_b_apply.
+(def xa-cg-apply-tail (argc topsl tg ctx mod)
   (let* ((lp (xa-cmod-label ".Lap_fb_" mod))
          (lfb (car lp))
          (lp2 (xa-cmod-label ".Lap_mv_" (cdr lp)))
-         (lmv (car lp2)))
-    (cons ctx
-      (xa-emit (xa-emit (cdr lp2) (call "rt_apply_tp"))
-        (cmp-ri 0 0)
-        (jcc "e" lfb)
-        (mov-rm 11 10 4)
-        (mov-rm 15 5 -32)
-        (mov-rm 14 5 -24)
-        (mov-rm 3 5 -16)
-        (mov-rr 4 5)
-        (pop 5)
-        (jmp-r 11)
-        (label lfb)
-        (mov-ri 7 argc)
-        (lea-rm 6 5 (xa-slot-off topsl))
-        (call "rt_b_apply")
-        ;; a multi-value result is valid only while gs:224 equals the caller's rsp; re-target it to the rsp this
-        ;; function's own return will expose (as xa-cg-values-finish-tail does)
-        (mov-rgs 9 224)
-        (cmp-rr 9 4)
-        (jcc "ne" lmv)
-        (lea-rm 9 5 16)
-        (mov-gsr 224 9)
-        (label lmv)
-        (xa-finish-tail t ctx)))))
+         (lmv (car lp2))
+         (m1 (xa-emit (xa-emit (cdr lp2) (call "rt_apply_tp"))
+               (cmp-ri 0 0)
+               (jcc "e" lfb)
+               (mov-rm 11 10 4)
+               (mov-rm 15 5 -32)
+               (mov-rm 14 5 -24)
+               (mov-rm 3 5 -16)
+               (mov-rr 4 5)
+               (pop 5)))
+         (m2 (if (null tg)
+               (xa-emit m1 (jmp-r 11))
+               (xa-emit m1 (mov-ri 0 tg) (jmp "rt_tail_guard"))))
+         (m3 (xa-emit m2
+               (label lfb)
+               (mov-ri 7 argc)
+               (lea-rm 6 5 (xa-slot-off topsl))
+               (call "rt_b_apply")))
+         (m4 (if (null tg)
+               (xa-emit m3
+                 ;; a multi-value result is valid only while gs:224 equals the caller's rsp; re-target it to the rsp this
+                 ;; function's own return will expose (as xa-cg-values-finish-tail does)
+                 (mov-rgs 9 224)
+                 (cmp-rr 9 4)
+                 (jcc "ne" lmv)
+                 (lea-rm 9 5 16)
+                 (mov-gsr 224 9)
+                 (label lmv))
+               m3)))
+    (cons ctx (xa-finish-tail t ctx m4))))
 
 ;; Emit a 0-argument runtime helper call and finalize tail position.
 (def xa-cg-fixed0 (flbl intail ctx mod)
@@ -179043,9 +179971,11 @@
 (def xa-emit-air-l-text (forms caps-str shk o2) (!jit !io !try)
   (let* ((cmod (xa-air-prep-cmod forms caps-str shk nil t o2 nil nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
-         (rforms (xa-air-reconstruct-forms cmod))
-         (lmod (xa-air-lower-and-opt cmod rforms top-fn)))
-    (xa-air-print-mod lmod)))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))))
+    (if (xa-air-err-p lr)
+      (error (cdr lr))
+      (let ((lmod (xa-air-opt-verify-hmod (xa-cmod-sandbox-p cmod) (cdr lr))))
+        (xa-air-print-mod lmod)))))
 
 ;; Parse textual AIR-H, verify it, lower to AIR-L, verify AIR-L, and print the resulting AIR-L text.
 (def xa-air-h2l-text (src)
@@ -179552,6 +180482,22 @@
              (mpr (xa-air-merge-lower-chunks res-vec 0 nil nil)))
         (cons (if fix-eff-p (xa-air-l-fix-effects (car mpr)) (car mpr)) (cdr mpr))))))
 
+;; Scan a compiled module (`cmod0`) directly and lower definitions in 8-way parallel into AIR-H with optional effect fixpoint.
+(def xa-air-par-lower-cmod-opts (cmod0 top-fn fix-eff-p)
+  (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
+    (if (xa-air-err-p sr)
+      (error (cdr sr))
+      (let* ((fn-sigs (nth 0 (cdr sr)))
+             (defs (nth 1 (cdr sr)))
+             (n-defs (xa-list-len defs))
+             (nworkers 8)
+             (qd (/ n-defs nworkers))
+             (rd (mod n-defs nworkers))
+             (tasks (xa-air-split-chunks-loop defs 0 nworkers qd rd 0 1000000 fn-sigs top-fn nil nil nil nil))
+             (res-vec (pmap-vec xa-air-par-lower-chunk tasks))
+             (mpr (xa-air-merge-lower-chunks res-vec 0 nil nil)))
+        (cons (if fix-eff-p (xa-air-l-fix-effects (car mpr)) (car mpr)) (cdr mpr))))))
+
 ;; Parallel AIR-H module lowering wrapper with cross-function effect fixpoint enabled.
 (def xa-air-par-lower-mod (rforms top-fn)
   (xa-air-par-lower-mod-opts rforms top-fn t))
@@ -179772,7 +180718,7 @@
                         (cm1 (if (null top-cres) (car mpr) (xa-air-merge-chunk-cmod top-cres (car mpr)))))
                    (list cm1 (cdr mpr) (if (null top-cres) nil 'chunk) top-cres))))
              (let* ((lres (if par-lower-p
-                            (let ((pr (xa-air-par-lower-mod-opts (xa-air-reconstruct-forms cmod0) top-fn verify-p)))
+                            (let ((pr (xa-air-par-lower-cmod-opts cmod0 top-fn verify-p)))
                               (list nil (car pr) (cdr pr)))
                             (let ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil))))
                               (if (xa-air-err-p lr)
@@ -180068,7 +181014,8 @@
       (pop 3)
       (add-ri 4 8)
       (pop 5)
-      (ret))))
+      (ret)
+      xa-air-rt-emit-tail-guard-x64-onto)))
 
 ;; Peephole-optimize and stream compiled M4a AIR core-runtime IR lists into the streaming assembler.
 (def xa-air-m4a-stream-rt-irs (irs cmod sst)
@@ -180110,9 +181057,8 @@
 (def xa-compile-air-m4a-elf-full (forms caps-str shk pure o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-m4a-prep-cmod forms caps-str shk pure o2))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
-         (rforms (xa-air-reconstruct-forms cmod0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (lr (xa-air-lower-mod-forms-opts "module" rforms top-fn t))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
          (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hfuncs0 (xa-air-mod-funcs hmod))
          (mod-data (xa-air-mod-data hmod))
@@ -181388,6 +182334,7 @@
     (mov-rm 1 0 24)
     (label ".Lm4b_cclo_go")
     (jmp-r 11)
+    xa-air-rt-emit-tail-guard-x64-onto
     ;; rt_call_clo_vec(rdi=clo, rsi=args_vec)
     (label "rt_call_clo_vec")
     (mov-rr 0 7)
@@ -182189,7 +183136,7 @@
 ;; Build the set of runtime functions directly called by M4b trampolines, quote/bignum init, and builtin closures for RT tree-shaking.
 (def xa-air-m4b-extra-roots-opts (cmod bclo-refs bclo-tbl uses-jit-p)
   (let* ((r0a (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
-                    "rt_err_type" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
+                    "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
                     "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
                     "rt_w1s_init_heap"
                     "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"

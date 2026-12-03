@@ -1616,10 +1616,12 @@
               (tg (nth 2 dv))
               (hk (xaire-href-hdr-kind addr mem)))
          (values t
-           (and (not (null ki))
-                (= tg (nth 1 ki))
-                (numberp hk)
-                (= hk (nth 0 ki))))))
+           (if (equal kname "vec")
+             (and (= tg 5) (numberp hk) (or (= hk 104) (= hk 120) (= hk 152)))
+             (and (not (null ki))
+                  (= tg (nth 1 ki))
+                  (numberp hk)
+                  (= hk (nth 0 ki)))))))
       (t
        (values t
          (cond
@@ -1633,7 +1635,11 @@
            ((equal kname "pid") (pidp dv))
            ((equal kname "f32-vec") (f32-vecp dv))
            ((equal kname "vec")
-            (or (vecp dv) (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "vec"))))
+            (or (vecp dv)
+                (and (xaire-tag-head-p dv 'xaire-struct)
+                     (or (equal (nth 1 dv) "vec")
+                         (equal (nth 1 dv) "raw-f64-struct")
+                         (equal (nth 1 dv) "raw-i64-struct")))))
            ((equal kname "raw-f64-struct")
             (and (xaire-tag-head-p dv 'xaire-struct) (equal (nth 1 dv) "raw-f64-struct")))
            ((equal kname "i64-vec") (i64-vecp dv))
@@ -4946,7 +4952,74 @@
          (rname (if (and (equal op "call.rt") (pairp args)) (nth 1 (car args)) nil)))
     (or (equal op "call.clo") (equal op "h.mv.call")
         (equal rname "rt_b_funcall") (equal rname "rt_b_apply")
-        (xaire-var-results-p (nth 7 callee-fn)))))
+        (xaire-var-results-p (nth 7 callee-fn))
+        (>= (xaire-list-len (nth 3 callee-fn)) 1))))
+
+;; Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
+(def xaire-rg-remove (k rgs acc)
+  (cond
+    ((null rgs) (reverse acc))
+    ((equal k (car rgs)) (xaire-rg-remove k (cdr rgs) acc))
+    (t (xaire-rg-remove k (cdr rgs) (cons (car rgs) acc)))))
+
+;; Inserts guard kind `k` at the front of the active frame's pending ret-guard list (preserving inner-to-outer order).
+(def xaire-rg-add (k rgs)
+  (if (null k) rgs (cons k (xaire-rg-remove k rgs nil))))
+
+;; Extracts the string kind from a terminator's `(attr ret-guard <kind>)` attribute, or nil when absent.
+(def xaire-term-retguard (attrs)
+  (cond
+    ((null attrs) nil)
+    ((and (pairp (car attrs)) (equal (xaire-ident-str (car (car attrs))) "ret-guard") (pairp (cdr (car attrs))))
+     (let ((v (nth 1 (car attrs))))
+       (cond
+         ((stringp v) v)
+         ((symbolp v) (symbol-to-string v))
+         (t nil))))
+    (t (xaire-term-retguard (cdr attrs)))))
+
+;; Records a tailcall's ret-guard kind in O(1) space on the top call-stack frame (or a single `'root-rg` frame).
+(def xaire-push-tail-rg (rg st)
+  (if (null rg)
+    st
+    (let* ((cstk (xaire-st-cstk st))
+           (ncstk (cond
+                    ((null cstk)
+                     (list (list 'root-rg nil nil nil nil -1 nil nil (list rg))))
+                    ((eq (car (car cstk)) 'root-rg)
+                     (let ((fr (car cstk)))
+                       (cons (list 'root-rg nil nil nil nil -1 nil nil (xaire-rg-add rg (nth 8 fr)))
+                             (cdr cstk))))
+                    (t
+                     (let ((fr (car cstk)))
+                       (cons (list (nth 0 fr) (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
+                                   (nth 5 fr) (nth 6 fr) (nth 7 fr) (xaire-rg-add rg (nth 8 fr)))
+                             (cdr cstk)))))))
+      (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) ncstk (nth 5 st) (nth 6 st) (nth 7 st)
+            (nth 8 st) (nth 9 st) (nth 10 st) (nth 11 st) (nth 12 st) (nth 13 st) (nth 14 st)
+            (nth 15 st) (nth 16 st) (nth 17 st) (nth 18 st) (nth 19 st) (nth 20 st) (nth 21 st)))))
+
+;; Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
+(def xaire-check-rgs-loop (rgs v dgen mem)
+  (cond
+    ((null rgs) (values t t))
+    ((equal (car rgs) "any") (xaire-check-rgs-loop (cdr rgs) v dgen mem))
+    (t
+     (bind (okm hit) (xaire-val-is-kind-p v (car rgs) dgen mem)
+       (cond
+         ((null okm) (values nil hit))
+         ((null hit) (values nil (list 'trap "type" (cat "ret-guard failed: expected " (car rgs)))))
+         (t (xaire-check-rgs-loop (cdr rgs) v dgen mem)))))))
+
+;; Truncates multi-value results to one value and runs any pending frame ret-guards before resuming the caller.
+(def xaire-apply-frame-rgs (rgs rvals dgen mem)
+  (if (null rgs)
+    (values t rvals)
+    (let ((v0 (if (pairp rvals) (car rvals) nil)))
+      (bind (ok err) (xaire-check-rgs-loop rgs v0 dgen mem)
+        (if (null ok)
+          (values nil err)
+          (values t (list v0)))))))
 
 ;; Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 ;; on tail calls and trapping if a tail call occurs inside an active catch or arena region.
@@ -4983,7 +5056,7 @@
                  (let* ((nfid (nth 18 st))
                         (ret-frame (list (xaire-st-fn st) (xaire-st-blk st)
                                          (fx+ (xaire-st-pc st) 1) (xaire-st-env st) dsts cfid (xaire-st-cur-clo st)
-                                         (xaire-call-fills-results-p callee-fn st))))
+                                         (xaire-call-fills-results-p callee-fn st) nil)))
                    (values t
                      (list callee-fn eblk 0 env2 (cons ret-frame (nth 4 st))
                            kstk astk (nth 7 st) (nth 8 st) (nth 9 st)
@@ -5128,29 +5201,36 @@
         (if (null cstk)
           (values nil (cons 'done (xaire-reify-mem-list rvals mem dgen nil)))
           (let* ((fr (car cstk))
-                 (rfn (nth 0 fr))
-                 (rblk (nth 1 fr))
-                 (rpc (nth 2 fr))
-                 (renv (nth 3 fr))
-                 (rdsts (nth 4 fr))
-                 (rfid (nth 5 fr))
-                 (rclo (nth 6 fr))
-                 (nkstk (xaire-drop-catches-for-frame (xaire-st-kstk st) rfid))
-                 (rins (vec-ref (nth 3 rblk) (fx- rpc 1)))
-                 (rfacts (nth 4 rins)))
-            (bind (ok2 nenv)
-              (if (null rdsts)
-                (values t renv)
-                (xaire-bind-dsts-loop rdsts
-                  (if (nth 7 fr) (xaire-fit-mv-vals rvals (xaire-list-len rdsts) nil) rvals)
-                  (xaire-save-call-result-count rdsts rvals renv) rfacts chkf dgen mem (nth 1 rfn)))
-              (if (null ok2)
-                (values nil nenv)
-                (values t
-                  (list rfn rblk rpc nenv (cdr cstk) nkstk (xaire-st-astk st) (xaire-st-ngen st) dgen
-                        (xaire-st-agen st) mem (xaire-st-hp st) (xaire-st-tc st)
-                        (- (xaire-st-fuel st) 1) (+ (xaire-st-cyc st) 1)
-                        (xaire-st-data st) (xaire-st-fmap st) chkf (nth 18 st) rfid (xaire-st-asize st) rclo))))))))))
+                 (rgs (nth 8 fr)))
+            (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
+              (cond
+                ((null okrg) (values nil rvals1))
+                ((eq (car fr) 'root-rg)
+                 (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
+                (t
+                 (let* ((rfn (nth 0 fr))
+                        (rblk (nth 1 fr))
+                        (rpc (nth 2 fr))
+                        (renv (nth 3 fr))
+                        (rdsts (nth 4 fr))
+                        (rfid (nth 5 fr))
+                        (rclo (nth 6 fr))
+                        (nkstk (xaire-drop-catches-for-frame (xaire-st-kstk st) rfid))
+                        (rins (vec-ref (nth 3 rblk) (fx- rpc 1)))
+                        (rfacts (nth 4 rins)))
+                   (bind (ok2 nenv)
+                     (if (null rdsts)
+                       (values t renv)
+                       (xaire-bind-dsts-loop rdsts
+                         (if (nth 7 fr) (xaire-fit-mv-vals rvals1 (xaire-list-len rdsts) nil) rvals1)
+                         (xaire-save-call-result-count rdsts rvals1 renv) rfacts chkf dgen mem (nth 1 rfn)))
+                     (if (null ok2)
+                       (values nil nenv)
+                       (values t
+                         (list rfn rblk rpc nenv (cdr cstk) nkstk (xaire-st-astk st) (xaire-st-ngen st) dgen
+                               (xaire-st-agen st) mem (xaire-st-hp st) (xaire-st-tc st)
+                               (- (xaire-st-fuel st) 1) (+ (xaire-st-cyc st) 1)
+                               (xaire-st-data st) (xaire-st-fmap st) chkf (nth 18 st) rfid (xaire-st-asize st) rclo))))))))))))))
 
 ;; Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 ;; arity) or to `__xa_b_*` builtin routines.
@@ -6431,78 +6511,89 @@
              (if (null cstk)
                (values nil (cons 'done (xaire-reify-mem-list rvals mem dgen nil)))
                (let* ((fr (car cstk))
-                      (rfn (nth 0 fr))
-                      (rblk (nth 1 fr))
-                      (rpc (nth 2 fr))
-                      (renv (nth 3 fr))
-                      (rdsts (nth 4 fr))
-                      (rfid (nth 5 fr))
-                      (rclo (nth 6 fr))
-                      (nkstk (xaire-drop-catches-for-frame (xaire-st-kstk st) rfid))
-                      (ad (xaire-drop-arenas-for-frame (xaire-st-astk st) dgen (xaire-st-cfid st)))
-                      (nastk (car ad))
-                      (ndgen (cdr ad))
-                      (rins (vec-ref (nth 3 rblk) (fx- rpc 1)))
-                      (rfacts (nth 4 rins)))
-                 (bind (ok2 nenv)
-                   (if (null rdsts)
-                     (values t renv)
-                     (xaire-bind-dsts-loop rdsts
-                  (if (nth 7 fr) (xaire-fit-mv-vals rvals (xaire-list-len rdsts) nil) rvals)
-                  (xaire-save-call-result-count rdsts rvals renv) rfacts chkf ndgen mem (nth 1 rfn)))
-                   (if (null ok2)
-                     (values nil nenv)
-                     (values t
-                       (list rfn rblk rpc nenv (cdr cstk) nkstk nastk (nth 7 st)
-                             ndgen (nth 9 st) mem (nth 11 st) (nth 12 st)
-                             (- (nth 13 st) 1) (+ (nth 14 st) 1) mdata fmap chkf
-                             (nth 18 st) rfid (nth 20 st) rclo))))))))))
+                      (rgs (nth 8 fr)))
+                 (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
+                   (cond
+                     ((null okrg) (values nil rvals1))
+                     ((eq (car fr) 'root-rg)
+                      (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
+                     (t
+                      (let* ((rfn (nth 0 fr))
+                             (rblk (nth 1 fr))
+                             (rpc (nth 2 fr))
+                             (renv (nth 3 fr))
+                             (rdsts (nth 4 fr))
+                             (rfid (nth 5 fr))
+                             (rclo (nth 6 fr))
+                             (nkstk (xaire-drop-catches-for-frame (xaire-st-kstk st) rfid))
+                             (ad (xaire-drop-arenas-for-frame (xaire-st-astk st) dgen (xaire-st-cfid st)))
+                             (nastk (car ad))
+                             (ndgen (cdr ad))
+                             (rins (vec-ref (nth 3 rblk) (fx- rpc 1)))
+                             (rfacts (nth 4 rins)))
+                        (bind (ok2 nenv)
+                          (if (null rdsts)
+                            (values t renv)
+                            (xaire-bind-dsts-loop rdsts
+                              (if (nth 7 fr) (xaire-fit-mv-vals rvals1 (xaire-list-len rdsts) nil) rvals1)
+                              (xaire-save-call-result-count rdsts rvals1 renv) rfacts chkf ndgen mem (nth 1 rfn)))
+                          (if (null ok2)
+                            (values nil nenv)
+                            (values t
+                              (list rfn rblk rpc nenv (cdr cstk) nkstk nastk (nth 7 st)
+                                    ndgen (nth 9 st) mem (nth 11 st) (nth 12 st)
+                                    (- (nth 13 st) 1) (+ (nth 14 st) 1) mdata fmap chkf
+                                    (nth 18 st) rfid (nth 20 st) rclo))))))))))))))
 
       ((or (equal op "tailcall") (equal op "tailcall.u"))
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" (cat op " expects callee")))
          (let* ((cname (nth 1 (nth 0 args)))
-                (callee (get fmap cname)))
+                (callee (get fmap cname))
+                (rg (xaire-term-retguard (nth 3 term))))
            (if (null callee)
              (values nil (list 'trap "user" (cat "tailcall unknown fn: " cname)))
              (bind (ok vals) (xaire-eval-ops-loop (cdr args) env mdata vt nil)
-               (if (null ok) (values nil vals) (xaire-exec-call callee vals nil t st)))))))
+               (if (null ok) (values nil vals) (xaire-exec-call callee vals nil t (xaire-push-tail-rg rg st))))))))
 
       ((equal op "tailcall.clo")
        (if (< (xaire-list-len args) 1)
          (values nil (list 'trap "arity" "tailcall.clo expects closure"))
-         (bind (ok vals) (xaire-eval-ops-loop args env mdata vt nil)
-           (if (null ok)
-             (values nil vals)
-             (xaire-exec-clo-call (car vals) (cdr vals) nil t st)))))
+         (let ((rg (xaire-term-retguard (nth 3 term))))
+           (bind (ok vals) (xaire-eval-ops-loop args env mdata vt nil)
+             (if (null ok)
+               (values nil vals)
+               (xaire-exec-clo-call (car vals) (cdr vals) nil t (xaire-push-tail-rg rg st)))))))
 
       ((equal op "tailcall.rt")
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
          (values nil (list 'trap "arity" "tailcall.rt expects runtime fn"))
          (let ((cfid (xaire-st-cfid st))
                (kstk (xaire-st-kstk st))
-               (astk (xaire-st-astk st)))
+               (astk (xaire-st-astk st))
+               (rg (xaire-term-retguard (nth 3 term))))
            (if (or (and (pairp kstk) (= (nth 0 (car kstk)) cfid))
                    (and (pairp astk) (= (cdr (car astk)) cfid)))
              (values nil (list 'trap "user" "tailcall.rt illegal inside active catch or arena region"))
              (let ((rname (nth 1 (nth 0 args)))
-                   (cfn (get fmap (nth 1 (nth 0 args)))))
+                   (cfn (get fmap (nth 1 (nth 0 args))))
+                   (st1 (xaire-push-tail-rg rg st)))
                (bind (ok vals) (xaire-eval-ops-loop (cdr args) env mdata vt nil)
                  (cond
                    ((null ok) (values nil vals))
-                   ((not (null cfn)) (xaire-exec-call cfn vals nil t st))
+                   ((not (null cfn)) (xaire-exec-call cfn vals nil t st1))
                    ((equal rname "rt_b_funcall")
                     (if (< (xaire-list-len vals) 1)
                       (values nil (list 'trap "arity" "rt_b_funcall expects closure"))
-                      (xaire-exec-clo-call (car vals) (cdr vals) nil t st)))
+                      (xaire-exec-clo-call (car vals) (cdr vals) nil t st1)))
                    ((equal rname "rt_b_apply")
                     (if (< (xaire-list-len vals) 2)
                       (values nil (list 'trap "arity" "rt_b_apply expects closure and args"))
                       (bind (oka fargs) (xaire-flatten-apply-args (cdr vals) dgen mem nil)
-                        (if (null oka) (values nil fargs) (xaire-exec-clo-call (car vals) fargs nil t st)))))
+                        (if (null oka) (values nil fargs) (xaire-exec-clo-call (car vals) fargs nil t st1)))))
                    (t
-                    (bind (okr rvals) (xaire-call-rt rname vals st)
-                      (if (null okr) (values nil rvals) (xaire-return-rvals rvals nil t st)))))))))))
+                    (bind (okr rvals) (xaire-call-rt rname vals st1)
+                      (if (null okr) (values nil rvals) (xaire-return-rvals rvals nil t st1)))))))))))
 
       ((equal op "h.catch-ret")
        (if (null (xaire-st-kstk st))
@@ -6593,7 +6684,7 @@
   (if (null cstk)
     nil
     (let ((fr (car cstk)))
-      (if (< (nth 5 fr) target-fid)
+      (if (or (eq (car fr) 'root-rg) (< (nth 5 fr) target-fid))
         cstk
         (xaire-unwind-cstk-to (cdr cstk) target-fid)))))
 
@@ -6684,9 +6775,16 @@
               (bind (ok2 env2) (xaire-bind-params-loop (nth 2 eblk) cargs env1 check-facts (map) mem (cat fname ":entry"))
                 (if (null ok2)
                   env2
-                  (xaire-step-loop
-                    (list entry-fn eblk 0 env2 nil nil nil 1 (map) (map)
-                          mem (xaire-hp-init) tc fuel 0 mdata fmap check-facts 1 0 (map) nil)))))))))))
+                  (let* ((res (xaire-step-loop
+                                (list entry-fn eblk 0 env2 nil nil nil 1 (map) (map)
+                                      mem (xaire-hp-init) tc fuel 0 mdata fmap check-facts 1 0 (map) nil)))
+                         (erets (nth 3 entry-fn))
+                         (en (xaire-list-len erets)))
+                    (if (and (pairp res) (eq (car res) 'done)
+                             (not (xaire-var-results-p (nth 7 entry-fn)))
+                             (>= en 1) (< (xaire-list-len (cdr res)) en))
+                      (cons 'done (xaire-fit-mv-vals (cdr res) en nil))
+                      res)))))))))))
 
 ;; Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
 (def xaire-run-src ((src any) (fn-name any) (args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1715 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1716 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -32468,18 +32468,18 @@ export function xaO2ExactMvP(expr: unknown, nvals: unknown, mod: unknown, env: u
  * leaf of the (transitively inlined) body yields exactly one value. Forms that
  * may return several values (funcall, apply, nonlocal returns, ...) and
  * unknown shapes fail closed.
- * Forms (`funcall`, `apply`, `catch-return`, `return-val`, `with-arena`, `->>`, `bind`) treated as
- * opaque/multi-value in single-return inference.
+ * Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
  */
 export function xaO2SingleRetOpaqueP(hn: unknown): unknown {
-  return (al_equal(hn, "funcall") || (al_equal(hn, "apply") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "with-arena") || (al_equal(hn, "->>") || al_equal(hn, "bind")))))));
+  const bn = xaBiName(hn);
+  return (al_equal(bn, "funcall") || (al_equal(bn, "apply") || (al_equal(bn, "catch-return") || al_equal(bn, "return-val"))));
 }
 
 /**
- * Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
- * body inspection with cycle guard.
+ * Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+ * declared arity or transitive body inspection with cycle guard.
  */
-export function xaO2SingleRetCall(hn: unknown, args: unknown, stk: unknown, seen: unknown, tables: unknown): unknown {
+export function xaO2SingleRetCallTarget(hn: unknown, checkArity: unknown, argc: unknown, stk: unknown, seen: unknown, tables: unknown): unknown {
   const frec = xaSbGetVal(hn, head(tables));
   const declared = xaSbGetVal(hn, nth(2n, tables));
   if ((frec === null)) {
@@ -32492,11 +32492,19 @@ export function xaO2SingleRetCall(hn: unknown, args: unknown, stk: unknown, seen
     }
   } else if ((!(xaSbHasP(hn, seen) === null))) {
     return xaO2SingleRetLoop(stk, seen, tables);
-  } else if ((al_equal(xaListLen(args), nth(1n, frec)) && pairp(nth(3n, frec)))) {
+  } else if ((((checkArity === null) || al_equal(argc, nth(1n, frec))) && pairp(nth(3n, frec)))) {
     return xaO2SingleRetLoop(cons([xaO2MvLastExpr(nth(3n, frec)), hn, 0n, xaSymSetAddList(nth(2n, frec), null)], stk), xaAvlPut(hn, true, seen), tables);
   } else {
     return null;
   }
+}
+
+/**
+ * Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+ * body inspection with cycle guard.
+ */
+export function xaO2SingleRetCall(hn: unknown, args: unknown, stk: unknown, seen: unknown, tables: unknown): unknown {
+  return xaO2SingleRetCallTarget(hn, true, xaListLen(args), stk, seen, tables);
 }
 
 /** Check every operand that short-circuit evaluation may return. */
@@ -32527,6 +32535,7 @@ export function xaO2SingleRetLoop(stk: unknown, seen: unknown, tables: unknown):
       return null;
     } else {
       const hn = String(head(expr));
+      const bn = xaBiName(hn);
       const args = tail(expr);
       if ((!(xaSbHasP(hn, shad) === null))) {
         return null;
@@ -32535,6 +32544,37 @@ export function xaO2SingleRetLoop(stk: unknown, seen: unknown, tables: unknown):
       } else if (al_equal(hn, "values")) {
         if (al_equal(xaListLen(args), 1n)) {
           return xaO2SingleRetLoop(rem, seen, tables);
+        } else {
+          return null;
+        }
+      } else if (al_equal(hn, "__xa_uniq")) {
+        if (pairp(tail(args))) {
+          return xaO2SingleRetLoop(cons([nth(1n, args), curfn, 0n, shad], rem), seen, tables);
+        } else {
+          return null;
+        }
+      } else if (((al_equal(bn, "funcall") || al_equal(bn, "apply")) && (xaSbHasP(hn, head(tables)) === null))) {
+        if ((pairp(args) && symbolp(head(args)) && (!(head(args) === null)) && (!(al_eq(head(args), true))))) {
+          const tnm = String(head(args));
+          const ta = xaBiAliasP(tnm);
+          const tb = (al_truthy(ta) ? xaBiName(tnm) : tnm);
+          if ((al_equal(tb, "funcall") || al_equal(tb, "apply"))) {
+            return null;
+          } else if (((!al_truthy(ta)) && (!(xaSbHasP(tb, shad) === null)))) {
+            return null;
+          } else if (al_truthy(ta)) {
+            if ((!(xaBuiltinInfo(tb) === null))) {
+              return xaO2SingleRetLoop(rem, seen, tables);
+            } else {
+              return null;
+            }
+          } else if (al_truthy(xaSbHasP(tb, head(tables)))) {
+            return xaO2SingleRetCallTarget(tb, null, 0n, rem, seen, tables);
+          } else if (((!(al_truthy(xaSbHasP(stringDowncase(tb), nth(1n, tables))))) && (!(xaBuiltinInfo(tb) === null)))) {
+            return xaO2SingleRetLoop(rem, seen, tables);
+          } else {
+            return null;
+          }
         } else {
           return null;
         }
@@ -32550,7 +32590,7 @@ export function xaO2SingleRetLoop(stk: unknown, seen: unknown, tables: unknown):
         }
       } else if ((al_equal(hn, "and") || al_equal(hn, "or"))) {
         return xaO2SingleRetLoop(xaO2SingleRetPush(args, curfn, shad, rem), seen, tables);
-      } else if (al_equal(hn, "progn")) {
+      } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
         if ((pairp(args) === null)) {
           return xaO2SingleRetLoop(rem, seen, tables);
         } else {
@@ -32563,7 +32603,7 @@ export function xaO2SingleRetLoop(stk: unknown, seen: unknown, tables: unknown):
           const nshad = xaSymSetAddList(xaO2LetBndNames(head(args), null), shad);
           return xaO2SingleRetLoop(cons([xaO2MvLastExpr(tail(args)), curfn, 0n, nshad], rem), seen, tables);
         }
-      } else if (al_equal(hn, "mv-let")) {
+      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
         if (((pairp(args) === null) || (pairp(tail(args)) === null) || (pairp(tail(tail(args))) === null))) {
           return null;
         } else {
@@ -32586,6 +32626,31 @@ export function xaO2SingleRetLoop(stk: unknown, seen: unknown, tables: unknown):
             return null;
           } else {
             return xaO2SingleRetLoop(tail(res), seen, tables);
+          }
+        }
+      } else if (al_equal(hn, "->>")) {
+        if ((pairp(args) === null)) {
+          return null;
+        } else if ((tail(args) === null)) {
+          return xaO2SingleRetLoop(cons([head(args), curfn, 0n, shad], rem), seen, tables);
+        } else {
+          const ls = xaO2MvLastExpr(tail(args));
+          if (symbolp(ls)) {
+            const lhn = String(ls);
+            if (((!(xaSbHasP(lhn, shad) === null)) || (al_truthy(xaO2SingleRetOpaqueP(lhn)) && (xaSbHasP(lhn, head(tables)) === null)))) {
+              return null;
+            } else {
+              return xaO2SingleRetCallTarget(lhn, null, 0n, rem, seen, tables);
+            }
+          } else if ((pairp(ls) && symbolp(head(ls)))) {
+            const lhn = String(head(ls));
+            if (((!(xaSbHasP(lhn, shad) === null)) || (al_truthy(xaO2SingleRetOpaqueP(lhn)) && (xaSbHasP(lhn, head(tables)) === null)))) {
+              return null;
+            } else {
+              return xaO2SingleRetCallTarget(lhn, null, 0n, rem, seen, tables);
+            }
+          } else {
+            return null;
           }
         }
       } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 354 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 360 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2384,9 +2384,9 @@ function xaireValIsKindP(v, kname, deadGens, mem) {
     const addr = nth(1n, dv);
     const tg = nth(2n, dv);
     const hk = xaireHrefHdrKind(addr, mem);
-    return [true, (al_bool((!(ki === null))) && (al_bool((tg === nth(1n, ki))) && (numberp(hk) && al_bool((hk === nth(0n, ki))))))];
+    return [true, (al_equal(kname, "vec") ? (al_bool((tg === 5n)) && (numberp(hk) && (al_bool((hk === 104n)) || (al_bool((hk === 120n)) || al_bool((hk === 152n)))))) : (al_bool((!(ki === null))) && (al_bool((tg === nth(1n, ki))) && (numberp(hk) && al_bool((hk === nth(0n, ki)))))))];
   } else {
-    return [true, (al_truthy(xaireRawP(dv)) ? null : (al_equal(kname, "pair") ? (pairp(dv) && al_bool((!al_truthy(xaireSpecialValP(dv))))) : (al_equal(kname, "string") ? stringp(dv) : (al_equal(kname, "symbol") ? (al_bool((!(dv === null))) && symbolp(dv)) : (al_equal(kname, "closure") ? xaireTagHeadP(dv, sym("xaire-clo")) : (al_equal(kname, "bigint") ? (numberp(dv) && al_bool((!al_truthy(xaireFixnumP(dv))))) : (al_equal(kname, "f64-vec") ? al_bool((dv instanceof Float64Array)) : (al_equal(kname, "pid") ? pidp(dv) : (al_equal(kname, "f32-vec") ? al_bool((dv instanceof Float32Array)) : (al_equal(kname, "vec") ? (vecp(dv) ? true : (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "vec") : null)) : (al_equal(kname, "raw-f64-struct") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "raw-f64-struct") : null) : (al_equal(kname, "i64-vec") ? al_bool(Array.isArray(dv)) : (al_equal(kname, "raw-i64-struct") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "raw-i64-struct") : null) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? futurep(dv) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null)))))))))))))))))))))];
+    return [true, (al_truthy(xaireRawP(dv)) ? null : (al_equal(kname, "pair") ? (pairp(dv) && al_bool((!al_truthy(xaireSpecialValP(dv))))) : (al_equal(kname, "string") ? stringp(dv) : (al_equal(kname, "symbol") ? (al_bool((!(dv === null))) && symbolp(dv)) : (al_equal(kname, "closure") ? xaireTagHeadP(dv, sym("xaire-clo")) : (al_equal(kname, "bigint") ? (numberp(dv) && al_bool((!al_truthy(xaireFixnumP(dv))))) : (al_equal(kname, "f64-vec") ? al_bool((dv instanceof Float64Array)) : (al_equal(kname, "pid") ? pidp(dv) : (al_equal(kname, "f32-vec") ? al_bool((dv instanceof Float32Array)) : (al_equal(kname, "vec") ? (vecp(dv) ? true : (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? (al_equal(nth(1n, dv), "vec") || (al_equal(nth(1n, dv), "raw-f64-struct") || al_equal(nth(1n, dv), "raw-i64-struct"))) : null)) : (al_equal(kname, "raw-f64-struct") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "raw-f64-struct") : null) : (al_equal(kname, "i64-vec") ? al_bool(Array.isArray(dv)) : (al_equal(kname, "raw-i64-struct") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "raw-i64-struct") : null) : (al_equal(kname, "map") ? mapp(dv) : (al_equal(kname, "future") ? futurep(dv) : (al_equal(kname, "i32-vec") ? al_bool((dv instanceof Int32Array)) : (al_equal(kname, "slice") ? slicep(dv) : (al_equal(kname, "f64") ? f64p(dv) : (al_equal(kname, "u8-vec") ? al_bool((dv instanceof Uint8Array)) : (al_equal(kname, "cell") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "cell") : null) : (al_equal(kname, "hnode") ? (al_truthy(xaireTagHeadP(dv, sym("xaire-struct"))) ? al_equal(nth(1n, dv), "hnode") : null) : null)))))))))))))))))))))];
   }
 }
 
@@ -7064,7 +7064,95 @@ function xaireCallFillsResultsP(calleeFn, st) {
   const op = nth(2n, ins);
   const args = nth(3n, ins);
   const rname = ((al_equal(op, "call.rt") && pairp(args)) ? nth(1n, head(args)) : null);
-  return (al_equal(op, "call.clo") ? true : (al_equal(op, "h.mv.call") ? true : (al_equal(rname, "rt_b_funcall") ? true : (al_equal(rname, "rt_b_apply") ? true : xaireVarResultsP(nth(7n, calleeFn))))));
+  return (al_equal(op, "call.clo") ? true : (al_equal(op, "h.mv.call") ? true : (al_equal(rname, "rt_b_funcall") ? true : (al_equal(rname, "rt_b_apply") ? true : al_or(xaireVarResultsP(nth(7n, calleeFn)), () => al_bool((xaireListLen(nth(3n, calleeFn)) >= 1n)))))));
+}
+
+/** Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion. */
+function xaireRgRemove(k, rgs, acc) {
+  if ((rgs === null)) {
+    return reverse(acc);
+  } else if (al_equal(k, head(rgs))) {
+    return xaireRgRemove(k, tail(rgs), acc);
+  } else {
+    return xaireRgRemove(k, tail(rgs), cons(head(rgs), acc));
+  }
+}
+
+/** Inserts guard kind `k` at the front of the active frame's pending ret-guard list (preserving inner-to-outer order). */
+function xaireRgAdd(k, rgs) {
+  if ((k === null)) {
+    return rgs;
+  } else {
+    return cons(k, xaireRgRemove(k, rgs, null));
+  }
+}
+
+/** Extracts the string kind from a terminator's `(attr ret-guard <kind>)` attribute, or nil when absent. */
+function xaireTermRetguard(attrs) {
+  if ((attrs === null)) {
+    return null;
+  } else if ((pairp(head(attrs)) && al_equal(xaireIdentStr(head(head(attrs))), "ret-guard") && pairp(tail(head(attrs))))) {
+    const v = nth(1n, head(attrs));
+    if (stringp(v)) {
+      return v;
+    } else if (symbolp(v)) {
+      return symbolToString(v);
+    } else {
+      return null;
+    }
+  } else {
+    return xaireTermRetguard(tail(attrs));
+  }
+}
+
+/** Records a tailcall's ret-guard kind in O(1) space on the top call-stack frame (or a single `'root-rg` frame). */
+function xairePushTailRg(rg, st) {
+  if ((rg === null)) {
+    return st;
+  } else {
+    const cstk = xaireStCstk(st);
+    const ncstk = ((cstk === null) ? [[sym("root-rg"), null, null, null, null, -1n, null, null, [rg]]] : (al_eq(head(head(cstk)), sym("root-rg")) ? (() => {
+  const fr = head(cstk);
+  return cons([sym("root-rg"), null, null, null, null, -1n, null, null, xaireRgAdd(rg, nth(8n, fr))], tail(cstk));
+})() : (() => {
+  const fr = head(cstk);
+  return cons([nth(0n, fr), nth(1n, fr), nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr), nth(6n, fr), nth(7n, fr), xaireRgAdd(rg, nth(8n, fr))], tail(cstk));
+})()));
+    return [nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), ncstk, nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), nth(13n, st), nth(14n, st), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)];
+  }
+}
+
+/** Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch. */
+function xaireCheckRgsLoop(rgs, v, dgen, mem) {
+  if ((rgs === null)) {
+    return [true, true];
+  } else if (al_equal(head(rgs), "any")) {
+    return xaireCheckRgsLoop(tail(rgs), v, dgen, mem);
+  } else {
+    const [okm, hit] = xaireValIsKindP(v, head(rgs), dgen, mem);
+    if ((okm === null)) {
+      return [null, hit];
+    } else if ((hit === null)) {
+      return [null, [sym("trap"), "type", ("ret-guard failed: expected " + head(rgs))]];
+    } else {
+      return xaireCheckRgsLoop(tail(rgs), v, dgen, mem);
+    }
+  }
+}
+
+/** Truncates multi-value results to one value and runs any pending frame ret-guards before resuming the caller. */
+function xaireApplyFrameRgs(rgs, rvals, dgen, mem) {
+  if ((rgs === null)) {
+    return [true, rvals];
+  } else {
+    const v0 = (pairp(rvals) ? head(rvals) : null);
+    const [ok, err] = xaireCheckRgsLoop(rgs, v0, dgen, mem);
+    if ((ok === null)) {
+      return [null, err];
+    } else {
+      return [true, [v0]];
+    }
+  }
 }
 
 /**
@@ -7094,7 +7182,7 @@ function xaireExecCallClo(calleeFn, argVals, cloV, dsts, isTail, st) {
         return [true, [calleeFn, eblk, 0n, env2, nth(4n, st), kstk, astk, nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), cfid, nth(20n, st), cloV]];
       } else {
         const nfid = nth(18n, st);
-        const retFrame = [xaireStFn(st), xaireStBlk(st), al_wrap((xaireStPc(st) + 1n)), xaireStEnv(st), dsts, cfid, xaireStCurClo(st), xaireCallFillsResultsP(calleeFn, st)];
+        const retFrame = [xaireStFn(st), xaireStBlk(st), al_wrap((xaireStPc(st) + 1n)), xaireStEnv(st), dsts, cfid, xaireStCurClo(st), xaireCallFillsResultsP(calleeFn, st), null];
         return [true, [calleeFn, eblk, 0n, env2, cons(retFrame, nth(4n, st)), kstk, astk, nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), nth(15n, st), nth(16n, st), nth(17n, st), (nfid + 1n), nfid, nth(20n, st), cloV]];
       }
     }
@@ -7318,21 +7406,29 @@ function xaireReturnRvals(rvals, dsts, isTail, st) {
       return [null, cons(sym("done"), xaireReifyMemList(rvals, mem, dgen, null))];
     } else {
       const fr = head(cstk);
-      const rfn = nth(0n, fr);
-      const rblk = nth(1n, fr);
-      const rpc = nth(2n, fr);
-      const renv = nth(3n, fr);
-      const rdsts = nth(4n, fr);
-      const rfid = nth(5n, fr);
-      const rclo = nth(6n, fr);
-      const nkstk = xaireDropCatchesForFrame(xaireStKstk(st), rfid);
-      const rins = al_vec_ref(nth(3n, rblk), al_wrap((rpc - 1n)));
-      const rfacts = nth(4n, rins);
-      const [ok2, nenv] = ((rdsts === null) ? [true, renv] : xaireBindDstsLoop(rdsts, (al_truthy(nth(7n, fr)) ? xaireFitMvVals(rvals, xaireListLen(rdsts), null) : rvals), xaireSaveCallResultCount(rdsts, rvals, renv), rfacts, chkf, dgen, mem, nth(1n, rfn)));
-      if ((ok2 === null)) {
-        return [null, nenv];
+      const rgs = nth(8n, fr);
+      const [okrg, rvals1] = xaireApplyFrameRgs(rgs, rvals, dgen, mem);
+      if ((okrg === null)) {
+        return [null, rvals1];
+      } else if (al_eq(head(fr), sym("root-rg"))) {
+        return [null, cons(sym("done"), xaireReifyMemList(rvals1, mem, dgen, null))];
       } else {
-        return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1n), (xaireStCyc(st) + 1n), xaireStData(st), xaireStFmap(st), chkf, nth(18n, st), rfid, xaireStAsize(st), rclo]];
+        const rfn = nth(0n, fr);
+        const rblk = nth(1n, fr);
+        const rpc = nth(2n, fr);
+        const renv = nth(3n, fr);
+        const rdsts = nth(4n, fr);
+        const rfid = nth(5n, fr);
+        const rclo = nth(6n, fr);
+        const nkstk = xaireDropCatchesForFrame(xaireStKstk(st), rfid);
+        const rins = al_vec_ref(nth(3n, rblk), al_wrap((rpc - 1n)));
+        const rfacts = nth(4n, rins);
+        const [ok2, nenv] = ((rdsts === null) ? [true, renv] : xaireBindDstsLoop(rdsts, (al_truthy(nth(7n, fr)) ? xaireFitMvVals(rvals1, xaireListLen(rdsts), null) : rvals1), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, dgen, mem, nth(1n, rfn)));
+        if ((ok2 === null)) {
+          return [null, nenv];
+        } else {
+          return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1n), (xaireStCyc(st) + 1n), xaireStData(st), xaireStFmap(st), chkf, nth(18n, st), rfid, xaireStAsize(st), rclo]];
+        }
       }
     }
   }
@@ -9140,24 +9236,32 @@ function xaireExecTerm(term, st) {
         return [null, cons(sym("done"), xaireReifyMemList(rvals, mem, dgen, null))];
       } else {
         const fr = head(cstk);
-        const rfn = nth(0n, fr);
-        const rblk = nth(1n, fr);
-        const rpc = nth(2n, fr);
-        const renv = nth(3n, fr);
-        const rdsts = nth(4n, fr);
-        const rfid = nth(5n, fr);
-        const rclo = nth(6n, fr);
-        const nkstk = xaireDropCatchesForFrame(xaireStKstk(st), rfid);
-        const ad = xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st));
-        const nastk = head(ad);
-        const ndgen = tail(ad);
-        const rins = al_vec_ref(nth(3n, rblk), al_wrap((rpc - 1n)));
-        const rfacts = nth(4n, rins);
-        const [ok2, nenv] = ((rdsts === null) ? [true, renv] : xaireBindDstsLoop(rdsts, (al_truthy(nth(7n, fr)) ? xaireFitMvVals(rvals, xaireListLen(rdsts), null) : rvals), xaireSaveCallResultCount(rdsts, rvals, renv), rfacts, chkf, ndgen, mem, nth(1n, rfn)));
-        if ((ok2 === null)) {
-          return [null, nenv];
+        const rgs = nth(8n, fr);
+        const [okrg, rvals1] = xaireApplyFrameRgs(rgs, rvals, dgen, mem);
+        if ((okrg === null)) {
+          return [null, rvals1];
+        } else if (al_eq(head(fr), sym("root-rg"))) {
+          return [null, cons(sym("done"), xaireReifyMemList(rvals1, mem, dgen, null))];
         } else {
-          return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7n, st), ndgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), rfid, nth(20n, st), rclo]];
+          const rfn = nth(0n, fr);
+          const rblk = nth(1n, fr);
+          const rpc = nth(2n, fr);
+          const renv = nth(3n, fr);
+          const rdsts = nth(4n, fr);
+          const rfid = nth(5n, fr);
+          const rclo = nth(6n, fr);
+          const nkstk = xaireDropCatchesForFrame(xaireStKstk(st), rfid);
+          const ad = xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st));
+          const nastk = head(ad);
+          const ndgen = tail(ad);
+          const rins = al_vec_ref(nth(3n, rblk), al_wrap((rpc - 1n)));
+          const rfacts = nth(4n, rins);
+          const [ok2, nenv] = ((rdsts === null) ? [true, renv] : xaireBindDstsLoop(rdsts, (al_truthy(nth(7n, fr)) ? xaireFitMvVals(rvals1, xaireListLen(rdsts), null) : rvals1), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1n, rfn)));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7n, st), ndgen, nth(9n, st), mem, nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), mdata, fmap, chkf, nth(18n, st), rfid, nth(20n, st), rclo]];
+          }
         }
       }
     }
@@ -9167,6 +9271,7 @@ function xaireExecTerm(term, st) {
     } else {
       const cname = nth(1n, nth(0n, args));
       const callee = fmap.get(cname);
+      const rg = xaireTermRetguard(nth(3n, term));
       if ((callee === null)) {
         return [null, [sym("trap"), "user", ("tailcall unknown fn: " + cname)]];
       } else {
@@ -9174,7 +9279,7 @@ function xaireExecTerm(term, st) {
         if ((ok === null)) {
           return [null, vals];
         } else {
-          return xaireExecCall(callee, vals, null, true, st);
+          return xaireExecCall(callee, vals, null, true, xairePushTailRg(rg, st));
         }
       }
     }
@@ -9182,11 +9287,12 @@ function xaireExecTerm(term, st) {
     if ((xaireListLen(args) < 1n)) {
       return [null, [sym("trap"), "arity", "tailcall.clo expects closure"]];
     } else {
+      const rg = xaireTermRetguard(nth(3n, term));
       const [ok, vals] = xaireEvalOpsLoop(args, env, mdata, vt, null);
       if ((ok === null)) {
         return [null, vals];
       } else {
-        return xaireExecCloCall(head(vals), tail(vals), null, true, st);
+        return xaireExecCloCall(head(vals), tail(vals), null, true, xairePushTailRg(rg, st));
       }
     }
   } else if (al_equal(op, "tailcall.rt")) {
@@ -9196,21 +9302,23 @@ function xaireExecTerm(term, st) {
       const cfid = xaireStCfid(st);
       const kstk = xaireStKstk(st);
       const astk = xaireStAstk(st);
+      const rg = xaireTermRetguard(nth(3n, term));
       if (((pairp(kstk) && (nth(0n, head(kstk)) === cfid)) || (pairp(astk) && (tail(head(astk)) === cfid)))) {
         return [null, [sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"]];
       } else {
         const rname = nth(1n, nth(0n, args));
         const cfn = fmap.get(nth(1n, nth(0n, args)));
+        const st1 = xairePushTailRg(rg, st);
         const [ok, vals] = xaireEvalOpsLoop(tail(args), env, mdata, vt, null);
         if ((ok === null)) {
           return [null, vals];
         } else if ((!(cfn === null))) {
-          return xaireExecCall(cfn, vals, null, true, st);
+          return xaireExecCall(cfn, vals, null, true, st1);
         } else if (al_equal(rname, "rt_b_funcall")) {
           if ((xaireListLen(vals) < 1n)) {
             return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
           } else {
-            return xaireExecCloCall(head(vals), tail(vals), null, true, st);
+            return xaireExecCloCall(head(vals), tail(vals), null, true, st1);
           }
         } else if (al_equal(rname, "rt_b_apply")) {
           if ((xaireListLen(vals) < 2n)) {
@@ -9220,15 +9328,15 @@ function xaireExecTerm(term, st) {
             if ((oka === null)) {
               return [null, fargs];
             } else {
-              return xaireExecCloCall(head(vals), fargs, null, true, st);
+              return xaireExecCloCall(head(vals), fargs, null, true, st1);
             }
           }
         } else {
-          const [okr, rvals] = xaireCallRt(rname, vals, st);
+          const [okr, rvals] = xaireCallRt(rname, vals, st1);
           if ((okr === null)) {
             return [null, rvals];
           } else {
-            return xaireReturnRvals(rvals, null, true, st);
+            return xaireReturnRvals(rvals, null, true, st1);
           }
         }
       }
@@ -9332,7 +9440,7 @@ function xaireUnwindCstkTo(cstk, targetFid) {
     return null;
   } else {
     const fr = head(cstk);
-    if ((nth(5n, fr) < targetFid)) {
+    if ((al_eq(head(fr), sym("root-rg")) || (nth(5n, fr) < targetFid))) {
       return cstk;
     } else {
       return xaireUnwindCstkTo(tail(cstk), targetFid);
@@ -9470,7 +9578,14 @@ function xaireEvalModule(mod, fnNameOpt, cliArgs, fuel, checkFacts) {
       if ((ok2 === null)) {
         return env2;
       } else {
-        return xaireStepLoop([entryFn, eblk, 0n, env2, null, null, null, 1n, new Map(), new Map(), mem, xaireHpInit(), tc, fuel, 0n, mdata, fmap, checkFacts, 1n, 0n, new Map(), null]);
+        const res = xaireStepLoop([entryFn, eblk, 0n, env2, null, null, null, 1n, new Map(), new Map(), mem, xaireHpInit(), tc, fuel, 0n, mdata, fmap, checkFacts, 1n, 0n, new Map(), null]);
+        const erets = nth(3n, entryFn);
+        const en = xaireListLen(erets);
+        if ((pairp(res) && al_eq(head(res), sym("done")) && (!(al_truthy(xaireVarResultsP(nth(7n, entryFn))))) && (en >= 1n) && (xaireListLen(tail(res)) < en))) {
+          return cons(sym("done"), xaireFitMvVals(tail(res), en, null));
+        } else {
+          return res;
+        }
       }
     }
   }

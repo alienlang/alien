@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 491 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 494 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,6 +42,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -4994,7 +4997,8 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
         b8 = (8 if al_truthy(xa_air_v_is_consuming_p(inst)) else 0)
         b16 = (16 if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else 0)
         nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)))
-        e4 = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, ("inst " + opstr), e3)
+        e4a = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, ("inst " + opstr), e3)
+        e4 = (e4a if (xa_air_v_get_attr(attrs, "ret-guard") is None) else xa_air_v_push_err(e4a, fn_name, blk_name, src, ("ret-guard attribute is only valid on tailcall terminators, not " + opstr)))
         is_catch_ent = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
         e5 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, is_catch_ent, e4)
         e6 = ((lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on " + opstr)) if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else ea))(xa_air_v_check_unique_const_dsts(dsts, valtbl, fn_name, blk_name, src, e5)) if (al_equal(opstr, "h.const") or al_equal(opstr, "h.refine") or (al_truthy(xa_air_v_has_imm_data_arg_p(args)) and (al_equal(opstr, "l.addr") or al_equal(opstr, "l.tag") or al_equal(opstr, "l.copy")))) else ((lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on non-allocating op " + opstr)) if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else ea))(xa_air_v_check_unique_nonalloc_dsts(dsts, opstr, valtbl, fn_name, blk_name, src, e5)) if (not al_truthy(xa_air_v_unique_alloc_inst_p(opstr, args, attrs))) else e5))
@@ -5004,6 +5008,33 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
         __th_4 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_3)
         __th_5 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_4)
         return xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_5)
+
+# Returns true when every element of a return/parameter type list is tagged `val`.
+def xa_air_v_all_val_types_p(ts):
+    if (ts is None):
+        return True
+    elif al_truthy(xa_air_v_type_is_p(head(ts), "val")):
+        return xa_air_v_all_val_types_p(tail(ts))
+    else:
+        return None
+
+# Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
+def xa_air_v_ret_guard_kind_valid_p(k):
+    return (stringp(k) and (al_equal(k, "any") or (al_equal(k, "fix") or (al_equal(k, "f64") or (al_equal(k, "string") or (al_equal(k, "symbol") or (al_equal(k, "pair") or (al_equal(k, "list") or (al_equal(k, "vec") or (al_equal(k, "map") or (al_equal(k, "closure") or (al_equal(k, "slice") or (al_equal(k, "pid") or (al_equal(k, "i64-vec") or (al_equal(k, "f64-vec") or (al_equal(k, "f32-vec") or (al_equal(k, "i32-vec") or (al_equal(k, "u8-vec") or (al_equal(k, "number") or (al_equal(k, "bigint") or (al_equal(k, "future") or (al_equal(k, "raw-f64-struct") or al_equal(k, "raw-i64-struct")))))))))))))))))))))))
+
+# Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
+def xa_air_v_rt_returns_val_p(cname, fn_map):
+    callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
+    if (not (callee is None)):
+        return xa_air_v_all_val_types_p(xa_air_fn_rets(callee))
+    elif (not stringp(cname)):
+        return None
+    elif (al_equal(cname, "rt_call_clo") or al_equal(cname, "rt_call_clo_vec")):
+        return True
+    elif ((al_len(cname) >= 5) and al_equal(al_sub(cname, 0, 5), "rt_b_")):
+        return True
+    else:
+        return None
 
 # Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 def xa_air_v_check_term_struct(term, blocks, blkidx, valtbl, data_map, fn_map, fn_rets, fn_name, blk_name, errs):
@@ -5017,8 +5048,9 @@ def xa_air_v_check_term_struct(term, blocks, blkidx, valtbl, data_map, fn_map, f
         info = xa_air_op_info(op)
         nargs = xa_list_len(args)
         e1 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Unknown terminator op " + opstr)) if (info is None) else (lambda catstr: (lambda min_a: (lambda max_a: (lambda ea: (lambda eb: eb)((ea if ((nargs >= min_a) and ((max_a is None) or (max_a < 0) or (nargs <= max_a))) else xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat5("Terminator arg count mismatch for ", opstr, ": got ", str(nargs), xa_cat5(", expected [", str(min_a), "..", str(max_a), "]"))))))((errs if al_equal(catstr, "term") else xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat4("Expected term category \"term\" for ", opstr, ", got ", catstr)))))(nth(3, info)))(nth(2, info)))(str(nth(1, info))))
-        e2 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1)
-        e3 = ((lambda mvc: (lambda ea: xa_air_v_check_ret_types(args, fn_rets, xa_air_v_has_attr_p(xa_air_fn_attrs(xa_sb_get_val(fn_name, fn_map)), "var-results"), 0, fn_name, blk_name, src, valtbl, ea))(xa_air_v_check_mv_counts(head(mvc), tail(mvc), "ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if al_equal(opstr, "ret") else ((lambda mvc: (lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, "h.catch-ret does not support FP/SIMD operands") if (tail(mvc) > 0) else ea))(xa_air_v_check_mv_counts(head(mvc), 0, "h.catch-ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if al_equal(opstr, "h.catch-ret") else ((e2 if (al_num_eq(nargs, 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "jump requires single blk-ref argument")) if al_equal(opstr, "jump") else ((lambda ea: (ea if (al_num_eq(nargs, 3) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("blk-ref")) and al_eq(xa_air_v_op_tag(nth(2, args)), sym("blk-ref"))) else xa_air_v_push_err(ea, fn_name, blk_name, src, "br requires two blk-ref targets")))(((lambda cty: (e2 if ((not (cty is None)) and al_truthy(xa_air_v_type_is_p(cty, "b1"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("br condition must have type b1, got " + format_sexp(cty)))))(xa_air_v_op_type(head(args), valtbl)) if al_num_eq(nargs, 3) else e2)) if al_equal(opstr, "br") else (((lambda sty: (lambda ea: xa_air_v_check_switch_arms(tail(args), {}, fn_name, blk_name, src, ea))((e2 if ((not (sty is None)) and (al_truthy(xa_air_v_type_is_p(sty, "val")) or al_truthy(xa_air_v_raw_int_type_p(sty)))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("switch scrutinee must be val or raw integer, got " + format_sexp(sty))))))(xa_air_v_op_type(head(args), valtbl)) if pairp(args) else e2) if al_equal(opstr, "switch") else (xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) if al_equal(opstr, "trap") else ((lambda xargs: (lambda exqw: (lambda ea: ((lambda cname: (lambda callee: (ea if (callee is None) else (lambda eb: xa_air_v_check_type_lists_match(xa_air_fn_rets(callee), fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb))(xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, ea))))((None if (cname is None) else xa_sb_get_val(cname, fn_map))))(xa_air_v_callee_name(args)) if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")) else ea))(xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2)))((0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))))(((tail(tail(args)) if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args))) else None) if al_equal(opstr, "tailcall.rt") else (tail(args) if pairp(args) else None))) if al_truthy(xa_air_v_tailcall_op_p(opstr)) else e2)))))))
+        e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1)
+        e2 = (xa_air_v_push_err(e2a, fn_name, blk_name, src, ("ret-guard attribute is only valid on tailcall terminators, not " + opstr)) if ((not al_truthy(xa_air_v_tailcall_op_p(opstr))) and (not (xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard") is None))) else e2a)
+        e3 = ((lambda mvc: (lambda ea: xa_air_v_check_ret_types(args, fn_rets, xa_air_v_has_attr_p(xa_air_fn_attrs(xa_sb_get_val(fn_name, fn_map)), "var-results"), 0, fn_name, blk_name, src, valtbl, ea))(xa_air_v_check_mv_counts(head(mvc), tail(mvc), "ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if al_equal(opstr, "ret") else ((lambda mvc: (lambda ea: (xa_air_v_push_err(ea, fn_name, blk_name, src, "h.catch-ret does not support FP/SIMD operands") if (tail(mvc) > 0) else ea))(xa_air_v_check_mv_counts(head(mvc), 0, "h.catch-ret", fn_name, blk_name, src, e2)))(xa_air_v_count_mv_ops(args, valtbl, 0, 0)) if al_equal(opstr, "h.catch-ret") else ((e2 if (al_num_eq(nargs, 1) and al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, "jump requires single blk-ref argument")) if al_equal(opstr, "jump") else ((lambda ea: (ea if (al_num_eq(nargs, 3) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("blk-ref")) and al_eq(xa_air_v_op_tag(nth(2, args)), sym("blk-ref"))) else xa_air_v_push_err(ea, fn_name, blk_name, src, "br requires two blk-ref targets")))(((lambda cty: (e2 if ((not (cty is None)) and al_truthy(xa_air_v_type_is_p(cty, "b1"))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("br condition must have type b1, got " + format_sexp(cty)))))(xa_air_v_op_type(head(args), valtbl)) if al_num_eq(nargs, 3) else e2)) if al_equal(opstr, "br") else (((lambda sty: (lambda ea: xa_air_v_check_switch_arms(tail(args), {}, fn_name, blk_name, src, ea))((e2 if ((not (sty is None)) and (al_truthy(xa_air_v_type_is_p(sty, "val")) or al_truthy(xa_air_v_raw_int_type_p(sty)))) else xa_air_v_push_err(e2, fn_name, blk_name, src, ("switch scrutinee must be val or raw integer, got " + format_sexp(sty))))))(xa_air_v_op_type(head(args), valtbl)) if pairp(args) else e2) if al_equal(opstr, "switch") else (xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) if al_equal(opstr, "trap") else ((lambda xargs: (lambda exqw: (lambda ea0: (lambda rg_a: (lambda ea: ((lambda cname: (lambda callee: (ea if (callee is None) else (lambda eb: ((eb if al_truthy(xa_air_v_all_val_types_p(xa_air_fn_rets(callee))) else xa_air_v_push_err(eb, fn_name, blk_name, src, xa_cat4(opstr, " to ", cname, " ret-guard callee must return val results"))) if (not (rg_a is None)) else (lambda cre_ts: (eb if (al_truthy(xa_air_v_all_val_types_p(cre_ts)) and al_truthy(xa_air_v_all_val_types_p(fn_rets)) and (xa_list_len(cre_ts) <= xa_list_len(fn_rets))) else xa_air_v_check_type_lists_match(cre_ts, fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb)))(xa_air_fn_rets(callee))))(xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, ea))))((None if (cname is None) else xa_sb_get_val(cname, fn_map))))(xa_air_v_callee_name(args)) if (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")) else ((lambda cname: (ea if al_truthy(xa_air_v_rt_returns_val_p(cname, fn_map)) else xa_air_v_push_err(ea, fn_name, blk_name, src, ("tailcall.rt ret-guard target must return tagged val: " + str(cname)))))(xa_air_v_callee_name(args)) if (al_equal(opstr, "tailcall.rt") and (not (rg_a is None))) else ea)))((ea0 if (rg_a is None) else (lambda rk: (lambda cur_fn: (lambda vr_p: (xa_air_v_push_err(ea0, fn_name, blk_name, src, ("Invalid ret-guard kind on " + opstr)) if (not al_truthy(xa_air_v_ret_guard_kind_valid_p(rk))) else (xa_air_v_push_err(ea0, fn_name, blk_name, src, (opstr + " ret-guard requires single val return signature")) if (al_truthy(vr_p) or (not (pairp(fn_rets) and (tail(fn_rets) is None) and al_truthy(xa_air_v_type_is_p(head(fn_rets), "val"))))) else ea0)))((None if (cur_fn is None) else xa_air_v_has_attr_p(xa_air_fn_attrs(cur_fn), "var-results"))))(xa_sb_get_val(fn_name, fn_map)))(tail(rg_a)))))(xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")))(xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2)))((0 if (xargs is None) else xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0))))(((tail(tail(args)) if (al_equal(xa_air_v_callee_name(args), "rt_b_funcall") and pairp(args) and pairp(tail(args))) else None) if al_equal(opstr, "tailcall.rt") else (tail(args) if pairp(args) else None))) if al_truthy(xa_air_v_tailcall_op_p(opstr)) else e2)))))))
         return e3
 
 # Iterates over all basic blocks to verify blkidx consistency, block params, instructions, and terminators.
@@ -7061,10 +7093,12 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
     extra_cap = xa_air_v_op_extra_cap(info)
     e0 = (xa_air_v_push_err(errs, fn_name, blk_name, src, ("Privileged op " + (opstr + " requires privileged module"))) if ((priv_p is None) and (not al_num_eq((op_flags & 1024), 0))) else errs)
     e1 = (e0 if al_truthy(priv_p) else (lambda ea: (lambda cr: (lambda has_cap: (lambda eb: (lambda ec: ((lambda pa: (ec if ((not (pa is None)) and (not (tail(pa) is None))) else xa_air_v_check_cap_allowed("dyn", fn_caps, fn_name, blk_name, src, opstr, ec)))(xa_air_v_get_attr(attrs, "pure")) if (al_equal(opstr, "call.clo") or al_equal(opstr, "tailcall.clo") or al_equal(opstr, "h.mv.call")) else ((lambda cname: (lambda ch: (ec if (ch is None) else xa_air_v_check_cap_allowed(xa_air_fn_caps(xa_sb_get_val(cname, fn_map)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)))((None if (cname is None) else xa_sb_has_p(cname, fn_map))))(xa_air_v_callee_name(args)) if al_equal(opstr, "h.clo.new") else ec)))((xa_air_v_push_err(eb, fn_name, blk_name, src, "l.sys requires explicit (cap ...) attribute in non-privileged module") if (al_equal(opstr, "l.sys") and (has_cap is None)) else eb)))(tail(cr)))(head(cr)))(xa_air_v_check_attr_caps(attrs, fn_caps, fn_name, blk_name, src, opstr, ea, None)))(xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0)))
+    rg_a = xa_air_v_get_attr(attrs, "ret-guard")
+    rg_trap = (32 if ((not (rg_a is None)) and (not al_equal(tail(rg_a), "any"))) else 0)
     if al_truthy(xa_air_v_call_op_p(opstr)):
         cname = xa_air_v_callee_name(args)
         is_nontail = (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
-        call_trap = (32 if al_truthy(is_nontail) else 0)
+        call_trap = ((32 if al_truthy(is_nontail) else 0) | rg_trap)
         callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
         rec_div = (64 if al_equal(cname, fn_name) else 0)
         if (callee is None):
@@ -7075,13 +7109,13 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
             e2 = (e1 if al_truthy(priv_p) else xa_air_v_check_cap_allowed(xa_air_fn_caps(callee), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1))
             return cons(u2, e2)
     elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
-        call_trap = (32 if al_equal(opstr, "call.rt") else 0)
+        call_trap = ((32 if al_equal(opstr, "call.rt") else 0) | rg_trap)
         u1 = (((used_eff | attr_eff) | call_trap) if (al_truthy(priv_p) and al_truthy(has_attr_eff)) else (((used_eff | op_eff) | attr_eff) | call_trap))
         return cons(u1, e1)
     elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return cons((((used_eff | op_eff) | attr_eff) | 32), e1)
     else:
-        return cons(((used_eff | op_eff) | attr_eff), e1)
+        return cons((((used_eff | op_eff) | attr_eff) | rg_trap), e1)
 
 # Accumulates effect masks and checks privilege/capability rules across all instructions in a block.
 def xa_air_v_caps_eff_insts(insts, i, n, priv_p, fn_caps, fn_map, fn_name, blk_name, used_eff, errs):
