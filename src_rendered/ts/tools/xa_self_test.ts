@@ -1,20 +1,23 @@
-// [Alien pure view (ts) | 621 fns, 0 structs | 302 effectful]
+// [Alien pure view (ts) | 622 fns, 0 structs | 303 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -76,7 +79,7 @@ defmacro(xatCmdCallOk, bin(arg1, arg2, fn, exp, msg), quasiquote(xatExpectOkExac
 
 /** Test whether a substring appears anywhere inside a target string. */
 export function xatContains(hay: unknown, needle: unknown): unknown {
-  return (stringFind(hay, needle, 0n) >= 0n);
+  return al_bool((stringFind(hay, needle, 0n) >= 0n));
 }
 
 /** Test whether a string begins with a given prefix. */
@@ -97,7 +100,7 @@ export function xatEndswith(s: unknown, sfx: unknown): unknown {
 
 /** Classify ASCII whitespace byte codes (space, tab, LF, CR). */
 export function xatIsWsCc(cc: unknown): unknown {
-  return ((cc === 32n) || ((cc === 9n) || ((cc === 10n) || (cc === 13n))));
+  return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Scan backward past trailing LF/CR bytes to normalize subprocess output. */
@@ -340,7 +343,7 @@ export function xatMapPutList(m: unknown, xs: unknown): unknown {
 /** Check whether a filesystem path exists via `sys-stat`. */
 /** @caps !fs-ro */
 export function xatStatExists(path: unknown): unknown {
-  return (!(sysStat(path) === null));
+  return al_bool((!(sysStat(path) === null)));
 }
 
 /** Probe standard system directories for an executable regular file matching a bare tool name. */
@@ -783,7 +786,7 @@ export function xatDmKillLeftovers(td: unknown): unknown {
 export function xatDmColdCompile(comp: unknown, lp: unknown, bp: unknown, o2: unknown): unknown {
   const entry = (al_truthy(o2) ? "xa-compile-to-elf-o2" : "xa-compile-to-elf-packed");
   const r = sysExec([comp, "--call", entry, "--aln-file-arg", lp, "--out-elf", bp], "");
-  return [(head(r) === 0n), (head(tail(r)) + nth(2n, r))];
+  return [al_bool((head(r) === 0n)), (head(tail(r)) + nth(2n, r))];
 }
 
 /**
@@ -880,7 +883,7 @@ export function xatSafeUnlink(path: unknown): unknown {
 /** Check whether both optional GNU `as` and `ld` tools are installed for GAS-backend parity checks. */
 /** @caps (!fs-ro !exec) */
 export function xatGasAvailable(): unknown {
-  return ((!(al_equal(xatWhich("as"), ""))) && (!(al_equal(xatWhich("ld"), ""))));
+  return (al_bool((!(al_equal(xatWhich("as"), "")))) && al_bool((!(al_equal(xatWhich("ld"), "")))));
 }
 
 /** Compile a `.aln` file via `xa-compile-to-gas`, assemble with `as --64`, and link with `ld`. */
@@ -969,7 +972,7 @@ export function xatStage0VmNames(): unknown {
 
 /** Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO6); must NOT be in the VM list. */
 export function xatStage0NativeOnlyNames(): unknown {
-  return ["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-stat", "sys-unlink", "sys-exec"];
+  return ["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "append-file"];
 }
 
 /** Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins. */
@@ -1078,12 +1081,12 @@ export function xatStripCap(rest: unknown): unknown {
     const c0 = head(rest);
     if ((symbolp(c0) && al_truthy((() => {
   const s = String(c0);
-  return ((al_len(s) > 0n) && (al_at(s, 0n) === 33n));
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
 })()))) {
       return tail(rest);
     } else if ((pairp(c0) && symbolp(head(c0)) && al_truthy((() => {
   const s = String(head(c0));
-  return ((al_len(s) > 0n) && (al_at(s, 0n) === 33n));
+  return (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n)));
 })()))) {
       return tail(rest);
     } else {
@@ -6983,12 +6986,28 @@ export function xatCheckP16a(cliBin: unknown, comp: unknown, td: unknown): unkno
 
 /** Return the Phase 17B `with-arena` fixture (200-iter bump reset, 280-round GC64K evacuation, depth 64/65, catch-return 1709/1710, weak-sym intern). */
 export function xatP16bPureSrc(): unknown {
-  return stringJoin(["(def- p16-mktrash ((n i64) (acc list)) -> list", "  (if (fx<= n 0) acc (p16-mktrash (fx- n 1) (cons (list n \"tr\" (vec n (fx+ n 1))) acc))))", "(def- p16-scalar-loop ((i i64) (n i64) (acc i64)) -> i64", "  (if (fx>= i n) acc", "    (let ((s (with-arena (let ((xs (p16-mktrash 40 nil))) (car (car xs))))))", "      (p16-scalar-loop (fx+ i 1) n (fx+ acc s)))))", "(def- p16-evac-round ((i i64) (outer-v vec) (outer-c list))", "  (with-arena", "    (let* ((_trash (p16-mktrash 25 nil))", "           (al (list i 'evac (cat \"s-\" (str i)) outer-c))", "           (am (put (put (map) 'k outer-v) 'n al)))", "      (list (vec (car outer-c) al) am))))", "(def- p16-evac-loop ((i i64) (n i64) (outer-v vec) (outer-c list) (last nil))", "  (if (fx>= i n) last", "    (p16-evac-loop (fx+ i 1) n outer-v outer-c (p16-evac-round i outer-v outer-c))))", "(def- p16-adepth ((d i64)) -> i64", "  (if (fx<= d 0) 11 (with-arena (fx+ 1 (p16-adepth (fx- d 1))))))", "(def- p16-crec ((n i64)) -> i64", "  (if (fx<= n 0) 7 (catch-return (fx+ 1 (p16-crec (fx- n 1))))))", "(def- p16-catch-unwind ()", "  (let* ((v (catch-return (with-arena (with-arena (let ((xs (list 1 2 3))) (return-val (fx+ 90 (car xs))))))))", "         (post (with-arena (let ((zs (p16-mktrash 15 nil))) (car (car zs))))))", "    (list v post)))", "(def- p16-wsym-fill ((i i64) (n i64)) -> i64", "  (if (fx>= i n) i", "    (let ((_s (sym (cat \"wsym_ar_\" (str i)))))", "      (p16-wsym-fill (fx+ i 1) n))))", "(def- p16-wsym-sts-fill ((i i64) (n i64)) -> i64", "  (if (fx>= i n) i", "    (let ((_s (string-to-symbol (cat \"wsym_sts_\" (str i)))))", "      (p16-wsym-sts-fill (fx+ i 1) n))))", "(def- p16-wsym-churn ((i i64) (n i64) (acc i64)) -> i64", "  (if (fx>= i n) acc", "    (let ((_t (with-arena (p16-mktrash 20 nil)))", "          (h (cons (vec i (fx+ i 1) (cat \"gc-\" (str i))) (list 'c (str i)))))", "      (p16-wsym-churn (fx+ i 1) n (fx+ acc (len (car h)))))))", "(def- p16-wsym-chk ((i i64) (n i64) (pfx str)) -> bool", "  (if (fx>= i n) t", "    (let* ((k (cat pfx (str i)))", "           (s1 (sym k))", "           (s2 (string-to-symbol k)))", "      (if (and (symbolp s1) (and (eq s1 s2) (equal (str s1) k)))", "        (p16-wsym-chk (fx+ i 1) n pfx)", "        nil))))", "(def p16b-bump-200 () (p16-scalar-loop 0 200 0))", "(def p16b-catch-ok () (p16-crec 1709))", "(def p16b-catch-trap () (p16-crec 1710))", "(def p16b-arena-64 () (p16-adepth 64))", "(def p16b-arena-65 () (p16-adepth 65))", "(def p16b-wsym-arena ()", "  (let* ((sret (with-arena", "                 (let ((_n1 (p16-wsym-fill 0 64))", "                       (_n2 (p16-wsym-sts-fill 0 16)))", "                   (string-to-symbol (cat \"wsym_ret_\" (str 7))))))", "         (_ch (p16-wsym-churn 0 400 0))", "         (ok0 (eq (sym \"wsym_ar_0\") (sym \"wsym_ar_0\")))", "         (s63 (str (sym \"wsym_ar_63\")))", "         (ok-ar (p16-wsym-chk 0 64 \"wsym_ar_\"))", "         (ok-sts (p16-wsym-chk 0 16 \"wsym_sts_\"))", "         (ok-ret (and (symbolp sret) (and (eq sret (sym \"wsym_ret_7\")) (equal (str sret) \"wsym_ret_7\")))))", "    (list ok0 s63 (and ok-ar (and ok-sts (and ok-ret (fx> _ch 0)))))))", "(def p16b-run ()", "  (let* ((outer-c (cons 777 (list 'outer \"keep\")))", "         (outer-v (vec outer-c 888))", "         (ev (p16-evac-loop 0 280 outer-v outer-c nil))", "         (ev-ok (and (equal (at (car ev) 0) 777)", "                     (and (equal (nth 2 (at (car ev) 1)) \"s-279\")", "                          (and (equal (nth 3 (at (car ev) 1)) outer-c)", "                               (equal (get (cadr ev) 'k) outer-v))))))", "    (list (p16b-bump-200) ev-ok (p16-adepth 64) (p16-catch-unwind))))"], "\n");
+  return stringJoin(["(def- p16-mktrash ((n i64) (acc list)) -> list", "  (if (fx<= n 0) acc (p16-mktrash (fx- n 1) (cons (list n \"tr\" (vec n (fx+ n 1))) acc))))", "(def- p16-scalar-loop ((i i64) (n i64) (acc i64)) -> i64", "  (if (fx>= i n) acc", "    (let ((s (with-arena (let ((xs (p16-mktrash 40 nil))) (car (car xs))))))", "      (p16-scalar-loop (fx+ i 1) n (fx+ acc s)))))", "(def- p16-evac-round ((i i64) (outer-v vec) (outer-c list))", "  (with-arena", "    (let* ((_trash (p16-mktrash 25 nil))", "           (al (list i 'evac (cat \"s-\" (str i)) outer-c))", "           (am (put (put (map) 'k outer-v) 'n al)))", "      (list (vec (car outer-c) al) am))))", "(def- p16-evac-loop ((i i64) (n i64) (outer-v vec) (outer-c list) (last nil))", "  (if (fx>= i n) last", "    (p16-evac-loop (fx+ i 1) n outer-v outer-c (p16-evac-round i outer-v outer-c))))", "(def- p16-adepth ((d i64)) -> i64", "  (if (fx<= d 0) 11 (with-arena (fx+ 1 (p16-adepth (fx- d 1))))))", "(def- p16-crec ((n i64)) -> i64", "  (if (fx<= n 0) 7 (catch-return (fx+ 1 (p16-crec (fx- n 1))))))", "(def- p16-catch-unwind ()", "  (let* ((v (catch-return (with-arena (with-arena (let ((xs (list 1 2 3))) (return-val (fx+ 90 (car xs))))))))", "         (post (with-arena (let ((zs (p16-mktrash 15 nil))) (car (car zs))))))", "    (list v post)))", "(def- p16-wsym-fill ((i i64) (n i64)) -> i64", "  (if (fx>= i n) i", "    (let ((_s (sym (cat \"wsym_ar_\" (str i)))))", "      (p16-wsym-fill (fx+ i 1) n))))", "(def- p16-wsym-sts-fill ((i i64) (n i64)) -> i64", "  (if (fx>= i n) i", "    (let ((_s (string-to-symbol (cat \"wsym_sts_\" (str i)))))", "      (p16-wsym-sts-fill (fx+ i 1) n))))", "(def- p16-wsym-churn ((i i64) (n i64) (acc i64)) -> i64", "  (if (fx>= i n) acc", "    (let ((_t (with-arena (p16-mktrash 20 nil)))", "          (h (cons (vec i (fx+ i 1) (cat \"gc-\" (str i))) (list 'c (str i)))))", "      (p16-wsym-churn (fx+ i 1) n (fx+ acc (len (car h)))))))", "(def- p16-wsym-chk ((i i64) (n i64) (pfx str)) -> bool", "  (if (fx>= i n) t", "    (let* ((k (cat pfx (str i)))", "           (s1 (sym k))", "           (s2 (string-to-symbol k)))", "      (if (and (symbolp s1) (and (eq s1 s2) (equal (str s1) k)))", "        (p16-wsym-chk (fx+ i 1) n pfx)", "        nil))))", "(def- p16-mklist ((n i64) (acc list)) -> list", "  (if (fx<= n 0) acc (p16-mklist (fx- n 1) (cons n acc))))", "(def p16b-grow-nested ()", "  (let ((x (with-arena (with-arena (car (p16-mklist 8000 nil))))))", "    (fx+ x (car (p16-mklist 6250 nil)))))", "(def p16b-bump-200 () (p16-scalar-loop 0 200 0))", "(def p16b-catch-ok () (p16-crec 1709))", "(def p16b-catch-trap () (p16-crec 1710))", "(def p16b-arena-64 () (p16-adepth 64))", "(def p16b-arena-65 () (p16-adepth 65))", "(def p16b-wsym-arena ()", "  (let* ((sret (with-arena", "                 (let ((_n1 (p16-wsym-fill 0 64))", "                       (_n2 (p16-wsym-sts-fill 0 16)))", "                   (string-to-symbol (cat \"wsym_ret_\" (str 7))))))", "         (_ch (p16-wsym-churn 0 400 0))", "         (ok0 (eq (sym \"wsym_ar_0\") (sym \"wsym_ar_0\")))", "         (s63 (str (sym \"wsym_ar_63\")))", "         (ok-ar (p16-wsym-chk 0 64 \"wsym_ar_\"))", "         (ok-sts (p16-wsym-chk 0 16 \"wsym_sts_\"))", "         (ok-ret (and (symbolp sret) (and (eq sret (sym \"wsym_ret_7\")) (equal (str sret) \"wsym_ret_7\")))))", "    (list ok0 s63 (and ok-ar (and ok-sts (and ok-ret (fx> _ch 0)))))))", "(def p16b-run ()", "  (let* ((outer-c (cons 777 (list 'outer \"keep\")))", "         (outer-v (vec outer-c 888))", "         (ev (p16-evac-loop 0 280 outer-v outer-c nil))", "         (ev-ok (and (equal (at (car ev) 0) 777)", "                     (and (equal (nth 2 (at (car ev) 1)) \"s-279\")", "                          (and (equal (nth 3 (at (car ev) 1)) outer-c)", "                               (equal (get (cadr ev) 'k) outer-v))))))", "    (list (p16b-bump-200) ev-ok (p16-adepth 64) (p16-catch-unwind))))"], "\n");
 }
 
 /** Return the Phase 17B sandbox fixture checking `with-arena` depth/memory limits and `match` or-expansion/AST-budget traps inside `xa-jit-sandbox`. */
 export function xatP16bJitSrc(): unknown {
   return stringJoin(["(def p16b-mk-or10 (d v)", "  (if (fx<= d 0) v", "    (let ((s (sym (cat \"v\" (str d)))))", "      (list 'match v", "            (list (list 'or (list 'list 1 s) (list 'list 2 s) (list 'list 3 s) (list 'list 4 s))", "                  (p16b-mk-or10 (fx- d 1) s))", "            '(_ -1)))))", "(def p16b-mk-big-match (i acc)", "  (if (fx<= i 0) acc", "    (p16b-mk-big-match (fx- i 1)", "      (cons (list (list 'list i '(list a b c d e)) '(+ a b c d e)) acc))))", "(def p16b-jit-sb () !jit", "  (let* ((sb1 (xa-jit-sandbox '((def f (x) (with-arena (let ((xs (list x (+ x 1) (+ x 2)))) (car (reverse xs))))))", "                              \"f\" (list 10) \"none\" 1048576 100000))", "         (sb2 (xa-jit-sandbox '((def f (x) (with-arena (list x (vec 'a x) (put (map) 'k x)))))", "                              \"f\" (list 5) \"none\" 1048576 100000))", "         (sb65 (xa-jit-sandbox '((def g (d) (if (<= d 0) 1 (with-arena (+ 1 (g (- d 1)))))) (def f (x) (g 65)))", "                               \"f\" (list 0) \"none\" 1048576 100000))", "         (sb-mem (xa-jit-sandbox '((def lp (i acc) (if (>= i 500) acc (lp (+ i 1) (+ acc (with-arena (let ((v (i64-vec-make 64 1))) (at v 0))))))) (def f (x) (lp 0 0)))", "                                 \"f\" (list 0) \"none\" 16384 500000))", "         (sb-or10 (xa-jit-sandbox (list (list 'def 'f '(x) (p16b-mk-or10 10 'x)))", "                                  \"f\" (list '(1 (2 (3 (4 (1 (2 (3 (4 (1 (2 77))))))))))) \"none\" 1048576 100000))", "         (sb-ast (xa-jit-sandbox (list (list 'def 'f '(x) (cons 'match (cons 'x (p16b-mk-big-match 380 '((_ 0)))))))", "                                 \"f\" (list 1) \"none\" 1048576 100000))", "         (sb-or-exp (xa-jit-sandbox '((def f (x) (match x ((list (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2) (or 1 2)) 1) (_ 0))))", "                                    \"f\" (list '(1 1 1 1 1 1 1 1 1 1 1 1)) \"none\" 1048576 100000)))", "    (and (equal sb1 (vec 'ok 12))", "         (and (and (vecp sb2) (and (eq (at sb2 0) 'ok) (equal (car (at sb2 1)) 5)))", "              (and (and (vecp sb65) (and (eq (at sb65 0) 'err) (fx>= (string-find (at sb65 1) \"with-arena nesting depth\" 0) 0)))", "                   (and (and (vecp sb-mem) (and (eq (at sb-mem 0) 'err) (and (stringp (at sb-mem 1)) (and (fx>= (string-find (at sb-mem 1) \"memory\" 0) 0) (fx>= (string-find (at sb-mem 1) \"limit\" 0) 0)))))", "                        (and (equal sb-or10 (vec 'ok 77))", "                             (and (and (vecp sb-ast) (and (eq (at sb-ast 0) 'err) (and (stringp (at sb-ast 1)) (fx>= (string-find (at sb-ast 1) \"Sandbox error\" 0) 0))))", "                                  (and (vecp sb-or-exp) (and (eq (at sb-or-exp 0) 'err) (and (stringp (at sb-or-exp 1)) (fx>= (string-find (at sb-or-exp 1) \"or-expansion limit exceeded\" 0) 0))))))))))))"], "\n");
+}
+
+/**
+ * Phase 17B arena region growth: once a nested `with-arena` has grown the GC64K nursery and both scopes have exited,
+ * later allocation must collect again (the outermost exit shrinks the nursery back); nil or an error string.
+ */
+/** @caps !exec */
+export function xatP16bGrowChk(bp: unknown, label: unknown): unknown {
+  const [e, gc, _ab, out, _err] = xatRunEnvStats(bp, ["--gc-size", "65536", "--call", "p16b-grow-nested"], label);
+  if ((!(e === null))) {
+    return e;
+  } else if (((!(al_equal(xatTrim(out), "2"))) || (gc <= 0n))) {
+    return (label + " expected 2 with >0 GCs after the nested scopes exit, got out=" + xatTrim(out) + " gc=" + String(gc));
+  } else {
+    return null;
+  }
 }
 
 /** Phase 17B: verify `with-arena` parity, 0-GC bump reset, depth/catch-return traps, weak-symbol survival, and sandbox limits. */
@@ -7011,7 +7030,7 @@ export function xatCheckP16b(comp: unknown, td: unknown): unknown {
     } else if (((!(al_equal(xatTrim(out_b), "200"))) || (!(gc_b === 0n)) || (ab_b >= 16384n))) {
       return ("Phase16B bump-reset expected 200, 0 GCs, tiny ALLOC_BYTES (<16384), got out=" + xatTrim(out_b) + " gc=" + String(gc_b) + " alloc=" + String(ab_b));
     } else {
-      return xatFirstErr([xatCmdCallOk(comp, "--jit-aln", sbLp, "p16b-jit-sb", "t", "Phase16B xa-jit-sandbox with-arena"), xatExpectOkExact([comp, "--gc-size", "65536", "--jit-aln", sbLp, "--call", "p16b-jit-sb"], "t", "Phase16B xa-jit-sandbox with-arena GC64K"), xatCallOk(bp1, "p16b-arena-64", "75", "Phase16B arena depth 64 -O1"), xatCallOk(bp2, "p16b-arena-64", "75", "Phase16B arena depth 64 -O2"), xatExpectFailTokens([bp1, "--call", "p16b-arena-65"], ["with-arena nesting depth exceeded"], "Phase16B arena depth 65 trap -O1"), xatExpectFailTokens([bp2, "--call", "p16b-arena-65"], ["with-arena nesting depth exceeded"], "Phase16B arena depth 65 trap -O2"), xatCallOk(bp1, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O1"), xatCallOk(bp2, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O2"), xatExpectFailTokens([bp1, "--call", "p16b-catch-trap"], ["Catch-return nesting depth exceeded"], "Phase16B catch depth 1710 trap -O1"), xatExpectFailTokens([bp2, "--call", "p16b-catch-trap"], ["Catch-return nesting depth exceeded"], "Phase16B catch depth 1710 trap -O2"), xatCallOk(bp1, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O1"), xatCallOk(bp2, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O2"), xatCmdCallOk(bp1, "--gc-size", "65536", "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O1 GC64K"), xatCmdCallOk(bp2, "--gc-size", "65536", "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O2 GC64K")]);
+      return xatFirstErr([xatP16bGrowChk(bp1, "Phase16B arena grow-shrink -O1"), xatP16bGrowChk(bp2, "Phase16B arena grow-shrink -O2"), xatCmdCallOk(comp, "--jit-aln", sbLp, "p16b-jit-sb", "t", "Phase16B xa-jit-sandbox with-arena"), xatExpectOkExact([comp, "--gc-size", "65536", "--jit-aln", sbLp, "--call", "p16b-jit-sb"], "t", "Phase16B xa-jit-sandbox with-arena GC64K"), xatCallOk(bp1, "p16b-arena-64", "75", "Phase16B arena depth 64 -O1"), xatCallOk(bp2, "p16b-arena-64", "75", "Phase16B arena depth 64 -O2"), xatExpectFailTokens([bp1, "--call", "p16b-arena-65"], ["with-arena nesting depth exceeded"], "Phase16B arena depth 65 trap -O1"), xatExpectFailTokens([bp2, "--call", "p16b-arena-65"], ["with-arena nesting depth exceeded"], "Phase16B arena depth 65 trap -O2"), xatCallOk(bp1, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O1"), xatCallOk(bp2, "p16b-catch-ok", "1716", "Phase16B catch depth 1709 -O2"), xatExpectFailTokens([bp1, "--call", "p16b-catch-trap"], ["Catch-return nesting depth exceeded"], "Phase16B catch depth 1710 trap -O1"), xatExpectFailTokens([bp2, "--call", "p16b-catch-trap"], ["Catch-return nesting depth exceeded"], "Phase16B catch depth 1710 trap -O2"), xatCallOk(bp1, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O1"), xatCallOk(bp2, "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O2"), xatCmdCallOk(bp1, "--gc-size", "65536", "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O1 GC64K"), xatCmdCallOk(bp2, "--gc-size", "65536", "p16b-wsym-arena", "(t \"wsym_ar_63\" t)", "Phase16B arena wsym -O2 GC64K")]);
     }
   }
 }
@@ -7286,7 +7305,7 @@ export function xatCheckP17a(cliBin: unknown, comp: unknown, td: unknown): unkno
 /** Check whether a usable `lean` binary is present on the host. */
 /** @caps !exec */
 export function xatHasLeanP(): unknown {
-  return (!(al_equal(xatLeanPath(), "")));
+  return al_bool((!(al_equal(xatLeanPath(), ""))));
 }
 
 /** Phase 18B: verify inline parameter/return refinements at -O1/-O2/`--check-contracts` and (when Lean is installed) 8 `--verify` proof checks. */
@@ -8734,7 +8753,7 @@ export function xatRgPrintLines(lines: unknown, kn: unknown): unknown {
 /** Lexicographically compare two strings byte-by-byte for deterministic corpus ordering. */
 export function xatStrLtLoop(a: unknown, b: unknown, idx: unknown, na: unknown, nb: unknown): unknown {
   if ((idx >= na)) {
-    return (na < nb);
+    return al_bool((na < nb));
   } else if ((idx >= nb)) {
     return null;
   } else if ((al_at(a, idx) < al_at(b, idx))) {
@@ -8993,7 +9012,7 @@ export function xatRgExecLeg(dm: unknown, comp: unknown, evalBin: unknown, td: u
   xatSafeUnlink(b1);
   const acc1 = ((rGc === null) ? null : [rGc]);
   return [((rO1 === null) ? acc1 : cons(rO1, acc1)), dmh];
-})() : [null, (!(dm === null))]);
+})() : [null, al_bool((!(dm === null)))]);
   const rEv = (al_truthy(mEv) ? cons("eval", xatRgNoteLine(name, "eval", ((al_equal(evalBin, "") || (xatStatExists(evalBin) === null)) ? ("regress " + name + " eval: alien-eval binary '" + evalBin + "' not found (part of the toolchain; cannot skip)") : (al_truthy(cerr) ? xatRgExpectEvalCerr([evalBin, "--eval-file", lp, "--call", "main"], sub, ("regress " + name + " eval")) : xatRgExpectLine([evalBin, "--eval-file", lp, "--call", "main"], exp, ("regress " + name + " eval")))))) : null);
   return [((rEv === null) ? resO1Gc : xatAppendList(resO1Gc, [rEv])), h1];
 }
@@ -9049,7 +9068,7 @@ export function xatRgExecUnit(dm: unknown, comp: unknown, evalBin: unknown, qemu
     const m = xatRgKindToAirMode(kind);
     const bp = xatPathJoin(td, ("rg_" + name + "_" + m));
     const r = xatRgAirResult(comp, qemu, m, name, lp, bp, exp, cerr, sub, known);
-    return cons(((r === null) ? null : [cons(m, r)]), (!(dm === null)));
+    return cons(((r === null) ? null : [cons(m, r)]), al_bool((!(dm === null))));
   }
 }
 
@@ -9735,7 +9754,7 @@ export function xatCleanupAndFinishCfg(cfg: unknown, td: unknown, t0: unknown, r
   const nps = nth(3n, res);
   const nfail = xatListLen(fails);
   const totMs = xatMsSince(t0);
-  const workerP = (!(cfg.get("worker") === null));
+  const workerP = al_bool((!(cfg.get("worker") === null)));
   xatWriteWorkerOuts(cfg, skips, npass, nws, nps, fails);
   if ((!al_truthy(workerP))) {
     print(("=== SUMMARY: PASS=" + String(al_wrap((npass - nws))) + " PASS-WITH-SKIPS=" + String(nws) + " SKIPPED-PHASES=" + String(nps) + " FAIL=" + String(nfail) + " SKIP=" + String(nskip) + " (phases fully passed / phases passed with some sub-checks skipped / phases that executed nothing / phases failed / optional-tool checks skipped) ==="));
@@ -10061,8 +10080,8 @@ export function xatAggregateBuckets(idx: unknown, specs: unknown, td: unknown, r
         const cNws = nth(1n, parsed);
         const cNps = nth(2n, parsed);
         const cFails = nth(3n, parsed);
-        const zeroRun = ((cNpass === 0n) && ((cNps === 0n) && (cFails === null)));
-        const synNeeded = (al_truthy(zeroRun) ? zeroRun : ((!(rc === 0n)) && (cFails === null)));
+        const zeroRun = (al_bool((cNpass === 0n)) && (al_bool((cNps === 0n)) && al_bool((cFails === null))));
+        const synNeeded = (al_truthy(zeroRun) ? zeroRun : (al_bool((!(rc === 0n))) && al_bool((cFails === null))));
         const syn = (al_truthy(synNeeded) ? (al_truthy(zeroRun) ? ("Phase bucket " + spec + " executed zero phases (rc=" + String(rc) + ")") : ("Phase bucket " + spec + " failed unexpectedly (rc=" + String(rc) + ")")) : "");
         const _psyn = (al_truthy(synNeeded) ? print(("  [FAIL] " + syn)) : null);
         const nfails = (al_truthy(synNeeded) ? cons(syn, failsRev) : xatRevPrepend(cFails, failsRev));
@@ -10115,7 +10134,7 @@ export function xatUsageLine(): unknown {
 /** Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish. */
 /** @caps (!io !fs !net !exec !actors !try) */
 export function xatMainRun(t0: unknown, cfg: unknown): unknown {
-  const workerP = (!(cfg.get("worker") === null));
+  const workerP = al_bool((!(cfg.get("worker") === null)));
   if ((!al_truthy(workerP))) {
     print(("=== Alien Pure-Lisp Zero-Python Self-Test Suite (compiler=" + cfg.get("compiler") + ") ==="));
     xatPreflight();
@@ -10223,7 +10242,7 @@ export function xatResolveDefaults(cfg: unknown): unknown {
 /** Phase 6 needs a 16..256 byte ALIEN_NODE_COOKIE: fail with a clear hint instead of a LispError. */
 /** @caps !exec */
 export function xatCookieOk(): unknown {
-  return (head(sysExec(["/bin/sh", "-c", "n=${#ALIEN_NODE_COOKIE}; [ \"$n\" -ge 16 ] && [ \"$n\" -le 256 ]"], "")) === 0n);
+  return al_bool((head(sysExec(["/bin/sh", "-c", "n=${#ALIEN_NODE_COOKIE}; [ \"$n\" -ge 16 ] && [ \"$n\" -le 256 ]"], "")) === 0n));
 }
 
 /** Check whether Phase 6 (which requires `ALIEN_NODE_COOKIE`) is included in the selected phases. */

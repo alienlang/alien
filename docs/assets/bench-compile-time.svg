@@ -1,50 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 294" width="820" height="294" role="img" aria-label="Pure Compile Time — Cold Build Only (ms)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 354" width="820" height="354" role="img" aria-label="Pure Compile Time — Cold Build Only (ms)">
   <title>Pure Compile Time — Cold Build Only (ms)</title>
-  <desc>Horizontal bar chart of cold compilation time only (execution excluded, lower is better).</desc>
+  <desc>Horizontal bar chart of cold compilation time across 8 compiled arms (execution excluded, lower is better).</desc>
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
   </style>
-  <rect x="0.5" y="0.5" width="819" height="293" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="819" height="353" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
   <text x="22" y="29" font-size="16" font-weight="700" fill="#1f2328">Pure Compile Time — Cold Build Only (ms)</text>
-  <text x="22" y="46" font-size="11.5" fill="#57606a">Lower is better · Mini-Alien core (1,313–2,835 LOC) · Compile only (no execution) · Alien emits static 0-libc ELF64</text>
+  <text x="22" y="46" font-size="11.5" fill="#57606a">Lower is better · Mini-Alien core (1,313–3,178 LOC) · Compile only · Alien emits static 0-libc ELF64</text>
   <line x1="22" y1="60" x2="798" y2="60" stroke="#eaeef2" stroke-width="1"/>
-  <line x1="164.0" y1="68.0" x2="164.0" y2="246.0" stroke="#d0d7de" stroke-width="1"/>
-  <text x="164.0" y="260.0" text-anchor="middle" font-size="10.5" fill="#57606a">0</text>
-  <line x1="300.0" y1="68.0" x2="300.0" y2="246.0" stroke="#eaeef2" stroke-width="1"/>
-  <text x="300.0" y="260.0" text-anchor="middle" font-size="10.5" fill="#57606a">1,000</text>
-  <line x1="436.0" y1="68.0" x2="436.0" y2="246.0" stroke="#eaeef2" stroke-width="1"/>
-  <text x="436.0" y="260.0" text-anchor="middle" font-size="10.5" fill="#57606a">2,000</text>
-  <line x1="572.0" y1="68.0" x2="572.0" y2="246.0" stroke="#eaeef2" stroke-width="1"/>
-  <text x="572.0" y="260.0" text-anchor="middle" font-size="10.5" fill="#57606a">3,000</text>
-  <line x1="708.0" y1="68.0" x2="708.0" y2="246.0" stroke="#eaeef2" stroke-width="1"/>
-  <text x="708.0" y="260.0" text-anchor="middle" font-size="10.5" fill="#57606a">4,000 ms</text>
+  <line x1="164.0" y1="68.0" x2="164.0" y2="306.0" stroke="#d0d7de" stroke-width="1"/>
+  <text x="164.0" y="320.0" text-anchor="middle" font-size="10.5" fill="#57606a">0</text>
+  <line x1="300.0" y1="68.0" x2="300.0" y2="306.0" stroke="#eaeef2" stroke-width="1"/>
+  <text x="300.0" y="320.0" text-anchor="middle" font-size="10.5" fill="#57606a">1,000</text>
+  <line x1="436.0" y1="68.0" x2="436.0" y2="306.0" stroke="#eaeef2" stroke-width="1"/>
+  <text x="436.0" y="320.0" text-anchor="middle" font-size="10.5" fill="#57606a">2,000</text>
+  <line x1="572.0" y1="68.0" x2="572.0" y2="306.0" stroke="#eaeef2" stroke-width="1"/>
+  <text x="572.0" y="320.0" text-anchor="middle" font-size="10.5" fill="#57606a">3,000</text>
+  <line x1="708.0" y1="68.0" x2="708.0" y2="306.0" stroke="#eaeef2" stroke-width="1"/>
+  <text x="708.0" y="320.0" text-anchor="middle" font-size="10.5" fill="#57606a">4,000 ms</text>
   <text x="152.0" y="81.5" text-anchor="end" font-size="11.5" font-weight="700" fill="#1f2328">Alien -O1</text>
-  <text x="152.0" y="92.0" text-anchor="end" font-size="9.2" fill="#6e7781">static, 0 libc</text>
-  <rect x="164.0" y="72.0" width="20.8" height="20.0" rx="3" fill="#0f766e"/>
-  <text x="191.8" y="85.8" font-size="10.5" font-weight="700" fill="#0f766e">152.8 ms</text>
-  <rect x="253.8" y="73.5" width="204.1" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="355.8" y="85.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">15.2x vs C -O2 · 25.4x vs Rust -O</text>
+  <text x="152.0" y="92.5" text-anchor="end" font-size="9.2" fill="#6e7781">static, 0 libc</text>
+  <rect x="164.0" y="72.0" width="20.2" height="20.0" rx="3" fill="#0f766e"/>
+  <text x="191.2" y="85.8" font-size="10.5" font-weight="700" fill="#0f766e">148.8 ms</text>
+  <rect x="253.2" y="73.5" width="204.1" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="355.3" y="85.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">12.6x vs C -O2 · 25.8x vs Rust -O</text>
   <text x="152.0" y="111.5" text-anchor="end" font-size="11.5" font-weight="700" fill="#1f2328">Alien -O2</text>
-  <text x="152.0" y="122.0" text-anchor="end" font-size="9.2" fill="#6e7781">static, 0 libc</text>
-  <rect x="164.0" y="102.0" width="32.9" height="20.0" rx="3" fill="#14b8a6"/>
-  <text x="203.9" y="115.8" font-size="10.5" font-weight="700" fill="#0f766e">241.6 ms</text>
-  <rect x="265.9" y="103.5" width="198.4" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="365.1" y="115.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">9.6x vs C -O2 · 16.1x vs Rust -O</text>
+  <text x="152.0" y="122.5" text-anchor="end" font-size="9.2" fill="#6e7781">static, 0 libc</text>
+  <rect x="164.0" y="102.0" width="32.6" height="20.0" rx="3" fill="#14b8a6"/>
+  <text x="203.6" y="115.8" font-size="10.5" font-weight="700" fill="#0f766e">239.8 ms</text>
+  <rect x="265.6" y="103.5" width="198.4" height="17.0" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="364.8" y="115.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f766e">7.8x vs C -O2 · 16.0x vs Rust -O</text>
   <text x="152.0" y="141.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">C -O0</text>
-  <text x="152.0" y="152.0" text-anchor="end" font-size="9.2" fill="#6e7781">gcc -O0</text>
-  <rect x="164.0" y="132.0" width="82.1" height="20.0" rx="3" fill="#94a3b8"/>
-  <text x="253.1" y="145.8" font-size="10.5" font-weight="500" fill="#57606a">603.3 ms</text>
-  <text x="152.0" y="171.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Rust -O0</text>
-  <text x="152.0" y="182.0" text-anchor="end" font-size="9.2" fill="#6e7781">rustc -O0</text>
-  <rect x="164.0" y="162.0" width="137.5" height="20.0" rx="3" fill="#e2a03f"/>
-  <text x="308.5" y="175.8" font-size="10.5" font-weight="500" fill="#57606a">1,011.2 ms</text>
-  <text x="152.0" y="201.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">C -O2</text>
-  <text x="152.0" y="212.0" text-anchor="end" font-size="9.2" fill="#6e7781">gcc -O2</text>
-  <rect x="164.0" y="192.0" width="316.7" height="20.0" rx="3" fill="#475569"/>
-  <text x="487.7" y="205.8" font-size="10.5" font-weight="500" fill="#57606a">2,328.7 ms</text>
-  <text x="152.0" y="231.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Rust -O</text>
-  <text x="152.0" y="242.0" text-anchor="end" font-size="9.2" fill="#6e7781">rustc -O</text>
-  <rect x="164.0" y="222.0" width="528.6" height="20.0" rx="3" fill="#b45309"/>
-  <text x="699.6" y="235.8" font-size="10.5" font-weight="500" fill="#57606a">3,887.0 ms</text>
-  <text x="22" y="280.0" font-size="10" fill="#6e7781">Source: bench/results.json · Python (CPython 3.12) is interpreted (no ahead-of-time compile step)</text>
+  <text x="152.0" y="152.5" text-anchor="end" font-size="9.2" fill="#6e7781">gcc -O0</text>
+  <rect x="164.0" y="132.0" width="58.5" height="20.0" rx="3" fill="#94a3b8"/>
+  <text x="229.5" y="145.8" font-size="10.5" font-weight="500" fill="#57606a">430.3 ms</text>
+  <text x="152.0" y="171.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Go</text>
+  <text x="152.0" y="182.5" text-anchor="end" font-size="9.2" fill="#6e7781">go1.27.3</text>
+  <rect x="164.0" y="162.0" width="24.2" height="20.0" rx="3" fill="#0284c7"/>
+  <text x="195.2" y="175.8" font-size="10.5" font-weight="500" fill="#57606a">178.3 ms</text>
+  <text x="152.0" y="201.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Rust -O0</text>
+  <text x="152.0" y="212.5" text-anchor="end" font-size="9.2" fill="#6e7781">rustc -O0</text>
+  <rect x="164.0" y="192.0" width="184.6" height="20.0" rx="3" fill="#d97706"/>
+  <text x="355.6" y="205.8" font-size="10.5" font-weight="500" fill="#57606a">1,357.5 ms</text>
+  <text x="152.0" y="231.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Erlang (erlc)</text>
+  <text x="152.0" y="242.5" text-anchor="end" font-size="9.2" fill="#6e7781">BEAM OTP 26</text>
+  <rect x="164.0" y="222.0" width="433.3" height="20.0" rx="3" fill="#be185d"/>
+  <text x="604.3" y="235.8" font-size="10.5" font-weight="500" fill="#57606a">3,186.3 ms</text>
+  <text x="152.0" y="261.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">C -O2</text>
+  <text x="152.0" y="272.5" text-anchor="end" font-size="9.2" fill="#6e7781">gcc -O2</text>
+  <rect x="164.0" y="252.0" width="255.9" height="20.0" rx="3" fill="#475569"/>
+  <text x="426.9" y="265.8" font-size="10.5" font-weight="500" fill="#57606a">1,882.0 ms</text>
+  <text x="152.0" y="291.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#57606a">Rust -O</text>
+  <text x="152.0" y="302.5" text-anchor="end" font-size="9.2" fill="#6e7781">rustc -O</text>
+  <rect x="164.0" y="282.0" width="523.0" height="20.0" rx="3" fill="#b45309"/>
+  <text x="694.0" y="295.8" font-size="10.5" font-weight="500" fill="#57606a">3,845.9 ms</text>
+  <text x="22" y="340.0" font-size="10" fill="#6e7781">Source: bench/results.json · Python (CPython 3.12.16) is interpreted (no ahead-of-time compile step)</text>
 </svg>

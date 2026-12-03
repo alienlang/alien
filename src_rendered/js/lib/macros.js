@@ -4,15 +4,18 @@
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -104,7 +107,7 @@ function macros__validSymP(s) {
 /** Restricts valid-sym-p to unqualified local variable names by forbidding module-qualified '/'. */
 // local
 function macros__validBinderP(s) {
-  return (al_truthy(macros__validSymP(s)) ? (stringFind(String(s), "/", 0n) < 0n) : null);
+  return (al_truthy(macros__validSymP(s)) ? al_bool((stringFind(String(s), "/", 0n) < 0n)) : null);
 }
 
 /** Lowers a macro body list into nil, a bare single form, or (progn ...) to keep expansions minimal. */

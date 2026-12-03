@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 733 fns, 0 structs | 104 effectful]
+// [Alien pure view (go) | 741 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 package alien
 
@@ -2486,14 +2486,14 @@ func xaBuildUserData(mod any) any {
 	d9 := xaEmitDataFnclos(xaCmodXcmfunord(mod), mod, d8b)
 	d10 := xaAsm(d9, label("xa_exports_table"))
 	expnames := xaExportNamesFor(mod)
-	d11 := xaEmitDataExportsBody(expnames, mod, d10)
-	d12 := xaEmitExportsBtblTermOnto(d11)
-	__th_1 := d12
-	__th_2 := xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_1)
-	__th_3 := xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_2)
-	__th_4 := xaEmitExportsTermOnto(__th_3)
-	__th_5 := xaEmitDataProfTable(mod, __th_4)
-	return reverse(__th_5)
+	__th_1 := d10
+	__th_2 := xaEmitDataExportsBody(expnames, mod, __th_1)
+	__th_3 := xaEmitExportsBtblTermOnto(__th_2)
+	__th_4 := xaEmitDataExportsBody(xaCmodXcmfunord(mod), mod, __th_3)
+	__th_5 := xaEmitDataLamBtblLoop(xaCmodXcmdata(mod), mod, __th_4)
+	__th_6 := xaEmitExportsTermOnto(__th_5)
+	__th_7 := xaEmitDataProfTable(mod, __th_6)
+	return reverse(__th_7)
 }
 
 // Pre-emit and relax the shared runtime code and data prefix once at virtual base `0x400000` for fast repeated compiles.
@@ -4582,7 +4582,8 @@ func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, if
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	ifm := xaXifPickItemMetas(ifitems, nil)
 	mod0m := xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e))
-	mod1 := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod1a := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
@@ -4663,25 +4664,108 @@ func xaCompileStdlibXao6() any {
 	return xaCompileXao6Core(xaStdEmbeddedForms(), "std_", nil, true, nil)
 }
 
+// Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair.
+func xaXaoChkExtalist(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		panic("Malformed XAO externs list")
+	} else {
+		e := alHead(xs)
+		if (!pairp(e)) {
+			panic("Malformed XAO externs entry")
+		} else {
+			k := alHead(e)
+			v := alTail(e)
+			kok := ((symbolp(k) && (!(k == nil))) || stringp(k))
+			vok := func() any {
+	if numberp(v) {
+		return true
+	} else if (pairp(v) && numberp(alHead(v))) {
+		r := alTail(v)
+		return (numberp(r) || (pairp(r) && numberp(alHead(r)) && numberp(alTail(r))))
+	} else {
+		return nil
+	}
+}()
+			if (alTruthy(kok) && alTruthy(vok)) {
+				return xaXaoChkExtalist(alTail(xs))
+			} else {
+				panic("Malformed XAO externs entry")
+			}
+		}
+	}
+}
+
+// Validate that every XAO interface item is a well-formed `(xif-meta ...)` or `(xif-sig ...)` tuple.
+func xaXaoChkIfitems(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		panic("Malformed XAO interface items")
+	} else {
+		it := alHead(xs)
+		if alTruthy(xaXifItemKindP(it, "xif-meta")) {
+			if (pairp(alTail(it)) && (alTail(alTail(it)) == nil) && alTruthy(func() any {
+	m := nth(1, it)
+	return alAnd(pairp(m), func() any { return alAnd(symbolp(alHead(m)), func() any { return func() any {
+	mh := stringDowncase(alStr(alHead(m)))
+	return (alEqual(mh, "__xa_struct_meta") || alEqual(mh, "__xa_data_meta"))
+}() }) })
+}())) {
+				return xaXaoChkIfitems(alTail(xs))
+			} else {
+				panic("Malformed XAO interface meta item")
+			}
+		} else if alTruthy(xaXifItemKindP(it, "xif-sig")) {
+			if (pairp(alTail(it)) && pairp(alTail(alTail(it))) && pairp(alTail(alTail(alTail(it)))) && (alTail(alTail(alTail(alTail(it)))) == nil) && stringp(nth(1, it)) && numberp(nth(2, it)) && alTruthy(func() any {
+	st := nth(3, it)
+	return alAnd(pairp(st), func() any { return alAnd(symbolp(alHead(st)), func() any { return alAnd(func() any {
+	sh := stringDowncase(alStr(alHead(st)))
+	return (alEqual(sh, "def") || alEqual(sh, "defun"))
+}(), func() any { return (pairp(alTail(st)) && symbolp(nth(1, st)) && pairp(alTail(alTail(st))) && alEqual(stringDowncase(alStr(nth(1, st))), stringDowncase(nth(1, it)))) }) }) })
+}())) {
+				return xaXaoChkIfitems(alTail(xs))
+			} else {
+				panic("Malformed XAO interface sig item")
+			}
+		} else {
+			panic("Unknown XAO interface item")
+		}
+	}
+}
+
+// Validate and unpack `(externs-alist [interface-items])`, failing closed on trailing forms or malformed items.
+func xaXaoUnpackExtforms(extforms any) any {
+	if (extforms == nil) {
+		return alCons(nil, nil)
+	} else if (!pairp(extforms)) {
+		panic("Malformed XAO extforms")
+	} else if (alTail(extforms) == nil) {
+		_ok := xaXaoChkExtalist(alHead(extforms))
+		return alCons(alHead(extforms), nil)
+	} else if (pairp(alTail(extforms)) && (alTail(alTail(extforms)) == nil)) {
+		_ok1 := xaXaoChkExtalist(alHead(extforms))
+		_ok2 := xaXaoChkIfitems(alHead(alTail(extforms)))
+		return alCons(alHead(extforms), alHead(alTail(extforms)))
+	} else {
+		panic("Malformed XAO extforms: unexpected trailing forms")
+	}
+}
+
 // extforms: (externs-alist [interface-items]). interface-items are the sibling
 // modules' struct/data metas and extern signatures (see xa-xao-iface).
 // !caps: !jit
 func xaCompileXao(forms any, objid any, extforms any) any {
-	if (extforms == nil) {
-		return xaCompileXaoCore(forms, objid, nil, nil, nil)
-	} else {
-		return xaCompileXaoCore(forms, objid, alHead(extforms), nil, func() any { if pairp(alTail(extforms)) { return alHead(alTail(extforms)) }; return nil }())
-	}
+	u := xaXaoUnpackExtforms(extforms)
+	return xaCompileXaoCore(forms, objid, alHead(u), nil, alTail(u))
 }
 
 // Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object.
 // !caps: !jit
 func xaCompileXao6(forms any, objid any, extforms any) any {
-	if (extforms == nil) {
-		return xaCompileXao6Core(forms, objid, nil, nil, nil)
-	} else {
-		return xaCompileXao6Core(forms, objid, alHead(extforms), nil, func() any { if pairp(alTail(extforms)) { return alHead(alTail(extforms)) }; return nil }())
-	}
+	u := xaXaoUnpackExtforms(extforms)
+	return xaCompileXao6Core(forms, objid, alHead(u), nil, alTail(u))
 }
 
 // Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.
@@ -4820,7 +4904,8 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	ifm := xaXifPickItemMetas(ifitems, nil)
 	mod0m := xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e))
-	mod1 := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod1a := xaScanTopLoopIf(mforms, mod0m, ifm)
+	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
@@ -4947,21 +5032,15 @@ func xaCompileStdlibXao6A64() any {
 // Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object.
 // !caps: !jit
 func xaCompileXaoA64(forms any, objid any, extforms any) any {
-	if (extforms == nil) {
-		return xaCompileXaoA64Core(forms, objid, nil, nil, nil)
-	} else {
-		return xaCompileXaoA64Core(forms, objid, alHead(extforms), nil, func() any { if pairp(alTail(extforms)) { return alHead(alTail(extforms)) }; return nil }())
-	}
+	u := xaXaoUnpackExtforms(extforms)
+	return xaCompileXaoA64Core(forms, objid, alHead(u), nil, alTail(u))
 }
 
 // Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object.
 // !caps: !jit
 func xaCompileXao6A64(forms any, objid any, extforms any) any {
-	if (extforms == nil) {
-		return xaCompileXao6A64Core(forms, objid, nil, nil, nil)
-	} else {
-		return xaCompileXao6A64Core(forms, objid, alHead(extforms), nil, func() any { if pairp(alTail(extforms)) { return alHead(alTail(extforms)) }; return nil }())
-	}
+	u := xaXaoUnpackExtforms(extforms)
+	return xaCompileXao6A64Core(forms, objid, alHead(u), nil, alTail(u))
 }
 
 // Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
@@ -5004,6 +5083,38 @@ func xaXifStripParams(ps any, acc any) any {
 	}
 }
 
+// Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
+func xaXifEscLineRep(c any) any {
+	if alEqual(c, 92) {
+		return "\\\\"
+	} else if alEqual(c, 10) {
+		return "\\n"
+	} else if alEqual(c, 13) {
+		return "\\r"
+	} else {
+		return nil
+	}
+}
+
+// Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
+func xaXifEscLineLoop(s any, i any, n any, start any, acc any) any {
+	if (i >= n) {
+		return xaJoinRev(alCons(alSub(s, start, n), acc))
+	} else {
+		r := xaXifEscLineRep(alAt(s, i))
+		if (r == nil) {
+			return xaXifEscLineLoop(s, (i + 1), n, start, acc)
+		} else {
+			return xaXifEscLineLoop(s, (i + 1), n, (i + 1), alCons(r, alCons(alSub(s, start, i), acc)))
+		}
+	}
+}
+
+// Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
+func xaXifEscLine(s any) any {
+	return xaXifEscLineLoop(s, 0, alLen(s), 0, nil)
+}
+
 // Format a typed, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line.
 func xaXifSigLine(f any, stypes any, isgen any) any {
 	fname := stringDowncase(alStr(nth(1, f)))
@@ -5018,7 +5129,7 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 	if (alTruthy(isgen) || alTruthy(nth(2, pr)) || (!(alEqual(rtype, 0))) || alTruthy(alTail(pu)) || (!(runiq == nil))) {
 		sp := xaXifStripParams(params, nil)
 		stub := func() any { if alTruthy(alHead(sig)) { return []any{alSym("def"), nth(1, f), sp, alSym("->"), rawret, nil} }; return []any{alSym("def"), nth(1, f), sp, nil} }()
-		return xaCat5("S ", fname, " ", alStr(xaListLen(params)), alCat(" ", alStr(stub), "\n"))
+		return xaCat5("S ", xaXaoEsc(fname), " ", alStr(xaListLen(params)), alCat(" ", xaXifEscLine(xaStdFormatSexp(stub)), "\n"))
 	} else {
 		return nil
 	}
@@ -5116,16 +5227,16 @@ func xaXifMetaLines(metas any, acc any) any {
 	if (metas == nil) {
 		return acc
 	} else {
-		return xaXifMetaLines(alTail(metas), alCons(alCat("M ", alStr(alHead(metas)), "\n"), acc))
+		return xaXifMetaLines(alTail(metas), alCons(alCat("M ", xaXifEscLine(xaStdFormatSexp(alHead(metas))), "\n"), acc))
 	}
 }
 
-// Prepend space-separated trigger names onto an accumulator for building the XIF1 `T` line.
+// Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
 func xaXifJoinNames(ns any, acc any) any {
 	if (ns == nil) {
 		return acc
 	} else {
-		return xaXifJoinNames(alTail(ns), alCons(alCat(" ", alHead(ns)), acc))
+		return xaXifJoinNames(alTail(ns), alCons(alCat(" ", xaXaoEsc(alHead(ns))), acc))
 	}
 }
 
@@ -6555,6 +6666,41 @@ func xaUmacMaxMgLoop(stk any, best any) any {
 	}
 }
 
+// Collect unique `__mg_<id>_*` symbol names across an AST so cross-wave/batch hygiene checks detect derived collisions.
+func xaUmacMgUniqLoop(stk any, seen any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			s := stringDowncase(alStr(x))
+			n := alLen(s)
+			v := func() any { if ((n > 6) && alEqual(alSub(s, 0, 5), "__mg_")) { return xaUmacParseMgIdLoop(s, 5, n, 0) }; return -1 }()
+			if ((v >= 0) && (xaAvlGet(s, seen) == nil)) {
+				return xaUmacMgUniqLoop(rem, xaAvlPut(s, true, seen), alCons(s, acc))
+			} else {
+				return xaUmacMgUniqLoop(rem, seen, acc)
+			}
+		} else if pairp(x) {
+			return xaUmacMgUniqLoop(alCons(alHead(x), alCons(alTail(x), rem)), seen, acc)
+		} else if vecp(x) {
+			return xaUmacMgUniqLoop(xaUmacPushVec(x, 0, alLen(x), rem), seen, acc)
+		} else {
+			return xaUmacMgUniqLoop(rem, seen, acc)
+		}
+	}
+}
+
+// Insert a list of string keys into an AVL set for deduplicating gensym seed lists across batches.
+func xaUmacListToAvl(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaUmacListToAvl(alTail(xs), xaAvlPut(alHead(xs), true, acc))
+	}
+}
+
 // Collect all literal `__mg_<id>_*` symbol names embedded inside a `defmacro` body so hygiene checks allow them.
 func xaUmacMgIdsLoop(stk any, acc any) any {
 	if (stk == nil) {
@@ -7228,8 +7374,8 @@ func xaUmacWalkerSrc() any {
 	__th_8 := alCons("(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n", __th_7)
 	__th_9 := alCons("(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n", __th_8)
 	__th_10 := alCons("(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n", __th_9)
-	__th_11 := alCons("(def __xam_chk_out_l (stk args mid am hn) (if (null stk) t (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (if (or (< id 0) (= id mid)) (__xam_chk_out_l rem args mid am hn) (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (if (or (map-has am2 s) (__xam_derived s am2 7 (len s))) (__xam_chk_out_l rem args mid am2 hn) (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))) (t (__xam_chk_out_l rem args mid am hn))))) ((pairp x) (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) \"__xa_vec_lit\")) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn)) (t (__xam_chk_out_l rem args mid am hn))))))\n", __th_10)
-	__th_12 := alCons("(def __xam_chk_out (ex args mid hn) (let ((_ok (__xam_chk_out_l (list ex) args mid 0 hn))) ex))\n", __th_11)
+	__th_11 := alCons("(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) \"__xa_vec_lit\")) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n", __th_10)
+	__th_12 := alCons("(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n", __th_11)
 	__th_13 := alCons("(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n", __th_12)
 	__th_14 := alCons("(def __xam_has_mac (x) (__xam_has_loop (list x)))\n", __th_13)
 	__th_15 := alCons("(def __xam_bind_one (p lex) (let ((s (if (pairp p) (car p) p))) (if (and (symbolp s) (not (null s))) (let ((sn (string-downcase (str s)))) (if (equal sn \"&rest\") lex (map-put lex sn t))) lex)))\n", __th_14)
@@ -7246,9 +7392,9 @@ func xaUmacWalkerSrc() any {
 	__th_26 := alCons("(def __xam_ev_match_cl (cl done rest isrecv lex mid tot kstk) (if (or (null (pairp cl)) (fx< (__xam_len cl 0) 2)) (__xam_co cl mid tot (cons (list 16 done rest isrecv lex) kstk)) (let ((pat (car cl)) (crem (cdr cl))) (cond ((and isrecv (pairp pat) (symbolp (car pat)) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))) (__xam_ev (nth 1 pat) lex 0 mid tot (cons (list 10 done rest (car pat) crem isrecv lex) kstk))) (t (let ((nlex (__xam_pat_lex pat lex))) (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) \":when\") (pairp (cdr crem)) (pairp (cdr (cdr crem)))) (__xam_ev (nth 1 crem) nlex 0 mid tot (cons (list 8 done rest pat (car crem) (cdr (cdr crem)) isrecv lex nlex) kstk)) (__xam_ev_list crem nlex mid tot (cons (list 9 done rest pat nil isrecv lex) kstk)))))))))\n", __th_25)
 	__th_27 := alCons("(def __xam_ev_match (cls isrecv lex mid tot kstk) (if (null cls) (__xam_co nil mid tot kstk) (__xam_ev_match_cl (car cls) nil (cdr cls) isrecv lex mid tot kstk)))\n", __th_26)
 	__th_28 := alCons("(def __xam_ev_tstep (st done rest lex mid tot kstk) (if (and (pairp st) (fx>= (__xam_len st 0) 1)) (if (symbolp (car st)) (__xam_ev_list (cdr st) lex mid tot (cons (list 12 done rest (car st) t lex) kstk)) (__xam_ev_list st lex mid tot (cons (list 12 done rest nil nil lex) kstk))) (__xam_co st mid tot (cons (list 12 done rest nil nil lex) kstk))))\n", __th_27)
-	__th_29 := alCons("(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= tot 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((ex (__xam_chk_out (__xam_call hn args mid) args mid hn))) (__xam_ev ex lex (fx+ step 1) (+ mid 1) (fx+ tot 1) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n", __th_28)
+	__th_29 := alCons("(def __xam_ev (expr lex step mid tot kstk) (cond ((null (pairp expr)) (__xam_co expr mid tot kstk)) ((and (fx= step 0) (null (__xam_has_mac expr))) (__xam_co expr mid tot kstk)) ((fx< (__xam_len expr 0) 0) (if (and (symbolp (car expr)) (__xam_is (string-downcase (str (car expr)))) (null (map-has lex (string-downcase (str (car expr)))))) (error (cat \"Malformed macro call: improper argument list in \" (str (car expr)))) (__xam_co expr mid tot kstk))) (t (let ((hd (car expr)) (args (cdr expr))) (if (null (symbolp hd)) (__xam_ev_list expr lex mid tot kstk) (let ((hn (string-downcase (str hd)))) (cond ((or (equal hn \"quote\") (equal hn \"__xa_vec_lit\")) (__xam_co expr mid tot kstk)) ((and (equal hn \"quasiquote\") (pairp args) (null (cdr args))) (__xam_qq_ev (car args) 0 lex mid tot (cons (list 15 hd) kstk))) ((and (__xam_is hn) (null (map-has lex hn))) (cond ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" hn))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call hn args mid) args mid hn (cdr tot)))) (__xam_ev (car cr) lex (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)) kstk))))) ((or (equal hn \"let\") (equal hn \"par-let\")) (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex nil mid tot kstk) (__xam_co expr mid tot kstk))) ((equal hn \"let*\") (if (pairp args) (__xam_ev_let hd (car args) (cdr args) lex t mid tot kstk) (__xam_co expr mid tot kstk))) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (and (pairp args) (pairp (cdr args))) (__xam_ev (nth 1 args) lex 0 mid tot (cons (list 3 hd (car args) (cdr (cdr args)) (__xam_bind_ps (car args) lex)) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"lambda\") (if (pairp args) (__xam_ev_list (cdr args) (__xam_bind_ps (car args) lex) mid tot (cons (list 1 (list hd (car args))) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"cond\") (__xam_ev_cond args lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"case\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 4 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"match\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 7 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) ((equal hn \"recv-match\") (__xam_ev_match args t lex mid tot (cons (list 1 (list hd)) kstk))) ((equal hn \"->>\") (if (pairp args) (__xam_ev (car args) lex 0 mid tot (cons (list 11 hd (cdr args) lex) kstk)) (__xam_co expr mid tot kstk))) (t (__xam_ev_list args lex mid tot (cons (list 1 (list hd)) kstk))))))))))\n", __th_28)
 	__th_30 := alCons("(def __xam_co (val mid tot kstk) (if (null kstk) (list val mid tot) (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr))) (cond ((fx= k 0) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev (car td) (nth 3 fr) 0 mid tot (cons (list 0 nd (cdr td) (nth 3 fr)) rem))))) ((fx= k 1) (__xam_co (append (nth 1 fr) val) mid tot rem)) ((fx= k 2) (__xam_ev_let_step (nth 1 fr) (cons (list (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) mid tot rem)) ((fx= k 3) (__xam_ev_list (nth 3 fr) (nth 4 fr) mid tot (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))) ((fx= k 4) (__xam_ev_case (nth 2 fr) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 5) (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list cl (nth 3 fr) mid tot (cons (list 5 nd (cdr td) (nth 3 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 6) (let ((nd (cons (cons (nth 3 fr) val) (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (let ((cl (car td))) (if (and (pairp cl) (fx>= (__xam_len cl 0) 1)) (__xam_ev_list (cdr cl) (nth 4 fr) mid tot (cons (list 6 nd (cdr td) (car cl) (nth 4 fr)) rem)) (__xam_co (append (reverse nd) td) mid tot rem)))))) ((fx= k 7) (__xam_ev_match (nth 2 fr) nil (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))) ((fx= k 8) (__xam_ev_list (nth 5 fr) (nth 8 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (nth 3 fr) (list (nth 4 fr) val) (nth 6 fr) (nth 7 fr)) rem))) ((fx= k 9) (let* ((cl (cons (nth 3 fr) (append (nth 4 fr) val))) (nd (cons cl (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 5 fr) (nth 6 fr) mid tot rem)))) ((fx= k 10) (__xam_ev_list (nth 4 fr) (nth 6 fr) mid tot (cons (list 9 (nth 1 fr) (nth 2 fr) (list (nth 3 fr) val) nil (nth 5 fr) (nth 6 fr)) rem))) ((fx= k 11) (let ((td (nth 2 fr))) (if (null td) (__xam_co (list (nth 1 fr) val) mid tot rem) (__xam_ev_tstep (car td) nil (cdr td) (nth 3 fr) mid tot (cons (list 1 (list (nth 1 fr) val)) rem))))) ((fx= k 12) (let* ((st (if (nth 4 fr) (cons (nth 3 fr) val) val)) (nd (cons st (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_tstep (car td) nd (cdr td) (nth 5 fr) mid tot rem)))) ((fx= k 13) (__xam_qq_ev (nth 1 fr) (nth 2 fr) (nth 3 fr) mid tot (cons (list 14 val) rem))) ((fx= k 14) (__xam_co (cons (nth 1 fr) val) mid tot rem)) ((fx= k 15) (__xam_co (list (nth 1 fr) val) mid tot rem)) (t (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr))) (if (null td) (__xam_co (reverse nd) mid tot rem) (__xam_ev_match_cl (car td) nd (cdr td) (nth 3 fr) (nth 4 fr) mid tot rem))))))))\n", __th_29)
-	__th_31 := alCons("(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= tot 200000) (error \"Macro expansion count limit exceeded\")) (t (__xam_exp_top_mac (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f)))) (fx+ step 1) (+ mid 1) (fx+ tot 1)))) (list f mid tot)))\n", __th_30)
+	__th_31 := alCons("(def __xam_exp_top_mac (f step mid tot) (if (and (pairp f) (symbolp (car f)) (__xam_is (string-downcase (str (car f))))) (cond ((fx< (__xam_len f 0) 0) (error (cat \"Malformed macro call: improper argument list in \" (str (car f))))) ((fx>= step 256) (error (cat \"Macro expansion depth limit exceeded in \" (str (car f))))) ((fx>= (car tot) 200000) (error \"Macro expansion count limit exceeded\")) (t (let ((cr (__xam_chk_out (__xam_call (string-downcase (str (car f))) (cdr f) mid) (cdr f) mid (string-downcase (str (car f))) (cdr tot)))) (__xam_exp_top_mac (car cr) (fx+ step 1) (+ mid 1) (cons (fx+ (car tot) 1) (cdr cr)))))) (list f mid tot)))\n", __th_30)
 	__th_32 := alCons("(def __xam_wrap_mtop_onto (own xs acc) (if (null xs) acc (__xam_wrap_mtop_onto own (cdr xs) (cons (list '__xa_mod_top own (car xs)) acc))))\n", __th_31)
 	__th_33 := alCons("(def __xam_exp_ps (ps lex mid tot acc) (if (null ps) (list (reverse acc) mid tot) (let ((p (car ps))) (if (and (pairp p) (fx= (__xam_len p 0) 3)) (let ((r (__xam_ev (nth 2 p) lex 0 mid tot nil))) (__xam_exp_ps (cdr ps) lex (nth 1 r) (nth 2 r) (cons (list (car p) (nth 1 p) (car r)) acc))) (__xam_exp_ps (cdr ps) lex mid tot (cons p acc))))))\n", __th_32)
 	__th_34 := alCons("(def __xam_has_res_l (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (equal (string-downcase (str x)) \"result\") t (__xam_has_res_l rem))) ((pairp x) (let ((hd (car x))) (if (and (symbolp hd) (or (equal (string-downcase (str hd)) \"quote\") (equal (string-downcase (str hd)) \"__xa_vec_lit\"))) (__xam_has_res_l rem) (__xam_has_res_l (cons (car x) (cons (cdr x) rem)))))) (t (__xam_has_res_l rem))))))\n", __th_33)
@@ -7256,8 +7402,8 @@ func xaUmacWalkerSrc() any {
 	__th_36 := alCons("(def __xam_ret_ref_p (rt) (if (and (pairp rt) (fx= (__xam_len rt 0) 2) (pairp (nth 1 rt))) (let ((t0 (car rt)) (p0 (nth 1 rt))) (if (symbolp t0) (let ((ts (string-downcase (str t0)))) (cond ((or (equal ts \"values\") (equal ts \"fn\") (equal ts \"struct\")) nil) ((or (equal ts \"list\") (equal ts \"vec\")) (or (__xam_has_res_l (list p0)) (not (__xam_tctor_p p0)))) (t t))) t)) nil))\n", __th_35)
 	__th_37 := alCons("(def __xam_exp_rest (rest lex mid tot) (cond ((and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) \"->\") (pairp (cdr rest)) (pairp (cdr (cdr rest)))) (let* ((rt (nth 1 rest)) (aft (cdr (cdr rest))) (rt2 (if (__xam_ret_ref_p rt) (let ((r0 (__xam_ev (nth 1 rt) (map-put lex \"result\" t) 0 mid tot nil))) (list (list (car rt) (car r0)) (nth 1 r0) (nth 2 r0))) (list rt mid tot))) (rtv (car rt2)) (m1 (nth 1 rt2)) (t1 (nth 2 rt2))) (if (and (pairp aft) (__xam_cap_p (car aft)) (pairp (cdr aft))) (let ((r1 (__xam_ev_list (cdr aft) lex m1 t1 nil))) (list (cons (car rest) (cons rtv (cons (car aft) (car r1)))) (nth 1 r1) (nth 2 r1))) (let ((r1 (__xam_ev_list aft lex m1 t1 nil))) (list (cons (car rest) (cons rtv (car r1))) (nth 1 r1) (nth 2 r1)))))) ((and (pairp rest) (__xam_cap_p (car rest)) (pairp (cdr rest))) (let ((r1 (__xam_ev_list (cdr rest) lex mid tot nil))) (list (cons (car rest) (car r1)) (nth 1 r1) (nth 2 r1)))) (t (__xam_ev_list rest lex mid tot nil))))\n", __th_36)
 	__th_38 := alCons("(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"export\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n", __th_37)
-	__th_39 := alCons("(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid tot) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n", __th_38)
-	return alCons("(def __xam_expand_batch (pairs start-id start-tot) (__xam_expand_batch_l pairs start-id start-tot nil))\n", __th_39)
+	__th_39 := alCons("(def __xam_expand_batch_l (pairs mid tot acc) (if (null pairs) (list (reverse acc) mid (car tot)) (let* ((p (car pairs)) (r (__xam_top_loop (list (cdr p)) mid tot nil))) (__xam_expand_batch_l (cdr pairs) (nth 1 r) (nth 2 r) (cons (cons (car p) (car r)) acc)))))\n", __th_38)
+	return alCons("(def __xam_expand_batch (pairs start-id start-tot seed-mgs) (__xam_expand_batch_l pairs start-id (cons start-tot (__xam_ids_put seed-mgs (__xam_mg_collect (list pairs) (make-map)))) nil))\n", __th_39)
 }())
 }
 
@@ -7428,7 +7574,7 @@ func xaUmacAllow(stk any, rset any) any {
 
 // Run macro-expansion batches inside `--caps none` `xa-jit-sandbox-stats`, halving batch size on OOM and accounting fuel.
 // !caps: !jit
-func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, firstP any, bsize any, left any, rset any) any {
+func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, firstP any, bsize any, left any, rset any, seedMgs any) any {
 	if ((work == nil) && (firstP == nil)) {
 		return alCons(true, []any{amap, curId, curTot, left})
 	} else {
@@ -7446,7 +7592,7 @@ func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, fi
 }()
 		blim := (xaUmacBatchFuel() + allow)
 		cap_2 := func() any { if (avail < blim) { return avail }; return blim }()
-		res := func() any { if (cap_2 <= 0) { return []any{alSym("err"), "Macro expansion step budget exceeded", 0, 0} }; return xaJitSandboxStats(bundle, "__xam_expand_batch", []any{chunk, curId, curTot}, "none", 67108864, cap_2) }()
+		res := func() any { if (cap_2 <= 0) { return []any{alSym("err"), "Macro expansion step budget exceeded", 0, 0} }; return xaJitSandboxStats(bundle, "__xam_expand_batch", []any{chunk, curId, curTot, seedMgs}, "none", 67108864, cap_2) }()
 		used := func() any { if (vecp(res) && (alLen(res) > 2) && numberp(alAt(res, 2))) { return alAt(res, 2) }; return 0 }()
 		left2 := (avail - used)
 		if (!(alEqual(alAt(res, 0), alSym("ok")))) {
@@ -7454,7 +7600,7 @@ func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, fi
 			emsg := func() any { if (alTruthy(xaUmacFuelErrP(emsg0)) && (avail < blim)) { return "Macro expansion step budget exceeded" }; return emsg0 }()
 			clen := xaListLen(chunk)
 			if ((clen > 1) && alTruthy(xaUmacIsOomErrP(emsg))) {
-				return xaUmacExecBatches(bundle, work, curId, curTot, amap, firstP, alDiv(clen, 2), left2, rset)
+				return xaUmacExecBatches(bundle, work, curId, curTot, amap, firstP, alDiv(clen, 2), left2, rset, seedMgs)
 			} else {
 				return alCons(nil, emsg)
 			}
@@ -7464,7 +7610,8 @@ func xaUmacExecBatches(bundle any, work any, curId any, curTot any, amap any, fi
 			nid := nth(1, out)
 			ntot := nth(2, out)
 			amap2 := xaUmacPutBatch(pairs, amap)
-			return xaUmacExecBatches(bundle, rem, nid, ntot, amap2, nil, bsize, left2, rset)
+			seed2 := func() any { if (rem == nil) { return seedMgs }; return xaUmacMgUniqLoop([]any{pairs}, xaUmacListToAvl(seedMgs, nil), seedMgs) }()
+			return xaUmacExecBatches(bundle, rem, nid, ntot, amap2, nil, bsize, left2, rset, seed2)
 		}
 	}
 }
@@ -7749,7 +7896,8 @@ func xaUmacRunPassH(forms any, startId any, passNum any, allowPre any, hset any,
 			skel := nth(1, pinfo)
 			work := nth(2, pinfo)
 			hset2 := xaUmacRecordPrivHelpers(nth(4, pinfo), hset)
-			bres := xaUmacExecBatches(bundle, work, startId, 0, nil, true, 512, left, nth(3, pinfo))
+			smgs := xaUmacMgUniqLoop([]any{forms}, nil, nil)
+			bres := xaUmacExecBatches(bundle, work, startId, 0, nil, true, 512, left, nth(3, pinfo), smgs)
 			if (alHead(bres) == nil) {
 				return bres
 			} else {
@@ -7811,7 +7959,8 @@ func xaUmacRunPassTryH(forms any, startId any, passNum any, hset any, left any) 
 				skel := nth(1, pinfo)
 				work := nth(2, pinfo)
 				hset2 := xaUmacRecordPrivHelpers(nth(4, pinfo), hset)
-				bres := xaUmacExecBatches(bundle, work, startId, 0, nil, true, 512, left, nth(3, pinfo))
+				smgs := xaUmacMgUniqLoop([]any{forms}, nil, nil)
+				bres := xaUmacExecBatches(bundle, work, startId, 0, nil, true, 512, left, nth(3, pinfo), smgs)
 				if (alHead(bres) == nil) {
 					return bres
 				} else {
@@ -8642,7 +8791,8 @@ func xaXaoRunBaseWaves(forms any, baseMset any, startId any, passNum any, allowP
 			bundle := xaAppendFast(helpers, xaAppendFast(macFns, walker))
 			rset := xaUmacReadySet(ready, nil)
 			part := xaUmacPartition(forms, rset, 0, nil, nil)
-			bres := xaUmacExecBatches(bundle, alTail(part), startId, 0, nil, true, 512, left, rset)
+			smgs := xaUmacMgUniqLoop([]any{forms}, nil, nil)
+			bres := xaUmacExecBatches(bundle, alTail(part), startId, 0, nil, true, 512, left, rset, smgs)
 			if (alHead(bres) == nil) {
 				return bres
 			} else {
@@ -9484,78 +9634,27 @@ func xaAirInStrListP(s any, xs any) any {
 
 // Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 func xaAirStructGuardExpr(varSym any, pt any, cmod any) any {
-	if (!stringp(pt)) {
-		return nil
-	} else {
-		nf := xaTypStructNf(pt, cmod)
-		if numberp(nf) {
-			tsym := alSym(xaStructTagSymName(pt))
-			if (alTruthy(xaRawF64StructP(pt, cmod)) && (nf >= 1)) {
-				return []any{alSym("__xa_raw_f64_struct_p"), varSym, nf, []any{alSym("quote"), tsym}}
-			} else if (alTruthy(xaRawI64StructP(pt, cmod)) && (nf >= 1)) {
-				return []any{alSym("__xa_raw_i64_struct_p"), varSym, nf, []any{alSym("quote"), tsym}}
-			} else {
-				return []any{alSym("and"), []any{alSym("vecp"), varSym}, []any{alSym("fx="), []any{alSym("vec-len"), varSym}, (nf + 1)}, []any{alSym("eq"), []any{alSym("vec-ref"), varSym, 0}, []any{alSym("quote"), tsym}}}
-			}
-		} else if (alTruthy(xaAdtTypeP(pt, cmod)) || ((alLen(pt) >= 4) && alEqual(alSub(pt, 0, 4), "adt:"))) {
-			dpt := func() any { if ((alLen(pt) >= 4) && alEqual(alSub(pt, 0, 4), "adt:")) { return alCat("data:", alSub(pt, 4, alLen(pt))) }; return pt }()
-			drec := xaTypDataRec(dpt, cmod)
-			if (drec == nil) {
-				return nil
-			} else {
-				base := alHead(drec)
-				nvars := xaListLen(nth(1, drec))
-				return []any{alSym("and"), []any{alSym("vecp"), varSym}, []any{alSym("fx>="), []any{alSym("vec-len"), varSym}, 1}, []any{alSym("let"), []any{[]any{alSym("__air_tag"), []any{alSym("vec-ref"), varSym, 0}}}, []any{alSym("and"), []any{alSym("numberp"), alSym("__air_tag")}, []any{alSym(">="), alSym("__air_tag"), base}, []any{alSym("<"), alSym("__air_tag"), (base + nvars)}}}}
-			}
-		} else {
-			return nil
-		}
-	}
+	return xaAirLCmodStructGuardExpr(varSym, pt, cmod)
 }
 
 // Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 func xaAirBodyExpr(body any) any {
-	if (body == nil) {
-		return nil
-	} else if (alTail(body) == nil) {
-		return alHead(body)
-	} else {
-		return alCons(alSym("progn"), body)
-	}
+	return xaAirLCmodBodyExpr(body)
 }
 
 // Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 func xaAirWrapRetGuard(body any, rtype any, cmod any) any {
-	g := xaAirStructGuardExpr(alSym("__air_ret"), rtype, cmod)
-	if (g == nil) {
-		return body
-	} else {
-		return []any{[]any{alSym("let"), []any{[]any{alSym("__air_ret"), xaAirBodyExpr(body)}}, []any{alSym("if"), g, alSym("__air_ret"), []any{alSym("error"), "Runtime type error\n"}}}}
-	}
+	return xaAirLCmodWrapRetGuard(body, rtype, cmod)
 }
 
 // Pair and reverse parameter names with their declared types for nested guard wrapping.
 func xaAirRevParamTypes(params any, ptypes any, pacc any, tacc any) any {
-	if (params == nil) {
-		return alCons(pacc, tacc)
-	} else {
-		pt := func() any { if pairp(ptypes) { return alHead(ptypes) }; return 0 }()
-		npt := func() any { if pairp(ptypes) { return alTail(ptypes) }; return nil }()
-		return xaAirRevParamTypes(alTail(params), npt, alCons(alHead(params), pacc), alCons(pt, tacc))
-	}
+	return xaAirLCmodRevParamTypes(params, ptypes, pacc, tacc)
 }
 
-// Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+// Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 func xaAirWrapParamGuardsRev(rparams any, rptypes any, body any, cmod any) any {
-	if ((rparams == nil) || (rptypes == nil)) {
-		return body
-	} else {
-		p := alHead(rparams)
-		pt := alHead(rptypes)
-		g := xaAirStructGuardExpr(p, pt, cmod)
-		nbody := func() any { if (g == nil) { return body }; return []any{[]any{alSym("if"), g, xaAirBodyExpr(body), []any{alSym("error"), "Runtime type error\n"}}} }()
-		return xaAirWrapParamGuardsRev(alTail(rparams), alTail(rptypes), nbody, cmod)
-	}
+	return xaAirLCmodWrapParamGuardsRev(rparams, rptypes, body, cmod)
 }
 
 // Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
@@ -9603,26 +9702,36 @@ func xaAirReconstructDef(fname any, frec any, cmod any) any {
 	} else if alEqual(fname, "xa-std-rparen") {
 		return []any{alSym("def"), alSym(fname), nil, xaStdRparen()}
 	} else {
-		params := nth(2, frec)
+		oparams0 := nth(2, frec)
 		body0 := nth(3, frec)
-		body1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
+		obody1 := func() any { if (body0 == nil) { return []any{nil} }; return body0 }()
 		tt := xaCmodTyptbl(cmod)
 		ftypes := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
 		fthit := func() any { if (ftypes == nil) { return nil }; return xaSbGet(fname, ftypes) }()
 		ptypes := func() any { if (fthit == nil) { return nil }; return alHead(alTail(fthit)) }()
 		rtype := func() any { if (fthit == nil) { return 0 }; return alTail(alTail(fthit)) }()
+		guardP := alOr(xaAirLCmodHasStructParamP(ptypes, cmod), func() any { return (!(xaAirStructGuardExpr(alSym("__air_ret"), rtype, cmod) == nil)) })
+		renameP := alAnd(guardP, func() any { return xaAirLCmodAnyReservedParamP(oparams0) })
+		params0 := func() any { if alTruthy(renameP) { return xaAirLCmodGuardFreshParams(oparams0, 0, nil) }; return oparams0 }()
+		body1 := func() any { if alTruthy(renameP) { return []any{alCons(alSym("let"), alCons(xaTraceParamBnds(oparams0, params0, nil), obody1))} }; return obody1 }()
 		body2 := xaAirWrapRetGuard(body1, rtype, cmod)
 		tfn := xaCmodTraceFn(cmod)
 		tracedP := xaTraceMatchesP(tfn, fname)
-		tr := func() any { if alTruthy(tracedP) { return xaMaybeTraceFn(fname, params, body2, cmod) }; return alCons(params, body2) }()
+		tr := func() any { if alTruthy(tracedP) { return xaMaybeTraceFn(fname, params0, body2, cmod) }; return alCons(params0, body2) }()
 		useParams := alHead(tr)
 		body3 := alTail(tr)
+		body := func() any {
+	if (xaAirLCmodHasStructParamP(ptypes, cmod) == nil) {
+		return body3
+	} else {
 		rp := xaAirRevParamTypes(useParams, ptypes, nil, nil)
-		body := xaAirWrapParamGuardsRev(alHead(rp), alTail(rp), body3, cmod)
-		allowbig := xaBodyIsRawI64CtorP(fname, body1, cmod)
+		return xaAirWrapParamGuardsRev(alHead(rp), alTail(rp), body3, cmod)
+	}
+}()
+		allowbig := xaBodyIsRawI64CtorP(fname, obody1, cmod)
 		tparams := xaAirRebuildParams(useParams, ptypes, allowbig, nil)
 		rsym := func() any {
-	if (alEqual(rtype, 1) && alTruthy(xaBodyIsRawI64RefP(body1))) {
+	if (alEqual(rtype, 1) && alTruthy(xaBodyIsRawI64RefP(obody1))) {
 		return nil
 	} else if (alEqual(rtype, 0) && alEqual(xaCmodDeclaredRetcnt(fname, cmod), 1)) {
 		return alSym("any")

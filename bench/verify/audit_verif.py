@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Automated Static Verification-Surface Auditor for Workload 5 (Formal Verifiability).
 
-Read-only mechanical scan of the 4 Mini-Alien benchmark implementations:
+Read-only mechanical scan of the 6 Mini-Alien benchmark implementations:
   - bench/mini_alien.aln (Alien --pure)
-  - bench/mini_alien.py   (Python 3.12)
-  - bench/mini_alien.c    (C11)
-  - bench/mini_alien.rs   (Rust)
+  - bench/mini_alien.py  (Python 3.12)
+  - bench/mini_alien.c   (C11)
+  - bench/mini_alien.rs  (Rust)
+  - bench/mini_alien.go  (Go)
+  - bench/mini_alien.erl (Erlang/OTP)
 
 Combined with live Lean 4.36.0 extraction & kernel verification metrics from:
   - bench/verify/verif_targets.aln
@@ -67,6 +69,38 @@ _RUST_RAW_DEREF_RE = re.compile(r"\bunsafe\s*\{[^}]*\*[A-Za-z_]", re.S)
 _RUST_EXTERN_C_RE = re.compile(r'\bextern\s+"C"')
 _RUST_DL_RE = re.compile(r"\b(?:dlopen|dlsym|dlclose)\b")
 _RUST_LOOP_RE = re.compile(r"\b(?:for|while|loop)\b")
+
+_GO_STRIP_RE = re.compile(
+    r'//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/|$)|`[^`]*`|"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*\'',
+    re.DOTALL,
+)
+_GO_FN_RE = re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?[A-Za-z_][A-Za-z0-9_]*\s*\(", re.M)
+_GO_TYPE_DECL_RE = re.compile(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_GO_LOOP_RE = re.compile(r"\bfor\b")
+_GO_UNSAFE_RE = re.compile(r'\bunsafe\s*\.\s*[A-Za-z_]|"unsafe"')
+_GO_CGO_IMPORT_RE = re.compile(r'(?:^|\s)"(?:C|plugin)"', re.M)
+_GO_PLUGIN_LOAD_RE = re.compile(r"\bplugin\.Open\s*\(|\.\s*Lookup\s*\(")
+_GO_GOROUTINE_RE = re.compile(r"\bgo\s+(?:func\b|[A-Za-z_])")
+_GO_SYNC_RE = re.compile(r"\b(?:sync|atomic)\.[A-Za-z_]\w*")
+_GO_COMPOUND_ASSIGN_RE = re.compile(r"(?:<<=|>>=|&\^=|[+\-*/%&|^]=)")
+_GO_PLAIN_ASSIGN_RE = re.compile(r"(?<![:!<>=\+\-\*/%&|\^])=(?!=)")
+_GO_INCDEC_RE = re.compile(r"\+\+|--")
+_GO_PTR_DEREF_RE = re.compile(r"(?:^|[\s(\[,!&|=+\-*/;:])\*([A-Za-z_][A-Za-z0-9_]*)")
+
+_ERL_STRIP_RE = re.compile(
+    r'\$(?:\\(?:[0-7]{1,3}|x[0-9a-fA-F]{2}|x\{[0-9a-fA-F]+\}|\^.|.)|.)'
+    r'|%[^\n]*|"(?:\\.|[^"\\])*(?:"|\\?$)|\'(?:\\.|[^\'\\])*(?:\'|\\?$)',
+    re.DOTALL,
+)
+_ERL_ATTR_RE = re.compile(r"^-[a-z_][a-zA-Z0-9_]*\s*\(", re.M)
+_ERL_FN_HEAD_RE = re.compile(r"^([a-z][a-zA-Z0-9_@]*)\s*\(", re.M)
+_ERL_MUT_GLOBAL_RE = re.compile(
+    r"\b(?:persistent_term:put|ets:new)\s*\(|(?<![:a-zA-Z0-9_])(?:put|erase)\s*\("
+)
+_ERL_FFI_RE = re.compile(r"\b(?:erlang:load_nif|open_port)\s*\(")
+_ERL_DYN_LOAD_RE = re.compile(r"\b(?:compile:forms|code:load_binary|erl_eval:expr\w*)\s*\(")
+_ERL_SPAWN_RE = re.compile(r"\bspawn(?:_link|_monitor|_opt)?\s*\(")
+_ERL_HOT_LOAD_RE = re.compile(r"\bcode:(?:load_binary|delete|purge|soft_purge)\s*\(")
 
 _PY_MUT_METHODS = frozenset({
     "append", "extend", "pop", "clear", "update",
@@ -167,6 +201,7 @@ def audit_alien_lisp(path: Path) -> dict[str, Any]:
         "int64_overflow_ub_sites": 0,
         "dynamic_exec_eval_sites": 0,
         "native_jit_sites": jit_calls,
+        "gc_managed": True,
         "compiler_enforced_pure": True,
         "direct_lean4_extraction": True,
     }
@@ -282,6 +317,7 @@ def audit_python(path: Path) -> dict[str, Any]:
         "ffi_sites": ctypes_refs,
         "int64_overflow_ub_sites": 0,
         "dynamic_exec_eval_sites": exec_eval,
+        "gc_managed": True,
         "compiler_enforced_pure": False,
         "direct_lean4_extraction": False,
     }
@@ -381,6 +417,7 @@ def audit_c(path: Path) -> dict[str, Any]:
         "int64_t_decls": i64_decls,
         "int64_overflow_ub_sites": i64_arith_sites,
         "dynamic_exec_eval_sites": 0,
+        "gc_managed": False,
         "compiler_enforced_pure": False,
         "direct_lean4_extraction": False,
     }
@@ -422,6 +459,205 @@ def audit_rust(path: Path) -> dict[str, Any]:
         "ffi_sites": extern_c + dl_calls,
         "int64_overflow_ub_sites": 0,
         "dynamic_exec_eval_sites": 0,
+        "gc_managed": False,
+        "compiler_enforced_pure": False,
+        "direct_lean4_extraction": False,
+    }
+
+
+def _go_strip_repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    if tok.startswith("//"):
+        return ""
+    if tok.startswith("/*"):
+        return "\n" * tok.count("\n")
+    return " " + "\n" * tok.count("\n")
+
+
+def strip_go_comments_and_strings(src: str) -> str:
+    """Replace // comments, /* */ comments, raw/quoted strings, and rune literals."""
+    return _GO_STRIP_RE.sub(_go_strip_repl, src)
+
+
+def audit_go(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    code = strip_go_comments_and_strings(raw)
+    code_lines = code.splitlines()
+    nonblank = sum(1 for ln in code_lines if ln.strip())
+
+    funcs = len(_GO_FN_RE.findall(code))
+    type_names = {m.group(1) for m in _GO_TYPE_DECL_RE.finditer(code)}
+
+    # Track top-level declarations, package-level `var` mutable globals,
+    # in-function mutating assignments, and explicit unary `*p` pointer derefs.
+    depth_brace = 0
+    depth_paren = 0
+    in_top_var_block = False
+    top_forms = 0
+    mutable_globals = 0
+    mut_assigns = 0
+    ptr_derefs = 0
+
+    for ln in code_lines:
+        s = ln.strip()
+        if depth_brace == 0 and depth_paren == 0 and s:
+            if re.match(r"^(?:package|import|type|const|var|func)\b", s):
+                top_forms += 1
+            if re.match(r"^var\s*\(", s):
+                in_top_var_block = True
+            elif re.match(r"^var\s+[A-Za-z_]", s):
+                lhs = re.split(r"=|\s+(?=[A-Za-z_*\[])", s[4:].strip(), maxsplit=1)[0]
+                mutable_globals += max(1, len([x for x in lhs.split(",") if x.strip()]))
+        elif in_top_var_block and depth_brace == 0 and depth_paren == 1 and s and not s.startswith(")"):
+            lhs = re.split(r"=|\s+(?=[A-Za-z_*\[])", s, maxsplit=1)[0]
+            mutable_globals += max(1, len([x for x in lhs.split(",") if x.strip()]))
+
+        if depth_brace > 0 and s:
+            if not re.match(r"^(?:var|const)\b", s):
+                mut_assigns += len(_GO_COMPOUND_ASSIGN_RE.findall(s))
+                mut_assigns += len(_GO_PLAIN_ASSIGN_RE.findall(s))
+                mut_assigns += len(_GO_INCDEC_RE.findall(s))
+            if not re.match(r"^(?:type|var|const|func)\b", s):
+                for m in _GO_PTR_DEREF_RE.finditer(ln):
+                    ident = m.group(1)
+                    if ident in type_names or ident[0].isupper():
+                        continue
+                    if re.search(r"(?:\.\(|\[\])\s*$", ln[: m.start() + 1]):
+                        continue
+                    ptr_derefs += 1
+
+        for ch in ln:
+            if ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+                if in_top_var_block and depth_paren == 0:
+                    in_top_var_block = False
+
+    loops = len(_GO_LOOP_RE.findall(code))
+    # Strip Go comments while preserving string/raw-string/rune literals so `"//"` inside strings stays intact
+    no_comments = _GO_STRIP_RE.sub(
+        lambda m: "" if m.group(0).startswith("//") else (
+            "\n" * m.group(0).count("\n") if m.group(0).startswith("/*") else m.group(0)
+        ),
+        raw,
+    )
+    unsafe_uses = len(_GO_UNSAFE_RE.findall(no_comments))
+    ffi_sites = len(_GO_CGO_IMPORT_RE.findall(no_comments))
+    plugin_load_sites = len(_GO_PLUGIN_LOAD_RE.findall(code))
+    goroutine_sync_sites = len(_GO_GOROUTINE_RE.findall(code)) + len(_GO_SYNC_RE.findall(code))
+
+    return {
+        "file": path.name,
+        "language": "Go (go)",
+        "loc": len(lines),
+        "nonblank_code_loc": nonblank,
+        "bytes": len(raw.encode("utf-8")),
+        "functions": funcs,
+        "top_level_forms": top_forms,
+        "mutable_globals": mutable_globals,
+        "mutating_assign_sites": mut_assigns,
+        "imperative_loops": loops,
+        "raw_ptr_derefs": ptr_derefs,
+        "manual_alloc_free": 0,
+        "unsafe_blocks": unsafe_uses,
+        "refcell_interior_mut": 0,
+        "ffi_sites": ffi_sites,
+        "int64_overflow_ub_sites": 0,
+        "dynamic_exec_eval_sites": plugin_load_sites,
+        "goroutine_sync_sites": goroutine_sync_sites,
+        "gc_managed": True,
+        "compiler_enforced_pure": False,
+        "direct_lean4_extraction": False,
+    }
+
+
+def _erl_strip_repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    if tok.startswith("%"):
+        return ""
+    return " " + "\n" * tok.count("\n")
+
+
+def strip_erlang_comments_and_strings(src: str) -> str:
+    """Replace % comments, $ char literals, and quoted strings/atoms."""
+    return _ERL_STRIP_RE.sub(_erl_strip_repl, src)
+
+
+def audit_erlang(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    code = strip_erlang_comments_and_strings(raw)
+    nonblank = sum(1 for ln in code.splitlines() if ln.strip())
+
+    attrs = len(_ERL_ATTR_RE.findall(code))
+    fn_heads: set[tuple[str, int]] = set()
+    fn_clauses = 0
+    for m in _ERL_FN_HEAD_RE.finditer(code):
+        name = m.group(1)
+        i = m.end()
+        depth = 1
+        has_tok = False
+        commas = 0
+        n_code = len(code)
+        while i < n_code and depth > 0:
+            ch = code[i]
+            if ch in "([{":
+                if depth == 1:
+                    has_tok = True
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "<" and i + 1 < n_code and code[i + 1] == "<":
+                if depth == 1:
+                    has_tok = True
+                depth += 1
+                i += 1
+            elif ch == ">" and i + 1 < n_code and code[i + 1] == ">":
+                depth -= 1
+                i += 1
+            elif ch == "," and depth == 1:
+                commas += 1
+            elif not ch.isspace() and depth == 1:
+                has_tok = True
+            i += 1
+        arity = (commas + 1) if has_tok else 0
+        fn_heads.add((name, arity))
+        fn_clauses += 1
+
+    mut_globals = len(_ERL_MUT_GLOBAL_RE.findall(code))
+    ffi_sites = len(_ERL_FFI_RE.findall(code))
+    dyn_load_sites = len(_ERL_DYN_LOAD_RE.findall(code))
+    spawn_sites = len(_ERL_SPAWN_RE.findall(code))
+    hot_load_sites = len(_ERL_HOT_LOAD_RE.findall(code))
+
+    return {
+        "file": path.name,
+        "language": "Erlang/OTP (BEAM)",
+        "loc": len(lines),
+        "nonblank_code_loc": nonblank,
+        "bytes": len(raw.encode("utf-8")),
+        "functions": len(fn_heads),
+        "function_clauses": fn_clauses,
+        "top_level_forms": attrs + len(fn_heads),
+        "mutable_globals": mut_globals,
+        "mutating_assign_sites": 0,
+        "imperative_loops": 0,
+        "raw_ptr_derefs": 0,
+        "manual_alloc_free": 0,
+        "unsafe_blocks": 0,
+        "refcell_interior_mut": 0,
+        "ffi_sites": ffi_sites,
+        "int64_overflow_ub_sites": 0,
+        "dynamic_exec_eval_sites": dyn_load_sites,
+        "spawn_process_sites": spawn_sites,
+        "hot_code_load_sites": hot_load_sites,
+        "gc_managed": True,
         "compiler_enforced_pure": False,
         "direct_lean4_extraction": False,
     }
@@ -521,13 +757,17 @@ def main(argv: list[str] | None = None) -> int:
     verify_dir = bench_dir / "verify"
     out_path = Path(args.out) if args.out else verify_dir / "verif_results.json"
 
-    # 1. Static Verification-Surface Audit on the actual 4 bench/mini_alien.* files
-    surface = {
+    # 1. Static Verification-Surface Audit on the actual bench/mini_alien.* files
+    surface: dict[str, Any] = {
         "alien": audit_alien_lisp(bench_dir / "mini_alien.aln"),
         "python": audit_python(bench_dir / "mini_alien.py"),
         "c": audit_c(bench_dir / "mini_alien.c"),
         "rust": audit_rust(bench_dir / "mini_alien.rs"),
     }
+    if (bench_dir / "mini_alien.go").exists():
+        surface["go"] = audit_go(bench_dir / "mini_alien.go")
+    if (bench_dir / "mini_alien.erl").exists():
+        surface["erlang"] = audit_erlang(bench_dir / "mini_alien.erl")
 
     # 2. Lean 4 Formal Proof & Model Overhead Analysis (read each file once)
     extracted_p = args.extracted_lean or verify_dir / "alien_extracted.lean"
@@ -617,8 +857,15 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
 
+    bench_langs = "Alien --pure vs Rust vs C"
+    if "go" in surface:
+        bench_langs += " vs Go"
+    if "erlang" in surface:
+        bench_langs += " vs Erlang"
+    bench_langs += " vs Python"
+
     payload = {
-        "benchmark": "Workload 5: Formal Verifiability (Alien --pure vs Rust vs C vs Python)",
+        "benchmark": f"Workload 5: Formal Verifiability ({bench_langs})",
         "static_verification_surface": surface,
         "lean4_formal_verification": lean_comparison,
         "formal_security_suites": timings.get("formal_security_suites", {}),
@@ -629,35 +876,51 @@ def main(argv: list[str] | None = None) -> int:
 
     # Crisp summary tables
     print("\n=== Workload 5: Verification-Surface Audit (bench/mini_alien.*) ===")
-    hdr = f"{'Metric':<26} {'Alien':>8} {'Rust':>8} {'C11':>8} {'Python':>8}"
+    table_arms: list[tuple[str, str]] = [
+        ("alien", "Alien"),
+        ("rust", "Rust"),
+        ("c", "C11"),
+    ]
+    if "go" in surface:
+        table_arms.append(("go", "Go"))
+    if "erlang" in surface:
+        table_arms.append(("erlang", "Erlang"))
+    table_arms.append(("python", "Python"))
+    hdr = f"{'Metric':<26}" + "".join(f" {lbl:>8}" for _, lbl in table_arms)
     print(hdr)
     print("-" * len(hdr))
     rows = [
         ("Total LOC", "loc"),
         ("Functions", "functions"),
         ("Mutable globals", "mutable_globals"),
-        ("Raw ptr derefs", "raw_ptr_derefs"),
+        ("Mutating assigns", "mutating_assign_sites"),
+        ("Imperative loops", "imperative_loops"),
+        ("Raw/explicit ptr derefs", "raw_ptr_derefs"),
         ("malloc/free calls", "manual_alloc_free"),
         ("unsafe blocks", "unsafe_blocks"),
         ("RefCell sites", "refcell_interior_mut"),
-        ("FFI (dlopen/C/ctypes)", "ffi_sites"),
+        ("FFI (dlopen/C/cgo)", "ffi_sites"),
         ("int64 overflow UB sites", "int64_overflow_ub_sites"),
-        ("Dynamic exec/eval", "dynamic_exec_eval_sites"),
+        ("Dynamic exec/eval/load", "dynamic_exec_eval_sites"),
+        ("GC managed", "gc_managed"),
         ("Compiler --pure check", "compiler_enforced_pure"),
         ("Direct Lean 4 extract", "direct_lean4_extraction"),
     ]
     for label, key in rows:
         vals = []
-        for arm in ("alien", "rust", "c", "python"):
-            v = surface[arm].get(key, 0)
-            if isinstance(v, bool):
-                s = "YES" if v else "no"
-            elif v == "entire_file_unmanaged":
-                s = "ALL*"
+        for arm, _ in table_arms:
+            if key not in surface[arm]:
+                s = "n/a"
             else:
-                s = str(v)
+                v = surface[arm][key]
+                if isinstance(v, bool):
+                    s = "YES" if v else "no"
+                elif v == "entire_file_unmanaged":
+                    s = "ALL*"
+                else:
+                    s = str(v)
             vals.append(s)
-        print(f"{label:<26} {vals[0]:>8} {vals[1]:>8} {vals[2]:>8} {vals[3]:>8}")
+        print(f"{label:<26}" + "".join(f" {v:>8}" for v in vals))
     print("*C11 has no safe/unsafe boundary; raw pointers & UB apply throughout.")
 
     print("\n=== Workload 5: Live Lean 4.36.0 Kernel Proof Comparison (7/7 Universal Theorems) ===")

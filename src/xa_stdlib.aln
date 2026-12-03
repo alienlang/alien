@@ -575,9 +575,17 @@
          (vec 'err (cdr closed))
          (xa-std-attach (cdr closed) (cdr stk) (cdr kstk) (cdr qstk) rem))))))
 
-;; Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, returning #(ok forms) or #(err msg) on syntax faults.
+;; Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
 (def xa-std-parse-lisp-try (src)
-  (let ((tres (xa-std-tok-loop src 0 (string-length src) nil)))
+  (let* ((n (string-length src))
+         (start
+           (if (and (>= n 2)
+                    (equal (char-code (string-ref src 0)) 35)
+                    (equal (char-code (string-ref src 1)) 33))
+             (let ((nl (xa-std-skip-comment src 2 n)))
+               (if (< nl n) (+ nl 1) n))
+             0))
+         (tres (xa-std-tok-loop src start n nil)))
     (if (null (car tres))
       (vec 'err (cdr tres))
       (xa-std-parse-loop (cdr tres) (list nil) (list 0) (list nil)))))

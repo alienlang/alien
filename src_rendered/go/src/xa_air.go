@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 479 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 490 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1289,7 +1289,7 @@ func xaAirOpInfoV(op any) any {
 	} else if alEqual(op, "v.movemask") {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.reduce") {
-		return []any{"l", "op", 1, 2, 0, 0}
+		return []any{"l", "op", 1, 3, 0, 0}
 	} else {
 		return nil
 	}
@@ -2240,7 +2240,7 @@ func xaAirParseTcArgs(op any, a0 any, rest any, n any) any {
 
 // Identifies conversion and broadcast ops that accept an optional leading target-type argument.
 func xaAirParseOptWidthOpP(op any) any {
-	return (alEqual(op, "l.zext") || alEqual(op, "l.sext") || alEqual(op, "l.trunc") || alEqual(op, "l.bitcast") || alEqual(op, "v.broadcast"))
+	return (alEqual(op, "l.zext") || alEqual(op, "l.sext") || alEqual(op, "l.trunc") || alEqual(op, "l.bitcast") || alEqual(op, "v.broadcast") || alEqual(op, "v.movemask"))
 }
 
 // Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
@@ -2294,7 +2294,7 @@ func xaAirParseOpArgs(op any, rawArgs any) any {
 			}
 		} else if (alEqual(op, "l.fcmp") && alEqual(n, 3) && (symbolp(a0) || stringp(a0) || (pairp(a0) && alTruthy(xaAirProperListP(a0)) && alEqual(xaAirIdentStr(alHead(a0)), "sym")))) {
 			return xaAirParseSym0AndRest(a0, rest)
-		} else if (alEqual(op, "v.reduce") && alEqual(n, 2) && (symbolp(a0) || stringp(a0) || (pairp(a0) && alTruthy(xaAirProperListP(a0)) && alEqual(xaAirIdentStr(alHead(a0)), "sym")))) {
+		} else if (alEqual(op, "v.reduce") && (alEqual(n, 2) || alEqual(n, 3)) && (symbolp(a0) || stringp(a0) || (pairp(a0) && alTruthy(xaAirProperListP(a0)) && alEqual(xaAirIdentStr(alHead(a0)), "sym")))) {
 			return xaAirParseSym0AndRest(a0, rest)
 		} else if (alEqual(op, "l.fence") && alEqual(n, 1) && symbolp(a0)) {
 			s := xaAirIdentStr(a0)
@@ -4099,6 +4099,19 @@ func xaAirVTypeIsP(ty any, name any) any {
 	return ((!(ty == nil)) && alEqual(alStr(ty), name))
 }
 
+func xaAirVDataKindValP(kind any) any {
+	return (alEqual(kind, "string") || alEqual(kind, "bytes") || alEqual(kind, "symbol") || alEqual(kind, "bigint") || alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec") || alEqual(kind, "pair") || alEqual(kind, "vec") || alEqual(kind, "map"))
+}
+
+func xaAirVOpIsValP(op any, valtbl any, dataMap any) any {
+	if alEq(xaAirVOpTag(op), alSym("imm-data")) {
+		kind := xaSbGetVal(xaAirVOpArg1(op), dataMap)
+		return xaAirVDataKindValP(kind)
+	} else {
+		return xaAirVTypeIsP(xaAirVOpType(op, valtbl), "val")
+	}
+}
+
 // Tests whether a type is one of the unboxed raw integer types (i8, i16, i32, i64).
 func xaAirVRawIntTypeP(ty any) any {
 	s := func() any {
@@ -5233,7 +5246,7 @@ func xaAirVCheckAllArgsI64OrPtr(args any, valtbl any, fnName any, blkName any, s
 
 // Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 func xaAirVKnownSysP(sname any) any {
-	return (alEqual(sname, "read") || alEqual(sname, "write") || alEqual(sname, "open") || alEqual(sname, "close") || alEqual(sname, "stat") || alEqual(sname, "fstat") || alEqual(sname, "lstat") || alEqual(sname, "poll") || alEqual(sname, "lseek") || alEqual(sname, "mmap") || alEqual(sname, "mprotect") || alEqual(sname, "munmap") || alEqual(sname, "brk") || alEqual(sname, "rt_sigaction") || alEqual(sname, "ioctl") || alEqual(sname, "pread64") || alEqual(sname, "pwrite64") || alEqual(sname, "pipe") || alEqual(sname, "sched_yield") || alEqual(sname, "dup") || alEqual(sname, "dup2") || alEqual(sname, "nanosleep") || alEqual(sname, "getpid") || alEqual(sname, "socket") || alEqual(sname, "connect") || alEqual(sname, "accept") || alEqual(sname, "sendto") || alEqual(sname, "recvfrom") || alEqual(sname, "shutdown") || alEqual(sname, "bind") || alEqual(sname, "listen") || alEqual(sname, "setsockopt") || alEqual(sname, "getsockopt") || alEqual(sname, "clone") || alEqual(sname, "fork") || alEqual(sname, "execve") || alEqual(sname, "exit") || alEqual(sname, "wait4") || alEqual(sname, "kill") || alEqual(sname, "fcntl") || alEqual(sname, "flock") || alEqual(sname, "fsync") || alEqual(sname, "fdatasync") || alEqual(sname, "ftruncate") || alEqual(sname, "getcwd") || alEqual(sname, "chdir") || alEqual(sname, "rename") || alEqual(sname, "mkdir") || alEqual(sname, "rmdir") || alEqual(sname, "unlink") || alEqual(sname, "readlink") || alEqual(sname, "chmod") || alEqual(sname, "umask") || alEqual(sname, "getrlimit") || alEqual(sname, "getuid") || alEqual(sname, "getgid") || alEqual(sname, "geteuid") || alEqual(sname, "getegid") || alEqual(sname, "getppid") || alEqual(sname, "arch_prctl") || alEqual(sname, "gettid") || alEqual(sname, "futex") || alEqual(sname, "getdents64") || alEqual(sname, "clock_gettime") || alEqual(sname, "exit_group") || alEqual(sname, "openat") || alEqual(sname, "mkdirat") || alEqual(sname, "newfstatat") || alEqual(sname, "unlinkat") || alEqual(sname, "renameat") || alEqual(sname, "fchmodat") || alEqual(sname, "ppoll") || alEqual(sname, "dup3") || alEqual(sname, "pipe2") || alEqual(sname, "renameat2") || alEqual(sname, "getrandom") || alEqual(sname, "statx") || alEqual(sname, "prctl") || alEqual(sname, "accept4") || alEqual(sname, "prlimit64") || alEqual(sname, "seccomp") || alEqual(sname, "close_range") || alEqual(sname, "fchmod"))
+	return (alEqual(sname, "read") || alEqual(sname, "write") || alEqual(sname, "open") || alEqual(sname, "close") || alEqual(sname, "stat") || alEqual(sname, "fstat") || alEqual(sname, "lstat") || alEqual(sname, "poll") || alEqual(sname, "lseek") || alEqual(sname, "mmap") || alEqual(sname, "mprotect") || alEqual(sname, "munmap") || alEqual(sname, "brk") || alEqual(sname, "rt_sigaction") || alEqual(sname, "ioctl") || alEqual(sname, "pread64") || alEqual(sname, "pwrite64") || alEqual(sname, "pipe") || alEqual(sname, "sched_yield") || alEqual(sname, "dup") || alEqual(sname, "dup2") || alEqual(sname, "nanosleep") || alEqual(sname, "getpid") || alEqual(sname, "socket") || alEqual(sname, "connect") || alEqual(sname, "accept") || alEqual(sname, "sendto") || alEqual(sname, "recvfrom") || alEqual(sname, "shutdown") || alEqual(sname, "bind") || alEqual(sname, "listen") || alEqual(sname, "setsockopt") || alEqual(sname, "getsockopt") || alEqual(sname, "clone") || alEqual(sname, "fork") || alEqual(sname, "execve") || alEqual(sname, "exit") || alEqual(sname, "wait4") || alEqual(sname, "kill") || alEqual(sname, "fcntl") || alEqual(sname, "flock") || alEqual(sname, "fsync") || alEqual(sname, "fdatasync") || alEqual(sname, "ftruncate") || alEqual(sname, "getcwd") || alEqual(sname, "chdir") || alEqual(sname, "rename") || alEqual(sname, "mkdir") || alEqual(sname, "rmdir") || alEqual(sname, "unlink") || alEqual(sname, "readlink") || alEqual(sname, "chmod") || alEqual(sname, "umask") || alEqual(sname, "getrlimit") || alEqual(sname, "getuid") || alEqual(sname, "getgid") || alEqual(sname, "geteuid") || alEqual(sname, "getegid") || alEqual(sname, "getppid") || alEqual(sname, "arch_prctl") || alEqual(sname, "gettid") || alEqual(sname, "futex") || alEqual(sname, "getdents64") || alEqual(sname, "clock_gettime") || alEqual(sname, "exit_group") || alEqual(sname, "openat") || alEqual(sname, "mkdirat") || alEqual(sname, "newfstatat") || alEqual(sname, "unlinkat") || alEqual(sname, "readlinkat") || alEqual(sname, "renameat") || alEqual(sname, "fchmodat") || alEqual(sname, "ppoll") || alEqual(sname, "dup3") || alEqual(sname, "pipe2") || alEqual(sname, "renameat2") || alEqual(sname, "getrandom") || alEqual(sname, "statx") || alEqual(sname, "prctl") || alEqual(sname, "accept4") || alEqual(sname, "prlimit64") || alEqual(sname, "seccomp") || alEqual(sname, "close_range") || alEqual(sname, "fchmod"))
 }
 
 // Checks whether an operand refers to static imm-data or an immutable SSA value.
@@ -5242,7 +5255,7 @@ func xaAirVOpImmutableP(op any, valtbl any, blocks any) any {
 }
 
 // Performs per-opcode operand, destination, immutability, and call-signature type checks across AIR instructions.
-func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName any, blkName any, errs any) any {
+func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, dataMap any, fnMap any, privP any, fnName any, blkName any, errs any) any {
 	opstr := alStr(xaAirInstOp(inst))
 	args := xaAirInstArgs(inst)
 	dsts := xaAirInstDsts(inst)
@@ -5292,14 +5305,16 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName a
 		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
 		bty := func() any { if pairp(rem) { return xaAirVOpType(alHead(rem), valtbl) }; return nil }()
 		oty := func() any { if (pairp(rem) && pairp(alTail(rem))) { return xaAirVOpType(nth(1, rem), valtbl) }; return nil }()
-		vty := func() any { if (pairp(rem) && pairp(alTail(alTail(rem)))) { return xaAirVOpType(nth(2, rem), valtbl) }; return nil }()
+		vop := func() any { if (pairp(rem) && pairp(alTail(alTail(rem)))) { return nth(2, rem) }; return nil }()
+		vty := xaAirVOpType(vop, valtbl)
 		e1 := func() any { if (ndsts == 0) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " cannot have dsts")) }()
 		e2 := func() any { if ((!(bty == nil)) && (alTruthy(xaAirVTypeIsP(bty, "val")) || alTruthy(xaAirVTypeIsP(bty, "ptr")))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, alCat(opstr, " base must be val or ptr")) }()
 		e3 := func() any { if ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, alCat(opstr, " offset must be i64")) }()
-		if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) {
-			return e3
+		e4 := func() any { if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, alCat(opstr, " stored value mismatches imm-type")) }()
+		if (alTruthy(xaAirVTypeIsP(mty, "val")) && (!(alTruthy(xaAirVOpIsValP(vop, valtbl, dataMap))))) {
+			return xaAirVPushErr(e4, fnName, blkName, src, alCat(opstr, " val store requires tagged val operand"))
 		} else {
-			return xaAirVPushErr(e3, fnName, blkName, src, alCat(opstr, " stored value mismatches imm-type"))
+			return e4
 		}
 	} else if alEqual(opstr, "l.storex") {
 		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
@@ -5312,10 +5327,11 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName a
 		e1 := func() any { if (ndsts == 0) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.storex cannot have dsts") }()
 		e2 := func() any { if ((!(bty == nil)) && (alTruthy(xaAirVTypeIsP(bty, "val")) || alTruthy(xaAirVTypeIsP(bty, "ptr")))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "l.storex base must be val or ptr") }()
 		e3 := func() any { if ((!(ity == nil)) && alTruthy(xaAirVTypeIsP(ity, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64") }()
-		if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) {
-			return e3
+		e4 := func() any { if ((!(vty == nil)) && ((mty == nil) || alTruthy(xaAirTypeEqP(vty, mty)))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type") }()
+		if (alTruthy(xaAirVTypeIsP(mty, "val")) && (!(alTruthy(xaAirVOpIsValP(vop, valtbl, dataMap))))) {
+			return xaAirVPushErr(e4, fnName, blkName, src, "l.storex val store requires tagged val operand")
 		} else {
-			return xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type")
+			return e4
 		}
 	} else if alEqual(opstr, "l.store.wb") {
 		mops := xaAirVMemOperands(args)
@@ -5325,12 +5341,11 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName a
 		valOp := nth(3, mops)
 		bty := xaAirVOpType(baseOp, valtbl)
 		oty := xaAirVOpType(offOp, valtbl)
-		vty := xaAirVOpType(valOp, valtbl)
 		e1 := func() any { if (ndsts == 0) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "l.store.wb cannot have dsts") }()
 		e2 := func() any { if ((mty == nil) || alTruthy(xaAirVTypeIsP(mty, "val"))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "l.store.wb imm-type must be val") }()
 		e3 := func() any { if ((!(bty == nil)) && (alTruthy(xaAirVTypeIsP(bty, "val")) || alTruthy(xaAirVTypeIsP(bty, "ptr")))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, "l.store.wb base must be val or ptr") }()
 		e4 := func() any { if ((!(oty == nil)) && alTruthy(xaAirVTypeIsP(oty, "i64"))) { return e3 }; return xaAirVPushErr(e3, fnName, blkName, src, "l.store.wb offset must be i64") }()
-		e5 := func() any { if ((!(vty == nil)) && alTruthy(xaAirVTypeIsP(vty, "val"))) { return e4 }; return xaAirVPushErr(e4, fnName, blkName, src, "l.store.wb value must have type val") }()
+		e5 := func() any { if alTruthy(xaAirVOpIsValP(valOp, valtbl, dataMap)) { return e4 }; return xaAirVPushErr(e4, fnName, blkName, src, "l.store.wb value must have tagged val type") }()
 		if (alEq(xaAirVOpTag(baseOp), alSym("imm-data")) || (alEq(xaAirVOpTag(baseOp), alSym("var")) && alTruthy(xaAirVValImmutableP(xaAirVOpArg1(baseOp), valtbl, blocks)))) {
 			return xaAirVPushErr(e5, fnName, blkName, src, "l.store.wb illegal on immutable or constant base")
 		} else {
@@ -5374,8 +5389,8 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName a
 		e3 := func() any { if ((!(hty == nil)) && alTruthy(xaAirVTypeIsP(hty, "i64"))) { return e2 }; return xaAirVPushErr(e2, fnName, blkName, src, alCat(opstr, " header must be i64")) }()
 		if alEqual(opstr, "l.alloc.fill") {
 			fty := func() any { if (pairp(args) && pairp(alTail(alTail(args)))) { return xaAirVOpType(nth(2, args), valtbl) }; return nil }()
-			if (fty == nil) {
-				return xaAirVPushErr(e3, fnName, blkName, src, "l.alloc.fill fill operand must be a value")
+			if ((fty == nil) || alTruthy(xaAirVVecTypeP(fty)) || alTruthy(xaAirVTypeIsP(fty, "ptr"))) {
+				return xaAirVPushErr(e3, fnName, blkName, src, "l.alloc.fill fill operand must be a non-ptr scalar or val")
 			} else {
 				return e3
 			}
@@ -5514,10 +5529,17 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName a
 		vargs := func() any { if (alEqual(opstr, "h.is") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind"))) { return alTail(args) }; return args }()
 		return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1)
 	} else if alEqual(opstr, "h.const") {
-		if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) {
-			return errs
+		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "h.const must produce 1 val dst") }()
+		a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		if ((privP == nil) && alEq(xaAirVOpTag(a0), alSym("imm-data"))) {
+			dk := xaSbGetVal(xaAirVOpArg1(a0), dataMap)
+			if (alTruthy(xaAirVDataKindValP(dk)) || alEqual(dk, "f64")) {
+				return e1
+			} else {
+				return xaAirVPushErr(e1, fnName, blkName, src, alCat("h.const cannot load non-val data kind ", alStr(dk)))
+			}
 		} else {
-			return xaAirVPushErr(errs, fnName, blkName, src, "h.const must produce 1 val dst")
+			return e1
 		}
 	} else if (alEqual(opstr, "h.check") || alEqual(opstr, "h.add") || alEqual(opstr, "h.sub") || alEqual(opstr, "h.mul") || alEqual(opstr, "h.div") || alEqual(opstr, "h.mod") || alEqual(opstr, "h.fx.add") || alEqual(opstr, "h.fx.sub") || alEqual(opstr, "h.fx.mul") || alEqual(opstr, "h.fx.div") || alEqual(opstr, "h.fx.mod") || alEqual(opstr, "h.fx.and") || alEqual(opstr, "h.fx.or") || alEqual(opstr, "h.fx.xor") || alEqual(opstr, "h.fx.shl") || alEqual(opstr, "h.fx.shr") || alEqual(opstr, "h.cons") || alEqual(opstr, "h.car") || alEqual(opstr, "h.cdr") || alEqual(opstr, "h.vec.new") || alEqual(opstr, "h.vec.len") || alEqual(opstr, "h.str.len") || alEqual(opstr, "h.str.cat") || alEqual(opstr, "h.map.get") || alEqual(opstr, "h.map.put") || alEqual(opstr, "h.map.put.reuse") || alEqual(opstr, "h.rev.reuse")) {
 		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce 1 val dst")) }()
@@ -5585,22 +5607,45 @@ func xaAirVCheckInstTyping(inst any, valtbl any, blocks any, fnMap any, fnName a
 			return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type")
 		}
 	} else if alEqual(opstr, "v.movemask") {
-		srcOp := func() any { if pairp(args) { return alHead(args) }; return nil }()
+		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
+		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return nil }()
+		rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
+		srcOp := func() any { if pairp(rem) { return alHead(rem) }; return nil }()
 		sty := xaAirVOpType(srcOp, valtbl)
-		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "i64"))) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "v.movemask must produce i64 dst") }()
+		e0 := func() any { if (pairp(rem) && (alTail(rem) == nil)) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "v.movemask expects exactly 1 vector operand") }()
+		e1 := func() any { if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "i64"))) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "v.movemask must produce i64 dst") }()
+		e2 := func() any { if ((mty == nil) || (sty == nil) || alTruthy(xaAirTypeEqP(sty, mty))) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, "v.movemask arg mismatches imm-type") }()
 		if alTruthy(xaAirVVecTypeP(sty)) {
-			return e1
+			return e2
 		} else {
-			return xaAirVPushErr(e1, fnName, blkName, src, "v.movemask arg must be vec")
+			return xaAirVPushErr(e2, fnName, blkName, src, "v.movemask arg must be vec")
 		}
 	} else if alEqual(opstr, "v.reduce") {
-		hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
-		srcOp := func() any { if alTruthy(hasTy) { return func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }() }; return alHead(args) }()
+		hasRop := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")))
+		rop := func() any { if alTruthy(hasRop) { return stringDowncase(xaAirVOpArg1(alHead(args))) }; return "add" }()
+		rem0 := func() any { if alTruthy(hasRop) { return alTail(args) }; return args }()
+		hasTy := (pairp(rem0) && alEq(xaAirVOpTag(alHead(rem0)), alSym("imm-type")))
+		mty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(rem0)) }; return nil }()
+		rem := func() any { if alTruthy(hasTy) { return alTail(rem0) }; return rem0 }()
+		srcOp := func() any { if pairp(rem) { return alHead(rem) }; return nil }()
 		sty := xaAirVOpType(srcOp, valtbl)
-		if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(sty)) && alTruthy(xaAirTypeEqP(d0ty, nth(1, sty)))) {
-			return errs
+		e0 := func() any { if (pairp(rem) && (alTail(rem) == nil)) { return errs }; return xaAirVPushErr(errs, fnName, blkName, src, "v.reduce expects exactly 1 vector operand") }()
+		e1 := func() any { if ((mty == nil) || (sty == nil) || alTruthy(xaAirTypeEqP(sty, mty))) { return e0 }; return xaAirVPushErr(e0, fnName, blkName, src, "v.reduce arg mismatches imm-type") }()
+		ety := func() any { if alTruthy(xaAirVVecTypeP(sty)) { return nth(1, sty) }; return nil }()
+		ropOk := func() any {
+	if (alEqual(rop, "add") || alEqual(rop, "mul") || alEqual(rop, "min") || alEqual(rop, "max")) {
+		return true
+	} else if (alEqual(rop, "and") || alEqual(rop, "or") || alEqual(rop, "xor")) {
+		return (!alTruthy(xaAirVFloatTypeP(ety)))
+	} else {
+		return nil
+	}
+}()
+		e2 := func() any { if ((ety == nil) || alTruthy(ropOk)) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, xaCat4("v.reduce invalid reduction op ", rop, " for element type ", alStr(ety))) }()
+		if ((ndsts == 1) && alTruthy(xaAirVVecTypeP(sty)) && alTruthy(xaAirTypeEqP(d0ty, ety))) {
+			return e2
 		} else {
-			return xaAirVPushErr(errs, fnName, blkName, src, "v.reduce dst must match vec element type")
+			return xaAirVPushErr(e2, fnName, blkName, src, "v.reduce dst must match vec element type")
 		}
 	} else if alEqual(opstr, "l.clo.self") {
 		if ((ndsts == 1) && alTruthy(xaAirVTypeIsP(d0ty, "val"))) {
@@ -6008,7 +6053,7 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 		__th_2 := xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1)
 		__th_3 := xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_2)
 		__th_4 := xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_3)
-		__th_5 := xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, __th_4)
+		__th_5 := xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_4)
 		return xaAirVCheckInstsStruct(insts, alWrap((i + 1)), n, b, nextNonRefine, blocks, blkidx, valtbl, dataMap, fnMap, ns, nmask, fnName, blkName, privP, __th_5)
 	}
 }
@@ -7892,6 +7937,74 @@ func xaAirVHdrKindValidP(kind any) any {
 	return ((kind == 8) || (kind == 16) || (kind == 24) || (kind == 32) || (kind == 40) || (kind == 48) || (kind == 56) || (kind == 72) || (kind == 88) || (kind == 104) || (kind == 120) || (kind == 136) || (kind == 152) || (kind == 168) || (kind == 176) || (kind == 184) || (kind == 200) || (kind == 216) || (kind == 232) || (kind == 248))
 }
 
+func xaAirVHdrKindHasValP(kind any) any {
+	return ((kind == 8) || (kind == 24) || (kind == 32) || (kind == 40) || (kind == 104) || (kind == 120) || (kind == 152) || (kind == 168) || (kind == 176) || (kind == 200) || (kind == 232))
+}
+
+func xaAirVHdrKindSizeOkP(kind any, sz any) any {
+	if (kind == 8) {
+		return (sz == 24)
+	} else if ((kind == 40) || (kind == 72) || (kind == 216)) {
+		return (sz == 16)
+	} else if ((kind == 168) || (kind == 176)) {
+		return (sz == 24)
+	} else if ((kind == 24) || (kind == 200)) {
+		return (sz == 32)
+	} else if (kind == 48) {
+		return (sz >= 24)
+	} else if (kind == 32) {
+		return (sz >= 40)
+	} else if ((kind == 16) || (kind == 56) || (kind == 88) || (kind == 104) || (kind == 120) || (kind == 136) || (kind == 152) || (kind == 184) || (kind == 232) || (kind == 248)) {
+		return (sz >= 16)
+	} else {
+		return nil
+	}
+}
+
+func xaAirVHdrKindPrivAllocP(kind any) any {
+	return ((kind == 24) || (kind == 32) || (kind == 168) || (kind == 176) || (kind == 200) || (kind == 232))
+}
+
+func xaAirVHdrKindNoFillP(kind any) any {
+	return alOr(xaAirVHdrKindPrivAllocP(kind), func() any { return ((kind == 120) || (kind == 152)) })
+}
+
+func xaAirVHdrRangeHitsValP(kind any, hsz any, off any, width any) any {
+	end := (off + width)
+	if (kind == 8) {
+		return ((off < 24) && (end > 8))
+	} else if ((kind == 24) || (kind == 40) || (kind == 120) || (kind == 152) || (kind == 176) || (kind == 200)) {
+		return ((off < 16) && (end > 8))
+	} else if (kind == 168) {
+		return ((off < 24) && (end > 16))
+	} else if (kind == 32) {
+		return ((off < hsz) && (end > 32))
+	} else if ((kind == 104) || (kind == 232)) {
+		return ((off < hsz) && (end > 16))
+	} else {
+		return nil
+	}
+}
+
+func xaAirVWriteBaseOp(opstr any, args any) any {
+	if (alEqual(opstr, "l.memset") || alEqual(opstr, "l.memcpy")) {
+		if pairp(args) {
+			return alHead(args)
+		} else {
+			return nil
+		}
+	} else if (alEqual(opstr, "l.storex") || alEqual(opstr, "v.store") || alEqual(opstr, "l.cas") || alEqual(opstr, "l.xadd") || alEqual(opstr, "l.xchg")) {
+		rem := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type"))) { return alTail(args) }; return args }()
+		if pairp(rem) {
+			return alHead(rem)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Generates an 8-byte-stepped list of field byte offsets up to a size limit for init checking.
 func xaAirVSeqOffs(off any, lim any, acc any) any {
 	if (off >= lim) {
@@ -7913,6 +8026,10 @@ func xaAirVReqInitOffsets(hdr any) any {
 		} else if (kind == 24) {
 			return []any{8}
 		} else if (kind == 40) {
+			return []any{8}
+		} else if (kind == 120) {
+			return []any{8}
+		} else if (kind == 152) {
 			return []any{8}
 		} else if (kind == 168) {
 			return []any{16}
@@ -7973,32 +8090,105 @@ func xaAirVEmitUntaggedErrs(keys any, untagged any, msgSfx any, fnName any, blkN
 }
 
 // Validates constant l.alloc/l.alloc.fill size alignment, header kind validity, and header/size agreement.
-func xaAirVCheckAllocImmArgs(opstr any, args any, fnName any, blkName any, src any, errs any) any {
+func xaAirVCheckAllocImmArgs(opstr any, args any, valtbl any, dataMap any, privP any, fnName any, blkName any, src any, errs any) any {
 	a0 := func() any { if pairp(args) { return nth(0, args) }; return nil }()
 	a1 := func() any { if (pairp(args) && pairp(alTail(args))) { return nth(1, args) }; return nil }()
+	a2 := func() any { if (pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) { return nth(2, args) }; return nil }()
+	isFill := alEqual(opstr, "l.alloc.fill")
+	fillValP := alAnd(isFill, func() any { return xaAirVOpIsValP(a2, valtbl, dataMap) })
 	hasSz := alEq(xaAirVOpTag(a0), alSym("imm-i"))
 	sz := func() any { if alTruthy(hasSz) { return xaAirVOpArg1(a0) }; return nil }()
 	e1 := func() any { if (alTruthy(hasSz) && ((sz < 8) || (!(alMod(sz, 8) == 0)))) { return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " constant size must be >= 8 and 8-byte aligned")) }; return errs }()
 	hasHdr := alEq(xaAirVOpTag(a1), alSym("imm-i"))
 	hdr := func() any { if alTruthy(hasHdr) { return xaAirVOpArg1(a1) }; return nil }()
 	if (hasHdr == nil) {
-		return e1
+		if (privP == nil) {
+			return xaAirVPushErr(e1, fnName, blkName, src, alCat(opstr, " requires constant header in unprivileged mode"))
+		} else {
+			return e1
+		}
 	} else if ((hdr < 0) || (!(alMod(hdr, 8) == 0))) {
 		return xaAirVPushErr(e1, fnName, blkName, src, alCat(opstr, " constant header must be >= 0 and multiple of 8"))
 	} else {
 		kind := alMod(hdr, 256)
 		hsz := alDiv((hdr - kind), 256)
 		ea := func() any { if alTruthy(xaAirVHdrKindValidP(kind)) { return e1 }; return xaAirVPushErr(e1, fnName, blkName, src, alCat(opstr, alCat(" unknown header kind ", alStr(kind)))) }()
-		if (alTruthy(hasSz) && (!(hsz == sz))) {
-			return xaAirVPushErr(ea, fnName, blkName, src, xaCat4(opstr, " header size ", alStr(hsz), alCat(" does not match alloc size ", alStr(sz))))
+		ea2 := func() any { if (alTruthy(xaAirVHdrKindValidP(kind)) && (!(alTruthy(xaAirVHdrKindSizeOkP(kind, hsz))))) { return xaAirVPushErr(ea, fnName, blkName, src, xaCat4(opstr, " header kind ", alStr(kind), alCat(" invalid size ", alStr(hsz)))) }; return ea }()
+		eb := func() any {
+	if (alTruthy(hasSz) && (!(hsz == sz))) {
+		return xaAirVPushErr(ea2, fnName, blkName, src, xaCat4(opstr, " header size ", alStr(hsz), alCat(" does not match alloc size ", alStr(sz))))
+	} else if ((hasSz == nil) && (privP == nil)) {
+		return xaAirVPushErr(ea2, fnName, blkName, src, alCat(opstr, " with constant header requires matching constant size"))
+	} else {
+		return ea2
+	}
+}()
+		ec := func() any {
+	if ((privP == nil) && alTruthy(xaAirVHdrKindPrivAllocP(kind))) {
+		return xaAirVPushErr(eb, fnName, blkName, src, xaCat4(opstr, " on header kind ", alStr(kind), " requires privileged module"))
+	} else if ((privP == nil) && alTruthy(isFill) && alTruthy(xaAirVHdrKindNoFillP(kind))) {
+		return xaAirVPushErr(eb, fnName, blkName, src, alCat("l.alloc.fill not allowed on mixed-layout header kind ", alStr(kind)))
+	} else {
+		return eb
+	}
+}()
+		if (alTruthy(isFill) && (!alTruthy(fillValP)) && (alTruthy(xaAirVHdrKindHasValP(kind)) || (!(xaAirVReqInitOffsets(hdr) == nil)))) {
+			return xaAirVPushErr(ec, fnName, blkName, src, alCat("l.alloc.fill on GC-scanned header kind ", alCat(alStr(kind), " requires tagged val fill operand")))
+		} else if ((privP == nil) && alTruthy(isFill) && alTruthy(fillValP) && (!alTruthy(xaAirVHdrKindHasValP(kind)))) {
+			return xaAirVPushErr(ec, fnName, blkName, src, alCat("l.alloc.fill with tagged val fill not allowed on raw header kind ", alStr(kind)))
 		} else {
-			return ea
+			return ec
 		}
 	}
 }
 
-// Tracks the l.alloc -> init stores -> l.tag lifecycle through a block, checking tag match and pre-safepoint tagging.
-func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtbl any, fnMap any, privP any, orderedVars any, emitP any, fnName any, blkName any, errs any) any {
+// Validates writes to an untagged unprivileged allocation before `l.tag`, blocking header/OOB/raw-into-val stores.
+func xaAirVCheckUntaggedStore(opstr any, args any, st any, valtbl any, dataMap any, privP any, fnName any, blkName any, src any, emitP any, errs any) any {
+	mops := xaAirVMemOperands(args)
+	mty := nth(0, mops)
+	offOp := nth(2, mops)
+	valOp := nth(3, mops)
+	vty := xaAirVOpType(valOp, valtbl)
+	valStoreOk := alAnd(alOr(alEqual(opstr, "l.store.wb"), func() any { return alOr((mty == nil), func() any { return xaAirVTypeIsP(mty, "val") }) }), func() any { return xaAirVOpIsValP(valOp, valtbl, dataMap) })
+	hdr := alHead(st)
+	wmap := nth(1, st)
+	pref := nth(2, st)
+	hasHdr := (numberp(hdr) && (hdr >= 0) && (alMod(hdr, 8) == 0))
+	kind := func() any { if alTruthy(hasHdr) { return alMod(hdr, 256) }; return -1 }()
+	hsz := func() any { if alTruthy(hasHdr) { return alDiv((hdr - kind), 256) }; return 0 }()
+	tb := func() any { if (!(mty == nil)) { return xaAirTypeBytes(mty) }; return func() any { if (!(vty == nil)) { return xaAirTypeBytes(vty) }; return 8 }() }()
+	sw := func() any { if (tb > 0) { return tb }; return 8 }()
+	if (!(alEq(xaAirVOpTag(offOp), alSym("imm-i")))) {
+		e1 := func() any { if (alTruthy(emitP) && (privP == nil)) { return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " to untagged l.alloc ptr requires constant offset")) }; return errs }()
+		return alCons(st, e1)
+	} else {
+		off := xaAirVOpArg1(offOp)
+		if ((privP == nil) && alTruthy(hasHdr) && ((off < 8) || ((off + sw) > hsz))) {
+			e1 := func() any { if alTruthy(emitP) { return xaAirVPushErr(errs, fnName, blkName, src, xaCat4(opstr, " to untagged l.alloc ptr offset ", alStr(off), " out of payload bounds")) }; return errs }()
+			return alCons(st, e1)
+		} else if (alTruthy(hasHdr) && alTruthy(xaAirVHdrRangeHitsValP(kind, hsz, off, sw))) {
+			if (alTruthy(valStoreOk) && (sw == 8) && (alMod(off, 8) == 0)) {
+				return alCons([]any{hdr, xaSbPut(off, true, wmap), pref}, errs)
+			} else {
+				e1 := func() any { if (alTruthy(emitP) && (privP == nil)) { return xaAirVPushErr(errs, fnName, blkName, src, xaCat4(opstr, " non-val or unaligned write to GC-scanned offset ", alStr(off), " of untagged l.alloc ptr")) }; return errs }()
+				return alCons([]any{hdr, xaAirVSetDel(off, wmap), pref}, e1)
+			}
+		} else if ((privP == nil) && alTruthy(hasHdr) && (kind == 104) && (off < 16)) {
+			if ((off == 8) && (sw == 8) && alTruthy(xaAirVTypeIsP(vty, "i64")) && alEq(xaAirVOpTag(valOp), alSym("imm-i")) && (xaAirVOpArg1(valOp) >= 0) && (xaAirVOpArg1(valOp) <= alDiv((hsz - 16), 8))) {
+				return alCons([]any{hdr, xaSbPut(alSym("vec-len-ok"), true, wmap), pref}, errs)
+			} else {
+				e1 := func() any { if alTruthy(emitP) { return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " to untagged vec length at offset 8 must be constant i64 in 0..(sz-16)/8")) }; return errs }()
+				return alCons([]any{hdr, xaAirVSetDel(alSym("vec-len-ok"), wmap), pref}, e1)
+			}
+		} else if alTruthy(valStoreOk) {
+			return alCons([]any{hdr, xaSbPut(off, true, wmap), pref}, errs)
+		} else {
+			return alCons(st, errs)
+		}
+	}
+}
+
+func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtbl any, dataMap any, fnMap any, privP any, orderedVars any, emitP any, fnName any, blkName any, errs any) any {
 	if (i >= n) {
 		return []any{rstk, untagged, errs}
 	} else {
@@ -8011,35 +8201,25 @@ func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtb
 		flags := xaAirVOpFlags(xaAirOpInfo(op))
 		spP := xaAirVIsSafepointP(inst, fnMap, privP)
 		if (alEqual(opstr, "l.alloc") || alEqual(opstr, "l.alloc.fill")) {
-			e0 := func() any { if alTruthy(emitP) { return xaAirVCheckAllocImmArgs(opstr, args, fnName, blkName, src, errs) }; return errs }()
+			e0 := func() any { if alTruthy(emitP) { return xaAirVCheckAllocImmArgs(opstr, args, valtbl, dataMap, privP, fnName, blkName, src, errs) }; return errs }()
 			e1 := func() any { if (alTruthy(emitP) && (alLen(untagged) > 0)) { return xaAirVEmitUntaggedErrs(orderedVars, untagged, " not tagged with l.tag before safepoint", fnName, blkName, src, e0) }; return e0 }()
 			u1 := func() any { if alTruthy(spP) { return map[any]any{} }; return untagged }()
-			hdr := func() any { if (pairp(alTail(args)) && alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i"))) { return xaAirVOpArg1(nth(1, args)) }; return nil }()
-			prefilled := alEqual(opstr, "l.alloc.fill")
+			hdr := func() any { if (pairp(args) && pairp(alTail(args)) && alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i"))) { return xaAirVOpArg1(nth(1, args)) }; return nil }()
+			prefilled := alAnd(alEqual(opstr, "l.alloc.fill"), func() any { return alAnd(pairp(args), func() any { return alAnd(pairp(alTail(args)), func() any { return alAnd(pairp(alTail(alTail(args))), func() any { return xaAirVOpIsValP(nth(2, args), valtbl, dataMap) }) }) }) })
 			u2 := func() any { if pairp(dsts) { return xaSbPut(xaAirVDstName(alHead(dsts)), []any{hdr, map[any]any{}, prefilled}, u1) }; return u1 }()
-			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, u2, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1)
-		} else if (alEqual(opstr, "l.store") || alEqual(opstr, "l.store.wb")) {
+			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, u2, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1)
+		} else if (alEqual(opstr, "l.store") || alEqual(opstr, "l.store.rel") || alEqual(opstr, "l.store.sc") || alEqual(opstr, "l.store.wb")) {
 			mops := xaAirVMemOperands(args)
-			mty := nth(0, mops)
 			baseOp := nth(1, mops)
-			offOp := nth(2, mops)
-			valOp := nth(3, mops)
-			vty := xaAirVOpType(valOp, valtbl)
-			valStoreOk := alAnd(alOr(alEqual(opstr, "l.store.wb"), func() any { return xaAirVTypeIsP(mty, "val") }), func() any { return xaAirVTypeIsP(vty, "val") })
-			u1 := func() any {
-	if (alTruthy(valStoreOk) && alEq(xaAirVOpTag(baseOp), alSym("var")) && alEq(xaAirVOpTag(offOp), alSym("imm-i"))) {
-		bnm := xaAirVOpArg1(baseOp)
-		st := xaSbGetVal(bnm, untagged)
-		if (st == nil) {
-			return untagged
-		} else {
-			return xaSbPut(bnm, []any{alHead(st), xaSbPut(xaAirVOpArg1(offOp), true, nth(1, st)), nth(2, st)}, untagged)
-		}
-	} else {
-		return untagged
-	}
-}()
-			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, errs)
+			bnm := func() any { if alEq(xaAirVOpTag(baseOp), alSym("var")) { return xaAirVOpArg1(baseOp) }; return nil }()
+			st := func() any { if (bnm == nil) { return nil }; return xaSbGetVal(bnm, untagged) }()
+			if (st == nil) {
+				return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, untagged, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, errs)
+			} else {
+				sr := xaAirVCheckUntaggedStore(opstr, args, st, valtbl, dataMap, privP, fnName, blkName, src, emitP, errs)
+				u1 := xaSbPut(bnm, alHead(sr), untagged)
+				return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, u1, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, alTail(sr))
+			}
 		} else if alEqual(opstr, "l.tag") {
 			pOp := func() any { if pairp(args) { return alHead(args) }; return nil }()
 			tOp := func() any { if (pairp(args) && pairp(alTail(args))) { return nth(1, args) }; return nil }()
@@ -8064,17 +8244,20 @@ func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtb
 		return errs
 	}
 }()
+		eVlen := func() any { if ((privP == nil) && numberp(hdr) && (hdr >= 0) && (alMod(hdr, 8) == 0) && (alMod(hdr, 256) == 104) && (!(alTruthy(xaSbHasP(alSym("vec-len-ok"), nth(1, st)))))) { return xaAirVPushErr(eTag, fnName, blkName, src, alCat("vec allocation ", alCat(alStr(pname), " missing valid i64 length store at offset 8 before l.tag"))) }; return eTag }()
 		req := func() any { if alTruthy(nth(2, st)) { return nil }; return xaAirVReqInitOffsets(hdr) }()
-		return xaAirVCheckReqOffs(req, nth(1, st), nth(2, st), pname, fnName, blkName, src, eTag)
+		return xaAirVCheckReqOffs(req, nth(1, st), nth(2, st), pname, fnName, blkName, src, eVlen)
 	}
 }()
 			u1 := func() any { if (pname == nil) { return untagged }; return xaAirVSetDel(pname, untagged) }()
-			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1)
+			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, rstk, u1, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1)
 		} else {
+			wbase := func() any { if (alTruthy(emitP) && (privP == nil)) { return xaAirVWriteBaseOp(opstr, args) }; return nil }()
+			e0 := func() any { if ((!(wbase == nil)) && alEq(xaAirVOpTag(wbase), alSym("var")) && alTruthy(xaSbHasP(xaAirVOpArg1(wbase), untagged))) { return xaAirVPushErr(errs, fnName, blkName, src, xaCat3("Illegal ", opstr, " on untagged l.alloc ptr before l.tag")) }; return errs }()
 			isCe := ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter"))
 			inCatch := (!(xaAirVStackCatchFrame(rstk) == nil))
 			isCatchCall := alAnd(inCatch, func() any { return xaAirVAnyCallOpP(opstr) })
-			e1 := func() any { if (alTruthy(emitP) && (alTruthy(spP) || alTruthy(isCe) || alTruthy(isCatchCall)) && (alLen(untagged) > 0)) { return xaAirVEmitUntaggedErrs(orderedVars, untagged, func() any { if (alTruthy(isCe) || alTruthy(isCatchCall)) { return " not tagged with l.tag before catch handler edge" }; return " not tagged with l.tag before safepoint" }(), fnName, blkName, src, errs) }; return errs }()
+			e1 := func() any { if (alTruthy(emitP) && (alTruthy(spP) || alTruthy(isCe) || alTruthy(isCatchCall)) && (alLen(untagged) > 0)) { return xaAirVEmitUntaggedErrs(orderedVars, untagged, func() any { if (alTruthy(isCe) || alTruthy(isCatchCall)) { return " not tagged with l.tag before catch handler edge" }; return " not tagged with l.tag before safepoint" }(), fnName, blkName, src, e0) }; return e0 }()
 			nr := func() any {
 	if alTruthy(isCe) {
 		return alCons([]any{alSym("catch"), nil, 0, 0}, rstk)
@@ -8097,7 +8280,7 @@ func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtb
 	}
 }()
 			u1 := func() any { if alTruthy(spP) { return map[any]any{} }; return xaAirVSetDelDsts(dsts, untagged) }()
-			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, nr, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1)
+			return xaAirVStepAllocInsts(insts, alWrap((i + 1)), n, nr, u1, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1)
 		}
 	}
 }
@@ -8244,7 +8427,7 @@ func xaAirVAllocPropEdges(edges any, uout any, blocks any, uinM any, wl any, inW
 }
 
 // Forward fixpoint dataflow tracking untagged l.alloc pointers and initialized offsets across blocks.
-func xaAirVAllocDfLoop(wl any, inWl any, blocks any, blkidx any, rstackM any, uinM any, valtbl any, fnMap any, privP any, orderedVars any) any {
+func xaAirVAllocDfLoop(wl any, inWl any, blocks any, blkidx any, rstackM any, uinM any, valtbl any, dataMap any, fnMap any, privP any, orderedVars any) any {
 	if (wl == nil) {
 		return uinM
 	} else {
@@ -8263,12 +8446,12 @@ func xaAirVAllocDfLoop(wl any, inWl any, blocks any, blkidx any, rstackM any, ui
 		return alTail(h)
 	}
 }()
-		sres := xaAirVStepAllocInsts(insts, 0, xaAirVNinsts(insts), rstk, ui, valtbl, fnMap, privP, orderedVars, nil, nil, nil, nil)
+		sres := xaAirVStepAllocInsts(insts, 0, xaAirVNinsts(insts), rstk, ui, valtbl, dataMap, fnMap, privP, orderedVars, nil, nil, nil, nil)
 		uout := nth(1, sres)
 		term := xaAirBlkTerm(blk)
 		tedges := func() any { if (term == nil) { return nil }; return xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, nil) }()
 		r1 := xaAirVAllocPropEdges(tedges, uout, blocks, uinM, remWl, remIwl, orderedVars)
-		return xaAirVAllocDfLoop(nth(1, r1), nth(2, r1), blocks, blkidx, rstackM, alHead(r1), valtbl, fnMap, privP, orderedVars)
+		return xaAirVAllocDfLoop(nth(1, r1), nth(2, r1), blocks, blkidx, rstackM, alHead(r1), valtbl, dataMap, fnMap, privP, orderedVars)
 	}
 }
 
@@ -8278,7 +8461,7 @@ func xaAirVAllocExitTermP(top any) any {
 }
 
 // Emits final allocation-initialization and untagged-pointer diagnostics across all blocks.
-func xaAirVAllocEmitBlks(blocks any, b any, nb any, rpoNum any, rstackM any, uinM any, valtbl any, fnMap any, privP any, orderedVars any, fnName any, errs any) any {
+func xaAirVAllocEmitBlks(blocks any, b any, nb any, rpoNum any, rstackM any, uinM any, valtbl any, dataMap any, fnMap any, privP any, orderedVars any, fnName any, errs any) any {
 	if (b >= nb) {
 		return errs
 	} else {
@@ -8299,14 +8482,14 @@ func xaAirVAllocEmitBlks(blocks any, b any, nb any, rpoNum any, rstackM any, uin
 		}
 	}
 }()
-		sres := xaAirVStepAllocInsts(insts, 0, xaAirVNinsts(insts), rstk, ui, valtbl, fnMap, privP, orderedVars, true, fnName, bname, errs)
+		sres := xaAirVStepAllocInsts(insts, 0, xaAirVNinsts(insts), rstk, ui, valtbl, dataMap, fnMap, privP, orderedVars, true, fnName, bname, errs)
 		uout := nth(1, sres)
 		e1 := nth(2, sres)
 		term := xaAirBlkTerm(blk)
 		if ((!(term == nil)) && alTruthy(xaAirVAllocExitTermP(alStr(xaAirTermOp(term)))) && (alLen(uout) > 0)) {
-			return xaAirVAllocEmitBlks(blocks, alWrap((b + 1)), nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, xaAirVEmitUntaggedErrs(orderedVars, uout, alCat(" not tagged with l.tag before ", alStr(xaAirTermOp(term))), fnName, bname, xaAirTermSrc(term), e1))
+			return xaAirVAllocEmitBlks(blocks, alWrap((b + 1)), nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, xaAirVEmitUntaggedErrs(orderedVars, uout, alCat(" not tagged with l.tag before ", alStr(xaAirTermOp(term))), fnName, bname, xaAirTermSrc(term), e1))
 		} else {
-			return xaAirVAllocEmitBlks(blocks, alWrap((b + 1)), nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, e1)
+			return xaAirVAllocEmitBlks(blocks, alWrap((b + 1)), nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, e1)
 		}
 	}
 }
@@ -8326,7 +8509,7 @@ func xaAirVSeedPtrParams(params any, valtbl any, acc any) any {
 }
 
 // Runs Rule P1 safepoint checking and/or l.alloc -> init -> l.tag verification as gated by flags.
-func xaAirVCheckP1AndAllocExt(fn any, rpoNum any, rstackM any, fnMap any, privP any, orderedVars any, doP1 any, doAlloc any, errs any) any {
+func xaAirVCheckP1AndAllocExt(fn any, rpoNum any, rstackM any, dataMap any, fnMap any, privP any, orderedVars any, doP1 any, doAlloc any, errs any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
 	blkidx := xaAirFnBlkidx(fn)
@@ -8345,14 +8528,14 @@ func xaAirVCheckP1AndAllocExt(fn any, rpoNum any, rstackM any, fnMap any, privP 
 	if (doAlloc == nil) {
 		return e1
 	} else {
-		uinM := xaAirVAllocDfLoop([]any{0}, xaSbPut(0, true, map[any]any{}), blocks, blkidx, rstackM, xaSbPut(0, map[any]any{}, map[any]any{}), valtbl, fnMap, privP, orderedVars)
-		return xaAirVAllocEmitBlks(blocks, 0, nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, e1)
+		uinM := xaAirVAllocDfLoop([]any{0}, xaSbPut(0, true, map[any]any{}), blocks, blkidx, rstackM, xaSbPut(0, map[any]any{}, map[any]any{}), valtbl, dataMap, fnMap, privP, orderedVars)
+		return xaAirVAllocEmitBlks(blocks, 0, nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, e1)
 	}
 }
 
 // Runs both Rule P1 and allocation-lifecycle verification unconditionally on a function.
 func xaAirVCheckP1AndAlloc(fn any, rpoNum any, rstackM any, fnMap any, privP any, orderedVars any, errs any) any {
-	return xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars, true, true, errs)
+	return xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, map[any]any{}, fnMap, privP, orderedVars, true, true, errs)
 }
 
 // Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op.
@@ -8926,7 +9109,7 @@ func xaAirVVerifyFnOpts(fn any, modAttrs any, fnMap any, dataMap any, allowPrivP
 		doP1 := alOr(allowPrivP, func() any { return (!((featMask & 2) == 0)) })
 		hptrs := func() any { if alTruthy(doYoungWb) { return xaAirVComputeHeapPtrs(blocks, edgesM) }; return map[any]any{} }()
 		e9 := func() any { if alTruthy(doYoungWb) { return xaAirVCheckYoungAndWb(fn, rpo, rpoNum, succsM, inEdgesM, hptrs, fnMap, privP, orderedVars, e8) }; return e8 }()
-		e10 := xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars, doP1, doYoungWb, e9)
+		e10 := xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, dataMap, fnMap, privP, orderedVars, doP1, doYoungWb, e9)
 		e11 := func() any { if (!((featMask & 8) == 0)) { return xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10) }; return e10 }()
 		e12 := xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11)
 		errs := reverse(e12)
@@ -8940,7 +9123,7 @@ func xaAirVerifyFn(fn any, modAttrs any, fnMap any) any {
 }
 
 // Builds the module's static data label map while checking for duplicate labels, valid kinds, and valid payloads.
-func xaAirVBuildDataMap(dataList any, dataMap any, errs any) any {
+func xaAirVBuildDataMapOpts(dataList any, dataMap any, privP any, errs any) any {
 	if (dataList == nil) {
 		return alCons(dataMap, errs)
 	} else {
@@ -8952,8 +9135,13 @@ func xaAirVBuildDataMap(dataList any, dataMap any, errs any) any {
 		e1 := func() any { if (!(alTruthy(xaSbHasP(lbl, dataMap)))) { return errs }; return xaAirVPushErr(errs, "<module>", nil, nil, alCat("Duplicate data label ", lbl)) }()
 		e2 := func() any { if (alTruthy(xaAirDataKindValidP(kind)) || alTruthy(xaAirTypeValidP(kind))) { return e1 }; return xaAirVPushErr(e1, "<module>", nil, nil, xaCat4("Invalid data kind ", kind, " on ", lbl)) }()
 		e3 := func() any { if ((hasPl == nil) || alTruthy(xaAirVDataPayloadOkP(kind, payload))) { return e2 }; return xaAirVPushErr(e2, "<module>", nil, nil, xaCat4("Invalid ", kind, " data payload on ", lbl)) }()
-		return xaAirVBuildDataMap(alTail(dataList), xaSbPut(lbl, kind, dataMap), e3)
+		e4 := func() any { if ((privP == nil) && alEqual(kind, "raw")) { return xaAirVPushErr(e3, "<module>", nil, nil, alCat("Raw data section requires privileged module on ", lbl)) }; return e3 }()
+		return xaAirVBuildDataMapOpts(alTail(dataList), xaSbPut(lbl, kind, dataMap), privP, e4)
 	}
+}
+
+func xaAirVBuildDataMap(dataList any, dataMap any, errs any) any {
+	return xaAirVBuildDataMapOpts(dataList, dataMap, true, errs)
 }
 
 // Builds the module's function lookup table while rejecting duplicate function names.
@@ -9040,7 +9228,8 @@ func xaAirVerifyModOpts(mod any, allowPrivP any) any {
 	modAttrs := xaAirModAttrs(mod)
 	dataList := xaAirModData(mod)
 	ep := func() any { if ((allowPrivP == nil) && alTruthy(xaAirVHasAttrP(modAttrs, "privileged"))) { return []any{alCat("[AIR verify] ", alCat(alStr(xaAirModName(mod)), ": Module declares privileged attr without allow-privileged-p"))} }; return nil }()
-	dmRes := xaAirVBuildDataMap(dataList, map[any]any{}, ep)
+	modPrivP := alAnd(allowPrivP, func() any { return xaAirVHasAttrP(modAttrs, "privileged") })
+	dmRes := xaAirVBuildDataMapOpts(dataList, map[any]any{}, modPrivP, ep)
 	dataMap := alHead(dmRes)
 	e0 := alTail(dmRes)
 	fmRes := xaAirVBuildFnMap(funcs, map[any]any{}, e0)
@@ -9116,6 +9305,30 @@ func xaAirM4aCheckRejectAll(cases any, privOpt any, errs any) any {
 	}
 }
 
+func xaAirM4aCheckPassAll(cases any, privOpt any, errs any) any {
+	if (cases == nil) {
+		return errs
+	} else {
+		c := alHead(cases)
+		tag := alHead(c)
+		src := nth(1, c)
+		pr := xaAirParseStr(src)
+		e1 := func() any {
+	if (alHead(pr) == nil) {
+		return alCons(xaCat3(tag, ": parse failed: ", alStr(alTail(pr))), errs)
+	} else {
+		vr := xaAirVerifyModOpts(alTail(pr), privOpt)
+		if alTruthy(alHead(vr)) {
+			return errs
+		} else {
+			return alCons(xaCat3(tag, ": expected pass, got ", alStr(nth(1, vr))), errs)
+		}
+	}
+}()
+		return xaAirM4aCheckPassAll(alTail(cases), privOpt, e1)
+	}
+}
+
 // Self-test helper asserting that every malformed AIR test case is rejected by the parser.
 func xaAirM4aCheckParseReject(cases any, errs any) any {
 	if (cases == nil) {
@@ -9164,10 +9377,14 @@ func xaAirM4aSelftest() any {
 	e3c := func() any { if (alHead(astBadData) == nil) { return e3b }; return alCons("ast-bad-data unexpectedly verified", e3b) }()
 	badEntry := xaAirParseStr("(air-module m (func f () -> () (attrs (entry)) (block entry () (ret))))")
 	e4 := func() any { if (alHead(badEntry) == nil) { return e3c }; return alCons("empty (entry) unexpectedly parsed", e3c) }()
-	if (e4 == nil) {
+	r1NegUnpriv := []any{[]any{"r1-3a-fill-raw-pair", "(air-module t_af\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (i 1)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"r1-3a-fill-raw-vec", "(air-module t_af_vec\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 65536) (i 16777320) (i 1)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"r1-3b-dyn-sz-const-hdr", "(air-module t_af2\n                  (func f ((n i64)) -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ((n i64))\n                      (= (p ptr) (l.alloc n (i 6152)))\n                      (l.store.wb (type val) p (i 8) nil)\n                      (l.store.wb (type val) p (i 16) nil)\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"r1-3b-fill-dyn-sz-const-hdr", "(air-module t_af2b\n                  (func f ((n i64)) -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ((n i64))\n                      (= (p ptr) (l.alloc.fill n (i 6152) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"r1-3c-dyn-hdr-unpriv", "(air-module t_af3\n                  (func f ((h i64)) -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ((h i64))\n                      (= (p ptr) (l.alloc (i 24) h))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"r1-7-vmovemask-bad-imm-type", "(air-module t_mm_bad\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m i64) (v.movemask (type (vec i32 4)) v))\n                      (ret m))))"}, []any{"r1-7-vreduce-bad-imm-type", "(air-module t_red_bad\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym min) (type (vec i32 4)) v))\n                      (ret r))))"}, []any{"rev-c1-fill-raw-data", "(air-module e1\n                  (data bad raw 956347510529)\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data bad)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"rev-c1-fill-f64-data", "(air-module e1f\n                  (data badf f64 1.5000000000000002)\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data badf)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"rev-c1-store-f64-data", "(air-module e1s\n                  (data badf f64 1.5000000000000002)\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store (type val) p (i 8) (data badf))\n                      (l.store (type val) p (i 16) nil)\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"rev-c2-small-pair", "(air-module e3\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 8) (i 2056) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"rev-c2-small-cell", "(air-module e3c\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 8) (i 2088) nil))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-c3-vec-fill-no-len", "(air-module e4\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (big val) (h.const (i 10000)))\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) big))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-c3-vec-fill-oob-len", "(air-module e4b\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))\n                      (l.store (type i64) p (i 8) (i 3))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-c3-empty-vec-no-len", "(air-module e4c\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 16) (i 4200)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-c3-clo-fill", "(air-module e5b\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (z val) (h.const (i 0)))\n                      (= (p ptr) (l.alloc.fill (i 40) (i 10272) z))\n                      (= (clo val) (l.tag p (i 4)))\n                      (ret clo))))"}, []any{"rev-c3-rawstruct-fill", "(air-module e5r\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6264) nil))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-c4-raw-store-untagged-pair", "(air-module e8\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (l.store (type i64) p (i 8) (i 956347510529))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"rev-c4-hdr-store-untagged", "(air-module e8h\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (l.store (type i64) p (i 0) (i 0))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"rev-h1-fill-ptr", "(air-module e6\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (= (vp val) (l.tag p (i 1)))\n                      (= (xp ptr) (l.addr vp))\n                      (= (q ptr) (l.alloc.fill (i 32) (i 8328) xp))\n                      (= (vq val) (l.tag q (i 5)))\n                      (ret vq))))"}, []any{"rev-h2-vreduce-bogus-op", "(air-module h2a\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym bogus) v))\n                      (ret r))))"}, []any{"rev-h2-vreduce-two-vecs", "(air-module h2b\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v1 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (v2 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce v1 v2))\n                      (ret r))))"}, []any{"rev-h2-vreduce-float-and", "(air-module h2c\n                  (func f ((p ptr)) -> (f64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (vf (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))\n                      (= (r f64) (v.reduce (sym and) vf))\n                      (ret r))))"}, []any{"rev-h3-vmovemask-extra-arg", "(air-module h3a\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m i64) (v.movemask v (i 999)))\n                      (ret m))))"}, []any{"rev-h3-vreduce-extra-arg", "(air-module h3b\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym min) v (i 999)))\n                      (ret r))))"}, []any{"rev-h3-vreduce-type-extra-arg", "(air-module h3c\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (type (vec i64 2)) v (i 999)))\n                      (ret r))))"}}
+	e5 := xaAirM4aCheckRejectAll(r1NegUnpriv, nil, e4)
+	r1PosUnpriv := []any{[]any{"r1-3-pos-fill-val-pair", "(air-module t_af_ok1\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"}, []any{"r1-3-pos-fill-raw-i64vec", "(air-module t_af_ok2\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8328) (i 0)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-c3-pos-vec-fill-with-len", "(air-module t_af_vec_ok\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))\n                      (l.store (type i64) p (i 8) (i 2))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"}, []any{"rev-h2-pos-vreduce-upper-min", "(air-module t_red_upper\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce \"MIN\" v))\n                      (ret r))))"}, []any{"r1-7-pos-vreduce-sym", "(air-module t_red\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r1 i64) (v.reduce (sym min) v))\n                      (= (r2 i64) (v.reduce (sym add) (type (vec i64 2)) v))\n                      (= (r3 i64) (v.reduce (type (vec i64 2)) v))\n                      (= (r4 i64) (v.reduce v))\n                      (= (s1 i64) (l.add r1 r2))\n                      (= (s2 i64) (l.add r3 r4))\n                      (= (s3 i64) (l.add s1 s2))\n                      (ret s3))))"}, []any{"r1-7-pos-vmovemask-type", "(air-module t_mm\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m1 i64) (v.movemask (type (vec i64 2)) v))\n                      (= (m2 i64) (v.movemask v))\n                      (= (s i64) (l.add m1 m2))\n                      (ret s))))"}}
+	e6 := xaAirM4aCheckPassAll(r1PosUnpriv, nil, e5)
+	if (e6 == nil) {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {
-		return []any{nil, "xa-air-m4a-selftest", reverse(e4)}
+		return []any{nil, "xa-air-m4a-selftest", reverse(e6)}
 	}
 }
 

@@ -828,7 +828,16 @@ pub fn xa_std_parse_rparen(rem: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
 
 /// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 pub fn xa_std_parse_lisp(src: Val) -> Val {
-    let toks = xa_std_tok_loop(src, 0, src.len(), None);
+    let n = src.len();
+    let start = (if ((n >= 2) && (char_code(string_ref(src, 0)) == 35) && (char_code(string_ref(src, 1)) == 33)) { {
+    let nl = xa_std_skip_comment(src, 2, n);
+    if (nl < n) {
+        (nl + 1)
+    } else {
+        n
+    }
+} } else { 0 });
+    let toks = xa_std_tok_loop(src, start, n, None);
     xa_std_parse_loop(toks, vec![None], vec![0], vec![None])
 }
 

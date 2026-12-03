@@ -16,14 +16,20 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 
 ## Highlights
 
-- **Zero Surface Syntax Overhead**: Pure S-expression ASTs (`def`, `struct`, `data`, `match`, `module`, `import`) plus concise 1-token polymorphic defaults (`len`, `at`, `put`, `get`, `has`, `del`, `str`, `sym`, `int`, `cat`, `sub`, `byte`) compile directly to native x86-64 machine code (plus portable AIR / Linux AArch64 cross-compilation).
-- **Strictly Immutable & Pure by Default**: No mutable globals, no `setq`, no `while`, no heap write barriers. Every function with zero tags is pure by default; side effects require explicit transitive capability tags (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`), enforced statically across modules and at runtime.
-- **Gradual Types, Generic ADTs & In-Place Speed**: Optional type hints, generic `(data ...)` / `(struct ...)` with exhaustive O(1) `match`, scoped `(with-arena ...)` bump arenas, and explicit affine uniqueness (`!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`) that unlocks safe zero-allocation functional-but-in-place (FBIP) mutation and AVX2+FMA3 SIMD kernels.
-- **Built-In Formal Verification & Proof-Carrying Optimization**: Write inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` or `requires`/`ensures`/`decreases` clauses and verify them with one command — either zero-dependency native (`--verify-native`) or mechanized **Lean 4** (`--verify`, `0 sorry`), paired with a proof-carrying parallel E-graph optimizer (`--opt`).
-- **Fast Agent Loop, Native Speed & Concurrency**: Compiles **9.6x–25.4x faster** than C `-O2` / Rust `-O` (`~153 ms` cold `-O1`, `~29 ms` warm daemon `--fast`, `0.7 ms` `--eval-fast`), giving **6.3x–7.5x** faster end-to-end edit → compile → run iteration than C `-O2` on small programs (driven primarily by compile speed). In **pure steady-state runtime (compile time excluded)**, `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110 ms` vs `201 ms`) and **2.30x** on `parallel-batch` (`148 ms` vs `340 ms`), trails `gcc -O2` by ~9–16% on those workloads, and hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance)). Pure-by-default semantics also unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport.
-- **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable, semantics-preserving **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views (preserving Alien `;;` docblocks) on demand (`--render`), automatically in `git diff` (`--setup-git-diff`), or incrementally across the codebase in [`src_rendered/`](src_rendered/).
-- **Hardened W^X Sandboxing**: Run untrusted code in-process with W^X, fuel, and memory caps (`--sandbox` / `xa-jit-sandbox`), or in a Tier-2 OS-isolated `fork` + `RLIMIT_*` + `seccomp-bpf` subprocess (`--safe-jit` / `xa-jit-sandbox-isolated`).
-- **Self-Hosted Fixed Point**: All 22 compiler modules and 12 native CLI tools are written in pure Alien and verified to a byte-identical **Stage-2 == Stage-3** fixed point, backed by 504 kernel-checked Lean 4 theorems.
+- **Zero Syntax Overhead**: Pure S-expression ASTs with concise polymorphic defaults compile directly to native x86-64 and AArch64 machine code — built for agents to generate and transform without parser ceremony.
+- **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capability effects (such as `!io` or `!net`), enforced statically and at runtime.
+- **In-Place Native Speed**: Gradual types, generic ADTs, scoped arenas, and affine uniqueness unlock zero-allocation functional-but-in-place updates and AVX2 SIMD without sacrificing immutability.
+- **Built-In Formal Verification**: Inline refinement contracts verify in one command — via a zero-dependency native verifier or mechanized **Lean 4** (`0 sorry`) — alongside a proof-carrying E-graph optimizer.
+<!-- BENCH:HIGHLIGHTS_SPEED:START -->
+- **Fast Compilation & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (~149 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.87x**, Go by up to **1.94x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
+<!-- BENCH:HIGHLIGHTS_SPEED:END -->
+- **Unified Concurrency & Distribution**: Strict immutability unifies zero-copy multicore parallelism and Erlang-style local or networked actors under one safe message-passing model — no locks and no separate RPC layer.
+<!-- BENCH:HIGHLIGHTS_TOKENS:START -->
+- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages — **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
+<!-- BENCH:HIGHLIGHTS_TOKENS:END -->
+- **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/).
+- **Hardened Sandboxing**: Run untrusted agent code in-process with W^X, fuel, and memory limits, or inside an OS-isolated `seccomp-bpf` subprocess.
+- **Self-Hosted & Verified**: The entire compiler and toolchain are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 504 Lean 4 theorems.
 
 ---
 
@@ -225,7 +231,7 @@ build/alien --file parallel.aln --caps none --run main
 # => (9227465 14930352 55)
 ```
 
-For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective `recv-match`:
+For message-passing concurrency, spawn lean OS-thread actors with private heaps and selective `recv-match`. Like Erlang, strict immutability lets Alien unify local multicore concurrency and distributed multi-node messaging (`node-listen`, `node-connect`, `make-pid`) under the exact same `send` / `recv-match` paradigm — a location-transparent model that languages like Go and Rust cannot provide natively because of mutable shared memory and ownership constraints:
 
 ```lisp
 (data Msg
@@ -314,33 +320,39 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 ## Benchmarks at a Glance
 
-Head-to-head on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical output across all 7 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). Below we separate **pure compile time**, **pure steady-state runtime** (compile time excluded), and **combined end-to-end latency on small programs** (where compile time is a large share of total time):
+Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Pure compile time** and **pure steady-state runtime** (compile time excluded) are reported separately:
 
 ![Pure Compile Time — Cold Build Only](docs/assets/bench-compile-time.svg)
 
 ![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
 
-![End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](docs/assets/bench-edit-compile-run.svg)
-
 <!-- BENCH:HEADLINE_TABLE:START -->
-| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Python (CPython 3.12) |
-|---|---:|---:|---:|---:|
-| Cold Compile | **152.8 / 241.6 ms** | 603.3 / 2,328.7 ms | 1,011.2 / 3,887.0 ms | n/a |
-| `parse-audit` (`5.40 MB`, `576k` nodes) | **366.8 / 351.6 ms** | 814.3 / 2,429.6 ms | 1,937.2 / 4,088.0 ms | 2,009.5 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **255.6 / 316.0 ms** | 694.7 / 2,385.7 ms | 1,262.8 / 3,942.8 ms | 1,296.0 ms |
-| `parallel-batch` (`56` files, `2.80M` nodes) | **385.4 / 389.3 ms** | 948.0 / 2,456.5 ms | 1,975.1 / 4,226.9 ms | 2,454.9 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **107.4 ms** *(30.7 s/s)* | 2,254.0 / 3,958.0 ms | 3,836.7 / 6,860.5 ms | 452.9 ms |
-| Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 106 |
-| Code Size / Binary | **1,313 LOC / 326–351 KB** | 2,835 LOC / 72 KB | 2,452 LOC / 4.82 MB | 1,637 LOC |
+| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Cold Compile** | **148.8 / 239.8 ms** | 430.3 / 1,882.0 ms | 1,357.5 / 3,845.9 ms | 178.3 ms | 3,186.3 ms | n/a |
+| **Runtime:** `parse-audit` (`1.05M` nodes) | **393.8 / 296.2 ms** | 384.7 / 190.6 ms | 1,407.1 / 440.8 ms | 220.0 ms | 1,306.7 ms | 3,160.3 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **54.4 / 38.6 ms** | 52.2 / 38.7 ms | 127.1 / 36.6 ms | 75.0 ms | 430.0 ms | 959.4 ms |
+| **Runtime:** `parallel-batch` (`56` files, `2.89M` nodes) | **153.4 / 110.9 ms** | 242.8 / 84.2 ms | 705.2 / 207.1 ms | 159.0 ms | 879.1 ms | 1,765.4 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **61.6 ms** *(1-shot 108.5)* | 2,117.4 / 2,140.6 ms | 7,422.8 / 5,313.3 ms | 21,266.6 ms | 757.5 ms | 385.3 ms |
+| **Lean 4 Verify** (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
+| **Code Tokens / LOC / Binary** | **11.9k tok / 1,172 LOC / 405–462 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,321 LOC / 4.82 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In pure steady-state runtime (compile time excluded) on the `5.40 MB` corpus, Alien `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110.0` vs `201.0 ms`) and **2.30x** on `parallel-batch` (`147.7` vs `340.0 ms`, zero-copy `pmap` + `with-arena`), and trails `gcc -O2` by 9–16% (`100.9` / `127.8 ms`), while compiling **9.6x–25.4x faster** than C `-O2` / Rust `-O`.
+In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
-<sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state `30.7 ms`), whereas the C and Rust arms fork `cc`/`rustc` to compile generated code; it measures dynamic-codegen latency rather than compiler throughput.*
+<sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*
 
-For formal-verification and binary-footprint charts plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance)).
+### Verifiability & Token Efficiency
+
+Pure-by-default semantics, immutability, GC, and 1-token S-expression defaults let Alien mechanically extract unmodified functions to kernel-checked **Lean 4** with zero static safety hazards while using the fewest LLM tokens and lines of code across all 6 languages:
+
+![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](docs/assets/bench-verification.svg)
+
+![Agent Token Efficiency & Code Compactness](docs/assets/bench-tokens.svg)
+
+For full 6-language steady-state, verification-surface, token, and binary-footprint tables plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance)).
 
 ---
 
@@ -355,7 +367,7 @@ For formal-verification and binary-footprint charts plus SIMD/FBIP/daemon microb
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
 | **[Compiler Internals & Known Issues](docs/internals.md)** | 22-module compiler layout, `-O1`/`-O2` pass inventory, adaptive GC & symtab, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
 | **[AIR Design Spec](docs/AIR.md)** | Target-neutral Alien Intermediate Representation (`x86-64` & `aarch64`) design document |
-| **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 4-language & Lean 4 tables, SIMD/FBIP/daemon numbers, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
+| **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 6-language & Lean 4 tables, token efficiency, SIMD/FBIP/daemon numbers, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
 
 ---
 
@@ -367,7 +379,7 @@ For formal-verification and binary-footprint charts plus SIMD/FBIP/daemon microb
 - [`examples/`](examples/) — 5 runnable demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
 - [`src_rendered/`](src_rendered/) — Auto-generated multi-language views (`py/`, `js/`, `ts/`, `rust/`, `go/`, `erlang/`) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
 - [`docs/`](docs/) — User guides, API reference, verification & security specs, compiler internals, AIR design, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
-- [`bench/`](bench/) — 4-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
+- [`bench/`](bench/) — 6-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite (`bench/verify/`, `make verify`).
 - [`tests/regress/`](tests/regress/README) — Regression test corpus executed by the 24-phase `alien-test` suite.
 - [`bootstrap/`](bootstrap/) — Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
 - [`AGENTS.md`](AGENTS.md) — Compiler invariants, branch/worktree workflow, documentation routing, and adversarial review policy.

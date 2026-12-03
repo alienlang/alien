@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 464 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 471 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -7,8 +7,35 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -111,254 +138,254 @@ def xa_op_id_bad(op):
 
 # Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 def xa_op_id_a(op):
-    if (op == "add-ri"):
+    if al_equal(op, "add-ri"):
         return 11
-    elif (op == "add-rr"):
+    elif al_equal(op, "add-rr"):
         return 23
-    elif (op == "and-ri"):
+    elif al_equal(op, "and-ri"):
         return 31
-    elif (op == "and-rr"):
+    elif al_equal(op, "and-rr"):
         return 26
-    elif (op == "adc-rr"):
+    elif al_equal(op, "adc-rr"):
         return 29
-    elif (op == "ascii"):
+    elif al_equal(op, "ascii"):
         return 48
-    elif (op == "align8"):
+    elif al_equal(op, "align8"):
         return 50
-    elif (op == "align16"):
+    elif al_equal(op, "align16"):
         return 51
-    elif (op == "addsd-xx"):
+    elif al_equal(op, "addsd-xx"):
         return 86
-    elif (op == "addpd-xx"):
+    elif al_equal(op, "addpd-xx"):
         return 99
-    elif (op == "addss-xx"):
+    elif al_equal(op, "addss-xx"):
         return 118
     else:
         return xa_op_id_bad(op)
 
 # Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
 def xa_op_id_c(op):
-    if (op == "cmp-ri"):
+    if al_equal(op, "cmp-ri"):
         return 10
-    elif (op == "cmp-rr"):
+    elif al_equal(op, "cmp-rr"):
         return 22
-    elif (op == "call"):
+    elif al_equal(op, "call"):
         return 9
-    elif (op == "call-r"):
+    elif al_equal(op, "call-r"):
         return 59
-    elif (op == "cpuid"):
+    elif al_equal(op, "cpuid"):
         return 103
-    elif (op == "cqo"):
+    elif al_equal(op, "cqo"):
         return 52
-    elif (op == "cmovcc"):
+    elif al_equal(op, "cmovcc"):
         return 76
-    elif (op == "cvtsi2sd-xr"):
+    elif al_equal(op, "cvtsi2sd-xr"):
         return 92
-    elif (op == "cvttsd2si-rx"):
+    elif al_equal(op, "cvttsd2si-rx"):
         return 93
-    elif (op == "cvtss2sd-xx"):
+    elif al_equal(op, "cvtss2sd-xx"):
         return 116
-    elif (op == "cvtsd2ss-xx"):
+    elif al_equal(op, "cvtsd2ss-xx"):
         return 117
     else:
         return xa_op_id_bad(op)
 
 # Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
 def xa_op_id_m(op):
-    if (op == "mov-rr"):
+    if al_equal(op, "mov-rr"):
         return 1
-    elif (op == "mov-rm"):
+    elif al_equal(op, "mov-rm"):
         return 2
-    elif (op == "mov-mr"):
+    elif al_equal(op, "mov-mr"):
         return 3
-    elif (op == "mov-ri"):
+    elif al_equal(op, "mov-ri"):
         return 4
-    elif (op == "mov-rrip"):
+    elif al_equal(op, "mov-rrip"):
         return 16
-    elif (op == "mov-ripr"):
+    elif al_equal(op, "mov-ripr"):
         return 17
-    elif (op == "mov-mr8"):
+    elif al_equal(op, "mov-mr8"):
         return 39
-    elif (op == "movzx-rm8"):
+    elif al_equal(op, "movzx-rm8"):
         return 38
-    elif (op == "movzx-rx8"):
+    elif al_equal(op, "movzx-rx8"):
         return 40
-    elif (op == "mov-xr8"):
+    elif al_equal(op, "mov-xr8"):
         return 41
-    elif (op == "mov-rx32"):
+    elif al_equal(op, "mov-rx32"):
         return 42
     else:
         return xa_op_id_m2(op)
 
 # Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
 def xa_op_id_m2(op):
-    if (op == "mov-xr32"):
+    if al_equal(op, "mov-xr32"):
         return 43
-    elif (op == "mov-rx64"):
+    elif al_equal(op, "mov-rx64"):
         return 44
-    elif (op == "mov-xr64"):
+    elif al_equal(op, "mov-xr64"):
         return 45
-    elif (op == "mov-rr32"):
+    elif al_equal(op, "mov-rr32"):
         return 56
-    elif (op == "mov-rgs"):
+    elif al_equal(op, "mov-rgs"):
         return 70
-    elif (op == "mov-gsr"):
+    elif al_equal(op, "mov-gsr"):
         return 71
-    elif (op == "mul-r"):
+    elif al_equal(op, "mul-r"):
         return 63
-    elif (op == "movq-xr"):
+    elif al_equal(op, "movq-xr"):
         return 79
-    elif (op == "movq-rx"):
+    elif al_equal(op, "movq-rx"):
         return 80
-    elif (op == "movdqu-xm"):
+    elif al_equal(op, "movdqu-xm"):
         return 81
-    elif (op == "mulsd-xx"):
+    elif al_equal(op, "mulsd-xx"):
         return 88
-    elif (op == "mulpd-xx"):
+    elif al_equal(op, "mulpd-xx"):
         return 100
-    elif (op == "movsd-xx"):
+    elif al_equal(op, "movsd-xx"):
         return 94
-    elif (op == "movsd-xm"):
+    elif al_equal(op, "movsd-xm"):
         return 95
-    elif (op == "movsd-mx"):
+    elif al_equal(op, "movsd-mx"):
         return 96
-    elif (op == "movupd-xm"):
+    elif al_equal(op, "movupd-xm"):
         return 97
-    elif (op == "movupd-mx"):
+    elif al_equal(op, "movupd-mx"):
         return 98
-    elif (op == "movss-xm"):
+    elif al_equal(op, "movss-xm"):
         return 114
-    elif (op == "movss-mx"):
+    elif al_equal(op, "movss-mx"):
         return 115
-    elif (op == "mulss-xx"):
+    elif al_equal(op, "mulss-xx"):
         return 119
-    elif (op == "movsxd-rx32"):
+    elif al_equal(op, "movsxd-rx32"):
         return 120
-    elif (op == "mov-rm32"):
+    elif al_equal(op, "mov-rm32"):
         return 135
-    elif (op == "mov-mr32"):
+    elif al_equal(op, "mov-mr32"):
         return 136
-    elif (op == "movzx-rb"):
+    elif al_equal(op, "movzx-rb"):
         return 141
-    elif (op == "mov-mi64"):
+    elif al_equal(op, "mov-mi64"):
         return 142
-    elif (op == "movsx-rm16"):
+    elif al_equal(op, "movsx-rm16"):
         return 143
-    elif (op == "mov-mr16"):
+    elif al_equal(op, "mov-mr16"):
         return 144
-    elif (op == "movsx-rr"):
+    elif al_equal(op, "movsx-rr"):
         return 145
-    elif (op == "mov-gsi64"):
+    elif al_equal(op, "mov-gsi64"):
         return 150
     else:
         return xa_op_id_bad(op)
 
 # Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
 def xa_op_id_p(op):
-    if (op == "push"):
+    if al_equal(op, "push"):
         return 18
-    elif (op == "pop"):
+    elif al_equal(op, "pop"):
         return 19
-    elif (op == "push-i"):
+    elif al_equal(op, "push-i"):
         return 20
-    elif (op == "popcnt-rr"):
+    elif al_equal(op, "popcnt-rr"):
         return 69
-    elif (op == "pause"):
+    elif al_equal(op, "pause"):
         return 75
-    elif (op == "pcmpeqb-xx"):
+    elif al_equal(op, "pcmpeqb-xx"):
         return 82
-    elif (op == "por-xx"):
+    elif al_equal(op, "por-xx"):
         return 83
-    elif (op == "pmovmskb-rx"):
+    elif al_equal(op, "pmovmskb-rx"):
         return 84
-    elif (op == "punpcklqdq-xx"):
+    elif al_equal(op, "punpcklqdq-xx"):
         return 85
     else:
         return xa_op_id_bad(op)
 
 # Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
 def xa_op_id_s(op):
-    if (op == "sub-ri"):
+    if al_equal(op, "sub-ri"):
         return 12
-    elif (op == "sub-rr"):
+    elif al_equal(op, "sub-rr"):
         return 24
-    elif (op == "sbb-rr"):
+    elif al_equal(op, "sbb-rr"):
         return 30
-    elif (op == "shl-ri"):
+    elif al_equal(op, "shl-ri"):
         return 34
-    elif (op == "shr-ri"):
+    elif al_equal(op, "shr-ri"):
         return 35
-    elif (op == "sar-ri"):
+    elif al_equal(op, "sar-ri"):
         return 36
-    elif (op == "syscall"):
+    elif al_equal(op, "syscall"):
         return 53
-    elif (op == "shl-rcl"):
+    elif al_equal(op, "shl-rcl"):
         return 57
-    elif (op == "shr-rcl"):
+    elif al_equal(op, "shr-rcl"):
         return 58
-    elif (op == "sar-rcl"):
+    elif al_equal(op, "sar-rcl"):
         return 67
-    elif (op == "subsd-xx"):
+    elif al_equal(op, "subsd-xx"):
         return 87
-    elif (op == "sqrtsd-xx"):
+    elif al_equal(op, "sqrtsd-xx"):
         return 90
-    elif (op == "setcc"):
+    elif al_equal(op, "setcc"):
         return 140
     else:
         return xa_op_id_bad(op)
 
 # Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 def xa_op_id_v(op):
-    if (op == "vzeroupper"):
+    if al_equal(op, "vzeroupper"):
         return 105
-    elif (op == "vmovupd-ym"):
+    elif al_equal(op, "vmovupd-ym"):
         return 106
-    elif (op == "vmovupd-my"):
+    elif al_equal(op, "vmovupd-my"):
         return 107
-    elif (op == "vaddpd-yyy"):
+    elif al_equal(op, "vaddpd-yyy"):
         return 108
-    elif (op == "vmulpd-yyy"):
+    elif al_equal(op, "vmulpd-yyy"):
         return 109
-    elif (op == "vfmadd231pd-yyy"):
+    elif al_equal(op, "vfmadd231pd-yyy"):
         return 110
-    elif (op == "vbroadcastsd-ym"):
+    elif al_equal(op, "vbroadcastsd-ym"):
         return 111
-    elif (op == "vextractf128-xyi"):
+    elif al_equal(op, "vextractf128-xyi"):
         return 112
-    elif (op == "vpxor-yyy"):
+    elif al_equal(op, "vpxor-yyy"):
         return 113
     else:
         return xa_op_id_v2(op)
 
 # Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
 def xa_op_id_v2(op):
-    if (op == "vmovups-ym"):
+    if al_equal(op, "vmovups-ym"):
         return 121
-    elif (op == "vmovups-my"):
+    elif al_equal(op, "vmovups-my"):
         return 122
-    elif (op == "vaddps-yyy"):
+    elif al_equal(op, "vaddps-yyy"):
         return 123
-    elif (op == "vmulps-yyy"):
+    elif al_equal(op, "vmulps-yyy"):
         return 124
-    elif (op == "vfmadd231ps-yyy"):
+    elif al_equal(op, "vfmadd231ps-yyy"):
         return 125
-    elif (op == "vbroadcastss-ym"):
+    elif al_equal(op, "vbroadcastss-ym"):
         return 126
-    elif (op == "vmovdqu-ym"):
+    elif al_equal(op, "vmovdqu-ym"):
         return 127
-    elif (op == "vmovdqu-my"):
+    elif al_equal(op, "vmovdqu-my"):
         return 128
-    elif (op == "vpaddd-yyy"):
+    elif al_equal(op, "vpaddd-yyy"):
         return 129
-    elif (op == "vpmulld-yyy"):
+    elif al_equal(op, "vpmulld-yyy"):
         return 130
-    elif (op == "vpcmpeqb-yyy"):
+    elif al_equal(op, "vpcmpeqb-yyy"):
         return 131
-    elif (op == "vpmovmskb-ry"):
+    elif al_equal(op, "vpmovmskb-ry"):
         return 132
-    elif (op == "vpbroadcastb-yx"):
+    elif al_equal(op, "vpbroadcastb-yx"):
         return 133
-    elif (op == "vcvtps2pd-ym"):
+    elif al_equal(op, "vcvtps2pd-ym"):
         return 134
     else:
         return xa_op_id_bad(op)
@@ -367,145 +394,145 @@ def xa_op_id_v2(op):
 def xa_op_id(op):
     if numberp(op):
         return op
-    elif (al_len(op) == 0):
+    elif al_num_eq(al_len(op), 0):
         raise RuntimeError("Empty IR opcode")
     else:
-        match al_at(op, 0):
-            case 97:
-                return xa_op_id_a(op)
-            case 98:
-                if (op == "bsf-rr"):
-                    return 78
-                elif (op == "bsr-rr"):
-                    return 139
-                elif (op == "bswap32"):
-                    return 138
-                else:
-                    return xa_op_id_bad(op)
-            case 99:
-                return xa_op_id_c(op)
-            case 100:
-                if (op == "div-r"):
-                    return 65
-                elif (op == "divsd-xx"):
-                    return 89
-                else:
-                    return xa_op_id_bad(op)
-            case 105:
-                if (op == "imul-rr"):
-                    return 37
-                elif (op == "imul-r"):
-                    return 64
-                elif (op == "idiv-r"):
-                    return 66
-                elif (op == "imul-rri"):
-                    return 77
-                else:
-                    return xa_op_id_bad(op)
-            case 106:
-                if (op == "jcc"):
-                    return 5
-                elif (op == "jcc-s"):
-                    return 6
-                elif (op == "jmp"):
-                    return 7
-                elif (op == "jmp-s"):
-                    return 8
-                elif (op == "jmp-r"):
-                    return 60
-                else:
-                    return xa_op_id_bad(op)
-            case 108:
-                if (op == "label"):
-                    return 0
-                elif (op == "lea-rm"):
-                    return 14
-                elif (op == "lea-rip"):
-                    return 15
-                elif (op == "lea-sib"):
-                    return 148
-                elif (op == "lock-xadd-mr"):
-                    return 72
-                elif (op == "lock-xchg-mr"):
-                    return 73
-                elif (op == "lock-cmpxchg-mr"):
-                    return 74
-                else:
-                    return xa_op_id_bad(op)
-            case 109:
-                return xa_op_id_m(op)
-            case 110:
-                if (op == "neg-r"):
-                    return 61
-                elif (op == "not-r"):
-                    return 62
-                else:
-                    return xa_op_id_bad(op)
-            case 111:
-                if (op == "or-rr"):
-                    return 25
-                elif (op == "or-ri"):
-                    return 32
-                else:
-                    return xa_op_id_bad(op)
-            case 112:
-                return xa_op_id_p(op)
-            case 113:
-                if (op == "quad-data"):
-                    return 46
-                elif (op == "quad-label"):
-                    return 47
-                else:
-                    return xa_op_id_bad(op)
-            case 114:
-                if (op == "ret"):
-                    return 21
-                elif (op == "rep-movsb"):
-                    return 54
-                elif (op == "rep-movsq"):
-                    return 55
-                elif (op == "rdtsc"):
-                    return 68
-                elif (op == "ror-ri32"):
-                    return 137
-                else:
-                    return xa_op_id_bad(op)
-            case 115:
-                return xa_op_id_s(op)
-            case 116:
-                if (op == "test-ri"):
-                    return 13
-                elif (op == "test-rr"):
-                    return 28
-                else:
-                    return xa_op_id_bad(op)
-            case 117:
-                if (op == "ucomisd-xx"):
-                    return 91
-                elif (op == "unpcklpd-xx"):
-                    return 101
-                elif (op == "unpckhpd-xx"):
-                    return 102
-                else:
-                    return xa_op_id_bad(op)
-            case 118:
-                return xa_op_id_v(op)
-            case 120:
-                if (op == "xor-rr"):
-                    return 27
-                elif (op == "xor-ri"):
-                    return 33
-                elif (op == "xgetbv"):
-                    return 104
-                else:
-                    return xa_op_id_bad(op)
-            case 122:
-                if (op == "zero-bytes"):
-                    return 49
-                else:
-                    return xa_op_id_bad(op)
-            case _:
+        __xar_case_k = al_at(op, 0)
+        if al_equal(__xar_case_k, 97):
+            return xa_op_id_a(op)
+        elif al_equal(__xar_case_k, 98):
+            if al_equal(op, "bsf-rr"):
+                return 78
+            elif al_equal(op, "bsr-rr"):
+                return 139
+            elif al_equal(op, "bswap32"):
+                return 138
+            else:
                 return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 99):
+            return xa_op_id_c(op)
+        elif al_equal(__xar_case_k, 100):
+            if al_equal(op, "div-r"):
+                return 65
+            elif al_equal(op, "divsd-xx"):
+                return 89
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 105):
+            if al_equal(op, "imul-rr"):
+                return 37
+            elif al_equal(op, "imul-r"):
+                return 64
+            elif al_equal(op, "idiv-r"):
+                return 66
+            elif al_equal(op, "imul-rri"):
+                return 77
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 106):
+            if al_equal(op, "jcc"):
+                return 5
+            elif al_equal(op, "jcc-s"):
+                return 6
+            elif al_equal(op, "jmp"):
+                return 7
+            elif al_equal(op, "jmp-s"):
+                return 8
+            elif al_equal(op, "jmp-r"):
+                return 60
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 108):
+            if al_equal(op, "label"):
+                return 0
+            elif al_equal(op, "lea-rm"):
+                return 14
+            elif al_equal(op, "lea-rip"):
+                return 15
+            elif al_equal(op, "lea-sib"):
+                return 148
+            elif al_equal(op, "lock-xadd-mr"):
+                return 72
+            elif al_equal(op, "lock-xchg-mr"):
+                return 73
+            elif al_equal(op, "lock-cmpxchg-mr"):
+                return 74
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 109):
+            return xa_op_id_m(op)
+        elif al_equal(__xar_case_k, 110):
+            if al_equal(op, "neg-r"):
+                return 61
+            elif al_equal(op, "not-r"):
+                return 62
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 111):
+            if al_equal(op, "or-rr"):
+                return 25
+            elif al_equal(op, "or-ri"):
+                return 32
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 112):
+            return xa_op_id_p(op)
+        elif al_equal(__xar_case_k, 113):
+            if al_equal(op, "quad-data"):
+                return 46
+            elif al_equal(op, "quad-label"):
+                return 47
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 114):
+            if al_equal(op, "ret"):
+                return 21
+            elif al_equal(op, "rep-movsb"):
+                return 54
+            elif al_equal(op, "rep-movsq"):
+                return 55
+            elif al_equal(op, "rdtsc"):
+                return 68
+            elif al_equal(op, "ror-ri32"):
+                return 137
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 115):
+            return xa_op_id_s(op)
+        elif al_equal(__xar_case_k, 116):
+            if al_equal(op, "test-ri"):
+                return 13
+            elif al_equal(op, "test-rr"):
+                return 28
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 117):
+            if al_equal(op, "ucomisd-xx"):
+                return 91
+            elif al_equal(op, "unpcklpd-xx"):
+                return 101
+            elif al_equal(op, "unpckhpd-xx"):
+                return 102
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 118):
+            return xa_op_id_v(op)
+        elif al_equal(__xar_case_k, 120):
+            if al_equal(op, "xor-rr"):
+                return 27
+            elif al_equal(op, "xor-ri"):
+                return 33
+            elif al_equal(op, "xgetbv"):
+                return 104
+            else:
+                return xa_op_id_bad(op)
+        elif al_equal(__xar_case_k, 122):
+            if al_equal(op, "zero-bytes"):
+                return 49
+            else:
+                return xa_op_id_bad(op)
+        else:
+            return xa_op_id_bad(op)
 
 # Tail-recursively convert any string-head IR instructions into dense numeric-opcode form.
 def xa_norm_insts_loop(xs, acc):
@@ -558,7 +585,7 @@ def xa_asm_is_xa_sym_p(s):
         return None
     else:
         st = string_downcase(str(s))
-        return ((al_len(st) >= 3) and (al_sub(st, 0, 3) == "xa-"))
+        return (al_bool((al_len(st) >= 3)) and al_equal(al_sub(st, 0, 3), "xa-"))
 
 # Reject nested xa-asm/xa-emit/xa-cmod-upd/xa-fnctx-upd macros inside instruction pipelines.
 def xa_asm_forbid_nested_p(s):
@@ -566,7 +593,7 @@ def xa_asm_forbid_nested_p(s):
         return None
     else:
         st = string_downcase(str(s))
-        return ((st == "xa-asm") or ((st == "xa-emit") or ((st == "xa-cmod-upd") or (st == "xa-fnctx-upd"))))
+        return (al_equal(st, "xa-asm") or (al_equal(st, "xa-emit") or (al_equal(st, "xa-cmod-upd") or al_equal(st, "xa-fnctx-upd"))))
 
 # Verify an S-expression operand list is nil-terminated before macro-expanding IR steps.
 def xa_asm_proper_list_p(xs):
@@ -594,13 +621,13 @@ def xa_asm_step(op):
         id = xa_op_id(mn)
         args = tail(op)
         n = xa_list_len(args)
-        if (n == 0):
+        if al_equal(n, 0):
             return [sym("xa-op0"), id]
-        elif (n == 1):
+        elif al_equal(n, 1):
             return [sym("xa-op1"), id, nth(0, args)]
-        elif (n == 2):
+        elif al_equal(n, 2):
             return [sym("xa-op2"), id, nth(0, args), nth(1, args)]
-        elif (n == 3):
+        elif al_equal(n, 3):
             return [sym("xa-op3"), id, nth(0, args), nth(1, args), nth(2, args)]
         else:
             raise RuntimeError(("xa-asm: invalid operand count for " + mn))
@@ -720,41 +747,41 @@ defmacro(xa_emit, (_rest % ops), cons(sym("->>"), cons(mod, xa_emit_steps_loop(o
 # Generated labels are NAME.L<n> with a per-routine counter (deterministic).
 # Map Alien-S register names (rax..r15 plus heap-ptr=r12, heap-limit=r13) to hardware numbers 0..15.
 def xa_sys_reg_num(nm):
-    if (nm == "rax"):
+    if al_equal(nm, "rax"):
         return 0
-    elif (nm == "rcx"):
+    elif al_equal(nm, "rcx"):
         return 1
-    elif (nm == "rdx"):
+    elif al_equal(nm, "rdx"):
         return 2
-    elif (nm == "rbx"):
+    elif al_equal(nm, "rbx"):
         return 3
-    elif (nm == "rsp"):
+    elif al_equal(nm, "rsp"):
         return 4
-    elif (nm == "rbp"):
+    elif al_equal(nm, "rbp"):
         return 5
-    elif (nm == "rsi"):
+    elif al_equal(nm, "rsi"):
         return 6
-    elif (nm == "rdi"):
+    elif al_equal(nm, "rdi"):
         return 7
-    elif (nm == "r8"):
+    elif al_equal(nm, "r8"):
         return 8
-    elif (nm == "r9"):
+    elif al_equal(nm, "r9"):
         return 9
-    elif (nm == "r10"):
+    elif al_equal(nm, "r10"):
         return 10
-    elif (nm == "r11"):
+    elif al_equal(nm, "r11"):
         return 11
-    elif (nm == "r12"):
+    elif al_equal(nm, "r12"):
         return 12
-    elif (nm == "r13"):
+    elif al_equal(nm, "r13"):
         return 13
-    elif (nm == "r14"):
+    elif al_equal(nm, "r14"):
         return 14
-    elif (nm == "r15"):
+    elif al_equal(nm, "r15"):
         return 15
-    elif (nm == "heap-ptr"):
+    elif al_equal(nm, "heap-ptr"):
         return 12
-    elif (nm == "heap-limit"):
+    elif al_equal(nm, "heap-limit"):
         return 13
     else:
         return None
@@ -768,33 +795,33 @@ def xa_sys_sym_name(x):
 
 # Check that an Alien-S numeric literal is a non-float fixnum within the 63-bit signed range.
 def xa_sys_int_p(v):
-    return (numberp(v) and ((not f64p(v)) and ((v >= -4611686018427387904) and (v <= 4611686018427387903))))
+    return (numberp(v) and (al_bool((not f64p(v))) and (al_bool((v >= -4611686018427387904)) and al_bool((v <= 4611686018427387903)))))
 
 # Validate that an Alien-S immediate or displacement fits in a signed 32-bit x86-64 encoding.
 def xa_sys_i32_p(v):
-    return (((v >= -2147483648) and (v <= 2147483647)) if al_truthy(xa_sys_int_p(v)) else None)
+    return ((al_bool((v >= -2147483648)) and al_bool((v <= 2147483647))) if al_truthy(xa_sys_int_p(v)) else None)
 
 # Validate that an Alien-S 64-bit shift count is an integer in 0..63.
 def xa_sys_shift_p(v):
-    return (((v >= 0) and (v <= 63)) if al_truthy(xa_sys_int_p(v)) else None)
+    return ((al_bool((v >= 0)) and al_bool((v <= 63))) if al_truthy(xa_sys_int_p(v)) else None)
 
 # Validate that an integer register operand is a valid x86-64 GPR index 0..15.
 def xa_sys_reg_p(v):
-    return (((v >= 0) and (v <= 15)) if al_truthy(xa_sys_int_p(v)) else None)
+    return ((al_bool((v >= 0)) and al_bool((v <= 15))) if al_truthy(xa_sys_int_p(v)) else None)
 
 # Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64.
 def xa_sys_i64_p(v):
-    return (numberp(v) and ((not f64p(v)) and ((v >= (0 - (2147483648 * 4294967296))) and (v < (4294967296 * 4294967296)))))
+    return (numberp(v) and (al_bool((not f64p(v))) and (al_bool((v >= (0 - (2147483648 * 4294967296)))) and al_bool((v < (4294967296 * 4294967296))))))
 
 # Test whether a string begins with a given prefix without allocating slices when too short.
 def xa_sys_prefix_p(str1, pfx):
-    return ((al_len(str1) >= al_len(pfx)) and (al_sub(str1, 0, al_len(pfx)) == pfx))
+    return (al_bool((al_len(str1) >= al_len(pfx))) and al_equal(al_sub(str1, 0, al_len(pfx)), pfx))
 
 # Linear substring search used to classify Alien-S label names and allocator patterns.
 def xa_sys_contains_loop(str1, pat, i):
     if ((i + al_len(pat)) > al_len(str1)):
         return None
-    elif (al_sub(str1, i, (i + al_len(pat))) == pat):
+    elif al_equal(al_sub(str1, i, (i + al_len(pat))), pat):
         return True
     else:
         return xa_sys_contains_loop(str1, pat, (i + 1))
@@ -816,7 +843,7 @@ def xa_sys_gen_name_p(nm, pfx):
 def xa_sys_env_find(env, nm):
     if (env is None):
         return None
-    elif (head(head(env)) == nm):
+    elif al_equal(head(head(env)), nm):
         return nth(1, head(env))
     else:
         return xa_sys_env_find(tail(env), nm)
@@ -837,7 +864,7 @@ def xa_sys_reg_of(x, env):
 def xa_sys_memq(x, xs):
     if (xs is None):
         return None
-    elif (head(xs) == x):
+    elif al_equal(head(xs), x):
         return True
     else:
         return xa_sys_memq(x, tail(xs))
@@ -872,7 +899,7 @@ def xa_sys_state_size():
 
 # Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
 def xa_sys_st_set_loop(xs, i, v, k, acc):
-    if (k == i):
+    if al_equal(k, i):
         return xa_sys_revapp(acc, cons(v, tail(xs)))
     else:
         return xa_sys_st_set_loop(tail(xs), i, v, (k + 1), cons(head(xs), acc))
@@ -975,7 +1002,7 @@ def xa_sys_abi_static(nm):
 def xa_sys_abi_extern(nm, xs):
     if (xs is None):
         return None
-    elif (head(head(xs)) == nm):
+    elif al_equal(head(head(xs)), nm):
         return nth(1, head(xs))
     else:
         return xa_sys_abi_extern(nm, tail(xs))
@@ -990,7 +1017,7 @@ def xa_sys_abi_of(nm, st):
 
 # Reject calls or jumps to GC-capable routines unless the enclosing Alien-S routine declares (may-gc).
 def xa_sys_check_gc(st, g, what):
-    if ((g == "gc") and (nth(5, st) is None)):
+    if (al_equal(g, "gc") and (nth(5, st) is None)):
         return xa_sys_err(st, ("call to GC-capable routine " + what + " from a routine not marked (may-gc)"))
     else:
         return st
@@ -1019,54 +1046,54 @@ def xa_sys_target_op(x):
 # ---- condition codes ----
 # Translate an Alien-S condition keyword (eq/ult/lt/ovf/...) to the x86-64 IR condition code.
 def xa_sys_cc(nm):
-    if (nm == "eq"):
+    if al_equal(nm, "eq"):
         return "e"
-    elif (nm == "ne"):
+    elif al_equal(nm, "ne"):
         return "ne"
-    elif (nm == "ult"):
+    elif al_equal(nm, "ult"):
         return "b"
-    elif (nm == "uge"):
+    elif al_equal(nm, "uge"):
         return "ae"
-    elif (nm == "ule"):
+    elif al_equal(nm, "ule"):
         return "be"
-    elif (nm == "ugt"):
+    elif al_equal(nm, "ugt"):
         return "a"
-    elif (nm == "lt"):
+    elif al_equal(nm, "lt"):
         return "l"
-    elif (nm == "ge"):
+    elif al_equal(nm, "ge"):
         return "ge"
-    elif (nm == "le"):
+    elif al_equal(nm, "le"):
         return "le"
-    elif (nm == "gt"):
+    elif al_equal(nm, "gt"):
         return "g"
-    elif (nm == "ovf"):
+    elif al_equal(nm, "ovf"):
         return "o"
     else:
         return None
 
 # Translate an Alien-S condition keyword to its negated x86-64 IR condition code for branch inversion.
 def xa_sys_cc_inv(nm):
-    if (nm == "eq"):
+    if al_equal(nm, "eq"):
         return "ne"
-    elif (nm == "ne"):
+    elif al_equal(nm, "ne"):
         return "e"
-    elif (nm == "ult"):
+    elif al_equal(nm, "ult"):
         return "ae"
-    elif (nm == "uge"):
+    elif al_equal(nm, "uge"):
         return "b"
-    elif (nm == "ule"):
+    elif al_equal(nm, "ule"):
         return "a"
-    elif (nm == "ugt"):
+    elif al_equal(nm, "ugt"):
         return "be"
-    elif (nm == "lt"):
+    elif al_equal(nm, "lt"):
         return "ge"
-    elif (nm == "ge"):
+    elif al_equal(nm, "ge"):
         return "l"
-    elif (nm == "le"):
+    elif al_equal(nm, "le"):
         return "g"
-    elif (nm == "gt"):
+    elif al_equal(nm, "gt"):
         return "le"
-    elif (nm == "ovf"):
+    elif al_equal(nm, "ovf"):
         return "no"
     else:
         return None
@@ -1079,37 +1106,37 @@ def xa_sys_cc_raw_p(c):
 # operand roles: r register, i 32-bit imm, I 64-bit imm, d 32-bit displacement, s shift 0..63, t 32-bit tls offset,
 # l label string, c condition-code string
 def xa_sys_spec(mn):
-    if (mn == "mov-rr"):
+    if al_equal(mn, "mov-rr"):
         return "rr"
-    elif (mn == "mov-ri"):
+    elif al_equal(mn, "mov-ri"):
         return "rI"
-    elif (mn == "mov-rm"):
+    elif al_equal(mn, "mov-rm"):
         return "rrd"
-    elif (mn == "mov-mr"):
+    elif al_equal(mn, "mov-mr"):
         return "rdr"
-    elif (mn == "mov-mr8"):
+    elif al_equal(mn, "mov-mr8"):
         return "rdr"
-    elif (mn == "movzx-rm8"):
+    elif al_equal(mn, "movzx-rm8"):
         return "rrd"
-    elif (mn == "lea-rm"):
+    elif al_equal(mn, "lea-rm"):
         return "rrd"
-    elif (mn == "lea-rip"):
+    elif al_equal(mn, "lea-rip"):
         return "rl"
-    elif (mn == "mov-rrip"):
+    elif al_equal(mn, "mov-rrip"):
         return "rl"
-    elif (mn == "mov-rgs"):
+    elif al_equal(mn, "mov-rgs"):
         return "rt"
-    elif (mn == "mov-gsr"):
+    elif al_equal(mn, "mov-gsr"):
         return "tr"
-    elif (mn == "mov-rm32"):
+    elif al_equal(mn, "mov-rm32"):
         return "rrd"
-    elif (mn == "mov-mr32"):
+    elif al_equal(mn, "mov-mr32"):
         return "rdr"
     elif al_truthy(xa_sys_memq(mn, ["lock-xadd-mr", "lock-xchg-mr", "lock-cmpxchg-mr"])):
         return "rdr"
-    elif (mn == "ror-ri32"):
+    elif al_equal(mn, "ror-ri32"):
         return "rk"
-    elif (mn == "bswap32"):
+    elif al_equal(mn, "bswap32"):
         return "r"
     elif al_truthy(xa_sys_memq(mn, ["mov-rx64", "mov-xr64", "movzx-rx8", "mov-xr8", "mov-rx32", "mov-xr32"])):
         return "rrr"
@@ -1124,9 +1151,9 @@ def xa_sys_spec2(mn):
         return "rr"
     elif al_truthy(xa_sys_memq(mn, ["shl-ri", "shr-ri", "sar-ri"])):
         return "rs"
-    elif (mn == "imul-rri"):
+    elif al_equal(mn, "imul-rri"):
         return "rri"
-    elif (mn == "cmovcc"):
+    elif al_equal(mn, "cmovcc"):
         return "crr"
     elif al_truthy(xa_sys_memq(mn, ["neg-r", "not-r", "push", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mul-r", "imul-r", "div-r", "idiv-r", "call-r", "jmp-r"])):
         return "r"
@@ -1137,31 +1164,31 @@ def xa_sys_spec2(mn):
 
 # Validate one lowered operand against its single-character role code (r/i/I/d/s/k/t/l/c).
 def xa_sys_arg_bad(c, a):
-    if (c == "r"):
-        return (not al_truthy(xa_sys_reg_p(a)))
-    elif (c == "i"):
-        return (not al_truthy(xa_sys_i32_p(a)))
-    elif (c == "I"):
-        return (not al_truthy(xa_sys_i64_p(a)))
-    elif (c == "d"):
-        return (not al_truthy(xa_sys_i32_p(a)))
-    elif (c == "s"):
-        return (not al_truthy(xa_sys_shift_p(a)))
-    elif (c == "k"):
-        return (not (al_truthy(xa_sys_shift_p(a)) and (a <= 31)))
-    elif (c == "t"):
-        return (not al_truthy(xa_sys_i32_p(a)))
-    elif (c == "l"):
-        return (not stringp(a))
-    elif (c == "c"):
-        return (not (stringp(a) and al_truthy(xa_sys_cc_raw_p(a))))
+    if al_equal(c, "r"):
+        return al_bool((not al_truthy(xa_sys_reg_p(a))))
+    elif al_equal(c, "i"):
+        return al_bool((not al_truthy(xa_sys_i32_p(a))))
+    elif al_equal(c, "I"):
+        return al_bool((not al_truthy(xa_sys_i64_p(a))))
+    elif al_equal(c, "d"):
+        return al_bool((not al_truthy(xa_sys_i32_p(a))))
+    elif al_equal(c, "s"):
+        return al_bool((not al_truthy(xa_sys_shift_p(a))))
+    elif al_equal(c, "k"):
+        return al_bool((not (al_truthy(xa_sys_shift_p(a)) and (a <= 31))))
+    elif al_equal(c, "t"):
+        return al_bool((not al_truthy(xa_sys_i32_p(a))))
+    elif al_equal(c, "l"):
+        return al_bool((not stringp(a)))
+    elif al_equal(c, "c"):
+        return al_bool((not (stringp(a) and al_truthy(xa_sys_cc_raw_p(a)))))
     else:
         return True
 
 # Scan lowered operands against an op's spec string, returning the first failing index or nil.
 def xa_sys_args_bad_at(spec, args, i):
     if (args is None):
-        if (i == al_len(spec)):
+        if al_equal(i, al_len(spec)):
             return None
         else:
             return i
@@ -1180,19 +1207,19 @@ def xa_sys_first_write_ops():
 def xa_sys_writes(mn, args):
     if al_truthy(xa_sys_memq(mn, xa_sys_first_write_ops())):
         return [head(args)]
-    elif (mn == "cmovcc"):
+    elif al_equal(mn, "cmovcc"):
         return [nth(1, args)]
     elif al_truthy(xa_sys_memq(mn, ["lock-xadd-mr", "lock-xchg-mr"])):
         return [nth(2, args)]
-    elif (mn == "lock-cmpxchg-mr"):
+    elif al_equal(mn, "lock-cmpxchg-mr"):
         return [0]
     elif al_truthy(xa_sys_memq(mn, ["mul-r", "imul-r", "div-r", "idiv-r"])):
         return [0, 2]
-    elif (mn == "cqo"):
+    elif al_equal(mn, "cqo"):
         return [2]
-    elif (mn == "rep-movsb"):
+    elif al_equal(mn, "rep-movsb"):
         return [1, 6, 7]
-    elif (mn == "syscall"):
+    elif al_equal(mn, "syscall"):
         return [0, 1, 11]
     else:
         return None
@@ -1206,7 +1233,7 @@ def xa_sys_written_all(st, rs):
 
 # Record a modified register and reject writes to rbp once a prologue/frame is active.
 def xa_sys_written(st, r):
-    if ((r == 5) and al_truthy(nth(9, st))):
+    if (al_equal(r, 5) and al_truthy(nth(9, st))):
         return xa_sys_err(st, "writes rbp inside a routine with a prologue (the frame pointer is fixed)")
     elif al_truthy(xa_sys_memq(r, nth(4, st))):
         return st
@@ -1215,33 +1242,33 @@ def xa_sys_written(st, r):
 
 # memory roles: (base-index off-index kind)
 def xa_sys_memrole(mn):
-    if (mn == "mov-rm"):
+    if al_equal(mn, "mov-rm"):
         return [1, 2, "load"]
-    elif (mn == "movzx-rm8"):
+    elif al_equal(mn, "movzx-rm8"):
         return [1, 2, "load"]
-    elif (mn == "mov-mr"):
+    elif al_equal(mn, "mov-mr"):
         return [0, 1, "store"]
-    elif (mn == "mov-mr8"):
+    elif al_equal(mn, "mov-mr8"):
         return [0, 1, "store"]
-    elif (mn == "lea-rm"):
+    elif al_equal(mn, "lea-rm"):
         return [1, 2, "lea"]
-    elif (mn == "mov-rm32"):
+    elif al_equal(mn, "mov-rm32"):
         return [1, 2, "load"]
-    elif (mn == "mov-mr32"):
+    elif al_equal(mn, "mov-mr32"):
         return [0, 1, "store"]
     elif al_truthy(xa_sys_memq(mn, ["lock-xadd-mr", "lock-xchg-mr", "lock-cmpxchg-mr"])):
         return [0, 1, "store"]
-    elif (mn == "mov-rx64"):
+    elif al_equal(mn, "mov-rx64"):
         return [1, None, "load"]
-    elif (mn == "movzx-rx8"):
+    elif al_equal(mn, "movzx-rx8"):
         return [1, None, "load"]
-    elif (mn == "mov-xr64"):
+    elif al_equal(mn, "mov-xr64"):
         return [0, None, "store"]
-    elif (mn == "mov-xr8"):
+    elif al_equal(mn, "mov-xr8"):
         return [0, None, "store"]
-    elif (mn == "mov-rx32"):
+    elif al_equal(mn, "mov-rx32"):
         return [1, None, "load"]
-    elif (mn == "mov-xr32"):
+    elif al_equal(mn, "mov-xr32"):
         return [0, None, "store"]
     else:
         return None
@@ -1256,13 +1283,13 @@ def xa_sys_mem_err(what, mn, args, st):
         b = nth(nth(0, r), args)
         off = (None if (nth(1, r) is None) else nth(nth(1, r), args))
         k = nth(2, r)
-        if ((b == 4) and (k == "store")):
+        if (al_equal(b, 4) and al_equal(k, "store")):
             return (what + ": stores through rsp are rejected (the return address lives there)")
-        elif ((b == 4) and (k == "lea")):
+        elif (al_equal(b, 4) and al_equal(k, "lea")):
             return (what + ": lea of rsp is rejected (stack aliasing)")
-        elif ((b == 5) and al_truthy(nth(9, st)) and (off is None)):
+        elif (al_equal(b, 5) and al_truthy(nth(9, st)) and (off is None)):
             return (what + ": an indexed access with an rbp base inside a frame cannot be window-checked (rejected)")
-        elif ((b == 5) and al_truthy(nth(9, st)) and (not ((off <= nth(18, st)) and (off >= (0 - nth(14, st)))))):
+        elif (al_equal(b, 5) and al_truthy(nth(9, st)) and (not ((off <= nth(18, st)) and (off >= (0 - nth(14, st)))))):
             return (what + ": rbp offset outside the prologue's local slots (-40 .. -frame)")
         else:
             return None
@@ -1270,7 +1297,7 @@ def xa_sys_mem_err(what, mn, args, st):
 # a memory operand based on rbp while no frame exists addresses the CALLER's frame: remember it (a later prologue rejects it)
 def xa_sys_note_rbp(mn, args, st):
     r = xa_sys_memrole(mn)
-    if ((not (r is None)) and (nth(nth(0, r), args) == 5) and (nth(9, st) is None)):
+    if ((not (r is None)) and al_equal(nth(nth(0, r), args), 5) and (nth(9, st) is None)):
         return xa_sys_st_set(st, xa_sys_slot_rbpuse(), True)
     else:
         return st
@@ -1279,7 +1306,7 @@ def xa_sys_note_rbp(mn, args, st):
 def xa_sys_dest_idx(mn):
     if al_truthy(xa_sys_memq(mn, xa_sys_first_write_ops())):
         return 0
-    elif (mn == "cmovcc"):
+    elif al_equal(mn, "cmovcc"):
         return 1
     else:
         return None
@@ -1294,7 +1321,7 @@ def xa_sys_compare_op_p(mn):
 def xa_sys_copy_scan(spec, args, i, mn, st):
     if (args is None):
         return None
-    elif ((al_sub(spec, i, (i + 1)) == "r") and ((head(args) == 4) or ((head(args) == 5) and al_truthy(nth(9, st)))) and (not (i == xa_sys_dest_idx(mn))) and (not (al_truthy(xa_sys_memrole(mn)) and (i == nth(0, xa_sys_memrole(mn))))) and (not al_truthy(xa_sys_compare_op_p(mn)))):
+    elif (al_equal(al_sub(spec, i, (i + 1)), "r") and (al_equal(head(args), 4) or (al_equal(head(args), 5) and al_truthy(nth(9, st)))) and (not al_equal(i, xa_sys_dest_idx(mn))) and (not (al_truthy(xa_sys_memrole(mn)) and al_equal(i, nth(0, xa_sys_memrole(mn))))) and (not al_truthy(xa_sys_compare_op_p(mn)))):
         return True
     else:
         return xa_sys_copy_scan(spec, tail(args), (i + 1), mn, st)
@@ -1308,9 +1335,9 @@ def xa_sys_copy_err(what, mn, args, st):
 
 # Update the tracked push/pop stack depth for push/pop ops and reject stack underflow.
 def xa_sys_depth_st(mn, st):
-    if (mn == "push"):
+    if al_equal(mn, "push"):
         return xa_sys_st_set(st, 15, (nth(15, st) + 1))
-    elif (mn == "pop"):
+    elif al_equal(mn, "pop"):
         if (nth(15, st) <= 0):
             return xa_sys_err(st, "pop without a matching push")
         else:
@@ -1336,7 +1363,7 @@ def xa_sys_emit_op(what, mn, args, st):
 # ---- statements ----
 # Verify that the tracked push/pop stack depth is zero before a frame exit or external transfer.
 def xa_sys_need_depth0(st, what):
-    if (nth(15, st) == 0):
+    if al_equal(nth(15, st), 0):
         return None
     else:
         return xa_sys_err(st, (what + ": needs an empty push stack (control flow must not depend on stack contents)"))
@@ -1349,7 +1376,7 @@ def xa_sys_r(x, st):
 def xa_sys_h_set_mem(d, mn, e, st):
     p = xa_sys_r(nth(1, e), st)
     off = nth(2, e)
-    if ((xa_list_len(e) == 3) and (not (p is None)) and numberp(off)):
+    if (al_equal(xa_list_len(e), 3) and (not (p is None)) and numberp(off)):
         if al_truthy(xa_sys_i32_p(off)):
             return xa_sys_emit_op(xa_sys_head(e), mn, [d, p, off], st)
         else:
@@ -1361,7 +1388,7 @@ def xa_sys_h_set_mem(d, mn, e, st):
 def xa_sys_h_set_idx(d, mn, e, st):
     b = xa_sys_r(nth(1, e), st)
     i = xa_sys_r(nth(2, e), st)
-    if ((xa_list_len(e) == 3) and (not (b is None)) and (not (i is None))):
+    if (al_equal(xa_list_len(e), 3) and (not (b is None)) and (not (i is None))):
         return xa_sys_emit_op(xa_sys_head(e), mn, [d, b, i], st)
     else:
         return xa_sys_err(st, (xa_sys_head(e) + ": expected (" + xa_sys_head(e) + " <base reg> <index reg>)"))
@@ -1369,7 +1396,7 @@ def xa_sys_h_set_idx(d, mn, e, st):
 # Lower RIP-relative symbol address/value loads (sym/sym-val) into lea-rip or mov-rrip.
 def xa_sys_h_set_lbl(d, mn, e, st):
     l = xa_sys_lbl_op(nth(1, e))
-    if ((xa_list_len(e) == 2) and (not (l is None))):
+    if (al_equal(xa_list_len(e), 2) and (not (l is None))):
         return xa_sys_emit_op(xa_sys_head(e), mn, [d, l], st)
     else:
         return xa_sys_err(st, (xa_sys_head(e) + ": expected a label"))
@@ -1377,27 +1404,27 @@ def xa_sys_h_set_lbl(d, mn, e, st):
 # Dispatch compound RHS expressions of (set D ...) covering loads, lea, RIP symbols, and TLS.
 def xa_sys_h_set_pair(d, e, st):
     h = xa_sys_head(e)
-    if (h == "load64"):
+    if al_equal(h, "load64"):
         return xa_sys_h_set_mem(d, "mov-rm", e, st)
-    elif (h == "load8"):
+    elif al_equal(h, "load8"):
         return xa_sys_h_set_mem(d, "movzx-rm8", e, st)
-    elif (h == "lea"):
+    elif al_equal(h, "lea"):
         return xa_sys_h_set_mem(d, "lea-rm", e, st)
-    elif (h == "load64x"):
+    elif al_equal(h, "load64x"):
         return xa_sys_h_set_idx(d, "mov-rx64", e, st)
-    elif (h == "load8x"):
+    elif al_equal(h, "load8x"):
         return xa_sys_h_set_idx(d, "movzx-rx8", e, st)
-    elif (h == "load32x"):
+    elif al_equal(h, "load32x"):
         return xa_sys_h_set_idx(d, "mov-rx32", e, st)
-    elif (h == "sym"):
+    elif al_equal(h, "sym"):
         return xa_sys_h_set_lbl(d, "lea-rip", e, st)
-    elif (h == "sym-val"):
+    elif al_equal(h, "sym-val"):
         return xa_sys_h_set_lbl(d, "mov-rrip", e, st)
-    elif ((h == "tls") and (xa_list_len(e) == 2) and al_truthy(xa_sys_i32_p(nth(1, e)))):
+    elif (al_equal(h, "tls") and al_equal(xa_list_len(e), 2) and al_truthy(xa_sys_i32_p(nth(1, e)))):
         return xa_sys_emit_op("tls", "mov-rgs", [d, nth(1, e)], st)
-    elif (h == "tls"):
+    elif al_equal(h, "tls"):
         return xa_sys_err(st, "tls: expected (tls <32-bit integer offset>)")
-    elif (h == "load32"):
+    elif al_equal(h, "load32"):
         return xa_sys_h_set_mem(d, "mov-rm32", e, st)
     else:
         return xa_sys_err(st, "set: unknown expression op")
@@ -1421,7 +1448,7 @@ def xa_sys_h_set_expr(d, e, st):
 # Validate and lower an Alien-S (set <reg> <expr>) assignment statement.
 def xa_sys_h_set(f, st):
     d = xa_sys_r(nth(1, f), st)
-    if (not (xa_list_len(f) == 3)):
+    if (not al_equal(xa_list_len(f), 3)):
         return xa_sys_err(st, "set: expected (set <reg> <expr>)")
     elif (d is None):
         return xa_sys_err(st, "set: bad register name")
@@ -1432,7 +1459,7 @@ def xa_sys_h_set(f, st):
 def xa_sys_h_store(mn, f, st):
     p = xa_sys_r(nth(1, f), st)
     v = xa_sys_r(nth(3, f), st)
-    if (not ((xa_list_len(f) == 4) and (not (p is None)) and numberp(nth(2, f)) and (not (v is None)))):
+    if (not (al_equal(xa_list_len(f), 4) and (not (p is None)) and numberp(nth(2, f)) and (not (v is None)))):
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <reg> <int offset> <reg>)"))
     elif (not al_truthy(xa_sys_i32_p(nth(2, f)))):
         return xa_sys_err(st, (xa_sys_head(f) + ": displacement is not a 32-bit integer"))
@@ -1444,7 +1471,7 @@ def xa_sys_h_store_idx(mn, f, st):
     b = xa_sys_r(nth(1, f), st)
     i = xa_sys_r(nth(2, f), st)
     v = xa_sys_r(nth(3, f), st)
-    if ((xa_list_len(f) == 4) and (not (b is None)) and (not (i is None)) and (not (v is None))):
+    if (al_equal(xa_list_len(f), 4) and (not (b is None)) and (not (i is None)) and (not (v is None))):
         return xa_sys_emit_op(xa_sys_head(f), mn, [b, i, v], st)
     else:
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <base reg> <index reg> <reg>)"))
@@ -1452,7 +1479,7 @@ def xa_sys_h_store_idx(mn, f, st):
 # Validate and lower a GS-segment TLS store (tls-store <disp32> <reg>).
 def xa_sys_h_tls_store(f, st):
     v = xa_sys_r(nth(2, f), st)
-    if ((xa_list_len(f) == 3) and al_truthy(xa_sys_i32_p(nth(1, f))) and (not (v is None))):
+    if (al_equal(xa_list_len(f), 3) and al_truthy(xa_sys_i32_p(nth(1, f))) and (not (v is None))):
         return xa_sys_emit_op("tls-store", "mov-gsr", [nth(1, f), v], st)
     else:
         return xa_sys_err(st, "tls-store: expected (tls-store <32-bit integer offset> <reg>)")
@@ -1463,7 +1490,7 @@ def xa_sys_h_arith(mn_rr, mn_ri, write, f, st):
     x = nth(2, f)
     rx = xa_sys_r(x, st)
     what = mn_rr
-    if ((not (xa_list_len(f) == 3)) or (d is None)):
+    if ((not al_equal(xa_list_len(f), 3)) or (d is None)):
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <reg> <reg|int>) with a valid register"))
     elif numberp(x):
         if al_truthy(xa_sys_i32_p(x)):
@@ -1478,7 +1505,7 @@ def xa_sys_h_arith(mn_rr, mn_ri, write, f, st):
 # Validate and lower constant-count 64-bit shift statements (shl/shr/sar) with shift in 0..63.
 def xa_sys_h_shift(mn, f, st):
     d = xa_sys_r(nth(1, f), st)
-    if (not ((xa_list_len(f) == 3) and (not (d is None)))):
+    if (not (al_equal(xa_list_len(f), 3) and (not (d is None)))):
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <reg> <int 0..63>)"))
     elif (not al_truthy(xa_sys_shift_p(nth(2, f)))):
         return xa_sys_err(st, (xa_sys_head(f) + ": shift count must be an integer in 0..63"))
@@ -1488,7 +1515,7 @@ def xa_sys_h_shift(mn, f, st):
 # Validate and lower 32-bit immediate rotate-right (ror32) with count in 0..31.
 def xa_sys_h_ror32(f, st):
     d = xa_sys_r(nth(1, f), st)
-    if (not ((xa_list_len(f) == 3) and (not (d is None)))):
+    if (not (al_equal(xa_list_len(f), 3) and (not (d is None)))):
         return xa_sys_err(st, "ror32: expected (ror32 <reg> <int 0..31>)")
     elif (not (al_truthy(xa_sys_shift_p(nth(2, f))) and (nth(2, f) <= 31))):
         return xa_sys_err(st, "ror32: rotate count must be an integer in 0..31")
@@ -1500,7 +1527,7 @@ def xa_sys_h_mul(f, st):
     d = xa_sys_r(nth(1, f), st)
     x = nth(2, f)
     rx = xa_sys_r(x, st)
-    if ((not (xa_list_len(f) == 3)) or (d is None)):
+    if ((not al_equal(xa_list_len(f), 3)) or (d is None)):
         return xa_sys_err(st, "mul: expected (mul <reg> <reg|int>)")
     elif (numberp(x) and (not al_truthy(xa_sys_i32_p(x)))):
         return xa_sys_err(st, "mul: immediate is not a 32-bit integer")
@@ -1516,7 +1543,7 @@ def xa_sys_h_mul3(f, st):
     d = xa_sys_r(nth(1, f), st)
     sr = xa_sys_r(nth(2, f), st)
     x = nth(3, f)
-    if ((xa_list_len(f) == 4) and (not (d is None)) and (not (sr is None)) and al_truthy(xa_sys_i32_p(x))):
+    if (al_equal(xa_list_len(f), 4) and (not (d is None)) and (not (sr is None)) and al_truthy(xa_sys_i32_p(x))):
         return xa_sys_emit_op("mul3", "imul-rri", [d, sr, x], st)
     else:
         return xa_sys_err(st, "mul3: expected (mul3 <reg> <reg> <32-bit integer>)")
@@ -1524,14 +1551,14 @@ def xa_sys_h_mul3(f, st):
 # one-register statements: (neg r) (not r) (shl-cl r) ... (mul-wide r) (div r)
 def xa_sys_h_reg1(mn, f, st):
     r = xa_sys_r(nth(1, f), st)
-    if ((xa_list_len(f) == 2) and (not (r is None))):
+    if (al_equal(xa_list_len(f), 2) and (not (r is None))):
         return xa_sys_emit_op(xa_sys_head(f), mn, [r], st)
     else:
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <reg>)"))
 
 # Validate and lower zero-operand Alien-S statements (cqo, syscall, rep-movsb).
 def xa_sys_h_reg0(mn, f, st):
-    if (xa_list_len(f) == 1):
+    if al_equal(xa_list_len(f), 1):
         return xa_sys_emit_op(xa_sys_head(f), mn, None, st)
     else:
         return xa_sys_err(st, (xa_sys_head(f) + ": takes no operands"))
@@ -1540,7 +1567,7 @@ def xa_sys_h_reg0(mn, f, st):
 def xa_sys_h_reg2(mn, f, st):
     d = xa_sys_r(nth(1, f), st)
     s = xa_sys_r(nth(2, f), st)
-    if ((xa_list_len(f) == 3) and (not (d is None)) and (not (s is None))):
+    if (al_equal(xa_list_len(f), 3) and (not (d is None)) and (not (s is None))):
         return xa_sys_emit_op(xa_sys_head(f), mn, [d, s], st)
     else:
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <reg> <reg>)"))
@@ -1550,7 +1577,7 @@ def xa_sys_h_cmov(f, st):
     cc = xa_sys_cc(xa_sys_sym_name(nth(1, f)))
     d = xa_sys_r(nth(2, f), st)
     s = xa_sys_r(nth(3, f), st)
-    if ((xa_list_len(f) == 4) and (not (cc is None)) and (not (xa_sys_sym_name(nth(1, f)) == "ovf")) and (not (d is None)) and (not (s is None))):
+    if (al_equal(xa_list_len(f), 4) and (not (cc is None)) and (not al_equal(xa_sys_sym_name(nth(1, f)), "ovf")) and (not (d is None)) and (not (s is None))):
         return xa_sys_emit_op("cmov", "cmovcc", [cc, d, s], st)
     else:
         return xa_sys_err(st, "cmov: expected (cmov <cc> <reg> <reg>)")
@@ -1558,33 +1585,33 @@ def xa_sys_h_cmov(f, st):
 # Validate and lower (push r) and (pop r) through the depth-tracked checked emitter.
 def xa_sys_h_pushpop(mn, f, st):
     r = xa_sys_r(nth(1, f), st)
-    if ((xa_list_len(f) == 2) and (not (r is None))):
+    if (al_equal(xa_list_len(f), 2) and (not (r is None))):
         return xa_sys_emit_op(xa_sys_head(f), mn, [r], st)
     else:
         return xa_sys_err(st, (xa_sys_head(f) + ": expected a register"))
 
 # Check whether an indirect call/jump form carries the trailing nogc assertion flag.
 def xa_sys_flag_nogc_p(f, n):
-    return ((xa_list_len(f) == n) and (xa_sys_sym_name(nth((n - 1), f)) == "nogc"))
+    return (al_equal(xa_list_len(f), n) and al_equal(xa_sys_sym_name(nth((n - 1), f)), "nogc"))
 
 # indirect (call-r r [nogc]) / (jump-r r [nogc|fatal]): the target is unknown, so it counts as GC-capable unless nogc
 # Check whether an indirect jump form carries the trailing unchecked fatal assertion flag.
 def xa_sys_flag_fatal_p(f):
-    return ((xa_list_len(f) == 3) and (xa_sys_sym_name(nth(2, f)) == "fatal"))
+    return (al_equal(xa_list_len(f), 3) and al_equal(xa_sys_sym_name(nth(2, f)), "fatal"))
 
 # (jump-r r fatal): an indirect jump the author ASSERTS never returns (every target is a fatal routine); unlike the
 # machine-checked fatal ABI entries this claim is NOT verified. It is the only indirect jump allowed in a frame.
 def xa_sys_h_indirect(mn, f, st):
     r = xa_sys_r(nth(1, f), st)
-    if (not ((not (r is None)) and ((xa_list_len(f) == 2) or al_truthy(xa_sys_flag_nogc_p(f, 3)) or ((mn == "jmp-r") and al_truthy(xa_sys_flag_fatal_p(f)))))):
+    if (not ((not (r is None)) and (al_equal(xa_list_len(f), 2) or al_truthy(xa_sys_flag_nogc_p(f, 3)) or (al_equal(mn, "jmp-r") and al_truthy(xa_sys_flag_fatal_p(f)))))):
         return xa_sys_err(st, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <reg> [nogc])"))
-    elif ((mn == "jmp-r") and al_truthy(nth(9, st)) and (not al_truthy(xa_sys_flag_fatal_p(f)))):
+    elif (al_equal(mn, "jmp-r") and al_truthy(nth(9, st)) and (not al_truthy(xa_sys_flag_fatal_p(f)))):
         return xa_sys_err(st, "jump-r in a routine with a prologue (use (epilogue) first, or (jump-r r fatal))")
-    elif ((mn == "jmp-r") and (not (xa_sys_need_depth0(st, "jump-r") is None))):
+    elif (al_equal(mn, "jmp-r") and (not (xa_sys_need_depth0(st, "jump-r") is None))):
         return xa_sys_need_depth0(st, "jump-r")
     else:
         st2 = xa_sys_emit_op(xa_sys_head(f), mn, [r], (st if (al_truthy(xa_sys_flag_nogc_p(f, 3)) or al_truthy(xa_sys_flag_fatal_p(f))) else xa_sys_check_gc(st, "gc", ("(" + xa_sys_head(f) + " ...) indirect target"))))
-        if (mn == "jmp-r"):
+        if al_equal(mn, "jmp-r"):
             return xa_sys_dead(st2)
         else:
             return st2
@@ -1593,7 +1620,7 @@ def xa_sys_h_indirect(mn, f, st):
 # a jump to ANY non-local target (an external routine, the routine's own name, an entry alias) from a prologued
 # routine would leave or restart the frame without the epilogue
 def xa_sys_leaves_frame_p(x, st):
-    return ((stringp(x) and ((not al_truthy(xa_sys_local_p(x, st))) and (not (xa_sys_abi_of(x, st) == "fatal")))) if al_truthy(nth(9, st)) else None)
+    return ((stringp(x) and (al_bool((not al_truthy(xa_sys_local_p(x, st)))) and al_bool((not al_equal(xa_sys_abi_of(x, st), "fatal"))))) if al_truthy(nth(9, st)) else None)
 
 # Mark subsequent straight-line Alien-S statements unreachable until the next label or entry.
 def xa_sys_dead(st):
@@ -1603,16 +1630,16 @@ def xa_sys_dead(st):
 def xa_sys_h_call(mn, f, st):
     st0 = xa_sys_target_st(nth(1, f), st)
     o = xa_sys_target_op(nth(1, f))
-    st1 = (xa_sys_jump_depth(st0, o, xa_sys_head(f)) if ((mn == "jmp") and (not (o is None)) and (xa_list_len(f) == 2)) else st0)
-    if ((not (xa_list_len(f) == 2)) or (o is None)):
+    st1 = (xa_sys_jump_depth(st0, o, xa_sys_head(f)) if (al_equal(mn, "jmp") and (not (o is None)) and al_equal(xa_list_len(f), 2)) else st0)
+    if ((not al_equal(xa_list_len(f), 2)) or (o is None)):
         return xa_sys_err(st1, (xa_sys_head(f) + ": expected (" + xa_sys_head(f) + " <target>)"))
     elif (not (nth(2, st1) is None)):
         return st1
-    elif ((mn == "jmp") and al_truthy(xa_sys_leaves_frame_p(o, st))):
+    elif (al_equal(mn, "jmp") and al_truthy(xa_sys_leaves_frame_p(o, st))):
         return xa_sys_err(st1, "jump to an external routine from a routine with a prologue (use (epilogue) first)")
-    elif (mn == "jmp"):
+    elif al_equal(mn, "jmp"):
         return xa_sys_dead(xa_sys_emit(st1, xa_sys_op1(mn, o)))
-    elif (xa_sys_abi_of(o, st1) == "fatal"):
+    elif al_equal(xa_sys_abi_of(o, st1), "fatal"):
         return xa_sys_dead(xa_sys_emit(st1, xa_sys_op1(mn, o)))
     else:
         return xa_sys_emit(st1, xa_sys_op1(mn, o))
@@ -1626,9 +1653,9 @@ def xa_sys_h_tail_call(f, st):
 
 # Extend Alien-S condition codes with sign/nosign flag tests for (jump-if ...) statements.
 def xa_sys_jcc(nm):
-    if (nm == "sign"):
+    if al_equal(nm, "sign"):
         return "s"
-    elif (nm == "nosign"):
+    elif al_equal(nm, "nosign"):
         return "ns"
     else:
         return xa_sys_cc(nm)
@@ -1638,8 +1665,8 @@ def xa_sys_h_jump_if(f, st):
     cc = xa_sys_jcc(xa_sys_sym_name(nth(1, f)))
     st0 = xa_sys_target_st(nth(2, f), st)
     o = xa_sys_target_op(nth(2, f))
-    st1 = (xa_sys_jump_depth(st0, o, "jump-if") if ((not (o is None)) and (xa_list_len(f) == 3)) else st0)
-    if (not (xa_list_len(f) == 3)):
+    st1 = (xa_sys_jump_depth(st0, o, "jump-if") if ((not (o is None)) and al_equal(xa_list_len(f), 3)) else st0)
+    if (not al_equal(xa_list_len(f), 3)):
         return xa_sys_err(st, "jump-if: expected (jump-if <cc> <target>)")
     elif (cc is None):
         return xa_sys_err(st, "jump-if: bad condition code")
@@ -1654,7 +1681,7 @@ def xa_sys_h_jump_if(f, st):
 
 # Validate and lower frameless (ret), requiring empty push stack and marking subsequent code dead.
 def xa_sys_h_ret(f, st):
-    if (not (xa_list_len(f) == 1)):
+    if (not al_equal(xa_list_len(f), 1)):
         return xa_sys_err(st, "ret: takes no operands")
     elif al_truthy(nth(9, st)):
         return xa_sys_err(st, "ret in a routine with a prologue (use (epilogue))")
@@ -1665,11 +1692,11 @@ def xa_sys_h_ret(f, st):
 
 # Validate and lower (epilogue) for prologued GC frames, recording epilogue presence and ending reachability.
 def xa_sys_h_epilogue(f, st):
-    if (not (xa_list_len(f) == 1)):
+    if (not al_equal(xa_list_len(f), 1)):
         return xa_sys_err(st, "epilogue: takes no operands")
     elif (nth(9, st) is None):
         return xa_sys_err(st, "epilogue without a prologue")
-    elif (not (nth(18, st) == -40)):
+    elif (not al_equal(nth(18, st), -40)):
         return xa_sys_err(st, "epilogue after frame-enter (use frame-leave)")
     elif (not (xa_sys_need_depth0(st, "epilogue") is None)):
         return xa_sys_need_depth0(st, "epilogue")
@@ -1680,11 +1707,11 @@ def xa_sys_h_epilogue(f, st):
 def xa_sys_h_epilogue_tail(f, st):
     st1 = xa_sys_target_st(nth(1, f), st)
     o = xa_sys_target_op(nth(1, f))
-    if (not ((xa_list_len(f) == 2) and (not (o is None)))):
+    if (not (al_equal(xa_list_len(f), 2) and (not (o is None)))):
         return xa_sys_err(st1, "epilogue-tail: expected (epilogue-tail <target>)")
     elif (nth(9, st) is None):
         return xa_sys_err(st1, "epilogue-tail without a prologue")
-    elif (not (nth(18, st) == -40)):
+    elif (not al_equal(nth(18, st), -40)):
         return xa_sys_err(st1, "epilogue-tail after frame-enter (use frame-leave)")
     elif al_truthy(xa_sys_local_p(o, st)):
         return xa_sys_err(st1, "epilogue-tail: the target must be outside the routine (frame code after the pop would run without a frame)")
@@ -1705,7 +1732,7 @@ def xa_sys_label_live(st):
 def xa_sys_ld_find(tbl, l):
     if (tbl is None):
         return None
-    elif (nth(0, head(tbl)) == l):
+    elif al_equal(nth(0, head(tbl)), l):
         return head(tbl)
     else:
         return xa_sys_ld_find(tail(tbl), l)
@@ -1722,7 +1749,7 @@ def xa_sys_jump_depth(st, o, what):
         e = xa_sys_ld_find(nth(xa_sys_slot_ldepth(), st), o)
         if (e is None):
             return xa_sys_st_set(st, xa_sys_slot_ldepth(), cons([o, nth(15, st)], nth(xa_sys_slot_ldepth(), st)))
-        elif (nth(1, e) == nth(15, st)):
+        elif al_equal(nth(1, e), nth(15, st)):
             return st
         else:
             return xa_sys_err(st, (what + ": push depth differs from another path into " + o))
@@ -1737,7 +1764,7 @@ def xa_sys_label_depth(st, l):
             return xa_sys_st_set(xa_sys_st_set(st, 15, 0), xa_sys_slot_ldepth(), cons([l, 0], nth(xa_sys_slot_ldepth(), st)))
     elif (not al_truthy(nth(16, st))):
         return xa_sys_st_set(st, 15, nth(1, e))
-    elif (nth(1, e) == nth(15, st)):
+    elif al_equal(nth(1, e), nth(15, st)):
         return st
     else:
         return xa_sys_err(st, ("label " + l + ": push depth differs from another path into it"))
@@ -1746,7 +1773,7 @@ def xa_sys_label_depth(st, l):
 def xa_sys_h_label(f, st):
     l = xa_sys_lbl_op(nth(1, f))
     pfx = (nth(10, st) + ".")
-    if (not ((xa_list_len(f) == 2) and (not (l is None)))):
+    if (not (al_equal(xa_list_len(f), 2) and (not (l is None)))):
         return xa_sys_err(st, "label: expected (label \"name\")")
     elif (not al_truthy(xa_sys_prefix_p(l, pfx))):
         return xa_sys_err(st, ("label: local labels must start with " + pfx))
@@ -1764,9 +1791,9 @@ def xa_sys_h_label(f, st):
 # (entry "name"): a second GLOBAL label at the current address (e.g. rt_b_null / rt_b_not share one body)
 def xa_sys_h_entry(f, st):
     l = xa_sys_lbl_op(nth(1, f))
-    if (not ((xa_list_len(f) == 2) and (not (l is None)))):
+    if (not (al_equal(xa_list_len(f), 2) and (not (l is None)))):
         return xa_sys_err(st, "entry: expected (entry \"name\")")
-    elif (al_len(l) == 0):
+    elif al_equal(al_len(l), 0):
         return xa_sys_err(st, "entry: the name may not be empty")
     elif al_truthy(nth(9, st)):
         return xa_sys_err(st, "entry after a prologue is rejected (an alias would enter the frame code without a frame)")
@@ -1802,15 +1829,15 @@ def xa_sys_local_jump_before_p(steps, nm):
 def xa_sys_h_prologue(f, st):
     n = nth(1, f)
     raw = nth(2, f)
-    if (not ((xa_list_len(f) == 3) and al_truthy(xa_sys_int_p(n)) and al_truthy(xa_sys_int_p(raw)))):
+    if (not (al_equal(xa_list_len(f), 3) and al_truthy(xa_sys_int_p(n)) and al_truthy(xa_sys_int_p(raw)))):
         return xa_sys_err(st, "prologue: expected (prologue <nslots> <rawbytes>)")
-    elif (not (nth(17, st) == 0)):
+    elif (not al_equal(nth(17, st), 0)):
         return xa_sys_err(st, "prologue: only valid at the top level of a routine (not inside if/while/loop)")
     elif (not (nth(9, st) is None)):
         return xa_sys_err(st, "prologue must appear once (and not after frame-enter)")
     elif (not (tail(nth(8, st)) is None)):
         return xa_sys_err(st, "prologue: no label or entry may precede it (frameless code before the prologue must be straight-line)")
-    elif (not (nth(15, st) == 0)):
+    elif (not al_equal(nth(15, st), 0)):
         return xa_sys_err(st, "prologue: needs an empty push stack")
     elif al_truthy(xa_sys_local_jump_before_p(nth(0, st), nth(10, st))):
         return xa_sys_err(st, "prologue: a jump, call or address-of a local label before the prologue could skip it")
@@ -1820,7 +1847,7 @@ def xa_sys_h_prologue(f, st):
         return xa_sys_err(st, "prologue: the frameless prefix addresses memory through rbp (the caller's frame; unchecked)")
     elif ((n < 3) or (n > 4096)):
         return xa_sys_err(st, "prologue: nslots must be in 3..4096")
-    elif ((raw < 0) or (raw > 1048576) or (not ((raw % 8) == 0))):
+    elif ((raw < 0) or (raw > 1048576) or (not al_equal((raw % 8), 0))):
         return xa_sys_err(st, "prologue: rawbytes must be a multiple of 8 in 0..1048576")
     else:
         return xa_sys_emit(xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(st, 9, True), 14, ((8 * (n + 1)) + raw)), 18, -40), [sym("pro"), n, raw])
@@ -1829,20 +1856,20 @@ def xa_sys_h_prologue(f, st):
 # rbp-relative accesses must hit -N .. -8. Left with (frame-leave).
 def xa_sys_h_frame_enter(f, st):
     n = nth(1, f)
-    if (not ((xa_list_len(f) == 2) and al_truthy(xa_sys_int_p(n)))):
+    if (not (al_equal(xa_list_len(f), 2) and al_truthy(xa_sys_int_p(n)))):
         return xa_sys_err(st, "frame-enter: expected (frame-enter <bytes>)")
-    elif (not (xa_list_len(nth(0, st)) == 1)):
+    elif (not al_equal(xa_list_len(nth(0, st)), 1)):
         return xa_sys_err(st, "frame-enter must be the first statement (and appear once)")
-    elif ((n < 8) or (n > 1048576) or (not ((n % 8) == 0))):
+    elif ((n < 8) or (n > 1048576) or (not al_equal((n % 8), 0))):
         return xa_sys_err(st, "frame-enter: bytes must be a multiple of 8 in 8..1048576")
     else:
         return xa_sys_emit(xa_sys_emit(xa_sys_emit(xa_sys_st_set(xa_sys_st_set(xa_sys_st_set(st, 9, True), 14, n), 18, -8), xa_sys_op1("push", 5)), xa_sys_op2("mov-rr", 5, 4)), xa_sys_op2("sub-ri", 4, n))
 
 # Validate and emit the leaf-frame teardown (mov rsp,rbp; pop rbp; ret) matching frame-enter.
 def xa_sys_h_frame_leave(f, st):
-    if (not (xa_list_len(f) == 1)):
+    if (not al_equal(xa_list_len(f), 1)):
         return xa_sys_err(st, "frame-leave: takes no operands")
-    elif (not (nth(18, st) == -8)):
+    elif (not al_equal(nth(18, st), -8)):
         return xa_sys_err(st, "frame-leave without a frame-enter")
     elif (not (xa_sys_need_depth0(st, "frame-leave") is None)):
         return xa_sys_need_depth0(st, "frame-leave")
@@ -1854,20 +1881,20 @@ def xa_sys_h_frame_leave(f, st):
 def xa_sys_h_alloca(f, st):
     n = nth(1, f)
     d = xa_sys_r(nth(2, f), st)
-    if (not ((xa_list_len(f) == 3) and al_truthy(xa_sys_int_p(n)) and (not (d is None)))):
+    if (not (al_equal(xa_list_len(f), 3) and al_truthy(xa_sys_int_p(n)) and (not (d is None)))):
         return xa_sys_err(st, "alloca: expected (alloca <bytes> <reg>)")
     elif (nth(9, st) is None):
         return xa_sys_err(st, "alloca: only inside a frame (prologue / frame-enter)")
-    elif ((d == 4) or (d == 5)):
+    elif (al_equal(d, 4) or al_equal(d, 5)):
         return xa_sys_err(st, "alloca: the destination may not be rsp/rbp")
-    elif ((n < 8) or (n > 1048576) or (not ((n % 8) == 0))):
+    elif ((n < 8) or (n > 1048576) or (not al_equal((n % 8), 0))):
         return xa_sys_err(st, "alloca: bytes must be a multiple of 8 in 8..1048576")
     else:
         return xa_sys_emit(xa_sys_emit(xa_sys_written(st, d), xa_sys_op2("sub-ri", 4, n)), xa_sys_op2("mov-rr", d, 4))
 
 # (falls-into "name"): the routine intentionally continues into the next registered routine (no code emitted)
 def xa_sys_h_falls_into(f, st):
-    if (not ((xa_list_len(f) == 2) and stringp(nth(1, f)))):
+    if (not (al_equal(xa_list_len(f), 2) and stringp(nth(1, f)))):
         return xa_sys_err(st, "falls-into: expected (falls-into \"name\")")
     elif al_truthy(nth(9, st)):
         return xa_sys_err(st, "falls-into in a routine with a frame")
@@ -1880,7 +1907,7 @@ def xa_sys_h_falls_into(f, st):
 def xa_sys_h_reg(f, st):
     nm = xa_sys_sym_name(nth(1, f))
     r = xa_sys_r(nth(2, f), st)
-    if ((xa_list_len(f) == 3) and (not (nm is None)) and (xa_sys_reg_num(nm) is None) and (not (r is None)) and (xa_sys_env_find(nth(3, st), nm) is None)):
+    if (al_equal(xa_list_len(f), 3) and (not (nm is None)) and (xa_sys_reg_num(nm) is None) and (not (r is None)) and (xa_sys_env_find(nth(3, st), nm) is None)):
         return xa_sys_st_set(st, 3, cons([nm, r], nth(3, st)))
     else:
         return xa_sys_err(st, "reg: expected (reg <new-name> <register>)")
@@ -1889,9 +1916,9 @@ def xa_sys_h_reg(f, st):
 # nogc/fatal are claims that xa-sys-selftest verifies against the emitted runtime for every registered routine.
 def xa_sys_h_extern(f, st):
     g = xa_sys_sym_name(nth(2, f))
-    if (not (nth(17, st) == 0)):
+    if (not al_equal(nth(17, st), 0)):
         return xa_sys_err(st, "extern: only valid at the top level of a routine (not inside if/while/loop)")
-    elif (not ((xa_list_len(f) == 3) and stringp(nth(1, f)) and al_truthy(xa_sys_memq(g, ["gc", "nogc", "fatal"])))):
+    elif (not (al_equal(xa_list_len(f), 3) and stringp(nth(1, f)) and al_truthy(xa_sys_memq(g, ["gc", "nogc", "fatal"])))):
         return xa_sys_err(st, "extern: expected (extern \"name\" gc|nogc|fatal)")
     elif (not (xa_sys_abi_static(nth(1, f)) is None)):
         return xa_sys_err(st, ("extern: " + nth(1, f) + " already has a known ABI"))
@@ -1907,10 +1934,10 @@ def xa_sys_h_extern(f, st):
 # Escape hatch emitting a whitelisted straight-line IR op through the full Alien-S safety checker.
 def xa_sys_h_raw(f, st):
     r = nth(1, f)
-    mn = (xa_sys_head(r) if (xa_list_len(f) == 2) else None)
+    mn = (xa_sys_head(r) if al_equal(xa_list_len(f), 2) else None)
     if (mn is None):
         return xa_sys_err(st, "raw: expected (raw (<ir-op> operand...))")
-    elif ((xa_sys_spec(mn) is None) or (mn == "call-r") or (mn == "jmp-r")):
+    elif ((xa_sys_spec(mn) is None) or al_equal(mn, "call-r") or al_equal(mn, "jmp-r")):
         return xa_sys_err(st, ("raw: op " + mn + " is not allowed (control flow, labels and ops the checker cannot analyse are rejected)"))
     else:
         return xa_sys_emit_op("raw", mn, tail(r), st)
@@ -1930,7 +1957,7 @@ def xa_sys_jcc_inv(c, l, st):
 
 # Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf.
 def xa_sys_cond_ok_p(c):
-    return ((xa_list_len(c) == 3) and ((not (xa_sys_cc(xa_sys_head(c)) is None)) and (not (xa_sys_head(c) == "ovf"))))
+    return (al_equal(xa_list_len(c), 3) and (al_bool((not (xa_sys_cc(xa_sys_head(c)) is None))) and al_bool((not al_equal(xa_sys_head(c), "ovf")))))
 
 # Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri.
 def xa_sys_emit_cond(c, st):
@@ -1944,12 +1971,12 @@ def xa_sys_if_shape_ok_p(f):
     th = nth(2, f)
     el = nth(3, f)
     n = xa_list_len(f)
-    return ((n >= 3) and ((n <= 4) and ((xa_sys_head(th) == "then") and ((n == 3) or (xa_sys_head(el) == "else")))))
+    return (al_bool((n >= 3)) and (al_bool((n <= 4)) and (al_equal(xa_sys_head(th), "then") and (al_equal(n, 3) or al_equal(xa_sys_head(el), "else")))))
 
 # merge the two arms of an if: unreachable arms do not contribute a depth
 def xa_sys_if_merge(st, r1, d1, r2, d2, d0):
     if (al_truthy(r1) and al_truthy(r2)):
-        if (d1 == d2):
+        if al_equal(d1, d2):
             return xa_sys_st_set(xa_sys_st_set(st, 16, True), 15, d1)
         else:
             return xa_sys_err(st, "if: the arms leave different push depths")
@@ -1975,7 +2002,7 @@ def xa_sys_h_if(f, st0):
         d0 = nth(15, st0)
         lend = xa_sys_gen_label(st0, n)
         lelse = xa_sys_gen_label(st0, (n + 1))
-        has_else = (xa_list_len(f) == 4)
+        has_else = al_equal(xa_list_len(f), 4)
         st1 = xa_sys_st_set(st0, 1, (n + 2))
         st2 = xa_sys_emit_cond(c, st1)
         st3 = xa_sys_jcc_inv(c, (lelse if al_truthy(has_else) else lend), st2)
@@ -1996,7 +2023,7 @@ def xa_sys_push_loop(st, brk, cont, exit0):
 
 # Tail-recursively replace one field in the active loop descriptor tuple.
 def xa_sys_loop_upd_loop(xs, i, v, k, acc):
-    if (k == i):
+    if al_equal(k, i):
         return xa_sys_revapp(acc, cons(v, tail(xs)))
     else:
         return xa_sys_loop_upd_loop(tail(xs), i, v, (k + 1), cons(head(xs), acc))
@@ -2009,9 +2036,9 @@ def xa_sys_loop_upd(st, i, v):
 def xa_sys_pop_loop(st, kind):
     top = head(nth(6, st))
     entry = nth(2, top)
-    st1 = (xa_sys_err(st, "loop body leaves a net push/pop") if (al_truthy(nth(16, st)) and (not (nth(15, st) == entry))) else st)
+    st1 = (xa_sys_err(st, "loop body leaves a net push/pop") if (al_truthy(nth(16, st)) and (not al_equal(nth(15, st), entry))) else st)
     st2 = xa_sys_st_set(st1, 6, tail(nth(6, st1)))
-    if (kind == "while"):
+    if al_equal(kind, "while"):
         return xa_sys_st_set(xa_sys_st_set(st2, 16, True), 15, entry)
     else:
         return xa_sys_st_set(xa_sys_st_set(st2, 16, nth(4, top)), 15, (nth(3, top) if al_truthy(nth(4, top)) else entry))
@@ -2045,20 +2072,20 @@ def xa_sys_h_loop(f, st0):
 def xa_sys_note_exit(st, what):
     top = head(nth(6, st))
     ex = nth(3, top)
-    if (al_truthy(ex) and (not (ex == nth(15, st)))):
+    if (al_truthy(ex) and (not al_equal(ex, nth(15, st)))):
         return xa_sys_err(st, (what + ": push depth differs from the other exits of the loop"))
     else:
         return xa_sys_loop_upd(xa_sys_loop_upd(st, 3, nth(15, st)), 4, True)
 
 # Lower (break) and (continue) against the innermost loop while enforcing consistent exit/entry push depths.
 def xa_sys_h_break(idx, f, st):
-    if (not (xa_list_len(f) == 1)):
+    if (not al_equal(xa_list_len(f), 1)):
         return xa_sys_err(st, (xa_sys_head(f) + ": takes no operands"))
     elif (nth(6, st) is None):
         return xa_sys_err(st, (xa_sys_head(f) + ": outside of a loop"))
-    elif ((idx == 1) and (not (nth(15, st) == nth(2, head(nth(6, st)))))):
+    elif (al_equal(idx, 1) and (not al_equal(nth(15, st), nth(2, head(nth(6, st)))))):
         return xa_sys_err(st, "continue: push depth differs from the loop entry")
-    elif (idx == 1):
+    elif al_equal(idx, 1):
         return xa_sys_dead(xa_sys_jmp_to(nth(1, head(nth(6, st))), st))
     else:
         st1 = xa_sys_note_exit(st, "break")
@@ -2066,7 +2093,7 @@ def xa_sys_h_break(idx, f, st):
 
 # Lower conditional loop exit (break-if (cc A B)) and record its push depth on the loop descriptor.
 def xa_sys_h_break_if(f, st):
-    if ((not (xa_list_len(f) == 2)) or (xa_sys_cond_ok_p(nth(1, f)) is None)):
+    if ((not al_equal(xa_list_len(f), 2)) or (xa_sys_cond_ok_p(nth(1, f)) is None)):
         return xa_sys_err(st, "break-if: expected (break-if (cc a b))")
     elif (nth(6, st) is None):
         return xa_sys_err(st, "break-if: outside of a loop")
@@ -2076,156 +2103,156 @@ def xa_sys_h_break_if(f, st):
 
 # Primary Alien-S statement dispatcher covering assignments, stores, atomics, ALU, shifts, and multiplies.
 def xa_sys_form_a(h, f, st):
-    if (h == "set"):
+    if al_equal(h, "set"):
         return xa_sys_h_set(f, st)
-    elif (h == "store64"):
+    elif al_equal(h, "store64"):
         return xa_sys_h_store("mov-mr", f, st)
-    elif (h == "store8"):
+    elif al_equal(h, "store8"):
         return xa_sys_h_store("mov-mr8", f, st)
-    elif (h == "store32"):
+    elif al_equal(h, "store32"):
         return xa_sys_h_store("mov-mr32", f, st)
-    elif (h == "lock-xadd"):
+    elif al_equal(h, "lock-xadd"):
         return xa_sys_h_store("lock-xadd-mr", f, st)
-    elif (h == "lock-xchg"):
+    elif al_equal(h, "lock-xchg"):
         return xa_sys_h_store("lock-xchg-mr", f, st)
-    elif (h == "lock-cmpxchg"):
+    elif al_equal(h, "lock-cmpxchg"):
         return xa_sys_h_store("lock-cmpxchg-mr", f, st)
-    elif (h == "tls-store"):
+    elif al_equal(h, "tls-store"):
         return xa_sys_h_tls_store(f, st)
-    elif (h == "store64x"):
+    elif al_equal(h, "store64x"):
         return xa_sys_h_store_idx("mov-xr64", f, st)
-    elif (h == "store8x"):
+    elif al_equal(h, "store8x"):
         return xa_sys_h_store_idx("mov-xr8", f, st)
-    elif (h == "store32x"):
+    elif al_equal(h, "store32x"):
         return xa_sys_h_store_idx("mov-xr32", f, st)
-    elif (h == "add"):
+    elif al_equal(h, "add"):
         return xa_sys_h_arith("add-rr", "add-ri", True, f, st)
-    elif (h == "sub"):
+    elif al_equal(h, "sub"):
         return xa_sys_h_arith("sub-rr", "sub-ri", True, f, st)
-    elif (h == "and"):
+    elif al_equal(h, "and"):
         return xa_sys_h_arith("and-rr", "and-ri", True, f, st)
-    elif (h == "or"):
+    elif al_equal(h, "or"):
         return xa_sys_h_arith("or-rr", "or-ri", True, f, st)
-    elif (h == "xor"):
+    elif al_equal(h, "xor"):
         return xa_sys_h_arith("xor-rr", "xor-ri", True, f, st)
-    elif (h == "cmp"):
+    elif al_equal(h, "cmp"):
         return xa_sys_h_arith("cmp-rr", "cmp-ri", None, f, st)
-    elif (h == "test"):
+    elif al_equal(h, "test"):
         return xa_sys_h_arith("test-rr", "test-ri", None, f, st)
-    elif (h == "shl"):
+    elif al_equal(h, "shl"):
         return xa_sys_h_shift("shl-ri", f, st)
-    elif (h == "shr"):
+    elif al_equal(h, "shr"):
         return xa_sys_h_shift("shr-ri", f, st)
-    elif (h == "sar"):
+    elif al_equal(h, "sar"):
         return xa_sys_h_shift("sar-ri", f, st)
-    elif (h == "mul"):
+    elif al_equal(h, "mul"):
         return xa_sys_h_mul(f, st)
-    elif (h == "mul3"):
+    elif al_equal(h, "mul3"):
         return xa_sys_h_mul3(f, st)
     else:
         return xa_sys_form_b(h, f, st)
 
 # Secondary Alien-S statement dispatcher covering unary ops, wide mul/div, syscall, cmov, stack, and indirect calls.
 def xa_sys_form_b(h, f, st):
-    if (h == "bswap32"):
+    if al_equal(h, "bswap32"):
         return xa_sys_h_reg1("bswap32", f, st)
-    elif (h == "ror32"):
+    elif al_equal(h, "ror32"):
         return xa_sys_h_ror32(f, st)
-    elif (h == "neg"):
+    elif al_equal(h, "neg"):
         return xa_sys_h_reg1("neg-r", f, st)
-    elif (h == "not"):
+    elif al_equal(h, "not"):
         return xa_sys_h_reg1("not-r", f, st)
-    elif (h == "shl-cl"):
+    elif al_equal(h, "shl-cl"):
         return xa_sys_h_reg1("shl-rcl", f, st)
-    elif (h == "shr-cl"):
+    elif al_equal(h, "shr-cl"):
         return xa_sys_h_reg1("shr-rcl", f, st)
-    elif (h == "sar-cl"):
+    elif al_equal(h, "sar-cl"):
         return xa_sys_h_reg1("sar-rcl", f, st)
-    elif (h == "mul-wide"):
+    elif al_equal(h, "mul-wide"):
         return xa_sys_h_reg1("mul-r", f, st)
-    elif (h == "imul-wide"):
+    elif al_equal(h, "imul-wide"):
         return xa_sys_h_reg1("imul-r", f, st)
-    elif (h == "div"):
+    elif al_equal(h, "div"):
         return xa_sys_h_reg1("div-r", f, st)
-    elif (h == "idiv"):
+    elif al_equal(h, "idiv"):
         return xa_sys_h_reg1("idiv-r", f, st)
-    elif (h == "cqo"):
+    elif al_equal(h, "cqo"):
         return xa_sys_h_reg0("cqo", f, st)
-    elif (h == "rep-movsb"):
+    elif al_equal(h, "rep-movsb"):
         return xa_sys_h_reg0("rep-movsb", f, st)
-    elif (h == "adc"):
+    elif al_equal(h, "adc"):
         return xa_sys_h_reg2("adc-rr", f, st)
-    elif (h == "sbb"):
+    elif al_equal(h, "sbb"):
         return xa_sys_h_reg2("sbb-rr", f, st)
-    elif (h == "syscall"):
+    elif al_equal(h, "syscall"):
         return xa_sys_h_reg0("syscall", f, st)
-    elif (h == "mov32"):
+    elif al_equal(h, "mov32"):
         return xa_sys_h_reg2("mov-rr32", f, st)
-    elif (h == "cmov"):
+    elif al_equal(h, "cmov"):
         return xa_sys_h_cmov(f, st)
-    elif (h == "push"):
+    elif al_equal(h, "push"):
         return xa_sys_h_pushpop("push", f, st)
-    elif (h == "pop"):
+    elif al_equal(h, "pop"):
         return xa_sys_h_pushpop("pop", f, st)
-    elif (h == "call-r"):
+    elif al_equal(h, "call-r"):
         return xa_sys_h_indirect("call-r", f, st)
-    elif (h == "jump-r"):
+    elif al_equal(h, "jump-r"):
         return xa_sys_h_indirect("jmp-r", f, st)
     else:
         return xa_sys_form_c(h, f, st)
 
 # Tertiary Alien-S statement dispatcher covering direct calls/jumps, labels, frames, externs, and raw ops.
 def xa_sys_form_c(h, f, st):
-    if (h == "jump"):
+    if al_equal(h, "jump"):
         return xa_sys_h_call("jmp", f, st)
-    elif (h == "tail-call"):
+    elif al_equal(h, "tail-call"):
         return xa_sys_h_tail_call(f, st)
-    elif (h == "call"):
+    elif al_equal(h, "call"):
         return xa_sys_h_call("call", f, st)
-    elif (h == "jump-if"):
+    elif al_equal(h, "jump-if"):
         return xa_sys_h_jump_if(f, st)
-    elif (h == "label"):
+    elif al_equal(h, "label"):
         return xa_sys_h_label(f, st)
-    elif (h == "entry"):
+    elif al_equal(h, "entry"):
         return xa_sys_h_entry(f, st)
-    elif (h == "ret"):
+    elif al_equal(h, "ret"):
         return xa_sys_h_ret(f, st)
-    elif (h == "prologue"):
+    elif al_equal(h, "prologue"):
         return xa_sys_h_prologue(f, st)
-    elif (h == "epilogue"):
+    elif al_equal(h, "epilogue"):
         return xa_sys_h_epilogue(f, st)
-    elif (h == "frame-enter"):
+    elif al_equal(h, "frame-enter"):
         return xa_sys_h_frame_enter(f, st)
-    elif (h == "frame-leave"):
+    elif al_equal(h, "frame-leave"):
         return xa_sys_h_frame_leave(f, st)
-    elif (h == "alloca"):
+    elif al_equal(h, "alloca"):
         return xa_sys_h_alloca(f, st)
-    elif (h == "falls-into"):
+    elif al_equal(h, "falls-into"):
         return xa_sys_h_falls_into(f, st)
-    elif (h == "epilogue-tail"):
+    elif al_equal(h, "epilogue-tail"):
         return xa_sys_h_epilogue_tail(f, st)
-    elif (h == "reg"):
+    elif al_equal(h, "reg"):
         return xa_sys_h_reg(f, st)
-    elif (h == "extern"):
+    elif al_equal(h, "extern"):
         return xa_sys_h_extern(f, st)
-    elif (h == "raw"):
+    elif al_equal(h, "raw"):
         return xa_sys_h_raw(f, st)
     else:
         return xa_sys_form_d(h, f, st)
 
 # Structured control-flow dispatcher for Alien-S if, while, loop, break, continue, and break-if.
 def xa_sys_form_d(h, f, st):
-    if (h == "if"):
+    if al_equal(h, "if"):
         return xa_sys_h_if(f, st)
-    elif (h == "while"):
+    elif al_equal(h, "while"):
         return xa_sys_h_while(f, st)
-    elif (h == "loop"):
+    elif al_equal(h, "loop"):
         return xa_sys_h_loop(f, st)
-    elif (h == "break"):
+    elif al_equal(h, "break"):
         return xa_sys_h_break(0, f, st)
-    elif (h == "continue"):
+    elif al_equal(h, "continue"):
         return xa_sys_h_break(1, f, st)
-    elif (h == "break-if"):
+    elif al_equal(h, "break-if"):
         return xa_sys_h_break_if(f, st)
     else:
         return xa_sys_err(st, ("unknown Alien-S op: " + ("?" if (h is None) else h)))
@@ -2235,7 +2262,7 @@ def xa_sys_form(f, st):
     h = xa_sys_head(f)
     if (h is None):
         return xa_sys_err(st, "bad statement: expected (op args...)")
-    elif ((nth(16, st) is None) and (not (h == "label")) and (not (h == "entry"))):
+    elif ((nth(16, st) is None) and (not al_equal(h, "label")) and (not al_equal(h, "entry"))):
         return xa_sys_err(st, "unreachable statement after a terminator (ret/jump/tail-call/epilogue/break/continue/fatal call)")
     else:
         return xa_sys_form_a(h, f, st)
@@ -2252,7 +2279,7 @@ def xa_sys_forms(fs, st):
 def xa_sys_params_reg_used(env, r):
     if (env is None):
         return None
-    elif (nth(1, head(env)) == r):
+    elif al_equal(nth(1, head(env)), r):
         return True
     else:
         return xa_sys_params_reg_used(tail(env), r)
@@ -2265,7 +2292,7 @@ def xa_sys_params(ps, env):
         return env
     else:
         p = head(ps)
-        nm = (xa_sys_sym_name(nth(0, p)) if (pairp(p) and (xa_list_len(p) == 2)) else None)
+        nm = (xa_sys_sym_name(nth(0, p)) if (pairp(p) and al_equal(xa_list_len(p), 2)) else None)
         r = (None if (nm is None) else xa_sys_reg_num(xa_sys_sym_name(nth(1, p))))
         if ((nm is None) or (r is None)):
             return "params: expected ((name reg) ...) with a valid register name"
@@ -2289,7 +2316,7 @@ def xa_sys_reg_list(xs, acc):
 
 # Identify x86-64 callee-saved / runtime-pinned registers (rbx, rsp, rbp, r12-r15).
 def xa_sys_callee_saved_p(r):
-    return ((r == 3) or ((r == 4) or ((r == 5) or ((r >= 12) and (r <= 15)))))
+    return (al_equal(r, 3) or (al_equal(r, 4) or (al_equal(r, 5) or (al_bool((r >= 12)) and al_bool((r <= 15))))))
 
 # Detect whether a (clobbers ...) register list mistakenly names caller-saved registers.
 def xa_sys_caller_saved_any(rs):
@@ -2303,14 +2330,14 @@ def xa_sys_caller_saved_any(rs):
 # leading attribute forms (result r) (clobbers r...) (may-gc); returns (state body), or (message) on error
 def xa_sys_attrs(fs, st):
     h = (None if (fs is None) else xa_sys_head(head(fs)))
-    if (h == "may-gc"):
+    if al_equal(h, "may-gc"):
         return xa_sys_attrs(tail(fs), xa_sys_st_set(st, 5, True))
-    elif (h == "result"):
-        if ((xa_list_len(head(fs)) == 2) and (not (xa_sys_reg_num(xa_sys_sym_name(nth(1, head(fs)))) is None))):
+    elif al_equal(h, "result"):
+        if (al_equal(xa_list_len(head(fs)), 2) and (not (xa_sys_reg_num(xa_sys_sym_name(nth(1, head(fs)))) is None))):
             return xa_sys_attrs(tail(fs), st)
         else:
             return cons("result: bad register name", None)
-    elif (h == "clobbers"):
+    elif al_equal(h, "clobbers"):
         rs = xa_sys_reg_list(tail(head(fs)), None)
         if ((rs is None) and pairp(tail(head(fs)))):
             return cons("clobbers: bad register name", None)
@@ -2325,7 +2352,7 @@ def xa_sys_attrs(fs, st):
 def xa_sys_clobber_bad(ws, st):
     if (ws is None):
         return None
-    elif (al_truthy(xa_sys_callee_saved_p(head(ws))) and (not al_truthy(xa_sys_memq(head(ws), nth(11, st)))) and (not (al_truthy(nth(9, st)) and ((head(ws) == 3) or (head(ws) == 14) or (head(ws) == 15))))):
+    elif (al_truthy(xa_sys_callee_saved_p(head(ws))) and (not al_truthy(xa_sys_memq(head(ws), nth(11, st)))) and (not (al_truthy(nth(9, st)) and (al_equal(head(ws), 3) or al_equal(head(ws), 14) or al_equal(head(ws), 15))))):
         return head(ws)
     else:
         return xa_sys_clobber_bad(tail(ws), st)
@@ -2351,7 +2378,7 @@ def xa_sys_finish(st):
         return ["err", ("unknown call/jump target (declare it with (extern ...)): " + und)]
     elif (al_truthy(nth(9, st)) and (nth(13, st) is None)):
         return ["err", "prologue without a matching (epilogue)"]
-    elif (not (nth(15, st) == 0)):
+    elif (not al_equal(nth(15, st), 0)):
         return ["err", "unbalanced push/pop at the end of the routine"]
     elif al_truthy(nth(16, st)):
         return ["err", "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"]
@@ -2369,7 +2396,7 @@ def xa_sys_run(name_op, attrs_res):
 
 # Reject empty routine names or names containing '.' which would confuse local-label prefixing.
 def xa_sys_name_bad_p(nm):
-    return al_or(xa_sys_contains_loop(nm, ".", 0), lambda: (al_len(nm) == 0))
+    return al_or(xa_sys_contains_loop(nm, ".", 0), lambda: al_equal(al_len(nm), 0))
 
 # (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 # the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
@@ -2394,13 +2421,13 @@ def xa_sys_compile(name, params, forms):
 
 # Expand one Alien-S marker (pro/epi/epinr/falls) or raw IR step onto an xa-asm accumulator.
 def xa_sys_apply_one(s, acc):
-    if (head(s) == sym("pro")):
+    if al_equal(head(s), sym("pro")):
         return xa_rt_pro_with(nth(1, s), nth(2, s), acc)
-    elif (head(s) == sym("epi")):
+    elif al_equal(head(s), sym("epi")):
         return xa_rt_epi_onto(acc)
-    elif (head(s) == sym("falls")):
+    elif al_equal(head(s), sym("falls")):
         return acc
-    elif (head(s) == sym("epinr")):
+    elif al_equal(head(s), sym("epinr")):
         return xa_asm(acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5))
     else:
         return cons(s, acc)
@@ -2416,7 +2443,7 @@ def xa_sys_apply(steps, acc):
 def xa_sys_acc_dup(acc, defs):
     if (acc is None):
         return None
-    elif ((head(head(acc)) == 0) and al_truthy(xa_sys_memq(nth(1, head(acc)), defs))):
+    elif (al_equal(head(head(acc)), 0) and al_truthy(xa_sys_memq(nth(1, head(acc)), defs))):
         return nth(1, head(acc))
     else:
         return xa_sys_acc_dup(tail(acc), defs)
@@ -2425,7 +2452,7 @@ def xa_sys_acc_dup(acc, defs):
 def xa_sys_step_labels(steps, acc):
     if (steps is None):
         return acc
-    elif (head(head(steps)) == 0):
+    elif al_equal(head(head(steps)), 0):
         return xa_sys_step_labels(tail(steps), cons(nth(1, head(steps)), acc))
     else:
         return xa_sys_step_labels(tail(steps), acc)
@@ -2436,7 +2463,7 @@ def xa_sys_step_labels(steps, acc):
 # source elements by the compiler's sandbox guard.)
 def xa_sys_emit_routine(name, params, body, acc):
     r = xa_sys_compile(name, params, body)
-    if (head(r) == "ok"):
+    if al_equal(head(r), "ok"):
         dup = xa_sys_acc_dup(acc, xa_sys_step_labels(nth(1, r), None))
         if (dup is None):
             return xa_sys_apply(nth(1, r), acc)
@@ -2506,7 +2533,7 @@ def xa_str_cmp_rev(s1, s2, idx):
 
 # Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
 def xa_str_cmp(s1, s2):
-    if (s1 == s2):
+    if al_equal(s1, s2):
         return 0
     else:
         l1 = al_len(s1)
@@ -2574,7 +2601,7 @@ def xa_sb_has_p(s, sb):
     if (sb is None):
         return None
     else:
-        return (s in sb)
+        return al_bool((s in sb))
 
 # Look up a label's address/entry in the assembler label map, returning (t . val) or nil.
 def xa_lbl_get(lbl, ltbl):
@@ -2596,147 +2623,147 @@ def xa_lbl_put(lbl, v, ltbl):
 
 # Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
 def xa_reg_name(r):
-    match r:
-        case 0:
-            return "rax"
-        case 1:
-            return "rcx"
-        case 2:
-            return "rdx"
-        case 3:
-            return "rbx"
-        case 4:
-            return "rsp"
-        case 5:
-            return "rbp"
-        case 6:
-            return "rsi"
-        case 7:
-            return "rdi"
-        case 8:
-            return "r8"
-        case 9:
-            return "r9"
-        case 10:
-            return "r10"
-        case 11:
-            return "r11"
-        case 12:
-            return "r12"
-        case 13:
-            return "r13"
-        case 14:
-            return "r14"
-        case _:
-            return "r15"
+    __xar_case_k = r
+    if al_equal(__xar_case_k, 0):
+        return "rax"
+    elif al_equal(__xar_case_k, 1):
+        return "rcx"
+    elif al_equal(__xar_case_k, 2):
+        return "rdx"
+    elif al_equal(__xar_case_k, 3):
+        return "rbx"
+    elif al_equal(__xar_case_k, 4):
+        return "rsp"
+    elif al_equal(__xar_case_k, 5):
+        return "rbp"
+    elif al_equal(__xar_case_k, 6):
+        return "rsi"
+    elif al_equal(__xar_case_k, 7):
+        return "rdi"
+    elif al_equal(__xar_case_k, 8):
+        return "r8"
+    elif al_equal(__xar_case_k, 9):
+        return "r9"
+    elif al_equal(__xar_case_k, 10):
+        return "r10"
+    elif al_equal(__xar_case_k, 11):
+        return "r11"
+    elif al_equal(__xar_case_k, 12):
+        return "r12"
+    elif al_equal(__xar_case_k, 13):
+        return "r13"
+    elif al_equal(__xar_case_k, 14):
+        return "r14"
+    else:
+        return "r15"
 
 # Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
 def xa_reg8_name(r):
-    match r:
-        case 0:
-            return "al"
-        case 1:
-            return "cl"
-        case 2:
-            return "dl"
-        case 3:
-            return "bl"
-        case 4:
-            return "spl"
-        case 5:
-            return "bpl"
-        case 6:
-            return "sil"
-        case 7:
-            return "dil"
-        case 8:
-            return "r8b"
-        case 9:
-            return "r9b"
-        case 10:
-            return "r10b"
-        case 11:
-            return "r11b"
-        case 12:
-            return "r12b"
-        case 13:
-            return "r13b"
-        case 14:
-            return "r14b"
-        case _:
-            return "r15b"
+    __xar_case_k = r
+    if al_equal(__xar_case_k, 0):
+        return "al"
+    elif al_equal(__xar_case_k, 1):
+        return "cl"
+    elif al_equal(__xar_case_k, 2):
+        return "dl"
+    elif al_equal(__xar_case_k, 3):
+        return "bl"
+    elif al_equal(__xar_case_k, 4):
+        return "spl"
+    elif al_equal(__xar_case_k, 5):
+        return "bpl"
+    elif al_equal(__xar_case_k, 6):
+        return "sil"
+    elif al_equal(__xar_case_k, 7):
+        return "dil"
+    elif al_equal(__xar_case_k, 8):
+        return "r8b"
+    elif al_equal(__xar_case_k, 9):
+        return "r9b"
+    elif al_equal(__xar_case_k, 10):
+        return "r10b"
+    elif al_equal(__xar_case_k, 11):
+        return "r11b"
+    elif al_equal(__xar_case_k, 12):
+        return "r12b"
+    elif al_equal(__xar_case_k, 13):
+        return "r13b"
+    elif al_equal(__xar_case_k, 14):
+        return "r14b"
+    else:
+        return "r15b"
 
 # Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
 def xa_reg32_name(r):
-    match r:
-        case 0:
-            return "eax"
-        case 1:
-            return "ecx"
-        case 2:
-            return "edx"
-        case 3:
-            return "ebx"
-        case 4:
-            return "esp"
-        case 5:
-            return "ebp"
-        case 6:
-            return "esi"
-        case 7:
-            return "edi"
-        case 8:
-            return "r8d"
-        case 9:
-            return "r9d"
-        case 10:
-            return "r10d"
-        case 11:
-            return "r11d"
-        case 12:
-            return "r12d"
-        case 13:
-            return "r13d"
-        case 14:
-            return "r14d"
-        case _:
-            return "r15d"
+    __xar_case_k = r
+    if al_equal(__xar_case_k, 0):
+        return "eax"
+    elif al_equal(__xar_case_k, 1):
+        return "ecx"
+    elif al_equal(__xar_case_k, 2):
+        return "edx"
+    elif al_equal(__xar_case_k, 3):
+        return "ebx"
+    elif al_equal(__xar_case_k, 4):
+        return "esp"
+    elif al_equal(__xar_case_k, 5):
+        return "ebp"
+    elif al_equal(__xar_case_k, 6):
+        return "esi"
+    elif al_equal(__xar_case_k, 7):
+        return "edi"
+    elif al_equal(__xar_case_k, 8):
+        return "r8d"
+    elif al_equal(__xar_case_k, 9):
+        return "r9d"
+    elif al_equal(__xar_case_k, 10):
+        return "r10d"
+    elif al_equal(__xar_case_k, 11):
+        return "r11d"
+    elif al_equal(__xar_case_k, 12):
+        return "r12d"
+    elif al_equal(__xar_case_k, 13):
+        return "r13d"
+    elif al_equal(__xar_case_k, 14):
+        return "r14d"
+    else:
+        return "r15d"
 
 # Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
 def xa_reg16_name(r):
-    match r:
-        case 0:
-            return "ax"
-        case 1:
-            return "cx"
-        case 2:
-            return "dx"
-        case 3:
-            return "bx"
-        case 4:
-            return "sp"
-        case 5:
-            return "bp"
-        case 6:
-            return "si"
-        case 7:
-            return "di"
-        case 8:
-            return "r8w"
-        case 9:
-            return "r9w"
-        case 10:
-            return "r10w"
-        case 11:
-            return "r11w"
-        case 12:
-            return "r12w"
-        case 13:
-            return "r13w"
-        case 14:
-            return "r14w"
-        case _:
-            return "r15w"
+    __xar_case_k = r
+    if al_equal(__xar_case_k, 0):
+        return "ax"
+    elif al_equal(__xar_case_k, 1):
+        return "cx"
+    elif al_equal(__xar_case_k, 2):
+        return "dx"
+    elif al_equal(__xar_case_k, 3):
+        return "bx"
+    elif al_equal(__xar_case_k, 4):
+        return "sp"
+    elif al_equal(__xar_case_k, 5):
+        return "bp"
+    elif al_equal(__xar_case_k, 6):
+        return "si"
+    elif al_equal(__xar_case_k, 7):
+        return "di"
+    elif al_equal(__xar_case_k, 8):
+        return "r8w"
+    elif al_equal(__xar_case_k, 9):
+        return "r9w"
+    elif al_equal(__xar_case_k, 10):
+        return "r10w"
+    elif al_equal(__xar_case_k, 11):
+        return "r11w"
+    elif al_equal(__xar_case_k, 12):
+        return "r12w"
+    elif al_equal(__xar_case_k, 13):
+        return "r13w"
+    elif al_equal(__xar_case_k, 14):
+        return "r14w"
+    else:
+        return "r15w"
 
 # Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
 def xa_xmm_name(r):
@@ -2748,31 +2775,31 @@ def xa_ymm_name(r):
 
 # Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
 def xa_cc_code(cc):
-    if (cc == "o"):
+    if al_equal(cc, "o"):
         return 0
-    elif (cc == "no"):
+    elif al_equal(cc, "no"):
         return 1
-    elif (cc == "b"):
+    elif al_equal(cc, "b"):
         return 2
-    elif (cc == "ae"):
+    elif al_equal(cc, "ae"):
         return 3
-    elif (cc == "e"):
+    elif al_equal(cc, "e"):
         return 4
-    elif (cc == "ne"):
+    elif al_equal(cc, "ne"):
         return 5
-    elif (cc == "be"):
+    elif al_equal(cc, "be"):
         return 6
-    elif (cc == "a"):
+    elif al_equal(cc, "a"):
         return 7
-    elif (cc == "s"):
+    elif al_equal(cc, "s"):
         return 8
-    elif (cc == "ns"):
+    elif al_equal(cc, "ns"):
         return 9
-    elif (cc == "l"):
+    elif al_equal(cc, "l"):
         return 12
-    elif (cc == "ge"):
+    elif al_equal(cc, "ge"):
         return 13
-    elif (cc == "le"):
+    elif al_equal(cc, "le"):
         return 14
     else:
         return 15
@@ -2801,7 +2828,7 @@ def xa_hex_u32(n):
 def xa_hex_u64(n):
     lo = (n % 4294967296)
     diff = (n - lo)
-    q = (diff // 4294967296)
+    q = al_div(diff, 4294967296)
     hi = (q % 4294967296)
     return (xa_hex_u32(lo) + xa_hex_u32(hi))
 
@@ -2875,39 +2902,40 @@ def xa_push_u64_raw(n, acc):
     else:
         lo = (n % 4294967296)
         diff = (n - lo)
-        q = (diff // 4294967296)
+        q = al_div(diff, 4294967296)
         hi = (q % 4294967296)
         a1 = cons(xa_pk_u32(lo), acc)
         return cons(xa_pk_u32(hi), a1)
 
-# Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks.
+# Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
+# recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
 def xa_push_nops_raw(cnt, acc):
     if (cnt <= 0):
         return acc
     elif (cnt >= 7):
-        return xa_push_nops_raw(al_wrap((cnt - 7)), cons(545094505486913680, acc))
+        return xa_push_nops_raw(al_wrap((cnt - 7)), cons(504403158273892111, acc))
     else:
-        match cnt:
-            case 6:
-                return cons(432504514802651280, acc)
-            case 5:
-                return cons(360288591090323600, acc)
-            case 4:
-                return cons(288230378577105040, acc)
-            case 3:
-                return cons(216172782123258000, acc)
-            case 2:
-                return cons(144115188075892880, acc)
-            case _:
-                return cons(72057594037928080, acc)
+        __xar_case_k = cnt
+        if al_equal(__xar_case_k, 6):
+            return cons(432345565370453862, acc)
+        elif al_equal(__xar_case_k, 5):
+            return cons(360287970194104079, acc)
+        elif al_equal(__xar_case_k, 4):
+            return cons(288230376155913999, acc)
+        elif al_equal(__xar_case_k, 3):
+            return cons(216172782113791759, acc)
+        elif al_equal(__xar_case_k, 2):
+            return cons(144115188075892880, acc)
+        else:
+            return cons(72057594037928080, acc)
 
 # Test whether an integer fits in unsigned 32-bit range [0, 2^32 - 1] (enables shorter mov r32, imm32).
 def xa_u32_fits(n):
-    return ((n >= 0) and (n <= 4294967295))
+    return (al_bool((n >= 0)) and al_bool((n <= 4294967295)))
 
 # Test whether an integer fits in signed 32-bit range [-2^31, 2^31 - 1].
 def xa_i32_fits(n):
-    return ((n >= -2147483648) and (n <= 2147483647))
+    return (al_bool((n >= -2147483648)) and al_bool((n <= 2147483647)))
 
 # Assert that a displacement, immediate, or branch offset fits in signed 32-bit range.
 def xa_chk_i32(n, ctx):
@@ -2925,7 +2953,7 @@ def xa_chk_i32_lbl(n, lbl):
 
 # Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
 def xa_i8_fits(n):
-    return ((n >= -128) and (n <= 127))
+    return (al_bool((n >= -128)) and al_bool((n <= 127)))
 
 # Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
 def xa_reg_hi(r):
@@ -2962,78 +2990,82 @@ def xa_modrm(m, reg, rm):
 def xa_peep_emit(ins, acc):
     op2 = head(ins)
     if (acc is None):
-        match op2:
-            case 1 | 94:
-                if (nth(1, ins) == nth(2, ins)):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 11 | 12 | 32 | 33 | 34 | 35 | 36:
-                if (nth(2, ins) == 0):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case _:
+        __xar_case_k = op2
+        if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 94):
+            if al_num_eq(nth(1, ins), nth(2, ins)):
+                return acc
+            else:
                 return cons(ins, acc)
+        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            else:
+                return cons(ins, acc)
+        else:
+            return cons(ins, acc)
     else:
         prev = head(acc)
         op1 = head(prev)
-        match op2:
-            case 0:
-                if (((op1 == 7) or (op1 == 8)) and (nth(1, prev) == nth(1, ins))):
-                    return cons(ins, tail(acc))
-                else:
-                    return cons(ins, acc)
-            case 1:
-                if (nth(1, ins) == nth(2, ins)):
-                    return acc
-                elif (op1 == 1):
-                    return xa_peep_fold_movmov(prev, ins, acc)
-                elif ((op1 == 4) and (nth(1, prev) == nth(1, ins))):
-                    return xa_peep_emit(ins, tail(acc))
-                else:
-                    return cons(ins, acc)
-            case 2:
-                if ((op1 == 3) and (nth(1, prev) == 5) and (nth(2, ins) == 5) and (nth(2, prev) == nth(3, ins))):
-                    return xa_peep_fold_storeload(nth(3, prev), nth(1, ins), acc)
-                elif ((op1 == 2) and (nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins)) and (nth(3, prev) == nth(3, ins)) and (not (nth(1, prev) == nth(2, prev)))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 4:
-                if (((op1 == 4) or (op1 == 1)) and (nth(1, prev) == nth(1, ins))):
-                    return xa_peep_emit(ins, tail(acc))
-                else:
-                    return cons(ins, acc)
-            case 11 | 12 | 32 | 33 | 34 | 35 | 36:
-                if (nth(2, ins) == 0):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 19:
-                if (op1 == 18):
-                    return xa_peep_fold_pp(nth(1, prev), nth(1, ins), tail(acc))
-                else:
-                    return cons(ins, acc)
-            case 79:
-                if ((op1 == 79) and (nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 80:
-                if (((op1 == 79) and (nth(1, prev) == nth(2, ins)) and (nth(2, prev) == nth(1, ins))) or ((op1 == 80) and (nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins)))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 94:
-                if (nth(1, ins) == nth(2, ins)):
-                    return acc
-                elif ((op1 == 94) and (((nth(1, prev) == nth(2, ins)) and (nth(2, prev) == nth(1, ins))) or ((nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins))))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case _:
+        __xar_case_k = op2
+        if al_equal(__xar_case_k, 0):
+            if ((al_num_eq(op1, 7) or al_num_eq(op1, 8)) and al_equal(nth(1, prev), nth(1, ins))):
+                return cons(ins, tail(acc))
+            else:
                 return cons(ins, acc)
+        elif al_equal(__xar_case_k, 1):
+            if al_num_eq(nth(1, ins), nth(2, ins)):
+                return acc
+            elif al_num_eq(op1, 1):
+                return xa_peep_fold_movmov(prev, ins, acc)
+            elif (al_num_eq(op1, 4) and al_num_eq(nth(1, prev), nth(1, ins))):
+                return xa_peep_emit(ins, tail(acc))
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 2):
+            if (al_num_eq(op1, 3) and al_num_eq(nth(1, prev), 5) and al_num_eq(nth(2, ins), 5) and al_num_eq(nth(2, prev), nth(3, ins))):
+                return xa_peep_fold_storeload(nth(3, prev), nth(1, ins), acc)
+            elif (al_num_eq(op1, 2) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)) and al_num_eq(nth(3, prev), nth(3, ins)) and (not al_num_eq(nth(1, prev), nth(2, prev)))):
+                return acc
+            else:
+                fw = xa_peep_fwd_storeload2(ins, acc)
+                if (fw is None):
+                    return cons(ins, acc)
+                else:
+                    return fw
+        elif al_equal(__xar_case_k, 4):
+            if ((al_num_eq(op1, 4) or al_num_eq(op1, 1)) and al_num_eq(nth(1, prev), nth(1, ins))):
+                return xa_peep_emit(ins, tail(acc))
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 19):
+            if al_num_eq(op1, 18):
+                return xa_peep_fold_pp(nth(1, prev), nth(1, ins), tail(acc))
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 79):
+            if (al_num_eq(op1, 79) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins))):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 80):
+            if ((al_num_eq(op1, 79) and al_num_eq(nth(1, prev), nth(2, ins)) and al_num_eq(nth(2, prev), nth(1, ins))) or (al_num_eq(op1, 80) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)))):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 94):
+            if al_num_eq(nth(1, ins), nth(2, ins)):
+                return acc
+            elif (al_num_eq(op1, 94) and ((al_num_eq(nth(1, prev), nth(2, ins)) and al_num_eq(nth(2, prev), nth(1, ins))) or (al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins))))):
+                return acc
+            else:
+                return cons(ins, acc)
+        else:
+            return cons(ins, acc)
 
 # O1 peephole rule canceling back-to-back inverse or overwritten mov-rr pairs.
 def xa_peep_fold_movmov(prev, ins, acc):
@@ -3041,12 +3073,12 @@ def xa_peep_fold_movmov(prev, ins, acc):
     p2 = nth(2, prev)
     i1 = nth(1, ins)
     i2 = nth(2, ins)
-    if ((p1 == i2) and (p2 == i1)):
+    if (al_num_eq(p1, i2) and al_num_eq(p2, i1)):
         return acc
-    elif (p1 == i1):
-        if (p2 == i2):
+    elif al_num_eq(p1, i1):
+        if al_num_eq(p2, i2):
             return acc
-        elif (not (i2 == i1)):
+        elif (not al_num_eq(i2, i1)):
             return xa_peep_emit(ins, tail(acc))
         else:
             return cons(ins, acc)
@@ -3055,14 +3087,14 @@ def xa_peep_fold_movmov(prev, ins, acc):
 
 # Fold push src; pop dst into nothing (same reg) or mov-rr dst, src during O1 peephole.
 def xa_peep_fold_pp(src, dst, acc):
-    if (src == dst):
+    if al_num_eq(src, dst):
         return acc
     else:
         return xa_peep_emit([1, dst, src], acc)
 
 # Forward a value stored to [rbp+off] directly into an immediate reload from the same stack slot.
 def xa_peep_fold_storeload(sreg, dreg, acc):
-    if (sreg == dreg):
+    if al_num_eq(sreg, dreg):
         return acc
     else:
         return xa_peep_emit([1, dreg, sreg], acc)
@@ -3070,13 +3102,13 @@ def xa_peep_fold_storeload(sreg, dreg, acc):
 # Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop.
 def xa_peep_nop_p(ins):
     op = head(ins)
-    match op:
-        case 1 | 94:
-            return (nth(1, ins) == nth(2, ins))
-        case 11 | 12 | 32 | 33 | 34 | 35 | 36:
-            return (nth(2, ins) == 0)
-        case _:
-            return None
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 94):
+        return al_bool(al_num_eq(nth(1, ins), nth(2, ins)))
+    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        return al_equal(nth(2, ins), 0)
+    else:
+        return None
 
 # Tail-recursively drive the O1 peephole pass over a normalized IR instruction stream.
 def xa_peep_loop(xs, acc):
@@ -3086,16 +3118,16 @@ def xa_peep_loop(xs, acc):
         i1 = head(xs)
         r1 = tail(xs)
         op = head(i1)
-        match op:
-            case 0 | 1 | 2 | 4 | 19 | 79 | 80 | 94:
-                return xa_peep_loop(r1, xa_peep_emit(i1, acc))
-            case 11 | 12 | 32 | 33 | 34 | 35 | 36:
-                if (nth(2, i1) == 0):
-                    return xa_peep_loop(r1, acc)
-                else:
-                    return xa_peep_loop(r1, cons(i1, acc))
-            case _:
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 94):
+            return xa_peep_loop(r1, xa_peep_emit(i1, acc))
+        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+            if al_equal(nth(2, i1), 0):
+                return xa_peep_loop(r1, acc)
+            else:
                 return xa_peep_loop(r1, cons(i1, acc))
+        else:
+            return xa_peep_loop(r1, cons(i1, acc))
 
 # Run the O1 peephole optimizer over an instruction list, normalizing opcodes first.
 def xa_peephole(insts):
@@ -3104,38 +3136,38 @@ def xa_peephole(insts):
 
 # Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2.
 def xa_o2_pseudo_p(op):
-    return ((op >= 46) and (op <= 51))
+    return (al_bool((op >= 46)) and al_bool((op <= 51)))
 
 # Identify unconditional control-flow terminators (jmp, jmp-s, ret, jmp-r) that start dead-code regions at O2.
 def xa_o2_term_p(op):
-    return ((op == 7) or ((op == 8) or ((op == 21) or (op == 60))))
+    return (al_bool(al_num_eq(op, 7)) or (al_bool(al_num_eq(op, 8)) or (al_bool(al_num_eq(op, 21)) or al_bool(al_num_eq(op, 60)))))
 
 # Test whether an instruction is a direct jmp or jcc targeting a specific label.
 def xa_o2_branch_to_p(ins, lbl):
     op = head(ins)
-    if ((op == 7) or (op == 8)):
-        return (nth(1, ins) == lbl)
-    elif ((op == 5) or (op == 6)):
-        return (nth(2, ins) == lbl)
+    if (al_num_eq(op, 7) or al_num_eq(op, 8)):
+        return al_equal(nth(1, ins), lbl)
+    elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+        return al_equal(nth(2, ins), lbl)
     else:
         return None
 
 # Test whether an instruction unconditionally overwrites a register without reading it first.
 def xa_o2_overwrites_reg_p(ins, reg):
     op = head(ins)
-    match op:
-        case 4 | 16:
-            return (nth(1, ins) == reg)
-        case 1 | 2 | 14:
-            return ((nth(1, ins) == reg) and (not (nth(2, ins) == reg)))
-        case _:
-            return None
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 16):
+        return al_bool(al_num_eq(nth(1, ins), reg))
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
+        return (al_bool(al_num_eq(nth(1, ins), reg)) and al_bool((not al_num_eq(nth(2, ins), reg))))
+    else:
+        return None
 
 # Advance past consecutive label definitions to inspect the first real instruction at that address.
 def xa_o2_skip_labels(xs):
     if (xs is None):
         return None
-    elif (head(head(xs)) == 0):
+    elif al_num_eq(head(head(xs)), 0):
         return xa_o2_skip_labels(tail(xs))
     else:
         return xs
@@ -3146,7 +3178,7 @@ def xa_o2_build_fwd_loop(xs, tbl):
         return tbl
     else:
         ins = head(xs)
-        if (head(ins) == 0):
+        if al_num_eq(head(ins), 0):
             nxt = xa_o2_skip_labels(tail(xs))
             if (nxt is None):
                 return xa_o2_build_fwd_loop(tail(xs), tbl)
@@ -3154,13 +3186,13 @@ def xa_o2_build_fwd_loop(xs, tbl):
                 lbl = nth(1, ins)
                 ni = head(nxt)
                 nop = head(ni)
-                if ((nop == 7) or (nop == 8)):
+                if (al_num_eq(nop, 7) or al_num_eq(nop, 8)):
                     dst = nth(1, ni)
-                    if (not (lbl == dst)):
+                    if (not al_equal(lbl, dst)):
                         return xa_o2_build_fwd_loop(tail(xs), xa_lbl_put(lbl, cons(1, dst), tbl))
                     else:
                         return xa_o2_build_fwd_loop(tail(xs), tbl)
-                elif (nop == 21):
+                elif al_num_eq(nop, 21):
                     return xa_o2_build_fwd_loop(tail(xs), xa_lbl_put(lbl, cons(2, True), tbl))
                 else:
                     return xa_o2_build_fwd_loop(tail(xs), tbl)
@@ -3175,14 +3207,14 @@ def xa_o2_resolve_lbl(lbl, ftbl, hops, isjmp):
         ent = xa_sb_get_val(lbl, ftbl)
         if (ent is None):
             return cons(1, lbl)
-        elif (head(ent) == 2):
+        elif al_num_eq(head(ent), 2):
             if al_truthy(isjmp):
                 return cons(2, True)
             else:
                 return cons(1, lbl)
         else:
             dst = tail(ent)
-            if (dst == lbl):
+            if al_equal(dst, lbl):
                 return cons(1, lbl)
             else:
                 return xa_o2_resolve_lbl(dst, ftbl, al_wrap((hops - 1)), isjmp)
@@ -3193,36 +3225,98 @@ def xa_o2_thread_inst(ins, ftbl):
         return ins
     else:
         op = head(ins)
-        if ((op == 7) or (op == 8)):
+        if (al_num_eq(op, 7) or al_num_eq(op, 8)):
             lbl = nth(1, ins)
             res = xa_o2_resolve_lbl(lbl, ftbl, 4, True)
-            if (head(res) == 2):
+            if al_num_eq(head(res), 2):
                 return [21]
-            elif (not (tail(res) == lbl)):
+            elif (not al_equal(tail(res), lbl)):
                 return [7, tail(res)]
             else:
                 return ins
-        elif ((op == 5) or (op == 6)):
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
             lbl = nth(2, ins)
             res = xa_o2_resolve_lbl(lbl, ftbl, 4, None)
-            if (not (tail(res) == lbl)):
+            if (not al_equal(tail(res), lbl)):
                 return [5, nth(1, ins), tail(res)]
             else:
                 return ins
         else:
             return ins
 
+# Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
+# forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
+def xa_peep_fwd_dst(x):
+    __xar_case_k = head(x)
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44):
+        return nth(1, x)
+    elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28):
+        return -1
+    else:
+        return None
+
+# Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
+# [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
+# conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
+# slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+def xa_peep_fwd_find(xs, off, k, wmask):
+    if ((xs is None) or (k <= 0)):
+        return None
+    else:
+        x = head(xs)
+        op = head(x)
+        if al_num_eq(op, 3):
+            if (not al_num_eq(nth(1, x), 5)):
+                return None
+            elif al_num_eq(nth(2, x), off):
+                sr = nth(3, x)
+                if (al_num_eq(sr, 5) or al_num_eq(sr, 4) or (not al_num_eq((wmask & al_wrap((1 << (sr & 63)))), 0))):
+                    return None
+                else:
+                    return sr
+            elif ((al_wrap((nth(2, x) - off)) >= 8) or (al_wrap((off - nth(2, x))) >= 8)):
+                return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+            else:
+                return None
+        elif al_num_eq(op, 5):
+            return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+        else:
+            xd = xa_peep_fwd_dst(x)
+            if (xd is None):
+                return None
+            elif al_num_eq(xd, -1):
+                return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+            elif al_num_eq(xd, 5):
+                return None
+            else:
+                return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), (wmask | al_wrap((1 << (xd & 63)))))
+
+# Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
+# when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
+# reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+def xa_peep_fwd_storeload2(ins, acc):
+    if ((acc is None) or (not al_num_eq(nth(2, ins), 5))):
+        return None
+    else:
+        sr = xa_peep_fwd_find(acc, nth(3, ins), 6, 0)
+        if (sr is None):
+            return None
+        elif al_num_eq(sr, nth(1, ins)):
+            return acc
+        else:
+            return cons([1, nth(1, ins), sr], acc)
+
 # O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-def xa_peep_o2_fold_lea(prev, ins, op2, acc):
-    if (nth(1, prev) == nth(1, ins)):
-        if (op2 == 4):
-            return xa_peep_o2_emit(ins, tail(acc))
-        elif ((op2 == 1) and (not (nth(2, ins) == nth(1, ins)))):
-            return xa_peep_o2_emit(ins, tail(acc))
-        elif (((op2 == 2) or (op2 == 14)) and (nth(1, prev) == nth(2, ins))):
+def xa_peep_o2_fold_lea(prev, ins, op2, acc, next_ins):
+    if al_num_eq(nth(1, prev), nth(1, ins)):
+        if al_num_eq(op2, 4):
+            return xa_peep_o2_emit(ins, tail(acc), next_ins)
+        elif (al_num_eq(op2, 1) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
+            return xa_peep_o2_emit(ins, tail(acc), next_ins)
+        elif ((al_num_eq(op2, 2) or al_num_eq(op2, 14)) and al_num_eq(nth(1, prev), nth(2, ins))):
             sum_2 = (nth(3, prev) + nth(3, ins))
             if al_truthy(xa_i32_fits(sum_2)):
-                return xa_peep_o2_emit([op2, nth(1, ins), nth(2, prev), sum_2], tail(acc))
+                return xa_peep_o2_emit([op2, nth(1, ins), nth(2, prev), sum_2], tail(acc), next_ins)
             else:
                 return cons(ins, acc)
         else:
@@ -3230,175 +3324,295 @@ def xa_peep_o2_fold_lea(prev, ins, op2, acc):
     else:
         return cons(ins, acc)
 
+# Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
+def xa_peep_op_modifies_reg_p(ins, reg):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134):
+        return None
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148):
+        return al_bool(al_num_eq(nth(1, ins), reg))
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140):
+        return al_bool(al_num_eq(nth(2, ins), reg))
+    else:
+        return True
+
+# Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them.
+def xa_peep_eflags_safe_next_p(ins):
+    if (pairp(ins) is None):
+        return None
+    else:
+        __xar_case_k = head(ins)
+        if al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 59):
+            return True
+        else:
+            return None
+
+# Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
+def xa_peep_next_real_ins(xs):
+    if (xs is None):
+        return None
+    elif al_truthy(xa_peep_nop_p(head(xs))):
+        return xa_peep_next_real_ins(tail(xs))
+    elif al_truthy((lambda op: (al_bool(al_num_eq(op, 50)) or al_bool(al_num_eq(op, 51))))(head(head(xs)))):
+        return xa_peep_next_real_ins(tail(xs))
+    else:
+        return head(xs)
+
+# Process mov-rr against immediate previous instruction in O2 peephole pass.
+def xa_peep_o2_emit_mov(prev, ins, acc, next_ins):
+    op1 = head(prev)
+    if al_num_eq(op1, 1):
+        return xa_peep_o2_fold_movmov(prev, ins, acc, next_ins)
+    elif al_num_eq(op1, 14):
+        return xa_peep_o2_fold_lea(prev, ins, 1, acc, next_ins)
+    elif (al_num_eq(op1, 4) and al_num_eq(nth(1, prev), nth(1, ins)) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
+        return xa_peep_o2_emit(ins, tail(acc), next_ins)
+    elif (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, prev), nth(1, ins)) and (not al_num_eq(nth(2, ins), nth(1, ins)))):
+        return xa_peep_o2_emit(ins, tail(acc), next_ins)
+    else:
+        return cons(ins, acc)
+
 # Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-def xa_peep_o2_emit(ins, acc):
+def xa_peep_o2_emit(ins, acc, next_ins):
     if (acc is None):
         return cons(ins, acc)
     else:
         prev = head(acc)
         op1 = head(prev)
         op2 = head(ins)
-        match op2:
-            case 0:
-                return xa_peep_o2_emit_lbl(ins, acc)
-            case 1:
-                if (op1 == 1):
-                    return xa_peep_o2_fold_movmov(prev, ins, acc)
-                elif (op1 == 14):
-                    return xa_peep_o2_fold_lea(prev, ins, 1, acc)
-                elif ((op1 == 4) and (nth(1, prev) == nth(1, ins)) and (not (nth(2, ins) == nth(1, ins)))):
-                    return xa_peep_o2_emit(ins, tail(acc))
-                elif ((op1 == 2) and (nth(2, prev) == 5) and (nth(1, prev) == nth(1, ins)) and (not (nth(2, ins) == nth(1, ins)))):
-                    return xa_peep_o2_emit(ins, tail(acc))
-                else:
-                    return cons(ins, acc)
-            case 2:
-                if (op1 == 1):
-                    if ((nth(1, prev) == nth(1, ins)) and (nth(1, prev) == nth(2, ins))):
-                        return xa_peep_o2_emit([2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc))
-                    else:
-                        return xa_peep_o2_emit_copy3(prev, ins, acc)
-                elif (op1 == 14):
-                    return xa_peep_o2_fold_lea(prev, ins, 2, acc)
-                elif ((op1 == 3) and (nth(1, prev) == 5) and (nth(2, ins) == 5) and (nth(2, prev) == nth(3, ins))):
-                    return xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc)
-                elif ((op1 == 2) and (nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins)) and (nth(3, prev) == nth(3, ins)) and (not (nth(1, prev) == nth(2, prev)))):
+        __xar_case_k = op2
+        if al_equal(__xar_case_k, 0):
+            return xa_peep_o2_emit_lbl(ins, acc, next_ins)
+        elif al_equal(__xar_case_k, 1):
+            if al_num_eq(nth(1, ins), nth(2, ins)):
+                return acc
+            elif ((not (tail(acc) is None)) and al_num_eq(head(head(tail(acc))), 1)):
+                prev2 = head(tail(acc))
+                ra = nth(1, prev2)
+                rb = nth(2, prev2)
+                i1 = nth(1, ins)
+                i2 = nth(2, ins)
+                if (((al_num_eq(i1, rb) and al_num_eq(i2, ra)) or (al_num_eq(i1, ra) and al_num_eq(i2, rb))) and (xa_peep_op_modifies_reg_p(prev, ra) is None) and (xa_peep_op_modifies_reg_p(prev, rb) is None)):
                     return acc
                 else:
-                    return cons(ins, acc)
-            case 3:
-                if ((op1 == 2) and (nth(2, prev) == 5) and (nth(1, ins) == 5) and (nth(1, prev) == nth(3, ins)) and (nth(3, prev) == nth(2, ins)) and (not (nth(1, prev) == 5))):
-                    return acc
-                elif ((op1 == 3) and (nth(1, prev) == 5) and (nth(1, ins) == 5) and (nth(2, prev) == nth(2, ins))):
-                    return xa_peep_o2_emit(ins, tail(acc))
+                    return xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
+            else:
+                return xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
+        elif al_equal(__xar_case_k, 2):
+            if al_num_eq(op1, 1):
+                if (al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(1, prev), nth(2, ins))):
+                    return xa_peep_o2_emit([2, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), next_ins)
                 else:
+                    return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+            elif al_num_eq(op1, 14):
+                return xa_peep_o2_fold_lea(prev, ins, 2, acc, next_ins)
+            elif (al_num_eq(op1, 3) and al_num_eq(nth(1, prev), 5) and al_num_eq(nth(2, ins), 5) and al_num_eq(nth(2, prev), nth(3, ins))):
+                return xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc, next_ins)
+            elif (al_num_eq(op1, 2) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)) and al_num_eq(nth(3, prev), nth(3, ins)) and (not al_num_eq(nth(1, prev), nth(2, prev)))):
+                return acc
+            else:
+                fw = xa_peep_fwd_storeload2(ins, acc)
+                if (fw is None):
                     return cons(ins, acc)
-            case 4:
-                if (op1 == 14):
-                    return xa_peep_o2_fold_lea(prev, ins, 4, acc)
-                elif ((op1 == 4) and (nth(1, prev) == nth(1, ins))):
-                    return xa_peep_o2_emit(ins, tail(acc))
-                elif (op1 == 1):
-                    if (nth(1, prev) == nth(1, ins)):
-                        return xa_peep_o2_emit(ins, tail(acc))
-                    else:
-                        return xa_peep_o2_emit_copy3(prev, ins, acc)
-                elif ((op1 == 2) and (nth(2, prev) == 5) and (nth(1, prev) == nth(1, ins))):
-                    return xa_peep_o2_emit(ins, tail(acc))
                 else:
-                    return cons(ins, acc)
-            case 14:
-                if (op1 == 1):
-                    if ((nth(1, prev) == nth(1, ins)) and (nth(1, prev) == nth(2, ins))):
-                        return xa_peep_o2_emit([14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc))
-                    else:
-                        return xa_peep_o2_emit_copy3(prev, ins, acc)
-                elif (op1 == 14):
-                    return xa_peep_o2_fold_lea(prev, ins, 14, acc)
-                else:
-                    return cons(ins, acc)
-            case 16:
-                if (op1 == 1):
-                    return xa_peep_o2_emit_copy3(prev, ins, acc)
-                else:
-                    return cons(ins, acc)
-            case 19:
-                if (op1 == 18):
-                    return xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc))
-                else:
-                    return cons(ins, acc)
-            case 79:
-                if ((op1 == 79) and (nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 80:
-                if (((op1 == 79) and (nth(1, prev) == nth(2, ins)) and (nth(2, prev) == nth(1, ins))) or ((op1 == 80) and (nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins)))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case 94:
-                if ((op1 == 94) and (((nth(1, prev) == nth(2, ins)) and (nth(2, prev) == nth(1, ins))) or ((nth(1, prev) == nth(1, ins)) and (nth(2, prev) == nth(2, ins))))):
-                    return acc
-                else:
-                    return cons(ins, acc)
-            case _:
+                    return fw
+        elif al_equal(__xar_case_k, 3):
+            if (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(1, prev), nth(3, ins)) and al_num_eq(nth(3, prev), nth(2, ins)) and (not al_num_eq(nth(1, prev), 5))):
+                return acc
+            elif (al_num_eq(op1, 3) and al_num_eq(nth(1, prev), 5) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(2, prev), nth(2, ins))):
+                return xa_peep_o2_emit(ins, tail(acc), next_ins)
+            else:
                 return cons(ins, acc)
+        elif al_equal(__xar_case_k, 4):
+            if al_num_eq(op1, 14):
+                return xa_peep_o2_fold_lea(prev, ins, 4, acc, next_ins)
+            elif (al_num_eq(op1, 4) and al_num_eq(nth(1, prev), nth(1, ins))):
+                return xa_peep_o2_emit(ins, tail(acc), next_ins)
+            elif al_num_eq(op1, 1):
+                if al_num_eq(nth(1, prev), nth(1, ins)):
+                    return xa_peep_o2_emit(ins, tail(acc), next_ins)
+                else:
+                    return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+            elif (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, prev), nth(1, ins))):
+                return xa_peep_o2_emit(ins, tail(acc), next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 11):
+            if (al_equal(nth(2, ins), 0) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                return acc
+            elif (al_num_eq(op1, 11) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                sum_2 = (nth(2, prev) + nth(2, ins))
+                if al_equal(sum_2, 0):
+                    return tail(acc)
+                elif al_truthy(xa_i32_fits(sum_2)):
+                    return xa_peep_o2_emit([11, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 12):
+            if (al_equal(nth(2, ins), 0) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                return acc
+            elif (al_num_eq(op1, 12) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+                sum_2 = (nth(2, prev) + nth(2, ins))
+                if al_equal(sum_2, 0):
+                    return tail(acc)
+                elif al_truthy(xa_i32_fits(sum_2)):
+                    return xa_peep_o2_emit([12, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 14):
+            if al_num_eq(op1, 1):
+                if (al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(1, prev), nth(2, ins))):
+                    return xa_peep_o2_emit([14, nth(1, ins), nth(2, prev), nth(3, ins)], tail(acc), next_ins)
+                else:
+                    return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+            elif al_num_eq(op1, 14):
+                return xa_peep_o2_fold_lea(prev, ins, 14, acc, next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 16):
+            if al_num_eq(op1, 1):
+                return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 19):
+            if al_num_eq(op1, 18):
+                return xa_peep_o2_fold_pp(nth(1, prev), nth(1, ins), tail(acc), next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 31):
+            if (al_num_eq(op1, 31) and al_num_eq(nth(1, prev), nth(1, ins))):
+                k = (nth(2, prev) & nth(2, ins))
+                return xa_peep_o2_emit([31, nth(1, ins), k], tail(acc), next_ins)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 34):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            elif (al_num_eq(op1, 34) and al_num_eq(nth(1, prev), nth(1, ins))):
+                k1 = nth(2, prev)
+                k2 = nth(2, ins)
+                sum_2 = (k1 + k2)
+                if ((k1 > 0) and (k1 < 64) and (k2 > 0) and (k2 < 64) and (sum_2 < 64)):
+                    return xa_peep_o2_emit([34, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 36):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            elif (al_num_eq(op1, 36) and al_num_eq(nth(1, prev), nth(1, ins))):
+                k1 = nth(2, prev)
+                k2 = nth(2, ins)
+                sum_2 = (k1 + k2)
+                if ((k1 > 0) and (k1 < 64) and (k2 > 0) and (k2 < 64) and (sum_2 < 64)):
+                    return xa_peep_o2_emit([36, nth(1, ins), sum_2], tail(acc), next_ins)
+                else:
+                    return cons(ins, acc)
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 35):
+            if al_equal(nth(2, ins), 0):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 79):
+            if (al_num_eq(op1, 79) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins))):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 80):
+            if ((al_num_eq(op1, 79) and al_num_eq(nth(1, prev), nth(2, ins)) and al_num_eq(nth(2, prev), nth(1, ins))) or (al_num_eq(op1, 80) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)))):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 94):
+            if (al_num_eq(op1, 94) and ((al_num_eq(nth(1, prev), nth(2, ins)) and al_num_eq(nth(2, prev), nth(1, ins))) or (al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins))))):
+                return acc
+            else:
+                return cons(ins, acc)
+        else:
+            return cons(ins, acc)
 
 # Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-def xa_peep_o2_emit_lbl(ins, acc):
+def xa_peep_o2_emit_lbl(ins, acc, next_ins):
     lbl = nth(1, ins)
     prev = head(acc)
     if al_truthy(xa_o2_branch_to_p(prev, lbl)):
-        return xa_peep_o2_emit(ins, tail(acc))
-    elif ((head(prev) == 51) and (not (tail(acc) is None)) and al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))):
-        return xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))))
+        return xa_peep_o2_emit(ins, tail(acc), next_ins)
+    elif (al_num_eq(head(prev), 51) and (not (tail(acc) is None)) and al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))):
+        return xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), next_ins)
     else:
         return cons(ins, acc)
 
 # Identify single-destination producer ops (mov/lea/mov-rrip) eligible for O2 3-instruction copy retargeting.
 def xa_peep_o2_copy3_src_p(op):
-    return ((op == 1) or ((op == 2) or ((op == 14) or ((op == 4) or (op == 16)))))
+    return (al_bool(al_num_eq(op, 1)) or (al_bool(al_num_eq(op, 2)) or (al_bool(al_num_eq(op, 14)) or (al_bool(al_num_eq(op, 4)) or al_bool(al_num_eq(op, 16))))))
 
 # Retarget a producer instruction directly to the final destination register in O2 copy3 folding.
 def xa_peep_o2_copy3_rewrite(prev2, rc):
     op2a = head(prev2)
-    if ((op2a == 2) or (op2a == 14)):
+    if (al_num_eq(op2a, 2) or al_num_eq(op2a, 14)):
         return [op2a, rc, nth(2, prev2), nth(3, prev2)]
     else:
         return [op2a, rc, nth(2, prev2)]
 
 # O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-def xa_peep_o2_emit_copy3(prev, ins, acc):
-    if ((not (tail(acc) is None)) and (head(prev) == 1)):
+def xa_peep_o2_emit_copy3(prev, ins, acc, next_ins):
+    if ((not (tail(acc) is None)) and al_num_eq(head(prev), 1)):
         prev2 = head(tail(acc))
         op2a = head(prev2)
-        if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) and (nth(2, prev) == nth(1, prev2)) and (not (nth(1, prev) == nth(2, prev))) and al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))):
+        if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) and al_num_eq(nth(2, prev), nth(1, prev2)) and (not al_num_eq(nth(1, prev), nth(2, prev))) and al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))):
             rc = nth(1, prev)
-            if ((op2a == 1) and (rc == nth(2, prev2))):
-                return xa_peep_o2_emit(ins, tail(tail(acc)))
+            if (al_num_eq(op2a, 1) and al_num_eq(rc, nth(2, prev2))):
+                return xa_peep_o2_emit(ins, tail(tail(acc)), next_ins)
             else:
-                return xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))))
+                return xa_peep_o2_emit(ins, cons(xa_peep_o2_copy3_rewrite(prev2, rc), tail(tail(acc))), next_ins)
         else:
             return cons(ins, acc)
     else:
         return cons(ins, acc)
 
 # O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-def xa_peep_o2_fold_movmov(prev, ins, acc):
+def xa_peep_o2_fold_movmov(prev, ins, acc, next_ins):
     p1 = nth(1, prev)
     p2 = nth(2, prev)
     i1 = nth(1, ins)
     i2 = nth(2, ins)
-    if ((p1 == i2) and (p2 == i1)):
+    if (al_num_eq(p1, i2) and al_num_eq(p2, i1)):
         return acc
-    elif (p1 == i1):
-        if (p2 == i2):
+    elif al_num_eq(p1, i1):
+        if al_num_eq(p2, i2):
             return acc
-        elif (not (i2 == i1)):
-            return xa_peep_o2_emit(ins, tail(acc))
+        elif (not al_num_eq(i2, i1)):
+            return xa_peep_o2_emit(ins, tail(acc), next_ins)
         else:
             return cons(ins, acc)
     else:
-        return xa_peep_o2_emit_copy3(prev, ins, acc)
+        return xa_peep_o2_emit_copy3(prev, ins, acc, next_ins)
 
 # Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-def xa_peep_o2_fold_pp(src, dst, acc):
-    if (src == dst):
+def xa_peep_o2_fold_pp(src, dst, acc, next_ins):
+    if al_num_eq(src, dst):
         return acc
     else:
-        return xa_peep_o2_emit([1, dst, src], acc)
+        return xa_peep_o2_emit([1, dst, src], acc, next_ins)
 
 # Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-def xa_peep_o2_fold_storeload(sreg, dreg, acc):
-    if (sreg == dreg):
+def xa_peep_o2_fold_storeload(sreg, dreg, acc, next_ins):
+    if al_num_eq(sreg, dreg):
         return acc
     else:
-        return xa_peep_o2_emit([1, dreg, sreg], acc)
+        return xa_peep_o2_emit([1, dreg, sreg], acc, next_ins)
 
 # Canonicalize zero-offset (lea-rm dst src 0) into (mov-rr dst src) so O2 copy folds apply.
 def xa_peep_o2_norm_lea(ins):
-    if ((head(ins) == 14) and (nth(3, ins) == 0)):
+    if (al_num_eq(head(ins), 14) and al_num_eq(nth(3, ins), 0)):
         return [1, nth(1, ins), nth(2, ins)]
     else:
         return ins
@@ -3411,23 +3625,24 @@ def xa_peep_o2_loop(xs, acc, ftbl, dead, chg):
         orig = head(xs)
         i0 = xa_peep_o2_norm_lea(orig)
         r1 = tail(xs)
+        next_ins = xa_peep_next_real_ins(r1)
         op0 = head(i0)
         if al_truthy(dead):
-            if (op0 == 0):
-                a1 = xa_peep_o2_emit(i0, acc)
-                return xa_peep_o2_loop(r1, a1, ftbl, None, (chg if al_truthy(chg) else (not (al_eq(i0, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc)))))
+            if al_num_eq(op0, 0):
+                a1 = xa_peep_o2_emit(i0, acc, next_ins)
+                return xa_peep_o2_loop(r1, a1, ftbl, None, (chg if al_truthy(chg) else al_bool((not (al_eq(i0, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc))))))
             elif al_truthy(xa_o2_pseudo_p(op0)):
-                a1 = xa_peep_o2_emit(i0, acc)
-                return xa_peep_o2_loop(r1, a1, ftbl, True, (chg if al_truthy(chg) else (not (al_eq(i0, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc)))))
+                a1 = xa_peep_o2_emit(i0, acc, next_ins)
+                return xa_peep_o2_loop(r1, a1, ftbl, True, (chg if al_truthy(chg) else al_bool((not (al_eq(i0, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc))))))
             else:
                 return xa_peep_o2_loop(r1, acc, ftbl, True, True)
         elif al_truthy(xa_peep_nop_p(i0)):
             return xa_peep_o2_loop(r1, acc, ftbl, None, True)
         else:
-            ti = (xa_o2_thread_inst(i0, ftbl) if ((not (ftbl is None)) and ((op0 == 7) or (op0 == 8) or (op0 == 5) or (op0 == 6))) else i0)
+            ti = (xa_o2_thread_inst(i0, ftbl) if ((not (ftbl is None)) and (al_num_eq(op0, 7) or al_num_eq(op0, 8) or al_num_eq(op0, 5) or al_num_eq(op0, 6))) else i0)
             top = head(ti)
-            a1 = xa_peep_o2_emit(ti, acc)
-            nchg = (chg if al_truthy(chg) else (not (al_eq(ti, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc))))
+            a1 = xa_peep_o2_emit(ti, acc, next_ins)
+            nchg = (chg if al_truthy(chg) else al_bool((not (al_eq(ti, orig) and pairp(a1) and al_eq(head(a1), orig) and al_eq(tail(a1), acc)))))
             return xa_peep_o2_loop(r1, a1, ftbl, xa_o2_term_p(top), nchg)
 
 # Runs one `-O2` IR peephole/jump-threading/DCE pass and returns `(insts . changed-p)` so `xa-peephole-o2` skips redundant passes.
@@ -3450,7 +3665,7 @@ def xa_peephole_o2(insts):
 # Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
 def xa_gas_mem(base, disp):
     bn = xa_reg_name(base)
-    if (disp == 0):
+    if al_equal(disp, 0):
         return xa_cat3("[", bn, "]")
     elif (disp > 0):
         return xa_cat5("[", bn, " + ", str(disp), "]")
@@ -3462,8 +3677,8 @@ def xa_gas_mem(base, disp):
 def xa_gas_idxmem_disp(base, idx, scale, disp):
     bn = xa_reg_name(base)
     iname = xa_reg_name(idx)
-    idxpart = (iname if (scale == 1) else (iname + ("*" + str(scale))))
-    dpart = ("" if (disp == 0) else ((" + " + str(disp)) if (disp > 0) else (" - " + str((0 - disp)))))
+    idxpart = (iname if al_equal(scale, 1) else (iname + ("*" + str(scale))))
+    dpart = ("" if al_equal(disp, 0) else ((" + " + str(disp)) if (disp > 0) else (" - " + str((0 - disp)))))
     return ("[" + (bn + (" + " + (idxpart + (dpart + "]")))))
 
 # Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
@@ -3484,37 +3699,37 @@ def xa_gas_bytes_loop(s, idx, lim, acc):
 
 # Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
 def xa_gas_alu_op(op):
-    match op:
-        case 23 | 11:
-            return "add"
-        case 24 | 12:
-            return "sub"
-        case 26 | 31:
-            return "and"
-        case 25 | 32:
-            return "or"
-        case 27 | 33:
-            return "xor"
-        case 29:
-            return "adc"
-        case 30:
-            return "sbb"
-        case 22 | 10:
-            return "cmp"
-        case 28 | 13:
-            return "test"
-        case 34:
-            return "shl"
-        case 35:
-            return "shr"
-        case 36:
-            return "sar"
-        case _:
-            return "imul"
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 11):
+        return "add"
+    elif al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 12):
+        return "sub"
+    elif al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 31):
+        return "and"
+    elif al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 32):
+        return "or"
+    elif al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 33):
+        return "xor"
+    elif al_equal(__xar_case_k, 29):
+        return "adc"
+    elif al_equal(__xar_case_k, 30):
+        return "sbb"
+    elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 10):
+        return "cmp"
+    elif al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 13):
+        return "test"
+    elif al_equal(__xar_case_k, 34):
+        return "shl"
+    elif al_equal(__xar_case_k, 35):
+        return "shr"
+    elif al_equal(__xar_case_k, 36):
+        return "sar"
+    else:
+        return "imul"
 
 # Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
 def xa_gas_ascii(s):
-    if (al_len(s) == 0):
+    if al_num_eq(al_len(s), 0):
         return ""
     else:
         body = xa_gas_bytes_loop(s, 0, al_len(s), None)
@@ -3530,274 +3745,274 @@ def xa_gas_lbl(lbl):
 # Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
 def xa_gas_inst(ins):
     op = head(ins)
-    match op:
-        case 0:
-            return (xa_gas_lbl(nth(1, ins)) + ":\n")
-        case 1:
-            return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-        case 2:
-            return xa_gas_rm("  mov ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 3:
-            return xa_gas_mr("  mov qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
-        case 4:
-            return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", ", str(nth(2, ins)), "\n")
-        case 5 | 6:
-            return xa_cat5("  j", nth(1, ins), " ", xa_gas_lbl(nth(2, ins)), "\n")
-        case 7 | 8:
-            return xa_cat3("  jmp ", xa_gas_lbl(nth(1, ins)), "\n")
-        case 9:
-            return xa_cat3("  call ", xa_gas_lbl(nth(1, ins)), "\n")
-        case 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36:
-            return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), str(nth(2, ins)))
-        case 14:
-            return xa_gas_learm(nth(1, ins), nth(2, ins), nth(3, ins))
-        case 15:
-            return xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
-        case 16:
-            return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
-        case 17:
-            return xa_cat5("  mov qword ptr [rip + ", xa_gas_lbl(nth(1, ins)), "], ", xa_reg_name(nth(2, ins)), "\n")
-        case 18:
-            return xa_cat3("  push ", xa_reg_name(nth(1, ins)), "\n")
-        case 19:
-            return xa_cat3("  pop ", xa_reg_name(nth(1, ins)), "\n")
-        case 20:
-            return xa_cat3("  push ", str(nth(1, ins)), "\n")
-        case 21:
-            return "  ret\n"
-        case 38:
-            return xa_gas_movzxrm(nth(1, ins), nth(2, ins), nth(3, ins))
-        case 39:
-            return xa_gas_mr("  mov byte ptr ", nth(1, ins), nth(2, ins), xa_reg8_name(nth(3, ins)))
-        case 40:
-            return xa_gas_rx_disp("  movzx ", xa_reg_name(nth(1, ins)), ", byte ptr ", nth(2, ins), nth(3, ins), 1, xa_idx_disp(ins))
-        case 41:
-            return xa_gas_xr_disp("  mov byte ptr ", nth(1, ins), nth(2, ins), 1, xa_idx_disp(ins), xa_reg8_name(nth(3, ins)))
-        case 42:
-            return xa_gas_rx_disp("  mov ", xa_reg32_name(nth(1, ins)), ", dword ptr ", nth(2, ins), nth(3, ins), 4, xa_idx_disp(ins))
-        case 43:
-            return xa_gas_xr_disp("  mov dword ptr ", nth(1, ins), nth(2, ins), 4, xa_idx_disp(ins), xa_reg32_name(nth(3, ins)))
-        case 44:
-            return xa_gas_rx_disp("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr ", nth(2, ins), nth(3, ins), 8, xa_idx_disp(ins))
-        case 45:
-            return xa_gas_xr_disp("  mov qword ptr ", nth(1, ins), nth(2, ins), 8, xa_idx_disp(ins), xa_reg_name(nth(3, ins)))
-        case 46:
-            return xa_cat3("  .quad ", str(nth(1, ins)), "\n")
-        case 47:
-            return xa_cat3("  .quad ", xa_gas_lbl(nth(1, ins)), "\n")
-        case 48:
-            return xa_gas_ascii(nth(1, ins))
-        case 49:
-            return xa_cat3("  .zero ", str(nth(1, ins)), "\n")
-        case 50:
-            return "  .p2align 3\n"
-        case 51:
-            return "  .p2align 4\n"
-        case 52:
-            return "  cqo\n"
-        case 53:
-            return "  syscall\n"
-        case 54:
-            return "  rep movsb\n"
-        case 55:
-            return "  rep movsq\n"
-        case 56:
-            return xa_cat5("  mov ", xa_reg32_name(nth(1, ins)), ", ", xa_reg32_name(nth(2, ins)), "\n")
-        case 135:
-            return xa_cat5("  mov ", xa_reg32_name(nth(1, ins)), ", dword ptr ", xa_gas_mem(nth(2, ins), nth(3, ins)), "\n")
-        case 136:
-            return xa_cat5("  mov dword ptr ", xa_gas_mem(nth(1, ins), nth(2, ins)), ", ", xa_reg32_name(nth(3, ins)), "\n")
-        case 137:
-            return xa_cat5("  ror ", xa_reg32_name(nth(1, ins)), ", ", str(nth(2, ins)), "\n")
-        case 138:
-            return xa_cat3("  bswap ", xa_reg32_name(nth(1, ins)), "\n")
-        case 57:
-            return xa_cat3("  shl ", xa_reg_name(nth(1, ins)), ", cl\n")
-        case 58:
-            return xa_cat3("  shr ", xa_reg_name(nth(1, ins)), ", cl\n")
-        case 59:
-            return xa_cat3("  call ", xa_reg_name(nth(1, ins)), "\n")
-        case 60:
-            return xa_cat3("  jmp ", xa_reg_name(nth(1, ins)), "\n")
-        case 61:
-            return xa_cat3("  neg ", xa_reg_name(nth(1, ins)), "\n")
-        case 62:
-            return xa_cat3("  not ", xa_reg_name(nth(1, ins)), "\n")
-        case 63:
-            return xa_cat3("  mul ", xa_reg_name(nth(1, ins)), "\n")
-        case 64:
-            return xa_cat3("  imul ", xa_reg_name(nth(1, ins)), "\n")
-        case 65:
-            return xa_cat3("  div ", xa_reg_name(nth(1, ins)), "\n")
-        case 66:
-            return xa_cat3("  idiv ", xa_reg_name(nth(1, ins)), "\n")
-        case 67:
-            return xa_cat3("  sar ", xa_reg_name(nth(1, ins)), ", cl\n")
-        case 68:
-            return "  rdtsc\n"
-        case 69:
-            return xa_cat5("  popcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-        case 70:
-            return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr gs:[", str(nth(2, ins)), "]\n")
-        case 71:
-            return xa_cat5("  mov qword ptr gs:[", str(nth(1, ins)), "], ", xa_reg_name(nth(2, ins)), "\n")
-        case 72:
-            return xa_gas_mr("  lock xadd qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
-        case 73:
-            return xa_gas_mr("  lock xchg qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
-        case 74:
-            return xa_gas_mr("  lock cmpxchg qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
-        case 75:
-            return "  pause\n"
-        case 76:
-            return xa_cat5("  cmov", nth(1, ins), " ", xa_reg_name(nth(2, ins)), xa_cat3(", ", xa_reg_name(nth(3, ins)), "\n"))
-        case 77:
-            return xa_cat5("  imul ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), xa_cat3(", ", str(nth(3, ins)), "\n"))
-        case 78:
-            return xa_cat5("  bsf ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-        case 139:
-            return xa_cat5("  bsr ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-        case 79:
-            return xa_cat5("  movq ", xa_xmm_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-        case 80:
-            return xa_cat5("  movq ", xa_reg_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
-        case 81:
-            return xa_gas_movdquxm(nth(1, ins), nth(2, ins), nth(3, ins))
-        case 82:
-            return xa_gas_xx("  pcmpeqb ", nth(1, ins), nth(2, ins))
-        case 83:
-            return xa_gas_xx("  por ", nth(1, ins), nth(2, ins))
-        case 84:
-            return xa_cat5("  pmovmskb ", xa_reg32_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
-        case 85:
-            return xa_gas_xx("  punpcklqdq ", nth(1, ins), nth(2, ins))
-        case 86:
-            return xa_gas_xx("  addsd ", nth(1, ins), nth(2, ins))
-        case 87:
-            return xa_gas_xx("  subsd ", nth(1, ins), nth(2, ins))
-        case 88:
-            return xa_gas_xx("  mulsd ", nth(1, ins), nth(2, ins))
-        case 89:
-            return xa_gas_xx("  divsd ", nth(1, ins), nth(2, ins))
-        case 90:
-            return xa_gas_xx("  sqrtsd ", nth(1, ins), nth(2, ins))
-        case 91:
-            return xa_gas_xx("  ucomisd ", nth(1, ins), nth(2, ins))
-        case 92:
-            return xa_cat5("  cvtsi2sd ", xa_xmm_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
-        case 93:
-            return xa_cat5("  cvttsd2si ", xa_reg_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
-        case 94:
-            return xa_gas_xx("  movsd ", nth(1, ins), nth(2, ins))
-        case 95:
-            return xa_gas_movsdxm(nth(1, ins), nth(2, ins), nth(3, ins))
-        case 96:
-            return xa_gas_mr("  movsd qword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
-        case 97:
-            return xa_gas_xm("  movupd ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 98:
-            return xa_gas_mr("  movupd xmmword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
-        case 99:
-            return xa_gas_xx("  addpd ", nth(1, ins), nth(2, ins))
-        case 100:
-            return xa_gas_xx("  mulpd ", nth(1, ins), nth(2, ins))
-        case 101:
-            return xa_gas_xx("  unpcklpd ", nth(1, ins), nth(2, ins))
-        case 102:
-            return xa_gas_xx("  unpckhpd ", nth(1, ins), nth(2, ins))
-        case 103:
-            return "  cpuid\n"
-        case 104:
-            return "  xgetbv\n"
-        case 105:
-            return "  vzeroupper\n"
-        case 106:
-            return xa_gas_ym("  vmovupd ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 107:
-            return xa_gas_mr("  vmovupd ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
-        case 108:
-            return xa_gas_yyy("  vaddpd ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 109:
-            return xa_gas_yyy("  vmulpd ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 110:
-            return xa_gas_yyy("  vfmadd231pd ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 111:
-            return xa_gas_ym("  vbroadcastsd ", "qword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 112:
-            return xa_cat5("  vextractf128 ", xa_xmm_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), xa_cat3(", ", str(nth(3, ins)), "\n"))
-        case 113:
-            return xa_gas_yyy("  vpxor ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 114:
-            return xa_gas_xm("  movss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 115:
-            return xa_gas_mr("  movss dword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
-        case 116:
-            return xa_gas_xx("  cvtss2sd ", nth(1, ins), nth(2, ins))
-        case 117:
-            return xa_gas_xx("  cvtsd2ss ", nth(1, ins), nth(2, ins))
-        case 118:
-            return xa_gas_xx("  addss ", nth(1, ins), nth(2, ins))
-        case 119:
-            return xa_gas_xx("  mulss ", nth(1, ins), nth(2, ins))
-        case 120:
-            return xa_gas_rx_disp("  movsxd ", xa_reg_name(nth(1, ins)), ", dword ptr ", nth(2, ins), nth(3, ins), 4, xa_idx_disp(ins))
-        case 121:
-            return xa_gas_ym("  vmovups ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 134:
-            return xa_gas_ym("  vcvtps2pd ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 122:
-            return xa_gas_mr("  vmovups ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
-        case 123:
-            return xa_gas_yyy("  vaddps ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 124:
-            return xa_gas_yyy("  vmulps ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 125:
-            return xa_gas_yyy("  vfmadd231ps ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 126:
-            return xa_gas_ym("  vbroadcastss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 127:
-            return xa_gas_ym("  vmovdqu ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 128:
-            return xa_gas_mr("  vmovdqu ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
-        case 129:
-            return xa_gas_yyy("  vpaddd ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 130:
-            return xa_gas_yyy("  vpmulld ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 131:
-            return xa_gas_yyy("  vpcmpeqb ", nth(1, ins), nth(2, ins), nth(3, ins))
-        case 132:
-            return xa_cat5("  vpmovmskb ", xa_reg32_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), "\n")
-        case 133:
-            return xa_cat5("  vpbroadcastb ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
-        case 140:
-            return xa_cat5("  set", nth(1, ins), " ", xa_reg8_name(nth(2, ins)), "\n")
-        case 141:
-            return xa_cat5("  movzx ", xa_reg32_name(nth(1, ins)), ", ", xa_reg8_name(nth(1, ins)), "\n")
-        case 142:
-            return xa_gas_mr("  mov qword ptr ", nth(1, ins), nth(2, ins), str(nth(3, ins)))
-        case 143:
-            return xa_cat5("  movsx ", xa_reg_name(nth(1, ins)), ", word ptr ", xa_gas_mem(nth(2, ins), nth(3, ins)), "\n")
-        case 144:
-            return xa_gas_mr("  mov word ptr ", nth(1, ins), nth(2, ins), xa_reg16_name(nth(3, ins)))
-        case 145:
-            return xa_gas_movsx_rr(nth(1, ins), nth(2, ins), nth(3, ins))
-        case 148:
-            return xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", ", xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << nth(4, ins))), nth(5, ins)), "\n")
-        case 150:
-            return xa_cat5("  mov qword ptr gs:[", str(nth(1, ins)), "], ", str(nth(2, ins)), "\n")
-        case _:
-            return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0):
+        return (xa_gas_lbl(nth(1, ins)) + ":\n")
+    elif al_equal(__xar_case_k, 1):
+        return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 2):
+        return xa_gas_rm("  mov ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 3):
+        return xa_gas_mr("  mov qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 4):
+        return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", ", str(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
+        return xa_cat5("  j", nth(1, ins), " ", xa_gas_lbl(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
+        return xa_cat3("  jmp ", xa_gas_lbl(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 9):
+        return xa_cat3("  call ", xa_gas_lbl(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), str(nth(2, ins)))
+    elif al_equal(__xar_case_k, 14):
+        return xa_gas_learm(nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 15):
+        return xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
+    elif al_equal(__xar_case_k, 16):
+        return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr [rip + ", xa_gas_lbl(nth(2, ins)), "]\n")
+    elif al_equal(__xar_case_k, 17):
+        return xa_cat5("  mov qword ptr [rip + ", xa_gas_lbl(nth(1, ins)), "], ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 18):
+        return xa_cat3("  push ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 19):
+        return xa_cat3("  pop ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 20):
+        return xa_cat3("  push ", str(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 21):
+        return "  ret\n"
+    elif al_equal(__xar_case_k, 38):
+        return xa_gas_movzxrm(nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 39):
+        return xa_gas_mr("  mov byte ptr ", nth(1, ins), nth(2, ins), xa_reg8_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 40):
+        return xa_gas_rx_disp("  movzx ", xa_reg_name(nth(1, ins)), ", byte ptr ", nth(2, ins), nth(3, ins), 1, xa_idx_disp(ins))
+    elif al_equal(__xar_case_k, 41):
+        return xa_gas_xr_disp("  mov byte ptr ", nth(1, ins), nth(2, ins), 1, xa_idx_disp(ins), xa_reg8_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 42):
+        return xa_gas_rx_disp("  mov ", xa_reg32_name(nth(1, ins)), ", dword ptr ", nth(2, ins), nth(3, ins), 4, xa_idx_disp(ins))
+    elif al_equal(__xar_case_k, 43):
+        return xa_gas_xr_disp("  mov dword ptr ", nth(1, ins), nth(2, ins), 4, xa_idx_disp(ins), xa_reg32_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 44):
+        return xa_gas_rx_disp("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr ", nth(2, ins), nth(3, ins), 8, xa_idx_disp(ins))
+    elif al_equal(__xar_case_k, 45):
+        return xa_gas_xr_disp("  mov qword ptr ", nth(1, ins), nth(2, ins), 8, xa_idx_disp(ins), xa_reg_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 46):
+        return xa_cat3("  .quad ", str(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 47):
+        return xa_cat3("  .quad ", xa_gas_lbl(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 48):
+        return xa_gas_ascii(nth(1, ins))
+    elif al_equal(__xar_case_k, 49):
+        return xa_cat3("  .zero ", str(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 50):
+        return "  .p2align 3\n"
+    elif al_equal(__xar_case_k, 51):
+        return "  .p2align 4\n"
+    elif al_equal(__xar_case_k, 52):
+        return "  cqo\n"
+    elif al_equal(__xar_case_k, 53):
+        return "  syscall\n"
+    elif al_equal(__xar_case_k, 54):
+        return "  rep movsb\n"
+    elif al_equal(__xar_case_k, 55):
+        return "  rep movsq\n"
+    elif al_equal(__xar_case_k, 56):
+        return xa_cat5("  mov ", xa_reg32_name(nth(1, ins)), ", ", xa_reg32_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 135):
+        return xa_cat5("  mov ", xa_reg32_name(nth(1, ins)), ", dword ptr ", xa_gas_mem(nth(2, ins), nth(3, ins)), "\n")
+    elif al_equal(__xar_case_k, 136):
+        return xa_cat5("  mov dword ptr ", xa_gas_mem(nth(1, ins), nth(2, ins)), ", ", xa_reg32_name(nth(3, ins)), "\n")
+    elif al_equal(__xar_case_k, 137):
+        return xa_cat5("  ror ", xa_reg32_name(nth(1, ins)), ", ", str(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 138):
+        return xa_cat3("  bswap ", xa_reg32_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 57):
+        return xa_cat3("  shl ", xa_reg_name(nth(1, ins)), ", cl\n")
+    elif al_equal(__xar_case_k, 58):
+        return xa_cat3("  shr ", xa_reg_name(nth(1, ins)), ", cl\n")
+    elif al_equal(__xar_case_k, 59):
+        return xa_cat3("  call ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 60):
+        return xa_cat3("  jmp ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 61):
+        return xa_cat3("  neg ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 62):
+        return xa_cat3("  not ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 63):
+        return xa_cat3("  mul ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 64):
+        return xa_cat3("  imul ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 65):
+        return xa_cat3("  div ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 66):
+        return xa_cat3("  idiv ", xa_reg_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 67):
+        return xa_cat3("  sar ", xa_reg_name(nth(1, ins)), ", cl\n")
+    elif al_equal(__xar_case_k, 68):
+        return "  rdtsc\n"
+    elif al_equal(__xar_case_k, 69):
+        return xa_cat5("  popcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 70):
+        return xa_cat5("  mov ", xa_reg_name(nth(1, ins)), ", qword ptr gs:[", str(nth(2, ins)), "]\n")
+    elif al_equal(__xar_case_k, 71):
+        return xa_cat5("  mov qword ptr gs:[", str(nth(1, ins)), "], ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 72):
+        return xa_gas_mr("  lock xadd qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 73):
+        return xa_gas_mr("  lock xchg qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 74):
+        return xa_gas_mr("  lock cmpxchg qword ptr ", nth(1, ins), nth(2, ins), xa_reg_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 75):
+        return "  pause\n"
+    elif al_equal(__xar_case_k, 76):
+        return xa_cat5("  cmov", nth(1, ins), " ", xa_reg_name(nth(2, ins)), xa_cat3(", ", xa_reg_name(nth(3, ins)), "\n"))
+    elif al_equal(__xar_case_k, 77):
+        return xa_cat5("  imul ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), xa_cat3(", ", str(nth(3, ins)), "\n"))
+    elif al_equal(__xar_case_k, 78):
+        return xa_cat5("  bsf ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 139):
+        return xa_cat5("  bsr ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 79):
+        return xa_cat5("  movq ", xa_xmm_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 80):
+        return xa_cat5("  movq ", xa_reg_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 81):
+        return xa_gas_movdquxm(nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 82):
+        return xa_gas_xx("  pcmpeqb ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 83):
+        return xa_gas_xx("  por ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 84):
+        return xa_cat5("  pmovmskb ", xa_reg32_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 85):
+        return xa_gas_xx("  punpcklqdq ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 86):
+        return xa_gas_xx("  addsd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 87):
+        return xa_gas_xx("  subsd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 88):
+        return xa_gas_xx("  mulsd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 89):
+        return xa_gas_xx("  divsd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 90):
+        return xa_gas_xx("  sqrtsd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 91):
+        return xa_gas_xx("  ucomisd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 92):
+        return xa_cat5("  cvtsi2sd ", xa_xmm_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 93):
+        return xa_cat5("  cvttsd2si ", xa_reg_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 94):
+        return xa_gas_xx("  movsd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 95):
+        return xa_gas_movsdxm(nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 96):
+        return xa_gas_mr("  movsd qword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 97):
+        return xa_gas_xm("  movupd ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 98):
+        return xa_gas_mr("  movupd xmmword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 99):
+        return xa_gas_xx("  addpd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 100):
+        return xa_gas_xx("  mulpd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 101):
+        return xa_gas_xx("  unpcklpd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 102):
+        return xa_gas_xx("  unpckhpd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 103):
+        return "  cpuid\n"
+    elif al_equal(__xar_case_k, 104):
+        return "  xgetbv\n"
+    elif al_equal(__xar_case_k, 105):
+        return "  vzeroupper\n"
+    elif al_equal(__xar_case_k, 106):
+        return xa_gas_ym("  vmovupd ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 107):
+        return xa_gas_mr("  vmovupd ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 108):
+        return xa_gas_yyy("  vaddpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 109):
+        return xa_gas_yyy("  vmulpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 110):
+        return xa_gas_yyy("  vfmadd231pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 111):
+        return xa_gas_ym("  vbroadcastsd ", "qword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 112):
+        return xa_cat5("  vextractf128 ", xa_xmm_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), xa_cat3(", ", str(nth(3, ins)), "\n"))
+    elif al_equal(__xar_case_k, 113):
+        return xa_gas_yyy("  vpxor ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 114):
+        return xa_gas_xm("  movss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 115):
+        return xa_gas_mr("  movss dword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 116):
+        return xa_gas_xx("  cvtss2sd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 117):
+        return xa_gas_xx("  cvtsd2ss ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 118):
+        return xa_gas_xx("  addss ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 119):
+        return xa_gas_xx("  mulss ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 120):
+        return xa_gas_rx_disp("  movsxd ", xa_reg_name(nth(1, ins)), ", dword ptr ", nth(2, ins), nth(3, ins), 4, xa_idx_disp(ins))
+    elif al_equal(__xar_case_k, 121):
+        return xa_gas_ym("  vmovups ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 134):
+        return xa_gas_ym("  vcvtps2pd ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 122):
+        return xa_gas_mr("  vmovups ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 123):
+        return xa_gas_yyy("  vaddps ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 124):
+        return xa_gas_yyy("  vmulps ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 125):
+        return xa_gas_yyy("  vfmadd231ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 126):
+        return xa_gas_ym("  vbroadcastss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 127):
+        return xa_gas_ym("  vmovdqu ", "ymmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 128):
+        return xa_gas_mr("  vmovdqu ymmword ptr ", nth(1, ins), nth(2, ins), xa_ymm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 129):
+        return xa_gas_yyy("  vpaddd ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 130):
+        return xa_gas_yyy("  vpmulld ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 131):
+        return xa_gas_yyy("  vpcmpeqb ", nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 132):
+        return xa_cat5("  vpmovmskb ", xa_reg32_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 133):
+        return xa_cat5("  vpbroadcastb ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 140):
+        return xa_cat5("  set", nth(1, ins), " ", xa_reg8_name(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 141):
+        return xa_cat5("  movzx ", xa_reg32_name(nth(1, ins)), ", ", xa_reg8_name(nth(1, ins)), "\n")
+    elif al_equal(__xar_case_k, 142):
+        return xa_gas_mr("  mov qword ptr ", nth(1, ins), nth(2, ins), str(nth(3, ins)))
+    elif al_equal(__xar_case_k, 143):
+        return xa_cat5("  movsx ", xa_reg_name(nth(1, ins)), ", word ptr ", xa_gas_mem(nth(2, ins), nth(3, ins)), "\n")
+    elif al_equal(__xar_case_k, 144):
+        return xa_gas_mr("  mov word ptr ", nth(1, ins), nth(2, ins), xa_reg16_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 145):
+        return xa_gas_movsx_rr(nth(1, ins), nth(2, ins), nth(3, ins))
+    elif al_equal(__xar_case_k, 148):
+        return xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", ", xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << (nth(4, ins) & 63))), nth(5, ins)), "\n")
+    elif al_equal(__xar_case_k, 150):
+        return xa_cat5("  mov qword ptr gs:[", str(nth(1, ins)), "], ", str(nth(2, ins)), "\n")
+    else:
+        return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
 
 # Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
 def xa_gas_movsx_rr(wty, rd, rs):
     dn = xa_reg_name(rd)
-    match wty:
-        case 32:
-            return xa_cat5("  movsxd ", dn, ", ", xa_reg32_name(rs), "\n")
-        case 16:
-            return xa_cat5("  movsx ", dn, ", ", xa_reg16_name(rs), "\n")
-        case _:
-            return xa_cat5("  movsx ", dn, ", ", xa_reg8_name(rs), "\n")
+    __xar_case_k = wty
+    if al_equal(__xar_case_k, 32):
+        return xa_cat5("  movsxd ", dn, ", ", xa_reg32_name(rs), "\n")
+    elif al_equal(__xar_case_k, 16):
+        return xa_cat5("  movsx ", dn, ", ", xa_reg16_name(rs), "\n")
+    else:
+        return xa_cat5("  movsx ", dn, ", ", xa_reg8_name(rs), "\n")
 
 # Render a 64-bit memory-to-register load instruction line in Intel-syntax GAS.
 def xa_gas_rm(pfx, dst, base, disp):
@@ -3888,8 +4103,8 @@ def xa_emit_gas(codeinsts, datainsts, bsssize):
 # Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
 def xa_mem_tail_len(base, disp):
     bl = (base & 7)
-    sib = (1 if (bl == 4) else 0)
-    if ((disp == 0) and (not (bl == 5))):
+    sib = (1 if al_num_eq(bl, 4) else 0)
+    if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
         return al_wrap((1 + sib))
     elif ((disp >= -128) and (disp <= 127)):
         return al_wrap((2 + sib))
@@ -3907,7 +4122,7 @@ def xa_idx_disp(ins):
 # Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
 def xa_idx_disp_tail_len(base, disp):
     bl = (base & 7)
-    if ((disp == 0) and (not (bl == 5))):
+    if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
         return 2
     elif ((disp >= -128) and (disp <= 127)):
         return 3
@@ -3921,7 +4136,7 @@ def xa_idx_tail_len(base):
 # Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
 def xa_align8_pad(n):
     rem = (n & 7)
-    if (rem == 0):
+    if al_num_eq(rem, 0):
         return 0
     else:
         return al_wrap((8 - rem))
@@ -3929,153 +4144,153 @@ def xa_align8_pad(n):
 # Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
 def xa_align16_pad(n):
     rem = (n & 15)
-    if (rem == 0):
+    if al_num_eq(rem, 0):
         return 0
     else:
         return al_wrap((16 - rem))
 
 # Return exact encoded x86-64 machine-code byte length of any IR instruction (must match xa-enc-inst-raw).
 def xa_inst_size(ins, pos):
-    match head(ins):
-        case 0:
-            return 0
-        case 2 | 14:
-            return al_wrap((2 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
-        case 3 | 39:
-            return al_wrap((2 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 135:
-            return al_wrap(((2 if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)) else 1) + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
-        case 136:
-            return al_wrap(((2 if ((nth(3, ins) >= 8) or (nth(1, ins) >= 8)) else 1) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 137:
-            if (nth(1, ins) >= 8):
-                return 4
-            else:
-                return 3
-        case 138:
-            if (nth(1, ins) >= 8):
-                return 3
-            else:
-                return 2
-        case 4:
-            return xa_movri_size(nth(1, ins), nth(2, ins))
-        case 5:
-            return 6
-        case 6 | 8 | 52 | 53 | 54 | 68 | 75:
-            return 2
-        case 7 | 9 | 69 | 79 | 80 | 92 | 93:
-            return 5
-        case 10 | 11 | 12 | 31 | 32 | 33:
-            return xa_aluri_size(nth(2, ins))
-        case 13:
-            return xa_testri_size(nth(1, ins), nth(2, ins))
-        case 15 | 16 | 17:
-            return 7
-        case 18 | 19:
-            return al_wrap((1 + xa_reg_hi(nth(1, ins))))
-        case 20:
-            return xa_pushi_size(nth(1, ins))
-        case 21:
-            return 1
-        case 34 | 35 | 36 | 37 | 76 | 78 | 139:
+    __xar_case_k = head(ins)
+    if al_equal(__xar_case_k, 0):
+        return 0
+    elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
+        return al_wrap((2 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39):
+        return al_wrap((2 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 135):
+        return al_wrap(((2 if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)) else 1) + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+    elif al_equal(__xar_case_k, 136):
+        return al_wrap(((2 if ((nth(3, ins) >= 8) or (nth(1, ins) >= 8)) else 1) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 137):
+        if (nth(1, ins) >= 8):
             return 4
-        case 38:
-            return al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
-        case 40:
-            return al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
-        case 41 | 43 | 45:
-            return al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
-        case 42 | 44:
-            return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
-        case 46 | 47:
-            return 8
-        case 48:
-            return al_len(nth(1, ins))
-        case 49:
-            return nth(1, ins)
-        case 50:
-            return xa_align8_pad(pos)
-        case 51:
-            return xa_align16_pad(pos)
-        case 59 | 60:
-            return al_wrap((2 + xa_reg_hi(nth(1, ins))))
-        case 70 | 71:
-            return 9
-        case 72 | 74:
-            return al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 73:
-            return al_wrap((3 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 77:
-            return xa_aluri_size(nth(3, ins))
-        case 81:
-            tl = xa_mem_tail_len(nth(2, ins), nth(3, ins))
-            if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
-                return al_wrap((4 + tl))
-            else:
-                return al_wrap((3 + tl))
-        case 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119:
-            if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
-                return 5
-            else:
-                return 4
-        case 84:
-            if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
-                return 5
-            else:
-                return 4
-        case 95 | 97 | 114:
-            tl = xa_mem_tail_len(nth(2, ins), nth(3, ins))
-            if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
-                return al_wrap((4 + tl))
-            else:
-                return al_wrap((3 + tl))
-        case 96 | 98 | 115:
-            tl = xa_mem_tail_len(nth(1, ins), nth(2, ins))
-            if ((nth(1, ins) >= 8) or (nth(3, ins) >= 8)):
-                return al_wrap((4 + tl))
-            else:
-                return al_wrap((3 + tl))
-        case 103:
+        else:
+            return 3
+    elif al_equal(__xar_case_k, 138):
+        if (nth(1, ins) >= 8):
+            return 3
+        else:
             return 2
-        case 104 | 105:
-            return 3
-        case 106 | 111 | 121 | 126 | 127 | 134:
-            return al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
-        case 107 | 122 | 128:
-            return al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 132 | 133:
+    elif al_equal(__xar_case_k, 4):
+        return xa_movri_size(nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 5):
+        return 6
+    elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75):
+        return 2
+    elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93):
+        return 5
+    elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+        return xa_aluri_size(nth(2, ins))
+    elif al_equal(__xar_case_k, 13):
+        return xa_testri_size(nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17):
+        return 7
+    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19):
+        return al_wrap((1 + xa_reg_hi(nth(1, ins))))
+    elif al_equal(__xar_case_k, 20):
+        return xa_pushi_size(nth(1, ins))
+    elif al_equal(__xar_case_k, 21):
+        return 1
+    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
+        return 4
+    elif al_equal(__xar_case_k, 38):
+        return al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+    elif al_equal(__xar_case_k, 40):
+        return al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+        return al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
+    elif al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44):
+        return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+    elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
+        return 8
+    elif al_equal(__xar_case_k, 48):
+        return al_len(nth(1, ins))
+    elif al_equal(__xar_case_k, 49):
+        return nth(1, ins)
+    elif al_equal(__xar_case_k, 50):
+        return xa_align8_pad(pos)
+    elif al_equal(__xar_case_k, 51):
+        return xa_align16_pad(pos)
+    elif al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60):
+        return al_wrap((2 + xa_reg_hi(nth(1, ins))))
+    elif al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 71):
+        return 9
+    elif al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 74):
+        return al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 73):
+        return al_wrap((3 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 77):
+        return xa_aluri_size(nth(3, ins))
+    elif al_equal(__xar_case_k, 81):
+        tl = xa_mem_tail_len(nth(2, ins), nth(3, ins))
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return al_wrap((4 + tl))
+        else:
+            return al_wrap((3 + tl))
+    elif al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
             return 5
-        case 112:
-            return 6
-        case 120:
-            return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
-        case 140:
-            if (nth(2, ins) >= 4):
-                return 4
-            else:
-                return 3
-        case 141:
-            if (nth(1, ins) >= 4):
-                return 4
-            else:
-                return 3
-        case 142:
-            return al_wrap((6 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 143:
-            return al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
-        case 144:
-            return al_wrap(((3 if ((nth(1, ins) >= 8) or (nth(3, ins) >= 8)) else 2) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
-        case 145:
-            if (nth(1, ins) == 32):
-                return 3
-            else:
-                return 4
-        case 148:
-            return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), nth(5, ins))))
-        case 150:
-            return 13
-        case _:
+        else:
+            return 4
+    elif al_equal(__xar_case_k, 84):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return 5
+        else:
+            return 4
+    elif al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 114):
+        tl = xa_mem_tail_len(nth(2, ins), nth(3, ins))
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return al_wrap((4 + tl))
+        else:
+            return al_wrap((3 + tl))
+    elif al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 115):
+        tl = xa_mem_tail_len(nth(1, ins), nth(2, ins))
+        if ((nth(1, ins) >= 8) or (nth(3, ins) >= 8)):
+            return al_wrap((4 + tl))
+        else:
+            return al_wrap((3 + tl))
+    elif al_equal(__xar_case_k, 103):
+        return 2
+    elif al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105):
+        return 3
+    elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134):
+        return al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+    elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
+        return al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133):
+        return 5
+    elif al_equal(__xar_case_k, 112):
+        return 6
+    elif al_equal(__xar_case_k, 120):
+        return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
+    elif al_equal(__xar_case_k, 140):
+        if (nth(2, ins) >= 4):
+            return 4
+        else:
             return 3
+    elif al_equal(__xar_case_k, 141):
+        if (nth(1, ins) >= 4):
+            return 4
+        else:
+            return 3
+    elif al_equal(__xar_case_k, 142):
+        return al_wrap((6 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 143):
+        return al_wrap((3 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
+    elif al_equal(__xar_case_k, 144):
+        return al_wrap(((3 if ((nth(1, ins) >= 8) or (nth(3, ins) >= 8)) else 2) + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
+    elif al_equal(__xar_case_k, 145):
+        if al_num_eq(nth(1, ins), 32):
+            return 3
+        else:
+            return 4
+    elif al_equal(__xar_case_k, 148):
+        return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), nth(5, ins))))
+    elif al_equal(__xar_case_k, 150):
+        return 13
+    else:
+        return 3
 
 # Add 1 to an instruction tail size (Stage-0 sizing helper).
 def xa_sz_plus1(n):
@@ -4102,7 +4317,7 @@ def xa_pushi_size(imm):
 
 # Test whether an indexed IR opcode is a store (41/43/45) rather than a load.
 def xa_op_is_xr(op):
-    return ((op == 41) or ((op == 43) or (op == 45)))
+    return (al_bool(al_num_eq(op, 41)) or (al_bool(al_num_eq(op, 43)) or al_bool(al_num_eq(op, 45))))
 
 # Compute zero-displacement indexed load/store byte size by selecting the base register operand.
 def xa_idx_size_pick(ins, op):
@@ -4129,7 +4344,7 @@ def xa_testri_size(dst, imm):
 
 # Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
 def xa_testri8_size(dst):
-    if (dst == 0):
+    if al_num_eq(dst, 0):
         return 2
     elif (dst <= 3):
         return 3
@@ -4149,69 +4364,69 @@ def xa_inst_size_clean(ins, pos):
 
 # Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
 def xa_alu_rr_opcode(op):
-    match op:
-        case 23:
-            return 1
-        case 25:
-            return 9
-        case 29:
-            return 17
-        case 30:
-            return 25
-        case 26:
-            return 33
-        case 24:
-            return 41
-        case 27:
-            return 49
-        case 22:
-            return 57
-        case 28:
-            return 133
-        case _:
-            return 137
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 23):
+        return 1
+    elif al_equal(__xar_case_k, 25):
+        return 9
+    elif al_equal(__xar_case_k, 29):
+        return 17
+    elif al_equal(__xar_case_k, 30):
+        return 25
+    elif al_equal(__xar_case_k, 26):
+        return 33
+    elif al_equal(__xar_case_k, 24):
+        return 41
+    elif al_equal(__xar_case_k, 27):
+        return 49
+    elif al_equal(__xar_case_k, 22):
+        return 57
+    elif al_equal(__xar_case_k, 28):
+        return 133
+    else:
+        return 137
 
 # Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
 def xa_alu_ri_ext(op):
-    match op:
-        case 11:
-            return 0
-        case 32:
-            return 1
-        case 31:
-            return 4
-        case 12:
-            return 5
-        case 33:
-            return 6
-        case _:
-            return 7
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 11):
+        return 0
+    elif al_equal(__xar_case_k, 32):
+        return 1
+    elif al_equal(__xar_case_k, 31):
+        return 4
+    elif al_equal(__xar_case_k, 12):
+        return 5
+    elif al_equal(__xar_case_k, 33):
+        return 6
+    else:
+        return 7
 
 # Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
 def xa_unary_ext(op):
-    match op:
-        case 62:
-            return 2
-        case 61:
-            return 3
-        case 63:
-            return 4
-        case 64:
-            return 5
-        case 65:
-            return 6
-        case _:
-            return 7
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 62):
+        return 2
+    elif al_equal(__xar_case_k, 61):
+        return 3
+    elif al_equal(__xar_case_k, 63):
+        return 4
+    elif al_equal(__xar_case_k, 64):
+        return 5
+    elif al_equal(__xar_case_k, 65):
+        return 6
+    else:
+        return 7
 
 # Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
 def xa_shift_ext(op):
-    match op:
-        case 34:
-            return 4
-        case 35:
-            return 5
-        case _:
-            return 7
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 34):
+        return 4
+    elif al_equal(__xar_case_k, 35):
+        return 5
+    else:
+        return 7
 
 # Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
 def xa_alist_get_val(k, xs):
@@ -4219,7 +4434,7 @@ def xa_alist_get_val(k, xs):
         return None
     else:
         e = head(xs)
-        if (head(e) == k):
+        if al_equal(head(e), k):
             return tail(e)
         else:
             return xa_alist_get_val(k, tail(xs))
@@ -4250,7 +4465,7 @@ def xa_push_zeros_raw(cnt, acc):
 
 # Push a non-empty raw byte string directly onto the packed machine-code chunk list.
 def xa_push_ascii_raw(s, acc):
-    if (al_len(s) == 0):
+    if al_num_eq(al_len(s), 0):
         return acc
     else:
         return cons(s, acc)
@@ -4264,263 +4479,263 @@ def xa_enc_movrr_raw(dst, src, acc):
 # Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
 def xa_enc_inst_raw(ins, vaddr, lbls, acc):
     op = head(ins)
-    match op:
-        case 0:
-            return acc
-        case 1:
-            return xa_enc_movrr_raw(nth(1, ins), nth(2, ins), acc)
-        case 2:
-            return xa_enc_memop_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 135:
-            return xa_enc_memop32_raw(139, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 136:
-            return xa_enc_memop32_raw(137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 137:
-            return xa_enc_ror32_raw(nth(1, ins), nth(2, ins), acc)
-        case 138:
-            return xa_enc_bswap32_raw(nth(1, ins), acc)
-        case 3:
-            return xa_enc_memop_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 4:
-            return xa_enc_movri_raw(nth(1, ins), nth(2, ins), acc)
-        case 5:
-            return xa_enc_jcc_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 6:
-            return xa_enc_jccs_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 7:
-            return xa_enc_rel5_raw(233, nth(1, ins), vaddr, lbls, acc)
-        case 8:
-            return xa_enc_jmps_raw_to(nth(1, ins), vaddr, lbls, acc)
-        case 9:
-            return xa_enc_rel5_raw(232, nth(1, ins), vaddr, lbls, acc)
-        case 10 | 11 | 12 | 31 | 32 | 33:
-            return xa_enc_aluri_raw(op, nth(1, ins), nth(2, ins), acc)
-        case 13:
-            return xa_enc_testri_raw(nth(1, ins), nth(2, ins), acc)
-        case 14:
-            return xa_enc_memop_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 15:
-            return xa_enc_ripop_raw(141, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 16:
-            return xa_enc_ripop_raw(139, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 17:
-            return xa_enc_ripop_raw(137, nth(2, ins), nth(1, ins), vaddr, lbls, acc)
-        case 18:
-            return xa_enc_pushpop_raw(80, nth(1, ins), acc)
-        case 19:
-            return xa_enc_pushpop_raw(88, nth(1, ins), acc)
-        case 20:
-            return xa_enc_pushi_raw(nth(1, ins), acc)
-        case 21:
-            return cons(xa_pk1(195), acc)
-        case 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30:
-            return xa_enc_alurr_raw(ins, op, acc)
-        case 34 | 35 | 36:
-            return xa_enc_shiftr_raw(op, nth(1, ins), nth(2, ins), acc)
-        case 37:
-            return xa_enc_imulrr_raw(nth(1, ins), nth(2, ins), acc)
-        case 38:
-            return xa_enc_movzx_mem_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 39:
-            return xa_enc_memop_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 40:
-            return xa_enc_movzx_idx_disp_raw(nth(1, ins), nth(2, ins), nth(3, ins), xa_idx_disp(ins), acc)
-        case 41:
-            return xa_enc_idxop_disp_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
-        case 42:
-            return xa_enc_idxop_disp_raw(0, 139, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
-        case 43:
-            return xa_enc_idxop_disp_raw(0, 137, nth(3, ins), nth(1, ins), nth(2, ins), 2, xa_idx_disp(ins), acc)
-        case 44:
-            return xa_enc_idxop_disp_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 3, xa_idx_disp(ins), acc)
-        case 45:
-            return xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 3, xa_idx_disp(ins), acc)
-        case 46:
-            return xa_push_u64_raw(nth(1, ins), acc)
-        case 47:
-            return xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc)
-        case 48:
-            return xa_push_ascii_raw(nth(1, ins), acc)
-        case 49:
-            return xa_push_zeros_raw(nth(1, ins), acc)
-        case 50:
-            return xa_push_zeros_raw(xa_align8_pad(vaddr), acc)
-        case 51:
-            return xa_push_nops_raw(xa_align16_pad(vaddr), acc)
-        case 52:
-            return cons(xa_pk2(72, 153), acc)
-        case 53:
-            return cons(xa_pk2(15, 5), acc)
-        case 54:
-            return cons(xa_pk2(243, 164), acc)
-        case 55:
-            return cons(xa_pk3(243, 72, 165), acc)
-        case 56:
-            return xa_enc_movrr32_raw(nth(1, ins), nth(2, ins), acc)
-        case 57:
-            return xa_enc_shiftcl_raw(4, nth(1, ins), acc)
-        case 58:
-            return xa_enc_shiftcl_raw(5, nth(1, ins), acc)
-        case 59:
-            return xa_enc_regff_raw(2, nth(1, ins), acc)
-        case 60:
-            return xa_enc_regff_raw(4, nth(1, ins), acc)
-        case 67:
-            return xa_enc_shiftcl_raw(7, nth(1, ins), acc)
-        case 68:
-            return cons(xa_pk2(15, 49), acc)
-        case 69:
-            return xa_enc_popcnt_raw(nth(1, ins), nth(2, ins), acc)
-        case 70:
-            return xa_enc_gsop_raw(139, nth(1, ins), nth(2, ins), acc)
-        case 71:
-            return xa_enc_gsop_raw(137, nth(2, ins), nth(1, ins), acc)
-        case 72:
-            return xa_enc_lock0f_raw(193, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 73:
-            return xa_enc_lockxchg_raw(nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 74:
-            return xa_enc_lock0f_raw(177, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 75:
-            return cons(xa_pk2(243, 144), acc)
-        case 76:
-            return xa_enc_cmovcc_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 77:
-            return xa_enc_imulrri_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 78:
-            return xa_enc_bsf_raw(nth(1, ins), nth(2, ins), acc)
-        case 139:
-            return xa_enc_bsr_raw(nth(1, ins), nth(2, ins), acc)
-        case 79:
-            return xa_enc_pfx_rexw_xr_raw(102, 110, nth(1, ins), nth(2, ins), acc)
-        case 80:
-            return xa_enc_pfx_rexw_xr_raw(102, 126, nth(2, ins), nth(1, ins), acc)
-        case 81:
-            return xa_enc_movdquxm_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 82:
-            return xa_enc_xx_raw(102, 116, nth(1, ins), nth(2, ins), acc)
-        case 83:
-            return xa_enc_xx_raw(102, 235, nth(1, ins), nth(2, ins), acc)
-        case 84:
-            return xa_enc_pmovmskb_raw(nth(1, ins), nth(2, ins), acc)
-        case 85:
-            return xa_enc_xx_raw(102, 108, nth(1, ins), nth(2, ins), acc)
-        case 86:
-            return xa_enc_xx_raw(242, 88, nth(1, ins), nth(2, ins), acc)
-        case 87:
-            return xa_enc_xx_raw(242, 92, nth(1, ins), nth(2, ins), acc)
-        case 88:
-            return xa_enc_xx_raw(242, 89, nth(1, ins), nth(2, ins), acc)
-        case 89:
-            return xa_enc_xx_raw(242, 94, nth(1, ins), nth(2, ins), acc)
-        case 90:
-            return xa_enc_xx_raw(242, 81, nth(1, ins), nth(2, ins), acc)
-        case 91:
-            return xa_enc_xx_raw(102, 46, nth(1, ins), nth(2, ins), acc)
-        case 92:
-            return xa_enc_pfx_rexw_xr_raw(242, 42, nth(1, ins), nth(2, ins), acc)
-        case 93:
-            return xa_enc_cvttsd2si_raw(nth(1, ins), nth(2, ins), acc)
-        case 94:
-            return xa_enc_xx_raw(242, 16, nth(1, ins), nth(2, ins), acc)
-        case 95:
-            return xa_enc_pfx_xmem_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 96:
-            return xa_enc_pfx_xmem_raw(242, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 97:
-            return xa_enc_pfx_xmem_raw(102, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 98:
-            return xa_enc_pfx_xmem_raw(102, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 99:
-            return xa_enc_xx_raw(102, 88, nth(1, ins), nth(2, ins), acc)
-        case 100:
-            return xa_enc_xx_raw(102, 89, nth(1, ins), nth(2, ins), acc)
-        case 101:
-            return xa_enc_xx_raw(102, 20, nth(1, ins), nth(2, ins), acc)
-        case 102:
-            return xa_enc_xx_raw(102, 21, nth(1, ins), nth(2, ins), acc)
-        case 103:
-            return cons(xa_pk2(15, 162), acc)
-        case 104:
-            return cons(xa_pk3(15, 1, 208), acc)
-        case 105:
-            return cons(xa_pk3(197, 248, 119), acc)
-        case 106:
-            return xa_enc_vex_ymem_raw(1, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 107:
-            return xa_enc_vex_ymem_raw(1, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 108:
-            return xa_enc_vex_yyy_raw(1, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 109:
-            return xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 110:
-            return xa_enc_vex_yyy_raw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 111:
-            return xa_enc_vex_ymem_raw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 112:
-            return xa_enc_vextractf128_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 113:
-            return xa_enc_vex_yyy_raw(1, 0, 239, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 114:
-            return xa_enc_pfx_xmem_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 115:
-            return xa_enc_pfx_xmem_raw(243, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 116:
-            return xa_enc_xx_raw(243, 90, nth(1, ins), nth(2, ins), acc)
-        case 117:
-            return xa_enc_xx_raw(242, 90, nth(1, ins), nth(2, ins), acc)
-        case 118:
-            return xa_enc_xx_raw(243, 88, nth(1, ins), nth(2, ins), acc)
-        case 119:
-            return xa_enc_xx_raw(243, 89, nth(1, ins), nth(2, ins), acc)
-        case 120:
-            return xa_enc_idxop_disp_raw(1, 99, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
-        case 121:
-            return xa_enc_vex_ymem_pp_raw(1, 0, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 134:
-            return xa_enc_vex_ymem_pp_raw(1, 0, 90, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 122:
-            return xa_enc_vex_ymem_pp_raw(1, 0, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 123:
-            return xa_enc_vex_yyy_pp_raw(1, 0, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 124:
-            return xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 125:
-            return xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 126:
-            return xa_enc_vex_ymem_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 127:
-            return xa_enc_vex_ymem_pp_raw(1, 2, 111, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 128:
-            return xa_enc_vex_ymem_pp_raw(1, 2, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-        case 129:
-            return xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 130:
-            return xa_enc_vex_yyy_pp_raw(2, 1, 0, 64, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 131:
-            return xa_enc_vex_yyy_pp_raw(1, 1, 0, 116, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 132:
-            return xa_enc_vex_yy_pp_raw(1, 1, 215, nth(1, ins), nth(2, ins), acc)
-        case 133:
-            return xa_enc_vex_yy_pp_raw(2, 1, 120, nth(1, ins), nth(2, ins), acc)
-        case 140:
-            return xa_enc_setcc_raw(nth(1, ins), nth(2, ins), acc)
-        case 141:
-            return xa_enc_movzx_rb_raw(nth(1, ins), acc)
-        case 142:
-            return xa_enc_mov_mi64_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 143:
-            return xa_enc_movsx_rm16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 144:
-            return xa_enc_mov_mr16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 145:
-            return xa_enc_movsx_rr_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-        case 148:
-            return xa_enc_idxop_disp_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins), acc)
-        case 150:
-            return xa_enc_mov_gsi64_raw(nth(1, ins), nth(2, ins), acc)
-        case _:
-            return xa_enc_unary_raw(op, nth(1, ins), acc)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0):
+        return acc
+    elif al_equal(__xar_case_k, 1):
+        return xa_enc_movrr_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 2):
+        return xa_enc_memop_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 135):
+        return xa_enc_memop32_raw(139, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 136):
+        return xa_enc_memop32_raw(137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 137):
+        return xa_enc_ror32_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 138):
+        return xa_enc_bswap32_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 3):
+        return xa_enc_memop_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 4):
+        return xa_enc_movri_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 5):
+        return xa_enc_jcc_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 6):
+        return xa_enc_jccs_raw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 7):
+        return xa_enc_rel5_raw(233, nth(1, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 8):
+        return xa_enc_jmps_raw_to(nth(1, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 9):
+        return xa_enc_rel5_raw(232, nth(1, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+        return xa_enc_aluri_raw(op, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 13):
+        return xa_enc_testri_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 14):
+        return xa_enc_memop_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 15):
+        return xa_enc_ripop_raw(141, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 16):
+        return xa_enc_ripop_raw(139, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 17):
+        return xa_enc_ripop_raw(137, nth(2, ins), nth(1, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 18):
+        return xa_enc_pushpop_raw(80, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 19):
+        return xa_enc_pushpop_raw(88, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 20):
+        return xa_enc_pushi_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 21):
+        return cons(xa_pk1(195), acc)
+    elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
+        return xa_enc_alurr_raw(ins, op, acc)
+    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        return xa_enc_shiftr_raw(op, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 37):
+        return xa_enc_imulrr_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 38):
+        return xa_enc_movzx_mem_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 39):
+        return xa_enc_memop_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 40):
+        return xa_enc_movzx_idx_disp_raw(nth(1, ins), nth(2, ins), nth(3, ins), xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 41):
+        return xa_enc_idxop_disp_raw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 42):
+        return xa_enc_idxop_disp_raw(0, 139, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 43):
+        return xa_enc_idxop_disp_raw(0, 137, nth(3, ins), nth(1, ins), nth(2, ins), 2, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 44):
+        return xa_enc_idxop_disp_raw(1, 139, nth(1, ins), nth(2, ins), nth(3, ins), 3, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 45):
+        return xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 3, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 46):
+        return xa_push_u64_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 47):
+        return xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc)
+    elif al_equal(__xar_case_k, 48):
+        return xa_push_ascii_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 49):
+        return xa_push_zeros_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 50):
+        return xa_push_zeros_raw(xa_align8_pad(vaddr), acc)
+    elif al_equal(__xar_case_k, 51):
+        return xa_push_nops_raw(xa_align16_pad(vaddr), acc)
+    elif al_equal(__xar_case_k, 52):
+        return cons(xa_pk2(72, 153), acc)
+    elif al_equal(__xar_case_k, 53):
+        return cons(xa_pk2(15, 5), acc)
+    elif al_equal(__xar_case_k, 54):
+        return cons(xa_pk2(243, 164), acc)
+    elif al_equal(__xar_case_k, 55):
+        return cons(xa_pk3(243, 72, 165), acc)
+    elif al_equal(__xar_case_k, 56):
+        return xa_enc_movrr32_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 57):
+        return xa_enc_shiftcl_raw(4, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 58):
+        return xa_enc_shiftcl_raw(5, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 59):
+        return xa_enc_regff_raw(2, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 60):
+        return xa_enc_regff_raw(4, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 67):
+        return xa_enc_shiftcl_raw(7, nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 68):
+        return cons(xa_pk2(15, 49), acc)
+    elif al_equal(__xar_case_k, 69):
+        return xa_enc_popcnt_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 70):
+        return xa_enc_gsop_raw(139, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 71):
+        return xa_enc_gsop_raw(137, nth(2, ins), nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 72):
+        return xa_enc_lock0f_raw(193, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 73):
+        return xa_enc_lockxchg_raw(nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 74):
+        return xa_enc_lock0f_raw(177, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 75):
+        return cons(xa_pk2(243, 144), acc)
+    elif al_equal(__xar_case_k, 76):
+        return xa_enc_cmovcc_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 77):
+        return xa_enc_imulrri_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 78):
+        return xa_enc_bsf_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 139):
+        return xa_enc_bsr_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 79):
+        return xa_enc_pfx_rexw_xr_raw(102, 110, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 80):
+        return xa_enc_pfx_rexw_xr_raw(102, 126, nth(2, ins), nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 81):
+        return xa_enc_movdquxm_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 82):
+        return xa_enc_xx_raw(102, 116, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 83):
+        return xa_enc_xx_raw(102, 235, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 84):
+        return xa_enc_pmovmskb_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 85):
+        return xa_enc_xx_raw(102, 108, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 86):
+        return xa_enc_xx_raw(242, 88, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 87):
+        return xa_enc_xx_raw(242, 92, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 88):
+        return xa_enc_xx_raw(242, 89, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 89):
+        return xa_enc_xx_raw(242, 94, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 90):
+        return xa_enc_xx_raw(242, 81, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 91):
+        return xa_enc_xx_raw(102, 46, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 92):
+        return xa_enc_pfx_rexw_xr_raw(242, 42, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 93):
+        return xa_enc_cvttsd2si_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 94):
+        return xa_enc_xx_raw(242, 16, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 95):
+        return xa_enc_pfx_xmem_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 96):
+        return xa_enc_pfx_xmem_raw(242, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 97):
+        return xa_enc_pfx_xmem_raw(102, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 98):
+        return xa_enc_pfx_xmem_raw(102, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 99):
+        return xa_enc_xx_raw(102, 88, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 100):
+        return xa_enc_xx_raw(102, 89, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 101):
+        return xa_enc_xx_raw(102, 20, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 102):
+        return xa_enc_xx_raw(102, 21, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 103):
+        return cons(xa_pk2(15, 162), acc)
+    elif al_equal(__xar_case_k, 104):
+        return cons(xa_pk3(15, 1, 208), acc)
+    elif al_equal(__xar_case_k, 105):
+        return cons(xa_pk3(197, 248, 119), acc)
+    elif al_equal(__xar_case_k, 106):
+        return xa_enc_vex_ymem_raw(1, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 107):
+        return xa_enc_vex_ymem_raw(1, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 108):
+        return xa_enc_vex_yyy_raw(1, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 109):
+        return xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 110):
+        return xa_enc_vex_yyy_raw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 111):
+        return xa_enc_vex_ymem_raw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 112):
+        return xa_enc_vextractf128_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 113):
+        return xa_enc_vex_yyy_raw(1, 0, 239, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 114):
+        return xa_enc_pfx_xmem_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 115):
+        return xa_enc_pfx_xmem_raw(243, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 116):
+        return xa_enc_xx_raw(243, 90, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 117):
+        return xa_enc_xx_raw(242, 90, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 118):
+        return xa_enc_xx_raw(243, 88, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 119):
+        return xa_enc_xx_raw(243, 89, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 120):
+        return xa_enc_idxop_disp_raw(1, 99, nth(1, ins), nth(2, ins), nth(3, ins), 2, xa_idx_disp(ins), acc)
+    elif al_equal(__xar_case_k, 121):
+        return xa_enc_vex_ymem_pp_raw(1, 0, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 134):
+        return xa_enc_vex_ymem_pp_raw(1, 0, 90, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 122):
+        return xa_enc_vex_ymem_pp_raw(1, 0, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 123):
+        return xa_enc_vex_yyy_pp_raw(1, 0, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 124):
+        return xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 125):
+        return xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 126):
+        return xa_enc_vex_ymem_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 127):
+        return xa_enc_vex_ymem_pp_raw(1, 2, 111, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 128):
+        return xa_enc_vex_ymem_pp_raw(1, 2, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 129):
+        return xa_enc_vex_yyy_pp_raw(1, 1, 0, 254, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 130):
+        return xa_enc_vex_yyy_pp_raw(2, 1, 0, 64, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 131):
+        return xa_enc_vex_yyy_pp_raw(1, 1, 0, 116, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 132):
+        return xa_enc_vex_yy_pp_raw(1, 1, 215, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 133):
+        return xa_enc_vex_yy_pp_raw(2, 1, 120, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 140):
+        return xa_enc_setcc_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 141):
+        return xa_enc_movzx_rb_raw(nth(1, ins), acc)
+    elif al_equal(__xar_case_k, 142):
+        return xa_enc_mov_mi64_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 143):
+        return xa_enc_movsx_rm16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 144):
+        return xa_enc_mov_mr16_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 145):
+        return xa_enc_movsx_rr_raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 148):
+        return xa_enc_idxop_disp_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins), acc)
+    elif al_equal(__xar_case_k, 150):
+        return xa_enc_mov_gsi64_raw(nth(1, ins), nth(2, ins), acc)
+    else:
+        return xa_enc_unary_raw(op, nth(1, ins), acc)
 
 # Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
 def xa_enc_jmps_raw_to(lbl, vaddr, lbls, acc):
@@ -4584,7 +4799,7 @@ def xa_enc_ror32_raw(dst, cnt, acc):
     d = xa_chk_reg16(dst, "ror-ri32")
     mrm = xa_modrm(3, 1, xa_reg_lo(d))
     c = xa_chk_shift(cnt)
-    if (xa_reg_hi(d) == 1):
+    if al_num_eq(xa_reg_hi(d), 1):
         return cons(xa_pk4(65, 193, mrm, c), acc)
     else:
         return cons(xa_pk3(193, mrm, c), acc)
@@ -4592,7 +4807,7 @@ def xa_enc_ror32_raw(dst, cnt, acc):
 # Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
 def xa_enc_bswap32_raw(dst, acc):
     d = xa_chk_reg16(dst, "bswap32")
-    if (xa_reg_hi(d) == 1):
+    if al_num_eq(xa_reg_hi(d), 1):
         return cons(xa_pk3(65, 15, al_wrap((200 + xa_reg_lo(d)))), acc)
     else:
         return cons(xa_pk2(15, al_wrap((200 + xa_reg_lo(d)))), acc)
@@ -4601,7 +4816,7 @@ def xa_enc_bswap32_raw(dst, acc):
 def xa_enc_memop32_raw(opc, r, base, disp, acc):
     rr = xa_chk_reg16(r, "mov r32,[m]")
     bb = xa_chk_reg16(base, "mov r32,[m]")
-    if ((xa_reg_hi(rr) == 0) and (xa_reg_hi(bb) == 0)):
+    if (al_num_eq(xa_reg_hi(rr), 0) and al_num_eq(xa_reg_hi(bb), 0)):
         return xa_enc_memop32_nr(opc, rr, bb, disp, acc)
     else:
         return xa_enc_memop_raw(0, opc, rr, bb, disp, acc)
@@ -4610,8 +4825,8 @@ def xa_enc_memop32_raw(opc, r, base, disp, acc):
 def xa_enc_memop32_nr(opc, r, base, disp, acc):
     rl = xa_reg_lo(r)
     bl = xa_reg_lo(base)
-    hassib = (bl == 4)
-    if ((disp == 0) and (not (bl == 5))):
+    hassib = al_equal(bl, 4)
+    if (al_equal(disp, 0) and (not al_equal(bl, 5))):
         if al_truthy(hassib):
             return cons(xa_pk3(opc, xa_modrm(0, rl, bl), 36), acc)
         else:
@@ -4644,7 +4859,7 @@ def xa_enc_shiftcl_raw(ext, dst, acc):
 # Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
 def xa_enc_pushpop_raw(baseop, r, acc):
     opb = al_wrap((baseop + xa_reg_lo(r)))
-    if (xa_reg_hi(r) == 1):
+    if al_num_eq(xa_reg_hi(r), 1):
         return cons(xa_pk2(65, opb), acc)
     else:
         return cons(xa_pk1(opb), acc)
@@ -4659,7 +4874,7 @@ def xa_enc_pushi_raw(imm, acc):
 # Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
 def xa_enc_regff_raw(ext, r, acc):
     mrm = xa_modrm(3, ext, xa_reg_lo(r))
-    if (xa_reg_hi(r) == 1):
+    if al_num_eq(xa_reg_hi(r), 1):
         return cons(xa_pk3(65, 255, mrm), acc)
     else:
         return cons(xa_pk2(255, mrm), acc)
@@ -4704,7 +4919,7 @@ def xa_enc_pfx_xmem_raw(pfx, opc2, xmm, base, disp, acc):
     bhi = xa_reg_hi(base)
     xlo = xa_reg_lo(xmm)
     blo = xa_reg_lo(base)
-    a1 = (cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc) if ((xhi == 1) or (bhi == 1)) else cons(xa_pk3(pfx, 15, opc2), acc))
+    a1 = (cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc) if (al_num_eq(xhi, 1) or al_num_eq(bhi, 1)) else cons(xa_pk3(pfx, 15, opc2), acc))
     return xa_enc_mem_tail_raw(xlo, blo, disp, a1)
 
 # Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
@@ -4716,7 +4931,7 @@ def xa_enc_xx_raw(pfx, opc2, xdst, xsrc, acc):
     dhi = xa_reg_hi(xdst)
     shi = xa_reg_hi(xsrc)
     mrm = xa_modrm(3, xa_reg_lo(xdst), xa_reg_lo(xsrc))
-    if ((dhi == 1) or (shi == 1)):
+    if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
         return cons(xa_pk5(pfx, xa_rex(0, dhi, 0, shi), 15, opc2, mrm), acc)
     else:
         return cons(xa_pk4(pfx, 15, opc2, mrm), acc)
@@ -4730,7 +4945,7 @@ def xa_enc_pmovmskb_raw(gpr, xsrc, acc):
     ghi = xa_reg_hi(gpr)
     xhi = xa_reg_hi(xsrc)
     mrm = xa_modrm(3, xa_reg_lo(gpr), xa_reg_lo(xsrc))
-    if ((ghi == 1) or (xhi == 1)):
+    if (al_num_eq(ghi, 1) or al_num_eq(xhi, 1)):
         return cons(xa_pk5(102, xa_rex(0, ghi, 0, xhi), 15, 215, mrm), acc)
     else:
         return cons(xa_pk4(102, 15, 215, mrm), acc)
@@ -4828,7 +5043,7 @@ def xa_enc_movri_raw(dst, imm, acc):
 # Encode 32-bit xor r32, r32 zero-idiom helper (currently unused by movri-raw to keep sizing simple).
 def xa_enc_movri_zero(hi, dlo, acc):
     mrm = xa_modrm(3, dlo, dlo)
-    if (hi == 1):
+    if al_equal(hi, 1):
         return cons(xa_pk3(69, 49, mrm), acc)
     else:
         return cons(xa_pk2(49, mrm), acc)
@@ -4836,7 +5051,7 @@ def xa_enc_movri_zero(hi, dlo, acc):
 # Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
 def xa_enc_movri_u32(hi, dlo, imm, acc):
     opb = (184 + dlo)
-    if (hi == 1):
+    if al_equal(hi, 1):
         return cons(xa_pk2_u32(65, opb, imm), acc)
     else:
         return cons(xa_pk1_u32(opb, imm), acc)
@@ -4846,8 +5061,8 @@ def xa_enc_memop_raw(w, opc, r, base, disp, acc):
     rex = xa_rex(w, xa_reg_hi(r), 0, xa_reg_hi(base))
     rl = xa_reg_lo(r)
     bl = xa_reg_lo(base)
-    hassib = (bl == 4)
-    if ((disp == 0) and (not (bl == 5))):
+    hassib = al_equal(bl, 4)
+    if (al_equal(disp, 0) and (not al_equal(bl, 5))):
         return xa_enc_mem0_raw(rex, opc, xa_modrm(0, rl, bl), hassib, acc)
     elif al_truthy(xa_i8_fits(disp)):
         return xa_enc_mem8_raw(rex, opc, xa_modrm(1, rl, bl), hassib, disp, acc)
@@ -4916,8 +5131,8 @@ def xa_enc_mem_tail32_raw(rl, bl, hassib, disp, acc):
 
 # Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
 def xa_enc_mem_tail_raw(rl, bl, disp, acc):
-    hassib = (bl == 4)
-    if ((disp == 0) and (not (bl == 5))):
+    hassib = al_equal(bl, 4)
+    if (al_equal(disp, 0) and (not al_equal(bl, 5))):
         return xa_enc_mem_tail0_raw(rl, bl, hassib, acc)
     elif al_truthy(xa_i8_fits(disp)):
         return xa_enc_mem_tail8_raw(rl, bl, hassib, disp, acc)
@@ -4945,8 +5160,8 @@ def xa_enc_movzx_mem_raw(r, base, disp, acc):
     rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(base))
     rl = xa_reg_lo(r)
     bl = xa_reg_lo(base)
-    hassib = (bl == 4)
-    if ((disp == 0) and (not (bl == 5))):
+    hassib = al_equal(bl, 4)
+    if (al_equal(disp, 0) and (not al_equal(bl, 5))):
         return xa_enc_mz0_raw(rex, xa_modrm(0, rl, bl), hassib, acc)
     elif al_truthy(xa_i8_fits(disp)):
         return xa_enc_mz8_raw(rex, xa_modrm(1, rl, bl), hassib, disp, acc)
@@ -4978,7 +5193,7 @@ def xa_enc_mz32_raw(rex, mrm, hassib, disp, acc):
 
 # Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
 def xa_enc_movzx_idx_disp_raw(r, base, idx, disp, acc):
-    if (idx == 4):
+    if al_equal(idx, 4):
         raise RuntimeError("x86-64 SIB index cannot be rsp (reg 4)")
     else:
         rex = xa_rex(1, xa_reg_hi(r), xa_reg_hi(idx), xa_reg_hi(base))
@@ -4986,7 +5201,7 @@ def xa_enc_movzx_idx_disp_raw(r, base, idx, disp, acc):
         bl = xa_reg_lo(base)
         il = xa_reg_lo(idx)
         sib = ((il * 8) + bl)
-        if ((disp == 0) and (not (bl == 5))):
+        if (al_equal(disp, 0) and (not al_equal(bl, 5))):
             return cons(xa_pk5(rex, 15, 182, xa_modrm(0, rl, 4), sib), acc)
         elif al_truthy(xa_i8_fits(disp)):
             return cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), cons(xa_pk3(rex, 15, 182), acc))
@@ -5000,7 +5215,7 @@ def xa_enc_movzx_idx_raw(r, base, idx, acc):
 
 # Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
 def xa_enc_idxop_disp_raw(w, opc, r, base, idx, sc, disp, acc):
-    if (idx == 4):
+    if al_equal(idx, 4):
         raise RuntimeError("x86-64 SIB index cannot be rsp (reg 4)")
     else:
         _sc = (sc if ((sc >= 0) and (sc <= 3)) else raise_err(("Invalid SIB scale log2: " + str(sc))))
@@ -5009,7 +5224,7 @@ def xa_enc_idxop_disp_raw(w, opc, r, base, idx, sc, disp, acc):
         bl = xa_reg_lo(base)
         il = xa_reg_lo(idx)
         sib = (((_sc * 64) + (il * 8)) + bl)
-        if ((disp == 0) and (not (bl == 5))):
+        if (al_equal(disp, 0) and (not al_equal(bl, 5))):
             return cons(xa_pk4(rex, opc, xa_modrm(0, rl, 4), sib), acc)
         elif al_truthy(xa_i8_fits(disp)):
             return cons(xa_pk5(rex, opc, xa_modrm(1, rl, 4), sib, disp), acc)
@@ -5069,7 +5284,7 @@ def xa_enc_mov_mr16_raw(base, disp, rs, acc):
     r = xa_chk_reg16(rs, "mov-mr16")
     rhi = xa_reg_hi(r)
     bhi = xa_reg_hi(b)
-    a1 = (cons(xa_pk3(102, xa_rex(0, rhi, 0, bhi), 137), acc) if ((rhi == 1) or (bhi == 1)) else cons(xa_pk2(102, 137), acc))
+    a1 = (cons(xa_pk3(102, xa_rex(0, rhi, 0, bhi), 137), acc) if (al_num_eq(rhi, 1) or al_num_eq(bhi, 1)) else cons(xa_pk2(102, 137), acc))
     return xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1)
 
 # Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
@@ -5078,15 +5293,15 @@ def xa_enc_movsx_rr_raw(wty, rd, rs, acc):
     s = xa_chk_reg16(rs, "movsx-rr")
     rex = xa_rex(1, xa_reg_hi(r), 0, xa_reg_hi(s))
     mrm = xa_modrm(3, xa_reg_lo(r), xa_reg_lo(s))
-    match wty:
-        case 32:
-            return cons(xa_pk3(rex, 99, mrm), acc)
-        case 16:
-            return cons(xa_pk4(rex, 15, 191, mrm), acc)
-        case 8:
-            return cons(xa_pk4(rex, 15, 190, mrm), acc)
-        case _:
-            raise RuntimeError(("movsx-rr: invalid width: " + str(wty)))
+    __xar_case_k = wty
+    if al_equal(__xar_case_k, 32):
+        return cons(xa_pk3(rex, 99, mrm), acc)
+    elif al_equal(__xar_case_k, 16):
+        return cons(xa_pk4(rex, 15, 191, mrm), acc)
+    elif al_equal(__xar_case_k, 8):
+        return cons(xa_pk4(rex, 15, 190, mrm), acc)
+    else:
+        raise RuntimeError(("movsx-rr: invalid width: " + str(wty)))
 
 # Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
 def xa_enc_mov_gsi64_raw(off, imm, acc):
@@ -5126,7 +5341,7 @@ def xa_enc_testri_raw(dst, imm, acc):
 
 # Encode compact 8-bit test r8, imm8 (0xA8 for al, 0xF6 /0 with REX for spl..r15b).
 def xa_enc_testri8_raw(dst, imm, acc):
-    if (dst == 0):
+    if al_num_eq(dst, 0):
         return cons(xa_pk2(168, imm), acc)
     elif (dst <= 3):
         return cons(xa_pk3(246, xa_modrm(3, 0, dst), imm), acc)
@@ -5151,19 +5366,19 @@ def xa_pass1_loop(insts, pos, vbase, tbl):
     else:
         ins = head(insts)
         op = head(ins)
-        match op:
-            case 0:
-                return xa_pass1_loop(tail(insts), pos, vbase, xa_lbl_put(nth(1, ins), al_wrap((vbase + pos)), tbl))
-            case 46 | 47:
-                return xa_pass1_loop(tail(insts), al_wrap((pos + 8)), vbase, tbl)
-            case 48:
-                return xa_pass1_loop(tail(insts), al_wrap((pos + al_len(nth(1, ins)))), vbase, tbl)
-            case 49:
-                return xa_pass1_loop(tail(insts), al_wrap((pos + nth(1, ins))), vbase, tbl)
-            case 50:
-                return xa_pass1_loop(tail(insts), al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
-            case _:
-                return xa_pass1_loop(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            return xa_pass1_loop(tail(insts), pos, vbase, xa_lbl_put(nth(1, ins), al_wrap((vbase + pos)), tbl))
+        elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
+            return xa_pass1_loop(tail(insts), al_wrap((pos + 8)), vbase, tbl)
+        elif al_equal(__xar_case_k, 48):
+            return xa_pass1_loop(tail(insts), al_wrap((pos + al_len(nth(1, ins)))), vbase, tbl)
+        elif al_equal(__xar_case_k, 49):
+            return xa_pass1_loop(tail(insts), al_wrap((pos + nth(1, ins))), vbase, tbl)
+        elif al_equal(__xar_case_k, 50):
+            return xa_pass1_loop(tail(insts), al_wrap((pos + xa_align8_pad(pos))), vbase, tbl)
+        else:
+            return xa_pass1_loop(tail(insts), al_wrap((pos + xa_inst_size(ins, pos))), vbase, tbl)
 
 # Assembler pass 2: encode every IR instruction at its resolved vaddr into packed byte chunks.
 def xa_pass2_raw_loop(insts, pos, vbase, lbls, acc):
@@ -5172,32 +5387,32 @@ def xa_pass2_raw_loop(insts, pos, vbase, lbls, acc):
     else:
         ins = head(insts)
         op = head(ins)
-        match op:
-            case 0:
-                return xa_pass2_raw_loop(tail(insts), pos, vbase, lbls, acc)
-            case 46:
-                return xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(nth(1, ins), acc))
-            case 47:
-                return xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc))
-            case 48:
-                s = nth(1, ins)
-                return xa_pass2_raw_loop(tail(insts), al_wrap((pos + al_len(s))), vbase, lbls, xa_push_ascii_raw(s, acc))
-            case 49:
-                n = nth(1, ins)
-                return xa_pass2_raw_loop(tail(insts), al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
-            case 50:
-                pad = xa_align8_pad(pos)
-                return xa_pass2_raw_loop(tail(insts), al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
-            case _:
-                sz = xa_inst_size(ins, pos)
-                va = al_wrap((vbase + pos))
-                nacc = xa_enc_inst_raw(ins, va, lbls, acc)
-                return xa_pass2_raw_loop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            return xa_pass2_raw_loop(tail(insts), pos, vbase, lbls, acc)
+        elif al_equal(__xar_case_k, 46):
+            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(nth(1, ins), acc))
+        elif al_equal(__xar_case_k, 47):
+            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + 8)), vbase, lbls, xa_push_u64_raw(xa_lookup_label(nth(1, ins), lbls), acc))
+        elif al_equal(__xar_case_k, 48):
+            s = nth(1, ins)
+            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + al_len(s))), vbase, lbls, xa_push_ascii_raw(s, acc))
+        elif al_equal(__xar_case_k, 49):
+            n = nth(1, ins)
+            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + n)), vbase, lbls, xa_push_zeros_raw(n, acc))
+        elif al_equal(__xar_case_k, 50):
+            pad = xa_align8_pad(pos)
+            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + pad)), vbase, lbls, xa_push_zeros_raw(xa_align8_pad(al_wrap((vbase + pos))), acc))
+        else:
+            sz = xa_inst_size(ins, pos)
+            va = al_wrap((vbase + pos))
+            nacc = xa_enc_inst_raw(ins, va, lbls, acc)
+            return xa_pass2_raw_loop(tail(insts), al_wrap((pos + sz)), vbase, lbls, nacc)
 
 # Round a byte offset up to the next 4096-byte Linux ELF page boundary.
 def xa_page_align(n):
     rem = (n % 4096)
-    if (rem == 0):
+    if al_equal(rem, 0):
         return n
     else:
         diff = (4096 - rem)
@@ -5244,11 +5459,11 @@ def xa_pass1_align_loop(insts, pos, vbase, acnt, tbl):
     else:
         ins = head(insts)
         op = head(ins)
-        if (op == 0):
+        if al_num_eq(op, 0):
             return xa_pass1_align_loop(tail(insts), pos, vbase, acnt, xa_lbl_put(nth(1, ins), cons(al_wrap((vbase + pos)), acnt), tbl))
         else:
             sz = xa_inst_size(ins, pos)
-            if ((op == 51) or (op == 50)):
+            if (al_num_eq(op, 51) or al_num_eq(op, 50)):
                 return xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, al_wrap((acnt + 1)), tbl)
             else:
                 return xa_pass1_align_loop(tail(insts), al_wrap((pos + sz)), vbase, acnt, tbl)
@@ -5266,7 +5481,7 @@ def xa_can_short_br_p(lbl, va, acnt, tbl):
         ddelta = al_wrap((dstac - acnt))
         dac = xa_abs_val(ddelta)
         pad = al_wrap((dac * 15))
-        return (al_wrap((dist + pad)) <= 120)
+        return al_bool((al_wrap((dist + pad)) <= 120))
 
 # Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
 def xa_relax_pass1_loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc):
@@ -5275,17 +5490,17 @@ def xa_relax_pass1_loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc):
     else:
         ins = head(insts)
         op = head(ins)
-        if (op == 0):
+        if al_num_eq(op, 0):
             return xa_relax_pass1_loop(tail(insts), oldp, newp, vbase, acnt, tbla, xa_lbl_put(nth(1, ins), al_wrap((vbase + newp)), tbl1), cons(ins, acc))
-        elif (op == 51):
+        elif al_num_eq(op, 51):
             return xa_relax_p1_align16(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
-        elif (op == 50):
+        elif al_num_eq(op, 50):
             return xa_relax_p1_align8(ins, tail(insts), oldp, newp, vbase, acnt, tbla, tbl1, acc)
         else:
             va = al_wrap((vbase + oldp))
-            if ((op == 5) and al_truthy(xa_can_short_br_p(nth(2, ins), va, acnt, tbla))):
+            if (al_num_eq(op, 5) and al_truthy(xa_can_short_br_p(nth(2, ins), va, acnt, tbla))):
                 return xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 6)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons([6, nth(1, ins), nth(2, ins)], acc))
-            elif ((op == 7) and al_truthy(xa_can_short_br_p(nth(1, ins), va, acnt, tbla))):
+            elif (al_num_eq(op, 7) and al_truthy(xa_can_short_br_p(nth(1, ins), va, acnt, tbla))):
                 return xa_relax_pass1_loop(tail(insts), al_wrap((oldp + 5)), al_wrap((newp + 2)), vbase, acnt, tbla, tbl1, cons([8, nth(1, ins)], acc))
             else:
                 sz = xa_inst_size(ins, oldp)
@@ -5474,21 +5689,21 @@ def xa_stream_enc_ripop(opc, r, lbl, vaddr, lbls, acc):
 # Streaming pass-2 instruction encoder deferring forward rel32/RIP references as patch pairs.
 def xa_stream_enc_inst(ins, vaddr, lbls, acc):
     op = head(ins)
-    match op:
-        case 7:
-            return xa_stream_enc_rel5(233, nth(1, ins), vaddr, lbls, acc)
-        case 9:
-            return xa_stream_enc_rel5(232, nth(1, ins), vaddr, lbls, acc)
-        case 5:
-            return xa_stream_enc_jcc(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 15:
-            return xa_stream_enc_ripop(141, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 16:
-            return xa_stream_enc_ripop(139, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-        case 17:
-            return xa_stream_enc_ripop(137, nth(2, ins), nth(1, ins), vaddr, lbls, acc)
-        case _:
-            return xa_enc_inst_raw(ins, vaddr, lbls, acc)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 7):
+        return xa_stream_enc_rel5(233, nth(1, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 9):
+        return xa_stream_enc_rel5(232, nth(1, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 5):
+        return xa_stream_enc_jcc(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 15):
+        return xa_stream_enc_ripop(141, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 16):
+        return xa_stream_enc_ripop(139, nth(1, ins), nth(2, ins), vaddr, lbls, acc)
+    elif al_equal(__xar_case_k, 17):
+        return xa_stream_enc_ripop(137, nth(2, ins), nth(1, ins), vaddr, lbls, acc)
+    else:
+        return xa_enc_inst_raw(ins, vaddr, lbls, acc)
 
 # Tail-recursively encode one relaxed IR chunk in streaming mode onto the shared chunk accumulator.
 def xa_stream_pass2_loop(insts, pos, vbase, lbls, acc):
@@ -5523,7 +5738,7 @@ def xa_can_short_br_pos_p(lbl, pos, acnt, tbl):
         ddelta = al_wrap((dstac - acnt))
         dac = (al_wrap((0 - ddelta)) if (ddelta < 0) else ddelta)
         pad = al_wrap((dac * 15))
-        return (al_wrap((dist + pad)) <= 120)
+        return al_bool((al_wrap((dist + pad)) <= 120))
 
 # Fused pass-1 scan over one function's numeric IR that sizes instructions and records label, relaxable-branch,
 # and align events; returns `nil` if symbolic opcodes require normalization.
@@ -5534,64 +5749,64 @@ def xa_stream_pass1_align_fn(insts, pos, vbase, acnt, run, evts, nlbls, hasbr):
         ins = head(insts)
         rest = tail(insts)
         op = head(ins)
-        match op:
-            case 0:
-                lbl = head(tail(ins))
-                return xa_stream_pass1_align_fn(rest, pos, vbase, acnt, 0, cons([0, run, pos, acnt, lbl], evts), al_wrap((nlbls + 1)), hasbr)
-            case 1:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
-            case 2 | 14:
-                t1 = tail(ins)
-                t2 = tail(t1)
-                sz = al_wrap((2 + xa_mem_tail_len(head(t2), head(tail(t2)))))
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            lbl = head(tail(ins))
+            return xa_stream_pass1_align_fn(rest, pos, vbase, acnt, 0, cons([0, run, pos, acnt, lbl], evts), al_wrap((nlbls + 1)), hasbr)
+        elif al_equal(__xar_case_k, 1):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
+            t1 = tail(ins)
+            t2 = tail(t1)
+            sz = al_wrap((2 + xa_mem_tail_len(head(t2), head(tail(t2)))))
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39):
+            t1 = tail(ins)
+            sz = al_wrap((2 + xa_mem_tail_len(head(t1), head(tail(t1)))))
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 4):
+            t1 = tail(ins)
+            sz = xa_movri_size(head(t1), head(tail(t1)))
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 5):
+            lbl = head(tail(tail(ins)))
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 6)), vbase, acnt, 0, cons([5, run, pos, acnt, lbl], evts), nlbls, True)
+        elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 2)), vbase, acnt, al_wrap((run + 2)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 7):
+            lbl = head(tail(ins))
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, 0, cons([7, run, pos, acnt, lbl], evts), nlbls, True)
+        elif al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, al_wrap((run + 5)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+            imm = head(tail(tail(ins)))
+            sz = (4 if ((imm >= -128) and (imm <= 127)) else 7)
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 13):
+            t1 = tail(ins)
+            sz = xa_testri_size(head(t1), head(tail(t1)))
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 7)), vbase, acnt, al_wrap((run + 7)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19):
+            sz = (2 if (head(tail(ins)) >= 8) else 1)
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 21):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 1)), vbase, acnt, al_wrap((run + 1)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + 4)), vbase, acnt, al_wrap((run + 4)), evts, nlbls, hasbr)
+        elif al_equal(__xar_case_k, 51):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align16_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons([51, run], evts), nlbls, hasbr)
+        elif al_equal(__xar_case_k, 50):
+            return xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons([50, run], evts), nlbls, hasbr)
+        else:
+            if numberp(op):
+                sz = xa_inst_size(ins, pos)
                 return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-            case 3 | 39:
-                t1 = tail(ins)
-                sz = al_wrap((2 + xa_mem_tail_len(head(t1), head(tail(t1)))))
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-            case 4:
-                t1 = tail(ins)
-                sz = xa_movri_size(head(t1), head(tail(t1)))
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-            case 5:
-                lbl = head(tail(tail(ins)))
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 6)), vbase, acnt, 0, cons([5, run, pos, acnt, lbl], evts), nlbls, True)
-            case 6 | 8 | 52 | 53 | 54 | 68 | 75:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 2)), vbase, acnt, al_wrap((run + 2)), evts, nlbls, hasbr)
-            case 7:
-                lbl = head(tail(ins))
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, 0, cons([7, run, pos, acnt, lbl], evts), nlbls, True)
-            case 9 | 69 | 79 | 80 | 92 | 93:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 5)), vbase, acnt, al_wrap((run + 5)), evts, nlbls, hasbr)
-            case 10 | 11 | 12 | 31 | 32 | 33:
-                imm = head(tail(tail(ins)))
-                sz = (4 if ((imm >= -128) and (imm <= 127)) else 7)
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-            case 13:
-                t1 = tail(ins)
-                sz = xa_testri_size(head(t1), head(tail(t1)))
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-            case 15 | 16 | 17:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 7)), vbase, acnt, al_wrap((run + 7)), evts, nlbls, hasbr)
-            case 18 | 19:
-                sz = (2 if (head(tail(ins)) >= 8) else 1)
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-            case 21:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 1)), vbase, acnt, al_wrap((run + 1)), evts, nlbls, hasbr)
-            case 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 3)), vbase, acnt, al_wrap((run + 3)), evts, nlbls, hasbr)
-            case 34 | 35 | 36 | 37 | 76 | 78 | 139:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + 4)), vbase, acnt, al_wrap((run + 4)), evts, nlbls, hasbr)
-            case 51:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align16_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons([51, run], evts), nlbls, hasbr)
-            case 50:
-                return xa_stream_pass1_align_fn(rest, al_wrap((pos + xa_align8_pad(pos))), vbase, al_wrap((acnt + 1)), 0, cons([50, run], evts), nlbls, hasbr)
-            case _:
-                if numberp(op):
-                    sz = xa_inst_size(ins, pos)
-                    return xa_stream_pass1_align_fn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr)
-                else:
-                    return None
+            else:
+                return None
 
 # Populates a hash map of label -> packed `(pos, acnt)` from pass-1 events for branch-relaxation lookup in functions with >8 labels.
 def xa_build_tbla_map(fevts, tbl):
@@ -5599,7 +5814,7 @@ def xa_build_tbla_map(fevts, tbl):
         return tbl
     else:
         ev = head(fevts)
-        if (head(ev) == 0):
+        if al_num_eq(head(ev), 0):
             r2 = tail(tail(ev))
             pos = head(r2)
             r3 = tail(r2)
@@ -5615,7 +5830,7 @@ def xa_build_tbla_alist(fevts, tbl):
         return tbl
     else:
         ev = head(fevts)
-        if (head(ev) == 0):
+        if al_num_eq(head(ev), 0):
             r2 = tail(tail(ev))
             pos = head(r2)
             r3 = tail(r2)
@@ -5631,7 +5846,7 @@ def xa_apply_evts_nobr(fevts, vbase, usemap, gtbl, ltbl):
         return cons(gtbl, ltbl)
     else:
         ev = head(fevts)
-        if (head(ev) == 0):
+        if al_num_eq(head(ev), 0):
             r2 = tail(tail(ev))
             pos = head(r2)
             lbl = head(tail(tail(r2)))
@@ -5658,72 +5873,72 @@ def xa_relax_fn_events(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags):
         op = head(ev)
         r1 = tail(ev)
         p0 = al_wrap((newp + head(r1)))
-        match op:
-            case 0:
-                lbl = head(tail(tail(tail(r1))))
-                addr = al_wrap((vbase + p0))
-                if numberp(lbl):
-                    return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (map_put(ltbl, lbl, addr) if al_truthy(usemap) else cons(cons(lbl, addr), ltbl)), brflags)
-                else:
-                    return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put(({} if (gtbl is None) else gtbl), lbl, addr), ltbl, brflags)
-            case 5:
-                r2 = tail(r1)
-                oldp = head(r2)
-                r3 = tail(r2)
-                acnt = head(r3)
-                lbl = head(tail(r3))
-                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)):
-                    return xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(True, brflags))
-                else:
-                    return xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
-            case 7:
-                r2 = tail(r1)
-                oldp = head(r2)
-                r3 = tail(r2)
-                acnt = head(r3)
-                lbl = head(tail(r3))
-                if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)):
-                    return xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(True, brflags))
-                else:
-                    return xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
-            case 51:
-                return xa_relax_fn_events(rest, al_wrap((p0 + xa_align16_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
-            case _:
-                return xa_relax_fn_events(rest, al_wrap((p0 + xa_align8_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            lbl = head(tail(tail(tail(r1))))
+            addr = al_wrap((vbase + p0))
+            if numberp(lbl):
+                return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, gtbl, (map_put(ltbl, lbl, addr) if al_truthy(usemap) else cons(cons(lbl, addr), ltbl)), brflags)
+            else:
+                return xa_relax_fn_events(rest, p0, vbase, tbla, usemap, map_put(({} if (gtbl is None) else gtbl), lbl, addr), ltbl, brflags)
+        elif al_equal(__xar_case_k, 5):
+            r2 = tail(r1)
+            oldp = head(r2)
+            r3 = tail(r2)
+            acnt = head(r3)
+            lbl = head(tail(r3))
+            if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)):
+                return xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(True, brflags))
+            else:
+                return xa_relax_fn_events(rest, al_wrap((p0 + 6)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
+        elif al_equal(__xar_case_k, 7):
+            r2 = tail(r1)
+            oldp = head(r2)
+            r3 = tail(r2)
+            acnt = head(r3)
+            lbl = head(tail(r3))
+            if al_truthy(xa_can_short_br_pos_p(lbl, oldp, acnt, tbla)):
+                return xa_relax_fn_events(rest, al_wrap((p0 + 2)), vbase, tbla, usemap, gtbl, ltbl, cons(True, brflags))
+            else:
+                return xa_relax_fn_events(rest, al_wrap((p0 + 5)), vbase, tbla, usemap, gtbl, ltbl, cons(None, brflags))
+        elif al_equal(__xar_case_k, 51):
+            return xa_relax_fn_events(rest, al_wrap((p0 + xa_align16_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
+        else:
+            return xa_relax_fn_events(rest, al_wrap((p0 + xa_align8_pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags)
 
 # Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
 def xa_stream_fn_enc_inst(ins, vaddr, gtbl, ltbl, acc):
     op = head(ins)
-    match op:
-        case 7:
-            lbl = nth(1, ins)
-            return xa_stream_enc_rel5(233, lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 9:
-            lbl = nth(1, ins)
-            return xa_stream_enc_rel5(232, lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 5:
-            lbl = nth(2, ins)
-            return xa_stream_enc_jcc(nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 15:
-            lbl = nth(2, ins)
-            return xa_stream_enc_ripop(141, nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 16:
-            lbl = nth(2, ins)
-            return xa_stream_enc_ripop(139, nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 17:
-            lbl = nth(1, ins)
-            return xa_stream_enc_ripop(137, nth(2, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 6:
-            lbl = nth(2, ins)
-            return xa_enc_jccs_raw(nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 8:
-            lbl = nth(1, ins)
-            return xa_enc_jmps_raw_to(lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case 47:
-            lbl = nth(1, ins)
-            return xa_enc_inst_raw(ins, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
-        case _:
-            return xa_enc_inst_raw(ins, vaddr, gtbl, acc)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 7):
+        lbl = nth(1, ins)
+        return xa_stream_enc_rel5(233, lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 9):
+        lbl = nth(1, ins)
+        return xa_stream_enc_rel5(232, lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 5):
+        lbl = nth(2, ins)
+        return xa_stream_enc_jcc(nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 15):
+        lbl = nth(2, ins)
+        return xa_stream_enc_ripop(141, nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 16):
+        lbl = nth(2, ins)
+        return xa_stream_enc_ripop(139, nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 17):
+        lbl = nth(1, ins)
+        return xa_stream_enc_ripop(137, nth(2, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 6):
+        lbl = nth(2, ins)
+        return xa_enc_jccs_raw(nth(1, ins), lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 8):
+        lbl = nth(1, ins)
+        return xa_enc_jmps_raw_to(lbl, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    elif al_equal(__xar_case_k, 47):
+        lbl = nth(1, ins)
+        return xa_enc_inst_raw(ins, vaddr, (ltbl if numberp(lbl) else gtbl), acc)
+    else:
+        return xa_enc_inst_raw(ins, vaddr, gtbl, acc)
 
 # Pass-2 fast-path encoder for `[base + disp]` memory ops (handling `rbp`/`r13` zero-disp and `rsp`/`r12` SIB
 # rules) that tail-continues `xa-stream-fn-pass2-loop`.
@@ -5731,8 +5946,8 @@ def xa_stream_fn_p2_memop(w, opc, r, base, disp, rest, pos, vbase, gtbl, ltbl, b
     rex = xa_rex_rb(w, xa_reg_hi(r), xa_reg_hi(base))
     rl = xa_reg_lo(r)
     bl = xa_reg_lo(base)
-    hassib = (bl == 4)
-    if ((disp == 0) and (not (bl == 5))):
+    hassib = al_bool(al_num_eq(bl, 4))
+    if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
         if al_truthy(hassib):
             return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, cons(xa_pk4(rex, opc, xa_modrm(0, rl, bl), 36), acc))
         else:
@@ -5756,7 +5971,7 @@ def xa_stream_fn_p2_movri(dst, imm, rest, pos, vbase, gtbl, ltbl, brflags, acc):
     dlo = xa_reg_lo(dst)
     if al_truthy(xa_u32_fits(imm)):
         opb = al_wrap((184 + dlo))
-        if (hi == 1):
+        if al_num_eq(hi, 1):
             return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, brflags, cons(xa_pk2_u32(65, opb, imm), acc))
         else:
             return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, cons(xa_pk1_u32(opb, imm), acc))
@@ -5780,7 +5995,7 @@ def xa_stream_fn_p2_aluri(op, dst, imm, rest, pos, vbase, gtbl, ltbl, brflags, a
 # tail-continuing `xa-stream-fn-pass2-loop`.
 def xa_stream_fn_p2_testri(dst, imm, rest, pos, vbase, gtbl, ltbl, brflags, acc):
     if ((imm >= 0) and (imm <= 127)):
-        if (dst == 0):
+        if al_num_eq(dst, 0):
             return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, cons(xa_pk2(168, imm), acc))
         elif (dst <= 3):
             return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, cons(xa_pk3(246, xa_modrm(3, 0, dst), imm), acc))
@@ -5801,102 +6016,102 @@ def xa_stream_fn_pass2_loop(insts, pos, vbase, gtbl, ltbl, brflags, acc):
         ins = head(insts)
         rest = tail(insts)
         op = head(ins)
-        match op:
-            case 0:
-                return xa_stream_fn_pass2_loop(rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 1:
-                t1 = tail(ins)
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_movrr_raw(head(t1), head(tail(t1)), acc))
-            case 2:
-                t1 = tail(ins)
-                t2 = tail(t1)
-                return xa_stream_fn_p2_memop(1, 139, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 3:
-                t1 = tail(ins)
-                t2 = tail(t1)
-                return xa_stream_fn_p2_memop(1, 137, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 4:
-                t1 = tail(ins)
-                return xa_stream_fn_p2_movri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 5:
-                t1 = tail(ins)
-                cc = head(t1)
-                lbl = head(tail(t1))
-                issh = (head(brflags) if pairp(brflags) else None)
-                nbr = (tail(brflags) if pairp(brflags) else None)
-                if al_truthy(issh):
-                    return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-                else:
-                    return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 6:
-                t1 = tail(ins)
-                cc = head(t1)
-                lbl = head(tail(t1))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 7:
-                lbl = head(tail(ins))
-                issh = (head(brflags) if pairp(brflags) else None)
-                nbr = (tail(brflags) if pairp(brflags) else None)
-                if al_truthy(issh):
-                    return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-                else:
-                    return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 8:
-                lbl = head(tail(ins))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 9:
-                lbl = head(tail(ins))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 10 | 11 | 12 | 31 | 32 | 33:
-                t1 = tail(ins)
-                return xa_stream_fn_p2_aluri(op, head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 13:
-                t1 = tail(ins)
-                return xa_stream_fn_p2_testri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 14:
-                t1 = tail(ins)
-                t2 = tail(t1)
-                return xa_stream_fn_p2_memop(1, 141, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case 15:
-                t1 = tail(ins)
-                r = head(t1)
-                lbl = head(tail(t1))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(141, r, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 16:
-                t1 = tail(ins)
-                r = head(t1)
-                lbl = head(tail(t1))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(139, r, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 17:
-                t1 = tail(ins)
-                lbl = head(t1)
-                r = head(tail(t1))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(137, r, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
-            case 18:
-                r = head(tail(ins))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(80, r, acc))
-            case 19:
-                r = head(tail(ins))
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(88, r, acc))
-            case 21:
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 1)), vbase, gtbl, ltbl, brflags, cons(xa_pk1(195), acc))
-            case 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30:
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_alurr_raw(ins, op, acc))
-            case 34 | 35 | 36:
-                t1 = tail(ins)
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_shiftr_raw(op, head(t1), head(tail(t1)), acc))
-            case 37:
-                t1 = tail(ins)
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_imulrr_raw(head(t1), head(tail(t1)), acc))
-            case 39:
-                t1 = tail(ins)
-                t2 = tail(t1)
-                return xa_stream_fn_p2_memop(0, 136, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
-            case _:
-                sz = xa_inst_size(ins, pos)
-                va = al_wrap((vbase + pos))
-                nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc)
-                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0):
+            return xa_stream_fn_pass2_loop(rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 1):
+            t1 = tail(ins)
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_movrr_raw(head(t1), head(tail(t1)), acc))
+        elif al_equal(__xar_case_k, 2):
+            t1 = tail(ins)
+            t2 = tail(t1)
+            return xa_stream_fn_p2_memop(1, 139, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 3):
+            t1 = tail(ins)
+            t2 = tail(t1)
+            return xa_stream_fn_p2_memop(1, 137, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 4):
+            t1 = tail(ins)
+            return xa_stream_fn_p2_movri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 5):
+            t1 = tail(ins)
+            cc = head(t1)
+            lbl = head(tail(t1))
+            issh = (head(brflags) if pairp(brflags) else None)
+            nbr = (tail(brflags) if pairp(brflags) else None)
+            if al_truthy(issh):
+                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+            else:
+                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 6):
+            t1 = tail(ins)
+            cc = head(t1)
+            lbl = head(tail(t1))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jccs_raw(cc, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 7):
+            lbl = head(tail(ins))
+            issh = (head(brflags) if pairp(brflags) else None)
+            nbr = (tail(brflags) if pairp(brflags) else None)
+            if al_truthy(issh):
+                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+            else:
+                return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 8):
+            lbl = head(tail(ins))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, brflags, xa_enc_jmps_raw_to(lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 9):
+            lbl = head(tail(ins))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, brflags, xa_stream_enc_rel5(232, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+            t1 = tail(ins)
+            return xa_stream_fn_p2_aluri(op, head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 13):
+            t1 = tail(ins)
+            return xa_stream_fn_p2_testri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 14):
+            t1 = tail(ins)
+            t2 = tail(t1)
+            return xa_stream_fn_p2_memop(1, 141, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        elif al_equal(__xar_case_k, 15):
+            t1 = tail(ins)
+            r = head(t1)
+            lbl = head(tail(t1))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(141, r, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 16):
+            t1 = tail(ins)
+            r = head(t1)
+            lbl = head(tail(t1))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(139, r, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 17):
+            t1 = tail(ins)
+            lbl = head(t1)
+            r = head(tail(t1))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 7)), vbase, gtbl, ltbl, brflags, xa_stream_enc_ripop(137, r, lbl, al_wrap((vbase + pos)), (ltbl if numberp(lbl) else gtbl), acc))
+        elif al_equal(__xar_case_k, 18):
+            r = head(tail(ins))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(80, r, acc))
+        elif al_equal(__xar_case_k, 19):
+            r = head(tail(ins))
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + al_wrap((1 + xa_reg_hi(r))))), vbase, gtbl, ltbl, brflags, xa_enc_pushpop_raw(88, r, acc))
+        elif al_equal(__xar_case_k, 21):
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 1)), vbase, gtbl, ltbl, brflags, cons(xa_pk1(195), acc))
+        elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, xa_enc_alurr_raw(ins, op, acc))
+        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+            t1 = tail(ins)
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_shiftr_raw(op, head(t1), head(tail(t1)), acc))
+        elif al_equal(__xar_case_k, 37):
+            t1 = tail(ins)
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + 4)), vbase, gtbl, ltbl, brflags, xa_enc_imulrr_raw(head(t1), head(tail(t1)), acc))
+        elif al_equal(__xar_case_k, 39):
+            t1 = tail(ins)
+            t2 = tail(t1)
+            return xa_stream_fn_p2_memop(0, 136, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc)
+        else:
+            sz = xa_inst_size(ins, pos)
+            va = al_wrap((vbase + pos))
+            nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc)
+            return xa_stream_fn_pass2_loop(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
 
 # Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
 # or relaxed label layout, and encodes pass-2 bytes.
@@ -5910,11 +6125,11 @@ def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc):
         evts = nth(2, p1)
         nlbls = nth(3, p1)
         hasbr = nth(4, p1)
-        if (nlbls == 0):
+        if al_num_eq(nlbls, 0):
             return [endpos, gtbl, xa_stream_fn_pass2_loop(ninsts, pos, vbase, gtbl, None, None, acc)]
         elif (hasbr is None):
             fevts = reverse(evts)
-            usemap = (nlbls > 8)
+            usemap = al_bool((nlbls > 8))
             tp = xa_apply_evts_nobr(fevts, vbase, usemap, gtbl, ({} if al_truthy(usemap) else None))
             gtbl1 = head(tp)
             ltbl1 = tail(tp)
@@ -5922,7 +6137,7 @@ def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc):
             return [endpos, gtbl1, nacc]
         else:
             fevts = reverse(evts)
-            usemap = (nlbls > 8)
+            usemap = al_bool((nlbls > 8))
             tbla = (xa_build_tbla_map(fevts, {}) if al_truthy(usemap) else xa_build_tbla_alist(fevts, None))
             rel = xa_relax_fn_events(fevts, pos, vbase, tbla, usemap, gtbl, ({} if al_truthy(usemap) else None), None)
             newpos = al_wrap((head(rel) + tailrun))
@@ -6066,7 +6281,7 @@ def xa_pvec_chunk_hex_loop(pvec, plen, rvec, rlen, pi, ri, acc):
     if (pi >= plen):
         return xa_join_rev(acc)
     else:
-        has_rel = ((ri < rlen) and (pi == al_vec_ref(rvec, ri)))
+        has_rel = (al_bool((ri < rlen)) and al_bool(al_num_eq(pi, al_vec_ref(rvec, ri))))
         v = (al_vec_ref(rvec, al_wrap((ri + 1))) if al_truthy(has_rel) else al_vec_ref(pvec, pi))
         nri = (al_wrap((ri + 2)) if al_truthy(has_rel) else ri)
         h = (xa_hex_zeros_loop((0 - v), None) if (v < 0) else xa_pk_hex_loop(v, (v >> 56), None))
