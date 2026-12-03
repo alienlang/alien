@@ -379,7 +379,7 @@ build/alien --file actors.aln --run main
 # => 369
 ```
 
-> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single recursive `await-sum` macro works for **any** number of workers without repeating `spawn` or `recv-match`, shrinking every call site to one expression (cutting LLM tokens across a codebase):
+> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
 >
 > ```lisp
 > (defmacro await-sum (fn ms &rest jobs)
@@ -465,11 +465,11 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers below reflect a point-in-time snapshot and may continue to improve (re-run `make bench` to refresh locally).
 
-Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Pure compile time** and **pure steady-state runtime** (compile time excluded) are reported separately:
+Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Compile time** and **runtime** are shown separately:
 
-![Pure Compile Time: Cold Build Only](docs/assets/bench-compile-time.svg)
+![Compile Time](docs/assets/bench-compile-time.svg)
 
-![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
+![Runtime Comparison](docs/assets/bench-steady-state.svg)
 
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
@@ -484,7 +484,7 @@ Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
+In runtime comparison on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C/Rust/Go fork `cc`/`rustc`/`go build -buildmode=plugin`; it measures dynamic-codegen latency rather than general compiler throughput.*

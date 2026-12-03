@@ -7,8 +7,8 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 ## Table of Contents
 
 1. [Overview & Methodology](#1-overview--methodology)
-2. [Pure Compile Time (Cold Build Only)](#2-pure-compile-time-cold-build-only)
-3. [Pure Runtime: Steady-State Execution Only](#3-pure-runtime-steady-state-execution-only)
+2. [Compile Time](#2-compile-time)
+3. [Runtime Comparison](#3-runtime-comparison)
 4. [Workload 5: Lean 4 Formal Verifiability](#4-workload-5-lean-4-formal-verifiability)
 5. [Token Efficiency, Code & Binary Footprint](#5-token-efficiency-code--binary-footprint)
    - [5.1 Agent Token Efficiency & Code Compactness](#51-agent-token-efficiency--code-compactness)
@@ -30,19 +30,19 @@ All 5 charts and all tables in Sections 2–5 are generated automatically from [
 
 ---
 
-## 2. Pure Compile Time (Cold Build Only)
+## 2. Compile Time
 
-Cold build latency across all 8 compiled arms for the full Mini-Alien core (`1,313–3,178 LOC`), excluding execution time. Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
+Cold build latency across all 6 languages for the full Mini-Alien core (`1,313–3,178 LOC`). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
 
-![Pure Compile Time: Cold Build Only](assets/bench-compile-time.svg)
+![Compile Time](assets/bench-compile-time.svg)
 
 ---
 
-## 3. Pure Runtime: Steady-State Execution Only
+## 3. Runtime Comparison
 
-Excluding all compile time, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on both `eval-symbolic` and `parallel-batch`, and beats Erlang/BEAM and Python across every workload (Erlang and Python off-scale medians are listed in the chart footer and full table below so native bars remain uncompressed).
+Across all 6 languages on the 3 core Mini-Alien workloads, Alien `-O2` beats `rustc -O` on both AST-heavy workloads (`parse-audit` and `parallel-batch`), beats Go on both `eval-symbolic` and `parallel-batch`, and beats Erlang/BEAM and Python across every workload.
 
-![Pure Runtime: Steady-State Execution Only (Compile Time Excluded)](assets/bench-steady-state.svg)
+![Runtime Comparison](assets/bench-steady-state.svg)
 
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
@@ -60,7 +60,7 @@ Verified bit-for-bit identical stdout across all 9 execution arms (6 languages):
 <!-- BENCH:STEADY_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
+In runtime comparison on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Python uses `exec`, and C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Python has no separate compile step (`n/a`).*
@@ -78,7 +78,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 <!-- BENCH:VERIF_TABLE:START -->
 #### Static Verification-Surface Audit (`bench/mini_alien.*`, All 6 Languages)
 
-| Verification-Surface Metric | **Alien `--pure`** | Erlang/OTP | Python | Rust | Go | C11 |
+| Verification-Surface Metric | **Alien** | Erlang/OTP | Python | Rust | Go | C11 |
 |---|---:|---:|---:|---:|---:|---:|
 | Total LOC / Functions | **1,313 / 79** | 1,630 / 83 | 1,637 / 95 | 2,452 / 44 | 3,178 / 73 | 2,835 / 90 |
 | Mutable globals | **0** | 0 | 2 | 0 | 6 | 0 *(1 atomic)* |
@@ -96,7 +96,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 #### Live Lean 4.36.0 Kernel Proof Comparison (7/7 Universal Theorems)
 
-| Lean 4.36.0 Metric | **Alien `--pure`** | C11 Machine Model | Ratio (C11 / Alien) |
+| Lean 4.36.0 Metric | **Alien** | C11 Machine Model | Ratio (C11 / Alien) |
 |---|---:|---:|---:|
 | Mechanical AST -> Lean 4 extraction | **6.34 ms** *(1,013 LOC auto)* | manual | automated |
 | Handwritten Lean 4 proof/model LOC | **101 LOC** *(76 code LOC)* | 514 LOC *(423 code LOC)* | **5.09x** *(5.57x code)* |
