@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1869 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1870 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3412,15 +3412,39 @@ pub fn xa_mac_struct_rawftypes(fields: Val, acc: Val) -> Val {
     }
 }
 
+/// Validates that every struct/variant field spec is either a bare symbol or a 2-element
+/// proper list `(field type)` with a symbol name, rejecting malformed or duplicate fields.
+pub fn xa_mac_validate_fields(fields: Val, pfx: Val, ctx: Val, seen: Val) -> Val {
+    if fields.is_none() {
+        true
+    } else if (!pairp(fields)) {
+        panic!("{}", concat(pfx, concat(": malformed field list in ", ctx)));
+    } else {
+        let sp = head(fields);
+        if (!(symbolp(sp) || (pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && tail(tail(sp)).is_none()))) {
+            panic!("{}", concat(pfx, concat(": invalid field specification in ", ctx)));
+        } else {
+            let fnm = string_downcase((if pairp(sp) { head(sp) } else { sp }).to_string());
+            if (!(xa_sb_has_p(fnm, seen)).is_none()) {
+                panic!("{}", concat(pfx, concat(": duplicate field name ", concat(fnm, concat(" in ", ctx)))));
+            } else {
+                xa_mac_validate_fields(tail(fields), pfx, ctx, xa_sb_put(fnm, true, seen))
+            }
+        }
+    }
+}
+
 /// Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, acc: Val, racc: Val, stbl: Val, tpset: Val) -> Val {
     if vars.is_none() {
         cons(reverse(acc), reverse(racc))
+    } else if (!pairp(vars)) {
+        panic!("{}", concat("Data error: malformed data declaration in ", tname));
     } else if (idx >= 64) {
         panic!("{}", concat("Data error: too many variants (max 64) in ", tname));
     } else {
         let v = head(vars);
-        if (!(symbolp(v) || (pairp(v) && symbolp(head(v))))) {
+        if (!(symbolp(v) || (pairp(v) && al_truthy(xa_proper_list_p(v)) && symbolp(head(v))))) {
             panic!("{}", concat("Data error: invalid variant spec in ", tname));
         } else {
             let vname = (if symbolp(v) { string_downcase(v.to_string()) } else { string_downcase(head(v).to_string()) });
@@ -3428,6 +3452,7 @@ pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, ac
                 panic!("{}", concat("Data error: reserved variant name ", vname));
             } else {
                 let fspecs = (if symbolp(v) { None } else { tail(v) });
+                let _fchk = xa_mac_validate_fields(fspecs, "Data error", concat(tname, concat("/", vname)), None);
                 let fnames = xa_mac_struct_fnames(fspecs, None);
                 let ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, None);
                 let rawftypes = xa_mac_struct_rawftypes(fspecs, None);
@@ -3538,11 +3563,17 @@ pub fn xa_mac_collect_bodies(forms: Val, stbl: Val) -> Val {
         if (pairp(f) && symbolp(head(f))) {
             let hn = head(f).to_string();
             if ((hn == "defstruct") || (hn == "struct")) {
+                let _pchk = if (al_truthy(xa_proper_list_p(f)) && pairp(tail(f))) {
+                    true
+                } else {
+                    panic!("{}", "Struct error: malformed struct form")
+                };
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let nstr = nth(0, hinfo);
                 let tparams = nth(2, hinfo);
                 let tpset = xa_str_list_to_avl(tparams, None);
                 let fields = xa_mac_struct_fields_in_with(f, stbl, tpset);
+                let _fchk = xa_mac_validate_fields(fields, "Struct error", nstr, None);
                 let _chk = xa_mac_struct_ftypes_in(fields, stbl, tpset, None);
                 let tag = string_to_symbol(concat("__struct_", nstr));
                 let nf = xa_list_len(fields);
@@ -14594,6 +14625,8 @@ pub fn xa_nvl_has_vec_list(xs: Val, rem: Val) -> Val {
 pub fn xa_nvl_has_vec(stk: Val) -> Val {
     if stk.is_none() {
         None
+    } else if (!pairp(stk)) {
+        (vecp(stk) || f64p(stk))
     } else {
         let x = head(stk);
         let rem = tail(stk);

@@ -2257,20 +2257,43 @@
            (rt (if (and (pairp sp) (pairp (cdr sp))) (nth 1 sp) 0)))
       (xa-mac-struct-rawftypes (cdr fields) (cons rt acc)))))
 
+;; Validates that every struct/variant field spec is either a bare symbol or a 2-element
+;; proper list `(field type)` with a symbol name, rejecting malformed or duplicate fields.
+(def xa-mac-validate-fields (fields pfx ctx seen)
+  (cond
+    ((null fields) t)
+    ((not (pairp fields))
+     (error (cat pfx (cat ": malformed field list in " ctx))))
+    (t
+     (let ((sp (car fields)))
+       (if (not (or (symbolp sp)
+                    (and (pairp sp)
+                         (symbolp (car sp))
+                         (pairp (cdr sp))
+                         (null (cdr (cdr sp))))))
+         (error (cat pfx (cat ": invalid field specification in " ctx)))
+         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp)))))
+           (if (not (null (xa-sb-has-p fnm seen)))
+             (error (cat pfx (cat ": duplicate field name " (cat fnm (cat " in " ctx)))))
+             (xa-mac-validate-fields (cdr fields) pfx ctx (xa-sb-put fnm t seen)))))))))
+
 ;; Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 (def xa-mac-data-build-vmeta-in (tname vars base idx acc racc stbl tpset)
   (cond
     ((null vars) (cons (reverse acc) (reverse racc)))
+    ((not (pairp vars))
+     (error (cat "Data error: malformed data declaration in " tname)))
     ((>= idx 64)
      (error (cat "Data error: too many variants (max 64) in " tname)))
     (t
      (let ((v (car vars)))
-       (if (not (or (symbolp v) (and (pairp v) (symbolp (car v)))))
+       (if (not (or (symbolp v) (and (pairp v) (xa-proper-list-p v) (symbolp (car v)))))
          (error (cat "Data error: invalid variant spec in " tname))
          (let ((vname (if (symbolp v) (string-downcase (str v)) (string-downcase (str (car v))))))
            (if (or (equal vname "nil") (equal vname "t") (equal vname "_"))
              (error (cat "Data error: reserved variant name " vname))
              (let* ((fspecs (if (symbolp v) nil (cdr v)))
+                    (_fchk (xa-mac-validate-fields fspecs "Data error" (cat tname (cat "/" vname)) nil))
                     (fnames (xa-mac-struct-fnames fspecs nil))
                     (ftypes (xa-mac-struct-ftypes-in fspecs stbl tpset nil))
                     (rawftypes (xa-mac-struct-rawftypes fspecs nil))
@@ -2357,11 +2380,15 @@
         (let ((hn (str (car f))))
           (cond
             ((or (equal hn "defstruct") (equal hn "struct"))
-             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
+             (let* ((_pchk (if (and (xa-proper-list-p f) (pairp (cdr f)))
+                             t
+                             (error "Struct error: malformed struct form")))
+                    (hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
                     (nstr (nth 0 hinfo))
                     (tparams (nth 2 hinfo))
                     (tpset (xa-str-list-to-avl tparams nil))
                     (fields (xa-mac-struct-fields-in-with f stbl tpset))
+                    (_fchk (xa-mac-validate-fields fields "Struct error" nstr nil))
                     (_chk (xa-mac-struct-ftypes-in fields stbl tpset nil))
                     (tag (sym (cat "__struct_" nstr)))
                     (nf (xa-list-len fields)))
@@ -10042,14 +10069,16 @@
 
 ;; Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
 (def xa-nvl-has-vec (stk)
-  (if (null stk)
-    nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((pairp x) (xa-nvl-has-vec-list x rem))
-        ((or (vecp x) (f64p x)) t)
-        (t (xa-nvl-has-vec rem))))))
+  (cond
+    ((null stk) nil)
+    ((not (pairp stk)) (or (vecp stk) (f64p stk)))
+    (t
+     (let ((x (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((pairp x) (xa-nvl-has-vec-list x rem))
+         ((or (vecp x) (f64p x)) t)
+         (t (xa-nvl-has-vec rem)))))))
 
 ;; Pushes raw vector literal elements onto the normalization worklist in index order.
 (def xa-nvl-push-vec-elems (v i mode acc)
