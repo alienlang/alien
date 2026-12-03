@@ -1,0 +1,472 @@
+# Alien-ML: Experimental Full-Stack Machine Learning Extension (`exp.ml`)
+
+Status: **Design v3.1 (Converged: Unanimous APPROVE from Opus, Codex, Neon)** (2026-12-03)
+Scope: **Opt-in Experimental Extension** (`lib/exp/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`)
+Core Alien Impact: **Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static ELF64 binaries**
+
+---
+
+## 1. Vision, Honest Scope & Core Invariants
+
+Modern ML stacks are split across Python (model authoring and orchestration), C++ (tensor runtime and memory management), CUDA C++ / Triton (GPU kernels), and C++/NCCL/Ray (distributed training). This split causes graph-capture fragility around Python mutation, slow C++/CUDA rebuilds, duplicated shape/type invariants, and high token overhead for AI agents.
+
+**Alien-ML** tests whether a single S-expression language can span the full stack cleanly, from distributed training and model authoring down through autodiff, graph fusion, and GPU kernel compilation to NVIDIA PTX:
+
+1. **Pure-by-default graph construction**: Tensor operations build immutable computation DAGs with zero I/O or hidden state. One explicit effectful boundary (`ml-run!`) executes and realizes graphs, keeping autodiff, fusion, and distributed collective graphs pure and sound.
+2. **Staged macros, uniform ASTs, and fast compilation**: Model code, graph transforms, and GPU kernels live in one S-expression AST with human-readable `--render py` / `--render rust` views.
+3. **Alien-S-GPU kernel dialect**: Extends Typed Alien-S's no-GC, unboxed, typed discipline to SIMT execution, lowering through a verified structured SSA GPU-IR to:
+   - **NVIDIA PTX** (checked statically by real NVIDIA `ptxas`, checked for emitter faithfulness by a dedicated **PTX subset interpreter** `ptx_interp.aln`, and executed on GPU hosts via `libcuda.so.1`),
+   - **Deterministic CPU SIMT simulator** (`simt_sim.aln`, catching OOB accesses and RAW/WAW/WAR shared and global races), and
+   - **Compiled C11 CPU backend** (`cpu_emit.aln`, using structured uniform-region work-item coalescing).
+4. **Honest hardware certification boundary**: On GPU-less hosts (such as `devvm49050`), `ptxas` + `ptx_interp` + `mock_libcuda` verify PTX syntax/resources, emitted-PTX semantics relative to GPU-IR, and CUDA Driver ABI call sequences. They do **not** certify physical silicon accuracy or driver compatibility. **Production CUDA execution support is only claimed after running the suite on a physical NVIDIA GPU (`sm_80+`).**
+
+### 1.1 Experimental Extension & Dependency Policy
+
+- **Zero Core Bloat**: All Alien code lives under `lib/exp/ml/*.aln` (resolved via existing `--lib-dir lib` module lookup, e.g. `(import exp.ml.tensor)` -> `lib/exp/ml/tensor.aln`). Core `src/xa_*.aln`, `tools/*`, embedded stdlib, Stage-2 == Stage-3 fixed point, and `0 sorry` Lean 4 proofs are untouched. Extension modules do not need Stage-0 compliance.
+- **Permitted Extension Dependencies**:
+  - `cc` (C11 compiler with `-lm -ldl -pthread`) to build `ext/ml/alien-ml-rt` and compiled CPU kernels.
+  - Runtime `dlopen` (zero compile-time CUDA/NCCL SDK dependency) of `libcuda.so.1`, optional `libcublas.so.13`/`.12`, and optional `libnccl.so.2` on GPU hosts.
+  - NVIDIA `ptxas` / `nvdisasm` for PTX-to-SASS verification gates.
+  - Python 3 + PyTorch 2.5.1 + NumPy + `decimal`/`mpmath` strictly for generating and checking differential golden fixtures in `tests/ml/` (never required at runtime).
+- **Skip vs Mandatory Gate Rule**: On minimal developer hosts lacking an optional tool (e.g. `ptxas` or ASan), the standalone ML runner prints `[SKIP] <check>: <tool> not found`. A `[SKIP]` is **never** counted as passing a mandatory release/progression gate: advancing past M1b requires `ptxas` to actually run and pass (available on `devvm49050`), advancing past M2a requires ASan/UBSan to actually run and pass, and claiming physical CUDA certification requires a real GPU run.
+- **Honest Graduation Caveat**: Today's `ext/ml/` daemon preserves core Alien's static zero-libc ELF64 invariant. Any future in-process `!ffi` / `dlopen` core hook would deliberately opt out of static zero-libc ELF64 for binaries that enable it.
+
+---
+
+## 2. Architecture Overview
+
+```text
++-----------------------------------------------------------------------------+
+| Tier 4: Distributed Training (lib/exp/ml/dist.aln)                          |
+|   - Process groups (orthogonal DP x TP), effect-ordered collective nodes    |
+|   - DDP (global valid-token scaling), ZeRO-1, FSDP (layer-level fsdp-apply  |
+|     with re-all-gather VJP), 1D TP (Col/RowParallelLinear, post-AR bias)    |
+|   - Transport: daemon TCP ring (auth token) | libnccl.so.2 | actors (pure)  |
++-----------------------------------------------------------------------------+
+| Tier 3: Model Development (lib/exp/ml/{nn,optim,ckpt}.aln)                  |
+|   - Pure functional PyTrees (lex-sorted keys), Linear, Embedding, RMSNorm,  |
+|     LayerNorm, SwiGLU, RoPE, CausalSDPA, TransformerBlock, MiniGPT          |
+|   - SGD, AdamW, cosine warmup LR, sharded grad-norm clip, Safetensors I/O   |
++-----------------------------------------------------------------------------+
+| Tier 2: Pure Tensor Graph, Autodiff & Fusion                                |
+|   (lib/exp/ml/{shape,tensor,ops,autograd,graph,fuse}.aln)                   |
+|   - Pure graph-building Tensor ops (zero I/O); one effectful ml-run!        |
+|   - Pure reverse-mode AD: invocation-scoped TagLeaf(primal, path, tag) +    |
+|     122-bit content-addressed interior IDs (higher-order & sibling safe)    |
+|   - Static-shape ml-compile capture, IEEE-sound rewrites, pointwise &       |
+|     1-/2-pass innermost-row reduction fusion -> Alien-S-GPU synthesis       |
++-----------------------------------------------------------------------------+
+| Tier 1: Host-Device Runtime Bridge                                          |
+|   (lib/exp/ml/runtime.aln + ext/ml/alien_ml_rt.c)                           |
+|   - User-owned trusted local daemon over 0600 AF_UNIX (ASCII-line RPC)      |
+|   - Private 0700 session dir (flock-guarded) for 0600 /dev/shm blobs        |
+|   - Per-session/epoch gen-tagged storage, transactional :donate liveness    |
+|   - Runtime dlopen: libcuda.so.1 (PrimaryCtx), libcublas, libnccl.so.2      |
+|   - Compiled C11 CPU backend + pure-Alien cpu-pure (--caps none) executor   |
++-----------------------------------------------------------------------------+
+| Tier 0: Alien-S-GPU Dialect, Verifier & Backends + M0 Numeric Substrate     |
+|   (lib/exp/ml/{num,math_pure,bin_codec,philox}.aln)                         |
+|   (lib/exp/ml/{gpu_ir,gpu_fe,gpu_verify,ptx_emit,ptx_interp,                |
+|                simt_sim,cpu_emit}.aln)                                      |
+|   - No-GC typed kernel DSL, i64 global indexing, portable arithmetic/faults |
+|   - Control-dependence uniformity verifier + explicit aliasing contract     |
+|   - SSA GPU-IR -> PTX (ptxas + ptx_interp verified) + SIMT sim + C11 CPU    |
++-----------------------------------------------------------------------------+
+```
+
+---
+
+## 3. Milestone M0: Pure Numeric Substrate (`num`, `math_pure`, `bin_codec`, `philox`)
+
+Core Alien provides `f64` scalar floats (no scalar `f32`, no `exp`/`log`/`sin`/`cos`, no float bitcast builtin) and 61-bit signed fixnums (`fx*`). M0 establishes and empirically probes the exact numeric foundation before Tier 0 begins:
+
+1. **Runtime Probes & Exact Integer Limbs (`lib/exp/ml/num.aln`)**:
+   - Empirically probe on the live compiler: (a) `f64` division-by-zero (`1.0 / 0.0`, `0.0 / 0.0`, `-0.0`), (b) `f32-vec` store rounding (round-to-nearest-even, subnormals, overflow to `±inf`), and (c) `fx*` overflow semantics. **Fallbacks if probes fail**: if `1.0 / 0.0` traps, construct `±inf`/`NaN` via `f64` literals (`(f64 "inf")`, `(f64 "nan")`) and detect `-0.0` via `(f64->str x)` (`"-0.0"`) or `bin_codec`; if `f32-vec` store is not RNE, implement software RNE `f32-round` inside `bin_codec`.
+   - Module layering stays strictly acyclic: `num.aln` provides integer limbs (`u32`/`i32`/`u64`/`i64`, 16-bit-limb 32x32->64 mul) and `f64` predicates; `bin_codec.aln` depends on `num.aln` and provides IEEE bit packing/unpacking plus Boldo-Melquiond round-to-odd `f32-fma` (or `fma_f32` in `math_pure.aln` importing both `num` and `bin_codec`).
+   - Exact wrapping `u32`/`i32` arithmetic using **16-bit limb decomposition for 32x32->64 products** (since `2^64` exceeds Alien's 61-bit signed fixnums!) and exact `u64`/`i64` arithmetic via `(lo32 . hi32)` limb pairs. DAG node IDs use **120-bit** `(pair id-lo id-hi)` pairs where each limb holds 60 non-negative bits `[0, 2^60 - 1]`.
+   - `f32-round` via a 1-element `f32-vec` round-trip (benchmarked in M0).
+   - **Correctly single-rounded `f32-fma` via Boldo-Melquiond round-to-odd**:
+     - For `f32` inputs `a, b`, the product `p = a * b` is **exact** in `f64` (`24 + 24 = 48 <= 53` significand bits).
+     - Compute error-free `(s, e) = two-sum(p, c)` in `f64`.
+     - If `s` is finite and `e != 0`: decode `s`'s 64-bit IEEE representation (via `bin_codec` or exact significand parity), and if `s`'s significand LSB is `0` (even), step `s` by 1 `f64` ULP toward the sign of `e` (handling subnormal boundary and signed zero `fma(-0.0, 0.0, -0.0) = -0.0` and `fma(0.0, 0.0, -0.0) = +0.0` explicitly).
+     - Apply `f32-round` to the odd-rounded `f64` value. Because odd-rounding eliminates double-rounding for all `f32` midpoints (including `a = b = 4097.0f, c = 2^-60 -> 16785410.0f`), this matches C `fmaf` bit-for-bit across ties, subnormals, overflow, and signed zeros!
+2. **Pure Software libm (`lib/exp/ml/math_pure.aln`)**:
+   - Pure `--caps none` implementations of `exp2`, `exp`, `log2`, `log`, `sin`, `cos`, `tanh`, `rsqrt`, `pow`.
+   - **Published domains & ULP contracts** (verified against independent 50-digit high-precision `decimal` / `mpmath` golden fixtures, NOT Python `math` alone!):
+     - `exp2`, `exp`, `log2`, `log`, `tanh`, `rsqrt`: full IEEE `f64` finite range, `<= 2 ULP` in `f64` (`<= 1 ULP` after `f32-round`), exact `±0.0`, `±inf`, `NaN`, overflow/underflow saturation.
+     - `sin`, `cos`: Cody-Waite high-precision range reduction over `|x| <= 2^20` (`<= 2 ULP` in `f64`, `<= 1 ULP` in `f32`); for `|x| > 2^20`, documented gradual degradation (sufficient for all ML/RoPE sequence lengths; Payne-Hanek deferred).
+     - `pow(x, y)`: implemented via double-double `log2(x)` * `y` -> `exp2` (`<= 4 ULP` in `f64`, `<= 1 ULP` in `f32`), with exact IEEE special cases (`pow(x, 0) = 1`, negative base + integer exponent).
+3. **Pure IEEE-754 Binary Codec (`lib/exp/ml/bin_codec.aln`)**:
+   - Pure Alien encode/decode between `f32`/`f64`/`f16`/`bf16` and little-endian byte strings / `u8-vec`, handling subnormals, `-0.0`, `±inf`, and canonical quiet `NaN` (`0x7fc00000` for `f32`, `0x7e00` for `f16`, `0x7fc0` for `bf16`; non-canonical NaN inputs decode to `NaN` and re-encode to canonical quiet NaN, explicitly tested as a separate equivalence class in the exhaustive 65,536-pattern `f16`/`bf16` test!).
+   - Used for `cpu-pure` tests, `f32-fma` odd-rounding, and small host fixtures; bulk `.safetensors` checkpoints run directly in `alien-ml-rt`.
+4. **Stateless Philox-4x32-10 PRNG (`lib/exp/ml/philox.aln`)**:
+   - Exact 16-bit-limb implementation of Philox-4x32-10 (`key = (k0, k1)` 2x`u32`, `counter = (c0, c1, c2, c3)` 4x`u32`, standard Philox multipliers `0xD2511F53`/`0xCD9E8D57` and Weyl constants `0x9E3779B9`/`0xBB67AE85`).
+   - Uniform `f32` maps `(u32 >> 8) * 2^-24` strictly into `[0.0, 1.0)`; normal `f32` uses Box-Muller with `(1.0 - u)` in `(0.0, 1.0]` and `math_pure.aln` (zero `log(0)` hazard). Verified bit-exact against reference Philox vectors. Weight init runs on host and uploads to device.
+
+### 3.1 Cross-Backend Numeric, Precision & Oracle Contract
+
+- **Storage vs Compute Dtypes**:
+  - Kernel scalar types: M1 supports `f32`, `i32`, `u32`, `i64`, `u64`, `bool` (`f64` added in M2; `f16`/`bf16` storage-only with explicit `cast` to/from `f32` compute in M4).
+  - Tensor & `.safetensors` storage dtypes: `f32` (`F32`), `f64` (`F64`), `bf16` (`BF16`), `f16` (`F16`), `i32` (`I32`), `i64` (`I64`), `u8` (`U8`), `bool` (`BOOL`). (`u32`/`u64` are kernel index/bitwise scalar types, not v1 Tensor storage dtypes.)
+- **Exact PTX & C11 Rounding Consistency**:
+  - PTX emits explicit `.rn` rounding on **ALL** float arithmetic (`add.rn.f32`, `sub.rn.f32`, `mul.rn.f32`, `div.rn.f32`, `sqrt.rn.f32`, `fma.rn.f32`) so `ptxas` never silently contracts `mul+add` into `fma`.
+  - C11 compiles with `-std=c11 -O3 -ffp-contract=off -fno-fast-math` and uses explicit `fmaf`/`fma` only for `fma` ops.
+  - `cuBLAS` sets `cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH)` explicitly (preventing silent TF32 contraction on `sm_80`) and documents row-major <-> column-major operand swapping (`C = A @ B` in row-major is `C^T = B^T @ A^T` in col-major).
+  - In `cpu-pure`, Alien's builtin `f32-vec-sum`/`f32-vec-dot` accumulate in `f64` (documented explicitly); `cpu-pure` reductions are tested against `f64` oracles while `cpu-rt`/kernel reductions accumulate in `f32`.
+- **Special Value Rules**:
+  - `maximum`/`minimum`: **propagate NaN** everywhere (`max.NaN.f32`/`min.NaN.f32` on `sm_80+`; for `f64` in M2 where PTX 7.0/7.8 lacks `max.NaN.f64`, emit `setp.nan.f64` + `selp`).
+  - Fully-masked softmax row (`-inf` everywhere): returns `NaN` (matching PyTorch `softmax`).
+  - Empty reductions: `sum([]) = 0.0`, `mean([]) = NaN`, `max([]) = error`.
+  - Explicit separation of IEEE-rounded ops (`div`, `sqrt`, `fma`) from approximate GPU intrinsics (`exp2-approx`, `log2-approx`, `rsqrt-approx`, `<= 2 ULP`).
+- **Four Distinct Verification Claims (Never Conflated)**:
+  1. **Emitter faithfulness**: `ptx_interp(ptx_emit(ir)) == simt_sim(ir)` bit-for-bit on deterministic non-atomic ops (verifies exact NaN/signed-zero/rounding agreement between emitted PTX and GPU-IR; uses identical deterministic block/lane order for `atomic-add` parity).
+  2. **Single-op numerical accuracy**: Well-conditioned committed golden fixtures generated from `f64` single-threaded deterministic PyTorch (`torch.set_num_threads(1)`, `torch.use_deterministic_algorithms(True)`) plus `decimal`/`mpmath` fixtures for M0 libm. Tolerances: exact elementwise `rtol=1e-6, atol=1e-7`; approx elementwise `rtol=1e-5, atol=1e-6`; reductions/GEMM of length `K` on well-conditioned inputs (bounded condition number, separate from catastrophic-cancellation tests) `rtol=1e-5 * sqrt(K), atol=1e-5`; atomic kernels compared under tolerance.
+  3. **Multi-step training trajectory parity (M4/M5)**: Compared against **single-threaded deterministic PyTorch `f32`** (not `f64`, preventing chaotic divergence on near-zero `m/sqrt(v)` AdamW updates!) with per-step loss/logit tolerance `rtol=1e-4, atol=1e-4` and weight-delta tolerance relative to `lr`.
+  4. **Physical hardware conformance**: Explicitly tracked as a separate real-GPU (`sm_80+`) certification gate, never conflated with `ptx_interp` or `mock_libcuda`.
+
+---
+
+## 4. Tier 0: Alien-S-GPU Dialect, Verifier & Three Backends
+
+### 4.1 Closed, Memory-Safe Verified Kernel DSL (Parsed as Alien Data)
+
+Alien-S-GPU kernels are plain S-expressions parsed by Alien's reader (not macros, respecting Alien's 10,000-node macro sandbox cap). **No `ptx-raw` inline assembly is permitted in the verified portable profile** (deferred to post-M5 opt-in `:unsafe-ptx`).
+
+#### Types, Address Spaces & Aliasing Annotations
+- Scalars: `f32`, `i32`, `u32`, `i64`, `u64`, `bool` (M2 adds `f64`; M4 adds storage-only `f16`/`bf16`).
+- Global views: `(slice T global)` (read-only) and `(slice T global mut)` (read-write). Expand at launch ABI to `(ptr u64, len i64)` element count.
+- **Explicit Aliasing Contract**:
+  - By default, **all mutable slices are strictly non-overlapping** with every other slice (RO or mut) passed to the same launch, enforced at `KERNEL_LAUNCH` by comparing backing `(storage_slot, byte_start, byte_end)` intervals!
+  - Kernels intending in-place updates (e.g. fused AdamW) MUST declare `:alias ((ro-param mut-param) ...)` in kernel metadata.
+  - Declared-aliased RO slices are **NOT uniform sources** in `gpu_verify` and are statically restricted to same-index read-modify-write access: every load from `ro-param` and store to `mut-param` within the kernel must use the identical SSA index value (no barrier-less cross-lane indexing into an aliased mutable slice).
+- Block shared memory: `:smem ((name T N) ...)` in `.shared` space (32-bit byte offsets, natural alignment).
+
+#### Portable Arithmetic, Fault & Control-Flow Semantics
+- **Structured control flow**: `let`, `let*`, `set!` (converted to SSA block parameters by `gpu_fe.aln`), `if` (statement or value expression), `while`, `progn`, `return` (permitted only at uniform top-level exit; early divergent `return`/`break`/`continue` before any barrier or warp op is statically rejected).
+- **Short-circuit booleans & non-speculative `if`**: `and`/`or`/`not` strictly short-circuit. A value-`if` containing loads, stores, divisions, or traps **always lowers to branches or predicated `@p ld`, never eager `selp`**.
+- **Complete Portable Integer & Float Semantics (Identical Across PTX, SIMT, and C11)**:
+  - `+`, `-`, `*`, `neg`, `abs`: two's-complement wrapping for `i32`/`u32`/`i64`/`u64` (including `abs(INT_MIN) == INT_MIN`, lowered via `uint32_t`/`uint64_t` in C11 so zero signed-overflow UB!).
+  - `/`, `%`: signed truncating toward zero; in checked mode, `d == 0` OR `(INT_MIN / -1)` / `(INT_MIN % -1)` **sets `_err_flag` atomically and returns `0`** (NEVER emits PTX `trap;`, which permanently poisons the CUDA primary context!).
+  - `div-ceil(k, d)`: overflow-safe `(if (<= d 0) (fault 0) (if (< k 0) (fault 0) (if (= k 0) 0 (+ (/ (- k 1) d) 1))))`.
+  - `shl`, `shr` (logical for unsigned, arithmetic for signed via explicit portable C11 sign-extension helper): shift count masked modulo bit-width (`& 31` or `& 63`).
+  - `cast` float-to-int: IEEE `NaN` -> `0`; values outside target int range saturate to `[INT_MIN, INT_MAX]` / `[0, UINT_MAX]` and set `_err_flag` in checked mode (explicit range checks emitted in C11 to avoid C float-to-int UB!).
+  - Literals: `0.0` (Alien `f64`) explicitly narrows in typed `f32` contexts; non-finite or overflowing literals are compile errors.
+- **Checked Memory & Fault Model**:
+  - Global index `idx` in `(at slice idx)`, `(put! mut-slice idx val)`, and `(atomic-add mut-slice idx val)` **must have type `i64`** (preventing 32-bit overflow on large matrices/embeddings).
+  - In checked mode (default):
+    - OOB `at` sets `_err_flag = 1` (atomic OR) and returns `0` / `0.0`.
+    - OOB `put!` and OOB `atomic-add` set `_err_flag = 1`, suppress the write/atomic completely, and return `0`.
+    - All lanes **continue executing to subsequent `sync-threads` and warp ops** without skipping barriers (preventing GPU deadlock on lane fault!).
+    - `simt_sim.aln` enforces a hard per-block step budget (`default 10^6` steps) so a faulted `0` driving a loop terminates cleanly with `ERR_SIM_STEP_LIMIT` (on GPU, documented as subject to kernel watchdog / `_err_flag` check after sync).
+  - Shared memory: `(shared-at arr idx)` and `(shared-put! arr idx val)` check `0 <= idx < N` identically.
+- **SIMT & Warp Intrinsics**:
+  - `(tid-x/y/z)`, `(bid-x/y/z)`, `(bdim-x/y/z)`, `(gdim-x/y/z)`, `(lane-id)`, `(warp-id)` (all `i32`).
+  - `(sync-threads)` (`bar.sync 0`).
+  - `(warp-shfl-down val delta)` and `(warp-shfl-xor val lane-mask)`: full warp active mask `0xffffffff`, PTX clamp `0x1f` (meaning out-of-range `lane + delta >= 32` returns the calling lane's own `val`, matched identically across `ptx_emit`, `ptx_interp`, `simt_sim`, and `cpu_emit`; `f32` transferred via `mov.b32`), statically requiring `block_size % 32 == 0` and uniform control region!
+
+### 4.2 Structured GPU-IR (`gpu_ir.aln`) & Verification Boundary (`gpu_verify.aln`)
+
+GPU-IR preserves structured uniform/divergent regions (`seq`, `if-uniform`, `if-divergent`, `while-uniform`, `while-divergent`) alongside typed SSA values and explicit parallel-copy block parameters (irreducible CFGs with barriers are rejected by construction).
+
+- **Control-Dependence Uniformity Analysis (`gpu_verify.aln`)**:
+  - **Uniform sources**: scalar/slice params, `bid-*`, `bdim-*`, `gdim-*`, constants, ops on uniform operands inside uniform control regions, loads from uniform addresses of **non-aliased** read-only `(slice T global)` params, and `shared-at` at a uniform index *after* a `sync-threads` when no lane writes that index before the next barrier (supporting block-wide broadcast of reduced scalars).
+  - **Divergent sources**: `tid-*`, `lane-id`, `warp-id`, `atomic-add` return values, loads from any mutable or `:alias`-declared slice, values merged across branches of a divergent `if`/`while` (including uniform constants merged on divergent edges!), or loops with lane-dependent exit/continue.
+  - **Hard Static Rejections**: `sync-threads` or `warp-shfl-*` inside any divergent control region or after any divergent early exit; `warp-shfl-*` with `bx*by*bz % 32 != 0`; static `.shared > 49152 B`; `bx*by*bz > 1024` or `bz > 64` or `<= 0`; RO writes; addr-space mismatch; non-`i64` global index; SSA dominance/type errors.
+- **Explicit Verification Responsibility Matrix**:
+  - **Statically verified (`gpu_verify`)**: types, address spaces, `i64` global index, RO immutability, control-dependence barrier/warp uniformity, static SMEM & block-dim limits, SSA dominance.
+  - **Launch-checked (`alien_ml_rt`)**: `(session, slot, gen)` validity, slice `len` vs true allocation byte range, dtype & alignment, strict non-overlap of RO/mut slices unless `:alias` declared, exact `:block` dim match, `_err_flag` inspection on completion.
+  - **Simulator-checked (`simt_sim`)**: intra-block RAW/WAR/WAW shared-memory races across barrier epochs, uninitialized SMEM reads, intra-block & cross-block global RAW/WAR/WAW and mixed atomic/non-atomic races on backing byte ranges, dynamic barrier divergence, step budget.
+  - **PTX-checked (`ptxas` + `ptx_interp`)**: PTX ISA syntax, 0-spill check (`ptxas --verbose`), SASS inspection (`nvdisasm`), and `ptx_interp == simt_sim` emitter faithfulness.
+  - **Hardware-conformance (post-M5 physical GPU)**: real NVIDIA driver JIT & silicon execution.
+
+### 4.3 Three Backends from One GPU-IR
+
+1. **PTX Emitter (`ptx_emit.aln`) + PTX Subset Interpreter (`ptx_interp.aln`)**:
+   - Emits target-minimum PTX ISA: `.version 7.0` for `sm_80` (Ampere), `.version 7.8` for `sm_90` (Hopper), tested against BOTH CUDA 12.0 and CUDA 13.3 `ptxas`.
+   - Frozen launch ABI: `.param .u64 p_<name>_ptr`, `.param .u64 p_<name>_len` (`ld.param.u64` + `cvta.to.global.u64`), naturally aligned scalar `.param`s, trailing `.param .u64 p__err_flag` in checked mode. Explicit hex float literals (`0fXXXXXXXX`). Parallel-copy resolver breaks SSA block-parameter swap cycles via a scratch virtual register.
+   - `ptx_interp.aln` parses and executes the exact emitted PTX text and gates **`ptx_interp(ptx_emit(ir)) == simt_sim(ir)`** on all kernels (using identical deterministic block/lane order for atomics; atomic kernels also checked under tolerance on multi-threaded `cpu_emit`).
+2. **Deterministic Race-Detecting SIMT Simulator (`simt_sim.aln`)**:
+   - Uses M0 `num`/`math_pure` (`f32-round`, Boldo-Melquiond `f32-fma`, exact `i32`/`u32`/`i64`/`u64`).
+   - Tracks per-byte/element `(write_epoch, writer, read_epoch, readers, atomic_used)` across barrier epochs for **both** `.shared` and global backing buffers to detect RAW, WAR, WAW, and mixed atomic/non-atomic races!
+3. **Compiled C11 CPU Backend (`cpu_emit.aln`): Structured Uniform-Region Work-Item Coalescing**:
+   - Keeps uniform `if`/`while` outside work-item loops (condition evaluated once by lane 0; debug assertion verifies all lanes agree).
+   - Splits at every `sync-threads` AND every `warp-shfl-*` into inner `for (uint32_t _tid = 0; _tid < BDIM; ++_tid)` loops.
+   - Scalar-expands varying SSA values live across split points into per-block stack arrays `T _vK[BDIM]` (L1-resident for `BDIM <= 1024`).
+   - Snapshots warp-collective inputs into `_shfl_tmp[BDIM]` before reading across lanes with exact `0x1f` clamp semantics.
+   - Lowers `atomic-add` on `f32` via a C11 `_Atomic uint32_t` CAS loop (`memcpy` bit-transfer, zero strict-aliasing UB!).
+   - Partitions grid blocks (`bid`) across a fixed pthread pool (zero oversubscription, zero pthread barriers inside kernels).
+   - Compiled with hardcoded `-std=c11 -O3 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror` and tested under `-fsanitize=address,undefined`! Note: C11's serial lane order is **never** used to certify race freedom (`simt_sim` is the race oracle!).
+
+---
+
+## 5. Tier 1: Host-Device Runtime Bridge (`ext/ml/alien_ml_rt.c` + `runtime.aln`)
+
+### 5.1 Honest Trust Model, Lifecycle & Security
+
+- **Trust Model**: `alien-ml-rt` is a **user-owned, trusted-client local worker** communicating over a `0600` `AF_UNIX` socket inside a daemon-created `0700` directory. Alien's `--caps` does not sandbox C code or the GPU.
+- **Process Supervision & Race-Free Cleanup**:
+  - Alien spawns `alien-ml-rt` directly via `proc-spawn` (NEVER through an intermediate shell!) and keeps the control pipe/socket open.
+  - `alien-ml-rt` records initial `orig_ppid = getppid()`, installs `prctl(PR_SET_PDEATHSIG, SIGTERM)`, and **immediately rechecks `getppid() != orig_ppid`** to close the startup race! Exits cleanly on `SIGTERM`/`SIGINT` or control-socket EOF.
+  - Startup protocol for session directories: creates a temp dir `mkdtemp("/dev/shm/.alien-ml-init-<uid>-XXXXXX")` (`0700`), creates and acquires `flock(LOCK_EX | LOCK_NB)` on `.lock` **before** atomically renaming it to `/dev/shm/alien-ml-<uid>-<nonce>` (falling back to `$TMPDIR` if `/dev/shm` free space `< 64 MiB`). Startup sweep inspects only `alien-ml-<uid>-*` entries via `lstat` (`S_ISDIR && st_uid == getuid() && (st_mode & 077) == 0`) using `openat(..., O_NOFOLLOW)`, and unlinks only dirs whose `.lock` yields `LOCK_EX | LOCK_NB` (cannot race creation or suffer PID reuse!).
+  - All per-transfer blobs are created exclusively by `alien-ml-rt` via `openat(dirfd, name, O_CREAT | O_EXCL | O_NOFOLLOW, 0600)` and unlinked immediately on `BLOB_ACK` / consumption.
+- **Honest Compiled CPU Kernel Cache (`KERNEL_LOAD`)**:
+  - `alien-ml-rt` accepts `cpu_emit.aln`-emitted C11 (and `ptx_emit.aln`-emitted PTX) from its same-UID trusted client over the `0600` socket (we do NOT claim a C schema parser in `alien_ml_rt.c`).
+  - Hard security controls: `alien-ml-rt` **never** accepts compiler flags, compiler paths, or `.so` paths over RPC; hardcodes `cc` argv (`-std=c11 -O3 -ffp-contract=off -fno-fast-math -fPIC -shared`) via `fork`+`execvp` (never `system()`); rejects `#include` / `__asm__` / `asm(` lines outside its own fixed prologue as defense-in-depth; stores compiled `.so`s in a UID/mode-verified `0700` `$XDG_CACHE_HOME/alien-ml` directory; keys cache strictly by `sha256(compiler-version + flags + cpu-arch + exact-c11-bytes)` (binding cache entry directly to the exact compiled bytes!); publishes atomically via temp+`rename`; and verifies SHA-256 of the `.so` manifest before `dlopen`.
+- **CUDA / cuBLAS / NCCL Loading**:
+  - `dlopen("libcuda.so.1")` using **`cuDevicePrimaryCtxRetain` / `cuCtxSetCurrent` / `cuDevicePrimaryCtxRelease`**.
+  - `dlopen("libcublas.so.13")` with fallback `libcublas.so.12` / `libcublas.so`, pinned to `CUBLAS_PEDANTIC_MATH`.
+  - `dlopen("libnccl.so.2")` with fallback `libnccl.so`.
+  - Test overrides `ALIEN_ML_CUDA_LIB` / `ALIEN_ML_NCCL_LIB` are honored **only** when `ALIEN_ML_ALLOW_MOCK=1` is set (logged loudly on stderr).
+
+### 5.2 Complete Frozen V1 Wire Protocol (ASCII-Line Control + Private Blob Data Plane)
+
+Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bounded `<= 8 MiB` safely below Alien's 16 MiB `unix-read-line-bounded` cap):
+- **Request**: `V1 <req-id> <verb> <args...>\n`
+- **Response**: `OK <req-id> <payload...>\n` or `ERR <req-id> <op-idx> <code> <msg>\n`
+
+**Complete Frozen V1 Verb Set (grouped by family)**:
+1. **Session & Epoch**: `PING`, `EPOCH_PUSH`, `EPOCH_POP <keep-handle...>`, `FREE <handle...>`, `SYNC`
+2. **Blob Data Plane & Checkpoints**:
+   - `BLOB_ALLOC <nbytes>` -> `OK <req-id> <blob-id> <path>` (daemon creates `0600` file)
+   - `UPLOAD <blob-id> <dtype> <shape...>` -> `OK <req-id> <handle>` (daemon reads blob, unlinks it, creates contiguous tensor)
+   - `DOWNLOAD <handle>` -> `OK <req-id> <blob-id> <path> <nbytes>` (daemon writes `0600` blob)
+   - `BLOB_ACK <blob-id>` -> `OK <req-id>` (daemon unlinks blob after Alien `mmap-file` completes)
+   - `CKPT_SAVE <dir-or-path> <manifest-blob-id>` / `CKPT_LOAD <path>` (daemon reads/writes `.safetensors` directly without GC heap copies)
+3. **Batch Execution**:
+   - `BATCH_RUN <batch-blob-id-or-inline-sexp> :donate (<h...>) :outputs (<node-idx...>)` -> `OK <req-id> <out-handle...>`
+   - Strided descriptors inside `BATCH_RUN` explicitly carry `(handle dtype offset (shape...) (strides...))` so views never rely on `(ptr, len)` alone.
+4. **Core Compute Ops (callable inside `BATCH_RUN` or standalone)**:
+   - `COPY_STRIDED` (supports source AND destination offsets/strides for views, slices, concat, padding), `GEMM`, `BMM`, `EW_UNARY`, `EW_BINARY` (incl. comparisons), `EW_TERNARY` (`where`), `CAST`, `FILL`, `ARANGE`, `REDUCE_AXIS` (`sum`/`max`), `GATHER`, `SCATTER_ADD`
+   - Note on CUDA without `nvcc`: on CUDA, `GEMM`/`BMM` call `cuBLAS`, and all non-GEMM compute ops execute via pre-compiled `ptx_emit` Alien-S-GPU PTX kernels loaded through `KERNEL_LOAD`!
+5. **Programmable Kernels**:
+   - `KERNEL_LOAD <kind:ptx|c11> <name> <block-x> <block-y> <block-z> <smem-bytes> <alias-pairs> <code-blob-id>` -> `OK <req-id> <kernel-id>`
+   - `KERNEL_LAUNCH <kernel-id> <gx> <gy> <gz> <bx> <by> <bz> <args...>`
+6. **Distributed Collectives (M5)**:
+   - `DIST_INIT <pg-id> <rank> <world-size> <backend> <master-host> <master-port> <auth-token-hex> <timeout-ms>`
+   - `DIST_ALLREDUCE`, `DIST_ALLGATHER`, `DIST_REDUCESCATTER`, `DIST_BROADCAST`, `DIST_BARRIER` (with explicit `<pg-id>` and `<seq-num>`).
+
+### 5.3 Storage Ownership, Epochs, Donation Liveness & Failure Semantics
+
+- **Opaque Generation-Tagged Handles**: `(session-id, slot-id, gen)`. Every RPC validates all three plus dtype, bounds, alignment, and write permissions.
+- **Explicit Session & Epoch Lifetimes (`with-ml-session`, `with-ml-epoch`)**:
+  - Per-connection session & epoch stack (safe under concurrent `!actors`).
+  - `with-ml-epoch` wraps body in `xa-try` (documenting Alien's `catch-return` barrier) and requires the export function to return **realized handles** (any lazy exported tensor must be realized via `ml-run!` before epoch exit, or its transitive realized-handle inputs must be explicitly listed!). All non-exported handles in the epoch are logically retired (bumping `gen` -> deterministic `ERR_STALE_HANDLE` on any escaped/closure-captured reference). Physical CUDA block reuse waits on the block's last stream event.
+- **Transactional Batch Writes & Whole-Graph `:donate` Liveness**:
+  - Inside `BATCH_RUN`, **every op writes exclusively to fresh provisional allocations OR explicitly `:donate`-d inputs** (no un-donated in-place writes to pre-existing handles inside a batch!).
+  - Pre-dispatch validation computes exact **per-`(slot, gen)` last-use liveness** across all batch ops and strided views, rejects duplicate handles in `:donate`, validates all kernel slice non-overlap rules, recycles **provisional** allocations immediately after `op_idx > last_use(slot)` (critical for releasing FSDP layer-level `W_full` buffers mid-batch!), and permits physical storage reuse of a donated slot **only** at `op_idx > last_use(slot)` (or `op_idx == last_use(slot)` for layout-identical same-index elementwise ops).
+  - External aliases: donation always bumps `gen` (`(slot, gen) -> (slot, gen+1)`), consuming all external references fail-closed with `ERR_STALE_HANDLE`.
+  - Cross-epoch donation: donating a handle owned by parent epoch `E0` inside child epoch `E1` transfers ownership out of `E0` to `E1` (promoted back to `E0` only via `EPOCH_POP` export), preventing double-free or dangling `E0` references.
+- **Exact Failure & Poisoning Contract**:
+  - Pre-dispatch validation error: zero writes occurred; all state unchanged.
+  - Runtime error before any donated buffer is overwritten: all provisional outputs freed cleanly; session stays healthy.
+  - Runtime error *after* a donated buffer is overwritten, any asynchronous CUDA error (`cuStreamSynchronize` / `_err_flag`), or any ambiguous I/O timeout: output handles are not published and the session is marked **poisoned** (`ERR_SESSION_POISONED`), preventing blind retry of an optimizer step.
+  - Checkpoints (`CKPT_SAVE`) and distributed collectives (`DIST_*`) are external side effects outside local buffer rollback (see Section 8.1 for distributed failure recovery).
+
+---
+
+## 6. Tier 2: Pure Tensor Graph, Autodiff & Compiler Fusion
+
+### 6.1 Pure Lazy `Tensor` & Strided Views (`shape.aln`, `tensor.aln`, `ops.aln`)
+
+```lisp
+(struct Tensor
+  (id-lo i64)           ; lower 60 bits (non-negative, [0, 2^60 - 1]) of 120-bit immutable DAG node ID
+  (id-hi i64)           ; upper 60 bits (non-negative, [0, 2^60 - 1]) of 120-bit immutable DAG node ID
+  (dtype sym)           ; 'f32 | 'f64 | 'bf16 | 'f16 | 'i32 | 'i64 | 'u8 | 'bool
+  (shape (list i64))    ; '() for rank-0 scalar
+  (strides (list i64))  ; element strides
+  (offset i64)          ; element offset
+  (storage any)         ; nil (lazy), (PureBuf ...), or (RtHandle session slot gen)
+  (node any))           ; immutable TraceNode ADT (TagLeaf | Op | Const | Collective)
+```
+
+- Every tensor op (`add`, `matmul`, `bmm`, `reshape`, `transpose`, `permute`, `slice`, `expand`, `softmax`, `rmsnorm`, `layernorm`, `gelu`, `silu`, `embedding`, `cross-entropy`, `rope`, `causal-sdpa`, etc.) is **100% pure (`--caps none`)**.
+- Zero-copy views (`reshape`, `transpose`, `permute`, `slice`, `expand`) are **read-only in v1** (rejecting writes to zero-stride or overlapping views); ops requiring contiguity insert explicit `copy-strided` nodes.
+- Pure integer shape/stride/broadcast/matmul-dim/bounds functions in `shape.aln` carry inline contracts verified via `alien --verify-native` (and `--lean` when available), alongside runtime checks.
+
+### 6.2 Pure Reverse-Mode Autodiff (`autograd.aln`): Normative Identity Spec
+
+Every HAMT map in `autograd.aln` and `graph.aln` is keyed **strictly** by the 120-bit node ID `(pair id-lo id-hi)` (never hashing `Tensor`/`TraceNode` values, never using heap `eq`):
+
+1. **Invocation-Scoped `TagLeaf` Identity (Zero Globals, Higher-Order & Sibling Safe)**:
+   - `(value-and-grad loss-fn params :tag opt-tag)` computes a fresh deterministic invocation tag:
+     `trace-tag = hash120("vag", opt-tag-or-default, canonical-primal-leaf-ids...)`
+     (combining the IDs of all explicit primal leaves in `params`, plus any user-supplied `:tag`).
+   - Each parameter leaf is wrapped in a transparent **`TagLeaf(primal, canonical-path, trace-tag)`** node with:
+     `leaf-id = hash120("leaf", trace-tag, canonical-path, primal.id)`.
+   - **Why this solves all three classic AD traps cleanly**:
+     - *Equal-valued distinct parameters* (zero biases, ones RMSNorm weights): distinct `canonical-path` -> distinct `leaf-id` -> independent gradients.
+     - *Explicitly tied weights*: one `TagLeaf` referenced at multiple sites carries the same `leaf-id` -> gradients accumulate cleanly.
+     - *Siskind-Pearlmutter perturbation confusion* (`d/dx [x * d/dy(x*y)]`): when inner `y` has a distinct primal or explicit `:tag` (explicit `:tag` is **mandatory** for nested independent traces whose primal-leaf ID sets are identical to an enclosing trace!), outer `x` and inner `y` have distinct `trace-tag`s, so inner `backward(trace-tag_inner)` differentiates ONLY through nodes reachable from `trace-tag_inner` leaves and treats outer `x` as a constant. In addition, `backward(trace-tag_inner)` fails closed if it encounters any unexpected `TagLeaf` sharing `trace-tag_inner` whose `leaf-id` is not in the current invocation's active leaf set.
+     - *Sibling traces & unrolled 2-step training capture*: `primal.id` is hashed inside `leaf-id`, so step-1 `w` (`primal = w0`) and step-2 `w` (`primal = w1`), or sibling traces at `z = 2` vs `z = 3`, ALWAYS receive distinct `leaf-id`s and NEVER conflate under CSE!
+     - *Higher-order AD (`grad(grad(f))`)*: when outer `backward(trace-tag_outer)` traverses backward through the inner derivative graph and hits an inner `TagLeaf(primal, path, tag_inner)` with `tag_inner != trace-tag_outer`, it treats it as a **transparent identity op** (`d(primal) += d(out)`), flowing gradients smoothly back to `x` at `trace-tag_outer`!
+2. **Interior Node Identity & Interning Check**:
+   - Every pure op computes `id = hash120(op-tag, input-ids..., canonical-static-attrs, prng-key-if-any)` in O(1) from child IDs (never hashing tensor contents or ancestor DAGs!).
+   - At **every** interning/CSE boundary (in both `autograd` and `graph`), `id -> node` lookup shallow-verifies `(op-tag, input-ids, attrs)` and raises a hard error on any 120-bit hash collision.
+   - `Collective` nodes include an explicit `(pg-id, seq-num, dist-token-id, phase)` in their identity and are **excluded** from value CSE and dead-node pruning (Section 8.1)!
+3. **Deterministic O(V+E) Backward Pass**:
+   - Topological sort uses `id`-keyed visited sets in deterministic canonical order, accumulating cotangents per `id` (handling fan-out, repeated edges `mul(x, x)`, broadcast un-reduction, view adjoints, repeated gather indices via `scatter-add`, and non-differentiable integer inputs marked `no-grad`).
+
+### 6.3 Static Graph Capture & Sound Kernel Fusion (`graph.aln`, `fuse.aln`)
+
+- **Explicit Capture & Cache Contract (`ml-compile`)**:
+  - `(ml-compile 'graph-id version fn example-specs)` traces `fn` with symbolic zero-storage `SymbolTensor`s.
+  - **No hidden stale captures**: Realized `RtHandle`s and dynamic host scalars (e.g. `lr`) MUST be passed as explicit graph inputs; encountering an unregistered realized `RtHandle` inside a traced graph raises an explicit compile error (`ml-compile: captured realized handle must be passed as explicit input`).
+  - Cache key is `(graph-id, version, input-shapes, input-dtypes, static-attrs)`.
+  - **Honest control-flow contract**: Extracting a scalar from a `SymbolTensor` via any `exp.ml` API (`ml-item`, `to-list`, `ml-argmax-int`) raises `ml-compile: data-dependent control flow on symbolic tensor`. Because raw Alien `(if tensor ...)` treats any struct as truthy without calling a tensor API, `ml-compile` explicitly documents this limitation (and recommends `ml-where` for tensor conditionals).
+- **Observable Trap & IEEE-Sound Rewrites (`graph.aln`)**:
+  - Only traps on nodes **reachable from realized outputs** are guaranteed observable; unreachable dead ops may be pruned (except `Collective` nodes, which are never pruned!).
+  - CSE via 122-bit IDs (excluding `Collective` nodes); algebraic identities preserve IEEE-754 signed zeros and NaNs by default (`transpose(transpose(x, p1), p2) -> x` only when `p2 == inv(p1)`, contiguous `reshape` collapse; `x + 0.0 -> x` / `x * 1.0 -> x` only under explicit `:fast-math t`).
+- **v1 Fusion Rules (`fuse.aln`)**:
+  1. **Maximal Pointwise + Broadcast Chains**: Fuses compatible iteration-domain elementwise/broadcast/cast chains into one 1D Alien-S-GPU kernel (preserving rounding points, materializing multi-consumer fan-out when recomputation exceeds threshold).
+  2. **1-Pass & 2-Pass Innermost-Row Reductions + Prologue/Epilogue**: Supports arbitrary row widths (`D < 32` AND `D > block_size` via strided per-thread accumulation loops with `block_size % 32 == 0`), synthesizing single shared-memory/warp-shuffle Alien-S-GPU kernels for `RMSNorm`, `LayerNorm`, `Softmax`, and `CrossEntropy`!
+  3. **GEMM Boundary**: Dispatches `matmul`/`bmm` to `GEMM`/`BMM` (`cuBLAS` on CUDA, blocked C11 on CPU, or Alien-S-GPU tiled GEMM), fusing trailing pointwise ops into the subsequent fused kernel (honestly counted as separate launches).
+  4. **Collective Token Barrier**: `fuse.aln` NEVER reorders or fuses across effect-ordered `Collective` token edges!
+
+---
+
+## 7. Tier 3: Model Development Layer (`nn`, `optim`, `ckpt`)
+
+- **Canonical PyTrees (`lib/exp/ml/nn.aln`)**:
+  - Nested Alien immutable `map`s (keys traversed in **lexicographically sorted key order**, guaranteeing identical paths and bucket ordering across independent processes/ranks!), `list`s, `vec`s, `pair`s, and leaf `Tensor`s.
+  - Combinators: `tree-map`, `tree-map-with-path`, `tree-map2`, `tree-fold`, `tree-leaves`, `tree-count-params`.
+  - Pure `--caps none` layers: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SwiGLU`, `RoPE`, `CausalSDPA` / `MultiHeadAttention`, `TransformerBlock`, `MiniGPT` (verified human-readable via `alien --render py`).
+- **Optimizers (`lib/exp/ml/optim.aln`)**:
+  - `SGD` (momentum + weight decay), `AdamW` (decoupled weight decay, bias correction, `step` in immutable `AdamState`), cosine warmup LR, and distributed-aware `clip-grad-norm` (sums replicated parameter norms once + `all-reduce`s sharded parameter norms across `tp-pg`/`fsdp-pg`, never double-counting replicated params!).
+  - Executes `(ml-run! session (list loss new-params new-opt) :donate (append (tree-leaves params) (tree-leaves opt)))`.
+- **Strict Checkpointing (`lib/exp/ml/ckpt.aln`)**:
+  - **Weight Interchange (`.safetensors`)**: Custom duplicate-key-rejecting JSON header parser (never relying on `exp.json`'s silent overwrite!), permits optional `"__metadata__"` string-to-string map (also duplicate-key checked), caps header size (`<= 64 MiB`), rank (`<= 8`), and tensor count, validates dtype strings (`F32`, `F64`, `BF16`, `F16`, `I32`, `I64`), checked shape products, non-overlapping exact byte offsets covering the data region, handles unaligned byte offsets safely via `memcpy`, and publishes atomically via temp file + `fsync` + `rename`. Executed directly in `alien-ml-rt` for large models.
+  - **Resumable Training Checkpoints**: Writes immutable generation directory `ckpt-<step>/` containing `weights.safetensors`, `optim.safetensors`, and `meta.json` (`step`, `rng-key`, `data-offset`, schema version), `fsync`s all files and the directory, then atomically updates `latest.manifest` via temp + `fsync` + `rename` (distinguishing atomic reader visibility from crash durability).
+
+---
+
+## 8. Tier 4: Distributed Training (`lib/exp/ml/dist.aln`)
+
+### 8.1 Effect-Ordered Collectives, Auth & Failure Model
+
+```lisp
+(dist-init! session pg-id rank world-size master-host master-port
+            :backend 'auto :auth-token token :timeout-ms 30000)
+(dist-barrier! session pg-id)                               ; explicit effectful op (never pruned)
+(dist-all-reduce pg-id token tensor :op 'sum :phase 'fwd)   ; returns (pair out-tensor next-token)
+(dist-all-gather pg-id token tensor :axis 0 :phase 'fwd)
+(dist-reduce-scatter pg-id token tensor :op 'sum :axis 0 :phase 'bwd)
+(dist-broadcast pg-id token tensor :src 0 :phase 'fwd)
+```
+
+- **Effect-Token Ordering (No CSE / Pruning / Reordering Bugs)**:
+  - Every collective takes and returns an explicit causal `dist-token` per `pg-id` plus a `:phase` tag (`'fwd` / `'bwd`) and monotonic `(pg-id, seq-num)` independent of local storage handles.
+  - Collectives are **never** value-CSE'd across distinct tokens/phases and **never** dead-node pruned. Both `fuse.aln` and `BATCH_RUN` preserve token order strictly.
+  - **Preflight Schedule Agreement**: Before executing collective data transfers in a batch, ranks exchange a compact schedule digest `(pg-id, seq-num, op, shape, dtype)` on the control ring; any mismatch aborts cleanly before deadlock!
+- **Three Data-Plane Transports**:
+  1. **`nccl` (`libnccl.so.2`)**: Rank 0 generates `ncclUniqueId`, hex-encodes it over rendezvous, and executes GPU VRAM collectives with bounded watchdogs; non-divisible `AllGather`/`ReduceScatter` pads/strips per-rank chunks (`ceil(N/W)` per rank).
+  2. **`daemon-tcp` (`cpu-rt` default)**: Alien coordinates rendezvous (`127.0.0.1` default; opt-in non-loopback on trusted networks), while **`alien-ml-rt` owns the binary TCP ring directly** with bounded `poll()` deadlines and verifies `(pg-id, rank, auth-token)` on every peer connection (preventing local-user injection on shared multi-user devvms!).
+  3. **`alien-actors` (`cpu-pure` / small tests)**: Native Alien `!actors` ring (loopback / trusted-network only; chunked transfers with `:after timeout-ms`).
+- **Exact Non-Divisible Ring Chunking**: `chunk_i = [floor(i*N/W), floor((i+1)*N/W))`, handling empty chunks (`N < W`) cleanly. `'mean` divides once after summing.
+- **Conservative v1 Distributed Failure Rule**: If any rank fails preflight, drops out, times out (`ERR_DIST_TIMEOUT` / `ERR_DIST_PEER_CLOSED`), or fails after collective dispatch, the **entire process group is invalidated** (`ERR_DIST_GROUP_ABORTED`) and training recovers by restarting from the last common checkpoint (never blindly retrying one rank locally!).
+
+### 8.2 Parallelism Strategies
+
+1. **DDP (M5a)**:
+   - Replicated parameters; canonical lexicographic PyTree-path gradient buckets (unused parameters contribute deterministic zero tensors so all ranks share identical collective schedules).
+   - Sums local gradients AND local valid-token count across ranks; divides summed gradients by the **global valid-token count** (if `global_valid_tokens == 0`, skips divide and emits zero gradients cleanly!).
+2. **ZeRO-1 & FSDP / ZeRO-3 (M5b)**:
+   - **ZeRO-1**: Sharded optimizer state (`1/W` per rank); `dist-reduce-scatter` gradients -> local shard `AdamW` step -> `dist-all-gather` updated parameters.
+   - **FSDP (ZeRO-3) via Layer-Level `fsdp-apply`**:
+     - `(fsdp-apply pg-id token shard-params layer-fn x)` gathers `W_full` (`:phase 'fwd`), executes `layer-fn(W_full, x)`, discards `W_full` immediately after the layer's forward, and saves ONLY `(shard-params, x)` for backward.
+     - Its custom backward VJP re-gathers `W_full` (`:phase 'bwd`, never CSE'd with `:phase 'fwd`!), computes `(dW_full, dx)` locally, discards `W_full` immediately (event-safe release), and `dist-reduce-scatter`s `dW_full` to accumulate each rank's shard gradient!
+     - Gate M5b explicitly asserts **peak resident memory reduction** under FSDP vs replicated DDP!
+3. **1D Tensor Parallel (M5b)**:
+   - Explicit layout types (`'replicated`, `'sharded-col`, `'sharded-row`, `'partial`) under the **single logical replicated cotangent convention** (so identity backward through `row-parallel-linear`'s forward `all-reduce` is mathematically exact!).
+   - `col-parallel-linear`: identity forward (`'replicated -> 'sharded-col`), `dist-all-reduce` backward on `dx`.
+   - `row-parallel-linear`: `dist-all-reduce` forward (`'partial -> 'replicated`), identity backward; **bias is added strictly AFTER `dist-all-reduce`** (never multiplied by `W`!).
+   - Composes with DDP via orthogonal `dp-pg` and `tp-pg` process groups (`2x2` DP×TP tested!).
+
+---
+
+## 9. Phased Milestones & Hard Progression Gates
+
+**Hard Rule**: Never begin Milestone `k+1` until Milestone `k` passes **100% of its functional, numerical, tool (`ptxas`/ASan), Alien hygiene (`alien-fmt --check`, docblocks, zero core regression), and independent read-only adversarial-review gates**.
+
+### Milestone M0: Numeric Substrate & ML Test Runner
+- **Deliverables**: `lib/exp/ml/{num,math_pure,bin_codec,philox}.aln`, `tests/ml/run_ml_tests.aln`, `tests/ml/m0_num_test.aln`, `tests/ml/fixtures/m0_golden.json`
+- **Hard Gate M0**:
+  - [ ] Live compiler probes pass for `f64` div-by-zero/NaN/`-0.0`, `f32-vec` RNE/subnormal/inf rounding, and `fx*` overflow.
+  - [ ] Wrapping `u32`/`i32` (16-bit-limb 32x32->64 mul), `u64`/`i64`, `f32-round`, and Boldo-Melquiond round-to-odd `f32-fma` match C `fmaf` bit-for-bit across midpoints (`4097.0f * 4097.0f + 2^-60`), subnormals, overflow, and signed zeros.
+  - [ ] `math_pure.aln` matches 50-digit high-precision `decimal`/`mpmath` golden fixtures within Section 3's published ULP bounds & domains (`<= 2 ULP` `f64` for `exp2`/`exp`/`log2`/`log`/`sin`/`cos`/`tanh`/`rsqrt`, `<= 4 ULP` `f64` for `pow`, and `<= 1 ULP` `f32` after `f32-round`, including `±0.0`, `±inf`, `NaN`).
+  - [ ] `bin_codec.aln` passes exhaustive all-65,536 bit-pattern tests for `f16`/`bf16` (with canonical quiet NaN rule) + corner/random `f32`/`f64`; `philox.aln` matches reference Philox-4x32-10 bit-exact.
+  - [ ] Pure `--caps none` compilation + `alien-fmt --check` + docblocks + independent adversarial review passed.
+
+### Milestone M1a: Alien-S-GPU Frontend, GPU-IR, Uniformity Verifier & SIMT Race Simulator
+- **Deliverables**: `lib/exp/ml/{gpu_ir,gpu_fe,gpu_verify,simt_sim,kernels}.aln`, `tests/ml/m1a_gpu_sim_test.aln`
+- **7 Reference Kernels**: `vec_add_f32`, `axpy_f32`, `relu_f32`, `silu_f32`, `reduce_sum_f32` (warp-shfl + SMEM), `softmax_row_f32` (3-pass stable), `tiled_matmul_f32` (16x16 SMEM tiled, `i64` global indexing, non-multiple `M, N, K`).
+- **Hard Gate M1a**:
+  - [ ] All 7 kernels execute in `simt_sim.aln` across edge & non-multiple shapes (`1`, `17x23x19`, `33`, `64x48x35`) and match deterministic `f64` PyTorch golden fixtures within Section 3.1 `allclose` tolerances.
+  - [ ] Portable arithmetic & fault tests pass against independent expected values (`INT_MIN / -1`, `abs(INT_MIN)`, `div-ceil`, NaN `max`, OOB load returning `0` + setting `_err_flag` while still reaching barriers, step-limit termination).
+  - [ ] Negative suite (`>= 20` cases) confirms static rejection of type mismatch, `i32` global indexing, RO write, aliased RO used as uniform source, divergent `sync-threads` (divergent `if`, divergent loop exit, merged uniform constants), divergent/non-32-multiple `warp-shfl`, SMEM/block-dim overflow, AND simulator detection of OOB + intra/cross-block RAW, WAR, WAW, and mixed atomic/non-atomic races (including dropping either `sync-threads` in `tiled_matmul_f32`).
+  - [ ] Independent adversarial review passed.
+
+### Milestone M1b: PTX Emitter, PTX Semantic Interpreter & Real `ptxas`/`nvdisasm` Gate
+- **Deliverables**: `lib/exp/ml/{ptx_emit,ptx_interp}.aln`, `tests/ml/m1b_ptx_test.aln`
+- **Hard Gate M1b**:
+  - [ ] **`ptx_interp(ptx_emit(ir)) == simt_sim(ir)`** bit-for-bit on all 7 deterministic reference kernels + portable arithmetic/fault/clamp edge cases (and deterministic-order atomic parity).
+  - [ ] Real NVIDIA `ptxas` passes on BOTH CUDA 12.0 and CUDA 13.3 for BOTH `--gpu-name=sm_80` (`.version 7.0`) and `--gpu-name=sm_90` (`.version 7.8`), with `0` errors and `0 bytes spill stores/loads`; `nvdisasm` confirms valid SASS (`FFMA`/`LDG`/`LDS`/`BAR`/`SHFL`).
+  - [ ] Independent adversarial review passed.
+
+### Milestone M2a: Host-Device Runtime Daemon (`alien_ml_rt.c`), C11 Lowering & Mock `libcuda`
+- **Deliverables**: `ext/ml/{alien_ml_rt.c,mock_libcuda.c}`, `lib/exp/ml/{cpu_emit,runtime}.aln`, `tests/ml/m2a_rt_test.aln`
+- **Hard Gate M2a**:
+  - [ ] `alien-ml-rt` builds with `cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -ldl -lm` AND passes full suite under `-fsanitize=address,undefined` with zero leaks/UB.
+  - [ ] Security, lifecycle & protocol tests: `0700` flock-guarded session dir + `0600` blobs + `0700` SHA-256-verified `.so` cache; `PR_SET_PDEATHSIG` + `getppid()` race guard cleans up on parent `SIGKILL`; protocol fuzzer passes malformed lines, oversized lengths, stale/donated gen tags, cross-epoch donation ownership transfer, aliased `KERNEL_LAUNCH` rejection, pre-overwrite rollback, and post-overwrite session poisoning.
+  - [ ] `cpu_emit.aln` compiles & executes all 7 M1 Alien-S-GPU kernels natively via `alien-ml-rt` (`-ffp-contract=off`), matching `simt_sim` and golden fixtures (plus atomic CAS test).
+  - [ ] `mock_libcuda.so` (`ALIEN_ML_ALLOW_MOCK=1`) verifies exact `cuInit` -> `cuDevicePrimaryCtxRetain` -> `cuCtxSetCurrent` -> `cuMemAlloc` -> `cuModuleLoadDataEx` -> `cuLaunchKernel` -> `cuStreamSynchronize` -> `cuMemFree` ABI sequence + pool reuse.
+  - [ ] 1,000-iteration `with-ml-epoch` stress test proves bounded RSS and zero leaked handles/blobs + independent adversarial review passed.
+
+### Milestone M2b: Pure Graph-Building Strided Tensors & Ops (`cpu-pure` + `cpu-rt`)
+- **Deliverables**: `lib/exp/ml/{shape,tensor,ops}.aln`, `tests/ml/m2b_tensor_ops_test.aln`
+- **Hard Gate M2b**:
+  - [ ] `shape.aln` integer shape/stride/broadcast contracts verify cleanly via `alien --verify-native` (and `--lean` when available).
+  - [ ] All core ops (`matmul`, `bmm`, broadcast unary/binary/`where`, `sum`/`mean`/`max`, `softmax`, `log-softmax`, `rmsnorm`, `layernorm`, `relu`/`silu`/`gelu`, `embedding`, `cross-entropy`, `rope`, `causal-sdpa`, zero-copy read-only views) match deterministic `f64` PyTorch golden fixtures on BOTH `cpu-pure` (`--caps none`) and `cpu-rt` (`ml-run!`) within Section 3.1 `allclose` tolerances.
+  - [ ] Independent adversarial review passed.
+
+### Milestone M3a: Pure Reverse-Mode Autodiff (`autograd.aln`)
+- **Deliverables**: `lib/exp/ml/autograd.aln`, `tests/ml/m3a_autograd_test.aln`
+- **Hard Gate M3a**:
+  - [ ] `value-and-grad` passes finite-difference gradcheck AND differential parity against `torch.autograd` across every M2b op on both `cpu-pure` and `cpu-rt`.
+  - [ ] Dedicated soundness tests pass for: equal-valued independent leaves, explicitly tied leaves, repeated edges (`mul(x, x)`), diamond DAGs, broadcast un-reduction, repeated gather indices, non-differentiable integer inputs, **Siskind-Pearlmutter `d/dx [x * d/dy(x*y)]` (both distinct `:tag` success and shared-tag foreign-leaf fail-closed check)**, **sibling traces (`z=2` & `z=3` combined in one graph)**, **unrolled 2-step training capture**, mixed partials, and second-order `grad(grad(f))`!
+  - [ ] Independent adversarial review passed.
+
+### Milestone M3b: Static Graph Capture & Automatic Alien-S-GPU Kernel Fusion (`graph.aln`, `fuse.aln`)
+- **Deliverables**: `lib/exp/ml/{graph,fuse}.aln`, `tests/ml/m3b_fuse_test.aln`
+- **Hard Gate M3b**:
+  - [ ] `ml-compile` captures forward+backward graphs cleanly, rejects scalar extraction on `SymbolTensor` and unregistered realized handle captures, and passes IEEE/trap-sound CSE & rewrite tests (`-0.0`, `NaN`, non-inverse transpose, reachable trap preservation).
+  - [ ] Auto-fused Alien-S-GPU kernels (fused `bias + gelu + residual`, fused `RMSNorm`, 2-pass fused `Softmax` across `D < 32` and `D > block_size`, in-place `:alias` fused `AdamW` step) pass `ptxas` (`sm_80`/`sm_90`), `ptx_interp == simt_sim`, and `cpu_emit`, match unfused outputs & gradients within tolerance, AND demonstrate measured reduction in BOTH kernel launch count (`>= 3x`) AND wall-clock execution time (`>= 1.3x`) on `cpu-rt`.
+  - [ ] Independent adversarial review passed.
+
+### Milestone M4: Model Layer (`nn`, `optim`, `ckpt`) & End-to-End `MiniGPT` Training
+- **Deliverables**: `lib/exp/ml/{nn,optim,ckpt}.aln`, `examples/ml/train_minigpt.aln`, `tests/ml/m4_model_train_test.aln`
+- **Hard Gate M4**:
+  - [ ] 2-layer `MiniGPT` loaded from shared initial `.safetensors` weights matches single-threaded deterministic PyTorch **`f32`** step-for-step across 5 `AdamW` steps (loss, logits, grads, weight deltas within Section 3.1 tolerances).
+  - [ ] `examples/ml/train_minigpt.aln` converges cleanly using whole-graph `:donate` (flat memory across 50+ steps), saves & reloads strict `.safetensors` (incl. `"__metadata__"` and negative tests for duplicate keys, bad offsets, truncation, overlap) + resumable checkpoint verified by Python, renders cleanly via `alien --render py`, and validates fused kernels via `ptxas`.
+  - [ ] Independent adversarial review passed.
+
+### Milestone M5: Distributed Training (`dist.aln`: M5a DDP, M5b ZeRO-1 / FSDP / 1D TP) & Whole-Stack Showcase
+- **Deliverables**: `lib/exp/ml/dist.aln`, `ext/ml/mock_libnccl.c`, `examples/ml/train_ddp_minigpt.aln`, `tests/ml/m5_dist_test.aln`
+- **Hard Gate M5a (DDP)**:
+  - [ ] Real multi-process 2-rank and 4-rank DDP `MiniGPT` training over auth-token daemon TCP ring achieves **bit-identical weights across ranks** after every step and matches single-rank gradient-accumulated training within tolerance (including unequal valid tokens per rank, zero valid tokens edge case, unused parameters, and deliberately distinct per-rank data proving rank-invariant bucket order).
+  - [ ] Non-divisible ring sizes (`N < W`, `N % W != 0`), repeated identical collectives, unused barriers, preflight schedule mismatch, rank-drop timeout (clean `ERR_DIST_GROUP_ABORTED` with zero hangs), and `mock_libnccl.so` ABI test pass.
+- **Hard Gate M5b (ZeRO-1, FSDP & 1D TP)**:
+  - [ ] Real multi-process 2-rank ZeRO-1 and FSDP (`fsdp-apply` with `:phase 'fwd`/`'bwd` re-all-gather VJP) match single-rank reference trajectories within tolerance, AND FSDP measurably reduces peak resident parameter memory vs replicated DDP!
+  - [ ] Real multi-process 2-rank 1D Tensor Parallel (`ColParallelLinear -> Activation -> RowParallelLinear` with post-allreduce bias + replicated cotangent gradients + sharded `clip-grad-norm`) matches single-rank reference; 2×2 DP×TP orthogonal process-group test passes.
+  - [ ] Whole-stack showcase runs distributed `MiniGPT` training -> pure AD -> fused Alien-S-GPU kernels -> `ptxas`-verified PTX SASS + final cross-milestone adversarial review + full Alien repo gate (`make test` + `alien-fmt --check` + zero core regressions) passed.
+
+---
+
+## 10. Explicitly Deferred Post-M5 Roadmap
+
+- High-level block-tile DSL (`def-tile-kernel`, `tile-mma`), Hopper/Blackwell arch-specific PTX (`sm_90a` `wgmma`/TMA, `sm_100a` `tcgen05`/FP4/FP8), and opt-in `:unsafe-ptx`.
+- Native `bf16`/`f16` Tensor Core compute (v1 uses `f16`/`bf16` storage + `f32` compute).
+- CUDA Graph capture/replay (requires allocator address pinning + arg rebinding).
+- `remat` general gradient checkpointing with RNG-state replay semantics.
+- Physical NVIDIA GPU (`sm_80`/`sm_90`) CI certification run.
+- Optional core Alien `!ffi` / mutable-`shm` graduation hook.
