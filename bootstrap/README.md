@@ -1,3 +1,5 @@
+<p><img src="../docs/assets/alien-logo.svg" alt="Alien logo" width="36"></p>
+
 # Stage-0 Cold Bootstrap
 
 **Alien** (Agent Language: Immutable, Effect-safe, Native) is 100% self-hosting (`Stage-2 == Stage-3` exact byte-for-byte fixed point) with zero `gcc`, zero `as`/`ld`, zero `libc`, and zero Python during normal compilation, linking, JIT execution, or testing. Compiled programs and the compiler need only the Linux kernel; the developer tooling (XAO cache, test runner) also assumes a POSIX shell with coreutils/findutils (`sh`, `find`, `stat`, `mkdir`, `touch`, `mktemp`, `timeout`, `sha256sum`, `realpath`, `id`, `getent`, plus the usual text utilities). Two stated exceptions: this one-time cold `make bootstrap` (it needs a C11 compiler + libm, see below) and `make verify`, whose proof harness needs `python3` + `lean` and fails closed without them.
