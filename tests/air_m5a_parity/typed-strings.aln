@@ -1,0 +1,30 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: typed-strings
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: typed str parameters, len, cat, substring, string-downcase, string-ref, char-code-at across typed/untyped calls.
+
+;; Compute length, boundary bytes, and lowercased copy of a typed string.
+(def- str-stats ((s str))
+  (let ((n (len s)))
+    (list n
+          (if (> n 0) (char-code-at s 0) -1)
+          (if (> n 0) (char-code-at s (fx- n 1)) -1)
+          (string-downcase s))))
+
+;; Untyped caller invoking typed str-stats to exercise dynamic-to-typed boundary.
+(def- untyped-stats (x)
+  (list "untyped" (str-stats x)))
+
+;; Wrap inner slice of typed body with typed prefix and suffix.
+(def- wrap-typed ((prefix str) (body str) (suffix str))
+  (cat prefix "[" (substring body 1 (fx- (len body) 1)) "]" suffix))
+
+;; Concatenate typed string s k times.
+(def- repeat-typed ((s str) (k i64) (acc str))
+  (if (<= k 0)
+    acc
+    (repeat-typed s (fx- k 1) (cat acc s))))
+
+(print (str-stats "") (str-stats "Hello-A64!") (untyped-stats "MixedCase"))
+(print (wrap-typed "<<" "XabcdefY" ">>"))
+(let ((rep (repeat-typed "Ab-" 30 "")))
+  (print (len rep) (string-ref rep 0) (string-ref rep -1) (substring rep 0 9) (substring rep -9 (len rep))))

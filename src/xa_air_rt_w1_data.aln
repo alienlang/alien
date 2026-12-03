@@ -681,10 +681,43 @@
 ;;; Routines Group B: Persistent 32-Way HAMT Maps & Hashing
 ;;; ----------------------------------------------------------------------------
 
+;; Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+;; `lim = min(len a, len b)` and `i = 0, +1 < lim` prove `0 <= i < len` for both `at-unchecked` reads.
+(def xa-air-rt-w1d-cmp-bytes-routine ()
+  (xa-air-rt-s-expand
+    '(def rt_w1d_cmp_bytes ((a (slice u8)) (b (slice u8))) -> i64
+       (let* ((la i64 (len a))
+              (lb i64 (len b))
+              (lim i64 (if (< la lb) la lb))
+              (i i64 0))
+         (while (< i lim)
+           (let* ((ca i64 (at-unchecked a i))
+                  (cb i64 (at-unchecked b i)))
+             (if (< ca cb) (return -1))
+             (if (> ca cb) (return 1)))
+           (set! i (+ i 1)))
+         (return (if (< la lb) -1 (if (> la lb) 1 0)))))))
+
+;; Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
+;; `(!= la lb)` + `(< i la)` with `i = 0, +1` proves `0 <= i < (len a), (len b)` for both `at-unchecked` reads.
+(def xa-air-rt-w1d-eq-bytes-raw-routine ()
+  (xa-air-rt-s-expand
+    '(def rt_w1d_eq_bytes_raw ((a (slice u8)) (b (slice u8))) -> i64
+       (let* ((la i64 (len a))
+              (lb i64 (len b))
+              (i i64 0))
+         (if (!= la lb) (return 0))
+         (while (< i la)
+           (if (!= (at-unchecked a i) (at-unchecked b i))
+             (return 0))
+           (set! i (+ i 1)))
+         (return 1)))))
+
 ;; Returns Wave 1 Data persistent 32-way HAMT map routines, structural hashing,
 ;; FBIP in-place map updates, and total-order key sorting/range-lookup primitives.
 (def xa-air-rt-w1d-map-routines ()
-  '(
+  (xa-append-fast
+    '(
     ;; Commutative-friendly hash accumulator over hnode trie/collision nodes
     (routine "rt_w1d_hash_hnode" ((hn val) (d i64)) -> (i64)
       (attrs noguard)
@@ -1509,21 +1542,10 @@
         (if (u< ba bb) (ret -1))
         (if (u> ba bb) (ret 1))
         (ret 0)))
-
-    (routine "rt_w1d_cmp_bytes" ((ba i64) (la i64) (bb i64) (lb i64)) -> (i64)
-      (attrs noguard)
-      (let* ((pa ptr (i64->ptr ba))
-             (pb ptr (i64->ptr bb))
-             (lim i64 (if (< la lb) la lb))
-             (i i64 0))
-        (while (< i lim)
-          (let ((ca i64 (zext i64 (load i8 pa i)))
-                (cb i64 (zext i64 (load i8 pb i))))
-            (if (< ca cb) (ret -1))
-            (if (> ca cb) (ret 1)))
-          (set! i (+ i 1)))
-        (ret (if (< la lb) -1 (if (> la lb) 1 0)))))
-
+     )
+    (cons (xa-air-rt-w1d-cmp-bytes-routine)
+    (cons (xa-air-rt-w1d-eq-bytes-raw-routine)
+    '(
     (routine "rt_w1d_cmp_str" ((a val) (b val)) -> (i64)
       (attrs noguard)
       (let ((oa i64 (- (val->i64 a) 2))
@@ -2044,14 +2066,7 @@
                  (off i64 (load i64 sp 16))
                  (b1 i64 (+ (+ (- (val->i64 bstr) 2) 16) off)))
             (if (== b1 b2) (ret 1))
-            (let ((p1 ptr (i64->ptr b1))
-                  (p2 ptr (i64->ptr b2))
-                  (k i64 0))
-              (while (< k len2)
-                (if (!= (zext i64 (load i8 p1 k)) (zext i64 (load i8 p2 k)))
-                  (ret 0))
-                (set! k (+ k 1)))
-              (ret 1))))))
+            (tailcall "rt_w1d_eq_bytes_raw" b1 len2 b2 len2)))))
 
     (routine "rt_map_get_str_range" ((m val) (s val) (i val) (j val)) -> (val)
       (attrs noguard)
@@ -2116,7 +2131,7 @@
                         (set! cur el)
                         (set! sh (+ sh 5))))))
                 (ret (nil))))))))
-   ))
+     )))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Routines Group C: Slices & String Utilities (Wave 1F-a)
@@ -2244,14 +2259,7 @@
             (progn (call-void "rt_err_not_str") (ret (nil)))))
         (if (!= la lb) (ret (nil)))
         (if (== ba bb) (ret (true)))
-        (let ((pa ptr (i64->ptr ba))
-              (pb ptr (i64->ptr bb))
-              (i i64 0))
-          (while (< i la)
-            (if (!= (zext i64 (load i8 pa i)) (zext i64 (load i8 pb i)))
-              (ret (nil)))
-            (set! i (+ i 1)))
-          (ret (true)))))
+        (ret (if (!= (call "rt_w1d_eq_bytes_raw" ba la bb lb) 0) (true) (nil)))))
 
     (routine "rt_b_slice_to_string" ((sl val)) -> (val)
       (let ((w i64 (val->i64 sl)))
@@ -2331,14 +2339,7 @@
                 (progn (call-void "rt_err_not_str") (ret (nil)))))
             (let ((rlen i64 (- sj si)))
               (if (!= rlen lb) (ret (nil)))
-              (let ((pa ptr (i64->ptr (+ ba si)))
-                    (pb ptr (i64->ptr bb))
-                    (k i64 0))
-                (while (< k rlen)
-                  (if (!= (zext i64 (load i8 pa k)) (zext i64 (load i8 pb k)))
-                    (ret (nil)))
-                  (set! k (+ k 1)))
-                (ret (true))))))))
+              (ret (if (!= (call "rt_w1d_eq_bytes_raw" (+ ba si) rlen bb lb) 0) (true) (nil))))))))
 
     (routine "rt_str_range_to_str" ((s val) (i val) (j val)) -> (val)
       (let ((wi i64 (val->i64 i))
@@ -2420,14 +2421,7 @@
                (sublen i64 (load i64 (i64->ptr (- wsub 2)) 8)))
           (if (or (< i 0) (> (+ i sublen) slen))
             (ret (nil)))
-          (let ((pa ptr (i64->ptr (+ (+ (- ws 2) 16) i)))
-                (pb ptr (i64->ptr (+ (- wsub 2) 16)))
-                (k i64 0))
-            (while (< k sublen)
-              (if (!= (zext i64 (load i8 pa k)) (zext i64 (load i8 pb k)))
-                (ret (nil)))
-              (set! k (+ k 1)))
-            (ret (true))))))
+          (ret (if (!= (call "rt_w1d_eq_bytes_raw" (+ (+ (- ws 2) 16) i) sublen (+ (- wsub 2) 16) sublen) 0) (true) (nil))))))
 
     (routine "rt_b_string_find" ((hay val) (needle val) (start val)) -> (val)
       (attrs noguard)
@@ -2527,9 +2521,23 @@
 ;;; Routines Group D: Packed Typed Vectors (i64, f64, f32, i32, u8 + FBIP)
 ;;; ----------------------------------------------------------------------------
 
+;; Typed Alien-S raw byte-scan leaf (`rt_w1d_find_byte_raw`, flattened slice + start + target -> i64, noguard).
+;; Clamping `i = max(0, start)` + `(< i (len bytes))` proves `0 <= i < (len bytes)` for `at-unchecked`.
+(def xa-air-rt-w1d-find-byte-raw-routine ()
+  (xa-air-rt-s-expand
+    '(def rt_w1d_find_byte_raw ((bytes (slice u8)) (start i64) (target i64)) -> i64
+       (let* ((n i64 (len bytes))
+              (i i64 (if (< start 0) 0 start)))
+         (while (< i n)
+           (if (= (at-unchecked bytes i) target)
+             (return i))
+           (set! i (+ i 1)))
+         (return -1)))))
+
 ;; Returns Wave 1 Data packed typed vector routines (i64, f64, f32, i32, u8),
 ;; FBIP in-place mutators, and chunked arithmetic/reduction/dot/axpy kernels.
 (def xa-air-rt-w1d-pvec-routines ()
+  (cons (xa-air-rt-w1d-find-byte-raw-routine)
   '(
     ;; ---- i64-vec (sub=136) ----
     (routine "rt_b_i64_vecp" ((x val)) -> (val)
@@ -3570,13 +3578,9 @@
                   (si i64 (sar ws 3)))
               (if (or (< si 0) (> si n)) (progn (call-void "rt_prim_oob") (ret (nil))))
               (call-void "rt_w1d_sb_charge" (+ (shr (- n si) 3) 1))
-              (let ((vp ptr (i64->ptr (- (val->i64 v) 5))))
-                (while (< si n)
-                  (if (== (zext i64 (loadx i8 vp si 1 16)) target)
-                    (ret (fix-word (shl si 3))))
-                  (set! si (+ si 1))))
-              (ret (i64->val -8)))))))
-   ))
+              (let ((idx i64 (call "rt_w1d_find_byte_raw" (+ (- (val->i64 v) 5) 16) n si target)))
+                (ret (fix-word (shl idx 3)))))))))
+   )))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Routines Group E: Bytes Primitives (All 12 - Wave 1F-c)

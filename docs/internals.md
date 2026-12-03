@@ -245,6 +245,8 @@ A future Alien runtime/backend targeting massively concurrent server workloads (
 
 ## Alien-S: Unsafe Systems Dialect (Milestone 1)
 
+The portable runtime also has a [typed Alien-S subset](ALIEN-S.md) with unboxed values and borrowed byte slices. It lowers through AIR-L without naming registers. The legacy x86-64 authoring path below still provides exact instruction emission.
+
 ### Purpose & Usage
 
 The legacy runtime routines in `src/xa_rt_*.aln` are emitted as `xa-asm` instruction lists. **Alien-S** is a small *unsafe, non-GC'd, word-only* dialect that lowers to exactly those instruction lists (same opcodes in `src/xa_ir_asm.aln`, no new backend, no change to the emitted ELF), so runtime routines can be written readably without changing a byte of output.

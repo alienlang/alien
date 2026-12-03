@@ -1,0 +1,36 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: wide-calls
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: non-tail calls with 8, 9, 12, and 16 args crossing AArch64 x0..x7 + extra-args boundary under 64KB GC churn.
+
+;; Allocate temporary pairs/vectors to force 64KB GC cycles while preserving kept.
+(def- churn ((n i64) kept)
+  (if (<= n 0)
+    kept
+    (let ((d (cons (vec n (+ n 1)) (str n))))
+      (churn (fx- n 1) kept))))
+
+;; Non-tail 8-argument call filling AArch64 register args x0..x7.
+(def- call8 (a0 a1 a2 a3 a4 a5 a6 a7)
+  (let ((k (churn 40 (cons a0 a7))))
+    (list (+ a1 a2 a3 a4 a5 a6) (car k) (cdr k))))
+
+;; Non-tail 9-argument call crossing into the first extra-arg slot.
+(def- call9 (a0 a1 a2 a3 a4 a5 a6 a7 a8)
+  (let ((k (churn 60 (list a0 a7 a8))))
+    (list (+ a1 a2 a3 a4 a5 a6) k)))
+
+;; Non-tail 12-argument call with four extra-arg slots live across GC.
+(def- call12 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11)
+  (let ((k (churn 70 (list a0 a7 a8 a9 a10 a11))))
+    (list (+ a1 a2 a3 a4 a5 a6) k)))
+
+;; Non-tail 16-argument call exercising eight extra-arg slots under GC churn.
+(def- call16 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15)
+  (let ((k (churn 80 (vec a0 a7 a8 a9 a15))))
+    (list (+ a1 a2 a3 a4 a5 a6 a10 a11 a12 a13 a14)
+          (vec-ref k 0) (vec-ref k 1) (vec-ref k 2) (vec-ref k 3) (vec-ref k 4))))
+
+(print (call8 "p0" 1 2 3 4 5 6 "p7"))
+(print (call9 (cons "a" 0) 1 2 3 4 5 6 (cons "b" 7) (cons "c" 8)))
+(print (call12 "c0" 1 2 3 4 5 6 "c7" (cons "c8" 8) "c9" (vec 10) "c11"))
+(print (call16 "s0" 1 2 3 4 5 6 "s7" "s8" "s9" 10 11 12 13 14 (vec "end" 15)))

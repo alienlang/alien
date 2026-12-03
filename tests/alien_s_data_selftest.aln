@@ -1,0 +1,289 @@
+;; Typed Alien-S portable-runtime data migration self-test and instruction-list probe.
+;; Appended to src/xa_compiler_all.aln for isolated testing (not part of shipped compiler).
+
+;; Locate a named runtime routine form in a routine list, signaling an error if absent.
+(def xa-data-s-find-routine (name forms)
+  (if (null forms) (error (cat "xa-data-s: missing routine " name))
+    (if (equal (xa-air-rt-routine-name (car forms)) name)
+      (car forms)
+      (xa-data-s-find-routine name (cdr forms)))))
+
+;; Return true if any value in an AIR function value table has boxed type "val".
+(def xa-data-s-boxed-p (names tbl)
+  (cond
+    ((null names) nil)
+    ((equal (xa-air-v-val-type (car names) tbl) "val") t)
+    (t (xa-data-s-boxed-p (cdr names) tbl))))
+
+;; Lower, AIR-verify, and compile one standalone routine form for x86-64 or AArch64.
+(def xa-data-s-compile-form (form arity target)
+  (let* ((nm (xa-air-rt-routine-name form))
+         (m (xa-air-rt-lower-mod nm (list form) target))
+         (v (xa-air-verify-mod-opts m t))
+         (chk (if (car v) t (error (cat "AIR verify failed for " nm ": " (str (cdr v))))))
+         (labels (xa-sb-put nm (list nm nil arity) (map)))
+         (cfg (if (equal target "x86-64")
+                  (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t)
+                  (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))))
+    (if (xa-air-err-p cfg) (error (cdr cfg)) (car (nth 0 (cdr cfg))))))
+
+;; Map a numeric local label ID to its canonical order-of-first-appearance ID.
+(def xa-data-s-norm-lbl (id tbl next)
+  (let ((hit (xa-sb-get id tbl)))
+    (if (not (null hit))
+      (list (cdr hit) tbl next)
+      (list next (xa-sb-put id next tbl) (+ next 1)))))
+
+;; Normalize numeric local labels across an x86-64 instruction list while preserving string labels.
+(def xa-data-s-norm-x64-loop (insns tbl next acc)
+  (if (null insns) (reverse acc)
+    (let* ((in (car insns))
+           (op (car in)))
+      (cond
+        ((and (fx= op 0) (numberp (nth 1 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 1 in) tbl next)))
+           (xa-data-s-norm-x64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list 0 (nth 0 r)) acc))))
+        ((and (fx= op 5) (numberp (nth 2 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 2 in) tbl next)))
+           (xa-data-s-norm-x64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list 5 (nth 1 in) (nth 0 r)) acc))))
+        ((and (fx= op 7) (numberp (nth 1 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 1 in) tbl next)))
+           (xa-data-s-norm-x64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list 7 (nth 0 r)) acc))))
+        (t
+         (xa-data-s-norm-x64-loop (cdr insns) tbl next (cons in acc)))))))
+
+;; Normalize numeric local labels across an AArch64 instruction list while preserving string labels.
+(def xa-data-s-norm-a64-loop (insns tbl next acc)
+  (if (null insns) (reverse acc)
+    (let* ((in (car insns))
+           (op (car in)))
+      (cond
+        ((and (eq op 'lbl) (numberp (nth 1 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 1 in) tbl next)))
+           (xa-data-s-norm-a64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list 'lbl (nth 0 r)) acc))))
+        ((and (eq op 'b) (numberp (nth 1 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 1 in) tbl next)))
+           (xa-data-s-norm-a64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list 'b (nth 0 r)) acc))))
+        ((and (eq op 'bcond) (numberp (nth 2 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 2 in) tbl next)))
+           (xa-data-s-norm-a64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list 'bcond (nth 1 in) (nth 0 r)) acc))))
+        ((and (or (eq op 'cbz) (eq op 'cbnz)) (numberp (nth 2 in)))
+         (let ((r (xa-data-s-norm-lbl (nth 2 in) tbl next)))
+           (xa-data-s-norm-a64-loop (cdr insns) (nth 1 r) (nth 2 r)
+             (cons (list op (nth 1 in) (nth 0 r)) acc))))
+        (t
+         (xa-data-s-norm-a64-loop (cdr insns) tbl next (cons in acc)))))))
+
+;; Normalize local label IDs in an instruction list for the given target architecture.
+(def xa-data-s-norm (insns target)
+  (if (equal target "x86-64")
+    (xa-data-s-norm-x64-loop insns (map) 1 nil)
+    (xa-data-s-norm-a64-loop insns (map) 1 nil)))
+
+;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_eq_bytes_raw` leaf.
+(def xa-data-s-ref-eq-bytes-raw ()
+  '(routine "rt_w1d_eq_bytes_raw" ((ba i64) (la i64) (bb i64) (lb i64)) -> (i64)
+     (attrs noguard)
+     (let ((pa ptr (i64->ptr ba))
+           (pb ptr (i64->ptr bb))
+           (i i64 0))
+       (if (!= la lb) (ret 0))
+       (while (< i la)
+         (if (!= (zext i64 (load i8 pa i)) (zext i64 (load i8 pb i)))
+           (ret 0))
+         (set! i (+ i 1)))
+       (ret 1))))
+
+;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_find_byte_raw` leaf.
+(def xa-data-s-ref-find-byte-raw ()
+  '(routine "rt_w1d_find_byte_raw" ((base i64) (n i64) (start i64) (target i64)) -> (i64)
+     (attrs noguard)
+     (let* ((bp ptr (i64->ptr base))
+            (i i64 (if (< start 0) 0 start)))
+       (while (< i n)
+         (if (== (zext i64 (load i8 bp i)) target)
+           (ret i))
+         (set! i (+ i 1)))
+       (ret -1))))
+
+;; Verify AIR/leaf invariants and exact normalized instruction-list parity against an oracle.
+(def xa-data-s-check-leaf (name ref-form arity target)
+  (let* ((shipped (xa-data-s-find-routine name (xa-air-rt-w1d-routines)))
+         (m (xa-air-rt-lower-mod name (list shipped) target))
+         (fn (car (xa-air-mod-funcs m)))
+         (v (xa-air-verify-mod-opts m t))
+         (hdr (xa-air-rt-parse-routine-hdr shipped))
+         (refs (xa-air-rt-raw-scan-body (nth 4 hdr) target (map) nil))
+         (got (xa-data-s-norm (xa-data-s-compile-form shipped arity target) target))
+         (want (xa-data-s-norm (xa-data-s-compile-form ref-form arity target) target)))
+    (cond
+      ((null (car v)) (list 'err name target "verify-failed" (cdr v)))
+      ((not (fx= 0 (fxand (xa-air-fn-effects fn) 28))) (list 'err name target "effects-nonzero" (xa-air-fn-effects fn)))
+      ((not (fx= (xa-air-fn-caps fn) 0)) (list 'err name target "caps-nonzero" (xa-air-fn-caps fn)))
+      ((xa-data-s-boxed-p (xa-air-fn-valord fn) (xa-air-fn-valtbl fn)) (list 'err name target "boxed-val"))
+      ((not (null refs)) (list 'err name target "unexpected-refs" refs))
+      ((not (equal got want)) (list 'diff name target (len got) (len want) got want))
+      (t (list 'exact name target (len got))))))
+
+;; Return true if `x` occurs in list `xs` under structural equality.
+(def xa-data-s-in-list-p (x xs)
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (xa-data-s-in-list-p x (cdr xs)))))
+
+;; Verify all five wrapper routines reference their migrated typed Alien-S leaf and retain fuel checks.
+(def xa-data-s-check-callers ()
+  (let* ((rs (xa-air-rt-w1d-routines))
+         (c1 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_w1d_slice_eq_range" rs))) "x86-64" (map) nil))
+         (c2 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_slice_eq" rs))) "x86-64" (map) nil))
+         (c3 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_str_range_eq" rs))) "x86-64" (map) nil))
+         (c4 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_string_eq_at" rs))) "x86-64" (map) nil))
+         (c5 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_u8_vec_find" rs))) "x86-64" (map) nil)))
+    (list
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c1) t)
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c2) t)
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c3) t)
+      (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c4) t)
+      (and (xa-data-s-in-list-p "rt_w1d_find_byte_raw" c5)
+           (xa-data-s-in-list-p "rt_w1d_sb_charge" c5) t))))
+
+;; Run normalized x86-64/AArch64 parity and caller-wiring checks for both migrated leaves.
+(def xa-data-s-check-parity ()
+  (list
+    (xa-data-s-check-leaf "rt_w1d_eq_bytes_raw" (xa-data-s-ref-eq-bytes-raw) 4 "x86-64")
+    (xa-data-s-check-leaf "rt_w1d_eq_bytes_raw" (xa-data-s-ref-eq-bytes-raw) 4 "aarch64")
+    (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "x86-64")
+    (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "aarch64")
+    (xa-data-s-check-callers)))
+
+;; Slice the first function's instruction list out of a multi-function compiled IR stream.
+(def xa-data-s-slice-fn-loop (insns target started acc)
+  (if (null insns) (reverse acc)
+    (let* ((in (car insns))
+           (is-str-lbl (if (equal target "x86-64")
+                         (and (fx= (car in) 0) (stringp (nth 1 in)))
+                         (and (eq (car in) 'lbl) (stringp (nth 1 in))))))
+      (if is-str-lbl
+        (if started (reverse acc)
+          (xa-data-s-slice-fn-loop (cdr insns) target t (cons in acc)))
+        (xa-data-s-slice-fn-loop (cdr insns) target started
+          (if started (cons in acc) acc))))))
+
+;; Compile a single runtime routine with its typed leaf callees present and return its IR list.
+(def xa-data-s-probe-one (full-mod labels name target)
+  (let* ((fns-all (xa-air-mod-funcs full-mod))
+         (fn (xa-air-rt-find-fn fns-all name))
+         (feq (xa-air-rt-find-fn fns-all "rt_w1d_eq_bytes_raw"))
+         (ffind (xa-air-rt-find-fn fns-all "rt_w1d_find_byte_raw"))
+         (extra (cond
+                  ((equal name "rt_w1d_eq_bytes_raw") nil)
+                  ((equal name "rt_w1d_find_byte_raw") nil)
+                  (t (list feq ffind))))
+         (m (xa-air-mk-mod (cat "probe_" name) (xa-air-mod-data full-mod) (cons fn extra) (xa-air-mod-attrs full-mod)))
+         (cfg (if (equal target "x86-64")
+                  (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t)
+                  (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))))
+    (if (xa-air-err-p cfg) (error (cdr cfg))
+      (xa-data-s-slice-fn-loop (car (nth 0 (cdr cfg))) target nil nil))))
+
+;; Collect x86-64 and AArch64 instruction counts across a list of runtime routine names.
+(def xa-data-s-probe-counts-loop (mx ma labels names acc)
+  (if (null names) (reverse acc)
+    (let* ((nm (car names))
+           (x64 (xa-data-s-probe-one mx labels nm "x86-64"))
+           (a64 (xa-data-s-probe-one ma labels nm "aarch64")))
+      (xa-data-s-probe-counts-loop mx ma labels (cdr names) (cons (list nm (len x64) (len a64)) acc)))))
+
+;; Return x86-64 and AArch64 instruction counts for the migrated leaves and their five callers.
+(def xa-data-s-caller-counts ()
+  (let* ((mx (xa-air-rt-full-mod "x86-64"))
+         (ma (xa-air-rt-full-mod "aarch64"))
+         (labels (xa-air-rt-full-fn-lbl-map)))
+    (xa-data-s-probe-counts-loop mx ma labels
+      '("rt_w1d_eq_bytes_raw" "rt_w1d_find_byte_raw"
+        "rt_w1d_slice_eq_range" "rt_b_slice_eq" "rt_str_range_eq"
+        "rt_b_string_eq_at" "rt_b_u8_vec_find")
+      nil)))
+
+;; Dump the full compiled instruction list of one runtime routine for the requested target.
+(def xa-data-s-dump (name target)
+  (let* ((fm (xa-air-rt-full-mod target))
+         (labels (xa-air-rt-full-fn-lbl-map)))
+    (xa-data-s-probe-one fm labels name target)))
+
+;; Static byte-buffer fixtures (`buf_a`, `buf_b`, `buf_c`) and scratch thread context for native ELF tests.
+(def xa-data-s-elf-data ()
+  (list
+    (list 0 "buf_a") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255))))
+    (list 0 "buf_b") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255))))
+    (list 0 "buf_c") (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 127))))
+    (list 50) (list 0 "test_tc") (list 49 512)))
+
+;; Emit a standalone x86-64 or AArch64 ELF invoking `rt_w1d_eq_bytes_raw`, comparing all 64 bits against `want` (exit 0 on match).
+(def xa-data-s-emit-eq-native (target la bname lb want out) !fs-rw
+  (let* ((form (xa-data-s-find-routine "rt_w1d_eq_bytes_raw" (xa-air-rt-w1d-routines)))
+         (ir (xa-data-s-compile-form form 4 target))
+         (data (xa-data-s-elf-data))
+         (packed
+           (if (equal target "x86-64")
+             (let ((entry (reverse (xa-asm nil
+                            (label "_start")
+                            (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                            (test-rr 0 0) (jcc "ne" "setup_fail")
+                            (lea-rip 7 "buf_a") (mov-ri 6 la) (lea-rip 2 bname) (mov-ri 1 lb)
+                            (call "rt_w1d_eq_bytes_raw")
+                            (mov-ri 11 want) (cmp-rr 0 11) (jcc "ne" "mismatch")
+                            (mov-ri 7 0) (mov-ri 0 60) (syscall)
+                            (label "mismatch") (mov-ri 7 1) (mov-ri 0 60) (syscall)
+                            (label "setup_fail") (mov-ri 7 98) (mov-ri 0 60) (syscall)))))
+               (xa-emit-elf-packed (append entry ir) data 0))
+             (let ((entry (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "buf_a"))
+                            (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 la nil))
+                              (xa-append-fast (list (list 'adr-lbl 2 bname))
+                                (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 lb nil))
+                                  (xa-append-fast '((bl "rt_w1d_eq_bytes_raw"))
+                                    (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 11 want nil))
+                                      '((cmp-r 0 11) (bcond "ne" "mismatch")
+                                        (movz 0 0 0) (movz 8 93 0) (svc 0)
+                                        (lbl "mismatch") (movz 0 1 0) (movz 8 93 0) (svc 0))))))))))
+               (xa-be-a64-emit-elf (append entry ir) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Emit a standalone x86-64 or AArch64 ELF invoking `rt_w1d_find_byte_raw`, comparing all 64 bits against `want` (exit 0 on match).
+(def xa-data-s-emit-find-native (target n start byte want out) !fs-rw
+  (let* ((form (xa-data-s-find-routine "rt_w1d_find_byte_raw" (xa-air-rt-w1d-routines)))
+         (ir (xa-data-s-compile-form form 4 target))
+         (data (xa-data-s-elf-data))
+         (packed
+           (if (equal target "x86-64")
+             (let ((entry (reverse (xa-asm nil
+                            (label "_start")
+                            (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                            (test-rr 0 0) (jcc "ne" "setup_fail")
+                            (lea-rip 7 "buf_a") (mov-ri 6 n) (mov-ri 2 start) (mov-ri 1 byte)
+                            (call "rt_w1d_find_byte_raw")
+                            (mov-ri 11 want) (cmp-rr 0 11) (jcc "ne" "mismatch")
+                            (mov-ri 7 0) (mov-ri 0 60) (syscall)
+                            (label "mismatch") (mov-ri 7 1) (mov-ri 0 60) (syscall)
+                            (label "setup_fail") (mov-ri 7 98) (mov-ri 0 60) (syscall)))))
+               (xa-emit-elf-packed (append entry ir) data 0))
+             (let ((entry (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "buf_a"))
+                            (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 n nil))
+                              (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 start nil))
+                                (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 byte nil))
+                                  (xa-append-fast '((bl "rt_w1d_find_byte_raw"))
+                                    (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 11 want nil))
+                                      '((cmp-r 0 11) (bcond "ne" "mismatch")
+                                        (movz 0 0 0) (movz 8 93 0) (svc 0)
+                                        (lbl "mismatch") (movz 0 1 0) (movz 8 93 0) (svc 0))))))))))
+               (xa-be-a64-emit-elf (append entry ir) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))
+    (xa-write-elf-raw out packed)
+    "ok"))

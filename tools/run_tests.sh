@@ -590,6 +590,10 @@ alien_s_check() {
   rm -rf -- "$_as"; return "$_asrc"
 }
 
+alien_s_num_check() {
+  sh tests/alien_s_num_selftest.sh --use-compiler build/alien-compiler
+}
+
 air_selftest_check() {
   (
     set -eu
@@ -852,6 +856,7 @@ do_test_body() {
     wave_add "actor-oom-isolation (aarch64)" -- actor_oom_check_a64
     wave_add "tls-layout-sandbox" -- tls_layout_check
     wave_add "alien-s-selftest" -- alien_s_check
+    wave_add "alien-s-num-selftest" -- alien_s_num_check
     wave_add "air-selftest" -- air_selftest_check
     wave_add "air-m1-selftest" -- air_m1_selftest_check
     wave_add "air-m2-selftest" -- air_m2_selftest_check
@@ -893,6 +898,7 @@ do_test_body() {
     run "actor-oom-isolation (aarch64)" actor_oom_check_a64
     run "tls-layout-sandbox" tls_layout_check
     run "alien-s-selftest" alien_s_check
+    run "alien-s-num-selftest" alien_s_num_check
     run "air-selftest" air_selftest_check
     run "air-m1-selftest" air_m1_selftest_check
     run "air-m2-selftest" air_m2_selftest_check
