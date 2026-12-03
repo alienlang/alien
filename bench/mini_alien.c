@@ -1561,7 +1561,7 @@ static int cmd_parse_audit(const char *path) {
             Sym *h = f.as.cons->car.as.sym;
             if (h->special == SP_DEFUN || h->special == SP_DEFUN_LOCAL) {
                 Val r1 = f.as.cons->cdr;
-                if (r1.tag != VAL_CONS) continue;
+                if (r1.tag != VAL_CONS || r1.as.cons->car.tag != VAL_SYM) continue;
                 Val r2 = r1.as.cons->cdr;
                 if (r2.tag != VAL_CONS) continue;
                 Val params = r2.as.cons->car;
