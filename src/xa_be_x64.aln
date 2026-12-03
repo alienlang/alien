@@ -2407,6 +2407,12 @@
             (->> st
               (xa-be-x64-emit (list 148 dg add-base add-idx 0 0))
               (xa-be-x64-wrap-reg-width dg dty t)))
+           ((and comm-p (fx= bg dg) (not (fx= ag dg)))
+            ;; Keep b in its allocated destination and operate on it directly.
+            (let ((st1 (if (fx>= ag 0) st (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map st))))
+              (->> st1
+                (xa-be-x64-emit (list rr-op dg (if (fx>= ag 0) ag 11)))
+                (xa-be-x64-wrap-reg-width dg dty t))))
            ((and (fx= bg dg) (not (equal a-xloc b-xloc)))
             ;; dst aliases b (and a != b): save b to r11 first
             (->> st
@@ -5030,9 +5036,9 @@
                (xa-be-x64-store-xmm d0-xloc r-d fr))))
     (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr r-d 5 tmp0) s3) s3)))
 
-;; Reuse allocated multiplicands and borrow an XMM register only for spills, immediates,
-;; or an input that would be overwritten while loading the addend into the FMA destination.
-(def xa-be-x64-emit-hw-fma (ety dst op-a op-b op-c loc-map vmap fr data-map st)
+;; Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
+;; Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
+(def xa-be-x64-emit-hw-fma (packed-p ety dst op-a op-b op-c loc-map vmap fr data-map st)
   (let* ((dx (xa-be-x64-op-xmm-id dst))
          (ax (xa-be-x64-op-xmm-reg op-a loc-map vmap fr))
          (bx (xa-be-x64-op-xmm-reg op-b loc-map vmap fr))
@@ -5058,12 +5064,17 @@
                  (xa-be-x64-emit (xa-be-x64-xmm-save-ins fr 5 tmp2 rb))
                  (xa-be-x64-load-op-xmm-typed op-b ety rb loc-map vmap fr data-map))
                s1))
+         (opc
+           (cond
+             (packed-p (if (equal ety "f32") 125 110))
+             ((equal ety "f32") 162)
+             (t 161)))
          (s3 (->> s2
                (xa-be-x64-load-op-xmm-typed op-c ety rd loc-map vmap fr data-map)
-               (xa-be-x64-emit (list (if (equal ety "f32") 125 110) rd ra rb))
-               ;; The 256-bit encoding dirties upper halves. Clear them before any legacy SSE.
-               (xa-be-x64-emit (list 105))))
-         (s4 (if save-b (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr rb 5 tmp2) s3) s3))
+               (xa-be-x64-emit (list opc rd ra rb))))
+         ;; Only the 256-bit form dirties upper YMM state before legacy SSE.
+         (s3a (if packed-p (xa-be-x64-emit (list 105) s3) s3))
+         (s4 (if save-b (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr rb 5 tmp2) s3a) s3a))
          (s5 (if save-a (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr ra 5 tmp1) s4) s4))
          (s6 (xa-be-x64-store-xmm dst rd fr s5)))
     (if (fx< dx 0) (xa-be-x64-emit (xa-be-x64-xmm-rest-ins fr rd 5 tmp0) s6) s6)))
@@ -5076,7 +5087,7 @@
                (xa-be-x64-emit (list 16 11 "rt_has_avx2_fma"))
                (xa-be-x64-emit (list 28 11 11))
                (xa-be-x64-emit (list 5 "e" (car ls)))
-               (xa-be-x64-emit-hw-fma ety dst op-a op-b op-c loc-map vmap fr data-map)
+               (xa-be-x64-emit-hw-fma simd16-p ety dst op-a op-b op-c loc-map vmap fr data-map)
                (xa-be-x64-emit (list 0 (car ld)))))
          (s1 (list (list (list 0 (car ls))) nil (nth 2 s0)))
          (s2 (if (and simd16-p (equal ety "f32"))
@@ -7579,8 +7590,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 160) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cons (cat "opcode out of range 0..160 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 163) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cons (cat "opcode out of range 0..163 at #" (str idx)) errs))
         ((fx= op 0)
          (if (null (nth 1 ins))
            (cons (cat "missing label name at #" (str idx)) errs)
@@ -7647,7 +7658,7 @@
              (fx= op 84) (fx= op 85) (fx= op 86) (fx= op 87) (fx= op 88) (fx= op 89)
              (fx= op 90) (fx= op 91) (fx= op 92) (fx= op 93) (fx= op 94) (fx= op 99)
              (fx= op 100) (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118)
-             (fx= op 119) (fx= op 132) (fx= op 133) (fx= op 139)
+             (fx= op 119) (fx= op 132) (fx= op 133) (fx= op 139) (fx= op 163)
              (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
            errs
@@ -7718,7 +7729,7 @@
               (cons (cat "invalid SIB disp at #" (str idx)) errs))
              (t errs))))
         ((or (fx= op 108) (fx= op 109) (fx= op 110) (fx= op 113) (fx= op 123) (fx= op 124)
-             (fx= op 125) (fx= op 129) (fx= op 130) (fx= op 131))
+             (fx= op 125) (fx= op 129) (fx= op 130) (fx= op 131) (fx= op 161) (fx= op 162))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
            errs
            (cons (cat "invalid 3-reg AVX operand at #" (str idx)) errs)))
@@ -7876,39 +7887,51 @@
   (or (numberp lbl)
       (and (stringp lbl) (fx>= (len lbl) 2) (fx= (at lbl 0) 46) (fx= (at lbl 1) 76))))
 
-(def xa-be-x64-peep-count-refs (xs ref-m)
+;; Collect referenced labels and independently prove which label entries discard incoming flags.
+(def xa-be-x64-peep-label-info (xs ref-m flag-m)
   (if (null xs)
-    ref-m
+    (cons ref-m flag-m)
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
+        (0
+         (xa-be-x64-peep-label-info (cdr xs) ref-m
+           (if (xa-be-x64-peep-flags-dead-next-p (cdr xs) nil 4)
+             (xa-sb-put (nth 1 ins) t flag-m)
+             flag-m)))
         ((5 6 15 16)
          (let ((l (nth 2 ins)))
-           (xa-be-x64-peep-count-refs (cdr xs) (if (xa-sb-has-p l ref-m) ref-m (xa-sb-put l t ref-m)))))
+           (xa-be-x64-peep-label-info (cdr xs) (if (xa-sb-has-p l ref-m) ref-m (xa-sb-put l t ref-m)) flag-m)))
         ((7 8 17 47)
          (let ((l (nth 1 ins)))
-           (xa-be-x64-peep-count-refs (cdr xs) (if (xa-sb-has-p l ref-m) ref-m (xa-sb-put l t ref-m)))))
-        (else (xa-be-x64-peep-count-refs (cdr xs) ref-m))))))
+           (xa-be-x64-peep-label-info (cdr xs) (if (xa-sb-has-p l ref-m) ref-m (xa-sb-put l t ref-m)) flag-m)))
+        (else (xa-be-x64-peep-label-info (cdr xs) ref-m flag-m))))))
 
+;; Recognize complete arithmetic flag overwrites and AIR ABI calls/returns, which pass no flags.
 (def xa-be-x64-peep-flag-sink-p (op)
-  (or (fx= op 7) (fx= op 9) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13)
-      (fx= op 21) (fx= op 22) (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26)
-      (fx= op 27) (fx= op 28) (fx= op 31) (fx= op 32) (fx= op 33)))
+  (or (fx= op 9) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 21) (fx= op 22)
+      (fx= op 23) (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 28)
+      (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 69) (fx= op 91) (fx= op 163)))
 
+;; Allow straight-line copies and address calculations between a zero and its flag overwrite.
 (def xa-be-x64-peep-flag-transp-p (op)
-  (or (fx= op 1) (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 14) (fx= op 15)
-      (fx= op 16) (fx= op 17) (fx= op 38) (fx= op 39) (fx= op 70) (fx= op 71)
-      (fx= op 135) (fx= op 136) (fx= op 142) (fx= op 143) (fx= op 144) (fx= op 148)
-      (fx= op 150)))
+  (case op
+    ((0 1 2 3 4 14 15 16 17 18 19 20 38 39 40 41 42 43 44 45 51 56 70 71
+      79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152) t)
+    (else nil)))
 
-(def xa-be-x64-peep-flags-dead-next-p (rest)
-  (if (null rest)
+;; Look through a bounded run of transparent instructions or to a separately proven jump target.
+(def xa-be-x64-peep-flags-dead-next-p (rest flag-m fuel)
+  (if (or (null rest) (fx= fuel 0))
     nil
-    (let ((op1 (car (car rest))))
+    (let* ((ins (car rest))
+           (op (car ins)))
       (cond
-        ((xa-be-x64-peep-flag-sink-p op1) t)
-        ((and (xa-be-x64-peep-flag-transp-p op1) (pairp (cdr rest)))
-         (xa-be-x64-peep-flag-sink-p (car (car (cdr rest)))))
+        ;; The assembler can delete ALU identities such as OR reg, 0.
+        ((xa-be-x64-peep-flag-sink-p op) (not (xa-peep-nop-p ins)))
+        ((or (fx= op 7) (fx= op 8))
+         (and (not (null flag-m)) (xa-sb-has-p (nth 1 ins) flag-m)))
+        ((xa-be-x64-peep-flag-transp-p op) (xa-be-x64-peep-flags-dead-next-p (cdr rest) flag-m (fx- fuel 1)))
         (t nil)))))
 
 (def xa-be-x64-peep-single-gpr-def-p (op)
@@ -7926,9 +7949,6 @@
 
 (def xa-be-x64-peep-addsub-op-p (op)
   (or (fx= op 11) (fx= op 12) (fx= op 23) (fx= op 24)))
-
-(def xa-be-x64-peep-zf-sf-cc-p (cc)
-  (or (equal cc "e") (equal cc "ne") (equal cc "s") (equal cc "ns")))
 
 (def xa-be-x64-peep-fold-lea-load (ins ins1)
   ;; Fold (14 r base disp) + (40/42/44/120 r r idx) OR (2/38/135/143 r r disp2)
@@ -7956,6 +7976,23 @@
            nil)))
       (t nil))))
 
+;; Retarget an address calculation copied back to its base when the next instruction kills the temporary.
+(def xa-be-x64-peep-fold-lea-copy (ins rest)
+  (let* ((mv (car rest))
+         (tmp (nth 1 ins))
+         (base (nth 2 ins)))
+    (if (and (fx= (car mv) 1) (fx= (nth 1 mv) base) (fx= (nth 2 mv) tmp)
+             (not (fx= base tmp)) (not (or (fx= base 4) (fx= base 5) (fx= tmp 4) (fx= tmp 5)))
+             (pairp (cdr rest)))
+      (let* ((kill (car (cdr rest)))
+             (k-op (car kill)))
+        (if (and (or (fx= k-op 1) (fx= k-op 4) (fx= k-op 14))
+                 (fx= (nth 1 kill) tmp)
+                 (or (fx= k-op 4) (not (fx= (nth 2 kill) tmp))))
+          (list 14 base base (nth 3 ins))
+          nil))
+      nil)))
+
 (def xa-be-x64-peep-run (xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m last-flags acc)
   (if (null xs)
     (reverse acc)
@@ -7965,7 +8002,7 @@
       (case op
         (0
          (let ((lbl (nth 1 ins)))
-           (if (and (not has-jtbl-p) (xa-be-x64-peep-local-lbl-p lbl) (not (xa-sb-has-p lbl ref-m)))
+           (if (and (not has-jtbl-p) (xa-be-x64-peep-local-lbl-p lbl) (not (xa-sb-has-p lbl (car ref-m))))
              (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m nil (cons ins acc))
              (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p nil nil nil nil (cons ins acc)))))
         (1
@@ -8041,8 +8078,9 @@
                 (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
                 (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and r and-m nil)))
                 (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg r slot-m nil))))
-           (if (and (equal (nth 2 ins) 0) (xa-be-x64-peep-flags-dead-next-p r1))
-             (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 (cons 'logic r) (cons (list 27 r r) acc))
+           (if (and (equal (nth 2 ins) 0) (xa-be-x64-peep-flags-dead-next-p r1 (cdr ref-m) 4))
+             ;; A later TEST of this same zero can reuse XOR's identical flags.
+             (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 (cons 'logic r) (cons (list 163 r r) acc))
              (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 nil (cons ins acc)))))
         (5
          (if (and (pairp r1) (fx= (car (car r1)) 7)
@@ -8060,15 +8098,14 @@
         (28
          (if (and (not (null last-flags)) (fx= (nth 1 ins) (nth 2 ins))
                   (fx= (cdr last-flags) (nth 1 ins))
-                  (or (eq (car last-flags) 'logic)
-                      (and (eq (car last-flags) 'addsub)
-                           (pairp r1) (fx= (car (car r1)) 5)
-                           (xa-be-x64-peep-zf-sf-cc-p (nth 1 (car r1)))
-                           (xa-be-x64-peep-flags-dead-next-p (cdr r1)))))
+                  (eq (car last-flags) 'logic))
            (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m nil acc)
            (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m nil (cons ins acc))))
         (14
-          (let ((folded (if (pairp r1) (xa-be-x64-peep-fold-lea-load ins (car r1)) nil)))
+          (let ((folded (if (pairp r1)
+                          (or (xa-be-x64-peep-fold-lea-copy ins r1)
+                              (xa-be-x64-peep-fold-lea-load ins (car r1)))
+                          nil)))
             (if (not (null folded))
               (let* ((r (nth 1 folded))
                      (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy r copy-m nil)))
@@ -8111,14 +8148,10 @@
                 (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
                 (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
                 (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil))))
-           (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 (cons 'logic d) (cons ins acc))))
-        ((11 12 23 24)
-         (let* ((d (nth 1 ins))
-                (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
-                (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-                (sm1 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-reg d slot-m nil))))
-           (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 (cons 'addsub d) (cons ins acc))))
-        ((15 16 29 30 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148)
+           (xa-be-x64-peep-run r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1
+             (if (xa-peep-nop-p ins) nil (cons 'logic d))
+             (cons (if (and (fx= op 27) (fx= d (nth 2 ins))) (list 163 d d) ins) acc))))
+        ((11 12 15 16 23 24 29 30 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148)
          (let* ((d (nth 1 ins))
                 (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
                 (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
@@ -8143,10 +8176,11 @@
      t)
     (t (xa-be-x64-blk-has-fp-get-p insts (fx+ i 1) n))))
 
+;; Run the x86 peephole with label and frame-slot facts gathered for this function.
 (def xa-be-x64-peephole (ir-list fr has-jtbl-p has-fp-get-p)
   (if (null ir-list)
     ir-list
-    (let* ((ref-m (xa-be-x64-peep-count-refs ir-list (map)))
+    (let* ((ref-m (xa-be-x64-peep-label-info ir-list (map) (map)))
            (safe-slot-min
              (cond
                (has-fp-get-p 0)
@@ -8789,10 +8823,17 @@
          (fast-ok (and (not (xa-air-err-p res-fast))
                        (xa-be-x64-check-all-fns-ir (nth 0 (cdr res-fast)) (xa-air-mod-funcs mod-ir))))
          (m3-ir (if full-ok (car (reverse (nth 0 (cdr res-full)))) nil))
+         (arith-ir (if full-ok (nth 1 (nth 0 (cdr res-full))) nil))
+         (simd-ir (if full-ok (nth 3 (nth 0 (cdr res-full))) nil))
          (leaf-ir (if full-ok (nth 8 (nth 0 (cdr res-full))) nil))
          (self-gc-ir (if full-ok (nth 9 (nth 0 (cdr res-full))) nil))
          (m3-checks
            (and full-ok
+                (xa-be-x64-ir-has-op-p arith-ir 161)
+                (xa-be-x64-ir-has-op-p arith-ir 162)
+                (not (xa-be-x64-ir-has-op-p arith-ir 105))
+                (xa-be-x64-ir-has-op-p simd-ir 110)
+                (xa-be-x64-ir-has-op-p simd-ir 105)
                 ;; Compare+branch fusion eliminated cmovcc (76) and test-rr (28) in tail_leaf
                 (not (xa-be-x64-ir-has-op-p leaf-ir 76))
                 (not (xa-be-x64-ir-has-op-p leaf-ir 28))
@@ -9321,12 +9362,37 @@
                      nil)
                    1 (xa-sb-put "p" 1 (xa-sb-put "q" 1 (map))))))
          (fl-peep (xa-be-x64-peep-run
-                    (list (list 23 0 1) (list 28 0 0) (list 5 "e" 10) (list 1 2 3) (list 76 "o" 2 1) (list 0 10))
-                    (xa-sb-put 10 t (map)) -1000000000 t nil nil nil nil nil))
+                    '((23 0 1) (28 0 0) (5 "e" 10) (10 3 0) (0 10) (76 "o" 2 1))
+                    (cons (xa-sb-put 10 t (map)) (map)) -1000000000 t nil nil nil nil nil))
+         (live-flags '((22 2 3) (4 8 0) (7 10) (0 9) (21) (0 10) (76 "b" 8 9)))
+         (zero-live (xa-be-x64-peep-run live-flags
+                      (xa-be-x64-peep-label-info live-flags (map) (map)) -1000000000 nil nil nil nil nil nil))
+         (jump-dead '((4 8 0) (7 10) (0 9) (21) (0 10) (22 2 3) (21)))
+         (zero-jump (xa-be-x64-peep-run jump-dead
+                      (xa-be-x64-peep-label-info jump-dead (map) (map)) -1000000000 nil nil nil nil nil nil))
+         (zero-dead (xa-be-x64-peep-run '((4 8 0) (1 3 2) (28 8 8) (21))
+                      (cons (map) (map)) -1000000000 nil nil nil nil nil nil))
+         (removed-sink '((10 7 0) (4 11 0) (1 8 9) (1 10 12) (32 6 0) (5 "e" 9) (4 0 7) (0 9) (21)))
+         (zero-through-o2 (xa-peephole-o2 (xa-be-x64-peep-run removed-sink
+                            (xa-be-x64-peep-label-info removed-sink (map) (map)) -1000000000 nil nil nil nil nil nil)))
+         (test-after-nop '((32 6 0) (28 6 6) (21)))
+         (test-through-o2 (xa-peephole-o2 (xa-be-x64-peep-run test-after-nop
+                            (cons (map) (map)) -1000000000 nil nil nil nil nil nil)))
+         (lea-copy (xa-be-x64-peep-run '((14 11 2 8) (1 2 11) (14 11 2 8) (21))
+                     (cons (map) (map)) -1000000000 nil nil nil nil nil nil))
+         (lea-live '((14 11 2 8) (1 2 11) (14 11 11 8) (21)))
          (adv-ok (and (not (xa-air-err-p bj-res))
                       (xa-be-x64-ir-has-op-p bj-ir 140)
                       bi-and-ok
                       bi-bj-ok
+                      (equal zero-live live-flags)
+                      (equal zero-jump (cons '(163 8 8) (cdr jump-dead)))
+                      (equal zero-dead '((163 8 8) (1 3 2) (28 8 8) (21)))
+                      (xa-be-x64-ir-has-exact-op-p zero-through-o2 '(4 11 0))
+                      (xa-be-x64-ir-has-exact-op-p test-through-o2 '(28 6 6))
+                      (equal lea-copy '((14 2 2 8) (14 11 2 8) (21)))
+                      (equal lea-live (xa-be-x64-peep-run lea-live
+                                       (cons (map) (map)) -1000000000 nil nil nil nil nil nil))
                       (xa-be-x64-ir-has-exact-op-p fl-peep (list 28 0 0))))
          ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
          ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").

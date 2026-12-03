@@ -4968,31 +4968,33 @@ pub fn xa_be_a64_emit_cmp_b1(cc: Val, d_xloc: Val, op_a: Val, op_b: Val, loc_map
     xa_be_a64_store_gpr(d_xloc, r_d, __th_2)
 }
 
-/// Shifts (l.shl, l.shr, l.sar)
+/// Lower shifts with direct GPR sources when no input width normalization is needed.
 pub fn xa_be_a64_emit_shift(skind: Val, dty: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let dg = xa_be_a64_op_gpr_id(dst_xloc);
     let r_d = (if (dg >= 0) { dg } else { 16 });
     let is_shr = (skind == "shr");
     let is_sar = (skind == "sar");
+    let sub64_rshift = (if al_truthy((if al_truthy(is_shr) { is_shr } else { is_sar })) { ((dty == "i8") || ((dty == "i16") || (dty == "i32"))) } else { None });
     let a_var_p = al_eq(xa_air_v_op_tag(op_a), sym("var"));
     let b_var_p = al_eq(xa_air_v_op_tag(op_b), sym("var"));
     let ag = (if al_truthy(a_var_p) { xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_a), loc_map, vmap, fr)) } else { -1 });
     let bg = (if al_truthy(b_var_p) { xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_b), loc_map, vmap, fr)) } else { -1 });
     if al_eq(xa_air_v_op_tag(op_b), sym("imm-i")) {
         let cnt = al_mod(xa_air_v_op_arg1(op_b), 64);
-        let s0 = xa_be_a64_load_op_gpr(op_a, r_d, loc_map, vmap, fr, None, data_map, st);
-        let s1 = (if al_truthy(is_shr) { xa_be_a64_wrap_reg_width(r_d, dty, None, s0) } else { (if al_truthy(is_sar) { xa_be_a64_wrap_reg_width(r_d, dty, true, s0) } else { s0 }) });
-        let s2 = (if (cnt == 0) { s1 } else { (if (skind == "shl") { xa_be_a64_emit(vec![sym("ubfm"), r_d, r_d, al_wrap((64 - cnt)), al_wrap((63 - cnt))], s1) } else { (if al_truthy(is_shr) { xa_be_a64_emit(vec![sym("ubfm"), r_d, r_d, cnt, 63], s1) } else { xa_be_a64_emit(vec![sym("sbfm"), r_d, r_d, cnt, 63], s1) }) }) });
+        let direct = ((ag >= 0) && ((!al_truthy(sub64_rshift)) && (cnt > 0)));
+        let ra = (if al_truthy(direct) { ag } else { r_d });
+        let s0 = (if al_truthy(direct) { st } else { xa_be_a64_load_op_gpr(op_a, r_d, loc_map, vmap, fr, None, data_map, st) });
+        let s1 = (if al_truthy(sub64_rshift) { xa_be_a64_wrap_reg_width(r_d, dty, is_sar, s0) } else { s0 });
+        let s2 = (if (cnt == 0) { s1 } else { (if (skind == "shl") { xa_be_a64_emit(vec![sym("ubfm"), r_d, ra, al_wrap((64 - cnt)), al_wrap((63 - cnt))], s1) } else { (if al_truthy(is_shr) { xa_be_a64_emit(vec![sym("ubfm"), r_d, ra, cnt, 63], s1) } else { xa_be_a64_emit(vec![sym("sbfm"), r_d, ra, cnt, 63], s1) }) }) });
         let __th_1 = s2;
         let __th_2 = xa_be_a64_wrap_reg_width(r_d, dty, true, __th_1);
         xa_be_a64_store_gpr(dst_xloc, r_d, __th_2)
     } else {
         let vop = (if (skind == "shl") { sym("lslv") } else { (if al_truthy(is_shr) { sym("lsrv") } else { sym("asrv") }) });
-        let sub64_shift = (if al_truthy((if al_truthy(is_shr) { is_shr } else { is_sar })) { ((dty == "i8") || ((dty == "i16") || (dty == "i32"))) } else { None });
         let rb = (if (bg >= 0) { bg } else { 17 });
         let s0 = (if (bg < 0) { xa_be_a64_load_op_gpr(op_b, 17, loc_map, vmap, fr, None, data_map, st) } else { st });
-        let ra = (if al_truthy(sub64_shift) { 16 } else { (if (ag >= 0) { ag } else { 16 }) });
-        let s1 = (if al_truthy(sub64_shift) { {
+        let ra = (if al_truthy(sub64_rshift) { 16 } else { (if (ag >= 0) { ag } else { 16 }) });
+        let s1 = (if al_truthy(sub64_rshift) { {
     let __th_1 = s0;
     let __th_2 = xa_be_a64_load_op_gpr(op_a, 16, loc_map, vmap, fr, None, data_map, __th_1);
     xa_be_a64_wrap_reg_width(16, dty, is_sar, __th_2)
@@ -12071,6 +12073,11 @@ pub fn xa_be_a64_selftest() -> Val {
     let rx_s32 = reverse(nth(0, xa_be_a64_emit_storex(vec![vec![sym("imm-type"), "i32"], vec![sym("var"), "b"], vec![sym("var"), "i"], vec![sym("imm-i"), 4], vec![sym("imm-i"), 0], vec![sym("var"), "v"]], HashMap::new(), rx_lm, rx_vm, mfr, HashMap::new(), vec![None, None, cmod0])));
     let rx_d16 = reverse(nth(0, xa_be_a64_emit_loadx(cons(sym("gpr"), 2), vec![vec![sym("imm-type"), "i64"], vec![sym("var"), "b"], vec![sym("var"), "i"], vec![sym("imm-i"), 8], vec![sym("imm-i"), 16]], "i64", rx_lm, rx_vm, mfr, HashMap::new(), vec![None, None, cmod0])));
     let rx_sc3 = reverse(nth(0, xa_be_a64_emit_loadx(cons(sym("gpr"), 2), vec![vec![sym("imm-type"), "i64"], vec![sym("var"), "b"], vec![sym("var"), "i"], vec![sym("imm-i"), 3], vec![sym("imm-i"), 0]], "i64", rx_lm, rx_vm, mfr, HashMap::new(), vec![None, None, cmod0])));
+    let shift_b = vec![sym("var"), "b"];
+    let shift_d = cons(sym("gpr"), 2);
+    let shift_5 = vec![sym("imm-i"), 5];
+    let shift_st = vec![None, None, cmod0];
+    let shift_ok = ((head(xa_be_a64_emit_shift("shl", "i64", shift_d, shift_b, shift_5, rx_lm, rx_vm, mfr, HashMap::new(), shift_st)) == vec![vec![sym("ubfm"), 2, 0, 59, 58]]) && ((head(xa_be_a64_emit_shift("shr", "i64", shift_d, shift_b, shift_5, rx_lm, rx_vm, mfr, HashMap::new(), shift_st)) == vec![vec![sym("ubfm"), 2, 0, 5, 63]]) && ((head(xa_be_a64_emit_shift("sar", "i64", shift_d, shift_b, shift_5, rx_lm, rx_vm, mfr, HashMap::new(), shift_st)) == vec![vec![sym("sbfm"), 2, 0, 5, 63]]) && ((head(xa_be_a64_emit_shift("sar", "i8", shift_d, shift_b, shift_5, rx_lm, rx_vm, mfr, HashMap::new(), shift_st)) == vec![vec![sym("sbfm"), 2, 2, 0, 7], vec![sym("sbfm"), 2, 2, 5, 63], vec![sym("sbfm"), 2, 2, 0, 7], vec![sym("mov-rr"), 2, 0]]) && (head(xa_be_a64_emit_shift("shl", "i64", shift_d, shift_b, vec![sym("imm-i"), 64], rx_lm, rx_vm, mfr, HashMap::new(), shift_st)) == vec![vec![sym("mov-rr"), 2, 0]])))));
     let rx_ok = (if (xa_be_a64_inst_word(vec![sym("ldr-rx"), 0, 1, 2, 1], 0, HashMap::new()) == 4167202848) { (if (xa_be_a64_inst_word(vec![sym("ldrsw-rx"), 0, 1, 2, 1], 0, HashMap::new()) == 3097655328) { (if (xa_be_a64_inst_word(vec![sym("str-rx"), 0, 1, 2, 0], 0, HashMap::new()) == 4163004448) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_l64, vec![sym("ldr-rx"), 2, 0, 1, 1])) { (if (xa_list_len(rx_l64) == 1) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_l32, vec![sym("ldrsw-rx"), 2, 0, 1, 1])) { (if (xa_be_a64_ir_count_op_loop(rx_l32, sym("sbfm"), 0) == 0) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_l1, vec![sym("ldr-rx"), 2, 0, 1, 0])) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_lf64, vec![sym("ldr-rd"), 0, 0, 1, 1])) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_s64, vec![sym("str-rx"), 2, 0, 1, 1])) { (if (xa_list_len(rx_s64) == 1) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_s32, vec![sym("str-rw"), 2, 0, 1, 1])) { (if (xa_list_len(rx_s32) == 1) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_d16, vec![sym("add-i"), 16, 0, 16])) { (if al_truthy(xa_be_a64_ir_has_exact_op_p(rx_d16, vec![sym("ldr-rx"), 2, 16, 1, 1])) { (if (!(al_truthy(xa_be_a64_ir_has_op_p(rx_sc3, sym("ldr-rx"))))) { (if al_truthy(head(xa_be_a64_check_ir_opts(cons(vec![sym("lbl"), "f"], xa_append_fast(rx_l64, vec![vec![sym("ret")]])), None, 0, true))) { (if al_truthy(head(xa_be_a64_check_ir_opts(cons(vec![sym("lbl"), "f"], xa_append_fast(rx_l32, vec![vec![sym("ret")]])), None, 0, true))) { head(xa_be_a64_check_ir_opts(cons(vec![sym("lbl"), "f"], xa_append_fast(rx_s64, vec![vec![sym("ret")]])), None, 0, true)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let cbz_lbls = xa_sb_put("t", cons(4194488, true), HashMap::new());
     let w_cbz = xa_be_a64_inst_word(vec![sym("cbz"), 0, "t"], 4194480, cbz_lbls);
@@ -12175,10 +12182,10 @@ pub fn xa_be_a64_selftest() -> Val {
     let bj_ir = (if al_truthy(xa_air_err_p(bj_cr)) { None } else { nth(0, nth(0, tail(bj_cr))) });
     let fl_peep = xa_be_a64_peephole(vec![vec![sym("cmp-i"), 0, 0], vec![sym("bcond"), "eq", 10], vec![sym("mov-rr"), 2, 3], vec![sym("csel"), 2, 1, 0, "eq"], vec![sym("lbl"), 10]]);
     let adv_ok = (if (!al_truthy(xa_air_err_p(bj_cr))) { (if al_truthy(xa_be_a64_ir_has_op_p(bj_ir, sym("cset"))) { xa_be_a64_ir_has_exact_op_p(fl_peep, vec![sym("cmp-i"), 0, 0]) } else { None }) } else { None });
-    if (al_truthy(xa_be_a64_far_unconditional_selftest()) && head(bad_chk).is_none() && head(bad_big).is_none() && head(bad_stl).is_none() && head(bad_ord).is_none() && al_truthy(m4b_ok) && al_truthy(lim_ok) && al_truthy(gate_ok) && al_truthy(rx_ok) && al_truthy(r3_ok) && al_truthy(r4_ok) && al_truthy(r5_ok) && al_truthy(adv_ok)) {
+    if (al_truthy(xa_be_a64_far_unconditional_selftest()) && head(bad_chk).is_none() && head(bad_big).is_none() && head(bad_stl).is_none() && head(bad_ord).is_none() && al_truthy(m4b_ok) && al_truthy(lim_ok) && al_truthy(gate_ok) && al_truthy(rx_ok) && al_truthy(shift_ok) && al_truthy(r3_ok) && al_truthy(r4_ok) && al_truthy(r5_ok) && al_truthy(adv_ok)) {
         true
     } else {
-        panic!("{}", concat("a64 selftest failed: ", format_sexp(vec![sym("m4b"), m4b_ok, sym("lim"), lim_ok, sym("gate"), gate_ok, sym("rx"), rx_ok, sym("r3"), r3_ok, sym("r4"), r4_ok, sym("r5"), r5_ok, sym("wcbz"), w_cbz, sym("wcbnz"), w_cbnz, sym("wcfar"), w_cbz_far, sym("badcbz"), head(bad_cbz), sym("widen"), xa_be_a64_ir_has_op_p(nth(2, widen_cbz), sym("cbz-far")), sym("reg-stp"), xa_be_a64_ir_has_op_p(ir_reg, sym("stp-pre")), sym("leaf-stp"), xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("stp-pre")), sym("lfr-stp"), xa_be_a64_ir_has_op_p(ir_leaf_fr, sym("stp-pre")), sym("lfid"), lf_id_2p, sym("c0id"), xa_cmod_xcmid(cmod0), sym("arith-csel"), xa_be_a64_ir_has_op_p(ir_arith, sym("csel")), sym("leaf-csel"), xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("csel")), sym("leaf-ir"), ir_leaf_ok, sym("mem-ir"), ir_mem, sym("w64"), xa_be_a64_inst_word(vec![sym("ldr-rx"), 0, 1, 2, 1], 0, HashMap::new()), sym("w32"), xa_be_a64_inst_word(vec![sym("ldrsw-rx"), 0, 1, 2, 1], 0, HashMap::new()), sym("ws64"), xa_be_a64_inst_word(vec![sym("str-rx"), 0, 1, 2, 0], 0, HashMap::new()), sym("l64"), rx_l64, sym("l32"), rx_l32, sym("l1"), rx_l1, sym("lf64"), rx_lf64, sym("s64"), rx_s64, sym("s32"), rx_s32, sym("d16"), rx_d16, sym("sc3"), rx_sc3])));
+        panic!("{}", concat("a64 selftest failed: ", format_sexp(vec![sym("m4b"), m4b_ok, sym("lim"), lim_ok, sym("gate"), gate_ok, sym("rx"), rx_ok, sym("shift"), shift_ok, sym("r3"), r3_ok, sym("r4"), r4_ok, sym("r5"), r5_ok, sym("wcbz"), w_cbz, sym("wcbnz"), w_cbnz, sym("wcfar"), w_cbz_far, sym("badcbz"), head(bad_cbz), sym("widen"), xa_be_a64_ir_has_op_p(nth(2, widen_cbz), sym("cbz-far")), sym("reg-stp"), xa_be_a64_ir_has_op_p(ir_reg, sym("stp-pre")), sym("leaf-stp"), xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("stp-pre")), sym("lfr-stp"), xa_be_a64_ir_has_op_p(ir_leaf_fr, sym("stp-pre")), sym("lfid"), lf_id_2p, sym("c0id"), xa_cmod_xcmid(cmod0), sym("arith-csel"), xa_be_a64_ir_has_op_p(ir_arith, sym("csel")), sym("leaf-csel"), xa_be_a64_ir_has_op_p(ir_leaf_ok, sym("csel")), sym("leaf-ir"), ir_leaf_ok, sym("mem-ir"), ir_mem, sym("w64"), xa_be_a64_inst_word(vec![sym("ldr-rx"), 0, 1, 2, 1], 0, HashMap::new()), sym("w32"), xa_be_a64_inst_word(vec![sym("ldrsw-rx"), 0, 1, 2, 1], 0, HashMap::new()), sym("ws64"), xa_be_a64_inst_word(vec![sym("str-rx"), 0, 1, 2, 0], 0, HashMap::new()), sym("l64"), rx_l64, sym("l32"), rx_l32, sym("l1"), rx_l1, sym("lf64"), rx_lf64, sym("s64"), rx_s64, sym("s32"), rx_s32, sym("d16"), rx_d16, sym("sc3"), rx_sc3])));
     }
 }
 

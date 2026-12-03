@@ -2939,6 +2939,11 @@ func xaBeX64EmitAluGpr(rrOp any, riOp any, dstXloc any, opA0 any, opB0 any, dty 
 			__th_1 := st
 			__th_2 := xaBeX64Emit([]any{148, dg, addBase, addIdx, 0, 0}, __th_1)
 			return xaBeX64WrapRegWidth(dg, dty, true, __th_2)
+		} else if (alTruthy(commP) && (bg == dg) && (!(ag == dg))) {
+			st1 := func() any { if (ag >= 0) { return st }; return xaBeX64LoadOpGpr(opA, 11, locMap, vmap, fr, nil, dataMap, st) }()
+			__th_1 := st1
+			__th_2 := xaBeX64Emit([]any{rrOp, dg, func() any { if (ag >= 0) { return ag }; return 11 }()}, __th_1)
+			return xaBeX64WrapRegWidth(dg, dty, true, __th_2)
 		} else if ((bg == dg) && (!(alEqual(aXloc, bXloc)))) {
 			__th_1 := st
 			__th_2 := xaBeX64Emit([]any{1, 11, bg}, __th_1)
@@ -6137,9 +6142,9 @@ func xaBeX64EmitSoftFma(simd16P any, ety any, d0Xloc any, opA any, opB any, opC 
 	}
 }
 
-// Reuse allocated multiplicands and borrow an XMM register only for spills, immediates,
-// or an input that would be overwritten while loading the addend into the FMA destination.
-func xaBeX64EmitHwFma(ety any, dst any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
+// Reuse allocated multiplicands and select scalar XMM or packed YMM FMA for the result.
+// Borrow a register for a spilled input or when loading the addend would overwrite a multiplicand.
+func xaBeX64EmitHwFma(packedP any, ety any, dst any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	dx := xaBeX64OpXmmId(dst)
 	ax := xaBeX64OpXmmReg(opA, locMap, vmap, fr)
 	bx := xaBeX64OpXmmReg(opB, locMap, vmap, fr)
@@ -6181,13 +6186,26 @@ func xaBeX64EmitHwFma(ety any, dst any, opA any, opB any, opC any, locMap any, v
 		return s1
 	}
 }()
+	opc := func() any {
+	if alTruthy(packedP) {
+		if alEqual(ety, "f32") {
+			return 125
+		} else {
+			return 110
+		}
+	} else if alEqual(ety, "f32") {
+		return 162
+	} else {
+		return 161
+	}
+}()
 	s3 := func() any {
 	__th_1 := s2
 	__th_2 := xaBeX64LoadOpXmmTyped(opC, ety, rd, locMap, vmap, fr, dataMap, __th_1)
-	__th_3 := xaBeX64Emit([]any{func() any { if alEqual(ety, "f32") { return 125 }; return 110 }(), rd, ra, rb}, __th_2)
-	return xaBeX64Emit([]any{105}, __th_3)
+	return xaBeX64Emit([]any{opc, rd, ra, rb}, __th_2)
 }()
-	s4 := func() any { if alTruthy(saveB) { return xaBeX64Emit(xaBeX64XmmRestIns(fr, rb, 5, tmp2), s3) }; return s3 }()
+	s3a := func() any { if alTruthy(packedP) { return xaBeX64Emit([]any{105}, s3) }; return s3 }()
+	s4 := func() any { if alTruthy(saveB) { return xaBeX64Emit(xaBeX64XmmRestIns(fr, rb, 5, tmp2), s3a) }; return s3a }()
 	s5 := func() any { if alTruthy(saveA) { return xaBeX64Emit(xaBeX64XmmRestIns(fr, ra, 5, tmp1), s4) }; return s4 }()
 	s6 := xaBeX64StoreXmm(dst, rd, fr, s5)
 	if (dx < 0) {
@@ -6206,7 +6224,7 @@ func xaBeX64EmitHwFmaCore(simd16P any, ety any, dst any, opA any, opB any, opC a
 	__th_2 := xaBeX64Emit([]any{16, 11, "rt_has_avx2_fma"}, __th_1)
 	__th_3 := xaBeX64Emit([]any{28, 11, 11}, __th_2)
 	__th_4 := xaBeX64Emit([]any{5, "e", alHead(ls)}, __th_3)
-	__th_5 := xaBeX64EmitHwFma(ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, __th_4)
+	__th_5 := xaBeX64EmitHwFma(simd16P, ety, dst, opA, opB, opC, locMap, vmap, fr, dataMap, __th_4)
 	return xaBeX64Emit([]any{0, alHead(ld)}, __th_5)
 }()
 	s1 := []any{[]any{[]any{0, alHead(ls)}}, nil, nth(2, s0)}
@@ -9290,8 +9308,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 160) || (op == 146) || (op == 147) || (op == 149)) {
-			return alCons(alCat("opcode out of range 0..160 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 163) || (op == 146) || (op == 147) || (op == 149)) {
+			return alCons(alCat("opcode out of range 0..163 at #", alStr(idx)), errs)
 		} else if (op == 0) {
 			if (nth(1, ins) == nil) {
 				return alCons(alCat("missing label name at #", alStr(idx)), errs)
@@ -9370,7 +9388,7 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid imul-rri operand at #", alStr(idx)), errs)
 			}
-		} else if ((op == 1) || (op == 22) || (op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 28) || (op == 29) || (op == 30) || (op == 37) || (op == 56) || (op == 69) || (op == 78) || (op == 79) || (op == 80) || (op == 82) || (op == 83) || (op == 84) || (op == 85) || (op == 86) || (op == 87) || (op == 88) || (op == 89) || (op == 90) || (op == 91) || (op == 92) || (op == 93) || (op == 94) || (op == 99) || (op == 100) || (op == 101) || (op == 102) || (op == 116) || (op == 117) || (op == 118) || (op == 119) || (op == 132) || (op == 133) || (op == 139) || (op == 152) || (op == 153) || (op == 154) || (op == 156) || (op == 158) || (op == 159) || (op == 160)) {
+		} else if ((op == 1) || (op == 22) || (op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 28) || (op == 29) || (op == 30) || (op == 37) || (op == 56) || (op == 69) || (op == 78) || (op == 79) || (op == 80) || (op == 82) || (op == 83) || (op == 84) || (op == 85) || (op == 86) || (op == 87) || (op == 88) || (op == 89) || (op == 90) || (op == 91) || (op == 92) || (op == 93) || (op == 94) || (op == 99) || (op == 100) || (op == 101) || (op == 102) || (op == 116) || (op == 117) || (op == 118) || (op == 119) || (op == 132) || (op == 133) || (op == 139) || (op == 163) || (op == 152) || (op == 153) || (op == 154) || (op == 156) || (op == 158) || (op == 159) || (op == 160)) {
 			if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) && alTruthy(xaBeX64ChkRegP(nth(2, ins)))) {
 				return errs
 			} else {
@@ -9449,7 +9467,7 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return errs
 			}
-		} else if ((op == 108) || (op == 109) || (op == 110) || (op == 113) || (op == 123) || (op == 124) || (op == 125) || (op == 129) || (op == 130) || (op == 131)) {
+		} else if ((op == 108) || (op == 109) || (op == 110) || (op == 113) || (op == 123) || (op == 124) || (op == 125) || (op == 129) || (op == 130) || (op == 131) || (op == 161) || (op == 162)) {
 			if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) && alTruthy(xaBeX64ChkRegP(nth(2, ins))) && alTruthy(xaBeX64ChkRegP(nth(3, ins)))) {
 				return errs
 			} else {
@@ -9658,43 +9676,58 @@ func xaBeX64PeepLocalLblP(lbl any) any {
 	return (numberp(lbl) || (stringp(lbl) && (alLen(lbl) >= 2) && (alAt(lbl, 0) == 46) && (alAt(lbl, 1) == 76)))
 }
 
-func xaBeX64PeepCountRefs(xs any, refM any) any {
+// Collect referenced labels and independently prove which label entries discard incoming flags.
+func xaBeX64PeepLabelInfo(xs any, refM any, flagM any) any {
 	if (xs == nil) {
-		return refM
+		return alCons(refM, flagM)
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
+		case 0:
+			return xaBeX64PeepLabelInfo(alTail(xs), refM, func() any { if alTruthy(xaBeX64PeepFlagsDeadNextP(alTail(xs), nil, 4)) { return xaSbPut(nth(1, ins), true, flagM) }; return flagM }())
 		case 5, 6, 15, 16:
 			l := nth(2, ins)
-			return xaBeX64PeepCountRefs(alTail(xs), func() any { if alTruthy(xaSbHasP(l, refM)) { return refM }; return xaSbPut(l, true, refM) }())
+			return xaBeX64PeepLabelInfo(alTail(xs), func() any { if alTruthy(xaSbHasP(l, refM)) { return refM }; return xaSbPut(l, true, refM) }(), flagM)
 		case 7, 8, 17, 47:
 			l := nth(1, ins)
-			return xaBeX64PeepCountRefs(alTail(xs), func() any { if alTruthy(xaSbHasP(l, refM)) { return refM }; return xaSbPut(l, true, refM) }())
+			return xaBeX64PeepLabelInfo(alTail(xs), func() any { if alTruthy(xaSbHasP(l, refM)) { return refM }; return xaSbPut(l, true, refM) }(), flagM)
 		default:
-			return xaBeX64PeepCountRefs(alTail(xs), refM)
+			return xaBeX64PeepLabelInfo(alTail(xs), refM, flagM)
 		}
 	}
 }
 
+// Recognize complete arithmetic flag overwrites and AIR ABI calls/returns, which pass no flags.
 func xaBeX64PeepFlagSinkP(op any) any {
-	return ((op == 7) || (op == 9) || (op == 10) || (op == 11) || (op == 12) || (op == 13) || (op == 21) || (op == 22) || (op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 28) || (op == 31) || (op == 32) || (op == 33))
+	return ((op == 9) || (op == 10) || (op == 11) || (op == 12) || (op == 13) || (op == 21) || (op == 22) || (op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 28) || (op == 31) || (op == 32) || (op == 33) || (op == 69) || (op == 91) || (op == 163))
 }
 
+// Allow straight-line copies and address calculations between a zero and its flag overwrite.
 func xaBeX64PeepFlagTranspP(op any) any {
-	return ((op == 1) || (op == 2) || (op == 3) || (op == 4) || (op == 14) || (op == 15) || (op == 16) || (op == 17) || (op == 38) || (op == 39) || (op == 70) || (op == 71) || (op == 135) || (op == 136) || (op == 142) || (op == 143) || (op == 144) || (op == 148) || (op == 150))
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 38, 39, 40, 41, 42, 43, 44, 45, 51, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152:
+		return true
+	default:
+		return nil
+	}
 }
 
-func xaBeX64PeepFlagsDeadNextP(rest any) any {
-	if (rest == nil) {
+// Look through a bounded run of transparent instructions or to a separately proven jump target.
+func xaBeX64PeepFlagsDeadNextP(rest any, flagM any, fuel any) any {
+	if ((rest == nil) || (fuel == 0)) {
 		return nil
 	} else {
-		op1 := alHead(alHead(rest))
-		if alTruthy(xaBeX64PeepFlagSinkP(op1)) {
-			return true
-		} else if (alTruthy(xaBeX64PeepFlagTranspP(op1)) && pairp(alTail(rest))) {
-			return xaBeX64PeepFlagSinkP(alHead(alHead(alTail(rest))))
+		ins := alHead(rest)
+		op := alHead(ins)
+		if alTruthy(xaBeX64PeepFlagSinkP(op)) {
+			return (!alTruthy(xaPeepNopP(ins)))
+		} else if ((op == 7) || (op == 8)) {
+			return alAnd((!(flagM == nil)), func() any { return xaSbHasP(nth(1, ins), flagM) })
+		} else if alTruthy(xaBeX64PeepFlagTranspP(op)) {
+			return xaBeX64PeepFlagsDeadNextP(alTail(rest), flagM, alWrap((fuel - 1)))
 		} else {
 			return nil
 		}
@@ -9711,10 +9744,6 @@ func xaBeX64PeepLogicOpP(op any) any {
 
 func xaBeX64PeepAddsubOpP(op any) any {
 	return ((op == 11) || (op == 12) || (op == 23) || (op == 24))
-}
-
-func xaBeX64PeepZfSfCcP(cc any) any {
-	return (alEqual(cc, "e") || alEqual(cc, "ne") || alEqual(cc, "s") || alEqual(cc, "ns"))
 }
 
 func xaBeX64PeepFoldLeaLoad(ins any, ins1 any) any {
@@ -9740,6 +9769,24 @@ func xaBeX64PeepFoldLeaLoad(ins any, ins1 any) any {
 	}
 }
 
+// Retarget an address calculation copied back to its base when the next instruction kills the temporary.
+func xaBeX64PeepFoldLeaCopy(ins any, rest any) any {
+	mv := alHead(rest)
+	tmp := nth(1, ins)
+	base := nth(2, ins)
+	if ((alHead(mv) == 1) && (nth(1, mv) == base) && (nth(2, mv) == tmp) && (!(base == tmp)) && (!((base == 4) || (base == 5) || (tmp == 4) || (tmp == 5))) && pairp(alTail(rest))) {
+		kill := alHead(alTail(rest))
+		kOp := alHead(kill)
+		if (((kOp == 1) || (kOp == 4) || (kOp == 14)) && (nth(1, kill) == tmp) && ((kOp == 4) || (!(nth(2, kill) == tmp)))) {
+			return []any{14, base, base, nth(3, ins)}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, andM any, slotM any, lastFlags any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -9751,7 +9798,7 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 		switch __xar_case_k {
 		case 0:
 			lbl := nth(1, ins)
-			if ((!alTruthy(hasJtblP)) && alTruthy(xaBeX64PeepLocalLblP(lbl)) && (!(alTruthy(xaSbHasP(lbl, refM))))) {
+			if ((!alTruthy(hasJtblP)) && alTruthy(xaBeX64PeepLocalLblP(lbl)) && (!(alTruthy(xaSbHasP(lbl, alHead(refM)))))) {
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, nil, alCons(ins, acc))
 			} else {
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, nil, nil, nil, nil, alCons(ins, acc))
@@ -9839,8 +9886,8 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 			cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(r, copyM, nil) }()
 			am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(r, andM, nil) }()
 			sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(r, slotM, nil) }()
-			if (alEqual(nth(2, ins), 0) && alTruthy(xaBeX64PeepFlagsDeadNextP(r1))) {
-				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, alCons(alSym("logic"), r), alCons([]any{27, r, r}, acc))
+			if (alEqual(nth(2, ins), 0) && alTruthy(xaBeX64PeepFlagsDeadNextP(r1, alTail(refM), 4))) {
+				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, alCons(alSym("logic"), r), alCons([]any{163, r, r}, acc))
 			} else {
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, nil, alCons(ins, acc))
 			}
@@ -9860,13 +9907,13 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 		case 6, 10, 13, 22:
 			return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, nil, alCons(ins, acc))
 		case 28:
-			if ((!(lastFlags == nil)) && (nth(1, ins) == nth(2, ins)) && (alTail(lastFlags) == nth(1, ins)) && (alEq(alHead(lastFlags), alSym("logic")) || (alEq(alHead(lastFlags), alSym("addsub")) && pairp(r1) && (alHead(alHead(r1)) == 5) && alTruthy(xaBeX64PeepZfSfCcP(nth(1, alHead(r1)))) && alTruthy(xaBeX64PeepFlagsDeadNextP(alTail(r1)))))) {
+			if ((!(lastFlags == nil)) && (nth(1, ins) == nth(2, ins)) && (alTail(lastFlags) == nth(1, ins)) && alEq(alHead(lastFlags), alSym("logic"))) {
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, nil, acc)
 			} else {
 				return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, nil, alCons(ins, acc))
 			}
 		case 14:
-			folded := func() any { if pairp(r1) { return xaBeX64PeepFoldLeaLoad(ins, alHead(r1)) }; return nil }()
+			folded := func() any { if pairp(r1) { return alOr(xaBeX64PeepFoldLeaCopy(ins, r1), func() any { return xaBeX64PeepFoldLeaLoad(ins, alHead(r1)) }) }; return nil }()
 			if (!(folded == nil)) {
 				r := nth(1, folded)
 				cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(r, copyM, nil) }()
@@ -9917,14 +9964,8 @@ func xaBeX64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 			cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 			am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
 			sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }()
-			return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, alCons(alSym("logic"), d), alCons(ins, acc))
-		case 11, 12, 23, 24:
-			d := nth(1, ins)
-			cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
-			am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
-			sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }()
-			return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, alCons(alSym("addsub"), d), alCons(ins, acc))
-		case 15, 16, 29, 30, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148:
+			return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, func() any { if alTruthy(xaPeepNopP(ins)) { return nil }; return alCons(alSym("logic"), d) }(), alCons(func() any { if ((op == 27) && (d == nth(2, ins))) { return []any{163, d, d} }; return ins }(), acc))
+		case 11, 12, 15, 16, 23, 24, 29, 30, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148:
 			d := nth(1, ins)
 			cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 			am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
@@ -9961,11 +10002,12 @@ func xaBeX64BlkHasFpGetP(insts any, i any, n any) any {
 	}
 }
 
+// Run the x86 peephole with label and frame-slot facts gathered for this function.
 func xaBeX64Peephole(irList any, fr any, hasJtblP any, hasFpGetP any) any {
 	if (irList == nil) {
 		return irList
 	} else {
-		refM := xaBeX64PeepCountRefs(irList, map[any]any{})
+		refM := xaBeX64PeepLabelInfo(irList, map[any]any{}, map[any]any{})
 		safeSlotMin := func() any {
 	if alTruthy(hasFpGetP) {
 		return 0
@@ -10418,9 +10460,11 @@ func xaBeX64Selftest() any {
 	fullOk := alAnd((!alTruthy(xaAirErrP(resFull))), func() any { return xaBeX64CheckAllFnsIr(nth(0, alTail(resFull)), xaAirModFuncs(modIr)) })
 	fastOk := alAnd((!alTruthy(xaAirErrP(resFast))), func() any { return xaBeX64CheckAllFnsIr(nth(0, alTail(resFast)), xaAirModFuncs(modIr)) })
 	m3Ir := func() any { if alTruthy(fullOk) { return alHead(reverse(nth(0, alTail(resFull)))) }; return nil }()
+	arithIr := func() any { if alTruthy(fullOk) { return nth(1, nth(0, alTail(resFull))) }; return nil }()
+	simdIr := func() any { if alTruthy(fullOk) { return nth(3, nth(0, alTail(resFull))) }; return nil }()
 	leafIr := func() any { if alTruthy(fullOk) { return nth(8, nth(0, alTail(resFull))) }; return nil }()
 	selfGcIr := func() any { if alTruthy(fullOk) { return nth(9, nth(0, alTail(resFull))) }; return nil }()
-	m3Checks := alAnd(fullOk, func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(leafIr, 76)))), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(leafIr, 28)))), func() any { return alAnd(xaBeX64IrHasOpP(m3Ir, 44), func() any { return alAnd(xaBeX64IrHasOpP(m3Ir, 60), func() any { return alAnd(xaBeX64IrHasOpP(m3Ir, 68), func() any { return alAnd(xaBeX64IrHasLblRefP(m3Ir, "xpc_42_c"), func() any { return xaBeX64IrHasLblRefP(m3Ir, "xpc_42_t") }) }) }) }) }) }) })
+	m3Checks := alAnd(fullOk, func() any { return alAnd(xaBeX64IrHasOpP(arithIr, 161), func() any { return alAnd(xaBeX64IrHasOpP(arithIr, 162), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(arithIr, 105)))), func() any { return alAnd(xaBeX64IrHasOpP(simdIr, 110), func() any { return alAnd(xaBeX64IrHasOpP(simdIr, 105), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(leafIr, 76)))), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(leafIr, 28)))), func() any { return alAnd(xaBeX64IrHasOpP(m3Ir, 44), func() any { return alAnd(xaBeX64IrHasOpP(m3Ir, 60), func() any { return alAnd(xaBeX64IrHasOpP(m3Ir, 68), func() any { return alAnd(xaBeX64IrHasLblRefP(m3Ir, "xpc_42_c"), func() any { return xaBeX64IrHasLblRefP(m3Ir, "xpc_42_t") }) }) }) }) }) }) }) }) }) }) }) })
 	peepOk := func() any {
 	if alTruthy(fullOk) {
 		p0 := xaPeepholeForMod(alHead(nth(0, alTail(resFull))), nth(1, alTail(resFull)))
@@ -10550,8 +10594,19 @@ func xaBeX64Selftest() any {
 	bjIr := func() any { if alTruthy(xaAirErrP(bjRes)) { return nil }; return nth(0, nth(0, alTail(bjRes))) }()
 	biAndOk := (xaBeX64AndTestInfo(xaAirMkInst([]any{[]any{"t", "i64"}}, "l.and", []any{[]any{alSym("var"), "x"}, []any{alSym("imm-i"), 7}}, nil, nil, nil), xaAirMkInst([]any{[]any{"c", "b1"}}, "l.eq", []any{[]any{alSym("var"), "t"}, []any{alSym("imm-i"), -9223372036854775808}}, nil, nil, nil), xaSbPut("t", 1, map[any]any{}), map[any]any{}, map[any]any{}, nil) == nil)
 	biBjOk := (xaBeX64BoolJoinInfo([]any{alSym("air-blk"), 1, "j", []any{[]any{"p", "i64", nil}}, xaAirListToVec([]any{xaAirMkInst([]any{[]any{"q", "b1"}}, "l.eq", []any{[]any{alSym("var"), "p"}, []any{alSym("imm-i"), -9223372036854775808}}, nil, nil, nil)}), xaAirMkTerm(alSym("br"), []any{[]any{alSym("var"), "q"}, []any{alSym("blk-ref"), "t", nil}, []any{alSym("blk-ref"), "f", nil}}, nil, nil), nil}, 1, xaSbPut("p", 1, xaSbPut("q", 1, map[any]any{}))) == nil)
-	flPeep := xaBeX64PeepRun([]any{[]any{23, 0, 1}, []any{28, 0, 0}, []any{5, "e", 10}, []any{1, 2, 3}, []any{76, "o", 2, 1}, []any{0, 10}}, xaSbPut(10, true, map[any]any{}), -1000000000, true, nil, nil, nil, nil, nil)
-	advOk := alAnd((!alTruthy(xaAirErrP(bjRes))), func() any { return alAnd(xaBeX64IrHasOpP(bjIr, 140), func() any { return alAnd(biAndOk, func() any { return alAnd(biBjOk, func() any { return xaBeX64IrHasExactOpP(flPeep, []any{28, 0, 0}) }) }) }) })
+	flPeep := xaBeX64PeepRun([]any{[]any{23, 0, 1}, []any{28, 0, 0}, []any{5, "e", 10}, []any{10, 3, 0}, []any{0, 10}, []any{76, "o", 2, 1}}, alCons(xaSbPut(10, true, map[any]any{}), map[any]any{}), -1000000000, true, nil, nil, nil, nil, nil)
+	liveFlags := []any{[]any{22, 2, 3}, []any{4, 8, 0}, []any{7, 10}, []any{0, 9}, []any{21}, []any{0, 10}, []any{76, "b", 8, 9}}
+	zeroLive := xaBeX64PeepRun(liveFlags, xaBeX64PeepLabelInfo(liveFlags, map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil)
+	jumpDead := []any{[]any{4, 8, 0}, []any{7, 10}, []any{0, 9}, []any{21}, []any{0, 10}, []any{22, 2, 3}, []any{21}}
+	zeroJump := xaBeX64PeepRun(jumpDead, xaBeX64PeepLabelInfo(jumpDead, map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil)
+	zeroDead := xaBeX64PeepRun([]any{[]any{4, 8, 0}, []any{1, 3, 2}, []any{28, 8, 8}, []any{21}}, alCons(map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil)
+	removedSink := []any{[]any{10, 7, 0}, []any{4, 11, 0}, []any{1, 8, 9}, []any{1, 10, 12}, []any{32, 6, 0}, []any{5, "e", 9}, []any{4, 0, 7}, []any{0, 9}, []any{21}}
+	zeroThroughO2 := xaPeepholeO2(xaBeX64PeepRun(removedSink, xaBeX64PeepLabelInfo(removedSink, map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil))
+	testAfterNop := []any{[]any{32, 6, 0}, []any{28, 6, 6}, []any{21}}
+	testThroughO2 := xaPeepholeO2(xaBeX64PeepRun(testAfterNop, alCons(map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil))
+	leaCopy := xaBeX64PeepRun([]any{[]any{14, 11, 2, 8}, []any{1, 2, 11}, []any{14, 11, 2, 8}, []any{21}}, alCons(map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil)
+	leaLive := []any{[]any{14, 11, 2, 8}, []any{1, 2, 11}, []any{14, 11, 11, 8}, []any{21}}
+	advOk := alAnd((!alTruthy(xaAirErrP(bjRes))), func() any { return alAnd(xaBeX64IrHasOpP(bjIr, 140), func() any { return alAnd(biAndOk, func() any { return alAnd(biBjOk, func() any { return alAnd(alEqual(zeroLive, liveFlags), func() any { return alAnd(alEqual(zeroJump, alCons([]any{163, 8, 8}, alTail(jumpDead))), func() any { return alAnd(alEqual(zeroDead, []any{[]any{163, 8, 8}, []any{1, 3, 2}, []any{28, 8, 8}, []any{21}}), func() any { return alAnd(xaBeX64IrHasExactOpP(zeroThroughO2, []any{4, 11, 0}), func() any { return alAnd(xaBeX64IrHasExactOpP(testThroughO2, []any{28, 6, 6}), func() any { return alAnd(alEqual(leaCopy, []any{[]any{14, 2, 2, 8}, []any{14, 11, 2, 8}, []any{21}}), func() any { return alAnd(alEqual(leaLive, xaBeX64PeepRun(leaLive, alCons(map[any]any{}, map[any]any{}), -1000000000, nil, nil, nil, nil, nil, nil)), func() any { return xaBeX64IrHasExactOpP(flPeep, []any{28, 0, 0}) }) }) }) }) }) }) }) }) }) }) })
 	rawOk := alAnd(xaBeX64RawStrAlignOkP(24), func() any { return xaBeX64BcloAlignOkP() })
 	allOk := alAnd(abiOk, func() any { return alAnd(parsedOk, func() any { return alAnd(fullOk, func() any { return alAnd(fastOk, func() any { return alAnd(m3Checks, func() any { return alAnd(peepOk, func() any { return alAnd(vbOk, func() any { return alAnd(csOk, func() any { return alAnd(parLblOk, func() any { return alAnd(negOk, func() any { return alAnd(h2Ok, func() any { return alAnd(selfCountedOk, func() any { return alAnd(privOk, func() any { return alAnd(m4bOk, func() any { return alAnd(shOk, func() any { return alAnd(limOk, func() any { return alAnd(sxOk, func() any { return alAnd(r3Ok, func() any { return alAnd(r4eOk, func() any { return alAnd(r5Ok, func() any { return alAnd(advOk, func() any { return rawOk }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	if alTruthy(allOk) {

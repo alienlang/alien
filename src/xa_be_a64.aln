@@ -4239,46 +4239,45 @@
       (xa-be-a64-emit (list 'cset r-d eff-cc))
       (xa-be-a64-store-gpr d-xloc r-d))))
 
-;; Shifts (l.shl, l.shr, l.sar)
+;; Lower shifts with direct GPR sources when no input width normalization is needed.
 (def xa-be-a64-emit-shift (skind dty dst-xloc op-a op-b loc-map vmap fr data-map st)
   (let* ((dg (xa-be-a64-op-gpr-id dst-xloc))
          (r-d (if (fx>= dg 0) dg 16))
          (is-shr (equal skind "shr"))
          (is-sar (equal skind "sar"))
+         (sub64-rshift (and (or is-shr is-sar)
+                            (or (equal dty "i8") (equal dty "i16") (equal dty "i32"))))
          (a-var-p (eq (xa-air-v-op-tag op-a) 'var))
          (b-var-p (eq (xa-air-v-op-tag op-b) 'var))
          (ag (if a-var-p (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-a) loc-map vmap fr)) -1))
          (bg (if b-var-p (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-b) loc-map vmap fr)) -1)))
     (if (eq (xa-air-v-op-tag op-b) 'imm-i)
       (let* ((cnt (mod (xa-air-v-op-arg1 op-b) 64))
-             (s0 (xa-be-a64-load-op-gpr op-a r-d loc-map vmap fr nil data-map st))
-             (s1 (cond
-                   (is-shr (xa-be-a64-wrap-reg-width r-d dty nil s0))
-                   (is-sar (xa-be-a64-wrap-reg-width r-d dty t s0))
-                   (t s0)))
+             (direct (and (fx>= ag 0) (not sub64-rshift) (fx> cnt 0)))
+             (ra (if direct ag r-d))
+             (s0 (if direct st (xa-be-a64-load-op-gpr op-a r-d loc-map vmap fr nil data-map st)))
+             (s1 (if sub64-rshift (xa-be-a64-wrap-reg-width r-d dty is-sar s0) s0))
              (s2 (cond
                    ((fx= cnt 0) s1)
                    ((equal skind "shl")
-                    (xa-be-a64-emit (list 'ubfm r-d r-d (fx- 64 cnt) (fx- 63 cnt)) s1))
+                    (xa-be-a64-emit (list 'ubfm r-d ra (fx- 64 cnt) (fx- 63 cnt)) s1))
                    (is-shr
-                    (xa-be-a64-emit (list 'ubfm r-d r-d cnt 63) s1))
+                    (xa-be-a64-emit (list 'ubfm r-d ra cnt 63) s1))
                    (t
-                    (xa-be-a64-emit (list 'sbfm r-d r-d cnt 63) s1)))))
+                    (xa-be-a64-emit (list 'sbfm r-d ra cnt 63) s1)))))
         (->> s2
           (xa-be-a64-wrap-reg-width r-d dty t)
           (xa-be-a64-store-gpr dst-xloc r-d)))
       (let* ((vop (cond ((equal skind "shl") 'lslv) (is-shr 'lsrv) (t 'asrv)))
-             (sub64-shift (and (or is-shr is-sar)
-                               (or (equal dty "i8") (equal dty "i16") (equal dty "i32"))))
              (rb (if (fx>= bg 0) bg 17))
              (s0 (if (fx< bg 0) (xa-be-a64-load-op-gpr op-b 17 loc-map vmap fr nil data-map st) st))
              (ra
                (cond
-                 (sub64-shift 16)
+                 (sub64-rshift 16)
                  ((fx>= ag 0) ag)
                  (t 16)))
              (s1 (cond
-                   (sub64-shift
+                   (sub64-rshift
                     (->> s0
                       (xa-be-a64-load-op-gpr op-a 16 loc-map vmap fr nil data-map)
                       (xa-be-a64-wrap-reg-width 16 dty is-sar)))
@@ -12869,6 +12868,22 @@
          (rx-s32 (reverse (nth 0 (xa-be-a64-emit-storex (list (list 'imm-type "i32") (list 'var "b") (list 'var "i") (list 'imm-i 4) (list 'imm-i 0) (list 'var "v")) (map) rx-lm rx-vm mfr (map) (list nil nil cmod0)))))
          (rx-d16 (reverse (nth 0 (xa-be-a64-emit-loadx (cons 'gpr 2) (list (list 'imm-type "i64") (list 'var "b") (list 'var "i") (list 'imm-i 8) (list 'imm-i 16)) "i64" rx-lm rx-vm mfr (map) (list nil nil cmod0)))))
          (rx-sc3 (reverse (nth 0 (xa-be-a64-emit-loadx (cons 'gpr 2) (list (list 'imm-type "i64") (list 'var "b") (list 'var "i") (list 'imm-i 3) (list 'imm-i 0)) "i64" rx-lm rx-vm mfr (map) (list nil nil cmod0)))))
+         (shift-b (list 'var "b"))
+         (shift-d (cons 'gpr 2))
+         (shift-5 (list 'imm-i 5))
+         (shift-st (list nil nil cmod0))
+         (shift-ok
+           (and (equal (car (xa-be-a64-emit-shift "shl" "i64" shift-d shift-b shift-5
+                               rx-lm rx-vm mfr (map) shift-st)) '((ubfm 2 0 59 58)))
+                (equal (car (xa-be-a64-emit-shift "shr" "i64" shift-d shift-b shift-5
+                               rx-lm rx-vm mfr (map) shift-st)) '((ubfm 2 0 5 63)))
+                (equal (car (xa-be-a64-emit-shift "sar" "i64" shift-d shift-b shift-5
+                               rx-lm rx-vm mfr (map) shift-st)) '((sbfm 2 0 5 63)))
+                (equal (car (xa-be-a64-emit-shift "sar" "i8" shift-d shift-b shift-5
+                               rx-lm rx-vm mfr (map) shift-st))
+                       '((sbfm 2 2 0 7) (sbfm 2 2 5 63) (sbfm 2 2 0 7) (mov-rr 2 0)))
+                (equal (car (xa-be-a64-emit-shift "shl" "i64" shift-d shift-b (list 'imm-i 64)
+                               rx-lm rx-vm mfr (map) shift-st)) '((mov-rr 2 0)))))
          (rx-ok
            (and (equal (xa-be-a64-inst-word (list 'ldr-rx 0 1 2 1) 0 (map)) 4167202848)
                 (equal (xa-be-a64-inst-word (list 'ldrsw-rx 0 1 2 1) 0 (map)) 3097655328)
@@ -13305,10 +13320,10 @@
          (adv-ok (and (not (xa-air-err-p bj-cr))
                       (xa-be-a64-ir-has-op-p bj-ir 'cset)
                       (xa-be-a64-ir-has-exact-op-p fl-peep (list 'cmp-i 0 0)))))
-    (if (and (xa-be-a64-far-unconditional-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
-               (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok
+               (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok
                                   'wcbz w-cbz 'wcbnz w-cbnz 'wcfar w-cbz-far 'badcbz (car bad-cbz)
                                   'widen (xa-be-a64-ir-has-op-p (nth 2 widen-cbz) 'cbz-far)
                                   'reg-stp (xa-be-a64-ir-has-op-p ir-reg 'stp-pre)

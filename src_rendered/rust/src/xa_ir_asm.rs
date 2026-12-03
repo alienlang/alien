@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 482 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 485 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -362,6 +362,8 @@ pub fn xa_op_id_v(op: Val) -> Val {
         109
     } else if (op == "vfmadd231pd-yyy") {
         110
+    } else if (op == "vfmadd231sd-xxx") {
+        161
     } else if (op == "vbroadcastsd-ym") {
         111
     } else if (op == "vextractf128-xyi") {
@@ -385,6 +387,8 @@ pub fn xa_op_id_v2(op: Val) -> Val {
         124
     } else if (op == "vfmadd231ps-yyy") {
         125
+    } else if (op == "vfmadd231ss-xxx") {
+        162
     } else if (op == "vbroadcastss-ym") {
         126
     } else if (op == "vmovdqu-ym") {
@@ -408,7 +412,7 @@ pub fn xa_op_id_v2(op: Val) -> Val {
     }
 }
 
-/// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
+/// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 pub fn xa_op_id(op: Val) -> Val {
     if numberp(op) {
         op
@@ -566,6 +570,8 @@ pub fn xa_op_id(op: Val) -> Val {
             120 => {
                 if (op == "xor-rr") {
                     27
+                } else if (op == "xor-rr32") {
+                    163
                 } else if (op == "xor-ri") {
                     33
                 } else if (op == "xgetbv") {
@@ -3883,7 +3889,7 @@ pub fn xa_o2_thread_inst(ins: Val, ftbl: Val) -> Val {
 /// forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
 pub fn xa_peep_fwd_dst(x: Val) -> Val {
     match head(x) {
-        1 | 2 | 4 | 14 | 15 | 16 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 77 | 61 | 62 | 38 | 40 | 42 | 44 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 77 | 61 | 62 | 38 | 40 | 42 | 44 | 163 => {
             nth(1, x)
         }
         10 | 13 | 22 | 28 => {
@@ -3981,10 +3987,10 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, next_ins: Va
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 => {
             (nth(1, ins) == reg)
         }
         76 | 140 | 145 => {
@@ -4511,7 +4517,7 @@ pub fn xa_gas_lbl(lbl: Val) -> Val {
     }
 }
 
-/// Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
+/// Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 pub fn xa_gas_inst(ins: Val) -> Val {
     let op = head(ins);
     match op {
@@ -4926,6 +4932,15 @@ pub fn xa_gas_inst(ins: Val) -> Val {
         160 => {
             xa_gas_xx("  sha256msg2 ", nth(1, ins), nth(2, ins))
         }
+        161 => {
+            xa_gas_xxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        162 => {
+            xa_gas_xxx("  vfmadd231ss ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        163 => {
+            xa_cat5("  xor ", xa_reg32_name(nth(1, ins)), ", ", xa_reg32_name(nth(2, ins)), "\n")
+        }
         _ => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
         }
@@ -5024,6 +5039,11 @@ pub fn xa_gas_ym(pfx: Val, ptr: Val, ymm: Val, base: Val, disp: Val) -> Val {
 /// Render a three-operand YMM AVX/AVX2/FMA instruction line in Intel-syntax GAS.
 pub fn xa_gas_yyy(pfx: Val, ydst: Val, ysrc1: Val, ysrc2: Val) -> Val {
     xa_cat5(pfx, xa_ymm_name(ydst), ", ", xa_ymm_name(ysrc1), xa_cat3(", ", xa_ymm_name(ysrc2), "\n"))
+}
+
+/// Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
+pub fn xa_gas_xxx(pfx: Val, dst: Val, src1: Val, src2: Val) -> Val {
+    xa_cat5(pfx, xa_xmm_name(dst), ", ", xa_xmm_name(src1), xa_cat3(", ", xa_xmm_name(src2), "\n"))
 }
 
 /// Format a generic two-operand Intel-syntax GAS ALU instruction line.
@@ -5269,7 +5289,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         107 | 122 | 128 => {
             al_wrap((4 + xa_mem_tail_len(nth(1, ins), nth(2, ins))))
         }
-        108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 132 | 133 => {
+        108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 132 | 133 | 161 | 162 => {
             5
         }
         112 => {
@@ -5341,6 +5361,13 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 7
             } else {
                 6
+            }
+        }
+        163 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                3
+            } else {
+                2
             }
         }
         _ => {
@@ -5596,7 +5623,7 @@ pub fn xa_enc_movrr_raw(dst: Val, src: Val, acc: Val) -> Val {
     cons(xa_pk3(rex, 137, mrm), acc)
 }
 
-/// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
+/// Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
     let op = head(ins);
     match op {
@@ -6011,6 +6038,15 @@ pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         160 => {
             xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
         }
+        161 => {
+            xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        162 => {
+            xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        163 => {
+            xa_enc_xorrr32_raw(nth(1, ins), nth(2, ins), acc)
+        }
         _ => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
         }
@@ -6073,6 +6109,18 @@ pub fn xa_enc_movrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
     let rex = xa_rex(0, xa_reg_hi(src), 0, xa_reg_hi(dst));
     let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
     cons(xa_pk3(rex, 137, mrm), acc)
+}
+
+/// Emit a 32-bit XOR with only the REX bits needed to address extended registers.
+pub fn xa_enc_xorrr32_raw(dst: Val, src: Val, acc: Val) -> Val {
+    let r = xa_reg_hi(src);
+    let b = xa_reg_hi(dst);
+    let mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst));
+    if ((r | b) == 0) {
+        cons(xa_pk2(49, mrm), acc)
+    } else {
+        cons(xa_pk3(xa_rex(0, r, 0, b), 49, mrm), acc)
+    }
 }
 
 /// Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
@@ -6357,22 +6405,27 @@ pub fn xa_vex_b1(r: Val, b: Val, m5: Val) -> Val {
     ((al_wrap((al_wrap((1 - r)) << 7)) | 64) | (al_wrap((al_wrap((1 - b)) << 5)) | m5))
 }
 
-/// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L=1(256-bit)<<2 | pp) for AVX/AVX2/FMA.
-pub fn xa_vex_b2_pp(w: Val, vreg: Val, pp: Val) -> Val {
-    (al_wrap((w << 7)) | (al_wrap((al_wrap((15 - (vreg & 15))) << 3)) | (4 | pp)))
+/// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
+pub fn xa_vex_b2_pp(w: Val, vreg: Val, l: Val, pp: Val) -> Val {
+    (al_wrap((w << 7)) | (al_wrap((al_wrap((15 - (vreg & 15))) << 3)) | (al_wrap((l << 2)) | pp)))
 }
 
 /// Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
 pub fn xa_vex_b2(w: Val, vreg: Val) -> Val {
-    xa_vex_b2_pp(w, vreg, 1)
+    xa_vex_b2_pp(w, vreg, 1, 1)
+}
+
+/// Encode a 3-operand VEX register instruction with the selected vector length.
+pub fn xa_enc_vex_rrr_pp_raw(m5: Val, pp: Val, w: Val, l: Val, opc: Val, dst: Val, src1: Val, src2: Val, acc: Val) -> Val {
+    let b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src2), m5);
+    let b2 = xa_vex_b2_pp(w, src1, l, pp);
+    let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src2));
+    cons(xa_pk5(196, b1, b2, opc, mrm), acc)
 }
 
 /// Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
 pub fn xa_enc_vex_yyy_pp_raw(m5: Val, pp: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc2: Val, acc: Val) -> Val {
-    let b1 = xa_vex_b1(xa_reg_hi(ydst), xa_reg_hi(ysrc2), m5);
-    let b2 = xa_vex_b2_pp(w, ysrc1, pp);
-    let mrm = xa_modrm(3, xa_reg_lo(ydst), xa_reg_lo(ysrc2));
-    cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+    xa_enc_vex_rrr_pp_raw(m5, pp, w, 1, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 /// Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
@@ -6383,7 +6436,7 @@ pub fn xa_enc_vex_yyy_raw(m5: Val, w: Val, opc: Val, ydst: Val, ysrc1: Val, ysrc
 /// Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
 pub fn xa_enc_vex_ymem_pp_raw(m5: Val, pp: Val, opc: Val, yreg: Val, base: Val, disp: Val, acc: Val) -> Val {
     let b1 = xa_vex_b1(xa_reg_hi(yreg), xa_reg_hi(base), m5);
-    let b2 = xa_vex_b2_pp(0, 0, pp);
+    let b2 = xa_vex_b2_pp(0, 0, 1, pp);
     let a1 = cons(xa_pk4(196, b1, b2, opc), acc);
     xa_enc_mem_tail_raw(xa_reg_lo(yreg), xa_reg_lo(base), disp, a1)
 }
@@ -6396,7 +6449,7 @@ pub fn xa_enc_vex_ymem_raw(m5: Val, opc: Val, yreg: Val, base: Val, disp: Val, a
 /// Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
 pub fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc: Val) -> Val {
     let b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src), m5);
-    let b2 = xa_vex_b2_pp(0, 0, pp);
+    let b2 = xa_vex_b2_pp(0, 0, 1, pp);
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk5(196, b1, b2, opc, mrm), acc)
 }

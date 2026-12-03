@@ -1,4 +1,4 @@
-;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..160), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
+;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..163), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
@@ -201,6 +201,7 @@
     ((equal op "vaddpd-yyy") 108)
     ((equal op "vmulpd-yyy") 109)
     ((equal op "vfmadd231pd-yyy") 110)
+    ((equal op "vfmadd231sd-xxx") 161)
     ((equal op "vbroadcastsd-ym") 111)
     ((equal op "vextractf128-xyi") 112)
     ((equal op "vpxor-yyy") 113)
@@ -214,6 +215,7 @@
     ((equal op "vaddps-yyy") 123)
     ((equal op "vmulps-yyy") 124)
     ((equal op "vfmadd231ps-yyy") 125)
+    ((equal op "vfmadd231ss-xxx") 162)
     ((equal op "vbroadcastss-ym") 126)
     ((equal op "vmovdqu-ym") 127)
     ((equal op "vmovdqu-my") 128)
@@ -225,7 +227,7 @@
     ((equal op "vcvtps2pd-ym") 134)
     (t (xa-op-id-bad op))))
 
-;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
+;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 (def xa-op-id (op)
   (cond
     ((numberp op) op)
@@ -311,6 +313,7 @@
        (120
          (cond
            ((equal op "xor-rr") 27)
+           ((equal op "xor-rr32") 163)
            ((equal op "xor-ri") 33)
            ((equal op "xgetbv") 104)
            (t (xa-op-id-bad op))))
@@ -2460,7 +2463,7 @@
 ;; forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
 (def xa-peep-fwd-dst (x)
   (case (car x)
-    ((1 2 4 14 15 16 11 12 23 24 25 26 27 31 32 33 34 35 36 37 77 61 62 38 40 42 44) (nth 1 x))
+    ((1 2 4 14 15 16 11 12 23 24 25 26 27 31 32 33 34 35 36 37 77 61 62 38 40 42 44 163) (nth 1 x))
     ((10 13 22 28) -1)
     (else nil)))
 
@@ -2526,10 +2529,10 @@
       ((3 10 13 17 22 28 39 41 43 45 71 75 136 142 144 150
         79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
-        121 122 123 124 125 126 127 128 129 130 131 133 134)
+        121 122 123 124 125 126 127 128 129 130 131 133 134 161 162)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
-        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148)
+        56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163)
        (fx= (nth 1 ins) reg))
       ((76 140 145)
        (fx= (nth 2 ins) reg))
@@ -2879,7 +2882,7 @@
 (def xa-gas-lbl (lbl)
   (if (numberp lbl) (cat ".L" (str lbl)) lbl))
 
-;; Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
+;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
   (let ((op (car ins)))
     (case op
@@ -3021,6 +3024,9 @@
       (158 (xa-cat5 "  sha256rnds2 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) ", xmm0\n"))
       (159 (xa-gas-xx "  sha256msg1 " (nth 1 ins) (nth 2 ins)))
       (160 (xa-gas-xx "  sha256msg2 " (nth 1 ins) (nth 2 ins)))
+      (161 (xa-gas-xxx "  vfmadd231sd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (162 (xa-gas-xxx "  vfmadd231ss " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (163 (xa-cat5 "  xor " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
       (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins)))))))
 
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -3090,6 +3096,10 @@
 ;; Render a three-operand YMM AVX/AVX2/FMA instruction line in Intel-syntax GAS.
 (def xa-gas-yyy (pfx ydst ysrc1 ysrc2)
   (xa-cat5 pfx (xa-ymm-name ydst) ", " (xa-ymm-name ysrc1) (xa-cat3 ", " (xa-ymm-name ysrc2) "\n")))
+
+;; Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
+(def xa-gas-xxx (pfx dst src1 src2)
+  (xa-cat5 pfx (xa-xmm-name dst) ", " (xa-xmm-name src1) (xa-cat3 ", " (xa-xmm-name src2) "\n")))
 
 ;; Format a generic two-operand Intel-syntax GAS ALU instruction line.
 (def xa-gas-alu-line (pfx lhs rhs)
@@ -3194,7 +3204,7 @@
     ((104 105) 3)
     ((106 111 121 126 127 134) (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     ((107 122 128) (fx+ 4 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
-    ((108 109 110 113 123 124 125 129 130 131 132 133) 5)
+    ((108 109 110 113 123 124 125 129 130 131 132 133 161 162) 5)
     (112 6)
     (120 (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     (140 (if (fx>= (nth 2 ins) 4) 4 3))
@@ -3214,6 +3224,7 @@
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
     (157
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
+    (163 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
     (else 3)))
 
 ;; Add 1 to an instruction tail size (Stage-0 sizing helper).
@@ -3335,7 +3346,7 @@
          (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
     (cons (xa-pk3 rex 137 mrm) acc)))
 
-;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
+;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 (def xa-enc-inst-raw (ins vaddr lbls acc)
   (let ((op (car ins)))
     (case op
@@ -3476,6 +3487,9 @@
       (158 (xa-enc-0f38-xx-raw 203 (nth 1 ins) (nth 2 ins) acc))
       (159 (xa-enc-0f38-xx-raw 204 (nth 1 ins) (nth 2 ins) acc))
       (160 (xa-enc-0f38-xx-raw 205 (nth 1 ins) (nth 2 ins) acc))
+      (161 (xa-enc-vex-rrr-pp-raw 2 1 1 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (162 (xa-enc-vex-rrr-pp-raw 2 1 0 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (163 (xa-enc-xorrr32-raw (nth 1 ins) (nth 2 ins) acc))
       (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
 
 ;; Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
@@ -3523,6 +3537,15 @@
   (let* ((rex (xa-rex 0 (xa-reg-hi src) 0 (xa-reg-hi dst)))
          (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
     (cons (xa-pk3 rex 137 mrm) acc)))
+
+;; Emit a 32-bit XOR with only the REX bits needed to address extended registers.
+(def xa-enc-xorrr32-raw (dst src acc)
+  (let* ((r (xa-reg-hi src))
+         (b (xa-reg-hi dst))
+         (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
+    (if (fx= (fxor r b) 0)
+      (cons (xa-pk2 49 mrm) acc)
+      (cons (xa-pk3 (xa-rex 0 r 0 b) 49 mrm) acc))))
 
 ;; Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
 (def xa-chk-reg16 (r what)
@@ -3733,19 +3756,23 @@
 (def xa-vex-b1 (r b m5)
   (fxor (fxor (fxshl (fx- 1 r) 7) 64) (fxor (fxshl (fx- 1 b) 5) m5)))
 
-;; Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L=1(256-bit)<<2 | pp) for AVX/AVX2/FMA.
-(def xa-vex-b2-pp (w vreg pp)
-  (fxor (fxshl w 7) (fxor (fxshl (fx- 15 (fxand vreg 15)) 3) (fxor 4 pp))))
+;; Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
+(def xa-vex-b2-pp (w vreg l pp)
+  (fxor (fxshl w 7) (fxor (fxshl (fx- 15 (fxand vreg 15)) 3) (fxor (fxshl l 2) pp))))
 
 ;; Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
-(def xa-vex-b2 (w vreg) (xa-vex-b2-pp w vreg 1))
+(def xa-vex-b2 (w vreg) (xa-vex-b2-pp w vreg 1 1))
+
+;; Encode a 3-operand VEX register instruction with the selected vector length.
+(def xa-enc-vex-rrr-pp-raw (m5 pp w l opc dst src1 src2 acc)
+  (let* ((b1 (xa-vex-b1 (xa-reg-hi dst) (xa-reg-hi src2) m5))
+         (b2 (xa-vex-b2-pp w src1 l pp))
+         (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo src2))))
+    (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
 
 ;; Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
 (def xa-enc-vex-yyy-pp-raw (m5 pp w opc ydst ysrc1 ysrc2 acc)
-  (let* ((b1 (xa-vex-b1 (xa-reg-hi ydst) (xa-reg-hi ysrc2) m5))
-         (b2 (xa-vex-b2-pp w ysrc1 pp))
-         (mrm (xa-modrm 3 (xa-reg-lo ydst) (xa-reg-lo ysrc2))))
-    (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
+  (xa-enc-vex-rrr-pp-raw m5 pp w 1 opc ydst ysrc1 ysrc2 acc))
 
 ;; Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
 (def xa-enc-vex-yyy-raw (m5 w opc ydst ysrc1 ysrc2 acc)
@@ -3754,7 +3781,7 @@
 ;; Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
 (def xa-enc-vex-ymem-pp-raw (m5 pp opc yreg base disp acc)
   (let* ((b1 (xa-vex-b1 (xa-reg-hi yreg) (xa-reg-hi base) m5))
-         (b2 (xa-vex-b2-pp 0 0 pp))
+         (b2 (xa-vex-b2-pp 0 0 1 pp))
          (a1 (cons (xa-pk4 196 b1 b2 opc) acc)))
     (xa-enc-mem-tail-raw (xa-reg-lo yreg) (xa-reg-lo base) disp a1)))
 
@@ -3765,7 +3792,7 @@
 ;; Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
 (def xa-enc-vex-yy-pp-raw (m5 pp opc dst src acc)
   (let* ((b1 (xa-vex-b1 (xa-reg-hi dst) (xa-reg-hi src) m5))
-         (b2 (xa-vex-b2-pp 0 0 pp))
+         (b2 (xa-vex-b2-pp 0 0 1 pp))
          (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo src))))
     (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
 

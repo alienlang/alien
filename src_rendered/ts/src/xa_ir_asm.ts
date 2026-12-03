@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 482 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 485 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -421,6 +421,8 @@ export function xaOpIdV(op: unknown): unknown {
     return 109n;
   } else if (al_equal(op, "vfmadd231pd-yyy")) {
     return 110n;
+  } else if (al_equal(op, "vfmadd231sd-xxx")) {
+    return 161n;
   } else if (al_equal(op, "vbroadcastsd-ym")) {
     return 111n;
   } else if (al_equal(op, "vextractf128-xyi")) {
@@ -444,6 +446,8 @@ export function xaOpIdV2(op: unknown): unknown {
     return 124n;
   } else if (al_equal(op, "vfmadd231ps-yyy")) {
     return 125n;
+  } else if (al_equal(op, "vfmadd231ss-xxx")) {
+    return 162n;
   } else if (al_equal(op, "vbroadcastss-ym")) {
     return 126n;
   } else if (al_equal(op, "vmovdqu-ym")) {
@@ -467,7 +471,7 @@ export function xaOpIdV2(op: unknown): unknown {
   }
 }
 
-/** Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160. */
+/** Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode. */
 export function xaOpId(op: unknown): unknown {
   if (numberp(op)) {
     return op;
@@ -643,6 +647,8 @@ export function xaOpId(op: unknown): unknown {
       {
         if (al_equal(op, "xor-rr")) {
           return 27n;
+        } else if (al_equal(op, "xor-rr32")) {
+          return 163n;
         } else if (al_equal(op, "xor-ri")) {
           return 33n;
         } else if (al_equal(op, "xgetbv")) {
@@ -4163,6 +4169,7 @@ export function xaPeepFwdDst(x: unknown): unknown {
     case 40n:
     case 42n:
     case 44n:
+    case 163n:
     {
       return nth(1n, x);
     }
@@ -4335,6 +4342,8 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 131n:
     case 133n:
     case 134n:
+    case 161n:
+    case 162n:
     {
       return null;
     }
@@ -4386,6 +4395,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 141n:
     case 143n:
     case 148n:
+    case 163n:
     {
       return al_bool((nth(1n, ins) === reg));
     }
@@ -4975,7 +4985,7 @@ export function xaGasLbl(lbl: unknown): unknown {
   }
 }
 
-/** Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line. */
+/** Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line. */
 export function xaGasInst(ins: unknown): unknown {
   const op = head(ins);
   switch (op) {
@@ -5538,6 +5548,18 @@ export function xaGasInst(ins: unknown): unknown {
     {
       return xaGasXx("  sha256msg2 ", nth(1n, ins), nth(2n, ins));
     }
+    case 161n:
+    {
+      return xaGasXxx("  vfmadd231sd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 162n:
+    {
+      return xaGasXxx("  vfmadd231ss ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 163n:
+    {
+      return xaCat5("  xor ", xaReg32Name(nth(1n, ins)), ", ", xaReg32Name(nth(2n, ins)), "\n");
+    }
     default:
     {
       return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
@@ -5640,6 +5662,11 @@ export function xaGasYm(pfx: unknown, ptr: unknown, ymm: unknown, base: unknown,
 /** Render a three-operand YMM AVX/AVX2/FMA instruction line in Intel-syntax GAS. */
 export function xaGasYyy(pfx: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unknown): unknown {
   return xaCat5(pfx, xaYmmName(ydst), ", ", xaYmmName(ysrc1), xaCat3(", ", xaYmmName(ysrc2), "\n"));
+}
+
+/** Render a scalar three-operand VEX instruction with XMM operands in Intel syntax. */
+export function xaGasXxx(pfx: unknown, dst: unknown, src1: unknown, src2: unknown): unknown {
+  return xaCat5(pfx, xaXmmName(dst), ", ", xaXmmName(src1), xaCat3(", ", xaXmmName(src2), "\n"));
 }
 
 /** Format a generic two-operand Intel-syntax GAS ALU instruction line. */
@@ -6002,6 +6029,8 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 131n:
     case 132n:
     case 133n:
+    case 161n:
+    case 162n:
     {
       return 5n;
     }
@@ -6094,6 +6123,14 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
         return 7n;
       } else {
         return 6n;
+      }
+    }
+    case 163n:
+    {
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 3n;
+      } else {
+        return 2n;
       }
     }
     default:
@@ -6375,7 +6412,7 @@ export function xaEncMovrrRaw(dst: unknown, src: unknown, acc: unknown): unknown
   return cons(xaPk3(rex, 137n, mrm), acc);
 }
 
-/** Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160. */
+/** Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks. */
 export function xaEncInstRaw(ins: unknown, vaddr: unknown, lbls: unknown, acc: unknown): unknown {
   const op = head(ins);
   switch (op) {
@@ -6942,6 +6979,18 @@ export function xaEncInstRaw(ins: unknown, vaddr: unknown, lbls: unknown, acc: u
     {
       return xaEnc0f38XxRaw(205n, nth(1n, ins), nth(2n, ins), acc);
     }
+    case 161n:
+    {
+      return xaEncVexRrrPpRaw(2n, 1n, 1n, 0n, 185n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 162n:
+    {
+      return xaEncVexRrrPpRaw(2n, 1n, 0n, 0n, 185n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 163n:
+    {
+      return xaEncXorrr32Raw(nth(1n, ins), nth(2n, ins), acc);
+    }
     default:
     {
       return xaEncUnaryRaw(op, nth(1n, ins), acc);
@@ -7005,6 +7054,18 @@ export function xaEncMovrr32Raw(dst: unknown, src: unknown, acc: unknown): unkno
   const rex = xaRex(0n, xaRegHi(src), 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
   return cons(xaPk3(rex, 137n, mrm), acc);
+}
+
+/** Emit a 32-bit XOR with only the REX bits needed to address extended registers. */
+export function xaEncXorrr32Raw(dst: unknown, src: unknown, acc: unknown): unknown {
+  const r = xaRegHi(src);
+  const b = xaRegHi(dst);
+  const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
+  if (((r | b) === 0n)) {
+    return cons(xaPk2(49n, mrm), acc);
+  } else {
+    return cons(xaPk3(xaRex(0n, r, 0n, b), 49n, mrm), acc);
+  }
 }
 
 /** Assert that a register number lies in 0..15 before emitting REX/ModRM bits. */
@@ -7291,22 +7352,27 @@ export function xaVexB1(r: unknown, b: unknown, m5: unknown): unknown {
   return ((al_wrap((al_wrap((1n - r)) << 7n)) | 64n) | (al_wrap((al_wrap((1n - b)) << 5n)) | m5));
 }
 
-/** Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L=1(256-bit)<<2 | pp) for AVX/AVX2/FMA. */
-export function xaVexB2Pp(w: unknown, vreg: unknown, pp: unknown): unknown {
-  return (al_wrap((w << 7n)) | (al_wrap((al_wrap((15n - (vreg & 15n))) << 3n)) | (4n | pp)));
+/** Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA. */
+export function xaVexB2Pp(w: unknown, vreg: unknown, l: unknown, pp: unknown): unknown {
+  return (al_wrap((w << 7n)) | (al_wrap((al_wrap((15n - (vreg & 15n))) << 3n)) | (al_wrap((l << 2n)) | pp)));
 }
 
 /** Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops. */
 export function xaVexB2(w: unknown, vreg: unknown): unknown {
-  return xaVexB2Pp(w, vreg, 1n);
+  return xaVexB2Pp(w, vreg, 1n, 1n);
+}
+
+/** Encode a 3-operand VEX register instruction with the selected vector length. */
+export function xaEncVexRrrPpRaw(m5: unknown, pp: unknown, w: unknown, l: unknown, opc: unknown, dst: unknown, src1: unknown, src2: unknown, acc: unknown): unknown {
+  const b1 = xaVexB1(xaRegHi(dst), xaRegHi(src2), m5);
+  const b2 = xaVexB2Pp(w, src1, l, pp);
+  const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src2));
+  return cons(xaPk5(196n, b1, b2, opc, mrm), acc);
 }
 
 /** Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM). */
 export function xaEncVexYyyPpRaw(m5: unknown, pp: unknown, w: unknown, opc: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unknown, acc: unknown): unknown {
-  const b1 = xaVexB1(xaRegHi(ydst), xaRegHi(ysrc2), m5);
-  const b2 = xaVexB2Pp(w, ysrc1, pp);
-  const mrm = xaModrm(3n, xaRegLo(ydst), xaRegLo(ysrc2));
-  return cons(xaPk5(196n, b1, b2, opc, mrm), acc);
+  return xaEncVexRrrPpRaw(m5, pp, w, 1n, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /** Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1). */
@@ -7317,7 +7383,7 @@ export function xaEncVexYyyRaw(m5: unknown, w: unknown, opc: unknown, ydst: unkn
 /** Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail. */
 export function xaEncVexYmemPpRaw(m5: unknown, pp: unknown, opc: unknown, yreg: unknown, base: unknown, disp: unknown, acc: unknown): unknown {
   const b1 = xaVexB1(xaRegHi(yreg), xaRegHi(base), m5);
-  const b2 = xaVexB2Pp(0n, 0n, pp);
+  const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
   const a1 = cons(xaPk4(196n, b1, b2, opc), acc);
   return xaEncMemTailRaw(xaRegLo(yreg), xaRegLo(base), disp, a1);
 }
@@ -7330,7 +7396,7 @@ export function xaEncVexYmemRaw(m5: unknown, opc: unknown, yreg: unknown, base: 
 /** Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0. */
 export function xaEncVexYyPpRaw(m5: unknown, pp: unknown, opc: unknown, dst: unknown, src: unknown, acc: unknown): unknown {
   const b1 = xaVexB1(xaRegHi(dst), xaRegHi(src), m5);
-  const b2 = xaVexB2Pp(0n, 0n, pp);
+  const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk5(196n, b1, b2, opc, mrm), acc);
 }
