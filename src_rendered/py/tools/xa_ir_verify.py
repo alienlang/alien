@@ -1711,6 +1711,25 @@ def xav_inst_rw_masks(ins):
             return (0, 0, 0, xav_bit(d))
         else:
             return (0, 0, (xav_bit(s1) | xav_bit(s2)), xav_bit(d))
+    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 173):
+        return (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
+    elif al_equal(__xar_case_k, 168):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        if al_num_eq(d, s):
+            return (0, 0, 0, xav_bit(d))
+        else:
+            return (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+    elif al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170):
+        d = nth(1, ins)
+        s = nth(2, ins)
+        return (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+    elif al_equal(__xar_case_k, 171):
+        return (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
+    elif al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 174):
+        return (0, 0, (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)))
+    elif al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176):
+        return (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
     else:
         return (0, 0, 0, 0)
 
@@ -1859,6 +1878,8 @@ def xav_mem_access_info(ins):
     elif al_equal(__xar_case_k, 121):
         return (2, nth(2, ins), nth(3, ins), 32)
     elif al_equal(__xar_case_k, 134):
+        return (2, nth(2, ins), nth(3, ins), 16)
+    elif al_equal(__xar_case_k, 171):
         return (2, nth(2, ins), nth(3, ins), 16)
     elif al_equal(__xar_case_k, 126):
         return (2, nth(2, ins), nth(3, ins), 4)
@@ -3019,7 +3040,13 @@ def xav_gen_r5_ops(ccs: XaiStrList, a0: list[Any]) -> list[Any]:
     __th_20 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_19)
     __th_21 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_20)
     __th_22 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_21)
-    return xav_gen_cross(163, [regs16, regs16], __th_22)
+    __th_23 = xav_gen_cross(163, [regs16, regs16], __th_22)
+    __th_24 = xav_gen_rr_ops([164, 165, 166, 167, 168, 169, 170, 173], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_23)
+    __th_25 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_24)
+    __th_26 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_25)
+    __th_27 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_26)
+    __th_28 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_27)
+    return xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_28)
 
 # Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 # plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
@@ -4628,15 +4655,30 @@ def xav_air_verify_mod(mod_form):
             else:
                 return xav_air_verify_fns_loop(fns, fn_eff_map, 0)
 
-# Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
+# Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
 def xav_amir_check_inst_bounds(ins, fn_name: str, idx: int, local_lbls: XaiStrSet, fn_entries: XaiStrSet):
     if (not pairp(ins)):
         return (fn_name + "@" + str(idx) + ": MIR instruction is not a list")
     else:
         op = head(ins)
         alen = xav_list_len(ins)
-        if ((not numberp(op)) or (op < 0) or (op > 163) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..163: " + str(op))
+        if ((not numberp(op)) or (op < 0) or (op > 176) or al_num_eq(op, 146) or al_num_eq(op, 147) or al_num_eq(op, 149)):
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..176: " + str(op))
+        elif (((op >= 164) and (op <= 170)) or al_num_eq(op, 173)):
+            if (al_num_eq(alen, 3) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins)))):
+                return None
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid SIMD reg-reg operand in op " + str(op))
+        elif al_num_eq(op, 171):
+            if (al_num_eq(alen, 4) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins))) and al_truthy(xav_i32_ok_p(nth(3, ins)))):
+                return None
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid vpmovsxdq-ym operand in op 171")
+        elif (al_num_eq(op, 172) or al_num_eq(op, 174) or al_num_eq(op, 175) or al_num_eq(op, 176)):
+            if (al_num_eq(alen, 4) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins))) and al_truthy(xav_reg_ok_p(nth(3, ins)))):
+                return None
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid VEX yyy operand in op " + str(op))
         elif (al_num_eq(op, 40) or al_num_eq(op, 42) or al_num_eq(op, 44) or al_num_eq(op, 120)):
             if (not ((al_num_eq(alen, 4) or al_num_eq(alen, 5)) and al_truthy(xav_reg_ok_p(nth(1, ins))) and al_truthy(xav_reg_ok_p(nth(2, ins))) and al_truthy(xav_reg_ok_p(nth(3, ins))) and (al_num_eq(alen, 4) or al_truthy(xav_i32_ok_p(nth(4, ins)))))):
                 return (fn_name + "@" + str(idx) + ": invalid SIB load operand in op " + str(op))

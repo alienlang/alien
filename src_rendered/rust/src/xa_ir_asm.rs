@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 532 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 533 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -161,6 +161,8 @@ pub fn xa_op_id_a(op: String) -> i64 {
         99
     } else if (op == "addss-xx") {
         118
+    } else if (op == "addps-xx") {
+        169
     } else {
         xa_op_id_bad(op)
     }
@@ -266,6 +268,8 @@ pub fn xa_op_id_m2(op: String) -> i64 {
         115
     } else if (op == "mulss-xx") {
         119
+    } else if (op == "mulps-xx") {
+        170
     } else if (op == "movsxd-rx32") {
         120
     } else if (op == "mov-rm32") {
@@ -323,6 +327,8 @@ pub fn xa_op_id_p(op: String) -> i64 {
         156
     } else if (op == "palignr-xxi") {
         157
+    } else if (op == "pxor-xx") {
+        168
     } else {
         xa_op_id_bad(op)
     }
@@ -426,6 +432,26 @@ pub fn xa_op_id_v2(op: String) -> i64 {
         133
     } else if (op == "vcvtps2pd-ym") {
         134
+    } else if (op == "vmovapd-yy") {
+        164
+    } else if (op == "vbroadcastsd-yx") {
+        165
+    } else if (op == "vbroadcastss-yx") {
+        166
+    } else if (op == "vcvtps2pd-yx") {
+        167
+    } else if (op == "vpmovsxdq-ym") {
+        171
+    } else if (op == "vpaddq-yyy") {
+        172
+    } else if (op == "vpmovsxdq-yx") {
+        173
+    } else if (op == "vpor-yyy") {
+        174
+    } else if (op == "vfmadd213pd-yyy") {
+        175
+    } else if (op == "vfmadd213ps-yyy") {
+        176
     } else {
         xa_op_id_bad(op)
     }
@@ -4025,7 +4051,7 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, next_ins: Va
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 => {
             None
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 => {
@@ -4490,13 +4516,13 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
     }
 }, 0]
         }
-        81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
+        81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
             vec![nth(2, ins), nth(3, ins), {
     match op {
         106 | 121 | 127 => {
             32
         }
-        81 | 97 | 134 => {
+        81 | 97 | 134 | 171 => {
             16
         }
         114 | 126 => {
@@ -4586,7 +4612,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         76 | 145 => {
             vec![2, 3]
         }
-        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 => {
+        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 => {
             None
         }
         _ => {
@@ -5841,6 +5867,45 @@ pub fn xa_gas_inst(ins: Val) -> Val {
         163 => {
             xa_cat5("  xor ", xa_reg32_name(nth(1, ins)), ", ", xa_reg32_name(nth(2, ins)), "\n")
         }
+        164 => {
+            xa_cat5("  vmovapd ", xa_ymm_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), "\n")
+        }
+        165 => {
+            xa_cat5("  vbroadcastsd ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        166 => {
+            xa_cat5("  vbroadcastss ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        167 => {
+            xa_cat5("  vcvtps2pd ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        168 => {
+            xa_gas_xx("  pxor ", nth(1, ins), nth(2, ins))
+        }
+        169 => {
+            xa_gas_xx("  addps ", nth(1, ins), nth(2, ins))
+        }
+        170 => {
+            xa_gas_xx("  mulps ", nth(1, ins), nth(2, ins))
+        }
+        171 => {
+            xa_gas_ym("  vpmovsxdq ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        172 => {
+            xa_gas_yyy("  vpaddq ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        173 => {
+            xa_cat5("  vpmovsxdq ", xa_ymm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), "\n")
+        }
+        174 => {
+            xa_gas_yyy("  vpor ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        175 => {
+            xa_gas_yyy("  vfmadd213pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        176 => {
+            xa_gas_yyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
         _ => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
         }
@@ -6248,6 +6313,26 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
             } else {
                 4
             }
+        }
+        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 => {
+            5
+        }
+        168 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                5
+            } else {
+                4
+            }
+        }
+        169 | 170 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                4
+            } else {
+                3
+            }
+        }
+        171 => {
+            al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
         }
         155 | 156 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
@@ -6947,6 +7032,45 @@ pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         163 => {
             xa_enc_xorrr32_raw(nth(1, ins), nth(2, ins), acc)
         }
+        164 => {
+            xa_enc_vex_yy_pp_raw(1, 1, 40, nth(1, ins), nth(2, ins), acc)
+        }
+        165 => {
+            xa_enc_vex_yy_pp_raw(2, 1, 25, nth(1, ins), nth(2, ins), acc)
+        }
+        166 => {
+            xa_enc_vex_yy_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), acc)
+        }
+        167 => {
+            xa_enc_vex_yy_pp_raw(1, 0, 90, nth(1, ins), nth(2, ins), acc)
+        }
+        168 => {
+            xa_enc_xx_raw(102, 239, nth(1, ins), nth(2, ins), acc)
+        }
+        169 => {
+            xa_enc_0f_xx_raw(88, nth(1, ins), nth(2, ins), acc)
+        }
+        170 => {
+            xa_enc_0f_xx_raw(89, nth(1, ins), nth(2, ins), acc)
+        }
+        171 => {
+            xa_enc_vex_ymem_pp_raw(2, 1, 37, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        172 => {
+            xa_enc_vex_yyy_pp_raw(1, 1, 0, 212, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        173 => {
+            xa_enc_vex_yy_pp_raw(2, 1, 37, nth(1, ins), nth(2, ins), acc)
+        }
+        174 => {
+            xa_enc_vex_yyy_pp_raw(1, 1, 0, 235, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        175 => {
+            xa_enc_vex_yyy_raw(2, 1, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        176 => {
+            xa_enc_vex_yyy_pp_raw(2, 1, 0, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
         _ => {
             xa_enc_unary_raw(op, nth(1, ins), acc)
         }
@@ -7273,6 +7397,20 @@ pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
         cons(xa_pk5(xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
     } else {
         cons(xa_pk4(15, 56, opc3, mrm), acc)
+    }
+}
+
+/// Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
+pub fn xa_enc_0f_xx_raw(opc2: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "0f-xx");
+    let s = xa_chk_reg16(xsrc, "0f-xx");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk4(xa_rex(0, dhi, 0, shi), 15, opc2, mrm), acc)
+    } else {
+        cons(xa_pk3(15, opc2, mrm), acc)
     }
 }
 

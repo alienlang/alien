@@ -1141,8 +1141,66 @@
         (xa-air-ra-rpo-split-succs (cdr succs) cold-v hot-acc (cons s cold-acc))
         (xa-air-ra-rpo-split-succs (cdr succs) cold-v (cons s hot-acc) cold-acc)))))
 
+;; Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
+;; frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
+(def xa-air-ra-rpo-path-child (frames hd)
+  (cond
+    ((null frames) nil)
+    ((fx= (car (car frames)) hd) hd)
+    ((and (pairp (cdr frames)) (fx= (car (car (cdr frames))) hd)) (car (car frames)))
+    (t (xa-air-ra-rpo-path-child (cdr frames) hd))))
+
+;; Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
+;; header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+(def xa-air-ra-rpo-heads-loop (stk blks nblks vis onstk heads)
+  (if (null stk)
+    heads
+    (let* ((top (car stk))
+           (rem-stk (cdr stk))
+           (bid (car top))
+           (rem-succs (cdr top)))
+      (if (null rem-succs)
+        (xa-air-ra-rpo-heads-loop rem-stk blks nblks vis (put onstk bid nil) heads)
+        (let* ((s (car rem-succs))
+               (nstk (cons (cons bid (cdr rem-succs)) rem-stk)))
+          (cond
+            ((or (fx< s 0) (fx>= s nblks)) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
+            ((not (null (get onstk s)))
+             (let* ((child (xa-air-ra-rpo-path-child nstk s))
+                    (cur (get heads s)))
+               (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk
+                 (put heads s (if (null child) cur (cons child cur))))))
+            ((has vis s) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
+            (t (xa-air-ra-rpo-heads-loop (cons (cons s (xa-air-ra-mblk-succs (vec-ref blks s))) nstk) blks nblks
+                 (put vis s t) (put onstk s t) heads))))))))
+
+;; Membership test of a block id in a small id list.
+(def xa-air-ra-rpo-mem-p (x xs)
+  (cond
+    ((null xs) nil)
+    ((fx= (car xs) x) t)
+    (t (xa-air-ra-rpo-mem-p x (cdr xs)))))
+
+;; Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
+(def xa-air-ra-rpo-loop-split (succs inl out-acc in-acc)
+  (if (null succs)
+    (xa-append-fast (reverse out-acc) (reverse in-acc))
+    (let ((s (car succs)))
+      (if (xa-air-ra-rpo-mem-p s inl)
+        (xa-air-ra-rpo-loop-split (cdr succs) inl out-acc (cons s in-acc))
+        (xa-air-ra-rpo-loop-split (cdr succs) inl (cons s out-acc) in-acc)))))
+
+;; DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
+;; the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
+;; loop-carried values then cover only the loop, not the code after it).
+(def xa-air-ra-rpo-order-succs (bid blks cold-v heads nblks)
+  (let ((ss (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks bid)) cold-v nil nil)))
+    (if (and (pairp ss) (pairp (cdr ss)) (has heads bid))
+      (xa-air-ra-rpo-loop-split ss (get heads bid) nil nil)
+      ss)))
+
 ;; Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
-(def xa-air-ra-rpo-dfs-loop (stk blks cold-v nblks vis rpo)
+(def xa-air-ra-rpo-dfs-loop (stk blks cold-v heads nblks vis rpo)
   (if (null stk)
     (cons vis rpo)
     (let* ((top (car stk))
@@ -1150,23 +1208,23 @@
            (bid (car top))
            (rem-succs (cdr top)))
       (if (null rem-succs)
-        (xa-air-ra-rpo-dfs-loop rem-stk blks cold-v nblks vis (cons bid rpo))
+        (xa-air-ra-rpo-dfs-loop rem-stk blks cold-v heads nblks vis (cons bid rpo))
         (let* ((s (car rem-succs))
                (nstk (cons (cons bid (cdr rem-succs)) rem-stk)))
           (if (and (fx>= s 0) (fx< s nblks) (not (has vis s)))
-            (let ((ssuccs (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks s)) cold-v nil nil)))
-              (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks cold-v nblks (put vis s t) rpo))
-            (xa-air-ra-rpo-dfs-loop nstk blks cold-v nblks vis rpo)))))))
+            (let ((ssuccs (xa-air-ra-rpo-order-succs s blks cold-v heads nblks)))
+              (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks cold-v heads nblks (put vis s t) rpo))
+            (xa-air-ra-rpo-dfs-loop nstk blks cold-v heads nblks vis rpo)))))))
 
 ;; Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-(def xa-air-ra-rpo-unreached-loop (i nblks blks cold-v vis acc)
+(def xa-air-ra-rpo-unreached-loop (i nblks blks cold-v heads vis acc)
   (cond
     ((fx>= i nblks) acc)
     ((not (has vis i))
-     (let* ((ssuccs (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks i)) cold-v nil nil))
-            (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks cold-v nblks (put vis i t) nil)))
-       (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v (car res) (xa-append-fast acc (cdr res)))))
-    (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v vis acc))))
+     (let* ((ssuccs (xa-air-ra-rpo-order-succs i blks cold-v heads nblks))
+            (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks cold-v heads nblks (put vis i t) nil)))
+       (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads (car res) (xa-append-fast acc (cdr res)))))
+    (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads vis acc))))
 
 ;; Stable partition separating non-cold blocks ahead of explicitly `cold`-marked blocks.
 (def xa-air-ra-rpo-partition-cold (order blks hot-acc cold-acc)
@@ -1185,10 +1243,12 @@
     (if (fx= nblks 0)
       nil
       (let* ((cold-v (xa-air-ra-rpo-cold-vec-loop blks 0 nblks nil))
-             (s0 (xa-air-ra-rpo-split-succs (xa-air-ra-mblk-succs (vec-ref blks 0)) cold-v nil nil))
-             (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v nblks (put (map) 0 t) nil))
+             (heads (xa-air-ra-rpo-heads-loop (list (cons 0 (xa-air-ra-mblk-succs (vec-ref blks 0)))) blks nblks
+                      (put (map) 0 t) (put (map) 0 t) (map)))
+             (s0 (xa-air-ra-rpo-order-succs 0 blks cold-v heads nblks))
+             (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v heads nblks (put (map) 0 t) nil))
              (reach-rpo (cdr res0))
-             (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v (car res0) reach-rpo)))
+             (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v heads (car res0) reach-rpo)))
         all-rpo))))
 
 ;;; ============================================================================
@@ -1988,44 +2048,38 @@
       (xa-air-ra-iv-rev-blks (cdr rord) blks live-in live-out blk-spans starts
         (xa-air-ra-iv-note-end-vids (vec-ref live-in bid) blk-start starts s3)))))
 
-;; Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
-(def xa-air-ra-iv-extend-ec-dsts (pairs end-pos spans)
-  (if (null pairs)
-    spans
-    (xa-air-ra-iv-extend-ec-dsts (cdr pairs) end-pos
-      (xa-air-ra-iv-extend-span (car (car pairs)) end-pos spans))))
+;; Drops a block's own parameters from its live-in list: liveness reports a parameter used in its block as
+;; live-in (no instruction defines it), but the parameter is born at the block start, not carried around the loop.
+(def xa-air-ra-iv-drop-params (vids params acc)
+  (cond
+    ((null vids) (reverse acc))
+    ((xa-air-ra-in-list-p (car vids) params) (xa-air-ra-iv-drop-params (cdr vids) params acc))
+    (t (xa-air-ra-iv-drop-params (cdr vids) params (cons (car vids) acc)))))
 
-;; Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension.
-(def xa-air-ra-iv-backedge-ecs (ecs src-end blk-spans spans)
-  (if (null ecs)
-    spans
-    (let* ((e (car ecs))
-           (sbid (nth 0 e))
-           (sh (get blk-spans sbid)))
-      (if (null sh)
-        (xa-air-ra-iv-backedge-ecs (cdr ecs) src-end blk-spans spans)
-        (let ((s-start (car sh)))
-          (if (fx<= s-start src-end)
-            (xa-air-ra-iv-backedge-ecs (cdr ecs) src-end blk-spans
-              (xa-air-ra-iv-extend-ec-dsts (nth 1 e) src-end spans))
-            (xa-air-ra-iv-backedge-ecs (cdr ecs) src-end blk-spans spans)))))))
-
-;; Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`.
-(def xa-air-ra-iv-backedge-succs (succs src-end blk-spans live-in spans)
+;; Extends all vregs live-in to a loop header (other than its own parameters) across the entire linear span
+;; `[header-start, latch-end]`.
+(def xa-air-ra-iv-backedge-succs (succs src-end blks blk-spans live-in spans)
   (if (null succs)
     spans
     (let* ((sbid (car succs))
            (sh (get blk-spans sbid)))
       (if (null sh)
-        (xa-air-ra-iv-backedge-succs (cdr succs) src-end blk-spans live-in spans)
+        (xa-air-ra-iv-backedge-succs (cdr succs) src-end blks blk-spans live-in spans)
         (let ((s-start (car sh)))
           (if (fx<= s-start src-end)
-            (let ((s-in (vec-ref live-in sbid)))
-              (xa-air-ra-iv-backedge-succs (cdr succs) src-end blk-spans live-in
+            (let* ((sparams (xa-air-ra-mblk-params (vec-ref blks sbid)))
+                   (s-in0 (vec-ref live-in sbid))
+                   (s-in (if (null sparams) s-in0 (xa-air-ra-iv-drop-params s-in0 sparams nil))))
+              (xa-air-ra-iv-backedge-succs (cdr succs) src-end blks blk-spans live-in
                 (xa-air-ra-iv-extend-vids-range s-in s-start src-end spans)))
-            (xa-air-ra-iv-backedge-succs (cdr succs) src-end blk-spans live-in spans)))))))
+            (xa-air-ra-iv-backedge-succs (cdr succs) src-end blks blk-spans live-in spans)))))))
 
 ;; Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
+;; Only the header's live-ins are extended: a header parameter is dead from its last use until the back-edge
+;; parallel copy rewrites it, and both backends emit edge copies on the edge itself (after the conditional
+;; branch), where only the header's live-ins and the copy sources are live. Leaving the parameter's span short
+;; lets the loop-carried update (`i' = i + k`, `acc' = fma(a, b, acc)`) take the parameter's register (tied),
+;; so the back-edge copy is a self-move and the loop carries no register shuffles.
 (def xa-air-ra-iv-backedge-loop (ord blks blk-spans live-in spans)
   (if (null ord)
     spans
@@ -2036,11 +2090,9 @@
       (->> spans
         (xa-air-ra-iv-backedge-succs (xa-air-ra-mblk-succs blk)
           src-end
+          blks
           blk-spans
           live-in)
-        (xa-air-ra-iv-backedge-ecs (xa-air-ra-mblk-edge-copies blk)
-          src-end
-          blk-spans)
         (xa-air-ra-iv-backedge-loop (cdr ord) blks blk-spans live-in)))))
 
 ;; Records non-overlapping edge-copy coalescing hints in `tied-m` from `(dst . src)` pairs on one CFG edge.
@@ -2236,6 +2288,16 @@
      t)
     (t (xa-air-ra-parcopy-has-simd-p (cdr copies)))))
 
+;; Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
+;; must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+(def xa-air-ra-parcopy-has-ymm-p (copies)
+  (cond
+    ((null copies) nil)
+    ((or (and (stringp (car (car copies))) (xa-air-ra-parcopy-starts-with-p (car (car copies)) "ymm"))
+         (and (stringp (cdr (car copies))) (xa-air-ra-parcopy-starts-with-p (cdr (car copies)) "ymm")))
+     t)
+    (t (xa-air-ra-parcopy-has-ymm-p (cdr copies)))))
+
 ;; Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 (def xa-air-ra-parcopy-seed (copies fp-locs fp-simd-acc gpr-acc)
   (if (null copies)
@@ -2378,8 +2440,9 @@
                  (r-gpr (xa-air-ra-parcopy-run-part gpr-part tmp-reg gpr-mem-tmp gpr-slot-tmp)))
             (if (and (pairp r-gpr) (eq (car r-gpr) 'err))
               r-gpr
-              (let* ((has-simd (xa-air-ra-parcopy-has-simd-p fp-simd-part))
-                     (fp-cycle-tmp (if has-simd (list 'simd-tmp) (list 'fp-tmp)))
+              (let* ((has-ymm (xa-air-ra-parcopy-has-ymm-p fp-simd-part))
+                     (has-simd (xa-air-ra-parcopy-has-simd-p fp-simd-part))
+                     (fp-cycle-tmp (cond (has-ymm (list 'ymm-tmp)) (has-simd (list 'simd-tmp)) (t (list 'fp-tmp))))
                      (fp-mem-tmp (if has-simd (list 'simd-tmp2) (list 'fp-tmp2)))
                      (r-fp-simd (xa-air-ra-parcopy-run-part fp-simd-part fp-cycle-tmp fp-mem-tmp nil)))
                 (if (and (pairp r-fp-simd) (eq (car r-fp-simd) 'err))

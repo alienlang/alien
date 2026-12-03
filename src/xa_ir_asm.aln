@@ -1,4 +1,4 @@
-;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..163), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
+;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..176), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; List of string chunks, label names, or mnemonics used across IR and assembler passes.
@@ -100,6 +100,7 @@
     ((equal op "addsd-xx") 86)
     ((equal op "addpd-xx") 99)
     ((equal op "addss-xx") 118)
+    ((equal op "addps-xx") 169)
     (t (xa-op-id-bad op))))
 
 ;; Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
@@ -157,6 +158,7 @@
     ((equal op "movss-xm") 114)
     ((equal op "movss-mx") 115)
     ((equal op "mulss-xx") 119)
+    ((equal op "mulps-xx") 170)
     ((equal op "movsxd-rx32") 120)
     ((equal op "mov-rm32") 135)
     ((equal op "mov-mr32") 136)
@@ -187,6 +189,7 @@
     ((equal op "pshufd-xxi") 155)
     ((equal op "pshufb-xx") 156)
     ((equal op "palignr-xxi") 157)
+    ((equal op "pxor-xx") 168)
     (t (xa-op-id-bad op))))
 
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
@@ -243,6 +246,16 @@
     ((equal op "vpmovmskb-ry") 132)
     ((equal op "vpbroadcastb-yx") 133)
     ((equal op "vcvtps2pd-ym") 134)
+    ((equal op "vmovapd-yy") 164)
+    ((equal op "vbroadcastsd-yx") 165)
+    ((equal op "vbroadcastss-yx") 166)
+    ((equal op "vcvtps2pd-yx") 167)
+    ((equal op "vpmovsxdq-ym") 171)
+    ((equal op "vpaddq-yyy") 172)
+    ((equal op "vpmovsxdq-yx") 173)
+    ((equal op "vpor-yyy") 174)
+    ((equal op "vfmadd213pd-yyy") 175)
+    ((equal op "vfmadd213ps-yyy") 176)
     (t (xa-op-id-bad op))))
 
 ;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
@@ -2564,7 +2577,8 @@
       ((3 10 13 17 22 28 39 41 43 45 71 75 136 142 144 150
         79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
-        121 122 123 124 125 126 127 128 129 130 131 133 134 161 162)
+        121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
+        164 165 166 167 168 169 170 171 172 173 174 175 176)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44
         56 57 58 61 62 67 69 70 77 78 80 84 93 120 132 135 137 138 139 141 143 148 163)
@@ -2892,8 +2906,8 @@
   (let ((op (car ins)))
     (case op
       ((2 135 143 38) (list (nth 2 ins) (nth 3 ins) (case op (2 8) (135 4) (143 2) (else 1)) 0))
-      ((81 95 97 106 111 114 121 126 127 134)
-       (list (nth 2 ins) (nth 3 ins) (case op ((106 121 127) 32) ((81 97 134) 16) ((114 126) 4) (else 8)) 0))
+      ((81 95 97 106 111 114 121 126 127 134 171)
+       (list (nth 2 ins) (nth 3 ins) (case op ((106 121 127) 32) ((81 97 134 171) 16) ((114 126) 4) (else 8)) 0))
       (3 (list (nth 1 ins) (nth 2 ins) 8 1))
       (142 (list (nth 1 ins) (nth 2 ins) 8 (if (or (equal (nth 3 ins) 7) (fx= (fxand (nth 3 ins) 7) 0)) 1 2)))
       ((39 136 144 96 98 107 115 122 128 151)
@@ -2918,7 +2932,8 @@
     ((41 43 45) '(2 3))
     ((76 145) '(2 3))
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
-      119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162)
+      119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
+      164 165 166 167 168 169 170 171 172 173 174 175 176)
      nil)
     (else 'unk)))
 
@@ -3608,6 +3623,19 @@
       (161 (xa-gas-xxx "  vfmadd231sd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (162 (xa-gas-xxx "  vfmadd231ss " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (163 (xa-cat5 "  xor " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
+      (164 (xa-cat5 "  vmovapd " (xa-ymm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
+      (165 (xa-cat5 "  vbroadcastsd " (xa-ymm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+      (166 (xa-cat5 "  vbroadcastss " (xa-ymm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+      (167 (xa-cat5 "  vcvtps2pd " (xa-ymm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+      (168 (xa-gas-xx "  pxor " (nth 1 ins) (nth 2 ins)))
+      (169 (xa-gas-xx "  addps " (nth 1 ins) (nth 2 ins)))
+      (170 (xa-gas-xx "  mulps " (nth 1 ins) (nth 2 ins)))
+      (171 (xa-gas-ym "  vpmovsxdq " "xmmword ptr " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (172 (xa-gas-yyy "  vpaddq " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (173 (xa-cat5 "  vpmovsxdq " (xa-ymm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+      (174 (xa-gas-yyy "  vpor " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (175 (xa-gas-yyy "  vfmadd213pd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+      (176 (xa-gas-yyy "  vfmadd213ps " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins)))))))
 
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -3801,6 +3829,10 @@
         (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
     ((152 153 154 158 159 160)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
+    ((164 165 166 167 172 173 174 175 176) 5)
+    (168 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
+    ((169 170) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
+    (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     ((155 156)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
     (157
@@ -4071,6 +4103,19 @@
       (161 (xa-enc-vex-rrr-pp-raw 2 1 1 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (162 (xa-enc-vex-rrr-pp-raw 2 1 0 0 185 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (163 (xa-enc-xorrr32-raw (nth 1 ins) (nth 2 ins) acc))
+      (164 (xa-enc-vex-yy-pp-raw 1 1 40 (nth 1 ins) (nth 2 ins) acc))
+      (165 (xa-enc-vex-yy-pp-raw 2 1 25 (nth 1 ins) (nth 2 ins) acc))
+      (166 (xa-enc-vex-yy-pp-raw 2 1 24 (nth 1 ins) (nth 2 ins) acc))
+      (167 (xa-enc-vex-yy-pp-raw 1 0 90 (nth 1 ins) (nth 2 ins) acc))
+      (168 (xa-enc-xx-raw 102 239 (nth 1 ins) (nth 2 ins) acc))
+      (169 (xa-enc-0f-xx-raw 88 (nth 1 ins) (nth 2 ins) acc))
+      (170 (xa-enc-0f-xx-raw 89 (nth 1 ins) (nth 2 ins) acc))
+      (171 (xa-enc-vex-ymem-pp-raw 2 1 37 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (172 (xa-enc-vex-yyy-pp-raw 1 1 0 212 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (173 (xa-enc-vex-yy-pp-raw 2 1 37 (nth 1 ins) (nth 2 ins) acc))
+      (174 (xa-enc-vex-yyy-pp-raw 1 1 0 235 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (175 (xa-enc-vex-yyy-raw 2 1 168 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (176 (xa-enc-vex-yyy-pp-raw 2 1 0 168 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
 
 ;; Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
@@ -4313,6 +4358,17 @@
     (if (or (= dhi 1) (= shi 1))
       (cons (xa-pk5 (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
       (cons (xa-pk4 15 56 opc3 mrm) acc))))
+
+;; Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
+(def xa-enc-0f-xx-raw (opc2 xdst xsrc acc)
+  (let* ((d (xa-chk-reg16 xdst "0f-xx"))
+         (s (xa-chk-reg16 xsrc "0f-xx"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk4 (xa-rex 0 dhi 0 shi) 15 opc2 mrm) acc)
+      (cons (xa-pk3 15 opc2 mrm) acc))))
 
 ;; Encode scalar f64 movsd memory load or store with 0xF2 prefix.
 (def xa-enc-movsdmem-raw (opc2 xmm base disp acc)

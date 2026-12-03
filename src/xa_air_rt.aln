@@ -21,7 +21,8 @@
     ((symbolp x) (symbol-to-string x))
     (t nil)))
 
-;; Parses and validates an Alien-S v2 type designator against the AIR type system.
+;; Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
+;; `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 (def xa-air-rt-parse-ty (x)
   (cond
     ((symbolp x)
@@ -29,7 +30,10 @@
        (if (xa-air-type-valid-p s) s (error (cat "xa-air-rt: invalid type " s)))))
     ((stringp x)
      (if (xa-air-type-valid-p x) x (error (cat "xa-air-rt: invalid type " x))))
-    (t (error "xa-air-rt: type must be symbol or string"))))
+    ((pairp x)
+     (let ((r (xa-air-parse-type x)))
+       (if (xa-air-err-p r) (error (cdr r)) (cdr r))))
+    (t (error "xa-air-rt: type must be symbol, string or (vec ELEM LANES)"))))
 
 ;; Wraps a list of SSA variable names into (var name) AIR operands in original order.
 (def xa-air-rt-rev-map-vars (vnames acc)
@@ -1834,6 +1838,23 @@
     ((equal kind 'sys-expr)
      (let ((ops (xa-air-rt-collect-ops vals nil)))
        (xa-air-rt-emit1 "sy_" "i64" "l.sys" (cons (list 'imm-sym extra) ops) st)))
+    ((equal kind 'vload)
+     (xa-air-rt-emit1 "vl_" extra "v.load"
+       (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals))) st))
+    ((equal kind 'vbin)
+     (xa-air-rt-emit1 "vb_" (cdr (nth 0 vals)) extra (list (car (nth 0 vals)) (car (nth 1 vals))) st))
+    ((equal kind 'vfma)
+     (xa-air-rt-emit1 "vf_" (cdr (nth 2 vals)) "v.fma"
+       (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+    ((equal kind 'vbcast)
+     (xa-air-rt-emit1 "vc_" extra "v.broadcast" (list (list 'imm-type extra) (car (nth 0 vals))) st))
+    ((equal kind 'vmask)
+     (xa-air-rt-emit1 "vm_" "i64" "v.movemask" (list (list 'imm-type (cdr (nth 0 vals))) (car (nth 0 vals))) st))
+    ((equal kind 'vwiden)
+     (xa-air-rt-emit1 "vw_" extra "v.widen" (list (list 'imm-type extra) (car (nth 0 vals))) st))
+    ((equal kind 'vget)
+     (xa-air-rt-emit1 "vg_" (car extra) "v.extract"
+       (list (list 'imm-type (car extra)) (car (nth 0 vals)) (list 'imm-i (cdr extra))) st))
     (t (error "xa-air-rt: unknown expr call kind"))))
 
 ;; Strips type tags from evaluated (operand . type) pairs to produce a flat AIR argument operand list.
@@ -1954,6 +1975,9 @@
      (xa-air-rt-close-blk
        (xa-air-mk-term "tailcall.clo" (xa-air-rt-collect-ops vals nil) nil nil)
        st))
+    ((equal kind 'vstore)
+     (xa-air-rt-emit0 "v.store"
+       (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
     (t (error "xa-air-rt: unknown stmt call kind"))))
 
 ;; Tail-recursive CPS trampoline dispatching statement, expression, value-continuation, and unit-continuation steps.
@@ -2546,6 +2570,34 @@
           (xa-air-rt-eval-args 'call-rt-expr (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
          ((equal hd "sys")
           (xa-air-rt-eval-args 'sys-expr (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
+         ;; SIMD vectors: (vload TY base off), (vadd a b), (vmul a b), (veq a b), (vor a b), (vfma a b c) = a*b+c,
+         ;; (vbcast TY x), (vzero TY), (vmask v) -> i64 lane-MSB bitmask, (vwiden TY v) widens the low lanes
+         ;; (f32 -> f64, i32 -> i64), (vget TY v k) extracts lane k (scalar TY) or half k (vector TY).
+         ((equal hd "vload")
+          (xa-air-rt-eval-args 'vload (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
+         ((or (equal hd "vadd") (equal hd "vmul") (equal hd "veq") (equal hd "vor"))
+          (xa-air-rt-eval-args 'vbin
+            (cond ((equal hd "vadd") "v.add") ((equal hd "vmul") "v.mul") ((equal hd "vor") "v.or") (t "v.cmpeq"))
+            (list (nth 1 form) (nth 2 form)) nil kstk st))
+         ((equal hd "vfma")
+          (xa-air-rt-eval-args 'vfma nil (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))
+         ((equal hd "vbcast")
+          (xa-air-rt-eval-args 'vbcast (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form)) nil kstk st))
+         ((equal hd "vzero")
+          (let* ((vty (xa-air-rt-parse-ty (nth 1 form)))
+                 (chk (if (xa-air-v-vec-type-p vty) t (error "xa-air-rt: vzero expects (vec ELEM LANES)")))
+                 (z (if (xa-air-v-float-type-p (nth 1 vty)) (list 'imm-f "0.0") (list 'imm-i 0)))
+                 (res (xa-air-rt-emit1 "vz_" vty "v.broadcast" (list (list 'imm-type vty) z) st)))
+            (xa-air-rt-apply-k-val (car res) kstk (cdr res))))
+         ((equal hd "vmask")
+          (xa-air-rt-eval-args 'vmask nil (list (nth 1 form)) nil kstk st))
+         ((equal hd "vwiden")
+          (xa-air-rt-eval-args 'vwiden (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form)) nil kstk st))
+         ((equal hd "vget")
+          (let ((k (nth 3 form)))
+            (if (not (and (numberp k) (>= k 0) (< k 64)))
+              (error "xa-air-rt: vget lane/half index must be a literal 0..63")
+              (xa-air-rt-eval-args 'vget (cons (xa-air-rt-parse-ty (nth 1 form)) k) (list (nth 2 form)) nil kstk st))))
          (t (error (cat "xa-air-rt: unsupported expr op " (if (stringp hd) hd (format-sexp form))))))))))
 
 ;; Lowers one Alien-S v2 statement (progn, let/let*/let-mv, set!, if/when/unless, while/break/continue, stores, ret/tailcall, impl).
@@ -2743,6 +2795,12 @@
            (if (null branch)
              (xa-air-rt-apply-k-unit kstk st)
              (xa-air-rt-step (list 'stmt (cons 'progn branch)) kstk st))))
+        ;; (vstore TY base off v) stores a SIMD vector; (vzeroupper) ends a 256-bit region (x86-64 only).
+        ((equal hd "vstore")
+         (xa-air-rt-eval-args 'vstore (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form) (nth 4 form))
+           t kstk st))
+        ((equal hd "vzeroupper")
+         (xa-air-rt-apply-k-unit kstk (xa-air-rt-emit0 "v.zeroupper" nil st)))
         (t (error (cat "xa-air-rt: unsupported stmt op " hd)))))))
 
 ;;; ============================================================================

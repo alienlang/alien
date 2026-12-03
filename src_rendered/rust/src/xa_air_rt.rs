@@ -31,7 +31,8 @@ pub fn xa_air_rt_lbl_str(x: Val) -> Val {
     }
 }
 
-/// Parses and validates an Alien-S v2 type designator against the AIR type system.
+/// Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
+/// `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 pub fn xa_air_rt_parse_ty(x: Val) -> Val {
     if symbolp(x) {
         let s = symbol_to_string(x);
@@ -46,8 +47,15 @@ pub fn xa_air_rt_parse_ty(x: Val) -> Val {
         } else {
             panic!("{}", concat("xa-air-rt: invalid type ", x));
         }
+    } else if pairp(x) {
+        let r = xa_air_parse_type(x);
+        if al_truthy(xa_air_err_p(r)) {
+            panic!("{}", tail(r));
+        } else {
+            tail(r)
+        }
     } else {
-        panic!("{}", "xa-air-rt: type must be symbol or string");
+        panic!("{}", "xa-air-rt: type must be symbol, string or (vec ELEM LANES)");
     }
 }
 
@@ -2361,6 +2369,20 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
     } else if (kind == sym("sys-expr")) {
         let ops = xa_air_rt_collect_ops(vals, None);
         xa_air_rt_emit1("sy_", "i64", "l.sys", cons(vec![sym("imm-sym"), extra], ops), st)
+    } else if (kind == sym("vload")) {
+        xa_air_rt_emit1("vl_", extra, "v.load", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
+    } else if (kind == sym("vbin")) {
+        xa_air_rt_emit1("vb_", tail(nth(0, vals)), extra, vec![head(nth(0, vals)), head(nth(1, vals))], st)
+    } else if (kind == sym("vfma")) {
+        xa_air_rt_emit1("vf_", tail(nth(2, vals)), "v.fma", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    } else if (kind == sym("vbcast")) {
+        xa_air_rt_emit1("vc_", extra, "v.broadcast", vec![vec![sym("imm-type"), extra], head(nth(0, vals))], st)
+    } else if (kind == sym("vmask")) {
+        xa_air_rt_emit1("vm_", "i64", "v.movemask", vec![vec![sym("imm-type"), tail(nth(0, vals))], head(nth(0, vals))], st)
+    } else if (kind == sym("vwiden")) {
+        xa_air_rt_emit1("vw_", extra, "v.widen", vec![vec![sym("imm-type"), extra], head(nth(0, vals))], st)
+    } else if (kind == sym("vget")) {
+        xa_air_rt_emit1("vg_", head(extra), "v.extract", vec![vec![sym("imm-type"), head(extra)], head(nth(0, vals)), vec![sym("imm-i"), tail(extra)]], st)
     } else {
         panic!("{}", "xa-air-rt: unknown expr call kind");
     }
@@ -2465,6 +2487,8 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         }
     } else if (kind == sym("tailcall-clo")) {
         xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(vals, None), None, None), st)
+    } else if (kind == sym("vstore")) {
+        xa_air_rt_emit0("v.store", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else {
         panic!("{}", "xa-air-rt: unknown stmt call kind");
     }
@@ -3009,6 +3033,31 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
             xa_air_rt_eval_args(sym("call-rt-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
         } else if (hd == "sys") {
             xa_air_rt_eval_args(sym("sys-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+        } else if (hd == "vload") {
+            xa_air_rt_eval_args(sym("vload"), xa_air_rt_parse_ty(nth(1, form)), vec![nth(2, form), nth(3, form)], None, kstk, st)
+        } else if ((hd == "vadd") || (hd == "vmul") || (hd == "veq") || (hd == "vor")) {
+            xa_air_rt_eval_args(sym("vbin"), (if (hd == "vadd") { "v.add" } else { (if (hd == "vmul") { "v.mul" } else { (if (hd == "vor") { "v.or" } else { "v.cmpeq" }) }) }), vec![nth(1, form), nth(2, form)], None, kstk, st)
+        } else if (hd == "vfma") {
+            xa_air_rt_eval_args(sym("vfma"), None, vec![nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+        } else if (hd == "vbcast") {
+            xa_air_rt_eval_args(sym("vbcast"), xa_air_rt_parse_ty(nth(1, form)), vec![nth(2, form)], None, kstk, st)
+        } else if (hd == "vzero") {
+            let vty = xa_air_rt_parse_ty(nth(1, form));
+            let chk = (if al_truthy(xa_air_v_vec_type_p(vty)) { true } else { panic!("{}", "xa-air-rt: vzero expects (vec ELEM LANES)") });
+            let z = (if al_truthy(xa_air_v_float_type_p(nth(1, vty))) { vec![sym("imm-f"), "0.0"] } else { vec![sym("imm-i"), 0] });
+            let res = xa_air_rt_emit1("vz_", vty, "v.broadcast", vec![vec![sym("imm-type"), vty], z], st);
+            xa_air_rt_apply_k_val(head(res), kstk, tail(res))
+        } else if (hd == "vmask") {
+            xa_air_rt_eval_args(sym("vmask"), None, vec![nth(1, form)], None, kstk, st)
+        } else if (hd == "vwiden") {
+            xa_air_rt_eval_args(sym("vwiden"), xa_air_rt_parse_ty(nth(1, form)), vec![nth(2, form)], None, kstk, st)
+        } else if (hd == "vget") {
+            let k = nth(3, form);
+            if (!(numberp(k) && (k >= 0) && (k < 64))) {
+                panic!("{}", "xa-air-rt: vget lane/half index must be a literal 0..63");
+            } else {
+                xa_air_rt_eval_args(sym("vget"), cons(xa_air_rt_parse_ty(nth(1, form)), k), vec![nth(2, form)], None, kstk, st)
+            }
         } else {
             panic!("{}", concat("xa-air-rt: unsupported expr op ", (if stringp(hd) { hd } else { format_sexp(form) })));
         }
@@ -3199,6 +3248,10 @@ pub fn xa_air_rt_step_stmt(form: Val, kstk: Val, st: Val) -> Val {
             } else {
                 xa_air_rt_step(vec![sym("stmt"), cons(sym("progn"), branch)], kstk, st)
             }
+        } else if (hd == "vstore") {
+            xa_air_rt_eval_args(sym("vstore"), xa_air_rt_parse_ty(nth(1, form)), vec![nth(2, form), nth(3, form), nth(4, form)], true, kstk, st)
+        } else if (hd == "vzeroupper") {
+            xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("v.zeroupper", None, st))
         } else {
             panic!("{}", concat("xa-air-rt: unsupported stmt op ", hd));
         }

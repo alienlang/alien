@@ -122,7 +122,8 @@ func xaAirRtLblStr(x any) any {
 	}
 }
 
-// Parses and validates an Alien-S v2 type designator against the AIR type system.
+// Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
+// `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 func xaAirRtParseTy(x any) any {
 	if symbolp(x) {
 		s := symbolToString(x)
@@ -137,8 +138,15 @@ func xaAirRtParseTy(x any) any {
 		} else {
 			panic(alCat("xa-air-rt: invalid type ", x))
 		}
+	} else if pairp(x) {
+		r := xaAirParseType(x)
+		if alTruthy(xaAirErrP(r)) {
+			panic(alTail(r))
+		} else {
+			return alTail(r)
+		}
 	} else {
-		panic("xa-air-rt: type must be symbol or string")
+		panic("xa-air-rt: type must be symbol, string or (vec ELEM LANES)")
 	}
 }
 
@@ -2494,6 +2502,20 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 	} else if alEqual(kind, alSym("sys-expr")) {
 		ops := xaAirRtCollectOps(vals, nil)
 		return xaAirRtEmit1("sy_", "i64", "l.sys", alCons([]any{alSym("imm-sym"), extra}, ops), st)
+	} else if alEqual(kind, alSym("vload")) {
+		return xaAirRtEmit1("vl_", extra, "v.load", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("vbin")) {
+		return xaAirRtEmit1("vb_", alTail(nth(0, vals)), extra, []any{alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
+	} else if alEqual(kind, alSym("vfma")) {
+		return xaAirRtEmit1("vf_", alTail(nth(2, vals)), "v.fma", []any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
+	} else if alEqual(kind, alSym("vbcast")) {
+		return xaAirRtEmit1("vc_", extra, "v.broadcast", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals))}, st)
+	} else if alEqual(kind, alSym("vmask")) {
+		return xaAirRtEmit1("vm_", "i64", "v.movemask", []any{[]any{alSym("imm-type"), alTail(nth(0, vals))}, alHead(nth(0, vals))}, st)
+	} else if alEqual(kind, alSym("vwiden")) {
+		return xaAirRtEmit1("vw_", extra, "v.widen", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals))}, st)
+	} else if alEqual(kind, alSym("vget")) {
+		return xaAirRtEmit1("vg_", alHead(extra), "v.extract", []any{[]any{alSym("imm-type"), alHead(extra)}, alHead(nth(0, vals)), []any{alSym("imm-i"), alTail(extra)}}, st)
 	} else {
 		panic("xa-air-rt: unknown expr call kind")
 	}
@@ -2598,6 +2620,8 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		}
 	} else if alEqual(kind, alSym("tailcall-clo")) {
 		return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, nil), nil, nil), st)
+	} else if alEqual(kind, alSym("vstore")) {
+		return xaAirRtEmit0("v.store", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
 	} else {
 		panic("xa-air-rt: unknown stmt call kind")
 	}
@@ -3142,6 +3166,41 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 			return xaAirRtEvalArgs(alSym("call-rt-expr"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
 		} else if alEqual(hd, "sys") {
 			return xaAirRtEvalArgs(alSym("sys-expr"), xaAirRtLblStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
+		} else if alEqual(hd, "vload") {
+			return xaAirRtEvalArgs(alSym("vload"), xaAirRtParseTy(nth(1, form)), []any{nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if (alEqual(hd, "vadd") || alEqual(hd, "vmul") || alEqual(hd, "veq") || alEqual(hd, "vor")) {
+			return xaAirRtEvalArgs(alSym("vbin"), func() any {
+	if alEqual(hd, "vadd") {
+		return "v.add"
+	} else if alEqual(hd, "vmul") {
+		return "v.mul"
+	} else if alEqual(hd, "vor") {
+		return "v.or"
+	} else {
+		return "v.cmpeq"
+	}
+}(), []any{nth(1, form), nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "vfma") {
+			return xaAirRtEvalArgs(alSym("vfma"), nil, []any{nth(1, form), nth(2, form), nth(3, form)}, nil, kstk, st)
+		} else if alEqual(hd, "vbcast") {
+			return xaAirRtEvalArgs(alSym("vbcast"), xaAirRtParseTy(nth(1, form)), []any{nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "vzero") {
+			vty := xaAirRtParseTy(nth(1, form))
+			chk := func() any { if alTruthy(xaAirVVecTypeP(vty)) { return true }; return func() any { panic("xa-air-rt: vzero expects (vec ELEM LANES)") }() }()
+			z := func() any { if alTruthy(xaAirVFloatTypeP(nth(1, vty))) { return []any{alSym("imm-f"), "0.0"} }; return []any{alSym("imm-i"), 0} }()
+			res := xaAirRtEmit1("vz_", vty, "v.broadcast", []any{[]any{alSym("imm-type"), vty}, z}, st)
+			return xaAirRtApplyKVal(alHead(res), kstk, alTail(res))
+		} else if alEqual(hd, "vmask") {
+			return xaAirRtEvalArgs(alSym("vmask"), nil, []any{nth(1, form)}, nil, kstk, st)
+		} else if alEqual(hd, "vwiden") {
+			return xaAirRtEvalArgs(alSym("vwiden"), xaAirRtParseTy(nth(1, form)), []any{nth(2, form)}, nil, kstk, st)
+		} else if alEqual(hd, "vget") {
+			k := nth(3, form)
+			if (!(numberp(k) && (k >= 0) && (k < 64))) {
+				panic("xa-air-rt: vget lane/half index must be a literal 0..63")
+			} else {
+				return xaAirRtEvalArgs(alSym("vget"), alCons(xaAirRtParseTy(nth(1, form)), k), []any{nth(2, form)}, nil, kstk, st)
+			}
 		} else {
 			panic(alCat("xa-air-rt: unsupported expr op ", func() any { if stringp(hd) { return hd }; return formatSexp(form) }()))
 		}
@@ -3332,6 +3391,10 @@ func xaAirRtStepStmt(form any, kstk any, st any) any {
 			} else {
 				return xaAirRtStep([]any{alSym("stmt"), alCons(alSym("progn"), branch)}, kstk, st)
 			}
+		} else if alEqual(hd, "vstore") {
+			return xaAirRtEvalArgs(alSym("vstore"), xaAirRtParseTy(nth(1, form)), []any{nth(2, form), nth(3, form), nth(4, form)}, true, kstk, st)
+		} else if alEqual(hd, "vzeroupper") {
+			return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("v.zeroupper", nil, st))
 		} else {
 			panic(alCat("xa-air-rt: unsupported stmt op ", hd))
 		}

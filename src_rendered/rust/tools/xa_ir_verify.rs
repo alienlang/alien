@@ -2088,6 +2088,32 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
                 (0, 0, (xav_bit(s1) | xav_bit(s2)), xav_bit(d))
             }
         }
+        164 | 165 | 166 | 167 | 173 => {
+            (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
+        }
+        168 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            if (d == s) {
+                (0, 0, 0, xav_bit(d))
+            } else {
+                (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+            }
+        }
+        169 | 170 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
+        }
+        171 => {
+            (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
+        }
+        172 | 174 => {
+            (0, 0, (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins))), xav_bit(nth(1, ins)))
+        }
+        175 | 176 => {
+            (0, 0, (xav_bit(nth(1, ins)) | (xav_bit(nth(2, ins)) | xav_bit(nth(3, ins)))), xav_bit(nth(1, ins)))
+        }
         _ => {
             (0, 0, 0, 0)
         }
@@ -2281,6 +2307,9 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
             (2, nth(2, ins), nth(3, ins), 32)
         }
         134 => {
+            (2, nth(2, ins), nth(3, ins), 16)
+        }
+        171 => {
             (2, nth(2, ins), nth(3, ins), 16)
         }
         126 => {
@@ -3751,7 +3780,13 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_20 = xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_19);
     let __th_21 = xav_gen_cross(161, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_20);
     let __th_22 = xav_gen_cross(162, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_21);
-    xav_gen_cross(163, vec![regs16, regs16], __th_22)
+    let __th_23 = xav_gen_cross(163, vec![regs16, regs16], __th_22);
+    let __th_24 = xav_gen_rr_ops(vec![164, 165, 166, 167, 168, 169, 170, 173], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_23);
+    let __th_25 = xav_gen_sse_mem(171, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_24);
+    let __th_26 = xav_gen_cross(172, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_25);
+    let __th_27 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_26);
+    let __th_28 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_27);
+    xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_28)
 }
 
 /// Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
@@ -5703,15 +5738,33 @@ pub fn xav_air_verify_mod(mod_form: Val) -> Val {
     }
 }
 
-/// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes.
+/// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
 pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbls: XaiStrSet, fn_entries: XaiStrSet) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
         let op = head(ins);
         let alen = xav_list_len(ins);
-        if ((!numberp(op)) || (op < 0) || (op > 163) || (op == 146) || (op == 147) || (op == 149)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..163: ", op.to_string())
+        if ((!numberp(op)) || (op < 0) || (op > 176) || (op == 146) || (op == 147) || (op == 149)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..176: ", op.to_string())
+        } else if (((op >= 164) && (op <= 170)) || (op == 173)) {
+            if ((alen == 3) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid SIMD reg-reg operand in op ", op.to_string())
+            }
+        } else if (op == 171) {
+            if ((alen == 4) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && al_truthy(xav_i32_ok_p(nth(3, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid vpmovsxdq-ym operand in op 171")
+            }
+        } else if ((op == 172) || (op == 174) || (op == 175) || (op == 176)) {
+            if ((alen == 4) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && al_truthy(xav_reg_ok_p(nth(3, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid VEX yyy operand in op ", op.to_string())
+            }
         } else if ((op == 40) || (op == 42) || (op == 44) || (op == 120)) {
             if (!(((alen == 4) || (alen == 5)) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && al_truthy(xav_reg_ok_p(nth(3, ins))) && ((alen == 4) || al_truthy(xav_i32_ok_p(nth(4, ins)))))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid SIB load operand in op ", op.to_string())

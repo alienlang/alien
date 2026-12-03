@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 396 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 401 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1397,8 +1397,89 @@ pub fn xa_air_ra_rpo_split_succs(succs: Val, cold_v: Val, hot_acc: Val, cold_acc
     }
 }
 
+/// Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
+/// frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
+pub fn xa_air_ra_rpo_path_child(frames: Val, hd: Val) -> Val {
+    if frames.is_none() {
+        None
+    } else if (head(head(frames)) == hd) {
+        hd
+    } else if (pairp(tail(frames)) && (head(head(tail(frames))) == hd)) {
+        head(head(frames))
+    } else {
+        xa_air_ra_rpo_path_child(tail(frames), hd)
+    }
+}
+
+/// Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
+/// header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+pub fn xa_air_ra_rpo_heads_loop(stk: Val, blks: Val, nblks: Val, vis: Val, onstk: Val, heads: Val) -> Val {
+    if stk.is_none() {
+        heads
+    } else {
+        let top = head(stk);
+        let rem_stk = tail(stk);
+        let bid = head(top);
+        let rem_succs = tail(top);
+        if rem_succs.is_none() {
+            xa_air_ra_rpo_heads_loop(rem_stk, blks, nblks, vis, map_put(onstk, bid, None), heads)
+        } else {
+            let s = head(rem_succs);
+            let nstk = cons(cons(bid, tail(rem_succs)), rem_stk);
+            if ((s < 0) || (s >= nblks)) {
+                xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
+            } else if (!onstk.get(s).is_none()) {
+                let child = xa_air_ra_rpo_path_child(nstk, s);
+                let cur = heads.get(s);
+                xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, map_put(heads, s, (if child.is_none() { cur } else { cons(child, cur) })))
+            } else if vis.contains_key(s) {
+                xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
+            } else {
+                xa_air_ra_rpo_heads_loop(cons(cons(s, xa_air_ra_mblk_succs(al_vec_ref(blks, s))), nstk), blks, nblks, map_put(vis, s, true), map_put(onstk, s, true), heads)
+            }
+        }
+    }
+}
+
+/// Membership test of a block id in a small id list.
+pub fn xa_air_ra_rpo_mem_p(x: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == x) {
+        true
+    } else {
+        xa_air_ra_rpo_mem_p(x, tail(xs))
+    }
+}
+
+/// Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
+pub fn xa_air_ra_rpo_loop_split(succs: Val, inl: Val, out_acc: Val, in_acc: Val) -> Val {
+    if succs.is_none() {
+        xa_append_fast(reverse(out_acc), reverse(in_acc))
+    } else {
+        let s = head(succs);
+        if al_truthy(xa_air_ra_rpo_mem_p(s, inl)) {
+            xa_air_ra_rpo_loop_split(tail(succs), inl, out_acc, cons(s, in_acc))
+        } else {
+            xa_air_ra_rpo_loop_split(tail(succs), inl, cons(s, out_acc), in_acc)
+        }
+    }
+}
+
+/// DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
+/// the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
+/// loop-carried values then cover only the loop, not the code after it).
+pub fn xa_air_ra_rpo_order_succs(bid: Val, blks: Val, cold_v: Val, heads: Val, nblks: Val) -> Val {
+    let ss = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, bid)), cold_v, None, None);
+    if (pairp(ss) && pairp(tail(ss)) && heads.contains_key(bid)) {
+        xa_air_ra_rpo_loop_split(ss, heads.get(bid), None, None)
+    } else {
+        ss
+    }
+}
+
 /// Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
-pub fn xa_air_ra_rpo_dfs_loop(stk: Val, blks: Val, cold_v: Val, nblks: Val, vis: Val, rpo: Val) -> Val {
+pub fn xa_air_ra_rpo_dfs_loop(stk: Val, blks: Val, cold_v: Val, heads: Val, nblks: Val, vis: Val, rpo: Val) -> Val {
     if stk.is_none() {
         cons(vis, rpo)
     } else {
@@ -1407,30 +1488,30 @@ pub fn xa_air_ra_rpo_dfs_loop(stk: Val, blks: Val, cold_v: Val, nblks: Val, vis:
         let bid = head(top);
         let rem_succs = tail(top);
         if rem_succs.is_none() {
-            xa_air_ra_rpo_dfs_loop(rem_stk, blks, cold_v, nblks, vis, cons(bid, rpo))
+            xa_air_ra_rpo_dfs_loop(rem_stk, blks, cold_v, heads, nblks, vis, cons(bid, rpo))
         } else {
             let s = head(rem_succs);
             let nstk = cons(cons(bid, tail(rem_succs)), rem_stk);
             if ((s >= 0) && (s < nblks) && (!vis.contains_key(s))) {
-                let ssuccs = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, s)), cold_v, None, None);
-                xa_air_ra_rpo_dfs_loop(cons(cons(s, ssuccs), nstk), blks, cold_v, nblks, map_put(vis, s, true), rpo)
+                let ssuccs = xa_air_ra_rpo_order_succs(s, blks, cold_v, heads, nblks);
+                xa_air_ra_rpo_dfs_loop(cons(cons(s, ssuccs), nstk), blks, cold_v, heads, nblks, map_put(vis, s, true), rpo)
             } else {
-                xa_air_ra_rpo_dfs_loop(nstk, blks, cold_v, nblks, vis, rpo)
+                xa_air_ra_rpo_dfs_loop(nstk, blks, cold_v, heads, nblks, vis, rpo)
             }
         }
     }
 }
 
 /// Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-pub fn xa_air_ra_rpo_unreached_loop(i: Val, nblks: Val, blks: Val, cold_v: Val, vis: Val, acc: Val) -> Val {
+pub fn xa_air_ra_rpo_unreached_loop(i: Val, nblks: Val, blks: Val, cold_v: Val, heads: Val, vis: Val, acc: Val) -> Val {
     if (i >= nblks) {
         acc
     } else if (!vis.contains_key(i)) {
-        let ssuccs = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, i)), cold_v, None, None);
-        let res = xa_air_ra_rpo_dfs_loop(vec![cons(i, ssuccs)], blks, cold_v, nblks, map_put(vis, i, true), None);
-        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, head(res), xa_append_fast(acc, tail(res)))
+        let ssuccs = xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks);
+        let res = xa_air_ra_rpo_dfs_loop(vec![cons(i, ssuccs)], blks, cold_v, heads, nblks, map_put(vis, i, true), None);
+        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, head(res), xa_append_fast(acc, tail(res)))
     } else {
-        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, vis, acc)
+        xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, vis, acc)
     }
 }
 
@@ -1457,10 +1538,11 @@ pub fn xa_air_ra_rpo_order(mfn: Val) -> Val {
         None
     } else {
         let cold_v = xa_air_ra_rpo_cold_vec_loop(blks, 0, nblks, None);
-        let s0 = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(blks[0]), cold_v, None, None);
-        let res0 = xa_air_ra_rpo_dfs_loop(vec![cons(0, s0)], blks, cold_v, nblks, map_put(HashMap::new(), 0, true), None);
+        let heads = xa_air_ra_rpo_heads_loop(vec![cons(0, xa_air_ra_mblk_succs(blks[0]))], blks, nblks, map_put(HashMap::new(), 0, true), map_put(HashMap::new(), 0, true), HashMap::new());
+        let s0 = xa_air_ra_rpo_order_succs(0, blks, cold_v, heads, nblks);
+        let res0 = xa_air_ra_rpo_dfs_loop(vec![cons(0, s0)], blks, cold_v, heads, nblks, map_put(HashMap::new(), 0, true), None);
         let reach_rpo = tail(res0);
-        let all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, head(res0), reach_rpo);
+        let all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reach_rpo);
         all_rpo
     }
 }
@@ -2444,58 +2526,48 @@ pub fn xa_air_ra_iv_rev_blks(rord: Val, blks: Val, live_in: Val, live_out: Val, 
     }
 }
 
-/// Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
-pub fn xa_air_ra_iv_extend_ec_dsts(pairs: Val, end_pos: Val, spans: Val) -> Val {
-    if pairs.is_none() {
-        spans
+/// Drops a block's own parameters from its live-in list: liveness reports a parameter used in its block as
+/// live-in (no instruction defines it), but the parameter is born at the block start, not carried around the loop.
+pub fn xa_air_ra_iv_drop_params(vids: Val, params: Val, acc: Val) -> Val {
+    if vids.is_none() {
+        reverse(acc)
+    } else if al_truthy(xa_air_ra_in_list_p(head(vids), params)) {
+        xa_air_ra_iv_drop_params(tail(vids), params, acc)
     } else {
-        xa_air_ra_iv_extend_ec_dsts(tail(pairs), end_pos, xa_air_ra_iv_extend_span(head(head(pairs)), end_pos, spans))
+        xa_air_ra_iv_drop_params(tail(vids), params, cons(head(vids), acc))
     }
 }
 
-/// Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension.
-pub fn xa_air_ra_iv_backedge_ecs(ecs: Val, src_end: Val, blk_spans: Val, spans: Val) -> Val {
-    if ecs.is_none() {
-        spans
-    } else {
-        let e = head(ecs);
-        let sbid = nth(0, e);
-        let sh = blk_spans.get(sbid);
-        if sh.is_none() {
-            xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, spans)
-        } else {
-            let s_start = head(sh);
-            if (s_start <= src_end) {
-                xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, xa_air_ra_iv_extend_ec_dsts(nth(1, e), src_end, spans))
-            } else {
-                xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, spans)
-            }
-        }
-    }
-}
-
-/// Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`.
-pub fn xa_air_ra_iv_backedge_succs(succs: Val, src_end: Val, blk_spans: Val, live_in: Val, spans: Val) -> Val {
+/// Extends all vregs live-in to a loop header (other than its own parameters) across the entire linear span
+/// `[header-start, latch-end]`.
+pub fn xa_air_ra_iv_backedge_succs(succs: Val, src_end: Val, blks: Val, blk_spans: Val, live_in: Val, spans: Val) -> Val {
     if succs.is_none() {
         spans
     } else {
         let sbid = head(succs);
         let sh = blk_spans.get(sbid);
         if sh.is_none() {
-            xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, spans)
+            xa_air_ra_iv_backedge_succs(tail(succs), src_end, blks, blk_spans, live_in, spans)
         } else {
             let s_start = head(sh);
             if (s_start <= src_end) {
-                let s_in = al_vec_ref(live_in, sbid);
-                xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, xa_air_ra_iv_extend_vids_range(s_in, s_start, src_end, spans))
+                let sparams = xa_air_ra_mblk_params(al_vec_ref(blks, sbid));
+                let s_in0 = al_vec_ref(live_in, sbid);
+                let s_in = (if sparams.is_none() { s_in0 } else { xa_air_ra_iv_drop_params(s_in0, sparams, None) });
+                xa_air_ra_iv_backedge_succs(tail(succs), src_end, blks, blk_spans, live_in, xa_air_ra_iv_extend_vids_range(s_in, s_start, src_end, spans))
             } else {
-                xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, spans)
+                xa_air_ra_iv_backedge_succs(tail(succs), src_end, blks, blk_spans, live_in, spans)
             }
         }
     }
 }
 
 /// Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
+/// Only the header's live-ins are extended: a header parameter is dead from its last use until the back-edge
+/// parallel copy rewrites it, and both backends emit edge copies on the edge itself (after the conditional
+/// branch), where only the header's live-ins and the copy sources are live. Leaving the parameter's span short
+/// lets the loop-carried update (`i' = i + k`, `acc' = fma(a, b, acc)`) take the parameter's register (tied),
+/// so the back-edge copy is a self-move and the loop carries no register shuffles.
 pub fn xa_air_ra_iv_backedge_loop(ord: Val, blks: Val, blk_spans: Val, live_in: Val, spans: Val) -> Val {
     if ord.is_none() {
         spans
@@ -2505,9 +2577,8 @@ pub fn xa_air_ra_iv_backedge_loop(ord: Val, blks: Val, blk_spans: Val, live_in: 
         let bh = blk_spans.get(bid);
         let src_end = (if bh.is_none() { 0 } else { tail(bh) });
         let __th_1 = spans;
-        let __th_2 = xa_air_ra_iv_backedge_succs(xa_air_ra_mblk_succs(blk), src_end, blk_spans, live_in, __th_1);
-        let __th_3 = xa_air_ra_iv_backedge_ecs(xa_air_ra_mblk_edge_copies(blk), src_end, blk_spans, __th_2);
-        xa_air_ra_iv_backedge_loop(tail(ord), blks, blk_spans, live_in, __th_3)
+        let __th_2 = xa_air_ra_iv_backedge_succs(xa_air_ra_mblk_succs(blk), src_end, blks, blk_spans, live_in, __th_1);
+        xa_air_ra_iv_backedge_loop(tail(ord), blks, blk_spans, live_in, __th_2)
     }
 }
 
@@ -2705,6 +2776,18 @@ pub fn xa_air_ra_parcopy_has_simd_p(copies: Val) -> Val {
     }
 }
 
+/// Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
+/// must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+pub fn xa_air_ra_parcopy_has_ymm_p(copies: Val) -> Val {
+    if copies.is_none() {
+        None
+    } else if ((stringp(head(head(copies))) && al_truthy(xa_air_ra_parcopy_starts_with_p(head(head(copies)), "ymm"))) || (stringp(tail(head(copies))) && al_truthy(xa_air_ra_parcopy_starts_with_p(tail(head(copies)), "ymm")))) {
+        true
+    } else {
+        xa_air_ra_parcopy_has_ymm_p(tail(copies))
+    }
+}
+
 /// Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 pub fn xa_air_ra_parcopy_seed(copies: Val, fp_locs: Val, fp_simd_acc: Val, gpr_acc: Val) -> Val {
     if copies.is_none() {
@@ -2865,8 +2948,9 @@ pub fn xa_air_ra_resolve_parcopy(copies: Val, tmp_reg: Val) -> Val {
             if (pairp(r_gpr) && al_eq(head(r_gpr), sym("err"))) {
                 r_gpr
             } else {
+                let has_ymm = xa_air_ra_parcopy_has_ymm_p(fp_simd_part);
                 let has_simd = xa_air_ra_parcopy_has_simd_p(fp_simd_part);
-                let fp_cycle_tmp = (if al_truthy(has_simd) { vec![sym("simd-tmp")] } else { vec![sym("fp-tmp")] });
+                let fp_cycle_tmp = (if al_truthy(has_ymm) { vec![sym("ymm-tmp")] } else { (if al_truthy(has_simd) { vec![sym("simd-tmp")] } else { vec![sym("fp-tmp")] }) });
                 let fp_mem_tmp = (if al_truthy(has_simd) { vec![sym("simd-tmp2")] } else { vec![sym("fp-tmp2")] });
                 let r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None);
                 if (pairp(r_fp_simd) && al_eq(head(r_fp_simd), sym("err"))) {

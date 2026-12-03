@@ -58,7 +58,8 @@ def xa_air_rt_lbl_str(x):
     else:
         return None
 
-# Parses and validates an Alien-S v2 type designator against the AIR type system.
+# Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
+# `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 def xa_air_rt_parse_ty(x):
     if symbolp(x):
         s = symbol_to_string(x)
@@ -71,8 +72,14 @@ def xa_air_rt_parse_ty(x):
             return x
         else:
             raise RuntimeError(("xa-air-rt: invalid type " + x))
+    elif pairp(x):
+        r = xa_air_parse_type(x)
+        if al_truthy(xa_air_err_p(r)):
+            raise RuntimeError(tail(r))
+        else:
+            return tail(r)
     else:
-        raise RuntimeError("xa-air-rt: type must be symbol or string")
+        raise RuntimeError("xa-air-rt: type must be symbol, string or (vec ELEM LANES)")
 
 # Wraps a list of SSA variable names into (var name) AIR operands in original order.
 def xa_air_rt_rev_map_vars(vnames, acc):
@@ -2021,6 +2028,20 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
     elif al_equal(kind, sym("sys-expr")):
         ops = xa_air_rt_collect_ops(vals, None)
         return xa_air_rt_emit1("sy_", "i64", "l.sys", cons([sym("imm-sym"), extra], ops), st)
+    elif al_equal(kind, sym("vload")):
+        return xa_air_rt_emit1("vl_", extra, "v.load", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
+    elif al_equal(kind, sym("vbin")):
+        return xa_air_rt_emit1("vb_", tail(nth(0, vals)), extra, [head(nth(0, vals)), head(nth(1, vals))], st)
+    elif al_equal(kind, sym("vfma")):
+        return xa_air_rt_emit1("vf_", tail(nth(2, vals)), "v.fma", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    elif al_equal(kind, sym("vbcast")):
+        return xa_air_rt_emit1("vc_", extra, "v.broadcast", [[sym("imm-type"), extra], head(nth(0, vals))], st)
+    elif al_equal(kind, sym("vmask")):
+        return xa_air_rt_emit1("vm_", "i64", "v.movemask", [[sym("imm-type"), tail(nth(0, vals))], head(nth(0, vals))], st)
+    elif al_equal(kind, sym("vwiden")):
+        return xa_air_rt_emit1("vw_", extra, "v.widen", [[sym("imm-type"), extra], head(nth(0, vals))], st)
+    elif al_equal(kind, sym("vget")):
+        return xa_air_rt_emit1("vg_", head(extra), "v.extract", [[sym("imm-type"), head(extra)], head(nth(0, vals)), [sym("imm-i"), tail(extra)]], st)
     else:
         raise RuntimeError("xa-air-rt: unknown expr call kind")
 
@@ -2119,6 +2140,8 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
             return xa_air_rt_close_blk(xa_air_mk_term("tailcall", cons([sym("imm-sym"), extra], ops), None, None), st)
     elif al_equal(kind, sym("tailcall-clo")):
         return xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(vals, None), None, None), st)
+    elif al_equal(kind, sym("vstore")):
+        return xa_air_rt_emit0("v.store", [[sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     else:
         raise RuntimeError("xa-air-rt: unknown stmt call kind")
 
@@ -2627,6 +2650,30 @@ def xa_air_rt_step_expr(form, kstk, st):
             return xa_air_rt_eval_args(sym("call-rt-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
         elif al_equal(hd, "sys"):
             return xa_air_rt_eval_args(sym("sys-expr"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), None, kstk, st)
+        elif al_equal(hd, "vload"):
+            return xa_air_rt_eval_args(sym("vload"), xa_air_rt_parse_ty(nth(1, form)), [nth(2, form), nth(3, form)], None, kstk, st)
+        elif (al_equal(hd, "vadd") or al_equal(hd, "vmul") or al_equal(hd, "veq") or al_equal(hd, "vor")):
+            return xa_air_rt_eval_args(sym("vbin"), ("v.add" if al_equal(hd, "vadd") else ("v.mul" if al_equal(hd, "vmul") else ("v.or" if al_equal(hd, "vor") else "v.cmpeq"))), [nth(1, form), nth(2, form)], None, kstk, st)
+        elif al_equal(hd, "vfma"):
+            return xa_air_rt_eval_args(sym("vfma"), None, [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+        elif al_equal(hd, "vbcast"):
+            return xa_air_rt_eval_args(sym("vbcast"), xa_air_rt_parse_ty(nth(1, form)), [nth(2, form)], None, kstk, st)
+        elif al_equal(hd, "vzero"):
+            vty = xa_air_rt_parse_ty(nth(1, form))
+            chk = (True if al_truthy(xa_air_v_vec_type_p(vty)) else raise_err("xa-air-rt: vzero expects (vec ELEM LANES)"))
+            z = ([sym("imm-f"), "0.0"] if al_truthy(xa_air_v_float_type_p(nth(1, vty))) else [sym("imm-i"), 0])
+            res = xa_air_rt_emit1("vz_", vty, "v.broadcast", [[sym("imm-type"), vty], z], st)
+            return xa_air_rt_apply_k_val(head(res), kstk, tail(res))
+        elif al_equal(hd, "vmask"):
+            return xa_air_rt_eval_args(sym("vmask"), None, [nth(1, form)], None, kstk, st)
+        elif al_equal(hd, "vwiden"):
+            return xa_air_rt_eval_args(sym("vwiden"), xa_air_rt_parse_ty(nth(1, form)), [nth(2, form)], None, kstk, st)
+        elif al_equal(hd, "vget"):
+            k = nth(3, form)
+            if (not (numberp(k) and (k >= 0) and (k < 64))):
+                raise RuntimeError("xa-air-rt: vget lane/half index must be a literal 0..63")
+            else:
+                return xa_air_rt_eval_args(sym("vget"), cons(xa_air_rt_parse_ty(nth(1, form)), k), [nth(2, form)], None, kstk, st)
         else:
             raise RuntimeError(("xa-air-rt: unsupported expr op " + (hd if stringp(hd) else format_sexp(form))))
 
@@ -2807,6 +2854,10 @@ def xa_air_rt_step_stmt(form, kstk, st):
                 return xa_air_rt_apply_k_unit(kstk, st)
             else:
                 return xa_air_rt_step([sym("stmt"), cons(sym("progn"), branch)], kstk, st)
+        elif al_equal(hd, "vstore"):
+            return xa_air_rt_eval_args(sym("vstore"), xa_air_rt_parse_ty(nth(1, form)), [nth(2, form), nth(3, form), nth(4, form)], True, kstk, st)
+        elif al_equal(hd, "vzeroupper"):
+            return xa_air_rt_apply_k_unit(kstk, xa_air_rt_emit0("v.zeroupper", None, st))
         else:
             raise RuntimeError(("xa-air-rt: unsupported stmt op " + hd))
 

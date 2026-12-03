@@ -790,18 +790,24 @@
         ((fx<= c2 115) (xa-air-op-info-l-rs op))
         (t (xa-air-op-info-l-tz op))))))
 
-;; Operation metadata table for AIR-L SIMD vector ops (v.*).
+;; Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
+;; double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
+;; `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 (def xa-air-op-info-v (op)
   (cond
     ((equal op "v.load")      '("l" "op" 3 3 1 16))
     ((equal op "v.store")     '("l" "op" 4 4 2 16))
     ((equal op "v.add")       '("l" "op" 2 2 0 0))
     ((equal op "v.mul")       '("l" "op" 2 2 0 0))
+    ((equal op "v.or")        '("l" "op" 2 2 0 0))
     ((equal op "v.fma")       '("l" "op" 3 3 0 0))
     ((equal op "v.broadcast") '("l" "op" 1 2 0 0))
     ((equal op "v.cmpeq")     '("l" "op" 2 2 0 0))
     ((equal op "v.movemask")  '("l" "op" 1 2 0 0))
     ((equal op "v.reduce")    '("l" "op" 1 3 0 0))
+    ((equal op "v.widen")     '("l" "op" 1 2 0 0))
+    ((equal op "v.extract")   '("l" "op" 3 3 0 0))
+    ((equal op "v.zeroupper") '("l" "op" 0 0 128 0))
     (t nil)))
 
 ;; Operation metadata table for direct, unboxed, closure, and runtime call instructions.
@@ -1469,7 +1475,9 @@
       (equal op "l.trunc")
       (equal op "l.bitcast")
       (equal op "v.broadcast")
-      (equal op "v.movemask")))
+      (equal op "v.movemask")
+      (equal op "v.widen")
+      (equal op "v.extract")))
 
 ;; Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
 (def xa-air-parse-op-args (op raw-args)
@@ -2817,6 +2825,14 @@
 ;; Tests whether a type is a structured (vec elem lanes) SIMD vector type.
 (def xa-air-v-vec-type-p (ty)
   (and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty)))))
+
+;; Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
+(def xa-air-v-extract-part-bytes-ok-p (vty)
+  (let* ((ety (str (nth 1 vty)))
+         (eb (cond ((or (equal ety "i8") (equal ety "u8")) 1) ((equal ety "i16") 2)
+                   ((or (equal ety "i32") (equal ety "f32")) 4) (t 8)))
+         (nb (* eb (nth 2 vty))))
+    (or (= nb 4) (= nb 8) (= nb 16))))
 
 ;; Tests whether a type belongs to the FP/SIMD register class (scalar float or vector).
 (def xa-air-v-fp-type-p (ty)
@@ -4294,7 +4310,8 @@
          (if (and (xa-air-v-vec-type-p vty) (or (null mty) (xa-air-type-eq-p vty mty)))
            e3 (xa-air-v-push-err e3 fn-name blk-name src "v.store value must be vec matching imm-type"))))
 
-      ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.fma") (equal opstr "v.cmpeq"))
+      ((or (equal opstr "v.add") (equal opstr "v.mul") (equal opstr "v.fma") (equal opstr "v.cmpeq")
+           (equal opstr "v.or"))
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
@@ -4303,10 +4320,62 @@
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (src-op (if has-ty (if (pairp (cdr args)) (nth 1 args) nil) (car args)))
               (sty (xa-air-v-op-type src-op valtbl))
+              (ety (if (xa-air-v-vec-type-p d0ty) (nth 1 d0ty) nil))
               (e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                     errs (xa-air-v-push-err errs fn-name blk-name src "v.broadcast must produce vec dst"))))
-         (if (and (xa-air-v-vec-type-p d0ty) (not (null sty)) (xa-air-type-eq-p sty (nth 1 d0ty)))
+         ;; Integer lanes also take an i64 source (truncated to the lane width); f32 lanes take an f64 literal.
+         (if (and (not (null ety)) (not (null sty))
+                  (or (xa-air-type-eq-p sty ety)
+                      (and (xa-air-v-type-is-p sty "i64")
+                           (or (equal ety "i8") (equal ety "i16") (equal ety "i32")))
+                      (and (equal ety "f32") (eq (xa-air-v-op-tag src-op) 'imm-f))))
            e1 (xa-air-v-push-err e1 fn-name blk-name src "v.broadcast arg must match vec element type"))))
+
+      ((equal opstr "v.widen")
+       (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+              (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
+              (rem (if has-ty (cdr args) args))
+              (src-op (if (pairp rem) (car rem) nil))
+              (sty (xa-air-v-op-type src-op valtbl))
+              (pair-ok (and (xa-air-v-vec-type-p sty) (xa-air-v-vec-type-p d0ty)
+                            (or (and (equal (nth 1 sty) "f32") (equal (nth 1 d0ty) "f64"))
+                                (and (equal (nth 1 sty) "i32") (equal (nth 1 d0ty) "i64")))
+                            (>= (nth 2 sty) (nth 2 d0ty))))
+              (e0 (if (and (pairp rem) (null (cdr rem)))
+                    errs (xa-air-v-push-err errs fn-name blk-name src "v.widen expects exactly 1 vector operand")))
+              (e1 (if (fx= ndsts 1)
+                    e0 (xa-air-v-push-err e0 fn-name blk-name src "v.widen must produce one vec dst")))
+              (e2 (if (or (null mty) (null d0ty) (xa-air-type-eq-p d0ty mty))
+                    e1 (xa-air-v-push-err e1 fn-name blk-name src "v.widen dst mismatches imm-type"))))
+         (if pair-ok
+           e2 (xa-air-v-push-err e2 fn-name blk-name src "v.widen needs (vec f32 M)->(vec f64 N) or (vec i32 M)->(vec i64 N), M >= N"))))
+
+      ((equal opstr "v.extract")
+       (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+              (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
+              (rem (if has-ty (cdr args) args))
+              (src-op (if (pairp rem) (car rem) nil))
+              (k-op (if (and (pairp rem) (pairp (cdr rem))) (nth 1 rem) nil))
+              (sty (xa-air-v-op-type src-op valtbl))
+              (k (if (and (not (null k-op)) (eq (xa-air-v-op-tag k-op) 'imm-i)) (xa-air-v-op-arg1 k-op) -1))
+              (e0 (if (and has-ty (fx= ndsts 1) (not (null d0ty)) (xa-air-type-eq-p d0ty mty))
+                    errs (xa-air-v-push-err errs fn-name blk-name src "v.extract needs one dst of its imm-type")))
+              (e1 (if (and (pairp rem) (pairp (cdr rem)) (null (cdr (cdr rem))) (fx>= k 0))
+                    e0 (xa-air-v-push-err e0 fn-name blk-name src "v.extract expects a vector and an immediate index"))))
+         (cond
+           ((not (xa-air-v-vec-type-p sty))
+            (xa-air-v-push-err e1 fn-name blk-name src "v.extract arg must be vec"))
+           ((xa-air-v-vec-type-p d0ty)
+            (if (and (equal (nth 1 d0ty) (nth 1 sty)) (fx<= (fx* (nth 2 d0ty) (fx+ k 1)) (nth 2 sty))
+                     (xa-air-v-extract-part-bytes-ok-p d0ty))
+              e1 (xa-air-v-push-err e1 fn-name blk-name src
+                   "v.extract sub-vector out of range, element mismatch, or not 4, 8 or 16 bytes")))
+           ((and (not (null d0ty)) (xa-air-type-eq-p d0ty (nth 1 sty)) (fx< k (nth 2 sty))) e1)
+           (t (xa-air-v-push-err e1 fn-name blk-name src "v.extract lane out of range or element mismatch")))))
+
+      ((equal opstr "v.zeroupper")
+       (if (and (fx= ndsts 0) (null args))
+         errs (xa-air-v-push-err errs fn-name blk-name src "v.zeroupper takes no operands and no dsts")))
 
       ((equal opstr "v.movemask")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))

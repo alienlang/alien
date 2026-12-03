@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 559 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 567 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7242,6 +7242,148 @@ pub fn xa_be_a64_pack_movemask_loop(idx: Val, lanes: Val, eb: Val, rd: Val, tmp0
     }
 }
 
+/// Fails closed on a vector wider than one 128-bit Q register (the x86-64-only AVX forms).
+pub fn xa_be_a64_v_chk_width(vty: Val, what: Val) -> Val {
+    if (nth(3, xa_be_a64_vec_info(vty)) > 16) {
+        panic!("{}", concat("xa_be_a64: ", concat(what, " of a vector wider than 128 bits is x86-64 AVX only")));
+    } else {
+        true
+    }
+}
+
+/// Fails closed (raises) when a `v.*` instruction's result or any operand (variable or `imm-type`) is a vector wider
+/// than 128 bits: the AArch64 lowering stages vectors through 16-byte temps. Returns t otherwise.
+pub fn xa_be_a64_v_chk_inst(opstr: Val, args: Val, d0_ty: Val, valtbl: Val) -> Val {
+    if (al_truthy(xa_be_a64_v_wide_ty_p(d0_ty)) || al_truthy(xa_be_a64_v_wide_ops_p(args, valtbl))) {
+        panic!("{}", concat("xa_be_a64: ", concat(opstr, " of a vector wider than 128 bits is x86-64 AVX only")));
+    } else {
+        true
+    }
+}
+
+/// Whether an AIR type is a vector wider than 16 bytes.
+pub fn xa_be_a64_v_wide_ty_p(ty: Val) -> Val {
+    (pairp(ty) && (al_eq(head(ty), sym("vec")) && (nth(3, xa_be_a64_vec_info(ty)) > 16)))
+}
+
+/// Whether any operand is a vector wider than 16 bytes (an `imm-type` payload or a variable's declared type).
+pub fn xa_be_a64_v_wide_ops_p(ops: Val, valtbl: Val) -> Val {
+    if (!pairp(ops)) {
+        None
+    } else if al_truthy({
+    let op = head(ops);
+    (if pairp(op) { al_or((if al_eq(xa_air_v_op_tag(op), sym("imm-type")) { xa_be_a64_v_wide_ty_p(xa_air_v_op_arg1(op)) } else { None }), || (if al_eq(xa_air_v_op_tag(op), sym("var")) { xa_be_a64_v_wide_ty_p(xa_air_v_op_type(op, valtbl)) } else { None })) } else { None })
+}) {
+        true
+    } else {
+        xa_be_a64_v_wide_ops_p(tail(ops), valtbl)
+    }
+}
+
+/// Lower `v.or` as two 64-bit ORs over the operands staged in `tmp0`/`tmp1` (the live temp saved in `tmp3`).
+pub fn xa_be_a64_emit_v_or(d0_xloc: Val, vty: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let chk = xa_be_a64_v_chk_width(vty, "v.or");
+    let tmp0 = xa_be_a64_fr_tmp0(fr);
+    let tmp1 = xa_be_a64_fr_tmp1(fr);
+    let tmp3 = xa_be_a64_fr_tmp3(fr);
+    let t0 = xa_be_a64_pick_gpr_temp(None);
+    let s0 = {
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_load_op_fpr(op_a, 30, loc_map, vmap, fr, data_map, __th_1);
+    let __th_3 = xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2);
+    let __th_4 = xa_be_a64_load_op_fpr(op_b, 30, loc_map, vmap, fr, data_map, __th_3);
+    let __th_5 = xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp1, 17, __th_4);
+    let __th_6 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp3, 17, __th_5);
+    let __th_7 = xa_be_a64_emit_load_off(sym("x"), 16, 29, tmp0, 17, __th_6);
+    let __th_8 = xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp1, 17, __th_7);
+    let __th_9 = xa_be_a64_emit(vec![sym("orr-r"), 16, 16, t0], __th_8);
+    let __th_10 = xa_be_a64_emit_store_off(sym("x"), 16, 29, tmp0, 17, __th_9);
+    let __th_11 = xa_be_a64_emit_load_off(sym("x"), 16, 29, al_wrap((tmp0 + 8)), 17, __th_10);
+    let __th_12 = xa_be_a64_emit_load_off(sym("x"), t0, 29, al_wrap((tmp1 + 8)), 17, __th_11);
+    let __th_13 = xa_be_a64_emit(vec![sym("orr-r"), 16, 16, t0], __th_12);
+    let __th_14 = xa_be_a64_emit_store_off(sym("x"), 16, 29, al_wrap((tmp0 + 8)), 17, __th_13);
+    xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp3, 17, __th_14)
+};
+    let dx = xa_be_a64_op_fpr_id(d0_xloc);
+    if (dx >= 0) {
+        xa_be_a64_emit_load_off(sym("q"), dx, 29, tmp0, 17, s0)
+    } else {
+        xa_be_a64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp0), fr, s0)
+    }
+}
+
+/// Unroll `v.widen` lanes: lane i of the source in `tmp0` (f32 or sign-extended i32) widened into `tmp1`.
+pub fn xa_be_a64_emit_v_widen_loop(idx: Val, lanes: Val, fl_p: Val, tmp0: Val, tmp1: Val, st: Val) -> Val {
+    if (idx >= lanes) {
+        st
+    } else {
+        xa_be_a64_emit_v_widen_loop(al_wrap((idx + 1)), lanes, fl_p, tmp0, tmp1, (if al_truthy(fl_p) { {
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_emit_load_off(sym("s"), 30, 29, al_wrap((tmp0 + al_wrap((idx * 4)))), 17, __th_1);
+    let __th_3 = xa_be_a64_emit(vec![sym("fcvt-ds"), 30, 30], __th_2);
+    xa_be_a64_emit_store_off(sym("d"), 30, 29, al_wrap((tmp1 + al_wrap((idx * 8)))), 17, __th_3)
+} } else { {
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_emit_load_off(sym("sw"), 16, 29, al_wrap((tmp0 + al_wrap((idx * 4)))), 17, __th_1);
+    xa_be_a64_emit_store_off(sym("x"), 16, 29, al_wrap((tmp1 + al_wrap((idx * 8)))), 17, __th_2)
+} }))
+    }
+}
+
+/// Lower `v.widen` (low f32 lanes -> f64 exactly, low i32 lanes -> sign-extended i64) through `tmp0`/`tmp1`.
+pub fn xa_be_a64_emit_v_widen(d0_xloc: Val, d0_ty: Val, src_op: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let chk = xa_be_a64_v_chk_width(d0_ty, "v.widen");
+    let vi = xa_be_a64_vec_info(d0_ty);
+    let tmp0 = xa_be_a64_fr_tmp0(fr);
+    let tmp1 = xa_be_a64_fr_tmp1(fr);
+    let s0 = {
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_load_op_fpr(src_op, 30, loc_map, vmap, fr, data_map, __th_1);
+    let __th_3 = xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2);
+    xa_be_a64_emit_v_widen_loop(0, nth(1, vi), (nth(0, vi) == "f64"), tmp0, tmp1, __th_3)
+};
+    let dx = xa_be_a64_op_fpr_id(d0_xloc);
+    if (dx >= 0) {
+        xa_be_a64_emit_load_off(sym("q"), dx, 29, tmp1, 17, s0)
+    } else {
+        xa_be_a64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp1), fr, s0)
+    }
+}
+
+/// Lower `v.extract` (lane k to a scalar, or the k-th 8-byte half to a 64-bit vector) from the source in `tmp0`.
+pub fn xa_be_a64_emit_v_extract(d0_xloc: Val, d0_ty: Val, src_op: Val, k: Val, valtbl: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let sty = xa_air_v_op_type(src_op, valtbl);
+    let chk = xa_be_a64_v_chk_width(sty, "v.extract");
+    let svi = xa_be_a64_vec_info(sty);
+    let ety = nth(0, svi);
+    let eb = nth(2, svi);
+    let tmp0 = xa_be_a64_fr_tmp0(fr);
+    let vec_p = (pairp(d0_ty) && al_eq(head(d0_ty), sym("vec")));
+    let db = (if al_truthy(vec_p) { nth(3, xa_be_a64_vec_info(d0_ty)) } else { eb });
+    let off = al_wrap((tmp0 + al_wrap((k * db))));
+    let s0 = {
+    let __th_1 = st;
+    let __th_2 = xa_be_a64_load_op_fpr(src_op, 30, loc_map, vmap, fr, data_map, __th_1);
+    xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2)
+};
+    if (al_truthy(vec_p) || (ety == "f64") || (ety == "f32")) {
+        let wk = (if (db == 16) { sym("q") } else { (if (db == 8) { sym("d") } else { (if (db == 4) { sym("s") } else { panic!("{}", concat("xa_be_a64: v.extract of a ", concat(db.to_string(), "-byte part is unsupported"))) }) }) });
+        let dx = xa_be_a64_op_fpr_id(d0_xloc);
+        if (dx >= 0) {
+            xa_be_a64_emit_load_off(wk, dx, 29, off, 17, s0)
+        } else {
+            let __th_1 = s0;
+            let __th_2 = xa_be_a64_emit_load_off(wk, 30, 29, off, 17, __th_1);
+            xa_be_a64_store_fpr(d0_xloc, 30, fr, __th_2)
+        }
+    } else {
+        let wk = (if (ety == "i8") { sym("sb") } else { (if (ety == "i16") { sym("sh") } else { (if (ety == "i32") { sym("sw") } else { sym("x") }) }) });
+        let __th_1 = s0;
+        let __th_2 = xa_be_a64_emit_load_off(wk, 16, 29, off, 17, __th_1);
+        xa_be_a64_store_gpr(d0_xloc, 16, __th_2)
+    }
+}
+
 /// Lower `v.movemask` by spilling the vector to `tmp0` and packing per-lane sign bits into a GPR.
 pub fn xa_be_a64_emit_v_movemask(d0_xloc: Val, src_op: Val, valtbl: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let vty = xa_air_v_op_type(src_op, valtbl);
@@ -7702,7 +7844,9 @@ pub fn xa_be_a64_lower_inst(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val)
             panic!("{}", concat("Unsupported AIR-L instruction in xa_be_a64: ", opstr));
         }
     } else if (c0 == 118) {
-        if (opstr == "v.load") {
+        if (!(al_truthy(xa_be_a64_v_chk_inst(opstr, args, d0_ty, valtbl)))) {
+            st
+        } else if (opstr == "v.load") {
             let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
             let rem = (if al_truthy(has_ty) { tail(args) } else { args });
             xa_be_a64_emit_v_load(d0_xloc, d0_ty, rem, loc_map, vmap, fr, data_map, st)
@@ -7732,6 +7876,18 @@ pub fn xa_be_a64_lower_inst(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val)
             xa_be_a64_emit_v_broadcast(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st)
         } else if (opstr == "v.reduce") {
             xa_be_a64_emit_v_reduce(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.or") {
+            xa_be_a64_emit_v_or(d0_xloc, xa_air_v_op_type(nth(0, args), valtbl), nth(0, args), nth(1, args), loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.widen") {
+            let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
+            let src_op = (if al_truthy(has_ty) { nth(1, args) } else { head(args) });
+            xa_be_a64_emit_v_widen(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.extract") {
+            let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
+            let rem = (if al_truthy(has_ty) { tail(args) } else { args });
+            xa_be_a64_emit_v_extract(d0_xloc, d0_ty, nth(0, rem), xa_air_v_op_arg1(nth(1, rem)), valtbl, loc_map, vmap, fr, data_map, st)
+        } else if (opstr == "v.zeroupper") {
+            st
         } else {
             panic!("{}", concat("Unsupported AIR-L instruction in xa_be_a64: ", opstr));
         }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 396 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 401 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1190,8 +1190,76 @@ def xa_air_ra_rpo_split_succs(succs, cold_v, hot_acc, cold_acc):
         else:
             return xa_air_ra_rpo_split_succs(tail(succs), cold_v, cons(s, hot_acc), cold_acc)
 
+# Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
+# frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
+def xa_air_ra_rpo_path_child(frames, hd):
+    if (frames is None):
+        return None
+    elif al_num_eq(head(head(frames)), hd):
+        return hd
+    elif (pairp(tail(frames)) and al_num_eq(head(head(tail(frames))), hd)):
+        return head(head(frames))
+    else:
+        return xa_air_ra_rpo_path_child(tail(frames), hd)
+
+# Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
+# header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+def xa_air_ra_rpo_heads_loop(stk, blks, nblks, vis, onstk, heads):
+    if (stk is None):
+        return heads
+    else:
+        top = head(stk)
+        rem_stk = tail(stk)
+        bid = head(top)
+        rem_succs = tail(top)
+        if (rem_succs is None):
+            return xa_air_ra_rpo_heads_loop(rem_stk, blks, nblks, vis, map_put(onstk, bid, None), heads)
+        else:
+            s = head(rem_succs)
+            nstk = cons(cons(bid, tail(rem_succs)), rem_stk)
+            if ((s < 0) or (s >= nblks)):
+                return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
+            elif (not (onstk.get(s) is None)):
+                child = xa_air_ra_rpo_path_child(nstk, s)
+                cur = heads.get(s)
+                return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, map_put(heads, s, (cur if (child is None) else cons(child, cur))))
+            elif (s in vis):
+                return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
+            else:
+                return xa_air_ra_rpo_heads_loop(cons(cons(s, xa_air_ra_mblk_succs(al_vec_ref(blks, s))), nstk), blks, nblks, map_put(vis, s, True), map_put(onstk, s, True), heads)
+
+# Membership test of a block id in a small id list.
+def xa_air_ra_rpo_mem_p(x, xs):
+    if (xs is None):
+        return None
+    elif al_num_eq(head(xs), x):
+        return True
+    else:
+        return xa_air_ra_rpo_mem_p(x, tail(xs))
+
+# Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
+def xa_air_ra_rpo_loop_split(succs, inl, out_acc, in_acc):
+    if (succs is None):
+        return xa_append_fast(reverse(out_acc), reverse(in_acc))
+    else:
+        s = head(succs)
+        if al_truthy(xa_air_ra_rpo_mem_p(s, inl)):
+            return xa_air_ra_rpo_loop_split(tail(succs), inl, out_acc, cons(s, in_acc))
+        else:
+            return xa_air_ra_rpo_loop_split(tail(succs), inl, cons(s, out_acc), in_acc)
+
+# DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
+# the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
+# loop-carried values then cover only the loop, not the code after it).
+def xa_air_ra_rpo_order_succs(bid, blks, cold_v, heads, nblks):
+    ss = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, bid)), cold_v, None, None)
+    if (pairp(ss) and pairp(tail(ss)) and (bid in heads)):
+        return xa_air_ra_rpo_loop_split(ss, heads.get(bid), None, None)
+    else:
+        return ss
+
 # Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
-def xa_air_ra_rpo_dfs_loop(stk, blks, cold_v, nblks, vis, rpo):
+def xa_air_ra_rpo_dfs_loop(stk, blks, cold_v, heads, nblks, vis, rpo):
     if (stk is None):
         return cons(vis, rpo)
     else:
@@ -1200,26 +1268,26 @@ def xa_air_ra_rpo_dfs_loop(stk, blks, cold_v, nblks, vis, rpo):
         bid = head(top)
         rem_succs = tail(top)
         if (rem_succs is None):
-            return xa_air_ra_rpo_dfs_loop(rem_stk, blks, cold_v, nblks, vis, cons(bid, rpo))
+            return xa_air_ra_rpo_dfs_loop(rem_stk, blks, cold_v, heads, nblks, vis, cons(bid, rpo))
         else:
             s = head(rem_succs)
             nstk = cons(cons(bid, tail(rem_succs)), rem_stk)
             if ((s >= 0) and (s < nblks) and (not (s in vis))):
-                ssuccs = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, s)), cold_v, None, None)
-                return xa_air_ra_rpo_dfs_loop(cons(cons(s, ssuccs), nstk), blks, cold_v, nblks, map_put(vis, s, True), rpo)
+                ssuccs = xa_air_ra_rpo_order_succs(s, blks, cold_v, heads, nblks)
+                return xa_air_ra_rpo_dfs_loop(cons(cons(s, ssuccs), nstk), blks, cold_v, heads, nblks, map_put(vis, s, True), rpo)
             else:
-                return xa_air_ra_rpo_dfs_loop(nstk, blks, cold_v, nblks, vis, rpo)
+                return xa_air_ra_rpo_dfs_loop(nstk, blks, cold_v, heads, nblks, vis, rpo)
 
 # Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-def xa_air_ra_rpo_unreached_loop(i, nblks, blks, cold_v, vis, acc):
+def xa_air_ra_rpo_unreached_loop(i, nblks, blks, cold_v, heads, vis, acc):
     if (i >= nblks):
         return acc
     elif (not (i in vis)):
-        ssuccs = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, i)), cold_v, None, None)
-        res = xa_air_ra_rpo_dfs_loop([cons(i, ssuccs)], blks, cold_v, nblks, map_put(vis, i, True), None)
-        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, head(res), xa_append_fast(acc, tail(res)))
+        ssuccs = xa_air_ra_rpo_order_succs(i, blks, cold_v, heads, nblks)
+        res = xa_air_ra_rpo_dfs_loop([cons(i, ssuccs)], blks, cold_v, heads, nblks, map_put(vis, i, True), None)
+        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, head(res), xa_append_fast(acc, tail(res)))
     else:
-        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, vis, acc)
+        return xa_air_ra_rpo_unreached_loop(al_wrap((i + 1)), nblks, blks, cold_v, heads, vis, acc)
 
 # Stable partition separating non-cold blocks ahead of explicitly `cold`-marked blocks.
 def xa_air_ra_rpo_partition_cold(order, blks, hot_acc, cold_acc):
@@ -1241,10 +1309,11 @@ def xa_air_ra_rpo_order(mfn):
         return None
     else:
         cold_v = xa_air_ra_rpo_cold_vec_loop(blks, 0, nblks, None)
-        s0 = xa_air_ra_rpo_split_succs(xa_air_ra_mblk_succs(blks[0]), cold_v, None, None)
-        res0 = xa_air_ra_rpo_dfs_loop([cons(0, s0)], blks, cold_v, nblks, map_put({}, 0, True), None)
+        heads = xa_air_ra_rpo_heads_loop([cons(0, xa_air_ra_mblk_succs(blks[0]))], blks, nblks, map_put({}, 0, True), map_put({}, 0, True), {})
+        s0 = xa_air_ra_rpo_order_succs(0, blks, cold_v, heads, nblks)
+        res0 = xa_air_ra_rpo_dfs_loop([cons(0, s0)], blks, cold_v, heads, nblks, map_put({}, 0, True), None)
         reach_rpo = tail(res0)
-        all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, head(res0), reach_rpo)
+        all_rpo = xa_air_ra_rpo_unreached_loop(1, nblks, blks, cold_v, heads, head(res0), reach_rpo)
         return all_rpo
 
 # Extracts all vreg IDs from a MIR operand list for per-block use/def scanning.
@@ -2048,48 +2117,42 @@ def xa_air_ra_iv_rev_blks(rord, blks, live_in, live_out, blk_spans, starts, span
         s3 = xa_air_ra_iv_note_end_vids(xa_air_ra_mblk_params(blk), al_wrap((blk_start + 1)), starts, s2)
         return xa_air_ra_iv_rev_blks(tail(rord), blks, live_in, live_out, blk_spans, starts, xa_air_ra_iv_note_end_vids(al_vec_ref(live_in, bid), blk_start, starts, s3))
 
-# Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
-def xa_air_ra_iv_extend_ec_dsts(pairs, end_pos, spans):
-    if (pairs is None):
-        return spans
+# Drops a block's own parameters from its live-in list: liveness reports a parameter used in its block as
+# live-in (no instruction defines it), but the parameter is born at the block start, not carried around the loop.
+def xa_air_ra_iv_drop_params(vids, params, acc):
+    if (vids is None):
+        return reverse(acc)
+    elif al_truthy(xa_air_ra_in_list_p(head(vids), params)):
+        return xa_air_ra_iv_drop_params(tail(vids), params, acc)
     else:
-        return xa_air_ra_iv_extend_ec_dsts(tail(pairs), end_pos, xa_air_ra_iv_extend_span(head(head(pairs)), end_pos, spans))
+        return xa_air_ra_iv_drop_params(tail(vids), params, cons(head(vids), acc))
 
-# Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension.
-def xa_air_ra_iv_backedge_ecs(ecs, src_end, blk_spans, spans):
-    if (ecs is None):
-        return spans
-    else:
-        e = head(ecs)
-        sbid = nth(0, e)
-        sh = blk_spans.get(sbid)
-        if (sh is None):
-            return xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, spans)
-        else:
-            s_start = head(sh)
-            if (s_start <= src_end):
-                return xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, xa_air_ra_iv_extend_ec_dsts(nth(1, e), src_end, spans))
-            else:
-                return xa_air_ra_iv_backedge_ecs(tail(ecs), src_end, blk_spans, spans)
-
-# Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`.
-def xa_air_ra_iv_backedge_succs(succs, src_end, blk_spans, live_in, spans):
+# Extends all vregs live-in to a loop header (other than its own parameters) across the entire linear span
+# `[header-start, latch-end]`.
+def xa_air_ra_iv_backedge_succs(succs, src_end, blks, blk_spans, live_in, spans):
     if (succs is None):
         return spans
     else:
         sbid = head(succs)
         sh = blk_spans.get(sbid)
         if (sh is None):
-            return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, spans)
+            return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blks, blk_spans, live_in, spans)
         else:
             s_start = head(sh)
             if (s_start <= src_end):
-                s_in = al_vec_ref(live_in, sbid)
-                return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, xa_air_ra_iv_extend_vids_range(s_in, s_start, src_end, spans))
+                sparams = xa_air_ra_mblk_params(al_vec_ref(blks, sbid))
+                s_in0 = al_vec_ref(live_in, sbid)
+                s_in = (s_in0 if (sparams is None) else xa_air_ra_iv_drop_params(s_in0, sparams, None))
+                return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blks, blk_spans, live_in, xa_air_ra_iv_extend_vids_range(s_in, s_start, src_end, spans))
             else:
-                return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blk_spans, live_in, spans)
+                return xa_air_ra_iv_backedge_succs(tail(succs), src_end, blks, blk_spans, live_in, spans)
 
 # Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
+# Only the header's live-ins are extended: a header parameter is dead from its last use until the back-edge
+# parallel copy rewrites it, and both backends emit edge copies on the edge itself (after the conditional
+# branch), where only the header's live-ins and the copy sources are live. Leaving the parameter's span short
+# lets the loop-carried update (`i' = i + k`, `acc' = fma(a, b, acc)`) take the parameter's register (tied),
+# so the back-edge copy is a self-move and the loop carries no register shuffles.
 def xa_air_ra_iv_backedge_loop(ord, blks, blk_spans, live_in, spans):
     if (ord is None):
         return spans
@@ -2099,9 +2162,8 @@ def xa_air_ra_iv_backedge_loop(ord, blks, blk_spans, live_in, spans):
         bh = blk_spans.get(bid)
         src_end = (0 if (bh is None) else tail(bh))
         __th_1 = spans
-        __th_2 = xa_air_ra_iv_backedge_succs(xa_air_ra_mblk_succs(blk), src_end, blk_spans, live_in, __th_1)
-        __th_3 = xa_air_ra_iv_backedge_ecs(xa_air_ra_mblk_edge_copies(blk), src_end, blk_spans, __th_2)
-        return xa_air_ra_iv_backedge_loop(tail(ord), blks, blk_spans, live_in, __th_3)
+        __th_2 = xa_air_ra_iv_backedge_succs(xa_air_ra_mblk_succs(blk), src_end, blks, blk_spans, live_in, __th_1)
+        return xa_air_ra_iv_backedge_loop(tail(ord), blks, blk_spans, live_in, __th_2)
 
 # Records non-overlapping edge-copy coalescing hints in `tied-m` from `(dst . src)` pairs on one CFG edge.
 # Hints the later-starting vreg toward the earlier-ending one only when their intervals do not overlap.
@@ -2265,6 +2327,16 @@ def xa_air_ra_parcopy_has_simd_p(copies):
     else:
         return xa_air_ra_parcopy_has_simd_p(tail(copies))
 
+# Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
+# must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+def xa_air_ra_parcopy_has_ymm_p(copies):
+    if (copies is None):
+        return None
+    elif ((stringp(head(head(copies))) and al_truthy(xa_air_ra_parcopy_starts_with_p(head(head(copies)), "ymm"))) or (stringp(tail(head(copies))) and al_truthy(xa_air_ra_parcopy_starts_with_p(tail(head(copies)), "ymm")))):
+        return True
+    else:
+        return xa_air_ra_parcopy_has_ymm_p(tail(copies))
+
 # Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 def xa_air_ra_parcopy_seed(copies, fp_locs, fp_simd_acc, gpr_acc):
     if (copies is None):
@@ -2400,8 +2472,9 @@ def xa_air_ra_resolve_parcopy(copies, tmp_reg):
             if (pairp(r_gpr) and al_eq(head(r_gpr), sym("err"))):
                 return r_gpr
             else:
+                has_ymm = xa_air_ra_parcopy_has_ymm_p(fp_simd_part)
                 has_simd = xa_air_ra_parcopy_has_simd_p(fp_simd_part)
-                fp_cycle_tmp = ([sym("simd-tmp")] if al_truthy(has_simd) else [sym("fp-tmp")])
+                fp_cycle_tmp = ([sym("ymm-tmp")] if al_truthy(has_ymm) else ([sym("simd-tmp")] if al_truthy(has_simd) else [sym("fp-tmp")]))
                 fp_mem_tmp = ([sym("simd-tmp2")] if al_truthy(has_simd) else [sym("fp-tmp2")])
                 r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None)
                 if (pairp(r_fp_simd) and al_eq(head(r_fp_simd), sym("err"))):

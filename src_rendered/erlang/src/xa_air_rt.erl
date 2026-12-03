@@ -25,7 +25,8 @@ xa_air_rt_lbl_str(X) ->
         end
     end.
 
-%% Parses and validates an Alien-S v2 type designator against the AIR type system.
+%% Parses and validates an Alien-S v2 type designator against the AIR type system: a scalar type name, or a
+%% `(vec ELEM LANES)` SIMD vector type (canonicalized by the AIR type parser).
 xa_air_rt_parse_ty(X) ->
     case is_atom(X) of
         true -> S = symbol_to_string(X),
@@ -38,7 +39,14 @@ xa_air_rt_parse_ty(X) ->
                 true -> X;
                 false -> error(("xa-air-rt: invalid type " ++ X))
             end;
-            false -> error("xa-air-rt: type must be symbol or string")
+            false -> case (is_list(X) andalso X =/= []) of
+                true -> R = xa_air_parse_type(X),
+                case al_truthy(xa_air_err_p(R)) of
+                    true -> error(al_cdr(R));
+                    false -> al_cdr(R)
+                end;
+                false -> error("xa-air-rt: type must be symbol, string or (vec ELEM LANES)")
+            end
         end
     end.
 
@@ -2458,7 +2466,28 @@ xa_air_rt_finish_expr_call(Kind, Extra, Vals, St) ->
                                                                                     false -> case (Kind =:= 'sys-expr') of
                                                                                         true -> Ops_3 = xa_air_rt_collect_ops(Vals, nil),
                                                                                         xa_air_rt_emit1("sy_", "i64", "l.sys", [['imm-sym', Extra] | Ops_3], St);
-                                                                                        false -> error("xa-air-rt: unknown expr call kind")
+                                                                                        false -> case (Kind =:= vload) of
+                                                                                            true -> xa_air_rt_emit1("vl_", Extra, "v.load", [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))], St);
+                                                                                            false -> case (Kind =:= vbin) of
+                                                                                                true -> xa_air_rt_emit1("vb_", al_cdr(al_nth(0, Vals)), Extra, [al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals))], St);
+                                                                                                false -> case (Kind =:= vfma) of
+                                                                                                    true -> xa_air_rt_emit1("vf_", al_cdr(al_nth(2, Vals)), "v.fma", [al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))], St);
+                                                                                                    false -> case (Kind =:= vbcast) of
+                                                                                                        true -> xa_air_rt_emit1("vc_", Extra, "v.broadcast", [['imm-type', Extra], al_car(al_nth(0, Vals))], St);
+                                                                                                        false -> case (Kind =:= vmask) of
+                                                                                                            true -> xa_air_rt_emit1("vm_", "i64", "v.movemask", [['imm-type', al_cdr(al_nth(0, Vals))], al_car(al_nth(0, Vals))], St);
+                                                                                                            false -> case (Kind =:= vwiden) of
+                                                                                                                true -> xa_air_rt_emit1("vw_", Extra, "v.widen", [['imm-type', Extra], al_car(al_nth(0, Vals))], St);
+                                                                                                                false -> case (Kind =:= vget) of
+                                                                                                                    true -> xa_air_rt_emit1("vg_", al_car(Extra), "v.extract", [['imm-type', al_car(Extra)], al_car(al_nth(0, Vals)), ['imm-i', al_cdr(Extra)]], St);
+                                                                                                                    false -> error("xa-air-rt: unknown expr call kind")
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -2583,7 +2612,10 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                                                                     end;
                                                                                     false -> case (Kind =:= 'tailcall-clo') of
                                                                                         true -> xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(Vals, nil), nil, nil), St);
-                                                                                        false -> error("xa-air-rt: unknown stmt call kind")
+                                                                                        false -> case (Kind =:= vstore) of
+                                                                                            true -> xa_air_rt_emit0("v.store", [['imm-type', Extra], al_car(al_nth(0, Vals)), al_car(al_nth(1, Vals)), al_car(al_nth(2, Vals))], St);
+                                                                                            false -> error("xa-air-rt: unknown stmt call kind")
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -3178,10 +3210,57 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                                                                                                                 true -> xa_air_rt_eval_args('call-rt-expr', xa_air_rt_lbl_str(al_nth(1, Form)), al_cdr(al_cdr(Form)), nil, Kstk, St);
                                                                                                                                                                                                                 false -> case (Hd =:= "sys") of
                                                                                                                                                                                                                     true -> xa_air_rt_eval_args('sys-expr', xa_air_rt_lbl_str(al_nth(1, Form)), al_cdr(al_cdr(Form)), nil, Kstk, St);
-                                                                                                                                                                                                                    false -> error(("xa-air-rt: unsupported expr op " ++ case is_list(Hd) of
+                                                                                                                                                                                                                    false -> case (Hd =:= "vload") of
+                                                                                                                                                                                                                        true -> xa_air_rt_eval_args(vload, xa_air_rt_parse_ty(al_nth(1, Form)), [al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
+                                                                                                                                                                                                                        false -> case ((Hd =:= "vadd") orelse (Hd =:= "vmul") orelse (Hd =:= "veq") orelse (Hd =:= "vor")) of
+                                                                                                                                                                                                                            true -> xa_air_rt_eval_args(vbin, case (Hd =:= "vadd") of
+    true -> "v.add";
+    false -> case (Hd =:= "vmul") of
+        true -> "v.mul";
+        false -> case (Hd =:= "vor") of
+            true -> "v.or";
+            false -> "v.cmpeq"
+        end
+    end
+end, [al_nth(1, Form), al_nth(2, Form)], nil, Kstk, St);
+                                                                                                                                                                                                                            false -> case (Hd =:= "vfma") of
+                                                                                                                                                                                                                                true -> xa_air_rt_eval_args(vfma, nil, [al_nth(1, Form), al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St);
+                                                                                                                                                                                                                                false -> case (Hd =:= "vbcast") of
+                                                                                                                                                                                                                                    true -> xa_air_rt_eval_args(vbcast, xa_air_rt_parse_ty(al_nth(1, Form)), [al_nth(2, Form)], nil, Kstk, St);
+                                                                                                                                                                                                                                    false -> case (Hd =:= "vzero") of
+                                                                                                                                                                                                                                        true -> Vty = xa_air_rt_parse_ty(al_nth(1, Form)),
+                                                                                                                                                                                                                                        Chk = case al_truthy(xa_air_v_vec_type_p(Vty)) of
+                                                                                                                                                                                                                                            true -> true;
+                                                                                                                                                                                                                                            false -> error("xa-air-rt: vzero expects (vec ELEM LANES)")
+                                                                                                                                                                                                                                        end,
+                                                                                                                                                                                                                                        Z = case al_truthy(xa_air_v_float_type_p(al_nth(1, Vty))) of
+                                                                                                                                                                                                                                            true -> ['imm-f', "0.0"];
+                                                                                                                                                                                                                                            false -> ['imm-i', 0]
+                                                                                                                                                                                                                                        end,
+                                                                                                                                                                                                                                        Res_15 = xa_air_rt_emit1("vz_", Vty, "v.broadcast", [['imm-type', Vty], Z], St),
+                                                                                                                                                                                                                                        xa_air_rt_apply_k_val(al_car(Res_15), Kstk, al_cdr(Res_15));
+                                                                                                                                                                                                                                        false -> case (Hd =:= "vmask") of
+                                                                                                                                                                                                                                            true -> xa_air_rt_eval_args(vmask, nil, [al_nth(1, Form)], nil, Kstk, St);
+                                                                                                                                                                                                                                            false -> case (Hd =:= "vwiden") of
+                                                                                                                                                                                                                                                true -> xa_air_rt_eval_args(vwiden, xa_air_rt_parse_ty(al_nth(1, Form)), [al_nth(2, Form)], nil, Kstk, St);
+                                                                                                                                                                                                                                                false -> case (Hd =:= "vget") of
+                                                                                                                                                                                                                                                    true -> K = al_nth(3, Form),
+                                                                                                                                                                                                                                                    case (not (is_number(K) andalso (K >= 0) andalso (K < 64))) of
+                                                                                                                                                                                                                                                        true -> error("xa-air-rt: vget lane/half index must be a literal 0..63");
+                                                                                                                                                                                                                                                        false -> xa_air_rt_eval_args(vget, [xa_air_rt_parse_ty(al_nth(1, Form)) | K], [al_nth(2, Form)], nil, Kstk, St)
+                                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                                    false -> error(("xa-air-rt: unsupported expr op " ++ case is_list(Hd) of
     true -> Hd;
     false -> format_sexp(Form)
 end))
+                                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                                    end
+                                                                                                                                                                                                                                end
+                                                                                                                                                                                                                            end
+                                                                                                                                                                                                                        end
+                                                                                                                                                                                                                    end
                                                                                                                                                                                                                 end
                                                                                                                                                                                                             end
                                                                                                                                                                                                         end
@@ -3439,7 +3518,13 @@ end))
                                                                                                                                                 true -> xa_air_rt_apply_k_unit(Kstk, St);
                                                                                                                                                 false -> xa_air_rt_step([stmt, [progn | Branch]], Kstk, St)
                                                                                                                                             end;
-                                                                                                                                            false -> error(("xa-air-rt: unsupported stmt op " ++ Hd))
+                                                                                                                                            false -> case (Hd =:= "vstore") of
+                                                                                                                                                true -> xa_air_rt_eval_args(vstore, xa_air_rt_parse_ty(al_nth(1, Form)), [al_nth(2, Form), al_nth(3, Form), al_nth(4, Form)], true, Kstk, St);
+                                                                                                                                                false -> case (Hd =:= "vzeroupper") of
+                                                                                                                                                    true -> xa_air_rt_apply_k_unit(Kstk, xa_air_rt_emit0("v.zeroupper", nil, St));
+                                                                                                                                                    false -> error(("xa-air-rt: unsupported stmt op " ++ Hd))
+                                                                                                                                                end
+                                                                                                                                            end
                                                                                                                                         end
                                                                                                                                     end
                                                                                                                                 end

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 532 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 533 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -263,6 +263,8 @@ func xaOpIdA(op string) int64 {
 		return 99
 	} else if alEqual(op, "addss-xx") {
 		return 118
+	} else if alEqual(op, "addps-xx") {
+		return 169
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -368,6 +370,8 @@ func xaOpIdM2(op string) int64 {
 		return 115
 	} else if alEqual(op, "mulss-xx") {
 		return 119
+	} else if alEqual(op, "mulps-xx") {
+		return 170
 	} else if alEqual(op, "movsxd-rx32") {
 		return 120
 	} else if alEqual(op, "mov-rm32") {
@@ -425,6 +429,8 @@ func xaOpIdP(op string) int64 {
 		return 156
 	} else if alEqual(op, "palignr-xxi") {
 		return 157
+	} else if alEqual(op, "pxor-xx") {
+		return 168
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -528,6 +534,26 @@ func xaOpIdV2(op string) int64 {
 		return 133
 	} else if alEqual(op, "vcvtps2pd-ym") {
 		return 134
+	} else if alEqual(op, "vmovapd-yy") {
+		return 164
+	} else if alEqual(op, "vbroadcastsd-yx") {
+		return 165
+	} else if alEqual(op, "vbroadcastss-yx") {
+		return 166
+	} else if alEqual(op, "vcvtps2pd-yx") {
+		return 167
+	} else if alEqual(op, "vpmovsxdq-ym") {
+		return 171
+	} else if alEqual(op, "vpaddq-yyy") {
+		return 172
+	} else if alEqual(op, "vpmovsxdq-yx") {
+		return 173
+	} else if alEqual(op, "vpor-yyy") {
+		return 174
+	} else if alEqual(op, "vfmadd213pd-yyy") {
+		return 175
+	} else if alEqual(op, "vfmadd213ps-yyy") {
+		return 176
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -4031,7 +4057,7 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176:
 		return nil
 	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 148, 163:
 		return (nth(1, ins) == reg)
@@ -4471,13 +4497,13 @@ func xaGcdMemop(ins any) any {
 		return 1
 	}
 }(), 0}
-	case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134:
+	case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 171:
 		return []any{nth(2, ins), nth(3, ins), func() any {
 	__xar_case_k_2 := op
 	switch __xar_case_k_2 {
 	case 106, 121, 127:
 		return 32
-	case 81, 97, 134:
+	case 81, 97, 134, 171:
 		return 16
 	case 114, 126:
 		return 4
@@ -4542,7 +4568,7 @@ func xaGcdRegpos(op any) any {
 		return []any{2, 3}
 	case 76, 145:
 		return []any{2, 3}
-	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162:
+	case 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 95, 96, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176:
 		return nil
 	default:
 		return alSym("unk")
@@ -5630,6 +5656,32 @@ func xaGasInst(ins any) any {
 		return xaGasXxx("  vfmadd231ss ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 163:
 		return xaCat5("  xor ", xaReg32Name(nth(1, ins)), ", ", xaReg32Name(nth(2, ins)), "\n")
+	case 164:
+		return xaCat5("  vmovapd ", xaYmmName(nth(1, ins)), ", ", xaYmmName(nth(2, ins)), "\n")
+	case 165:
+		return xaCat5("  vbroadcastsd ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
+	case 166:
+		return xaCat5("  vbroadcastss ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
+	case 167:
+		return xaCat5("  vcvtps2pd ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
+	case 168:
+		return xaGasXx("  pxor ", nth(1, ins), nth(2, ins))
+	case 169:
+		return xaGasXx("  addps ", nth(1, ins), nth(2, ins))
+	case 170:
+		return xaGasXx("  mulps ", nth(1, ins), nth(2, ins))
+	case 171:
+		return xaGasYm("  vpmovsxdq ", "xmmword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 172:
+		return xaGasYyy("  vpaddq ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 173:
+		return xaCat5("  vpmovsxdq ", xaYmmName(nth(1, ins)), ", ", xaXmmName(nth(2, ins)), "\n")
+	case 174:
+		return xaGasYyy("  vpor ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 175:
+		return xaGasYyy("  vfmadd213pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+	case 176:
+		return xaGasYyy("  vfmadd213ps ", nth(1, ins), nth(2, ins), nth(3, ins))
 	default:
 		return xaGasAluLine(alCat("  ", xaGasAluOp(op)), xaRegName(nth(1, ins)), xaRegName(nth(2, ins)))
 	}
@@ -5982,6 +6034,22 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 4
 		}
+	case 164, 165, 166, 167, 172, 173, 174, 175, 176:
+		return 5
+	case 168:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 5
+		} else {
+			return 4
+		}
+	case 169, 170:
+		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+			return 4
+		} else {
+			return 3
+		}
+	case 171:
+		return alWrap((4 + xaMemTailLen(nth(2, ins), nth(3, ins))))
 	case 155, 156:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
 			return 6
@@ -6516,6 +6584,32 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncVexRrrPpRaw(2, 1, 0, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 163:
 		return xaEncXorrr32Raw(nth(1, ins), nth(2, ins), acc)
+	case 164:
+		return xaEncVexYyPpRaw(1, 1, 40, nth(1, ins), nth(2, ins), acc)
+	case 165:
+		return xaEncVexYyPpRaw(2, 1, 25, nth(1, ins), nth(2, ins), acc)
+	case 166:
+		return xaEncVexYyPpRaw(2, 1, 24, nth(1, ins), nth(2, ins), acc)
+	case 167:
+		return xaEncVexYyPpRaw(1, 0, 90, nth(1, ins), nth(2, ins), acc)
+	case 168:
+		return xaEncXxRaw(102, 239, nth(1, ins), nth(2, ins), acc)
+	case 169:
+		return xaEnc0fXxRaw(88, nth(1, ins), nth(2, ins), acc)
+	case 170:
+		return xaEnc0fXxRaw(89, nth(1, ins), nth(2, ins), acc)
+	case 171:
+		return xaEncVexYmemPpRaw(2, 1, 37, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 172:
+		return xaEncVexYyyPpRaw(1, 1, 0, 212, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 173:
+		return xaEncVexYyPpRaw(2, 1, 37, nth(1, ins), nth(2, ins), acc)
+	case 174:
+		return xaEncVexYyyPpRaw(1, 1, 0, 235, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 175:
+		return xaEncVexYyyRaw(2, 1, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 176:
+		return xaEncVexYyyPpRaw(2, 1, 0, 168, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	default:
 		return xaEncUnaryRaw(op, nth(1, ins), acc)
 	}
@@ -6841,6 +6935,20 @@ func xaEnc0f38XxRaw(opc3 any, xdst any, xsrc any, acc any) any {
 		return alCons(xaPk5(xaRex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
 	} else {
 		return alCons(xaPk4(15, 56, opc3, mrm), acc)
+	}
+}
+
+// Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
+func xaEnc0fXxRaw(opc2 any, xdst any, xsrc any, acc any) any {
+	d := xaChkReg16(xdst, "0f-xx")
+	s := xaChkReg16(xsrc, "0f-xx")
+	dhi := xaRegHi(d)
+	shi := xaRegHi(s)
+	mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+	if ((dhi == 1) || (shi == 1)) {
+		return alCons(xaPk4(xaRex(0, dhi, 0, shi), 15, opc2, mrm), acc)
+	} else {
+		return alCons(xaPk3(15, opc2, mrm), acc)
 	}
 }
 

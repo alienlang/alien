@@ -2510,8 +2510,10 @@
         ((and (equal op "l.store.wb") (= n 4) (xaire-type-form-p a0))
          (xaire-parse-typed0-rest a0 rest))
         ((and (or (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-                  (equal op "l.bitcast") (equal op "v.broadcast") (equal op "v.movemask"))
+                  (equal op "l.bitcast") (equal op "v.broadcast") (equal op "v.movemask") (equal op "v.widen"))
               (= n 2) (xaire-type-form-p a0))
+         (xaire-parse-typed0-rest a0 rest))
+        ((and (equal op "v.extract") (= n 3) (xaire-type-form-p a0))
          (xaire-parse-typed0-rest a0 rest))
         ((xaire-op-takes-sym0-p op) (xaire-parse-sym0-rest a0 rest))
         ((or (equal op "h.is") (equal op "h.check"))
@@ -4145,6 +4147,34 @@
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
 
+;; Applies `v.or` lane-wise: integer lanes OR their width-wrapped bits, float lanes OR their raw bit patterns.
+(def xaire-simd-or-loop (ety xs ys acc)
+  (if (or (null xs) (null ys))
+    (reverse acc)
+    (let ((r (if (or (equal ety "f64") (equal ety "f32"))
+               (xaire-u64-or (car xs) (car ys))
+               (let ((w (xaire-type-bits ety)))
+                 (xaire-int-wrap (xaire-u64-or (xaire-uwrap (car xs) w) (xaire-uwrap (car ys) w)) w)))))
+      (xaire-simd-or-loop ety (cdr xs) (cdr ys) (cons r acc)))))
+
+;; Widens the n low lanes for `v.widen`: f32 bit patterns to f64 bit patterns, i32 lanes (already sign-wrapped) to i64.
+(def xaire-simd-widen-loop (sety dety xs n acc)
+  (if (or (<= n 0) (null xs))
+    (reverse acc)
+    (xaire-simd-widen-loop sety dety (cdr xs) (- n 1)
+      (cons (if (equal dety "f64")
+              (xaire-simd-f64-to-lane "f64" (xaire-simd-lane-to-f64 sety (car xs)))
+              (car xs))
+            acc))))
+
+;; Drops the first k lanes of a lane list.
+(def xaire-simd-drop (xs k)
+  (if (or (<= k 0) (null xs)) xs (xaire-simd-drop (cdr xs) (- k 1))))
+
+;; Takes the first n lanes of a lane list.
+(def xaire-simd-take (xs n acc)
+  (if (or (<= n 0) (null xs)) (reverse acc) (xaire-simd-take (cdr xs) (- n 1) (cons (car xs) acc))))
+
 ;; Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
 (def xaire-simd-map3 ((ety str) (xs xaae-any-list) (ys xaae-any-list) (zs xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
   (if (or (null xs) (null ys) (null zs))
@@ -4716,8 +4746,8 @@
     mem
     (xaire-alloc-fill-loop (xaire-mem-store mem (+ base off) "val" v) base (+ off 8) limit v)))
 
-;; Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
-;; `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
+;; Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
+;; `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
 (def xaire-eval-simd ((inst xaae-any-list) (st xaae-any-list))
   (let* ((op (nth 2 inst))
          (args (nth 3 inst))
@@ -4905,6 +4935,73 @@
                                (res (if is-fl (xaire-mk-f64 red) (xaire-mk-int-typed red ety))))
                           (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
                             (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))))))
+
+      ((equal op "v.or")
+       (if (< (xaire-list-len args) 2)
+         (values nil (list 'trap "arity" "v.or expects 2 vectors"))
+         (bind (ok vals) (xaire-eval-ops-loop args env mdata vt nil)
+           (if (null ok)
+             (values nil vals)
+             (let ((v0 (nth 0 vals))
+                   (v1 (nth 1 vals)))
+               (if (or (not (xaire-tag-head-p v0 'xaire-vec))
+                       (not (xaire-tag-head-p v1 'xaire-vec))
+                       (not (equal (nth 1 v0) (nth 1 v1)))
+                       (not (= (xaire-list-len (nth 2 v0)) (xaire-list-len (nth 2 v1)))))
+                 (values nil (list 'trap "type" "v.or expects matching xaire-vec operands"))
+                 (let* ((ety (nth 1 v0))
+                        (res (xaire-mk-vec ety (xaire-simd-or-loop ety (nth 2 v0) (nth 2 v1) nil))))
+                   (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
+                     (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))))))))
+
+      ((equal op "v.widen")
+       (let* ((mr (xaire-extract-mty-and-rest args d0ty))
+              (vty (car mr))
+              (rem (cdr mr)))
+         (if (or (not (and (pairp vty) (eq (car vty) 'vec))) (not (= (xaire-list-len rem) 1)))
+           (values nil (list 'trap "type" "v.widen invalid vector type or args"))
+           (bind (ok vals) (xaire-eval-ops-loop rem env mdata vt nil)
+             (if (null ok)
+               (values nil vals)
+               (let ((v0 (nth 0 vals)))
+                 (if (or (not (xaire-tag-head-p v0 'xaire-vec)) (< (xaire-list-len (nth 2 v0)) (nth 2 vty)))
+                   (values nil (list 'trap "type" "v.widen expects a xaire-vec with enough lanes"))
+                   (let ((res (xaire-mk-vec (nth 1 vty)
+                                (xaire-simd-widen-loop (nth 1 v0) (nth 1 vty) (nth 2 v0) (nth 2 vty) nil))))
+                     (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
+                       (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
+
+      ((equal op "v.extract")
+       (let* ((mr (xaire-extract-mty-and-rest args d0ty))
+              (rty (car mr))
+              (rem (cdr mr))
+              (k-op (if (and (pairp rem) (pairp (cdr rem))) (nth 1 rem) nil))
+              (k (if (and (pairp k-op) (eq (car k-op) 'imm-i)) (nth 1 k-op) -1)))
+         (if (or (null rty) (< k 0) (not (= (xaire-list-len rem) 2)))
+           (values nil (list 'trap "type" "v.extract expects a type, a vector and an immediate index"))
+           (bind (ok vals) (xaire-eval-ops-loop (list (car rem)) env mdata vt nil)
+             (if (null ok)
+               (values nil vals)
+               (let* ((v0 (nth 0 vals))
+                      (ety (if (xaire-tag-head-p v0 'xaire-vec) (nth 1 v0) nil))
+                      (es (if (null ety) nil (nth 2 v0)))
+                      (vec-p (and (pairp rty) (eq (car rty) 'vec)))
+                      (m (if vec-p (nth 2 rty) 1))
+                      (first (* k m)))
+                 (if (or (null ety) (> (+ first m) (xaire-list-len es)))
+                   (values nil (list 'trap "type" "v.extract lane or part out of range"))
+                   (let* ((part (xaire-simd-take (xaire-simd-drop es first) m nil))
+                          (lane (car part))
+                          (res (cond
+                                 (vec-p (xaire-mk-vec ety part))
+                                 ((or (equal ety "f64") (equal ety "f32")) (xaire-mk-f64 (xaire-simd-lane-to-f64 ety lane)))
+                                 (t (xaire-mk-int-typed lane ety)))))
+                     (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (list res) env facts chkf dgen mem (nth 1 fn))
+                       (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))))
+
+      ;; vzeroupper clears x86-64 AVX upper-lane state; it has no value semantics.
+      ((equal op "v.zeroupper")
+       (values t (xaire-st-with-pc st fn blk (fx+ pc 1) env)))
 
       (t (values nil (list 'trap "user" (cat "unknown simd op " op)))))))
 
@@ -6394,7 +6491,8 @@
 
       ((or (equal op "v.load") (equal op "v.store") (equal op "v.add") (equal op "v.mul")
            (equal op "v.fma") (equal op "v.broadcast") (equal op "v.cmpeq")
-           (equal op "v.movemask") (equal op "v.reduce"))
+           (equal op "v.movemask") (equal op "v.reduce") (equal op "v.or") (equal op "v.widen")
+           (equal op "v.extract") (equal op "v.zeroupper"))
        (xaire-eval-simd inst st))
 
       (t (values nil (list 'trap "user" (cat "unsupported instruction: " op)))))))
@@ -7315,6 +7413,29 @@
                      (= (ri i64) (l.cvt.i64.f64 rmin))
                      (ret m64 m32 ri))))")
          (acc (xaire-st-check "33.simd_float_cmpeq_movemask" m33 "xa_main" nil 1000 nil 'done "(values 3 15 2)" acc))
+         ;; 33a. v.or (integer lanes), v.widen (i32 -> i64 sign-extended, f32 -> f64), v.extract (lane), v.zeroupper
+         (m33a "(air-module m33a
+                  (func xa_main () -> (i64 i64 i64 i64)
+                    (block entry ()
+                      (= (p ptr) (l.alloc (i 24) (i 8)))
+                      (l.store i64 p (i 0) (i 34359738363))
+                      (l.store i64 p (i 8) (i 47244640265))
+                      (= (a (v i32 4)) (v.load (type (v i32 4)) p (i 0)))
+                      (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 16)))
+                      (= (o (v i32 4)) (v.or a b))
+                      (= (o0 i32) (v.extract (type i32) o (i 0)))
+                      (= (o1 i32) (v.extract (type i32) o (i 1)))
+                      (= (w (v i64 2)) (v.widen (type (v i64 2)) o))
+                      (= (w0 i64) (v.extract (type i64) w (i 0)))
+                      (= (fv (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.5)))
+                      (= (fw (v f64 2)) (v.widen (type (v f64 2)) fv))
+                      (= (fr f64) (v.reduce add fw))
+                      (= (fri i64) (l.cvt.i64.f64 fr))
+                      (v.zeroupper)
+                      (= (o0w i64) (l.sext i64 o0))
+                      (= (o1w i64) (l.sext i64 o1))
+                      (ret o0w o1w w0 fri))))")
+         (acc (xaire-st-check "33a.simd_or_widen_extract" m33a "xa_main" nil 1000 nil 'done "(values -5 23 -5 3)" acc))
          ;; 33b..33g. H2 & H3: v.reduce case-insensitive op, bogus op/float-bitwise traps, extra-arg traps, imm-type mismatch traps
          (m33b "(air-module m33b
                   (func xa_main () -> (i64)

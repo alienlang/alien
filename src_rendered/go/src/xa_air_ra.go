@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 396 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 401 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1563,8 +1563,89 @@ func xaAirRaRpoSplitSuccs(succs any, coldV any, hotAcc any, coldAcc any) any {
 	}
 }
 
+// Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
+// frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
+func xaAirRaRpoPathChild(frames any, hd any) any {
+	if (frames == nil) {
+		return nil
+	} else if (alHead(alHead(frames)) == hd) {
+		return hd
+	} else if (pairp(alTail(frames)) && (alHead(alHead(alTail(frames))) == hd)) {
+		return alHead(alHead(frames))
+	} else {
+		return xaAirRaRpoPathChild(alTail(frames), hd)
+	}
+}
+
+// Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
+// header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+func xaAirRaRpoHeadsLoop(stk any, blks any, nblks any, vis any, onstk any, heads any) any {
+	if (stk == nil) {
+		return heads
+	} else {
+		top := alHead(stk)
+		remStk := alTail(stk)
+		bid := alHead(top)
+		remSuccs := alTail(top)
+		if (remSuccs == nil) {
+			return xaAirRaRpoHeadsLoop(remStk, blks, nblks, vis, alPut(onstk, bid, nil), heads)
+		} else {
+			s := alHead(remSuccs)
+			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
+			if ((s < 0) || (s >= nblks)) {
+				return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads)
+			} else if (!(alGet(onstk, s) == nil)) {
+				child := xaAirRaRpoPathChild(nstk, s)
+				cur := alGet(heads, s)
+				return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, alPut(heads, s, func() any { if (child == nil) { return cur }; return alCons(child, cur) }()))
+			} else if alHas(vis, s) {
+				return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads)
+			} else {
+				return xaAirRaRpoHeadsLoop(alCons(alCons(s, xaAirRaMblkSuccs(alVecRef(blks, s))), nstk), blks, nblks, alPut(vis, s, true), alPut(onstk, s, true), heads)
+			}
+		}
+	}
+}
+
+// Membership test of a block id in a small id list.
+func xaAirRaRpoMemP(x any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if (alHead(xs) == x) {
+		return true
+	} else {
+		return xaAirRaRpoMemP(x, alTail(xs))
+	}
+}
+
+// Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
+func xaAirRaRpoLoopSplit(succs any, inl any, outAcc any, inAcc any) any {
+	if (succs == nil) {
+		return xaAppendFast(reverse(outAcc), reverse(inAcc))
+	} else {
+		s := alHead(succs)
+		if alTruthy(xaAirRaRpoMemP(s, inl)) {
+			return xaAirRaRpoLoopSplit(alTail(succs), inl, outAcc, alCons(s, inAcc))
+		} else {
+			return xaAirRaRpoLoopSplit(alTail(succs), inl, alCons(s, outAcc), inAcc)
+		}
+	}
+}
+
+// DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
+// the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
+// loop-carried values then cover only the loop, not the code after it).
+func xaAirRaRpoOrderSuccs(bid any, blks any, coldV any, heads any, nblks any) any {
+	ss := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, bid)), coldV, nil, nil)
+	if (pairp(ss) && pairp(alTail(ss)) && alHas(heads, bid)) {
+		return xaAirRaRpoLoopSplit(ss, alGet(heads, bid), nil, nil)
+	} else {
+		return ss
+	}
+}
+
 // Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
-func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, nblks any, vis any, rpo any) any {
+func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, heads any, nblks any, vis any, rpo any) any {
 	if (stk == nil) {
 		return alCons(vis, rpo)
 	} else {
@@ -1573,30 +1654,30 @@ func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, nblks any, vis any, rpo any
 		bid := alHead(top)
 		remSuccs := alTail(top)
 		if (remSuccs == nil) {
-			return xaAirRaRpoDfsLoop(remStk, blks, coldV, nblks, vis, alCons(bid, rpo))
+			return xaAirRaRpoDfsLoop(remStk, blks, coldV, heads, nblks, vis, alCons(bid, rpo))
 		} else {
 			s := alHead(remSuccs)
 			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
 			if ((s >= 0) && (s < nblks) && (!(alHas(vis, s)))) {
-				ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, s)), coldV, nil, nil)
-				return xaAirRaRpoDfsLoop(alCons(alCons(s, ssuccs), nstk), blks, coldV, nblks, alPut(vis, s, true), rpo)
+				ssuccs := xaAirRaRpoOrderSuccs(s, blks, coldV, heads, nblks)
+				return xaAirRaRpoDfsLoop(alCons(alCons(s, ssuccs), nstk), blks, coldV, heads, nblks, alPut(vis, s, true), rpo)
 			} else {
-				return xaAirRaRpoDfsLoop(nstk, blks, coldV, nblks, vis, rpo)
+				return xaAirRaRpoDfsLoop(nstk, blks, coldV, heads, nblks, vis, rpo)
 			}
 		}
 	}
 }
 
 // Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, vis any, acc any) any {
+func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, heads any, vis any, acc any) any {
 	if (i >= nblks) {
 		return acc
 	} else if (!(alHas(vis, i))) {
-		ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, i)), coldV, nil, nil)
-		res := xaAirRaRpoDfsLoop([]any{alCons(i, ssuccs)}, blks, coldV, nblks, alPut(vis, i, true), nil)
-		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, alHead(res), xaAppendFast(acc, alTail(res)))
+		ssuccs := xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks)
+		res := xaAirRaRpoDfsLoop([]any{alCons(i, ssuccs)}, blks, coldV, heads, nblks, alPut(vis, i, true), nil)
+		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, heads, alHead(res), xaAppendFast(acc, alTail(res)))
 	} else {
-		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, vis, acc)
+		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, heads, vis, acc)
 	}
 }
 
@@ -1623,10 +1704,11 @@ func xaAirRaRpoOrder(mfn any) any {
 		return nil
 	} else {
 		coldV := xaAirRaRpoColdVecLoop(blks, 0, nblks, nil)
-		s0 := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, 0)), coldV, nil, nil)
-		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, coldV, nblks, alPut(map[any]any{}, 0, true), nil)
+		heads := xaAirRaRpoHeadsLoop([]any{alCons(0, xaAirRaMblkSuccs(alVecRef(blks, 0)))}, blks, nblks, alPut(map[any]any{}, 0, true), alPut(map[any]any{}, 0, true), map[any]any{})
+		s0 := xaAirRaRpoOrderSuccs(0, blks, coldV, heads, nblks)
+		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, coldV, heads, nblks, alPut(map[any]any{}, 0, true), nil)
 		reachRpo := alTail(res0)
-		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, alHead(res0), reachRpo)
+		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, heads, alHead(res0), reachRpo)
 		return allRpo
 	}
 }
@@ -2630,58 +2712,48 @@ func xaAirRaIvRevBlks(rord any, blks any, liveIn any, liveOut any, blkSpans any,
 	}
 }
 
-// Extends back-edge copy destination parameter spans to the loop latch end so loop-carried params stay live across the back-edge.
-func xaAirRaIvExtendEcDsts(pairs any, endPos any, spans any) any {
-	if (pairs == nil) {
-		return spans
+// Drops a block's own parameters from its live-in list: liveness reports a parameter used in its block as
+// live-in (no instruction defines it), but the parameter is born at the block start, not carried around the loop.
+func xaAirRaIvDropParams(vids any, params any, acc any) any {
+	if (vids == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaAirRaInListP(alHead(vids), params)) {
+		return xaAirRaIvDropParams(alTail(vids), params, acc)
 	} else {
-		return xaAirRaIvExtendEcDsts(alTail(pairs), endPos, xaAirRaIvExtendSpan(alHead(alHead(pairs)), endPos, spans))
+		return xaAirRaIvDropParams(alTail(vids), params, alCons(alHead(vids), acc))
 	}
 }
 
-// Handles edge-copy destinations on backward CFG edges (`succ-start <= src-end`) during loop lifetime extension.
-func xaAirRaIvBackedgeEcs(ecs any, srcEnd any, blkSpans any, spans any) any {
-	if (ecs == nil) {
-		return spans
-	} else {
-		e := alHead(ecs)
-		sbid := nth(0, e)
-		sh := alGet(blkSpans, sbid)
-		if (sh == nil) {
-			return xaAirRaIvBackedgeEcs(alTail(ecs), srcEnd, blkSpans, spans)
-		} else {
-			sStart := alHead(sh)
-			if (sStart <= srcEnd) {
-				return xaAirRaIvBackedgeEcs(alTail(ecs), srcEnd, blkSpans, xaAirRaIvExtendEcDsts(nth(1, e), srcEnd, spans))
-			} else {
-				return xaAirRaIvBackedgeEcs(alTail(ecs), srcEnd, blkSpans, spans)
-			}
-		}
-	}
-}
-
-// Extends all vregs live-in to a loop header across the entire linear span `[header-start, latch-end]`.
-func xaAirRaIvBackedgeSuccs(succs any, srcEnd any, blkSpans any, liveIn any, spans any) any {
+// Extends all vregs live-in to a loop header (other than its own parameters) across the entire linear span
+// `[header-start, latch-end]`.
+func xaAirRaIvBackedgeSuccs(succs any, srcEnd any, blks any, blkSpans any, liveIn any, spans any) any {
 	if (succs == nil) {
 		return spans
 	} else {
 		sbid := alHead(succs)
 		sh := alGet(blkSpans, sbid)
 		if (sh == nil) {
-			return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blkSpans, liveIn, spans)
+			return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blks, blkSpans, liveIn, spans)
 		} else {
 			sStart := alHead(sh)
 			if (sStart <= srcEnd) {
-				sIn := alVecRef(liveIn, sbid)
-				return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blkSpans, liveIn, xaAirRaIvExtendVidsRange(sIn, sStart, srcEnd, spans))
+				sparams := xaAirRaMblkParams(alVecRef(blks, sbid))
+				sIn0 := alVecRef(liveIn, sbid)
+				sIn := func() any { if (sparams == nil) { return sIn0 }; return xaAirRaIvDropParams(sIn0, sparams, nil) }()
+				return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blks, blkSpans, liveIn, xaAirRaIvExtendVidsRange(sIn, sStart, srcEnd, spans))
 			} else {
-				return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blkSpans, liveIn, spans)
+				return xaAirRaIvBackedgeSuccs(alTail(succs), srcEnd, blks, blkSpans, liveIn, spans)
 			}
 		}
 	}
 }
 
 // Closes loop lifetime holes across all blocks in RPO order so linear scan never reuses a loop-live location.
+// Only the header's live-ins are extended: a header parameter is dead from its last use until the back-edge
+// parallel copy rewrites it, and both backends emit edge copies on the edge itself (after the conditional
+// branch), where only the header's live-ins and the copy sources are live. Leaving the parameter's span short
+// lets the loop-carried update (`i' = i + k`, `acc' = fma(a, b, acc)`) take the parameter's register (tied),
+// so the back-edge copy is a self-move and the loop carries no register shuffles.
 func xaAirRaIvBackedgeLoop(ord any, blks any, blkSpans any, liveIn any, spans any) any {
 	if (ord == nil) {
 		return spans
@@ -2691,9 +2763,8 @@ func xaAirRaIvBackedgeLoop(ord any, blks any, blkSpans any, liveIn any, spans an
 		bh := alGet(blkSpans, bid)
 		srcEnd := func() any { if (bh == nil) { return 0 }; return alTail(bh) }()
 		__th_1 := spans
-		__th_2 := xaAirRaIvBackedgeSuccs(xaAirRaMblkSuccs(blk), srcEnd, blkSpans, liveIn, __th_1)
-		__th_3 := xaAirRaIvBackedgeEcs(xaAirRaMblkEdgeCopies(blk), srcEnd, blkSpans, __th_2)
-		return xaAirRaIvBackedgeLoop(alTail(ord), blks, blkSpans, liveIn, __th_3)
+		__th_2 := xaAirRaIvBackedgeSuccs(xaAirRaMblkSuccs(blk), srcEnd, blks, blkSpans, liveIn, __th_1)
+		return xaAirRaIvBackedgeLoop(alTail(ord), blks, blkSpans, liveIn, __th_2)
 	}
 }
 
@@ -2895,6 +2966,18 @@ func xaAirRaParcopyHasSimdP(copies any) any {
 	}
 }
 
+// Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
+// must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+func xaAirRaParcopyHasYmmP(copies any) any {
+	if (copies == nil) {
+		return nil
+	} else if ((stringp(alHead(alHead(copies))) && alTruthy(xaAirRaParcopyStartsWithP(alHead(alHead(copies)), "ymm"))) || (stringp(alTail(alHead(copies))) && alTruthy(xaAirRaParcopyStartsWithP(alTail(alHead(copies)), "ymm")))) {
+		return true
+	} else {
+		return xaAirRaParcopyHasYmmP(alTail(copies))
+	}
+}
+
 // Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
 func xaAirRaParcopySeed(copies any, fpLocs any, fpSimdAcc any, gprAcc any) any {
 	if (copies == nil) {
@@ -3055,8 +3138,17 @@ func xaAirRaResolveParcopy(copies any, tmpReg any) any {
 			if (pairp(rGpr) && alEq(alHead(rGpr), alSym("err"))) {
 				return rGpr
 			} else {
+				hasYmm := xaAirRaParcopyHasYmmP(fpSimdPart)
 				hasSimd := xaAirRaParcopyHasSimdP(fpSimdPart)
-				fpCycleTmp := func() any { if alTruthy(hasSimd) { return []any{alSym("simd-tmp")} }; return []any{alSym("fp-tmp")} }()
+				fpCycleTmp := func() any {
+	if alTruthy(hasYmm) {
+		return []any{alSym("ymm-tmp")}
+	} else if alTruthy(hasSimd) {
+		return []any{alSym("simd-tmp")}
+	} else {
+		return []any{alSym("fp-tmp")}
+	}
+}()
 				fpMemTmp := func() any { if alTruthy(hasSimd) { return []any{alSym("simd-tmp2")} }; return []any{alSym("fp-tmp2")} }()
 				rFpSimd := xaAirRaParcopyRunPart(fpSimdPart, fpCycleTmp, fpMemTmp, nil)
 				if (pairp(rFpSimd) && alEq(alHead(rFpSimd), alSym("err"))) {

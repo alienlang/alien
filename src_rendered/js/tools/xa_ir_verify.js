@@ -2614,6 +2614,45 @@ function xavInstRwMasks(ins) {
         return [0n, 0n, (xavBit(s1) | xavBit(s2)), xavBit(d)];
       }
     }
+    case 164n:
+    case 165n:
+    case 166n:
+    case 167n:
+    case 173n:
+    {
+      return [0n, 0n, xavBit(nth(2n, ins)), xavBit(nth(1n, ins))];
+    }
+    case 168n:
+    {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      if ((d === s)) {
+        return [0n, 0n, 0n, xavBit(d)];
+      } else {
+        return [0n, 0n, (xavBit(d) | xavBit(s)), xavBit(d)];
+      }
+    }
+    case 169n:
+    case 170n:
+    {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      return [0n, 0n, (xavBit(d) | xavBit(s)), xavBit(d)];
+    }
+    case 171n:
+    {
+      return [xavBit(nth(2n, ins)), 0n, 0n, xavBit(nth(1n, ins))];
+    }
+    case 172n:
+    case 174n:
+    {
+      return [0n, 0n, (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins))), xavBit(nth(1n, ins))];
+    }
+    case 175n:
+    case 176n:
+    {
+      return [0n, 0n, (xavBit(nth(1n, ins)) | (xavBit(nth(2n, ins)) | xavBit(nth(3n, ins)))), xavBit(nth(1n, ins))];
+    }
     default:
     {
       return [0n, 0n, 0n, 0n];
@@ -2838,6 +2877,10 @@ function xavMemAccessInfo(ins) {
       return [2n, nth(2n, ins), nth(3n, ins), 32n];
     }
     case 134n:
+    {
+      return [2n, nth(2n, ins), nth(3n, ins), 16n];
+    }
+    case 171n:
     {
       return [2n, nth(2n, ins), nth(3n, ins), 16n];
     }
@@ -4494,7 +4537,13 @@ function xavGenR5Ops(ccs, a0) {
   const __th_20 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_19);
   const __th_21 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_20);
   const __th_22 = xavGenCross(162n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_21);
-  return xavGenCross(163n, [regs16, regs16], __th_22);
+  const __th_23 = xavGenCross(163n, [regs16, regs16], __th_22);
+  const __th_24 = xavGenRrOps([164n, 165n, 166n, 167n, 168n, 169n, 170n, 173n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_23);
+  const __th_25 = xavGenSseMem(171n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_24);
+  const __th_26 = xavGenCross(172n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_25);
+  const __th_27 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_26);
+  const __th_28 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_27);
+  return xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_28);
 }
 
 /**
@@ -6549,7 +6598,7 @@ function xavAirVerifyMod(modForm) {
   }
 }
 
-/** Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes. */
+/** Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176). */
 /** @param {string} fnName @param {bigint} idx @param {XaiStrSet} localLbls @param {XaiStrSet} fnEntries */
 function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
   if ((!pairp(ins))) {
@@ -6557,8 +6606,26 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
   } else {
     const op = head(ins);
     const alen = xavListLen(ins);
-    if (((!numberp(op)) || (op < 0n) || (op > 163n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return (fnName + "@" + String(idx) + ": MIR opcode out of range 0..163: " + String(op));
+    if (((!numberp(op)) || (op < 0n) || (op > 176n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return (fnName + "@" + String(idx) + ": MIR opcode out of range 0..176: " + String(op));
+    } else if ((((op >= 164n) && (op <= 170n)) || (op === 173n))) {
+      if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid SIMD reg-reg operand in op " + String(op));
+      }
+    } else if ((op === 171n)) {
+      if (((alen === 4n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && al_truthy(xavI32OkP(nth(3n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid vpmovsxdq-ym operand in op 171");
+      }
+    } else if (((op === 172n) || (op === 174n) || (op === 175n) || (op === 176n))) {
+      if (((alen === 4n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && al_truthy(xavRegOkP(nth(3n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid VEX yyy operand in op " + String(op));
+      }
     } else if (((op === 40n) || (op === 42n) || (op === 44n) || (op === 120n))) {
       if ((!(((alen === 4n) || (alen === 5n)) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && al_truthy(xavRegOkP(nth(3n, ins))) && ((alen === 4n) || al_truthy(xavI32OkP(nth(4n, ins))))))) {
         return (fnName + "@" + String(idx) + ": invalid SIB load operand in op " + String(op));
