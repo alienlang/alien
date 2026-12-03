@@ -4979,7 +4979,10 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Wmask) ->
                                 true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
                                 false -> case ((Op =:= 12) andalso (al_nth(2, Ins) =:= 8) andalso (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso (al_car(PrevIns) =:= 35) andalso (al_nth(1, PrevIns) =:= al_nth(1, Ins)) andalso (al_nth(2, PrevIns) =:= 8) andalso al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(1, Ins)))) of
                                     true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                    false -> Fx0
+                                    false -> case ((Op =:= 14) andalso (al_nth(3, Ins) =:= -8) andalso (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso (al_car(PrevIns) =:= 35) andalso (al_nth(1, PrevIns) =:= al_nth(2, Ins)) andalso (al_nth(2, PrevIns) =:= 8) andalso al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(2, Ins)))) of
+                                        true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
+                                        false -> Fx0
+                                    end
                                 end
                             end
                         end
@@ -5168,7 +5171,7 @@ end};
         14 -> Dst_2 = al_nth(1, Ins),
         Base_2 = al_nth(2, Ins),
         Disp = al_nth(3, Ins),
-        case ((not ((Amask band xav_bit(Base_2)) =:= 0)) andalso (not ((Disp band 7) =:= 0))) of
+        case (((not ((Amask band xav_bit(Base_2)) =:= 0)) andalso (not ((Disp band 7) =:= 0))) orelse ((Disp =:= -8) andalso (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso (al_car(PrevIns) =:= 35) andalso (al_nth(1, PrevIns) =:= Base_2) andalso (al_nth(2, PrevIns) =:= 8) andalso al_truthy(xav_amir_hdr_has_p(PrevAux, Base_2)))) of
             true -> {values, xav_vk_set(Vk, Dst_2, 1), Rslots};
             false -> xav_update_vkind(Ins, PrevIns, PrevVk, Rsp, Framed, Nslots, Vk, Rslots, nil)
         end;
@@ -5765,33 +5768,44 @@ xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
     end.
 
 %% Path-sensitive fixnum tag-guard check: if block ends in
-%%   [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
+%%   (13 r 7) (5 "ne" slow)
+%%   OR [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 %% AND the taken target block `slow` is strictly distinct from `fall-blk` (b+1),
 %% then on the fallthrough successor (b+1), (r & 7) == 0 is proven (r is a fixnum!).
 xav_amir_fallthrough_fx_reg(Imap, S, E, L2b, FallBlk) ->
     I0 = al_wrap((E - 1)),
-    case (I0 < al_wrap((S + 2))) of
+    case (I0 < al_wrap((S + 1))) of
         true -> -1;
         false ->
             Ins0 = maps:get(I0, Imap, nil),
             Ins1 = maps:get(al_wrap((I0 - 1)), Imap, nil),
-            Ins2 = maps:get(al_wrap((I0 - 2)), Imap, nil),
-            case ((al_car(Ins0) =:= 5) andalso (al_nth(1, Ins0) =:= "ne") andalso al_truthy(begin
-    Tk = xav_lbl_key(al_nth(2, Ins0)),
-    (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
-end) andalso (((al_car(Ins1) =:= 28) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) orelse ((al_car(Ins1) =:= 10) andalso (al_nth(2, Ins1) =:= 0))) andalso (al_car(Ins2) =:= 31) andalso (al_nth(1, Ins2) =:= al_nth(1, Ins1)) andalso (al_nth(2, Ins2) =:= 7)) of
-                true ->
-                    Tmp = al_nth(1, Ins2),
-                    case (al_wrap((I0 - 3)) >= S) of
-                        true ->
-                            Ins3 = maps:get(al_wrap((I0 - 3)), Imap, nil),
-                            case ((al_car(Ins3) =:= 1) andalso (al_nth(1, Ins3) =:= Tmp)) of
-                                true -> al_nth(2, Ins3);
-                                false -> Tmp
-                            end;
-                        false -> Tmp
-                    end;
-                false -> -1
+            NeOk = case (al_car(Ins0) =:= 5) of true -> case (al_nth(1, Ins0) =:= "ne") of true -> begin
+                Tk = xav_lbl_key(al_nth(2, Ins0)),
+                (maps:is_key(Tk, L2b) andalso (not (maps:get(Tk, L2b, nil) =:= FallBlk)))
+            end; false -> nil end; false -> nil end,
+            case (not al_truthy(NeOk)) of
+                true -> -1;
+                false -> case ((al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
+                    true -> al_nth(1, Ins1);
+                    false -> case (I0 >= al_wrap((S + 2))) of
+                        true -> Ins2 = maps:get(al_wrap((I0 - 2)), Imap, nil),
+                        case ((((al_car(Ins1) =:= 28) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) orelse ((al_car(Ins1) =:= 10) andalso (al_nth(2, Ins1) =:= 0))) andalso (al_car(Ins2) =:= 31) andalso (al_nth(1, Ins2) =:= al_nth(1, Ins1)) andalso (al_nth(2, Ins2) =:= 7)) of
+                            true ->
+                                Tmp = al_nth(1, Ins2),
+                                case (al_wrap((I0 - 3)) >= S) of
+                                    true ->
+                                        Ins3 = maps:get(al_wrap((I0 - 3)), Imap, nil),
+                                        case ((al_car(Ins3) =:= 1) andalso (al_nth(1, Ins3) =:= Tmp)) of
+                                            true -> al_nth(2, Ins3);
+                                            false -> Tmp
+                                        end;
+                                    false -> Tmp
+                                end;
+                            false -> -1
+                        end;
+                        false -> -1
+                    end
+                end
             end
     end.
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 546 fns, 0 structs | 24 effectful]
+# [Alien pure view (python) | 552 fns, 0 structs | 25 effectful]
 # effects: pmap=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1453,7 +1453,7 @@ def xan_flatten_modules(forms):
 # Built-in ->> (thread-last) macro expansion (hygienic, runs after module flattening)
 # Reject special forms, keywords, and booleans as step heads inside ->> pipelines.
 def xan_thread_bad_head_p(hn):
-    return ((hn == "quote") or ((hn == "__xa_vec_lit") or ((hn == "__xan_float") or ((hn == "if") or ((hn == "cond") or ((hn == "case") or ((hn == "match") or ((hn == "recv-match") or ((hn == "let") or ((hn == "let*") or ((hn == "par-let") or ((hn == "mv-let") or ((hn == "bind") or ((hn == "lambda") or ((hn == "progn") or ((hn == "and") or ((hn == "or") or ((hn == "def") or ((hn == "defun") or ((hn == "def-") or ((hn == "defun-local") or ((hn == "struct") or ((hn == "defstruct") or ((hn == "data") or ((hn == "module") or ((hn == "import") or ((hn == "export") or ((hn == "setq") or ((hn == "defvar") or ((hn == "while") or ((hn == "with-arena") or ((hn == "catch-return") or ((hn == "return-val") or ((hn == "values") or ((hn == "future") or ((hn == "map") or ((hn == "->>") or ((hn == "requires") or ((hn == "ensures") or ((hn == "decreases") or ((hn == "law") or ((hn == "bidi-law") or ((hn == "verify-theorem") or ((hn == "nil") or (hn == "t")))))))))))))))))))))))))))))))))))))))))))))
+    return ((hn == "quote") or ((hn == "__xa_vec_lit") or ((hn == "__xan_float") or ((hn == "if") or ((hn == "cond") or ((hn == "case") or ((hn == "match") or ((hn == "recv-match") or ((hn == "let") or ((hn == "let*") or ((hn == "par-let") or ((hn == "mv-let") or ((hn == "bind") or ((hn == "lambda") or ((hn == "progn") or ((hn == "and") or ((hn == "or") or ((hn == "def") or ((hn == "defun") or ((hn == "def-") or ((hn == "defun-local") or ((hn == "struct") or ((hn == "defstruct") or ((hn == "data") or ((hn == "module") or ((hn == "import") or ((hn == "export") or ((hn == "setq") or ((hn == "defvar") or ((hn == "while") or ((hn == "with-arena") or ((hn == "catch-return") or ((hn == "return-val") or ((hn == "values") or ((hn == "future") or ((hn == "map") or ((hn == "->>") or ((hn == "quasiquote") or ((hn == "unquote") or ((hn == "unquote-splicing") or ((hn == "defmacro") or ((hn == "requires") or ((hn == "ensures") or ((hn == "decreases") or ((hn == "law") or ((hn == "bidi-law") or ((hn == "verify-theorem") or ((hn == "nil") or (hn == "t")))))))))))))))))))))))))))))))))))))))))))))))))
 
 # Fast-path scan checking whether any form in the AST mentions the ->> thread-last macro.
 def xan_has_thread_loop(stk):
@@ -6612,6 +6612,47 @@ def xan_vc_eval_vec_lit(st, n):
     s2 = xan_st_add_eq_int(tail(lr), xan_lin_add(xan_lin_var(head(lr)), xan_lin_const((0 - n))))
     return cons(True, [[vid, sym("vec"), s2]])
 
+def xan_vc_eval_or_split_brs(brs, tbr_acc, fst_acc):
+    if (brs is None):
+        return cons(True, cons(reverse(tbr_acc), reverse(fst_acc)))
+    else:
+        b = head(brs)
+        vid = al_at(b, 0)
+        k = al_at(b, 1)
+        s1 = al_at(b, 2)
+        if (not al_eq(k, sym("bool"))):
+            return xan_err_cat("Expected bool operand in value-position 'or', got ", str(k))
+        else:
+            return xan_let_ok((t_pr(xan_vc_prune_states([xan_st_add_tne(s1, vid, xan_st_false_id())], None)))(f_pr(xan_vc_prune_states([xan_st_add_teq(s1, vid, xan_st_false_id())], None))), (lambda tbrs: xan_vc_eval_or_split_brs(tail(brs), xan_rev_append(tbrs, tbr_acc), xan_rev_append(f_pr, fst_acc)))(xan_vc_sts_to_brs(t_pr, vid, sym("bool"), None)))
+
+def xan_vc_eval_or_on_sts(args, env, sts, genv, exp_k, acc):
+    if (sts is None):
+        return cons(True, reverse(acc))
+    else:
+        return xan_let_ok((r(xan_vc_eval_or(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_or_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
+
+def xan_vc_eval_or(args, env, st, genv, exp_k):
+    if (args is None):
+        return cons(True, [[xan_st_false_id(), sym("bool"), st]])
+    elif (tail(args) is None):
+        return xan_vc_eval(head(args), env, st, genv, exp_k)
+    else:
+        return xan_let_ok((er(xan_vc_eval(head(args), env, st, genv, None)))(sp(xan_vc_eval_or_split_brs(er, None, None)), fbrs(xan_vc_eval_or_on_sts(tail(args), env, tail(sp), genv, exp_k, None))), cons(True, xan_append_fast(head(sp), fbrs)))
+
+def xan_vc_eval_and_on_sts(args, env, sts, genv, exp_k, acc):
+    if (sts is None):
+        return cons(True, reverse(acc))
+    else:
+        return xan_let_ok((r(xan_vc_eval_and(args, env, head(sts), genv, exp_k)))(), xan_vc_eval_and_on_sts(args, env, tail(sts), genv, exp_k, xan_rev_append(r, acc)))
+
+def xan_vc_eval_and(args, env, st, genv, exp_k):
+    if (args is None):
+        return cons(True, [[xan_st_true_id(), sym("bool"), st]])
+    elif (tail(args) is None):
+        return xan_vc_eval(head(args), env, st, genv, exp_k)
+    else:
+        return xan_let_ok((cr(xan_vc_eval_cond(head(args), env, st, genv)))(tbrs(xan_vc_eval_and_on_sts(tail(args), env, head(cr), genv, exp_k, None)), fbrs(xan_vc_eval_on_sts(None, env, tail(cr), genv, exp_k, None))), cons(True, xan_append_fast(tbrs, fbrs)))
+
 # Main Symbolic Expression Evaluator -> (cons t (list (vec val-id kind st))) | (cons nil err)
 def xan_vc_eval(expr, env, st, genv, exp_k):
     if numberp(expr):
@@ -6665,17 +6706,11 @@ def xan_vc_eval(expr, env, st, genv, exp_k):
                 return cons(None, "Unsupported quoted literal in verified contract")
         elif al_eq(hd, sym("__xa_vec_lit")):
             return xan_vc_eval_vec_lit(st, alen)
-        elif (al_eq(hd, sym("and")) and (alen == 0)):
-            return cons(True, [[xan_st_true_id(), sym("bool"), st]])
-        elif (al_eq(hd, sym("or")) and (alen == 0)):
-            return cons(True, [[xan_st_false_id(), sym("bool"), st]])
-        elif ((al_eq(hd, sym("and")) or al_eq(hd, sym("or"))) and (alen == 1)):
-            return xan_vc_eval(head(args), env, st, genv, exp_k)
         elif al_eq(hd, sym("and")):
-            return xan_vc_eval([sym("if"), head(args), cons(sym("and"), tail(args)), None], env, st, genv, exp_k)
+            return xan_vc_eval_and(args, env, st, genv, exp_k)
         elif al_eq(hd, sym("or")):
-            return xan_vc_eval([sym("let"), [[sym("__xan_or"), head(args)]], [sym("if"), sym("__xan_or"), sym("__xan_or"), cons(sym("or"), tail(args))]], env, st, genv, exp_k)
-        elif (al_eq(hd, sym("<")) or al_eq(hd, sym("<=")) or al_eq(hd, sym(">")) or al_eq(hd, sym(">=")) or al_eq(hd, sym("=")) or al_eq(hd, sym("fx<")) or al_eq(hd, sym("fx<=")) or al_eq(hd, sym("fx>")) or al_eq(hd, sym("fx>=")) or al_eq(hd, sym("fx=")) or al_eq(hd, sym("equal")) or al_eq(hd, sym("eq")) or al_eq(hd, sym("not")) or al_eq(hd, sym("and")) or al_eq(hd, sym("or")) or al_eq(hd, sym("null")) or al_eq(hd, sym("pairp"))):
+            return xan_vc_eval_or(args, env, st, genv, exp_k)
+        elif (al_eq(hd, sym("<")) or al_eq(hd, sym("<=")) or al_eq(hd, sym(">")) or al_eq(hd, sym(">=")) or al_eq(hd, sym("=")) or al_eq(hd, sym("fx<")) or al_eq(hd, sym("fx<=")) or al_eq(hd, sym("fx>")) or al_eq(hd, sym("fx>=")) or al_eq(hd, sym("fx=")) or al_eq(hd, sym("equal")) or al_eq(hd, sym("eq")) or al_eq(hd, sym("not")) or al_eq(hd, sym("null")) or al_eq(hd, sym("pairp"))):
             return xan_let_ok((cr(xan_vc_eval_cond(expr, env, st, genv)))(), (lambda tbrs, fbrs: cons(True, xan_append_fast(tbrs, fbrs)))(xan_vc_sts_to_brs(head(cr), xan_st_true_id(), sym("bool"), None), xan_vc_sts_to_brs(tail(cr), xan_st_false_id(), sym("bool"), None)))
         elif (al_eq(hd, sym("+")) and (alen >= 2)):
             if (alen == 2):
@@ -7977,6 +8012,15 @@ def xan_st_all_rejected_not(srcs, idx):
         else:
             return cons(None, ("case #" + str(idx) + " unexpectedly FAILED (" + str(tail(r)) + "): " + head(srcs)))
 
+# !caps: (!io !try)
+def xan_st_r5_or_hygiene():
+    ok_src = ("(def hygiene-or-false ((__xan_or bool)) -> i64\n" + "  (requires (not __xan_or))\n" + "  (ensures (= result 0))\n" + "  (let ((r (or nil __xan_or))) (if r 1 0)))\n" + "(def hygiene-or-true ((__xan_or bool)) -> i64\n" + "  (requires __xan_or)\n" + "  (ensures (= result 1))\n" + "  (let ((r (or nil __xan_or))) (if r 1 0)))\n" + "(def hygiene-or-3 ((__xan_or bool) (b bool)) -> i64\n" + "  (requires __xan_or)\n" + "  (ensures (= result 1))\n" + "  (let ((r (or nil b __xan_or))) (if r 1 0)))\n")
+    ok_r = xan_verify_source(ok_src)
+    bad_srcs = ["(def capture-or ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil __xan_or))) (if r 1 0)))", "(def oob-via-or ((__xan_or bool)) -> i64 (let ((v (i64-vec-make 1 42)) (r (or nil __xan_or))) (if r (i64-vec-ref v 99) 0)))", "(def capture-or-nested ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil (or nil __xan_or)))) (if r 1 0)))", "(def bad-thread-dm ((x i64)) -> i64 (->> x (defmacro a)))"]
+    bad_r = xan_st_all_rejected(bad_srcs, 0)
+    ok = (head(bad_r) if al_truthy(head(ok_r)) else None)
+    return xan_st_report("r5-or-hygiene-fail-closed", ok, ("R5-4 hygienic value-position or: capture-or & oob-via-or fail closed, valid __xan_or specs pass" if al_truthy(ok) else (("valid hygiene-or failed: " + tail(ok_r)) if (head(ok_r) is None) else tail(bad_r))))
+
 # Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG).
 # !caps: (!io !try)
 def xan_run_self_test():
@@ -7990,7 +8034,8 @@ def xan_run_self_test():
     p7 = xan_st_opt_equiv()
     p8 = xan_st_reader()
     p9 = xan_st_call_graph()
-    ok = ((((((((p9 if al_truthy(p8) else None) if al_truthy(p7) else None) if al_truthy(p6) else None) if al_truthy(p5) else None) if al_truthy(p4) else None) if al_truthy(p3) else None) if al_truthy(p2) else None) if al_truthy(p1) else None)
+    p10 = xan_st_r5_or_hygiene()
+    ok = (((((((((p10 if al_truthy(p9) else None) if al_truthy(p8) else None) if al_truthy(p7) else None) if al_truthy(p6) else None) if al_truthy(p5) else None) if al_truthy(p4) else None) if al_truthy(p3) else None) if al_truthy(p2) else None) if al_truthy(p1) else None)
     ms = xan_format_ms((sys_time_ns() - t0))
     print((("SELF-TEST ALL PASSED in " if al_truthy(ok) else "SELF-TEST FAILED in ") + ms + " ms"))
     if al_truthy(ok):

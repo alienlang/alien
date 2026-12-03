@@ -4095,7 +4095,7 @@ def xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, wmask):
     h0 = (aux & notw)
     fx0 = ((aux >> 16) & notw)
     h1 = ((h0 | xav_bit(nth(1, ins))) if ((op == 2) and ((nth(3, ins) == -5) or (nth(3, ins) == -2) or (nth(3, ins) == -1)) and (not (nth(2, ins) == 4)) and (not (nth(2, ins) == 5)) and (not (xav_vk_get(vk, nth(2, ins)) == 2))) else ((h0 | xav_bit(nth(1, ins))) if ((op == 1) and al_truthy(xav_amir_hdr_has_p(aux, nth(2, ins)))) else h0))
-    fx1 = ((fx0 | xav_bit(nth(1, ins))) if ((op == 34) and (nth(2, ins) == 3)) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 4) and ((nth(2, ins) % 8) == 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 31) and ((nth(2, ins) & 7) == 0)) else ((fx0 | xav_bit(nth(1, ins))) if (((op == 24) or (op == 27)) and (nth(1, ins) == nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 77) and (nth(3, ins) == 8)) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 37) and (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 12) and (nth(2, ins) == 8) and (not (prev_ins is None)) and (head(prev_ins) == 35) and (nth(1, prev_ins) == nth(1, ins)) and (nth(2, prev_ins) == 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) else fx0))))))))
+    fx1 = ((fx0 | xav_bit(nth(1, ins))) if ((op == 34) and (nth(2, ins) == 3)) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 4) and ((nth(2, ins) % 8) == 0)) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 31) and ((nth(2, ins) & 7) == 0)) else ((fx0 | xav_bit(nth(1, ins))) if (((op == 24) or (op == 27)) and (nth(1, ins) == nth(2, ins))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 77) and (nth(3, ins) == 8)) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 1) and al_truthy(xav_amir_fx_has_p(aux, nth(2, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 37) and (al_truthy(xav_amir_fx_has_p(aux, nth(1, ins))) or al_truthy(xav_amir_fx_has_p(aux, nth(2, ins))))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 12) and (nth(2, ins) == 8) and (not (prev_ins is None)) and (head(prev_ins) == 35) and (nth(1, prev_ins) == nth(1, ins)) and (nth(2, prev_ins) == 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(1, ins)))) else ((fx0 | xav_bit(nth(1, ins))) if ((op == 14) and (nth(3, ins) == -8) and (not (prev_ins is None)) and (head(prev_ins) == 35) and (nth(1, prev_ins) == nth(2, ins)) and (nth(2, prev_ins) == 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))
     return xav_amir_pack_aux(h1, fx1)
 
 # Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
@@ -4268,7 +4268,7 @@ def xav_amir_update_vkind(ins, prev_ins, prev_vk, prev_aux, rsp, framed, has_pus
             dst = nth(1, ins)
             base = nth(2, ins)
             disp = nth(3, ins)
-            if ((not ((amask & xav_bit(base)) == 0)) and (not ((disp & 7) == 0))):
+            if (((not ((amask & xav_bit(base)) == 0)) and (not ((disp & 7) == 0))) or ((disp == -8) and (not (prev_ins is None)) and (head(prev_ins) == 35) and (nth(1, prev_ins) == base) and (nth(2, prev_ins) == 8) and al_truthy(xav_amir_hdr_has_p(prev_aux, base)))):
                 return (xav_vk_set(vk, dst, 1), rslots)
             else:
                 return xav_update_vkind(ins, prev_ins, prev_vk, rsp, framed, nslots, vk, rslots, None)
@@ -4634,27 +4634,36 @@ def xav_amir_block_succs(b, nb, bmap, imap, llist, l2b, fn_name):
         return xav_block_succs(b, nb, bmap, imap, llist, l2b, fn_name)
 
 # Path-sensitive fixnum tag-guard check: if block ends in
-#   [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
+#   (13 r 7) (5 "ne" slow)
+#   OR [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 # AND the taken target block `slow` is strictly distinct from `fall-blk` (b+1),
 # then on the fallthrough successor (b+1), (r & 7) == 0 is proven (r is a fixnum!).
 def xav_amir_fallthrough_fx_reg(imap, s, e, l2b, fall_blk):
     i0 = al_wrap((e - 1))
-    if (i0 < al_wrap((s + 2))):
+    if (i0 < al_wrap((s + 1))):
         return -1
     else:
         ins0 = imap.get(i0)
         ins1 = imap.get(al_wrap((i0 - 1)))
-        ins2 = imap.get(al_wrap((i0 - 2)))
-        if ((head(ins0) == 5) and (nth(1, ins0) == "ne") and al_truthy((lambda tk: ((tk in l2b) and (not (l2b.get(tk) == fall_blk))))(xav_lbl_key(nth(2, ins0)))) and (((head(ins1) == 28) and (nth(1, ins1) == nth(2, ins1))) or ((head(ins1) == 10) and (nth(2, ins1) == 0))) and (head(ins2) == 31) and (nth(1, ins2) == nth(1, ins1)) and (nth(2, ins2) == 7)):
-            tmp = nth(1, ins2)
-            if (al_wrap((i0 - 3)) >= s):
-                ins3 = imap.get(al_wrap((i0 - 3)))
-                if ((head(ins3) == 1) and (nth(1, ins3) == tmp)):
-                    return nth(2, ins3)
+        ne_ok = (((lambda tk: ((tk in l2b) and (not (l2b.get(tk) == fall_blk))))(xav_lbl_key(nth(2, ins0))) if (nth(1, ins0) == "ne") else None) if (head(ins0) == 5) else None)
+        if (not al_truthy(ne_ok)):
+            return -1
+        elif ((head(ins1) == 13) and (nth(2, ins1) == 7)):
+            return nth(1, ins1)
+        elif (i0 >= al_wrap((s + 2))):
+            ins2 = imap.get(al_wrap((i0 - 2)))
+            if ((((head(ins1) == 28) and (nth(1, ins1) == nth(2, ins1))) or ((head(ins1) == 10) and (nth(2, ins1) == 0))) and (head(ins2) == 31) and (nth(1, ins2) == nth(1, ins1)) and (nth(2, ins2) == 7)):
+                tmp = nth(1, ins2)
+                if (al_wrap((i0 - 3)) >= s):
+                    ins3 = imap.get(al_wrap((i0 - 3)))
+                    if ((head(ins3) == 1) and (nth(1, ins3) == tmp)):
+                        return nth(2, ins3)
+                    else:
+                        return tmp
                 else:
                     return tmp
             else:
-                return tmp
+                return -1
         else:
             return -1
 

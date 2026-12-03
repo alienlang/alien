@@ -12,17 +12,13 @@ set -eu
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO_DIR"
 
-ALIEN="${ALIEN:-${REPO_DIR}/build/alien}"
+ALIEN="${ALIEN_BIN:-${ALIEN:-${REPO_DIR}/build/alien}}"
 if [ ! -x "$ALIEN" ]; then
-  if [ -x "/home/yariv/alien/build/alien" ]; then
-    ALIEN="/home/yariv/alien/build/alien"
-  else
-    ALIEN=$(command -v alien || true)
-  fi
+  ALIEN=$(command -v alien || true)
 fi
 
 if [ -z "$ALIEN" ] || [ ! -x "$ALIEN" ]; then
-  echo "Error: alien binary not found (set ALIEN=/path/to/alien)" >&2
+  echo "Error: alien binary not found (set ALIEN_BIN=/path/to/alien)" >&2
   exit 1
 fi
 
@@ -87,6 +83,22 @@ run_test "exp_pkg -O2 GC64K stress" \
 # 5. Lean 4 mechanical extraction for exp.path
 run_check "exp.path Lean 4 extraction (--lean)" \
   "$ALIEN" --lib-dir lib --file lib/exp/path.aln --lean --lean-out "$TMP_DIR/path.lean"
+
+# 6. exp.fs_safe live integration tests under -O1
+run_test "exp_fs_safe -O1" \
+  "$ALIEN" -O1 --lib-dir lib --file tests/exp_fs_safe_test.aln --run main
+
+# 7. exp.fs_safe live integration tests under -O2
+run_test "exp_fs_safe -O2" \
+  "$ALIEN" -O2 --lib-dir lib --file tests/exp_fs_safe_test.aln --run main
+
+# 8. exp.fs_safe GC64K stress under -O1
+run_test "exp_fs_safe -O1 GC64K stress" \
+  "$ALIEN" -O1 --gc-size 65536 --lib-dir lib --file tests/exp_fs_safe_test.aln --run main
+
+# 9. exp.fs_safe GC64K stress under -O2
+run_test "exp_fs_safe -O2 GC64K stress" \
+  "$ALIEN" -O2 --gc-size 65536 --lib-dir lib --file tests/exp_fs_safe_test.aln --run main
 
 echo ""
 echo "=== Test Summary: $pass_cnt passed, $fail failed ==="
