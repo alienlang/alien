@@ -1315,9 +1315,12 @@ export function xaRtEmitFbipAxpyOnto(acc: unknown): unknown {
   return xaAsm(acc, label("rt_fbip_f64_vec_axpy"), xaRtEmitF64vecAxpyChkOnto("rt_fbip_fvaxpy_chk"), label("rt_fbip_fvaxpy_chk"), xaRtEmitNurseryChkOnto(2n, -5n, "rt_b_f64_vec_axpy"), xaRtEmitSimdFuelOnto(8n, 10n, "rt_fbip_fvaxpy_sbok"), cmpRi(8n, 131072n), jcc("ae", "rt_fbip_fvaxpy_par"), label("rt_fbip_fvaxpy_seq"), movRr(0n, 2n), movRr(1n, 7n), leaRm(7n, 6n, 11n), leaRm(6n, 2n, 11n), movRr(9n, 6n), movRr(10n, 8n), addRr(8n, 9n), xaRtEmitF64vecAxpyCoreOnto("rt_fbip_fvaxpy", 1n, 3n, null), label("rt_fbip_fvaxpy_par"), xaRtProWith(3n, 48n), movRr(14n, 2n), movRr(15n, 7n), movMr(5n, -40n, 6n), leaRm(10n, 6n, 11n), movMr(5n, -80n, 10n), leaRm(11n, 2n, 11n), movMr(5n, -72n, 11n), movMr(5n, -64n, 11n), movRm(10n, 7n, 3n), movMr(5n, -56n, 10n), movMr(5n, -48n, 8n), xaRtEmitParCall4Onto("rt_fvaxpy_parkern", "rt_fbip_fvaxpy_pdone", -80n), movRr(2n, 14n), movRr(7n, 15n), movRm(6n, 5n, -40n), movRm(8n, 5n, -48n), xaRtEmitFrameTeardownOnto, jmp("rt_fbip_fvaxpy_seq"), label("rt_fbip_fvaxpy_pdone"), movRr(0n, 14n), xaRtEpiOnto);
 }
 
-/** Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil). */
+/**
+ * Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+ * self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
+ */
 export function xaRtDataBclo(clbl: unknown, flbl: unknown, arity: unknown, acc: unknown): unknown {
-  return xaAsm(acc, label(clbl), quadData(10272n), quadLabel(flbl), quadData(arity), quadData(0n), quadData(7n));
+  return xaAsm(acc, align8(), label(clbl), quadData(10272n), quadLabel(flbl), quadData(arity), quadData(0n), quadData(7n));
 }
 
 /** Macro helper expanding one (suffix arity [target-label]) spec into a threaded xa-rt-data-bclo emitter call. */

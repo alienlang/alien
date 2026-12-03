@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 544 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 547 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4687,6 +4687,49 @@ export function xaBeA64EmitStaticF64Box(bits: unknown, reg: unknown, st: unknown
   return xaBeA64Emit([sym("add-i"), reg, reg, 5n], __th_3);
 }
 
+/**
+ * Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+ * 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+ */
+export function xaBeA64EmitRawStrData(lbl: unknown, payload: unknown, cm: unknown): unknown {
+  const n = al_len(payload);
+  const __th_1 = cm;
+  const __th_2 = xaCmodEmitData([50n], __th_1);
+  const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
+  const __th_4 = xaCmodEmitData([48n, payload], __th_3);
+  return xaCmodEmitData([49n, (xaBeA64AlignUp((n + 1n), 8n) - n)], __th_4);
+}
+
+/**
+ * Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+ * out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+ */
+export function xaBeA64RawStrAlignOkP(n: unknown): unknown {
+  if ((n < 0n)) {
+    return true;
+  } else {
+    const dm = xaSbPut("rs", ["raw", al_sub("0123456789abcdefghijklmnopqrstuvwxyz", 0n, n)], new Map());
+    const st = xaBeA64LoadConstReg([sym("imm-data"), "rs"], 0n, null, dm, [null, null, xaCmodNew()]);
+    const forms = xaBeA64X86dataToA64Loop(reverse(xaCmodXcmdata(nth(2n, st))), null);
+    const lay = xaBeA64LayoutLoop(forms, 3n, 0n, null, new Map());
+    const li = nth(1n, forms);
+    if ((al_eq(head(li), sym("lbl")) && (xaBeA64LookupLbl(nth(1n, li), tail(lay), null) === 8n) && (head(lay) === (8n + xaBeA64AlignUp((n + 1n), 8n))))) {
+      return xaBeA64RawStrAlignOkP((n - 1n));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+ * offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+ */
+export function xaBeA64BcloAlignOkP(): unknown {
+  const lay = xaBeA64LayoutLoop(xaBeA64X86dataToA64Loop(reverse(xaRtDataBclo("c", "f", 1n, null)), null), 3n, 0n, null, new Map());
+  return (al_bool((xaBeA64LookupLbl("c", tail(lay), null) === 8n)) && al_bool((head(lay) === 48n)));
+}
+
 /** Pack a list of bytes little-endian into 64-bit data words in the module data section. */
 export function xaBeA64EmitByteListData(xs: unknown, cm: unknown): unknown {
   if ((xs === null)) {
@@ -4852,14 +4895,7 @@ export function xaBeA64LoadConstReg(op: unknown, reg: unknown, boxIntP: unknown,
           const lp = xaBeA64NewDataLbl("xba_dr_", st);
           const lbl = head(lp);
           const st1 = tail(lp);
-          const pad = al_wrap((xaBeA64AlignUp(al_len(payload), 8n) - al_len(payload)));
-          const cm1 = (() => {
-  const __th_1 = nth(2n, st1);
-  const __th_2 = xaCmodEmitData([50n], __th_1);
-  const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
-  const __th_4 = xaCmodEmitData([48n, payload], __th_3);
-  return xaCmodEmitData([49n, ((pad > 0n) ? pad : 1n)], __th_4);
-})();
+          const cm1 = xaBeA64EmitRawStrData(lbl, payload, nth(2n, st1));
           return xaBeA64Emit([sym("adr-lbl"), reg, lbl], [nth(0n, st1), nth(1n, st1), cm1]);
         } else if ((pairp(payload) || vecp(payload))) {
           const lp = xaBeA64NewDataLbl("xba_dr_", st);
@@ -13412,6 +13448,7 @@ export function xaBeA64Selftest(): unknown {
   const _e4f = ((al_truthy(xaBeA64IrHasExactOpP(casIr, [sym("stp-pre"), 14n, 15n, 31n, -2n])) && al_truthy(xaBeA64IrHasExactOpP(casIr, [sym("ldp-post"), 14n, 15n, 31n, 2n])) && (!(al_truthy(xaBeA64IrHasExactOpP(casIr, [sym("stur-x"), 14n, 29n, -80n]))))) ? null : (() => { throw new Error("emit-atomic t2/t3 stack save check failed"); })());
   const spOffIr = reverse(xaBeA64EmitStoreOffOnto(sym("x"), 17n, 31n, -300n, 31n, null));
   const _e4g = (al_truthy(xaBeA64IrHasExactOpP(spOffIr, [sym("sub-i"), 15n, 31n, 284n])) ? null : (() => { throw new Error("emit-store-off-onto rn=31 offset adjust check failed"); })());
+  const _e4h = ((al_truthy(xaBeA64RawStrAlignOkP(24n)) && al_truthy(xaBeA64BcloAlignOkP())) ? null : (() => { throw new Error("raw string / static closure .data 8-byte alignment check failed"); })());
   const badChk = xaBeA64CheckIrOpts([[sym("lbl"), "f"], [sym("ret")]], null, 0n, null);
   const badBig = xaBeA64CheckIrOpts([[sym("lbl"), "f"], [sym("movz"), 0n, 184467440737095516160n, 0n], [sym("ret")]], null, 0n, true);
   const badStl = xaBeA64CheckIrOpts([[sym("lbl"), "f"], [sym("stlxr-x"), 8n, 8n, 9n], [sym("ret")]], null, 0n, true);

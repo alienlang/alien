@@ -1349,9 +1349,10 @@ func xaRtEmitFbipAxpyOnto(acc any) any {
 	return xaAsm(acc, label("rt_fbip_f64_vec_axpy"), xaRtEmitF64vecAxpyChkOnto("rt_fbip_fvaxpy_chk"), label("rt_fbip_fvaxpy_chk"), xaRtEmitNurseryChkOnto(2, -5, "rt_b_f64_vec_axpy"), xaRtEmitSimdFuelOnto(8, 10, "rt_fbip_fvaxpy_sbok"), cmpRi(8, 131072), jcc("ae", "rt_fbip_fvaxpy_par"), label("rt_fbip_fvaxpy_seq"), movRr(0, 2), movRr(1, 7), leaRm(7, 6, 11), leaRm(6, 2, 11), movRr(9, 6), movRr(10, 8), addRr(8, 9), xaRtEmitF64vecAxpyCoreOnto("rt_fbip_fvaxpy", 1, 3, nil), label("rt_fbip_fvaxpy_par"), xaRtProWith(3, 48), movRr(14, 2), movRr(15, 7), movMr(5, -40, 6), leaRm(10, 6, 11), movMr(5, -80, 10), leaRm(11, 2, 11), movMr(5, -72, 11), movMr(5, -64, 11), movRm(10, 7, 3), movMr(5, -56, 10), movMr(5, -48, 8), xaRtEmitParCall4Onto("rt_fvaxpy_parkern", "rt_fbip_fvaxpy_pdone", -80), movRr(2, 14), movRr(7, 15), movRm(6, 5, -40), movRm(8, 5, -48), xaRtEmitFrameTeardownOnto, jmp("rt_fbip_fvaxpy_seq"), label("rt_fbip_fvaxpy_pdone"), movRr(0, 14), xaRtEpiOnto)
 }
 
-// Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil).
+// Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+// self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
 func xaRtDataBclo(clbl any, flbl any, arity any, acc any) any {
-	return xaAsm(acc, label(clbl), quadData(10272), quadLabel(flbl), quadData(arity), quadData(0), quadData(7))
+	return xaAsm(acc, align8(), label(clbl), quadData(10272), quadLabel(flbl), quadData(arity), quadData(0), quadData(7))
 }
 
 // Macro helper expanding one (suffix arity [target-label]) spec into a threaded xa-rt-data-bclo emitter call.

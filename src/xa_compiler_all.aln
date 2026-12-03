@@ -31775,9 +31775,11 @@
     (mov-rr 0 14)
     xa-rt-epi-onto))
 
-;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil).
+;; Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+;; self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
 (def xa-rt-data-bclo (clbl flbl arity acc)
   (xa-asm acc
+    (align8)
     (label clbl)
     (quad-data 10272)
     (quad-label flbl)
@@ -103354,6 +103356,38 @@
       (xa-be-x64-emit (list 15 reg lbl))
       (xa-be-x64-emit (list 11 reg 5)))))
 
+;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+(def xa-be-x64-emit-raw-str-data (lbl payload cm)
+  (let ((n (len payload)))
+    (->> cm
+      (xa-cmod-emit-data (list 50))
+      (xa-cmod-emit-data (list 0 lbl))
+      (xa-cmod-emit-data (list 48 payload))
+      (xa-cmod-emit-data (list 49 (fx- (xa-be-x64-align-up (fx+ n 1) 8) n))))))
+
+;; Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-x64-load-const-reg and laid
+;; out from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+(def xa-be-x64-raw-str-align-ok-p (n)
+  (if (fx< n 0)
+    t
+    (let* ((dm (xa-sb-put "rs" (list "raw" (sub "0123456789abcdefghijklmnopqrstuvwxyz" 0 n)) (map)))
+           (st (xa-be-x64-load-const-reg (list 'imm-data "rs") 0 nil dm (list nil nil (xa-cmod-new))))
+           (items (reverse (xa-cmod-xcmdata (nth 2 st))))
+           (p1 (xa-pass1-loop items 3 0 nil))
+           (li (nth 1 items)))
+      (if (and (fx= (car li) 0)
+               (fx= (xa-lookup-label (nth 1 li) (cdr p1)) 8)
+               (fx= (car p1) (fx+ 8 (xa-be-x64-align-up (fx+ n 1) 8))))
+        (xa-be-x64-raw-str-align-ok-p (fx- n 1))
+        nil))))
+
+;; Self-test helper: an xa-rt-data-bclo static closure record laid out from an odd offset must self-align to 8 (its
+;; tagged value is address + 4) and span exactly 40 bytes.
+(def xa-be-x64-bclo-align-ok-p ()
+  (let ((p1 (xa-pass1-loop (reverse (xa-rt-data-bclo "c" "f" 1 nil)) 3 0 nil)))
+    (and (fx= (xa-lookup-label "c" (cdr p1)) 8) (fx= (car p1) 48))))
+
 ;; Pack a list of byte values little-endian into 64-bit data words in the module data section.
 (def xa-be-x64-emit-byte-list-data (xs cm)
   (if (null xs)
@@ -103496,12 +103530,7 @@
                    (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
                           (lbl (car lp))
                           (st1 (cdr lp))
-                          (pad (fx- (xa-be-x64-align-up (len payload) 8) (len payload)))
-                          (cm1 (->> (nth 2 st1)
-                                 (xa-cmod-emit-data (list 50))
-                                 (xa-cmod-emit-data (list 0 lbl))
-                                 (xa-cmod-emit-data (list 48 payload))
-                                 (xa-cmod-emit-data (list 49 (if (fx> pad 0) pad 1))))))
+                          (cm1 (xa-be-x64-emit-raw-str-data lbl payload (nth 2 st1))))
                      (xa-be-x64-emit (list 15 reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
                   ((or (pairp payload) (vecp payload))
                    (let* ((lp (xa-be-x64-new-data-lbl "xbx_dr_" st))
@@ -111341,7 +111370,10 @@
                       bi-and-ok
                       bi-bj-ok
                       (xa-be-x64-ir-has-exact-op-p fl-peep (list 28 0 0))))
-         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok)))
+         ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned, and static
+         ;; closure records self-align: an odd end misaligned the closures the M4b fused path appends ("Not callable").
+         (raw-ok (and (xa-be-x64-raw-str-align-ok-p 24) (xa-be-x64-bclo-align-ok-p)))
+         (all-ok (and abi-ok parsed-ok full-ok fast-ok m3-checks peep-ok vb-ok cs-ok par-lbl-ok neg-ok h2-ok self-counted-ok priv-ok m4b-ok sh-ok lim-ok sx-ok r3-ok r4e-ok r5-ok adv-ok raw-ok)))
     (if all-ok
       (xa-air-ok
         (list 'abi abi-ok
@@ -111362,6 +111394,7 @@
               'r3 r3-ok
               'r4e r4e-ok
               'r5 r5-ok
+              'raw-data raw-ok
               'n-funcs (if full-ok (xa-list-len (nth 0 (cdr res-full))) 0)))
       (xa-air-err
         (list 'abi
@@ -111447,7 +111480,8 @@
                    'frameless (list (not (xa-be-x64-ir-has-op-p r3-load-ir 18))
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
-          'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok))))))
+          'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok)
+          'raw-data raw-ok)))))
 
 ;;; xa_be_a64.aln -- AArch64 AIR-L Backend Kit (Encoder, ELF64, MIR, Isel, Frame, Emitter, Checker)
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64- namespace)
@@ -114453,6 +114487,39 @@
       (xa-be-a64-emit (list 'adr-lbl reg lbl))
       (xa-be-a64-emit (list 'add-i reg reg 5)))))
 
+;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+(def xa-be-a64-emit-raw-str-data (lbl payload cm)
+  (let ((n (len payload)))
+    (->> cm
+      (xa-cmod-emit-data (list 50))
+      (xa-cmod-emit-data (list 0 lbl))
+      (xa-cmod-emit-data (list 48 payload))
+      (xa-cmod-emit-data (list 49 (- (xa-be-a64-align-up (+ n 1) 8) n))))))
+
+;; Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+;; out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+(def xa-be-a64-raw-str-align-ok-p (n)
+  (if (< n 0)
+    t
+    (let* ((dm (xa-sb-put "rs" (list "raw" (sub "0123456789abcdefghijklmnopqrstuvwxyz" 0 n)) (map)))
+           (st (xa-be-a64-load-const-reg (list 'imm-data "rs") 0 nil dm (list nil nil (xa-cmod-new))))
+           (forms (xa-be-a64-x86data-to-a64-loop (reverse (xa-cmod-xcmdata (nth 2 st))) nil))
+           (lay (xa-be-a64-layout-loop forms 3 0 nil (map)))
+           (li (nth 1 forms)))
+      (if (and (eq (car li) 'lbl)
+               (= (xa-be-a64-lookup-lbl (nth 1 li) (cdr lay) nil) 8)
+               (= (car lay) (+ 8 (xa-be-a64-align-up (+ n 1) 8))))
+        (xa-be-a64-raw-str-align-ok-p (- n 1))
+        nil))))
+
+;; Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+;; offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+(def xa-be-a64-bclo-align-ok-p ()
+  (let ((lay (xa-be-a64-layout-loop (xa-be-a64-x86data-to-a64-loop (reverse (xa-rt-data-bclo "c" "f" 1 nil)) nil)
+               3 0 nil (map))))
+    (and (= (xa-be-a64-lookup-lbl "c" (cdr lay) nil) 8) (= (car lay) 48))))
+
 ;; Pack a list of bytes little-endian into 64-bit data words in the module data section.
 (def xa-be-a64-emit-byte-list-data (xs cm)
   (if (null xs)
@@ -114591,12 +114658,7 @@
                    (let* ((lp (xa-be-a64-new-data-lbl "xba_dr_" st))
                           (lbl (car lp))
                           (st1 (cdr lp))
-                          (pad (fx- (xa-be-a64-align-up (len payload) 8) (len payload)))
-                          (cm1 (->> (nth 2 st1)
-                                 (xa-cmod-emit-data (list 50))
-                                 (xa-cmod-emit-data (list 0 lbl))
-                                 (xa-cmod-emit-data (list 48 payload))
-                                 (xa-cmod-emit-data (list 49 (if (fx> pad 0) pad 1))))))
+                          (cm1 (xa-be-a64-emit-raw-str-data lbl payload (nth 2 st1))))
                      (xa-be-a64-emit (list 'adr-lbl reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
                   ((or (pairp payload) (vecp payload))
                    (let* ((lp (xa-be-a64-new-data-lbl "xba_dr_" st))
@@ -124079,6 +124141,10 @@
          (sp-off-ir (reverse (xa-be-a64-emit-store-off-onto 'x 17 31 -300 31 nil)))
          (_e4g (if (xa-be-a64-ir-has-exact-op-p sp-off-ir (list 'sub-i 15 31 284))
                  nil (error "emit-store-off-onto rn=31 offset adjust check failed")))
+         ;; Raw string .data records (rt_d_w2p_proc_task "/proc/self/task/" is 16 bytes) must end 8-aligned and static
+         ;; closure records must self-align, so closures emitted after them keep their tag-4 alignment.
+         (_e4h (if (and (xa-be-a64-raw-str-align-ok-p 24) (xa-be-a64-bclo-align-ok-p))
+                 nil (error "raw string / static closure .data 8-byte alignment check failed")))
          ;; 5. Check-ir rejection tests (missing guard, BigInt operand, stlxr Ws==Xt, misordered stp-pre/mov-rr)
          (bad-chk (xa-be-a64-check-ir-opts (list (list 'lbl "f") (list 'ret)) nil 0 nil))
          (bad-big (xa-be-a64-check-ir-opts (list (list 'lbl "f") (list 'movz 0 184467440737095516160 0) (list 'ret)) nil 0 t))

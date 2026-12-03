@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 544 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 547 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3647,6 +3647,43 @@ pub fn xa_be_a64_emit_static_f64_box(bits: Val, reg: Val, st: Val) -> Val {
     xa_be_a64_emit(vec![sym("add-i"), reg, reg, 5], __th_3)
 }
 
+/// Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+/// 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+pub fn xa_be_a64_emit_raw_str_data(lbl: Val, payload: Val, cm: Val) -> Val {
+    let n = payload.len();
+    let __th_1 = cm;
+    let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
+    let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
+    let __th_4 = xa_cmod_emit_data(vec![48, payload], __th_3);
+    xa_cmod_emit_data(vec![49, (xa_be_a64_align_up((n + 1), 8) - n)], __th_4)
+}
+
+/// Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+/// out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+pub fn xa_be_a64_raw_str_align_ok_p(n: Val) -> Val {
+    if (n < 0) {
+        true
+    } else {
+        let dm = xa_sb_put("rs", vec!["raw", (&"0123456789abcdefghijklmnopqrstuvwxyz"[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)], HashMap::new());
+        let st = xa_be_a64_load_const_reg(vec![sym("imm-data"), "rs"], 0, None, dm, vec![None, None, xa_cmod_new()]);
+        let forms = xa_be_a64_x86data_to_a64_loop(reverse(xa_cmod_xcmdata(nth(2, st))), None);
+        let lay = xa_be_a64_layout_loop(forms, 3, 0, None, HashMap::new());
+        let li = nth(1, forms);
+        if (al_eq(head(li), sym("lbl")) && (xa_be_a64_lookup_lbl(nth(1, li), tail(lay), None) == 8) && (head(lay) == (8 + xa_be_a64_align_up((n + 1), 8)))) {
+            xa_be_a64_raw_str_align_ok_p((n - 1))
+        } else {
+            None
+        }
+    }
+}
+
+/// Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+/// offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+pub fn xa_be_a64_bclo_align_ok_p() -> Val {
+    let lay = xa_be_a64_layout_loop(xa_be_a64_x86data_to_a64_loop(reverse(xa_rt_data_bclo("c", "f", 1, None)), None), 3, 0, None, HashMap::new());
+    ((xa_be_a64_lookup_lbl("c", tail(lay), None) == 8) && (head(lay) == 48))
+}
+
 /// Pack a list of bytes little-endian into 64-bit data words in the module data section.
 pub fn xa_be_a64_emit_byte_list_data(xs: Val, cm: Val) -> Val {
     if xs.is_none() {
@@ -3812,14 +3849,7 @@ pub fn xa_be_a64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
                     let lp = xa_be_a64_new_data_lbl("xba_dr_", st);
                     let lbl = head(lp);
                     let st1 = tail(lp);
-                    let pad = al_wrap((xa_be_a64_align_up(payload.len(), 8) - payload.len()));
-                    let cm1 = {
-    let __th_1 = nth(2, st1);
-    let __th_2 = xa_cmod_emit_data(vec![50], __th_1);
-    let __th_3 = xa_cmod_emit_data(vec![0, lbl], __th_2);
-    let __th_4 = xa_cmod_emit_data(vec![48, payload], __th_3);
-    xa_cmod_emit_data(vec![49, (if (pad > 0) { pad } else { 1 })], __th_4)
-};
+                    let cm1 = xa_be_a64_emit_raw_str_data(lbl, payload, nth(2, st1));
                     xa_be_a64_emit(vec![sym("adr-lbl"), reg, lbl], vec![nth(0, st1), nth(1, st1), cm1])
                 } else if (pairp(payload) || vecp(payload)) {
                     let lp = xa_be_a64_new_data_lbl("xba_dr_", st);
@@ -12005,6 +12035,7 @@ pub fn xa_be_a64_selftest() -> Val {
     let _e4f = (if (al_truthy(xa_be_a64_ir_has_exact_op_p(cas_ir, vec![sym("stp-pre"), 14, 15, 31, -2])) && al_truthy(xa_be_a64_ir_has_exact_op_p(cas_ir, vec![sym("ldp-post"), 14, 15, 31, 2])) && (!(al_truthy(xa_be_a64_ir_has_exact_op_p(cas_ir, vec![sym("stur-x"), 14, 29, -80]))))) { None } else { panic!("{}", "emit-atomic t2/t3 stack save check failed") });
     let sp_off_ir = reverse(xa_be_a64_emit_store_off_onto(sym("x"), 17, 31, -300, 31, None));
     let _e4g = (if al_truthy(xa_be_a64_ir_has_exact_op_p(sp_off_ir, vec![sym("sub-i"), 15, 31, 284])) { None } else { panic!("{}", "emit-store-off-onto rn=31 offset adjust check failed") });
+    let _e4h = (if (al_truthy(xa_be_a64_raw_str_align_ok_p(24)) && al_truthy(xa_be_a64_bclo_align_ok_p())) { None } else { panic!("{}", "raw string / static closure .data 8-byte alignment check failed") });
     let bad_chk = xa_be_a64_check_ir_opts(vec![vec![sym("lbl"), "f"], vec![sym("ret")]], None, 0, None);
     let bad_big = xa_be_a64_check_ir_opts(vec![vec![sym("lbl"), "f"], vec![sym("movz"), 0, bigint("184467440737095516160"), 0], vec![sym("ret")]], None, 0, true);
     let bad_stl = xa_be_a64_check_ir_opts(vec![vec![sym("lbl"), "f"], vec![sym("stlxr-x"), 8, 8, 9], vec![sym("ret")]], None, 0, true);

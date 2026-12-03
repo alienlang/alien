@@ -1274,9 +1274,10 @@ pub fn xa_rt_emit_fbip_axpy_onto(acc: Val) -> Val {
     xa_asm(acc, label("rt_fbip_f64_vec_axpy"), xa_rt_emit_f64vec_axpy_chk_onto("rt_fbip_fvaxpy_chk"), label("rt_fbip_fvaxpy_chk"), xa_rt_emit_nursery_chk_onto(2, -5, "rt_b_f64_vec_axpy"), xa_rt_emit_simd_fuel_onto(8, 10, "rt_fbip_fvaxpy_sbok"), cmp_ri(8, 131072), jcc("ae", "rt_fbip_fvaxpy_par"), label("rt_fbip_fvaxpy_seq"), mov_rr(0, 2), mov_rr(1, 7), lea_rm(7, 6, 11), lea_rm(6, 2, 11), mov_rr(9, 6), mov_rr(10, 8), add_rr(8, 9), xa_rt_emit_f64vec_axpy_core_onto("rt_fbip_fvaxpy", 1, 3, None), label("rt_fbip_fvaxpy_par"), xa_rt_pro_with(3, 48), mov_rr(14, 2), mov_rr(15, 7), mov_mr(5, -40, 6), lea_rm(10, 6, 11), mov_mr(5, -80, 10), lea_rm(11, 2, 11), mov_mr(5, -72, 11), mov_mr(5, -64, 11), mov_rm(10, 7, 3), mov_mr(5, -56, 10), mov_mr(5, -48, 8), xa_rt_emit_par_call4_onto("rt_fvaxpy_parkern", "rt_fbip_fvaxpy_pdone", -80), mov_rr(2, 14), mov_rr(7, 15), mov_rm(6, 5, -40), mov_rm(8, 5, -48), xa_rt_emit_frame_teardown_onto, jmp("rt_fbip_fvaxpy_seq"), label("rt_fbip_fvaxpy_pdone"), mov_rr(0, 14), xa_rt_epi_onto)
 }
 
-/// Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil).
+/// Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
+/// self-aligned to 8 bytes: its tagged value is address + 4, so an odd start after an unaligned record reads as tag 5.
 pub fn xa_rt_data_bclo(clbl: Val, flbl: Val, arity: Val, acc: Val) -> Val {
-    xa_asm(acc, label(clbl), quad_data(10272), quad_label(flbl), quad_data(arity), quad_data(0), quad_data(7))
+    xa_asm(acc, align8(), label(clbl), quad_data(10272), quad_label(flbl), quad_data(arity), quad_data(0), quad_data(7))
 }
 
 /// Macro helper expanding one (suffix arity [target-label]) spec into a threaded xa-rt-data-bclo emitter call.
