@@ -1,4 +1,4 @@
-;;; lib/exp/sh.aln -- Opt-in OS, shell, process, filesystem, and parallel worker pool library
+;;; lib/exp/sh.aln -- Opt-in OS, filesystem, process, and actor worker-pool helpers for Alien scripting
 ;;; Usage:
 ;;;   (import exp.sh :as sh)
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
@@ -14,28 +14,36 @@
           norm-rc exec-cmd exec-env exec-in-dir exec-timeout
           exec-timed exec-timed-rss exec-ulimit-v run-parallel)
 
+  (type StrList (list str))
+  (type EnvMap (map str str))
+  (type PidList (list pid))
+  (type LiveWorkers (map pid bool))
+  (type ActiveJobs (map pid vec))
+  (type ResultMap (map i64 vec))
+  (type ExecRes (vec any))
+
   ;; -------------------------------------------------------------------------
   ;; Internal string, validation, and encoding helpers (pure, zero external imports)
   ;; -------------------------------------------------------------------------
 
   ;; Check whether a byte is ASCII whitespace (space, tab, LF, VT, FF, CR).
-  (def- ws-byte-p (c)
+  (def- ws-byte-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
 
   ;; Check whether a string contains a NUL byte, used to guard all OS/path/argv boundaries.
-  (def- has-nul-p (s)
+  (def- has-nul-p ((s str)) -> bool
     (fx>= (bytes-find-byte s 0 0) 0))
 
   ;; Check that a value is a non-empty string free of NUL bytes.
-  (def- valid-nonempty-str-p (s)
+  (def- valid-nonempty-str-p (s) -> bool
     (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
 
   ;; Check that a value is a string (possibly empty) free of NUL bytes.
-  (def- valid-str-p (s)
+  (def- valid-str-p (s) -> bool
     (and (stringp s) (not (has-nul-p s))))
 
   ;; Validate that an argv list is a non-empty proper list of NUL-free strings.
-  (def- valid-argv-loop (xs)
+  (def- valid-argv-loop (xs) -> bool
     (cond
       ((null xs) t)
       ((not (pairp xs)) nil)
@@ -43,49 +51,49 @@
       (t (valid-argv-loop (cdr xs)))))
 
   ;; Check that argv is a non-empty proper list of NUL-free strings with a non-empty executable name.
-  (def- valid-argv-p (argv)
+  (def- valid-argv-p (argv) -> bool
     (and (pairp argv) (valid-nonempty-str-p (car argv)) (valid-argv-loop (cdr argv))))
 
   ;; Validate that a byte can begin a POSIX environment variable name ([A-Za-z_]).
-  (def- env-start-byte-p (c)
+  (def- env-start-byte-p ((c i64)) -> bool
     (or (and (fx>= c 65) (fx<= c 90))
         (and (fx>= c 97) (fx<= c 122))
         (fx= c 95)))
 
   ;; Validate that a byte is legal inside a POSIX environment variable name ([A-Za-z0-9_]).
-  (def- env-body-byte-p (c)
+  (def- env-body-byte-p ((c i64)) -> bool
     (or (env-start-byte-p c)
         (and (fx>= c 48) (fx<= c 57))))
 
   ;; Scan remaining bytes of a candidate POSIX environment variable name.
-  (def- valid-env-name-loop (s i n)
+  (def- valid-env-name-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (env-body-byte-p (at s i))) nil)
       (t (valid-env-name-loop s (fx+ i 1) n))))
 
   ;; Check that name matches ^[A-Za-z_][A-Za-z0-9_]*$ so shell env lookups can never inject syntax.
-  (def- valid-env-name-p (name)
+  (def- valid-env-name-p (name) -> bool
     (and (stringp name)
          (fx> (len name) 0)
          (env-start-byte-p (at name 0))
          (valid-env-name-loop name 1 (len name))))
 
   ;; Check that a bare command name has no path separator, NUL, empty value, or dot-traversal segment.
-  (def- valid-bare-name-p (name)
+  (def- valid-bare-name-p (name) -> bool
     (and (valid-nonempty-str-p name)
          (not (equal name "."))
          (not (equal name ".."))
          (fx< (bytes-find-byte name 0 47) 0)))
 
   ;; Check that a mktemp prefix is safe to embed in a filename template (no slash, NUL, or '..').
-  (def- valid-prefix-p (pfx)
+  (def- valid-prefix-p (pfx) -> bool
     (and (valid-nonempty-str-p pfx)
          (fx< (bytes-find-byte pfx 0 47) 0)
          (fx< (string-find pfx ".." 0) 0)))
 
   ;; Strip a single trailing LF (and preceding CR if present) without stripping meaningful trailing spaces.
-  (def- chomp-nl (s)
+  (def- chomp-nl ((s str)) -> str
     (let ((n (len s)))
       (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10))
         (let ((n1 (fx- n 1)))
@@ -95,26 +103,26 @@
         s)))
 
   ;; Find the first non-whitespace byte index scanning left-to-right.
-  (def- trim-left-idx (s i n)
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ws-byte-p (at s i)))
       (trim-left-idx s (fx+ i 1) n)
       i))
 
   ;; Find the exclusive end index after stripping trailing ASCII whitespace.
-  (def- trim-right-idx (s i)
+  (def- trim-right-idx ((s str) (i i64)) -> i64
     (if (and (fx> i 0) (ws-byte-p (at s (fx- i 1))))
       (trim-right-idx s (fx- i 1))
       i))
 
   ;; Trim leading and trailing ASCII whitespace from a string.
-  (def- trim-str (s)
+  (def- trim-str ((s str)) -> str
     (let* ((n (len s))
            (lo (trim-left-idx s 0 n))
            (hi (trim-right-idx s n)))
       (if (fx>= lo hi) "" (sub s lo hi))))
 
   ;; Check whether all bytes of a non-empty string are ASCII decimal digits.
-  (def- all-digits-loop (s i n)
+  (def- all-digits-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (all-digits-loop s (fx+ i 1) n))
@@ -134,25 +142,25 @@
       nil))
 
   ;; Find the last '/' byte at or before idx, or -1 if absent.
-  (def- last-slash-idx (s idx)
+  (def- last-slash-idx ((s str) (idx i64)) -> i64
     (cond
       ((fx< idx 0) -1)
       ((fx= (at s idx) 47) idx)
       (t (last-slash-idx s (fx- idx 1)))))
 
   ;; Strip trailing '/' bytes while keeping a single leading '/' for root paths.
-  (def- strip-trailing-slashes (s)
+  (def- strip-trailing-slashes ((s str)) -> str
     (let ((n (len s)))
       (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47))
         (strip-trailing-slashes (sub s 0 (fx- n 1)))
         s)))
 
   ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hexadecimal byte code.
-  (def- hex-nibble-byte (v)
+  (def- hex-nibble-byte ((v i64)) -> i64
     (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
   ;; Convert raw bytes in s[i..n) into lowercase hex segments in reverse order.
-  (def- bytes-to-hex-loop (s i n acc)
+  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (acc StrList)) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
       (let* ((b (at s i))
@@ -161,29 +169,29 @@
         (bytes-to-hex-loop s (fx+ i 1) n (cons lo (cons hi acc))))))
 
   ;; Convert a non-negative integer permission mode to an octal string (e.g. 493 -> "755").
-  (def- int-to-octal-loop (n acc)
+  (def- int-to-octal-loop ((n i64) (acc StrList)) -> str
     (if (= n 0)
       (if (null acc) "0" (bytes-concat acc))
       (int-to-octal-loop (/ n 8) (cons (bytes-byte (fx+ 48 (mod n 8))) acc))))
 
   ;; Check whether all bytes in s[i..n) are ASCII octal digits ('0'..'7').
-  (def- all-octal-loop (s i n)
+  (def- all-octal-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((and (fx>= (at s i) 48) (fx<= (at s i) 55)) (all-octal-loop s (fx+ i 1) n))
       (t nil)))
 
   ;; Check whether a byte is a POSIX chmod "who" specifier ([ugoa]).
-  (def- chmod-who-byte-p (c)
+  (def- chmod-who-byte-p ((c i64)) -> bool
     (or (fx= c 117) (fx= c 103) (fx= c 111) (fx= c 97)))
 
   ;; Check whether a byte is a POSIX chmod permission specifier ([rwxXstugo]).
-  (def- chmod-perm-byte-p (c)
+  (def- chmod-perm-byte-p ((c i64)) -> bool
     (or (fx= c 114) (fx= c 119) (fx= c 120) (fx= c 88)
         (fx= c 115) (fx= c 116) (chmod-who-byte-p c)))
 
   ;; Validate a POSIX symbolic chmod mode string via a 3-state machine (rejecting flags like -R or --...).
-  (def- valid-chmod-sym-loop (s i n st)
+  (def- valid-chmod-sym-loop ((s str) (i i64) (n i64) (st i64)) -> bool
     (cond
       ((fx>= i n) (fx= st 2))
       (t
@@ -208,7 +216,7 @@
               (t nil))))))))
 
   ;; Check whether a string is a safe octal (1..4 octal digits) or POSIX symbolic chmod mode.
-  (def- valid-chmod-str-p (s)
+  (def- valid-chmod-str-p (s) -> bool
     (if (not (valid-nonempty-str-p s))
       nil
       (let ((n (len s)))
@@ -225,11 +233,11 @@
       (t nil)))
 
   ;; Shared POSIX shell ownership/mode predicate matching xa_self_test.aln ($HOME/.local/bin rules) with pinned PATH.
-  (def- safe-home-chk-sh ()
+  (def- safe-home-chk-sh () -> str
     "chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(PATH=/usr/bin:/bin id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }")
 
   ;; Shared POSIX shell validator for PATH hits: rejects world-writable file/parent and enforces chk under $HOME.
-  (def- safe-hit-chk-sh ()
+  (def- safe-hit-chk-sh () -> str
     "no_ww() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; esac; return 0; }; under_home() { case \"$HOME\" in /*) ;; *) return 1;; esac; h=\"$HOME\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || true); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_ww \"$hd\" && no_ww \"$1\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || true); if [ -n \"$rp\" ]; then rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_ww \"$rhd\" && no_ww \"$rp\" || return 1; fi; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; return 0; }")
 
   ;; -------------------------------------------------------------------------
@@ -250,7 +258,7 @@
       (if (null v) fallback v)))
 
   ;; Filter a candidate env-name list down to valid POSIX identifier names in original order.
-  (def- filter-env-names (names acc)
+  (def- filter-env-names (names (acc StrList)) -> StrList
     (cond
       ((null names) (reverse acc))
       ((not (pairp names)) (reverse acc))
@@ -258,7 +266,7 @@
       (t (filter-env-names (cdr names) acc))))
 
   ;; Parse NUL-delimited KEY\0VAL\0 records emitted by getenv-many into a HAMT map.
-  (def- parse-nul-env-loop (buf pos n acc)
+  (def- parse-nul-env-loop ((buf str) (pos i64) (n i64) (acc EnvMap)) -> EnvMap
     (if (fx>= pos n)
       acc
       (let ((k-end (bytes-find-byte buf pos 0)))
@@ -272,7 +280,7 @@
                 (parse-nul-env-loop buf (fx+ v-end 1) n (put acc k v)))))))))
 
   ;; Read multiple environment variables in a single subprocess call, returning a HAMT map of present entries.
-  (def getenv-many (names) !exec
+  (def getenv-many (names) -> EnvMap !exec
     (let ((valid (filter-env-names names nil)))
       (if (null valid)
         (make-map)
@@ -289,7 +297,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Return the directory component of path following POSIX dirname rules.
-  (def dirname (path)
+  (def dirname (path) -> str
     (if (or (null path) (not (stringp path)) (fx= (len path) 0))
       "."
       (let ((s (strip-trailing-slashes path)))
@@ -302,7 +310,7 @@
               (t (strip-trailing-slashes (sub s 0 sl)))))))))
 
   ;; Return the final path component following POSIX basename rules (empty string stays empty).
-  (def basename (path)
+  (def basename (path) -> str
     (if (or (null path) (not (stringp path)) (fx= (len path) 0))
       ""
       (let ((s (strip-trailing-slashes path)))
@@ -312,7 +320,7 @@
             (if (fx< sl 0) s (sub s (fx+ sl 1) (len s))))))))
 
   ;; Join two path segments cleanly, letting an absolute second segment override the first.
-  (def path-join (a b)
+  (def path-join (a b) -> str
     (cond
       ((or (null a) (fx= (len a) 0)) (if (null b) "" b))
       ((or (null b) (fx= (len b) 0)) a)
@@ -339,7 +347,7 @@
           nil))))
 
   ;; Split an absolute path into '/'-separated segments and collapse '.' and '..' lexically.
-  (def- norm-abs-loop (s pos n stk)
+  (def- norm-abs-loop ((s str) (pos i64) (n i64) (stk StrList)) -> str
     (if (fx>= pos n)
       (if (null stk) "/" (cat "/" (string-join (reverse stk) "/")))
       (let* ((sl (bytes-find-byte s pos 47))
@@ -367,12 +375,12 @@
              (norm-abs-loop joined 1 (len joined) nil)))))))
 
   ;; Test whether path exists (following symlinks) using sys-stat with zero subprocess forks.
-  (def exists-p (path) !fs-ro
+  (def exists-p (path) -> bool !fs-ro
     (and (valid-nonempty-str-p path)
          (not (null (sys-stat path)))))
 
   ;; Test whether path exists and is a regular file (S_IFREG) via sys-stat.
-  (def file-p (path) !fs-ro
+  (def file-p (path) -> bool !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
       (let ((st (sys-stat path)))
@@ -381,14 +389,14 @@
              (fx= (fxand (nth 2 st) 61440) 32768)))))
 
   ;; Test whether path exists and is a directory (S_IFDIR) via sys-stat.
-  (def dir-p (path) !fs-ro
+  (def dir-p (path) -> bool !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
       (let ((st (sys-stat path)))
         (and (not (null st)) (not (null (nth 3 st)))))))
 
   ;; Test whether path is a non-directory entry with at least one execute permission bit via sys-stat.
-  (def exec-p (path) !fs-ro
+  (def exec-p (path) -> bool !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
       (let ((st (sys-stat path)))
@@ -397,7 +405,7 @@
              (not (fx= (fxand (nth 2 st) 73) 0))))))
 
   ;; Test whether path is a symbolic link (without following it) via `[ -L "$1" ]`.
-  (def symlink-p (path) !exec
+  (def symlink-p (path) -> bool !exec
     (if (not (valid-nonempty-str-p path))
       nil
       (fx= (car (sys-exec (list "/bin/sh" "-c" "[ -L \"$1\" ]" "_" path) "")) 0)))
@@ -406,8 +414,7 @@
   (def file-size (path) !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
-      (let ((st (sys-stat path)))
-        (if (null st) nil (car st)))))
+      (list-head-or (sys-stat path) nil)))
 
   ;; Check via sys-stat that path is a regular file with at least one read permission bit set.
   (def- readable-reg-stat (path) !fs-ro
@@ -422,14 +429,14 @@
           nil))))
 
   ;; Read path under xa-try so permission or transient I/O errors return (nil . err) instead of crashing.
-  (def- try-read-file (path) (!fs-ro !try)
+  (def- try-read-file ((path str)) -> (pair bool any) (!fs-ro !try)
     (let ((tr (xa-try (lambda () (read-file path)))))
       (if (eq (at tr 0) 'ok)
         (cons t (at tr 1))
         (cons nil (at tr 1)))))
 
   ;; Compare two regular files byte-for-byte in pure Alien via sys-stat and guarded read-file (zero subprocess forks).
-  (def files-equal-p (p1 p2) (!fs-ro !try)
+  (def files-equal-p (p1 p2) -> bool (!fs-ro !try)
     (let ((s1 (readable-reg-stat p1))
           (s2 (readable-reg-stat p2)))
       (if (or (null s1) (null s2) (not (= (car s1) (car s2))))
@@ -456,7 +463,7 @@
             (if (car r) (cdr r) fallback))))))
 
   ;; Atomically write content to path via a sibling temp file and sys-rename, refusing symlinks/dirs and catching I/O errors.
-  (def write-atomic (path content mode) (!fs !exec !try)
+  (def write-atomic (path content mode) -> bool (!fs !exec !try)
     (if (or (not (valid-nonempty-str-p path))
             (not (stringp content))
             (symlink-p path)
@@ -475,7 +482,7 @@
               (t (progn (sys-unlink tmp) nil))))))))
 
   ;; Recursively create directory prefixes via sys-mkdir so mkdir-p requires zero subprocess forks.
-  (def- mkdir-p-rec (path) !fs
+  (def- mkdir-p-rec ((path str)) -> bool !fs
     (cond
       ((dir-p path) t)
       ((exists-p path) nil)
@@ -488,19 +495,19 @@
            nil)))))
 
   ;; Create directory path and any missing parent directories, returning t on success or nil on error.
-  (def mkdir-p (path) !fs
+  (def mkdir-p (path) -> bool !fs
     (if (not (valid-nonempty-str-p path))
       nil
       (mkdir-p-rec (strip-trailing-slashes path))))
 
   ;; Check whether a path ends with "/." or "/.." dot-traversal components that could escape a target.
-  (def- ends-with-dot-seg-p (s)
+  (def- ends-with-dot-seg-p ((s str)) -> bool
     (let ((n (len s)))
       (or (and (fx>= n 2) (string-eq-at s (fx- n 2) "/."))
           (and (fx>= n 3) (string-eq-at s (fx- n 3) "/..")))))
 
   ;; Refuse dangerous rm-rf targets: "", "/", ".", "..", $HOME, trailing-slash/dot forms, and canonical '/' or $HOME.
-  (def- rm-rf-unsafe-p (path) (!fs-ro !exec)
+  (def- rm-rf-unsafe-p (path) -> bool (!fs-ro !exec)
     (if (not (valid-nonempty-str-p path))
       t
       (let* ((trimmed (strip-trailing-slashes path))
@@ -528,32 +535,32 @@
                      (and (not (null rhome)) (equal rp rhome)))))))))))
 
   ;; Recursively remove path with rm -rf --, unconditionally refusing "", "/", ".", "..", and $HOME.
-  (def rm-rf (path) (!fs-ro !exec)
+  (def rm-rf (path) -> bool (!fs-ro !exec)
     (if (rm-rf-unsafe-p path)
       nil
       (fx= (car (sys-exec (list "rm" "-rf" "--" path) "")) 0)))
 
   ;; Copy a single file preserving attributes via `cp -p -- src dst`.
-  (def cp-file (src dst) !exec
+  (def cp-file (src dst) -> bool !exec
     (if (or (not (valid-nonempty-str-p src)) (not (valid-nonempty-str-p dst)))
       nil
       (fx= (car (sys-exec (list "cp" "-p" "--" src dst) "")) 0)))
 
   ;; Recursively copy a file or directory tree via `cp -R -p -- src dst`.
-  (def copy-tree (src dst) !exec
+  (def copy-tree (src dst) -> bool !exec
     (if (or (not (valid-nonempty-str-p src)) (not (valid-nonempty-str-p dst)))
       nil
       (fx= (car (sys-exec (list "cp" "-R" "-p" "--" src dst) "")) 0)))
 
   ;; Change permissions on path using an integer mode (e.g. 493) or validated octal/symbolic string (e.g. "755", "-x").
-  (def chmod (mode path) !exec
+  (def chmod (mode path) -> bool !exec
     (let ((mstr (normalize-chmod-mode mode)))
       (if (or (null mstr) (not (valid-nonempty-str-p path)))
         nil
         (fx= (car (sys-exec (list "chmod" "--" mstr path) "")) 0))))
 
   ;; Create a hard link at dst pointing to src via `ln -- src dst`.
-  (def hardlink (src dst) !exec
+  (def hardlink (src dst) -> bool !exec
     (if (or (not (valid-nonempty-str-p src)) (not (valid-nonempty-str-p dst)))
       nil
       (fx= (car (sys-exec (list "ln" "--" src dst) "")) 0)))
@@ -579,8 +586,8 @@
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
-  ;; Create a private temp dir, run (funcall thunk dir) under xa-try (non-nestable: avoid !try calls in thunk), and always remove it.
-  (def with-temp-dir (prefix thunk) (!fs-ro !exec !try !dyn)
+  ;; Create a private temp dir, run (funcall thunk dir) under xa-try, and always remove it.
+  (def with-temp-dir (prefix (thunk (fn (str) any))) (!fs-ro !exec !try !dyn)
     (let ((dir (mktemp-dir prefix)))
       (if (null dir)
         (error "with-temp-dir: failed to create temporary directory")
@@ -595,7 +602,7 @@
   ;; -------------------------------------------------------------------------
 
   ;; Probe a list of trusted system directories for an executable regular file matching name.
-  (def- probe-sys-dirs (name dirs) !fs-ro
+  (def- probe-sys-dirs ((name str) (dirs StrList)) !fs-ro
     (if (null dirs)
       nil
       (let ((p (path-join (car dirs) name)))
@@ -634,7 +641,7 @@
               nil))))))
 
   ;; Detect online CPU count via nproc/getconf, falling back to 4 when unavailable.
-  (def nproc () (!fs-ro !exec)
+  (def nproc () -> i64 (!fs-ro !exec)
     (let* ((ex1 (sys-exec (list "nproc") ""))
            (n1 (if (fx= (car ex1) 0) (parse-pos-int (trim-str (cadr ex1))) nil)))
       (if (not (null n1))
@@ -666,7 +673,7 @@
       nil))
 
   ;; Generate enough 32-byte SHA-256 blocks from kernel CSPRNG UUIDs to cover need-bytes.
-  (def- rand-hex-loop (need-bytes ctr acc) !fs-ro
+  (def- rand-hex-loop ((need-bytes i64) (ctr i64) (acc StrList)) -> str !fs-ro
     (if (fx<= need-bytes 0)
       (bytes-concat (reverse acc))
       (let* ((u (read-file "/proc/sys/kernel/random/uuid"))
@@ -675,7 +682,7 @@
         (rand-hex-loop (fx- need-bytes 32) (fx+ ctr 1) (cons chunk acc)))))
 
   ;; Produce a lowercase cryptographic random hex string of 2*n-bytes chars with zero subprocess forks (max 1 MiB).
-  (def rand-hex (n-bytes) !fs-ro
+  (def rand-hex (n-bytes) -> str !fs-ro
     (cond
       ((or (not (numberp n-bytes)) (<= n-bytes 0)) "")
       ((> n-bytes 1048576) (error "exp.sh/rand-hex: n-bytes exceeds maximum"))
@@ -688,11 +695,11 @@
   ;; -------------------------------------------------------------------------
 
   ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
-  (def norm-rc (rc)
+  (def norm-rc ((rc i64)) -> i64
     (if (fx< rc 0) (fx+ 128 (fx- 0 rc)) rc))
 
   ;; Execute argv with stdin string via sys-exec, returning #(norm-rc stdout stderr).
-  (def exec-cmd (argv stdin) !exec
+  (def exec-cmd (argv stdin) -> ExecRes !exec
     (let ((in-s (if (null stdin) "" stdin)))
       (cond
         ((not (valid-argv-p argv))
@@ -704,7 +711,7 @@
            (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex)))))))
 
   ;; Split env-pairs into validated unset flags (`-u KEY`) and assignments (`KEY=VAL`) for /usr/bin/env.
-  (def- build-env-args (pairs unsets sets)
+  (def- build-env-args (pairs (unsets StrList) (sets StrList)) -> ExecRes
     (cond
       ((null pairs) (vec t (reverse unsets) (reverse sets)))
       ((not (pairp pairs)) (vec nil nil "exec-env: env-pairs must be a proper list"))
@@ -725,7 +732,7 @@
                 (build-env-args (cdr pairs) unsets (cons (cat k "=" v) sets))))))))))
 
   ;; Execute argv with modified environment pairs ((k . val) to set, (k . nil) to unset) via /usr/bin/env.
-  (def exec-env (env-pairs argv stdin) !exec
+  (def exec-env (env-pairs argv stdin) -> ExecRes !exec
     (cond
       ((not (valid-argv-p argv))
        (vec 127 "" "exec-env: invalid argv"))
@@ -744,7 +751,7 @@
              (exec-cmd full stdin)))))))
 
   ;; Execute argv inside working directory cwd with optional env-pairs via positional-parameter `/bin/sh`.
-  (def exec-in-dir (dir env-pairs argv stdin) !exec
+  (def exec-in-dir (dir env-pairs argv stdin) -> ExecRes !exec
     (cond
       ((not (valid-nonempty-str-p dir))
        (vec 127 "" "exec-in-dir: invalid working directory"))
@@ -765,7 +772,7 @@
       (t nil)))
 
   ;; Execute argv under `timeout -- <secs>` when available (with optional env-pairs), else run directly.
-  (def exec-timeout (secs env-pairs argv stdin) (!fs-ro !exec)
+  (def exec-timeout (secs env-pairs argv stdin) -> ExecRes (!fs-ro !exec)
     (let ((sec-s (norm-pos-str secs)))
       (cond
         ((null sec-s)
@@ -779,7 +786,7 @@
              (exec-env env-pairs (cons tbin (cons "--" (cons sec-s argv))) stdin)))))))
 
   ;; Execute argv and return #(norm-rc stdout stderr elapsed-ms) using monotonic sys-time-ns.
-  (def exec-timed (argv stdin) (!io !exec)
+  (def exec-timed (argv stdin) -> ExecRes (!io !exec)
     (let* ((t0 (sys-time-ns))
            (res (exec-cmd argv stdin))
            (t1 (sys-time-ns))
@@ -787,7 +794,7 @@
       (vec (at res 0) (at res 1) (at res 2) dt)))
 
   ;; Validate remaining bytes of a taskset CPU list specification ([0-9,:-]).
-  (def- valid-cpu-list-loop (s i n)
+  (def- valid-cpu-list-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((c (at s i)))
@@ -797,7 +804,7 @@
           nil))))
 
   ;; Check whether a string is a valid non-empty taskset CPU list starting with a digit (e.g. "0", "0-3", "0,2").
-  (def- valid-cpu-list-str-p (s)
+  (def- valid-cpu-list-str-p (s) -> bool
     (and (valid-nonempty-str-p s)
          (let ((c0 (at s 0)))
            (and (fx>= c0 48) (fx<= c0 57) (valid-cpu-list-loop s 1 (len s))))))
@@ -811,7 +818,7 @@
       (t nil)))
 
   ;; Execute argv with optional GNU time Max-RSS capture (`-q`) and CPU pinning, returning #(rc out err ms max-rss-kb).
-  (def exec-timed-rss (time-bin pin-cpu argv stdin) (!io !fs !exec !try)
+  (def exec-timed-rss (time-bin pin-cpu argv stdin) -> ExecRes (!io !fs !exec !try)
     (let ((pin-s (norm-pin-cpu pin-cpu)))
       (cond
         ((not (valid-argv-p argv))
@@ -840,7 +847,7 @@
            (vec (at res 0) (at res 1) (at res 2) dt rss-kb))))))
 
   ;; Execute argv under a virtual memory cap `ulimit -v <kb>` via positional-parameter `/bin/sh`.
-  (def exec-ulimit-v (kb argv stdin) !exec
+  (def exec-ulimit-v (kb argv stdin) -> ExecRes !exec
     (let ((kb-s (norm-pos-str kb)))
       (cond
         ((null kb-s)
@@ -855,7 +862,7 @@
            (exec-cmd sh-argv stdin))))))
 
   ;; Execute one indexed parallel job spec #(idx id argv env-pairs cwd timeout-secs) inside a worker thread.
-  (def- run-one-spec (item) (!io !fs-ro !exec)
+  (def- run-one-spec ((item ExecRes)) -> ExecRes (!io !fs-ro !exec)
     (let* ((id (at item 1))
            (argv (at item 2))
            (env-pairs (at item 3))
@@ -883,7 +890,7 @@
       (vec id (at res 0) (at res 1) (at res 2) dt)))
 
   ;; Worker OS-thread actor loop executing pure-data job specs until it receives a nil shutdown sentinel.
-  (def- pool-worker-loop (parent) (!io !fs-ro !exec !actors !try)
+  (def- pool-worker-loop ((parent pid)) (!io !fs-ro !exec !actors !try)
     (let ((msg (recv)))
       (if (null msg)
         nil
@@ -900,7 +907,7 @@
           (pool-worker-loop parent)))))
 
   ;; Validate that specs is a proper list of 5-element vectors #(id argv env-pairs cwd timeout-secs).
-  (def- valid-specs-p (specs)
+  (def- valid-specs-p (specs) -> bool
     (cond
       ((null specs) t)
       ((not (pairp specs)) nil)
@@ -909,7 +916,7 @@
       (t nil)))
 
   ;; Tag each submitted spec #(id argv env-pairs cwd timeout-secs) with its 0-based submission index.
-  (def- index-specs-loop (specs idx acc)
+  (def- index-specs-loop ((specs (list vec)) (idx i64) (acc (list vec))) -> (pair i64 (list vec))
     (if (null specs)
       (cons idx (reverse acc))
       (let ((sp (car specs)))
@@ -918,7 +925,7 @@
                           (cons (vec idx (at sp 0) (at sp 1) (at sp 2) (at sp 3) (at sp 4)) acc)))))
 
   ;; Spawn and monitor n bounded OS-thread worker actors pointing back to parent.
-  (def- spawn-pool-workers (parent n acc) (!io !fs-ro !exec !actors !try)
+  (def- spawn-pool-workers ((parent pid) (n i64) (acc PidList)) -> PidList (!io !fs-ro !exec !actors !try)
     (if (fx<= n 0)
       acc
       (let ((pid (spawn pool-worker-loop (list parent))))
@@ -927,13 +934,13 @@
           (spawn-pool-workers parent (fx- n 1) (cons pid acc))))))
 
   ;; Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been consumed.
-  (def- init-live-workers (pids acc)
+  (def- init-live-workers ((pids PidList) (acc LiveWorkers)) -> LiveWorkers
     (if (null pids)
       acc
       (init-live-workers (cdr pids) (put acc (car pids) t))))
 
   ;; Send one initial job to each spawned worker and return #(remaining-jobs pending-count active-map).
-  (def- dispatch-initial-jobs (pids jobs pending active) !actors
+  (def- dispatch-initial-jobs ((pids PidList) (jobs (list vec)) (pending i64) (active ActiveJobs)) -> ExecRes !actors
     (if (or (null pids) (null jobs))
       (vec jobs pending active)
       (let ((wpid (car pids))
@@ -943,7 +950,7 @@
           (dispatch-initial-jobs (cdr pids) (cdr jobs) (fx+ pending 1) (put active wpid job))))))
 
   ;; Record synthetic crash results for any remaining queued jobs if all monitored workers die unexpectedly.
-  (def- fail-queued-jobs (rem-jobs reason results)
+  (def- fail-queued-jobs ((rem-jobs (list vec)) reason (results ResultMap)) -> ResultMap
     (if (null rem-jobs)
       results
       (let* ((item (car rem-jobs))
@@ -953,7 +960,7 @@
         (fail-queued-jobs (cdr rem-jobs) reason (put results idx err-res)))))
 
   ;; Collect worker results and monitor DOWN notices into an index-keyed HAMT map while feeding queued jobs.
-  (def- pool-coord-loop (rem-jobs pending results active live) !actors
+  (def- pool-coord-loop ((rem-jobs (list vec)) (pending i64) (results ResultMap) (active ActiveJobs) (live LiveWorkers)) -> (pair ResultMap LiveWorkers) !actors
     (if (fx<= pending 0)
       (cons results live)
       (let ((ev (recv-match
@@ -990,7 +997,7 @@
                   (pool-coord-loop rem-jobs pending1 results1 active1 live1)))))))))
 
   ;; Consume remaining normal monitor DOWN notices for our own workers so none leak into the caller's mailbox.
-  (def- drain-worker-downs (live) !actors
+  (def- drain-worker-downs ((live LiveWorkers)) !actors
     (if (fx<= (map-len live) 0)
       nil
       (let ((wpid (recv-match
@@ -998,13 +1005,13 @@
         (drain-worker-downs (del live wpid)))))
 
   ;; Reconstruct results in exact 0..n-1 submission order from the index-keyed HAMT map.
-  (def- collect-ordered-results (results i acc)
+  (def- collect-ordered-results ((results ResultMap) (i i64) (acc (list vec))) -> (list vec)
     (if (fx< i 0)
       acc
       (collect-ordered-results results (fx- i 1) (cons (get results i) acc))))
 
   ;; Run validated specs across a monitored OS-thread actor pool (1..16 workers), returning results in submission order.
-  (def run-parallel (jobs specs) (!io !fs-ro !exec !actors !try)
+  (def run-parallel (jobs specs) -> (list vec) (!io !fs-ro !exec !actors !try)
     (cond
       ((null specs) nil)
       ((not (valid-specs-p specs))

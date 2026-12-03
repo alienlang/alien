@@ -2,8 +2,11 @@
 ;;; Run: build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" build/ex_tcp_actors --call demo
 
+(type Port i64)
+(type PayloadVec (vec i64))
+
 (data TcpMsg
-  (TcpReq (n any) (values vec))
+  (TcpReq (n any) (values PayloadVec))
   (TcpOk (tag sym) (doubled any) (count i64)))
 
 ;; Pure 0-tag helpers
@@ -12,12 +15,12 @@
   (and (numberp n) (not (f64p n)) (vecp vals)))
 
 ;; Builds the TcpOk reply carrying twice the received integer and the vector's element count.
-(def- build-tcp-reply (n (vals vec))
+(def- build-tcp-reply (n (vals PayloadVec)) -> TcpMsg
   (TcpOk 'tcp-actors-ok (* n 2) (len vals)))
 
 ;; TCP / Actor shell functions
 ;; Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
-(def run-server ((server-port i64) (client-port i64)) (!actors !net)
+(def run-server ((server-port Port) (client-port Port)) (!actors !net)
   (node-listen 1 server-port)
   (recv-match
     ((TcpReq n vals) :when (valid-tcp-req-p n vals)
@@ -27,7 +30,7 @@
     ((:after 2000) (error "Actor server timed out"))))
 
 ;; Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
-(def run-client ((server-port i64)) (!actors !net)
+(def run-client ((server-port Port)) -> (list any) (!actors !net)
   (node-connect 1 "127.0.0.1" server-port)
   (send (make-pid 1 1)
     (TcpReq 1000000000000000000000000000000 #(10 20 30 40)))
@@ -38,7 +41,7 @@
      (error "Actor client timed out"))))
 
 ;; Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
-(def spawn-server ((parent pid) (program str) (server-port i64) (client-port i64)) (!actors !exec)
+(def spawn-server ((parent pid) (program str) (server-port Port) (client-port Port)) (!actors !exec)
   (send parent
     (sys-exec
       (list program "--call" "run-server" "--args"
@@ -52,7 +55,7 @@
          (client-port (+ server-port 1))
          (_ (node-listen 2 client-port))
          (parent (self))
-         (program (car (sys-argv)))
+         (program (list-head-or (sys-argv) ""))
          (_worker (spawn spawn-server (list parent program server-port client-port)))
          (early-exit
            (recv-match
