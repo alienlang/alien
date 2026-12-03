@@ -1,6 +1,12 @@
 #!/usr/bin/env alien-run
-;;; tests/run_exp_pkg_test.aln -- Test runner for lib/exp experimental package tier (13 checks)
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln
+;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os]   (default: all)
+;;;   pkg   exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc suites (--caps none) + Lean 4 extraction of exp.path
+;;;   fs    exp.fs_safe live suite
+;;;   pure  exp.str/exp.sjson/exp.cli suite (--caps none) and their raising-path regressions
+;;;   os    exp.sh/exp.bench/exp.testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
+;;; Every suite runs at -O1, -O2, GC64K (-O1/-O2; os: the -O1 binary) and air-m4b. [SKIP] lines printed by a suite
+;;; (missing optional tools) are passed through and never counted as passes.
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -61,110 +67,185 @@
        (let ((ap (sh/abs-path cand-repo))) (if (null ap) cand-repo ap)))
       (t (sh/which "alien")))))
 
-;; Run one test command in repo-dir, requiring exit code 0 and optional output marker, updating (pass . fail).
-(def run-one-check (repo-dir desc argv require-marker tally) (!io !exec)
-  (let* ((res (sh/exec-in-dir repo-dir nil argv ""))
+;; Collects the distinct "[SKIP] ..." lines of a suite's output in sorted order.
+(def skip-lines (out)
+  (s/uniq-sorted (s/sort-strings (skip-lines-loop (s/split-lines out) nil))))
+
+;; Keeps the lines that start with "[SKIP]".
+(def skip-lines-loop (lines acc)
+  (cond
+    ((null lines) acc)
+    ((s/starts-with (car lines) "[SKIP]") (skip-lines-loop (cdr lines) (cons (car lines) acc)))
+    (t (skip-lines-loop (cdr lines) acc))))
+
+;; Prints each passed-through [SKIP] line indented under the check that produced it.
+(def print-skips (lines) !io
+  (if (null lines)
+    nil
+    (progn
+      (print (cat "  " (car lines)))
+      (print-skips (cdr lines)))))
+
+;; Run one test command in repo-dir with env-pairs, requiring exit code 0 and (when marker is a string) that marker in
+;; the combined output; echoes the command's [SKIP] lines and updates the (pass . fail) tally.
+(def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
          (rc (at res 0))
          (out (cat (at res 1) (at res 2)))
          (p-cnt (car tally))
          (f-cnt (cdr tally)))
+    (print-skips (skip-lines out))
     (cond
       ((not (fx= rc 0))
        (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
-      ((and require-marker (not (s/contains out "ALL_TESTS_PASSED")))
-       (print (cat "[FAIL] " desc ": missing ALL_TESTS_PASSED marker"))
+      ((and (stringp marker) (not (s/contains out marker)))
+       (print (cat "[FAIL] " desc ": missing " marker " marker"))
        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
        (cons p-cnt (fx+ f-cnt 1)))
       (t
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
 
-;; Execute all 13 experimental package and Lean 4 extraction checks in sequence.
-(def run-suite (repo-dir alien tmp-dir) (!io !exec)
-  (->> (cons 0 0)
-    (run-one-check repo-dir
-      "exp_pkg -O1 --caps none"
-      (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_pkg -O2 --caps none"
-      (list alien "-O2" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_pkg -O1 GC64K stress"
-      (list alien "-O1" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_pkg -O2 GC64K stress"
-      (list alien "-O2" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
+;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc, 'o2gc (64 KiB GC heap) or 'm4b (portable AIR backend).
+(def mode-flags (mode)
+  (cond
+    ((eq mode 'o1) (list "-O1"))
+    ((eq mode 'o2) (list "-O2"))
+    ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
+    ((eq mode 'o2gc) (list "-O2" "--gc-size" "65536"))
+    (t (list "--backend" "air-m4b"))))
+
+;; Returns the human-readable label of a test mode.
+(def mode-label (mode)
+  (cond
+    ((eq mode 'o1) "-O1")
+    ((eq mode 'o2) "-O2")
+    ((eq mode 'o1gc) "-O1 GC64K")
+    ((eq mode 'o2gc) "-O2 GC64K")
+    (t "air-m4b")))
+
+;; Compiles and runs file's main in every mode of modes (extra CLI flags such as --caps none), requiring marker.
+(def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((m (car modes))
+           (argv (append (cons alien (mode-flags m)) (append extra (list "--lib-dir" "lib" "--file" file "--run" "main")))))
+      (run-modes repo-dir alien label file extra marker (cdr modes)
+                 (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+
+;; The five standard test modes.
+(def all-modes ()
+  (list 'o1 'o2 'o1gc 'o2gc 'm4b))
+
+;; Section pkg: exp.json/exp.path/exp.jsonl and exp.sse/exp.jsonrpc in every mode plus Lean 4 extraction of exp.path.
+(def run-pkg (repo-dir alien tmp-dir tally) (!io !exec)
+  (->> tally
+    (run-modes repo-dir alien "exp_pkg --caps none" "tests/exp_pkg_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-modes repo-dir alien "exp_sse_jsonrpc --caps none" "tests/exp_sse_jsonrpc_test.aln" (list "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir
       "exp.path Lean 4 extraction (--lean)"
       (list alien "--lib-dir" "lib" "--file" "lib/exp/path.aln" "--lean" "--lean-out" (sh/path-join tmp-dir "path.lean"))
-      nil)
-    (run-one-check repo-dir
-      "exp_fs_safe -O1"
-      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_fs_safe -O2"
-      (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_fs_safe -O1 GC64K stress"
-      (list alien "-O1" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_fs_safe -O2 GC64K stress"
-      (list alien "-O2" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_sse_jsonrpc -O1 --caps none"
-      (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_sse_jsonrpc -O2 --caps none"
-      (list alien "-O2" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_sse_jsonrpc -O1 GC64K stress"
-      (list alien "-O1" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
-      t)
-    (run-one-check repo-dir
-      "exp_sse_jsonrpc -O2 GC64K stress"
-      (list alien "-O2" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
-      t)))
+      nil
+      nil)))
 
-;; Entry point locating alien, running all 13 exp_pkg checks, cleaning up temp files, and printing the summary.
-(def xa-cli-main () (!io !fs-ro !exec)
-  (let ((repo-dir (resolve-repo-dir)))
-    (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
+;; Section fs: exp.fs_safe live suite in every mode.
+(def run-fs (repo-dir alien tally) (!io !exec)
+  (run-modes repo-dir alien "exp_fs_safe" "tests/exp_fs_safe_test.aln" nil "ALL_TESTS_PASSED" (all-modes) tally))
+
+;; Section pure: exp.str/exp.sjson/exp.cli suite under --caps none and the raising-path regressions, in every mode.
+(def run-pure (repo-dir alien tally) (!io !exec)
+  (->> tally
+    (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
+    (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))))
+
+;; Builds the exp_script_os suite for one backend flag set into bin, as a counted check.
+(def build-os (repo-dir alien label flags bin tally) (!io !exec)
+  (run-marker-check repo-dir
+    (cat "exp_script_os build " label)
+    (append (cons alien flags) (list "--lib-dir" "lib" "--file" "tests/exp_script_os_test.aln" "--bin" bin))
+    nil
+    nil
+    tally))
+
+;; Runs a built exp_script_os binary (with optional runtime flags) under a private TMPDIR, requiring "ALL PASS".
+(def run-os-bin (repo-dir label bin rt-flags tally) (!io !fs-ro !exec)
+  (let ((td (sh/mktemp-dir "exp_os_tmp")))
+    (if (null td)
       (progn
-        (print-err "Error: could not locate Alien repository root (missing tests/exp_pkg_test.aln)")
-        1)
-      (let ((alien (resolve-alien-bin repo-dir)))
-        (if (or (null alien) (not (and (sh/file-p alien) (sh/exec-p alien))))
-          (progn
-            (print-err "Error: alien binary not found (set ALIEN_BIN=/path/to/alien)")
-            1)
-          (let ((tmp-dir (sh/mktemp-dir "exp_pkg_test")))
-            (if (null tmp-dir)
-              (progn
-                (print-err "Error: failed to create temporary directory")
-                1)
-              (let* ((_h (print (cat "=== Running exp_pkg test suite with " alien " ===")))
-                     (tally (run-suite repo-dir alien tmp-dir))
-                     (_rm (sh/rm-rf tmp-dir))
-                     (p-cnt (car tally))
-                     (f-cnt (cdr tally)))
-                (print "")
-                (print (cat "=== Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed ==="))
-                (if (fx= f-cnt 0)
-                  (progn
-                    (print "All exp_pkg tests PASSED!")
-                    0)
-                  (progn
-                    (print "Some tests FAILED!")
-                    1))))))))))
+        (print (cat "[FAIL] exp_script_os " label ": failed to create a temporary directory"))
+        (cons (car tally) (fx+ (cdr tally) 1)))
+      (let* ((r (run-marker-check repo-dir
+                  (cat "exp_script_os " label)
+                  (cons bin (append rt-flags (list "--call" "main")))
+                  (list (cons "TMPDIR" td)
+                        (cons "COMPILER" (sh/path-join repo-dir "build/alien-compiler"))
+                        (cons "REPO_ROOT" repo-dir))
+                  "ALL PASS"
+                  tally))
+             (_ch (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" td) ""))
+             (_rm (sh/rm-rf td)))
+        r))))
+
+;; Section os: builds the exp.sh/exp.bench/exp.testkit suite at -O1, -O2 and air-m4b and runs it in every mode.
+(def run-os (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((b1 (sh/path-join tmp-dir "os_o1"))
+         (b2 (sh/path-join tmp-dir "os_o2"))
+         (b4 (sh/path-join tmp-dir "os_m4b"))
+         (t1 (build-os repo-dir alien "-O1" (list "-O1") b1 tally))
+         (t2 (build-os repo-dir alien "-O2" (list "-O2") b2 t1))
+         (t3 (build-os repo-dir alien "air-m4b" (list "--backend" "air-m4b") b4 t2))
+         (t4 (if (sh/file-p b1) (run-os-bin repo-dir "-O1" b1 nil t3) t3))
+         (t5 (if (sh/file-p b2) (run-os-bin repo-dir "-O2" b2 nil t4) t4))
+         (t6 (if (sh/file-p b1) (run-os-bin repo-dir "-O1 GC64K" b1 (list "--gc-size" "65536") t5) t5)))
+    (if (sh/file-p b4) (run-os-bin repo-dir "air-m4b" b4 nil t6) t6)))
+
+;; Runs the requested section (all, pkg, fs, pure or os), returning the (pass . fail) tally.
+(def run-suite (repo-dir alien tmp-dir section) (!io !fs-ro !exec)
+  (let* ((all-p (equal section "all"))
+         (t0 (cons 0 0))
+         (t1 (if (or all-p (equal section "pkg")) (run-pkg repo-dir alien tmp-dir t0) t0))
+         (t2 (if (or all-p (equal section "fs")) (run-fs repo-dir alien t1) t1))
+         (t3 (if (or all-p (equal section "pure")) (run-pure repo-dir alien t2) t2)))
+    (if (or all-p (equal section "os")) (run-os repo-dir alien tmp-dir t3) t3)))
+
+;; Entry point locating alien, running the requested exp suite section, cleaning up temp files, and printing the summary.
+(def xa-cli-main () (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (section (if (pairp args) (car args) "all"))
+         (repo-dir (resolve-repo-dir)))
+    (cond
+      ((not (member section (list "all" "pkg" "fs" "pure" "os")))
+       (progn
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os]")
+         2))
+      ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
+       (progn
+         (print-err "Error: could not locate Alien repository root (missing tests/exp_pkg_test.aln)")
+         1))
+      (t
+       (let ((alien (resolve-alien-bin repo-dir)))
+         (if (or (null alien) (not (and (sh/file-p alien) (sh/exec-p alien))))
+           (progn
+             (print-err "Error: alien binary not found (set ALIEN_BIN=/path/to/alien)")
+             1)
+           (let ((tmp-dir (sh/mktemp-dir "exp_pkg_test")))
+             (if (null tmp-dir)
+               (progn
+                 (print-err "Error: failed to create temporary directory")
+                 1)
+               (let* ((_h (print (cat "=== Running exp test suites (" section ") with " alien " ===")))
+                      (tally (run-suite repo-dir alien tmp-dir section))
+                      (_rm (sh/rm-rf tmp-dir))
+                      (p-cnt (car tally))
+                      (f-cnt (cdr tally)))
+                 (print "")
+                 (print (cat "=== Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed ==="))
+                 (if (fx= f-cnt 0)
+                   (progn
+                     (print "All exp tests PASSED!")
+                     0)
+                   (progn
+                     (print "Some tests FAILED!")
+                     1)))))))))))

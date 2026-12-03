@@ -80445,13 +80445,126 @@
             (set! ent (+ ent 32))
             (set! i (+ i 1))))))
 
+    ;; with-arena region growth (main thread). _start maps the nursery at the base of a 4x demand-paged MAP_NORESERVE
+    ;; reservation [rt_nur_rsv_base, rt_nur_rsv_end) (rt_w1s_map_nursery). While a with-arena frame is open outside the
+    ;; sandbox, rt_alloc_slow raises the young-space end (TC nursery-end and the heap limit) inside it instead of
+    ;; collecting (rt_w1s_arena_grow), so the scope's live temporaries are never Cheney-copied and its O(1) exit reset
+    ;; stays valid. Young-range checks read the live nursery-end; the outermost normal arena exit and every non-sandbox
+    ;; GC shrink the young space back to base + nursery-size (error unwinds leave it to the next GC).
+
+    ;; 1 when this process's soft limit for resource res is unlimited (RLIM_INFINITY), else 0. Uses prlimit64, which
+    ;; every 64-bit Linux ABI provides (getrlimit is absent on newer asm-generic ports).
+    (routine "rt_w1s_rlim_inf" ((res i64)) -> (i64)
+      (attrs noguard)
+      (let ((rl ptr (alloca 16)))
+        (if (!= (sys prlimit64 0 res 0 (ptr->i64 rl)) 0)
+          (ret 0))
+        (ret (if (== (load i64 rl 0) -1) 1 0))))
+
+    ;; Map the main-thread nursery of sz bytes (from rt_w1s_init_heap, before any allocation); returns its base or a
+    ;; negative errno. It is placed at the base of a 4*sz MAP_NORESERVE reservation
+    ;; recorded in rt_nur_rsv_base/end unless RLIMIT_AS (9) or RLIMIT_DATA (2, which counts private mappings) is finite,
+    ;; the process is a --sandbox-worker (its RLIMIT_AS is capped right after startup), or that mapping fails (e.g.
+    ;; strict overcommit); then it maps just the nursery, with no growth.
+    (routine "rt_w1s_map_nursery" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (if (and (> sz 0) (u<= sz 1073741824)
+               (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0))
+        (if (and (!= (call "rt_w1s_rlim_inf" 9) 0) (!= (call "rt_w1s_rlim_inf" 2) 0))
+          (let* ((rsz i64 (shl sz 2))
+                 (m i64 (sys mmap 0 rsz 3 16418 -1 0)))
+            (if (> m 0)
+              (progn
+                (store i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0 m)
+                (store i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0 (+ m rsz))
+                (ret m))))))
+      (ret (sys mmap 0 sz 3 34 -1 0)))
+
+    ;; Main-thread heap setup for _start (before the stack limit is set and before any allocation or interning): maps the
+    ;; 16384-bucket symbol table, whose address rt_sym_buckets holds (demand-zero pages, so it costs no file size), then
+    ;; the nursery of sz bytes (rt_w1s_map_nursery). Returns the nursery base, or a negative errno.
+    (routine "rt_w1s_init_heap" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let ((tab i64 (sys mmap 0 131072 3 34 -1 0)))
+        (if (<= tab 0)
+          (ret tab))
+        (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab)
+        (tailcall "rt_w1s_map_nursery" sz)))
+
+    ;; rt_alloc_slow hook: bumping to end address `need` overflowed the young space. While a with-arena frame is open
+    ;; outside the sandbox and this thread's nursery is the base of the reservation (heap limit == nursery-end), raise
+    ;; nursery-end and the heap limit in nursery-size steps, capped at rt_nur_rsv_end. Returns 1 when `need` now fits,
+    ;; else 0 (the caller collects, which shrinks the young space back).
+    (routine "rt_w1s_arena_grow" ((need i64)) -> (i64)
+      (attrs noguard)
+      (if (or (== (tc-load arena-depth) 0) (== (tc-load sandbox) 2))
+        (ret 0))
+      (let* ((ns i64 (tc-load nursery-start))
+             (ne i64 (tc-load nursery-end))
+             (step i64 (tc-load nursery-size))
+             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+             (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0)))
+        (if (or (== rb 0) (!= ns rb) (!= (hl-get) ne) (<= step 0) (u<= need ne) (u> need re))
+          (ret 0))
+        (let ((nne i64 (+ ne step)))
+          (while (u< nne need)
+            (set! nne (+ nne step)))
+          (if (u> nne re)
+            (set! nne re))
+          (tc-store nursery-end nne)
+          (hl-set nne)
+          (ret 1))))
+
+    ;; Young-space end to install after collecting the nursery [ns, ne): base + nursery-size when ns is the base of the
+    ;; with-arena reservation and no sandbox is active (everything in a grown part was just promoted), else ne. Sandbox
+    ;; GCs keep ne: the sandbox exit restores the heap limit it saved at entry.
+    (routine "rt_w1s_nursery_soft_end" ((ns i64) (ne i64)) -> (i64)
+      (attrs noguard)
+      (let ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
+        (if (or (== rb 0) (!= ns rb) (== (tc-load sandbox) 2))
+          (ret ne))
+        (let ((se i64 (+ ns (tc-load nursery-size))))
+          (ret (if (u< se ne) se ne)))))
+
+    ;; Outermost with-arena exit (depth now 0): drop region growth once the bump pointer is back at or below the soft end,
+    ;; so code after the scope does not inherit the grown nursery.
+    (routine "rt_w1s_nursery_shrink" () -> ()
+      (attrs noguard)
+      (if (!= (tc-load arena-depth) 0)
+        (ret))
+      (let* ((ns i64 (tc-load nursery-start))
+             (ne i64 (tc-load nursery-end))
+             (se i64 (call "rt_w1s_nursery_soft_end" ns ne)))
+        (if (and (u< se ne) (u<= (hp-get) se) (== (hl-get) ne))
+          (progn
+            (tc-store nursery-end se)
+            (hl-set se)))))
+
+    ;; Unmap the nursery [ns, ne) a GC is replacing with a staged larger one. The reservation's base unmaps the whole
+    ;; reservation and disables region growth first (rt_nur_rsv_* = 0 before the range can be reused by another mapping).
+    (routine "rt_w1s_nursery_unmap" ((ns i64) (ne i64)) -> ()
+      (attrs noguard)
+      (let* ((rbp_a ptr (i64->ptr (sym-addr "rt_nur_rsv_base")))
+             (rep_a ptr (i64->ptr (sym-addr "rt_nur_rsv_end")))
+             (rb i64 (load-acq i64 rbp_a 0))
+             (re i64 (load-acq i64 rep_a 0)))
+        (if (and (!= rb 0) (== ns rb) (u> re rb))
+          (progn
+            (store-rel i64 rbp_a 0 0)
+            (store-rel i64 rep_a 0 0)
+            (sys-void munmap rb (- re rb)))
+          (sys-void munmap ns (- ne ns)))))
+
     (routine "rt_w1s_arena_do_reset" ((tc i64) (saved_hp i64)) -> ()
       (attrs noguard)
       (if (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0)
         (call-void "rt_w1s_fut_weak_sweep" tc saved_hp (hp-get) 0 0 0))
       (let ((mode i64 (load i64 (i64->ptr (+ tc 320)) 0)))
         (if (!= mode 2)
-          (progn (hp-set saved_hp) (ret)))
+          (progn
+            (hp-set saved_hp)
+            (call-void "rt_w1s_nursery_shrink")
+            (ret)))
         (let ((cur_hp i64 (hp-get))
               (sbhp i64 (load i64 (i64->ptr (+ tc 408)) 0)))
           (if (u> cur_hp sbhp)
@@ -80620,7 +80733,8 @@
           (tc-store arena-base new_abase)
           (if (> new_depth 0)
             (let ((outer i64 (+ arr (shl (- new_depth 1) 5))))
-              (store i64 (i64->ptr outer) 16 (or (load i64 (i64->ptr outer) 16) 1))))
+              (store i64 (i64->ptr outer) 16 (or (load i64 (i64->ptr outer) 16) 1)))
+            (call-void "rt_w1s_nursery_shrink"))
           (ret))))
 
     (routine "rt_arena_exit" ((v val)) -> (val)
@@ -81163,10 +81277,10 @@
       (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
         (let ((dirty i64 (tc-load weak-sym-dirty)))
           (if (or (!= (and dirty 1) 0) (and (!= is_maj 0) (!= (and dirty 2) 0)))
-            (let ((bkts i64 (sym-addr "rt_sym_buckets"))
+            (let ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
                   (bkt i64 0)
                   (any_surv i64 0))
-              (while (< bkt 4096)
+              (while (< bkt 16384)
                 (let* ((pa i64 (+ bkts (shl bkt 3)))
                        (scur i64 (load i64 (i64->ptr pa) 0)))
                   (while (!= scur 0)
@@ -81366,7 +81480,7 @@
                 (progn
                   (if (u> (- alt_e alt_s) nsz)
                     (progn
-                      (sys-void munmap ns (- ne ns))
+                      (call-void "rt_w1s_nursery_unmap" ns ne)
                       (set! ns alt_s)
                       (set! ne alt_e)
                       (tc-store nursery-start alt_s)
@@ -81375,6 +81489,9 @@
                     (sys-void munmap alt_s (- alt_e alt_s)))
                   (tc-store old-alt-start 0)
                   (tc-store old-alt-end 0)))
+              ;; Drop any with-arena region growth: the grown part was just promoted.
+              (set! ne (call "rt_w1s_nursery_soft_end" ns ne))
+              (tc-store nursery-end ne)
               (hp-set ns)
               (hl-set ne)
               (if (== (tc-load sandbox) 2)
@@ -81426,7 +81543,7 @@
                 (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s))
                   (if (and (!= ns 0) (u> (- alt_e alt_s) nsz))
                     (progn
-                      (sys-void munmap ns (- ne ns))
+                      (call-void "rt_w1s_nursery_unmap" ns ne)
                       (set! ns alt_s)
                       (set! ne alt_e)
                       (tc-store nursery-start alt_s)
@@ -81439,6 +81556,9 @@
                 (tc-store old-alt-end 0)
                 (if (!= ns 0)
                   (progn
+                    ;; Drop any with-arena region growth: the grown part was just promoted.
+                    (set! ne (call "rt_w1s_nursery_soft_end" ns ne))
+                    (tc-store nursery-end ne)
                     (hp-set ns)
                     (hl-set ne)
                     (if (== (tc-load sandbox) 2)
@@ -81708,9 +81828,9 @@
                 (set! prev_addr (+ sym_cur 24)))
               (set! sym_cur nxt)))
           (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
-            (let ((bkts i64 (sym-addr "rt_sym_buckets"))
+            (let ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
                   (bkt i64 0))
-              (while (< bkt 4096)
+              (while (< bkt 16384)
                 (let* ((pa i64 (+ bkts (shl bkt 3)))
                        (sc i64 (load i64 (i64->ptr pa) 0)))
                   (while (!= sc 0)
@@ -84534,7 +84654,9 @@
         (let* ((c0 i64 (hp-get))
                (l0 i64 (hl-get))
                (n0 i64 (+ c0 sz)))
-          (if (not (and (u>= n0 c0) (u<= n0 l0)))
+          ;; Inside a with-arena frame the main nursery grows into its reservation before collecting.
+          (if (and (not (and (u>= n0 c0) (u<= n0 l0)))
+                   (or (u< n0 c0) (== (call "rt_w1s_arena_grow" n0) 0)))
             (progn
               (call-void "rt_gc_entry")
               (let* ((c1 i64 (hp-get))
@@ -87110,7 +87232,7 @@
 ;;;   Multicore & Symbol Table:
 ;;;     rt_multicore_active   (8B, init 0)
 ;;;     rt_sym_lock           (8B, init 0)
-;;;     rt_sym_buckets        (32768B = 4096 qwords, init 0)
+;;;     rt_sym_buckets        (address of the 131072B = 16384-qword table rt_w1s_init_heap maps)
 ;;;     rt_semi_size          (8B, init 33554432; 0 falls back to 33554432)
 ;;;   Actors, Monitors & Message Slab:
 ;;;     rt_node_id            (8B, init 0)
@@ -87329,7 +87451,7 @@
     ;; Shared symbol table helper (lock-free acquire walk OR under rt_sym_lock)
     (routine "rt_w2p_sym_find_bucket" ((bkt i64) (src_bytes i64) (slen i64) (h i64) (downcase_src i64)) -> (val)
       (attrs noguard)
-      (let* ((bkts i64 (sym-addr "rt_sym_buckets"))
+      (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
              (m80 i64 -9187201950435737472)
              (c3f i64 4557430888798830399)
              (c25 i64 2676586395008836901)
@@ -87433,7 +87555,7 @@
               (let* ((sp i64 (+ np 32))
                      (spp ptr (i64->ptr sp))
                      (npp ptr (i64->ptr np))
-                     (bkts i64 (sym-addr "rt_sym_buckets"))
+                     (bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
                      (slot_a i64 (+ bkts (shl bkt 3)))
                      (head i64 (load i64 (i64->ptr slot_a) 0)))
                 (store i64 spp 0 (or (shl stot 8) 16))
@@ -87456,7 +87578,7 @@
           (let* ((sp i64 (+ np 32))
                  (spp ptr (i64->ptr sp))
                  (npp ptr (i64->ptr np))
-                 (bkts i64 (sym-addr "rt_sym_buckets"))
+                 (bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
                  (slot_a i64 (+ bkts (shl bkt 3)))
                  (head i64 (load i64 (i64->ptr slot_a) 0)))
             (store i64 spp 0 (or (shl stot 8) 16))
@@ -87490,7 +87612,7 @@
               (call-void "rt_w2p_copy_lower" (+ (- (val->i64 nm) 2) 16) buf n))))
         (let* ((p i64 (call "rt_alloc" 32))
                (pp ptr (i64->ptr p))
-               (slot_a i64 (+ (sym-addr "rt_sym_buckets") (shl bkt 3)))
+               (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
                (head i64 (load i64 (i64->ptr slot_a) 0)))
           (store i64 pp 0 8216)
           (store val pp 8 nm)
@@ -87534,12 +87656,12 @@
             (if (u< (- c 65) 26) (set! c (+ c 32)))
             (set! h (* (xor h c) prime))
             (set! i (+ i 1))))
-        ;; Avalanche finalizer (matches legacy xa_rt_gc_io.aln for uniform 4096-bucket spread)
+        ;; Avalanche finalizer (matches legacy xa_rt_gc_io.aln for uniform 16384-bucket spread)
         (set! h (xor h (shr h 32)))
         (set! h (* h -4658895280553007687))
         (set! h (xor h (shr h 29)))
-        (let* ((bkt i64 (and h 4095))
-               (slot_a i64 (+ (sym-addr "rt_sym_buckets") (shl bkt 3)))
+        (let* ((bkt i64 (and h 16383))
+               (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
                (cur i64 (load-acq i64 (i64->ptr slot_a) 0)))
           ;; Lock-free bucket walk (safe in multicore: perm nodes never move/free, heads store-rel)
           (while (!= cur 0)
@@ -87620,14 +87742,14 @@
             (set! h (xor h (shr h 32)))
             (set! h (* h -4658895280553007687))
             (set! h (xor h (shr h 29)))
-            (let* ((bkt i64 (and h 4095))
+            (let* ((bkt i64 (and h 16383))
                    (found val (call "rt_w2p_sym_find_bucket" bkt buf slen h 1)))
               (if (!= (val->i64 found) 7)
                 (ret found))
               (let* ((nm val (call "rt_b_string_downcase" s))
                      (p i64 (call "rt_alloc" 32))
                      (pp ptr (i64->ptr p))
-                     (slot_a i64 (+ (sym-addr "rt_sym_buckets") (shl bkt 3)))
+                     (slot_a i64 (+ (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0) (shl bkt 3)))
                      (head i64 (load i64 (i64->ptr slot_a) 0)))
                 (store i64 pp 0 8216)
                 (store val pp 8 nm)
@@ -87650,14 +87772,14 @@
             (call-void "rt_w2p_tc_lock_clr" 2)
             (call-void "rt_spin_unlock" slk)
             (ret)))
-        (let ((bkts i64 (sym-addr "rt_sym_buckets"))
+        (let ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
               (ns i64 (tc-load nursery-start))
               (ne i64 (tc-load nursery-end))
               (os i64 (tc-load old-start))
               (oe i64 (tc-load old-end))
               (need_gc i64 0)
               (bkt i64 0))
-          (while (< bkt 4096)
+          (while (< bkt 16384)
             (let* ((pa i64 (+ bkts (shl bkt 3)))
                    (cur i64 (load i64 (i64->ptr pa) 0)))
               (while (!= cur 0)
@@ -87691,7 +87813,7 @@
             (while (!= wcur 0)
               (let* ((nxt i64 (load i64 (i64->ptr wcur) 24))
                      (h i64 (load i64 (i64->ptr wcur) 16))
-                     (wbkt i64 (and h 4095))
+                     (wbkt i64 (and h 16383))
                      (in_n b1 (and (!= ns 0) (u>= wcur ns) (u< wcur ne)))
                      (in_o b1 (and (!= os 0) (u>= wcur os) (u< wcur oe))))
                 (if (or in_n in_o)
@@ -120757,12 +120879,14 @@
     (list 'lbl "rt_cli_argv") (list 'u64 0)
     (list 'lbl "rt_cli_envp") (list 'u64 0)
     (list 'lbl "rt_main_stk_limit") (list 'u64 0)
+    (list 'lbl "rt_nur_rsv_base") (list 'u64 0)
+    (list 'lbl "rt_nur_rsv_end") (list 'u64 0)
     (list 'lbl "rt_const_frozen") (list 'u64 0)
     (list 'lbl "rt_perm_lock") (list 'u64 0)
     (list 'lbl "rt_perm_ptr") (list 'u64 0)
     (list 'lbl "rt_perm_end") (list 'u64 0)
     (list 'lbl "rt_sym_lock") (list 'u64 0)
-    (list 'lbl "rt_sym_buckets") (list 'zeros 32768)
+    (list 'lbl "rt_sym_buckets") (list 'u64 0)
     (list 'lbl "rt_semi_size") (list 'u64 33554432)
     (list 'lbl "rt_multicore_active") (list 'u64 0)
     (list 'lbl "rt_node_id") (list 'u64 0)
@@ -121099,15 +121223,9 @@
     (list 'add-i12 16 28 15)
     (list 'movz 17 7 0)
     (list 'str-x 17 16 4040)
-    ;; Allocate nursery of size x21 via mmap
-    (list 'movz 0 0 0)
-    (list 'mov-rr 1 21)
-    (list 'movz 2 3 0)
-    (list 'movz 3 34 0)
-    (list 'movn 4 0 0)
-    (list 'movz 5 0 0)
-    (list 'movz 8 222 0)
-    (list 'svc 0)
+    ;; Map the symbol table and the nursery of size x21 (rt_w1s_init_heap)
+    (list 'mov-rr 0 21)
+    (list 'bl "rt_w1s_init_heap")
     (list 'cmp-i 0 0)
     (list 'bcond "le" ".La_m4a_oom")
     (list 'add-r 1 0 21)
@@ -123033,7 +123151,7 @@
   (let* ((base-roots (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                            "rt_err_catch_depth" "rt_err_not_vec" "rt_fatal_str" "rt_b_vec"
                            "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
-                           "rt_sigaction_ign_pipe" "rt_init_main_stk"
+                           "rt_sigaction_ign_pipe" "rt_init_main_stk" "rt_w1s_init_heap"
                            "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
                            "rt_write_cstr" "rt_b_string_to_number" "rt_w1s_str_from_cstr"
                            "rt_b_cons" "rt_b_reverse" "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_b_cdr"
@@ -124022,6 +124140,7 @@
            (list
              (list 'lbl "rt_sigaction_ign_pipe") (list 'ret)
              (list 'lbl "rt_init_main_stk") (list 'ret)
+             (list 'lbl "rt_w1s_init_heap") (list 'ret)
              (list 'lbl "rt_intern_buf") (list 'ret)
              (list 'lbl "xa_init_program") (list 'ret)
              (list 'lbl "rt_freeze_const_globals") (list 'ret)
@@ -171801,7 +171920,9 @@
     (xa-rt-data-q "m4b_opt_gcstats" 0)
     (xa-rt-data-q "m4b_opt_raw" 0)
     (xa-rt-data-q "rt_has_avx2_fma" 0)
-    (xa-rt-data-q "rt_has_sha_ni" 0)))
+    (xa-rt-data-q "rt_has_sha_ni" 0)
+    (xa-rt-data-q "rt_nur_rsv_base" 0)
+    (xa-rt-data-q "rt_nur_rsv_end" 0)))
 
 ;; Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 (def xa-air-m4b-rt-data-cstrs (acc)
@@ -171911,7 +172032,7 @@
       (label "m4b_bench_ts1")
       (zero-bytes 16)
       (label "rt_sym_buckets")
-      (zero-bytes 32768)
+      (zero-bytes 8)
       (label "rt_actor_buckets")
       (zero-bytes 8192)
       (label "rt_pool_l0_inline_job")
@@ -172063,16 +172184,10 @@
     (mov-gsr 0 14)
     (mov-ri 11 7)
     (mov-gsr 65480 11)
-    ;; Alloc nursery of size rt_semi_size
+    ;; Map the symbol table and the nursery of size rt_semi_size (rt_w1s_init_heap)
     (mov-rrip 3 "rt_semi_size")
-    (mov-ri 7 0)
-    (mov-rr 6 3)
-    (mov-ri 2 3)
-    (mov-ri 10 34)
-    (mov-ri 8 -1)
-    (mov-ri 9 0)
-    (mov-ri 0 9)
-    (syscall)
+    (mov-rr 7 3)
+    (call "rt_w1s_init_heap")
     (cmp-ri 0 0)
     (jcc "le" ".Lm4b_oom")
     (mov-rr 2 0)
@@ -173656,6 +173771,7 @@
   (let* ((r0a (list "rt_gc_run" "rt_intern_buf" "rt_err_notfn" "rt_err_arity" "rt_err_arity_clo"
                     "rt_err_type" "rt_err_catch_depth" "rt_fatal_str" "rt_b_vec"
                     "rt_arena_unwind_to" "rt_arena_unwind_to_depth" "rt_sigaction_ign_pipe" "rt_init_main_stk"
+                    "rt_w1s_init_heap"
                     "rt_freeze_const_globals" "rt_find_export" "rt_b_format_sexp"
                     "rt_write_cstr" "rt_write_all" "rt_b_string_to_number"
                     "rt_b_number_to_string" "rt_w1s_str_from_cstr" "rt_b_cons"
