@@ -9,19 +9,18 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 1. [Overview & Methodology](#1-overview--methodology)
 2. [Pure Compile Time (Cold Build Only)](#2-pure-compile-time-cold-build-only)
 3. [Pure Runtime — Steady-State Execution Only](#3-pure-runtime--steady-state-execution-only)
-4. [End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](#4-end-to-end-agent-loop-cold-compile--single-run-small-programs)
-5. [Workload 5: Lean 4 Formal Verifiability](#5-workload-5-lean-4-formal-verifiability)
-6. [Token Efficiency, Code & Binary Footprint](#6-token-efficiency-code--binary-footprint)
-   - [6.1 Agent Token Efficiency & Code Compactness](#61-agent-token-efficiency--code-compactness)
-   - [6.2 Code & Compiled Binary Footprint](#62-code--compiled-binary-footprint)
-7. [Additional Measured Performance (Linux x86-64)](#7-additional-measured-performance-linux-x86-64)
-8. [Reproducing & Auto-Updating](#8-reproducing--auto-updating)
+4. [Workload 5: Lean 4 Formal Verifiability](#4-workload-5-lean-4-formal-verifiability)
+5. [Token Efficiency, Code & Binary Footprint](#5-token-efficiency-code--binary-footprint)
+   - [5.1 Agent Token Efficiency & Code Compactness](#51-agent-token-efficiency--code-compactness)
+   - [5.2 Code & Compiled Binary Footprint](#52-code--compiled-binary-footprint)
+6. [Additional Measured Performance (Linux x86-64)](#6-additional-measured-performance-linux-x86-64)
+7. [Reproducing & Auto-Updating](#7-reproducing--auto-updating)
 
 ---
 
 ## 1. Overview & Methodology
 
-All 6 charts and all tables in Sections 2–6 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.py`](../scripts/update-bench-docs.py).
+All 5 charts and all tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.py`](../scripts/update-bench-docs.py).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, `pmap`, scoped `with-arena`, and static zero-libc ELF64 emission.
@@ -58,26 +57,6 @@ Verified bit-for-bit identical stdout across all 9 execution arms (6 languages):
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
 <!-- BENCH:STEADY_TABLE:END -->
 
----
-
-## 4. End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)
-
-For AI agents iterating in tight edit -> compile -> run -> verify loops on small programs, wall-clock latency is the sum of cold compile time and a single run (`compile_med + run_med`). Because these workloads run in tens to hundreds of milliseconds, **compile time dominates** the C `-O2`, Rust `-O`, and Erlang bars — use Sections 2 and 3 above to compare pure compile speed and pure execution speed independently.
-
-![End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](assets/bench-edit-compile-run.svg)
-
-<!-- BENCH:HEADLINE_TABLE:START -->
-| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
-|---|---:|---:|---:|---:|---:|---:|
-| Cold Compile | **148.8 / 239.8 ms** | 430.3 / 1,882.0 ms | 1,357.5 / 3,845.9 ms | 178.3 ms | 3,186.3 ms | n/a |
-| `parse-audit` (`1.05M` nodes) | **542.6 / 536.0 ms** | 815.0 / 2,072.5 ms | 2,764.6 / 4,286.6 ms | 398.3 ms | 4,493.0 ms | 3,160.3 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **203.2 / 278.4 ms** | 482.6 / 1,920.7 ms | 1,484.5 / 3,882.5 ms | 253.3 ms | 3,616.3 ms | 959.4 ms |
-| `parallel-batch` (`56` files, `2.89M` nodes) | **302.2 / 350.7 ms** | 673.1 / 1,966.1 ms | 2,062.7 / 4,052.9 ms | 337.3 ms | 4,065.4 ms | 1,765.4 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **108.5 ms** *(61.6 s/s)* | 2,547.7 / 4,022.6 ms | 8,780.3 / 9,159.2 ms | 21,444.9 ms | 3,943.8 ms | 385.3 ms |
-| Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
-| Code Tokens / LOC / Binary | **11.9k tok / 1,172 LOC / 405–462 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,321 LOC / 4.82 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
-<!-- BENCH:HEADLINE_TABLE:END -->
-
 <!-- BENCH:STEADY_SUMMARY:START -->
 In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus, Alien `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296.2` vs `440.8 ms`) and **1.87x** on `parallel-batch` (`110.9` vs `207.1 ms`, zero-copy `pmap` + `with-arena`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, and trails `gcc -O2` (`190.6` / `84.2 ms`), while compiling **7.8x–25.8x faster** than C `-O2` / Rust `-O`, **1.2x** faster than Go (`-O1`), and **13.3x–21.4x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
@@ -86,7 +65,7 @@ In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus,
 
 ---
 
-## 5. Workload 5: Lean 4 Formal Verifiability
+## 4. Workload 5: Lean 4 Formal Verifiability
 
 Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let `build/alien-lean` mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`), eliminating the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11 code and avoiding the static mutation/pointer/unsafe/FFI hazards found in Erlang, Python, Rust, Go, and C11.
 
@@ -126,9 +105,9 @@ In addition to the 7 benchmark theorems, `make verify` kernel-checks **504 forma
 
 ---
 
-## 6. Token Efficiency, Code & Binary Footprint
+## 5. Token Efficiency, Code & Binary Footprint
 
-### 6.1 Agent Token Efficiency & Code Compactness
+### 5.1 Agent Token Efficiency & Code Compactness
 
 Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/lifetime boilerplate), and hygienic macros give Alien the lowest estimated LLM token cost, non-comment LOC, code byte size, and gzip entropy across all 6 implementations of `bench/mini_alien.*`.
 
@@ -147,7 +126,7 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 *Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens` (where Python (`mini_alien.py`) is lowest) while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all 6 languages.*
 <!-- BENCH:TOKEN_TABLE:END -->
 
-### 6.2 Code & Compiled Binary Footprint
+### 5.2 Code & Compiled Binary Footprint
 
 Total source size and compiled binary/bytecode footprint across all 6 languages. Alien emits standalone, fully static zero-libc ELF64 executables that need only the Linux kernel.
 
@@ -169,7 +148,7 @@ Total source size and compiled binary/bytecode footprint across all 6 languages.
 
 ---
 
-## 7. Additional Measured Performance (Linux x86-64)
+## 6. Additional Measured Performance (Linux x86-64)
 
 Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, persistent HAMT maps, native `clone` actors, the warm `AF_UNIX` compile daemon, and Stage-2 self-hosting (also mirrored in [Internals — Additional Measured Performance](internals.md#additional-measured-performance)):
 
@@ -198,7 +177,7 @@ Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, per
 
 ---
 
-## 8. Reproducing & Auto-Updating
+## 7. Reproducing & Auto-Updating
 
 Running `make bench` or `make verify` automatically refreshes the SVG charts and delimited Markdown tables whenever full results are written:
 

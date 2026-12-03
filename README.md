@@ -16,20 +16,20 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 
 ## Highlights
 
-- **Zero Surface Syntax Overhead**: Pure S-expression ASTs (`def`, `struct`, `data`, `match`, `module`, `import`) plus concise 1-token polymorphic defaults (`len`, `at`, `put`, `get`, `has`, `del`, `str`, `sym`, `int`, `cat`, `sub`, `byte`) compile directly to native x86-64 machine code (plus portable AIR / Linux AArch64 cross-compilation).
-- **Strictly Immutable & Pure by Default**: No mutable globals, no `setq`, no `while`, no heap write barriers. Every function with zero tags is pure by default; side effects require explicit transitive capability tags (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`), enforced statically across modules and at runtime.
-- **Gradual Types, Generic ADTs & In-Place Speed**: Optional type hints, generic `(data ...)` / `(struct ...)` with exhaustive O(1) `match`, scoped `(with-arena ...)` bump arenas, and explicit affine uniqueness (`!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`) that unlocks safe zero-allocation functional-but-in-place (FBIP) mutation and AVX2+FMA3 SIMD kernels.
-- **Built-In Formal Verification & Proof-Carrying Optimization**: Write inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` or `requires`/`ensures`/`decreases` clauses and verify them with one command — either zero-dependency native (`--verify-native`) or mechanized **Lean 4** (`--verify`, `0 sorry`), paired with a proof-carrying parallel E-graph optimizer (`--opt`).
+- **Zero Syntax Overhead**: Pure S-expression ASTs with concise polymorphic defaults compile directly to native x86-64 and AArch64 machine code — built for agents to generate and transform without parser ceremony.
+- **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capability effects (such as `!io` or `!net`), enforced statically and at runtime.
+- **In-Place Native Speed**: Gradual types, generic ADTs, scoped arenas, and affine uniqueness unlock zero-allocation functional-but-in-place updates and AVX2 SIMD without sacrificing immutability.
+- **Built-In Formal Verification**: Inline refinement contracts verify in one command — via a zero-dependency native verifier or mechanized **Lean 4** (`0 sorry`) — alongside a proof-carrying E-graph optimizer.
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Agent Loop & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (and **1.2x** faster than Go (`-O1`), **13.3x–21.4x** faster than Erlang `erlc`; `~149 ms` cold `-O1`, `~240 ms` `-O2`, `~29 ms` warm daemon `--fast`, `0.7 ms` `--eval-fast`). In **pure steady-state runtime (compile time excluded)**, `-O2` beats `rustc -O` by **1.49x** on `parse-audit` (`296` vs `441 ms`) and **1.87x** on `parallel-batch` (`111` vs `207 ms`), beats Go by **1.94x** on `eval-symbolic` (`38.6` vs `75.0 ms`), beats Erlang/BEAM by **4.4x–11.1x** and Python by **10.7x–24.8x**, splits workloads with `gcc -O2` on the Mini-Alien suite, and hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance)).
+- **Fast Compilation & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (~149 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.87x**, Go by up to **1.94x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
-- **Unified Concurrent & Distributed Programming**: Like Erlang, Alien unifies local multicore concurrency and distributed multi-node programming under the same actor message-passing paradigm (`spawn`, `send`, `recv-match`, `monitor` across local and authenticated remote TCP PIDs) alongside zero-copy pure parallelism (`par-let`, `pmap`, `pmap-vec`, deterministic `pfold`). Strict immutability makes location-transparent messaging safe by construction — something languages with mutable state or ownership boundaries like Go and Rust cannot unify under one model without separate concurrency and RPC layers.
+- **Unified Concurrency & Distribution**: Strict immutability unifies zero-copy multicore parallelism and Erlang-style local or networked actors under one safe message-passing model — no locks and no separate RPC layer.
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Lowest Agent Token & LOC Cost**: Pure S-expressions, 1-token polymorphic defaults, GC (zero ownership/lifetime boilerplate), and hygienic macros make Alien the most compact of all 6 languages on `mini_alien` (comments stripped): **`11,947` est. LLM tokens** (`1,172` code LOC, `9.0 KB` gzip entropy) — **1.03x** fewer than Python, **1.28x** fewer than Erlang, **1.53x** fewer than Go (`2.53x` less LOC), **1.84x** fewer than Rust (`1.98x` less LOC), and **1.88x** fewer than C11 (`2.18x` less LOC) ([token & verifiability charts](#verifiability--token-efficiency)).
+- **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages — **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
-- **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable, semantics-preserving **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views (preserving Alien `;;` docblocks) on demand (`--render`), automatically in `git diff` (`--setup-git-diff`), or incrementally across the codebase in [`src_rendered/`](src_rendered/).
-- **Hardened W^X Sandboxing**: Run untrusted code in-process with W^X, fuel, and memory caps (`--sandbox` / `xa-jit-sandbox`), or in a Tier-2 OS-isolated `fork` + `RLIMIT_*` + `seccomp-bpf` subprocess (`--safe-jit` / `xa-jit-sandbox-isolated`).
-- **Self-Hosted Fixed Point**: All 22 compiler modules and 12 native CLI tools are written in pure Alien and verified to a byte-identical **Stage-2 == Stage-3** fixed point, backed by 504 kernel-checked Lean 4 theorems.
+- **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views on demand, in `git diff`, or under [`src_rendered/`](src_rendered/).
+- **Hardened Sandboxing**: Run untrusted agent code in-process with W^X, fuel, and memory limits, or inside an OS-isolated `seccomp-bpf` subprocess.
+- **Self-Hosted & Verified**: The entire compiler and toolchain are self-hosted in pure Alien with zero external runtime dependencies, verified to a byte-identical **Stage-2 == Stage-3** fixed point and 504 Lean 4 theorems.
 
 ---
 
@@ -320,24 +320,22 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 ## Benchmarks at a Glance
 
-Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). Below we separate **pure compile time**, **pure steady-state runtime** (compile time excluded), and **combined end-to-end latency on small programs** (where compile time is a large share of total time):
+Head-to-head across **6 languages** (**Alien `-O1`/`-O2`**, **C11 `gcc -O0`/`-O2`**, **Rust `rustc -O0`/`-O`**, **Go**, **Erlang/OTP**, and **Python**) on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical stdout across all 9 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). **Pure compile time** and **pure steady-state runtime** (compile time excluded) are reported separately:
 
 ![Pure Compile Time — Cold Build Only](docs/assets/bench-compile-time.svg)
 
 ![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
 
-![End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](docs/assets/bench-edit-compile-run.svg)
-
 <!-- BENCH:HEADLINE_TABLE:START -->
-| Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
+| Metric (Compile & Runtime Separate) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Go (`go1.27.3`) | Erlang (BEAM OTP 26) | Python (CPython 3.12) |
 |---|---:|---:|---:|---:|---:|---:|
-| Cold Compile | **148.8 / 239.8 ms** | 430.3 / 1,882.0 ms | 1,357.5 / 3,845.9 ms | 178.3 ms | 3,186.3 ms | n/a |
-| `parse-audit` (`1.05M` nodes) | **542.6 / 536.0 ms** | 815.0 / 2,072.5 ms | 2,764.6 / 4,286.6 ms | 398.3 ms | 4,493.0 ms | 3,160.3 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **203.2 / 278.4 ms** | 482.6 / 1,920.7 ms | 1,484.5 / 3,882.5 ms | 253.3 ms | 3,616.3 ms | 959.4 ms |
-| `parallel-batch` (`56` files, `2.89M` nodes) | **302.2 / 350.7 ms** | 673.1 / 1,966.1 ms | 2,062.7 / 4,052.9 ms | 337.3 ms | 4,065.4 ms | 1,765.4 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **108.5 ms** *(61.6 s/s)* | 2,547.7 / 4,022.6 ms | 8,780.3 / 9,159.2 ms | 21,444.9 ms | 3,943.8 ms | 385.3 ms |
-| Lean 4 Verify (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
-| Code Tokens / LOC / Binary | **11.9k tok / 1,172 LOC / 405–462 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,321 LOC / 4.82 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
+| **Cold Compile** | **148.8 / 239.8 ms** | 430.3 / 1,882.0 ms | 1,357.5 / 3,845.9 ms | 178.3 ms | 3,186.3 ms | n/a |
+| **Runtime:** `parse-audit` (`1.05M` nodes) | **393.8 / 296.2 ms** | 384.7 / 190.6 ms | 1,407.1 / 440.8 ms | 220.0 ms | 1,306.7 ms | 3,160.3 ms |
+| **Runtime:** `eval-symbolic` (`50k` TCO + HAMT) | **54.4 / 38.6 ms** | 52.2 / 38.7 ms | 127.1 / 36.6 ms | 75.0 ms | 430.0 ms | 959.4 ms |
+| **Runtime:** `parallel-batch` (`56` files, `2.89M` nodes) | **153.4 / 110.9 ms** | 242.8 / 84.2 ms | 705.2 / 207.1 ms | 159.0 ms | 879.1 ms | 1,765.4 ms |
+| **Runtime:** `live-codegen` (`20` fns x `50k`)<sup>1</sup> | **61.6 ms** *(1-shot 108.5)* | 2,117.4 / 2,140.6 ms | 7,422.8 / 5,313.3 ms | 21,266.6 ms | 757.5 ms | 385.3 ms |
+| **Lean 4 Verify** (7 thms / hyps / hazards) | **101 LOC / 1 / 0** | 514 LOC / 53 / 967 | manual / 145 | no verifier / 342 | no verifier / 2 | no verifier / 106 |
+| **Code Tokens / LOC / Binary** | **11.9k tok / 1,172 LOC / 405–462 KB** | 22.5k tok / 2,554 LOC / 66 KB | 22.0k tok / 2,321 LOC / 4.82 MB | 18.2k tok / 2,965 LOC / 5.65 MB | 15.3k tok / 1,484 LOC / 38 KB | 12.3k tok / 1,352 LOC |
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
