@@ -19,7 +19,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Zero Syntax Overhead**: Pure S-expression ASTs with concise polymorphic defaults compile directly to native x86-64 and AArch64 machine code, built for agents to generate and transform without parser ceremony.
 - **Immutable & Effect-Safe by Default**: All values are strictly immutable and functions are pure unless explicitly tagged with transitive capability effects (such as `!io` or `!net`), enforced statically and at runtime.
 - **In-Place Native Speed**: Gradual types, generic ADTs, scoped arenas, and affine uniqueness unlock zero-allocation functional-but-in-place updates and AVX2 SIMD without sacrificing immutability.
-- **Built-In Formal Verification**: Inline refinement contracts verify in one command via a zero-dependency native verifier or mechanized **Lean 4** (`0 sorry`), alongside a proof-carrying E-graph optimizer.
+- **Built-In Formal Verification**: Inline refinement contracts prove invariants hold for **every possible input** (not just sampled unit-test cases), verified in one command via a zero-dependency native verifier or **Lean 4** (`0 sorry`), alongside a proof-carrying E-graph optimizer.
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed**: Compiles **7.8x–25.8x faster** than C `-O2` / Rust `-O` (~149 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.87x**, Go by up to **1.94x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
@@ -92,6 +92,8 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
   dsimp only [unwrap_positive_typed]; repeat (first | rfl | split | omega | ...)
 #print axioms unwrap_positive_spec
 ```
+
+> **Why verify with Lean 4 instead of relying only on unit tests?** Unit tests only check the specific examples you think to write (like `42` and `None`). **Lean 4** is a theorem prover whose small, audited kernel mathematically checks that a contract (such as `>= result 0`, array bounds, termination, or exhaustive pattern matching) holds for **all possible inputs**, including rare corner cases nobody tested. That is especially valuable for AI-generated code, where tests written by the same agent can share the same blind spots. See [Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 ### 2. Human-Readable Code Review (`--render`)
 
@@ -346,7 +348,7 @@ In pure steady-state runtime (compile time excluded) on the `1.05M`-node corpus,
 
 ### Verifiability & Token Efficiency
 
-Pure-by-default semantics, immutability, GC, and 1-token S-expression defaults let Alien mechanically extract unmodified functions to kernel-checked **Lean 4** with zero static safety hazards while using the fewest LLM tokens and lines of code across all 6 languages:
+In mainstream languages, proving code correct in a theorem prover like **Lean 4** is rarely worth the effort because mutable state, pointer aliasing, and undefined behavior require hundreds of lines of manual memory proofs. Because Alien functions are pure and strictly immutable with managed GC, unmodified functions translate 1-to-1 into Lean 4 in milliseconds with zero static safety hazards (proving invariants across all inputs, not just unit-test cases), while 1-token S-expression defaults also give Alien the lowest LLM token and LOC count across all 6 languages:
 
 ![Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter](docs/assets/bench-verification.svg)
 
