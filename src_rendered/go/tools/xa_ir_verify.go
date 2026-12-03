@@ -5333,6 +5333,8 @@ func xavAmirStepAux(ins any, prevIns any, prevAux any, aux any, vk any, wmask an
 		return (fx0 | xavBit(nth(1, ins)))
 	} else if ((op == 12) && (nth(2, ins) == 8) && (!(prevIns == nil)) && (alHead(prevIns) == 35) && (nth(1, prevIns) == nth(1, ins)) && (nth(2, prevIns) == 8) && alTruthy(xavAmirHdrHasP(prevAux, nth(1, ins)))) {
 		return (fx0 | xavBit(nth(1, ins)))
+	} else if ((op == 14) && (nth(3, ins) == -8) && (!(prevIns == nil)) && (alHead(prevIns) == 35) && (nth(1, prevIns) == nth(2, ins)) && (nth(2, prevIns) == 8) && alTruthy(xavAmirHdrHasP(prevAux, nth(2, ins)))) {
+		return (fx0 | xavBit(nth(1, ins)))
 	} else {
 		return fx0
 	}
@@ -5540,7 +5542,7 @@ func xavAmirUpdateVkind(ins any, prevIns any, prevVk any, prevAux any, rsp any, 
 		dst := nth(1, ins)
 		base := nth(2, ins)
 		disp := nth(3, ins)
-		if ((!((amask & xavBit(base)) == 0)) && (!((disp & 7) == 0))) {
+		if (((!((amask & xavBit(base)) == 0)) && (!((disp & 7) == 0))) || ((disp == -8) && (!(prevIns == nil)) && (alHead(prevIns) == 35) && (nth(1, prevIns) == base) && (nth(2, prevIns) == 8) && alTruthy(xavAmirHdrHasP(prevAux, base)))) {
 			return alValues(xavVkSet(vk, dst, 1), rslots)
 		} else {
 			return xavUpdateVkind(ins, prevIns, prevVk, rsp, framed, nslots, vk, rslots, nil)
@@ -6046,31 +6048,41 @@ func xavAmirBlockSuccs(b any, nb any, bmap any, imap any, llist any, l2b any, fn
 }
 
 // Path-sensitive fixnum tag-guard check: if block ends in
-//   [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
+//   (13 r 7) (5 "ne" slow)
+//   OR [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 // AND the taken target block `slow` is strictly distinct from `fall-blk` (b+1),
 // then on the fallthrough successor (b+1), (r & 7) == 0 is proven (r is a fixnum!).
 func xavAmirFallthroughFxReg(imap any, s any, e any, l2b any, fallBlk any) any {
 	i0 := alWrap((e - 1))
-	if (i0 < alWrap((s + 2))) {
+	if (i0 < alWrap((s + 1))) {
 		return -1
 	} else {
 		ins0 := alGet(imap, i0)
 		ins1 := alGet(imap, alWrap((i0 - 1)))
-		ins2 := alGet(imap, alWrap((i0 - 2)))
-		if ((alHead(ins0) == 5) && alEqual(nth(1, ins0), "ne") && alTruthy(func() any {
+		neOk := alAnd((alHead(ins0) == 5), func() any { return alAnd(alEqual(nth(1, ins0), "ne"), func() any { return func() any {
 	tk := xavLblKey(nth(2, ins0))
 	return (alHas(l2b, tk) && (!(alGet(l2b, tk) == fallBlk)))
-}()) && (((alHead(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((alHead(ins1) == 10) && (nth(2, ins1) == 0))) && (alHead(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)) {
-			tmp := nth(1, ins2)
-			if (alWrap((i0 - 3)) >= s) {
-				ins3 := alGet(imap, alWrap((i0 - 3)))
-				if ((alHead(ins3) == 1) && (nth(1, ins3) == tmp)) {
-					return nth(2, ins3)
+}() }) })
+		if (!alTruthy(neOk)) {
+			return -1
+		} else if ((alHead(ins1) == 13) && alEqual(nth(2, ins1), 7)) {
+			return nth(1, ins1)
+		} else if (i0 >= alWrap((s + 2))) {
+			ins2 := alGet(imap, alWrap((i0 - 2)))
+			if ((((alHead(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) || ((alHead(ins1) == 10) && (nth(2, ins1) == 0))) && (alHead(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7)) {
+				tmp := nth(1, ins2)
+				if (alWrap((i0 - 3)) >= s) {
+					ins3 := alGet(imap, alWrap((i0 - 3)))
+					if ((alHead(ins3) == 1) && (nth(1, ins3) == tmp)) {
+						return nth(2, ins3)
+					} else {
+						return tmp
+					}
 				} else {
 					return tmp
 				}
 			} else {
-				return tmp
+				return -1
 			}
 		} else {
 			return -1

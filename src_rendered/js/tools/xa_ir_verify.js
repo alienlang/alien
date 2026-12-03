@@ -5658,7 +5658,7 @@ function xavAmirStepAux(ins, prevIns, prevAux, aux, vk, wmask) {
   const h0 = (aux & notw);
   const fx0 = ((aux >> 16n) & notw);
   const h1 = (((op === 2n) && ((nth(3n, ins) === -5n) || (nth(3n, ins) === -2n) || (nth(3n, ins) === -1n)) && (!(nth(2n, ins) === 4n)) && (!(nth(2n, ins) === 5n)) && (!(xavVkGet(vk, nth(2n, ins)) === 2n))) ? (h0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirHdrHasP(aux, nth(2n, ins)))) ? (h0 | xavBit(nth(1n, ins))) : h0));
-  const fx1 = (((op === 34n) && (nth(2n, ins) === 3n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 4n) && al_equal(al_mod(nth(2n, ins), 8n), 0n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 31n) && ((nth(2n, ins) & 7n) === 0n)) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 24n) || (op === 27n)) && (nth(1n, ins) === nth(2n, ins))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 77n) && al_equal(nth(3n, ins), 8n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 37n) && (al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 12n) && (nth(2n, ins) === 8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(1n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(1n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : fx0))))))));
+  const fx1 = (((op === 34n) && (nth(2n, ins) === 3n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 4n) && al_equal(al_mod(nth(2n, ins), 8n), 0n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 31n) && ((nth(2n, ins) & 7n) === 0n)) ? (fx0 | xavBit(nth(1n, ins))) : ((((op === 24n) || (op === 27n)) && (nth(1n, ins) === nth(2n, ins))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 77n) && al_equal(nth(3n, ins), 8n)) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 1n) && al_truthy(xavAmirFxHasP(aux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 37n) && (al_truthy(xavAmirFxHasP(aux, nth(1n, ins))) || al_truthy(xavAmirFxHasP(aux, nth(2n, ins))))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 12n) && (nth(2n, ins) === 8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(1n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(1n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : (((op === 14n) && (nth(3n, ins) === -8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === nth(2n, ins)) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, nth(2n, ins)))) ? (fx0 | xavBit(nth(1n, ins))) : fx0)))))))));
   return xavAmirPackAux(h1, fx1);
 }
 
@@ -5897,7 +5897,7 @@ function xavAmirUpdateVkind(ins, prevIns, prevVk, prevAux, rsp, framed, hasPushi
       const dst = nth(1n, ins);
       const base = nth(2n, ins);
       const disp = nth(3n, ins);
-      if (((!((amask & xavBit(base)) === 0n)) && (!((disp & 7n) === 0n)))) {
+      if ((((!((amask & xavBit(base)) === 0n)) && (!((disp & 7n) === 0n))) || ((disp === -8n) && (!(prevIns === null)) && (head(prevIns) === 35n) && (nth(1n, prevIns) === base) && (nth(2n, prevIns) === 8n) && al_truthy(xavAmirHdrHasP(prevAux, base))))) {
         return [xavVkSet(vk, dst, 1n), rslots];
       } else {
         return xavUpdateVkind(ins, prevIns, prevVk, rsp, framed, nslots, vk, rslots, null);
@@ -6364,32 +6364,42 @@ function xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName) {
 
 /**
  * Path-sensitive fixnum tag-guard check: if block ends in
- *   [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
+ *   (13 r 7) (5 "ne" slow)
+ *   OR [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
  * AND the taken target block `slow` is strictly distinct from `fall-blk` (b+1),
  * then on the fallthrough successor (b+1), (r & 7) == 0 is proven (r is a fixnum!).
  */
 function xavAmirFallthroughFxReg(imap, s, e, l2b, fallBlk) {
   const i0 = al_wrap((e - 1n));
-  if ((i0 < al_wrap((s + 2n)))) {
+  if ((i0 < al_wrap((s + 1n)))) {
     return -1n;
   } else {
     const ins0 = imap.get(i0);
     const ins1 = imap.get(al_wrap((i0 - 1n)));
-    const ins2 = imap.get(al_wrap((i0 - 2n)));
-    if (((head(ins0) === 5n) && al_equal(nth(1n, ins0), "ne") && al_truthy((() => {
+    const neOk = ((head(ins0) === 5n) ? (al_equal(nth(1n, ins0), "ne") ? (() => {
   const tk = xavLblKey(nth(2n, ins0));
   return (l2b.has(tk) && (!(l2b.get(tk) === fallBlk)));
-})()) && (((head(ins1) === 28n) && (nth(1n, ins1) === nth(2n, ins1))) || ((head(ins1) === 10n) && (nth(2n, ins1) === 0n))) && (head(ins2) === 31n) && (nth(1n, ins2) === nth(1n, ins1)) && (nth(2n, ins2) === 7n))) {
-      const tmp = nth(1n, ins2);
-      if ((al_wrap((i0 - 3n)) >= s)) {
-        const ins3 = imap.get(al_wrap((i0 - 3n)));
-        if (((head(ins3) === 1n) && (nth(1n, ins3) === tmp))) {
-          return nth(2n, ins3);
+})() : null) : null);
+    if ((!al_truthy(neOk))) {
+      return -1n;
+    } else if (((head(ins1) === 13n) && al_equal(nth(2n, ins1), 7n))) {
+      return nth(1n, ins1);
+    } else if ((i0 >= al_wrap((s + 2n)))) {
+      const ins2 = imap.get(al_wrap((i0 - 2n)));
+      if (((((head(ins1) === 28n) && (nth(1n, ins1) === nth(2n, ins1))) || ((head(ins1) === 10n) && (nth(2n, ins1) === 0n))) && (head(ins2) === 31n) && (nth(1n, ins2) === nth(1n, ins1)) && (nth(2n, ins2) === 7n))) {
+        const tmp = nth(1n, ins2);
+        if ((al_wrap((i0 - 3n)) >= s)) {
+          const ins3 = imap.get(al_wrap((i0 - 3n)));
+          if (((head(ins3) === 1n) && (nth(1n, ins3) === tmp))) {
+            return nth(2n, ins3);
+          } else {
+            return tmp;
+          }
         } else {
           return tmp;
         }
       } else {
-        return tmp;
+        return -1n;
       }
     } else {
       return -1n;

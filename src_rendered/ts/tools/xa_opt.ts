@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 503 fns, 0 structs | 42 effectful]
+// [Alien pure view (ts) | 525 fns, 0 structs | 43 effectful]
 // effects: sys-exec=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -528,7 +528,17 @@ export function xaoFlDec(x: unknown): unknown {
  * Return true if a byte delimits S-expression atoms during print-back token fixup.
  */
 export function xaoTokDelimP(c: unknown): unknown {
-  return ((c <= 32n) || ((c === 40n) || ((c === 41n) || ((c === 34n) || ((c === 124n) || ((c === 39n) || (c === 59n)))))));
+  return ((c === 32n) || ((c === 9n) || ((c === 10n) || ((c === 13n) || ((c === 40n) || ((c === 41n) || ((c === 59n) || ((c === 34n) || ((c === 39n) || ((c === 44n) || (c === 96n)))))))))));
+}
+
+export function xaoSkipComment(s: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return n;
+  } else if ((al_at(s, i) === 10n)) {
+    return i;
+  } else {
+    return xaoSkipComment(s, al_wrap((i + 1n)), n);
+  }
 }
 
 /** Scan forward to the next delimiter byte to isolate one printed atom token. */
@@ -598,6 +608,8 @@ export function xaoFixupLoop(s: unknown, i: unknown, n: unknown, start: unknown,
     const c = al_at(s, i);
     if ((c === 34n)) {
       return xaoFixupLoop(s, xaoStrEnd(s, al_wrap((i + 1n)), n), n, start, acc);
+    } else if ((c === 59n)) {
+      return xaoFixupLoop(s, xaoSkipComment(s, al_wrap((i + 1n)), n), n, start, acc);
     } else if ((c === 124n)) {
       const e = xaoBarEnd(s, al_wrap((i + 1n)), n);
       if ((e < 0n)) {
@@ -801,7 +813,379 @@ export function xaoParseLisp(src: unknown): unknown {
   }
 }
 
-/** Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code is a clean error, not an internal crash. */
+/** Thread-last (->>) shape validation matching alien-compiler / alien-lean / alien-verify (One Reader parity). */
+export function xaoThreadBadHeadP(hn: unknown): unknown {
+  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t"))))))))))))))))))))))))))))))))))))))))));
+}
+
+export function xaoCheckThreadList(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const err = xaoCheckThreadExpr(head(xs));
+    if ((err === null)) {
+      return xaoCheckThreadList(tail(xs));
+    } else {
+      return err;
+    }
+  }
+}
+
+export function xaoCheckThreadQqVec(v: unknown, i: unknown, n: unknown, depth: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const err = xaoCheckThreadQq(al_at(v, i), depth);
+    if ((err === null)) {
+      return xaoCheckThreadQqVec(v, al_wrap((i + 1n)), n, depth);
+    } else {
+      return err;
+    }
+  }
+}
+
+export function xaoCheckThreadQqList(xs: unknown, depth: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const err = xaoCheckThreadQq(head(xs), depth);
+    if ((err === null)) {
+      return xaoCheckThreadQqList(tail(xs), depth);
+    } else {
+      return err;
+    }
+  }
+}
+
+export function xaoCheckThreadQq(e: unknown, depth: unknown): unknown {
+  if (vecp(e)) {
+    return xaoCheckThreadQqVec(e, 0n, al_len(e), depth);
+  } else if ((!pairp(e))) {
+    return null;
+  } else if (al_truthy(xaoFlFormP(e))) {
+    return null;
+  } else if ((symbolp(head(e)) && al_eq(head(e), sym("quasiquote")))) {
+    if (al_truthy(xaoProperListP(tail(e)))) {
+      return xaoCheckThreadQqList(tail(e), al_wrap((depth + 1n)));
+    } else {
+      return null;
+    }
+  } else if ((symbolp(head(e)) && (al_eq(head(e), sym("unquote")) || al_eq(head(e), sym("unquote-splicing"))))) {
+    if (al_truthy(xaoProperListP(tail(e)))) {
+      if ((depth <= 1n)) {
+        return xaoCheckThreadList(tail(e));
+      } else {
+        return xaoCheckThreadQqList(tail(e), al_wrap((depth - 1n)));
+      }
+    } else {
+      return null;
+    }
+  } else {
+    const err = xaoCheckThreadQq(head(e), depth);
+    if ((err === null)) {
+      return xaoCheckThreadQq(tail(e), depth);
+    } else {
+      return err;
+    }
+  }
+}
+
+export function xaoCheckThreadSteps(steps: unknown): unknown {
+  if ((steps === null)) {
+    return null;
+  } else {
+    const st = head(steps);
+    if (symbolp(st)) {
+      if (((st === null) || al_eq(st, true) || al_truthy(xaoThreadBadHeadP(stringDowncase(String(st)))))) {
+        return ("Invalid ->> step: " + formatSexp(xaoFlDec(st)));
+      } else {
+        return xaoCheckThreadSteps(tail(steps));
+      }
+    } else if ((pairp(st) && (!al_truthy(xaoFlFormP(st))) && al_truthy(xaoProperListP(st)))) {
+      const shd = head(st);
+      if (((pairp(shd) && (!al_truthy(xaoFlFormP(shd)))) || (symbolp(shd) && (!(shd === null)) && (!(al_eq(shd, true))) && (!al_truthy(xaoThreadBadHeadP(stringDowncase(String(shd)))))))) {
+        const err = xaoCheckThreadList(st);
+        if ((err === null)) {
+          return xaoCheckThreadSteps(tail(steps));
+        } else {
+          return err;
+        }
+      } else {
+        return ("Invalid ->> step: " + formatSexp(xaoFlDec(st)));
+      }
+    } else {
+      return ("Invalid ->> step: " + formatSexp(xaoFlDec(st)));
+    }
+  }
+}
+
+export function xaoCheckThreadBnds(bnds: unknown): unknown {
+  if ((bnds === null)) {
+    return null;
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) && al_truthy(xaoProperListP(b)) && (xaoProperListLen(b) === 2n))) {
+      const err = xaoCheckThreadExpr(head(tail(b)));
+      if ((err === null)) {
+        return xaoCheckThreadBnds(tail(bnds));
+      } else {
+        return err;
+      }
+    } else {
+      return xaoCheckThreadBnds(tail(bnds));
+    }
+  }
+}
+
+export function xaoCheckThreadCond(cls: unknown): unknown {
+  if ((cls === null)) {
+    return null;
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && al_truthy(xaoProperListP(cl)))) {
+      const err = xaoCheckThreadList(cl);
+      if ((err === null)) {
+        return xaoCheckThreadCond(tail(cls));
+      } else {
+        return err;
+      }
+    } else {
+      return xaoCheckThreadCond(tail(cls));
+    }
+  }
+}
+
+export function xaoCheckThreadCase(cls: unknown): unknown {
+  if ((cls === null)) {
+    return null;
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && al_truthy(xaoProperListP(cl)))) {
+      const err = xaoCheckThreadList(tail(cl));
+      if ((err === null)) {
+        return xaoCheckThreadCase(tail(cls));
+      } else {
+        return err;
+      }
+    } else {
+      return xaoCheckThreadCase(tail(cls));
+    }
+  }
+}
+
+export function xaoCheckThreadMatch(cls: unknown): unknown {
+  if ((cls === null)) {
+    return null;
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && al_truthy(xaoProperListP(cl)) && pairp(tail(cl)))) {
+      const rest = tail(cl);
+      if ((symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), ":when") && pairp(tail(rest)) && pairp(tail(tail(rest))))) {
+        const err = xaoCheckThreadExpr(head(tail(rest)));
+        if ((err === null)) {
+          const err2 = xaoCheckThreadList(tail(tail(rest)));
+          if ((err2 === null)) {
+            return xaoCheckThreadMatch(tail(cls));
+          } else {
+            return err2;
+          }
+        } else {
+          return err;
+        }
+      } else {
+        const err = xaoCheckThreadList(rest);
+        if ((err === null)) {
+          return xaoCheckThreadMatch(tail(cls));
+        } else {
+          return err;
+        }
+      }
+    } else {
+      return xaoCheckThreadMatch(tail(cls));
+    }
+  }
+}
+
+export function xaoCheckThreadRecv(cls: unknown): unknown {
+  if ((cls === null)) {
+    return null;
+  } else {
+    const cl = head(cls);
+    if ((!(pairp(cl) && al_truthy(xaoProperListP(cl))))) {
+      return xaoCheckThreadRecv(tail(cls));
+    } else if ((pairp(head(cl)) && symbolp(head(head(cl))) && al_truthy((() => {
+  const kw = stringDowncase(String(head(head(cl))));
+  return (al_equal(kw, ":after") || al_equal(kw, ":timeout"));
+})()))) {
+      const err = (pairp(tail(head(cl))) ? xaoCheckThreadExpr(head(tail(head(cl)))) : null);
+      if ((err === null)) {
+        const err2 = xaoCheckThreadList(tail(cl));
+        if ((err2 === null)) {
+          return xaoCheckThreadRecv(tail(cls));
+        } else {
+          return err2;
+        }
+      } else {
+        return err;
+      }
+    } else {
+      const err = xaoCheckThreadMatch([cl]);
+      if ((err === null)) {
+        return xaoCheckThreadRecv(tail(cls));
+      } else {
+        return err;
+      }
+    }
+  }
+}
+
+export function xaoCheckThreadExpr(expr: unknown): unknown {
+  if ((!pairp(expr))) {
+    return null;
+  } else if (al_truthy(xaoFlFormP(expr))) {
+    return null;
+  } else if ((!al_truthy(xaoProperListP(expr)))) {
+    return null;
+  } else {
+    const hd = head(expr);
+    const args = tail(expr);
+    if ((!symbolp(hd))) {
+      return xaoCheckThreadList(expr);
+    } else {
+      const hn = stringDowncase(String(hd));
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        return null;
+      } else if (al_equal(hn, "quasiquote")) {
+        if (pairp(args)) {
+          return xaoCheckThreadQq(head(args), 1n);
+        } else {
+          return null;
+        }
+      } else if (al_equal(hn, "->>")) {
+        if ((args === null)) {
+          return "Syntax error: ->> requires at least 1 argument";
+        } else {
+          const err = xaoCheckThreadExpr(head(args));
+          if ((err === null)) {
+            return xaoCheckThreadSteps(tail(args));
+          } else {
+            return err;
+          }
+        }
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(args) && al_truthy(xaoProperListP(head(args))))) {
+        const err = xaoCheckThreadBnds(head(args));
+        if ((err === null)) {
+          return xaoCheckThreadList(tail(args));
+        } else {
+          return err;
+        }
+      } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) && pairp(args) && pairp(tail(args)))) {
+        const err = xaoCheckThreadExpr(head(tail(args)));
+        if ((err === null)) {
+          return xaoCheckThreadList(tail(tail(args)));
+        } else {
+          return err;
+        }
+      } else if ((al_equal(hn, "lambda") && pairp(args))) {
+        return xaoCheckThreadList(tail(args));
+      } else if (al_equal(hn, "cond")) {
+        return xaoCheckThreadCond(args);
+      } else if ((al_equal(hn, "case") && pairp(args))) {
+        const err = xaoCheckThreadExpr(head(args));
+        if ((err === null)) {
+          return xaoCheckThreadCase(tail(args));
+        } else {
+          return err;
+        }
+      } else if ((al_equal(hn, "match") && pairp(args))) {
+        const err = xaoCheckThreadExpr(head(args));
+        if ((err === null)) {
+          return xaoCheckThreadMatch(tail(args));
+        } else {
+          return err;
+        }
+      } else if (al_equal(hn, "recv-match")) {
+        return xaoCheckThreadRecv(args);
+      } else {
+        return xaoCheckThreadList(args);
+      }
+    }
+  }
+}
+
+export function xaoCheckThreadParams(ps: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && al_truthy(xaoProperListP(p)) && (xaoProperListLen(p) === 3n))) {
+      const err = xaoCheckThreadExpr(nth(2n, p));
+      if ((err === null)) {
+        return xaoCheckThreadParams(tail(ps));
+      } else {
+        return err;
+      }
+    } else {
+      return xaoCheckThreadParams(tail(ps));
+    }
+  }
+}
+
+export function xaoCheckThreadDefRest(rest: unknown): unknown {
+  if ((pairp(rest) && symbolp(head(rest)) && al_equal(stringDowncase(String(head(rest))), "->") && pairp(tail(rest)) && pairp(tail(tail(rest))))) {
+    const rt = head(tail(rest));
+    const err0 = ((pairp(rt) && al_truthy(xaoProperListP(rt)) && (xaoProperListLen(rt) === 2n) && pairp(head(tail(rt)))) ? xaoCheckThreadExpr(head(tail(rt))) : null);
+    if ((err0 === null)) {
+      return xaoCheckThreadDefRest(tail(tail(rest)));
+    } else {
+      return err0;
+    }
+  } else if ((pairp(rest) && symbolp(head(rest)) && (al_len(String(head(rest))) > 0n) && (al_at(String(head(rest)), 0n) === 33n) && pairp(tail(rest)))) {
+    return xaoCheckThreadDefRest(tail(rest));
+  } else if ((pairp(rest) && pairp(head(rest)) && symbolp(head(head(rest))) && (al_len(String(head(head(rest)))) > 0n) && (al_at(String(head(head(rest))), 0n) === 33n) && pairp(tail(rest)))) {
+    return xaoCheckThreadDefRest(tail(rest));
+  } else {
+    return xaoCheckThreadList(rest);
+  }
+}
+
+export function xaoCheckThreadTop(forms: unknown): unknown {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    const err = (((!pairp(f)) || (!al_truthy(xaoProperListP(f))) || (!symbolp(head(f)))) ? xaoCheckThreadExpr(f) : (() => {
+  const hn = stringDowncase(String(head(f)));
+  if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "import") || al_equal(hn, "export"))) {
+    return null;
+  } else if ((al_equal(hn, "module") && pairp(tail(f)))) {
+    return xaoCheckThreadTop(tail(tail(f)));
+  } else if (((al_equal(hn, "def") || al_equal(hn, "defun") || al_equal(hn, "def-") || al_equal(hn, "defun-local")) && (xaoProperListLen(f) >= 4n) && al_truthy(xaoProperListP(nth(2n, f))))) {
+    const pe = xaoCheckThreadParams(nth(2n, f));
+    if ((pe === null)) {
+      return xaoCheckThreadDefRest(tail(tail(tail(f))));
+    } else {
+      return pe;
+    }
+  } else if ((al_equal(hn, "defmacro") && (xaoProperListLen(f) >= 4n))) {
+    return xaoCheckThreadList(tail(tail(tail(f))));
+  } else if (((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem")) && (xaoProperListLen(f) >= 5n))) {
+    return xaoCheckThreadList(tail(tail(tail(f))));
+  } else if ((al_equal(hn, "defvar") && (xaoProperListLen(f) === 3n))) {
+    return xaoCheckThreadExpr(nth(2n, f));
+  } else {
+    return xaoCheckThreadExpr(f);
+  }
+})());
+    if ((err === null)) {
+      return xaoCheckThreadTop(tail(forms));
+    } else {
+      return err;
+    }
+  }
+}
+
+/** Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code and malformed ->> are clean errors. */
 /** @caps !try */
 export function xaoParseProgram(src: unknown): unknown {
   const r = xaoParseLisp(src);
@@ -810,7 +1194,16 @@ export function xaoParseProgram(src: unknown): unknown {
   } else {
     const bad = xaoImproperCode(tail(r));
     if ((bad === null)) {
-      return r;
+      if ((al_truthy(xaoStrContainsP(src, ">>")) || al_truthy(xaoStrContainsP(src, "|")))) {
+        const terr = xaoCheckThreadTop(tail(r));
+        if ((terr === null)) {
+          return r;
+        } else {
+          return cons(null, terr);
+        }
+      } else {
+        return r;
+      }
     } else if ((pairp(bad) && al_eq(head(bad), sym("quote")))) {
       return cons(null, "malformed quote: improper argument list");
     } else {
@@ -2413,9 +2806,9 @@ export function xaoBuiltinLaws(): unknown {
   const rxyzTint = [cons(sym("x"), sym("total-int")), cons(sym("y"), sym("total-int")), cons(sym("z"), sym("total-int"))];
   const rxyzTfix = [cons(sym("x"), sym("total-fix")), cons(sym("y"), sym("total-fix")), cons(sym("z"), sym("total-fix"))];
   const rcTotal = [cons(sym("c"), sym("total"))];
-  const raTotal = [cons(sym("a"), sym("total"))];
-  const rbTotal = [cons(sym("b"), sym("total"))];
-  return [xaoDefLaw(addZeroR, null, x(), (x + 0n), x, null, null, rxFix), xaoDefLaw(addZeroL, null, x(), (0n + x), x, null, null, rxFix), xaoDefLaw(subZeroR, null, x(), (x - 0n), x, null, null, rxFix), xaoDefLaw(subSelf, null, x(), (x - x), 0n, x(), null, rxTint), xaoDefLaw(mulOneR, null, x(), (x * 1n), x, null, null, rxFix), xaoDefLaw(mulOneL, null, x(), (1n * x), x, null, null, rxFix), xaoDefLaw(mulZeroR, null, x(), (x * 0n), 0n, x(), null, rxTint), xaoDefLaw(mulZeroL, null, x(), (0n * x), 0n, x(), null, rxTint), xaoDefLaw(addSubCancel, null, x(y), ((x - y) + y), x, y(), null, rxyFixInt), xaoDefLaw(subAddCancel, null, x(y), ((x + y) - y), x, y(), null, rxyFixInt), xaoDefLaw(fxaddZeroR, null, x(), al_wrap((x + 0n)), x, null, null, rxFix), xaoDefLaw(fxaddZeroL, null, x(), al_wrap((0n + x)), x, null, null, rxFix), xaoDefLaw(fxsubZeroR, null, x(), al_wrap((x - 0n)), x, null, null, rxFix), xaoDefLaw(fxsubSelf, null, x(), al_wrap((x - x)), 0n, x(), null, rxTfix), xaoDefLaw(fxaddSubCancel, null, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), null, rxyFix), xaoDefLaw(fxsubAddCancel, null, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), null, rxyFix), xaoDefLaw(fxmulOneR, null, x(), al_wrap((x * 1n)), x, null, null, rxFix), xaoDefLaw(fxmulOneL, null, x(), al_wrap((1n * x)), x, null, null, rxFix), xaoDefLaw(fxmulZeroR, null, x(), al_wrap((x * 0n)), 0n, x(), null, rxTfix), xaoDefLaw(fxmulZeroL, null, x(), al_wrap((0n * x)), 0n, x(), null, rxTfix), xaoDefLaw(fxmul2R, null, x(), al_wrap((x * 2n)), al_wrap((x << 1n))), xaoDefLaw(fxmul4R, null, x(), al_wrap((x * 4n)), al_wrap((x << 2n))), xaoDefLaw(fxmul8R, null, x(), al_wrap((x * 8n)), al_wrap((x << 3n))), xaoDefLaw(fxmul2L, null, x(), al_wrap((2n * x)), al_wrap((x << 1n))), xaoDefLaw(fxmul4L, null, x(), al_wrap((4n * x)), al_wrap((x << 2n))), xaoDefLaw(fxmul8L, null, x(), al_wrap((8n * x)), al_wrap((x << 3n))), xaoDefLaw(fxandZeroR, null, x(), (x & 0n), 0n, x(), null, rxTfix), xaoDefLaw(fxandZeroL, null, x(), (0n & x), 0n, x(), null, rxTfix), xaoDefLaw(fxorZeroR, null, x(), (x | 0n), x, null, null, rxFix), xaoDefLaw(fxorZeroL, null, x(), (0n | x), x, null, null, rxFix), xaoDefLaw(fxxorZeroR, null, x(), (x ^ 0n), x, null, null, rxFix), xaoDefLaw(fxxorZeroL, null, x(), (0n ^ x), x, null, null, rxFix), xaoDefLaw(fxxorSelf, null, x(), (x ^ x), 0n, x(), null, rxTfix), xaoDefLaw(fxshlZero, null, x(), al_wrap((x << 0n)), x, null, null, rxFix), xaoDefLaw(fxshrZero, null, x(), (x >> 0n), x, null, null, rxFix), xaoDefLaw(addComm, true, x(y), (x + y), (y + x), x(y), x(y), rxyTint, rxyTint), xaoDefLaw(addAssoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyzTint, rxyzTint), xaoDefLaw(mulComm, true, x(y), (x * y), (y * x), x(y), x(y), rxyTint, rxyTint), xaoDefLaw(mulDistrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyzTint, rxyzTint), xaoDefLaw(fxaddComm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxyTfix, rxyTfix), xaoDefLaw(fxaddAssoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix), xaoDefLaw(fxmulComm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxyTfix, rxyTfix), xaoDefLaw(fxmulDistrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix), xaoDefLaw(ifTrue, null, a(b), (true ? a : b), a), xaoDefLaw(ifFalse, null, a(b), (al_truthy(null) ? a : b), b), xaoDefLaw(ifSame, null, c(a), (al_truthy(c) ? a : a), a, c(a), null, rcTotal), xaoDefLaw(andTrue, null, x(), (true ? x : null), x), xaoDefLaw(andFalse, null, x(), (al_truthy(null) ? x : null), null), xaoDefLaw(orFalse, null, x(), (al_truthy(null) ? null : x), x), xaoDefLaw(orTrue, null, x(), (true ? true : x), true), xaoDefLaw(appendNilL, null, xs(), append(null, xs), xs), xaoDefLaw(carCons, null, a(b), head(cons(a, b)), a, b(), null, rbTotal), xaoDefLaw(cdrCons, null, a(b), tail(cons(a, b)), b, a(), null, raTotal)];
+  const rxsTotal = [cons(sym("xs"), sym("total"))];
+  const rabTotal = [cons(sym("a"), sym("total")), cons(sym("b"), sym("total"))];
+  return [xaoDefLaw(addZeroR, null, x(), (x + 0n), x, null, null, rxFix), xaoDefLaw(addZeroL, null, x(), (0n + x), x, null, null, rxFix), xaoDefLaw(subZeroR, null, x(), (x - 0n), x, null, null, rxFix), xaoDefLaw(subSelf, null, x(), (x - x), 0n, x(), null, rxTint), xaoDefLaw(mulOneR, null, x(), (x * 1n), x, null, null, rxFix), xaoDefLaw(mulOneL, null, x(), (1n * x), x, null, null, rxFix), xaoDefLaw(mulZeroR, null, x(), (x * 0n), 0n, x(), null, rxTint), xaoDefLaw(mulZeroL, null, x(), (0n * x), 0n, x(), null, rxTint), xaoDefLaw(addSubCancel, null, x(y), ((x - y) + y), x, y(), null, rxyFixInt), xaoDefLaw(subAddCancel, null, x(y), ((x + y) - y), x, y(), null, rxyFixInt), xaoDefLaw(fxaddZeroR, null, x(), al_wrap((x + 0n)), x, null, null, rxFix), xaoDefLaw(fxaddZeroL, null, x(), al_wrap((0n + x)), x, null, null, rxFix), xaoDefLaw(fxsubZeroR, null, x(), al_wrap((x - 0n)), x, null, null, rxFix), xaoDefLaw(fxsubSelf, null, x(), al_wrap((x - x)), 0n, x(), null, rxTfix), xaoDefLaw(fxaddSubCancel, null, x(y), al_wrap((al_wrap((x - y)) + y)), x, y(), null, rxyFix), xaoDefLaw(fxsubAddCancel, null, x(y), al_wrap((al_wrap((x + y)) - y)), x, y(), null, rxyFix), xaoDefLaw(fxmulOneR, null, x(), al_wrap((x * 1n)), x, null, null, rxFix), xaoDefLaw(fxmulOneL, null, x(), al_wrap((1n * x)), x, null, null, rxFix), xaoDefLaw(fxmulZeroR, null, x(), al_wrap((x * 0n)), 0n, x(), null, rxTfix), xaoDefLaw(fxmulZeroL, null, x(), al_wrap((0n * x)), 0n, x(), null, rxTfix), xaoDefLaw(fxmul2R, null, x(), al_wrap((x * 2n)), al_wrap((x << 1n))), xaoDefLaw(fxmul4R, null, x(), al_wrap((x * 4n)), al_wrap((x << 2n))), xaoDefLaw(fxmul8R, null, x(), al_wrap((x * 8n)), al_wrap((x << 3n))), xaoDefLaw(fxmul2L, null, x(), al_wrap((2n * x)), al_wrap((x << 1n))), xaoDefLaw(fxmul4L, null, x(), al_wrap((4n * x)), al_wrap((x << 2n))), xaoDefLaw(fxmul8L, null, x(), al_wrap((8n * x)), al_wrap((x << 3n))), xaoDefLaw(fxandZeroR, null, x(), (x & 0n), 0n, x(), null, rxTfix), xaoDefLaw(fxandZeroL, null, x(), (0n & x), 0n, x(), null, rxTfix), xaoDefLaw(fxorZeroR, null, x(), (x | 0n), x, null, null, rxFix), xaoDefLaw(fxorZeroL, null, x(), (0n | x), x, null, null, rxFix), xaoDefLaw(fxxorZeroR, null, x(), (x ^ 0n), x, null, null, rxFix), xaoDefLaw(fxxorZeroL, null, x(), (0n ^ x), x, null, null, rxFix), xaoDefLaw(fxxorSelf, null, x(), (x ^ x), 0n, x(), null, rxTfix), xaoDefLaw(fxshlZero, null, x(), al_wrap((x << 0n)), x, null, null, rxFix), xaoDefLaw(fxshrZero, null, x(), (x >> 0n), x, null, null, rxFix), xaoDefLaw(addComm, true, x(y), (x + y), (y + x), x(y), x(y), rxyTint, rxyTint), xaoDefLaw(addAssoc, true, x(y, z), ((x + y) + z), (x + (y + z)), x(y, z), x(y, z), rxyzTint, rxyzTint), xaoDefLaw(mulComm, true, x(y), (x * y), (y * x), x(y), x(y), rxyTint, rxyTint), xaoDefLaw(mulDistrib, true, x(y, z), (x * (y + z)), ((x * y) + (x * z)), x(y, z), x(y, z), rxyzTint, rxyzTint), xaoDefLaw(fxaddComm, true, x(y), al_wrap((x + y)), al_wrap((y + x)), x(y), x(y), rxyTfix, rxyTfix), xaoDefLaw(fxaddAssoc, true, x(y, z), al_wrap((al_wrap((x + y)) + z)), al_wrap((x + al_wrap((y + z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix), xaoDefLaw(fxmulComm, true, x(y), al_wrap((x * y)), al_wrap((y * x)), x(y), x(y), rxyTfix, rxyTfix), xaoDefLaw(fxmulDistrib, true, x(y, z), al_wrap((x * al_wrap((y + z)))), al_wrap((al_wrap((x * y)) + al_wrap((x * z)))), x(y, z), x(y, z), rxyzTfix, rxyzTfix), xaoDefLaw(ifTrue, null, a(b), (true ? a : b), a), xaoDefLaw(ifFalse, null, a(b), (al_truthy(null) ? a : b), b), xaoDefLaw(ifSame, null, c(a), (al_truthy(c) ? a : a), a, c(a), null, rcTotal), xaoDefLaw(andTrue, null, x(), (true ? x : null), x), xaoDefLaw(andFalse, null, x(), (al_truthy(null) ? x : null), null), xaoDefLaw(orFalse, null, x(), (al_truthy(null) ? null : x), x), xaoDefLaw(orTrue, null, x(), (true ? true : x), true), xaoDefLaw(appendNilL, null, xs(), append(null, xs), xs, null, null, rxsTotal), xaoDefLaw(carCons, null, a(b), head(cons(a, b)), a, b(), null, rabTotal), xaoDefLaw(cdrCons, null, a(b), tail(cons(a, b)), b, a(), null, rabTotal)];
 }
 
 /** Return true if an operator supports exact/fixnum constant folding in the e-graph and proof verifier. */
@@ -2987,8 +3380,10 @@ export function xaoTotalExprP(expr: unknown, shadow: unknown, intVars: unknown):
       const alen = xaoProperListLen(args);
       if (al_truthy(xaoTotalPred1OpP(op))) {
         return ((alen === 1n) ? xaoTotalExprListP(args, shadow, intVars) : null);
-      } else if ((al_eq(op, sym("eq")) || al_eq(op, sym("equal")) || al_eq(op, sym("cons")))) {
+      } else if ((al_eq(op, sym("eq")) || al_eq(op, sym("equal")) || al_eq(op, sym("cons")) || al_eq(op, sym("append")))) {
         return ((alen === 2n) ? xaoTotalExprListP(args, shadow, intVars) : null);
+      } else if (al_eq(op, sym("reverse"))) {
+        return ((alen === 1n) ? xaoTotalExprListP(args, shadow, intVars) : null);
       } else if ((al_eq(op, sym("list")) || al_eq(op, sym("vec")))) {
         return xaoTotalExprListP(args, shadow, intVars);
       } else if ((al_eq(op, sym("+")) || al_eq(op, sym("-")) || al_eq(op, sym("*")))) {
@@ -5946,6 +6341,43 @@ export function xaoAppendSymsToMap(xs: unknown, acc: unknown): unknown {
   }
 }
 
+export function xaoCollectModExportsWithImps(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_eq(head(f), sym("module")) && (xaoProperListLen(f) >= 2n) && symbolp(head(tail(f))))) {
+      const mname = stringDowncase(String(head(tail(f))));
+      const er = xaoCollectModBodyExps(tail(tail(f)), new Map(), null);
+      const emap = (al_truthy(head(er)) ? tail(er) : xaoApplyImportsInBody(tail(tail(f)), acc, xaoCollectTopShadow(tail(tail(f)), new Map())));
+      return xaoCollectModExportsWithImps(tail(forms), mapPut(acc, mname, emap));
+    } else {
+      return xaoCollectModExportsWithImps(tail(forms), acc);
+    }
+  }
+}
+
+export function xaoHasTopModuleP(forms: unknown, mname: unknown): unknown {
+  if ((forms === null)) {
+    return null;
+  } else if ((pairp(head(forms)) && al_eq(head(head(forms)), sym("module")) && (xaoProperListLen(head(forms)) >= 2n) && symbolp(head(tail(head(forms)))) && al_equal(stringDowncase(String(head(tail(head(forms))))), mname))) {
+    return true;
+  } else {
+    return xaoHasTopModuleP(tail(forms), mname);
+  }
+}
+
+export function xaoCollectExtModExports(extForms: unknown, mname: unknown, modExps: unknown): unknown {
+  const me1 = xaoCollectModExportsWithImps(extForms, modExps);
+  if (al_truthy(xaoHasTopModuleP(extForms, mname))) {
+    return me1;
+  } else {
+    const er = xaoCollectModBodyExps(extForms, new Map(), null);
+    const emap = (al_truthy(head(er)) ? tail(er) : xaoApplyImportsInBody(extForms, me1, xaoCollectTopShadow(extForms, new Map())));
+    return mapPut(me1, mname, emap);
+  }
+}
+
 /** Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form). */
 export function xaoCollectModExports(forms: unknown, acc: unknown): unknown {
   if ((forms === null)) {
@@ -6330,15 +6762,19 @@ export function xaoOptProgramLoop(forms: unknown, laws: unknown, maxIters: unkno
 }
 
 /** Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records. */
-export function xaoOptimizeProgramCertWithShadow(forms: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, requireLeanCert: unknown, topShadow: unknown): unknown {
+export function xaoOptimizeProgramCertWithShadowEx(forms: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, requireLeanCert: unknown, topShadow: unknown, modExps: unknown): unknown {
   const origNodes = xaoProgAstSize(forms);
   const impureFns = xaoFindImpureDefuns(forms);
   const lawIdx = xaoEnsureLawIndex(laws);
   const bmap = xaoBuiltinLawNamesMap();
-  const [oforms, cnts, crecs] = xaoOptProgramLoop(forms, lawIdx, maxIters, nodeCap, impureFns, topShadow, requireLeanCert, bmap);
+  const [oforms, cnts, crecs] = xaoOptProgramLoopEx(forms, lawIdx, maxIters, nodeCap, impureFns, topShadow, modExps, requireLeanCert, bmap, true);
   const rcnt = al_at(cnts, 1n);
   const optNodes = ((rcnt === 0n) ? origNodes : xaoProgAstSize(oforms));
   return [oforms, [al_at(cnts, 0n), rcnt, al_mod(al_at(cnts, 2n), 1000000n), origNodes, optNodes, al_div(al_at(cnts, 2n), 1000000n)], crecs];
+}
+
+export function xaoOptimizeProgramCertWithShadow(forms: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, requireLeanCert: unknown, topShadow: unknown): unknown {
+  return xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, topShadow, xaoCollectModExports(forms, new Map()));
 }
 
 /** Run whole-program optimization with impurity/shadow analysis, decoding verified vs unverified-custom rewrite counts. */
@@ -8020,12 +8456,56 @@ export function xaoStTestReaderParity(laws: unknown): unknown {
   return (al_truthy(ok) ? (al_truthy(r1) ? r2 : null) : null);
 }
 
+/** @caps (!io !fs !try) */
+export function xaoStTestR5R4Soundness(laws: unknown, tmpDir: unknown): unknown {
+  const mvSrc = ("(def ret2 () (values 10 20))\n" + "(def mv-append () (bind (a b) (append nil (ret2)) (list a b)))\n" + "(def mv-car-cons () (bind (a b) (car (cons (ret2) 1)) (list a b)))\n" + "(def mv-cdr-cons () (bind (a b) (cdr (cons 1 (ret2))) (list a b)))\n" + "(def f-tail () (append nil (ret2)))\n" + "(def mv-vals () (append nil (values 1 2)))\n" + "(def sv-ok (xs) (car (cons (append nil xs) 1)))\n");
+  const mvExp = [[sym("def"), sym("ret2"), null, [sym("values"), 10n, 20n]], [sym("def"), sym("mv-append"), null, [sym("bind"), [sym("a"), sym("b")], [sym("append"), null, [sym("ret2")]], [sym("list"), sym("a"), sym("b")]]], [sym("def"), sym("mv-car-cons"), null, [sym("bind"), [sym("a"), sym("b")], [sym("car"), [sym("cons"), [sym("ret2")], 1n]], [sym("list"), sym("a"), sym("b")]]], [sym("def"), sym("mv-cdr-cons"), null, [sym("bind"), [sym("a"), sym("b")], [sym("cdr"), [sym("cons"), 1n, [sym("ret2")]]], [sym("list"), sym("a"), sym("b")]]], [sym("def"), sym("f-tail"), null, [sym("append"), null, [sym("ret2")]]], [sym("def"), sym("mv-vals"), null, [sym("append"), null, [sym("values"), 1n, 2n]]], [sym("def"), sym("sv-ok"), [sym("xs")], sym("xs")]];
+  const r55 = xaoStCheckProg("r5-5-mv-truncation-safe", mvSrc, mvExp, laws);
+  const macSrc = ("(module mymac\n" + "  (export quote-it)\n" + "  (defmacro quote-it (e) (list 'quote e)))\n" + "(import mymac :as m)\n" + "(def f () (m/quote-it (+ 1 2)))\n" + "(def g () (mymac/quote-it (+ 1 2)))\n" + "(def h ((x i64)) -> i64 (+ x 0))\n");
+  const pmac = xaoParseProgram(macSrc);
+  const r56Ok = (al_truthy(head(pmac)) ? (() => {
+  const [of_, _sv, _cr] = xaoOptimizeProgramGuarded(tail(pmac), laws, 4n, 250n, null, tmpDir);
+  return al_equal(of_, [[sym("module"), sym("mymac"), [sym("export"), sym("quote-it")], [sym("defmacro"), sym("quote-it"), [sym("e")], [sym("list"), [sym("quote"), sym("quote")], sym("e")]]], [sym("import"), sym("mymac"), sym(":as"), sym("m")], [sym("def"), sym("f"), null, [sym("m/quote-it"), [sym("+"), 1n, 2n]]], [sym("def"), sym("g"), null, [sym("mymac/quote-it"), [sym("+"), 1n, 2n]]], [sym("def"), sym("h"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), sym("x")]]);
+})() : null);
+  const r56 = xaoStReport("r5-6-inline-mod-macro-guard", r56Ok, (al_truthy(r56Ok) ? "inline module defmacro via m/quote-it and mymac/quote-it protected" : "inline module macro call was rewritten"));
+  const _w1 = writeFile(xaoPathJoin(tmpDir, "r5extmod.aln"), "(module r5extmod\n  (export char-code)\n  (def char-code (s) \"not-an-int\"))\n");
+  const _w2 = writeFile(xaoPathJoin(tmpDir, "r5midmod.aln"), "(module r5midmod\n  (import r5extmod)\n  (def helper () 1))\n");
+  const _w3 = writeFile(xaoPathJoin(tmpDir, "r5cyca.aln"), "(import r5cycb)\n(def a-fn () 1)\n");
+  const _w4 = writeFile(xaoPathJoin(tmpDir, "r5cycb.aln"), "(import r5cyca)\n(def char-code (s) \"cyc\")\n");
+  const extSrc = "(import r5extmod)\n(def f () (let ((x (char-code \"a\"))) (* x 0)))\n";
+  const midSrc = "(import r5midmod)\n(def g () (let ((x (char-code \"a\"))) (* x 0)))\n";
+  const cycSrc = "(import r5cyca)\n(def h () (let ((x (char-code \"a\"))) (* x 0)))\n";
+  const pext = xaoParseProgram(extSrc);
+  const pmid = xaoParseProgram(midSrc);
+  const pcyc = xaoParseProgram(cycSrc);
+  const r57Ok = (al_truthy(head(pext)) ? (al_truthy(head(pmid)) ? (al_truthy(head(pcyc)) ? (() => {
+  const [of1, _sv1, _cr1] = xaoOptimizeProgramGuarded(tail(pext), laws, 4n, 250n, null, tmpDir);
+  const [of2, _sv2, _cr2] = xaoOptimizeProgramGuarded(tail(pmid), laws, 4n, 250n, null, tmpDir);
+  const [of3, _sv3, _cr3] = xaoOptimizeProgramGuarded(tail(pcyc), laws, 4n, 250n, null, tmpDir);
+  return (al_equal(of1, [[sym("import"), sym("r5extmod")], [sym("def"), sym("f"), null, [sym("let"), [[sym("x"), [sym("char-code"), "a"]]], [sym("*"), sym("x"), 0n]]]]) && (al_equal(of2, [[sym("import"), sym("r5midmod")], [sym("def"), sym("g"), null, [sym("let"), [[sym("x"), [sym("char-code"), "a"]]], [sym("*"), sym("x"), 0n]]]]) && al_equal(of3, [[sym("import"), sym("r5cyca")], [sym("def"), sym("h"), null, [sym("let"), [[sym("x"), [sym("char-code"), "a"]]], [sym("*"), sym("x"), 0n]]]])));
+})() : null) : null) : null);
+  const r57 = xaoStReport("r5-7-external-import-shadow", r57Ok, (al_truthy(r57Ok) ? "direct, transitive, and cyclic bare external import exports shadow builtin tables" : "external import export failed to shadow char-code"));
+  const c1 = ("(def main () !io (print (str '|a" + bytesByte(1n) + "%f64pinf|)) (print (str '|a" + bytesByte(12n) + "%f64~x|)) (print (str '|" + bytesByte(31n) + "%f64ninf|)))");
+  const pc1 = xaoParseProgram(c1);
+  const r45Ok = (al_truthy(head(pc1)) ? (() => {
+  const [of_, _sv, _cr] = xaoOptimizeProgramGuarded(tail(pc1), laws, 4n, 250n, null, tmpDir);
+  const out = xaoFormatOut(of_);
+  const re = xaoParseProgram(out);
+  return (al_truthy(head(re)) ? (al_equal(tail(re), tail(pc1)) && (!(al_truthy(xaoStrContainsP(out, "1e999"))))) : null);
+})() : null);
+  const r45 = xaoStReport("r4-5-ctrl-byte-f64-symbol", r45Ok, (al_truthy(r45Ok) ? "control bytes before %f64pinf/%f64~x/%f64ninf preserved byte-exact" : "control byte symbol was corrupted"));
+  const tBad = ((head(xaoParseProgram("(def f () (->>))")) === null) && ((head(xaoParseProgram("(def f (x) (->> x (and t)))")) === null) && ((head(xaoParseProgram("(def f (x) (->> x t))")) === null) && ((head(xaoParseProgram("(def f (x) (->> x nil))")) === null) && ((head(xaoParseProgram("(def f (x) (->> x 1.5))")) === null) && ((head(xaoParseProgram("(def f (x) (->> x 42))")) === null) && ((head(xaoParseProgram("(def f (x) (->> x (t 1)))")) === null) && ((head(xaoParseProgram("(def f () (|-\\>\\>|))")) === null) && ((head(xaoParseProgram("(def f (x) (|-\\>\\>| x t))")) === null) && ((head(xaoParseProgram("(def f () `#(,(->>)))")) === null) && ((head(xaoParseProgram("(def f (x) `#(,@(->> x (let ((a 1)) a))))")) === null) && ((head(xaoParseProgram("(def f () ``(a ,,(->>)))")) === null) && (head(xaoParseProgram("(def f () !actors (recv-match ((:after (->>)) 0)))")) === null)))))))))))));
+  const tGood = (al_truthy(head(xaoParseProgram("(def f (x) (->> x (+ 1) (* 2)))"))) ? (al_truthy(head(xaoParseProgram("(def f (x) (->> x))"))) ? (al_truthy(head(xaoParseProgram("(def f () '(->>))"))) ? (al_truthy(head(xaoParseProgram("(def f () '(->> x t))"))) ? (al_truthy(head(xaoParseProgram("(def f () #((->>)))"))) ? (al_truthy(head(xaoParseProgram("(def f () ``(a ,(->>)))"))) ? (al_truthy(head(xaoParseProgram("(def f () `#((->>)))"))) ? head(xaoParseProgram("(def f () ``#(,(->>)))")) : null) : null) : null) : null) : null) : null) : null);
+  const r413 = xaoStReport("r4-13-thread-shape-parity", (al_truthy(tBad) ? tGood : null), ((al_truthy(tBad) && al_truthy(tGood)) ? "malformed ->> rejected (13/13), valid/quoted/nested-qq ->> accepted (8/8)" : ("t-bad=" + (al_truthy(tBad) ? "ok" : "FAIL") + " t-good=" + (al_truthy(tGood) ? "ok" : "FAIL"))));
+  return (al_truthy(r55) ? (al_truthy(r56) ? (al_truthy(r57) ? (al_truthy(r45) ? r413 : null) : null) : null) : null);
+}
+
 /** Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory. */
 /** @caps (!io !fs !exec !try) */
 export function xaoRunSelfTestIn(tmpDir: unknown): unknown {
   const t0 = sysTimeNs();
   const laws = xaoBuiltinLaws();
-  const allOk = xaoAllPass(xaoStCheckProg("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")], [sym("b"), sym("i64")], [sym("c"), sym("i64")]], sym("->"), sym("i64"), [sym("*"), sym("a"), [sym("+"), sym("b"), sym("c")]]]], laws), xaoStCheckProg("greedy-trap-cancel-r", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), xaoStCheckProg("greedy-trap-cancel-comm", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("y")]], laws), xaoStCheckOpt("strength-reduce-8", [sym("fx*"), sym("x"), 8n], [sym("fxshl"), sym("x"), 3n], laws), xaoStCheckOpt("strength-reduce-4-l", [sym("fx*"), 4n, sym("x")], [sym("fxshl"), sym("x"), 2n], laws), xaoStCheckOpt("dead-branch-same", [sym("if"), sym("c"), [sym("+"), sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]], [sym("+"), sym("a"), sym("b")], laws), xaoStCheckOpt("dead-branch-const", [sym("if"), true, sym("a"), [sym("if"), null, sym("b"), sym("c")]], sym("a"), laws), xaoStCheckProg("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", [[sym("def"), sym("f"), [sym("a"), sym("b")], [sym("reverse"), [sym("reverse"), [sym("list"), sym("a"), sym("b")]]]]], laws), xaoStCheckOpt("stream-fusion-car-cons", [sym("car"), [sym("cons"), [sym("append"), null, sym("xs")], sym("ys")]], sym("xs"), laws), xaoStCheckOpt("const-fold-fx", [sym("fx+"), [sym("fx*"), 3n, 4n], [sym("fx-"), 10n, 5n]], 17n, laws), xaoStKept("side-effect-mul-zero", [sym("*"), [sym("print"), 1n], 0n], laws), xaoStKept("side-effect-if-same", [sym("if"), [sym("print"), 1n], sym("a"), sym("a")], laws), xaoStKept("side-effect-distrib", [sym("+"), [sym("*"), [sym("print"), 1n], sym("b")], [sym("*"), [sym("print"), 1n], sym("c")]], laws), xaoStTestCustomLaws(laws, tmpDir), xaoStTestTampered(laws), xaoStE2eParity(laws, tmpDir), xaoStTestSoundness(laws), xaoStTestEmitLeanProof(laws), xaoStTestSprint234(laws), xaoStTestParallelParity(laws), xaoStCheckProg("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", [[sym("def"), sym("f"), null, [sym("par-let"), [[sym("car"), [sym("cons"), 1n, 2n]]], [sym("let"), [[sym("y"), 1n]], sym("y")]]]], laws), xaoStCheckProg("par-let-shadow-intvar", "(def f ((x i64)) -> i64 (par-let ((x \"str\")) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("par-let"), [[sym("x"), "str"]], [sym("+"), sym("x"), 0n]]]], laws), xaoStCheckProg("par-let-shadow-plus", "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))", [[sym("def"), sym("f"), null, [sym("par-let"), [[sym("+"), [sym("lambda"), [sym("a"), sym("b")], 99n]]], [sym("+"), 1n, 2n]]]], laws), xaoStCheckProg("future-opt-preserve", "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("let"), [[sym("a"), [sym("future"), [sym("/"), 1n, 0n]]], [sym("b"), [sym("future"), sym("x")]]], [sym("force"), sym("b")]]]], laws), xaoStTestFloatLiterals(laws), xaoStTestReaderParity(laws), xaoStTestEncoding(laws), xaoStCheckProg("thread-last-opt-preserve", "(def f ((x i64)) -> i64 (->> x (+ 1) (* 2)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("->>"), sym("x"), [sym("+"), 1n], [sym("*"), 2n]]]], laws), xaoStCheckProg("thread-last-nested-opaque", "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))", [[sym("def"), sym("f"), [[sym("x"), sym("int")]], [sym("+"), 1n, [sym("->>"), sym("x"), [sym("+"), 2n, 0n]]]], [sym("def"), sym("g"), [[sym("x"), sym("int")]], [sym("+"), 1n, [sym("->>"), 5n, [sym("-"), sym("x"), 0n]]]]], laws), xaoStCheckProg("setq-in-quote-clause-kept", "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))", [[sym("def"), sym("s1"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("case"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]], [sym("else"), 0n]]], [sym("def"), sym("s2"), [[sym("x"), sym("i64")]], [sym("let"), [[sym("quote"), [sym("setq"), sym("x"), "boom"]]], [sym("+"), sym("x"), 0n]]], [sym("def"), sym("s3"), [[sym("x"), sym("i64")]], [sym("cond"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]], [true, 0n]]], [sym("def"), sym("s4"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]]]]], laws), xaoStTestMacroGuardAndLaws(laws), (() => {
+  const allOk = xaoAllPass(xaoStCheckProg("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", [[sym("def"), sym("f"), [[sym("a"), sym("i64")], [sym("b"), sym("i64")], [sym("c"), sym("i64")]], sym("->"), sym("i64"), [sym("*"), sym("a"), [sym("+"), sym("b"), sym("c")]]]], laws), xaoStCheckProg("greedy-trap-cancel-r", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) y))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("x")]], laws), xaoStCheckProg("greedy-trap-cancel-comm", "(def f ((x i64) (y i64)) -> i64 (- (+ x y) x))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")], [sym("y"), sym("i64")]], sym("->"), sym("i64"), sym("y")]], laws), xaoStCheckOpt("strength-reduce-8", [sym("fx*"), sym("x"), 8n], [sym("fxshl"), sym("x"), 3n], laws), xaoStCheckOpt("strength-reduce-4-l", [sym("fx*"), 4n, sym("x")], [sym("fxshl"), sym("x"), 2n], laws), xaoStCheckOpt("dead-branch-same", [sym("if"), sym("c"), [sym("+"), sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]], [sym("+"), sym("a"), sym("b")], laws), xaoStCheckOpt("dead-branch-const", [sym("if"), true, sym("a"), [sym("if"), null, sym("b"), sym("c")]], sym("a"), laws), xaoStCheckProg("keep-reverse-copies", "(def f (a b) (reverse (reverse (list a b))))", [[sym("def"), sym("f"), [sym("a"), sym("b")], [sym("reverse"), [sym("reverse"), [sym("list"), sym("a"), sym("b")]]]]], laws), xaoStCheckOpt("stream-fusion-car-cons", [sym("car"), [sym("cons"), [sym("append"), null, sym("xs")], sym("ys")]], sym("xs"), laws), xaoStCheckOpt("const-fold-fx", [sym("fx+"), [sym("fx*"), 3n, 4n], [sym("fx-"), 10n, 5n]], 17n, laws), xaoStKept("side-effect-mul-zero", [sym("*"), [sym("print"), 1n], 0n], laws), xaoStKept("side-effect-if-same", [sym("if"), [sym("print"), 1n], sym("a"), sym("a")], laws), xaoStKept("side-effect-distrib", [sym("+"), [sym("*"), [sym("print"), 1n], sym("b")], [sym("*"), [sym("print"), 1n], sym("c")]], laws), xaoStTestCustomLaws(laws, tmpDir), xaoStTestTampered(laws), xaoStE2eParity(laws, tmpDir), xaoStTestSoundness(laws), xaoStTestEmitLeanProof(laws), xaoStTestSprint234(laws), xaoStTestParallelParity(laws), xaoStCheckProg("par-let-no-ast-corrupt", "(def f () (par-let ((car (cons 1 2))) (let ((y 1)) y)))", [[sym("def"), sym("f"), null, [sym("par-let"), [[sym("car"), [sym("cons"), 1n, 2n]]], [sym("let"), [[sym("y"), 1n]], sym("y")]]]], laws), xaoStCheckProg("par-let-shadow-intvar", "(def f ((x i64)) -> i64 (par-let ((x \"str\")) (+ x 0)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("par-let"), [[sym("x"), "str"]], [sym("+"), sym("x"), 0n]]]], laws), xaoStCheckProg("par-let-shadow-plus", "(def f () (par-let ((+ (lambda (a b) 99))) (+ 1 2)))", [[sym("def"), sym("f"), null, [sym("par-let"), [[sym("+"), [sym("lambda"), [sym("a"), sym("b")], 99n]]], [sym("+"), 1n, 2n]]]], laws), xaoStCheckProg("future-opt-preserve", "(def f ((x i64)) -> i64 (let ((a (future (/ 1 0))) (b (future (+ x 0)))) (force b)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("let"), [[sym("a"), [sym("future"), [sym("/"), 1n, 0n]]], [sym("b"), [sym("future"), sym("x")]]], [sym("force"), sym("b")]]]], laws), xaoStTestFloatLiterals(laws), xaoStTestReaderParity(laws), xaoStTestEncoding(laws), xaoStCheckProg("thread-last-opt-preserve", "(def f ((x i64)) -> i64 (->> x (+ 1) (* 2)))", [[sym("def"), sym("f"), [[sym("x"), sym("i64")]], sym("->"), sym("i64"), [sym("->>"), sym("x"), [sym("+"), 1n], [sym("*"), 2n]]]], laws), xaoStCheckProg("thread-last-nested-opaque", "(def f ((x int)) (+ 1 (->> x (+ 2 0)))) (def g ((x int)) (+ 1 (->> 5 (- x 0))))", [[sym("def"), sym("f"), [[sym("x"), sym("int")]], [sym("+"), 1n, [sym("->>"), sym("x"), [sym("+"), 2n, 0n]]]], [sym("def"), sym("g"), [[sym("x"), sym("int")]], [sym("+"), 1n, [sym("->>"), 5n, [sym("-"), sym("x"), 0n]]]]], laws), xaoStCheckProg("setq-in-quote-clause-kept", "(def s1 ((x i64) (k symbol)) (case k (quote (setq x \"boom\") (+ x 0)) (else 0))) (def s2 ((x i64)) (let ((quote (setq x \"boom\"))) (+ x 0))) (def s3 ((x i64)) (cond (quote (setq x \"boom\") (+ x 0)) (t 0))) (def s4 ((x i64) (k symbol)) (match k (quote (setq x \"boom\") (+ x 0))))", [[sym("def"), sym("s1"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("case"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]], [sym("else"), 0n]]], [sym("def"), sym("s2"), [[sym("x"), sym("i64")]], [sym("let"), [[sym("quote"), [sym("setq"), sym("x"), "boom"]]], [sym("+"), sym("x"), 0n]]], [sym("def"), sym("s3"), [[sym("x"), sym("i64")]], [sym("cond"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]], [true, 0n]]], [sym("def"), sym("s4"), [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]], [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0n]]]]], laws), xaoStTestMacroGuardAndLaws(laws), xaoStTestR5R4Soundness(laws, tmpDir), (() => {
   const badVer = xaoVerifyOneStepCtx([sym("->>"), 5n, [sym("-"), sym("x"), 0n]], [sym("->>"), 5n, sym("x")], "sub_zero_r", 0n, xaoBuildLawMap(laws), new Map(), new Map(), mapPut(new Map(), sym("x"), true));
   print(("  [" + ((badVer === null) ? "PASS" : "FAIL") + "] thread-last-verify-reject"));
   return (badVer === null);
@@ -8218,9 +8698,26 @@ export function xaoMgCollect(forms: unknown, mname: unknown, alias: unknown, m: 
     if ((pairp(f) && al_eq(head(f), sym("defmacro")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
       return xaoMgCollect(tail(forms), mname, alias, xaoMgAddMacro(head(tail(f)), mname, alias, m));
     } else if ((pairp(f) && al_eq(head(f), sym("module")) && al_truthy(xaoProperListP(f)))) {
-      return xaoMgCollect(tail(forms), mname, alias, xaoMgCollect(tail(tail(f)), mname, alias, m));
+      const subm = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? stringDowncase(String(head(tail(f)))) : mname);
+      const subAl = (((!(mname === null)) && al_equal(subm, mname)) ? alias : null);
+      return xaoMgCollect(tail(forms), mname, alias, xaoMgCollect(tail(tail(f)), subm, subAl, m));
     } else {
       return xaoMgCollect(tail(forms), mname, alias, m);
+    }
+  }
+}
+
+export function xaoMgCollectInFileMod(forms: unknown, targetMname: unknown, alias: unknown, m: unknown): unknown {
+  if ((forms === null)) {
+    return m;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_eq(head(f), sym("module")) && al_truthy(xaoProperListP(f)) && pairp(tail(f)) && symbolp(head(tail(f))))) {
+      const subm = stringDowncase(String(head(tail(f))));
+      const m1 = (al_equal(subm, targetMname) ? xaoMgCollect(tail(tail(f)), targetMname, alias, m) : xaoMgCollectInFileMod(tail(tail(f)), targetMname, alias, m));
+      return xaoMgCollectInFileMod(tail(forms), targetMname, alias, m1);
+    } else {
+      return xaoMgCollectInFileMod(tail(forms), targetMname, alias, m);
     }
   }
 }
@@ -8299,31 +8796,43 @@ export function xaoMgFirstReadable(cands: unknown): unknown {
   }
 }
 
-/** Returns (cons macro-map unresolved-p) */
+/** Returns (values macro-map unresolved-p mod-exps visited) */
 /** @caps (!fs-ro !try) */
-export function xaoMgImportLoop(imps: unknown, forms: unknown, dir: unknown, m: unknown, unres: unknown): unknown {
+export function xaoMgImportLoop(imps: unknown, forms: unknown, dir: unknown, rootDir: unknown, m: unknown, unres: unknown, modExps: unknown, visited: unknown): unknown {
   if ((imps === null)) {
-    return cons(m, unres);
+    return [m, unres, modExps, visited];
   } else {
     const imp = head(imps);
     const mname = ((pairp(tail(imp)) && symbolp(head(tail(imp)))) ? stringDowncase(String(head(tail(imp)))) : null);
     if (((mname === null) || (!al_truthy(xaoProperListP(imp))))) {
-      return xaoMgImportLoop(tail(imps), forms, dir, m, true);
+      return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m, true, modExps, visited);
     } else if (al_truthy(xaoMgInFileModuleP(forms, mname))) {
-      return xaoMgImportLoop(tail(imps), forms, dir, m, unres);
+      const m1 = xaoMgCollectInFileMod(forms, mname, xaoMgAlias(tail(tail(imp))), m);
+      return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m1, unres, modExps, visited);
     } else if ((!al_truthy(xaoMgSafeNameP(mname)))) {
-      return xaoMgImportLoop(tail(imps), forms, dir, m, true);
+      return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m, true, modExps, visited);
     } else {
       const fn = (mname + ".aln");
-      const path = xaoMgFirstReadable([xaoPathJoin(dir, fn), xaoPathJoin(xaoPathJoin(dir, "lib"), fn), xaoPathJoin(xaoPathJoin(dir, "../lib"), fn), xaoPathJoin("lib", fn)]);
+      const path = xaoMgFirstReadable([xaoPathJoin(dir, fn), xaoPathJoin(xaoPathJoin(dir, "lib"), fn), xaoPathJoin(xaoPathJoin(dir, "../lib"), fn), xaoPathJoin(rootDir, fn), xaoPathJoin(xaoPathJoin(rootDir, "lib"), fn), xaoPathJoin("lib", fn)]);
       if ((path === null)) {
-        return xaoMgImportLoop(tail(imps), forms, dir, m, true);
+        return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m, true, modExps, visited);
       } else {
         const pr = xaoParseLisp(readFile(path));
         if ((head(pr) === null)) {
-          return xaoMgImportLoop(tail(imps), forms, dir, m, true);
+          return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m, true, modExps, visited);
         } else {
-          return xaoMgImportLoop(tail(imps), forms, dir, xaoMgCollect(tail(pr), mname, xaoMgAlias(tail(tail(imp))), m), unres);
+          const extForms = tail(pr);
+          const m1 = xaoMgCollect(extForms, mname, xaoMgAlias(tail(tail(imp))), m);
+          if (visited.has(path)) {
+            return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m1, unres, modExps, visited);
+          } else {
+            const vis1 = mapPut(visited, path, true);
+            const subImps = xaoMgImports(extForms, null);
+            const subDir = xaoDirname(path);
+            const [m2, unres2, me2, vis2] = xaoMgImportLoop(subImps, extForms, subDir, rootDir, m1, unres, modExps, vis1);
+            const me3 = xaoCollectExtModExports(extForms, mname, me2);
+            return xaoMgImportLoop(tail(imps), forms, dir, rootDir, m2, unres2, me3, vis2);
+          }
         }
       }
     }
@@ -8485,19 +8994,20 @@ export function xaoMgScanToplevel(forms: unknown, strict: unknown, m: unknown): 
 /** @caps (!fs-ro !try) */
 export function xaoOptimizeProgramGuarded(forms: unknown, laws: unknown, maxIters: unknown, nodeCap: unknown, requireLeanCert: unknown, dir: unknown): unknown {
   const m0 = xaoMgCollect(forms, null, null, new Map());
-  const ir = xaoMgImportLoop(xaoMgImports(forms, null), forms, dir, m0, null);
-  const sc = xaoMgScanToplevel(forms, null, head(ir));
+  const me0 = xaoCollectModExports(forms, new Map());
+  const [m1, unres, modExps, _vis] = xaoMgImportLoop(xaoMgImports(forms, null), forms, dir, dir, m0, null, me0, new Map());
+  const sc = xaoMgScanToplevel(forms, null, m1);
   const macros = tail(sc);
-  const strict = al_or(tail(ir), () => head(sc));
-  const shadow = xaoCollectTopShadow(forms, new Map());
+  const strict = (al_truthy(unres) ? unres : head(sc));
+  const shadow = xaoApplyImportsInBody(forms, modExps, xaoCollectTopShadow(forms, new Map()));
   if (((strict === null) && (al_len(macros) === 0n))) {
-    return xaoOptimizeProgramCertWithShadow(forms, laws, maxIters, nodeCap, requireLeanCert, shadow);
+    return xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps);
   } else {
     const [pforms, origsRev, n] = xaoMgProtectLoop(forms, macros, strict, shadow, null, null, 0n);
     if ((n === 0n)) {
-      return xaoOptimizeProgramCertWithShadow(forms, laws, maxIters, nodeCap, requireLeanCert, shadow);
+      return xaoOptimizeProgramCertWithShadowEx(forms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps);
     } else {
-      const [oforms, sv, crecs] = xaoOptimizeProgramCertWithShadow(pforms, laws, maxIters, nodeCap, requireLeanCert, shadow);
+      const [oforms, sv, crecs] = xaoOptimizeProgramCertWithShadowEx(pforms, laws, maxIters, nodeCap, requireLeanCert, shadow, modExps);
       return [xaoMgRestoreLoop(oforms, reverse(origsRev), null), sv, crecs];
     }
   }

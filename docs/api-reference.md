@@ -515,7 +515,7 @@ The [`lib/exp/`](../lib/exp/README.md) directory provides an **opt-in experiment
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
 - **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)`. Unimported packages are never compiled into user binaries.
-- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, and `exp.jsonl` require zero capabilities and are safe inside sandboxes.
+- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, and `exp.jsonl` require zero capabilities and are safe inside sandboxes. `exp.fs_safe` requires `!fs-ro` for Linux syscalls (`sys-lstat`, `sys-readlink`, `sys-getcwd`).
 
 ```bash
 # Compile and run with experimental libraries enabled
@@ -568,4 +568,16 @@ Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends 
 | `parse-lines-recover` | `(parse-lines-recover text)` | `pure` | Lenient parser for streaming logs returning `(values (cons t records) tail-str)`. Recovers all valid records if corruption is strictly on the final non-empty line (e.g. truncated tail from process termination). |
 | `encode-line` | `(encode-line val)` | `pure` | Serialize `val` to JSON string terminated by newline `\n`. |
 | `encode-lines` | `(encode-lines vals)` | `pure` | Serialize list of values into multi-line JSONL document string. |
+
+### `exp.fs_safe` (`lib/exp/fs_safe.aln`)
+
+Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro`, live & verified).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `symlink-p` | `(symlink-p p)` | `!fs-ro` | Query file metadata via `sys-lstat` and check `S_IFLNK` bitmask (`40960`) to test if path `p` is a symlink. |
+| `realpath-m` | `(realpath-m p)` | `!fs-ro` | Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles), returning `(cons t canonical-path)` or `(cons nil err-msg)`. |
+| `resolve-canonical` | `(resolve-canonical workspace raw-path)` | `!fs-ro` | Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`. |
+| `walk-files-safe` | `(walk-files-safe dir workspace)` | `!fs-ro` | Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops. |
+
 
