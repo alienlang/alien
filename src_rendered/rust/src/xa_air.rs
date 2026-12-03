@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 491 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 494 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5875,7 +5875,8 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         let b8 = (if al_truthy(xa_air_v_is_consuming_p(inst)) { 8 } else { 0 });
         let b16 = (if al_truthy(xa_air_v_has_fact_p(facts, "unique")) { 16 } else { 0 });
         let nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
-        let e4 = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, concat("inst ", opstr), e3);
+        let e4a = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, concat("inst ", opstr), e3);
+        let e4 = (if (xa_air_v_get_attr(attrs, "ret-guard")).is_none() { e4a } else { xa_air_v_push_err(e4a, fn_name, blk_name, src, concat("ret-guard attribute is only valid on tailcall terminators, not ", opstr)) });
         let is_catch_ent = ((!((flags & 128) == 0)) || (opstr == "h.catch.enter"));
         let e5 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, is_catch_ent, e4);
         let e6 = (if ((opstr == "h.const") || (opstr == "h.refine") || (al_truthy(xa_air_v_has_imm_data_arg_p(args)) && ((opstr == "l.addr") || (opstr == "l.tag") || (opstr == "l.copy")))) { {
@@ -5902,6 +5903,38 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
     }
 }
 
+/// Returns true when every element of a return/parameter type list is tagged `val`.
+pub fn xa_air_v_all_val_types_p(ts: Val) -> Val {
+    if ts.is_none() {
+        true
+    } else if al_truthy(xa_air_v_type_is_p(head(ts), "val")) {
+        xa_air_v_all_val_types_p(tail(ts))
+    } else {
+        None
+    }
+}
+
+/// Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
+pub fn xa_air_v_ret_guard_kind_valid_p(k: Val) -> Val {
+    (stringp(k) && ((k == "any") || ((k == "fix") || ((k == "f64") || ((k == "string") || ((k == "symbol") || ((k == "pair") || ((k == "list") || ((k == "vec") || ((k == "map") || ((k == "closure") || ((k == "slice") || ((k == "pid") || ((k == "i64-vec") || ((k == "f64-vec") || ((k == "f32-vec") || ((k == "i32-vec") || ((k == "u8-vec") || ((k == "number") || ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct")))))))))))))))))))))))
+}
+
+/// Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
+pub fn xa_air_v_rt_returns_val_p(cname: Val, fn_map: Val) -> Val {
+    let callee = (if cname.is_none() { None } else { xa_sb_get_val(cname, fn_map) });
+    if (!callee.is_none()) {
+        xa_air_v_all_val_types_p(xa_air_fn_rets(callee))
+    } else if (!stringp(cname)) {
+        None
+    } else if ((cname == "rt_call_clo") || (cname == "rt_call_clo_vec")) {
+        true
+    } else if ((cname.len() >= 5) && ((&cname[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_b_")) {
+        true
+    } else {
+        None
+    }
+}
+
 /// Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: Val, data_map: Val, fn_map: Val, fn_rets: Val, fn_name: Val, blk_name: Val, errs: Val) -> Val {
     if term.is_none() {
@@ -5921,7 +5954,8 @@ pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: V
     let eb = (if ((nargs >= min_a) && (max_a.is_none() || (max_a < 0) || (nargs <= max_a))) { ea } else { xa_air_v_push_err(ea, fn_name, blk_name, src, xa_cat5("Terminator arg count mismatch for ", opstr, ": got ", nargs.to_string(), xa_cat5(", expected [", min_a.to_string(), "..", max_a.to_string(), "]"))) });
     eb
 } });
-        let e2 = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1);
+        let e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1);
+        let e2 = (if ((!al_truthy(xa_air_v_tailcall_op_p(opstr))) && (!(xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")).is_none())) { xa_air_v_push_err(e2a, fn_name, blk_name, src, concat("ret-guard attribute is only valid on tailcall terminators, not ", opstr)) } else { e2a });
         let e3 = (if (opstr == "ret") { {
     let mvc = xa_air_v_count_mv_ops(args, valtbl, 0, 0);
     let ea = xa_air_v_check_mv_counts(head(mvc), tail(mvc), "ret", fn_name, blk_name, src, e2);
@@ -5955,7 +5989,20 @@ pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: V
 } } else { e2 }) } else { (if (opstr == "trap") { xa_air_v_check_trap_term(args, fn_name, blk_name, src, e2) } else { (if al_truthy(xa_air_v_tailcall_op_p(opstr)) { {
     let xargs = (if (opstr == "tailcall.rt") { (if ((xa_air_v_callee_name(args) == "rt_b_funcall") && pairp(args) && pairp(tail(args))) { tail(tail(args)) } else { None }) } else { (if pairp(args) { tail(args) } else { None }) });
     let exqw = (if xargs.is_none() { 0 } else { xa_air_v_extra_qwords_ops(xargs, valtbl, 0, 0, 0) });
-    let ea = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2);
+    let ea0 = xa_air_v_check_extra_args(exqw, opstr, fn_name, blk_name, src, e2);
+    let rg_a = xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard");
+    let ea = (if rg_a.is_none() { ea0 } else { {
+    let rk = tail(rg_a);
+    let cur_fn = xa_sb_get_val(fn_name, fn_map);
+    let vr_p = (if cur_fn.is_none() { None } else { xa_air_v_has_attr_p(xa_air_fn_attrs(cur_fn), "var-results") });
+    if (!al_truthy(xa_air_v_ret_guard_kind_valid_p(rk))) {
+        xa_air_v_push_err(ea0, fn_name, blk_name, src, concat("Invalid ret-guard kind on ", opstr))
+    } else if (al_truthy(vr_p) || (!(pairp(fn_rets) && tail(fn_rets).is_none() && al_truthy(xa_air_v_type_is_p(head(fn_rets), "val"))))) {
+        xa_air_v_push_err(ea0, fn_name, blk_name, src, concat(opstr, " ret-guard requires single val return signature"))
+    } else {
+        ea0
+    }
+} });
     if ((opstr == "tailcall") || (opstr == "tailcall.u")) {
         let cname = xa_air_v_callee_name(args);
         let callee = (if cname.is_none() { None } else { xa_sb_get_val(cname, fn_map) });
@@ -5963,7 +6010,27 @@ pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: V
             ea
         } else {
             let eb = xa_air_v_check_call_sig_args(tail(args), xa_air_fn_params(callee), 0, cname, valtbl, fn_name, blk_name, src, opstr, ea);
-            xa_air_v_check_type_lists_match(xa_air_fn_rets(callee), fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb)
+            if (!rg_a.is_none()) {
+                if al_truthy(xa_air_v_all_val_types_p(xa_air_fn_rets(callee))) {
+                    eb
+                } else {
+                    xa_air_v_push_err(eb, fn_name, blk_name, src, xa_cat4(opstr, " to ", cname, " ret-guard callee must return val results"))
+                }
+            } else {
+                let cre_ts = xa_air_fn_rets(callee);
+                if (al_truthy(xa_air_v_all_val_types_p(cre_ts)) && al_truthy(xa_air_v_all_val_types_p(fn_rets)) && (xa_list_len(cre_ts) <= xa_list_len(fn_rets))) {
+                    eb
+                } else {
+                    xa_air_v_check_type_lists_match(cre_ts, fn_rets, 0, cname, fn_name, blk_name, src, opstr, eb)
+                }
+            }
+        }
+    } else if ((opstr == "tailcall.rt") && (!rg_a.is_none())) {
+        let cname = xa_air_v_callee_name(args);
+        if al_truthy(xa_air_v_rt_returns_val_p(cname, fn_map)) {
+            ea
+        } else {
+            xa_air_v_push_err(ea, fn_name, blk_name, src, concat("tailcall.rt ret-guard target must return tagged val: ", cname.to_string()))
         }
     } else {
         ea
@@ -8587,10 +8654,12 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
         ec
     }
 } });
+    let rg_a = xa_air_v_get_attr(attrs, "ret-guard");
+    let rg_trap = (if ((!rg_a.is_none()) && (!(tail(rg_a) == "any"))) { 32 } else { 0 });
     if al_truthy(xa_air_v_call_op_p(opstr)) {
         let cname = xa_air_v_callee_name(args);
         let is_nontail = ((opstr == "call") || (opstr == "call.u"));
-        let call_trap = (if al_truthy(is_nontail) { 32 } else { 0 });
+        let call_trap = ((if al_truthy(is_nontail) { 32 } else { 0 }) | rg_trap);
         let callee = (if cname.is_none() { None } else { xa_sb_get_val(cname, fn_map) });
         let rec_div = (if (cname == fn_name) { 64 } else { 0 });
         if callee.is_none() {
@@ -8609,13 +8678,13 @@ pub fn xa_air_v_check_op_caps_eff(op: Val, args: Val, attrs: Val, src: Val, priv
             cons(u2, e2)
         }
     } else if ((opstr == "call.rt") || (opstr == "tailcall.rt")) {
-        let call_trap = (if (opstr == "call.rt") { 32 } else { 0 });
+        let call_trap = ((if (opstr == "call.rt") { 32 } else { 0 }) | rg_trap);
         let u1 = (if (al_truthy(priv_p) && al_truthy(has_attr_eff)) { ((used_eff | attr_eff) | call_trap) } else { (((used_eff | op_eff) | attr_eff) | call_trap) });
         cons(u1, e1)
     } else if ((opstr == "call.clo") || (opstr == "h.mv.call")) {
         cons((((used_eff | op_eff) | attr_eff) | 32), e1)
     } else {
-        cons(((used_eff | op_eff) | attr_eff), e1)
+        cons((((used_eff | op_eff) | attr_eff) | rg_trap), e1)
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 804 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 809 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -102,12 +102,84 @@ pub fn xa_cg_scalar_return_p(ctx: Val, mod_: Val) -> Val {
     (xa_cmod_declared_retcnt(xa_fnctx_xfcfn(ctx), mod_) == 1)
 }
 
-/// Downgrade tail calls to scalar-tail when a single-return caller invokes a callee that may yield multiple values.
-pub fn xa_cg_call_tail_mode(callee: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    if ((intail == true) && al_truthy(xa_cg_scalar_return_p(ctx, mod_)) && (!(al_truthy(xa_o2_callee_single_ret_p(callee, mod_))))) {
-        sym("scalar-tail")
+/// Map legacy return-guard + scalar-return flag to rt_tail_guard descriptor code:
+/// nil (plain tail jump), 0..16 (O(1)-stack trampoline), or 'unsupported (struct/ADT guard).
+pub fn xa_cg_tail_guard_code(rg: Val, scalar_p: Val) -> Val {
+    if rg.is_none() {
+        if al_truthy(scalar_p) {
+            0
+        } else {
+            None
+        }
+    } else if (rg == 1) {
+        1
+    } else if (rg == "f64") {
+        2
+    } else if (rg == "str") {
+        3
+    } else if (rg == "sym") {
+        4
+    } else if (rg == "pair") {
+        5
+    } else if (rg == "list") {
+        6
+    } else if (rg == "vec") {
+        7
+    } else if (rg == "map") {
+        8
+    } else if (rg == "fn") {
+        9
+    } else if (rg == "slice") {
+        10
+    } else if (rg == "pid") {
+        11
+    } else if (rg == "i64-vec") {
+        12
+    } else if (rg == "f64-vec") {
+        13
+    } else if (rg == "f32-vec") {
+        14
+    } else if (rg == "i32-vec") {
+        15
+    } else if (rg == "u8-vec") {
+        16
     } else {
+        sym("unsupported")
+    }
+}
+
+/// True when a direct callee already enforces caller's return type guard `rg` itself.
+pub fn xa_cg_callee_covers_retguard_p(callee: Val, rg: Val, mod_: Val) -> Val {
+    if rg.is_none() {
+        true
+    } else {
+        let crt = xa_typ_fn_ret(callee, mod_);
+        if ((crt == rg) && (xa_cmod_declared_retcnt(callee, mod_) == 1)) {
+            if (rg == 1) {
+                let frec = xa_sb_get_val(callee, xa_cmod_xcmfuns(mod_));
+                ((!frec.is_none()) && (xa_body_is_raw_i64_ref_p(nth(3, frec))).is_none())
+            } else {
+                true
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Classify a direct tail call as `'tail-jmp` (covered single-return) or `'scalar-tail` (needs truncation/guard).
+pub fn xa_cg_call_tail_mode(callee: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    if (!(intail == true)) {
         intail
+    } else {
+        let rg = xa_cmod_retguard(mod_);
+        let need_trunc = (if al_truthy(xa_cg_scalar_return_p(ctx, mod_)) { (!(al_truthy(xa_o2_callee_single_ret_p(callee, mod_)))) } else { None });
+        let need_rg = ((!rg.is_none()) && (!(al_truthy(xa_cg_callee_covers_retguard_p(callee, rg, mod_)))));
+        if (need_trunc.is_none() && need_rg.is_none()) {
+            sym("tail-jmp")
+        } else {
+            sym("scalar-tail")
+        }
     }
 }
 
@@ -5811,12 +5883,22 @@ pub fn xa_cg_self_tco_spill_body(chg: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
+/// Tear down the callee-saved frame and jump through `rt_tail_guard` with target label `flbl` and guard code `tg`.
+pub fn xa_emit_tail_guard_jmp_to(flbl: Val, tg: Val, mod_: Val) -> Val {
+    xa_emit(mod_, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), lea_rip(11, flbl), mov_ri(0, tg), jmp("rt_tail_guard"))
+}
+
 /// Emit the final call or tail-call jump (restoring callee-saved frame) to a direct user function label.
 pub fn xa_cg_defun_finish(flbl: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    if ((intail == true) && xa_cmod_retguard(mod_).is_none()) {
+    if (al_eq(intail, sym("tail-jmp")) || ((intail == true) && xa_cmod_retguard(mod_).is_none())) {
         cons(ctx, xa_emit_tail_jmp_to(flbl, xa_emit_prof_exit_in(ctx, mod_)))
     } else if ((intail == true) || al_eq(intail, sym("scalar-tail"))) {
-        cons(ctx, xa_finish_tail(true, ctx, xa_emit(mod_, call(flbl))))
+        let tg = xa_cg_tail_guard_code(xa_cmod_retguard(mod_), xa_cg_scalar_return_p(ctx, mod_));
+        if (numberp(tg) && xa_fnctx_xfcleaf(ctx).is_none()) {
+            cons(ctx, xa_emit_tail_guard_jmp_to(flbl, tg, xa_emit_prof_exit_in(ctx, mod_)))
+        } else {
+            cons(ctx, xa_finish_tail(true, ctx, xa_emit(mod_, call(flbl))))
+        }
     } else {
         let m0 = xa_clear_mv_if2(intail, mod_);
         cons(ctx, xa_emit(m0, call(flbl)))
@@ -6276,42 +6358,55 @@ pub fn xa_emit_tail_jmp_to(flbl: Val, mod_: Val) -> Val {
     xa_emit(mod_, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), jmp(flbl))
 }
 
-/// Compile a higher-order closure call, staging the closure and reverse-order args for `rt_call_clo` or fast fixed-arity tail jump.
+/// Compile a higher-order closure call, lowering unshadowed known-fn tail calls directly and using `rt_tail_guard` for O(1) tail calls.
 pub fn xa_cg_indirect_call(fnexpr: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let argc = xa_list_len(args);
-    let saved = xa_fnctx_xfcslot(ctx);
-    let tot = (argc + 1);
-    let sp = xa_ctx_alloc_slots(tot, ctx);
-    let base = head(sp);
-    let ctx1 = tail(sp);
-    let fnslot = (base + argc);
-    let arg0sl = (fnslot - 1);
-    let rfn = xa_cg_expr(fnexpr, None, ctx1, mod_);
-    let ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), rfn);
-    let m1 = xa_emit(tail(rfn), mov_mr(5, xa_slot_off(fnslot), 0));
-    let ev = xa_cg_eval_args_rev_slots(args, arg0sl, ctx2, m1);
-    let ctx3 = xa_ctx_restore_car(saved, ev);
-    let m2 = tail(ev);
-    let m3 = xa_emit(m2, mov_rm(7, 5, xa_slot_off(fnslot)));
-    let m4 = xa_emit(m3, mov_ri(6, argc));
-    let aoff = xa_slot_off(arg0sl);
-    let m5 = xa_emit(m4, lea_rm(2, 5, aoff));
-    if (intail == true) {
-        if (xa_cmod_retguard(m5).is_none() && (!(al_truthy(xa_cg_scalar_return_p(ctx3, m5)))) && (argc <= 1030)) {
-            xa_cg_indirect_tail(argc, fnslot, ctx3, m5)
-        } else {
-            let m6 = xa_emit(m5, call("rt_call_clo"));
-            cons(ctx3, xa_finish_tail(true, ctx3, m6))
-        }
+    if ((intail == true) && symbolp(fnexpr) && (!fnexpr.is_none()) && (!(al_eq(fnexpr, true))) && al_truthy({
+    let fnm = fnexpr.to_string();
+    (if (!al_truthy(xa_bi_alias_p(fnm))) { (if (xa_lex_lookup(fnm, xa_fnctx_xfcenv(ctx))).is_none() { {
+    let frec = xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod_));
+    ((!frec.is_none()) && (xa_list_len(args) == nth(1, frec)))
+} } else { None }) } else { None })
+})) {
+        let fnm = fnexpr.to_string();
+        xa_cg_defun_call(fnm, xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod_)), args, intail, ctx, mod_)
     } else {
-        cons(ctx3, xa_emit(m5, xa_clear_mv_if2(intail), call("rt_call_clo")))
+        let argc = xa_list_len(args);
+        let saved = xa_fnctx_xfcslot(ctx);
+        let tot = (argc + 1);
+        let sp = xa_ctx_alloc_slots(tot, ctx);
+        let base = head(sp);
+        let ctx1 = tail(sp);
+        let fnslot = (base + argc);
+        let arg0sl = (fnslot - 1);
+        let rfn = xa_cg_expr(fnexpr, None, ctx1, mod_);
+        let ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), rfn);
+        let m1 = xa_emit(tail(rfn), mov_mr(5, xa_slot_off(fnslot), 0));
+        let ev = xa_cg_eval_args_rev_slots(args, arg0sl, ctx2, m1);
+        let ctx3 = xa_ctx_restore_car(saved, ev);
+        let m2 = tail(ev);
+        let m3 = xa_emit(m2, mov_rm(7, 5, xa_slot_off(fnslot)));
+        let m4 = xa_emit(m3, mov_ri(6, argc));
+        let aoff = xa_slot_off(arg0sl);
+        let m5 = xa_emit(m4, lea_rm(2, 5, aoff));
+        if (intail == true) {
+            let tg = xa_cg_tail_guard_code(xa_cmod_retguard(m5), xa_cg_scalar_return_p(ctx3, m5));
+            if ((!(al_eq(tg, sym("unsupported")))) && (argc <= 1030) && xa_fnctx_xfcleaf(ctx3).is_none()) {
+                xa_cg_indirect_tail(argc, fnslot, tg, ctx3, m5)
+            } else {
+                let m6 = xa_emit(m5, call("rt_call_clo"));
+                cons(ctx3, xa_finish_tail(true, ctx3, m6))
+            }
+        } else {
+            cons(ctx3, xa_emit(m5, xa_clear_mv_if2(intail), call("rt_call_clo")))
+        }
     }
 }
 
-/// Emit tail-call dispatch for indirect calls: jump directly to closure code on tag-4 exact-arity match, else call `rt_call_clo`.
-pub fn xa_cg_indirect_tail(argc: Val, fnslot: Val, ctx: Val, mod_: Val) -> Val {
+/// Emit tail-call dispatch for indirect calls: jump directly (or via `rt_tail_guard`) on tag-4 exact-arity match, else call `rt_call_clo`.
+pub fn xa_cg_indirect_tail(argc: Val, fnslot: Val, tg: Val, ctx: Val, mod_: Val) -> Val {
     let lp = xa_cmod_label(".Lit_v_", mod_);
     let lvar = head(lp);
+    let m1 = {
     let __th_1 = lp;
     let __th_2 = tail(__th_1);
     let __th_3 = xa_cmod_emit(vec![1, 0, 7], __th_2);
@@ -6330,12 +6425,18 @@ pub fn xa_cg_indirect_tail(argc: Val, fnslot: Val, ctx: Val, mod_: Val) -> Val {
     let __th_16 = xa_cmod_emit(vec![2, 14, 5, -24], __th_15);
     let __th_17 = xa_cmod_emit(vec![2, 3, 5, -16], __th_16);
     let __th_18 = xa_cmod_emit(vec![1, 4, 5], __th_17);
-    let __th_19 = xa_cmod_emit(vec![19, 5], __th_18);
-    let __th_20 = xa_cmod_emit(vec![60, 11], __th_19);
-    let __th_21 = xa_cmod_emit(vec![0, lvar], __th_20);
-    let __th_22 = xa_cmod_emit(vec![9, "rt_call_clo"], __th_21);
-    let __th_23 = xa_finish_tail(true, ctx, __th_22);
-    cons(ctx, __th_23)
+    xa_cmod_emit(vec![19, 5], __th_18)
+};
+    let m2 = (if tg.is_none() { xa_cmod_emit(vec![60, 11], m1) } else { {
+    let __th_1 = m1;
+    let __th_2 = xa_cmod_emit(vec![4, 0, tg], __th_1);
+    xa_cmod_emit(vec![7, "rt_tail_guard"], __th_2)
+} });
+    let __th_1 = m2;
+    let __th_2 = xa_cmod_emit(vec![0, lvar], __th_1);
+    let __th_3 = xa_cmod_emit(vec![9, "rt_call_clo"], __th_2);
+    let __th_4 = xa_finish_tail(true, ctx, __th_3);
+    cons(ctx, __th_4)
 }
 
 /// Stage arguments beyond index 5 into `gs:[512+]` for an indirect fixed-arity tail jump.
@@ -8133,42 +8234,75 @@ pub fn xa_cg_f64_builtin(hname: Val, binfo: Val, args: Val, argc: Val, intail: V
     }
 }
 
-/// Compile `(apply fn arg ... list)`, staging reverse-order arguments and using `xa-cg-apply-tail` for constant-stack tail calls.
-pub fn xa_cg_apply_builtin_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let argc = xa_list_len(args);
-    let saved = xa_fnctx_xfcslot(ctx);
-    let sp = xa_ctx_alloc_slots(argc, ctx);
-    let base = head(sp);
-    let ctx1 = tail(sp);
-    let topsl = ((base + argc) - 1);
-    let ev = xa_cg_eval_args_rev_slots(args, topsl, ctx1, mod_);
-    let ctx2 = xa_ctx_restore_car(saved, ev);
-    let m0 = xa_clear_mv_if2(intail, tail(ev));
-    let m1 = xa_emit(m0, mov_ri(7, argc));
-    let m2 = xa_emit(m1, lea_rm(6, 5, xa_slot_off(topsl)));
-    if ((intail == true) && (argc >= 2) && xa_cmod_retguard(m2).is_none() && (!(al_truthy(xa_cg_scalar_return_p(ctx2, m2)))) && xa_cmod_xcmprof(m2).is_none()) {
-        xa_cg_apply_tail(argc, topsl, ctx2, m2)
+/// Flatten prefix arguments and trailing `(list ...)` elements from an `apply` call into a direct argument list.
+pub fn xa_cg_apply_spread_args(args: Val, acc: Val) -> Val {
+    if tail(args).is_none() {
+        xa_append_fast(reverse(acc), tail(head(args)))
     } else {
-        let m3 = xa_emit(m2, call("rt_b_apply"));
-        if (intail == 2) {
-            cons(ctx2, m3)
+        xa_cg_apply_spread_args(tail(args), cons(head(args), acc))
+    }
+}
+
+/// True when `(apply fn p... (list ...))` targets an unshadowed known user function with matching spread arity.
+pub fn xa_cg_apply_direct_fn_p(args: Val, ctx: Val, mod_: Val) -> Val {
+    if (pairp(args) && pairp(tail(args)) && al_truthy(xa_proper_list_p(args)) && symbolp(head(args)) && (!head(args).is_none()) && (!(al_eq(head(args), true)))) {
+        let fnm = head(args).to_string();
+        let l = head(reverse(args));
+        (if (!al_truthy(xa_bi_alias_p(fnm))) { (if (xa_lex_lookup(fnm, xa_fnctx_xfcenv(ctx))).is_none() { (if pairp(l) { (if al_truthy(xa_proper_list_p(l)) { (if symbolp(head(l)) { (if (head(l).to_string() == "list") { (if al_truthy(xa_unshadowed_builtin_p("list", ctx, mod_)) { {
+    let frec = xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod_));
+    ((!frec.is_none()) && (xa_list_len(xa_cg_apply_spread_args(tail(args), None)) == nth(1, frec)))
+} } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    } else {
+        None
+    }
+}
+
+/// Compile `(apply fn arg ... list)`, lowering known-fn `(list ...)` tail calls directly and using `xa-cg-apply-tail` for O(1) tail calls.
+pub fn xa_cg_apply_builtin_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    if ((intail == true) && al_truthy(xa_cg_apply_direct_fn_p(args, ctx, mod_))) {
+        let fnm = head(args).to_string();
+        let frec = xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod_));
+        let sargs = xa_cg_apply_spread_args(tail(args), None);
+        xa_cg_defun_call(fnm, frec, sargs, intail, ctx, mod_)
+    } else {
+        let argc = xa_list_len(args);
+        let saved = xa_fnctx_xfcslot(ctx);
+        let sp = xa_ctx_alloc_slots(argc, ctx);
+        let base = head(sp);
+        let ctx1 = tail(sp);
+        let topsl = ((base + argc) - 1);
+        let ev = xa_cg_eval_args_rev_slots(args, topsl, ctx1, mod_);
+        let ctx2 = xa_ctx_restore_car(saved, ev);
+        let m0 = xa_clear_mv_if2(intail, tail(ev));
+        let m1 = xa_emit(m0, mov_ri(7, argc));
+        let m2 = xa_emit(m1, lea_rm(6, 5, xa_slot_off(topsl)));
+        let tg = xa_cg_tail_guard_code(xa_cmod_retguard(m2), xa_cg_scalar_return_p(ctx2, m2));
+        if ((intail == true) && (argc >= 2) && (!(al_eq(tg, sym("unsupported")))) && xa_cmod_xcmprof(m2).is_none() && xa_fnctx_xfcleaf(ctx2).is_none()) {
+            xa_cg_apply_tail(argc, topsl, tg, ctx2, m2)
         } else {
-            cons(ctx2, xa_finish_tail(intail, ctx2, m3))
+            let m3 = xa_emit(m2, call("rt_b_apply"));
+            if (intail == 2) {
+                cons(ctx2, m3)
+            } else {
+                cons(ctx2, xa_finish_tail(intail, ctx2, m3))
+            }
         }
     }
 }
 
 /// Tail-position apply: rt_apply_tp stages a fixed-arity closure call into the argument registers (r10 = closure);
-/// the frame is then torn down exactly like xa-cg-indirect-tail and the callee is entered with a jump, so apply in tail
-/// position runs in constant stack. Anything it declines (variadic/builtin-variadic target, arity mismatch, improper or
-/// long list, non-closure) takes the ordinary rt_b_apply call, which also raises the precise error. Under --profile the
-/// ordinary call is always used (the profiler exit sequence would clobber the staged argument registers).
-pub fn xa_cg_apply_tail(argc: Val, topsl: Val, ctx: Val, mod_: Val) -> Val {
+/// the frame is then torn down and entered with a jump (or via rt_tail_guard when a return-type guard or
+/// single-value truncation applies), keeping tail apply O(1) stack. Anything declined falls back to rt_b_apply.
+pub fn xa_cg_apply_tail(argc: Val, topsl: Val, tg: Val, ctx: Val, mod_: Val) -> Val {
     let lp = xa_cmod_label(".Lap_fb_", mod_);
     let lfb = head(lp);
     let lp2 = xa_cmod_label(".Lap_mv_", tail(lp));
     let lmv = head(lp2);
-    cons(ctx, xa_emit(xa_emit(tail(lp2), call("rt_apply_tp")), cmp_ri(0, 0), jcc("e", lfb), mov_rm(11, 10, 4), mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), jmp_r(11), label(lfb), mov_ri(7, argc), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_apply"), mov_rgs(9, 224), cmp_rr(9, 4), jcc("ne", lmv), lea_rm(9, 5, 16), mov_gsr(224, 9), label(lmv), xa_finish_tail(true, ctx)))
+    let m1 = xa_emit(xa_emit(tail(lp2), call("rt_apply_tp")), cmp_ri(0, 0), jcc("e", lfb), mov_rm(11, 10, 4), mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5));
+    let m2 = (if tg.is_none() { xa_emit(m1, jmp_r(11)) } else { xa_emit(m1, mov_ri(0, tg), jmp("rt_tail_guard")) });
+    let m3 = xa_emit(m2, label(lfb), mov_ri(7, argc), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_apply"));
+    let m4 = (if tg.is_none() { xa_emit(m3, mov_rgs(9, 224), cmp_rr(9, 4), jcc("ne", lmv), lea_rm(9, 5, 16), mov_gsr(224, 9), label(lmv)) } else { m3 });
+    cons(ctx, xa_finish_tail(true, ctx, m4))
 }
 
 /// Emit a 0-argument runtime helper call and finalize tail position.

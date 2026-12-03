@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 491 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 494 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -80,6 +80,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -6051,7 +6061,8 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 		b8 := func() any { if alTruthy(xaAirVIsConsumingP(inst)) { return 8 }; return 0 }()
 		b16 := func() any { if alTruthy(xaAirVHasFactP(facts, "unique")) { return 16 }; return 0 }()
 		nmask := (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)))
-		e4 := xaAirVCheckFactsList(facts, fnName, blkName, src, alCat("inst ", opstr), e3)
+		e4a := xaAirVCheckFactsList(facts, fnName, blkName, src, alCat("inst ", opstr), e3)
+		e4 := func() any { if (xaAirVGetAttr(attrs, "ret-guard") == nil) { return e4a }; return xaAirVPushErr(e4a, fnName, blkName, src, alCat("ret-guard attribute is only valid on tailcall terminators, not ", opstr)) }()
 		isCatchEnt := ((!((flags & 128) == 0)) || alEqual(opstr, "h.catch.enter"))
 		e5 := xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, isCatchEnt, e4)
 		e6 := func() any {
@@ -6082,6 +6093,38 @@ func xaAirVCheckInstsStruct(insts any, i any, n any, b any, seenNonRefine any, b
 	}
 }
 
+// Returns true when every element of a return/parameter type list is tagged `val`.
+func xaAirVAllValTypesP(ts any) any {
+	if (ts == nil) {
+		return true
+	} else if alTruthy(xaAirVTypeIsP(alHead(ts), "val")) {
+		return xaAirVAllValTypesP(alTail(ts))
+	} else {
+		return nil
+	}
+}
+
+// Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
+func xaAirVRetGuardKindValidP(k any) any {
+	return (stringp(k) && (alEqual(k, "any") || alEqual(k, "fix") || alEqual(k, "f64") || alEqual(k, "string") || alEqual(k, "symbol") || alEqual(k, "pair") || alEqual(k, "list") || alEqual(k, "vec") || alEqual(k, "map") || alEqual(k, "closure") || alEqual(k, "slice") || alEqual(k, "pid") || alEqual(k, "i64-vec") || alEqual(k, "f64-vec") || alEqual(k, "f32-vec") || alEqual(k, "i32-vec") || alEqual(k, "u8-vec") || alEqual(k, "number") || alEqual(k, "bigint") || alEqual(k, "future") || alEqual(k, "raw-f64-struct") || alEqual(k, "raw-i64-struct")))
+}
+
+// Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
+func xaAirVRtReturnsValP(cname any, fnMap any) any {
+	callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
+	if (!(callee == nil)) {
+		return xaAirVAllValTypesP(xaAirFnRets(callee))
+	} else if (!stringp(cname)) {
+		return nil
+	} else if (alEqual(cname, "rt_call_clo") || alEqual(cname, "rt_call_clo_vec")) {
+		return true
+	} else if ((alLen(cname) >= 5) && alEqual(alSub(cname, 0, 5), "rt_b_")) {
+		return true
+	} else {
+		return nil
+	}
+}
+
 // Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs.
 func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap any, fnMap any, fnRets any, fnName any, blkName any, errs any) any {
 	if (term == nil) {
@@ -6105,7 +6148,8 @@ func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap
 		return eb
 	}
 }()
-		e2 := xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, nil, e1)
+		e2a := xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, nil, e1)
+		e2 := func() any { if ((!alTruthy(xaAirVTailcallOpP(opstr))) && (!(xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard") == nil))) { return xaAirVPushErr(e2a, fnName, blkName, src, alCat("ret-guard attribute is only valid on tailcall terminators, not ", opstr)) }; return e2a }()
 		e3 := func() any {
 	if alEqual(opstr, "ret") {
 		mvc := xaAirVCountMvOps(args, valtbl, 0, 0)
@@ -6168,7 +6212,24 @@ func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap
 	}
 }()
 		exqw := func() any { if (xargs == nil) { return 0 }; return xaAirVExtraQwordsOps(xargs, valtbl, 0, 0, 0) }()
-		ea := xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e2)
+		ea0 := xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e2)
+		rgA := xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard")
+		ea := func() any {
+	if (rgA == nil) {
+		return ea0
+	} else {
+		rk := alTail(rgA)
+		curFn := xaSbGetVal(fnName, fnMap)
+		vrP := func() any { if (curFn == nil) { return nil }; return xaAirVHasAttrP(xaAirFnAttrs(curFn), "var-results") }()
+		if (!alTruthy(xaAirVRetGuardKindValidP(rk))) {
+			return xaAirVPushErr(ea0, fnName, blkName, src, alCat("Invalid ret-guard kind on ", opstr))
+		} else if (alTruthy(vrP) || (!(pairp(fnRets) && (alTail(fnRets) == nil) && alTruthy(xaAirVTypeIsP(alHead(fnRets), "val"))))) {
+			return xaAirVPushErr(ea0, fnName, blkName, src, alCat(opstr, " ret-guard requires single val return signature"))
+		} else {
+			return ea0
+		}
+	}
+}()
 		if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
 			cname := xaAirVCalleeName(args)
 			callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
@@ -6176,7 +6237,27 @@ func xaAirVCheckTermStruct(term any, blocks any, blkidx any, valtbl any, dataMap
 				return ea
 			} else {
 				eb := xaAirVCheckCallSigArgs(alTail(args), xaAirFnParams(callee), 0, cname, valtbl, fnName, blkName, src, opstr, ea)
-				return xaAirVCheckTypeListsMatch(xaAirFnRets(callee), fnRets, 0, cname, fnName, blkName, src, opstr, eb)
+				if (!(rgA == nil)) {
+					if alTruthy(xaAirVAllValTypesP(xaAirFnRets(callee))) {
+						return eb
+					} else {
+						return xaAirVPushErr(eb, fnName, blkName, src, xaCat4(opstr, " to ", cname, " ret-guard callee must return val results"))
+					}
+				} else {
+					creTs := xaAirFnRets(callee)
+					if (alTruthy(xaAirVAllValTypesP(creTs)) && alTruthy(xaAirVAllValTypesP(fnRets)) && (xaListLen(creTs) <= xaListLen(fnRets))) {
+						return eb
+					} else {
+						return xaAirVCheckTypeListsMatch(creTs, fnRets, 0, cname, fnName, blkName, src, opstr, eb)
+					}
+				}
+			}
+		} else if (alEqual(opstr, "tailcall.rt") && (!(rgA == nil))) {
+			cname := xaAirVCalleeName(args)
+			if alTruthy(xaAirVRtReturnsValP(cname, fnMap)) {
+				return ea
+			} else {
+				return xaAirVPushErr(ea, fnName, blkName, src, alCat("tailcall.rt ret-guard target must return tagged val: ", alStr(cname)))
 			}
 		} else {
 			return ea
@@ -8973,10 +9054,12 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 		}
 	}
 }()
+	rgA := xaAirVGetAttr(attrs, "ret-guard")
+	rgTrap := func() any { if ((!(rgA == nil)) && (!(alEqual(alTail(rgA), "any")))) { return 32 }; return 0 }()
 	if alTruthy(xaAirVCallOpP(opstr)) {
 		cname := xaAirVCalleeName(args)
 		isNontail := (alEqual(opstr, "call") || alEqual(opstr, "call.u"))
-		callTrap := func() any { if alTruthy(isNontail) { return 32 }; return 0 }()
+		callTrap := (func() any { if alTruthy(isNontail) { return 32 }; return 0 }() | rgTrap)
 		callee := func() any { if (cname == nil) { return nil }; return xaSbGetVal(cname, fnMap) }()
 		recDiv := func() any { if alEqual(cname, fnName) { return 64 }; return 0 }()
 		if (callee == nil) {
@@ -8995,13 +9078,13 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 			return alCons(u2, e2)
 		}
 	} else if (alEqual(opstr, "call.rt") || alEqual(opstr, "tailcall.rt")) {
-		callTrap := func() any { if alEqual(opstr, "call.rt") { return 32 }; return 0 }()
+		callTrap := (func() any { if alEqual(opstr, "call.rt") { return 32 }; return 0 }() | rgTrap)
 		u1 := func() any { if (alTruthy(privP) && alTruthy(hasAttrEff)) { return ((usedEff | attrEff) | callTrap) }; return (((usedEff | opEff) | attrEff) | callTrap) }()
 		return alCons(u1, e1)
 	} else if (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call")) {
 		return alCons((((usedEff | opEff) | attrEff) | 32), e1)
 	} else {
-		return alCons(((usedEff | opEff) | attrEff), e1)
+		return alCons((((usedEff | opEff) | attrEff) | rgTrap), e1)
 	}
 }
 

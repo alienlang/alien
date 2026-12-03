@@ -14,6 +14,7 @@
 (type xai-str-set (map str bool))
 (type xai-int-set (map i64 bool))
 (type xai-str-int-map (map str i64))
+(type xai-blk-meta-map (map str (pair bool bool)))
 (type xai-int-int-map (map i64 i64))
 (type xai-int-list-map (map i64 xai-int-list))
 (type xai-dom-map (map i64 xai-int-set))
@@ -776,7 +777,8 @@
       "rt_b_map_get_raw" "rt_b_map_has_raw" "rt_b_map_has_sym_raw" "rt_map_get_str_range"
       "rt_b_string_eq_at" "rt_b_string_find" "rt_b_slice_eq" "rt_str_range_eq"
       "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
-      "rt_val_to_i64" "rt_val_to_raw_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap")
+      "rt_val_to_i64" "rt_val_to_raw_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap"
+      "rt_tail_guard_chk")
     (map)))
 
 ;; Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
@@ -2892,15 +2894,24 @@
     (let* ((ins (at imap idx))
            (op (car ins))
            (prev (if (and (fx> idx 0) (not (has bstarts idx))) (at imap (fx- idx 1)) nil))
+           (prev2 (if (and (fx>= idx 2) (not (has bstarts idx)) (not (has bstarts (fx- idx 1))))
+                    (at imap (fx- idx 2)) nil))
+           (tg-direct-tgt (if (and (fx= op 7) (equal (nth 1 ins) "rt_tail_guard")
+                                   (not (null prev)) (fx= (car prev) 4) (fx= (nth 1 prev) 0)
+                                   (not (null prev2)) (fx= (car prev2) 15) (fx= (nth 1 prev2) 11)
+                                   (stringp (nth 2 prev2)))
+                            (nth 2 prev2) nil))
+           (tg-indirect-p (and (fx= op 7) (equal (nth 1 ins) "rt_tail_guard") (null tg-direct-tgt)))
            (fr2 (if (and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
                   t is-framed))
            (alloc2 (if (or (and (or (fx= op 11) (fx= op 12) (fx= op 1) (fx= op 14))
                                 (fx= (nth 1 ins) 12))
                            (and (fx= op 9) (equal (nth 1 ins) "rt_alloc")))
                      t has-alloc))
-           ;; Check indirect calls or non-jtbl indirect tail jumps
+           ;; Check indirect calls or non-jtbl indirect tail jumps (including indirect rt_tail_guard)
            (ind2 (cond
                    ((fx= op 59) t)
+                   (tg-indirect-p t)
                    ((fx= op 60)
                     (if (null (xav-jtbl-label-at imap 0 idx (nth 1 ins))) t has-ind))
                    (t has-ind)))
@@ -2916,6 +2927,11 @@
                            (tgt (if (and (equal tgt0 "rt_b_vec_ref") is-vref0)
                                   "rt_b_vec_ref_idx0" tgt0)))
                       (if (xav-trap-label-p tgt) callees (cons tgt callees))))
+                   (tg-indirect-p callees)
+                   ((not (null tg-direct-tgt))
+                    (if (or (has l2b (xav-lbl-key tg-direct-tgt)) (xav-trap-label-p tg-direct-tgt))
+                      callees
+                      (cons tg-direct-tgt callees)))
                    ((or (fx= op 7) (fx= op 8))
                     (let* ((tgt0 (nth 1 ins))
                            (tgt (if (and (equal tgt0 "rt_b_vec_ref") is-vref0)
@@ -4548,60 +4564,87 @@
                (t
                 (xav-air-parse-blk-body rem (cons pi insts-acc) fn-name bname))))))))))
 
-;; Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-(def xav-air-parse-blocks-loop ((forms any) (bid i64) (blks list) (b2i xai-str-int-map) (b2a xai-str-int-map) (fn-name str))
+;; Return true when a block's `(attrs ...)` clause list contains the `handler` attribute.
+(def xav-air-battrs-has-handler-p ((xs list)) -> bool
+  (cond
+    ((null xs) nil)
+    ((let ((a (car xs)))
+       (or (equal (xav-air-id a) "handler")
+           (and (pairp a) (equal (xav-air-id (car a)) "handler"))))
+     t)
+    (t (xav-air-battrs-has-handler-p (cdr xs)))))
+
+;; Return true when every parsed block parameter `(name . ty-str)` has type `"val"`.
+(def xav-air-all-val-params-p ((ps xai-str-pair-list)) -> bool
+  (cond
+    ((null ps) t)
+    ((equal (cdr (car ps)) "val") (xav-air-all-val-params-p (cdr ps)))
+    (t nil)))
+
+;; Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions
+;; while populating block ID, arity, and `(is-handler . all-val-p)` metadata maps.
+(def xav-air-parse-blocks-loop ((forms any) (bid i64) (blks list) (b2i xai-str-int-map) (b2a xai-str-int-map) (b2h xai-blk-meta-map) (fn-name str))
   (cond
     ((null forms)
      (if (fx= bid 0)
-       (values nil nil nil nil (cat fn-name ": function has zero blocks"))
-       (values t (reverse blks) b2i b2a nil)))
+       (values nil nil nil nil nil (cat fn-name ": function has zero blocks"))
+       (values t (reverse blks) b2i b2a b2h nil)))
     ((not (pairp forms))
-     (values nil nil nil nil (cat fn-name ": malformed block list (dotted tail)")))
+     (values nil nil nil nil nil (cat fn-name ": malformed block list (dotted tail)")))
     (t
      (let ((f (car forms)))
        (if (not (and (pairp f) (equal (xav-air-id (car f)) "block") (fx>= (xav-list-len f) 3)))
-         (values nil nil nil nil (cat fn-name ": expected (block <name> (<params>...) ...)"))
+         (values nil nil nil nil nil (cat fn-name ": expected (block <name> (<params>...) ...)"))
          (let ((bname (xav-air-id (nth 1 f)))
                (pform (nth 2 f))
                (body0 (cdr (cdr (cdr f)))))
            (cond
              ((null bname)
-              (values nil nil nil nil (cat fn-name ": invalid block name")))
+              (values nil nil nil nil nil (cat fn-name ": invalid block name")))
              ((has b2i bname)
-              (values nil nil nil nil (cat fn-name ": duplicate block name " bname)))
+              (values nil nil nil nil nil (cat fn-name ": duplicate block name " bname)))
              (t
               (bind (ok-p bparams err-p)
                 (if (null pform) (values t nil nil) (xav-air-parse-params-loop pform nil))
                 (if (null ok-p)
-                  (values nil nil nil nil (cat fn-name "/" bname ": " err-p))
+                  (values nil nil nil nil nil (cat fn-name "/" bname ": " err-p))
                   (let ((has-battrs (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))))
                     (if (and has-battrs (or (fx< (xav-list-len (car body0)) 1) (not (xav-air-clauses-proper-p (cdr (car body0))))))
-                      (values nil nil nil nil (cat fn-name "/" bname ": malformed block (attrs ...)"))
-                      (let ((body (if has-battrs (cdr body0) body0)))
+                      (values nil nil nil nil nil (cat fn-name "/" bname ": malformed block (attrs ...)"))
+                      (let ((is-hnd (if has-battrs (xav-air-battrs-has-handler-p (cdr (car body0))) nil))
+                            (all-val (xav-air-all-val-params-p bparams))
+                            (body (if has-battrs (cdr body0) body0)))
                         (bind (ok-b insts term err-b) (xav-air-parse-blk-body body nil fn-name bname)
                           (if (null ok-b)
-                            (values nil nil nil nil err-b)
+                            (values nil nil nil nil nil err-b)
                             (xav-air-parse-blocks-loop (cdr forms) (fx+ bid 1)
                               (cons (list bid bname bparams insts term) blks)
                               (put b2i bname bid)
                               (put b2a bname (xav-list-len bparams))
+                              (put b2h bname (cons is-hnd all-val))
                               fn-name))))))))))))))))
 
-;; Check all block targets in a block (terminator + embedded (blk ...) ops) & build succs/preds
-(def xav-air-check-tgt-list ((tgts (list (pair str list))) (b2i xai-str-int-map) (b2a xai-str-int-map) (fn-name str) (bname str) (succs-acc xai-int-list))
+;; Check all block targets in a block (terminator or embedded `(blk ...)` ops) & build succs/preds.
+;; When `allow-omit-p` is true (`h.catch.enter` handler targets), the target must carry `(attrs handler)`
+;; and an empty argument list is accepted only when every target block parameter has type `val`.
+(def xav-air-check-tgt-list ((tgts (list (pair str list))) (b2i xai-str-int-map) (b2a xai-str-int-map) (b2h xai-blk-meta-map) (fn-name str) (bname str) (allow-omit-p bool) (succs-acc xai-int-list))
   (if (null tgts)
     (values t (reverse succs-acc) nil)
     (let* ((t1 (car tgts))
            (tn (car t1))
            (targs (cdr t1)))
-      (cond
-        ((not (has b2i tn))
-         (values nil nil (cat fn-name "/" bname ": branch/jump to non-existent block '" tn "'")))
-        ((not (fx= (xav-list-len targs) (get b2a tn)))
-         (values nil nil (cat fn-name "/" bname ": block arg arity mismatch to '" tn
-                              "' (got " (str (xav-list-len targs)) ", want " (str (get b2a tn)) ")")))
-        (t
-         (xav-air-check-tgt-list (cdr tgts) b2i b2a fn-name bname (cons (get b2i tn) succs-acc)))))))
+      (if (not (has b2i tn))
+        (values nil nil (cat fn-name "/" bname ": branch/jump to non-existent block '" tn "'"))
+        (let ((hm (get-or b2h tn (cons nil nil))))
+          (cond
+            ((and allow-omit-p (not (car hm)))
+             (values nil nil (cat fn-name "/" bname ": h.catch.enter target '" tn "' must carry (attrs handler)")))
+            ((and (not (and allow-omit-p (null targs) (cdr hm)))
+                  (not (fx= (xav-list-len targs) (get b2a tn))))
+             (values nil nil (cat fn-name "/" bname ": block arg arity mismatch to '" tn
+                                  "' (got " (str (xav-list-len targs)) ", want " (str (get b2a tn)) ")")))
+            (t
+             (xav-air-check-tgt-list (cdr tgts) b2i b2a b2h fn-name bname allow-omit-p (cons (get b2i tn) succs-acc)))))))))
 
 ;; Extract all block-reference operands (e.g. exception/catch handler targets) embedded inside a block's non-terminator instructions.
 (def xav-air-collect-inst-blk-refs ((insts list) (acc (list (pair str list)))) -> (list (pair str list))
@@ -4610,8 +4653,19 @@
     (xav-air-collect-inst-blk-refs (cdr insts)
       (xav-append-fast (xav-air-collect-blk-opnds-loop (nth 2 (car insts)) nil) acc))))
 
-;; Validate every block's terminator and instruction block-references against `b2i`/`b2a` and build the CFG successor and predecessor maps.
-(def xav-air-build-cfg-loop ((blks list) (b2i xai-str-int-map) (b2a xai-str-int-map) (fn-name str) (succs-m xai-int-list-map) (preds-m xai-int-list-map))
+;; Partition embedded `(blk ...)` operands in non-terminator instructions into `(catch-targets . other-targets)`.
+(def xav-air-partition-inst-blk-refs ((insts list) (hacc (list (pair str list))) (oacc (list (pair str list)))) -> (pair (list (pair str list)) (list (pair str list)))
+  (if (null insts)
+    (cons hacc oacc)
+    (let* ((ins (car insts))
+           (op (nth 1 ins))
+           (refs (xav-air-collect-blk-opnds-loop (nth 2 ins) nil)))
+      (if (equal op "h.catch.enter")
+        (xav-air-partition-inst-blk-refs (cdr insts) (xav-append-fast refs hacc) oacc)
+        (xav-air-partition-inst-blk-refs (cdr insts) hacc (xav-append-fast refs oacc))))))
+
+;; Validate every block's terminator and instruction block-references against `b2i`/`b2a`/`b2h` and build the CFG successor and predecessor maps.
+(def xav-air-build-cfg-loop ((blks list) (b2i xai-str-int-map) (b2a xai-str-int-map) (b2h xai-blk-meta-map) (fn-name str) (succs-m xai-int-list-map) (preds-m xai-int-list-map))
   (if (null blks)
     (values t succs-m preds-m nil)
     (let* ((blk (car blks))
@@ -4622,14 +4676,21 @@
       (bind (ok-t ttgts _tv err-t) (xav-air-term-info term)
         (if (null ok-t)
           (values nil succs-m preds-m (cat fn-name "/" bname ": " err-t))
-          (let ((htgts (xav-air-collect-inst-blk-refs insts nil)))
-            (bind (ok-s sids err-s)
-              (xav-air-check-tgt-list (xav-append-fast ttgts htgts) b2i b2a fn-name bname nil)
+          (let* ((irefs (xav-air-partition-inst-blk-refs insts nil nil))
+                 (htgts (car irefs))
+                 (otgts (cdr irefs)))
+            (bind (ok-s sids1 err-s)
+              (xav-air-check-tgt-list (xav-append-fast ttgts otgts) b2i b2a b2h fn-name bname nil nil)
               (if (null ok-s)
                 (values nil succs-m preds-m err-s)
-                (let ((pm2 (xav-air-add-preds sids bid preds-m)))
-                  (xav-air-build-cfg-loop (cdr blks) b2i b2a fn-name
-                    (put succs-m bid sids) pm2))))))))))
+                (bind (ok-h sids2 err-h)
+                  (xav-air-check-tgt-list htgts b2i b2a b2h fn-name bname t nil)
+                  (if (null ok-h)
+                    (values nil succs-m preds-m err-h)
+                    (let* ((sids (xav-append-fast sids1 sids2))
+                           (pm2 (xav-air-add-preds sids bid preds-m)))
+                      (xav-air-build-cfg-loop (cdr blks) b2i b2a b2h fn-name
+                        (put succs-m bid sids) pm2))))))))))))
 
 ;; Record `from-b` as a CFG predecessor for each successor block ID in `sids`.
 (def xav-air-add-preds ((sids xai-int-list) (from-b i64) (preds-m xai-int-list-map)) -> xai-int-list-map
@@ -5039,10 +5100,10 @@
              (let ((bforms (if (and (pairp body0) (pairp (car body0)) (equal (xav-air-id (car (car body0))) "attrs"))
                              (cdr body0)
                              body0)))
-               (bind (ok-bs blks b2i b2a err-bs) (xav-air-parse-blocks-loop bforms 0 nil (map) (map) fn-name)
+               (bind (ok-bs blks b2i b2a b2h err-bs) (xav-air-parse-blocks-loop bforms 0 nil (map) (map) (map) fn-name)
                  (if (null ok-bs)
                    (values nil err-bs)
-                   (bind (ok-cfg succs-m preds-m err-cfg) (xav-air-build-cfg-loop blks b2i b2a fn-name (map) (map))
+                   (bind (ok-cfg succs-m preds-m err-cfg) (xav-air-build-cfg-loop blks b2i b2a b2h fn-name (map) (map))
                      (if (null ok-cfg)
                        (values nil err-cfg)
                        (let* ((fp-m (xav-air-p1-add-param-ptrs-all fparams (map)))
@@ -6755,7 +6816,28 @@
       (list 0 "xfn_aneg50")
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 512)
       (list 142 5 -8 55)
-      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 43. h.catch.enter target missing (attrs handler) must be rejected
+    (cons "air-neg-catch-nonhandler"
+      '(air-module m
+         (func f ((x val)) -> (val)
+           (block entry ((x val))
+             (h.catch.enter (blk hnd))
+             (h.catch.exit)
+             (ret x))
+           (block hnd ((y val))
+             (ret y)))))
+    ;; 44. h.catch.enter omitted-arg target with non-val (ptr) block param must be rejected
+    (cons "air-neg-catch-ptr-param"
+      '(air-module m
+         (func f ((x val)) -> (val)
+           (block entry ((x val))
+             (h.catch.enter (blk hnd))
+             (h.catch.exit)
+             (ret x))
+           (block hnd ((p ptr))
+             (attrs handler)
+             (ret x)))))))
 
 ;; Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 ;; Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.

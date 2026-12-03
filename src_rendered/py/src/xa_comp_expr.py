@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 804 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 809 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -126,12 +126,76 @@ def xa_cg_emit_type_guard(pt, reg, scr, scr2, allowbig, mod):
 def xa_cg_scalar_return_p(ctx, mod):
     return al_equal(xa_cmod_declared_retcnt(xa_fnctx_xfcfn(ctx), mod), 1)
 
-# Downgrade tail calls to scalar-tail when a single-return caller invokes a callee that may yield multiple values.
-def xa_cg_call_tail_mode(callee, intail, ctx, mod):
-    if (al_equal(intail, True) and al_truthy(xa_cg_scalar_return_p(ctx, mod)) and (not al_truthy(xa_o2_callee_single_ret_p(callee, mod)))):
-        return sym("scalar-tail")
+# Map legacy return-guard + scalar-return flag to rt_tail_guard descriptor code:
+# nil (plain tail jump), 0..16 (O(1)-stack trampoline), or 'unsupported (struct/ADT guard).
+def xa_cg_tail_guard_code(rg, scalar_p):
+    if (rg is None):
+        if al_truthy(scalar_p):
+            return 0
+        else:
+            return None
+    elif al_equal(rg, 1):
+        return 1
+    elif al_equal(rg, "f64"):
+        return 2
+    elif al_equal(rg, "str"):
+        return 3
+    elif al_equal(rg, "sym"):
+        return 4
+    elif al_equal(rg, "pair"):
+        return 5
+    elif al_equal(rg, "list"):
+        return 6
+    elif al_equal(rg, "vec"):
+        return 7
+    elif al_equal(rg, "map"):
+        return 8
+    elif al_equal(rg, "fn"):
+        return 9
+    elif al_equal(rg, "slice"):
+        return 10
+    elif al_equal(rg, "pid"):
+        return 11
+    elif al_equal(rg, "i64-vec"):
+        return 12
+    elif al_equal(rg, "f64-vec"):
+        return 13
+    elif al_equal(rg, "f32-vec"):
+        return 14
+    elif al_equal(rg, "i32-vec"):
+        return 15
+    elif al_equal(rg, "u8-vec"):
+        return 16
     else:
+        return sym("unsupported")
+
+# True when a direct callee already enforces caller's return type guard `rg` itself.
+def xa_cg_callee_covers_retguard_p(callee, rg, mod):
+    if (rg is None):
+        return True
+    else:
+        crt = xa_typ_fn_ret(callee, mod)
+        if (al_equal(crt, rg) and al_equal(xa_cmod_declared_retcnt(callee, mod), 1)):
+            if al_equal(rg, 1):
+                frec = xa_sb_get_val(callee, xa_cmod_xcmfuns(mod))
+                return (al_bool((not (frec is None))) and al_bool((xa_body_is_raw_i64_ref_p(nth(3, frec)) is None)))
+            else:
+                return True
+        else:
+            return None
+
+# Classify a direct tail call as `'tail-jmp` (covered single-return) or `'scalar-tail` (needs truncation/guard).
+def xa_cg_call_tail_mode(callee, intail, ctx, mod):
+    if (not al_equal(intail, True)):
         return intail
+    else:
+        rg = xa_cmod_retguard(mod)
+        need_trunc = (al_bool((not al_truthy(xa_o2_callee_single_ret_p(callee, mod)))) if al_truthy(xa_cg_scalar_return_p(ctx, mod)) else None)
+        need_rg = (al_bool((not (rg is None))) and al_bool((not al_truthy(xa_cg_callee_covers_retguard_p(callee, rg, mod)))))
+        if ((need_trunc is None) and (need_rg is None)):
+            return sym("tail-jmp")
+        else:
+            return sym("scalar-tail")
 
 # Finalize expression codegen in tail or mv-let mode by clearing MV state, checking return guards, and emitting epilogue/ret.
 def xa_finish_tail(intail, ctx, mod):
@@ -4951,12 +5015,20 @@ def xa_cg_self_tco_spill_body(chg, ctx, mod):
         else:
             return xa_cg_self_tco_spill_std(cargs, clocs, chg, ctx, mod)
 
+# Tear down the callee-saved frame and jump through `rt_tail_guard` with target label `flbl` and guard code `tg`.
+def xa_emit_tail_guard_jmp_to(flbl, tg, mod):
+    return xa_emit(mod, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), lea_rip(11, flbl), mov_ri(0, tg), jmp("rt_tail_guard"))
+
 # Emit the final call or tail-call jump (restoring callee-saved frame) to a direct user function label.
 def xa_cg_defun_finish(flbl, intail, ctx, mod):
-    if (al_equal(intail, True) and (xa_cmod_retguard(mod) is None)):
+    if (al_eq(intail, sym("tail-jmp")) or (al_equal(intail, True) and (xa_cmod_retguard(mod) is None))):
         return cons(ctx, xa_emit_tail_jmp_to(flbl, xa_emit_prof_exit_in(ctx, mod)))
     elif (al_equal(intail, True) or al_eq(intail, sym("scalar-tail"))):
-        return cons(ctx, xa_finish_tail(True, ctx, xa_emit(mod, call(flbl))))
+        tg = xa_cg_tail_guard_code(xa_cmod_retguard(mod), xa_cg_scalar_return_p(ctx, mod))
+        if (numberp(tg) and (xa_fnctx_xfcleaf(ctx) is None)):
+            return cons(ctx, xa_emit_tail_guard_jmp_to(flbl, tg, xa_emit_prof_exit_in(ctx, mod)))
+        else:
+            return cons(ctx, xa_finish_tail(True, ctx, xa_emit(mod, call(flbl))))
     else:
         m0 = xa_clear_mv_if2(intail, mod)
         return cons(ctx, xa_emit(m0, call(flbl)))
@@ -5344,63 +5416,51 @@ def xa_cg_defun_call0(hname, flbl, intail, ctx, mod):
 def xa_emit_tail_jmp_to(flbl, mod):
     return xa_emit(mod, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), jmp(flbl))
 
-# Compile a higher-order closure call, staging the closure and reverse-order args for `rt_call_clo` or fast fixed-arity tail jump.
+# Compile a higher-order closure call, lowering unshadowed known-fn tail calls directly and using `rt_tail_guard` for O(1) tail calls.
 def xa_cg_indirect_call(fnexpr, args, intail, ctx, mod):
-    argc = xa_list_len(args)
-    saved = xa_fnctx_xfcslot(ctx)
-    tot = (argc + 1)
-    sp = xa_ctx_alloc_slots(tot, ctx)
-    base = head(sp)
-    ctx1 = tail(sp)
-    fnslot = (base + argc)
-    arg0sl = (fnslot - 1)
-    rfn = xa_cg_expr(fnexpr, None, ctx1, mod)
-    ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), rfn)
-    m1 = xa_emit(tail(rfn), mov_mr(5, xa_slot_off(fnslot), 0))
-    ev = xa_cg_eval_args_rev_slots(args, arg0sl, ctx2, m1)
-    ctx3 = xa_ctx_restore_car(saved, ev)
-    m2 = tail(ev)
-    m3 = xa_emit(m2, mov_rm(7, 5, xa_slot_off(fnslot)))
-    m4 = xa_emit(m3, mov_ri(6, argc))
-    aoff = xa_slot_off(arg0sl)
-    m5 = xa_emit(m4, lea_rm(2, 5, aoff))
-    if al_equal(intail, True):
-        if ((xa_cmod_retguard(m5) is None) and (not al_truthy(xa_cg_scalar_return_p(ctx3, m5))) and (argc <= 1030)):
-            return xa_cg_indirect_tail(argc, fnslot, ctx3, m5)
-        else:
-            m6 = xa_emit(m5, call("rt_call_clo"))
-            return cons(ctx3, xa_finish_tail(True, ctx3, m6))
+    if (al_equal(intail, True) and symbolp(fnexpr) and (not (fnexpr is None)) and (not al_eq(fnexpr, True)) and al_truthy((lambda fnm: (((lambda frec: (al_bool((not (frec is None))) and al_equal(xa_list_len(args), nth(1, frec))))(xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod))) if (xa_lex_lookup(fnm, xa_fnctx_xfcenv(ctx)) is None) else None) if (not al_truthy(xa_bi_alias_p(fnm))) else None))(str(fnexpr)))):
+        fnm = str(fnexpr)
+        return xa_cg_defun_call(fnm, xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod)), args, intail, ctx, mod)
     else:
-        return cons(ctx3, xa_emit(m5, xa_clear_mv_if2(intail), call("rt_call_clo")))
+        argc = xa_list_len(args)
+        saved = xa_fnctx_xfcslot(ctx)
+        tot = (argc + 1)
+        sp = xa_ctx_alloc_slots(tot, ctx)
+        base = head(sp)
+        ctx1 = tail(sp)
+        fnslot = (base + argc)
+        arg0sl = (fnslot - 1)
+        rfn = xa_cg_expr(fnexpr, None, ctx1, mod)
+        ctx2 = xa_ctx_restore_car(xa_fnctx_xfcslot(ctx1), rfn)
+        m1 = xa_emit(tail(rfn), mov_mr(5, xa_slot_off(fnslot), 0))
+        ev = xa_cg_eval_args_rev_slots(args, arg0sl, ctx2, m1)
+        ctx3 = xa_ctx_restore_car(saved, ev)
+        m2 = tail(ev)
+        m3 = xa_emit(m2, mov_rm(7, 5, xa_slot_off(fnslot)))
+        m4 = xa_emit(m3, mov_ri(6, argc))
+        aoff = xa_slot_off(arg0sl)
+        m5 = xa_emit(m4, lea_rm(2, 5, aoff))
+        if al_equal(intail, True):
+            tg = xa_cg_tail_guard_code(xa_cmod_retguard(m5), xa_cg_scalar_return_p(ctx3, m5))
+            if ((not al_eq(tg, sym("unsupported"))) and (argc <= 1030) and (xa_fnctx_xfcleaf(ctx3) is None)):
+                return xa_cg_indirect_tail(argc, fnslot, tg, ctx3, m5)
+            else:
+                m6 = xa_emit(m5, call("rt_call_clo"))
+                return cons(ctx3, xa_finish_tail(True, ctx3, m6))
+        else:
+            return cons(ctx3, xa_emit(m5, xa_clear_mv_if2(intail), call("rt_call_clo")))
 
-# Emit tail-call dispatch for indirect calls: jump directly to closure code on tag-4 exact-arity match, else call `rt_call_clo`.
-def xa_cg_indirect_tail(argc, fnslot, ctx, mod):
+# Emit tail-call dispatch for indirect calls: jump directly (or via `rt_tail_guard`) on tag-4 exact-arity match, else call `rt_call_clo`.
+def xa_cg_indirect_tail(argc, fnslot, tg, ctx, mod):
     lp = xa_cmod_label(".Lit_v_", mod)
     lvar = head(lp)
-    __th_1 = lp
-    __th_2 = tail(__th_1)
-    __th_3 = xa_cmod_emit([1, 0, 7], __th_2)
-    __th_4 = xa_cmod_emit([31, 0, 7], __th_3)
-    __th_5 = xa_cmod_emit([10, 0, 4], __th_4)
-    __th_6 = xa_cmod_emit([5, "ne", lvar], __th_5)
-    __th_7 = xa_cmod_emit([2, 0, 7, 12], __th_6)
-    __th_8 = xa_cmod_emit([10, 0, argc], __th_7)
-    __th_9 = xa_cmod_emit([5, "ne", lvar], __th_8)
-    __th_10 = xa_emit_prof_exit_in(ctx, __th_9)
-    __th_11 = xa_cmod_emit([1, 10, 7], __th_10)
-    __th_12 = xa_cg_ind_tail_extra(argc, fnslot, __th_11)
-    __th_13 = xa_cg_ind_tail_regs(argc, fnslot, 0, __th_12)
-    __th_14 = xa_cmod_emit([2, 11, 10, 4], __th_13)
-    __th_15 = xa_cmod_emit([2, 15, 5, -32], __th_14)
-    __th_16 = xa_cmod_emit([2, 14, 5, -24], __th_15)
-    __th_17 = xa_cmod_emit([2, 3, 5, -16], __th_16)
-    __th_18 = xa_cmod_emit([1, 4, 5], __th_17)
-    __th_19 = xa_cmod_emit([19, 5], __th_18)
-    __th_20 = xa_cmod_emit([60, 11], __th_19)
-    __th_21 = xa_cmod_emit([0, lvar], __th_20)
-    __th_22 = xa_cmod_emit([9, "rt_call_clo"], __th_21)
-    __th_23 = xa_finish_tail(True, ctx, __th_22)
-    return cons(ctx, __th_23)
+    m1 = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: (lambda __th_5: (lambda __th_6: (lambda __th_7: (lambda __th_8: (lambda __th_9: (lambda __th_10: (lambda __th_11: (lambda __th_12: (lambda __th_13: (lambda __th_14: (lambda __th_15: (lambda __th_16: (lambda __th_17: (lambda __th_18: xa_cmod_emit([19, 5], __th_18))(xa_cmod_emit([1, 4, 5], __th_17)))(xa_cmod_emit([2, 3, 5, -16], __th_16)))(xa_cmod_emit([2, 14, 5, -24], __th_15)))(xa_cmod_emit([2, 15, 5, -32], __th_14)))(xa_cmod_emit([2, 11, 10, 4], __th_13)))(xa_cg_ind_tail_regs(argc, fnslot, 0, __th_12)))(xa_cg_ind_tail_extra(argc, fnslot, __th_11)))(xa_cmod_emit([1, 10, 7], __th_10)))(xa_emit_prof_exit_in(ctx, __th_9)))(xa_cmod_emit([5, "ne", lvar], __th_8)))(xa_cmod_emit([10, 0, argc], __th_7)))(xa_cmod_emit([2, 0, 7, 12], __th_6)))(xa_cmod_emit([5, "ne", lvar], __th_5)))(xa_cmod_emit([10, 0, 4], __th_4)))(xa_cmod_emit([31, 0, 7], __th_3)))(xa_cmod_emit([1, 0, 7], __th_2)))(tail(__th_1)))(lp)
+    m2 = (xa_cmod_emit([60, 11], m1) if (tg is None) else (lambda __th_1: (lambda __th_2: xa_cmod_emit([7, "rt_tail_guard"], __th_2))(xa_cmod_emit([4, 0, tg], __th_1)))(m1))
+    __th_1 = m2
+    __th_2 = xa_cmod_emit([0, lvar], __th_1)
+    __th_3 = xa_cmod_emit([9, "rt_call_clo"], __th_2)
+    __th_4 = xa_finish_tail(True, ctx, __th_3)
+    return cons(ctx, __th_4)
 
 # Stage arguments beyond index 5 into `gs:[512+]` for an indirect fixed-arity tail jump.
 def xa_cg_ind_tail_extra(argc, fnslot, mod):
@@ -6965,39 +7025,64 @@ def xa_cg_f64_builtin(hname, binfo, args, argc, intail, ctx, mod):
     else:
         return xa_cg_fixed2(nth(1, binfo), args, intail, ctx, mod)
 
-# Compile `(apply fn arg ... list)`, staging reverse-order arguments and using `xa-cg-apply-tail` for constant-stack tail calls.
-def xa_cg_apply_builtin_over(args, intail, ctx, mod):
-    argc = xa_list_len(args)
-    saved = xa_fnctx_xfcslot(ctx)
-    sp = xa_ctx_alloc_slots(argc, ctx)
-    base = head(sp)
-    ctx1 = tail(sp)
-    topsl = ((base + argc) - 1)
-    ev = xa_cg_eval_args_rev_slots(args, topsl, ctx1, mod)
-    ctx2 = xa_ctx_restore_car(saved, ev)
-    m0 = xa_clear_mv_if2(intail, tail(ev))
-    m1 = xa_emit(m0, mov_ri(7, argc))
-    m2 = xa_emit(m1, lea_rm(6, 5, xa_slot_off(topsl)))
-    if (al_equal(intail, True) and (argc >= 2) and (xa_cmod_retguard(m2) is None) and (not al_truthy(xa_cg_scalar_return_p(ctx2, m2))) and (xa_cmod_xcmprof(m2) is None)):
-        return xa_cg_apply_tail(argc, topsl, ctx2, m2)
+# Flatten prefix arguments and trailing `(list ...)` elements from an `apply` call into a direct argument list.
+def xa_cg_apply_spread_args(args, acc):
+    if (tail(args) is None):
+        return xa_append_fast(reverse(acc), tail(head(args)))
     else:
-        m3 = xa_emit(m2, call("rt_b_apply"))
-        if al_equal(intail, 2):
-            return cons(ctx2, m3)
+        return xa_cg_apply_spread_args(tail(args), cons(head(args), acc))
+
+# True when `(apply fn p... (list ...))` targets an unshadowed known user function with matching spread arity.
+def xa_cg_apply_direct_fn_p(args, ctx, mod):
+    if (pairp(args) and pairp(tail(args)) and al_truthy(xa_proper_list_p(args)) and symbolp(head(args)) and (not (head(args) is None)) and (not al_eq(head(args), True))):
+        fnm = str(head(args))
+        l = head(reverse(args))
+        return ((((((((lambda frec: (al_bool((not (frec is None))) and al_equal(xa_list_len(xa_cg_apply_spread_args(tail(args), None)), nth(1, frec))))(xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod))) if al_truthy(xa_unshadowed_builtin_p("list", ctx, mod)) else None) if al_equal(str(head(l)), "list") else None) if symbolp(head(l)) else None) if al_truthy(xa_proper_list_p(l)) else None) if pairp(l) else None) if (xa_lex_lookup(fnm, xa_fnctx_xfcenv(ctx)) is None) else None) if (not al_truthy(xa_bi_alias_p(fnm))) else None)
+    else:
+        return None
+
+# Compile `(apply fn arg ... list)`, lowering known-fn `(list ...)` tail calls directly and using `xa-cg-apply-tail` for O(1) tail calls.
+def xa_cg_apply_builtin_over(args, intail, ctx, mod):
+    if (al_equal(intail, True) and al_truthy(xa_cg_apply_direct_fn_p(args, ctx, mod))):
+        fnm = str(head(args))
+        frec = xa_sb_get_val(fnm, xa_cmod_xcmfuns(mod))
+        sargs = xa_cg_apply_spread_args(tail(args), None)
+        return xa_cg_defun_call(fnm, frec, sargs, intail, ctx, mod)
+    else:
+        argc = xa_list_len(args)
+        saved = xa_fnctx_xfcslot(ctx)
+        sp = xa_ctx_alloc_slots(argc, ctx)
+        base = head(sp)
+        ctx1 = tail(sp)
+        topsl = ((base + argc) - 1)
+        ev = xa_cg_eval_args_rev_slots(args, topsl, ctx1, mod)
+        ctx2 = xa_ctx_restore_car(saved, ev)
+        m0 = xa_clear_mv_if2(intail, tail(ev))
+        m1 = xa_emit(m0, mov_ri(7, argc))
+        m2 = xa_emit(m1, lea_rm(6, 5, xa_slot_off(topsl)))
+        tg = xa_cg_tail_guard_code(xa_cmod_retguard(m2), xa_cg_scalar_return_p(ctx2, m2))
+        if (al_equal(intail, True) and (argc >= 2) and (not al_eq(tg, sym("unsupported"))) and (xa_cmod_xcmprof(m2) is None) and (xa_fnctx_xfcleaf(ctx2) is None)):
+            return xa_cg_apply_tail(argc, topsl, tg, ctx2, m2)
         else:
-            return cons(ctx2, xa_finish_tail(intail, ctx2, m3))
+            m3 = xa_emit(m2, call("rt_b_apply"))
+            if al_equal(intail, 2):
+                return cons(ctx2, m3)
+            else:
+                return cons(ctx2, xa_finish_tail(intail, ctx2, m3))
 
 # Tail-position apply: rt_apply_tp stages a fixed-arity closure call into the argument registers (r10 = closure);
-# the frame is then torn down exactly like xa-cg-indirect-tail and the callee is entered with a jump, so apply in tail
-# position runs in constant stack. Anything it declines (variadic/builtin-variadic target, arity mismatch, improper or
-# long list, non-closure) takes the ordinary rt_b_apply call, which also raises the precise error. Under --profile the
-# ordinary call is always used (the profiler exit sequence would clobber the staged argument registers).
-def xa_cg_apply_tail(argc, topsl, ctx, mod):
+# the frame is then torn down and entered with a jump (or via rt_tail_guard when a return-type guard or
+# single-value truncation applies), keeping tail apply O(1) stack. Anything declined falls back to rt_b_apply.
+def xa_cg_apply_tail(argc, topsl, tg, ctx, mod):
     lp = xa_cmod_label(".Lap_fb_", mod)
     lfb = head(lp)
     lp2 = xa_cmod_label(".Lap_mv_", tail(lp))
     lmv = head(lp2)
-    return cons(ctx, xa_emit(xa_emit(tail(lp2), call("rt_apply_tp")), cmp_ri(0, 0), jcc("e", lfb), mov_rm(11, 10, 4), mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), jmp_r(11), label(lfb), mov_ri(7, argc), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_apply"), mov_rgs(9, 224), cmp_rr(9, 4), jcc("ne", lmv), lea_rm(9, 5, 16), mov_gsr(224, 9), label(lmv), xa_finish_tail(True, ctx)))
+    m1 = xa_emit(xa_emit(tail(lp2), call("rt_apply_tp")), cmp_ri(0, 0), jcc("e", lfb), mov_rm(11, 10, 4), mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5))
+    m2 = (xa_emit(m1, jmp_r(11)) if (tg is None) else xa_emit(m1, mov_ri(0, tg), jmp("rt_tail_guard")))
+    m3 = xa_emit(m2, label(lfb), mov_ri(7, argc), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_apply"))
+    m4 = (xa_emit(m3, mov_rgs(9, 224), cmp_rr(9, 4), jcc("ne", lmv), lea_rm(9, 5, 16), mov_gsr(224, 9), label(lmv)) if (tg is None) else m3)
+    return cons(ctx, xa_finish_tail(True, ctx, m4))
 
 # Emit a 0-argument runtime helper call and finalize tail position.
 def xa_cg_fixed0(flbl, intail, ctx, mod):
