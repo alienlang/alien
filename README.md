@@ -178,9 +178,15 @@ pub fn unwrap_positive(opt: Option<i64>, fallback: i64) -> i64 {
     debug_assert!((fallback >= 0));
     let result = {
         match opt {
-            Option::None => { fallback }
-            Option::Some(v) if (v > 0) => { v }
-            Option::Some(_) => { fallback }
+            Option::None => {
+                fallback
+            }
+            Option::Some(v) if (v > 0) => {
+                v
+            }
+            Option::Some(_) => {
+                fallback
+            }
         }
     };
     debug_assert!((result >= 0));
@@ -195,25 +201,33 @@ pub fn unwrap_positive(opt: Option<i64>, fallback: i64) -> i64 {
 // [Alien pure view (go) | 2 fns, 1 structs | 0 effectful]
 package alien
 
-type Option[A any] interface { isOption() }
+type Option[A any] interface {
+	isOption()
+}
+
 type None[A any] struct{}
-type Some[A any] struct { Val A }
+type Some[A any] struct {
+	Val A
+}
 
 // Extracts a positive payload, falling back to a non-negative default.
 func unwrapPositive(opt Option[int64], fallback int64) int64 {
 	alAssert((fallback >= 0), "requires")
 	result := func() int64 {
 		__xar_m := opt
-		if func() bool { _, ok := __xar_m.(None); return ok }() {
+		if _, ok := __xar_m.(None); ok {
 			return fallback
-		} else if func() bool { _, ok := __xar_m.(Some); return ok }() && func(v any) bool { return (v > 0) }(__xar_m.(Some).Val) {
-			v := __xar_m.(Some).Val
-			return v
-		} else if func() bool { _, ok := __xar_m.(Some); return ok }() {
-			return fallback
-		} else {
-			return nil
 		}
+		if __xar_v, ok := __xar_m.(Some); ok {
+			v := __xar_v.Val
+			if (v > 0) {
+				return v
+			}
+		}
+		if _, ok := __xar_m.(Some); ok {
+			return fallback
+		}
+		return nil
 	}()
 	alAssert((result >= 0), "ensures")
 	return result
@@ -221,28 +235,38 @@ func unwrapPositive(opt Option[int64], fallback int64) int64 {
 // ... (semantics helpers & demo() omitted for brevity)
 ```
 
-**Erlang (`build/alien --file unwrap.aln --render erl`):**
+**Python (`build/alien --file unwrap.aln --render py`):**
 
-```erlang
-% [Alien pure view (erlang) | 2 fns, 1 structs | 0 effectful]
--module(alien_mod).
--export([unwrap_positive/2, demo/0]).
+```python
+# [Alien pure view (python) | 2 fns, 1 structs | 0 effectful]
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Generic, TypeVar
+A = TypeVar("A")
 
-%% -type option(A) :: {none} | {some, A}.
+@dataclass(frozen=True)
+class None_(Generic[A]):
+    pass
 
-%% Extracts a positive payload, falling back to a non-negative default.
-% -spec unwrap_positive(option(integer()), integer()) -> integer().
-unwrap_positive(Opt, Fallback) ->
-    al_assert((Fallback >= 0), "requires"),
-    Result_1 = case Opt of
-        {none} -> Fallback;
-        {some, V} when (V > 0) -> V;
-        {some, _} -> Fallback;
-        _ -> nil
-    end,
-    al_assert((Result_1 >= 0), "ensures"),
-    Result_1.
-%% ... (demo/0 & semantics helpers omitted for brevity)
+@dataclass(frozen=True)
+class Some(Generic[A]):
+    val: A
+
+Option = None_[A] | Some[A]
+
+# Extracts a positive payload, falling back to a non-negative default.
+def unwrap_positive(opt: Option[int], fallback: int) -> int:
+    assert (fallback >= 0), "requires"
+    match opt:
+        case None_():
+            result = fallback
+        case Some(v) if (v > 0):
+            result = v
+        case Some(_):
+            result = fallback
+    assert (result >= 0), "ensures"
+    return result
+# ... (demo() omitted for brevity)
 ```
 
 Configure Git so `git diff` automatically renders `.aln` files in your preferred language:
@@ -354,6 +378,20 @@ main() ->
 build/alien --file actors.aln --run main
 # => 369
 ```
+
+> **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic `defmacro` (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. Defining `await-pair` once lets every call site shrink from 7 lines of `spawn` / `recv-match` boilerplate down to a single expression (cutting LLM tokens across a codebase):
+>
+> ```lisp
+> (defmacro await-pair (fn a1 a2 ms)
+>   `(let* ((me# (self))
+>           (_1# (spawn ,fn (cons me# (list ,@a1))))
+>           (_2# (spawn ,fn (cons me# (list ,@a2)))))
+>      (+ (recv-match ((Result _ v#) v#) ((:after ,ms) 0))
+>         (recv-match ((Result _ v#) v#) ((:after ,ms) 0)))))
+>
+> (def main () !actors
+>   (await-pair worker (1 12) (2 15) 2000))  ; => 369
+> ```
 
 See [`examples/`](examples/) for full runnable demos covering modules/arenas/SIMD ([`hello_pure.aln`](examples/hello_pure.aln)), hygienic macros ([`macros_demo.aln`](examples/macros_demo.aln)), zero-copy multicore actors ([`multicore_actors.aln`](examples/multicore_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/multicore_actors.erl)), authenticated TCP actors ([`tcp_actors.aln`](examples/tcp_actors.aln) / [rendered Erlang](src_rendered/erlang/examples/tcp_actors.erl)), and sandboxed remote JIT ([`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
 

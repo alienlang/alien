@@ -110,11 +110,18 @@ pub fn xa_std_esc_run(s: Val, idx: Val, lim: Val) -> Val {
 /// Alternates raw string slices with escaped characters and appends the closing quote at lim.
 pub fn xa_std_esc_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
     let e = xa_std_esc_run(s, idx, lim);
-    let acc2 = (if (e > idx) { cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+    let acc2 = if (e > idx) {
+        cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+    } else {
+        acc
+    };
     if (e >= lim) {
         xa_std_join_rev(cons("\"", acc2))
     } else {
-        xa_std_esc_loop(s, (e + 1), lim, cons(xa_std_esc_char(al_at(s, e), (&s[e..(e + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), acc2))
+        xa_std_esc_loop(s, (e + 1), lim, cons(
+            xa_std_esc_char(al_at(s, e), (&s[e..(e + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            acc2
+        ))
     }
 }
 
@@ -499,7 +506,11 @@ pub fn xa_std_scan_run(s: Val, idx: Val, n: Val, term: Val) -> Val {
 /// Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 pub fn xa_std_scan_str(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val {
     let e = xa_std_scan_run(s, idx, n, term);
-    let acc2 = (if (e > idx) { cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+    let acc2 = if (e > idx) {
+        cons((&s[idx..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+    } else {
+        acc
+    };
     if ((e + 1) >= n) {
         if ((e < n) && (al_at(s, e) == term)) {
             cons((e + 1), xa_std_join_rev(acc2))
@@ -526,11 +537,18 @@ pub fn xa_std_read_delimited(s: Val, idx: Val, n: Val, term: Val) -> Val {
     if (end >= n) {
         xa_std_unclosed_token(term)
     } else if (al_at(s, end) == term) {
-        cons(al_wrap((end + 1)), (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        cons(
+            al_wrap((end + 1)),
+            (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        )
     } else if (al_wrap((end + 1)) >= n) {
         xa_std_unclosed_token(term)
     } else {
-        xa_std_scan_str_esc(s, end, n, (if (end > idx) { vec![(&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)] } else { None }), term)
+        xa_std_scan_str_esc(s, end, n, if (end > idx) {
+            vec![(&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)]
+        } else {
+            None
+        }, term)
     }
 }
 
@@ -622,7 +640,11 @@ pub fn xa_std_is_int_str(s: Val) -> Val {
 /// Validates an optional [eE][+-]?DIGITS exponent suffix, returning -1 if malformed or i unchanged if absent.
 pub fn xa_std_fl_exp_end(s: Val, i: Val, n: Val) -> Val {
     if ((i < n) && ((al_at(s, i) == 101) || (al_at(s, i) == 69))) {
-        let j = (if (((i + 1) < n) && ((al_at(s, (i + 1)) == 45) || (al_at(s, (i + 1)) == 43))) { (i + 2) } else { (i + 1) });
+        let j = if (((i + 1) < n) && ((al_at(s, (i + 1)) == 45) || (al_at(s, (i + 1)) == 43))) {
+            (i + 2)
+        } else {
+            (i + 1)
+        };
         let k = xa_std_f64_scan_digits(s, j, n);
         if (k == j) {
             -1
@@ -733,7 +755,15 @@ pub fn xa_std_build_list_rev(ritems: Val, acc: Val) -> Val {
 
 /// Checks whether a reversed frame has >= 3 items with a bare dot sentinel in penultimate position.
 pub fn xa_std_dot_penult_p(ritems: Val) -> Val {
-    (if pairp(ritems) { (if pairp(tail(ritems)) { (if pairp(tail(tail(ritems))) { xa_std_dot_p(nth(1, ritems)) } else { None }) } else { None }) } else { None })
+    if pairp(ritems) {
+        if pairp(tail(ritems)) {
+            (if pairp(tail(tail(ritems))) { xa_std_dot_p(nth(1, ritems)) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
@@ -841,7 +871,11 @@ pub fn xa_std_parse_loop(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: V
 /// Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 pub fn xa_std_parse_lisp_try(src: Val) -> Val {
     let n = src.len();
-    let start = (if ((n >= 2) && al_truthy(string_eq_at(src, 0, "#!"))) { xa_std_tok_comment(src, 2, n) } else { 0 });
+    let start = if ((n >= 2) && al_truthy(string_eq_at(src, 0, "#!"))) {
+        xa_std_tok_comment(src, 2, n)
+    } else {
+        0
+    };
     xa_std_parse_loop(src, start, n, None, None, 0, None)
 }
 
@@ -879,7 +913,30 @@ pub fn xa_std_sym_scan(s: Val, i: Val, n: Val) -> Val {
 pub fn xa_std_sym_needs_bar(s: Val) -> Val {
     let n = s.len();
     let cc = (if (n == 0) { 0 } else { al_at(s, 0) });
-    (if (n == 0) { true } else { (if (cc == 35) { true } else { (if ((cc == 46) && (n == 1)) { true } else { (if (s == "nil") { true } else { al_or((if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) { al_or(xa_std_is_int_str(s), || xa_std_fl_lit_p(s)) } else { None }), || xa_std_sym_scan(s, 0, n)) }) }) }) })
+    if (n == 0) {
+        true
+    } else {
+        if (cc == 35) {
+            true
+        } else {
+            if ((cc == 46) && (n == 1)) {
+                true
+            } else {
+                if (s == "nil") {
+                    true
+                } else {
+                    al_or(
+                        if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) {
+                            al_or(xa_std_is_int_str(s), || xa_std_fl_lit_p(s))
+                        } else {
+                            None
+                        },
+                        || xa_std_sym_scan(s, 0, n)
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
@@ -899,7 +956,11 @@ pub fn xa_std_sym_bar_run(s: Val, i: Val, n: Val) -> Val {
 /// Wraps a symbol name in |...| while escaping only '|' and '\' and slicing plain spans verbatim.
 pub fn xa_std_sym_bar_esc(s: Val, i: Val, n: Val, acc: Val) -> Val {
     let e = xa_std_sym_bar_run(s, i, n);
-    let acc2 = (if (e > i) { cons((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc) } else { acc });
+    let acc2 = if (e > i) {
+        cons((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
+    } else {
+        acc
+    };
     if (e >= n) {
         xa_std_join_rev(cons("|", acc2))
     } else {
@@ -1137,7 +1198,11 @@ pub fn xa_std_f64_parse(s: Val) -> Val {
     let e1 = xa_std_f64_scan_digits(s, i1, n);
     let dot = ((e1 < n) && (al_at(s, e1) == 46));
     let e2 = (if al_truthy(dot) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
-    let fs = (if al_truthy(dot) { (&s[(e1 + 1)..e2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { "" });
+    let fs = if al_truthy(dot) {
+        (&s[(e1 + 1)..e2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        ""
+    };
     xa_std_f64_from_digits(concat((&s[i1..e1] /* approximate: byte-string sub, panics off a UTF-8 boundary */), fs), fs.len(), xa_std_f64_exp(s, e2, n), ((c0 == 45) && ((e1 > i1) || (e2 > (e1 + 1)))))
 }
 
@@ -1173,17 +1238,37 @@ pub fn xa_std_jx_in(s: Val, i: Val, n: Val, lo: Val, hi: Val) -> Val {
 
 /// Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 pub fn xa_std_jx_seq4(s: Val, i: Val, n: Val, c: Val) -> Val {
-    (if al_truthy((if (c == 240) { xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) } else { (if (c == 244) { xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) } else { xa_std_jx_cont(s, al_wrap((i + 1)), n) }) })) { (if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) { xa_std_jx_cont(s, al_wrap((i + 3)), n) } else { None }) } else { None })
+    if al_truthy((if (c == 240) { xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) } else { (if (c == 244) { xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) } else { xa_std_jx_cont(s, al_wrap((i + 1)), n) }) })) {
+        if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) {
+            xa_std_jx_cont(s, al_wrap((i + 3)), n)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 pub fn xa_std_jx_seq3(s: Val, i: Val, n: Val, c: Val) -> Val {
     if (c == 224) {
-        (if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191)) { xa_std_jx_cont(s, al_wrap((i + 2)), n) } else { None })
+        if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191)) {
+            xa_std_jx_cont(s, al_wrap((i + 2)), n)
+        } else {
+            None
+        }
     } else if (c == 237) {
-        (if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159)) { xa_std_jx_cont(s, al_wrap((i + 2)), n) } else { None })
+        if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159)) {
+            xa_std_jx_cont(s, al_wrap((i + 2)), n)
+        } else {
+            None
+        }
     } else {
-        (if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) { xa_std_jx_cont(s, al_wrap((i + 2)), n) } else { None })
+        if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) {
+            xa_std_jx_cont(s, al_wrap((i + 2)), n)
+        } else {
+            None
+        }
     }
 }
 
@@ -1279,11 +1364,14 @@ pub fn xa_std_kr_tail(v: Val) -> Val {
     } else if (c == 35) {
         if al_truthy(xa_std_f64v_name_p(s)) {
             11
-        } else if ((n >= 10) && ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<f32-vec:")) {
+        } else if ((n >= 10) &&
+            ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<f32-vec:")) {
             12
-        } else if ((n >= 10) && ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<i32-vec:")) {
+        } else if ((n >= 10) &&
+            ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<i32-vec:")) {
             13
-        } else if ((n >= 9) && ((&s[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<u8-vec:")) {
+        } else if ((n >= 9) &&
+            ((&s[0..9] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<u8-vec:")) {
             14
         } else {
             10
@@ -1597,7 +1685,13 @@ pub fn xa_std_kcmp_loop(stk: Val) -> Val {
 /// merge sort never re-classifies or re-prints a key; only nested elements of compound keys go through xa-std-kr.
 pub fn xa_std_deco(k: Val) -> Val {
     let r = xa_std_kr(k);
-    cons(r, cons((if (r == 3) { k.to_string() } else { (if (r == 8) { k.to_string() } else { (if (r == 10) { k.to_string() } else { k }) }) }), k))
+    cons(
+        r,
+        cons(
+            (if (r == 3) { k.to_string() } else { (if (r == 8) { k.to_string() } else { (if (r == 10) { k.to_string() } else { k }) }) }),
+            k
+        )
+    )
 }
 
 /// Compares same-rank decorated keys using cached aux values for fast atoms/handles, else xa-std-kcmp-loop.
@@ -1654,13 +1748,13 @@ pub fn xa_std_ms_merge(a: Val, b: Val, acc: Val, dir: Val) -> Val {
     } else if b.is_none() {
         xa_std_ms_rev_onto(a, acc)
     } else if al_truthy({
-    let c = xa_std_dcmp(head(a), head(b));
-    if (dir == 1) {
-        (c <= 0)
-    } else {
-        (c >= 0)
-    }
-}) {
+        let c = xa_std_dcmp(head(a), head(b));
+        if (dir == 1) {
+            (c <= 0)
+        } else {
+            (c >= 0)
+        }
+    }) {
         xa_std_ms_merge(tail(a), b, cons(head(a), acc), dir)
     } else {
         xa_std_ms_merge(a, tail(b), cons(head(b), acc), dir)

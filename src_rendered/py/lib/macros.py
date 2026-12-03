@@ -106,7 +106,10 @@ def macros__seq_body(body):
 # Validates a 2-element (var expr) binding pair with a legal local binder, erroring with the caller's name.
 # local
 def macros__check_binding_pair(bnd, who):
-    if (pairp(bnd) and pairp(tail(bnd)) and (tail(tail(bnd)) is None) and al_truthy(macros__valid_binder_p(head(bnd)))):
+    if (pairp(bnd) and
+        pairp(tail(bnd)) and
+        (tail(tail(bnd)) is None) and
+        al_truthy(macros__valid_binder_p(head(bnd)))):
         return True
     else:
         raise RuntimeError((who + ": expected binding (var expr) with a valid variable symbol"))
@@ -162,7 +165,45 @@ def macros__expand_let_ok(bnds, body, rgs, vgs, idx):
         rsym = string_to_symbol((str(rgs) + ("_" + str(idx))))
         vsym = string_to_symbol((str(vgs) + ("_" + str(idx))))
         rest = macros__expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1))
-        return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), None, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), True]], [sym("_"), None]], rsym, [sym("let"), [[var, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), True, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]]]], rest]]]
+        return [
+            sym("let"),
+            [[rsym, expr]],
+            [
+                sym("if"),
+                [
+                    sym("match"),
+                    rsym,
+                    [
+                        [
+                            sym("or"),
+                            [sym("cons"), [sym("quote"), sym("err")], sym("_")],
+                            [sym("cons"), None, sym("_")],
+                            [sym("vec"), [sym("quote"), sym("err")], sym("_")]
+                        ],
+                        [sym("quote"), True]
+                    ],
+                    [sym("_"), None]
+                ],
+                rsym,
+                [
+                    sym("let"),
+                    [
+                        [
+                            var,
+                            [
+                                sym("match"),
+                                rsym,
+                                [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym],
+                                [[sym("cons"), True, vsym], vsym],
+                                [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym],
+                                [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]
+                            ]
+                        ]
+                    ],
+                    rest
+                ]
+            ]
+        ]
 
 # Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
 # and returning the tested value directly when a clause has no body forms.
@@ -249,18 +290,39 @@ def macros__valid_fn_sym_p(s):
         return None
     else:
         low = string_downcase(str(s))
-        return (al_bool((not al_equal(low, "_"))) and (al_bool((string_find(low, "|", 0) >= 0)) or al_bool((string_find("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", ("|" + (low + "|")), 0) < 0))))
+        return (
+            al_bool((not al_equal(low, "_"))) and
+            (
+                al_bool((string_find(low, "|", 0) >= 0)) or
+                al_bool((string_find(
+                    "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|",
+                    ("|" + (low + "|")),
+                    0
+                ) < 0))
+            )
+        )
 
 # Parses optional (C1 C2) constructor pair plus bindings/body for let-result and let-some,
 # validating constructor symbols, proper-list bindings, and non-empty body.
 # local
 def macros__parse_adt_let(arg1, rest, def_c1, def_c2, who):
-    hc = (pairp(arg1) and (symbolp(head(arg1)) and (pairp(tail(arg1)) and (symbolp(nth(1, arg1)) and al_bool((tail(tail(arg1)) is None))))))
+    hc = (
+        pairp(arg1) and
+        (
+            symbolp(head(arg1)) and
+            (pairp(tail(arg1)) and (symbolp(nth(1, arg1)) and al_bool((tail(tail(arg1)) is None))))
+        )
+    )
     c1 = (head(arg1) if al_truthy(hc) else string_to_symbol(def_c1))
     c2 = (nth(1, arg1) if al_truthy(hc) else string_to_symbol(def_c2))
-    bnds = ((head(rest) if pairp(rest) else raise_err((who + ": expected bindings and body"))) if al_truthy(hc) else arg1)
+    bnds = (
+        (head(rest) if pairp(rest) else raise_err((who + ": expected bindings and body")))
+        if al_truthy(hc)
+        else arg1
+    )
     body = (tail(rest) if al_truthy(hc) else rest)
-    if (al_truthy(hc) and (not (al_truthy(macros__valid_fn_sym_p(c1)) and al_truthy(macros__valid_fn_sym_p(c2))))):
+    if (al_truthy(hc) and
+        (not (al_truthy(macros__valid_fn_sym_p(c1)) and al_truthy(macros__valid_fn_sym_p(c2))))):
         raise RuntimeError((who + ": invalid constructor pair " + format_sexp(arg1)))
     elif (macros__proper_list_p(bnds) is None):
         raise RuntimeError((who + ": bindings must be a proper list"))
@@ -283,7 +345,11 @@ def macros__expand_let_result(bnds, body, rgs, idx, ok_ctor, err_ctor):
         expr = nth(1, b)
         rsym = string_to_symbol((str(rgs) + ("_" + str(idx))))
         rest = macros__expand_let_result(tail(bnds), body, rgs, (idx + 1), ok_ctor, err_ctor)
-        return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[err_ctor, sym("_")], rsym], [[ok_ctor, var], rest]]]
+        return [
+            sym("let"),
+            [[rsym, expr]],
+            [sym("match"), rsym, [[err_ctor, sym("_")], rsym], [[ok_ctor, var], rest]]
+        ]
 
 # Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
 # local
@@ -322,7 +388,21 @@ def macros__expand_and_let(bnds, body, vgs, idx, last_vsym):
 # Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
 # local
 def macros__valid_type_ident_p(s):
-    return ((lambda low: (al_bool((string_find(low, "|", 0) >= 0)) or al_bool((string_find("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", ("|" + (low + "|")), 0) < 0))))(string_downcase(str(s))) if al_truthy(macros__valid_binder_p(s)) else None)
+    return (
+        (
+            lambda low:
+                (
+                    al_bool((string_find(low, "|", 0) >= 0)) or
+                    al_bool((string_find(
+                        "|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|",
+                        ("|" + (low + "|")),
+                        0
+                    ) < 0))
+                )
+        )(string_downcase(str(s)))
+        if al_truthy(macros__valid_binder_p(s))
+        else None
+    )
 
 # Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
 # local
@@ -331,7 +411,11 @@ def macros__check_newtype_tparams(ps, seen):
         return True
     else:
         tp = head(ps)
-        low = (string_downcase(str(tp)) if al_truthy(macros__valid_type_ident_p(tp)) else raise_err(("newtype: invalid type parameter " + format_sexp(tp))))
+        low = (
+            string_downcase(str(tp))
+            if al_truthy(macros__valid_type_ident_p(tp))
+            else raise_err(("newtype: invalid type parameter " + format_sexp(tp)))
+        )
         if al_truthy(member(low, seen)):
             raise RuntimeError(("newtype: duplicate type parameter " + format_sexp(tp)))
         else:
@@ -345,7 +429,9 @@ def macros__check_newtype_hdr(hdr):
             return True
         else:
             raise RuntimeError(("newtype: invalid type name " + format_sexp(hdr)))
-    elif (pairp(hdr) and al_truthy(macros__proper_list_p(hdr)) and al_truthy(macros__valid_type_ident_p(head(hdr)))):
+    elif (pairp(hdr) and
+        al_truthy(macros__proper_list_p(hdr)) and
+        al_truthy(macros__valid_type_ident_p(head(hdr)))):
         if pairp(tail(hdr)):
             return macros__check_newtype_tparams(tail(hdr), [string_downcase(str(head(hdr)))])
         else:
@@ -356,7 +442,33 @@ def macros__check_newtype_hdr(hdr):
 # Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
 # local
 def macros__valid_type_sym_p(s):
-    return ((lambda low: (lambda n: (((((al_bool((n > 1)) if al_num_eq(al_at(low, 0), 33) else macros__valid_sym_p(s)) if (not al_num_eq(al_at(low, (n - 1)), 47)) else None) if (not al_num_eq(al_at(low, 0), 47)) else None) if (not al_equal(low, "_")) else None) if (n > 0) else None))(al_len(low)))(string_downcase(str(s))) if symbolp(s) else None)
+    return (
+        (
+            lambda low:
+                (
+                    lambda n:
+                        (
+                            (
+                                (
+                                    (
+                                        (al_bool((n > 1)) if al_num_eq(al_at(low, 0), 33) else macros__valid_sym_p(s))
+                                        if (not al_num_eq(al_at(low, (n - 1)), 47))
+                                        else None
+                                    )
+                                    if (not al_num_eq(al_at(low, 0), 47))
+                                    else None
+                                )
+                                if (not al_equal(low, "_"))
+                                else None
+                            )
+                            if (n > 0)
+                            else None
+                        )
+                )(al_len(low))
+        )(string_downcase(str(s)))
+        if symbolp(s)
+        else None
+    )
 
 # Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
 # local
@@ -364,7 +476,11 @@ def macros__do_with_shadowed_p(bf_low, bnds):
     if ((bnds is None) or (tail(bnds) is None)):
         return None
     else:
-        return (True if al_equal(string_downcase(str(head(head(bnds)))), bf_low) else macros__do_with_shadowed_p(bf_low, tail(bnds)))
+        return (
+            True
+            if al_equal(string_downcase(str(head(head(bnds)))), bf_low)
+            else macros__do_with_shadowed_p(bf_low, tail(bnds))
+        )
 
 # Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
 # local
@@ -517,15 +633,33 @@ def macros__let_some(arg1, *rest):
 # macro
 def macros__newtype(hdr, base_type, *rest):
     _h = macros__check_newtype_hdr(hdr)
-    _t = (True if (al_truthy(macros__valid_type_sym_p(base_type)) or (pairp(base_type) and al_truthy(macros__proper_list_p(base_type)) and al_truthy(macros__valid_type_sym_p(head(base_type))) and pairp(tail(base_type)))) else raise_err(("newtype: invalid base type " + format_sexp(base_type))))
-    field = (sym("val") if (rest is None) else ((lambda f: (f if (al_truthy(macros__valid_binder_p(f)) and (not al_equal(str(f), "_")) and (not al_equal(string_downcase(str(f)), "p"))) else raise_err(("newtype: invalid field name " + format_sexp(f)))))(head(rest)) if (pairp(rest) and (tail(rest) is None)) else raise_err("newtype: expected (newtype Name BaseType [field-name])")))
+    _t = (
+        True
+        if (al_truthy(macros__valid_type_sym_p(base_type)) or
+            (pairp(base_type) and
+                al_truthy(macros__proper_list_p(base_type)) and
+                al_truthy(macros__valid_type_sym_p(head(base_type))) and
+                pairp(tail(base_type))))
+        else raise_err(("newtype: invalid base type " + format_sexp(base_type)))
+    )
+    field = (sym("val") if (rest is None) else ((
+        lambda f:
+            (
+                f
+                if (al_truthy(macros__valid_binder_p(f)) and
+                    (not al_equal(str(f), "_")) and
+                    (not al_equal(string_downcase(str(f)), "p")))
+                else raise_err(("newtype: invalid field name " + format_sexp(f)))
+            )
+    )(head(rest)) if (pairp(rest) and (tail(rest) is None)) else raise_err("newtype: expected (newtype Name BaseType [field-name])")))
     return [sym("struct"), hdr, [[field, base_type]]]
 
 # Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
 # direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
 # macro
 def macros__do_with(bind_fn, bindings, *body):
-    if (not (al_truthy(macros__valid_fn_sym_p(bind_fn)) or (pairp(bind_fn) and al_truthy(macros__proper_list_p(bind_fn))))):
+    if (not (al_truthy(macros__valid_fn_sym_p(bind_fn)) or
+        (pairp(bind_fn) and al_truthy(macros__proper_list_p(bind_fn))))):
         raise RuntimeError(("do-with: invalid bind function " + format_sexp(bind_fn)))
     elif (macros__proper_list_p(bindings) is None):
         raise RuntimeError("do-with: bindings must be a proper list")
@@ -537,7 +671,8 @@ def macros__do_with(bind_fn, bindings, *body):
         _bs = macros__check_bnds_for(bindings, "do-with")
         if (bindings is None):
             return [sym("let"), [[sym("bf#"), bind_fn]], macros__seq_body(body)]
-        elif (symbolp(bind_fn) and (macros__do_with_shadowed_p(string_downcase(str(bind_fn)), bindings) is None)):
+        elif (symbolp(bind_fn) and
+            (macros__do_with_shadowed_p(string_downcase(str(bind_fn)), bindings) is None)):
             return macros__expand_do_with(bind_fn, bindings, body, sym("d#"), 0)
         else:
             bfsym = sym("bf#")

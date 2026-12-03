@@ -107,9 +107,9 @@ export function xaAirM4bTmplDigitsP(s: unknown, i: unknown, j: unknown): unknown
   if ((i >= j)) {
     return true;
   } else if (al_truthy((() => {
-  const c = al_at(s, i);
-  return (al_bool((c >= 48n)) && al_bool((c <= 57n)));
-})())) {
+    const c = al_at(s, i);
+    return (al_bool((c >= 48n)) && al_bool((c <= 57n)));
+  })())) {
     return xaAirM4bTmplDigitsP(s, al_wrap((i + 1n)), j);
   } else {
     return null;
@@ -184,7 +184,8 @@ export function xaAirM4bTmplRun(lut: unknown, s: unknown, i: unknown, j: unknown
     } else {
       const nb = (al_wrap((nc * 3n)) >> 2n);
       const w = xaAirM4bTmplWpart(lut, s, i, j, 0n, 0n);
-      if (((nb === (al_wrap((al_wrap((nc - 1n)) * 3n)) >> 2n)) || (w >= al_wrap((1n << (al_wrap((nb * 8n)) & 63n)))))) {
+      if (((nb === (al_wrap((al_wrap((nc - 1n)) * 3n)) >> 2n)) ||
+        (w >= al_wrap((1n << (al_wrap((nb * 8n)) & 63n)))))) {
         return xaAirM4bTmplCorrupt();
       } else {
         return cons((al_wrap((nb << 56n)) | w), acc);
@@ -257,7 +258,14 @@ export function xaAirM4bTmplIndex(text: unknown): unknown {
     } else {
       const dict_2 = xaAirListToVec(xaAirM4bTmplWords(text, 0n, e1, null));
       const recs = xaAirM4bTmplRecords(lut, text, al_wrap((e2 + 1n)), n, dict_2, new Map(), new Map());
-      return [text, dict_2, xaAirM4bTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null), head(recs), lut, tail(recs)];
+      return [
+        text,
+        dict_2,
+        xaAirM4bTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null),
+        head(recs),
+        lut,
+        tail(recs)
+      ];
     }
   }
 }
@@ -486,7 +494,12 @@ export function xaAirM4bTmplLink(index: unknown, start: unknown, mod: unknown, s
   if ((gap < 0n)) {
     return xaAirM4bTmplCorrupt();
   } else {
-    return [xaAirM4bCmodSetId(m1, al_wrap((xaCmodXcmid(m1) + gap))), [head(code), nth(1n, df), tail(code)], nth(2n, df), tail(bc)];
+    return [
+      xaAirM4bCmodSetId(m1, al_wrap((xaCmodXcmid(m1) + gap))),
+      [head(code), nth(1n, df), tail(code)],
+      nth(2n, df),
+      tail(bc)
+    ];
   }
 }
 

@@ -57,7 +57,25 @@ pub fn xrt_combine_output(out: Val, err: Val) -> Val {
 
 /// Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments.
 pub fn xrt_safe_home_p(home: Val) -> Val {
-    (stringp(home) && ((home.len() > 0) && ((al_at(home, 0) == 47) && ((bytes_find_byte(home, 0, 0) < 0) && ((bytes_find_byte(home, 0, 10) < 0) && ((bytes_find_byte(home, 0, 13) < 0) && ((!(al_truthy(s::ends_with(home, "/..")))) && (!(al_truthy(s::contains(home, "/../")))))))))))
+    (
+        stringp(home) &&
+        (
+            (home.len() > 0) &&
+            (
+                (al_at(home, 0) == 47) &&
+                (
+                    (bytes_find_byte(home, 0, 0) < 0) &&
+                    (
+                        (bytes_find_byte(home, 0, 10) < 0) &&
+                        (
+                            (bytes_find_byte(home, 0, 13) < 0) &&
+                            ((!(al_truthy(s::ends_with(home, "/..")))) && (!(al_truthy(s::contains(home, "/../")))))
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 
 /// Build the augmented PATH including rootless user tool directories.
@@ -66,14 +84,35 @@ pub fn xrt_augment_path(home: Val, base_path: Val) -> Val {
     if (!al_truthy(xrt_safe_home_p(home))) {
         base
     } else {
-        s::join_nonempty(vec![concat(home, "/.local/bin"), concat(home, "/.local/lean4/bin"), concat(home, "/.elan/bin"), concat(home, "/.cargo/bin"), base], ":")
+        s::join_nonempty(
+            vec![
+                concat(home, "/.local/bin"),
+                concat(home, "/.local/lean4/bin"),
+                concat(home, "/.elan/bin"),
+                concat(home, "/.cargo/bin"),
+                base
+            ],
+            ":"
+        )
     }
 }
 
 /// Test whether dir looks like an Alien repository root containing compiler sources and CLI tool.
 // !caps: !fs-ro
 pub fn xrt_repo_root_p(dir: Val) -> Val {
-    (if stringp(dir) { (if (dir.len() > 0) { (if al_truthy(sh::file_p(sh::path_join(dir, "src/xa_ir_asm.aln"))) { sh::file_p(sh::path_join(dir, "tools/xa_cli.aln")) } else { None }) } else { None }) } else { None })
+    if stringp(dir) {
+        if (dir.len() > 0) {
+            if al_truthy(sh::file_p(sh::path_join(dir, "src/xa_ir_asm.aln"))) {
+                sh::file_p(sh::path_join(dir, "tools/xa_cli.aln"))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
@@ -116,7 +155,11 @@ pub fn xrt_which_in_dirs(name: Val, dirs: Val) -> Val {
 /// Locate a bare executable strictly along search-path in PATH precedence order with zero forks.
 // !caps: !fs-ro
 pub fn xrt_which_in_path(name: Val, search_path: Val) -> Val {
-    if ((!stringp(name)) || (name.len() == 0) || (name == ".") || (name == "..") || al_truthy(s::contains(name, "/"))) {
+    if ((!stringp(name)) ||
+        (name.len() == 0) ||
+        (name == ".") ||
+        (name == "..") ||
+        al_truthy(s::contains(name, "/"))) {
         None
     } else if ((!stringp(search_path)) || (search_path.len() == 0)) {
         None
@@ -186,7 +229,13 @@ pub fn xrt_plain_reg_file_p(path: Val) -> Val {
         None
     } else {
         let st = sys_lstat(path);
-        ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 292) == 0)))))
+        (
+            (!st.is_none()) &&
+            (
+                (!(al_truthy(nth(3, st)))) &&
+                (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 292) == 0)))
+            )
+        )
     }
 }
 
@@ -197,7 +246,12 @@ pub fn xrt_filter_dir_files(abs_dir: Val, rel_dir: Val, entries: Val, pfx: Val, 
         s::sort_strings(acc)
     } else {
         let nm = head(entries);
-        if ((nm.len() > 0) && (!(al_at(nm, 0) == 46)) && ((pfx.len() == 0) || al_truthy(s::starts_with(nm, pfx))) && ((sfx.len() == 0) || al_truthy(s::ends_with(nm, sfx))) && (excl.is_none() || (!(nm == excl))) && al_truthy(sh::file_p(sh::path_join(abs_dir, nm)))) {
+        if ((nm.len() > 0) &&
+            (!(al_at(nm, 0) == 46)) &&
+            ((pfx.len() == 0) || al_truthy(s::starts_with(nm, pfx))) &&
+            ((sfx.len() == 0) || al_truthy(s::ends_with(nm, sfx))) &&
+            (excl.is_none() || (!(nm == excl))) &&
+            al_truthy(sh::file_p(sh::path_join(abs_dir, nm)))) {
             xrt_filter_dir_files(abs_dir, rel_dir, tail(entries), pfx, sfx, excl, cons(sh::path_join(rel_dir, nm), acc))
         } else {
             xrt_filter_dir_files(abs_dir, rel_dir, tail(entries), pfx, sfx, excl, acc)
@@ -219,7 +273,19 @@ pub fn xrt_list_matching_files(repo_root: Val, rel_dir: Val, pfx: Val, sfx: Val,
 /// Load runner environment variables in a single subprocess call and construct the immutable config map.
 // !caps: (!fs-ro !exec)
 pub fn xrt_build_config(argv0: Val) -> Val {
-    let envm = sh::getenv_many(vec!["HOME", "PATH", "ALIEN_TEST_JOBS", "ALIEN_DEPS_DONE", "CC", "MAKE", "FULL_A64_COMPILER", "ALIEN_REPO_ROOT", "ALIEN_SCRIPT_PATH"]);
+    let envm = sh::getenv_many(
+        vec![
+            "HOME",
+            "PATH",
+            "ALIEN_TEST_JOBS",
+            "ALIEN_DEPS_DONE",
+            "CC",
+            "MAKE",
+            "FULL_A64_COMPILER",
+            "ALIEN_REPO_ROOT",
+            "ALIEN_SCRIPT_PATH"
+        ]
+    );
     let cur = sys_getcwd();
     let home = (if envm.contains_key("HOME") { envm.get("HOME") } else { "" });
     let base_path = (if envm.contains_key("PATH") { envm.get("PATH") } else { "/usr/bin:/bin" });
@@ -231,17 +297,39 @@ pub fn xrt_build_config(argv0: Val) -> Val {
     let script_path = s::join_nonempty(vec![sh::path_join(repo, "build"), aug_path], ":");
     let cc_val = (if envm.contains_key("CC") { envm.get("CC") } else { "cc" });
     let make_val = (if envm.contains_key("MAKE") { envm.get("MAKE") } else { "make" });
-    let full_a64 = (if (envm.contains_key("FULL_A64_COMPILER") && (envm.get("FULL_A64_COMPILER").len() > 0)) { envm.get("FULL_A64_COMPILER") } else { "1" });
+    let full_a64 = if (envm.contains_key("FULL_A64_COMPILER") && (envm.get("FULL_A64_COMPILER").len() > 0)) {
+        envm.get("FULL_A64_COMPILER")
+    } else {
+        "1"
+    };
     let deps_done = (envm.contains_key("ALIEN_DEPS_DONE") && (envm.get("ALIEN_DEPS_DONE").len() > 0));
     let has_env_jobs = envm.contains_key("ALIEN_TEST_JOBS");
     let env_jobs = (if al_truthy(has_env_jobs) { envm.get("ALIEN_TEST_JOBS") } else { None });
     let need_cd = (!(cur == repo));
-    HashMap::from([("repo", repo), ("cwd", cur), ("need-cd", need_cd), ("self-exe", self_exe), ("home", home), ("aug-path", aug_path), ("script-path", script_path), ("cc", cc_val), ("make", make_val), ("full-a64", full_a64), ("deps-done", deps_done), ("has-env-jobs", has_env_jobs), ("env-jobs", env_jobs)])
+    HashMap::from([
+        ("repo", repo),
+        ("cwd", cur),
+        ("need-cd", need_cd),
+        ("self-exe", self_exe),
+        ("home", home),
+        ("aug-path", aug_path),
+        ("script-path", script_path),
+        ("cc", cc_val),
+        ("make", make_val),
+        ("full-a64", full_a64),
+        ("deps-done", deps_done),
+        ("has-env-jobs", has_env_jobs),
+        ("env-jobs", env_jobs)
+    ])
 }
 
 /// Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
 pub fn xrt_cli_specs() -> Val {
-    vec![vec!["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"], vec!["gc-size", sym("str"), None, None, "Runtime GC nursery size in bytes (ELF _start flag)"], vec!["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"]]
+    vec![
+        vec!["jobs", sym("str"), "-j", None, "Max parallel jobs (1..9999; default auto 1..8)"],
+        vec!["gc-size", sym("str"), None, None, "Runtime GC nursery size in bytes (ELF _start flag)"],
+        vec!["gc-thresh", sym("str"), None, None, "Runtime GC threshold in bytes (ELF _start flag)"]
+    ]
 }
 
 /// Format the concise usage string plus exp.cli option details.
@@ -316,7 +404,8 @@ pub fn xrt_check_raw_gc_eq(args: Val) -> Val {
         cli::ok(true)
     } else if (head(args) == "--") {
         cli::ok(true)
-    } else if (al_truthy(s::starts_with(head(args), "--gc-size=")) || al_truthy(s::starts_with(head(args), "--gc-thresh="))) {
+    } else if (al_truthy(s::starts_with(head(args), "--gc-size=")) ||
+        al_truthy(s::starts_with(head(args), "--gc-thresh="))) {
         cli::err(concat("ERROR: unsupported syntax '", head(args), "' (use space-separated --gc-size N / --gc-thresh N)"))
     } else {
         xrt_check_raw_gc_eq(tail(args))
@@ -349,7 +438,16 @@ pub fn xrt_cap16(n: Val) -> Val {
 
 /// Test whether cmd is one of the seven supported subcommands.
 pub fn xrt_valid_cmd_p(cmd: Val) -> Val {
-    ((cmd == "deps") || ((cmd == "test") || ((cmd == "examples") || ((cmd == "verify") || ((cmd == "all") || ((cmd == "fuzz") || (cmd == "summary-selftest")))))))
+    (
+        (cmd == "deps") ||
+        (
+            (cmd == "test") ||
+            (
+                (cmd == "examples") ||
+                ((cmd == "verify") || ((cmd == "all") || ((cmd == "fuzz") || (cmd == "summary-selftest"))))
+            )
+        )
+    )
 }
 
 /// System-path optional tools probed strictly via exp.sh/sys-which.
@@ -364,7 +462,23 @@ pub fn xrt_path_tools() -> Val {
 
 /// Required native binaries under build/ that must exist and be executable for any gate to run.
 pub fn xrt_required_bins() -> Val {
-    vec!["alien-compiler", "alien", "alien-link", "alien-eval", "alien-air-eval", "alien-opt", "alien-test", "alien-lean", "alien-verify", "alien-render", "alien-fuzz", "alien-ir-verify", "alien-fmt", "alien-run", "alien-runner"]
+    vec![
+        "alien-compiler",
+        "alien",
+        "alien-link",
+        "alien-eval",
+        "alien-air-eval",
+        "alien-opt",
+        "alien-test",
+        "alien-lean",
+        "alien-verify",
+        "alien-render",
+        "alien-fuzz",
+        "alien-ir-verify",
+        "alien-fmt",
+        "alien-run",
+        "alien-runner"
+    ]
 }
 
 /// Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64).
@@ -478,7 +592,13 @@ pub fn xrt_emit_output(st: Val, text: Val) -> Val {
     if (text.len() == 0) {
         st
     } else if al_truthy(al_at(st, 3)) {
-        vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), true, xrt_emit_output_lines(s::split_lines(text), al_at(st, 4))]
+        vec![
+            al_at(st, 0),
+            al_at(st, 1),
+            al_at(st, 2),
+            true,
+            xrt_emit_output_lines(s::split_lines(text), al_at(st, 4))
+        ]
     } else {
         xrt_write_stdout(text);
         st
@@ -519,11 +639,13 @@ pub fn xrt_save_log(log_save: Val, text: Val, rc: Val) -> Val {
             print_err(concat("WARNING: refusing to write log through symlink: ", log_save));
             None
         } else {
-            let tr = xa_try((|| {
-    write_file(log_save, text);
-    write_file(rc_path, concat(rc.to_string(), "\n"));
-    true
-}));
+            let tr = xa_try(
+                (|| {
+                    write_file(log_save, text);
+                    write_file(rc_path, concat(rc.to_string(), "\n"));
+                    true
+                })
+            );
             if al_eq(al_at(tr, 0), sym("ok")) {
                 None
             } else {
@@ -555,7 +677,13 @@ pub fn xrt_record_step(st: Val, label: Val, combined: Val, rc: Val, dur_str: Val
         let verdict = concat("[PASS-WITH-SKIPS] ", label, " (", nsk.to_string(), " skipped: ", tools_disp, "; skipped checks are NOT verified)", dur_sfx);
         let step_rec = concat("  ", label, ": ", nsk.to_string(), " skipped (", tools_sum, ")");
         let st3 = xrt_emit_line(st2, verdict);
-        vec![al_at(st3, 0), cons(step_rec, al_at(st3, 1)), xrt_append_skiplines(label, skips, al_at(st3, 2)), al_at(st3, 3), al_at(st3, 4)]
+        vec![
+            al_at(st3, 0),
+            cons(step_rec, al_at(st3, 1)),
+            xrt_append_skiplines(label, skips, al_at(st3, 2)),
+            al_at(st3, 3),
+            al_at(st3, 4)
+        ]
     } else {
         xrt_emit_line(st2, concat("[PASS] ", label, dur_sfx))
     }
@@ -590,11 +718,15 @@ pub fn xrt_summary(st: Val) -> Val {
     let nsteps = skipped.len();
     let nskips = skiplines.len();
     let st1 = xrt_emit_line(st, "=== alien-runner summary ===");
-    let st2 = (if (nsteps > 0) { {
-    let sa = xrt_emit_line(st1, concat("SKIPPED: ", nskips.to_string(), " skipped check(s) in ", nsteps.to_string(), " step(s) (optional tools missing; NOT verified):"));
-    let sb = xrt_emit_list(sa, skipped);
-    xrt_emit_list(sb, skiplines)
-} } else { st1 });
+    let st2 = if (nsteps > 0) {
+        {
+            let sa = xrt_emit_line(st1, concat("SKIPPED: ", nskips.to_string(), " skipped check(s) in ", nsteps.to_string(), " step(s) (optional tools missing; NOT verified):"));
+            let sb = xrt_emit_list(sa, skipped);
+            xrt_emit_list(sb, skiplines)
+        }
+    } else {
+        st1
+    };
     if (!fails.is_none()) {
         let st3 = xrt_emit_line(st2, "FAILED steps:");
         let st4 = xrt_emit_fails(st3, fails);
@@ -636,17 +768,61 @@ pub fn xrt_all_def_dash_p(kw: Val, i: Val, n: Val) -> Val {
 
 /// Test whether a column-0 form head matches def|defun|defun-local|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
 pub fn xrt_def_keyword_p(kw: Val) -> Val {
-    (if (kw == "def") { true } else { (if (kw == "defun") { true } else { (if (kw == "defun-local") { true } else { (if (kw == "defmacro") { true } else { (if (kw == "defvar") { true } else { (if (kw == "defconst") { true } else { (if (kw == "defstruct") { true } else { (if (kw == "defn") { true } else { (if (kw.len() >= 4) { (if al_truthy(s::starts_with(kw, "def-")) { xrt_all_def_dash_p(kw, 4, kw.len()) } else { None }) } else { None }) }) }) }) }) }) }) }) })
+    if (kw == "def") {
+        true
+    } else {
+        if (kw == "defun") {
+            true
+        } else {
+            if (kw == "defun-local") {
+                true
+            } else {
+                if (kw == "defmacro") {
+                    true
+                } else {
+                    if (kw == "defvar") {
+                        true
+                    } else {
+                        if (kw == "defconst") {
+                            true
+                        } else {
+                            if (kw == "defstruct") {
+                                true
+                            } else {
+                                if (kw == "defn") {
+                                    true
+                                } else {
+                                    if (kw.len() >= 4) {
+                                        (if al_truthy(s::starts_with(kw, "def-")) { xrt_all_def_dash_p(kw, 4, kw.len()) } else { None })
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
 pub fn xrt_name_delim_p(c: Val) -> Val {
-    al_or(xrt_hws_byte_p(c), || ((c == 10) || ((c == 40) || ((c == 41) || ((c == 91) || (c == 93))))))
+    al_or(
+        xrt_hws_byte_p(c),
+        || ((c == 10) || ((c == 40) || ((c == 41) || ((c == 91) || (c == 93)))))
+    )
 }
 
 /// Scan forward over non-whitespace bytes to find the end of a column-0 form keyword.
 pub fn xrt_scan_kw_end(ln: Val, i: Val, n: Val) -> Val {
-    if ((i < n) && (!(al_truthy(xrt_hws_byte_p(al_at(ln, i))))) && (!(al_at(ln, i) == 40)) && (!(al_at(ln, i) == 41)) && (!(al_at(ln, i) == 91)) && (!(al_at(ln, i) == 93))) {
+    if ((i < n) &&
+        (!(al_truthy(xrt_hws_byte_p(al_at(ln, i))))) &&
+        (!(al_at(ln, i) == 40)) &&
+        (!(al_at(ln, i) == 41)) &&
+        (!(al_at(ln, i) == 91)) &&
+        (!(al_at(ln, i) == 93))) {
         xrt_scan_kw_end(ln, al_wrap((i + 1)), n)
     } else {
         i
@@ -679,11 +855,17 @@ pub fn xrt_extract_def_name(ln: Val) -> Val {
     } else {
         let kw_end = xrt_scan_kw_end(ln, 1, n);
         let kw = (&ln[1..kw_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if ((!al_truthy(xrt_def_keyword_p(kw))) || (kw_end >= n) || (!(al_truthy(xrt_hws_byte_p(al_at(ln, kw_end)))))) {
+        if ((!al_truthy(xrt_def_keyword_p(kw))) ||
+            (kw_end >= n) ||
+            (!(al_truthy(xrt_hws_byte_p(al_at(ln, kw_end)))))) {
             None
         } else {
             let nm0 = xrt_skip_hws(ln, kw_end, n);
-            let nm_start = (if ((nm0 < n) && (al_at(ln, nm0) == 40)) { xrt_skip_hws(ln, al_wrap((nm0 + 1)), n) } else { nm0 });
+            let nm_start = if ((nm0 < n) && (al_at(ln, nm0) == 40)) {
+                xrt_skip_hws(ln, al_wrap((nm0 + 1)), n)
+            } else {
+                nm0
+            };
             let nm_end = xrt_scan_name_end(ln, nm_start, n);
             if (nm_end > nm_start) {
                 (&ln[nm_start..nm_end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -769,7 +951,14 @@ pub fn xrt_dup_defs_check(root_dir: Val) -> Val {
     let src_names = xrt_collect_def_names_files(root_dir, src_files, None);
     let src_dups = xrt_dup_names_only(src_names);
     let fail2 = (if al_truthy(fail1) { fail1 } else { (!src_dups.is_none()) });
-    let out2 = (if src_dups.is_none() { out1 } else { cons(concat("duplicate top-level definition across src/xa_*.aln:\n", string_join(src_dups, "\n"), "\n"), out1) });
+    let out2 = if src_dups.is_none() {
+        out1
+    } else {
+        cons(
+            concat("duplicate top-level definition across src/xa_*.aln:\n", string_join(src_dups, "\n"), "\n"),
+            out1
+        )
+    };
     vec![(if al_truthy(fail2) { 1 } else { 0 }), bytes_concat(reverse(out2)), ""]
 }
 
@@ -862,7 +1051,11 @@ pub fn xrt_parse_stage0_lists(lines: Val, sec: Val, seen_v: Val, vmn_rev: Val, s
         if ((sec2 == 1) || (sec2 == 2)) {
             let n = ln.len();
             let cut = xrt_lisp_comment_cut(ln, 0, n, None, None);
-            let clean = (if (cut < n) { (&ln[0..cut] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { ln });
+            let clean = if (cut < n) {
+                (&ln[0..cut] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                ln
+            };
             if (sec2 == 1) {
                 let r = xrt_extract_quoted_loop(clean, 0, clean.len(), seen_v, vmn_rev);
                 xrt_parse_stage0_lists(tail(lines), sec2, head(r), tail(r), seen_n, nat_rev)
@@ -909,9 +1102,24 @@ pub fn xrt_stage0_map_check(repo_root: Val) -> Val {
         let nat = tail(parsed);
         let miss = xrt_filter_have(vmn, have, None, None);
         let both = xrt_filter_have(nat, have, true, None);
-        let m1 = (if miss.is_none() { None } else { vec![concat("names in xat-stage0-vm-names missing from stage0_vm.c: ", string_join(miss, " "))] });
-        let m2 = (if both.is_none() { m1 } else { append(m1, vec![concat("names in xat-stage0-native-only-names that stage0_vm.c provides (move them): ", string_join(both, " "))]) });
-        let m3 = (if (vmn.is_none() || nat.is_none()) { append(m2, vec!["could not parse the stage0 name lists"]) } else { m2 });
+        let m1 = if miss.is_none() {
+            None
+        } else {
+            vec![concat("names in xat-stage0-vm-names missing from stage0_vm.c: ", string_join(miss, " "))]
+        };
+        let m2 = if both.is_none() {
+            m1
+        } else {
+            append(
+                m1,
+                vec![concat("names in xat-stage0-native-only-names that stage0_vm.c provides (move them): ", string_join(both, " "))]
+            )
+        };
+        let m3 = if (vmn.is_none() || nat.is_none()) {
+            append(m2, vec!["could not parse the stage0 name lists"])
+        } else {
+            m2
+        };
         if m3.is_none() {
             vec![0, "", ""]
         } else {
@@ -953,7 +1161,10 @@ pub fn xrt_stage0_vm_selftest(repo_root: Val, cc_cmd: Val, aug_path: Val) -> Val
             let out_bin = sh::path_join(s0d, "stage0_vm");
             let src_c = sh::path_join(repo_root, "bootstrap/stage0_vm.c");
             let envp = vec![cons("PATH", aug_path)];
-            let compile_argv = append(cons(resolved, tail(parts)), vec!["-O2", "-std=c11", "-Wall", "-Wextra", "-o", out_bin, src_c, "-lm"]);
+            let compile_argv = append(
+                cons(resolved, tail(parts)),
+                vec!["-O2", "-std=c11", "-Wall", "-Wextra", "-o", out_bin, src_c, "-lm"]
+            );
             let cr = sh::exec_env(envp, compile_argv, "");
             if (!(al_at(cr, 0) == 0)) {
                 sh::rm_rf(s0d);
@@ -961,7 +1172,11 @@ pub fn xrt_stage0_vm_selftest(repo_root: Val, cc_cmd: Val, aug_path: Val) -> Val
             } else {
                 let rr = sh::exec_env(envp, vec![out_bin, "--self-test"], "");
                 sh::rm_rf(s0d);
-                vec![al_at(rr, 0), xrt_combine_output(xrt_combine_output(al_at(cr, 1), al_at(cr, 2)), al_at(rr, 1)), al_at(rr, 2)]
+                vec![
+                    al_at(rr, 0),
+                    xrt_combine_output(xrt_combine_output(al_at(cr, 1), al_at(cr, 2)), al_at(rr, 1)),
+                    al_at(rr, 2)
+                ]
             }
         }
     }
@@ -969,7 +1184,31 @@ pub fn xrt_stage0_vm_selftest(repo_root: Val, cc_cmd: Val, aug_path: Val) -> Val
 
 /// Canonical ordered list of the 23 compiler modules matching Makefile COMPILER_MODULES.
 pub fn xrt_compiler_modules() -> Val {
-    vec!["src/xa_ir_asm.aln", "src/xa_rt_gc_io.aln", "src/xa_rt_num.aln", "src/xa_rt_prims.aln", "src/xa_rt_actors.aln", "src/xa_stdlib.aln", "src/xa_stdlib_embed.aln", "src/xa_air.aln", "src/xa_air_lower.aln", "src/xa_air_rt.aln", "src/xa_air_rt_w1_num.aln", "src/xa_air_rt_w1_data.aln", "src/xa_air_rt_w1_sys.aln", "src/xa_air_rt_w2_sb.aln", "src/xa_air_rt_w2_par.aln", "src/xa_air_rt_x64_tmpl.aln", "src/xa_air_opt.aln", "src/xa_air_ra.aln", "src/xa_be_x64.aln", "src/xa_be_a64.aln", "src/xa_comp_analysis.aln", "src/xa_comp_expr.aln", "src/xa_comp_mod.aln"]
+    vec![
+        "src/xa_ir_asm.aln",
+        "src/xa_rt_gc_io.aln",
+        "src/xa_rt_num.aln",
+        "src/xa_rt_prims.aln",
+        "src/xa_rt_actors.aln",
+        "src/xa_stdlib.aln",
+        "src/xa_stdlib_embed.aln",
+        "src/xa_air.aln",
+        "src/xa_air_lower.aln",
+        "src/xa_air_rt.aln",
+        "src/xa_air_rt_w1_num.aln",
+        "src/xa_air_rt_w1_data.aln",
+        "src/xa_air_rt_w1_sys.aln",
+        "src/xa_air_rt_w2_sb.aln",
+        "src/xa_air_rt_w2_par.aln",
+        "src/xa_air_rt_x64_tmpl.aln",
+        "src/xa_air_opt.aln",
+        "src/xa_air_ra.aln",
+        "src/xa_be_x64.aln",
+        "src/xa_be_a64.aln",
+        "src/xa_comp_analysis.aln",
+        "src/xa_comp_expr.aln",
+        "src/xa_comp_mod.aln"
+    ]
 }
 
 /// Populate stub compiler module files under temp-dir/src for assemble atomicity verification.
@@ -987,14 +1226,21 @@ pub fn xrt_write_stub_modules(dir: Val, mods: Val) -> Val {
 /// Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary).
 // !caps: !fs-ro
 pub fn xrt_files_eq_raw(p1: Val, p2: Val) -> Val {
-    (if al_truthy(sh::file_p(p1)) { (if al_truthy(sh::file_p(p2)) { (read_file(p1) == read_file(p2)) } else { None }) } else { None })
+    if al_truthy(sh::file_p(p1)) {
+        (if al_truthy(sh::file_p(p2)) { (read_file(p1) == read_file(p2)) } else { None })
+    } else {
+        None
+    }
 }
 
 /// Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks.
 // !caps: (!fs !exec)
 pub fn xrt_assemble_make_checks(repo_root: Val, d: Val, out: Val, expected: Val, last: Val, make_parts: Val, make_resolved: Val, to_resolved: Val, aug_path: Val) -> Val {
     let envp = vec![cons("PATH", aug_path), cons("MAKEFLAGS", None), cons("MFLAGS", None), cons("MAKELEVEL", None)];
-    let mk_argv = append(cons(make_resolved, tail(make_parts)), vec!["--no-print-directory", "-s", "-C", d, "assemble"]);
+    let mk_argv = append(
+        cons(make_resolved, tail(make_parts)),
+        vec!["--no-print-directory", "-s", "-C", d, "assemble"]
+    );
     let cp_ok = sh::cp_file(sh::path_join(repo_root, "Makefile"), sh::path_join(d, "Makefile"));
     if (!al_truthy(cp_ok)) {
         vec![1, "", "assemble-atomicity: failed to copy Makefile\n"]
@@ -1082,7 +1328,11 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
                         } else {
                             write_file(out, "previous\n");
                             let hl_ok = sh::hardlink(out, old_link);
-                            let r2 = (if al_truthy(hl_ok) { sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], "") } else { vec![1, "", "assemble-atomicity: hardlink failed\n"] });
+                            let r2 = if al_truthy(hl_ok) {
+                                sh::exec_cmd(vec![alien_bin, "--assemble", src_dir], "")
+                            } else {
+                                vec![1, "", "assemble-atomicity: hardlink failed\n"]
+                            };
                             if (!(al_at(r2, 0) == 0)) {
                                 sh::rm_rf(d);
                                 r2
@@ -1103,7 +1353,15 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
                                     sh::rm_rf(d);
                                     rm
                                 } else {
-                                    let sk = concat((if mres.is_none() { concat("[SKIP] assemble-atomicity (make assemble checks): ", mbin, " not found\n") } else { "" }), (if tres.is_none() { "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" } else { "" }));
+                                    let sk = concat(if mres.is_none() {
+                                        concat("[SKIP] assemble-atomicity (make assemble checks): ", mbin, " not found\n")
+                                    } else {
+                                        ""
+                                    }, if tres.is_none() {
+                                        "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n"
+                                    } else {
+                                        ""
+                                    });
                                     sh::rm_rf(d);
                                     vec![0, sk, ""]
                                 }
@@ -1204,7 +1462,11 @@ pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val) -> Val 
     } else {
         let ck = sh::rand_hex(24);
         let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)], vec!["build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
-        vec![al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), xrt_combine_output(al_at(r1, 2), al_at(r2, 2))]
+        vec![
+            al_at(r2, 0),
+            xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
+            xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+        ]
     }
 }
 
@@ -1213,7 +1475,15 @@ pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val) -> Val 
 pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> Val {
     let want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))";
     let env0 = vec![cons("PATH", script_path)];
-    let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--backend", "air-m4b", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit_m4b"]);
+    let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec![
+        "build/alien",
+        "--backend",
+        "air-m4b",
+        "--file",
+        "examples/remote_jit_tcp.aln",
+        "--out-elf",
+        "build/ex_remote_jit_m4b"
+    ]);
     if (!(al_at(r1, 0) == 0)) {
         r1
     } else {
@@ -1227,19 +1497,43 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> 
             vec![1, concat(base_out, "FAIL: remote_jit_tcp air-m4b unexpected output: ", out2, "\n"), base_err]
         } else {
             let cm_path = sh::path_join(repo_root, "src/xa_comp_mod.aln");
-            let has_jit = (if al_truthy(sh::file_p(cm_path)) { s::contains(read_file(cm_path), "(def xa-compile-air-x64-to-jit ") } else { None });
+            let has_jit = if al_truthy(sh::file_p(cm_path)) {
+                s::contains(read_file(cm_path), "(def xa-compile-air-x64-to-jit ")
+            } else {
+                None
+            };
             if (!al_truthy(has_jit)) {
-                vec![0, concat(base_out, "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n"), base_err]
+                vec![
+                    0,
+                    concat(base_out, "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n"),
+                    base_err
+                ]
             } else {
                 let rjd = sh::mktemp_dir("rjitm4b");
                 if rjd.is_none() {
-                    vec![1, base_out, xrt_combine_output(base_err, "remote_jit_tcp air-m4b: failed to create temp dir\n")]
+                    vec![
+                        1,
+                        base_out,
+                        xrt_combine_output(base_err, "remote_jit_tcp air-m4b: failed to create temp dir\n")
+                    ]
                 } else {
                     let m4b_comp = sh::path_join(rjd, "air_comp_m4b");
-                    let r3 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--backend", "air-m4b", "--file", "src/xa_compiler_all.aln", "--out-elf", m4b_comp]);
+                    let r3 = xrt_exec_in_repo(repo_root, need_cd, env0, vec![
+                        "build/alien",
+                        "--backend",
+                        "air-m4b",
+                        "--file",
+                        "src/xa_compiler_all.aln",
+                        "--out-elf",
+                        m4b_comp
+                    ]);
                     if (!(al_at(r3, 0) == 0)) {
                         sh::rm_rf(rjd);
-                        vec![al_at(r3, 0), xrt_combine_output(base_out, al_at(r3, 1)), xrt_combine_output(base_err, al_at(r3, 2))]
+                        vec![
+                            al_at(r3, 0),
+                            xrt_combine_output(base_out, al_at(r3, 1)),
+                            xrt_combine_output(base_err, al_at(r3, 2))
+                        ]
                     } else {
                         let r4 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec!["build/ex_remote_jit_m4b", "--call", "demo", "--args", concat("(\"", m4b_comp, "\")")]);
                         let out4 = s::rstrip_nl(al_at(r4, 1));
@@ -1248,7 +1542,11 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> 
                         if (!(al_at(r4, 0) == 0)) {
                             vec![al_at(r4, 0), xrt_combine_output(base_out, al_at(r4, 1)), err4]
                         } else if (!(out4 == want)) {
-                            vec![1, concat(base_out, "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: ", out4, "\n"), err4]
+                            vec![
+                                1,
+                                concat(base_out, "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: ", out4, "\n"),
+                                err4
+                            ]
                         } else {
                             vec![0, base_out, err4]
                         }
@@ -1268,7 +1566,11 @@ pub fn xrt_ex_tcp_actors(repo_root: Val, need_cd: Val, script_path: Val) -> Val 
         r1
     } else {
         let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec!["build/ex_tcp_actors", "--call", "demo"]);
-        vec![al_at(r2, 0), xrt_combine_output(al_at(r1, 1), al_at(r2, 1)), xrt_combine_output(al_at(r1, 2), al_at(r2, 2))]
+        vec![
+            al_at(r2, 0),
+            xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
+            xrt_combine_output(al_at(r1, 2), al_at(r2, 2))
+        ]
     }
 }
 
@@ -1289,21 +1591,30 @@ pub fn xrt_exec_job(job: Val) -> Val {
     let pay = al_at(job, 3);
     let t0 = sys_time_ns();
     let res = (if al_eq(kind, sym("cmd")) { {
-    let argv = al_at(pay, 0);
-    let envp = al_at(pay, 1);
-    let dir = al_at(pay, 2);
-    let tsecs = al_at(pay, 3);
-    if (dir.is_none() && tsecs.is_none()) {
-        sh::exec_env(envp, argv, "")
-    } else if dir.is_none() {
-        sh::exec_timeout(tsecs, envp, argv, "")
-    } else if tsecs.is_none() {
-        sh::exec_in_dir(dir, envp, argv, "")
-    } else {
-        let sh_argv = cons("/bin/sh", cons("-c", cons("CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"", cons("_", cons(dir, argv)))));
-        sh::exec_timeout(tsecs, envp, sh_argv, "")
-    }
-} } else { (if al_eq(kind, sym("temp-cmd")) { xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("dup-defs")) { xrt_dup_defs_check(pay) } else { (if al_eq(kind, sym("stage0-map")) { xrt_stage0_map_check(pay) } else { (if al_eq(kind, sym("stage0-vm")) { xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("assemble-atomicity")) { xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-selftest")) { xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-cmd")) { xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("tcp-check")) { xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("ex-remote-jit")) { xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("ex-remote-jit-m4b")) { xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("ex-tcp-actors")) { xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { vec![1, "", concat("alien-runner: unknown job kind: ", kind.to_string())] }) }) }) }) }) }) }) }) }) }) }) });
+        let argv = al_at(pay, 0);
+        let envp = al_at(pay, 1);
+        let dir = al_at(pay, 2);
+        let tsecs = al_at(pay, 3);
+        if (dir.is_none() && tsecs.is_none()) {
+            sh::exec_env(envp, argv, "")
+        } else if dir.is_none() {
+            sh::exec_timeout(tsecs, envp, argv, "")
+        } else if tsecs.is_none() {
+            sh::exec_in_dir(dir, envp, argv, "")
+        } else {
+            let sh_argv = cons(
+                "/bin/sh",
+                cons(
+                    "-c",
+                    cons(
+                        "CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"",
+                        cons("_", cons(dir, argv))
+                    )
+                )
+            );
+            sh::exec_timeout(tsecs, envp, sh_argv, "")
+        }
+    } } else { (if al_eq(kind, sym("temp-cmd")) { xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("dup-defs")) { xrt_dup_defs_check(pay) } else { (if al_eq(kind, sym("stage0-map")) { xrt_stage0_map_check(pay) } else { (if al_eq(kind, sym("stage0-vm")) { xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("assemble-atomicity")) { xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-selftest")) { xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-cmd")) { xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("tcp-check")) { xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("ex-remote-jit")) { xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("ex-remote-jit-m4b")) { xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("ex-tcp-actors")) { xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { vec![1, "", concat("alien-runner: unknown job kind: ", kind.to_string())] }) }) }) }) }) }) }) }) }) }) }) });
     let t1 = sys_time_ns();
     let ms = (if (t1 > t0) { al_div((t1 - t0), 1000000) } else { 0 });
     vec![al_at(res, 0), al_at(res, 1), al_at(res, 2), ms]
@@ -1313,9 +1624,11 @@ pub fn xrt_exec_job(job: Val) -> Val {
 // !caps: (!io !fs !exec !try)
 pub fn xrt_exec_job_safe(job: Val) -> Val {
     let t0 = sys_time_ns();
-    let tr = xa_try((|| {
-    xrt_exec_job(job)
-}));
+    let tr = xa_try(
+        (|| {
+            xrt_exec_job(job)
+        })
+    );
     if al_eq(al_at(tr, 0), sym("ok")) {
         al_at(tr, 1)
     } else {
@@ -1445,7 +1758,12 @@ pub fn xrt_fail_remaining(rem_items: Val, reason: Val, results: Val) -> Val {
     } else {
         let item = head(rem_items);
         let idx = al_at(item, 0);
-        let err_res = vec![1, "", concat("[FAIL] wave job wrapper died without reporting a result: ", reason.to_string(), "\n"), 0];
+        let err_res = vec![
+            1,
+            "",
+            concat("[FAIL] wave job wrapper died without reporting a result: ", reason.to_string(), "\n"),
+            0
+        ];
         xrt_fail_remaining(tail(rem_items), reason, map_put(results, idx, err_res))
     }
 }
@@ -1457,20 +1775,22 @@ pub fn xrt_wave_coord_loop(rem_items: Val, pending: Val, results: Val, active: V
         cons(results, live)
     } else {
         let ev = {
-    let __xar_msg = recv(); // recv-match
-    if (is_vec(__xar_msg) && __xar_msg.len() == 4 && (__xar_msg[0] == sym("xrt-done"))) && (|wpid, idx, res| live.contains_key(wpid))(__xar_msg[1], __xar_msg[2], __xar_msg[3]) {
-        let wpid = __xar_msg[1];
-        let idx = __xar_msg[2];
-        let res = __xar_msg[3];
-        vec![sym("done"), wpid, idx, res]
-    } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) && (|wpid, reason| live.contains_key(wpid))(head(tail(__xar_msg)), head(tail(tail(__xar_msg)))) {
-        let wpid = head(tail(__xar_msg));
-        let reason = head(tail(tail(__xar_msg)));
-        vec![sym("down"), wpid, reason]
-    } else {
-        None
-    }
-};
+            let __xar_msg = recv(); // recv-match
+            if ((is_vec(__xar_msg) && __xar_msg.len() == 4 && (__xar_msg[0] == sym("xrt-done"))) &&
+                (|wpid, idx, res| live.contains_key(wpid))(__xar_msg[1], __xar_msg[2], __xar_msg[3])) {
+                let wpid = __xar_msg[1];
+                let idx = __xar_msg[2];
+                let res = __xar_msg[3];
+                vec![sym("done"), wpid, idx, res]
+            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|wpid, reason| live.contains_key(wpid))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+                let wpid = head(tail(__xar_msg));
+                let reason = head(tail(tail(__xar_msg)));
+                vec![sym("down"), wpid, reason]
+            } else {
+                None
+            }
+        };
         if al_eq(al_at(ev, 0), sym("done")) {
             let wpid = al_at(ev, 1);
             let idx = al_at(ev, 2);
@@ -1494,7 +1814,12 @@ pub fn xrt_wave_coord_loop(rem_items: Val, pending: Val, results: Val, active: V
             } else {
                 let item = active.get(wpid);
                 let idx = al_at(item, 0);
-                let err_res = vec![1, "", concat("[FAIL] wave job wrapper died without reporting a result: ", reason.to_string(), "\n"), 0];
+                let err_res = vec![
+                    1,
+                    "",
+                    concat("[FAIL] wave job wrapper died without reporting a result: ", reason.to_string(), "\n"),
+                    0
+                ];
                 let results1 = map_put(results, idx, err_res);
                 let active1 = map_del(active, wpid);
                 let pending1 = al_wrap((pending - 1));
@@ -1515,14 +1840,15 @@ pub fn xrt_drain_downs(live: Val) -> Val {
         None
     } else {
         let wpid = {
-    let __xar_msg = recv(); // recv-match
-    if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) && (|p| live.contains_key(p))(head(tail(__xar_msg))) {
-        let p = head(tail(__xar_msg));
-        p
-    } else {
-        None
-    }
-};
+            let __xar_msg = recv(); // recv-match
+            if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
+                (|p| live.contains_key(p))(head(tail(__xar_msg)))) {
+                let p = head(tail(__xar_msg));
+                p
+            } else {
+                None
+            }
+        };
         xrt_drain_downs(map_del(live, wpid))
     }
 }
@@ -1535,7 +1861,11 @@ pub fn xrt_record_actor_results(st: Val, jobs: Val, idx: Val, results: Val) -> V
     } else {
         let j = head(jobs);
         let raw = (if results.contains_key(idx) { results.get(idx) } else { None });
-        let r = (if (vecp(raw) && (raw.len() >= 4)) { raw } else { vec![1, "", "[FAIL] wave job produced no result\n", 0] });
+        let r = if (vecp(raw) && (raw.len() >= 4)) {
+            raw
+        } else {
+            vec![1, "", "[FAIL] wave job produced no result\n", 0]
+        };
         let comb = xrt_combine_output(al_at(r, 1), al_at(r, 2));
         let sec_str = concat((al_div(al_at(r, 3), 1000)).to_string(), "s");
         let st2 = xrt_record_step(st, al_at(j, 1), comb, al_at(r, 0), sec_str, al_at(j, 2));
@@ -1597,12 +1927,74 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
     let src_fs = xrt_list_matching_files(repo_root, "src", "xa_", ".aln", "xa_compiler_all.aln");
     let tool_fs = xrt_list_matching_files(repo_root, "tools", "xa_", ".aln", None);
     let lib_fs = xrt_list_matching_files(repo_root, "lib", "", ".aln", None);
-    let exp_fs = vec!["lib/exp/str.aln", "lib/exp/sjson.aln", "lib/exp/cli.aln", "lib/exp/sh.aln", "lib/exp/bench.aln", "lib/exp/testkit.aln", "lib/exp/json.aln", "lib/exp/jsonl.aln", "lib/exp/sse.aln", "lib/exp/jsonrpc.aln", "lib/exp/fs_safe.aln", "lib/exp/path.aln"];
+    let exp_fs = vec![
+        "lib/exp/str.aln",
+        "lib/exp/sjson.aln",
+        "lib/exp/cli.aln",
+        "lib/exp/sh.aln",
+        "lib/exp/bench.aln",
+        "lib/exp/testkit.aln",
+        "lib/exp/json.aln",
+        "lib/exp/jsonl.aln",
+        "lib/exp/sse.aln",
+        "lib/exp/jsonrpc.aln",
+        "lib/exp/fs_safe.aln",
+        "lib/exp/path.aln"
+    ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
-    let bench_fs = vec!["bench/mini_alien.aln", "bench/workload_eval.aln", "bench/f64_bench_run.aln", "bench/hmac_bench_run.aln", "bench/air_perf_gate.aln", "bench/run_bench.aln", "bench/verify/verif_targets.aln", "bench/verify/opt_law_obligations.aln", "bench/verify/audit_verif.aln", "bench/verify/run_verify.aln"];
+    let bench_fs = vec![
+        "bench/mini_alien.aln",
+        "bench/workload_eval.aln",
+        "bench/f64_bench_run.aln",
+        "bench/hmac_bench_run.aln",
+        "bench/air_perf_gate.aln",
+        "bench/run_bench.aln",
+        "bench/verify/verif_targets.aln",
+        "bench/verify/opt_law_obligations.aln",
+        "bench/verify/audit_verif.aln",
+        "bench/verify/run_verify.aln"
+    ];
     let script_fs = vec!["scripts/render-src.aln", "scripts/update-bench-docs.aln"];
-    let test_fs = vec!["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/exp_sse_regress_test.aln", "tests/exp_jsonrpc_regress_test.aln", "tests/legacy_callgraph_check.aln"];
-    append(src_fs, append(tool_fs, append(lib_fs, append(exp_fs, append(ex_fs, append(bench_fs, append(script_fs, test_fs)))))))
+    let test_fs = vec![
+        "tests/t2_cli_flags.aln",
+        "tests/act2_oom_check.aln",
+        "tests/rt3_tls_check.aln",
+        "tests/alien_s_gen_fresh.aln",
+        "tests/run_alien_s_selftest.aln",
+        "tests/run_alien_s_num_selftest.aln",
+        "tests/run_air_selftest.aln",
+        "tests/run_air_m1_selftest.aln",
+        "tests/run_air_m2_selftest.aln",
+        "tests/run_air_m3_selftest.aln",
+        "tests/run_air_m4a_selftest.aln",
+        "tests/run_air_m4b_selftest.aln",
+        "tests/run_air_m4b_jit_selftest.aln",
+        "tests/air_m4b_jit_driver.aln",
+        "tests/run_air_m4b_gen_templates.aln",
+        "tests/air_m4b_gen_templates.aln",
+        "tests/run_air_m5a_selftest.aln",
+        "tests/run_air_m5b_selftest.aln",
+        "tests/air_m6_features_test.aln",
+        "tests/air_m6_selfhost.aln",
+        "tests/run_exp_pkg_test.aln",
+        "tests/run_exp_fs_safe_test.aln",
+        "tests/exp_script_pure_test.aln",
+        "tests/exp_script_os_test.aln",
+        "tests/exp_script_raises_test.aln",
+        "tests/exp_pkg_test.aln",
+        "tests/exp_fs_safe_test.aln",
+        "tests/exp_sse_jsonrpc_test.aln",
+        "tests/exp_sse_regress_test.aln",
+        "tests/exp_jsonrpc_regress_test.aln",
+        "tests/legacy_callgraph_check.aln"
+    ];
+    append(
+        src_fs,
+        append(
+            tool_fs,
+            append(lib_fs, append(exp_fs, append(ex_fs, append(bench_fs, append(script_fs, test_fs)))))
+        )
+    )
 }
 
 /// Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
@@ -1617,7 +2009,105 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
     let env_s = vec![cons("PATH", script_path)];
     let env_m5b = vec![cons("PATH", script_path), cons("FULL_A64_COMPILER", cfg.get("full-a64"))];
     let fmt_files = xrt_fmt_check_files(repo);
-    vec![xrt_cmd_job("alien-runner summary-selftest", "", vec![self_exe, "summary-selftest"], vec![cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None), xrt_mk_job(sym("verify-selftest"), "run_verify --summary-selftest", "", vec![repo, need_cd, script_path]), xrt_mk_job(sym("dup-defs"), "no-duplicate-toplevel-defs", "", repo), xrt_cmd_job("legacy-callgraph-gate", "", xrt_aln_script(repo, "tests/legacy_callgraph_check.aln", vec!["--live"]), env_s, wd, None), xrt_cmd_job("cli-flag-handling", "", xrt_aln_script(repo, "tests/t2_cli_flags.aln", None), env_s, wd, None), xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap", "", vec![repo, need_cd, script_path, "wire", "elf"]), xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (air-m4b)", "", vec![repo, need_cd, script_path, "wire", "air-m4b"]), xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (aarch64)", "", vec![repo, need_cd, script_path, "wire", "aarch64"]), xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth", "", vec![repo, need_cd, script_path, "auth", "elf"]), xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (air-m4b)", "", vec![repo, need_cd, script_path, "auth", "air-m4b"]), xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (aarch64)", "", vec![repo, need_cd, script_path, "auth", "aarch64"]), xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation", "", vec![repo, need_cd, "actoom", xrt_aln_script(repo, "tests/act2_oom_check.aln", None), vec![cons("PATH", script_path), cons("BACKEND", "elf")]]), xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (air-m4b)", "", vec![repo, need_cd, "actoom", xrt_aln_script(repo, "tests/act2_oom_check.aln", None), vec![cons("PATH", script_path), cons("BACKEND", "air-m4b")]]), xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (aarch64)", "", vec![repo, need_cd, "actoom", xrt_aln_script(repo, "tests/act2_oom_check.aln", None), vec![cons("PATH", script_path), cons("BACKEND", "aarch64")]]), xrt_mk_job(sym("temp-cmd"), "tls-layout-sandbox", "", vec![repo, need_cd, "tlschk", xrt_aln_script(repo, "tests/rt3_tls_check.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", vec![repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]), xrt_cmd_job("alien-s-num-selftest", "", xrt_aln_script(repo, "tests/run_alien_s_num_selftest.aln", vec!["--use-compiler", "build/alien-compiler"]), env_s, wd, None), xrt_mk_job(sym("temp-cmd"), "air-selftest", "", vec![repo, need_cd, "air-st", xrt_aln_script(repo, "tests/run_air_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", vec![repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m2-selftest", "", vec![repo, need_cd, "air-m2", xrt_aln_script(repo, "tests/run_air_m2_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m3-selftest", "", vec![repo, need_cd, "air-m3", xrt_aln_script(repo, "tests/run_air_m3_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m4a-selftest", "", vec![repo, need_cd, "air-m4a", xrt_aln_script(repo, "tests/run_air_m4a_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m4b-selftest", "", vec![repo, need_cd, "air-m4b", xrt_aln_script(repo, "tests/run_air_m4b_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m4b-jit-selftest", "", vec![repo, need_cd, "air-m4b-jit", xrt_aln_script(repo, "tests/run_air_m4b_jit_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m5a-selftest", "", vec![repo, need_cd, "air-m5a", xrt_aln_script(repo, "tests/run_air_m5a_selftest.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m5b-selftest", "", vec![repo, need_cd, "air-m5b", xrt_aln_script(repo, "tests/run_air_m5b_selftest.aln", None), env_m5b]), xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", vec![repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]), xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]), xrt_cmd_job("exp-pkg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pkg"]), env_s, wd, None), xrt_cmd_job("exp-fs-safe-test", "", xrt_aln_script(repo, "tests/run_exp_fs_safe_test.aln", None), env_s, wd, None), xrt_cmd_job("exp-script-pure-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pure"]), env_s, wd, None), xrt_cmd_job("exp-script-os-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["os"]), env_s, wd, None), xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-s-lowered-native-vs-vm", "", xrt_sh_script("tests/alien_s_gen_lowered.sh", vec!["--check"]), env_s, wd, None), xrt_cmd_job("alien-s-gen-fresh-after-one-run", "", xrt_aln_script(repo, "tests/alien_s_gen_fresh.aln", None), env_s, wd, None), xrt_mk_job(sym("temp-cmd"), "node-auth-negative", "", vec![repo, need_cd, "nodeauth", xrt_sh_script("tests/node_auth_check.sh", None), vec![cons("PATH", script_path), cons("BACKEND", "elf")]]), xrt_mk_job(sym("temp-cmd"), "node-auth-negative (air-m4b)", "", vec![repo, need_cd, "nodeauth", xrt_sh_script("tests/node_auth_check.sh", None), vec![cons("PATH", script_path), cons("BACKEND", "air-m4b")]]), xrt_mk_job(sym("temp-cmd"), "node-auth-negative (aarch64)", "", vec![repo, need_cd, "nodeauth", xrt_sh_script("tests/node_auth_check.sh", None), vec![cons("PATH", script_path), cons("BACKEND", "aarch64")]]), xrt_mk_job(sym("assemble-atomicity"), "assemble-atomicity", "", vec![repo, cfg.get("make"), aug_path]), xrt_mk_job(sym("stage0-map"), "stage0-map-vs-vm", "", repo), xrt_mk_job(sym("stage0-vm"), "stage0_vm --self-test", "", vec![repo, cfg.get("cc"), aug_path]), xrt_cmd_job("alien-opt --self-test", "", vec!["build/alien-opt", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-render --self-test", "", vec!["build/alien-render", "--self-test"], env_s, wd, None), xrt_cmd_job("alien --reader-self-test", "", vec!["build/alien", "--reader-self-test"], env_s, wd, None), xrt_cmd_job("alien-ir-verify --self-test", irv_log, vec!["build/alien-ir-verify", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-verify --self-test", "", vec!["build/alien-verify", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-fmt --self-test", "", vec!["build/alien-fmt", "--self-test"], env_s, wd, None), xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None)]
+    vec![
+        xrt_cmd_job("alien-runner summary-selftest", "", vec![self_exe, "summary-selftest"], vec![cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None),
+        xrt_mk_job(sym("verify-selftest"), "run_verify --summary-selftest", "", vec![repo, need_cd, script_path]),
+        xrt_mk_job(sym("dup-defs"), "no-duplicate-toplevel-defs", "", repo),
+        xrt_cmd_job("legacy-callgraph-gate", "", xrt_aln_script(repo, "tests/legacy_callgraph_check.aln", vec!["--live"]), env_s, wd, None),
+        xrt_cmd_job("cli-flag-handling", "", xrt_aln_script(repo, "tests/t2_cli_flags.aln", None), env_s, wd, None),
+        xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap", "", vec![repo, need_cd, script_path, "wire", "elf"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (air-m4b)", "", vec![repo, need_cd, script_path, "wire", "air-m4b"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-wire-and-mailbox-cap (aarch64)", "", vec![repo, need_cd, script_path, "wire", "aarch64"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth", "", vec![repo, need_cd, script_path, "auth", "elf"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (air-m4b)", "", vec![repo, need_cd, script_path, "auth", "air-m4b"]),
+        xrt_mk_job(sym("tcp-check"), "tcp-handshake-negative-auth (aarch64)", "", vec![repo, need_cd, script_path, "auth", "aarch64"]),
+        xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation", "", vec![
+            repo,
+            need_cd,
+            "actoom",
+            xrt_aln_script(repo, "tests/act2_oom_check.aln", None),
+            vec![cons("PATH", script_path), cons("BACKEND", "elf")]
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (air-m4b)", "", vec![
+            repo,
+            need_cd,
+            "actoom",
+            xrt_aln_script(repo, "tests/act2_oom_check.aln", None),
+            vec![cons("PATH", script_path), cons("BACKEND", "air-m4b")]
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "actor-oom-isolation (aarch64)", "", vec![
+            repo,
+            need_cd,
+            "actoom",
+            xrt_aln_script(repo, "tests/act2_oom_check.aln", None),
+            vec![cons("PATH", script_path), cons("BACKEND", "aarch64")]
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "tls-layout-sandbox", "", vec![repo, need_cd, "tlschk", xrt_aln_script(repo, "tests/rt3_tls_check.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", vec![repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]),
+        xrt_cmd_job("alien-s-num-selftest", "", xrt_aln_script(repo, "tests/run_alien_s_num_selftest.aln", vec!["--use-compiler", "build/alien-compiler"]), env_s, wd, None),
+        xrt_mk_job(sym("temp-cmd"), "air-selftest", "", vec![repo, need_cd, "air-st", xrt_aln_script(repo, "tests/run_air_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m1-selftest", "", vec![repo, need_cd, "air-m1", xrt_aln_script(repo, "tests/run_air_m1_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m2-selftest", "", vec![repo, need_cd, "air-m2", xrt_aln_script(repo, "tests/run_air_m2_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m3-selftest", "", vec![repo, need_cd, "air-m3", xrt_aln_script(repo, "tests/run_air_m3_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m4a-selftest", "", vec![repo, need_cd, "air-m4a", xrt_aln_script(repo, "tests/run_air_m4a_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m4b-selftest", "", vec![repo, need_cd, "air-m4b", xrt_aln_script(repo, "tests/run_air_m4b_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m4b-jit-selftest", "", vec![
+            repo,
+            need_cd,
+            "air-m4b-jit",
+            xrt_aln_script(repo, "tests/run_air_m4b_jit_selftest.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "air-m5a-selftest", "", vec![repo, need_cd, "air-m5a", xrt_aln_script(repo, "tests/run_air_m5a_selftest.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m5b-selftest", "", vec![
+            repo,
+            need_cd,
+            "air-m5b",
+            xrt_aln_script(repo, "tests/run_air_m5b_selftest.aln", None),
+            env_m5b
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", vec![repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", vec![repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
+        xrt_cmd_job("exp-pkg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pkg"]), env_s, wd, None),
+        xrt_cmd_job("exp-fs-safe-test", "", xrt_aln_script(repo, "tests/run_exp_fs_safe_test.aln", None), env_s, wd, None),
+        xrt_cmd_job("exp-script-pure-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["pure"]), env_s, wd, None),
+        xrt_cmd_job("exp-script-os-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["os"]), env_s, wd, None),
+        xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-s-lowered-native-vs-vm", "", xrt_sh_script("tests/alien_s_gen_lowered.sh", vec!["--check"]), env_s, wd, None),
+        xrt_cmd_job("alien-s-gen-fresh-after-one-run", "", xrt_aln_script(repo, "tests/alien_s_gen_fresh.aln", None), env_s, wd, None),
+        xrt_mk_job(sym("temp-cmd"), "node-auth-negative", "", vec![
+            repo,
+            need_cd,
+            "nodeauth",
+            xrt_sh_script("tests/node_auth_check.sh", None),
+            vec![cons("PATH", script_path), cons("BACKEND", "elf")]
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "node-auth-negative (air-m4b)", "", vec![
+            repo,
+            need_cd,
+            "nodeauth",
+            xrt_sh_script("tests/node_auth_check.sh", None),
+            vec![cons("PATH", script_path), cons("BACKEND", "air-m4b")]
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "node-auth-negative (aarch64)", "", vec![
+            repo,
+            need_cd,
+            "nodeauth",
+            xrt_sh_script("tests/node_auth_check.sh", None),
+            vec![cons("PATH", script_path), cons("BACKEND", "aarch64")]
+        ]),
+        xrt_mk_job(sym("assemble-atomicity"), "assemble-atomicity", "", vec![repo, cfg.get("make"), aug_path]),
+        xrt_mk_job(sym("stage0-map"), "stage0-map-vs-vm", "", repo),
+        xrt_mk_job(sym("stage0-vm"), "stage0_vm --self-test", "", vec![repo, cfg.get("cc"), aug_path]),
+        xrt_cmd_job("alien-opt --self-test", "", vec!["build/alien-opt", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-render --self-test", "", vec!["build/alien-render", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien --reader-self-test", "", vec!["build/alien", "--reader-self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-ir-verify --self-test", irv_log, vec!["build/alien-ir-verify", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-verify --self-test", "", vec!["build/alien-verify", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-fmt --self-test", "", vec!["build/alien-fmt", "--self-test"], env_s, wd, None),
+        xrt_cmd_job("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmt_files)), env_s, wd, None)
+    ]
 }
 
 /// Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
@@ -1628,8 +2118,31 @@ pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, sub_jobs: Val, lean_log: Val) 
     let script_path = cfg.get("script-path");
     let sj_str = xrt_cap16(sub_jobs).to_string();
     let env_s = vec![cons("PATH", script_path)];
-    let env_test = vec![cons("PATH", script_path), cons("XDG_CONFIG_HOME", test_config), cons("ALIEN_XAO_KEY_FILE", ""), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))];
-    vec![xrt_cmd_job("alien-test", "", vec!["build/alien-test", "--jobs", sj_str, "--dir", "src", "--compiler", "build/alien-compiler", "--eval", "build/alien-eval", "--linker", "build/alien-link", "--cli", "build/alien"], env_test, wd, None), xrt_cmd_job("alien-lean --self-test", lean_log, vec!["build/alien-lean", "--self-test", "--jobs", sj_str], env_s, wd, None), xrt_cmd_job("alien-fuzz --self-test --ir-verify", "", vec!["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sj_str], env_s, wd, None)]
+    let env_test = vec![
+        cons("PATH", script_path),
+        cons("XDG_CONFIG_HOME", test_config),
+        cons("ALIEN_XAO_KEY_FILE", ""),
+        cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))
+    ];
+    vec![
+        xrt_cmd_job("alien-test", "", vec![
+            "build/alien-test",
+            "--jobs",
+            sj_str,
+            "--dir",
+            "src",
+            "--compiler",
+            "build/alien-compiler",
+            "--eval",
+            "build/alien-eval",
+            "--linker",
+            "build/alien-link",
+            "--cli",
+            "build/alien"
+        ], env_test, wd, None),
+        xrt_cmd_job("alien-lean --self-test", lean_log, vec!["build/alien-lean", "--self-test", "--jobs", sj_str], env_s, wd, None),
+        xrt_cmd_job("alien-fuzz --self-test --ir-verify", "", vec!["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sj_str], env_s, wd, None)
+    ]
 }
 
 /// Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
@@ -1655,7 +2168,14 @@ pub fn xrt_do_examples_body(st: Val, cfg: Val) -> Val {
     let wd = (if al_truthy(need_cd) { repo } else { None });
     let script_path = cfg.get("script-path");
     let env_s = vec![cons("PATH", script_path)];
-    let jobs = vec![xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None), xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None), xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None), xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path]), xrt_mk_job(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", vec![repo, need_cd, script_path]), xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path])];
+    let jobs = vec![
+        xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
+        xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
+        xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path]),
+        xrt_mk_job(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", vec![repo, need_cd, script_path]),
+        xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path])
+    ];
     xrt_run_serial_list(st, jobs)
 }
 
@@ -1665,7 +2185,11 @@ pub fn xrt_dec_num_str_p(txt: Val) -> Val {
     if (dot < 0) {
         s::digits_p(txt)
     } else {
-        (if al_truthy(s::digits_p((&txt[0..dot] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) { s::digits_p((&txt[al_wrap((dot + 1))..txt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { None })
+        if al_truthy(s::digits_p((&txt[0..dot] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
+            s::digits_p((&txt[al_wrap((dot + 1))..txt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        } else {
+            None
+        }
     }
 }
 
@@ -1673,11 +2197,23 @@ pub fn xrt_dec_num_str_p(txt: Val) -> Val {
 pub fn xrt_lean_all_passed_line_p(ln: Val) -> Val {
     let pfx = "SELF-TEST ALL PASSED in ";
     let sfx = " ms";
-    (if al_truthy(s::starts_with(ln, pfx)) { (if al_truthy(s::ends_with(ln, sfx)) { {
-    let start = pfx.len();
-    let end = al_wrap((ln.len() - sfx.len()));
-    (if (end > start) { xrt_dec_num_str_p((&ln[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { None })
-} } else { None }) } else { None })
+    if al_truthy(s::starts_with(ln, pfx)) {
+        if al_truthy(s::ends_with(ln, sfx)) {
+            {
+                let start = pfx.len();
+                let end = al_wrap((ln.len() - sfx.len()));
+                if (end > start) {
+                    xrt_dec_num_str_p((&ln[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Scan lines to check whether any line satisfies xrt-lean-all-passed-line-p.
@@ -1703,7 +2239,24 @@ pub fn xrt_lean_log_reusable_p(log_path: Val) -> Val {
             None
         } else {
             let body = sh::read_file_or(log_path, None);
-            (if stringp(body) { (if al_truthy(xrt_any_lean_all_passed_p(s::split_lines(body))) { ((!(al_truthy(s::contains(body, "[SKIP]")))) && ((!(al_truthy(s::contains(body, "[FAIL]")))) && ((!(al_truthy(s::contains(body, "SELF-TEST FAILED")))) && (!(al_truthy(s::contains(body, "SKIPPED CHECKS"))))))) } else { None }) } else { None })
+            if stringp(body) {
+                if al_truthy(xrt_any_lean_all_passed_p(s::split_lines(body))) {
+                    (
+                        (!(al_truthy(s::contains(body, "[SKIP]")))) &&
+                        (
+                            (!(al_truthy(s::contains(body, "[FAIL]")))) &&
+                            (
+                                (!(al_truthy(s::contains(body, "SELF-TEST FAILED")))) &&
+                                (!(al_truthy(s::contains(body, "SKIPPED CHECKS"))))
+                            )
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
     }
 }
@@ -1720,7 +2273,13 @@ pub fn xrt_irv_log_reusable_p(log_path: Val) -> Val {
             None
         } else {
             let body = sh::read_file_or(log_path, None);
-            (stringp(body) && ((!(al_truthy(s::contains(body, "IR-VERIFY FAIL")))) && (!(al_truthy(s::contains(body, "[FAIL]"))))))
+            (
+                stringp(body) &&
+                (
+                    (!(al_truthy(s::contains(body, "IR-VERIFY FAIL")))) &&
+                    (!(al_truthy(s::contains(body, "[FAIL]"))))
+                )
+            )
         }
     }
 }
@@ -1788,8 +2347,16 @@ pub fn xrt_cmd_all(cfg: Val, jobs: Val) -> Val {
             let irv_log = sh::path_join(vdir, "alien_ir_verify_selftest.log");
             let st1 = xrt_do_test_body(xrt_new_state(None), cfg, jobs, lean_log, irv_log);
             let st2 = xrt_do_examples_body(st1, cfg);
-            let vargs1 = (if al_truthy(xrt_lean_log_reusable_p(lean_log)) { vec!["--lean-selftest-log", lean_log] } else { None });
-            let vargs2 = (if al_truthy(xrt_irv_log_reusable_p(irv_log)) { append(vargs1, vec!["--ir-verify-log", irv_log]) } else { vargs1 });
+            let vargs1 = if al_truthy(xrt_lean_log_reusable_p(lean_log)) {
+                vec!["--lean-selftest-log", lean_log]
+            } else {
+                None
+            };
+            let vargs2 = if al_truthy(xrt_irv_log_reusable_p(irv_log)) {
+                append(vargs1, vec!["--ir-verify-log", irv_log])
+            } else {
+                vargs1
+            };
             let vjob = xrt_mk_job(sym("verify-cmd"), "bench/verify/run_verify", "", vec![cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vargs2]);
             let st3 = xrt_run_serial_step(st2, vjob);
             sh::rm_rf(vdir);
@@ -1807,7 +2374,14 @@ pub fn xrt_cmd_fuzz(cfg: Val, jobs: Val) -> Val {
     } else {
         let wd = (if al_truthy(cfg.get("need-cd")) { cfg.get("repo") } else { None });
         let env_s = vec![cons("PATH", cfg.get("script-path"))];
-        let job = xrt_cmd_job("alien-fuzz --self-test --lean-oracle --ir-verify", "", vec!["build/alien-fuzz", "--self-test", "--lean-oracle", "--ir-verify", "--jobs", xrt_cap16(jobs).to_string()], env_s, wd, None);
+        let job = xrt_cmd_job("alien-fuzz --self-test --lean-oracle --ir-verify", "", vec![
+            "build/alien-fuzz",
+            "--self-test",
+            "--lean-oracle",
+            "--ir-verify",
+            "--jobs",
+            xrt_cap16(jobs).to_string()
+        ], env_s, wd, None);
         let st = xrt_run_serial_step(xrt_new_state(None), job);
         head(xrt_summary(st))
     }
@@ -1838,10 +2412,18 @@ pub fn xrt_has_prefix_line_p(lines: Val, pfx: Val) -> Val {
 /// Test whether line matches `[PASS] <label> (<digits>s)`.
 pub fn xrt_pass_dur_line_p(ln: Val, label: Val) -> Val {
     let pfx = concat("[PASS] ", label, " (");
-    (if al_truthy(s::starts_with(ln, pfx)) { (if al_truthy(s::ends_with(ln, "s)")) { {
-    let mid = (&ln[pfx.len()..al_wrap((ln.len() - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-    s::digits_p(mid)
-} } else { None }) } else { None })
+    if al_truthy(s::starts_with(ln, pfx)) {
+        if al_truthy(s::ends_with(ln, "s)")) {
+            {
+                let mid = (&ln[pfx.len()..al_wrap((ln.len() - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                s::digits_p(mid)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Scan lines to test whether any line matches `[PASS] <label> (<digits>s)`.
@@ -1858,11 +2440,19 @@ pub fn xrt_has_pass_dur_line_p(lines: Val, label: Val) -> Val {
 /// Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
 pub fn xrt_fail_pos_rc_line_p(ln: Val, label: Val) -> Val {
     let pfx = concat("[FAIL] ", label, " (rc=");
-    (if al_truthy(s::starts_with(ln, pfx)) { (if al_truthy(s::ends_with(ln, ")")) { {
-    let mid = (&ln[pfx.len()..al_wrap((ln.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-    let v = s::parse_pos_int(mid);
-    (!v.is_none())
-} } else { None }) } else { None })
+    if al_truthy(s::starts_with(ln, pfx)) {
+        if al_truthy(s::ends_with(ln, ")")) {
+            {
+                let mid = (&ln[pfx.len()..al_wrap((ln.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                let v = s::parse_pos_int(mid);
+                (!v.is_none())
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Scan lines to test whether any line matches `[FAIL] <label> (rc=<positive-int>)`.
@@ -1912,7 +2502,10 @@ pub fn xrt_st_bad_cli_loop(self_exe: Val, cases: Val, fail: Val) -> Val {
         let comb = xrt_combine_output(al_at(res, 1), al_at(res, 2));
         let __th_1 = fail;
         let __th_2 = xrt_st_check((rc == 2), concat("'", desc, "' must exit 2 (got ", rc.to_string(), ")"), __th_1);
-        let __th_3 = xrt_st_check(((!(al_truthy(s::contains(comb, "Illegal number")))) && (!(al_truthy(s::contains(comb, "integer expression"))))), concat("no arithmetic noise for '", desc, "'"), __th_2);
+        let __th_3 = xrt_st_check((
+            (!(al_truthy(s::contains(comb, "Illegal number")))) &&
+            (!(al_truthy(s::contains(comb, "integer expression"))))
+        ), concat("no arithmetic noise for '", desc, "'"), __th_2);
         xrt_st_bad_cli_loop(self_exe, tail(cases), __th_3)
     }
 }
@@ -1933,7 +2526,11 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let f1 = xrt_st_check(xrt_has_exact_line_p(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0);
         let f2 = xrt_st_check((head(r1) == 0), "case1 clean rc", f1);
         let s2a = xrt_run_serial_step(xrt_new_state(true), xrt_cmd_job("fake-ir", "", vec!["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None));
-        let s2b = xrt_run_serial_step(s2a, xrt_cmd_job("fake-skip", "", vec!["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], None, None, None));
+        let s2b = xrt_run_serial_step(s2a, xrt_cmd_job("fake-skip", "", vec![
+            "/bin/sh",
+            "-c",
+            "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
+        ], None, None, None));
         let r2 = xrt_summary(s2b);
         let l2 = s::split_lines(xrt_captured_text(tail(r2)));
         let f3 = xrt_st_check(xrt_has_prefix_line_p(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2);
@@ -1973,7 +2570,20 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let dd3b = xrt_dup_defs_check(dd_root);
         let f14 = xrt_st_check((!(al_at(dd3b, 0) == 0)), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a);
         let p4_log = sh::path_join(tdir, "p4.log");
-        let s4a = xrt_run_wave(xrt_new_state(true), 2, vec![xrt_cmd_job("fake-p1", "", vec!["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None), xrt_cmd_job("fake-p2", "", vec!["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None), xrt_cmd_job("fake-p3", "", vec!["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], None, None, None), xrt_cmd_job("fake-p4", p4_log, vec!["/bin/sh", "-c", "echo saved-line; exit 0"], None, None, None)]);
+        let s4a = xrt_run_wave(xrt_new_state(true), 2, vec![
+            xrt_cmd_job("fake-p1", "", vec!["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None),
+            xrt_cmd_job("fake-p2", "", vec![
+                "/bin/sh",
+                "-c",
+                "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""
+            ], None, None, None),
+            xrt_cmd_job("fake-p3", "", vec![
+                "/bin/sh",
+                "-c",
+                "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""
+            ], None, None, None),
+            xrt_cmd_job("fake-p4", p4_log, vec!["/bin/sh", "-c", "echo saved-line; exit 0"], None, None, None)
+        ]);
         let r4 = xrt_summary(s4a);
         let l4 = s::split_lines(xrt_captured_text(tail(r4)));
         let i4a = xrt_line_index(l4, ">>> fake-p1", 0);
@@ -1991,9 +2601,25 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let f23 = xrt_st_check(((i4a >= 0) && ((i4b > i4a) && ((i4c > i4b) && (i4d > i4c)))), "case4 wave ordering broken", f22);
         let p4_body = sh::read_file_or(p4_log, None);
         let p4_rc = sh::read_file_or(concat(p4_log, ".rc"), None);
-        let p4_ok = (if stringp(p4_body) { (if stringp(p4_rc) { (if al_truthy(xrt_has_exact_line_p(s::split_lines(p4_body), "saved-line")) { (s::trim(p4_rc) == "0") } else { None }) } else { None }) } else { None });
+        let p4_ok = if stringp(p4_body) {
+            if stringp(p4_rc) {
+                if al_truthy(xrt_has_exact_line_p(s::split_lines(p4_body), "saved-line")) {
+                    (s::trim(p4_rc) == "0")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let f24 = xrt_st_check(p4_ok, "case4 wave LOG_SAVE_PATH not captured", f23);
-        let s5a = xrt_run_wave(xrt_new_state(true), 3, vec![xrt_cmd_job("fake-ok1", "", vec!["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], None, None, None), xrt_cmd_job("fake-bad2", "", vec!["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], None, None, None), xrt_cmd_job("fake-ok3", "", vec!["/bin/sh", "-c", "echo ok3"], None, None, None)]);
+        let s5a = xrt_run_wave(xrt_new_state(true), 3, vec![
+            xrt_cmd_job("fake-ok1", "", vec!["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], None, None, None),
+            xrt_cmd_job("fake-bad2", "", vec!["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], None, None, None),
+            xrt_cmd_job("fake-ok3", "", vec!["/bin/sh", "-c", "echo ok3"], None, None, None)
+        ]);
         let r5 = xrt_summary(s5a);
         let l5 = s::split_lines(xrt_captured_text(tail(r5)));
         let i5a = xrt_line_index(l5, ">>> fake-ok1", 0);
@@ -2005,25 +2631,57 @@ pub fn xrt_cmd_summary_selftest(cfg: Val) -> Val {
         let f28 = xrt_st_check(xrt_has_exact_line_p(l5, "FAILED steps:"), "case5 failed headline", f27);
         let f29 = xrt_st_check((head(r5) == 1), "case5 wave fail rc must be 1", f28);
         let f30 = xrt_st_check(((i5a >= 0) && ((i5b > i5a) && (i5c > i5b))), "case5 wave ordering broken", f29);
-        let s6a = xrt_run_wave(xrt_new_state(true), 0, vec![xrt_cmd_job("fake-killed", "", vec!["/bin/sh", "-c", "kill -9 $$"], None, None, None), xrt_cmd_job("fake-ok6", "", vec!["/bin/sh", "-c", "echo ok6"], None, None, None)]);
+        let s6a = xrt_run_wave(xrt_new_state(true), 0, vec![
+            xrt_cmd_job("fake-killed", "", vec!["/bin/sh", "-c", "kill -9 $$"], None, None, None),
+            xrt_cmd_job("fake-ok6", "", vec!["/bin/sh", "-c", "echo ok6"], None, None, None)
+        ]);
         let r6 = xrt_summary(s6a);
         let l6 = s::split_lines(xrt_captured_text(tail(r6)));
         let f31 = xrt_st_check(xrt_has_fail_pos_rc_line_p(l6, "fake-killed"), "case6 killed FAIL", f30);
         let f32 = xrt_st_check(xrt_has_pass_dur_line_p(l6, "fake-ok6"), "case6 ok PASS", f31);
         let f33 = xrt_st_check((head(r6) == 1), "case6 SIGKILLed job rc must be 1", f32);
         let _w8 = write_file(sh::path_join(dd_src, "xa_b.aln"), "(def r () 2)\n");
-        let s6b = xrt_run_wave(xrt_new_state(true), 2, vec![xrt_cmd_job("actor-cmd1", "", vec!["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], None, None, None), xrt_mk_job(sym("dup-defs"), "actor-dup-clean", "", dd_root), xrt_cmd_job("actor-cmd2", "", vec!["/bin/sh", "-c", "echo a2"], None, None, None)]);
+        let s6b = xrt_run_wave(xrt_new_state(true), 2, vec![
+            xrt_cmd_job("actor-cmd1", "", vec!["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], None, None, None),
+            xrt_mk_job(sym("dup-defs"), "actor-dup-clean", "", dd_root),
+            xrt_cmd_job("actor-cmd2", "", vec!["/bin/sh", "-c", "echo a2"], None, None, None)
+        ]);
         let r6b = xrt_summary(s6b);
         let l6b = s::split_lines(xrt_captured_text(tail(r6b)));
         let i6a = xrt_line_index(l6b, ">>> actor-cmd1", 0);
         let i6b = xrt_line_index(l6b, ">>> actor-dup-clean", 0);
         let i6c = xrt_line_index(l6b, ">>> actor-cmd2", 0);
-        let f34 = xrt_st_check((if (head(r6b) == 0) { (if al_truthy(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean")) { ((i6a >= 0) && ((i6b > i6a) && (i6c > i6b))) } else { None }) } else { None }), "case6b heterogeneous actor wave", f33);
-        let bad_cases = vec![cons("-j ''", vec!["-j", "", "deps"]), cons("--jobs ''", vec!["--jobs", "", "deps"]), cons("-j 0", vec!["-j", "0", "deps"]), cons("-j0", vec!["-j0", "deps"]), cons("-j abc", vec!["-j", "abc", "deps"]), cons("-j huge", vec!["-j", "100000000000000000000", "deps"]), cons("--jobs=", vec!["--jobs=", "deps"]), cons("--jobs 10000", vec!["--jobs", "10000", "deps"]), cons("-j missing", vec!["-j"]), cons("--jobs missing", vec!["--jobs"]), cons("--gc-size abc", vec!["--gc-size", "abc", "deps"]), cons("--gc-thresh -1", vec!["--gc-thresh", "-1", "deps"]), cons("--gc-size=65536", vec!["--gc-size=65536", "deps"])];
+        let f34 = xrt_st_check(if (head(r6b) == 0) {
+            if al_truthy(xrt_has_pass_dur_line_p(l6b, "actor-dup-clean")) {
+                ((i6a >= 0) && ((i6b > i6a) && (i6c > i6b)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }, "case6b heterogeneous actor wave", f33);
+        let bad_cases = vec![
+            cons("-j ''", vec!["-j", "", "deps"]),
+            cons("--jobs ''", vec!["--jobs", "", "deps"]),
+            cons("-j 0", vec!["-j", "0", "deps"]),
+            cons("-j0", vec!["-j0", "deps"]),
+            cons("-j abc", vec!["-j", "abc", "deps"]),
+            cons("-j huge", vec!["-j", "100000000000000000000", "deps"]),
+            cons("--jobs=", vec!["--jobs=", "deps"]),
+            cons("--jobs 10000", vec!["--jobs", "10000", "deps"]),
+            cons("-j missing", vec!["-j"]),
+            cons("--jobs missing", vec!["--jobs"]),
+            cons("--gc-size abc", vec!["--gc-size", "abc", "deps"]),
+            cons("--gc-thresh -1", vec!["--gc-thresh", "-1", "deps"]),
+            cons("--gc-size=65536", vec!["--gc-size=65536", "deps"])
+        ];
         let f35 = xrt_st_bad_cli_loop(self_exe, bad_cases, f34);
         let r7_env = sh::exec_env(vec![cons("ALIEN_TEST_JOBS", "")], vec![self_exe, "deps"], "");
         let f36 = xrt_st_check((al_at(r7_env, 0) == 2), concat("case7 empty ALIEN_TEST_JOBS must exit 2 (got ", (al_at(r7_env, 0)).to_string(), ")"), f35);
-        let f37 = xrt_st_check(((xrt_cap16(34) == 16) && ((xrt_cap16(3) == 3) && ((xrt_cap16(0) == 1) && (xrt_cap16(-5) == 1)))), "case7 cap16 broken", f36);
+        let f37 = xrt_st_check((
+            (xrt_cap16(34) == 16) &&
+            ((xrt_cap16(3) == 3) && ((xrt_cap16(0) == 1) && (xrt_cap16(-5) == 1)))
+        ), "case7 cap16 broken", f36);
         sh::rm_rf(tdir);
         if (f37 == 0) {
             print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)");

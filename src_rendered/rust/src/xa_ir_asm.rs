@@ -701,7 +701,10 @@ pub fn xa_asm_is_xa_sym_p(s: Val) -> Val {
         None
     } else {
         let st = string_downcase(s.to_string());
-        ((st.len() >= 3) && ((&st[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-"))
+        (
+            (st.len() >= 3) &&
+            ((&st[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-")
+        )
     }
 }
 
@@ -961,12 +964,18 @@ pub fn xa_sys_reg_p(v: Val) -> Val {
 
 /// Validate that an Alien-S 64-bit immediate fits in [-2^63, 2^64) and is not an f64.
 pub fn xa_sys_i64_p(v: Val) -> Val {
-    (numberp(v) && ((!f64p(v)) && ((v >= (0 - (2147483648 * 4294967296))) && (v < (4294967296 * 4294967296)))))
+    (
+        numberp(v) &&
+        ((!f64p(v)) && ((v >= (0 - (2147483648 * 4294967296))) && (v < (4294967296 * 4294967296))))
+    )
 }
 
 /// Test whether a string begins with a given prefix without allocating slices when too short.
 pub fn xa_sys_prefix_p(str1: String, pfx: String) -> bool {
-    ((str1.len() >= pfx.len()) && ((&str1[0..pfx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx))
+    (
+        (str1.len() >= pfx.len()) &&
+        ((&str1[0..pfx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
+    )
 }
 
 /// Linear substring search used to classify Alien-S label names and allocator patterns.
@@ -993,7 +1002,11 @@ pub fn xa_sys_digits_p(str1: String, i: i64) -> bool {
 
 /// Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
 pub fn xa_sys_gen_name_p(nm: String, pfx: String) -> bool {
-    (if al_truthy(xa_sys_prefix_p(nm, concat(pfx, ".L"))) { (if (nm.len() > (pfx.len() + 2)) { xa_sys_digits_p(nm, (pfx.len() + 2)) } else { None }) } else { None })
+    if al_truthy(xa_sys_prefix_p(nm, concat(pfx, ".L"))) {
+        (if (nm.len() > (pfx.len() + 2)) { xa_sys_digits_p(nm, (pfx.len() + 2)) } else { None })
+    } else {
+        None
+    }
 }
 
 /// Look up a local register alias in the Alien-S parameter/reg association list.
@@ -1156,12 +1169,36 @@ pub fn xa_sys_gen_label(st: Val, n: Val) -> Val {
 /// selftest verifies the registered routines' nogc/fatal externs the same way.
 /// Return the built-in table of runtime routines known to allocate or trigger GC.
 pub fn xa_sys_abi_gc_names() -> Val {
-    vec!["rt_alloc", "rt_alloc_big", "rt_alloc_cell", "rt_alloc_clo", "rt_alloc_large", "rt_alloc_retry", "rt_alloc_slow", "rt_gc", "rt_gc_copy", "rt_gc_chkmin", "rt_gc_major", "rt_gc_msz", "rt_b_cons", "rt_cons_slow"]
+    vec![
+        "rt_alloc",
+        "rt_alloc_big",
+        "rt_alloc_cell",
+        "rt_alloc_clo",
+        "rt_alloc_large",
+        "rt_alloc_retry",
+        "rt_alloc_slow",
+        "rt_gc",
+        "rt_gc_copy",
+        "rt_gc_chkmin",
+        "rt_gc_major",
+        "rt_gc_msz",
+        "rt_b_cons",
+        "rt_cons_slow"
+    ]
 }
 
 /// Return the built-in table of runtime helpers machine-checked to never reach GC.
 pub fn xa_sys_abi_nogc_names() -> Val {
-    vec!["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_ret_nil", "rt_ret_t"]
+    vec![
+        "rt_b_car",
+        "rt_b_cdr",
+        "rt_b_cadr",
+        "rt_b_cddr",
+        "rt_b_caar",
+        "rt_b_cdar",
+        "rt_ret_nil",
+        "rt_ret_t"
+    ]
 }
 
 /// Return the axiomatic noreturn fatal error roots (rt_fatal and rt_sb_unwind_cstr).
@@ -1171,12 +1208,24 @@ pub fn xa_sys_abi_fatal_roots() -> Val {
 
 /// Return built-in error helper routines machine-checked to never return to callers.
 pub fn xa_sys_abi_fatal_helpers() -> Val {
-    vec!["rt_err_pair", "rt_sandbox_fuel_err", "rt_bytes_notstr", "rt_prim_oob", "rt_io_err", "rt_os_notstr", "rt_sandbox_mem_err", "rt_ux_notnum"]
+    vec![
+        "rt_err_pair",
+        "rt_sandbox_fuel_err",
+        "rt_bytes_notstr",
+        "rt_prim_oob",
+        "rt_io_err",
+        "rt_os_notstr",
+        "rt_sandbox_mem_err",
+        "rt_ux_notnum"
+    ]
 }
 
 /// Heuristically classify any rt_alloc*, rt_gc*, or *_alloc* runtime label as GC-capable.
 pub fn xa_sys_gc_by_name_p(nm: Val) -> Val {
-    al_or(xa_sys_prefix_p(nm, "rt_alloc"), || al_or(xa_sys_prefix_p(nm, "rt_gc"), || xa_sys_contains_loop(nm, "_alloc", 0)))
+    al_or(
+        xa_sys_prefix_p(nm, "rt_alloc"),
+        || al_or(xa_sys_prefix_p(nm, "rt_gc"), || xa_sys_contains_loop(nm, "_alloc", 0))
+    )
 }
 
 /// Look up a routine's static GC/nogc/fatal ABI classification from the built-in tables.
@@ -1363,7 +1412,22 @@ pub fn xa_sys_spec(mn: Val) -> Val {
 pub fn xa_sys_spec2(mn: Val) -> Val {
     if al_truthy(xa_sys_memq(mn, vec!["add-ri", "sub-ri", "and-ri", "or-ri", "xor-ri", "cmp-ri", "test-ri"])) {
         "ri"
-    } else if al_truthy(xa_sys_memq(mn, vec!["add-rr", "sub-rr", "and-rr", "or-rr", "xor-rr", "cmp-rr", "test-rr", "imul-rr", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "adc-rr", "sbb-rr"])) {
+    } else if al_truthy(xa_sys_memq(mn, vec![
+        "add-rr",
+        "sub-rr",
+        "and-rr",
+        "or-rr",
+        "xor-rr",
+        "cmp-rr",
+        "test-rr",
+        "imul-rr",
+        "mov-rr32",
+        "popcnt-rr",
+        "bsf-rr",
+        "bsr-rr",
+        "adc-rr",
+        "sbb-rr"
+    ])) {
         "rr"
     } else if al_truthy(xa_sys_memq(mn, vec!["shl-ri", "shr-ri", "sar-ri"])) {
         "rs"
@@ -1371,7 +1435,21 @@ pub fn xa_sys_spec2(mn: Val) -> Val {
         "rri"
     } else if (mn == "cmovcc") {
         "crr"
-    } else if al_truthy(xa_sys_memq(mn, vec!["neg-r", "not-r", "push", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mul-r", "imul-r", "div-r", "idiv-r", "call-r", "jmp-r"])) {
+    } else if al_truthy(xa_sys_memq(mn, vec![
+        "neg-r",
+        "not-r",
+        "push",
+        "pop",
+        "shl-rcl",
+        "shr-rcl",
+        "sar-rcl",
+        "mul-r",
+        "imul-r",
+        "div-r",
+        "idiv-r",
+        "call-r",
+        "jmp-r"
+    ])) {
         "r"
     } else if al_truthy(xa_sys_memq(mn, vec!["cqo", "syscall", "rep-movsb"])) {
         ""
@@ -1424,7 +1502,49 @@ pub fn xa_sys_args_bad_at(spec: Val, args: Val, i: Val) -> Val {
 
 /// write class: which registers an op writes
 pub fn xa_sys_first_write_ops() -> Val {
-    vec!["mov-rr", "mov-ri", "mov-rm", "movzx-rm8", "lea-rm", "lea-rip", "mov-rrip", "mov-rgs", "add-ri", "add-rr", "sub-ri", "sub-rr", "and-ri", "and-rr", "or-ri", "or-rr", "xor-ri", "xor-rr", "shl-ri", "shr-ri", "sar-ri", "imul-rr", "imul-rri", "neg-r", "not-r", "pop", "shl-rcl", "shr-rcl", "sar-rcl", "mov-rr32", "popcnt-rr", "bsf-rr", "bsr-rr", "mov-rx64", "movzx-rx8", "mov-rx32", "mov-rm32", "ror-ri32", "bswap32", "adc-rr", "sbb-rr"]
+    vec![
+        "mov-rr",
+        "mov-ri",
+        "mov-rm",
+        "movzx-rm8",
+        "lea-rm",
+        "lea-rip",
+        "mov-rrip",
+        "mov-rgs",
+        "add-ri",
+        "add-rr",
+        "sub-ri",
+        "sub-rr",
+        "and-ri",
+        "and-rr",
+        "or-ri",
+        "or-rr",
+        "xor-ri",
+        "xor-rr",
+        "shl-ri",
+        "shr-ri",
+        "sar-ri",
+        "imul-rr",
+        "imul-rri",
+        "neg-r",
+        "not-r",
+        "pop",
+        "shl-rcl",
+        "shr-rcl",
+        "sar-rcl",
+        "mov-rr32",
+        "popcnt-rr",
+        "bsf-rr",
+        "bsr-rr",
+        "mov-rx64",
+        "movzx-rx8",
+        "mov-rx32",
+        "mov-rm32",
+        "ror-ri32",
+        "bswap32",
+        "adc-rr",
+        "sbb-rr"
+    ]
 }
 
 /// Return the list of hardware register indices (explicit and implicit) modified by an IR instruction.
@@ -1522,11 +1642,19 @@ pub fn xa_sys_mem_err(what: Val, mn: Val, args: Val, st: Val) -> Val {
         } else if ((b == 5) && (nth(9, st)).is_none() && ((k == "store") || (k == "lea"))) {
             let cf = nth(xa_sys_slot_cframe(), st);
             if cf.is_none() {
-                concat(what, (if (k == "lea") { ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)" } else { ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)" }))
+                concat(what, if (k == "lea") {
+                    ": lea through rbp in a frameless routine is rejected (use prologue, frame-enter, or caller-frame)"
+                } else {
+                    ": stores through rbp in a frameless routine are rejected (use prologue, frame-enter, or caller-frame)"
+                })
             } else if off.is_none() {
                 concat(what, ": an indexed store with an rbp base in a frameless routine cannot be window-checked (rejected)")
             } else if (!((off >= head(cf)) && (off <= tail(cf)))) {
-                concat(what, (if (k == "lea") { ": rbp lea offset outside the declared caller-frame window" } else { ": rbp store offset outside the declared caller-frame window" }))
+                concat(what, if (k == "lea") {
+                    ": rbp lea offset outside the declared caller-frame window"
+                } else {
+                    ": rbp store offset outside the declared caller-frame window"
+                })
             } else {
                 None
             }
@@ -1572,7 +1700,11 @@ pub fn xa_sys_compare_op_p(mn: Val) -> Val {
 pub fn xa_sys_copy_scan(spec: Val, args: Val, i: Val, mn: Val, st: Val) -> Val {
     if args.is_none() {
         None
-    } else if (((&spec[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "r") && ((head(args) == 4) || ((head(args) == 5) && (al_truthy(nth(9, st)) || (!(mn == "push"))))) && (!(i == xa_sys_dest_idx(mn))) && (!(al_truthy(xa_sys_memrole(mn)) && (i == nth(0, xa_sys_memrole(mn))))) && (!al_truthy(xa_sys_compare_op_p(mn)))) {
+    } else if (((&spec[i..(i + 1)] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "r") &&
+        ((head(args) == 4) || ((head(args) == 5) && (al_truthy(nth(9, st)) || (!(mn == "push"))))) &&
+        (!(i == xa_sys_dest_idx(mn))) &&
+        (!(al_truthy(xa_sys_memrole(mn)) && (i == nth(0, xa_sys_memrole(mn))))) &&
+        (!al_truthy(xa_sys_compare_op_p(mn)))) {
         true
     } else {
         xa_sys_copy_scan(spec, tail(args), (i + 1), mn, st)
@@ -1878,7 +2010,11 @@ pub fn xa_sys_h_cmov(f: Val, st: Val) -> Val {
     let cc = xa_sys_cc(xa_sys_sym_name(nth(1, f)));
     let d = xa_sys_r(nth(2, f), st);
     let s = xa_sys_r(nth(3, f), st);
-    if ((xa_list_len(f) == 4) && (!cc.is_none()) && (!(xa_sys_sym_name(nth(1, f)) == "ovf")) && (!d.is_none()) && (!s.is_none())) {
+    if ((xa_list_len(f) == 4) &&
+        (!cc.is_none()) &&
+        (!(xa_sys_sym_name(nth(1, f)) == "ovf")) &&
+        (!d.is_none()) &&
+        (!s.is_none())) {
         xa_sys_emit_op("cmov", "cmovcc", vec![cc, d, s], st)
     } else {
         xa_sys_err(st, "cmov: expected (cmov <cc> <reg> <reg>)")
@@ -1910,14 +2046,21 @@ pub fn xa_sys_flag_fatal_p(f: Val) -> Val {
 /// machine-checked fatal ABI entries this claim is NOT verified. It is the only indirect jump allowed in a frame.
 pub fn xa_sys_h_indirect(mn: Val, f: Val, st: Val) -> Val {
     let r = xa_sys_r(nth(1, f), st);
-    if (!((!r.is_none()) && ((xa_list_len(f) == 2) || al_truthy(xa_sys_flag_nogc_p(f, 3)) || ((mn == "jmp-r") && al_truthy(xa_sys_flag_fatal_p(f)))))) {
+    if (!((!r.is_none()) &&
+        ((xa_list_len(f) == 2) ||
+            al_truthy(xa_sys_flag_nogc_p(f, 3)) ||
+            ((mn == "jmp-r") && al_truthy(xa_sys_flag_fatal_p(f)))))) {
         xa_sys_err(st, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <reg> [nogc])"))
     } else if ((mn == "jmp-r") && al_truthy(nth(9, st)) && (!al_truthy(xa_sys_flag_fatal_p(f)))) {
         xa_sys_err(st, "jump-r in a routine with a prologue (use (epilogue) first, or (jump-r r fatal))")
     } else if ((mn == "jmp-r") && (!(xa_sys_need_depth0(st, "jump-r")).is_none())) {
         xa_sys_need_depth0(st, "jump-r")
     } else {
-        let st2 = xa_sys_emit_op(xa_sys_head(f), mn, vec![r], (if (al_truthy(xa_sys_flag_nogc_p(f, 3)) || al_truthy(xa_sys_flag_fatal_p(f))) { st } else { xa_sys_check_gc(st, "gc", concat("(", xa_sys_head(f), " ...) indirect target")) }));
+        let st2 = xa_sys_emit_op(xa_sys_head(f), mn, vec![r], if (al_truthy(xa_sys_flag_nogc_p(f, 3)) || al_truthy(xa_sys_flag_fatal_p(f))) {
+            st
+        } else {
+            xa_sys_check_gc(st, "gc", concat("(", xa_sys_head(f), " ...) indirect target"))
+        });
         if (mn == "jmp-r") {
             xa_sys_dead(st2)
         } else {
@@ -1930,7 +2073,11 @@ pub fn xa_sys_h_indirect(mn: Val, f: Val, st: Val) -> Val {
 /// a jump to ANY non-local target (an external routine, the routine's own name, an entry alias) from a prologued
 /// routine would leave or restart the frame without the epilogue
 pub fn xa_sys_leaves_frame_p(x: Val, st: Val) -> Val {
-    (if al_truthy(nth(9, st)) { (stringp(x) && ((!(al_truthy(xa_sys_local_p(x, st)))) && (!(xa_sys_abi_of(x, st) == "fatal")))) } else { None })
+    if al_truthy(nth(9, st)) {
+        (stringp(x) && ((!(al_truthy(xa_sys_local_p(x, st)))) && (!(xa_sys_abi_of(x, st) == "fatal"))))
+    } else {
+        None
+    }
 }
 
 /// Mark subsequent straight-line Alien-S statements unreachable until the next label or entry.
@@ -1942,7 +2089,11 @@ pub fn xa_sys_dead(st: Val) -> Val {
 pub fn xa_sys_h_call(mn: Val, f: Val, st: Val) -> Val {
     let st0 = xa_sys_target_st(nth(1, f), st);
     let o = xa_sys_target_op(nth(1, f));
-    let st1 = (if ((mn == "jmp") && (!o.is_none()) && (xa_list_len(f) == 2)) { xa_sys_jump_depth(st0, o, xa_sys_head(f)) } else { st0 });
+    let st1 = if ((mn == "jmp") && (!o.is_none()) && (xa_list_len(f) == 2)) {
+        xa_sys_jump_depth(st0, o, xa_sys_head(f))
+    } else {
+        st0
+    };
     if ((!(xa_list_len(f) == 2)) || o.is_none()) {
         xa_sys_err(st1, concat(xa_sys_head(f), ": expected (", xa_sys_head(f), " <target>)"))
     } else if (!(nth(2, st1)).is_none()) {
@@ -1983,7 +2134,11 @@ pub fn xa_sys_h_jump_if(f: Val, st: Val) -> Val {
     let cc = xa_sys_jcc(xa_sys_sym_name(nth(1, f)));
     let st0 = xa_sys_target_st(nth(2, f), st);
     let o = xa_sys_target_op(nth(2, f));
-    let st1 = (if ((!o.is_none()) && (xa_list_len(f) == 3)) { xa_sys_jump_depth(st0, o, "jump-if") } else { st0 });
+    let st1 = if ((!o.is_none()) && (xa_list_len(f) == 3)) {
+        xa_sys_jump_depth(st0, o, "jump-if")
+    } else {
+        st0
+    };
     if (!(xa_list_len(f) == 3)) {
         xa_sys_err(st, "jump-if: expected (jump-if <cc> <target>)")
     } else if cc.is_none() {
@@ -2266,7 +2421,11 @@ pub fn xa_sys_h_falls_into(f: Val, st: Val) -> Val {
 pub fn xa_sys_h_reg(f: Val, st: Val) -> Val {
     let nm = xa_sys_sym_name(nth(1, f));
     let r = xa_sys_r(nth(2, f), st);
-    if ((xa_list_len(f) == 3) && (!nm.is_none()) && xa_sys_reg_num(nm).is_none() && (!r.is_none()) && (xa_sys_env_find(nth(3, st), nm)).is_none()) {
+    if ((xa_list_len(f) == 3) &&
+        (!nm.is_none()) &&
+        xa_sys_reg_num(nm).is_none() &&
+        (!r.is_none()) &&
+        (xa_sys_env_find(nth(3, st), nm)).is_none()) {
         xa_sys_st_set(st, 3, cons(vec![nm, r], nth(3, st)))
     } else {
         xa_sys_err(st, "reg: expected (reg <new-name> <register>)")
@@ -2279,7 +2438,9 @@ pub fn xa_sys_h_extern(f: Val, st: Val) -> Val {
     let g = xa_sys_sym_name(nth(2, f));
     if (!(nth(17, st) == 0)) {
         xa_sys_err(st, "extern: only valid at the top level of a routine (not inside if/while/loop)")
-    } else if (!((xa_list_len(f) == 3) && stringp(nth(1, f)) && al_truthy(xa_sys_memq(g, vec!["gc", "nogc", "fatal"])))) {
+    } else if (!((xa_list_len(f) == 3) &&
+        stringp(nth(1, f)) &&
+        al_truthy(xa_sys_memq(g, vec!["gc", "nogc", "fatal"])))) {
         xa_sys_err(st, "extern: expected (extern \"name\" gc|nogc|fatal)")
     } else if (!(xa_sys_abi_static(nth(1, f))).is_none()) {
         xa_sys_err(st, concat("extern: ", nth(1, f), " already has a known ABI"))
@@ -2325,7 +2486,10 @@ pub fn xa_sys_jcc_inv(c: Val, l: Val, st: Val) -> Val {
 
 /// Validate structured control-flow comparison shapes (cc A B), rejecting flag-only ovf.
 pub fn xa_sys_cond_ok_p(c: Val) -> Val {
-    ((xa_list_len(c) == 3) && ((!xa_sys_cc(xa_sys_head(c)).is_none()) && (!(xa_sys_head(c) == "ovf"))))
+    (
+        (xa_list_len(c) == 3) &&
+        ((!xa_sys_cc(xa_sys_head(c)).is_none()) && (!(xa_sys_head(c) == "ovf")))
+    )
 }
 
 /// Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri.
@@ -2342,7 +2506,10 @@ pub fn xa_sys_if_shape_ok_p(f: Val) -> Val {
     let th = nth(2, f);
     let el = nth(3, f);
     let n = xa_list_len(f);
-    ((n >= 3) && ((n <= 4) && ((xa_sys_head(th) == "then") && ((n == 3) || (xa_sys_head(el) == "else")))))
+    (
+        (n >= 3) &&
+        ((n <= 4) && ((xa_sys_head(th) == "then") && ((n == 3) || (xa_sys_head(el) == "else"))))
+    )
 }
 
 /// merge the two arms of an if: unreachable arms do not contribute a depth
@@ -2419,7 +2586,11 @@ pub fn xa_sys_loop_upd(st: Val, i: Val, v: Val) -> Val {
 pub fn xa_sys_pop_loop(st: Val, kind: Val) -> Val {
     let top = head(nth(6, st));
     let entry = nth(2, top);
-    let st1 = (if (al_truthy(nth(16, st)) && (!(nth(15, st) == entry))) { xa_sys_err(st, "loop body leaves a net push/pop") } else { st });
+    let st1 = if (al_truthy(nth(16, st)) && (!(nth(15, st) == entry))) {
+        xa_sys_err(st, "loop body leaves a net push/pop")
+    } else {
+        st
+    };
     let st2 = xa_sys_st_set(st1, 6, tail(nth(6, st1)));
     if (kind == "while") {
         xa_sys_st_set(xa_sys_st_set(st2, 16, true), 15, entry)
@@ -2749,7 +2920,8 @@ pub fn xa_sys_attrs(fs: Val, st: Val) -> Val {
     if (h == "may-gc") {
         xa_sys_attrs(tail(fs), xa_sys_st_set(st, 5, true))
     } else if (h == "result") {
-        if ((xa_list_len(head(fs)) == 2) && (!(xa_sys_reg_num(xa_sys_sym_name(nth(1, head(fs))))).is_none())) {
+        if ((xa_list_len(head(fs)) == 2) &&
+            (!(xa_sys_reg_num(xa_sys_sym_name(nth(1, head(fs))))).is_none())) {
             xa_sys_attrs(tail(fs), st)
         } else {
             cons("result: bad register name", None)
@@ -2788,7 +2960,9 @@ pub fn xa_sys_attrs(fs: Val, st: Val) -> Val {
 pub fn xa_sys_clobber_bad(ws: Val, st: Val) -> Val {
     if ws.is_none() {
         None
-    } else if (al_truthy(xa_sys_callee_saved_p(head(ws))) && (!(al_truthy(xa_sys_memq(head(ws), nth(11, st))))) && (!(al_truthy(nth(9, st)) && ((head(ws) == 3) || (head(ws) == 14) || (head(ws) == 15))))) {
+    } else if (al_truthy(xa_sys_callee_saved_p(head(ws))) &&
+        (!(al_truthy(xa_sys_memq(head(ws), nth(11, st))))) &&
+        (!(al_truthy(nth(9, st)) && ((head(ws) == 3) || (head(ws) == 14) || (head(ws) == 15))))) {
         head(ws)
     } else {
         xa_sys_clobber_bad(tail(ws), st)
@@ -2821,7 +2995,10 @@ pub fn xa_sys_finish(st: Val) -> Val {
     } else if (!(nth(15, st) == 0)) {
         vec!["err", "unbalanced push/pop at the end of the routine"]
     } else if al_truthy(nth(16, st)) {
-        vec!["err", "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"]
+        vec![
+            "err",
+            "the routine can fall off its end (finish with ret/jump/tail-call/epilogue/epilogue-tail/jump-r or a fatal call)"
+        ]
     } else {
         vec!["ok", reverse(nth(0, st))]
     }
@@ -2846,7 +3023,31 @@ pub fn xa_sys_name_bad_p(nm: Val) -> Val {
 /// (xa-sys-compile name params forms) -> ("ok" steps) | ("err" message)
 /// the initial compile state; its length must equal xa-sys-state-size (asserted by the selftest)
 pub fn xa_sys_st0(name_op: Val, env: Val) -> Val {
-    vec![None, 0, None, (if stringp(env) { None } else { env }), None, None, None, None, None, None, name_op, None, None, None, None, 0, true, 0, None, None, None, None, None]
+    vec![
+        None,
+        0,
+        None,
+        (if stringp(env) { None } else { env }),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        name_op,
+        None,
+        None,
+        None,
+        None,
+        0,
+        true,
+        0,
+        None,
+        None,
+        None,
+        None,
+        None
+    ]
 }
 
 /// Compile and lint one Alien-S routine into ("ok" steps) or ("err" message) without touching accumulators.
@@ -3024,7 +3225,72 @@ pub fn xa_rt_act_emit_u32s_onto(xs: Val, acc: Val) -> Val {
 
 /// Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
 pub fn xa_rt_act_sha_k_list() -> Val {
-    vec![1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+    vec![
+        1116352408,
+        1899447441,
+        3049323471,
+        3921009573,
+        961987163,
+        1508970993,
+        2453635748,
+        2870763221,
+        3624381080,
+        310598401,
+        607225278,
+        1426881987,
+        1925078388,
+        2162078206,
+        2614888103,
+        3248222580,
+        3835390401,
+        4022224774,
+        264347078,
+        604807628,
+        770255983,
+        1249150122,
+        1555081692,
+        1996064986,
+        2554220882,
+        2821834349,
+        2952996808,
+        3210313671,
+        3336571891,
+        3584528711,
+        113926993,
+        338241895,
+        666307205,
+        773529912,
+        1294757372,
+        1396182291,
+        1695183700,
+        1986661051,
+        2177026350,
+        2456956037,
+        2730485921,
+        2820302411,
+        3259730800,
+        3345764771,
+        3516065817,
+        3600352804,
+        4094571909,
+        275423344,
+        430227734,
+        506948616,
+        659060556,
+        883997877,
+        958139571,
+        1322822218,
+        1537002063,
+        1747873779,
+        1955562222,
+        2024104815,
+        2227730452,
+        2361852424,
+        2428436474,
+        2756734187,
+        3204031479,
+        3329325298
+    ]
 }
 
 /// Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
@@ -3036,7 +3302,11 @@ pub fn xa_rt_act_emit_shani_group_onto(g: Val, acc: Val) -> Val {
     let koff = (g * 16);
     let a1 = (if (g < 4) { xa_asm(acc, movdqu_xm(m0, 6, koff), pshufb_xx(m0, 8)) } else { acc });
     let a2 = xa_asm(a1, movdqu_xm(0, 8, koff), paddd_xx(0, m0), sha256rnds2_xx(2, 1));
-    let a3 = (if ((g >= 3) && (g <= 14)) { xa_asm(a2, movdqa_xx(7, m0), palignr_xxi(7, m3, 4), paddd_xx(m1, 7), sha256msg2_xx(m1, m0)) } else { a2 });
+    let a3 = if ((g >= 3) && (g <= 14)) {
+        xa_asm(a2, movdqa_xx(7, m0), palignr_xxi(7, m3, 4), paddd_xx(m1, 7), sha256msg2_xx(m1, m0))
+    } else {
+        a2
+    };
     let a4 = xa_asm(a3, pshufd_xxi(0, 0, 14), sha256rnds2_xx(1, 2));
     if ((g >= 1) && (g <= 12)) {
         xa_asm(a4, sha256msg1_xx(m3, m0))
@@ -3729,7 +3999,11 @@ pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
             2 => {
                 if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
                     xa_peep_fold_storeload(nth(3, prev), nth(1, ins), acc)
-                } else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
+                } else if ((op1 == 2) &&
+                    (nth(1, prev) == nth(1, ins)) &&
+                    (nth(2, prev) == nth(2, ins)) &&
+                    (nth(3, prev) == nth(3, ins)) &&
+                    (!(nth(1, prev) == nth(2, prev)))) {
                     acc
                 } else {
                     let fw = xa_peep_fwd_storeload2(ins, acc);
@@ -3769,7 +4043,8 @@ pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
                 }
             }
             80 => {
-                if (((op1 == 79) && (nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((op1 == 80) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)))) {
+                if (((op1 == 79) && (nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) ||
+                    ((op1 == 80) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)))) {
                     acc
                 } else {
                     cons(ins, acc)
@@ -3778,7 +4053,9 @@ pub fn xa_peep_emit(ins: Val, acc: Val) -> Val {
             94 => {
                 if (nth(1, ins) == nth(2, ins)) {
                     acc
-                } else if ((op1 == 94) && (((nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))))) {
+                } else if ((op1 == 94) &&
+                    (((nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) ||
+                        ((nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))))) {
                     acc
                 } else {
                     cons(ins, acc)
@@ -4160,7 +4437,11 @@ pub fn xa_peep_eflags_safe_next_p(ins: Val) -> Val {
 /// instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
 pub fn xa_peep_dead_zero_alu_p(ins: Val, next_ins: Val) -> Val {
     let op = head(ins);
-    (if ((op == 11) || (op == 12) || (op == 32) || (op == 33)) { (if (nth(2, ins) == 0) { xa_peep_eflags_safe_next_p(next_ins) } else { None }) } else { None })
+    if ((op == 11) || (op == 12) || (op == 32) || (op == 33)) {
+        (if (nth(2, ins) == 0) { xa_peep_eflags_safe_next_p(next_ins) } else { None })
+    } else {
+        None
+    }
 }
 
 /// Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
@@ -4170,9 +4451,9 @@ pub fn xa_peep_next_real_ins(xs: Val) -> Val {
     } else if al_truthy(xa_peep_nop_p(head(xs))) {
         xa_peep_next_real_ins(tail(xs))
     } else if al_truthy({
-    let op = head(head(xs));
-    ((op == 50) || (op == 51))
-}) {
+        let op = head(head(xs));
+        ((op == 50) || (op == 51))
+    }) {
         xa_peep_next_real_ins(tail(xs))
     } else {
         head(xs)
@@ -4188,7 +4469,10 @@ pub fn xa_peep_o2_emit_mov(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Val 
         xa_peep_o2_fold_lea(prev, ins, 1, acc, next_ins)
     } else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
         xa_peep_o2_emit(ins, tail(acc), next_ins)
-    } else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+    } else if ((op1 == 2) &&
+        (nth(2, prev) == 5) &&
+        (nth(1, prev) == nth(1, ins)) &&
+        (!(nth(2, ins) == nth(1, ins)))) {
         xa_peep_o2_emit(ins, tail(acc), next_ins)
     } else {
         cons(ins, acc)
@@ -4221,7 +4505,9 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                     let rb = nth(2, prev2);
                     let i1 = nth(1, ins);
                     let i2 = nth(2, ins);
-                    if ((((i1 == rb) && (i2 == ra)) || ((i1 == ra) && (i2 == rb))) && (xa_peep_op_modifies_reg_p(prev, ra)).is_none() && (xa_peep_op_modifies_reg_p(prev, rb)).is_none()) {
+                    if ((((i1 == rb) && (i2 == ra)) || ((i1 == ra) && (i2 == rb))) &&
+                        (xa_peep_op_modifies_reg_p(prev, ra)).is_none() &&
+                        (xa_peep_op_modifies_reg_p(prev, rb)).is_none()) {
                         acc
                     } else {
                         xa_peep_o2_emit_mov(prev, ins, acc, next_ins)
@@ -4241,7 +4527,11 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                     xa_peep_o2_fold_lea(prev, ins, 2, acc, next_ins)
                 } else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
                     xa_peep_o2_fold_storeload(nth(3, prev), nth(1, ins), acc, next_ins)
-                } else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
+                } else if ((op1 == 2) &&
+                    (nth(1, prev) == nth(1, ins)) &&
+                    (nth(2, prev) == nth(2, ins)) &&
+                    (nth(3, prev) == nth(3, ins)) &&
+                    (!(nth(1, prev) == nth(2, prev)))) {
                     acc
                 } else {
                     let fw = xa_peep_fwd_storeload2(ins, acc);
@@ -4253,7 +4543,12 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                 }
             }
             3 => {
-                if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {
+                if ((op1 == 2) &&
+                    (nth(2, prev) == 5) &&
+                    (nth(1, ins) == 5) &&
+                    (nth(1, prev) == nth(3, ins)) &&
+                    (nth(3, prev) == nth(2, ins)) &&
+                    (!(nth(1, prev) == 5))) {
                     acc
                 } else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(1, ins) == 5) && (nth(2, prev) == nth(2, ins))) {
                     xa_peep_o2_emit(ins, tail(acc), next_ins)
@@ -4281,7 +4576,9 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             11 => {
                 if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
                     acc
-                } else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 11) &&
+                    (nth(1, prev) == nth(1, ins)) &&
+                    al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let sum_2 = (nth(2, prev) + nth(2, ins));
                     if (sum_2 == 0) {
                         tail(acc)
@@ -4297,7 +4594,9 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             12 => {
                 if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)) {
                     acc
-                } else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 12) &&
+                    (nth(1, prev) == nth(1, ins)) &&
+                    al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let sum_2 = (nth(2, prev) + nth(2, ins));
                     if (sum_2 == 0) {
                         tail(acc)
@@ -4348,7 +4647,9 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             34 => {
                 if (nth(2, ins) == 0) {
                     acc
-                } else if ((op1 == 34) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 34) &&
+                    (nth(1, prev) == nth(1, ins)) &&
+                    al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let k1 = nth(2, prev);
                     let k2 = nth(2, ins);
                     let sum_2 = (k1 + k2);
@@ -4364,7 +4665,9 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
             36 => {
                 if (nth(2, ins) == 0) {
                     acc
-                } else if ((op1 == 36) && (nth(1, prev) == nth(1, ins)) && al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
+                } else if ((op1 == 36) &&
+                    (nth(1, prev) == nth(1, ins)) &&
+                    al_truthy(xa_peep_eflags_safe_next_p(next_ins))) {
                     let k1 = nth(2, prev);
                     let k2 = nth(2, ins);
                     let sum_2 = (k1 + k2);
@@ -4399,14 +4702,17 @@ pub fn xa_peep_o2_emit(ins: Val, acc: Val, next_ins: Val) -> Val {
                 }
             }
             80 => {
-                if (((op1 == 79) && (nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((op1 == 80) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)))) {
+                if (((op1 == 79) && (nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) ||
+                    ((op1 == 80) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)))) {
                     acc
                 } else {
                     cons(ins, acc)
                 }
             }
             94 => {
-                if ((op1 == 94) && (((nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) || ((nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))))) {
+                if ((op1 == 94) &&
+                    (((nth(1, prev) == nth(2, ins)) && (nth(2, prev) == nth(1, ins))) ||
+                        ((nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins))))) {
                     acc
                 } else {
                     cons(ins, acc)
@@ -4425,7 +4731,9 @@ pub fn xa_peep_o2_emit_lbl(ins: Val, acc: Val, next_ins: Val) -> Val {
     let prev = head(acc);
     if al_truthy(xa_o2_branch_to_p(prev, lbl)) {
         xa_peep_o2_emit(ins, tail(acc), next_ins)
-    } else if ((head(prev) == 51) && (!tail(acc).is_none()) && al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))) {
+    } else if ((head(prev) == 51) &&
+        (!tail(acc).is_none()) &&
+        al_truthy(xa_o2_branch_to_p(head(tail(acc)), lbl))) {
         xa_peep_o2_emit(ins, cons(prev, tail(tail(acc))), next_ins)
     } else {
         cons(ins, acc)
@@ -4452,7 +4760,10 @@ pub fn xa_peep_o2_emit_copy3(prev: Val, ins: Val, acc: Val, next_ins: Val) -> Va
     if ((!tail(acc).is_none()) && (head(prev) == 1)) {
         let prev2 = head(tail(acc));
         let op2a = head(prev2);
-        if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) && (nth(2, prev) == nth(1, prev2)) && (!(nth(1, prev) == nth(2, prev))) && al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))) {
+        if (al_truthy(xa_peep_o2_copy3_src_p(op2a)) &&
+            (nth(2, prev) == nth(1, prev2)) &&
+            (!(nth(1, prev) == nth(2, prev))) &&
+            al_truthy(xa_o2_overwrites_reg_p(ins, nth(1, prev2)))) {
             let rc = nth(1, prev);
             if ((op2a == 1) && (rc == nth(2, prev2))) {
                 xa_peep_o2_emit(ins, tail(tail(acc)), next_ins)
@@ -4528,20 +4839,36 @@ pub fn xa_peep_o2_loop(xs: Val, acc: Val, ftbl: Val, dead: Val, chg: Val) -> Val
         if al_truthy(dead) {
             if (op0 == 0) {
                 let a1 = xa_peep_o2_emit(i0, acc, next_ins);
-                xa_peep_o2_loop(r1, a1, ftbl, None, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                xa_peep_o2_loop(r1, a1, ftbl, None, if al_truthy(chg) {
+                    chg
+                } else {
+                    (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))
+                })
             } else if al_truthy(xa_o2_pseudo_p(op0)) {
                 let a1 = xa_peep_o2_emit(i0, acc, next_ins);
-                xa_peep_o2_loop(r1, a1, ftbl, true, (if al_truthy(chg) { chg } else { (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) }))
+                xa_peep_o2_loop(r1, a1, ftbl, true, if al_truthy(chg) {
+                    chg
+                } else {
+                    (!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))
+                })
             } else {
                 xa_peep_o2_loop(r1, acc, ftbl, true, true)
             }
         } else if al_truthy(xa_peep_nop_p(i0)) {
             xa_peep_o2_loop(r1, acc, ftbl, None, true)
         } else {
-            let ti = (if ((!ftbl.is_none()) && ((op0 == 7) || (op0 == 8) || (op0 == 5) || (op0 == 6))) { xa_o2_thread_inst(i0, ftbl) } else { i0 });
+            let ti = if ((!ftbl.is_none()) && ((op0 == 7) || (op0 == 8) || (op0 == 5) || (op0 == 6))) {
+                xa_o2_thread_inst(i0, ftbl)
+            } else {
+                i0
+            };
             let top = head(ti);
             let a1 = xa_peep_o2_emit(ti, acc, next_ins);
-            let nchg = (if al_truthy(chg) { chg } else { (!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))) });
+            let nchg = if al_truthy(chg) {
+                chg
+            } else {
+                (!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc)))
+            };
             xa_peep_o2_loop(r1, a1, ftbl, xa_o2_term_p(top), nchg)
         }
     }
@@ -4592,70 +4919,90 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
     let op = head(ins);
     match op {
         2 | 135 | 143 | 38 => {
-            vec![nth(2, ins), nth(3, ins), {
-    match op {
-        2 => {
-            8
-        }
-        135 => {
-            4
-        }
-        143 => {
-            2
-        }
-        _ => {
-            1
-        }
-    }
-}, 0]
+            vec![
+                nth(2, ins),
+                nth(3, ins),
+                {
+                    match op {
+                        2 => {
+                            8
+                        }
+                        135 => {
+                            4
+                        }
+                        143 => {
+                            2
+                        }
+                        _ => {
+                            1
+                        }
+                    }
+                },
+                0
+            ]
         }
         81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
-            vec![nth(2, ins), nth(3, ins), {
-    match op {
-        106 | 121 | 127 => {
-            32
-        }
-        81 | 97 | 134 | 171 => {
-            16
-        }
-        114 | 126 => {
-            4
-        }
-        _ => {
-            8
-        }
-    }
-}, 0]
+            vec![
+                nth(2, ins),
+                nth(3, ins),
+                {
+                    match op {
+                        106 | 121 | 127 => {
+                            32
+                        }
+                        81 | 97 | 134 | 171 => {
+                            16
+                        }
+                        114 | 126 => {
+                            4
+                        }
+                        _ => {
+                            8
+                        }
+                    }
+                },
+                0
+            ]
         }
         3 => {
             vec![nth(1, ins), nth(2, ins), 8, 1]
         }
         142 => {
-            vec![nth(1, ins), nth(2, ins), 8, (if ((nth(3, ins) == 7) || ((nth(3, ins) & 7) == 0)) { 1 } else { 2 })]
+            vec![
+                nth(1, ins),
+                nth(2, ins),
+                8,
+                (if ((nth(3, ins) == 7) || ((nth(3, ins) & 7) == 0)) { 1 } else { 2 })
+            ]
         }
         39 | 136 | 144 | 96 | 98 | 107 | 115 | 122 | 128 | 151 => {
-            vec![nth(1, ins), nth(2, ins), {
-    match op {
-        39 => {
-            1
-        }
-        144 => {
-            2
-        }
-        136 | 115 => {
-            4
-        }
-        96 => {
-            8
-        }
-        98 | 151 => {
-            16
-        }
-        _ => {
-            32
-        }
-    }
-}, 2]
+            vec![
+                nth(1, ins),
+                nth(2, ins),
+                {
+                    match op {
+                        39 => {
+                            1
+                        }
+                        144 => {
+                            2
+                        }
+                        136 | 115 => {
+                            4
+                        }
+                        96 => {
+                            8
+                        }
+                        98 | 151 => {
+                            16
+                        }
+                        _ => {
+                            32
+                        }
+                    }
+                },
+                2
+            ]
         }
         72 | 73 | 74 => {
             vec![nth(1, ins), nth(2, ins), 8, 3]
@@ -4754,13 +5101,22 @@ pub fn xa_gcd_window_ok_p(ins: Val, regs: Val) -> Val {
             (!(al_truthy(xa_sys_memq(nth(1, ins), regs))))
         }
         1 => {
-            ((!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) && (!(al_truthy(xa_sys_memq(nth(2, ins), regs)))))
+            (
+                (!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) &&
+                (!(al_truthy(xa_sys_memq(nth(2, ins), regs))))
+            )
         }
         2 | 14 => {
-            ((!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) && (!(al_truthy(xa_sys_memq(nth(2, ins), regs)))))
+            (
+                (!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) &&
+                (!(al_truthy(xa_sys_memq(nth(2, ins), regs))))
+            )
         }
         3 => {
-            ((!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) && (!(al_truthy(xa_sys_memq(nth(3, ins), regs)))))
+            (
+                (!(al_truthy(xa_sys_memq(nth(1, ins), regs)))) &&
+                (!(al_truthy(xa_sys_memq(nth(3, ins), regs))))
+            )
         }
         142 => {
             (!(al_truthy(xa_sys_memq(nth(1, ins), regs))))
@@ -4836,7 +5192,14 @@ pub fn xa_gcd_jt_touch_p(ins: Val, rb: Val) -> Val {
     let op = head(ins);
     let rp = xa_gcd_regpos(op);
     let mo = xa_gcd_memop(ins);
-    al_or(xa_sys_memq(op, vec![0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]), || (if al_eq(rp, sym("unk")) { true } else { al_or(xa_gcd_reg_at_p(ins, rp, rb), || ((!mo.is_none()) && (head(mo) == rb))) }))
+    al_or(
+        xa_sys_memq(op, vec![0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]),
+        || if al_eq(rp, sym("unk")) {
+            true
+        } else {
+            al_or(xa_gcd_reg_at_p(ins, rp, rb), || ((!mo.is_none()) && (head(mo) == rb)))
+        }
+    )
 }
 
 /// True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
@@ -4857,7 +5220,27 @@ pub fn xa_gcd_jt_gap_ok_p(xs: Val, jins: Val, rb: Val, k: Val) -> Val {
 pub fn xa_gcd_jt_match_p(tail_2: Val, jins: Val) -> Val {
     let lea = head(tail_2);
     let ld = (if pairp(tail(tail_2)) { head(tail(tail_2)) } else { None });
-    (if pairp(ld) { (if al_eq(head(lea), 15) { (if al_eq(head(ld), 44) { (if (nth(2, ld) == nth(1, lea)) { (if (nth(1, ld) == nth(1, jins)) { xa_gcd_jt_gap_ok_p(tail(tail(tail_2)), jins, nth(1, jins), 2) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    if pairp(ld) {
+        if al_eq(head(lea), 15) {
+            if al_eq(head(ld), 44) {
+                if (nth(2, ld) == nth(1, lea)) {
+                    if (nth(1, ld) == nth(1, jins)) {
+                        xa_gcd_jt_gap_ok_p(tail(tail(tail_2)), jins, nth(1, jins), 2)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Ids of a jump table's targets, or 'all when a target is not a label of this function.
@@ -4904,8 +5287,14 @@ pub fn xa_gcd_fwd_rbp(ins: Val, i: Val, mo: Val, gen: Val, kill: Val, st: Val) -
         vec![(gen | (m & (kill ^ -1))), kill, st]
     } else if ((knd == 1) && ((nth(1, mo) & 7) == 0) && (m == (m & al_wrap((0 - m))))) {
         vec![gen, (kill | m), st]
-    } else if ((knd == 4) && al_truthy(xa_gcd_scratch_reg_p(nth(1, ins))) && (!(al_truthy(xa_sys_memq(nth(1, ins), pregs))))) {
-        vec![gen, kill, map_put(map_put((if pregs.is_none() { map_put(st, 11, i) } else { st }), 5, cons(nth(1, ins), pregs)), 6, (st[6] | xa_gcd_lowmask(xa_gcd_hibit(m, 0))))]
+    } else if ((knd == 4) &&
+        al_truthy(xa_gcd_scratch_reg_p(nth(1, ins))) &&
+        (!(al_truthy(xa_sys_memq(nth(1, ins), pregs))))) {
+        vec![
+            gen,
+            kill,
+            map_put(map_put((if pregs.is_none() { map_put(st, 11, i) } else { st }), 5, cons(nth(1, ins), pregs)), 6, (st[6] | xa_gcd_lowmask(xa_gcd_hibit(m, 0))))
+        ]
     } else {
         sym("bail")
     }
@@ -5070,7 +5459,14 @@ pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Va
                 } else {
                     let tl = st[7];
                     let jt = st[10];
-                    let tids = (if ((!tl.is_none()) && pairp(st[8]) && jt.contains_key(tl) && al_truthy(xa_gcd_jt_match_p(st[8], ins))) { xa_gcd_table_ids(jt.get(tl), st[0], None) } else { sym("all") });
+                    let tids = if ((!tl.is_none()) &&
+                            pairp(st[8]) &&
+                            jt.contains_key(tl) &&
+                            al_truthy(xa_gcd_jt_match_p(st[8], ins))) {
+                        xa_gcd_table_ids(jt.get(tl), st[0], None)
+                    } else {
+                        sym("all")
+                    };
                     xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![5, tids, i], xa_gcd_flush(gen, kill, evs)), st)
                 }
             }
@@ -5081,7 +5477,10 @@ pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Va
                     sym("bail")
                 } else {
                     let sp = (if (al_eq(op, 9) && st[3].contains_key(head(tail(ins)))) { 2 } else { 1 });
-                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![6, i, st[6], sp, (if st[5].is_none() { i } else { st[11] })], xa_gcd_flush(gen, kill, evs)), (if st[5].is_none() { st } else { map_put(map_put(st, 5, None), 6, 0) }))
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(
+                        vec![6, i, st[6], sp, (if st[5].is_none() { i } else { st[11] })],
+                        xa_gcd_flush(gen, kill, evs)
+                    ), (if st[5].is_none() { st } else { map_put(map_put(st, 5, None), 6, 0) }))
                 }
             }
             21 => {
@@ -5297,29 +5696,29 @@ pub fn xa_gcd_back_edges(evs: Val, pos: Val, hids: Val, all: Val, acc: Val) -> V
         let e = head(evs);
         let tag = e[0];
         let b = {
-    match tag {
-        2 | 3 => {
-            if (al_vec_ref(pos, e[1]) <= e[2]) {
-                al_vec_ref(pos, e[1])
-            } else {
-                -1
+            match tag {
+                2 | 3 => {
+                    if (al_vec_ref(pos, e[1]) <= e[2]) {
+                        al_vec_ref(pos, e[1])
+                    } else {
+                        -1
+                    }
+                }
+                5 => {
+                    xa_gcd_min_back((if al_eq(e[1], sym("all")) { all } else { e[1] }), pos, e[2], -1)
+                }
+                6 | 7 => {
+                    if hids.is_none() {
+                        -1
+                    } else {
+                        xa_gcd_min_back(hids, pos, e[1], -1)
+                    }
+                }
+                _ => {
+                    -1
+                }
             }
-        }
-        5 => {
-            xa_gcd_min_back((if al_eq(e[1], sym("all")) { all } else { e[1] }), pos, e[2], -1)
-        }
-        6 | 7 => {
-            if hids.is_none() {
-                -1
-            } else {
-                xa_gcd_min_back(hids, pos, e[1], -1)
-            }
-        }
-        _ => {
-            -1
-        }
-    }
-};
+        };
         xa_gcd_back_edges(tail(evs), pos, hids, all, (if (b < 0) { acc } else { cons(cons(b, (if (tag >= 6) { e[1] } else { e[2] })), acc) }))
     }
 }
@@ -5347,7 +5746,14 @@ pub fn xa_gcd_loop_floor(recs: Val, cold: Val, ivs: Val, pos: Val, m: Val) -> Va
         let rc = head(recs);
         let h = xa_gcd_hibit(rc[1], 0);
         let k = rc[2];
-        xa_gcd_loop_floor(tail(recs), cold, ivs, pos, (if ((h > m) && (rc[0] < cold) && (k > 0) && al_truthy(xa_gcd_loop_head_p(al_vec_ref(pos, al_wrap((k - 1))), ivs, cold))) { h } else { m }))
+        xa_gcd_loop_floor(tail(recs), cold, ivs, pos, if ((h > m) &&
+                (rc[0] < cold) &&
+                (k > 0) &&
+                al_truthy(xa_gcd_loop_head_p(al_vec_ref(pos, al_wrap((k - 1))), ivs, cold))) {
+            h
+        } else {
+            m
+        })
     }
 }
 
@@ -5409,8 +5815,25 @@ pub fn xa_gcd_run(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: V
         let lp = xa_gcd_label_ids(head(chunks), tail(chunks), 0, HashMap::new(), None, None);
         let ids = head(lp);
         let hids = xa_gcd_local_ids(nth(1, lp), ids, None);
-        let jt = (if al_truthy(nth(2, lp)) { xa_gcd_jtables(xa_gcd_new_data(dnew, dold, None), None, HashMap::new()) } else { HashMap::new() });
-        let st0 = vec![ids, (!hids.is_none()), ns, (if nogc.is_none() { HashMap::new() } else { nogc }), None, None, 0, None, None, tail(chunks), jt, 0];
+        let jt = if al_truthy(nth(2, lp)) {
+            xa_gcd_jtables(xa_gcd_new_data(dnew, dold, None), None, HashMap::new())
+        } else {
+            HashMap::new()
+        };
+        let st0 = vec![
+            ids,
+            (!hids.is_none()),
+            ns,
+            (if nogc.is_none() { HashMap::new() } else { nogc }),
+            None,
+            None,
+            0,
+            None,
+            None,
+            tail(chunks),
+            jt,
+            0
+        ];
         let fw = xa_gcd_fwd(head(chunks), 0, 0, 0, None, st0);
         if (al_eq(fw, sym("bail")) || (!(nth(3, lp) == ids.len()))) {
             None
@@ -5418,13 +5841,17 @@ pub fn xa_gcd_run(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: V
             let nl = ids.len();
             let sol = xa_gcd_solve(head(fw), nl, hids, apply(vec, xa_gcd_zeros(nl, None)), 0);
             let fl = (if sol.is_none() { ns } else { (if (!(al_truthy(xa_gcd_needs_above_p(tail(sol), base)))) { base } else { {
-    let pos = apply(vec, xa_gcd_label_pos(head(fw), None));
-    xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
-} }) });
+                let pos = apply(vec, xa_gcd_label_pos(head(fw), None));
+                xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
+            } }) });
             if (fl >= ns) {
                 None
             } else {
-                vec![((xa_gcd_lowmask(fl) | head(sol)) & (xa_gcd_lowmask(base) ^ -1)), xa_gcd_decide(tail(sol), fl, -1, fl, None), fl]
+                vec![
+                    ((xa_gcd_lowmask(fl) | head(sol)) & (xa_gcd_lowmask(base) ^ -1)),
+                    xa_gcd_decide(tail(sol), fl, -1, fl, None),
+                    fl
+                ]
             }
         }
     }
@@ -7403,7 +7830,11 @@ pub fn xa_enc_pfx_xmem_raw(pfx: Val, opc2: Val, xmm: Val, base: Val, disp: Val, 
     let bhi = xa_reg_hi(b);
     let xlo = xa_reg_lo(x);
     let blo = xa_reg_lo(b);
-    let a1 = (if ((xhi == 1) || (bhi == 1)) { cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc) } else { cons(xa_pk3(pfx, 15, opc2), acc) });
+    let a1 = if ((xhi == 1) || (bhi == 1)) {
+        cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc)
+    } else {
+        cons(xa_pk3(pfx, 15, opc2), acc)
+    };
     xa_enc_mem_tail_raw(xlo, blo, disp, a1)
 }
 
@@ -7849,7 +8280,11 @@ pub fn xa_enc_idxop_disp_raw(w: Val, opc: Val, r: Val, base: Val, idx: Val, sc: 
     if (idx == 4) {
         panic!("{}", "x86-64 SIB index cannot be rsp (reg 4)");
     } else {
-        let _sc = (if ((sc >= 0) && (sc <= 3)) { sc } else { panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string())) });
+        let _sc = if ((sc >= 0) && (sc <= 3)) {
+            sc
+        } else {
+            panic!("{}", concat("Invalid SIB scale log2: ", sc.to_string()))
+        };
         let rex = xa_rex(w, xa_reg_hi(r), xa_reg_hi(idx), xa_reg_hi(base));
         let rl = xa_reg_lo(r);
         let bl = xa_reg_lo(base);
@@ -7925,7 +8360,11 @@ pub fn xa_enc_mov_mr16_raw(base: Val, disp: Val, rs: Val, acc: Val) -> Val {
     let r = xa_chk_reg16(rs, "mov-mr16");
     let rhi = xa_reg_hi(r);
     let bhi = xa_reg_hi(b);
-    let a1 = (if ((rhi == 1) || (bhi == 1)) { cons(xa_pk3(102, xa_rex(0, rhi, 0, bhi), 137), acc) } else { cons(xa_pk2(102, 137), acc) });
+    let a1 = if ((rhi == 1) || (bhi == 1)) {
+        cons(xa_pk3(102, xa_rex(0, rhi, 0, bhi), 137), acc)
+    } else {
+        cons(xa_pk2(102, 137), acc)
+    };
     xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1)
 }
 
@@ -9002,7 +9441,11 @@ pub fn xa_stream_add_fn_ir_norm(ninsts: Val, pos: Val, vbase: Val, gtbl: Val, ac
         } else {
             let fevts = reverse(evts);
             let usemap = (nlbls > 8);
-            let tbla = (if al_truthy(usemap) { xa_build_tbla_map(fevts, HashMap::new()) } else { xa_build_tbla_alist(fevts, None) });
+            let tbla = if al_truthy(usemap) {
+                xa_build_tbla_map(fevts, HashMap::new())
+            } else {
+                xa_build_tbla_alist(fevts, None)
+            };
             let rel = xa_relax_fn_events(fevts, pos, vbase, tbla, usemap, gtbl, (if al_truthy(usemap) { HashMap::new() } else { None }), None);
             let newpos = al_wrap((head(rel) + tailrun));
             let gtbl1 = nth(1, rel);
