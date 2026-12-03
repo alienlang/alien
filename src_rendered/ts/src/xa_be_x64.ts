@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 378 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 382 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -287,7 +287,7 @@ export function xaBeX64NormQval(x: unknown): unknown {
 
 /** Resolve an AIR function name to its x86-64 code label, defaulting to "xfn_<name>". */
 export function xaBeX64FnLbl(fname: unknown, fnLblMap: unknown): unknown {
-  const h = xaSbGetVal(fname, fnLblMap);
+  const h = ((fnLblMap === null) ? null : fnLblMap.get(fname));
   if ((h === null)) {
     return ("xfn_" + fname);
   } else {
@@ -308,7 +308,7 @@ export function xaBeX64CloLbl(fname: unknown, fnLblMap: unknown): unknown {
       return null;
     }
   } else {
-    const h = xaSbGetVal(fname, fnLblMap);
+    const h = ((fnLblMap === null) ? null : fnLblMap.get(fname));
     if ((!(h === null))) {
       return nth(1n, h);
     } else {
@@ -324,7 +324,7 @@ export function xaBeX64CloLbl(fname: unknown, fnLblMap: unknown): unknown {
 
 /** Look up a compiled function's declared fixed arity in the function label table, or -1. */
 export function xaBeX64FnArity(fname: unknown, fnLblMap: unknown): unknown {
-  const h = xaSbGetVal(fname, fnLblMap);
+  const h = ((fnLblMap === null) ? null : fnLblMap.get(fname));
   if ((h === null)) {
     return -1n;
   } else {
@@ -737,11 +737,11 @@ export function xaBeX64ScanRawSlots(vregs: unknown, i: unknown, n: unknown, locM
     const vr = al_vec_ref(vregs, i);
     const vid = xaAirRaVregId(vr);
     const rep = xaAirRaVregRep(vr);
-    const loc = xaSbGetVal(vid, locMap);
+    const loc = locMap.get(vid);
     if (((!(loc === null)) && al_truthy(xaAirRaRawSlotP(loc)))) {
       const sidx = nth(1n, loc);
       const nmax = ((sidx > maxIdx) ? sidx : maxIdx);
-      const nsm = (al_equal(rep, "simd") ? xaSbPut(sidx, true, simdM) : simdM);
+      const nsm = (al_equal(rep, "simd") ? mapPut(simdM, sidx, true) : simdM);
       return xaBeX64ScanRawSlots(vregs, al_wrap((i + 1n)), n, locMap, nsm, nmax);
     } else {
       return xaBeX64ScanRawSlots(vregs, al_wrap((i + 1n)), n, locMap, simdM, maxIdx);
@@ -764,7 +764,7 @@ export function xaBeX64VregsHasSimdP(vregs: unknown, i: unknown, n: unknown): un
 export function xaBeX64SplitRawSlots(i: bigint, maxIdx: bigint, simdM: unknown, s16Acc: XaBeX64I64List, s8Acc: XaBeX64I64List): [XaBeX64I64List, XaBeX64I64List] {
   if ((i > maxIdx)) {
     return cons(reverse(s16Acc), reverse(s8Acc));
-  } else if (al_truthy(xaSbHasP(i, simdM))) {
+  } else if (simdM.has(i)) {
     return xaBeX64SplitRawSlots(al_wrap((i + 1n)), maxIdx, simdM, cons(i, s16Acc), s8Acc);
   } else {
     return xaBeX64SplitRawSlots(al_wrap((i + 1n)), maxIdx, simdM, s16Acc, cons(i, s8Acc));
@@ -777,7 +777,7 @@ export function xaBeX64Map16bSlots(slots: XaBeX64I64List, basePos: bigint, m: Xa
     return m;
   } else {
     const npos = al_wrap((basePos + 16n));
-    return xaBeX64Map16bSlots(tail(slots), npos, xaSbPut(head(slots), al_wrap((0n - npos)), m));
+    return xaBeX64Map16bSlots(tail(slots), npos, mapPut(m, head(slots), al_wrap((0n - npos))));
   }
 }
 
@@ -787,7 +787,7 @@ export function xaBeX64Map8bSlots(slots: XaBeX64I64List, basePos: bigint, m: XaB
     return m;
   } else {
     const npos = al_wrap((basePos + 8n));
-    return xaBeX64Map8bSlots(tail(slots), npos, xaSbPut(head(slots), al_wrap((0n - npos)), m));
+    return xaBeX64Map8bSlots(tail(slots), npos, mapPut(m, head(slots), al_wrap((0n - npos))));
   }
 }
 
@@ -1049,7 +1049,8 @@ export function xaBeX64ScanBlkFrame(insts: unknown, i: unknown, n: unknown, mx: 
     return cons(mx, hc);
   } else {
     const ins = xaAirVInstAt(insts, i);
-    const op = String(xaAirInstOp(ins));
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : String(op0));
     const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
     if ((c0 === 99n)) {
       const need = (al_equal(op, "call.clo") ? xaBeX64Max2(0n, al_wrap((xaListLen(xaAirInstArgs(ins)) - 1n))) : (al_equal(op, "call.rt") ? (() => {
@@ -1117,7 +1118,8 @@ export function xaBeX64ScanFnFrame(blks: unknown, i: unknown, n: unknown, mx: un
     if ((term === null)) {
       return xaBeX64ScanFnFrame(blks, al_wrap((i + 1n)), n, mx1, hc1);
     } else {
-      const tmOp = String(xaAirTermOp(term));
+      const tmOp0 = xaAirTermOp(term);
+      const tmOp = (stringp(tmOp0) ? tmOp0 : String(tmOp0));
       const c0 = ((al_len(tmOp) > 0n) ? al_at(tmOp, 0n) : 0n);
       if ((c0 === 116n)) {
         const targs = xaAirTermArgs(term);
@@ -1296,14 +1298,14 @@ export function xaBeX64ResolveLocTyped(loc: unknown, simdP: unknown, fr: unknown
     if (al_eq(tag, sym("gc-slot"))) {
       return cons(sym("mem"), al_wrap((-16n - al_wrap((8n * nth(1n, loc))))));
     } else if (al_eq(tag, sym("raw-slot"))) {
-      const off = xaSbGetVal(nth(1n, loc), xaBeX64FrRawMap(fr));
+      const off = xaBeX64FrRawMap(fr).get(nth(1n, loc));
       if ((off === null)) {
         throw new Error(("Missing raw-slot offset: " + String(nth(1n, loc))));
       } else {
         return cons((al_truthy(simdP) ? sym("mem-simd") : sym("mem")), off);
       }
     } else if (al_eq(tag, sym("simd-slot"))) {
-      const off = xaSbGetVal(nth(1n, loc), xaBeX64FrRawMap(fr));
+      const off = xaBeX64FrRawMap(fr).get(nth(1n, loc));
       if ((off === null)) {
         throw new Error(("Missing simd-slot offset: " + String(nth(1n, loc))));
       } else {
@@ -1603,7 +1605,7 @@ export function xaBeX64RawStrAlignOkP(n: unknown): unknown {
   if ((n < 0n)) {
     return true;
   } else {
-    const dm = xaSbPut("rs", ["raw", al_sub("0123456789abcdefghijklmnopqrstuvwxyz", 0n, n)], new Map());
+    const dm = mapPut(new Map(), "rs", ["raw", al_sub("0123456789abcdefghijklmnopqrstuvwxyz", 0n, n)]);
     const st = xaBeX64LoadConstReg([sym("imm-data"), "rs"], 0n, null, dm, [null, null, xaCmodNew()]);
     const items = reverse(xaCmodXcmdata(nth(2n, st)));
     const p1 = xaPass1Loop(items, 3n, 0n, null);
@@ -1764,7 +1766,7 @@ export function xaBeX64LoadConstReg(op: unknown, reg: unknown, boxIntP: unknown,
       }
     }
   } else if (al_eq(tag, sym("imm-data"))) {
-    const entry = xaSbGetVal(a1, dataMap);
+    const entry = ((dataMap === null) ? null : dataMap.get(a1));
     if ((entry === null)) {
       return xaBeX64Emit([4n, reg, 7n], st);
     } else {
@@ -1868,11 +1870,11 @@ export function xaBeX64VregLoc(vname: unknown, locMap: unknown, vmap: unknown, f
   if ((!(xloc === null))) {
     return xloc;
   } else {
-    const vid = xaSbGetVal(vname, vmap);
+    const vid = vmap.get(vname);
     if ((vid === null)) {
       throw new Error(("Unknown AIR vreg: " + vname));
     } else {
-      const loc = xaSbGetVal(vid, locMap);
+      const loc = locMap.get(vid);
       if ((loc === null)) {
         throw new Error(("Unallocated AIR vreg: " + vname));
       } else if (stringp(loc)) {
@@ -1888,7 +1890,7 @@ export function xaBeX64VregLoc(vname: unknown, locMap: unknown, vmap: unknown, f
           }
         }
       } else {
-        const rep = xaSbGetVal(vid, xaBeX64FrVrepM(fr));
+        const rep = xaBeX64FrVrepM(fr).get(vid);
         const simdP = (al_bool((!(rep === null))) && al_equal(rep, "simd"));
         return xaBeX64ResolveLocTyped(loc, simdP, fr);
       }
@@ -1941,7 +1943,7 @@ export function xaBeX64ConstI32IfOk(op: unknown, boxIntP: unknown, dataMap: unkn
       return null;
     }
   } else if (al_eq(tag, sym("imm-data"))) {
-    const entry = xaSbGetVal(a1, dataMap);
+    const entry = ((dataMap === null) ? null : dataMap.get(a1));
     if (((!(entry === null)) && al_equal(nth(0n, entry), "raw") && numberp(nth(1n, entry)) && al_truthy(xaBeX64I32Fits(nth(1n, entry))))) {
       return nth(1n, entry);
     } else {
@@ -2054,11 +2056,11 @@ export function xaBeX64MirAddUsesNofixed(rawArgs: unknown, vmap: unknown, vrepM:
     if ((!(al_eq(xaAirVOpTag(a), sym("var"))))) {
       return xaBeX64MirAddUsesNofixed(tail(rawArgs), vmap, vrepM, acc);
     } else {
-      const vid = xaSbGetVal(xaAirVOpArg1(a), vmap);
+      const vid = vmap.get(xaAirVOpArg1(a));
       if ((vid === null)) {
         return xaBeX64MirAddUsesNofixed(tail(rawArgs), vmap, vrepM, acc);
       } else {
-        const rep0 = xaSbGetVal(vid, vrepM);
+        const rep0 = vrepM.get(vid);
         const con = (((!(rep0 === null)) && (al_equal(rep0, "f64") || al_equal(rep0, "f32") || al_equal(rep0, "simd"))) ? sym("fp") : sym("any"));
         return xaBeX64MirAddUsesNofixed(tail(rawArgs), vmap, vrepM, cons(xaAirRaMkUse(vid, con), acc));
       }
@@ -2078,11 +2080,11 @@ export function xaBeX64MirAddUsesRaw(rawArgs: unknown, rawIdx: unknown, vmap: un
     if ((!(al_eq(xaAirVOpTag(a), sym("var"))))) {
       return xaBeX64MirAddUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, ucfg, gidx, fidx, fixedSeen, acc);
     } else {
-      const vid = xaSbGetVal(xaAirVOpArg1(a), vmap);
+      const vid = vmap.get(xaAirVOpArg1(a));
       if ((vid === null)) {
         return xaBeX64MirAddUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, ucfg, gidx, fidx, fixedSeen, acc);
       } else {
-        const rep0 = xaSbGetVal(vid, vrepM);
+        const rep0 = vrepM.get(vid);
         const fpOrSimd = (al_bool((!(rep0 === null))) && (al_equal(rep0, "f64") || (al_equal(rep0, "f32") || al_equal(rep0, "simd"))));
         const ukind = nth(0n, ucfg);
         const targs = nth(1n, ucfg);
@@ -2092,9 +2094,9 @@ export function xaBeX64MirAddUsesRaw(rawArgs: unknown, rawIdx: unknown, vmap: un
         const nTargs = nth(5n, ucfg);
         const conRaw = (al_truthy(fixedCallP) ? (al_truthy(fpOrSimd) ? ((fidx < 8n) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : ((gidx < nTargs) ? [sym("fixed"), nth(gidx, targs)] : sym("any"))) : (((ukind === 1n) && (rawIdx === 0n)) ? [sym("fixed"), "rax"] : (((ukind === 2n) && (rawIdx === 1n)) ? [sym("fixed"), "rcx"] : (((ukind === 3n) && (rawIdx === casOldIdx)) ? [sym("fixed"), "rax"] : (((ukind === 4n) && (rawIdx === 0n)) ? [sym("fixed"), "rdi"] : (((ukind === 4n) && (rawIdx === 1n)) ? [sym("fixed"), "rsi"] : (((ukind === 4n) && (rawIdx === 2n)) ? [sym("fixed"), "rdx"] : (((ukind === 5n) && (rawIdx < 7n)) ? [sym("fixed"), nth(rawIdx, ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] : (al_truthy(fpOrSimd) ? sym("fp") : sym("any"))))))))));
         const isFixed = (pairp(conRaw) && al_eq(head(conRaw), sym("fixed")));
-        const dupFixed = (al_truthy(isFixed) ? ((!(fixedSeen === null)) ? xaSbHasP(vid, fixedSeen) : null) : null);
+        const dupFixed = (al_truthy(isFixed) ? (al_bool((!(fixedSeen === null))) && al_bool(fixedSeen.has(vid))) : null);
         const con = (al_truthy(dupFixed) ? (al_truthy(fpOrSimd) ? sym("fp") : sym("any")) : conRaw);
-        const fseen1 = ((al_truthy(isFixed) && (!al_truthy(dupFixed))) ? xaSbPut(vid, true, ((fixedSeen === null) ? new Map() : fixedSeen)) : fixedSeen);
+        const fseen1 = ((al_truthy(isFixed) && (!al_truthy(dupFixed))) ? mapPut(((fixedSeen === null) ? new Map() : fixedSeen), vid, true) : fixedSeen);
         const gidx1 = ((al_truthy(fixedCallP) && (!al_truthy(fpOrSimd))) ? al_wrap((gidx + 1n)) : gidx);
         const fidx1 = ((al_truthy(fixedCallP) && al_truthy(fpOrSimd)) ? al_wrap((fidx + 1n)) : fidx);
         return xaBeX64MirAddUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, ucfg, gidx1, fidx1, fseen1, cons(xaAirRaMkUse(vid, con), acc));
@@ -2197,7 +2199,7 @@ export function xaBeX64MirBuildDefsLoop(dvids: unknown, idx: unknown, vrepM: unk
     return reverse(acc);
   } else {
     const vid = head(dvids);
-    const rep0 = xaSbGetVal(vid, vrepM);
+    const rep0 = vrepM.get(vid);
     const fpOrSimd = (al_bool((!(rep0 === null))) && (al_equal(rep0, "f64") || (al_equal(rep0, "f32") || al_equal(rep0, "simd"))));
     const con = (((idx === 0n) && (!(fixed0 === null))) ? [sym("fixed"), fixed0] : (((idx === 0n) && al_truthy(tied0Ok)) ? [sym("tied"), 0n] : (al_truthy(callOrRet) ? (al_truthy(fpOrSimd) ? ((fidx < 8n) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : ((gidx < nTrets) ? [sym("fixed"), nth(gidx, trets)] : sym("any"))) : (al_truthy(fpOrSimd) ? sym("fp") : sym("any")))));
     const gidx1 = ((al_truthy(callOrRet) && (!al_truthy(fpOrSimd))) ? al_wrap((gidx + 1n)) : gidx);
@@ -2220,7 +2222,8 @@ export function xaBeX64MirBuildDefs(dvids: unknown, idx: unknown, vrepM: unknown
  * flags, hardware clobber sets, and fixed/tied operand constraints.
  */
 export function xaBeX64MirInst(ins: unknown, vmap: unknown, vrepM: unknown, target: unknown, allCallerClobs: unknown): unknown {
-  const opstr = String(xaAirInstOp(ins));
+  const op0 = xaAirInstOp(ins);
+  const opstr = (stringp(op0) ? op0 : String(op0));
   const c0 = ((al_len(opstr) > 0n) ? al_at(opstr, 0n) : 0n);
   const rawArgs = xaAirInstArgs(ins);
   const defVids = xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, null);
@@ -2348,7 +2351,8 @@ export function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bm
     const minstsRev = head(miRes);
     const bodyFmask = tail(miRes);
     const tm = xaAirBlkTerm(blk);
-    const tmOp = String(xaAirTermOp(tm));
+    const tmOp0 = xaAirTermOp(tm);
+    const tmOp = (stringp(tmOp0) ? tmOp0 : String(tmOp0));
     const tmArgs = xaAirTermArgs(tm);
     const tcallP = xaAirVTailcallOpP(tmOp);
     const cloTcallP = al_equal(tmOp, "tailcall.clo");
@@ -2368,7 +2372,7 @@ export function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bm
     const allFmask = (bodyFmask | tmFlags);
     const hcaseRefs = xaAirRaBridgeHcaseRefsInsts(insts, 0n, ni, bmap, bpvids, vmap, null, null);
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
-    const abnSuccs = xaSbGetVal(i, abnEdgesM);
+    const abnSuccs = abnEdgesM.get(i);
     const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
     const blkCatch = (al_truthy(handlerP) ? handlerP : ((!((allFmask & 192n) === 0n)) ? true : cretP));
@@ -2395,7 +2399,7 @@ export function xaBeX64BuildMir(airFn: unknown, target: unknown): unknown {
   const bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0n, nblks, vmap, null);
   const cloSelfVids = xaBeX64CollectCloSelfBlks(blocks, 0n, nblks, vmap, null);
   const allCallerClobs = xaAirRaTgtAllCaller(target);
-  const abnEdgesM = (((nblks === 0n) || (!(al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, nblks))))) ? new Map() : xaAirRaBridgeCatchWl(xaAirRaQPush(0n, cons(null, null)), xaSbPut(0n, true, new Map()), blocks, bmap, xaSbPut(0n, null, new Map()), new Map()));
+  const abnEdgesM = (((nblks === 0n) || (!(al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, nblks))))) ? new Map() : xaAirRaBridgeCatchWl(xaAirRaQPush(0n, cons(null, null)), mapPut(new Map(), 0n, true), blocks, bmap, mapPut(new Map(), 0n, null), new Map()));
   const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, null, null, null);
   return [xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0n, bres), nth(1n, bres), nth(2n, bres), xaAirFnAttrs(airFn)), vmap, vrepM, bmap, cloSelfVids];
 }
@@ -2621,7 +2625,7 @@ export function xaBeX64LiveVidsMap(ivs: unknown, m: unknown): unknown {
   } else {
     const iv = head(ivs);
     const s = xaAirRaIvStart(iv);
-    return xaBeX64LiveVidsMap(tail(ivs), ((s >= 0n) ? xaSbPut(xaAirRaIvVid(iv), true, m) : m));
+    return xaBeX64LiveVidsMap(tail(ivs), ((s >= 0n) ? mapPut(m, xaAirRaIvVid(iv), true) : m));
   }
 }
 
@@ -2649,10 +2653,10 @@ export function xaBeX64EntryParamSplit(params: unknown, gidx: unknown, fidx: unk
     const rk = xaAirRaRepKind(xaAirRaNormRep(pty));
     const fpOrSimd = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
     const simdP = al_eq(rk, sym("simd"));
-    const vid0 = xaSbGetVal(pname, vmap);
+    const vid0 = vmap.get(pname);
     const vid = ((vid0 === null) ? -1n : vid0);
-    const liveP = ((vid >= 0n) ? xaSbHasP(vid, liveM) : null);
-    const locRaw = ((!al_truthy(liveP)) ? null : xaSbGetVal(vid, locMap));
+    const liveP = (al_bool((vid >= 0n)) && al_bool(liveM.has(vid)));
+    const locRaw = ((!al_truthy(liveP)) ? null : locMap.get(vid));
     const loc = (((!(locRaw === null)) && al_truthy(simdP) && al_truthy(xaAirRaRawSlotP(locRaw))) ? [sym("simd-slot"), nth(1n, locRaw)] : locRaw);
     const targs = xaAirRaTgtArgs(target);
     const tfp = xaAirRaTgtFp(target);
@@ -2737,8 +2741,8 @@ export function xaBeX64CloSelfPairs(vids: unknown, locMap: unknown, liveM: unkno
     return reverse(acc);
   } else {
     const vid = head(vids);
-    const liveP = xaSbHasP(vid, liveM);
-    const loc = (al_truthy(liveP) ? xaSbGetVal(vid, locMap) : null);
+    const liveP = al_bool(liveM.has(vid));
+    const loc = (al_truthy(liveP) ? locMap.get(vid) : null);
     return xaBeX64CloSelfPairs(tail(vids), locMap, liveM, ((loc === null) ? acc : cons(cons(loc, "r10"), acc)));
   }
 }
@@ -3652,7 +3656,7 @@ export function xaBeX64EmitStore(args: unknown, scP: unknown, locMap: unknown, v
   const opBase = nth(0n, rem);
   const opOff = nth(1n, rem);
   const opVal = nth(2n, rem);
-  const mty = String((al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : (al_eq(xaAirVOpTag(opVal), sym("var")) ? ((xaSbGetVal(xaAirVOpArg1(opVal), vmap) === null) ? "i64" : "val") : "i64")));
+  const mty = String((al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : (al_eq(xaAirVOpTag(opVal), sym("var")) ? ((vmap.get(xaAirVOpArg1(opVal)) === null) ? "i64" : "val") : "i64")));
   const bVarP = al_eq(xaAirVOpTag(opBase), sym("var"));
   const bXloc = (al_truthy(bVarP) ? xaBeX64VregLoc(xaAirVOpArg1(opBase), locMap, vmap, fr) : null);
   const bg = (al_truthy(bVarP) ? xaBeX64OpGprId(bXloc) : -1n);
@@ -3770,33 +3774,42 @@ export function xaBeX64EmitLoadxEx(dstXloc: unknown, args: unknown, dty: unknown
   const ig = (al_eq(xaAirVOpTag(opIdx), sym("var")) ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opIdx), locMap, vmap, fr)) : -1n);
   const scVal = xaBeX64ImmScale(opSc);
   const dispVal = xaBeX64SibDispVal(opDisp);
-  const sibOk = (al_truthy(xaBeX64SibRegsOkP(bg, ig)) ? al_bool((!(dispVal === null))) : null);
+  const sibBoth = xaBeX64SibRegsOkP(bg, ig);
+  const sibLoadIdx = (al_bool((!al_truthy(sibBoth))) && (al_bool((bg >= 0n)) && (al_bool((!(bg === 11n))) && al_bool((ig < 0n)))));
+  const sibLoadBase = (al_bool((!al_truthy(sibBoth))) && (al_bool((bg < 0n)) && (al_bool((ig >= 0n)) && (al_bool((!(ig === 11n))) && al_bool((!((ig & 7n) === 4n)))))));
+  const sibOk = ((!(dispVal === null)) ? (al_truthy(sibBoth) ? sibBoth : (al_truthy(sibLoadIdx) ? sibLoadIdx : sibLoadBase)) : null);
+  const sibB = (al_truthy(sibLoadBase) ? 11n : bg);
+  const sibI = (al_truthy(sibLoadIdx) ? 11n : ig);
   if ((al_truthy(sibOk) && (scVal === 8n) && (al_equal(mty, "i64") || al_equal(mty, "val") || al_equal(mty, "ptr")))) {
     const rd = ((dg >= 0n) ? dg : 11n);
-    const __th_1 = st;
-    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [44n, rd, bg, ig] : [44n, rd, bg, ig, dispVal]), __th_1);
+    const st0 = (al_truthy(sibLoadIdx) ? xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, st) : (al_truthy(sibLoadBase) ? xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, st) : st));
+    const __th_1 = st0;
+    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [44n, rd, sibB, sibI] : [44n, rd, sibB, sibI, dispVal]), __th_1);
     return xaBeX64StoreGpr(dstXloc, rd, __th_2);
   } else if ((al_truthy(sibOk) && (scVal === 4n) && al_equal(mty, "i32"))) {
     const rd = ((dg >= 0n) ? dg : 11n);
     const opc = (al_truthy(zextP) ? 42n : 120n);
-    const __th_1 = st;
-    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [opc, rd, bg, ig] : [opc, rd, bg, ig, dispVal]), __th_1);
+    const st0 = (al_truthy(sibLoadIdx) ? xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, st) : (al_truthy(sibLoadBase) ? xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, st) : st));
+    const __th_1 = st0;
+    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [opc, rd, sibB, sibI] : [opc, rd, sibB, sibI, dispVal]), __th_1);
     return xaBeX64StoreGpr(dstXloc, rd, __th_2);
   } else if ((al_truthy(sibOk) && (scVal === 1n) && al_equal(mty, "i8"))) {
     const rd = ((dg >= 0n) ? dg : 11n);
+    const st0 = (al_truthy(sibLoadIdx) ? xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, st) : (al_truthy(sibLoadBase) ? xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, st) : st));
     if (al_truthy(zextP)) {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [40n, rd, bg, ig] : [40n, rd, bg, ig, dispVal]), __th_1);
+      const __th_1 = st0;
+      const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [40n, rd, sibB, sibI] : [40n, rd, sibB, sibI, dispVal]), __th_1);
       return xaBeX64StoreGpr(dstXloc, rd, __th_2);
     } else {
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [40n, rd, bg, ig] : [40n, rd, bg, ig, dispVal]), __th_1);
+      const __th_1 = st0;
+      const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [40n, rd, sibB, sibI] : [40n, rd, sibB, sibI, dispVal]), __th_1);
       const __th_3 = xaBeX64WrapRegWidth(rd, "i8", true, __th_2);
       return xaBeX64StoreGpr(dstXloc, rd, __th_3);
     }
   } else if ((al_truthy(sibOk) && (scVal === 1n) && al_equal(mty, "b1") && (dg >= 0n))) {
-    const __th_1 = st;
-    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [40n, dg, bg, ig] : [40n, dg, bg, ig, dispVal]), __th_1);
+    const st0 = (al_truthy(sibLoadIdx) ? xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, st) : (al_truthy(sibLoadBase) ? xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, st) : st));
+    const __th_1 = st0;
+    const __th_2 = xaBeX64Emit(((dispVal === 0n) ? [40n, dg, sibB, sibI] : [40n, dg, sibB, sibI, dispVal]), __th_1);
     const __th_3 = xaBeX64Emit([28n, dg, dg], __th_2);
     const __th_4 = xaBeX64Emit([140n, "ne", dg], __th_3);
     return xaBeX64Emit([141n, dg], __th_4);
@@ -3848,10 +3861,21 @@ export function xaBeX64EmitStorex(args: unknown, valtbl: unknown, locMap: unknow
   const ig = (al_eq(xaAirVOpTag(opIdx), sym("var")) ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opIdx), locMap, vmap, fr)) : -1n);
   const scVal = xaBeX64ImmScale(opSc);
   const dispVal = xaBeX64SibDispVal(opDisp);
-  const sibOk = (al_truthy(xaBeX64SibRegsOkP(bg, ig)) ? al_bool((!(dispVal === null))) : null);
+  const sibBoth = xaBeX64SibRegsOkP(bg, ig);
+  const sibLoadIdx = (al_bool((!al_truthy(sibBoth))) && (al_bool((bg >= 0n)) && (al_bool((!(bg === 11n))) && (al_bool((ig < 0n)) && (al_bool((vg >= 0n)) && al_bool((!(vg === 11n))))))));
+  const sibLoadBase = (al_bool((!al_truthy(sibBoth))) && (al_bool((bg < 0n)) && (al_bool((ig >= 0n)) && (al_bool((!(ig === 11n))) && (al_bool((!((ig & 7n) === 4n))) && (al_bool((vg >= 0n)) && al_bool((!(vg === 11n)))))))));
+  const sibOk = ((!(dispVal === null)) ? (al_truthy(sibBoth) ? sibBoth : (al_truthy(sibLoadIdx) ? sibLoadIdx : sibLoadBase)) : null);
   const sibOp = ((al_truthy(sibOk) && (scVal === 8n) && (al_equal(mty, "i64") || al_equal(mty, "val") || al_equal(mty, "ptr"))) ? 45n : ((al_truthy(sibOk) && (scVal === 4n) && al_equal(mty, "i32")) ? 43n : ((al_truthy(sibOk) && (scVal === 1n) && al_equal(mty, "i8")) ? 41n : 0n)));
   if ((sibOp > 0n)) {
-    if ((vg >= 0n)) {
+    if (al_truthy(sibLoadIdx)) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit(((dispVal === 0n) ? [sibOp, bg, 11n, vg] : [sibOp, bg, 11n, vg, dispVal]), __th_2);
+    } else if (al_truthy(sibLoadBase)) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit(((dispVal === 0n) ? [sibOp, 11n, ig, vg] : [sibOp, 11n, ig, vg, dispVal]), __th_2);
+    } else if ((vg >= 0n)) {
       return xaBeX64Emit(((dispVal === 0n) ? [sibOp, bg, ig, vg] : [sibOp, bg, ig, vg, dispVal]), st);
     } else {
       const __th_1 = st;
@@ -4237,7 +4261,7 @@ export function xaBeX64EmitCloNew(dstXloc: unknown, args: unknown, fnLblMap: unk
     }
   } else {
     const flbl = xaBeX64FnLbl(fname, fnLblMap);
-    const fh = xaSbGetVal(fname, fnLblMap);
+    const fh = ((fnLblMap === null) ? null : fnLblMap.get(fname));
     const arity = ((fh === null) ? 0n : nth(2n, fh));
     const cloOff = xaBeX64StageSlotOff(fr, 0n);
     const st1 = xaBeX64StageArgsLoop(envs, 1n, xaBeX64FrStageStart(fr), locMap, vmap, fr, dataMap, st);
@@ -4278,7 +4302,7 @@ export function xaBeX64SplitCallArgs(args: unknown, gidx: unknown, fidx: unknown
       if ((fidx < 8n)) {
         const dstReg = nth(fidx, tfp);
         if (al_eq(tag, sym("var"))) {
-          const loc0 = xaSbGetVal(xaSbGetVal(xaAirVOpArg1(op), vmap), locMap);
+          const loc0 = locMap.get(vmap.get(xaAirVOpArg1(op)));
           const loc = ((al_truthy(simdP) && al_truthy(xaAirRaRawSlotP(loc0))) ? [sym("simd-slot"), nth(1n, loc0)] : loc0);
           return xaBeX64SplitCallArgs(tail(args), gidx, al_wrap((fidx + 1n)), eidx, vmap, valtbl, locMap, cons(cons(dstReg, loc), regPairs), immRegs, extras);
         } else {
@@ -4292,7 +4316,7 @@ export function xaBeX64SplitCallArgs(args: unknown, gidx: unknown, fidx: unknown
     } else if ((gidx < 6n)) {
       const dstReg = nth(gidx, targs);
       if (al_eq(tag, sym("var"))) {
-        const loc = xaSbGetVal(xaSbGetVal(xaAirVOpArg1(op), vmap), locMap);
+        const loc = locMap.get(vmap.get(xaAirVOpArg1(op)));
         return xaBeX64SplitCallArgs(tail(args), al_wrap((gidx + 1n)), fidx, eidx, vmap, valtbl, locMap, cons(cons(dstReg, loc), regPairs), immRegs, extras);
       } else {
         return xaBeX64SplitCallArgs(tail(args), al_wrap((gidx + 1n)), fidx, eidx, vmap, valtbl, locMap, regPairs, cons(cons(dstReg, op), immRegs), extras);
@@ -4586,8 +4610,8 @@ export function xaBeX64EmitMvGprRecvCore(raLocs: unknown, xlocs: unknown, liveFl
 
 /** Check whether a named AIR vreg has a live RA interval (used to skip storing dead results). */
 export function xaBeX64VnameLiveP(vname: unknown, vmap: unknown, liveM: unknown): unknown {
-  const vid = xaSbGetVal(vname, vmap);
-  return ((!(vid === null)) ? xaSbHasP(vid, liveM) : null);
+  const vid = vmap.get(vname);
+  return (al_bool((!(vid === null))) && al_bool(liveM.has(vid)));
 }
 
 /** Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs. */
@@ -4600,9 +4624,9 @@ export function xaBeX64SplitRecvDsts(dsts: unknown, locMap: unknown, vmap: unkno
     const dty = xaAirVDstType(d);
     const rk = xaAirRaRepKind(xaAirRaNormRep(dty));
     const fpOrSimd = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
-    const vid = xaSbGetVal(dname, vmap);
-    const liveP = xaSbHasP(vid, xaBeX64FrLiveM(fr));
-    const loc0 = xaSbGetVal(vid, locMap);
+    const vid = vmap.get(dname);
+    const liveP = al_bool(xaBeX64FrLiveM(fr).has(vid));
+    const loc0 = locMap.get(vid);
     const loc = ((al_eq(rk, sym("simd")) && al_truthy(xaAirRaRawSlotP(loc0))) ? [sym("simd-slot"), nth(1n, loc0)] : loc0);
     const tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
     if (al_truthy(fpOrSimd)) {
@@ -4685,7 +4709,7 @@ export function xaBeX64EmitCallClo(dsts: unknown, args: unknown, locMap: unknown
   const __th_8 = xaBeX64Emit([10n, 11n, argc], __th_7);
   return xaBeX64Emit([5n, "ne", lslow], __th_8);
 })();
-    const cloPair = (al_eq(xaAirVOpTag(opClo), sym("var")) ? [cons("r10", xaSbGetVal(xaSbGetVal(xaAirVOpArg1(opClo), vmap), locMap))] : null);
+    const cloPair = (al_eq(xaAirVOpTag(opClo), sym("var")) ? [cons("r10", locMap.get(vmap.get(xaAirVOpArg1(opClo))))] : null);
     const st2 = xaBeX64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
     const st3 = (al_eq(xaAirVOpTag(opClo), sym("var")) ? st2 : xaBeX64LoadOpGpr(opClo, 10n, locMap, vmap, fr, null, dataMap, st2));
     const st4 = (() => {
@@ -4816,8 +4840,8 @@ export function xaBeX64EmitArenaExit(dsts: unknown, args: unknown, ipos: unknown
  */
 export function xaBeX64EmitCatchEnter(args: unknown, blkLblMap: unknown, bmap: unknown, st: unknown): unknown {
   const bref = head(args);
-  const hbid = xaSbGetVal(xaAirVOpArg1(bref), bmap);
-  const hlbl = xaSbGetVal(hbid, blkLblMap);
+  const hbid = bmap.get(xaAirVOpArg1(bref));
+  const hlbl = blkLblMap.get(hbid);
   const lzR = xaBeX64NewLbl(".Lctz_", st);
   const lzer = head(lzR);
   const lpR = xaBeX64NewLbl(".Lctp_", tail(lzR));
@@ -6286,18 +6310,19 @@ export function xaBeX64EmitMemcpyImm(off: unknown, rem: unknown, st: unknown): u
 
 /** Fast first-char dispatch in main per-instruction lowering dispatcher */
 export function xaBeX64LowerInst(ins: unknown, ipos: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
-  const opstr = String(xaAirInstOp(ins));
+  const op0 = xaAirInstOp(ins);
+  const opstr = (stringp(op0) ? op0 : String(op0));
   const c0 = ((al_len(opstr) > 0n) ? al_at(opstr, 0n) : 0n);
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
-  const fnLblMap = nth(0n, ctx);
-  const dataMap = nth(1n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
-  const fr = nth(4n, ctx);
-  const raRes = nth(5n, ctx);
-  const blkLblMap = nth(6n, ctx);
-  const bmap = nth(7n, ctx);
+  const fnLblMap = al_at(ctx, 0n);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const raRes = al_at(ctx, 5n);
+  const blkLblMap = al_at(ctx, 6n);
+  const bmap = al_at(ctx, 7n);
   const valtbl = xaAirFnValtbl(airFn);
   const hasD0 = pairp(dsts);
   const d0 = (al_truthy(hasD0) ? head(dsts) : null);
@@ -6425,7 +6450,7 @@ export function xaBeX64LowerInst(ins: unknown, ipos: unknown, airFn: unknown, ct
     return xaBeX64StoreGpr(d0Xloc, 5n, st);
   } else if (al_equal(opstr, "l.alloca")) {
     const dname = String(xaAirVDstName(d0));
-    const aoff = xaSbGetVal(dname, xaBeX64FrAllocaMap(fr));
+    const aoff = xaBeX64FrAllocaMap(fr).get(dname);
     if ((aoff === null)) {
       throw new Error(("Missing alloca frame slot for: " + dname));
     } else {
@@ -7205,13 +7230,13 @@ export function xaBeX64BrefVarPairs(bparams: unknown, argOps: unknown, vmap: unk
     if ((!(al_eq(xaAirVOpTag(aop), sym("var"))))) {
       return xaBeX64BrefVarPairs(tail(bparams), tail(argOps), vmap, locMap, vrepM, acc);
     } else {
-      const dvid = xaSbGetVal(xaAirVParamName(p), vmap);
-      const svid = xaSbGetVal(xaAirVOpArg1(aop), vmap);
+      const dvid = vmap.get(xaAirVParamName(p));
+      const svid = vmap.get(xaAirVOpArg1(aop));
       if (((dvid === null) || (svid === null))) {
         return xaBeX64BrefVarPairs(tail(bparams), tail(argOps), vmap, locMap, vrepM, acc);
       } else {
-        const dloc = xaSbGetVal(dvid, locMap);
-        const sloc = xaSbGetVal(svid, locMap);
+        const dloc = locMap.get(dvid);
+        const sloc = locMap.get(svid);
         if (((dloc === null) || (sloc === null))) {
           return xaBeX64BrefVarPairs(tail(bparams), tail(argOps), vmap, locMap, vrepM, acc);
         } else {
@@ -7229,11 +7254,11 @@ export function xaBeX64BrefEdgeMovs(bref: unknown, airFn: unknown, ctx: unknown)
   if ((bargs === null)) {
     return null;
   } else {
-    const dstBid = xaSbGetVal(bname, nth(7n, ctx));
+    const dstBid = (al_at(ctx, 7n)).get(bname);
     const dblk = xaAirVBlkAt(xaAirFnBlocks(airFn), dstBid);
-    const locMap = nth(2n, ctx);
-    const vmap = nth(3n, ctx);
-    const vrepM = xaBeX64FrVrepM(nth(4n, ctx));
+    const locMap = al_at(ctx, 2n);
+    const vmap = al_at(ctx, 3n);
+    const vrepM = xaBeX64FrVrepM(al_at(ctx, 4n));
     const pairs = xaBeX64BrefVarPairs(xaAirBlkParams(dblk), bargs, vmap, locMap, vrepM, null);
     if ((pairs === null)) {
       return null;
@@ -7290,12 +7315,12 @@ export function xaBeX64BrefHasCopiesP(bref: unknown, airFn: unknown, ctx: unknow
 export function xaBeX64EmitEdgeCopiesMovs(movs: unknown, bref: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
   const bname = xaAirVOpArg1(bref);
   const bargs = xaAirVOpArg2(bref);
-  const bmap = nth(7n, ctx);
-  const dstBid = xaSbGetVal(bname, bmap);
-  const fr = nth(4n, ctx);
+  const bmap = al_at(ctx, 7n);
+  const dstBid = bmap.get(bname);
+  const fr = al_at(ctx, 4n);
   const st1 = xaBeX64EmitParcopyMovs(movs, fr, st);
   const dblk = xaAirVBlkAt(xaAirFnBlocks(airFn), dstBid);
-  return xaBeX64ConstEdgeArgs(xaAirBlkParams(dblk), bargs, nth(2n, ctx), nth(3n, ctx), fr, nth(1n, ctx), st1);
+  return xaBeX64ConstEdgeArgs(xaAirBlkParams(dblk), bargs, al_at(ctx, 2n), al_at(ctx, 3n), fr, al_at(ctx, 1n), st1);
 }
 
 /** Resolve and emit all variable and constant SSA block-argument transfers for one CFG edge. */
@@ -7305,11 +7330,11 @@ export function xaBeX64EmitEdgeCopies(srcBid: unknown, bref: unknown, airFn: unk
 
 /** Emit edge copies for a block reference and jump to its label unless it falls through to next-bid. */
 export function xaBeX64EmitJumpToBref(srcBid: unknown, bref0: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
-  const bjoinM = nth(9n, ctx);
+  const bjoinM = al_at(ctx, 9n);
   const bref = ((bjoinM === null) ? bref0 : xaBeX64ResolveBref(bref0, bjoinM, 6n));
   const bname = xaAirVOpArg1(bref);
-  const dstBid = xaSbGetVal(bname, nth(7n, ctx));
-  const dstLbl = xaSbGetVal(dstBid, nth(6n, ctx));
+  const dstBid = (al_at(ctx, 7n)).get(bname);
+  const dstLbl = (al_at(ctx, 6n)).get(dstBid);
   const st1 = xaBeX64EmitEdgeCopies(srcBid, bref, airFn, ctx, st);
   if (((!(nextBid === null)) && (dstBid === nextBid))) {
     return st1;
@@ -7371,7 +7396,7 @@ export function xaBeX64TypedRegPairs(items: unknown, regs: unknown, rkSimdP: unk
     const simdP = (al_truthy(rkSimdP) ? al_eq(rk, sym("simd")) : null);
     const boxP = al_equal(String(rty), "val");
     if (al_eq(xaAirVOpTag(op), sym("var"))) {
-      const loc0 = xaSbGetVal(xaSbGetVal(xaAirVOpArg1(op), vmap), locMap);
+      const loc0 = locMap.get(vmap.get(xaAirVOpArg1(op)));
       const loc = ((al_truthy(simdP) && al_truthy(xaAirRaRawSlotP(loc0))) ? [sym("simd-slot"), nth(1n, loc0)] : loc0);
       return xaBeX64TypedRegPairs(tail(items), tail(regs), rkSimdP, vmap, locMap, cons(cons(rname, loc), regAcc), immAcc);
     } else {
@@ -7406,10 +7431,10 @@ export function xaBeX64StoreMvExtraTyped(items: unknown, idx: unknown, locMap: u
  * or clearing gs:[224] for single returns), run profiler exit + epilogue, and emit `ret`.
  */
 export function xaBeX64EmitRet(args: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
-  const fr = nth(4n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
-  const dataMap = nth(1n, ctx);
+  const fr = al_at(ctx, 4n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const dataMap = al_at(ctx, 1n);
   const valtbl = xaAirFnValtbl(airFn);
   const part = xaBeX64PartitionRetArgs(args, xaAirFnRets(airFn), valtbl, null, null);
   const gprItems = head(part);
@@ -7490,7 +7515,7 @@ export function xaBeX64MvRegPairsTyped(args: unknown, regs: unknown, boxP: unkno
     const op = head(args);
     const rname = head(regs);
     if (al_eq(xaAirVOpTag(op), sym("var"))) {
-      const loc = xaSbGetVal(xaSbGetVal(xaAirVOpArg1(op), vmap), locMap);
+      const loc = locMap.get(vmap.get(xaAirVOpArg1(op)));
       return xaBeX64MvRegPairsTyped(tail(args), tail(regs), boxP, locMap, vmap, cons(cons(rname, loc), regAcc), immAcc);
     } else {
       return xaBeX64MvRegPairsTyped(tail(args), tail(regs), boxP, locMap, vmap, regAcc, cons([rname, op, boxP, "val"], immAcc));
@@ -7525,10 +7550,10 @@ export function xaBeX64EmitTailcallClo(args: unknown, airFn: unknown, ctx: unkno
   const opClo = head(args);
   const cargs = tail(args);
   const argc = xaListLen(cargs);
-  const fr = nth(4n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
-  const dataMap = nth(1n, ctx);
+  const fr = al_at(ctx, 4n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const dataMap = al_at(ctx, 1n);
   const valtbl = xaAirFnValtbl(airFn);
   const lslowR = xaBeX64NewLbl(".Ltcslw_", st);
   const lslow = head(lslowR);
@@ -7544,7 +7569,7 @@ export function xaBeX64EmitTailcallClo(args: unknown, airFn: unknown, ctx: unkno
   const __th_8 = xaBeX64Emit([10n, 11n, argc], __th_7);
   return xaBeX64Emit([5n, "ne", lslow], __th_8);
 })();
-  const cloPair = (al_eq(xaAirVOpTag(opClo), sym("var")) ? [cons("r10", xaSbGetVal(xaSbGetVal(xaAirVOpArg1(opClo), vmap), locMap))] : null);
+  const cloPair = (al_eq(xaAirVOpTag(opClo), sym("var")) ? [cons("r10", locMap.get(vmap.get(xaAirVOpArg1(opClo))))] : null);
   const st2 = xaBeX64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
   const st3 = (al_eq(xaAirVOpTag(opClo), sym("var")) ? st2 : xaBeX64LoadOpGpr(opClo, 10n, locMap, vmap, fr, null, dataMap, st2));
   const st4 = (() => {
@@ -7578,12 +7603,12 @@ export function xaBeX64EmitSwitchArms(srcBid: unknown, opScrut: unknown, scrutVa
     const key = xaAirVOpArg1(arm);
     const bref = xaAirVOpArg2(arm);
     const bname = xaAirVOpArg1(bref);
-    const dstBid = xaSbGetVal(bname, nth(7n, ctx));
-    const dstLbl = xaSbGetVal(dstBid, nth(6n, ctx));
-    const fr = nth(4n, ctx);
-    const locMap = nth(2n, ctx);
-    const vmap = nth(3n, ctx);
-    const dataMap = nth(1n, ctx);
+    const dstBid = (al_at(ctx, 7n)).get(bname);
+    const dstLbl = (al_at(ctx, 6n)).get(dstBid);
+    const fr = al_at(ctx, 4n);
+    const locMap = al_at(ctx, 2n);
+    const vmap = al_at(ctx, 3n);
+    const dataMap = al_at(ctx, 1n);
     const keyOp = (stringp(key) ? [sym("imm-sym"), key] : (al_truthy(scrutValP) ? [sym("imm-i"), key] : [sym("imm-i"), key]));
     const sg = (al_eq(xaAirVOpTag(opScrut), sym("var")) ? xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opScrut), locMap, vmap, fr)) : -1n);
     const movs = xaBeX64BrefEdgeMovs(bref, airFn, ctx);
@@ -7633,15 +7658,15 @@ export function xaBeX64JtblPrepArms(srcBid: unknown, arms: unknown, kmap: unknow
     const arm = head(arms);
     const key = xaAirVOpArg1(arm);
     const bref = xaAirVOpArg2(arm);
-    if (al_truthy(xaSbHasP(key, kmap))) {
+    if (kmap.has(key)) {
       return xaBeX64JtblPrepArms(srcBid, tail(arms), kmap, tramps, ctx, st);
     } else {
       const bname = xaAirVOpArg1(bref);
-      const dstBid = xaSbGetVal(bname, nth(7n, ctx));
-      const dstLbl = xaSbGetVal(dstBid, nth(6n, ctx));
+      const dstBid = (al_at(ctx, 7n)).get(bname);
+      const dstLbl = (al_at(ctx, 6n)).get(dstBid);
       const lp = xaBeX64NewDataLbl("xjta_", st);
       const tlbl = head(lp);
-      return xaBeX64JtblPrepArms(srcBid, tail(arms), xaSbPut(key, tlbl, kmap), cons([tlbl, bref, dstLbl], tramps), ctx, tail(lp));
+      return xaBeX64JtblPrepArms(srcBid, tail(arms), mapPut(kmap, key, tlbl), cons([tlbl, bref, dstLbl], tramps), ctx, tail(lp));
     }
   }
 }
@@ -7651,7 +7676,7 @@ export function xaBeX64EmitJtblData(cur: unknown, lim: unknown, kmap: unknown, d
   if ((cur >= lim)) {
     return cm;
   } else {
-    const hit = xaSbGetVal(cur, kmap);
+    const hit = kmap.get(cur);
     return xaBeX64EmitJtblData((cur + 1n), lim, kmap, defTarget, xaCmodEmitData([47n, ((hit === null) ? defTarget : hit)], cm));
   }
 }
@@ -7686,12 +7711,12 @@ export function xaBeX64EmitSwitchJtbl(srcBid: unknown, info: unknown, nextBid: u
   const span = nth(3n, info);
   const arms = nth(4n, info);
   const defBref = nth(5n, info);
-  const fr = nth(4n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
-  const dataMap = nth(1n, ctx);
-  const bmap = nth(7n, ctx);
-  const blkLblMap = nth(6n, ctx);
+  const fr = al_at(ctx, 4n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const dataMap = al_at(ctx, 1n);
+  const bmap = al_at(ctx, 7n);
+  const blkLblMap = al_at(ctx, 6n);
   const dlR = xaBeX64NewLbl(".Lswdr_", st);
   const defEntry = head(dlR);
   const dtR = xaBeX64NewDataLbl("xjtd_", tail(dlR));
@@ -7781,15 +7806,15 @@ export function xaBeX64InvertCc(cc: unknown): unknown {
 
 /** Emit a conditional branch from live RFLAGS with fallthrough optimization and minimal edge-copy blocks. */
 export function xaBeX64EmitCcBr(cc: unknown, bid: unknown, tbref0: unknown, fbref0: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
-  const blkLblMap = nth(6n, ctx);
-  const bmap = nth(7n, ctx);
-  const bjoinM = nth(9n, ctx);
+  const blkLblMap = al_at(ctx, 6n);
+  const bmap = al_at(ctx, 7n);
+  const bjoinM = al_at(ctx, 9n);
   const tbref = ((bjoinM === null) ? tbref0 : xaBeX64ResolveBref(tbref0, bjoinM, 6n));
   const fbref = ((bjoinM === null) ? fbref0 : xaBeX64ResolveBref(fbref0, bjoinM, 6n));
-  const tbid = xaSbGetVal(xaAirVOpArg1(tbref), bmap);
-  const fbid = xaSbGetVal(xaAirVOpArg1(fbref), bmap);
-  const tlbl = xaSbGetVal(tbid, blkLblMap);
-  const flbl = xaSbGetVal(fbid, blkLblMap);
+  const tbid = bmap.get(xaAirVOpArg1(tbref));
+  const fbid = bmap.get(xaAirVOpArg1(fbref));
+  const tlbl = blkLblMap.get(tbid);
+  const flbl = blkLblMap.get(fbid);
   const tmovs = xaBeX64BrefEdgeMovs(tbref, airFn, ctx);
   const fmovs = xaBeX64BrefEdgeMovs(fbref, airFn, ctx);
   const tecP = al_or(xaBeX64EdgeHasConstP(xaAirVOpArg2(tbref)), () => pairp(tmovs));
@@ -7848,15 +7873,15 @@ export function xaBeX64EmitCcBr(cc: unknown, bid: unknown, tbref0: unknown, fbre
 
 /** Emit the 2-branch RFLAGS sequence required for compound IEEE-754 predicates (oeq, une, ord, uno) after ucomisd. */
 export function xaBeX64EmitFcmp2Br(pred: unknown, bid: unknown, tbref0: unknown, fbref0: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
-  const blkLblMap = nth(6n, ctx);
-  const bmap = nth(7n, ctx);
-  const bjoinM = nth(9n, ctx);
+  const blkLblMap = al_at(ctx, 6n);
+  const bmap = al_at(ctx, 7n);
+  const bjoinM = al_at(ctx, 9n);
   const tbref = ((bjoinM === null) ? tbref0 : xaBeX64ResolveBref(tbref0, bjoinM, 6n));
   const fbref = ((bjoinM === null) ? fbref0 : xaBeX64ResolveBref(fbref0, bjoinM, 6n));
-  const tbid = xaSbGetVal(xaAirVOpArg1(tbref), bmap);
-  const fbid = xaSbGetVal(xaAirVOpArg1(fbref), bmap);
-  const tlbl = xaSbGetVal(tbid, blkLblMap);
-  const flbl = xaSbGetVal(fbid, blkLblMap);
+  const tbid = bmap.get(xaAirVOpArg1(tbref));
+  const fbid = bmap.get(xaAirVOpArg1(fbref));
+  const tlbl = blkLblMap.get(tbid);
+  const flbl = blkLblMap.get(fbid);
   const tmovs = xaBeX64BrefEdgeMovs(tbref, airFn, ctx);
   const fmovs = xaBeX64BrefEdgeMovs(fbref, airFn, ctx);
   const tecP = al_or(xaBeX64EdgeHasConstP(xaAirVOpArg2(tbref)), () => pairp(tmovs));
@@ -7987,7 +8012,7 @@ export function xaBeX64BrefSubstSafeP(cname: unknown, bref: unknown, airFn: unkn
   if ((bargs === null)) {
     return true;
   } else {
-    const dstBid = xaSbGetVal(bname, bmap);
+    const dstBid = bmap.get(bname);
     const dblk = xaAirVBlkAt(xaAirFnBlocks(airFn), dstBid);
     return xaBeX64BrefSubstSafeLoop(cname, xaAirBlkParams(dblk), bargs);
   }
@@ -8013,7 +8038,8 @@ export function xaBeX64BrefSubst(cname: unknown, immVal: unknown, bref: unknown)
 
 /** Check if (l.and ...) + (l.eq/l.ne t 0) can fuse into a single x86 test + jcc */
 export function xaBeX64AndTestInfo(prevIns: unknown, lastIns: unknown, useCntM: unknown, locMap: unknown, vmap: unknown, fr: unknown): unknown {
-  const lop = String(xaAirInstOp(lastIns));
+  const lop0 = xaAirInstOp(lastIns);
+  const lop = (stringp(lop0) ? lop0 : String(lop0));
   if ((!(al_equal(lop, "l.eq") || al_equal(lop, "l.ne")))) {
     return null;
   } else {
@@ -8021,7 +8047,9 @@ export function xaBeX64AndTestInfo(prevIns: unknown, lastIns: unknown, useCntM: 
     const la0 = nth(0n, largs);
     const la1 = nth(1n, largs);
     const tname = ((al_eq(xaAirVOpTag(la0), sym("var")) && al_eq(xaAirVOpTag(la1), sym("imm-i")) && al_equal(xaAirVOpArg1(la1), 0n)) ? xaAirVOpArg1(la0) : ((al_eq(xaAirVOpTag(la1), sym("var")) && al_eq(xaAirVOpTag(la0), sym("imm-i")) && al_equal(xaAirVOpArg1(la0), 0n)) ? xaAirVOpArg1(la1) : null));
-    if (((tname === null) || (!(al_equal(xaSbGetVal(tname, useCntM), 1n))) || (!(al_equal(String(xaAirInstOp(prevIns)), "l.and"))))) {
+    const pop0 = xaAirInstOp(prevIns);
+    const pop = (stringp(pop0) ? pop0 : String(pop0));
+    if (((tname === null) || (!(al_equal(useCntM.get(tname), 1n))) || (!(al_equal(pop, "l.and"))))) {
       return null;
     } else {
       const pdsts = xaAirInstDsts(prevIns);
@@ -8058,7 +8086,10 @@ export function xaBeX64AndTestInfo(prevIns: unknown, lastIns: unknown, useCntM: 
  * so edge-arg substitution is disallowed and uc == 1 is required strictly.
  */
 export function xaBeX64FusibleBrKind(insts: unknown, ni: unknown, term: unknown, useCntM: unknown, airFn: unknown, ctx: unknown, fromBjoinP: unknown): unknown {
-  if (((ni <= 0n) || (term === null) || (!(al_equal(String(xaAirTermOp(term)), "br"))))) {
+  if (((ni <= 0n) || (term === null) || al_truthy((() => {
+  const top = xaAirTermOp(term);
+  return al_bool((!(al_equal((stringp(top) ? top : String(top)), "br"))));
+})()))) {
     return 0n;
   } else {
     const targs = xaAirTermArgs(term);
@@ -8066,7 +8097,7 @@ export function xaBeX64FusibleBrKind(insts: unknown, ni: unknown, term: unknown,
       return 0n;
     } else {
       const cname = xaAirVOpArg1(head(targs));
-      const uc = xaSbGetVal(cname, useCntM);
+      const uc = useCntM.get(cname);
       const tbref = nth(1n, targs);
       const fbref = nth(2n, targs);
       const ntUses = (al_truthy(fromBjoinP) ? 0n : xaBeX64BrefVarCountLoop(cname, xaAirVOpArg2(tbref), 0n));
@@ -8074,15 +8105,16 @@ export function xaBeX64FusibleBrKind(insts: unknown, ni: unknown, term: unknown,
       const nEdge = al_wrap((ntUses + nfUses));
       if (((uc === null) || (!(uc === al_wrap((1n + nEdge)))))) {
         return 0n;
-      } else if (((nEdge > 0n) && ((!(al_truthy(xaBeX64BrefSubstSafeP(cname, tbref, airFn, nth(7n, ctx))))) || (!(al_truthy(xaBeX64BrefSubstSafeP(cname, fbref, airFn, nth(7n, ctx)))))))) {
+      } else if (((nEdge > 0n) && ((!(al_truthy(xaBeX64BrefSubstSafeP(cname, tbref, airFn, al_at(ctx, 7n))))) || (!(al_truthy(xaBeX64BrefSubstSafeP(cname, fbref, airFn, al_at(ctx, 7n)))))))) {
         return 0n;
       } else {
         const lastIns = xaAirVInstAt(insts, al_wrap((ni - 1n)));
-        const lop = String(xaAirInstOp(lastIns));
+        const lop0 = xaAirInstOp(lastIns);
+        const lop = (stringp(lop0) ? lop0 : String(lop0));
         const ldsts = xaAirInstDsts(lastIns);
         if ((al_truthy(xaBeX64CmpOpP(lop)) || al_equal(lop, "l.fcmp"))) {
           if ((pairp(ldsts) && (tail(ldsts) === null) && al_equal(xaAirVDstName(head(ldsts)), cname))) {
-            if (((ni >= 2n) && (!(xaBeX64AndTestInfo(xaAirVInstAt(insts, al_wrap((ni - 2n))), lastIns, useCntM, nth(2n, ctx), nth(3n, ctx), nth(4n, ctx)) === null)))) {
+            if (((ni >= 2n) && (!(xaBeX64AndTestInfo(xaAirVInstAt(insts, al_wrap((ni - 2n))), lastIns, useCntM, al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n)) === null)))) {
               return 2n;
             } else {
               return 1n;
@@ -8106,7 +8138,10 @@ export function xaBeX64FusibleBrKind(insts: unknown, ni: unknown, term: unknown,
 
 /** Check if a block's `br` consumes a single-use flag produced by the immediately preceding cmp/fcmp/ovf op. */
 export function xaBeX64FusibleBrP(insts: unknown, ni: unknown, term: unknown, useCntM: unknown): unknown {
-  if (((ni <= 0n) || (term === null) || (!(al_equal(String(xaAirTermOp(term)), "br"))))) {
+  if (((ni <= 0n) || (term === null) || al_truthy((() => {
+  const top = xaAirTermOp(term);
+  return al_bool((!(al_equal((stringp(top) ? top : String(top)), "br"))));
+})()))) {
     return null;
   } else {
     const targs = xaAirTermArgs(term);
@@ -8114,12 +8149,13 @@ export function xaBeX64FusibleBrP(insts: unknown, ni: unknown, term: unknown, us
       return null;
     } else {
       const cname = xaAirVOpArg1(head(targs));
-      const uc = xaSbGetVal(cname, useCntM);
+      const uc = useCntM.get(cname);
       if (((uc === null) || (!(uc === 1n)))) {
         return null;
       } else {
         const lastIns = xaAirVInstAt(insts, al_wrap((ni - 1n)));
-        const lop = String(xaAirInstOp(lastIns));
+        const lop0 = xaAirInstOp(lastIns);
+        const lop = (stringp(lop0) ? lop0 : String(lop0));
         const ldsts = xaAirInstDsts(lastIns);
         if ((al_truthy(xaBeX64CmpOpP(lop)) || al_equal(lop, "l.fcmp"))) {
           return (pairp(ldsts) && (al_bool((tail(ldsts) === null)) && al_equal(xaAirVDstName(head(ldsts)), cname)));
@@ -8138,11 +8174,11 @@ export function xaBeX64LowerFusedAndBr(bid: unknown, prevIns: unknown, lastIns: 
   const cname = xaAirVOpArg1(head(targs));
   const tbref = xaBeX64BrefSubst(cname, 1n, nth(1n, targs));
   const fbref = xaBeX64BrefSubst(cname, 0n, nth(2n, targs));
-  const dataMap = nth(1n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
-  const fr = nth(4n, ctx);
-  const tinfo = xaBeX64AndTestInfo(prevIns, lastIns, nth(8n, ctx), locMap, vmap, fr);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const tinfo = xaBeX64AndTestInfo(prevIns, lastIns, al_at(ctx, 8n), locMap, vmap, fr);
   const kind = nth(0n, tinfo);
   const cc = nth(1n, tinfo);
   const st1 = (al_eq(kind, sym("imm")) ? (() => {
@@ -8162,17 +8198,18 @@ export function xaBeX64LowerFusedAndBr(bid: unknown, prevIns: unknown, lastIns: 
 
 /** Lower a fused compare/fcmp/ovf + `br` pair directly from RFLAGS without materializing a b1 boolean. */
 export function xaBeX64LowerFusedBr(bid: unknown, lastIns: unknown, term: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
-  const lop = String(xaAirInstOp(lastIns));
+  const lop0 = xaAirInstOp(lastIns);
+  const lop = (stringp(lop0) ? lop0 : String(lop0));
   const largs = xaAirInstArgs(lastIns);
   const ldsts = xaAirInstDsts(lastIns);
   const targs = xaAirTermArgs(term);
   const cname = xaAirVOpArg1(head(targs));
   const tbref = xaBeX64BrefSubst(cname, 1n, nth(1n, targs));
   const fbref = xaBeX64BrefSubst(cname, 0n, nth(2n, targs));
-  const dataMap = nth(1n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
-  const fr = nth(4n, ctx);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
   const valtbl = xaAirFnValtbl(airFn);
   if (al_truthy(xaBeX64CmpOpP(lop))) {
     const cc0 = xaBeX64CmpOpCc(lop);
@@ -8266,16 +8303,17 @@ export function xaBeX64LowerTerm(bid: unknown, term: unknown, nextBid: unknown, 
   if ((term === null)) {
     return st;
   } else {
-    const opstr = String(xaAirTermOp(term));
+    const op0 = xaAirTermOp(term);
+    const opstr = (stringp(op0) ? op0 : String(op0));
     const args = xaAirTermArgs(term);
-    const fnLblMap = nth(0n, ctx);
-    const dataMap = nth(1n, ctx);
-    const locMap = nth(2n, ctx);
-    const vmap = nth(3n, ctx);
-    const fr = nth(4n, ctx);
-    const raRes = nth(5n, ctx);
-    const blkLblMap = nth(6n, ctx);
-    const bmap = nth(7n, ctx);
+    const fnLblMap = al_at(ctx, 0n);
+    const dataMap = al_at(ctx, 1n);
+    const locMap = al_at(ctx, 2n);
+    const vmap = al_at(ctx, 3n);
+    const fr = al_at(ctx, 4n);
+    const raRes = al_at(ctx, 5n);
+    const blkLblMap = al_at(ctx, 6n);
+    const bmap = al_at(ctx, 7n);
     const valtbl = xaAirFnValtbl(airFn);
     const pcs = xaAirRaResParcopies(raRes);
     if (al_equal(opstr, "jump")) {
@@ -8430,9 +8468,9 @@ export function xaBeX64CollectHandlerParams(params: unknown, locMap: unknown, vm
     return [reverse(raAcc), reverse(xlAcc), reverse(liveAcc)];
   } else {
     const pname = xaAirVParamName(head(params));
-    const vid = xaSbGetVal(pname, vmap);
-    const liveP = xaSbHasP(vid, xaBeX64FrLiveM(fr));
-    const raloc = xaSbGetVal(vid, locMap);
+    const vid = vmap.get(pname);
+    const liveP = al_bool(xaBeX64FrLiveM(fr).has(vid));
+    const raloc = locMap.get(vid);
     const xloc = xaBeX64ResolveLoc(raloc, fr);
     return xaBeX64CollectHandlerParams(tail(params), locMap, vmap, fr, cons(raloc, raAcc), cons(xloc, xlAcc), cons(liveP, liveAcc));
   }
@@ -8443,9 +8481,9 @@ export function xaBeX64CollectHandlerParams(params: unknown, locMap: unknown, vm
  * and receive single- or multi-value caught payloads while clearing the MV marker.
  */
 export function xaBeX64EmitHandlerEntry(blk: unknown, ctx: unknown, st: unknown): unknown {
-  const fr = nth(4n, ctx);
-  const locMap = nth(2n, ctx);
-  const vmap = nth(3n, ctx);
+  const fr = al_at(ctx, 4n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
   const params = xaAirBlkParams(blk);
   const np = xaListLen(params);
   const st1 = xaBeX64RestoreRootsCounted(xaBeX64FrSavedRoots(fr), 0n, st);
@@ -8465,11 +8503,13 @@ export function xaBeX64EmitHandlerEntry(blk: unknown, ctx: unknown, st: unknown)
 
 /** Check if ins0 (l.load* /l.loadx of i8/i32) + ins1 (l.zext to i64/i32) can fuse directly */
 export function xaBeX64FusibleLoadZextP(ins0: unknown, ins1: unknown, useCntM: unknown): unknown {
-  const op1 = String(xaAirInstOp(ins1));
+  const op1Raw = xaAirInstOp(ins1);
+  const op1 = (stringp(op1Raw) ? op1Raw : String(op1Raw));
   if ((!(al_equal(op1, "l.zext")))) {
     return null;
   } else {
-    const op0 = String(xaAirInstOp(ins0));
+    const op0Raw = xaAirInstOp(ins0);
+    const op0 = (stringp(op0Raw) ? op0Raw : String(op0Raw));
     if ((!(al_equal(op0, "l.load") || al_equal(op0, "l.load.imm") || al_equal(op0, "l.load.vol") || al_equal(op0, "l.load.acq") || al_equal(op0, "l.load.sc") || al_equal(op0, "l.loadx")))) {
       return null;
     } else {
@@ -8488,7 +8528,7 @@ export function xaBeX64FusibleLoadZextP(ins0: unknown, ins1: unknown, useCntM: u
         const hasTy1 = (pairp(args1) && al_eq(xaAirVOpTag(head(args1)), sym("imm-type")));
         const src1 = (al_truthy(hasTy1) ? nth(1n, args1) : head(args1));
         const dty1 = String(xaAirVDstType(head(d1s)));
-        return (al_equal(xaSbGetVal(vname, useCntM), 1n) && (al_eq(xaAirVOpTag(src1), sym("var")) && (al_equal(xaAirVOpArg1(src1), vname) && ((al_equal(mty0, "i8") && (al_equal(dty0, "i8") && (al_equal(dty1, "i64") || al_equal(dty1, "i32")))) || (al_equal(mty0, "i32") && (al_equal(dty0, "i32") && al_equal(dty1, "i64")))))));
+        return (al_equal(useCntM.get(vname), 1n) && (al_eq(xaAirVOpTag(src1), sym("var")) && (al_equal(xaAirVOpArg1(src1), vname) && ((al_equal(mty0, "i8") && (al_equal(dty0, "i8") && (al_equal(dty1, "i64") || al_equal(dty1, "i32")))) || (al_equal(mty0, "i32") && (al_equal(dty0, "i32") && al_equal(dty1, "i64")))))));
       }
     }
   }
@@ -8500,22 +8540,24 @@ export function xaBeX64LowerBlkInsts(insts: unknown, i: unknown, n: unknown, bst
     return st;
   } else {
     const ins = xaAirVInstAt(insts, i);
-    if (((al_wrap((i + 1n)) < n) && al_truthy(xaBeX64FusibleLoadZextP(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), nth(8n, ctx))))) {
+    if (((al_wrap((i + 1n)) < n) && al_truthy(xaBeX64FusibleLoadZextP(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), al_at(ctx, 8n))))) {
       const ins1 = xaAirVInstAt(insts, al_wrap((i + 1n)));
-      const op0 = String(xaAirInstOp(ins));
+      const op0Raw = xaAirInstOp(ins);
+      const op0 = (stringp(op0Raw) ? op0Raw : String(op0Raw));
       const zd0 = head(xaAirInstDsts(ins1));
-      const zd0Xloc = xaBeX64VregLoc(xaAirVDstName(zd0), nth(2n, ctx), nth(3n, ctx), nth(4n, ctx));
+      const zd0Xloc = xaBeX64VregLoc(xaAirVDstName(zd0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
       const dty0 = xaAirVDstType(head(xaAirInstDsts(ins)));
-      const st1 = (al_equal(op0, "l.loadx") ? xaBeX64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, true, nth(2n, ctx), nth(3n, ctx), nth(4n, ctx), nth(1n, ctx), st) : xaBeX64EmitLoadEx(zd0Xloc, xaAirInstArgs(ins), dty0, (al_equal(op0, "l.load.acq") || al_equal(op0, "l.load.sc")), true, nth(2n, ctx), nth(3n, ctx), nth(4n, ctx), nth(1n, ctx), st));
+      const st1 = (al_equal(op0, "l.loadx") ? xaBeX64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, true, al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st) : xaBeX64EmitLoadEx(zd0Xloc, xaAirInstArgs(ins), dty0, (al_equal(op0, "l.load.acq") || al_equal(op0, "l.load.sc")), true, al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st));
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, st1);
     } else {
       const ipos = al_wrap((bstart + al_wrap((2n * al_wrap((i + 1n))))));
-      const opstr = String(xaAirInstOp(ins));
+      const op0Raw = xaAirInstOp(ins);
+      const opstr = (stringp(op0Raw) ? op0Raw : String(op0Raw));
       const st1 = (al_equal(opstr, "l.fma") ? (() => {
   const args = xaAirInstArgs(ins);
   const d0 = head(xaAirInstDsts(ins));
-  const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), nth(2n, ctx), nth(3n, ctx), nth(4n, ctx));
-  return xaBeX64EmitFma(d0Xloc, xaAirVDstType(d0), nth(0n, args), nth(1n, args), nth(2n, args), nth(2n, ctx), nth(3n, ctx), nth(4n, ctx), nth(1n, ctx), st);
+  const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
+  return xaBeX64EmitFma(d0Xloc, xaAirVDstType(d0), nth(0n, args), nth(1n, args), nth(2n, args), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st);
 })() : xaBeX64LowerInst(ins, ipos, airFn, ctx, st));
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st1);
     }
@@ -8549,7 +8591,7 @@ export function xaBeX64BoolJoinInfo(blk: unknown, bid: unknown, useCntM: unknown
         const fbref = nth(2n, targs);
         const insts = xaAirBlkInsts(blk);
         const ni = xaAirVNinsts(insts);
-        if ((al_truthy(xaAirVTypeIsP(pty, "val")) || (!(al_eq(xaAirVOpTag(tc), sym("var")))) || (!(al_equal(xaSbGetVal(pname, useCntM), 1n))) || al_equal(xaAirVOpArg1(tbref), bname) || al_equal(xaAirVOpArg1(fbref), bname))) {
+        if ((al_truthy(xaAirVTypeIsP(pty, "val")) || (!(al_eq(xaAirVOpTag(tc), sym("var")))) || (!(al_equal(useCntM.get(pname), 1n))) || al_equal(xaAirVOpArg1(tbref), bname) || al_equal(xaAirVOpArg1(fbref), bname))) {
           return null;
         } else {
           const cname = xaAirVOpArg1(tc);
@@ -8557,10 +8599,11 @@ export function xaBeX64BoolJoinInfo(blk: unknown, bid: unknown, useCntM: unknown
             return [tbref, fbref];
           } else if ((ni === 1n)) {
             const ins0 = xaAirVInstAt(insts, 0n);
-            const op0 = String(xaAirInstOp(ins0));
+            const op0Raw = xaAirInstOp(ins0);
+            const op0 = (stringp(op0Raw) ? op0Raw : String(op0Raw));
             const d0s = xaAirInstDsts(ins0);
             const a0s = xaAirInstArgs(ins0);
-            if ((!(pairp(d0s) && (tail(d0s) === null) && al_equal(xaAirVDstName(head(d0s)), cname) && al_equal(xaSbGetVal(cname, useCntM), 1n)))) {
+            if ((!(pairp(d0s) && (tail(d0s) === null) && al_equal(xaAirVDstName(head(d0s)), cname) && al_equal(useCntM.get(cname), 1n)))) {
               return null;
             } else if (((al_equal(op0, "l.ne") || al_equal(op0, "l.eq")) && al_truthy((() => {
   const x0 = nth(0n, a0s);
@@ -8604,7 +8647,7 @@ export function xaBeX64BuildBoolJoins(blks: unknown, i: unknown, n: unknown, use
   } else {
     const blk = xaAirVBlkAt(blks, i);
     const info = xaBeX64BoolJoinInfo(blk, i, useCntM);
-    return xaBeX64BuildBoolJoins(blks, al_wrap((i + 1n)), n, useCntM, ((info === null) ? m : xaSbPut(xaAirBlkName(blk), info, m)));
+    return xaBeX64BuildBoolJoins(blks, al_wrap((i + 1n)), n, useCntM, ((info === null) ? m : mapPut(m, xaAirBlkName(blk), info)));
   }
 }
 
@@ -8614,7 +8657,7 @@ export function xaBeX64ResolveBref(bref: unknown, bjoinM: unknown, hops: unknown
   } else {
     const bname = xaAirVOpArg1(bref);
     const bargs = xaAirVOpArg2(bref);
-    const ent = ((pairp(bargs) && (tail(bargs) === null)) ? xaSbGetVal(bname, bjoinM) : null);
+    const ent = ((pairp(bargs) && (tail(bargs) === null)) ? bjoinM.get(bname) : null);
     if (((!(ent === null)) && al_eq(xaAirVOpTag(head(bargs)), sym("imm-i")))) {
       const nxt = (al_equal(xaAirVOpArg1(head(bargs)), 0n) ? nth(1n, ent) : nth(0n, ent));
       return xaBeX64ResolveBref(nxt, bjoinM, al_wrap((hops - 1n)));
@@ -8625,13 +8668,16 @@ export function xaBeX64ResolveBref(bref: unknown, bjoinM: unknown, hops: unknown
 }
 
 export function xaBeX64NormTermBjoin(term: unknown, bjoinM: unknown): unknown {
-  if (((term === null) || (bjoinM === null) || (!(al_equal(String(xaAirTermOp(term)), "jump"))))) {
+  if (((term === null) || (bjoinM === null) || al_truthy((() => {
+  const top = xaAirTermOp(term);
+  return al_bool((!(al_equal((stringp(top) ? top : String(top)), "jump"))));
+})()))) {
     return term;
   } else {
     const bref = head(xaAirTermArgs(term));
     const bname = xaAirVOpArg1(bref);
     const bargs = xaAirVOpArg2(bref);
-    const ent = ((pairp(bargs) && (tail(bargs) === null)) ? xaSbGetVal(bname, bjoinM) : null);
+    const ent = ((pairp(bargs) && (tail(bargs) === null)) ? bjoinM.get(bname) : null);
     if ((ent === null)) {
       return term;
     } else {
@@ -8655,13 +8701,13 @@ export function xaBeX64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
     const bid = head(ord);
     const nextBid = (pairp(tail(ord)) ? head(tail(ord)) : null);
     const blk = xaAirVBlkAt(xaAirFnBlocks(airFn), bid);
-    const blbl = xaSbGetVal(bid, nth(6n, ctx));
-    const ivinfo = xaAirRaResIvinfo(nth(5n, ctx));
-    const bsh = xaSbGetVal(bid, xaAirRaIvinfoBlkSpans(ivinfo));
+    const blbl = (al_at(ctx, 6n)).get(bid);
+    const ivinfo = xaAirRaResIvinfo(al_at(ctx, 5n));
+    const bsh = xaAirRaIvinfoBlkSpans(ivinfo).get(bid);
     const bstart = ((bsh === null) ? 0n : head(bsh));
     const battrs = xaAirBlkAttrs(blk);
-    const alignM = nth(10n, ctx);
-    const alignRecord = ((alignM === null) ? null : xaSbGetVal(bid, alignM));
+    const alignM = al_at(ctx, 10n);
+    const alignRecord = ((alignM === null) ? null : alignM.get(bid));
     const lhAlignP = (al_eq(alignRecord, sym("body")) ? true : ((alignRecord === null) ? ((!(bid === 0n)) ? (pairp(battrs) ? xaAirVHasAttrP(battrs, "loop-header") : null) : null) : null));
     const stAl = (al_truthy(lhAlignP) ? xaBeX64Emit([51n], st) : st);
     const st0 = xaBeX64Emit([0n, blbl], stAl);
@@ -8670,9 +8716,9 @@ export function xaBeX64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
     const insts = xaAirBlkInsts(blk);
     const ni = xaAirVNinsts(insts);
     const origTerm = xaAirBlkTerm(blk);
-    const term = xaBeX64NormTermBjoin(origTerm, nth(9n, ctx));
+    const term = xaBeX64NormTermBjoin(origTerm, al_at(ctx, 9n));
     const fromBjoinP = al_bool((!(al_eq(term, origTerm))));
-    const fkind = xaBeX64FusibleBrKind(insts, ni, term, nth(8n, ctx), airFn, ctx, fromBjoinP);
+    const fkind = xaBeX64FusibleBrKind(insts, ni, term, al_at(ctx, 8n), airFn, ctx, fromBjoinP);
     const emitN = ((fkind === 2n) ? al_wrap((ni - 2n)) : ((fkind === 1n) ? al_wrap((ni - 1n)) : ni));
     const st2 = xaBeX64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1);
     const st3 = ((fkind === 2n) ? xaBeX64LowerFusedAndBr(bid, xaAirVInstAt(insts, al_wrap((ni - 2n))), xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : ((fkind === 1n) ? xaBeX64LowerFusedBr(bid, xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : xaBeX64LowerTerm(bid, term, nextBid, airFn, ctx, st2)));
@@ -8687,7 +8733,7 @@ export function xaBeX64PartitionColdOrderEx(ord: unknown, blks: unknown, bjoinM:
   } else {
     const bid = head(ord);
     const blk = xaAirVBlkAt(blks, bid);
-    const coldP = ((!(bid === 0n)) ? al_or((pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null), () => ((!(bjoinM === null)) ? xaSbHasP(xaAirBlkName(blk), bjoinM) : null)) : null);
+    const coldP = ((!(bid === 0n)) ? al_or((pairp(xaAirBlkAttrs(blk)) ? xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") : null), () => (al_bool((!(bjoinM === null))) && al_bool(bjoinM.has(xaAirBlkName(blk))))) : null);
     if (al_truthy(coldP)) {
       return xaBeX64PartitionColdOrderEx(tail(ord), blks, bjoinM, hotAcc, cons(bid, coldAcc));
     } else {
@@ -8706,7 +8752,7 @@ export function xaBeX64AllocBlkLbls(i: unknown, n: unknown, lblMap: unknown, cmo
     return cons(lblMap, cmod);
   } else {
     const lp = xaCmodLabel(".Lb_", cmod);
-    return xaBeX64AllocBlkLbls(al_wrap((i + 1n)), n, xaSbPut(i, head(lp), lblMap), tail(lp));
+    return xaBeX64AllocBlkLbls(al_wrap((i + 1n)), n, mapPut(lblMap, i, head(lp)), tail(lp));
   }
 }
 
@@ -8965,7 +9011,7 @@ export function xaBeX64ChkScanLoop(xs: unknown, idx: unknown, hasGuard: unknown,
     const hmr = (al_truthy(hasMovRbp) ? hasMovRbp : al_equal(ins, [1n, 5n, 4n]));
     const unr = (al_truthy(usesNegRbp) ? usesNegRbp : xaBeX64ChkNegRbpP(ins));
     const piv = (((pushIVal === null) && (op === 20n) && pairp(tail(ins))) ? nth(1n, ins) : pushIVal);
-    const dl1 = ((op === 0n) ? xaSbPut(nth(1n, ins), true, definedLbls) : definedLbls);
+    const dl1 = ((op === 0n) ? mapPut(definedLbls, nth(1n, ins), true) : definedLbls);
     const rl1 = (((op === 7n) || (op === 8n)) ? cons(nth(1n, ins), refLbls) : (((op === 5n) || (op === 6n)) ? cons(nth(2n, ins), refLbls) : refLbls));
     return xaBeX64ChkScanLoop(tail(xs), al_wrap((idx + 1n)), hg1, hpr, hmr, piv, unr, dl1, rl1, e1);
   }
@@ -8977,7 +9023,7 @@ export function xaBeX64ChkLocalRefs(refs: unknown, definedLbls: unknown, errs: u
     return errs;
   } else {
     const lbl = head(refs);
-    if ((numberp(lbl) && (!(al_truthy(xaSbHasP(lbl, definedLbls)))))) {
+    if ((numberp(lbl) && (!definedLbls.has(lbl)))) {
       return xaBeX64ChkLocalRefs(tail(refs), definedLbls, cons(("undefined local numeric label: " + String(lbl)), errs));
     } else {
       return xaBeX64ChkLocalRefs(tail(refs), definedLbls, errs);
@@ -9093,7 +9139,7 @@ export function xaBeX64PeepLabelInfo(xs: unknown, refM: unknown, flagM: unknown)
     switch (op) {
       case 0n:
       {
-        return xaBeX64PeepLabelInfo(tail(xs), refM, (al_truthy(xaBeX64PeepFlagsDeadNextP(tail(xs), null, 4n)) ? xaSbPut(nth(1n, ins), true, flagM) : flagM));
+        return xaBeX64PeepLabelInfo(tail(xs), refM, (al_truthy(xaBeX64PeepFlagsDeadNextP(tail(xs), null, 8n)) ? mapPut(flagM, nth(1n, ins), true) : flagM));
       }
       case 5n:
       case 6n:
@@ -9101,7 +9147,7 @@ export function xaBeX64PeepLabelInfo(xs: unknown, refM: unknown, flagM: unknown)
       case 16n:
       {
         const l = nth(2n, ins);
-        return xaBeX64PeepLabelInfo(tail(xs), (al_truthy(xaSbHasP(l, refM)) ? refM : xaSbPut(l, true, refM)), flagM);
+        return xaBeX64PeepLabelInfo(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM);
       }
       case 7n:
       case 8n:
@@ -9109,7 +9155,7 @@ export function xaBeX64PeepLabelInfo(xs: unknown, refM: unknown, flagM: unknown)
       case 47n:
       {
         const l = nth(1n, ins);
-        return xaBeX64PeepLabelInfo(tail(xs), (al_truthy(xaSbHasP(l, refM)) ? refM : xaSbPut(l, true, refM)), flagM);
+        return xaBeX64PeepLabelInfo(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM);
       }
       default:
       {
@@ -9187,7 +9233,7 @@ export function xaBeX64PeepFlagTranspP(op: unknown): unknown {
 
 /** Look through a bounded run of transparent instructions or to a separately proven jump target. */
 export function xaBeX64PeepFlagsDeadNextP(rest: unknown, flagM: unknown, fuel: unknown): unknown {
-  if (((rest === null) || (fuel === 0n))) {
+  if (((rest === null) || (fuel <= 0n))) {
     return null;
   } else {
     const ins = head(rest);
@@ -9195,11 +9241,69 @@ export function xaBeX64PeepFlagsDeadNextP(rest: unknown, flagM: unknown, fuel: u
     if (al_truthy(xaBeX64PeepFlagSinkP(op))) {
       return al_bool((!al_truthy(xaPeepNopP(ins))));
     } else if (((op === 7n) || (op === 8n))) {
-      return ((!(flagM === null)) ? xaSbHasP(nth(1n, ins), flagM) : null);
+      return (al_bool((!(flagM === null))) && al_bool(flagM.has(nth(1n, ins))));
     } else if (al_truthy(xaBeX64PeepFlagTranspP(op))) {
       return xaBeX64PeepFlagsDeadNextP(tail(rest), flagM, al_wrap((fuel - 1n)));
     } else {
       return null;
+    }
+  }
+}
+
+/** Check whether target-lbl appears among consecutive leading labels or align16 NOPs of xs. */
+export function xaBeX64PeepLeadingLblP(xs: unknown, targetLbl: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 0n)) {
+      if (al_equal(nth(1n, ins), targetLbl)) {
+        return true;
+      } else {
+        return xaBeX64PeepLeadingLblP(tail(xs), targetLbl);
+      }
+    } else if ((op === 51n)) {
+      return xaBeX64PeepLeadingLblP(tail(xs), targetLbl);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Strictly check whether ins1 unconditionally overwrites GPR d without reading d. */
+export function xaBeX64PeepOverwritesGprP(ins1: unknown, d: unknown): unknown {
+  const op1 = head(ins1);
+  if ((op1 === 1n)) {
+    return (al_bool((nth(1n, ins1) === d)) && al_bool((!(nth(2n, ins1) === d))));
+  } else if ((op1 === 4n)) {
+    return al_bool((nth(1n, ins1) === d));
+  } else if ((op1 === 2n)) {
+    return (al_bool((nth(1n, ins1) === d)) && al_bool((!(nth(2n, ins1) === d))));
+  } else if ((op1 === 14n)) {
+    return (al_bool((nth(1n, ins1) === d)) && al_bool((!(nth(2n, ins1) === d))));
+  } else if (((op1 === 27n) || (op1 === 163n))) {
+    return (al_bool((nth(1n, ins1) === d)) && al_bool((nth(2n, ins1) === d)));
+  } else {
+    return null;
+  }
+}
+
+/** Clean up fallthrough jmp/jcc or jcc-over-jmp at the tail of acc immediately before label lbl. */
+export function xaBeX64PeepTrimAccLbl(acc: unknown, lbl: unknown): unknown {
+  if ((acc === null)) {
+    return acc;
+  } else {
+    const p0 = head(acc);
+    const op0 = head(p0);
+    if (((op0 === 7n) && al_equal(nth(1n, p0), lbl))) {
+      return xaBeX64PeepTrimAccLbl(tail(acc), lbl);
+    } else if (((op0 === 5n) && al_equal(nth(2n, p0), lbl))) {
+      return xaBeX64PeepTrimAccLbl(tail(acc), lbl);
+    } else if (((op0 === 7n) && pairp(tail(acc)) && (head(head(tail(acc))) === 5n) && al_equal(nth(2n, head(tail(acc))), lbl))) {
+      return cons([5n, xaBeX64InvertCc(nth(1n, head(tail(acc)))), nth(1n, p0)], tail(tail(acc)));
+    } else {
+      return acc;
     }
   }
 }
@@ -9221,11 +9325,18 @@ export function xaBeX64PeepFoldLeaLoad(ins: unknown, ins1: unknown): unknown {
   const base = nth(2n, ins);
   const disp = nth(3n, ins);
   const op1 = head(ins1);
-  if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 120n)) && (tail(tail(tail(tail(ins1)))) === null) && (nth(1n, ins1) === r) && (nth(2n, ins1) === r) && (!(nth(3n, ins1) === r)) && al_truthy(xaBeX64SibRegsOkP(base, nth(3n, ins1))) && (!((base === 5n) && (disp < 0n))))) {
-    if ((disp === 0n)) {
-      return [op1, r, base, nth(3n, ins1)];
+  if ((((op1 === 40n) || (op1 === 42n) || (op1 === 44n) || (op1 === 120n)) && (nth(1n, ins1) === r) && (nth(2n, ins1) === r) && (!(nth(3n, ins1) === r)) && al_truthy(xaBeX64SibRegsOkP(base, nth(3n, ins1))))) {
+    const t4 = tail(tail(tail(tail(ins1))));
+    const disp2 = (pairp(t4) ? head(t4) : 0n);
+    const sum_2 = (disp + disp2);
+    if ((al_truthy(xaBeX64I32Fits(sum_2)) && (!((base === 5n) && (sum_2 < 0n))))) {
+      if ((sum_2 === 0n)) {
+        return [op1, r, base, nth(3n, ins1)];
+      } else {
+        return [op1, r, base, nth(3n, ins1), sum_2];
+      }
     } else {
-      return [op1, r, base, nth(3n, ins1), disp];
+      return null;
     }
   } else if ((((op1 === 2n) || (op1 === 38n) || (op1 === 135n) || (op1 === 143n)) && (nth(1n, ins1) === r) && (nth(2n, ins1) === r))) {
     const sum_2 = (disp + nth(3n, ins1));
@@ -9268,17 +9379,24 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
       case 0n:
       {
         const lbl = nth(1n, ins);
-        if (((!al_truthy(hasJtblP)) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!(al_truthy(xaSbHasP(lbl, head(refM))))))) {
-          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, cons(ins, acc));
+        const acc1 = xaBeX64PeepTrimAccLbl(acc, nth(1n, ins));
+        if (((!al_truthy(hasJtblP)) && al_truthy(xaBeX64PeepLocalLblP(lbl)) && (!head(refM).has(lbl)))) {
+          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, cons(ins, acc1));
         } else {
-          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, cons(ins, acc));
+          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, cons(ins, acc1));
         }
+      }
+      case 51n:
+      {
+        return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, lastFlags, cons(ins, acc));
       }
       case 1n:
       {
         const d = nth(1n, ins);
         const s = nth(2n, ins);
         if ((d === s)) {
+          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, lastFlags, acc);
+        } else if (((!(d === 4n)) && (!(d === 5n)) && pairp(r1) && al_truthy(xaBeX64PeepOverwritesGprP(head(r1), d)))) {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, lastFlags, acc);
         } else if ((pairp(r1) && (head(head(r1)) === 31n) && (nth(1n, head(r1)) === d))) {
           const ins1 = head(r1);
@@ -9303,6 +9421,16 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
   return ((al_bool((!(c1 === null))) && al_bool((c1 === s))) || (al_bool((!(c2 === null))) && al_bool((c2 === d))));
 })()))) {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+        } else if (((!(d === 4n)) && (!(s === 4n)) && (!(d === 5n)) && (!(s === 5n)) && pairp(r1) && ((head(head(r1)) === 11n) || (head(head(r1)) === 12n)) && (nth(1n, head(r1)) === d) && al_truthy((() => {
+  const disp = ((head(head(r1)) === 11n) ? nth(2n, head(r1)) : al_wrap((0n - nth(2n, head(r1)))));
+  return (al_truthy(xaBeX64I32Fits(disp)) ? xaBeX64PeepFlagsDeadNextP(tail(r1), tail(refM), 8n) : null);
+})()))) {
+          const disp = ((head(head(r1)) === 11n) ? nth(2n, head(r1)) : al_wrap((0n - nth(2n, head(r1)))));
+          if ((disp === 0n)) {
+            return xaBeX64PeepRun(cons(ins, tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          } else {
+            return xaBeX64PeepRun(cons([14n, d, s, disp], tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          }
         } else {
           const cm1 = cons(cons(d, s), ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null)));
           const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
@@ -9320,10 +9448,7 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
           if (((!(cached === null)) && (cached === r))) {
             return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
           } else if ((!(cached === null))) {
-            const cm1 = cons(cons(r, cached), ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null)));
-            const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
-            const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
-            return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, null, cons([1n, r, cached], acc));
+            return xaBeX64PeepRun(cons([1n, r, cached], r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, lastFlags, acc);
           } else {
             const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
             const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
@@ -9364,7 +9489,7 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
         const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(r, copyM, null));
         const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
         const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
-        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaBeX64PeepFlagsDeadNextP(r1, tail(refM), 4n)))) {
+        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaBeX64PeepFlagsDeadNextP(r1, tail(refM), 8n)))) {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(sym("logic"), r), cons([163n, r, r], acc));
         } else {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, null, cons(ins, acc));
@@ -9372,17 +9497,23 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
       }
       case 5n:
       {
-        if ((pairp(r1) && (head(head(r1)) === 7n) && pairp(tail(r1)) && (head(head(tail(r1))) === 0n) && al_equal(nth(2n, ins), nth(1n, head(tail(r1)))))) {
-          const inv = [5n, xaBeX64InvertCc(nth(1n, ins)), nth(1n, head(r1))];
-          return xaBeX64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, cons(inv, acc));
+        if (al_truthy(xaBeX64PeepLeadingLblP(r1, nth(2n, ins)))) {
+          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+        } else if ((pairp(r1) && (head(head(r1)) === 7n) && al_truthy(xaBeX64PeepLeadingLblP(tail(r1), nth(2n, ins))))) {
+          const tgt2 = nth(1n, head(r1));
+          const inv = [5n, xaBeX64InvertCc(nth(1n, ins)), tgt2];
+          return xaBeX64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, (al_truthy(xaBeX64PeepLeadingLblP(tail(r1), tgt2)) ? acc : cons(inv, acc)));
         } else {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, cons(ins, acc));
         }
       }
       case 7n:
       {
-        if ((pairp(r1) && (head(head(r1)) === 0n) && al_equal(nth(1n, ins), nth(1n, head(r1))))) {
+        if (al_truthy(xaBeX64PeepLeadingLblP(r1, nth(1n, ins)))) {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+        } else if ((pairp(acc) && (head(head(acc)) === 5n) && al_truthy(xaBeX64PeepLeadingLblP(r1, nth(2n, head(acc)))))) {
+          const inv = [5n, xaBeX64InvertCc(nth(1n, head(acc))), nth(1n, ins)];
+          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, cons(inv, tail(acc)));
         } else {
           return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, null, cons(ins, acc));
         }
@@ -9411,6 +9542,26 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
           const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(r, andM, null));
           const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(r, slotM, null));
           return xaBeX64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, null, cons(folded, acc));
+        } else if ((pairp(r1) && al_truthy((() => {
+  const d = nth(1n, ins);
+  const base = nth(2n, ins);
+  const ins1 = head(r1);
+  return ((!(d === 4n)) ? ((!(d === 5n)) ? ((!(base === 4n)) ? ((!(base === 5n)) ? (((head(ins1) === 11n) || (head(ins1) === 12n)) ? ((nth(1n, ins1) === d) ? (() => {
+  const sum_2 = (nth(3n, ins) + ((head(ins1) === 11n) ? nth(2n, ins1) : al_wrap((0n - nth(2n, ins1)))));
+  return (al_truthy(xaBeX64I32Fits(sum_2)) ? xaBeX64PeepFlagsDeadNextP(tail(r1), tail(refM), 8n) : null);
+})() : null) : null) : null) : null) : null) : null);
+})()))) {
+          const d = nth(1n, ins);
+          const base = nth(2n, ins);
+          const ins1 = head(r1);
+          const sum_2 = (nth(3n, ins) + ((head(ins1) === 11n) ? nth(2n, ins1) : al_wrap((0n - nth(2n, ins1)))));
+          if (((sum_2 === 0n) && (d === base))) {
+            return xaBeX64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          } else if ((sum_2 === 0n)) {
+            return xaBeX64PeepRun(cons([1n, d, base], tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          } else {
+            return xaBeX64PeepRun(cons([14n, d, base, sum_2], tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          }
         } else {
           const d = nth(1n, ins);
           const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
@@ -9482,6 +9633,32 @@ export function xaBeX64PeepRun(xs: unknown, refM: unknown, safeSlotMin: unknown,
       }
       case 11n:
       case 12n:
+      {
+        const d = nth(1n, ins);
+        if (((!(d === 4n)) && (!(d === 5n)) && pairp(r1) && ((head(head(r1)) === 11n) || (head(head(r1)) === 12n)) && (nth(1n, head(r1)) === d) && al_truthy((() => {
+  const op1 = head(head(r1));
+  const d1 = ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))));
+  const d2 = ((op1 === 11n) ? nth(2n, head(r1)) : al_wrap((0n - nth(2n, head(r1)))));
+  const delta = al_wrap((d1 + d2));
+  return ((delta >= -2147483647n) ? ((delta <= 2147483647n) ? xaBeX64PeepFlagsDeadNextP(tail(r1), tail(refM), 8n) : null) : null);
+})()))) {
+          const op1 = head(head(r1));
+          const d1 = ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))));
+          const d2 = ((op1 === 11n) ? nth(2n, head(r1)) : al_wrap((0n - nth(2n, head(r1)))));
+          const delta = al_wrap((d1 + d2));
+          if ((delta === 0n)) {
+            return xaBeX64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          } else {
+            const folded = ((delta > 0n) ? [11n, d, delta] : [12n, d, al_wrap((0n - delta))]);
+            return xaBeX64PeepRun(cons(folded, tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, null, acc);
+          }
+        } else {
+          const cm1 = ((copyM === null) ? null : xaBeX64PeepAlDelCopy(d, copyM, null));
+          const am1 = ((andM === null) ? null : xaBeX64PeepAlDelAnd(d, andM, null));
+          const sm1 = ((slotM === null) ? null : xaBeX64PeepAlDelSlotReg(d, slotM, null));
+          return xaBeX64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, null, cons(ins, acc));
+        }
+      }
       case 15n:
       case 16n:
       case 23n:
@@ -9723,25 +9900,30 @@ export function xaBeX64BuildDataMapLoop(entries: unknown, dm: unknown): unknown 
     return dm;
   } else {
     const d = head(entries);
-    return xaBeX64BuildDataMapLoop(tail(entries), xaSbPut(String(nth(0n, d)), [String(nth(1n, d)), nth(2n, d)], dm));
+    return xaBeX64BuildDataMapLoop(tail(entries), mapPut(dm, String(nth(0n, d)), [String(nth(1n, d)), nth(2n, d)]));
   }
 }
 
-/** Compile every function in an AIR-L module sequentially while threading updated cmod intern tables. */
-export function xaBeX64CompileModLoopOpts(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, acc: unknown): unknown {
+/** Compile every function in an AIR-L module sequentially using a hoisted target descriptor. */
+export function xaBeX64CompileModLoopTgt(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, target: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return xaAirOk([reverse(acc), cmod]);
   } else {
-    const res = xaBeX64CompileFnOpts(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP);
+    const res = xaBeX64CompileFnWithTgt(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target);
     if (al_truthy(xaAirErrP(res))) {
       return res;
     } else {
       const payload = tail(res);
       const fnIr = nth(0n, payload);
       const cmod1 = nth(1n, payload);
-      return xaBeX64CompileModLoopOpts(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, cons(fnIr, acc));
+      return xaBeX64CompileModLoopTgt(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, cons(fnIr, acc));
     }
   }
+}
+
+/** Compile every function in an AIR-L module sequentially while threading updated cmod intern tables. */
+export function xaBeX64CompileModLoopOpts(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, acc: unknown): unknown {
+  return xaBeX64CompileModLoopTgt(funcs, fnLblMap, dataMap, cmod, fastRaP, checkP, xaAirRaTargetX64(), acc);
 }
 
 /** Compile a module's function list with post-RA and post-emission checks enabled. */
@@ -9986,25 +10168,26 @@ export function xaBeX64Selftest(): unknown {
   const abiPmv = xaBeX64RtAbi("rt_b_pmap_vec");
   const abiPfd = xaBeX64RtAbi("rt_b_pfold");
   const abiHmc = xaBeX64RtAbi("rt_b_hmac_sha256");
-  const hijackFm = xaSbPut("__xa_b_car", ["xfn_evil", "xclo_evil", 1n], xaSbPut("__xa_b_bogus", ["xfn_evil2", "xclo_evil2", 1n], new Map()));
+  const hijackFm = mapPut(mapPut(new Map(), "__xa_b_bogus", ["xfn_evil2", "xclo_evil2", 1n]), "__xa_b_car", ["xfn_evil", "xclo_evil", 1n]);
   const abiOk = (al_equal(nth(2n, abiVec), true) && (al_eq(nth(5n, abiVec), sym("variadic")) && (al_equal(nth(3n, abiVec), true) && (al_bool((nth(2n, abiCons) === null)) && (al_eq(nth(5n, abiCons), sym("fixed")) && (al_equal(nth(1n, abiCons), 2n) && (al_bool((nth(2n, abiFxadd) === null)) && (al_bool((nth(3n, abiFxadd) === null)) && (al_equal(nth(3n, abiVsum), true) && (al_equal(nth(3n, abiSelf), true) && (al_bool((nth(3n, abiAuw) === null)) && (al_bool((nth(2n, abiUnk) === null)) && (al_equal(nth(3n, abiUnk), true) && (al_bool((xaListLen(nth(4n, abiUnk)) === 25n)) && (al_equal(nth(1n, abiSchk), 3n) && (al_bool((nth(2n, abiSchk) === null)) && (al_bool((nth(3n, abiSchk) === null)) && (al_equal(nth(1n, abiSrstr), 3n) && (al_bool((nth(2n, abiSrstr) === null)) && (al_equal(nth(3n, abiSrstr), true) && (al_equal(nth(1n, abiSrsym), 3n) && (al_bool((nth(2n, abiSrsym) === null)) && (al_equal(nth(3n, abiSrsym), true) && (al_equal(nth(1n, abiMgsr), 4n) && (al_bool((nth(2n, abiMgsr) === null)) && (al_bool((nth(3n, abiMgsr) === null)) && (al_equal(nth(1n, abiSreq), 4n) && (al_bool((nth(2n, abiSreq) === null)) && (al_bool((nth(3n, abiSreq) === null)) && (al_equal(nth(1n, abiNump), 1n) && (al_bool((nth(2n, abiNump) === null)) && (al_bool((nth(3n, abiNump) === null)) && (al_equal(nth(1n, abiV2i), 1n) && (al_bool((nth(2n, abiV2i) === null)) && (al_bool((nth(3n, abiV2i) === null)) && (al_equal(nth(1n, abiI2v), 1n) && (al_bool((nth(2n, abiI2v) === null)) && (al_equal(nth(3n, abiI2v), true) && (al_equal(nth(1n, abiFbox), 1n) && (al_bool((nth(2n, abiFbox) === null)) && (al_equal(nth(3n, abiFbox), true) && (al_equal(nth(1n, abiRst), 0n) && (al_bool((nth(2n, abiRst) === null)) && (al_bool((nth(3n, abiRst) === null)) && (al_equal(nth(1n, abiRsp), 1n) && (al_bool((nth(2n, abiRsp) === null)) && (al_bool((nth(3n, abiRsp) === null)) && (al_equal(nth(1n, abiRdl), 1n) && (al_bool((nth(2n, abiRdl) === null)) && (al_bool((nth(3n, abiRdl) === null)) && (al_equal(nth(1n, abiRmb), 1n) && (al_bool((nth(2n, abiRmb) === null)) && (al_equal(nth(3n, abiRmb), true) && (al_equal(nth(1n, abiPar), 1n) && (al_bool((nth(2n, abiPar) === null)) && (al_equal(nth(3n, abiPar), true) && (al_equal(nth(1n, abiFut), 1n) && (al_bool((nth(2n, abiFut) === null)) && (al_equal(nth(3n, abiFut), true) && (al_equal(nth(1n, abiFrc), 1n) && (al_bool((nth(2n, abiFrc) === null)) && (al_equal(nth(3n, abiFrc), true) && (al_equal(nth(1n, abiSpw), 2n) && (al_bool((nth(2n, abiSpw) === null)) && (al_equal(nth(3n, abiSpw), true) && (al_equal(nth(1n, abiSnd), 2n) && (al_bool((nth(2n, abiSnd) === null)) && (al_equal(nth(3n, abiSnd), true) && (al_equal(nth(1n, abiRcv), 0n) && (al_bool((nth(2n, abiRcv) === null)) && (al_equal(nth(3n, abiRcv), true) && (al_equal(nth(1n, abiRtm), 1n) && (al_bool((nth(2n, abiRtm) === null)) && (al_equal(nth(3n, abiRtm), true) && (al_equal(nth(1n, abiMon), 1n) && (al_bool((nth(2n, abiMon) === null)) && (al_equal(nth(3n, abiMon), true) && (al_equal(nth(1n, abiPmp), 2n) && (al_bool((nth(2n, abiPmp) === null)) && (al_equal(nth(3n, abiPmp), true) && (al_equal(nth(1n, abiPmv), 2n) && (al_bool((nth(2n, abiPmv) === null)) && (al_equal(nth(3n, abiPmv), true) && (al_equal(nth(1n, abiPfd), 4n) && (al_bool((nth(2n, abiPfd) === null)) && (al_equal(nth(3n, abiPfd), true) && (al_equal(nth(1n, abiHmc), 2n) && (al_bool((nth(2n, abiHmc) === null)) && (al_equal(nth(3n, abiHmc), true) && (al_equal(xaBeX64CloLbl("__xa_b_car", hijackFm), "rt_clo_car") && al_bool((xaBeX64CloLbl("__xa_b_bogus", hijackFm) === null))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
   const airSrc = "(air-module be_x64_test\n              (data d_str string \"hello\")\n              (data d_big bigint 123456789012345678901234567890)\n              (data d_f64 f64 3.5)\n              (data d_pair pair (1 . 2))\n              (func helper ((a val) (b val) (c val) (d val) (e val) (f val) (g val)) -> (val val)\n                (attrs (effects read write alloc move hp) (caps))\n                (block entry ((a val) (b val) (c val) (d val) (e val) (f val) (g val))\n                  (= (p ptr) (l.alloc (i 24) (i 6152)))\n                  (l.store (type val) p (i 8) a)\n                  (l.store (type val) p (i 16) g)\n                  (= (pv val) (l.tag p (i 1)))\n                  (l.store.wb (type val) pv (i 7) b)\n                  (ret pv g)))\n              (func arith_ops ((x i64) (y i64) (fx f64) (fy f64)) -> (i64)\n                (attrs (effects div trap) (caps))\n                (block entry ((x i64) (y i64) (fx f64) (fy f64))\n                  (= ((s i64) (ovf b1)) (l.add.ovf x y))\n                  (= (q i64) (l.sdiv s y))\n                  (= (r i64) (l.srem x y))\n                  (= (sh i64) (l.shl q r))\n                  (= (rt i32) (l.trunc q))\n                  (= (r32 i32) (l.trunc r))\n                  (= (rr i32) (l.rotr32 rt r32))\n                  (= (pc i64) (l.popcnt sh))\n                  (= (lz i64) (l.clz pc))\n                  (= (tz i64) (l.ctz lz))\n                  (= (has_sse2 b1) (l.cpu.has (sym sse2)))\n                  (= (fz f64) (l.fadd fx fy))\n                  (= (fm f64) (l.fma fx fy fz))\n                  (= (fs f64) (l.fsqrt fm))\n                  (= (fc b1) (l.fcmp (sym ult) fx fs))\n                  (= (f32a f32) (l.cvt.f32.f64 fx))\n                  (= (f32b f32) (l.cvt.f32.f64 fy))\n                  (= (f32m f32) (l.fma f32a f32b f32a))\n                  (= (f32s f32) (l.fsqrt f32m))\n                  (= (f32c b1) (l.fcmp (sym oeq) f32a f32s))\n                  (= (fc64 i64) (l.zext fc))\n                  (= (f32c64 i64) (l.zext f32c))\n                  (= (cboth i64) (l.or fc64 f32c64))\n                  (= (tzc i64) (l.add tz cboth))\n                  (= (rri i64) (l.zext rr))\n                  (= (tzi i64) (l.add tzc rri))\n                  (= (fi i64) (l.cvt.i64.f64 fm))\n                  (= (sel i64) (l.select ovf fi tzi))\n                  (switch sel ((i 0) (b0 sel)) ((i 1) (b1 sel)) (default (bdef sel))))\n                (block b0 ((v0 i64))\n                  (= (b0v i64) (l.add v0 (i 10)))\n                  (ret b0v))\n                (block b1 ((v1 i64))\n                  (= (b1v i64) (l.sub v1 (i 1)))\n                  (ret b1v))\n                (block bdef ((vd i64))\n                  (ret vd)))\n              (func fp10_mix ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64) (unused val)) -> (val f64)\n                (attrs (effects) (caps))\n                (block entry ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64) (unused val))\n                  (= (s89 f64) (l.fadd a8 a9))\n                  (= (s f64) (l.fadd a0 s89))\n                  (= (cinf val) (h.const (f inf)))\n                  (ret cinf s)))\n              (func simd_mem ((p ptr) (n i64)) -> (i64)\n                (attrs (effects read write alloc move hp sync) (caps))\n                (block entry ((p ptr) (n i64))\n                  (l.storex (type i64) p n (i 8) (i 0) (i 42))\n                  (= (lv i64) (l.loadx (type i64) p n (i 8) (i 0)))\n                  (= (c1 i32) (l.trunc (i 1)))\n                  (= (c2 i32) (l.trunc (i 2)))\n                  (= ((old32 i32) (ok b1)) (l.cas (type i32) p (i 0) c1 c2) (ord sc))\n                  (= (cnil val) (h.const nil))\n                  (= (dynp ptr) (l.alloc.fill (i 24) (i 6152) cnil))\n                  (= (dynt val) (l.tag dynp (i 1)))\n                  (= (va (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))\n                  (= (vb (vec f64 2)) (v.load (type (vec f64 2)) dynp (i 0)))\n                  (= (vc (vec f64 2)) (v.fma va vb va))\n                  (v.store (type (vec f64 2)) dynp (i 0) vc)\n                  (= (rsum f64) (v.reduce vc))\n                  (= (c7 i32) (l.trunc (i 7)))\n                  (= (vi (vec i32 4)) (v.broadcast (type (vec i32 4)) c7))\n                  (= (vj (vec i32 4)) (v.add vi vi))\n                  (= (vceq (vec i32 4)) (v.cmpeq vj vi))\n                  (= (msk i64) (v.movemask vceq))\n                  (= (ri i64) (l.cvt.i64.f64 rsum))\n                  (= (s1 i64) (l.add msk ri))\n                  (= (s2 i64) (l.add lv s1))\n                  (ret s2)))\n              (func arena_catch_mv ((x val) (n i64)) -> (val)\n                (attrs (effects read write alloc move hp trap div) (caps dyn))\n                (block entry ((x val) (n i64))\n                  (= cnil (h.const nil))\n                  (= ct (h.const t))\n                  (= csym (h.const (sym foo)))\n                  (= cstr (h.const \"hi\"))\n                  (= cs (h.const (data d_str)))\n                  (= cb (h.const (data d_big)))\n                  (= cf (h.const (data d_f64)))\n                  (= cp (h.const (data d_pair)))\n                  (= clo0 (h.clo.new (sym helper)))\n                  (= ((r0 val) (r1 val)) (call helper cnil ct csym cstr cs cb cf))\n                  (h.arena.enter)\n                  (= (p ptr) (l.alloc (i 24) (i 6152)))\n                  (l.store (type val) p (i 8) r0)\n                  (l.store (type val) p (i 16) r1)\n                  (= (av val) (l.tag p (i 1)))\n                  (= ((e0 val) (e1 val)) (h.arena.exit av cp))\n                  (= (vv val) (call.rt (sym rt_b_vec) e0 e1))\n                  (h.catch.enter (blk hblk))\n                  (= (cv val) (call.clo clo0 e0 vv cnil ct csym cstr cs))\n                  (h.catch.exit)\n                  (ret cv))\n                (block hblk ((hv0 val) (unused1 val) (unused2 val)) (attrs handler)\n                  (ret hv0)))\n              (func tc_catch ((c val) (a0 val) (a1 val)) -> (val)\n                (attrs (effects read write alloc move hp trap div sync noreturn) (caps dyn))\n                (block entry ((c val) (a0 val) (a1 val))\n                  (= (x0 i64) (l.tc.load (type i64) (sym extra-argc)))\n                  (l.tc.store (sym mv-roots) (i 1) a0)\n                  (l.tc.store (type i64) (sym mv-count) x0)\n                  (h.catch.enter (blk hblk))\n                  (h.catch-ret a0 a1))\n                (block hblk ((hv0 val) (hv1 val)) (attrs handler)\n                  (tailcall.clo c hv0 hv1 c c c c c)))\n              (func tail_fp_target ((a f64) (b f64)) -> (f64)\n                (attrs (effects) (caps))\n                (block entry ((a f64) (b f64))\n                  (= (s f64) (l.fadd a b))\n                  (ret s)))\n              (func tail_fp_swap ((a f64) (b f64)) -> (f64)\n                (attrs (effects) (caps))\n                (block entry ((a f64) (b f64))\n                  (tailcall tail_fp_target b a)))\n              (func tail_leaf ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (c b1) (l.lt x y))\n                  (br c tblk fblk))\n                (block tblk ()\n                  (ret x))\n                (block fblk ()\n                  (ret y)))\n              (func self_gc ((x val)) -> (val)\n                (attrs (effects read write alloc move hp trap div) (caps))\n                (block entry ((x val))\n                  (= (me val) (call.rt (sym rt_b_self)))\n                  (l.store.wb (type val) x (i 7) me)\n                  (ret x)))\n              (func m3_features ((x val) (y i64) (fx f64) (fy f64)) -> (val)\n                (attrs (effects read write alloc move hp) (caps) (prof-fid 42))\n                (block entry ((x val) (y i64) (fx f64) (fy f64))\n                  (= (p1 ptr) (l.alloc (i 24) (i 6152)) (attr alloc-batch-total 48))\n                  (l.store (type val) p1 (i 8) x)\n                  (l.store (type val) p1 (i 16) x)\n                  (= (t1 val) (l.tag p1 (i 1)))\n                  (= (p2 ptr) (l.alloc (i 24) (i 6152)) (attr alloc-batch-member t))\n                  (l.store (type val) p2 (i 8) t1)\n                  (l.store (type val) p2 (i 16) t1)\n                  (= (t2 val) (l.tag p2 (i 1)))\n                  (= (clo1 val) (h.clo.new (sym tail_leaf) t1 t2))\n                  (= (w1 i64) (l.shl y (i 3)))\n                  (= (v1 val) (l.fix.word w1) (attr tag0 t))\n                  (= ((s i64) (ovf b1)) (l.add.ovf y (i 1)))\n                  (br ovf (bovf s) (bfcmp s)))\n                (block bovf ((sv i64))\n                  (= (fv val) (l.fix.word sv))\n                  (ret fv))\n                (block bfcmp ((sv2 i64))\n                  (= (fc2 b1) (l.fcmp (sym oeq) fx fy))\n                  (br fc2 (bsw x) (bdef x)))\n                (block bsw ((k val))\n                  (switch k\n                    ((i 10) (barm0 k))\n                    ((i 11) (barm1 k))\n                    ((i 12) (barm0 k))\n                    ((i 13) (barm1 k))\n                    ((i 14) (barm0 k))\n                    (default (bdef k))))\n                (block barm0 ((a0 val))\n                  (ret a0))\n                (block barm1 ((a1 val))\n                  (ret a1))\n                (block bdef ((ad val))\n                  (ret ad))))";
   const pr = xaAirParseStr(airSrc);
   const parsedOk = head(pr);
   const modIr = (al_truthy(parsedOk) ? tail(pr) : null);
   const fnLblMap = (() => {
-  const __th_1 = new Map();
-  const __th_2 = xaSbPut("helper", ["xfn_helper", "xclo_helper", 7n], __th_1);
-  const __th_3 = xaSbPut("arith_ops", ["xfn_arith_ops", "xclo_arith_ops", 4n], __th_2);
-  const __th_4 = xaSbPut("fp10_mix", ["xfn_fp10_mix", "xclo_fp10_mix", 11n], __th_3);
-  const __th_5 = xaSbPut("simd_mem", ["xfn_simd_mem", "xclo_simd_mem", 2n], __th_4);
-  const __th_6 = xaSbPut("arena_catch_mv", ["xfn_arena_catch_mv", "xclo_arena_catch_mv", 2n], __th_5);
-  const __th_7 = xaSbPut("tc_catch", ["xfn_tc_catch", "xclo_tc_catch", 3n], __th_6);
-  const __th_8 = xaSbPut("tail_fp_target", ["xfn_tail_fp_target", "xclo_tail_fp_target", 2n], __th_7);
-  const __th_9 = xaSbPut("tail_fp_swap", ["xfn_tail_fp_swap", "xclo_tail_fp_swap", 2n], __th_8);
-  const __th_10 = xaSbPut("tail_leaf", ["xfn_tail_leaf", "xclo_tail_leaf", 2n], __th_9);
-  const __th_11 = xaSbPut("self_gc", ["xfn_self_gc", "xclo_self_gc", 1n], __th_10);
-  return xaSbPut("m3_features", ["xfn_m3_features", "xclo_m3_features", 4n], __th_11);
+  const m = new Map();
+  const m_2 = mapPut(m, "helper", ["xfn_helper", "xclo_helper", 7n]);
+  const m_3 = mapPut(m_2, "arith_ops", ["xfn_arith_ops", "xclo_arith_ops", 4n]);
+  const m_4 = mapPut(m_3, "fp10_mix", ["xfn_fp10_mix", "xclo_fp10_mix", 11n]);
+  const m_5 = mapPut(m_4, "simd_mem", ["xfn_simd_mem", "xclo_simd_mem", 2n]);
+  const m_6 = mapPut(m_5, "arena_catch_mv", ["xfn_arena_catch_mv", "xclo_arena_catch_mv", 2n]);
+  const m_7 = mapPut(m_6, "tc_catch", ["xfn_tc_catch", "xclo_tc_catch", 3n]);
+  const m_8 = mapPut(m_7, "tail_fp_target", ["xfn_tail_fp_target", "xclo_tail_fp_target", 2n]);
+  const m_9 = mapPut(m_8, "tail_fp_swap", ["xfn_tail_fp_swap", "xclo_tail_fp_swap", 2n]);
+  const m_10 = mapPut(m_9, "tail_leaf", ["xfn_tail_leaf", "xclo_tail_leaf", 2n]);
+  const m_11 = mapPut(m_10, "self_gc", ["xfn_self_gc", "xclo_self_gc", 1n]);
+  const m_12 = mapPut(m_11, "m3_features", ["xfn_m3_features", "xclo_m3_features", 4n]);
+  return m_12;
 })();
   const cmod0 = xaCmodNew();
   const resFull = (al_truthy(parsedOk) ? xaBeX64CompileMod(modIr, fnLblMap, cmod0, null) : xaAirErr("parse failed"));
@@ -10064,13 +10247,13 @@ export function xaBeX64Selftest(): unknown {
   const m4bSyIr = ((m4bIrs === null) ? null : nth(2n, m4bIrs));
   const m4bOk = (al_truthy(m4bSysOk) ? ((!(m4bMod === null)) ? ((!al_truthy(xaAirErrP(m4bRes))) ? (al_truthy(xaBeX64IrHasOpP(m4bAlIr, 18n)) ? (al_truthy(xaBeX64IrHasOpP(m4bAlIr, 14n)) ? (al_truthy(head(xaBeX64CheckIrOpts(m4bAlIr, null, 0n, true))) ? ((!(al_truthy(xaBeX64IrHasOpP(m4bFlIr, 18n)))) ? (al_truthy(head(xaBeX64CheckIrOpts(m4bFlIr, null, 0n, true))) ? (al_truthy(xaBeX64IrHasOpP(m4bSyIr, 53n)) ? head(xaBeX64CheckIrOpts(m4bSyIr, null, 0n, true)) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const shFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, new Map(), -16n, -24n, -32n, -40n, 48n, 48n, new Map(), null, new Map(), null, 0n, 0n, new Map(), 0n, 0n, new Map()];
-  const shVm = xaSbPut("a", 0n, xaSbPut("b", 1n, new Map()));
-  const shLm = xaSbPut(0n, "rcx", xaSbPut(1n, "rax", new Map()));
+  const shVm = mapPut(mapPut(new Map(), "b", 1n), "a", 0n);
+  const shLm = mapPut(mapPut(new Map(), 1n, "rax"), 0n, "rcx");
   const shIr = reverse(nth(0n, xaBeX64EmitShift(57n, 57n, "shl", "i64", cons(sym("gpr"), 0n), [sym("var"), "a"], [sym("var"), "b"], shLm, shVm, shFr, new Map(), [null, null, cmod0])));
   const shOk = (al_truthy(xaBeX64IrHasExactOpP(shIr, [1n, 11n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(shIr, [1n, 0n, 1n])) ? xaBeX64IrHasExactOpP(shIr, [1n, 1n, 11n]) : null) : null);
   const limOk = (al_truthy(xaBeX64MvOffOkP(7n)) ? ((!al_truthy(xaBeX64MvOffOkP(8n))) ? (al_truthy(xaBeX64FpRetCountOkP(8n)) ? ((!al_truthy(xaBeX64FpRetCountOkP(9n))) ? (al_truthy(xaBeX64ExtraArgSlotOkP(1023n, sym("gpr"))) ? ((!(al_truthy(xaBeX64ExtraArgSlotOkP(1024n, sym("gpr"))))) ? (al_truthy(xaBeX64ExtraArgSlotOkP(1022n, sym("simd"))) ? al_bool((!(al_truthy(xaBeX64ExtraArgSlotOkP(1023n, sym("simd")))))) : null) : null) : null) : null) : null) : null) : null);
-  const sxVm = xaSbPut("b", 0n, xaSbPut("i", 1n, xaSbPut("v", 2n, xaSbPut("bp", 3n, xaSbPut("r13", 4n, xaSbPut("sp", 5n, xaSbPut("r12", 6n, new Map())))))));
-  const sxLm = xaSbPut(0n, "rax", xaSbPut(1n, "rcx", xaSbPut(2n, "rdx", xaSbPut(3n, "rbp", xaSbPut(4n, "r13", xaSbPut(5n, "rsp", xaSbPut(6n, "r12", new Map())))))));
+  const sxVm = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(new Map(), "r12", 6n), "sp", 5n), "r13", 4n), "bp", 3n), "v", 2n), "i", 1n), "b", 0n);
+  const sxLm = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(new Map(), 6n, "r12"), 5n, "rsp"), 4n, "r13"), 3n, "rbp"), 2n, "rdx"), 1n, "rcx"), 0n, "rax");
   const sxL64 = reverse(nth(0n, xaBeX64EmitLoadx(cons(sym("gpr"), 2n), [[sym("imm-type"), "i64"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 8n], [sym("imm-i"), 0n]], "i64", sxLm, sxVm, shFr, new Map(), [null, null, cmod0])));
   const sxL32 = reverse(nth(0n, xaBeX64EmitLoadx(cons(sym("gpr"), 2n), [[sym("imm-type"), "i32"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 4n], [sym("imm-i"), 0n]], "i32", sxLm, sxVm, shFr, new Map(), [null, null, cmod0])));
   const sxL8 = reverse(nth(0n, xaBeX64EmitLoadx(cons(sym("gpr"), 2n), [[sym("imm-type"), "i8"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 1n], [sym("imm-i"), 0n]], "i8", sxLm, sxVm, shFr, new Map(), [null, null, cmod0])));
@@ -10089,12 +10272,13 @@ export function xaBeX64Selftest(): unknown {
   const r3Pr = xaAirParseStr(r3Src);
   const r3Mod = (al_truthy(head(r3Pr)) ? tail(r3Pr) : null);
   const r3FnMap = (() => {
-  const __th_1 = new Map();
-  const __th_2 = xaSbPut("r3_clz_leaf", ["xfn_r3_clz", "xclo_r3_clz", 1n], __th_1);
-  const __th_3 = xaSbPut("r3_sel_leaf", ["xfn_r3_sel", "xclo_r3_sel", 3n], __th_2);
-  const __th_4 = xaSbPut("r3_load_leaf", ["xfn_r3_load", "xclo_r3_load", 1n], __th_3);
-  const __th_5 = xaSbPut("r3_bswap_fallback", ["xfn_r3_bswap", "xclo_r3_bswap", 1n], __th_4);
-  return xaSbPut("r3_mem_ops", ["xfn_r3_mem", "xclo_r3_mem", 3n], __th_5);
+  const m = new Map();
+  const m_2 = mapPut(m, "r3_clz_leaf", ["xfn_r3_clz", "xclo_r3_clz", 1n]);
+  const m_3 = mapPut(m_2, "r3_sel_leaf", ["xfn_r3_sel", "xclo_r3_sel", 3n]);
+  const m_4 = mapPut(m_3, "r3_load_leaf", ["xfn_r3_load", "xclo_r3_load", 1n]);
+  const m_5 = mapPut(m_4, "r3_bswap_fallback", ["xfn_r3_bswap", "xclo_r3_bswap", 1n]);
+  const m_6 = mapPut(m_5, "r3_mem_ops", ["xfn_r3_mem", "xclo_r3_mem", 3n]);
+  return m_6;
 })();
   const r3Res = ((r3Mod === null) ? xaAirErr("r3 parse") : xaBeX64CompileMod(r3Mod, r3FnMap, cmod0, null));
   const r3Irs = (al_truthy(xaAirErrP(r3Res)) ? null : nth(0n, tail(r3Res)));
@@ -10103,8 +10287,8 @@ export function xaBeX64Selftest(): unknown {
   const r3LoadIr = ((r3Irs === null) ? null : nth(2n, r3Irs));
   const r3BswIr = ((r3Irs === null) ? null : nth(3n, r3Irs));
   const r3MemIr = ((r3Irs === null) ? null : nth(4n, r3Irs));
-  const selVm = xaSbPut("c", 0n, xaSbPut("t", 1n, xaSbPut("f", 2n, new Map())));
-  const selLmC = xaSbPut(0n, "rax", xaSbPut(1n, "rcx", xaSbPut(2n, "rdx", new Map())));
+  const selVm = mapPut(mapPut(mapPut(new Map(), "f", 2n), "t", 1n), "c", 0n);
+  const selLmC = mapPut(mapPut(mapPut(new Map(), 2n, "rdx"), 1n, "rcx"), 0n, "rax");
   const selCAlias = reverse(nth(0n, xaBeX64EmitSelect(cons(sym("gpr"), 0n), [sym("var"), "c"], [sym("var"), "t"], [sym("imm-i"), 9n], selLmC, selVm, shFr, new Map(), [null, null, cmod0])));
   const selTAlias = reverse(nth(0n, xaBeX64EmitSelect(cons(sym("gpr"), 1n), [sym("var"), "c"], [sym("var"), "t"], [sym("imm-i"), 9n], selLmC, selVm, shFr, new Map(), [null, null, cmod0])));
   const selFAlias = reverse(nth(0n, xaBeX64EmitSelect(cons(sym("gpr"), 2n), [sym("var"), "c"], [sym("imm-i"), 4n], [sym("var"), "f"], selLmC, selVm, shFr, new Map(), [null, null, cmod0])));
@@ -10137,12 +10321,12 @@ export function xaBeX64Selftest(): unknown {
   const r5Ok = (al_equal(nth(1n, abiF64str), 1n) ? ((nth(2n, abiF64str) === null) ? (al_equal(nth(3n, abiF64str), true) ? ((!(r5Mod === null)) ? ((!al_truthy(xaAirErrP(r5Res))) ? (al_truthy(xaBeX64CheckAllFnsIr(r5Irs, xaAirModFuncs(r5Mod))) ? ((tcAuwIdx >= 0n) ? ((tcAuwIdx < tcMvcIdx) ? ((tcAuwIdx < tcMvmIdx) ? (al_truthy(xaAirRtInListP("rt_rem_slot", wbOnlyRefs)) ? (al_truthy(xaBeX64IrHasExactOpP(r5Cmp0, [28n, 0n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(r5Cmp0, [140n, "s", 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(r5Cmp0, [141n, 0n])) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 140n)) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 141n)) ? ((!(al_truthy(xaBeX64IrHasOpP(r5OpsIr, 31n)))) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 142n)) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 143n)) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 144n)) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 145n)) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 148n)) ? (al_truthy(xaBeX64IrHasExactOpP(r5OpsIr, [150n, 224n, 0n])) ? (al_truthy(xaBeX64IrHasOpP(r5OpsIr, 51n)) ? (al_truthy(xaBeX64IrHasExactOpP(r5F64Ir, [9n, "rt_f64_to_str_raw"])) ? ((!(al_truthy(xaBeX64IrHasOpP(r5F64Ir, 80n)))) ? xaBeX64IrHasExactOpP(r5F64Ir, [150n, 224n, 0n]) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const bjPr = xaAirParseStr("(air-module bj_mod (attrs privileged)\n                     (func bj_bug ((a i64) (b i64)) -> (i64)\n                       (attrs (effects div) (caps))\n                       (block entry ((a i64) (b i64))\n                         (= (c b1) (l.lt a b))\n                         (jump (j c)))\n                       (block j ((p b1))\n                         (br p (exit c) (retry)))\n                       (block retry ()\n                         (= (t1 b1) (l.eq a a))\n                         (jump (j t1)))\n                       (block exit ((res b1))\n                         (= (z i64) (l.zext res))\n                         (ret z))))");
   const bjMod = (al_truthy(head(bjPr)) ? tail(bjPr) : (() => { throw new Error(("bj parse: " + tail(bjPr))); })());
-  const bjFmap = xaSbPut("bj_bug", ["xfn_bj_bug", "xclo_bj_bug", 2n], new Map());
+  const bjFmap = mapPut(new Map(), "bj_bug", ["xfn_bj_bug", "xclo_bj_bug", 2n]);
   const bjRes = xaBeX64CompileModOpts(bjMod, bjFmap, cmod0, null, true);
   const bjIr = (al_truthy(xaAirErrP(bjRes)) ? null : nth(0n, nth(0n, tail(bjRes))));
-  const biAndOk = al_bool((xaBeX64AndTestInfo(xaAirMkInst([["t", "i64"]], "l.and", [[sym("var"), "x"], [sym("imm-i"), 7n]], null, null, null), xaAirMkInst([["c", "b1"]], "l.eq", [[sym("var"), "t"], [sym("imm-i"), -9223372036854775808n]], null, null, null), xaSbPut("t", 1n, new Map()), new Map(), new Map(), null) === null));
-  const biBjOk = al_bool((xaBeX64BoolJoinInfo([sym("air-blk"), 1n, "j", [["p", "i64", null]], xaAirListToVec([xaAirMkInst([["q", "b1"]], "l.eq", [[sym("var"), "p"], [sym("imm-i"), -9223372036854775808n]], null, null, null)]), xaAirMkTerm(sym("br"), [[sym("var"), "q"], [sym("blk-ref"), "t", null], [sym("blk-ref"), "f", null]], null, null), null], 1n, xaSbPut("p", 1n, xaSbPut("q", 1n, new Map()))) === null));
-  const flPeep = xaBeX64PeepRun([[23n, 0n, 1n], [28n, 0n, 0n], [5n, "e", 10n], [10n, 3n, 0n], [0n, 10n], [76n, "o", 2n, 1n]], cons(xaSbPut(10n, true, new Map()), new Map()), -1000000000n, true, null, null, null, null, null);
+  const biAndOk = al_bool((xaBeX64AndTestInfo(xaAirMkInst([["t", "i64"]], "l.and", [[sym("var"), "x"], [sym("imm-i"), 7n]], null, null, null), xaAirMkInst([["c", "b1"]], "l.eq", [[sym("var"), "t"], [sym("imm-i"), -9223372036854775808n]], null, null, null), mapPut(new Map(), "t", 1n), new Map(), new Map(), null) === null));
+  const biBjOk = al_bool((xaBeX64BoolJoinInfo([sym("air-blk"), 1n, "j", [["p", "i64", null]], xaAirListToVec([xaAirMkInst([["q", "b1"]], "l.eq", [[sym("var"), "p"], [sym("imm-i"), -9223372036854775808n]], null, null, null)]), xaAirMkTerm(sym("br"), [[sym("var"), "q"], [sym("blk-ref"), "t", null], [sym("blk-ref"), "f", null]], null, null), null], 1n, mapPut(mapPut(new Map(), "q", 1n), "p", 1n)) === null));
+  const flPeep = xaBeX64PeepRun([[23n, 0n, 1n], [28n, 0n, 0n], [5n, "e", 10n], [10n, 3n, 0n], [0n, 10n], [76n, "o", 2n, 1n]], cons(mapPut(new Map(), 10n, true), new Map()), -1000000000n, true, null, null, null, null, null);
   const liveFlags = [[22n, 2n, 3n], [4n, 8n, 0n], [7n, 10n], [0n, 9n], [21n], [0n, 10n], [76n, "b", 8n, 9n]];
   const zeroLive = xaBeX64PeepRun(liveFlags, xaBeX64PeepLabelInfo(liveFlags, new Map(), new Map()), -1000000000n, null, null, null, null, null, null);
   const jumpDead = [[4n, 8n, 0n], [7n, 10n], [0n, 9n], [21n], [0n, 10n], [22n, 2n, 3n], [21n]];
@@ -10154,7 +10338,15 @@ export function xaBeX64Selftest(): unknown {
   const testThroughO2 = xaPeepholeO2(xaBeX64PeepRun(testAfterNop, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null));
   const leaCopy = xaBeX64PeepRun([[14n, 11n, 2n, 8n], [1n, 2n, 11n], [14n, 11n, 2n, 8n], [21n]], cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null);
   const leaLive = [[14n, 11n, 2n, 8n], [1n, 2n, 11n], [14n, 11n, 11n, 8n], [21n]];
-  const advOk = ((!al_truthy(xaAirErrP(bjRes))) ? (al_truthy(xaBeX64IrHasOpP(bjIr, 140n)) ? (al_truthy(biAndOk) ? (al_truthy(biBjOk) ? (al_equal(zeroLive, liveFlags) ? (al_equal(zeroJump, cons([163n, 8n, 8n], tail(jumpDead))) ? (al_equal(zeroDead, [[163n, 8n, 8n], [1n, 3n, 2n], [28n, 8n, 8n], [21n]]) ? (al_truthy(xaBeX64IrHasExactOpP(zeroThroughO2, [4n, 11n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(testThroughO2, [28n, 6n, 6n])) ? (al_equal(leaCopy, [[14n, 2n, 2n, 8n], [14n, 11n, 2n, 8n], [21n]]) ? (al_equal(leaLive, xaBeX64PeepRun(leaLive, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null)) ? xaBeX64IrHasExactOpP(flPeep, [28n, 0n, 0n]) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const pInv = xaBeX64PeepRun([[5n, "e", 10n], [7n, 20n], [51n], [0n, 9n], [0n, 10n], [7n, 11n], [0n, 11n], [0n, 20n]], cons(mapPut(mapPut(mapPut(new Map(), 20n, true), 11n, true), 10n, true), new Map()), -1000000000n, true, null, null, null, null, null);
+  const pDmv = xaBeX64PeepRun([[1n, 3n, 11n], [1n, 3n, 10n], [4n, 1n, 0n], [51n], [0n, 10n], [14n, 2n, 3n, 8n], [22n, 2n, 1n]], cons(mapPut(new Map(), 10n, true), new Map()), -1000000000n, true, null, null, null, null, null);
+  const pAdd = xaBeX64PeepRun([[11n, 0n, 16n], [11n, 0n, 7n], [1n, 1n, 3n], [12n, 1n, 5n], [2n, 1n, 1n, 16n], [21n]], cons(new Map(), new Map()), -1000000000n, true, null, null, null, null, null);
+  const sxSpVm = mapPut(mapPut(mapPut(new Map(), "v", 2n), "i", 1n), "b", 0n);
+  const sxSpLm = mapPut(mapPut(mapPut(new Map(), 2n, "rdx"), 1n, [sym("raw-slot"), 0n]), 0n, "rax");
+  const sxSpFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, mapPut(new Map(), 0n, -16n), -32n, -48n, -64n, -80n, 96n, 96n, new Map(), null, new Map(), null, 0n, 0n, new Map(), 0n, 0n, new Map()];
+  const sxSpSt = reverse(nth(0n, xaBeX64EmitStorex([[sym("imm-type"), "i32"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 4n], [sym("imm-i"), 16n], [sym("var"), "v"]], new Map(), sxSpLm, sxSpVm, sxSpFr, new Map(), [null, null, cmod0])));
+  const sxSpLd = reverse(nth(0n, xaBeX64EmitLoadx(cons(sym("gpr"), 2n), [[sym("imm-type"), "i64"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 8n], [sym("imm-i"), 16n]], "i64", sxSpLm, sxSpVm, sxSpFr, new Map(), [null, null, cmod0])));
+  const advOk = ((!al_truthy(xaAirErrP(bjRes))) ? (al_truthy(xaBeX64IrHasOpP(bjIr, 140n)) ? (al_truthy(biAndOk) ? (al_truthy(biBjOk) ? (al_equal(zeroLive, liveFlags) ? (al_equal(zeroJump, cons([163n, 8n, 8n], tail(jumpDead))) ? (al_equal(zeroDead, [[163n, 8n, 8n], [1n, 3n, 2n], [28n, 8n, 8n], [21n]]) ? (al_truthy(xaBeX64IrHasExactOpP(zeroThroughO2, [4n, 11n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(testThroughO2, [28n, 6n, 6n])) ? (al_equal(leaCopy, [[14n, 2n, 2n, 8n], [14n, 11n, 2n, 8n], [21n]]) ? (al_equal(leaLive, xaBeX64PeepRun(leaLive, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null)) ? (al_truthy(xaBeX64IrHasExactOpP(flPeep, [28n, 0n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(pInv, [5n, "ne", 20n])) ? ((!(al_truthy(xaBeX64IrHasOpP(pInv, 7n)))) ? ((!(al_truthy(xaBeX64IrHasExactOpP(pDmv, [1n, 3n, 11n])))) ? (al_truthy(xaBeX64IrHasExactOpP(pDmv, [163n, 1n, 1n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [11n, 0n, 23n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [2n, 1n, 3n, 11n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [43n, 0n, 11n, 2n, 16n])) ? ((xaListLen(sxSpSt) === 2n) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [44n, 2n, 0n, 11n, 16n])) ? al_bool((xaListLen(sxSpLd) === 2n)) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const rawOk = (al_truthy(xaBeX64RawStrAlignOkP(24n)) ? xaBeX64BcloAlignOkP() : null);
   const allOk = (al_truthy(abiOk) ? (al_truthy(parsedOk) ? (al_truthy(fullOk) ? (al_truthy(fastOk) ? (al_truthy(m3Checks) ? (al_truthy(peepOk) ? (al_truthy(vbOk) ? (al_truthy(csOk) ? (al_truthy(parLblOk) ? (al_truthy(negOk) ? (al_truthy(h2Ok) ? (al_truthy(selfCountedOk) ? (al_truthy(privOk) ? (al_truthy(m4bOk) ? (al_truthy(shOk) ? (al_truthy(limOk) ? (al_truthy(sxOk) ? (al_truthy(r3Ok) ? (al_truthy(r4eOk) ? (al_truthy(r5Ok) ? (al_truthy(advOk) ? rawOk : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   if (al_truthy(allOk)) {

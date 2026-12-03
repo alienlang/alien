@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 393 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 396 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -386,10 +386,10 @@ export function xaAirRaCmpIntLt(a: bigint, b: bigint): boolean {
 
 /** Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID. */
 export function xaAirRaCmpIvStartLt(a: readonly unknown[], b: readonly unknown[]): boolean {
-  const sa = nth(2n, a);
-  const sb = nth(2n, b);
+  const sa = al_vec_ref(a, 2n);
+  const sb = al_vec_ref(b, 2n);
   if ((sa === sb)) {
-    return al_bool((nth(0n, a) < nth(0n, b)));
+    return al_bool((al_vec_ref(a, 0n) < al_vec_ref(b, 0n)));
   } else {
     return al_bool((sa < sb));
   }
@@ -549,7 +549,7 @@ export function xaAirRaIsetFromList(xs: XaAirRaIset): XaAirRaIset {
 }
 
 /**
- * Iterative tail-recursive skew min-heap: node = (list key val left right)
+ * Iterative tail-recursive skew min-heap: node = (vec key val left right)
  * Min-heap ordering comparator breaking key ties deterministically on numeric values.
  */
 export function xaAirRaHeapLt(k1: bigint, v1: unknown, k2: bigint, v2: unknown): boolean {
@@ -565,30 +565,30 @@ export function xaAirRaHeapLt(k1: bigint, v1: unknown, k2: bigint, v2: unknown):
 }
 
 /** Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance. */
-export function xaAirRaHeapUp(acc: readonly unknown[], stk: readonly unknown[]): readonly unknown[] {
+export function xaAirRaHeapUp(acc: unknown, stk: readonly unknown[]): unknown {
   if ((stk === null)) {
     return acc;
   } else {
     const fr = head(stk);
-    return xaAirRaHeapUp([nth(0n, fr), nth(1n, fr), acc, nth(2n, fr)], tail(stk));
+    return xaAirRaHeapUp([al_vec_ref(fr, 0n), al_vec_ref(fr, 1n), acc, al_vec_ref(fr, 2n)], tail(stk));
   }
 }
 
 /** Iteratively descends the right spines of two skew heaps onto an explicit continuation stack. */
-export function xaAirRaHeapDown(h1: readonly unknown[], h2: readonly unknown[], stk: readonly unknown[]): readonly unknown[] {
+export function xaAirRaHeapDown(h1: unknown, h2: unknown, stk: readonly unknown[]): unknown {
   if ((h1 === null)) {
     return xaAirRaHeapUp(h2, stk);
   } else if ((h2 === null)) {
     return xaAirRaHeapUp(h1, stk);
-  } else if (al_truthy(xaAirRaHeapLt(nth(0n, h1), nth(1n, h1), nth(0n, h2), nth(1n, h2)))) {
-    return xaAirRaHeapDown(nth(3n, h1), h2, cons([nth(0n, h1), nth(1n, h1), nth(2n, h1)], stk));
+  } else if (al_truthy(xaAirRaHeapLt(al_vec_ref(h1, 0n), al_vec_ref(h1, 1n), al_vec_ref(h2, 0n), al_vec_ref(h2, 1n)))) {
+    return xaAirRaHeapDown(al_vec_ref(h1, 3n), h2, cons([al_vec_ref(h1, 0n), al_vec_ref(h1, 1n), al_vec_ref(h1, 2n)], stk));
   } else {
-    return xaAirRaHeapDown(h1, nth(3n, h2), cons([nth(0n, h2), nth(1n, h2), nth(2n, h2)], stk));
+    return xaAirRaHeapDown(h1, al_vec_ref(h2, 3n), cons([al_vec_ref(h2, 0n), al_vec_ref(h2, 1n), al_vec_ref(h2, 2n)], stk));
   }
 }
 
 /** Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling. */
-export function xaAirRaHeapMerge(h1: readonly unknown[], h2: readonly unknown[]): readonly unknown[] {
+export function xaAirRaHeapMerge(h1: unknown, h2: unknown): unknown {
   if ((h1 === null)) {
     return h2;
   } else if ((h2 === null)) {
@@ -599,23 +599,23 @@ export function xaAirRaHeapMerge(h1: readonly unknown[], h2: readonly unknown[])
 }
 
 /** Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node. */
-export function xaAirRaHeapPush(h: readonly unknown[], k: bigint, v: unknown): readonly unknown[] {
+export function xaAirRaHeapPush(h: unknown, k: bigint, v: unknown): readonly unknown[] {
   return xaAirRaHeapMerge(h, [k, v, null, null]);
 }
 
 /** Reads the minimum key at the root of a non-empty skew min-heap. */
 export function xaAirRaHeapMinKey(h: readonly unknown[]): bigint {
-  return nth(0n, h);
+  return al_vec_ref(h, 0n);
 }
 
 /** Reads the payload value associated with the root of a non-empty skew min-heap. */
 export function xaAirRaHeapMinVal(h: readonly unknown[]): unknown {
-  return nth(1n, h);
+  return al_vec_ref(h, 1n);
 }
 
 /** Removes the minimum root node by merging its left and right sub-heaps. */
-export function xaAirRaHeapPop(h: readonly unknown[]): readonly unknown[] {
-  return xaAirRaHeapMerge(nth(2n, h), nth(3n, h));
+export function xaAirRaHeapPop(h: readonly unknown[]): unknown {
+  return xaAirRaHeapMerge(al_vec_ref(h, 2n), al_vec_ref(h, 3n));
 }
 
 /** Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi */
@@ -654,112 +654,112 @@ export function xaAirRaMkTarget(name: string, root: XaAirRaRegList, rawsave: XaA
 
 /** Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`). */
 export function xaAirRaTgtName(tgt: readonly unknown[]): string {
-  return al_at(tgt, 1n);
+  return al_vec_ref(tgt, 1n);
 }
 
 /** Accessor for callee-saved GPRs scanned as GC roots across safepoints. */
 export function xaAirRaTgtRoot(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 2n);
+  return al_vec_ref(tgt, 2n);
 }
 
 /** Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints. */
 export function xaAirRaTgtRawsave(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 3n);
+  return al_vec_ref(tgt, 3n);
 }
 
 /** Accessor for caller-saved GPRs clobbered across calls and safepoints. */
 export function xaAirRaTgtScratch(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 4n);
+  return al_vec_ref(tgt, 4n);
 }
 
 /** Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints. */
 export function xaAirRaTgtFp(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 5n);
+  return al_vec_ref(tgt, 5n);
 }
 
 /** Accessor for callee-saved FP registers preserved across calls and safepoints. */
 export function xaAirRaTgtFpsave(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 6n);
+  return al_vec_ref(tgt, 6n);
 }
 
 /** Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable. */
 export function xaAirRaTgtPinned(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 7n);
+  return al_vec_ref(tgt, 7n);
 }
 
 /** Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups. */
 export function xaAirRaTgtReserved(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 8n);
+  return al_vec_ref(tgt, 8n);
 }
 
 /** Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64). */
 export function xaAirRaTgtStackAlign(tgt: readonly unknown[]): bigint {
-  return al_at(tgt, 9n);
+  return al_vec_ref(tgt, 9n);
 }
 
 /** Accessor for the ordered integer ABI argument registers used when lowering call uses. */
 export function xaAirRaTgtArgs(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 10n);
+  return al_vec_ref(tgt, 10n);
 }
 
 /** Accessor for the ordered integer ABI return registers used when lowering call/ret defs. */
 export function xaAirRaTgtRets(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 11n);
+  return al_vec_ref(tgt, 11n);
 }
 
 /** Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values. */
 export function xaAirRaTgtValUnprot(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 19n);
+  return al_vec_ref(tgt, 19n);
 }
 
 /** Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints. */
 export function xaAirRaTgtRawUnprot(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 20n);
+  return al_vec_ref(tgt, 20n);
 }
 
 /** Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values. */
 export function xaAirRaTgtFpUnprot(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 21n);
+  return al_vec_ref(tgt, 21n);
 }
 
 /** Accessor for the pre-concatenated `scratch + fp` caller-saved register clobber list. */
 export function xaAirRaTgtAllCaller(tgt: readonly unknown[]): XaAirRaRegList {
-  return al_at(tgt, 22n);
+  return al_vec_ref(tgt, 22n);
 }
 
 /** O(1) predicate testing whether a physical register belongs to the target's GC root class. */
 export function xaAirRaTgtIsRootP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 12n)).has(r));
+  return al_bool((al_vec_ref(tgt, 12n)).has(r));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class. */
 export function xaAirRaTgtIsRawsaveP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 13n)).has(r));
+  return al_bool((al_vec_ref(tgt, 13n)).has(r));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the caller-saved GPR class. */
 export function xaAirRaTgtIsScratchP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 14n)).has(r));
+  return al_bool((al_vec_ref(tgt, 14n)).has(r));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class. */
 export function xaAirRaTgtIsFpP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 15n)).has(r));
+  return al_bool((al_vec_ref(tgt, 15n)).has(r));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the callee-saved FP class. */
 export function xaAirRaTgtIsFpsaveP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 16n)).has(r));
+  return al_bool((al_vec_ref(tgt, 16n)).has(r));
 }
 
 /** O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA. */
 export function xaAirRaTgtIsPinnedP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 17n)).has(r));
+  return al_bool((al_vec_ref(tgt, 17n)).has(r));
 }
 
 /** O(1) predicate testing whether a physical register is reserved for lowering temporaries. */
 export function xaAirRaTgtIsReservedP(tgt: readonly unknown[], r: unknown): boolean {
-  return al_bool((al_at(tgt, 18n)).has(r));
+  return al_bool((al_vec_ref(tgt, 18n)).has(r));
 }
 
 /** Classifies a physical register name into its target register class symbol for legality checks. */
@@ -794,7 +794,7 @@ export function xaAirRaTargetA64(): unknown {
 }
 
 /**
- * vreg: (list vid name rep-type)
+ * vreg: (vec vid name rep-type)
  * Constructs a virtual register record after normalizing its AIR representation type.
  */
 export function xaAirRaMkVreg(vid: unknown, name: unknown, repType: unknown): unknown {
@@ -803,17 +803,17 @@ export function xaAirRaMkVreg(vid: unknown, name: unknown, repType: unknown): un
 
 /** Accessor for the dense integer virtual register ID. */
 export function xaAirRaVregId(v: unknown): unknown {
-  return nth(0n, v);
+  return al_vec_ref(v, 0n);
 }
 
 /** Accessor for the source AIR variable name associated with a vreg. */
 export function xaAirRaVregName(v: unknown): unknown {
-  return nth(1n, v);
+  return al_vec_ref(v, 1n);
 }
 
 /** Accessor for the normalized representation string (`"val"`, `"i64"`, `"f64"`, `"ptr"`, `"b1"`, `"simd"`). */
 export function xaAirRaVregRep(v: unknown): unknown {
-  return nth(2n, v);
+  return al_vec_ref(v, 2n);
 }
 
 /**
@@ -831,16 +831,16 @@ export function xaAirRaMkDef(vid: unknown, constraint: unknown): unknown {
 
 /** Accessor for the vreg ID inside a MIR use or def operand. */
 export function xaAirRaOpndVid(o: unknown): unknown {
-  return nth(1n, o);
+  return al_vec_ref(o, 1n);
 }
 
 /** Accessor for the allocation constraint (`'any`, `'fp`, `'scratch`, `'early`, `(fixed r)`, `(tied i)`) on an operand. */
 export function xaAirRaOpndCon(o: unknown): unknown {
-  return nth(2n, o);
+  return al_vec_ref(o, 2n);
 }
 
 /**
- * minst: (list op uses defs clobbers flags)
+ * minst: (vec op uses defs clobbers flags)
  * flags bitmask: 1=safepoint, 2=call, 4=flag-def, 8=flag-use,
  *                16=arena-enter, 32=arena-exit, 64=catch-enter, 128=catch-exit
  */
@@ -850,89 +850,84 @@ export function xaAirRaMkMinst(op: unknown, uses: unknown, defs: unknown, clobbe
 
 /** Accessor for the MIR instruction opcode string. */
 export function xaAirRaMinstOp(mi: unknown): unknown {
-  return nth(0n, mi);
+  return al_vec_ref(mi, 0n);
 }
 
 /** Accessor for the MIR instruction's list of use operands. */
 export function xaAirRaMinstUses(mi: unknown): unknown {
-  return nth(1n, mi);
+  return al_vec_ref(mi, 1n);
 }
 
 /** Accessor for the MIR instruction's list of def operands. */
 export function xaAirRaMinstDefs(mi: unknown): unknown {
-  return nth(2n, mi);
+  return al_vec_ref(mi, 2n);
 }
 
 /** Accessor for the list of physical registers explicitly clobbered by a MIR instruction. */
 export function xaAirRaMinstClobbers(mi: unknown): unknown {
-  return nth(3n, mi);
+  return al_vec_ref(mi, 3n);
 }
 
 /** Accessor for the MIR instruction's effect/control bitmask (safepoint, call, flags, arena, catch). */
 export function xaAirRaMinstFlags(mi: unknown): unknown {
-  return nth(4n, mi);
+  return al_vec_ref(mi, 4n);
 }
 
 /**
- * mblk: (list bid name cold-p params minsts succs edge-copies [handler-p])
+ * mblk: (vec bid name cold-p params minsts succs edge-copies handler-p)
  * Constructs a standard (non-handler) MIR basic block with its instructions stored as a vector.
  */
 export function xaAirRaMkMblk(bid: unknown, name: unknown, coldP: unknown, params: unknown, minsts: unknown, succs: unknown, edgeCopies: unknown): unknown {
-  return [bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies];
+  return [bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, null];
 }
 
 /** Constructs a MIR basic block with an explicit catch-handler flag for must-spill enforcement. */
 export function xaAirRaMkMblkH(bid: unknown, name: unknown, coldP: unknown, handlerP: unknown, params: unknown, minsts: unknown, succs: unknown, edgeCopies: unknown): unknown {
-  return [bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, handlerP];
+  return [bid, name, coldP, params, xaAirRaToVec(minsts), succs, edgeCopies, al_bool((!(handlerP === null)))];
 }
 
 /** Accessor for the dense integer block ID. */
 export function xaAirRaMblkId(b: unknown): unknown {
-  return nth(0n, b);
+  return al_vec_ref(b, 0n);
 }
 
 /** Accessor for the symbolic/string block label name. */
 export function xaAirRaMblkName(b: unknown): unknown {
-  return nth(1n, b);
+  return al_vec_ref(b, 1n);
 }
 
 /** Accessor for the cold-block attribute used to push slow paths to the end of RPO layout. */
 export function xaAirRaMblkColdP(b: unknown): unknown {
-  return nth(2n, b);
+  return al_vec_ref(b, 2n);
 }
 
 /** Accessor for the block's SSA parameter vreg IDs. */
 export function xaAirRaMblkParams(b: unknown): unknown {
-  return nth(3n, b);
+  return al_vec_ref(b, 3n);
 }
 
 /** Accessor for the block's vector of MIR instructions (including its lowered terminator). */
 export function xaAirRaMblkMinsts(b: unknown): unknown {
-  return nth(4n, b);
+  return al_vec_ref(b, 4n);
 }
 
 /** Accessor for the block's sorted successor block IDs (including abnormal catch edges). */
 export function xaAirRaMblkSuccs(b: unknown): unknown {
-  return nth(5n, b);
+  return al_vec_ref(b, 5n);
 }
 
 /** Accessor for outgoing SSA block-argument parallel copies `((succ-bid ((dst . src) ...)) ...)`. */
 export function xaAirRaMblkEdgeCopies(b: unknown): unknown {
-  return nth(6n, b);
+  return al_vec_ref(b, 6n);
 }
 
-/** Returns true if the block carries the optional catch-handler flag at index 7. */
+/** Returns true if the block carries the catch-handler flag at index 7. */
 export function xaAirRaMblkHandlerP(b: unknown): unknown {
-  const t7 = tail(tail(tail(tail(tail(tail(tail(b)))))));
-  if (pairp(t7)) {
-    return al_bool((!(head(t7) === null)));
-  } else {
-    return null;
-  }
+  return al_vec_ref(b, 7n);
 }
 
 /**
- * mfn: (list 'ra-mfn name vregs blks has-safepoint has-catch attrs)
+ * mfn: (vec 'ra-mfn name vregs blks has-safepoint has-catch attrs)
  * Constructs a MIR function record with vreg and block vectors plus safepoint/catch summary flags.
  */
 export function xaAirRaMkMfn(name: unknown, vregs: unknown, blks: unknown, hasSafepoint: unknown, hasCatch: unknown, attrs: unknown): unknown {
@@ -941,32 +936,32 @@ export function xaAirRaMkMfn(name: unknown, vregs: unknown, blks: unknown, hasSa
 
 /** Accessor for the MIR function name. */
 export function xaAirRaMfnName(f: unknown): unknown {
-  return nth(1n, f);
+  return al_vec_ref(f, 1n);
 }
 
 /** Accessor for the MIR function's vreg descriptor vector. */
 export function xaAirRaMfnVregs(f: unknown): unknown {
-  return nth(2n, f);
+  return al_vec_ref(f, 2n);
 }
 
 /** Accessor for the MIR function's MIR basic block vector. */
 export function xaAirRaMfnBlks(f: unknown): unknown {
-  return nth(3n, f);
+  return al_vec_ref(f, 3n);
 }
 
 /** Accessor for whether the function contains any safepoint (forcing a GC-counted frame). */
 export function xaAirRaMfnHasSafepoint(f: unknown): unknown {
-  return nth(4n, f);
+  return al_vec_ref(f, 4n);
 }
 
 /** Accessor for whether the function uses exception catching (forcing full callee-saved preservation). */
 export function xaAirRaMfnHasCatch(f: unknown): unknown {
-  return nth(5n, f);
+  return al_vec_ref(f, 5n);
 }
 
 /** Accessor for the function-level AIR attributes propagated onto the MIR function. */
 export function xaAirRaMfnAttrs(f: unknown): unknown {
-  return nth(6n, f);
+  return al_vec_ref(f, 6n);
 }
 
 /**
@@ -1042,7 +1037,7 @@ export function xaAirRaBridgeVregsLoop(vars: unknown, valtbl: unknown, vid: unkn
     const nm = head(vars);
     const ty = xaAirVValType(nm, valtbl);
     const rep = xaAirRaNormRep(((ty === null) ? "val" : ty));
-    return xaAirRaBridgeVregsLoop(tail(vars), valtbl, al_wrap((vid + 1n)), xaSbPut(nm, vid, vmap), xaSbPut(vid, rep, vrepM), cons(xaAirRaMkVreg(vid, nm, rep), acc));
+    return xaAirRaBridgeVregsLoop(tail(vars), valtbl, al_wrap((vid + 1n)), mapPut(vmap, nm, vid), mapPut(vrepM, vid, rep), cons(xaAirRaMkVreg(vid, nm, rep), acc));
   }
 }
 
@@ -1053,7 +1048,7 @@ export function xaAirRaBridgeBlkMapLoop(blocks: unknown, i: unknown, n: unknown,
   } else {
     const blk = xaAirVBlkAt(blocks, i);
     const bname = xaAirBlkName(blk);
-    return xaAirRaBridgeBlkMapLoop(blocks, al_wrap((i + 1n)), n, xaSbPut(bname, i, bmap));
+    return xaAirRaBridgeBlkMapLoop(blocks, al_wrap((i + 1n)), n, mapPut(bmap, bname, i));
   }
 }
 
@@ -1063,7 +1058,7 @@ export function xaAirRaBridgeParamVids(params: unknown, vmap: unknown, acc: unkn
     return reverse(acc);
   } else {
     const nm = xaAirVParamName(head(params));
-    const vid = xaSbGetVal(nm, vmap);
+    const vid = vmap.get(nm);
     return xaAirRaBridgeParamVids(tail(params), vmap, ((vid === null) ? acc : cons(vid, acc)));
   }
 }
@@ -1098,7 +1093,7 @@ export function xaAirRaBridgeDstVids(dsts: unknown, vmap: unknown, acc: unknown)
   if ((dsts === null)) {
     return reverse(acc);
   } else {
-    const vid = xaSbGetVal(xaAirVDstName(head(dsts)), vmap);
+    const vid = vmap.get(xaAirVDstName(head(dsts)));
     return xaAirRaBridgeDstVids(tail(dsts), vmap, ((vid === null) ? acc : cons(vid, acc)));
   }
 }
@@ -1115,11 +1110,11 @@ export function xaAirRaBridgeBuildUsesRaw(rawArgs: unknown, rawIdx: unknown, vma
     if ((!(al_eq(xaAirVOpTag(a), sym("var"))))) {
       return xaAirRaBridgeBuildUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, opstr, target, callP, cloCallP, x64P, gidx, fidx, acc);
     } else {
-      const vid = xaSbGetVal(xaAirVOpArg1(a), vmap);
+      const vid = vmap.get(xaAirVOpArg1(a));
       if ((vid === null)) {
         return xaAirRaBridgeBuildUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, opstr, target, callP, cloCallP, x64P, gidx, fidx, acc);
       } else {
-        const rep0 = xaSbGetVal(vid, vrepM);
+        const rep0 = vrepM.get(vid);
         const rep = ((rep0 === null) ? "val" : rep0);
         const rk = xaAirRaRepKind(rep);
         const targs = xaAirRaTgtArgs(target);
@@ -1143,7 +1138,7 @@ export function xaAirRaBridgeBuildDefs(dvids: unknown, idx: unknown, vrepM: unkn
     return reverse(acc);
   } else {
     const vid = head(dvids);
-    const rep0 = xaSbGetVal(vid, vrepM);
+    const rep0 = vrepM.get(vid);
     const rep = ((rep0 === null) ? "val" : rep0);
     const rk = xaAirRaRepKind(rep);
     const trets = xaAirRaTgtRets(target);
@@ -1194,7 +1189,7 @@ export function xaAirRaBridgeInst(ins: unknown, vmap: unknown, vrepM: unknown, t
   const sdivP = (al_equal(opstr, "l.sdiv") || (al_equal(opstr, "l.udiv") || (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"))));
   const mulClobP = (al_equal(opstr, "l.mulh") || (al_equal(opstr, "l.umulh") || (al_equal(opstr, "l.mul.ovf") || (al_equal(opstr, "h.fx.div") || al_equal(opstr, "h.fx.mod")))));
   const sysP = al_equal(opstr, "l.sys");
-  const clobbers = ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? xaAppendFast(xaAirRaTgtScratch(target), xaAirRaTgtFp(target)) : ((al_truthy(x64P) && al_truthy(sysP)) ? ["rax", "rcx", "r11"] : (al_truthy(sysP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulClobP))) ? ["rax", "rdx"] : null))));
+  const clobbers = ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? xaAirRaTgtAllCaller(target) : ((al_truthy(x64P) && al_truthy(sysP)) ? ["rax", "rcx", "r11"] : (al_truthy(sysP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulClobP))) ? ["rax", "rdx"] : null))));
   const uses = xaAirRaBridgeBuildUsesRaw(rawArgs, 0n, vmap, vrepM, opstr, target, callP, cloCallP, x64P, 0n, 0n, null);
   const tied0Ok = (al_truthy(x64P) ? (al_truthy(xaAirRaBridgeIsX642addrP(opstr)) ? (al_truthy(xaAirRaBridgeRawArg0VarP(rawArgs)) ? (pairp(uses) && pairp(defVids)) : null) : null) : null);
   const defs = xaAirRaBridgeBuildDefs(defVids, 0n, vrepM, opstr, target, callP, null, tied0Ok, x64P, 0n, 0n, null);
@@ -1218,7 +1213,7 @@ export function xaAirRaBridgeEdgePairs(params: unknown, args: unknown, vmap: unk
     const pvid = head(params);
     const aop = head(args);
     if (al_eq(xaAirVOpTag(aop), sym("var"))) {
-      const vid = xaSbGetVal(xaAirVOpArg1(aop), vmap);
+      const vid = vmap.get(xaAirVOpArg1(aop));
       if ((vid === null)) {
         return xaAirRaBridgeEdgePairs(tail(params), tail(args), vmap, acc);
       } else {
@@ -1240,7 +1235,7 @@ export function xaAirRaBridgeBlkRefsLoop(xs: unknown, bmap: unknown, bpvids: unk
     if (al_eq(xaAirVOpTag(bref), sym("blk-ref"))) {
       const bname = xaAirVOpArg1(bref);
       const bargs = xaAirVOpArg2(bref);
-      const sbid = xaSbGetVal(bname, bmap);
+      const sbid = bmap.get(bname);
       if ((sbid === null)) {
         return xaAirRaBridgeBlkRefsLoop(tail(xs), bmap, bpvids, vmap, succsAcc, ecAcc);
       } else {
@@ -1320,8 +1315,8 @@ export function xaAirRaBridgeCatchWlPush(targets: unknown, cstk: unknown, cstkIn
     return [cstkIn, q, vis];
   } else {
     const tb = head(targets);
-    if ((!(al_truthy(xaSbHasP(tb, vis))))) {
-      return xaAirRaBridgeCatchWlPush(tail(targets), cstk, xaSbPut(tb, cstk, cstkIn), xaAirRaQPush(tb, q), xaSbPut(tb, true, vis));
+    if ((!vis.has(tb))) {
+      return xaAirRaBridgeCatchWlPush(tail(targets), cstk, mapPut(cstkIn, tb, cstk), xaAirRaQPush(tb, q), mapPut(vis, tb, true));
     } else {
       return xaAirRaBridgeCatchWlPush(tail(targets), cstk, cstkIn, q, vis);
     }
@@ -1351,14 +1346,13 @@ export function xaAirRaBridgeCatchWl(q: unknown, vis: unknown, blocks: unknown, 
     const insts = xaAirBlkInsts(blk);
     const term = xaAirBlkTerm(blk);
     const tmOp = ((term === null) ? "" : String(xaAirTermOp(term)));
-    const inH = xaSbGet(bid, cstkIn);
-    const stk0 = ((inH === null) ? null : tail(inH));
+    const stk0 = cstkIn.get(bid);
     const sr = xaAirRaBridgeCatchStepInsts(insts, 0n, xaAirVNinsts(insts), bmap, stk0, null, null, null);
     const stk1 = nth(0n, sr);
     const abn0 = nth(1n, sr);
     const htargets = nth(2n, sr);
     const abn2 = ((pairp(stk1) && al_equal(tmOp, "h.catch-ret")) ? xaAppendFast(stk1, abn0) : abn0);
-    const abnM1 = ((abn2 === null) ? abnEdgesM : xaSbPut(bid, xaAirRaIsetFromList(abn2), abnEdgesM));
+    const abnM1 = ((abn2 === null) ? abnEdgesM : mapPut(abnEdgesM, bid, xaAirRaIsetFromList(abn2)));
     const succs = xaAirRaBridgeCatchSuccs(blocks, blk, bmap);
     const pr1 = xaAirRaBridgeCatchWlPush(succs, stk1, cstkIn, q1, vis);
     const pr2 = xaAirRaBridgeCatchPropHandlers(htargets, nth(0n, pr1), nth(1n, pr1), nth(2n, pr1));
@@ -1406,7 +1400,7 @@ export function xaAirRaBridgeBlocksLoop(blocks: unknown, i: unknown, n: unknown,
     const minsts = xaAppendFast(minstsBody, [tmMinst]);
     const hcaseRefs = xaAirRaBridgeHcaseRefsInsts(insts, 0n, xaAirVNinsts(insts), bmap, bpvids, vmap, null, null);
     const trefs = xaAirRaBridgeBlkRefsLoop(tmArgs, bmap, bpvids, vmap, null, null);
-    const abnSuccs = xaSbGetVal(i, abnEdgesM);
+    const abnSuccs = abnEdgesM.get(i);
     const succs = xaAirRaIsetFromList(xaAppendFast(abnSuccs, xaAppendFast(head(hcaseRefs), head(trefs))));
     const ecs = xaAppendFast(tail(hcaseRefs), tail(trefs));
     const blkCatch = (al_truthy(handlerP) ? handlerP : al_or(xaAirRaBridgeAnyFlagP(minsts, 64n), () => al_or(xaAirRaBridgeAnyFlagP(minsts, 128n), () => cretP)));
@@ -1439,7 +1433,7 @@ export function xaAirRaFromAirFn(airFn: unknown, target: unknown): unknown {
   const vregs = nth(2n, vr);
   const bmap = xaAirRaBridgeBlkMapLoop(blocks, 0n, nblks, new Map());
   const bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0n, nblks, vmap, null);
-  const abnEdgesM = (((nblks === 0n) || (!(al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, nblks))))) ? new Map() : xaAirRaBridgeCatchWl(xaAirRaQPush(0n, cons(null, null)), xaSbPut(0n, true, new Map()), blocks, bmap, xaSbPut(0n, null, new Map()), new Map()));
+  const abnEdgesM = (((nblks === 0n) || (!(al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, nblks))))) ? new Map() : xaAirRaBridgeCatchWl(xaAirRaQPush(0n, cons(null, null)), mapPut(new Map(), 0n, true), blocks, bmap, mapPut(new Map(), 0n, null), new Map()));
   const bres = xaAirRaBridgeBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, vrepM, abnEdgesM, target, null, null, null);
   return xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0n, bres), nth(1n, bres), nth(2n, bres), xaAirFnAttrs(airFn));
 }
@@ -1503,9 +1497,9 @@ export function xaAirRaRpoDfsLoop(stk: unknown, blks: unknown, coldV: unknown, n
     } else {
       const s = head(remSuccs);
       const nstk = cons(cons(bid, tail(remSuccs)), remStk);
-      if (((s >= 0n) && (s < nblks) && (!(al_truthy(xaSbHasP(s, vis)))))) {
+      if (((s >= 0n) && (s < nblks) && (!vis.has(s)))) {
         const ssuccs = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, s)), coldV, null, null);
-        return xaAirRaRpoDfsLoop(cons(cons(s, ssuccs), nstk), blks, coldV, nblks, xaSbPut(s, true, vis), rpo);
+        return xaAirRaRpoDfsLoop(cons(cons(s, ssuccs), nstk), blks, coldV, nblks, mapPut(vis, s, true), rpo);
       } else {
         return xaAirRaRpoDfsLoop(nstk, blks, coldV, nblks, vis, rpo);
       }
@@ -1517,9 +1511,9 @@ export function xaAirRaRpoDfsLoop(stk: unknown, blks: unknown, coldV: unknown, n
 export function xaAirRaRpoUnreachedLoop(i: unknown, nblks: unknown, blks: unknown, coldV: unknown, vis: unknown, acc: unknown): unknown {
   if ((i >= nblks)) {
     return acc;
-  } else if ((!(al_truthy(xaSbHasP(i, vis))))) {
+  } else if ((!vis.has(i))) {
     const ssuccs = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, i)), coldV, null, null);
-    const res = xaAirRaRpoDfsLoop([cons(i, ssuccs)], blks, coldV, nblks, xaSbPut(i, true, vis), null);
+    const res = xaAirRaRpoDfsLoop([cons(i, ssuccs)], blks, coldV, nblks, mapPut(vis, i, true), null);
     return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, head(res), xaAppendFast(acc, tail(res)));
   } else {
     return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, vis, acc);
@@ -1550,7 +1544,7 @@ export function xaAirRaRpoOrder(mfn: unknown): unknown {
   } else {
     const coldV = xaAirRaRpoColdVecLoop(blks, 0n, nblks, null);
     const s0 = xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(al_vec_ref(blks, 0n)), coldV, null, null);
-    const res0 = xaAirRaRpoDfsLoop([cons(0n, s0)], blks, coldV, nblks, xaSbPut(0n, true, new Map()), null);
+    const res0 = xaAirRaRpoDfsLoop([cons(0n, s0)], blks, coldV, nblks, mapPut(new Map(), 0n, true), null);
     const reachRpo = tail(res0);
     const allRpo = xaAirRaRpoUnreachedLoop(1n, nblks, blks, coldV, head(res0), reachRpo);
     return allRpo;
@@ -1572,8 +1566,8 @@ export function xaAirRaLivScanUses(uvids: unknown, defM: unknown, useM: unknown,
     return cons(useM, useAcc);
   } else {
     const v = head(uvids);
-    if (((!(al_truthy(xaSbHasP(v, defM)))) && (!(al_truthy(xaSbHasP(v, useM)))))) {
-      return xaAirRaLivScanUses(tail(uvids), defM, xaSbPut(v, true, useM), cons(v, useAcc));
+    if (((!defM.has(v)) && (!useM.has(v)))) {
+      return xaAirRaLivScanUses(tail(uvids), defM, mapPut(useM, v, true), cons(v, useAcc));
     } else {
       return xaAirRaLivScanUses(tail(uvids), defM, useM, useAcc);
     }
@@ -1586,8 +1580,8 @@ export function xaAirRaLivScanDefs(dvids: unknown, defM: unknown, defAcc: unknow
     return cons(defM, defAcc);
   } else {
     const v = head(dvids);
-    if ((!(al_truthy(xaSbHasP(v, defM))))) {
-      return xaAirRaLivScanDefs(tail(dvids), xaSbPut(v, true, defM), cons(v, defAcc));
+    if ((!defM.has(v))) {
+      return xaAirRaLivScanDefs(tail(dvids), mapPut(defM, v, true), cons(v, defAcc));
     } else {
       return xaAirRaLivScanDefs(tail(dvids), defM, defAcc);
     }
@@ -1651,9 +1645,9 @@ export function xaAirRaLivEcMapLoop(ecs: unknown, ecMap: unknown): unknown {
     const e = head(ecs);
     const sbid = nth(0n, e);
     const srcs = xaAirRaIsetFromList(xaAirRaLivEcSrcs(nth(1n, e), null));
-    const prev = xaSbGetVal(sbid, ecMap);
+    const prev = ecMap.get(sbid);
     const merged = ((prev === null) ? srcs : xaAirRaIsetUnion(prev, srcs));
-    return xaAirRaLivEcMapLoop(tail(ecs), xaSbPut(sbid, merged, ecMap));
+    return xaAirRaLivEcMapLoop(tail(ecs), mapPut(ecMap, sbid, merged));
   }
 }
 
@@ -1664,9 +1658,9 @@ export function xaAirRaLivAddPreds(succs: unknown, bid: unknown, nblks: unknown,
   } else {
     const s = head(succs);
     if (((s >= 0n) && (s < nblks))) {
-      const cur = xaSbGetVal(s, predsMap);
+      const cur = predsMap.get(s);
       const upd = (al_truthy(xaAirRaInListP(bid, cur)) ? cur : cons(bid, cur));
-      return xaAirRaLivAddPreds(tail(succs), bid, nblks, xaSbPut(s, upd, predsMap));
+      return xaAirRaLivAddPreds(tail(succs), bid, nblks, mapPut(predsMap, s, upd));
     } else {
       return xaAirRaLivAddPreds(tail(succs), bid, nblks, predsMap);
     }
@@ -1693,7 +1687,7 @@ export function xaAirRaLivPredsVecLoop(i: unknown, nblks: unknown, predsMap: unk
   if ((i >= nblks)) {
     return xaAirListToVec(reverse(acc));
   } else {
-    const cur = xaSbGetVal(i, predsMap);
+    const cur = predsMap.get(i);
     return xaAirRaLivPredsVecLoop(al_wrap((i + 1n)), nblks, predsMap, cons(((cur === null) ? null : reverse(cur)), acc));
   }
 }
@@ -1704,8 +1698,8 @@ export function xaAirRaLivQPush(bs: unknown, q: unknown, inWl: unknown): unknown
     return cons(q, inWl);
   } else {
     const b = head(bs);
-    if ((!(al_truthy(xaSbHasP(b, inWl))))) {
-      return xaAirRaLivQPush(tail(bs), xaAirRaQPush(b, q), xaSbPut(b, true, inWl));
+    if ((!inWl.has(b))) {
+      return xaAirRaLivQPush(tail(bs), xaAirRaQPush(b, q), mapPut(inWl, b, true));
     } else {
       return xaAirRaLivQPush(tail(bs), q, inWl);
     }
@@ -1764,7 +1758,7 @@ export function xaAirRaLivMapToVecLoop(i: unknown, n: unknown, m: unknown, acc: 
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
-    return xaAirRaLivMapToVecLoop(al_wrap((i + 1n)), n, m, cons(xaSbGetVal(i, m), acc));
+    return xaAirRaLivMapToVecLoop(al_wrap((i + 1n)), n, m, cons(m.get(i), acc));
   }
 }
 
@@ -1862,9 +1856,9 @@ export function xaAirRaLivBmEcMapLoop(ecs: unknown, ecMap: unknown): unknown {
     if ((srcs < 0n)) {
       return null;
     } else {
-      const prev = xaSbGetVal(sbid, ecMap);
+      const prev = ecMap.get(sbid);
       const merged = ((prev === null) ? srcs : (prev | srcs));
-      return xaAirRaLivBmEcMapLoop(tail(ecs), xaSbPut(sbid, merged, ecMap));
+      return xaAirRaLivBmEcMapLoop(tail(ecs), mapPut(ecMap, sbid, merged));
     }
   }
 }
@@ -1973,7 +1967,7 @@ export function xaAirRaLivBmMapToVecLoop(i: unknown, n: unknown, m: unknown, acc
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
-    return xaAirRaLivBmMapToVecLoop(al_wrap((i + 1n)), n, m, cons(xaAirRaBmToList(xaSbGetVal(i, m)), acc));
+    return xaAirRaLivBmMapToVecLoop(al_wrap((i + 1n)), n, m, cons(xaAirRaBmToList(m.get(i)), acc));
   }
 }
 
@@ -2034,97 +2028,97 @@ export function xaAirRaLiveness(mfn: unknown, order: unknown, maxIters: unknown)
 
 /** Accessor for the virtual register ID of a live interval. */
 export function xaAirRaIvVid(iv: unknown): unknown {
-  return nth(0n, iv);
+  return al_vec_ref(iv, 0n);
 }
 
 /** Accessor for the normalized representation string of a live interval. */
 export function xaAirRaIvRep(iv: unknown): unknown {
-  return nth(1n, iv);
+  return al_vec_ref(iv, 1n);
 }
 
 /** Accessor for the first linear program position where the interval is live (`-1` if unreferenced). */
 export function xaAirRaIvStart(iv: unknown): unknown {
-  return nth(2n, iv);
+  return al_vec_ref(iv, 2n);
 }
 
 /** Accessor for the last linear program position where the interval is live. */
 export function xaAirRaIvEnd(iv: unknown): unknown {
-  return nth(3n, iv);
+  return al_vec_ref(iv, 3n);
 }
 
 /** Accessor for whether the interval strictly spans at least one GC safepoint position. */
 export function xaAirRaIvCrossesSp(iv: unknown): unknown {
-  return nth(4n, iv);
+  return al_vec_ref(iv, 4n);
 }
 
 /** Accessor for whether the interval strictly spans at least one call position. */
 export function xaAirRaIvCrossesCall(iv: unknown): unknown {
-  return nth(5n, iv);
+  return al_vec_ref(iv, 5n);
 }
 
 /** Accessor for the interval's first fixed physical-register preference hint, or `nil`. */
 export function xaAirRaIvFixed(iv: unknown): unknown {
-  return nth(6n, iv);
+  return al_vec_ref(iv, 6n);
 }
 
 /** Accessor for the source vreg ID that this interval prefers to coalesce with for two-address ops. */
 export function xaAirRaIvTied(iv: unknown): unknown {
-  return nth(7n, iv);
+  return al_vec_ref(iv, 7n);
 }
 
 /** Accessor for the positive arena region ID where this vreg was defined, used for arena-exit scrubbing. */
 export function xaAirRaIvArenaBorn(iv: unknown): unknown {
-  return nth(8n, iv);
+  return al_vec_ref(iv, 8n);
 }
 
 /** Accessor for whether this vreg must reside in a stack slot (e.g. catch-handler live-in). */
 export function xaAirRaIvMustSpill(iv: unknown): unknown {
-  return nth(9n, iv);
+  return al_vec_ref(iv, 9n);
 }
 
 /** Accessor for the list of all built live intervals inside an `ra-ivinfo` bundle. */
 export function xaAirRaIvinfoIvs(info: unknown): unknown {
-  return nth(1n, info);
+  return al_vec_ref(info, 1n);
 }
 
 /** Accessor for the list of `(start . end)` hardware condition-flag live ranges. */
 export function xaAirRaIvinfoFlagRanges(info: unknown): unknown {
-  return nth(2n, info);
+  return al_vec_ref(info, 2n);
 }
 
 /** Accessor for the ordered list of linear safepoint instruction positions. */
 export function xaAirRaIvinfoSafepoints(info: unknown): unknown {
-  return nth(3n, info);
+  return al_vec_ref(info, 3n);
 }
 
 /** Accessor for the ordered list of linear non-tail call instruction positions. */
 export function xaAirRaIvinfoCalls(info: unknown): unknown {
-  return nth(4n, info);
+  return al_vec_ref(info, 4n);
 }
 
 /** Accessor for explicit `(pos . reg-list)` clobber records collected during interval numbering. */
 export function xaAirRaIvinfoClobbers(info: unknown): unknown {
-  return nth(5n, info);
+  return al_vec_ref(info, 5n);
 }
 
 /** Accessor for `(ae-pos res-vids closing-rid)` descriptors driving arena-exit root scrubbing. */
 export function xaAirRaIvinfoArenaExits(info: unknown): unknown {
-  return nth(6n, info);
+  return al_vec_ref(info, 6n);
 }
 
 /** Accessor for the map from block ID to `(blk-start . blk-end)` linear position bounds. */
 export function xaAirRaIvinfoBlkSpans(info: unknown): unknown {
-  return nth(7n, info);
+  return al_vec_ref(info, 7n);
 }
 
 /** Accessor for the set map of vregs forced to spill due to catch-handler live-in requirements. */
 export function xaAirRaIvinfoMustSpillM(info: unknown): unknown {
-  return nth(8n, info);
+  return al_vec_ref(info, 8n);
 }
 
 /** Accessor for linear positions where a MIR op illegally clobbers live hardware flags. */
 export function xaAirRaIvinfoFlagClobs(info: unknown): unknown {
-  return nth(9n, info);
+  return al_vec_ref(info, 9n);
 }
 
 /**
@@ -2142,7 +2136,7 @@ export function xaAirRaAssignArenaIdsInsts(minsts: unknown, i: unknown, n: unkno
   } else {
     const fl = xaAirRaMinstFlags(al_vec_ref(minsts, i));
     if ((!((fl & 16n) === 0n))) {
-      return xaAirRaAssignArenaIdsInsts(minsts, al_wrap((i + 1n)), n, bid, al_wrap((nextRid + 1n)), xaSbPut(xaAirRaArenaIdKey(bid, i), nextRid, idMap));
+      return xaAirRaAssignArenaIdsInsts(minsts, al_wrap((i + 1n)), n, bid, al_wrap((nextRid + 1n)), mapPut(idMap, xaAirRaArenaIdKey(bid, i), nextRid));
     } else {
       return xaAirRaAssignArenaIdsInsts(minsts, al_wrap((i + 1n)), n, bid, nextRid, idMap);
     }
@@ -2171,7 +2165,7 @@ export function xaAirRaArenaBlkDeltaStk(minsts: unknown, i: unknown, n: unknown,
   } else {
     const fl = xaAirRaMinstFlags(al_vec_ref(minsts, i));
     if ((!((fl & 16n) === 0n))) {
-      const rid0 = xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap);
+      const rid0 = idMap.get(xaAirRaArenaIdKey(bid, i));
       const rid = ((rid0 === null) ? 1n : rid0);
       return xaAirRaArenaBlkDeltaStk(minsts, al_wrap((i + 1n)), n, bid, idMap, cons(rid, stk));
     } else if ((!((fl & 32n) === 0n))) {
@@ -2188,8 +2182,8 @@ export function xaAirRaArenaPropSuccs(succs: unknown, outStk: unknown, nblks: un
     return [arenaIn, q, vis];
   } else {
     const s = head(succs);
-    if (((s >= 0n) && (s < nblks) && (!(al_truthy(xaSbHasP(s, vis)))))) {
-      return xaAirRaArenaPropSuccs(tail(succs), outStk, nblks, xaSbPut(s, outStk, arenaIn), xaAirRaQPush(s, q), xaSbPut(s, true, vis));
+    if (((s >= 0n) && (s < nblks) && (!vis.has(s)))) {
+      return xaAirRaArenaPropSuccs(tail(succs), outStk, nblks, mapPut(arenaIn, s, outStk), xaAirRaQPush(s, q), mapPut(vis, s, true));
     } else {
       return xaAirRaArenaPropSuccs(tail(succs), outStk, nblks, arenaIn, q, vis);
     }
@@ -2205,8 +2199,7 @@ export function xaAirRaArenaWlLoop(q: unknown, vis: unknown, blks: unknown, nblk
     const bid = head(pop);
     const q1 = tail(pop);
     const blk = al_vec_ref(blks, bid);
-    const inH = xaSbGet(bid, arenaIn);
-    const inStk = ((inH === null) ? null : tail(inH));
+    const inStk = arenaIn.get(bid);
     const minsts = xaAirRaMblkMinsts(blk);
     const outStk = xaAirRaArenaBlkDeltaStk(minsts, 0n, al_len(minsts), bid, idMap, inStk);
     const res = xaAirRaArenaPropSuccs(xaAirRaMblkSuccs(blk), outStk, nblks, arenaIn, q1, vis);
@@ -2225,8 +2218,8 @@ export function xaAirRaComputeArenaCfg(blks: unknown, order: unknown): unknown {
       return cons(idMap, new Map());
     } else {
       const initQ = xaAirRaQPush(0n, cons(null, null));
-      const initVis = xaSbPut(0n, true, new Map());
-      const arenaIn = xaAirRaArenaWlLoop(initQ, initVis, blks, nblks, idMap, xaSbPut(0n, null, new Map()));
+      const initVis = mapPut(new Map(), 0n, true);
+      const arenaIn = xaAirRaArenaWlLoop(initQ, initVis, blks, nblks, idMap, mapPut(new Map(), 0n, null));
       return cons(idMap, arenaIn);
     }
   }
@@ -2308,9 +2301,9 @@ export function xaAirRaIvNoteStart(vid: bigint, pos: bigint, starts: XaAirRaIntM
  * namely a normal def (`ipos+1`) of the same vreg listed earlier in the same instruction; keeps the minimum.
  */
 export function xaAirRaIvNoteStartMin(vid: unknown, pos: unknown, starts: unknown): unknown {
-  const cur = xaSbGetVal(vid, starts);
+  const cur = starts.get(vid);
   if (((cur === null) || (pos < cur))) {
-    return xaSbPut(vid, pos, starts);
+    return mapPut(starts, vid, pos);
   } else {
     return starts;
   }
@@ -2368,7 +2361,7 @@ export function xaAirRaIvMarkVidsArena(vids: unknown, rid: unknown, arenaM: unkn
   if (((vids === null) || (rid === null))) {
     return arenaM;
   } else {
-    return xaAirRaIvMarkVidsArena(tail(vids), rid, xaSbPut(head(vids), rid, arenaM));
+    return xaAirRaIvMarkVidsArena(tail(vids), rid, mapPut(arenaM, head(vids), rid));
   }
 }
 
@@ -2398,16 +2391,16 @@ export function xaAirRaIvWalkInsts(minsts: unknown, i: unknown, n: unknown, blkS
     const closingRid = ((al_truthy(aexitP) && pairp(astk)) ? head(astk) : null);
     const astkAfterExit = ((al_truthy(aexitP) && pairp(astk)) ? tail(astk) : astk);
     const defRid = (pairp(astkAfterExit) ? head(astkAfterExit) : null);
-    const ur = xaAirRaIvExtendUses(uses, ipos, spans, fixedM);
-    const sp1 = head(ur);
-    const fm1 = tail(ur);
-    const dr = xaAirRaIvExtendDefs(defs, uses, ipos, defRid, sp1, fm1, tiedM, arenaM);
-    const sp2 = nth(0n, dr);
-    const fm2 = nth(1n, dr);
-    const tm2 = xaAirRaIvCopyHint(xaAirRaMinstOp(mi), uses, defs, nth(2n, dr));
-    const am2 = nth(3n, dr);
+    const ur = ((uses === null) ? null : xaAirRaIvExtendUses(uses, ipos, spans, fixedM));
+    const sp1 = ((uses === null) ? spans : head(ur));
+    const fm1 = ((uses === null) ? fixedM : tail(ur));
+    const dr = ((defs === null) ? null : xaAirRaIvExtendDefs(defs, uses, ipos, defRid, sp1, fm1, tiedM, arenaM));
+    const sp2 = ((defs === null) ? sp1 : al_vec_ref(dr, 0n));
+    const fm2 = ((defs === null) ? fm1 : al_vec_ref(dr, 1n));
+    const tm2 = ((defs === null) ? tiedM : xaAirRaIvCopyHint(xaAirRaMinstOp(mi), uses, defs, al_vec_ref(dr, 2n)));
+    const am2 = ((defs === null) ? arenaM : al_vec_ref(dr, 3n));
     const astkNext = (al_truthy(aenterP) ? (() => {
-  const rid0 = xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap);
+  const rid0 = idMap.get(xaAirRaArenaIdKey(bid, i));
   const rid = ((rid0 === null) ? 1n : rid0);
   return cons(rid, astkAfterExit);
 })() : astkAfterExit);
@@ -2421,7 +2414,7 @@ export function xaAirRaIvWalkInsts(minsts: unknown, i: unknown, n: unknown, blkS
 
 /** Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing). */
 export function xaAirRaCopyOpP(op: unknown): unknown {
-  return (al_equal(op, "l.i64.to.ptr") || (al_equal(op, "l.ptr.to.i64") || (al_equal(op, "l.val.bits") || al_equal(op, "l.val.from.i64"))));
+  return (al_bool((al_len(op) >= 10n)) && (al_bool((al_at(op, 0n) === 108n)) && (al_equal(op, "l.i64.to.ptr") || (al_equal(op, "l.ptr.to.i64") || (al_equal(op, "l.val.bits") || al_equal(op, "l.val.from.i64"))))));
 }
 
 /**
@@ -2432,8 +2425,8 @@ export function xaAirRaIvCopyHint(op: unknown, uses: unknown, defs: unknown, tie
   if ((pairp(defs) && (tail(defs) === null) && pairp(uses) && (tail(uses) === null) && al_truthy(xaAirRaCopyOpP(op)))) {
     const dv = xaAirRaOpndVid(head(defs));
     const uv = xaAirRaOpndVid(head(uses));
-    if ((numberp(dv) && numberp(uv) && (uv >= 0n) && (!(al_truthy(xaSbHasP(dv, tiedM)))))) {
-      return xaSbPut(dv, uv, tiedM);
+    if ((numberp(dv) && numberp(uv) && (uv >= 0n) && (!tiedM.has(dv)))) {
+      return mapPut(tiedM, dv, uv);
     } else {
       return tiedM;
     }
@@ -2454,25 +2447,25 @@ export function xaAirRaIvWalkBlks(ord: unknown, blks: unknown, liveIn: unknown, 
     const outVids = al_vec_ref(liveOut, bid);
     const params = xaAirRaMblkParams(blk);
     const minsts = xaAirRaMblkMinsts(blk);
-    const astk = xaSbGetVal(bid, arenaIn);
+    const astk = ((al_len(arenaIn) === 0n) ? null : arenaIn.get(bid));
     const inRid = (pairp(astk) ? head(astk) : null);
     const sp0 = xaAirRaIvNoteStartVids(inVids, blkStart, spans);
     const sp1 = xaAirRaIvNoteStartVids(params, blkStart, sp0);
     const am0 = xaAirRaIvMarkVidsArena(params, inRid, arenaM);
     const wres = xaAirRaIvWalkInsts(minsts, 0n, al_len(minsts), blkStart, bid, idMap, astk, sp1, fixedM, tiedM, am0, null, frAcc, spAcc, callAcc, clobAcc, aeAcc, fclobAcc);
-    const blkEnd = nth(0n, wres);
-    const sp2 = xaAirRaIvNoteStartVids(outVids, blkEnd, nth(1n, wres));
-    const bs1 = xaSbPut(bid, cons(blkStart, blkEnd), blkSpans);
-    return xaAirRaIvWalkBlks(tail(ord), blks, liveIn, liveOut, idMap, arenaIn, blkEnd, sp2, nth(2n, wres), nth(3n, wres), nth(4n, wres), nth(5n, wres), nth(6n, wres), nth(7n, wres), nth(8n, wres), nth(9n, wres), nth(10n, wres), bs1);
+    const blkEnd = al_vec_ref(wres, 0n);
+    const sp2 = xaAirRaIvNoteStartVids(outVids, blkEnd, al_vec_ref(wres, 1n));
+    const bs1 = mapPut(blkSpans, bid, cons(blkStart, blkEnd));
+    return xaAirRaIvWalkBlks(tail(ord), blks, liveIn, liveOut, idMap, arenaIn, blkEnd, sp2, al_vec_ref(wres, 2n), al_vec_ref(wres, 3n), al_vec_ref(wres, 4n), al_vec_ref(wres, 5n), al_vec_ref(wres, 6n), al_vec_ref(wres, 7n), al_vec_ref(wres, 8n), al_vec_ref(wres, 9n), al_vec_ref(wres, 10n), bs1);
   }
 }
 
 /** Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position). */
 export function xaAirRaIvNoteEnd(vid: unknown, pos: unknown, starts: unknown, spans: unknown): unknown {
-  if (al_truthy(xaSbHasP(vid, spans))) {
+  if (spans.has(vid)) {
     return spans;
   } else {
-    return xaSbPut(vid, cons(xaSbGetVal(vid, starts), pos), spans);
+    return mapPut(spans, vid, cons(starts.get(vid), pos));
   }
 }
 
@@ -2499,11 +2492,11 @@ export function xaAirRaIvNoteEndUses(uses: unknown, pos: unknown, starts: unknow
  * namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
  */
 export function xaAirRaIvNoteEndMax(vid: unknown, pos: unknown, starts: unknown, spans: unknown): unknown {
-  const cur = xaSbGetVal(vid, spans);
+  const cur = spans.get(vid);
   if ((cur === null)) {
-    return xaSbPut(vid, cons(xaSbGetVal(vid, starts), pos), spans);
+    return mapPut(spans, vid, cons(starts.get(vid), pos));
   } else if ((tail(cur) < pos)) {
-    return xaSbPut(vid, cons(head(cur), pos), spans);
+    return mapPut(spans, vid, cons(head(cur), pos));
   } else {
     return spans;
   }
@@ -2541,7 +2534,7 @@ export function xaAirRaIvRevBlks(rord: unknown, blks: unknown, liveIn: unknown, 
   } else {
     const bid = head(rord);
     const blk = al_vec_ref(blks, bid);
-    const bs = xaSbGetVal(bid, blkSpans);
+    const bs = blkSpans.get(bid);
     const blkStart = head(bs);
     const minsts = xaAirRaMblkMinsts(blk);
     const s1 = xaAirRaIvNoteEndVids(al_vec_ref(liveOut, bid), tail(bs), starts, spans);
@@ -2567,7 +2560,7 @@ export function xaAirRaIvBackedgeEcs(ecs: unknown, srcEnd: unknown, blkSpans: un
   } else {
     const e = head(ecs);
     const sbid = nth(0n, e);
-    const sh = xaSbGetVal(sbid, blkSpans);
+    const sh = blkSpans.get(sbid);
     if ((sh === null)) {
       return xaAirRaIvBackedgeEcs(tail(ecs), srcEnd, blkSpans, spans);
     } else {
@@ -2587,7 +2580,7 @@ export function xaAirRaIvBackedgeSuccs(succs: unknown, srcEnd: unknown, blkSpans
     return spans;
   } else {
     const sbid = head(succs);
-    const sh = xaSbGetVal(sbid, blkSpans);
+    const sh = blkSpans.get(sbid);
     if ((sh === null)) {
       return xaAirRaIvBackedgeSuccs(tail(succs), srcEnd, blkSpans, liveIn, spans);
     } else {
@@ -2609,12 +2602,70 @@ export function xaAirRaIvBackedgeLoop(ord: unknown, blks: unknown, blkSpans: unk
   } else {
     const bid = head(ord);
     const blk = al_vec_ref(blks, bid);
-    const bh = xaSbGetVal(bid, blkSpans);
+    const bh = blkSpans.get(bid);
     const srcEnd = ((bh === null) ? 0n : tail(bh));
     const __th_1 = spans;
     const __th_2 = xaAirRaIvBackedgeSuccs(xaAirRaMblkSuccs(blk), srcEnd, blkSpans, liveIn, __th_1);
     const __th_3 = xaAirRaIvBackedgeEcs(xaAirRaMblkEdgeCopies(blk), srcEnd, blkSpans, __th_2);
     return xaAirRaIvBackedgeLoop(tail(ord), blks, blkSpans, liveIn, __th_3);
+  }
+}
+
+/**
+ * Records non-overlapping edge-copy coalescing hints in `tied-m` from `(dst . src)` pairs on one CFG edge.
+ * Hints the later-starting vreg toward the earlier-ending one only when their intervals do not overlap.
+ */
+export function xaAirRaIvEcHintPairs(pairs: unknown, spans: unknown, tiedM: unknown): unknown {
+  if ((pairs === null)) {
+    return tiedM;
+  } else {
+    const p = head(pairs);
+    const dst = head(p);
+    const src = tail(p);
+    if ((dst === src)) {
+      return xaAirRaIvEcHintPairs(tail(pairs), spans, tiedM);
+    } else {
+      const spDst = spans.get(dst);
+      const spSrc = spans.get(src);
+      if (((spDst === null) || (spSrc === null))) {
+        return xaAirRaIvEcHintPairs(tail(pairs), spans, tiedM);
+      } else {
+        const sDst = head(spDst);
+        const eDst = tail(spDst);
+        const sSrc = head(spSrc);
+        const eSrc = tail(spSrc);
+        if (((eSrc < sDst) && (!tiedM.has(dst)))) {
+          return xaAirRaIvEcHintPairs(tail(pairs), spans, mapPut(tiedM, dst, src));
+        } else if (((eDst < sSrc) && (!tiedM.has(src)))) {
+          return xaAirRaIvEcHintPairs(tail(pairs), spans, mapPut(tiedM, src, dst));
+        } else {
+          return xaAirRaIvEcHintPairs(tail(pairs), spans, tiedM);
+        }
+      }
+    }
+  }
+}
+
+/** Collects edge-copy coalescing hints across all outgoing edges of one basic block. */
+export function xaAirRaIvEcHintEcs(ecs: unknown, spans: unknown, tiedM: unknown): unknown {
+  if ((ecs === null)) {
+    return tiedM;
+  } else {
+    return xaAirRaIvEcHintEcs(tail(ecs), spans, xaAirRaIvEcHintPairs(nth(1n, head(ecs)), spans, tiedM));
+  }
+}
+
+/** Walks blocks in RPO order to add edge-copy coalescing hints to `tied-m` after final spans are known. */
+export function xaAirRaIvEcHintsLoop(ord: unknown, blks: unknown, spans: unknown, tiedM: unknown): unknown {
+  if ((ord === null)) {
+    return tiedM;
+  } else {
+    const ecs = xaAirRaMblkEdgeCopies(al_vec_ref(blks, head(ord)));
+    if ((ecs === null)) {
+      return xaAirRaIvEcHintsLoop(tail(ord), blks, spans, tiedM);
+    } else {
+      return xaAirRaIvEcHintsLoop(tail(ord), blks, spans, xaAirRaIvEcHintEcs(ecs, spans, tiedM));
+    }
   }
 }
 
@@ -2626,16 +2677,16 @@ export function xaAirRaIvBuildListLoop(vregs: unknown, i: unknown, n: unknown, s
     const vr = al_vec_ref(vregs, i);
     const vid = xaAirRaVregId(vr);
     const rep = xaAirRaVregRep(vr);
-    const sph = xaSbGetVal(vid, spans);
+    const sph = spans.get(vid);
     const s = ((sph === null) ? -1n : head(sph));
     const e = ((sph === null) ? -1n : tail(sph));
     const crossSp = (((!al_truthy(hasSp)) || (s < 0n)) ? null : xaAirRaVecAnyBetweenP(spVec, s, e));
     const crossCall = (((!al_truthy(hasCall)) || (s < 0n)) ? null : xaAirRaVecAnyBetweenP(callVec, s, e));
-    const fh = (al_truthy(hasFixed) ? xaSbGetVal(vid, fixedM) : null);
-    const th = (al_truthy(hasTied) ? xaSbGetVal(vid, tiedM) : null);
-    const ah = (al_truthy(hasArena) ? xaSbGetVal(vid, arenaM) : null);
-    const msh = (al_truthy(hasMs) ? xaSbHasP(vid, mustSpillM) : null);
-    return xaAirRaIvBuildListLoop(vregs, al_wrap((i + 1n)), n, spans, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, hasSp, hasCall, hasFixed, hasTied, hasArena, hasMs, cons([vid, rep, s, e, crossSp, crossCall, fh, th, ah, msh], acc));
+    const fh = (al_truthy(hasFixed) ? fixedM.get(vid) : null);
+    const th = (al_truthy(hasTied) ? tiedM.get(vid) : null);
+    const ah = (al_truthy(hasArena) ? arenaM.get(vid) : null);
+    const msh = (al_truthy(hasMs) ? al_bool(mustSpillM.has(vid)) : null);
+    return xaAirRaIvBuildListLoop(vregs, al_wrap((i + 1n)), n, spans, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, hasSp, hasCall, hasFixed, hasTied, hasArena, hasMs, cons([vid, rep, s, e, crossSp, crossCall, fh, th, ah, msh, null], acc));
   }
 }
 
@@ -2651,21 +2702,22 @@ export function xaAirRaBuildIntervalsCore(mfn: unknown, order: unknown, liveIn: 
   const arenaIn = tail(acfg);
   const mustSpillM = ((al_truthy(singleBlkP) || (xaAirRaMfnHasCatch(mfn) === null)) ? new Map() : xaAirRaComputeMustSpillLoop(blks, order, liveIn, new Map()));
   const wres = xaAirRaIvWalkBlks(order, blks, liveIn, liveOut, idMap, arenaIn, 0n, new Map(), new Map(), new Map(), new Map(), null, null, null, null, null, null, new Map());
-  const fixedM = nth(1n, wres);
-  const tiedM = nth(2n, wres);
-  const arenaM = nth(3n, wres);
-  const frList = nth(4n, wres);
-  const spList = nth(5n, wres);
-  const callList = nth(6n, wres);
-  const clobList = nth(7n, wres);
-  const aeList = nth(8n, wres);
-  const fclobList = nth(9n, wres);
-  const blkSpans = nth(10n, wres);
-  const spans0 = xaAirRaIvRevBlks(reverse(order), blks, liveIn, liveOut, blkSpans, nth(0n, wres), new Map());
+  const fixedM = al_vec_ref(wres, 1n);
+  const tiedM = al_vec_ref(wres, 2n);
+  const arenaM = al_vec_ref(wres, 3n);
+  const frList = al_vec_ref(wres, 4n);
+  const spList = al_vec_ref(wres, 5n);
+  const callList = al_vec_ref(wres, 6n);
+  const clobList = al_vec_ref(wres, 7n);
+  const aeList = al_vec_ref(wres, 8n);
+  const fclobList = al_vec_ref(wres, 9n);
+  const blkSpans = al_vec_ref(wres, 10n);
+  const spans0 = xaAirRaIvRevBlks(reverse(order), blks, liveIn, liveOut, blkSpans, al_vec_ref(wres, 0n), new Map());
   const spans1 = (al_truthy(singleBlkP) ? spans0 : xaAirRaIvBackedgeLoop(order, blks, blkSpans, liveIn, spans0));
+  const tiedM1 = (al_truthy(singleBlkP) ? tiedM : xaAirRaIvEcHintsLoop(order, blks, spans1, tiedM));
   const spVec = xaAirListToVec(spList);
   const callVec = xaAirListToVec(callList);
-  const ivs = xaAirRaIvBuildListLoop(vregs, 0n, al_len(vregs), spans1, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, al_bool((al_len(spVec) > 0n)), al_bool((al_len(callVec) > 0n)), al_bool((al_len(fixedM) > 0n)), al_bool((al_len(tiedM) > 0n)), al_bool((al_len(arenaM) > 0n)), al_bool((al_len(mustSpillM) > 0n)), null);
+  const ivs = xaAirRaIvBuildListLoop(vregs, 0n, al_len(vregs), spans1, fixedM, tiedM1, arenaM, mustSpillM, spVec, callVec, al_bool((al_len(spVec) > 0n)), al_bool((al_len(callVec) > 0n)), al_bool((al_len(fixedM) > 0n)), al_bool((al_len(tiedM1) > 0n)), al_bool((al_len(arenaM) > 0n)), al_bool((al_len(mustSpillM) > 0n)), null);
   return [sym("ra-ivinfo"), ivs, frList, spList, callList, clobList, aeList, blkSpans, mustSpillM, fclobList];
 }
 
@@ -2715,10 +2767,10 @@ export function xaAirRaParcopyValidate(copies: unknown, tmpReg: unknown, dsts: u
     const s = tail(p);
     if ((al_equal(d, tmpReg) || al_equal(s, tmpReg))) {
       return [sym("err"), ("parcopy tmp-reg conflict: " + formatSexp(tmpReg))];
-    } else if (al_truthy(xaSbHasP(d, dsts))) {
+    } else if (dsts.has(d)) {
       return [sym("err"), ("parcopy duplicate destination: " + formatSexp(d))];
     } else {
-      return xaAirRaParcopyValidate(tail(copies), tmpReg, xaSbPut(d, true, dsts));
+      return xaAirRaParcopyValidate(tail(copies), tmpReg, mapPut(dsts, d, true));
     }
   }
 }
@@ -2764,7 +2816,7 @@ export function xaAirRaParcopySeed(copies: unknown, fpLocs: unknown, fpSimdAcc: 
     const d = head(p);
     const s = tail(p);
     if ((al_truthy(xaAirRaParcopyFpSimdP(d)) || al_truthy(xaAirRaParcopyFpSimdP(s)))) {
-      return xaAirRaParcopySeed(tail(copies), xaSbPut(s, true, xaSbPut(d, true, fpLocs)), cons(p, fpSimdAcc), gprAcc);
+      return xaAirRaParcopySeed(tail(copies), mapPut(mapPut(fpLocs, d, true), s, true), cons(p, fpSimdAcc), gprAcc);
     } else {
       return xaAirRaParcopySeed(tail(copies), fpLocs, fpSimdAcc, cons(p, gprAcc));
     }
@@ -2783,8 +2835,8 @@ export function xaAirRaParcopyExpand(rem: unknown, fpLocs: unknown, fpSimdAcc: u
     const p = head(rem);
     const d = head(p);
     const s = tail(p);
-    if ((al_truthy(xaSbHasP(d, fpLocs)) || al_truthy(xaSbHasP(s, fpLocs)))) {
-      return xaAirRaParcopyExpand(tail(rem), xaSbPut(s, true, xaSbPut(d, true, fpLocs)), cons(p, fpSimdAcc), gprAcc, true);
+    if ((fpLocs.has(d) || fpLocs.has(s))) {
+      return xaAirRaParcopyExpand(tail(rem), mapPut(mapPut(fpLocs, d, true), s, true), cons(p, fpSimdAcc), gprAcc, true);
     } else {
       return xaAirRaParcopyExpand(tail(rem), fpLocs, fpSimdAcc, cons(p, gprAcc), changed);
     }
@@ -2803,9 +2855,9 @@ export function xaAirRaParcopySrcCounts(rem: unknown, counts: unknown): unknown 
     return counts;
   } else {
     const s = tail(head(rem));
-    const c0 = xaSbGetVal(s, counts);
+    const c0 = counts.get(s);
     const c = ((c0 === null) ? 0n : c0);
-    return xaAirRaParcopySrcCounts(tail(rem), xaSbPut(s, al_wrap((c + 1n)), counts));
+    return xaAirRaParcopySrcCounts(tail(rem), mapPut(counts, s, al_wrap((c + 1n))));
   }
 }
 
@@ -2816,7 +2868,7 @@ export function xaAirRaParcopyFindReady(rem: unknown, counts: unknown, prevRev: 
   } else {
     const p = head(rem);
     const d = head(p);
-    const c0 = xaSbGetVal(d, counts);
+    const c0 = counts.get(d);
     const c = ((c0 === null) ? 0n : c0);
     if ((c === 0n)) {
       return cons(p, xaRevPrepend(prevRev, tail(rem)));
@@ -2931,88 +2983,88 @@ export function xaAirRaResolveParcopy(copies: unknown, tmpReg: unknown): unknown
 
 /**
  * Result record:
- * (list 'ra-result mode target-name loc-map loc-vec counted-p n-gc-slots
- *       saved-roots saved-rawsave saved-fpsave raw-bytes total-frame-bytes
- *       scrub-plan parcopies moves order ivinfo)
+ * (vec 'ra-result mode target-name loc-map loc-vec counted-p n-gc-slots
+ *      saved-roots saved-rawsave saved-fpsave raw-bytes total-frame-bytes
+ *      scrub-plan parcopies moves order ivinfo)
  * Accessor for the allocator mode (`'full` or `'fast`) recorded in an `ra-result`.
  */
 export function xaAirRaResMode(r: unknown): unknown {
-  return nth(1n, r);
+  return al_vec_ref(r, 1n);
 }
 
 /** Accessor for the target architecture name recorded in an `ra-result`. */
 export function xaAirRaResTargetName(r: unknown): unknown {
-  return nth(2n, r);
+  return al_vec_ref(r, 2n);
 }
 
 /** Accessor for the vreg-ID-to-location map (physical register or stack slot) in an `ra-result`. */
 export function xaAirRaResLocMap(r: unknown): unknown {
-  return nth(3n, r);
+  return al_vec_ref(r, 3n);
 }
 
 /** Accessor for the dense vreg-index-ordered location vector in an `ra-result`. */
 export function xaAirRaResLocVec(r: unknown): unknown {
-  return nth(4n, r);
+  return al_vec_ref(r, 4n);
 }
 
 /** Accessor for whether the function requires a GC-counted root frame. */
 export function xaAirRaResCountedP(r: unknown): unknown {
-  return nth(5n, r);
+  return al_vec_ref(r, 5n);
 }
 
 /** Accessor for the total number of GC root slots (saved roots plus GC spills and alignment padding). */
 export function xaAirRaResNGcSlots(r: unknown): unknown {
-  return nth(6n, r);
+  return al_vec_ref(r, 6n);
 }
 
 /** Accessor for callee-saved root registers (paired with GC slot indices when counted, bare names otherwise). */
 export function xaAirRaResSavedRoots(r: unknown): unknown {
-  return nth(7n, r);
+  return al_vec_ref(r, 7n);
 }
 
 /** Accessor for callee-saved raw GPRs that must be preserved in the raw frame area. */
 export function xaAirRaResSavedRawsave(r: unknown): unknown {
-  return nth(8n, r);
+  return al_vec_ref(r, 8n);
 }
 
 /** Accessor for callee-saved FP registers that must be preserved in the raw frame area. */
 export function xaAirRaResSavedFpsave(r: unknown): unknown {
-  return nth(9n, r);
+  return al_vec_ref(r, 9n);
 }
 
 /** Accessor for the aligned byte size of the non-GC raw spill and callee-save frame area. */
 export function xaAirRaResRawBytes(r: unknown): unknown {
-  return nth(10n, r);
+  return al_vec_ref(r, 10n);
 }
 
 /** Accessor for the aligned total stack frame size (GC header + GC slots + raw area). */
 export function xaAirRaResTotalFrameBytes(r: unknown): unknown {
-  return nth(11n, r);
+  return al_vec_ref(r, 11n);
 }
 
 /** Accessor for the per-`h.arena.exit` list of dead root locations to zero before releasing an arena. */
 export function xaAirRaResScrubPlan(r: unknown): unknown {
-  return nth(12n, r);
+  return al_vec_ref(r, 12n);
 }
 
 /** Accessor for the resolved per-edge sequentialized move lists for all CFG block arguments. */
 export function xaAirRaResParcopies(r: unknown): unknown {
-  return nth(13n, r);
+  return al_vec_ref(r, 13n);
 }
 
 /** Accessor for pre/post-instruction constraint fixup, reload, spill, and tied-copy move records. */
 export function xaAirRaResMoves(r: unknown): unknown {
-  return nth(14n, r);
+  return al_vec_ref(r, 14n);
 }
 
 /** Accessor for the RPO block order used to linearize and allocate the function. */
 export function xaAirRaResOrder(r: unknown): unknown {
-  return nth(15n, r);
+  return al_vec_ref(r, 15n);
 }
 
 /** Accessor for the `ra-ivinfo` interval and instruction metadata bundle. */
 export function xaAirRaResIvinfo(r: unknown): unknown {
-  return nth(16n, r);
+  return al_vec_ref(r, 16n);
 }
 
 /** Returns true if a location is a GC-traced stack slot `(gc-slot idx)`. */
@@ -3104,7 +3156,7 @@ export function xaAirRaInFlagPostSortedP(pos: unknown, frs: unknown): unknown {
 }
 
 /**
- * Build compact clobber structure: (list target call-sp-vec explicit-clob-map)
+ * Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
  * Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
  * for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
  */
@@ -3113,8 +3165,8 @@ export function xaAirRaClobAddRegs(regs: unknown, pos: unknown, cmap: unknown): 
     return cmap;
   } else {
     const r = head(regs);
-    const cur = xaSbGetVal(r, cmap);
-    return xaAirRaClobAddRegs(tail(regs), pos, xaSbPut(r, cons(pos, cur), cmap));
+    const cur = cmap.get(r);
+    return xaAirRaClobAddRegs(tail(regs), pos, mapPut(cmap, r, cons(pos, cur)));
   }
 }
 
@@ -3127,11 +3179,11 @@ export function xaAirRaClobAddExplicit(clobList: unknown, tgtAll: unknown, allPt
     const pos = head(it);
     const regs = tail(it);
     if (((!(allPtr === null)) && al_eq(regs, allPtr))) {
-      return xaAirRaClobAddExplicit(tail(clobList), tgtAll, allPtr, cons(pos, allPos), cmap, xaSbPut(pos, true, posM));
+      return xaAirRaClobAddExplicit(tail(clobList), tgtAll, allPtr, cons(pos, allPos), cmap, mapPut(posM, pos, true));
     } else if (al_equal(regs, tgtAll)) {
-      return xaAirRaClobAddExplicit(tail(clobList), tgtAll, regs, cons(pos, allPos), cmap, xaSbPut(pos, true, posM));
+      return xaAirRaClobAddExplicit(tail(clobList), tgtAll, regs, cons(pos, allPos), cmap, mapPut(posM, pos, true));
     } else {
-      return xaAirRaClobAddExplicit(tail(clobList), tgtAll, allPtr, allPos, xaAirRaClobAddRegs(regs, pos, cmap), xaSbPut(pos, true, posM));
+      return xaAirRaClobAddExplicit(tail(clobList), tgtAll, allPtr, allPos, xaAirRaClobAddRegs(regs, pos, cmap), mapPut(posM, pos, true));
     }
   }
 }
@@ -3142,7 +3194,7 @@ export function xaAirRaClobFilterSps(sps: unknown, explicitPosM: unknown, acc: u
     return reverse(acc);
   } else {
     const p = head(sps);
-    if (al_truthy(xaSbHasP(p, explicitPosM))) {
+    if (explicitPosM.has(p)) {
       return xaAirRaClobFilterSps(tail(sps), explicitPosM, acc);
     } else {
       return xaAirRaClobFilterSps(tail(sps), explicitPosM, cons(p, acc));
@@ -3178,12 +3230,12 @@ export function xaAirRaClobFinalizeRegs(regs: unknown, cmap: unknown, out: unkno
     return out;
   } else {
     const r = head(regs);
-    const h = xaSbGetVal(r, cmap);
+    const h = cmap.get(r);
     if ((h === null)) {
       return xaAirRaClobFinalizeRegs(tail(regs), cmap, out);
     } else {
       const sorted = xaAirRaIsetFromList(h);
-      return xaAirRaClobFinalizeRegs(tail(regs), cmap, xaSbPut(r, xaAirListToVec(sorted), out));
+      return xaAirRaClobFinalizeRegs(tail(regs), cmap, mapPut(out, r, xaAirListToVec(sorted)));
     }
   }
 }
@@ -3209,15 +3261,15 @@ export function xaAirRaRegClobberedP(preg: unknown, s: unknown, e: unknown, clob
   if ((s < 0n)) {
     return null;
   } else {
-    const tgt = nth(0n, clobMap);
-    const cspV = nth(1n, clobMap);
-    const expM = nth(2n, clobMap);
+    const tgt = al_vec_ref(clobMap, 0n);
+    const cspV = al_vec_ref(clobMap, 1n);
+    const expM = al_vec_ref(clobMap, 2n);
     if (((!(cspV === null)) && (al_truthy(xaAirRaTgtIsScratchP(tgt, preg)) || al_truthy(xaAirRaTgtIsFpP(tgt, preg))) && al_truthy(xaAirRaVecAnyBetweenP(cspV, s, e)))) {
       return true;
     } else if ((al_len(expM) === 0n)) {
       return null;
     } else {
-      const v = xaSbGetVal(preg, expM);
+      const v = expM.get(preg);
       if ((v === null)) {
         return null;
       } else {
@@ -3285,7 +3337,7 @@ export function xaAirRaCandRegs(iv: unknown, target: unknown): unknown {
 
 /** Returns true if physical register `preg` has no active interval overlapping start position `s`. */
 export function xaAirRaRegFreeAtP(preg: unknown, s: unknown, activeRegs: unknown): unknown {
-  const info = xaSbGetVal(preg, activeRegs);
+  const info = activeRegs.get(preg);
   if ((info === null)) {
     return true;
   } else {
@@ -3335,7 +3387,7 @@ export function xaAirRaAllocSlot(actHeap: unknown, freeHeap: unknown, nextIdx: u
 
 /**
  * State for linear scan:
- * (list loc-map active-regs gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes)
+ * (vec loc-map active-regs gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes)
  * Note: 16-byte SIMD raw slots are tracked separately in raw-sizes (sz=16) vs scalar (sz=8),
  * and we never share a 16-byte raw slot with an 8-byte slot unless sized >= 16; even cleaner:
  * separate raw-free / raw-simd or track max size in raw-sizes!
@@ -3346,29 +3398,29 @@ export function xaAirRaLsSpillIv(iv: unknown, allowGcP: unknown, st: unknown): u
   const rk = xaAirRaRepKind(xaAirRaIvRep(iv));
   const s = xaAirRaIvStart(iv);
   const e = xaAirRaIvEnd(iv);
-  const locMap = nth(0n, st);
-  const activeRegs = nth(1n, st);
-  const gcAct = nth(2n, st);
-  const gcFree = nth(3n, st);
-  const gcNext = nth(4n, st);
-  const rawAct = nth(5n, st);
-  const rawFree = nth(6n, st);
-  const rawNext = nth(7n, st);
-  const rawSizes = nth(8n, st);
+  const locMap = al_vec_ref(st, 0n);
+  const activeRegs = al_vec_ref(st, 1n);
+  const gcAct = al_vec_ref(st, 2n);
+  const gcFree = al_vec_ref(st, 3n);
+  const gcNext = al_vec_ref(st, 4n);
+  const rawAct = al_vec_ref(st, 5n);
+  const rawFree = al_vec_ref(st, 6n);
+  const rawNext = al_vec_ref(st, 7n);
+  const rawSizes = al_vec_ref(st, 8n);
   if ((al_truthy(allowGcP) && al_eq(rk, sym("val")))) {
     const ar = xaAirRaAllocSlot(gcAct, gcFree, gcNext, s, e);
     const slot = nth(0n, ar);
     const loc = [sym("gc-slot"), slot];
-    return [xaSbPut(vid, loc, locMap), activeRegs, nth(1n, ar), nth(2n, ar), nth(3n, ar), rawAct, rawFree, rawNext, rawSizes];
+    return [mapPut(locMap, vid, loc), activeRegs, nth(1n, ar), nth(2n, ar), nth(3n, ar), rawAct, rawFree, rawNext, rawSizes];
   } else {
     const ar = xaAirRaAllocSlot(rawAct, rawFree, rawNext, s, e);
     const slot = nth(0n, ar);
     const loc = [sym("raw-slot"), slot];
     const sz = (al_eq(rk, sym("simd")) ? 16n : 8n);
-    const prevSz0 = xaSbGetVal(slot, rawSizes);
+    const prevSz0 = rawSizes.get(slot);
     const prevSz = ((prevSz0 === null) ? 0n : prevSz0);
-    const rs1 = ((sz > prevSz) ? xaSbPut(slot, sz, rawSizes) : rawSizes);
-    return [xaSbPut(vid, loc, locMap), activeRegs, gcAct, gcFree, gcNext, nth(1n, ar), nth(2n, ar), nth(3n, ar), rs1];
+    const rs1 = ((sz > prevSz) ? mapPut(rawSizes, slot, sz) : rawSizes);
+    return [mapPut(locMap, vid, loc), activeRegs, gcAct, gcFree, gcNext, nth(1n, ar), nth(2n, ar), nth(3n, ar), rs1];
   }
 }
 
@@ -3376,16 +3428,16 @@ export function xaAirRaLsSpillIv(iv: unknown, allowGcP: unknown, st: unknown): u
 export function xaAirRaLsEvictAndTake(iv: unknown, preg: unknown, allowGcP: unknown, st: unknown): unknown {
   const vid = xaAirRaIvVid(iv);
   const e = xaAirRaIvEnd(iv);
-  const locMap = nth(0n, st);
-  const activeRegs = nth(1n, st);
-  const gcAct = nth(2n, st);
-  const gcFree = nth(3n, st);
-  const gcNext = nth(4n, st);
-  const rawAct = nth(5n, st);
-  const rawFree = nth(6n, st);
-  const rawNext = nth(7n, st);
-  const rawSizes = nth(8n, st);
-  const ah = xaSbGetVal(preg, activeRegs);
+  const locMap = al_vec_ref(st, 0n);
+  const activeRegs = al_vec_ref(st, 1n);
+  const gcAct = al_vec_ref(st, 2n);
+  const gcFree = al_vec_ref(st, 3n);
+  const gcNext = al_vec_ref(st, 4n);
+  const rawAct = al_vec_ref(st, 5n);
+  const rawFree = al_vec_ref(st, 6n);
+  const rawNext = al_vec_ref(st, 7n);
+  const rawSizes = al_vec_ref(st, 8n);
+  const ah = activeRegs.get(preg);
   const otherEnd = head(ah);
   const otherIv = tail(ah);
   const otherVid = xaAirRaIvVid(otherIv);
@@ -3396,17 +3448,17 @@ export function xaAirRaLsEvictAndTake(iv: unknown, preg: unknown, allowGcP: unkn
     const slot = gcNext;
     const oloc = [sym("gc-slot"), slot];
     const gcAct1 = xaAirRaHeapPush(gcAct, otherEnd, slot);
-    const lm1 = xaSbPut(otherVid, oloc, xaSbPut(vid, preg, locMap));
-    const ar1 = xaSbPut(preg, cons(e, iv), activeRegs);
+    const lm1 = mapPut(mapPut(locMap, vid, preg), otherVid, oloc);
+    const ar1 = mapPut(activeRegs, preg, cons(e, iv));
     return [lm1, ar1, gcAct1, gcFree, al_wrap((gcNext + 1n)), rawAct, rawFree, rawNext, rawSizes];
   } else {
     const slot = rawNext;
     const oloc = [sym("raw-slot"), slot];
     const sz = (al_eq(otherRk, sym("simd")) ? 16n : 8n);
-    const rs1 = xaSbPut(slot, sz, rawSizes);
+    const rs1 = mapPut(rawSizes, slot, sz);
     const rawAct1 = xaAirRaHeapPush(rawAct, otherEnd, slot);
-    const lm1 = xaSbPut(otherVid, oloc, xaSbPut(vid, preg, locMap));
-    const ar1 = xaSbPut(preg, cons(e, iv), activeRegs);
+    const lm1 = mapPut(mapPut(locMap, vid, preg), otherVid, oloc);
+    const ar1 = mapPut(activeRegs, preg, cons(e, iv));
     return [lm1, ar1, gcAct, gcFree, gcNext, rawAct1, rawFree, al_wrap((rawNext + 1n)), rs1];
   }
 }
@@ -3416,7 +3468,7 @@ export function xaAirRaOrdPosLoop(ord: unknown, idx: unknown, m: unknown): unkno
   if ((ord === null)) {
     return m;
   } else {
-    return xaAirRaOrdPosLoop(tail(ord), al_wrap((idx + 1n)), xaSbPut(head(ord), idx, m));
+    return xaAirRaOrdPosLoop(tail(ord), al_wrap((idx + 1n)), mapPut(m, head(ord), idx));
   }
 }
 
@@ -3426,9 +3478,9 @@ export function xaAirRaBeSuccsLoop(succs: unknown, srcPos: unknown, ordPos: unkn
     return cons(beAcc, hdrM);
   } else {
     const sbid = head(succs);
-    const spos = xaSbGetVal(sbid, ordPos);
+    const spos = ordPos.get(sbid);
     if (((!(spos === null)) && (spos <= srcPos))) {
-      return xaAirRaBeSuccsLoop(tail(succs), srcPos, ordPos, cons(cons(spos, srcPos), beAcc), xaSbPut(sbid, true, hdrM));
+      return xaAirRaBeSuccsLoop(tail(succs), srcPos, ordPos, cons(cons(spos, srcPos), beAcc), mapPut(hdrM, sbid, true));
     } else {
       return xaAirRaBeSuccsLoop(tail(succs), srcPos, ordPos, beAcc, hdrM);
     }
@@ -3442,7 +3494,7 @@ export function xaAirRaCollectBackedges(ord: unknown, blks: unknown, ordPos: unk
   } else {
     const bid = head(ord);
     const blk = al_vec_ref(blks, bid);
-    const srcPos = xaSbGetVal(bid, ordPos);
+    const srcPos = ordPos.get(bid);
     const sr = xaAirRaBeSuccsLoop(xaAirRaMblkSuccs(blk), srcPos, ordPos, beAcc, hdrM);
     return xaAirRaCollectBackedges(tail(ord), blks, ordPos, head(sr), tail(sr));
   }
@@ -3464,8 +3516,8 @@ export function xaAirRaLoopDepth(pos: unknown, backedges: unknown, depth: unknow
 
 /** Adds `delta` to `vid`'s accumulated spill weight in `wm`. */
 export function xaAirRaWAdd(vid: unknown, delta: unknown, wm: unknown): unknown {
-  const cur = xaSbGetVal(vid, wm);
-  return xaSbPut(vid, ((cur === null) ? delta : al_wrap((cur + delta))), wm);
+  const cur = wm.get(vid);
+  return mapPut(wm, vid, ((cur === null) ? delta : al_wrap((cur + delta))));
 }
 
 /** Adds `delta` spill weight for every operand vreg in `opnds`. */
@@ -3525,7 +3577,7 @@ export function xaAirRaWBlks(ord: unknown, blks: unknown, ordPos: unknown, backe
   } else {
     const bid = head(ord);
     const blk = al_vec_ref(blks, bid);
-    const pos = xaSbGetVal(bid, ordPos);
+    const pos = ordPos.get(bid);
     const bw = (al_truthy(xaAirRaMblkColdP(blk)) ? 1n : ((backedges === null) ? 8n : (() => {
   const d = xaAirRaLoopDepth(pos, backedges, 0n);
   if ((d === 0n)) {
@@ -3537,7 +3589,7 @@ export function xaAirRaWBlks(ord: unknown, blks: unknown, ordPos: unknown, backe
   }
 })()));
     const params = xaAirRaMblkParams(blk);
-    const wm0 = ((pairp(params) && al_truthy(xaSbHasP(bid, hdrM))) ? xaAirRaWVids(params, al_wrap((2n * bw)), wm) : xaAirRaWVids(params, bw, wm));
+    const wm0 = ((pairp(params) && hdrM.has(bid)) ? xaAirRaWVids(params, al_wrap((2n * bw)), wm) : xaAirRaWVids(params, bw, wm));
     const minsts = xaAirRaMblkMinsts(blk);
     const __th_1 = wm0;
     const __th_2 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, __th_1);
@@ -3558,7 +3610,7 @@ export function xaAirRaIvWeight(vid: unknown, weightM: unknown): unknown {
   if ((weightM === null)) {
     return 0n;
   } else {
-    const w = xaSbGetVal(vid, weightM);
+    const w = weightM.get(vid);
     if ((w === null)) {
       return 0n;
     } else {
@@ -3591,9 +3643,9 @@ export function xaAirRaIvDensity(iv: unknown, weightM: unknown): unknown {
 export function xaAirRaLsAssignReg(iv: unknown, preg: unknown, st: unknown): unknown {
   const vid = xaAirRaIvVid(iv);
   const e = xaAirRaIvEnd(iv);
-  const lm1 = mapPut(nth(0n, st), vid, preg);
-  const ar1 = mapPut(nth(1n, st), preg, cons(e, iv));
-  return [lm1, ar1, nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st)];
+  const lm1 = mapPut(al_vec_ref(st, 0n), vid, preg);
+  const ar1 = mapPut(al_vec_ref(st, 1n), preg, cons(e, iv));
+  return [lm1, ar1, al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n), al_vec_ref(st, 7n), al_vec_ref(st, 8n)];
 }
 
 /**
@@ -3621,12 +3673,9 @@ export function xaAirRaLsFindEvictCand(cands: unknown, s: unknown, e: unknown, i
   }
 }
 
-/**
- * Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
- * (`nth` past the end of a 10-field interval yields nil).
- */
+/** Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`. */
 export function xaAirRaIvPref(iv: unknown): unknown {
-  return nth(10n, iv);
+  return al_vec_ref(iv, 10n);
 }
 
 /** Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees. */
@@ -3661,24 +3710,25 @@ export function xaAirRaParamPrefs(params: unknown, vregs: unknown, target: unkno
       const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
       const args = xaAirRaTgtArgs(target);
       const reg = (al_truthy(fpP) ? ((fidx < 8n) ? nth(fidx, xaAirRaTgtFp(target)) : null) : ((gidx < xaListLen(args)) ? nth(gidx, args) : null));
-      return xaAirRaParamPrefs(tail(params), vregs, target, (al_truthy(fpP) ? gidx : al_wrap((gidx + 1n))), (al_truthy(fpP) ? al_wrap((fidx + 1n)) : fidx), ((reg === null) ? m : xaSbPut(vid, reg, m)));
+      return xaAirRaParamPrefs(tail(params), vregs, target, (al_truthy(fpP) ? gidx : al_wrap((gidx + 1n))), (al_truthy(fpP) ? al_wrap((fidx + 1n)) : fidx), ((reg === null) ? m : mapPut(m, vid, reg)));
     }
   }
 }
 
 /**
- * Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+ * Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
  * up to the last annotated interval (left counts the preferences still to place).
  */
 export function xaAirRaAddPrefs(ivs: unknown, prefM: unknown, left: unknown, acc: unknown): unknown {
   if (((ivs === null) || (left <= 0n))) {
     return xaRevPrepend(acc, ivs);
   } else {
-    const p = xaSbGetVal(xaAirRaIvVid(head(ivs)), prefM);
+    const iv = head(ivs);
+    const p = prefM.get(xaAirRaIvVid(iv));
     if ((p === null)) {
-      return xaAirRaAddPrefs(tail(ivs), prefM, left, cons(head(ivs), acc));
+      return xaAirRaAddPrefs(tail(ivs), prefM, left, cons(iv, acc));
     } else {
-      return xaAirRaAddPrefs(tail(ivs), prefM, al_wrap((left - 1n)), cons(xaAppendFast(head(ivs), [p]), acc));
+      return xaAirRaAddPrefs(tail(ivs), prefM, al_wrap((left - 1n)), cons([al_vec_ref(iv, 0n), al_vec_ref(iv, 1n), al_vec_ref(iv, 2n), al_vec_ref(iv, 3n), al_vec_ref(iv, 4n), al_vec_ref(iv, 5n), al_vec_ref(iv, 6n), al_vec_ref(iv, 7n), al_vec_ref(iv, 8n), al_vec_ref(iv, 9n), p], acc));
     }
   }
 }
@@ -3702,13 +3752,14 @@ export function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unk
 export function xaAirRaLsStep(iv: unknown, target: unknown, clobMap: unknown, allowGcP: unknown, allowRawRootP: unknown, weightM: unknown, st: unknown): unknown {
   const s = xaAirRaIvStart(iv);
   const e = xaAirRaIvEnd(iv);
-  const ivW = xaAirRaIvDensity(iv, weightM);
   const cands = xaAirRaCandRegsOpt(iv, target, allowRawRootP);
   const fixed = xaAirRaIvFixed(iv);
   const tied = xaAirRaIvTied(iv);
   const mustSpill = xaAirRaIvMustSpill(iv);
-  const activeRegs = nth(1n, st);
-  const locMap = nth(0n, st);
+  const activeRegs = al_vec_ref(st, 1n);
+  const locMap = al_vec_ref(st, 0n);
+  const tloc = ((tied === null) ? null : locMap.get(tied));
+  const pref = xaAirRaIvPref(iv);
   if ((al_truthy(mustSpill) || (cands === null))) {
     return xaAirRaLsSpillIv(iv, allowGcP, st);
   } else if ((s < 0n)) {
@@ -3721,7 +3772,8 @@ export function xaAirRaLsStep(iv: unknown, target: unknown, clobMap: unknown, al
       if ((!(alt === null))) {
         return xaAirRaLsAssignReg(iv, alt, st);
       } else {
-        const finfo = xaSbGetVal(fixed, activeRegs);
+        const ivW = xaAirRaIvDensity(iv, weightM);
+        const finfo = activeRegs.get(fixed);
         const canEvFixed = ((!(finfo === null)) ? (() => {
   const foend = head(finfo);
   const foiv = tail(finfo);
@@ -3741,21 +3793,16 @@ export function xaAirRaLsStep(iv: unknown, target: unknown, clobMap: unknown, al
         }
       }
     }
-  } else if (((!(tied === null)) && al_truthy((() => {
-  const tloc = xaSbGetVal(tied, locMap);
-  return (stringp(tloc) ? (al_truthy(xaAirRaInListP(tloc, cands)) ? (al_truthy(xaAirRaRegFreeAtP(tloc, s, activeRegs)) ? al_bool((!(al_truthy(xaAirRaRegClobberedP(tloc, s, e, clobMap))))) : null) : null) : null);
-})()))) {
-    return xaAirRaLsAssignReg(iv, xaSbGetVal(tied, locMap), st);
-  } else if (al_truthy((() => {
-  const p = xaAirRaIvPref(iv);
-  return ((!(p === null)) ? (al_truthy(xaAirRaInListP(p, cands)) ? (al_truthy(xaAirRaRegFreeAtP(p, s, activeRegs)) ? al_bool((!(al_truthy(xaAirRaRegClobberedP(p, s, e, clobMap))))) : null) : null) : null);
-})())) {
-    return xaAirRaLsAssignReg(iv, xaAirRaIvPref(iv), st);
+  } else if ((stringp(tloc) && al_truthy(xaAirRaInListP(tloc, cands)) && al_truthy(xaAirRaRegFreeAtP(tloc, s, activeRegs)) && (!(al_truthy(xaAirRaRegClobberedP(tloc, s, e, clobMap)))))) {
+    return xaAirRaLsAssignReg(iv, tloc, st);
+  } else if (((!(pref === null)) && al_truthy(xaAirRaInListP(pref, cands)) && al_truthy(xaAirRaRegFreeAtP(pref, s, activeRegs)) && (!(al_truthy(xaAirRaRegClobberedP(pref, s, e, clobMap)))))) {
+    return xaAirRaLsAssignReg(iv, pref, st);
   } else {
     const reg = xaAirRaPickFreeReg(cands, s, e, activeRegs, clobMap);
     if ((!(reg === null))) {
       return xaAirRaLsAssignReg(iv, reg, st);
     } else {
+      const ivW = xaAirRaIvDensity(iv, weightM);
       const evReg = xaAirRaLsFindEvictCand(cands, s, e, ivW, activeRegs, clobMap, weightM, null, 0n, -1n);
       if ((!(evReg === null))) {
         const ev = xaAirRaLsEvictAndTake(iv, evReg, allowGcP, st);
@@ -3815,9 +3862,9 @@ export function xaAirRaOffsetGcLocMap(vregs: unknown, i: unknown, n: unknown, k:
     return cons(accM, xaAirListToVec(reverse(accList)));
   } else {
     const vid = xaAirRaVregId(al_vec_ref(vregs, i));
-    const loc = xaSbGetVal(vid, locMap);
+    const loc = locMap.get(vid);
     const nloc = (((k > 0n) && al_truthy(xaAirRaGcSlotP(loc))) ? [sym("gc-slot"), al_wrap((k + nth(1n, loc)))] : loc);
-    return xaAirRaOffsetGcLocMap(vregs, al_wrap((i + 1n)), n, k, locMap, xaSbPut(vid, nloc, accM), cons(nloc, accList));
+    return xaAirRaOffsetGcLocMap(vregs, al_wrap((i + 1n)), n, k, locMap, mapPut(accM, vid, nloc), cons(nloc, accList));
   }
 }
 
@@ -3836,7 +3883,7 @@ export function xaAirRaLowerUses(uses: unknown, ipos: unknown, locMap: unknown, 
     const u = head(uses);
     const vid = xaAirRaOpndVid(u);
     const con = xaAirRaOpndCon(u);
-    const loc = xaSbGetVal(vid, locMap);
+    const loc = locMap.get(vid);
     if ((pairp(con) && al_eq(head(con), sym("fixed")))) {
       const preg = nth(1n, con);
       if (al_equal(loc, preg)) {
@@ -3861,13 +3908,13 @@ export function xaAirRaLowerDefs(defs: unknown, uses: unknown, ipos: unknown, lo
     const dvid = xaAirRaOpndVid(d);
     const con = xaAirRaOpndCon(d);
     const dpos = (al_eq(con, sym("early")) ? ipos : al_wrap((ipos + 1n)));
-    const dloc = xaSbGetVal(dvid, locMap);
+    const dloc = locMap.get(dvid);
     const inFlPost = xaAirRaInFlagPostSortedP(dpos, frCur);
     const acc1 = ((pairp(con) && al_eq(head(con), sym("tied")) && pairp(tail(con))) ? (() => {
   const uidx = nth(1n, con);
   if ((numberp(uidx) && (uidx >= 0n) && (uidx < xaListLen(uses)))) {
     const uvid = xaAirRaOpndVid(nth(uidx, uses));
-    const uloc = xaSbGetVal(uvid, locMap);
+    const uloc = locMap.get(uvid);
     if (al_equal(dloc, uloc)) {
       return acc;
     } else {
@@ -3914,7 +3961,7 @@ export function xaAirRaLowerConstraintsBlks(blks: unknown, ord: unknown, blkSpan
   } else {
     const bid = head(ord);
     const blk = al_vec_ref(blks, bid);
-    const bstart = head(xaSbGetVal(bid, blkSpans));
+    const bstart = head(blkSpans.get(bid));
     const minsts = xaAirRaMblkMinsts(blk);
     const ir = xaAirRaLowerInsts(minsts, 0n, al_len(minsts), bstart, locMap, frCur, acc);
     return xaAirRaLowerConstraintsBlks(blks, tail(ord), blkSpans, locMap, tail(ir), head(ir));
@@ -3926,7 +3973,7 @@ export function xaAirRaRawLayoutStats(i: unknown, rawNext: unknown, rawSizes: un
   if ((i >= rawNext)) {
     return cons(n16, n8);
   } else {
-    const sz0 = xaSbGetVal(i, rawSizes);
+    const sz0 = rawSizes.get(i);
     const sz = ((sz0 === null) ? 8n : sz0);
     if ((sz > 8n)) {
       return xaAirRaRawLayoutStats(al_wrap((i + 1n)), rawNext, rawSizes, al_wrap((n16 + 1n)), n8);
@@ -3962,9 +4009,9 @@ export function xaAirRaLiveAcrossAeLocs(ivs: unknown, aePos: unknown, locMap: un
     const e = xaAirRaIvEnd(iv);
     const liveP = (al_bool((s >= 0n)) && (al_bool((s < aePos)) && al_bool((aePos < e))));
     if ((al_truthy(liveP) && al_eq(rk, sym("val")))) {
-      const loc = xaSbGetVal(vid, locMap);
+      const loc = locMap.get(vid);
       if ((!(loc === null))) {
-        return xaAirRaLiveAcrossAeLocs(tail(ivs), aePos, locMap, xaSbPut(loc, true, accM));
+        return xaAirRaLiveAcrossAeLocs(tail(ivs), aePos, locMap, mapPut(accM, loc, true));
       } else {
         return xaAirRaLiveAcrossAeLocs(tail(ivs), aePos, locMap, accM);
       }
@@ -3985,13 +4032,13 @@ export function xaAirRaScrubLocsForAe(ivs: unknown, closingRid: unknown, resVids
     const abRid = xaAirRaIvArenaBorn(iv);
     const matchesRegion = (al_bool((!(abRid === null))) && (al_bool((closingRid === null)) || al_bool((abRid === closingRid))));
     if ((al_truthy(matchesRegion) && al_eq(rk, sym("val")) && (!(al_truthy(xaAirRaInListP(vid, resVids)))))) {
-      const loc = xaSbGetVal(vid, locMap);
+      const loc = locMap.get(vid);
       if ((loc === null)) {
         return xaAirRaScrubLocsForAe(tail(ivs), closingRid, resVids, liveLocs, locMap, target, seen, acc);
       } else {
         const scrubbable = al_or(xaAirRaGcSlotP(loc), () => (stringp(loc) ? xaAirRaTgtIsRootP(target, loc) : null));
-        if ((al_truthy(scrubbable) && (!(al_truthy(xaSbHasP(loc, liveLocs)))) && (!(al_truthy(xaSbHasP(loc, seen)))))) {
-          return xaAirRaScrubLocsForAe(tail(ivs), closingRid, resVids, liveLocs, locMap, target, xaSbPut(loc, true, seen), cons(loc, acc));
+        if ((al_truthy(scrubbable) && (!liveLocs.has(loc)) && (!seen.has(loc)))) {
+          return xaAirRaScrubLocsForAe(tail(ivs), closingRid, resVids, liveLocs, locMap, target, mapPut(seen, loc, true), cons(loc, acc));
         } else {
           return xaAirRaScrubLocsForAe(tail(ivs), closingRid, resVids, liveLocs, locMap, target, seen, acc);
         }
@@ -4022,9 +4069,13 @@ export function xaAirRaBuildScrubPlan(aeList: unknown, ivs: unknown, locMap: unk
  * Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
  */
 export function xaAirRaParcopyTagLoc(vid: unknown, loc: unknown, vrepM: unknown): unknown {
-  const rep = xaSbGetVal(vid, vrepM);
-  if (((!(rep === null)) && al_equal(rep, "simd") && al_truthy(xaAirRaRawSlotP(loc)))) {
-    return [sym("simd-slot"), nth(1n, loc)];
+  if ((al_truthy(xaAirRaRawSlotP(loc)) && (!(vrepM === null)))) {
+    const rep = vrepM.get(vid);
+    if (((!(rep === null)) && al_equal(rep, "simd"))) {
+      return [sym("simd-slot"), nth(1n, loc)];
+    } else {
+      return loc;
+    }
   } else {
     return loc;
   }
@@ -4038,8 +4089,8 @@ export function xaAirRaMapEcPairs(pairs: unknown, locMap: unknown, vrepM: unknow
     const p = head(pairs);
     const dvid = head(p);
     const svid = tail(p);
-    const dloc = xaSbGetVal(dvid, locMap);
-    const sloc = xaSbGetVal(svid, locMap);
+    const dloc = locMap.get(dvid);
+    const sloc = locMap.get(svid);
     if (((!(dloc === null)) && (!(sloc === null)))) {
       return xaAirRaMapEcPairs(tail(pairs), locMap, vrepM, cons(cons(xaAirRaParcopyTagLoc(dvid, dloc, vrepM), xaAirRaParcopyTagLoc(svid, sloc, vrepM)), acc));
     } else {
@@ -4078,9 +4129,9 @@ export function xaAirRaOffsetGcLocOnly(vregs: unknown, i: unknown, n: unknown, k
     return locMap;
   } else {
     const vid = xaAirRaVregId(al_vec_ref(vregs, i));
-    const loc = xaSbGetVal(vid, locMap);
+    const loc = locMap.get(vid);
     if (al_truthy(xaAirRaGcSlotP(loc))) {
-      return xaAirRaOffsetGcLocOnly(vregs, al_wrap((i + 1n)), n, k, xaSbPut(vid, [sym("gc-slot"), al_wrap((k + nth(1n, loc)))], locMap));
+      return xaAirRaOffsetGcLocOnly(vregs, al_wrap((i + 1n)), n, k, mapPut(locMap, vid, [sym("gc-slot"), al_wrap((k + nth(1n, loc)))]));
     } else {
       return xaAirRaOffsetGcLocOnly(vregs, al_wrap((i + 1n)), n, k, locMap);
     }
@@ -4094,7 +4145,7 @@ export function xaAirRaBuildSimdVrepMap(vregs: unknown, i: unknown, n: unknown, 
     const vr = al_vec_ref(vregs, i);
     const rep = xaAirRaVregRep(vr);
     if (al_equal(rep, "simd")) {
-      return xaAirRaBuildSimdVrepMap(vregs, al_wrap((i + 1n)), n, xaSbPut(xaAirRaVregId(vr), rep, m));
+      return xaAirRaBuildSimdVrepMap(vregs, al_wrap((i + 1n)), n, mapPut(m, xaAirRaVregId(vr), rep));
     } else {
       return xaAirRaBuildSimdVrepMap(vregs, al_wrap((i + 1n)), n, m);
     }
@@ -4117,7 +4168,7 @@ export function xaAirRaBuildVrepMap(vregs: unknown, i: unknown, n: unknown, m: u
     return m;
   } else {
     const vr = al_vec_ref(vregs, i);
-    return xaAirRaBuildVrepMap(vregs, al_wrap((i + 1n)), n, xaSbPut(xaAirRaVregId(vr), xaAirRaVregRep(vr), m));
+    return xaAirRaBuildVrepMap(vregs, al_wrap((i + 1n)), n, mapPut(m, xaAirRaVregId(vr), xaAirRaVregRep(vr)));
   }
 }
 
@@ -4189,7 +4240,7 @@ export function xaAirRaScanAllocasInsts(insts: unknown, i: unknown, n: unknown, 
       const sz = (((!(a0 === null)) && al_eq(xaAirVOpTag(a0), sym("imm-i"))) ? xaAirVOpArg1(a0) : 0n);
       const asz = ((sz > 0n) ? xaAirRaAlignUp(sz, 16n) : 0n);
       if (((!(d0 === null)) && (asz > 0n))) {
-        return xaAirRaScanAllocasInsts(insts, al_wrap((i + 1n)), n, al_wrap((tot + asz)), xaSbPut(d0, tot, offsM));
+        return xaAirRaScanAllocasInsts(insts, al_wrap((i + 1n)), n, al_wrap((tot + asz)), mapPut(offsM, d0, tot));
       } else {
         return xaAirRaScanAllocasInsts(insts, al_wrap((i + 1n)), n, tot, offsM);
       }
@@ -4291,7 +4342,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
     const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
     const initSt = [new Map(), new Map(), null, null, 0n, null, null, 0n, new Map()];
     const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, null, initSt);
-    return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0n, st), nth(4n, st), nth(7n, st), nth(8n, st), true, needMovesP);
+    return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(st, 0n), al_vec_ref(st, 4n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), true, needMovesP);
   } else {
     const order = xaAirRaRpoOrder(mfn);
     const liv = xaAirRaLiveness(mfn, order, 0n);
@@ -4309,7 +4360,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
       const weightM = xaAirRaComputeWeights(order, xaAirRaMfnBlks(mfn));
       const initSt = [new Map(), new Map(), null, null, 0n, null, null, 0n, new Map()];
       const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, weightM, initSt);
-      return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0n, st), nth(4n, st), nth(7n, st), nth(8n, st), null, needMovesP);
+      return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, al_vec_ref(st, 0n), al_vec_ref(st, 4n), al_vec_ref(st, 7n), al_vec_ref(st, 8n), null, needMovesP);
     }
   }
 }
@@ -4334,7 +4385,7 @@ export function xaAirRaFastMarkEcPairs(pairs: unknown, crossM: unknown): unknown
     return crossM;
   } else {
     const p = head(pairs);
-    const cm1 = xaSbPut(head(p), true, xaSbPut(tail(p), true, crossM));
+    const cm1 = mapPut(mapPut(crossM, tail(p), true), head(p), true);
     return xaAirRaFastMarkEcPairs(tail(pairs), cm1);
   }
 }
@@ -4347,14 +4398,14 @@ export function xaAirRaFastScanUses(uses: unknown, ipos: unknown, bid: unknown, 
     const u = head(uses);
     const vid = xaAirRaOpndVid(u);
     const con = xaAirRaOpndCon(u);
-    const db = xaSbGetVal(vid, defBlk);
+    const db = defBlk.get(vid);
     const crossP = (al_bool((db === null)) || al_bool((!(db === bid))));
-    const cm1 = (al_truthy(crossP) ? xaSbPut(vid, true, crossM) : crossM);
-    const dsp = xaSbGetVal(vid, defSpM);
-    const dc = xaSbGetVal(vid, defCallM);
-    const spm1 = (((!(dsp === null)) && (spCnt > dsp)) ? xaSbPut(vid, true, spCrossM) : spCrossM);
-    const clm1 = (((!(dc === null)) && (callCnt > dc)) ? xaSbPut(vid, true, callCrossM) : callCrossM);
-    const fm1 = ((pairp(con) && al_eq(head(con), sym("fixed")) && (!(al_truthy(xaSbHasP(vid, fixedM))))) ? xaSbPut(vid, nth(1n, con), fixedM) : fixedM);
+    const cm1 = (al_truthy(crossP) ? mapPut(crossM, vid, true) : crossM);
+    const dsp = defSpM.get(vid);
+    const dc = defCallM.get(vid);
+    const spm1 = (((!(dsp === null)) && (spCnt > dsp)) ? mapPut(spCrossM, vid, true) : spCrossM);
+    const clm1 = (((!(dc === null)) && (callCnt > dc)) ? mapPut(callCrossM, vid, true) : callCrossM);
+    const fm1 = ((pairp(con) && al_eq(head(con), sym("fixed")) && (!fixedM.has(vid))) ? mapPut(fixedM, vid, nth(1n, con)) : fixedM);
     const sp1 = xaAirRaIvExtendSpan(vid, ipos, spans);
     return xaAirRaFastScanUses(tail(uses), ipos, bid, spCnt, callCnt, defBlk, cm1, spm1, clm1, defSpM, defCallM, fm1, sp1);
   }
@@ -4369,12 +4420,12 @@ export function xaAirRaFastScanDefs(defs: unknown, ipos: unknown, bid: unknown, 
     const vid = xaAirRaOpndVid(d);
     const con = xaAirRaOpndCon(d);
     const dpos = (al_eq(con, sym("early")) ? ipos : al_wrap((ipos + 1n)));
-    const cm1 = (al_truthy(xaSbHasP(vid, defBlk)) ? xaSbPut(vid, true, crossM) : crossM);
-    const db1 = xaSbPut(vid, bid, defBlk);
-    const dsp1 = xaSbPut(vid, spCnt, defSpM);
-    const dc1 = xaSbPut(vid, callCnt, defCallM);
-    const am1 = ((!(curRid === null)) ? xaSbPut(vid, curRid, arenaM) : arenaM);
-    const fm1 = ((pairp(con) && al_eq(head(con), sym("fixed")) && (!(al_truthy(xaSbHasP(vid, fixedM))))) ? xaSbPut(vid, nth(1n, con), fixedM) : fixedM);
+    const cm1 = (defBlk.has(vid) ? mapPut(crossM, vid, true) : crossM);
+    const db1 = mapPut(defBlk, vid, bid);
+    const dsp1 = mapPut(defSpM, vid, spCnt);
+    const dc1 = mapPut(defCallM, vid, callCnt);
+    const am1 = ((!(curRid === null)) ? mapPut(arenaM, vid, curRid) : arenaM);
+    const fm1 = ((pairp(con) && al_eq(head(con), sym("fixed")) && (!fixedM.has(vid))) ? mapPut(fixedM, vid, nth(1n, con)) : fixedM);
     const sp1 = xaAirRaIvExtendSpan(vid, dpos, spans);
     return xaAirRaFastScanDefs(tail(defs), ipos, bid, spCnt, callCnt, curRid, db1, cm1, dsp1, dc1, am1, fm1, sp1);
   }
@@ -4423,7 +4474,7 @@ export function xaAirRaFastScanInsts(minsts: unknown, i: unknown, n: unknown, bl
     const fixed2 = nth(5n, dr);
     const spans2 = nth(6n, dr);
     const astkNext = (al_truthy(aenterP) ? (() => {
-  const rid0 = xaSbGetVal(xaAirRaArenaIdKey(bid, i), idMap);
+  const rid0 = idMap.get(xaAirRaArenaIdKey(bid, i));
   const rid = ((rid0 === null) ? 1n : rid0);
   return cons(rid, astkAfterExit);
 })() : astkAfterExit);
@@ -4442,7 +4493,7 @@ export function xaAirRaFastScanParams(params: unknown, bid: unknown, spCnt: unkn
   } else {
     const vid = head(params);
     const sp1 = xaAirRaIvExtendSpan(vid, blkStart, xaAirRaIvExtendSpan(vid, al_wrap((blkStart + 1n)), spans));
-    return xaAirRaFastScanParams(tail(params), bid, spCnt, callCnt, blkStart, inRid, xaSbPut(vid, bid, defBlk), xaSbPut(vid, true, crossM), xaSbPut(vid, spCnt, defSpM), xaSbPut(vid, callCnt, defCallM), ((!(inRid === null)) ? xaSbPut(vid, inRid, arenaM) : arenaM), sp1);
+    return xaAirRaFastScanParams(tail(params), bid, spCnt, callCnt, blkStart, inRid, mapPut(defBlk, vid, bid), mapPut(crossM, vid, true), mapPut(defSpM, vid, spCnt), mapPut(defCallM, vid, callCnt), ((!(inRid === null)) ? mapPut(arenaM, vid, inRid) : arenaM), sp1);
   }
 }
 
@@ -4454,14 +4505,14 @@ export function xaAirRaFastScanBlks(blks: unknown, ord: unknown, idMap: unknown,
     const bid = head(ord);
     const blk = al_vec_ref(blks, bid);
     const blkStart = curPos;
-    const astk = xaSbGetVal(bid, arenaIn);
+    const astk = arenaIn.get(bid);
     const inRid = (pairp(astk) ? head(astk) : null);
     const pr = xaAirRaFastScanParams(xaAirRaMblkParams(blk), bid, 0n, 0n, blkStart, inRid, defBlk, crossM, defSpM, defCallM, arenaM, spans);
     const cm1 = xaAirRaFastMarkEcs(xaAirRaMblkEdgeCopies(blk), nth(1n, pr));
     const minsts = xaAirRaMblkMinsts(blk);
     const ir = xaAirRaFastScanInsts(minsts, 0n, al_len(minsts), blkStart, bid, idMap, 0n, 0n, astk, null, nth(0n, pr), cm1, spCrossM, callCrossM, nth(2n, pr), nth(3n, pr), nth(4n, pr), fixedM, nth(5n, pr), frAcc, spAcc, callAcc, clobAcc, aeAcc, fclobAcc);
     const blkEnd = nth(0n, ir);
-    const bs1 = xaSbPut(bid, cons(blkStart, blkEnd), blkSpans);
+    const bs1 = mapPut(blkSpans, bid, cons(blkStart, blkEnd));
     return xaAirRaFastScanBlks(blks, tail(ord), idMap, arenaIn, blkEnd, nth(1n, ir), nth(2n, ir), nth(3n, ir), nth(4n, ir), nth(5n, ir), nth(6n, ir), nth(7n, ir), nth(8n, ir), nth(9n, ir), nth(10n, ir), nth(11n, ir), nth(12n, ir), nth(13n, ir), nth(14n, ir), nth(15n, ir), bs1);
   }
 }
@@ -4489,43 +4540,43 @@ export function xaAirRaFastAssignSafe(vregs: unknown, i: unknown, n: unknown, ta
     const vid = xaAirRaVregId(vr);
     const rep = xaAirRaVregRep(vr);
     const rk = xaAirRaRepKind(rep);
-    const sph = xaSbGetVal(vid, spans);
+    const sph = spans.get(vid);
     const s = ((sph === null) ? -1n : head(sph));
     const e = ((sph === null) ? -1n : tail(sph));
-    const crossBlkP = xaSbHasP(vid, crossM);
-    const crossSpP = (al_truthy(crossBlkP) ? crossBlkP : xaSbHasP(vid, spCrossM));
-    const crossCallP = (al_truthy(crossBlkP) ? crossBlkP : xaSbHasP(vid, callCrossM));
-    const abRid = xaSbGetVal(vid, arenaM);
-    const fixed = xaSbGetVal(vid, fixedM);
-    const iv = [vid, rep, s, e, crossSpP, crossCallP, fixed, null, abRid, crossBlkP];
-    const myBlk0 = xaSbGetVal(vid, defBlk);
+    const crossBlkP = al_bool(crossM.has(vid));
+    const crossSpP = (al_truthy(crossBlkP) ? crossBlkP : al_bool(spCrossM.has(vid)));
+    const crossCallP = (al_truthy(crossBlkP) ? crossBlkP : al_bool(callCrossM.has(vid)));
+    const abRid = arenaM.get(vid);
+    const fixed = fixedM.get(vid);
+    const iv = [vid, rep, s, e, crossSpP, crossCallP, fixed, null, abRid, crossBlkP, null];
+    const myBlk0 = defBlk.get(vid);
     const myBlk = ((myBlk0 === null) ? -1n : myBlk0);
-    const ph = xaSbGetVal(myBlk, blkPools);
+    const ph = blkPools.get(myBlk);
     const lscr = ((ph === null) ? xaAirRaTgtScratch(target) : head(ph));
     const lfp = ((ph === null) ? xaAirRaTgtFp(target) : tail(ph));
     if ((al_truthy(crossBlkP) || al_truthy(crossSpP) || al_truthy(crossCallP) || (s < 0n))) {
       if ((al_truthy(allowGcP) && al_eq(rk, sym("val")))) {
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, [sym("gc-slot"), gcNext], locMap), al_wrap((gcNext + 1n)), rawNext, rawSizes, cons(iv, ivAcc), blkPools);
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, [sym("gc-slot"), gcNext]), al_wrap((gcNext + 1n)), rawNext, rawSizes, cons(iv, ivAcc), blkPools);
       } else {
         const sz = (al_eq(rk, sym("simd")) ? 16n : 8n);
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, [sym("raw-slot"), rawNext], locMap), gcNext, al_wrap((rawNext + 1n)), xaSbPut(rawNext, sz, rawSizes), cons(iv, ivAcc), blkPools);
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, [sym("raw-slot"), rawNext]), gcNext, al_wrap((rawNext + 1n)), mapPut(rawSizes, rawNext, sz), cons(iv, ivAcc), blkPools);
       }
     } else if ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")))) {
       const pick = xaAirRaFastPickLocal(lfp, s, e, clobMap);
       if ((!(pick === null))) {
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, head(pick), locMap), gcNext, rawNext, rawSizes, cons(iv, ivAcc), xaSbPut(myBlk, cons(lscr, tail(pick)), blkPools));
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, head(pick)), gcNext, rawNext, rawSizes, cons(iv, ivAcc), mapPut(blkPools, myBlk, cons(lscr, tail(pick))));
       } else {
         const sz = (al_eq(rk, sym("simd")) ? 16n : 8n);
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, [sym("raw-slot"), rawNext], locMap), gcNext, al_wrap((rawNext + 1n)), xaSbPut(rawNext, sz, rawSizes), cons(iv, ivAcc), blkPools);
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, [sym("raw-slot"), rawNext]), gcNext, al_wrap((rawNext + 1n)), mapPut(rawSizes, rawNext, sz), cons(iv, ivAcc), blkPools);
       }
     } else {
       const pick = xaAirRaFastPickLocal(lscr, s, e, clobMap);
       if ((!(pick === null))) {
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, head(pick), locMap), gcNext, rawNext, rawSizes, cons(iv, ivAcc), xaSbPut(myBlk, cons(tail(pick), lfp), blkPools));
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, head(pick)), gcNext, rawNext, rawSizes, cons(iv, ivAcc), mapPut(blkPools, myBlk, cons(tail(pick), lfp)));
       } else if ((al_truthy(allowGcP) && al_eq(rk, sym("val")))) {
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, [sym("gc-slot"), gcNext], locMap), al_wrap((gcNext + 1n)), rawNext, rawSizes, cons(iv, ivAcc), blkPools);
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, [sym("gc-slot"), gcNext]), al_wrap((gcNext + 1n)), rawNext, rawSizes, cons(iv, ivAcc), blkPools);
       } else {
-        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, xaSbPut(vid, [sym("raw-slot"), rawNext], locMap), gcNext, al_wrap((rawNext + 1n)), xaSbPut(rawNext, 8n, rawSizes), cons(iv, ivAcc), blkPools);
+        return xaAirRaFastAssignSafe(vregs, al_wrap((i + 1n)), n, target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, mapPut(locMap, vid, [sym("raw-slot"), rawNext]), gcNext, al_wrap((rawNext + 1n)), mapPut(rawSizes, rawNext, 8n), cons(iv, ivAcc), blkPools);
       }
     }
   }
@@ -4647,7 +4698,7 @@ export function xaAirRaChkSavedRootsSet(savedRoots: unknown, countedP: unknown, 
   } else {
     const it = head(savedRoots);
     const r = ((al_truthy(countedP) && pairp(it)) ? tail(it) : it);
-    return xaAirRaChkSavedRootsSet(tail(savedRoots), countedP, xaSbPut(r, true, m));
+    return xaAirRaChkSavedRootsSet(tail(savedRoots), countedP, mapPut(m, r, true));
   }
 }
 
@@ -4657,7 +4708,7 @@ export function xaAirRaChkAllPresent(regs: unknown, savedM: unknown, label: unkn
     return errs;
   } else {
     const r = head(regs);
-    if ((!(al_truthy(xaSbHasP(r, savedM))))) {
+    if ((!savedM.has(r))) {
       return xaAirRaChkAllPresent(tail(regs), savedM, label, cons((label + (": missing saved reg " + r)), errs));
     } else {
       return xaAirRaChkAllPresent(tail(regs), savedM, label, errs);
@@ -4671,7 +4722,7 @@ export function xaAirRaChkLocVec(vregs: unknown, i: unknown, n: unknown, locVec:
     return errs;
   } else {
     const vid = xaAirRaVregId(al_vec_ref(vregs, i));
-    const mloc = xaSbGetVal(vid, locMap);
+    const mloc = locMap.get(vid);
     const vloc = al_vec_ref(locVec, i);
     if (al_equal(mloc, vloc)) {
       return xaAirRaChkLocVec(vregs, al_wrap((i + 1n)), n, locVec, locMap, errs);
@@ -4694,30 +4745,30 @@ export function xaAirRaChkIvsLoop(ivs: unknown, locMap: unknown, target: unknown
     const crossSp = xaAirRaIvCrossesSp(iv);
     const crossCall = xaAirRaIvCrossesCall(iv);
     const mustSpill = xaAirRaIvMustSpill(iv);
-    const loc = xaSbGetVal(vid, locMap);
+    const loc = locMap.get(vid);
     if ((loc === null)) {
       return xaAirRaChkIvsLoop(tail(ivs), locMap, target, countedP, kRoots, nGcSlots, savedRootM, savedRawM, savedFpM, clobMap, buckets, rawSizes, cons(("missing allocation for vreg " + String(vid)), errs));
     } else {
       const errs1 = ((stringp(loc) && (al_truthy(xaAirRaTgtIsPinnedP(target, loc)) || al_truthy(xaAirRaTgtIsReservedP(target, loc)))) ? cons(("pinned/reserved reg assigned to vreg " + (String(vid) + (": " + loc))), errs) : errs);
       const errs2 = ((!(al_truthy(xaAirRaChkLocAllowedP(rk, crossSp, crossCall, countedP, loc, target)))) ? cons(("R1/R2 violation on vreg " + (String(vid) + (" loc=" + formatSexp(loc)))), errs1) : errs1);
       const errs3 = ((al_truthy(mustSpill) && (!al_truthy(xaAirRaAnySlotP(loc)))) ? cons(("catch handler live-in not spilled for vreg " + String(vid)), errs2) : errs2);
-      const errs4 = (stringp(loc) ? ((al_truthy(xaAirRaTgtIsRootP(target, loc)) && (!(al_truthy(xaSbHasP(loc, savedRootM))))) ? cons(("R4 violation: used root reg not in saved-roots: " + loc), errs3) : ((al_truthy(xaAirRaTgtIsRawsaveP(target, loc)) && (!(al_truthy(xaSbHasP(loc, savedRawM))))) ? cons(("used rawsave reg not in saved-rawsave: " + loc), errs3) : ((al_truthy(xaAirRaTgtIsFpsaveP(target, loc)) && (!(al_truthy(xaSbHasP(loc, savedFpM))))) ? cons(("used fpsave reg not in saved-fpsave: " + loc), errs3) : errs3))) : errs3);
+      const errs4 = (stringp(loc) ? ((al_truthy(xaAirRaTgtIsRootP(target, loc)) && (!savedRootM.has(loc))) ? cons(("R4 violation: used root reg not in saved-roots: " + loc), errs3) : ((al_truthy(xaAirRaTgtIsRawsaveP(target, loc)) && (!savedRawM.has(loc))) ? cons(("used rawsave reg not in saved-rawsave: " + loc), errs3) : ((al_truthy(xaAirRaTgtIsFpsaveP(target, loc)) && (!savedFpM.has(loc))) ? cons(("used fpsave reg not in saved-fpsave: " + loc), errs3) : errs3))) : errs3);
       const errs5 = ((al_truthy(xaAirRaGcSlotP(loc)) && ((!al_truthy(countedP)) || (nth(1n, loc) < kRoots) || (nth(1n, loc) >= nGcSlots))) ? cons(("R4 violation: gc-slot out of range or collides with saved-roots: " + formatSexp(loc)), errs4) : errs4);
       const errs6 = ((stringp(loc) && (s >= 0n) && al_truthy(xaAirRaRegClobberedP(loc, s, e, clobMap))) ? cons(("clobber violation on vreg " + (String(vid) + (" reg=" + loc))), errs5) : errs5);
       const rawSizes1 = (al_truthy(xaAirRaRawSlotP(loc)) ? (() => {
   const slot = nth(1n, loc);
   const sz = (al_eq(rk, sym("simd")) ? 16n : 8n);
-  const prevSz0 = xaSbGetVal(slot, rawSizes);
+  const prevSz0 = rawSizes.get(slot);
   const prevSz = ((prevSz0 === null) ? 0n : prevSz0);
   if ((sz > prevSz)) {
-    return xaSbPut(slot, sz, rawSizes);
+    return mapPut(rawSizes, slot, sz);
   } else {
     return rawSizes;
   }
 })() : rawSizes);
       const buckets1 = ((s >= 0n) ? (() => {
-  const cur = xaSbGetVal(loc, buckets);
-  return xaSbPut(loc, cons(iv, cur), buckets);
+  const cur = buckets.get(loc);
+  return mapPut(buckets, loc, cons(iv, cur));
 })() : buckets);
       return xaAirRaChkIvsLoop(tail(ivs), locMap, target, countedP, kRoots, nGcSlots, savedRootM, savedRawM, savedFpM, clobMap, buckets1, rawSizes1, errs6);
     }
@@ -4744,7 +4795,7 @@ export function xaAirRaChkAllBuckets(keys: unknown, buckets: unknown, errs: unkn
     return errs;
   } else {
     const loc = head(keys);
-    const ivs = xaSbGetVal(loc, buckets);
+    const ivs = buckets.get(loc);
     const sorted = xaAirRaSort(ivs, sym("iv-start"));
     const errs1 = xaAirRaChkBucketSorted(sorted, null, loc, errs);
     return xaAirRaChkAllBuckets(tail(keys), buckets, errs1);
@@ -4801,7 +4852,7 @@ export function xaAirRaChkIndexMoves(moves: unknown, m: unknown): unknown {
   } else {
     const mv = head(moves);
     const k = [nth(0n, mv), nth(1n, mv), nth(2n, mv)];
-    return xaAirRaChkIndexMoves(tail(moves), xaSbPut(k, mv, m));
+    return xaAirRaChkIndexMoves(tail(moves), mapPut(m, k, mv));
   }
 }
 
@@ -4815,11 +4866,11 @@ export function xaAirRaChkInstUsesCon(uses: unknown, ipos: unknown, locMap: unkn
     const con = xaAirRaOpndCon(u);
     if ((pairp(con) && al_eq(head(con), sym("fixed")))) {
       const preg = nth(1n, con);
-      const loc = xaSbGetVal(vid, locMap);
+      const loc = locMap.get(vid);
       if (al_equal(loc, preg)) {
         return xaAirRaChkInstUsesCon(tail(uses), ipos, locMap, mvMap, errs);
       } else {
-        const mv = xaSbGetVal([ipos, vid, sym("fixup-in")], mvMap);
+        const mv = mvMap.get([ipos, vid, sym("fixup-in")]);
         if (((!(mv === null)) && al_equal(nth(3n, mv), preg) && al_equal(nth(4n, mv), loc))) {
           return xaAirRaChkInstUsesCon(tail(uses), ipos, locMap, mvMap, errs);
         } else {
@@ -4841,13 +4892,13 @@ export function xaAirRaChkInstDefsCon(defs: unknown, uses: unknown, ipos: unknow
     const dvid = xaAirRaOpndVid(d);
     const con = xaAirRaOpndCon(d);
     const dpos = (al_eq(con, sym("early")) ? ipos : al_wrap((ipos + 1n)));
-    const dloc = xaSbGetVal(dvid, locMap);
+    const dloc = locMap.get(dvid);
     if ((pairp(con) && al_eq(head(con), sym("fixed")))) {
       const preg = nth(1n, con);
       if (al_equal(dloc, preg)) {
         return xaAirRaChkInstDefsCon(tail(defs), uses, ipos, locMap, mvMap, errs);
       } else {
-        const mv = xaSbGetVal([dpos, dvid, sym("fixup-out")], mvMap);
+        const mv = mvMap.get([dpos, dvid, sym("fixup-out")]);
         if (((!(mv === null)) && al_equal(nth(3n, mv), dloc) && al_equal(nth(4n, mv), preg))) {
           return xaAirRaChkInstDefsCon(tail(defs), uses, ipos, locMap, mvMap, errs);
         } else {
@@ -4858,11 +4909,11 @@ export function xaAirRaChkInstDefsCon(defs: unknown, uses: unknown, ipos: unknow
       const uidx = nth(1n, con);
       if ((numberp(uidx) && (uidx >= 0n) && (uidx < xaListLen(uses)))) {
         const uvid = xaAirRaOpndVid(nth(uidx, uses));
-        const uloc = xaSbGetVal(uvid, locMap);
+        const uloc = locMap.get(uvid);
         if (al_equal(dloc, uloc)) {
           return xaAirRaChkInstDefsCon(tail(defs), uses, ipos, locMap, mvMap, errs);
         } else {
-          const mv = xaSbGetVal([ipos, dvid, sym("tied-copy")], mvMap);
+          const mv = mvMap.get([ipos, dvid, sym("tied-copy")]);
           if (((!(mv === null)) && al_equal(nth(3n, mv), dloc) && al_equal(nth(4n, mv), uloc))) {
             return xaAirRaChkInstDefsCon(tail(defs), uses, ipos, locMap, mvMap, errs);
           } else {
@@ -4901,7 +4952,7 @@ export function xaAirRaChkConstraintsBlks(blks: unknown, ord: unknown, blkSpans:
   } else {
     const bid = head(ord);
     const blk = al_vec_ref(blks, bid);
-    const bh = xaSbGetVal(bid, blkSpans);
+    const bh = blkSpans.get(bid);
     const bstart = ((bh === null) ? 0n : head(bh));
     const minsts = xaAirRaMblkMinsts(blk);
     return xaAirRaChkConstraintsBlks(blks, tail(ord), blkSpans, locMap, mvMap, xaAirRaChkConstraintsInsts(minsts, 0n, al_len(minsts), bstart, locMap, mvMap, errs));
@@ -4925,7 +4976,7 @@ export function xaAirRaChkAeMissing(expected: unknown, scrubM: unknown, aePos: u
     return errs;
   } else {
     const loc = head(expected);
-    if ((!(al_truthy(xaSbHasP(loc, scrubM))))) {
+    if ((!scrubM.has(loc))) {
       return xaAirRaChkAeMissing(tail(expected), scrubM, aePos, cons(("arena-exit scrub missing loc " + (formatSexp(loc) + (" at pos " + String(aePos)))), errs));
     } else {
       return xaAirRaChkAeMissing(tail(expected), scrubM, aePos, errs);
@@ -4939,7 +4990,7 @@ export function xaAirRaChkAeLive(scrubLocs: unknown, liveLocs: unknown, aePos: u
     return errs;
   } else {
     const loc = head(scrubLocs);
-    if (al_truthy(xaSbHasP(loc, liveLocs))) {
+    if (liveLocs.has(loc)) {
       return xaAirRaChkAeLive(tail(scrubLocs), liveLocs, aePos, cons(("arena-exit scrub overwrites live loc " + (formatSexp(loc) + (" at pos " + String(aePos)))), errs));
     } else {
       return xaAirRaChkAeLive(tail(scrubLocs), liveLocs, aePos, errs);
@@ -5231,9 +5282,8 @@ export function xaAirRaSimParcopyApply(movs: unknown, env: unknown): unknown {
     const m = head(movs);
     const dst = nth(1n, m);
     const src = nth(2n, m);
-    const vh = xaSbGet(src, env);
-    const val = ((vh === null) ? src : tail(vh));
-    return xaAirRaSimParcopyApply(tail(movs), xaSbPut(dst, val, env));
+    const val = (env.has(src) ? env.get(src) : src);
+    return xaAirRaSimParcopyApply(tail(movs), mapPut(env, dst, val));
   }
 }
 
@@ -5245,8 +5295,8 @@ export function xaAirRaSimInitEnv(copies: unknown, env: unknown): unknown {
     const p = head(copies);
     const d = head(p);
     const s = tail(p);
-    const e1 = ((xaSbGet(d, env) === null) ? xaSbPut(d, ("V_" + formatSexp(d)), env) : env);
-    const e2 = ((xaSbGet(s, e1) === null) ? xaSbPut(s, ("V_" + formatSexp(s)), e1) : e1);
+    const e1 = (env.has(d) ? env : mapPut(env, d, ("V_" + formatSexp(d))));
+    const e2 = (e1.has(s) ? e1 : mapPut(e1, s, ("V_" + formatSexp(s))));
     return xaAirRaSimInitEnv(tail(copies), e2);
   }
 }
@@ -5259,8 +5309,8 @@ export function xaAirRaSimVerifyCopies(copies: unknown, initEnv: unknown, endEnv
     const p = head(copies);
     const d = head(p);
     const s = tail(p);
-    const want = tail(xaSbGet(s, initEnv));
-    const got = tail(xaSbGet(d, endEnv));
+    const want = initEnv.get(s);
+    const got = endEnv.get(d);
     if (al_equal(want, got)) {
       return xaAirRaSimVerifyCopies(tail(copies), initEnv, endEnv);
     } else {
@@ -5340,9 +5390,9 @@ export function xaAirRaBenchSuite(): unknown {
   const acX64 = xaAirRaCheckResult(amfn, tx64, arX64);
   const arFast = xaAirRaAllocateFast(amfn, tx64);
   const acFast = xaAirRaCheckResult(amfn, tx64, arFast);
-  const v2Loc = tail(xaSbGet(2n, xaAirRaResLocMap(arX64)));
-  const v0Loc = tail(xaSbGet(0n, xaAirRaResLocMap(arX64)));
-  const v1Loc = tail(xaSbGet(1n, xaAirRaResLocMap(arX64)));
+  const v2Loc = xaAirRaResLocMap(arX64).get(2n);
+  const v0Loc = xaAirRaResLocMap(arX64).get(0n);
+  const v1Loc = xaAirRaResLocMap(arX64).get(1n);
   const ae0Scrubs = nth(1n, nth(0n, xaAirRaResScrubPlan(arX64)));
   const arenaNestedOk = (al_truthy(nth(0n, acX64)) ? (al_truthy(nth(0n, acFast)) ? (al_truthy(xaAirRaInListP(v2Loc, ae0Scrubs)) ? (al_bool((!(al_truthy(xaAirRaInListP(v0Loc, ae0Scrubs))))) && al_bool((!(al_truthy(xaAirRaInListP(v1Loc, ae0Scrubs)))))) : null) : null) : null);
   const airCatch = "(func catch_test ((x val) (n i64)) -> (val)\n                       (attrs (effects alloc trap) (caps))\n                       (block entry ((x val) (n i64))\n                         (h.catch.enter (blk hblk))\n                         (= (sh i64) (l.shl (i 1) n))\n                         (= y (call.clo x sh))\n                         (h.catch.exit)\n                         (ret y))\n                       (block hblk () (attrs handler)\n                         (= r (h.cons x x))\n                         (ret r)))";
@@ -5355,18 +5405,18 @@ export function xaAirRaBenchSuite(): unknown {
   const ccX64 = xaAirRaCheckResult(mcX64, tx64, rcX64);
   const ccA64 = xaAirRaCheckResult(mcA64, ta64, rcA64);
   const ccFast = xaAirRaCheckResult(mcX64, tx64, rcFast);
-  const catchOk = (al_truthy(nth(0n, ccX64)) ? (al_truthy(nth(0n, ccA64)) ? (al_truthy(nth(0n, ccFast)) ? (al_truthy(xaAirRaResCountedP(rcX64)) ? ((xaListLen(xaAirRaResSavedRoots(rcA64)) === 4n) ? ((xaListLen(xaAirRaResSavedRawsave(rcA64)) === 3n) ? ((xaListLen(xaAirRaResSavedFpsave(rcA64)) === 8n) ? xaAirRaGcSlotP(tail(xaSbGet(0n, xaAirRaResLocMap(rcX64)))) : null) : null) : null) : null) : null) : null) : null);
+  const catchOk = (al_truthy(nth(0n, ccX64)) ? (al_truthy(nth(0n, ccA64)) ? (al_truthy(nth(0n, ccFast)) ? (al_truthy(xaAirRaResCountedP(rcX64)) ? ((xaListLen(xaAirRaResSavedRoots(rcA64)) === 4n) ? ((xaListLen(xaAirRaResSavedRawsave(rcA64)) === 3n) ? ((xaListLen(xaAirRaResSavedFpsave(rcA64)) === 8n) ? xaAirRaGcSlotP(xaAirRaResLocMap(rcX64).get(0n)) : null) : null) : null) : null) : null) : null) : null);
   const lvregs = xaAirListToVec([xaAirRaMkVreg(0n, "a", "val"), xaAirRaMkVreg(1n, "b", "i64"), xaAirRaMkVreg(2n, "c", "f64")]);
   const linsts = xaAirListToVec([xaAirRaMkMinst("h.cons", [xaAirRaMkUse(0n, sym("any"))], [xaAirRaMkDef(0n, sym("any"))], null, 1n), xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(1n, sym("any")), xaAirRaMkUse(2n, sym("fp"))], null, null, 0n)]);
   const rawSpMfn = xaAirRaMkMfn("raw_across_sp", lvregs, xaAirListToVec([xaAirRaMkMblk(0n, "entry", null, [0n, 1n, 2n], linsts, null, null)]), true, null, null);
   const rspX64 = xaAirRaAllocate(rawSpMfn, tx64);
   const rspA64 = xaAirRaAllocate(rawSpMfn, ta64);
-  const rawSpOk = (al_truthy(nth(0n, xaAirRaCheckResult(rawSpMfn, tx64, rspX64))) ? (al_truthy(nth(0n, xaAirRaCheckResult(rawSpMfn, ta64, rspA64))) ? (al_truthy(xaAirRaRawSlotP(tail(xaSbGet(1n, xaAirRaResLocMap(rspX64))))) ? xaAirRaRawSlotP(tail(xaSbGet(2n, xaAirRaResLocMap(rspX64)))) : null) : null) : null);
+  const rawSpOk = (al_truthy(nth(0n, xaAirRaCheckResult(rawSpMfn, tx64, rspX64))) ? (al_truthy(nth(0n, xaAirRaCheckResult(rawSpMfn, ta64, rspA64))) ? (al_truthy(xaAirRaRawSlotP(xaAirRaResLocMap(rspX64).get(1n))) ? xaAirRaRawSlotP(xaAirRaResLocMap(rspX64).get(2n)) : null) : null) : null);
   const unrMfn = xaAirRaMkMfn("unreach", xaAirListToVec([xaAirRaMkVreg(0n, "v0", "val")]), xaAirListToVec([xaAirRaMkMblk(0n, "entry", null, [0n], [xaAirRaMkMinst("jump", null, null, null, 0n)], [2n], null), xaAirRaMkMblk(1n, "dead", null, null, [xaAirRaMkMinst("ret", null, null, null, 0n)], null, null), xaAirRaMkMblk(2n, "exit", null, null, [xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, sym("any"))], null, null, 0n)], null, null)]), null, null, null);
   const unrOrd = xaAirRaRpoOrder(unrMfn);
   const rpoOk = al_equal(unrOrd, [0n, 2n, 1n]);
   const rX64 = xaAirRaAllocate(mfnX64, tx64);
-  const badLm = xaSbPut(1n, "rax", xaAirRaResLocMap(rX64));
+  const badLm = mapPut(xaAirRaResLocMap(rX64), 1n, "rax");
   const badRes = [sym("ra-result"), sym("full"), "x86-64", badLm, xaAirRaResLocVec(rX64), true, xaAirRaResNGcSlots(rX64), xaAirRaResSavedRoots(rX64), null, null, xaAirRaResRawBytes(rX64), xaAirRaResTotalFrameBytes(rX64), xaAirRaResScrubPlan(rX64), xaAirRaResParcopies(rX64), xaAirRaResMoves(rX64), xaAirRaResOrder(rX64), xaAirRaResIvinfo(rX64)];
   const negChk = xaAirRaCheckResult(mfnX64, tx64, badRes);
   const airAlloca = "(func alloca_test ((n i64)) -> (i64)\n                        (attrs (effects sync) (caps))\n                        (block entry ((n i64))\n                          (= (b0 ptr) (l.alloca (i 24)))\n                          (= (b1 ptr) (l.alloca (i 8)))\n                          (= (a0 i64) (l.ptr.to.i64 b0))\n                          (l.icache.flush a0 n)\n                          (ret a0)))";
@@ -5378,7 +5428,7 @@ export function xaAirRaBenchSuite(): unknown {
   const maA64 = xaAirRaFromAirFn(afAlloca, ta64);
   const baX64 = xaAirRaBenchRun(maX64, tx64);
   const baA64 = xaAirRaBenchRun(maA64, ta64);
-  const allocaOk = ((alTot === 48n) ? (al_equal(xaSbGet("b0", alM), cons(true, 0n)) ? (al_equal(xaSbGet("b1", alM), cons(true, 32n)) ? (al_truthy(nth(0n, baX64)) ? (al_truthy(nth(1n, baX64)) ? (al_truthy(nth(0n, baA64)) ? nth(1n, baA64) : null) : null) : null) : null) : null) : null);
+  const allocaOk = ((alTot === 48n) ? (alM.has("b0") ? ((alM.get("b0") === 0n) ? (alM.has("b1") ? ((alM.get("b1") === 32n) ? (al_truthy(nth(0n, baX64)) ? (al_truthy(nth(1n, baX64)) ? (al_truthy(nth(0n, baA64)) ? nth(1n, baA64) : null) : null) : null) : null) : null) : null) : null) : null);
   const stress = xaAirRaGenStressMfn(100n, 10n);
   const bStressX64 = xaAirRaBenchRun(stress, tx64);
   const bStressA64 = xaAirRaBenchRun(stress, ta64);
@@ -5391,11 +5441,11 @@ export function xaAirRaBenchSuite(): unknown {
   const tcIvs = xaAirRaIvinfoIvs(xaAirRaResIvinfo(rtcX64));
   const tcOk = (al_truthy(nth(0n, ctcX64)) ? (al_equal(tcOrd, [0n, 2n, 1n]) && (al_bool((xaAirRaIvinfoCalls(xaAirRaResIvinfo(rtcX64)) === null)) && al_bool((xaAirRaIvCrossesCall(nth(1n, tcIvs)) === null)))) : null);
   const ngVregs = xaAirListToVec([xaAirRaMkVreg(0n, "a", "i64"), xaAirRaMkVreg(1n, "b", "i64")]);
-  const ngInsts = xaAirListToVec([xaAirRaMkMinst("call.rt", [xaAirRaMkUse(0n, [sym("fixed"), "rdi"])], [xaAirRaMkDef(0n, [sym("fixed"), "rax"])], xaAppendFast(xaAirRaTgtScratch(tx64), xaAirRaTgtFp(tx64)), 2n), xaAirRaMkMinst("l.add", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(1n, sym("any"))], [xaAirRaMkDef(0n, sym("any"))], null, 0n), xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, [sym("fixed"), "rax"])], null, null, 0n)]);
+  const ngInsts = xaAirListToVec([xaAirRaMkMinst("call.rt", [xaAirRaMkUse(0n, [sym("fixed"), "rdi"])], [xaAirRaMkDef(0n, [sym("fixed"), "rax"])], xaAirRaTgtAllCaller(tx64), 2n), xaAirRaMkMinst("l.add", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(1n, sym("any"))], [xaAirRaMkDef(0n, sym("any"))], null, 0n), xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, [sym("fixed"), "rax"])], null, null, 0n)]);
   const ngMfn = xaAirRaMkMfn("nogc_raw_root", ngVregs, xaAirListToVec([xaAirRaMkMblk(0n, "entry", null, [0n, 1n], ngInsts, null, null)]), null, null, null);
   const rngX64 = xaAirRaAllocate(ngMfn, tx64);
   const cngX64 = xaAirRaCheckResult(ngMfn, tx64, rngX64);
-  const locB = xaSbGetVal(1n, xaAirRaResLocMap(rngX64));
+  const locB = xaAirRaResLocMap(rngX64).get(1n);
   const badNgRes = [sym("ra-result"), sym("full"), "x86-64", xaAirRaResLocMap(rngX64), xaAirRaResLocVec(rngX64), true, 1n, [cons(0n, locB)], null, null, 0n, 16n, null, null, null, xaAirRaResOrder(rngX64), xaAirRaResIvinfo(rngX64)];
   const negRawRoot = xaAirRaCheckResult(ngMfn, tx64, badNgRes);
   const rawRootOk = (al_truthy(nth(0n, cngX64)) ? ((!al_truthy(xaAirRaResCountedP(rngX64))) ? (stringp(locB) ? (al_truthy(xaAirRaTgtIsRootP(tx64, locB)) ? (al_truthy(xaAirRaInListP(locB, xaAirRaResSavedRoots(rngX64))) ? al_bool((nth(0n, negRawRoot) === null)) : null) : null) : null) : null) : null);
