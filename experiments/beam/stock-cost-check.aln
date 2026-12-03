@@ -1,0 +1,713 @@
+#!/usr/bin/env alien-run
+;;; experiments/beam/stock-cost-check.aln -- Zero-stock-cost acceptance gate for experiments/beam
+;;; Verifies:
+;;;   1. Source diff allowlist from pinned git base (only experiments/beam/ and explicit --allow-path)
+;;;   2. Zero stock build/runtime hooks in Makefile, src/xa_*.aln, and tools/xa_*.aln
+;;;   3. Assembled compiler freshness (src/xa_compiler_all.aln == Makefile COMPILER_MODULES)
+;;;   4. Byte-for-byte stock binary parity (alien-compiler, alien, optional alien-run)
+;;;   5. Byte-for-byte ELF output parity across major backends (elf, air-m4b, aarch64-linux) and -O1/-O2
+;;;      for private testdata/ fixtures (actorless loop+dyncall, native actor, JIT host) and optional
+;;;      pinned baseline ELF snapshots (e.g. /tmp/alien-beam-swarm/stock/elf)
+;;;   6. Runtime stdout/exit and optional strace thread/syscall parity (never counts [SKIP] as PASS)
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.cli :as cli)
+(import exp.testkit :as tk)
+(import exp.sjson :as j)
+
+;; ---------------------------------------------------------------------------
+;; CLI Specification & Usage
+;; ---------------------------------------------------------------------------
+
+;; Returns the declarative option spec list accepted by exp.cli/parse-args.
+(def sc-cli-specs ()
+  (list
+    (list "repo-dir" 'str nil "" "Repository root to inspect (default: current directory)")
+    (list "base-ref" 'str nil "HEAD" "Git base ref for source diff allowlist check")
+    (list "allow-path" 'multi-str nil nil "Extra allowed relative path prefix outside experiments/beam/")
+    (list "baseline-dir" 'str nil "/tmp/alien-beam-swarm/stock" "Pinned pre-change stock build directory")
+    (list "candidate-dir" 'str nil "" "Candidate stock build directory (default: <repo-dir>/build)")
+    (list "compiler" 'str nil "" "Explicit candidate alien-compiler path")
+    (list "cli" 'str nil "" "Explicit candidate alien CLI path")
+    (list "runner" 'str nil "" "Explicit candidate alien-run path")
+    (list "testdata-dir" 'str nil "" "Private fixture directory (default: <repo-dir>/experiments/beam/testdata)")
+    (list "record-fixtures" 'str nil "" "Record private testdata/ ELF baseline + sha256.txt into this directory")
+    (list "compare-fixtures" 'str nil "" "Compare candidate private testdata/ ELFs against this recorded directory")
+    (list "compare-baseline-elfs" 'str nil "" "Compare candidate ELFs against pinned baseline elf/ dir (auto if <baseline-dir>/elf/sha256.txt exists)")
+    (list "work-dir" 'str nil "" "Isolated scratch directory for candidate build outputs (default: auto mktemp in /tmp)")
+    (list "keep-work" 'flag nil nil "Keep isolated scratch directory after run")
+    (list "skip-binary" 'flag nil nil "Skip binary and fixture parity gates (records explicit [SKIP], never PASS)")
+    (list "skip-runtime" 'flag nil nil "Skip runtime output and strace syscall checks (records explicit [SKIP], never PASS)")
+    (list "strict" 'flag nil nil "Exit non-zero if any check is [SKIP] in addition to [FAIL]")
+    (list "report-json" 'str nil "" "Write structured JSON evidence report to this path")))
+
+;; Prints formatted usage text for stock-cost-check.aln.
+(def sc-print-usage () !io
+  (print (cli/format-usage
+           "experiments/beam/stock-cost-check.aln"
+           "Zero-stock-cost source isolation and byte-parity acceptance gate."
+           (sc-cli-specs))))
+
+;; ---------------------------------------------------------------------------
+;; Result Recording & Formatting
+;; ---------------------------------------------------------------------------
+
+;; Creates a structured check record #(id status detail) where status is "pass", "fail", or "skip".
+(def sc-rec (id status detail)
+  (vec id status detail))
+
+;; Prints a single check record immediately to stdout using [PASS]/[FAIL]/[SKIP] tags and returns it.
+(def sc-emit (id status detail) !io
+  (let ((tag (cond
+               ((equal status "pass") "[PASS]")
+               ((equal status "fail") "[FAIL]")
+               (t "[SKIP]"))))
+    (print (cat tag " " id ": " detail))
+    (sc-rec id status detail)))
+
+;; Tallies pass, fail, and skip counts from a list of check records into #(pass fail skip).
+(def sc-count-loop (recs np nf ns)
+  (if (null recs)
+    (vec np nf ns)
+    (let ((st (at (car recs) 1)))
+      (cond
+        ((equal st "pass") (sc-count-loop (cdr recs) (fx+ np 1) nf ns))
+        ((equal st "fail") (sc-count-loop (cdr recs) np (fx+ nf 1) ns))
+        (t (sc-count-loop (cdr recs) np nf (fx+ ns 1)))))))
+
+;; Computes lowercase 64-hex SHA-256 of a regular file without spawning external tools, or nil on error.
+(def sc-sha256-file (path) (!fs-ro !try)
+  (let ((data (sh/read-file-or path nil)))
+    (if (null data)
+      nil
+      (s/bytes-to-hex (sha256 data)))))
+
+;; Formats a short 16-hex SHA-256 prefix for concise terminal diagnostics.
+(def sc-short-sha (hex)
+  (cond
+    ((and (stringp hex) (fx>= (len hex) 16)) (sub hex 0 16))
+    ((stringp hex) hex)
+    (t "none")))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Source Diff Allowlist
+;; ---------------------------------------------------------------------------
+
+;; Checks whether relative path p is permitted by experiments/beam/ or an explicit --allow-path entry.
+;; Enforces a path-separator boundary so --allow-path docs/BEAM.md never matches docs/BEAM.md.bak.
+(def sc-path-allowed-p (p extras)
+  (cond
+    ((s/starts-with p "experiments/beam/") t)
+    ((equal p "experiments/beam") t)
+    ((null extras) nil)
+    (t
+     (let ((ex (car extras)))
+       (if (or (equal p ex)
+               (and (fx> (len ex) 0)
+                    (s/starts-with p (if (s/ends-with ex "/") ex (cat ex "/")))))
+         t
+         (sc-path-allowed-p p (cdr extras)))))))
+
+;; Filters a list of non-empty relative paths, returning those outside the allowed prefixes.
+(def sc-disallowed-paths (paths extras acc)
+  (if (null paths)
+    (reverse acc)
+    (let ((p (s/trim (car paths))))
+      (cond
+        ((fx= (len p) 0) (sc-disallowed-paths (cdr paths) extras acc))
+        ((sc-path-allowed-p p extras) (sc-disallowed-paths (cdr paths) extras acc))
+        (t (sc-disallowed-paths (cdr paths) extras (cons p acc)))))))
+
+;; Runs git diff against base-ref plus untracked scan and enforces that no stock paths changed.
+(def sc-check-source-allowlist (git-bin repo base-ref allow-paths) (!io !exec)
+  (let* ((d-res (sh/exec-cmd (list git-bin "-C" repo "diff" "--name-only" base-ref) ""))
+         (u-res (sh/exec-cmd (list git-bin "-C" repo "ls-files" "--others" "--exclude-standard") "")))
+    (cond
+      ((not (fx= (at d-res 0) 0))
+       (sc-emit "src-diff-allowlist" "fail"
+                (cat "git diff failed against " base-ref ": " (s/trim (at d-res 2)))))
+      ((not (fx= (at u-res 0) 0))
+       (sc-emit "src-diff-allowlist" "fail"
+                (cat "git ls-files failed: " (s/trim (at u-res 2)))))
+      (t
+       (let* ((d-lines (s/split-lines (at d-res 1)))
+              (u-lines (s/split-lines (at u-res 1)))
+              (all-paths (append d-lines u-lines))
+              (bad (sc-disallowed-paths all-paths allow-paths nil)))
+         (if (null bad)
+           (sc-emit "src-diff-allowlist" "pass"
+                    (cat "all modified/untracked files within allowlist (base=" base-ref ")"))
+           (sc-emit "src-diff-allowlist" "fail"
+                    (cat "disallowed stock changes: " (s/join-nonempty bad ", ")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Zero Stock Build Dependency or Hook References
+;; ---------------------------------------------------------------------------
+
+;; Lists regular files matching a prefix/suffix in dir via sys-readdir, returning sorted relative names.
+(def sc-list-dir-matching (dir prefix suffix) !fs-ro
+  (let ((ents (sys-readdir dir)))
+    (if (null ents)
+      nil
+      (s/sort-strings (sc-filter-names ents prefix suffix nil)))))
+
+;; Tail-recursively filters directory entry names by required prefix and suffix.
+(def sc-filter-names (ents prefix suffix acc)
+  (if (null ents)
+    acc
+    (let ((e (car ents)))
+      (if (and (s/starts-with e prefix) (s/ends-with e suffix))
+        (sc-filter-names (cdr ents) prefix suffix (cons e acc))
+        (sc-filter-names (cdr ents) prefix suffix acc)))))
+
+;; Scans a single stock file for forbidden beam hook tokens and returns the first matched token or nil.
+(def sc-scan-file-for-hooks (path tokens) (!fs-ro !try)
+  (let ((body (sh/read-file-or path nil)))
+    (if (null body)
+      "unreadable-file"
+      (sc-find-token body tokens))))
+
+;; Searches text for any forbidden substring in tokens, returning the first match or nil.
+(def sc-find-token (text tokens)
+  (cond
+    ((null tokens) nil)
+    ((s/contains text (car tokens)) (car tokens))
+    (t (sc-find-token text (cdr tokens)))))
+
+;; Scans a list of relative stock file paths for forbidden beam references and collects hit descriptions.
+(def sc-scan-stock-files (repo rels tokens hits) (!fs-ro !try)
+  (if (null rels)
+    (reverse hits)
+    (let* ((rel (car rels))
+           (full (sh/path-join repo rel))
+           (hit (sc-scan-file-for-hooks full tokens)))
+      (if (null hit)
+        (sc-scan-stock-files repo (cdr rels) tokens hits)
+        (sc-scan-stock-files repo (cdr rels) tokens (cons (cat rel " (" hit ")") hits))))))
+
+;; Prepends a directory prefix to each filename in names.
+(def sc-prefix-paths (dir names acc)
+  (if (null names)
+    (reverse acc)
+    (sc-prefix-paths dir (cdr names) (cons (cat dir "/" (car names)) acc))))
+
+;; Verifies Makefile, src/xa_*.aln, tools/xa_*.aln, lib/*.aln, lib/exp/*.aln, and bootstrap/stage0_vm.c
+;; contain zero references to beam experiment hooks.
+(def sc-check-no-beam-hooks (repo) (!io !fs-ro !try)
+  (let* ((src-names (sc-list-dir-matching (sh/path-join repo "src") "xa_" ".aln"))
+         (tool-names (sc-list-dir-matching (sh/path-join repo "tools") "xa_" ".aln"))
+         (lib-names (sc-list-dir-matching (sh/path-join repo "lib") "" ".aln"))
+         (exp-names (sc-list-dir-matching (sh/path-join repo "lib/exp") "" ".aln"))
+         (files (cons "Makefile"
+                  (cons "bootstrap/stage0_vm.c"
+                    (append (sc-prefix-paths "src" src-names nil)
+                      (append (sc-prefix-paths "tools" tool-names nil)
+                        (append (sc-prefix-paths "lib" lib-names nil)
+                          (sc-prefix-paths "lib/exp" exp-names nil)))))))
+         (tokens (list "experiments/beam" "xa-beam" "rt_beam_" "beam_inited"))
+         (hits (sc-scan-stock-files repo files tokens nil)))
+    (if (null hits)
+      (sc-emit "stock-no-beam-hooks" "pass"
+               (cat "0 forbidden references across " (str (length files)) " stock build/source files"))
+      (sc-emit "stock-no-beam-hooks" "fail"
+               (cat "forbidden beam references found: " (s/join-nonempty hits ", "))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Stock Assembled Compiler Freshness
+;; ---------------------------------------------------------------------------
+
+;; Verifies src/xa_compiler_all.aln matches Makefile COMPILER_MODULES without spawning external tools.
+(def sc-check-assembled (repo) (!io !fs-ro !try)
+  (let ((res (tk/check-assembled repo)))
+    (if (car res)
+      (sc-emit "stock-assembled-fresh" "pass"
+               "src/xa_compiler_all.aln matches Makefile COMPILER_MODULES byte-for-byte")
+      (sc-emit "stock-assembled-fresh" "fail" (cdr res)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: Stock Binary Byte Parity
+;; ---------------------------------------------------------------------------
+
+;; Compares one baseline binary against one candidate binary byte-for-byte and emits a check record.
+(def sc-compare-bin-pair (label base-path cand-path) (!io !fs-ro !try)
+  (cond
+    ((not (sh/file-p base-path))
+     (sc-emit label "fail" (cat "missing baseline binary: " base-path)))
+    ((not (sh/file-p cand-path))
+     (sc-emit label "fail" (cat "missing candidate binary: " cand-path)))
+    (t
+     (let* ((eq-p (sh/files-equal-p base-path cand-path))
+            (b-sha (sc-sha256-file base-path))
+            (c-sha (sc-sha256-file cand-path))
+            (b-sz (sh/file-size base-path))
+            (c-sz (sh/file-size cand-path)))
+       (if eq-p
+         (sc-emit label "pass"
+                  (cat (str c-sz) " B sha256=" (sc-short-sha c-sha) " byte-identical"))
+         (sc-emit label "fail"
+                  (cat "MISMATCH base=(" (str b-sz) " B " (sc-short-sha b-sha)
+                       ") cand=(" (str c-sz) " B " (sc-short-sha c-sha) ")")))))))
+
+;; Compares alien-compiler, alien CLI, and alien-run between baseline and candidate directories.
+;; Never silently omits bin-parity-runner: fails if baseline exists and candidate is missing, or emits [SKIP].
+(def sc-check-stock-binaries (base-dir cand-comp cand-cli cand-run) (!io !fs-ro !try)
+  (let* ((r1 (sc-compare-bin-pair "bin-parity-compiler"
+                                  (sh/path-join base-dir "alien-compiler")
+                                  cand-comp))
+         (r2 (sc-compare-bin-pair "bin-parity-cli"
+                                  (sh/path-join base-dir "alien")
+                                  cand-cli))
+         (base-run (sh/path-join base-dir "alien-run"))
+         (r3 (if (sh/file-p base-run)
+               (sc-compare-bin-pair "bin-parity-runner" base-run cand-run)
+               (sc-emit "bin-parity-runner" "skip" (cat "baseline alien-run absent: " base-run)))))
+    (list r1 r2 r3)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: Fixture Matrix Compilation & Byte Parity
+;; ---------------------------------------------------------------------------
+
+;; Returns backend CLI flags for a matrix backend tag ("elf", "m4b", or "a64").
+(def sc-backend-flags (btag)
+  (cond
+    ((equal btag "m4b") (list "--backend" "air-m4b"))
+    ((equal btag "a64") (list "--target" "aarch64-linux"))
+    (t nil)))
+
+;; Compiles one fixture source with cli/compiler/backend/opt into out-path and returns #(ok ms err-msg).
+(def sc-compile-one (cli-bin comp-bin src-path out-path btag opt-flag) (!io !fs-ro !exec)
+  (let* ((bflags (sc-backend-flags btag))
+         (argv (append (list cli-bin "--compiler" comp-bin "--file" src-path "--out-elf" out-path)
+                       (append bflags (list opt-flag))))
+         (res (sh/exec-timed argv ""))
+         (rc (at res 0))
+         (ms (at res 3)))
+    (if (and (fx= rc 0) (sh/exec-p out-path))
+      (vec t ms "")
+      (vec nil ms (cat "rc=" (str rc) " stderr=" (s/trim (at res 2)))))))
+
+;; Returns the 3 private fixture entries as (name . rel-path) pairs under testdata-dir.
+(def sc-private-fixtures (testdata-dir)
+  (list
+    (cons "actorless_loop_dyncall" (sh/path-join testdata-dir "actorless_loop_dyncall.aln"))
+    (cons "native_actor" (sh/path-join testdata-dir "native_actor.aln"))
+    (cons "jit_host" (sh/path-join testdata-dir "jit_host.aln"))))
+
+;; Expands (name . src-path) list across backends (elf, m4b, a64) and opts (-O1, -O2) into job tuples.
+(def sc-expand-matrix (fixtures acc)
+  (if (null fixtures)
+    (reverse acc)
+    (let* ((f (car fixtures))
+           (name (car f))
+           (src (cdr f))
+           (acc1 (sc-expand-backends name src (list "elf" "m4b" "a64") acc)))
+      (sc-expand-matrix (cdr fixtures) acc1))))
+
+;; Appends -O1 and -O2 jobs for each backend tag in btags.
+(def sc-expand-backends (name src btags acc)
+  (if (null btags)
+    acc
+    (let* ((b (car btags))
+           (j1 (vec name src b "-O1" (cat name "." b ".O1.elf")))
+           (j2 (vec name src b "-O2" (cat name "." b ".O2.elf"))))
+      (sc-expand-backends name src (cdr btags) (cons j2 (cons j1 acc))))))
+
+;; Records a deterministic baseline directory of compiled ELFs and sha256.txt for the given job list.
+(def sc-record-matrix-loop (jobs cli-bin comp-bin out-dir sha-lines recs timings) (!io !fs-ro !exec !try)
+  (if (null jobs)
+    (vec (reverse recs) (reverse sha-lines) (reverse timings))
+    (let* ((job (car jobs))
+           (src (at job 1))
+           (btag (at job 2))
+           (opt (at job 3))
+           (fname (at job 4))
+           (dest (sh/path-join out-dir fname))
+           (id (cat "record-" fname)))
+      (if (not (sh/file-p src))
+        (let ((r (sc-emit id "fail" (cat "missing fixture source: " src))))
+          (sc-record-matrix-loop (cdr jobs) cli-bin comp-bin out-dir sha-lines (cons r recs) timings))
+        (let ((cr (sc-compile-one cli-bin comp-bin src dest btag opt)))
+          (if (not (at cr 0))
+            (let ((r (sc-emit id "fail" (cat "compile failed: " (at cr 2)))))
+              (sc-record-matrix-loop (cdr jobs) cli-bin comp-bin out-dir sha-lines (cons r recs) timings))
+            (let* ((sha (sc-sha256-file dest))
+                   (sz (sh/file-size dest))
+                   (ms (at cr 1))
+                   (r (sc-emit id "pass" (cat (str sz) " B sha256=" (sc-short-sha sha) " (" (str ms) " ms)")))
+                   (line (cat sha "  " fname))
+                   (trec (vec fname ms)))
+              (sc-record-matrix-loop (cdr jobs) cli-bin comp-bin out-dir
+                                     (cons line sha-lines) (cons r recs) (cons trec timings)))))))))
+
+;; Compiles each job with candidate compiler/CLI and byte-compares against expected ELFs in ref-dir.
+(def sc-compare-matrix-vs-dir (jobs cli-bin comp-bin ref-dir work-sub prefix recs timings) (!io !fs-ro !exec !try)
+  (if (null jobs)
+    (vec (reverse recs) (reverse timings))
+    (let* ((job (car jobs))
+           (src (at job 1))
+           (btag (at job 2))
+           (opt (at job 3))
+           (fname (at job 4))
+           (ref-elf (sh/path-join ref-dir fname))
+           (cand-elf (sh/path-join work-sub fname))
+           (id (cat prefix fname)))
+      (cond
+        ((not (sh/file-p src))
+         (let ((r (sc-emit id "fail" (cat "missing fixture source: " src))))
+           (sc-compare-matrix-vs-dir (cdr jobs) cli-bin comp-bin ref-dir work-sub prefix (cons r recs) timings)))
+        ((not (sh/file-p ref-elf))
+         (let ((r (sc-emit id "fail" (cat "missing baseline ELF: " ref-elf))))
+           (sc-compare-matrix-vs-dir (cdr jobs) cli-bin comp-bin ref-dir work-sub prefix (cons r recs) timings)))
+        (t
+         (let ((cr (sc-compile-one cli-bin comp-bin src cand-elf btag opt)))
+           (if (not (at cr 0))
+             (let ((r (sc-emit id "fail" (cat "candidate compile failed: " (at cr 2)))))
+               (sc-compare-matrix-vs-dir (cdr jobs) cli-bin comp-bin ref-dir work-sub prefix (cons r recs) timings))
+             (let* ((eq-p (sh/files-equal-p ref-elf cand-elf))
+                    (b-sha (sc-sha256-file ref-elf))
+                    (c-sha (sc-sha256-file cand-elf))
+                    (sz (sh/file-size cand-elf))
+                    (ms (at cr 1))
+                    (trec (vec fname ms))
+                    (r (if eq-p
+                         (sc-emit id "pass"
+                                  (cat (str sz) " B sha256=" (sc-short-sha c-sha)
+                                       " byte-identical (" (str ms) " ms)"))
+                         (sc-emit id "fail"
+                                  (cat "BYTE MISMATCH base=" (sc-short-sha b-sha)
+                                       " cand=" (sc-short-sha c-sha))))))
+               (sc-compare-matrix-vs-dir (cdr jobs) cli-bin comp-bin ref-dir work-sub prefix
+                                         (cons r recs) (cons trec timings))))))))))
+
+;; Compiles each job with both baseline and candidate compilers into separate scratch dirs and byte-compares them.
+(def sc-compare-matrix-live (jobs base-cli base-comp cand-cli cand-comp base-sub cand-sub recs timings) (!io !fs-ro !exec !try)
+  (if (null jobs)
+    (vec (reverse recs) (reverse timings))
+    (let* ((job (car jobs))
+           (src (at job 1))
+           (btag (at job 2))
+           (opt (at job 3))
+           (fname (at job 4))
+           (b-elf (sh/path-join base-sub fname))
+           (c-elf (sh/path-join cand-sub fname))
+           (id (cat "fixture-" fname)))
+      (if (not (sh/file-p src))
+        (let ((r (sc-emit id "fail" (cat "missing fixture source: " src))))
+          (sc-compare-matrix-live (cdr jobs) base-cli base-comp cand-cli cand-comp base-sub cand-sub (cons r recs) timings))
+        (let ((br (sc-compile-one base-cli base-comp src b-elf btag opt)))
+          (if (not (at br 0))
+            (let ((r (sc-emit id "fail" (cat "baseline compile failed: " (at br 2)))))
+              (sc-compare-matrix-live (cdr jobs) base-cli base-comp cand-cli cand-comp base-sub cand-sub (cons r recs) timings))
+            (let ((cr (sc-compile-one cand-cli cand-comp src c-elf btag opt)))
+              (if (not (at cr 0))
+                (let ((r (sc-emit id "fail" (cat "candidate compile failed: " (at cr 2)))))
+                  (sc-compare-matrix-live (cdr jobs) base-cli base-comp cand-cli cand-comp base-sub cand-sub (cons r recs) timings))
+                (let* ((eq-p (sh/files-equal-p b-elf c-elf))
+                       (b-sha (sc-sha256-file b-elf))
+                       (c-sha (sc-sha256-file c-elf))
+                       (sz (sh/file-size c-elf))
+                       (ms (at cr 1))
+                       (trec (vec fname ms))
+                       (r (if eq-p
+                            (sc-emit id "pass"
+                                     (cat (str sz) " B sha256=" (sc-short-sha c-sha)
+                                          " byte-identical (" (str ms) " ms)"))
+                            (sc-emit id "fail"
+                                     (cat "BYTE MISMATCH base=" (sc-short-sha b-sha)
+                                          " cand=" (sc-short-sha c-sha))))))
+                  (sc-compare-matrix-live (cdr jobs) base-cli base-comp cand-cli cand-comp base-sub cand-sub
+                                          (cons r recs) (cons trec timings)))))))))))
+
+;; Resolves known pinned baseline fixtures (matching stock-fixtures.sh) whose source files exist locally.
+(def sc-pinned-baseline-fixtures (repo) !fs-ro
+  (let* ((cands (list
+                  (cons "adv5_front3_tail_funcall_tco" (sh/path-join repo "tests/regress/adv5_front3_tail_funcall_tco.aln"))
+                  (cons "multicore_actors" (sh/path-join repo "examples/multicore_actors.aln"))
+                  (cons "remote_jit_tcp" (sh/path-join repo "examples/remote_jit_tcp.aln"))
+                  (cons "mini_alien" (sh/path-join repo "bench/mini_alien.aln"))))
+         (hello-p "/tmp/beam-base/hello.aln"))
+    (if (sh/file-p hello-p)
+      (cons (cons "hello" hello-p) cands)
+      cands)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 6: Runtime Output, Thread & Syscall Parity
+;; ---------------------------------------------------------------------------
+
+;; Runs a compiled fixture ELF and asserts exit code 0 and exact trimmed stdout match.
+(def sc-check-run-output (id elf-path expected-out) (!io !fs-ro !exec)
+  (if (not (sh/exec-p elf-path))
+    (sc-emit id "fail" (cat "compiled ELF not executable: " elf-path))
+    (let* ((res (sh/exec-cmd (list elf-path) ""))
+           (rc (at res 0))
+           (out (s/trim (at res 1))))
+      (if (and (fx= rc 0) (equal out expected-out))
+        (sc-emit id "pass" (cat "rc=0 stdout=" out))
+        (sc-emit id "fail" (cat "rc=" (str rc) " stdout='" out "' expected='" expected-out "'"))))))
+
+;; Counts lines in strace stderr output whose syscall name starts with prefix (e.g. "clone(" or "arch_prctl(").
+(def sc-count-strace-lines (lines needle acc)
+  (cond
+    ((null lines) acc)
+    ((s/contains (car lines) needle)
+     (sc-count-strace-lines (cdr lines) needle (fx+ acc 1)))
+    (t (sc-count-strace-lines (cdr lines) needle acc))))
+
+;; Runs strace on elf-path tracing clone, clone3, and arch_prctl, returning #(ok clone-n arch-n detail).
+(def sc-trace-threads-syscalls (strace-bin elf-path expected-out) !exec
+  (let* ((res (sh/exec-cmd (list strace-bin "-f" "-e" "trace=clone,clone3,arch_prctl" elf-path) ""))
+         (rc (at res 0))
+         (out (s/trim (at res 1)))
+         (err-lines (s/split-lines (at res 2)))
+         (n-clone (fx+ (sc-count-strace-lines err-lines "clone(" 0)
+                       (sc-count-strace-lines err-lines "clone3(" 0)))
+         (n-arch (sc-count-strace-lines err-lines "arch_prctl(" 0)))
+    (if (and (fx= rc 0) (equal out expected-out))
+      (vec t n-clone n-arch (cat "clone/clone3=" (str n-clone) " arch_prctl=" (str n-arch)))
+      (vec nil n-clone n-arch (cat "rc=" (str rc) " stdout='" out "'")))))
+
+;; Verifies runtime output parity on O1/O2 actorless and native-actor ELFs plus strace thread/syscall parity.
+(def sc-check-runtime (strace-bin base-sub cand-sub) (!io !fs-ro !exec)
+  (let* ((c-act-elf (sh/path-join cand-sub "actorless_loop_dyncall.elf.O1.elf"))
+         (c-act-elf2 (sh/path-join cand-sub "actorless_loop_dyncall.elf.O2.elf"))
+         (c-act-m4b (sh/path-join cand-sub "actorless_loop_dyncall.m4b.O1.elf"))
+         (c-act-m4b2 (sh/path-join cand-sub "actorless_loop_dyncall.m4b.O2.elf"))
+         (c-nat-elf (sh/path-join cand-sub "native_actor.elf.O1.elf"))
+         (c-nat-m4b (sh/path-join cand-sub "native_actor.m4b.O1.elf"))
+         (c-nat-m4b2 (sh/path-join cand-sub "native_actor.m4b.O2.elf"))
+         (b-act-elf (if (fx> (len base-sub) 0) (sh/path-join base-sub "actorless_loop_dyncall.elf.O1.elf") ""))
+         (r1 (sc-check-run-output "runtime-actorless-elf-O1" c-act-elf "actorless:247"))
+         (r1b (sc-check-run-output "runtime-actorless-elf-O2" c-act-elf2 "actorless:247"))
+         (r2 (sc-check-run-output "runtime-actorless-m4b-O1" c-act-m4b "actorless:247"))
+         (r2b (sc-check-run-output "runtime-actorless-m4b-O2" c-act-m4b2 "actorless:247"))
+         (r3 (sc-check-run-output "runtime-native-actor-elf-O1" c-nat-elf "native-actor:25150"))
+         (r4 (sc-check-run-output "runtime-native-actor-m4b-O1" c-nat-m4b "native-actor:25150"))
+         (r4b (sc-check-run-output "runtime-native-actor-m4b-O2" c-nat-m4b2 "native-actor:25150"))
+         (r5 (if (null strace-bin)
+               (sc-emit "runtime-syscalls-actorless" "skip" "strace not found")
+               (let ((ct (sc-trace-threads-syscalls strace-bin c-act-elf "actorless:247")))
+                 (if (not (at ct 0))
+                   (sc-emit "runtime-syscalls-actorless" "fail" (cat "candidate strace failed: " (at ct 3)))
+                   (let ((c-cl (at ct 1))
+                         (c-ar (at ct 2)))
+                     (cond
+                       ((not (fx= c-cl 0))
+                        (sc-emit "runtime-syscalls-actorless" "fail"
+                                 (cat "unexpected thread creation in actorless binary: " (at ct 3))))
+                       ((and (fx> (len b-act-elf) 0) (sh/exec-p b-act-elf))
+                        (let ((bt (sc-trace-threads-syscalls strace-bin b-act-elf "actorless:247")))
+                          (if (and (at bt 0) (fx= c-cl (at bt 1)) (fx= c-ar (at bt 2)))
+                            (sc-emit "runtime-syscalls-actorless" "pass"
+                                     (cat "matches baseline exactly: " (at ct 3)))
+                            (sc-emit "runtime-syscalls-actorless" "fail"
+                                     (cat "syscall mismatch base=(" (at bt 3) ") cand=(" (at ct 3) ")")))))
+                       (t
+                        (sc-emit "runtime-syscalls-actorless" "skip"
+                                 (cat "baseline actorless ELF absent; candidate observed " (at ct 3)))))))))))
+    (list r1 r1b r2 r2b r3 r4 r4b r5)))
+
+;; ---------------------------------------------------------------------------
+;; JSON Evidence Report Writer
+;; ---------------------------------------------------------------------------
+
+;; Converts a list of check records #(id status detail) into a vector of JSON-encodable maps.
+(def sc-recs-to-json (recs acc)
+  (if (null recs)
+    (apply vec (reverse acc))
+    (let ((r (car recs)))
+      (sc-recs-to-json (cdr recs)
+                       (cons (map "id" (at r 0)
+                                  "status" (at r 1)
+                                  "detail" (at r 2))
+                             acc)))))
+
+;; Converts a list of supplementary timing pairs #(name ms) into a vector of JSON-encodable maps.
+(def sc-timings-to-json (timings acc)
+  (if (null timings)
+    (apply vec (reverse acc))
+    (let ((trec (car timings)))
+      (sc-timings-to-json (cdr timings)
+                          (cons (map "artifact" (at trec 0)
+                                     "compile_ms" (at trec 1))
+                                acc)))))
+
+;; Writes a structured JSON report atomically to report-path when non-empty.
+(def sc-write-report-json (report-path head-sha recs counts timings strict-p) (!io !fs !try)
+  (if (fx= (len report-path) 0)
+    t
+    (let* ((obj (map "head_commit" head-sha
+                     "strict" (j/json-bool strict-p)
+                     "summary" (map "pass" (at counts 0)
+                                    "fail" (at counts 1)
+                                    "skip" (at counts 2))
+                     "checks" (sc-recs-to-json recs nil)
+                     "supplementary_timings_non_gating" (sc-timings-to-json timings nil)))
+           (txt (cat (j/encode-pretty obj) "\n")))
+      (if (sh/write-atomic report-path txt 420)
+        (progn
+          (print (cat "[REPORT] wrote " report-path))
+          t)
+        (progn
+          (print-err (cat "[ERROR] failed to write JSON report: " report-path))
+          nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Main Entry Point
+;; ---------------------------------------------------------------------------
+
+;; Returns git rev-parse HEAD for repo, or "unknown" on failure.
+(def sc-git-head (git-bin repo) !exec
+  (let ((res (sh/exec-cmd (list git-bin "-C" repo "rev-parse" "HEAD") "")))
+    (if (fx= (at res 0) 0) (s/trim (at res 1)) "unknown")))
+
+;; Resolves a default path when explicit is empty.
+(def sc-or-default (explicit fallback)
+  (if (and (stringp explicit) (fx> (len explicit) 0)) explicit fallback))
+
+;; Executes the --record-fixtures workflow to snapshot private testdata/ ELFs and sha256.txt.
+(def sc-run-record-mode (record-dir cli-bin comp-bin testdata-dir report-path head-sha strict-p) (!io !fs !exec !try)
+  (cond
+    ((not (sh/mkdir-p record-dir))
+     (print-err (cat "[ERROR] cannot create record directory: " record-dir))
+     2)
+    ((not (sh/exec-p cli-bin))
+     (print-err (cat "[ERROR] CLI not executable: " cli-bin))
+     2)
+    ((not (sh/exec-p comp-bin))
+     (print-err (cat "[ERROR] compiler not executable: " comp-bin))
+     2)
+    (t
+     (let* ((jobs (sc-expand-matrix (sc-private-fixtures testdata-dir) nil))
+            (res (sc-record-matrix-loop jobs cli-bin comp-bin record-dir nil nil nil))
+            (recs (at res 0))
+            (sha-lines (at res 1))
+            (timings (at res 2))
+            (sha-path (sh/path-join record-dir "sha256.txt"))
+            (sha-txt (cat (s/join-nonempty sha-lines "\n") "\n"))
+            (w-ok (sh/write-atomic sha-path sha-txt 420))
+            (r-sha (if w-ok
+                     (sc-emit "record-sha256-manifest" "pass" (cat "wrote " (str (length sha-lines)) " entries to " sha-path))
+                     (sc-emit "record-sha256-manifest" "fail" (cat "failed to write " sha-path))))
+            (all-recs (append recs (list r-sha)))
+            (counts (sc-count-loop all-recs 0 0 0)))
+       (print (cat "SUMMARY: pass=" (str (at counts 0)) " fail=" (str (at counts 1)) " skip=" (str (at counts 2))))
+       (sc-write-report-json report-path head-sha all-recs counts timings strict-p)
+       (if (or (fx> (at counts 1) 0) (and strict-p (fx> (at counts 2) 0))) 1 0)))))
+
+;; Runs all configured verification gates and returns the process exit status.
+(def sc-run-verify (opts git-bin strace-bin) (!io !fs !exec !try)
+  (let* ((repo-raw (get opts "repo-dir"))
+         (repo (if (fx> (len repo-raw) 0) repo-raw (sh/cwd)))
+         (base-ref (get opts "base-ref"))
+         (allow-paths (get opts "allow-path"))
+         (base-dir (get opts "baseline-dir"))
+         (cand-dir (sc-or-default (get opts "candidate-dir") (sh/path-join repo "build")))
+         (cand-comp (sc-or-default (get opts "compiler") (sh/path-join cand-dir "alien-compiler")))
+         (cand-cli (sc-or-default (get opts "cli") (sh/path-join cand-dir "alien")))
+         (cand-run (sc-or-default (get opts "runner") (sh/path-join cand-dir "alien-run")))
+         (testdata-dir (sc-or-default (get opts "testdata-dir") (sh/path-join repo "experiments/beam/testdata")))
+         (record-dir (get opts "record-fixtures"))
+         (cmp-fix-dir (get opts "compare-fixtures"))
+         (cmp-base-elfs-arg (get opts "compare-baseline-elfs"))
+         (default-base-elfs (sh/path-join base-dir "elf"))
+         (cmp-base-elfs
+           (cond
+             ((fx> (len cmp-base-elfs-arg) 0) cmp-base-elfs-arg)
+             ((sh/file-p (sh/path-join default-base-elfs "sha256.txt"))
+              default-base-elfs)
+             (t "")))
+         (skip-binary (get opts "skip-binary"))
+         (skip-runtime (get opts "skip-runtime"))
+         (strict-p (get opts "strict"))
+         (keep-work (get opts "keep-work"))
+         (report-path (get opts "report-json"))
+         (head-sha (sc-git-head git-bin repo)))
+    (print (cat "=== stock-cost-check (commit=" (sc-short-sha head-sha) " repo=" repo ") ==="))
+    (print "--- preflight ---")
+    (print (cat "  found    git: " git-bin))
+    (if (null strace-bin)
+      (print "  MISSING  strace (runtime syscall check will [SKIP])")
+      (print (cat "  found    strace: " strace-bin)))
+    (print "--- end preflight ---")
+    (if (fx> (len record-dir) 0)
+      (let ((rec-cli (sc-or-default (get opts "cli") (sh/path-join base-dir "alien")))
+            (rec-comp (sc-or-default (get opts "compiler") (sh/path-join base-dir "alien-compiler"))))
+        (sc-run-record-mode record-dir rec-cli rec-comp testdata-dir report-path head-sha strict-p))
+      (let* ((r-src (sc-check-source-allowlist git-bin repo base-ref allow-paths))
+             (r-hooks (sc-check-no-beam-hooks repo))
+             (r-asm (sc-check-assembled repo))
+             (src-recs (list r-src r-hooks r-asm)))
+        (if skip-binary
+          (let* ((r-sb (sc-emit "binary-and-fixture-parity" "skip" "disabled via --skip-binary"))
+                 (r-sr (sc-emit "runtime-parity" "skip" "disabled via --skip-binary"))
+                 (all-recs (append src-recs (list r-sb r-sr)))
+                 (counts (sc-count-loop all-recs 0 0 0)))
+            (print (cat "SUMMARY: pass=" (str (at counts 0)) " fail=" (str (at counts 1)) " skip=" (str (at counts 2))))
+            (sc-write-report-json report-path head-sha all-recs counts nil strict-p)
+            (if (or (fx> (at counts 1) 0) (and strict-p (fx> (at counts 2) 0))) 1 0))
+          (let* ((work-arg (get opts "work-dir"))
+                 (auto-work (fx= (len work-arg) 0))
+                 (work-dir (if auto-work (sh/mktemp-dir "beam-stock-check") work-arg)))
+            (if (or (null work-dir) (not (sh/mkdir-p work-dir)))
+              (progn
+                (print-err "[ERROR] failed to create isolated work directory")
+                2)
+              (let* ((base-sub (sh/path-join work-dir "base-testdata"))
+                     (cand-sub (sh/path-join work-dir "cand-testdata"))
+                     (belf-sub (sh/path-join work-dir "cand-baseline-elfs"))
+                     (_m1 (sh/mkdir-p base-sub))
+                     (_m2 (sh/mkdir-p cand-sub))
+                     (_m3 (sh/mkdir-p belf-sub))
+                     (bin-recs (sc-check-stock-binaries base-dir cand-comp cand-cli cand-run))
+                     (priv-jobs (sc-expand-matrix (sc-private-fixtures testdata-dir) nil))
+                     (priv-res (if (fx> (len cmp-fix-dir) 0)
+                                 (sc-compare-matrix-vs-dir priv-jobs cand-cli cand-comp cmp-fix-dir cand-sub "fixture-" nil nil)
+                                 (sc-compare-matrix-live priv-jobs
+                                                         (sh/path-join base-dir "alien")
+                                                         (sh/path-join base-dir "alien-compiler")
+                                                         cand-cli cand-comp base-sub cand-sub nil nil)))
+                     (priv-recs (at priv-res 0))
+                     (priv-timings (at priv-res 1))
+                     (belf-res (if (fx> (len cmp-base-elfs) 0)
+                                 (let ((bjobs (sc-expand-matrix (sc-pinned-baseline-fixtures repo) nil)))
+                                   (sc-compare-matrix-vs-dir bjobs cand-cli cand-comp cmp-base-elfs belf-sub "baseline-elf-" nil nil))
+                                 (vec nil nil)))
+                     (belf-recs (at belf-res 0))
+                     (belf-timings (at belf-res 1))
+                     (rt-recs (if skip-runtime
+                                (list (sc-emit "runtime-parity" "skip" "disabled via --skip-runtime"))
+                                (sc-check-runtime strace-bin
+                                                  (if (fx> (len cmp-fix-dir) 0) cmp-fix-dir base-sub)
+                                                  cand-sub)))
+                     (all-recs (append src-recs (append bin-recs (append priv-recs (append belf-recs rt-recs)))))
+                     (all-timings (append priv-timings belf-timings))
+                     (counts (sc-count-loop all-recs 0 0 0)))
+                (if (and auto-work (not keep-work))
+                  (sh/rm-rf work-dir)
+                  (print (cat "[INFO] scratch work dir retained: " work-dir)))
+                (print (cat "SUMMARY: pass=" (str (at counts 0)) " fail=" (str (at counts 1)) " skip=" (str (at counts 2))))
+                (sc-write-report-json report-path head-sha all-recs counts all-timings strict-p)
+                (if (or (fx> (at counts 1) 0) (and strict-p (fx> (at counts 2) 0))) 1 0)))))))))
+
+;; Native script entry point invoked by alien-run or compiled ELF binary.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (parsed (cli/parse-args args (sc-cli-specs))))
+    (if (not (cli/ok-p parsed))
+      (progn
+        (print-err (cat "[ERROR] " (cdr parsed)))
+        (sc-print-usage)
+        2)
+      (let ((opts (cdr parsed)))
+        (if (get opts "help")
+          (progn
+            (sc-print-usage)
+            0)
+          (let ((git-bin (sh/sys-which "git"))
+                (strace-bin (sh/sys-which "strace")))
+            (if (null git-bin)
+              (progn
+                (print-err "[ERROR] preflight failed: git not found in /usr/bin, /bin, or /usr/local/bin")
+                2)
+              (sc-run-verify opts git-bin strace-bin))))))))
