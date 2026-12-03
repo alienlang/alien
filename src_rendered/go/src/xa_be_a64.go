@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 542 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 544 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7145,37 +7145,59 @@ func xaBeA64EmitFprBinop(ffOp any, dstXloc any, opA any, opB any, locMap any, vm
 	return xaBeA64StoreFpr(dstXloc, rD, fr, s2)
 }
 
-// Lower `l.fma` directly to single-rounding ARMv8 `fmadd-s` / `fmadd-d` without clobbering live FPRs.
+// Find the allocated FPR of an AIR operand, or report that it needs materialization.
+func xaBeA64OpFprReg(op any, locMap any, vmap any, fr any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr))
+	} else {
+		return -1
+	}
+}
+
+// Feed allocated operands directly to FMADD. Use d30/d31 for missing inputs and borrow
+// a third register only when all inputs and the result lack registers.
 func xaBeA64EmitFma(dstXloc any, d0Ty any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	f32P := alEqual(alStr(d0Ty), "f32")
 	ety := func() any { if alTruthy(f32P) { return "f32" }; return "f64" }()
 	dx := xaBeA64OpFprId(dstXloc)
-	ax := func() any { if alEq(xaAirVOpTag(opA), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opA), locMap, vmap, fr)) }; return -1 }()
-	bx := func() any { if alEq(xaAirVOpTag(opB), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opB), locMap, vmap, fr)) }; return -1 }()
-	cx := func() any { if alEq(xaAirVOpTag(opC), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) }; return -1 }()
+	ax := xaBeA64OpFprReg(opA, locMap, vmap, fr)
+	bx := xaBeA64OpFprReg(opB, locMap, vmap, fr)
+	cx := xaBeA64OpFprReg(opC, locMap, vmap, fr)
 	rD := func() any { if (dx >= 0) { return dx }; return 30 }()
-	fmaOp := func() any { if alTruthy(f32P) { return alSym("fmadd-s") }; return alSym("fmadd-d") }()
-	s1 := func() any {
-	if ((ax >= 0) && (!(ax == 30)) && (!(ax == 31))) {
-		__th_1 := st
-		__th_2 := xaBeA64LoadOpFprTyped(opB, ety, 30, locMap, vmap, fr, dataMap, __th_1)
-		__th_3 := xaBeA64LoadOpFprTyped(opC, ety, 31, locMap, vmap, fr, dataMap, __th_2)
-		return xaBeA64Emit([]any{fmaOp, rD, ax, 30, 31}, __th_3)
+	ra := func() any { if (ax >= 0) { return ax }; return 30 }()
+	rb := func() any { if (bx >= 0) { return bx }; return func() any { if (ax < 0) { return 31 }; return 30 }() }()
+	borrowP := ((cx < 0) && (ax < 0) && (bx < 0) && (dx < 0))
+	rc := func() any {
+	if (cx >= 0) {
+		return cx
+	} else if ((ax >= 0) && (bx >= 0)) {
+		return 30
+	} else if ((ax >= 0) || (bx >= 0)) {
+		return 31
+	} else if alTruthy(borrowP) {
+		return xaBeA64PickFprTemp([]any{30, 31})
 	} else {
-		f0 := func() any { if (bx >= 0) { return []any{bx, rD} }; return []any{rD} }()
-		forb := func() any { if (cx >= 0) { return alCons(cx, f0) }; return f0 }()
-		t1 := xaBeA64PickFprTemp(forb)
-		tmp1 := xaBeA64FrTmp1(fr)
-		s0 := xaBeA64FprSaveSt(fr, 29, tmp1, t1, st)
-		__th_1 := s0
-		__th_2 := xaBeA64LoadOpFprTyped(opA, ety, t1, locMap, vmap, fr, dataMap, __th_1)
-		__th_3 := xaBeA64LoadOpFprTyped(opB, ety, 30, locMap, vmap, fr, dataMap, __th_2)
-		__th_4 := xaBeA64LoadOpFprTyped(opC, ety, 31, locMap, vmap, fr, dataMap, __th_3)
-		__th_5 := xaBeA64Emit([]any{fmaOp, rD, t1, 30, 31}, __th_4)
-		return xaBeA64FprRestSt(fr, t1, 29, tmp1, __th_5)
+		return dx
 	}
 }()
-	return xaBeA64StoreFpr(dstXloc, rD, fr, s1)
+	tmp1 := xaBeA64FrTmp1(fr)
+	s0 := func() any { if alTruthy(borrowP) { return xaBeA64FprSaveSt(fr, 29, tmp1, rc, st) }; return st }()
+	s1 := func() any { if (ax < 0) { return xaBeA64LoadOpFprTyped(opA, ety, ra, locMap, vmap, fr, dataMap, s0) }; return s0 }()
+	s2 := func() any { if (bx < 0) { return xaBeA64LoadOpFprTyped(opB, ety, rb, locMap, vmap, fr, dataMap, s1) }; return s1 }()
+	s3 := func() any { if (cx < 0) { return xaBeA64LoadOpFprTyped(opC, ety, rc, locMap, vmap, fr, dataMap, s2) }; return s2 }()
+	s4 := xaBeA64Emit([]any{func() any { if alTruthy(f32P) { return alSym("fmadd-s") }; return alSym("fmadd-d") }(), rD, ra, rb, rc}, s3)
+	s5 := func() any { if alTruthy(borrowP) { return xaBeA64FprRestSt(fr, rc, 29, tmp1, s4) }; return s4 }()
+	return xaBeA64StoreFpr(dstXloc, rD, fr, s5)
+}
+
+// Convert directly from an allocated FP source, materializing only spilled or immediate operands.
+func xaBeA64EmitFcvt(opc any, ety any, dst any, op any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	dx := xaBeA64OpFprId(dst)
+	rd := func() any { if (dx >= 0) { return dx }; return 30 }()
+	sx := xaBeA64OpFprReg(op, locMap, vmap, fr)
+	rs := func() any { if (sx >= 0) { return sx }; return rd }()
+	s0 := func() any { if (sx >= 0) { return st }; return xaBeA64LoadOpFprTyped(op, ety, rs, locMap, vmap, fr, dataMap, st) }()
+	return xaBeA64StoreFpr(dst, rd, fr, xaBeA64Emit([]any{opc, rd, rs}, s0))
 }
 
 // Emit `fcmp-d` (promoting f32 operands via `fcvt-ds`) into NZCV flags and return the normalized predicate.
@@ -8418,7 +8440,15 @@ func xaBeA64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 		sty := alStr(xaAirVOpType(srcOp, valtbl))
 		rD := func() any { if (xaBeA64OpGprId(d0Xloc) >= 0) { return xaBeA64OpGprId(d0Xloc) }; return 16 }()
 		st1 := xaBeA64LoadOpGpr(srcOp, rD, locMap, vmap, fr, nil, dataMap, st)
-		__th_1 := func() any { if alEqual(sty, "b1") { return xaBeA64Emit([]any{alSym("and-bm"), rD, rD, 0, 0}, st1) }; return xaBeA64WrapRegWidth(rD, sty, nil, st1) }()
+		__th_1 := func() any {
+	if (!(alEqual(sty, "b1"))) {
+		return xaBeA64WrapRegWidth(rD, sty, nil, st1)
+	} else if alTruthy(xaAirOptLCmpResultP(srcOp, valtbl)) {
+		return st1
+	} else {
+		return xaBeA64Emit([]any{alSym("and-bm"), rD, rD, 0, 0}, st1)
+	}
+}()
 		__th_2 := xaBeA64WrapRegWidth(rD, alStr(d0Ty), true, __th_1)
 		return xaBeA64StoreGpr(d0Xloc, rD, __th_2)
 	} else if alEqual(opstr, "l.sext") {
@@ -8765,19 +8795,9 @@ func xaBeA64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 		__th_3 := xaBeA64Emit([]any{alSym("scvtf-dx"), tx, 16}, __th_2)
 		return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_3)
 	} else if alEqual(opstr, "l.cvt.f32.f64") {
-		dx := xaBeA64OpFprId(d0Xloc)
-		tx := func() any { if (dx >= 0) { return dx }; return 30 }()
-		__th_1 := st
-		__th_2 := xaBeA64LoadOpFpr(alHead(args), tx, locMap, vmap, fr, dataMap, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("fcvt-sd"), tx, tx}, __th_2)
-		return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_3)
+		return xaBeA64EmitFcvt(alSym("fcvt-sd"), "f64", d0Xloc, alHead(args), locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "l.cvt.f64.f32") {
-		dx := xaBeA64OpFprId(d0Xloc)
-		tx := func() any { if (dx >= 0) { return dx }; return 30 }()
-		__th_1 := st
-		__th_2 := xaBeA64LoadOpFprTyped(alHead(args), "f32", tx, locMap, vmap, fr, dataMap, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("fcvt-ds"), tx, tx}, __th_2)
-		return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_3)
+		return xaBeA64EmitFcvt(alSym("fcvt-ds"), "f32", d0Xloc, alHead(args), locMap, vmap, fr, dataMap, st)
 	} else if alEqual(opstr, "l.popcnt") {
 		rD := func() any { if (xaBeA64OpGprId(d0Xloc) >= 0) { return xaBeA64OpGprId(d0Xloc) }; return 16 }()
 		dty := alStr(d0Ty)
@@ -11115,7 +11135,8 @@ func xaBeA64CompileFnOpts(airLFn any, fnLblMap any, dataMap any, cmod any, fastR
 		locMap := xaAirRaResLocMap(raRes)
 		useCntM := xaBeA64CountFnUsesBlks(blks, 0, nblks, map[any]any{})
 		bjoinM := xaBeA64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{})
-		emitOrd := xaBeA64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+		emitOrd0 := xaBeA64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+		emitOrd := alHead(xaAirOptLoopLayout(emitOrd0, blks, bmap, nil, nil))
 		fr0 := xaBeA64BuildFrameOpts(airLFn, mfn, raRes, nth(2, mirRes), nil)
 		em0 := xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr0, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, cmod1)
 		needRetry := alAnd(xaBeA64FrFramelessP(fr0), func() any { return xaBeA64IrUsesNegFpP(alHead(em0)) })
@@ -13167,7 +13188,7 @@ func xaBeA64Selftest() any {
 	pkCh0 := xaBeA64StreamFinishChunk(pkSst)
 	pkCh1 := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr([]any{[]any{alSym("lbl"), "ext_miss"}, []any{alSym("ret")}}, 0, xaBeA64StreamNew(0, nil)))
 	pkElf := xaBeA64ParMergePacked([]any{pkCh0, pkCh1}, []any{[]any{alSym("lbl"), "msg"}, []any{alSym("bytes"), "ok"}, []any{alSym("zeros"), 6}}, 0)
-	r5Ok := alAnd(xaBeA64PackedFarUnconditionalSelftest(), func() any { return alAnd(xaBeA64IrHasExactOpP(sbTrIr, []any{alSym("ldur-x"), 0, 29, -240}), func() any { return alAnd(xaBeA64IrHasExactOpP(sbTrIr, []any{alSym("bl"), "rt_arena_unwind_to_depth"}), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(sbTrIr, []any{alSym("bl"), "rt_arena_unwind_to"})))), func() any { return alAnd(xaBeA64InListP("rt_arena_unwind_to_depth", erNojit), func() any { return alAnd(xaBeA64IrHasExactOpP(irClo, []any{alSym("blr"), 16}), func() any { return alAnd(xaBeA64IrHasExactOpP(irClo, []any{alSym("bl"), "rt_call_clo"}), func() any { return alAnd(alEqual(nth(1, abiF64str), 1), func() any { return alAnd((nth(2, abiF64str) == nil), func() any { return alAnd(alEqual(nth(3, abiF64str), true), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_f64_to_str_raw") == nil)), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_ryu_format") == nil)), func() any { return alAnd(alEqual(xaBeA64InstWord([]any{alSym("madd"), 0, 1, 2, 3}, 0, map[any]any{}), 2600602656), func() any { return alAnd((!(bm0 == nil)), func() any { return alAnd((nth(0, bm0) == 0), func() any { return alAnd((xaListLen(immBm0) == 1), func() any { return alAnd(xaBeA64IrHasOpP(immBm0, alSym("orr-bm0")), func() any { return alAnd(xaBeA64IrHasExactOpP(peepOut, []any{alSym("mov-rr"), 3, 2}), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("mov-rr"), 0, 0})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("mov-rr"), 2, 3})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("add-i"), 1, 1, 0})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("b"), 10})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("ldur-x"), 4, 29, -24})))), func() any { return alAnd(xaBeA64IrHasExactOpP(peepOut, []any{alSym("stur-x"), 31, 29, -16}), func() any { return alAnd(xaBeA64IrHasExactOpP(peepOut, []any{alSym("ldur-x"), 0, 29, -16}), func() any { return alAnd(xaBeA64IrHasExactOpP(sd16Ir, []any{alSym("add-i"), 16, 0, 16}), func() any { return alAnd(xaBeA64IrHasExactOpP(sd16Ir, []any{alSym("str-rx"), 2, 16, 1, 1}), func() any { return alAnd(xaBeA64IrHasOpP(reverse(nth(0, alTail(ovfAddR))), alSym("adds-i")), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(reverse(nth(0, alTail(addcNegR))), alSym("subs-i"))))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(fmaIr, alSym("stur-d"))))), func() any { return alAnd(xaBeA64IrHasExactOpP(fmaIr, []any{alSym("fmadd-d"), 30, 1, 30, 31}), func() any { return alAnd(xaBeA64IrHasOpP(irR5Tst, alSym("tst-bm")), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(irR5Tst, alSym("and-bm"))))), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("ldp-off")), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("stp-off")), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("ldr-x")), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("str-x")), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(irR5Mcp, alSym("cmp-i"))))), func() any { return alAnd(xaBeA64IrHasOpP(irR5McpBig, alSym("cmp-i")), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5F64, []any{alSym("bl"), "rt_f64_to_str_raw"}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("stp-pre"), 29, 30, 31, -2}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("mov-rr"), 29, 31}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("bl"), "rt_err_i64_val"}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("brk"), 0}), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_print_backtrace") == nil)), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_bt_scan_any") == nil)), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_bt_scan_tbl") == nil)), func() any { return alAnd(alEqual(nth(2, btblA64), []any{alSym("u64"), 1112817986}), func() any { return alAnd((alHead(pkElf) > 65536), func() any { return r1Ok }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
+	r5Ok := alAnd(xaBeA64PackedFarUnconditionalSelftest(), func() any { return alAnd(xaBeA64IrHasExactOpP(sbTrIr, []any{alSym("ldur-x"), 0, 29, -240}), func() any { return alAnd(xaBeA64IrHasExactOpP(sbTrIr, []any{alSym("bl"), "rt_arena_unwind_to_depth"}), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(sbTrIr, []any{alSym("bl"), "rt_arena_unwind_to"})))), func() any { return alAnd(xaBeA64InListP("rt_arena_unwind_to_depth", erNojit), func() any { return alAnd(xaBeA64IrHasExactOpP(irClo, []any{alSym("blr"), 16}), func() any { return alAnd(xaBeA64IrHasExactOpP(irClo, []any{alSym("bl"), "rt_call_clo"}), func() any { return alAnd(alEqual(nth(1, abiF64str), 1), func() any { return alAnd((nth(2, abiF64str) == nil), func() any { return alAnd(alEqual(nth(3, abiF64str), true), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_f64_to_str_raw") == nil)), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_ryu_format") == nil)), func() any { return alAnd(alEqual(xaBeA64InstWord([]any{alSym("madd"), 0, 1, 2, 3}, 0, map[any]any{}), 2600602656), func() any { return alAnd((!(bm0 == nil)), func() any { return alAnd((nth(0, bm0) == 0), func() any { return alAnd((xaListLen(immBm0) == 1), func() any { return alAnd(xaBeA64IrHasOpP(immBm0, alSym("orr-bm0")), func() any { return alAnd(xaBeA64IrHasExactOpP(peepOut, []any{alSym("mov-rr"), 3, 2}), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("mov-rr"), 0, 0})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("mov-rr"), 2, 3})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("add-i"), 1, 1, 0})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("b"), 10})))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasExactOpP(peepOut, []any{alSym("ldur-x"), 4, 29, -24})))), func() any { return alAnd(xaBeA64IrHasExactOpP(peepOut, []any{alSym("stur-x"), 31, 29, -16}), func() any { return alAnd(xaBeA64IrHasExactOpP(peepOut, []any{alSym("ldur-x"), 0, 29, -16}), func() any { return alAnd(xaBeA64IrHasExactOpP(sd16Ir, []any{alSym("add-i"), 16, 0, 16}), func() any { return alAnd(xaBeA64IrHasExactOpP(sd16Ir, []any{alSym("str-rx"), 2, 16, 1, 1}), func() any { return alAnd(xaBeA64IrHasOpP(reverse(nth(0, alTail(ovfAddR))), alSym("adds-i")), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(reverse(nth(0, alTail(addcNegR))), alSym("subs-i"))))), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(fmaIr, alSym("stur-d"))))), func() any { return alAnd(xaBeA64IrHasExactOpP(fmaIr, []any{alSym("fmadd-d"), 30, 1, 2, 30}), func() any { return alAnd(xaBeA64IrHasOpP(irR5Tst, alSym("tst-bm")), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(irR5Tst, alSym("and-bm"))))), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("ldp-off")), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("stp-off")), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("ldr-x")), func() any { return alAnd(xaBeA64IrHasOpP(irR5Mcp, alSym("str-x")), func() any { return alAnd((!(alTruthy(xaBeA64IrHasOpP(irR5Mcp, alSym("cmp-i"))))), func() any { return alAnd(xaBeA64IrHasOpP(irR5McpBig, alSym("cmp-i")), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5F64, []any{alSym("bl"), "rt_f64_to_str_raw"}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("stp-pre"), 29, 30, 31, -2}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("mov-rr"), 29, 31}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("bl"), "rt_err_i64_val"}), func() any { return alAnd(xaBeA64IrHasExactOpP(irR5Trap, []any{alSym("brk"), 0}), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_print_backtrace") == nil)), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_bt_scan_any") == nil)), func() any { return alAnd((!(xaAirRtFindFn(xaAirModFuncs(shkF64), "rt_bt_scan_tbl") == nil)), func() any { return alAnd(alEqual(nth(2, btblA64), []any{alSym("u64"), 1112817986}), func() any { return alAnd((alHead(pkElf) > 65536), func() any { return r1Ok }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 	bjPr := xaAirParseStr("(air-module bj_mod (attrs privileged)\n                     (func bj_bug ((a i64) (b i64)) -> (i64)\n                       (attrs (effects div) (caps))\n                       (block entry ((a i64) (b i64))\n                         (= (c b1) (l.lt a b))\n                         (jump (j c)))\n                       (block j ((p b1))\n                         (br p (exit c) (retry)))\n                       (block retry ()\n                         (= (t1 b1) (l.eq a a))\n                         (jump (j t1)))\n                       (block exit ((res b1))\n                         (= (z i64) (l.zext res))\n                         (ret z))))")
 	bjMod := func() any { if alTruthy(alHead(bjPr)) { return alTail(bjPr) }; return func() any { panic(alCat("a64 bj parse: ", alTail(bjPr))) }() }()
 	bjFmap := xaSbPut("bj_bug", []any{"xfn_bj_bug", "xclo_bj_bug", 2}, map[any]any{})

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -133,19 +133,19 @@ export function xaAirRtDelSymLoop(xs: unknown, nm: unknown, acc: unknown): unkno
   }
 }
 
-/** Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine. */
+/** Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine. */
 export function xaAirRtMkSt(target: unknown, fnSigs: unknown, fnRets: unknown): unknown {
-  return [0n, null, null, [null, 0n, new Map(), 0n, new Map(), new Map(), new Map(), null, target, fnSigs, fnRets, null]];
+  return [0n, null, null, [0n, new Map(), new Map(), new Map(), null, target, fnSigs, fnRets, null], 0n, new Map(), null];
 }
 
 /** Reports whether the lowerer currently has an open basic block accepting instructions. */
 export function xaAirRtStOpenP(st: unknown): unknown {
-  return al_bool((!(al_vec_ref(al_vec_ref(st, 3n), 0n) === null)));
+  return al_bool((!(al_vec_ref(st, 6n) === null)));
 }
 
 /** Returns the label name of the currently open basic block, or nil when closed. */
 export function xaAirRtStBname(st: unknown): unknown {
-  const b = al_vec_ref(al_vec_ref(st, 3n), 0n);
+  const b = al_vec_ref(st, 6n);
   if ((b === null)) {
     return null;
   } else {
@@ -155,7 +155,7 @@ export function xaAirRtStBname(st: unknown): unknown {
 
 /** Returns the SSA block-parameter list of the currently open basic block, or nil when closed. */
 export function xaAirRtStBparams(st: unknown): unknown {
-  const b = al_vec_ref(al_vec_ref(st, 3n), 0n);
+  const b = al_vec_ref(st, 6n);
   if ((b === null)) {
     return null;
   } else {
@@ -165,7 +165,7 @@ export function xaAirRtStBparams(st: unknown): unknown {
 
 /** Returns the attribute list (e.g. loop-header) of the currently open basic block. */
 export function xaAirRtStBattrs(st: unknown): unknown {
-  const b = al_vec_ref(al_vec_ref(st, 3n), 0n);
+  const b = al_vec_ref(st, 6n);
   if ((b === null)) {
     return null;
   } else {
@@ -188,106 +188,101 @@ export function xaAirRtStVid(st: unknown): unknown {
   return al_vec_ref(st, 0n);
 }
 
-/** Returns the next basic-block-ID counter from the cold state. */
+/** Returns the next basic-block-ID counter from the hot state. */
 export function xaAirRtStBid(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 1n);
+  return al_vec_ref(st, 4n);
 }
 
 /** Returns the map of already-allocated SSA value and block names to prevent collisions. */
 export function xaAirRtStUsed(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 2n);
+  return al_vec_ref(st, 5n);
 }
 
 /** Returns the next lexical variable slot-ID counter from the cold state. */
 export function xaAirRtStSid(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 3n);
+  return al_vec_ref(al_vec_ref(st, 3n), 0n);
 }
 
 /** Returns the lexical variable-name to slot-ID map active at the current program point. */
 export function xaAirRtStEnv(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 4n);
+  return al_vec_ref(al_vec_ref(st, 3n), 1n);
 }
 
 /** Returns the slot-ID to AIR type map for all lexical variables in the current routine. */
 export function xaAirRtStStys(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 5n);
+  return al_vec_ref(al_vec_ref(st, 3n), 2n);
 }
 
 /** Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions. */
 export function xaAirRtStSvals(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 6n);
+  return al_vec_ref(al_vec_ref(st, 3n), 3n);
 }
 
 /** Returns the stack of enclosing while-loop descriptors used to lower break and continue. */
 export function xaAirRtStLoops(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 7n);
+  return al_vec_ref(al_vec_ref(st, 3n), 4n);
 }
 
 /** Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection. */
 export function xaAirRtStTarget(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 8n);
+  return al_vec_ref(al_vec_ref(st, 3n), 5n);
 }
 
 /** Returns the module-wide routine-name to return-type-list map for call lowering. */
 export function xaAirRtStSigs(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 9n);
+  return al_vec_ref(al_vec_ref(st, 3n), 6n);
 }
 
 /** Returns the declared return-type list of the routine currently being lowered. */
 export function xaAirRtStRets(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 10n);
+  return al_vec_ref(al_vec_ref(st, 3n), 7n);
 }
 
 /** Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters. */
 export function xaAirRtStAsids(st: unknown): unknown {
-  return al_vec_ref(al_vec_ref(st, 3n), 11n);
+  return al_vec_ref(al_vec_ref(st, 3n), 8n);
 }
 
-/** Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists. */
+/** Functionally replaces the 9-slot cold state vector while keeping all hot slots. */
 export function xaAirRtStWithCold(st: unknown, ncold: unknown): unknown {
-  return [al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), ncold];
+  return [al_vec_ref(st, 0n), al_vec_ref(st, 1n), al_vec_ref(st, 2n), ncold, al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n)];
 }
 
 /** Updates the open basic block descriptor, current instruction list, and closed block list. */
 export function xaAirRtStSetBlk(st: unknown, cbid: unknown, bname: unknown, bparams: unknown, battrs: unknown, instsRev: unknown, fblksRev: unknown): unknown {
-  const c = al_vec_ref(st, 3n);
-  const cblk = ((cbid === null) ? null : [bname, bparams, battrs]);
-  const nc = [cblk, al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)];
-  return [al_vec_ref(st, 0n), instsRev, fblksRev, nc];
+  return [al_vec_ref(st, 0n), instsRev, fblksRev, al_vec_ref(st, 3n), al_vec_ref(st, 4n), al_vec_ref(st, 5n), ((cbid === null) ? null : [bname, bparams, battrs])];
 }
 
 /** Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name. */
 export function xaAirRtStSetIds(st: unknown, vid: unknown, bid: unknown, used: unknown): unknown {
-  const c = al_vec_ref(st, 3n);
-  const nc = [al_vec_ref(c, 0n), bid, used, al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)];
-  return [vid, al_vec_ref(st, 1n), al_vec_ref(st, 2n), nc];
+  return [vid, al_vec_ref(st, 1n), al_vec_ref(st, 2n), al_vec_ref(st, 3n), bid, used, al_vec_ref(st, 6n)];
 }
 
 /** Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes. */
 export function xaAirRtStSetVars(st: unknown, sidCnt: unknown, env: unknown, stys: unknown, svals: unknown, asids: unknown): unknown {
   const c = al_vec_ref(st, 3n);
-  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), sidCnt, env, stys, svals, al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), asids]);
+  return xaAirRtStWithCold(st, [sidCnt, env, stys, svals, al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), asids]);
 }
 
 /** Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins). */
 export function xaAirRtStSetSvals(st: unknown, svals: unknown): unknown {
   const c = al_vec_ref(st, 3n);
-  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), svals, al_vec_ref(c, 7n), al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)]);
+  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), svals, al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n)]);
 }
 
 /** Replaces the active while-loop stack when entering or leaving a loop body. */
 export function xaAirRtStSetLoops(st: unknown, loops: unknown): unknown {
   const c = al_vec_ref(st, 3n);
-  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), al_vec_ref(c, 4n), al_vec_ref(c, 5n), al_vec_ref(c, 6n), loops, al_vec_ref(c, 8n), al_vec_ref(c, 9n), al_vec_ref(c, 10n), al_vec_ref(c, 11n)]);
+  return xaAirRtStWithCold(st, [al_vec_ref(c, 0n), al_vec_ref(c, 1n), al_vec_ref(c, 2n), al_vec_ref(c, 3n), loops, al_vec_ref(c, 5n), al_vec_ref(c, 6n), al_vec_ref(c, 7n), al_vec_ref(c, 8n)]);
 }
 
 /** Probes prefixed numeric candidates until finding an unused SSA value or block name. */
 export function xaAirRtFreshNameLoop(pfx: unknown, id: unknown, used: unknown): unknown {
   const cand = (pfx + numberToString(id));
-  if ((xaSbGet(cand, used) === null)) {
-    return [cand, al_wrap((id + 1n)), xaSbPut(cand, true, used)];
-  } else {
+  if (al_truthy(xaSbHasP(cand, used))) {
     return xaAirRtFreshNameLoop(pfx, al_wrap((id + 1n)), used);
+  } else {
+    return [cand, al_wrap((id + 1n)), xaSbPut(cand, true, used)];
   }
 }
 
@@ -313,7 +308,7 @@ export function xaAirRtPushInst(ins: unknown, st: unknown): unknown {
   if ((!al_truthy(xaAirRtStOpenP(st)))) {
     return st;
   } else {
-    return [al_vec_ref(st, 0n), cons(ins, al_vec_ref(st, 1n)), al_vec_ref(st, 2n), al_vec_ref(st, 3n)];
+    return [al_vec_ref(st, 0n), cons(ins, al_vec_ref(st, 1n)), al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n), al_vec_ref(st, 5n), al_vec_ref(st, 6n)];
   }
 }
 
@@ -327,12 +322,16 @@ export function xaAirRtCloseBlk(term: unknown, st: unknown): unknown {
   }
 }
 
-/** Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state). */
+/**
+ * Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+ * name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
+ */
 export function xaAirRtEmit1Attrs(pfx: unknown, ty: unknown, op: unknown, args: unknown, attrs: unknown, st: unknown): unknown {
-  const vr = xaAirRtFreshVal(pfx, st);
-  const vn = head(vr);
+  const r = xaAirRtFreshNameLoop(pfx, al_vec_ref(st, 0n), al_vec_ref(st, 5n));
+  const vn = head(r);
   const ins = xaAirMkInst([[vn, ty]], op, args, null, null, attrs);
-  return cons(cons([sym("var"), vn], ty), xaAirRtPushInst(ins, tail(vr)));
+  const insts = ((al_vec_ref(st, 6n) === null) ? al_vec_ref(st, 1n) : cons(ins, al_vec_ref(st, 1n)));
+  return cons(cons([sym("var"), vn], ty), [nth(1n, r), insts, al_vec_ref(st, 2n), al_vec_ref(st, 3n), al_vec_ref(st, 4n), nth(2n, r), al_vec_ref(st, 6n)]);
 }
 
 /** Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state). */
@@ -2753,9 +2752,12 @@ export function xaAirRtBcloTable(): unknown {
   return m1;
 }
 
-/** Records a referenced builtin closure label once if present in the builtin-closure table. */
+/**
+ * Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+ * starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
+ */
 export function xaAirRtAddBclo(lbl: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
-  if ((stringp(lbl) && (!(xaSbGet(lbl, tbl) === null)) && (xaSbGet(lbl, seen) === null))) {
+  if ((stringp(lbl) && al_truthy(stringEqAt(lbl, 0n, "rt_clo_")) && al_truthy(xaSbHasP(lbl, tbl)) && (!(al_truthy(xaSbHasP(lbl, seen)))))) {
     return cons(xaSbPut(lbl, true, seen), cons(lbl, acc));
   } else {
     return cons(seen, acc);
@@ -3228,8 +3230,11 @@ export function xaAirRtRawFilterForms(forms: unknown, visited: unknown, acc: unk
   }
 }
 
-/** Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map). */
-export function xaAirRtShakenModFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, fixEffP: unknown): unknown {
+/**
+ * Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+ * so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+ */
+export function xaAirRtShakenRawFromRefs(target: unknown, uRefs: unknown, extraRoots: unknown): unknown {
   const forms = xaAirRtFullMergedForms();
   const maps = xaAirRtRawBuildMapsAndLbls(forms, new Map(), new Map(), xaAirRtDefaultSigs(), null, new Map());
   const bodyM = nth(0n, maps);
@@ -3242,9 +3247,91 @@ export function xaAirRtShakenModFromRefsOpts(target: unknown, uRefs: unknown, ex
   const bcloTbl = xaAirRtBcloTable();
   const visited = xaAirRtRawWorklist(wl0, new Map(), aliasM, bodyM, target, bcloTbl);
   const keptForms = xaAirRtRawFilterForms(forms, visited, null);
-  const df = xaAirRtLowerModItems(keptForms, target, sigs, null, null);
-  const fns = (al_truthy(fixEffP) ? xaAirLFixEffectsOpts(tail(df), true) : tail(df));
-  return cons(xaAirMkMod("xa_rt_full", head(df), fns, ["privileged"]), lblMap);
+  const dr = xaAirRtSplitModItems(keptForms, null, null);
+  return [head(dr), tail(dr), sigs, lblMap];
+}
+
+/** Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map). */
+export function xaAirRtShakenModFromRefsOpts(target: unknown, uRefs: unknown, extraRoots: unknown, fixEffP: unknown): unknown {
+  const raw = xaAirRtShakenRawFromRefs(target, uRefs, extraRoots);
+  const fns0 = xaAirRtLowerRoutines(nth(1n, raw), target, nth(2n, raw));
+  const fns = (al_truthy(fixEffP) ? xaAirLFixEffectsOpts(fns0, true) : fns0);
+  return cons(xaAirMkMod("xa_rt_full", nth(0n, raw), fns, ["privileged"]), nth(3n, raw));
+}
+
+/**
+ * Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+ * lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+ */
+export function xaAirRtFullRawAndLblMap(): unknown {
+  const forms = xaAirRtFullMergedForms();
+  const sigs = xaAirRtScanModSigs(forms, xaAirRtDefaultSigs());
+  const dr = xaAirRtSplitModItems(forms, null, null);
+  return [head(dr), tail(dr), sigs, xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(forms, new Map()))];
+}
+
+/** Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups). */
+export function xaAirRtRformNamesMap(rforms: unknown, m: unknown): unknown {
+  if ((rforms === null)) {
+    return m;
+  } else {
+    const nm = xaAirRtRoutineName(head(rforms));
+    return xaAirRtRformNamesMap(tail(rforms), (stringp(nm) ? xaSbPut(nm, true, m) : m));
+  }
+}
+
+/**
+ * Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+ * of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+ */
+export function xaAirRtFnBcloList(fn: unknown, tbl: unknown): unknown {
+  const blks = xaAirFnBlocks(fn);
+  return reverse(tail(xaAirRtCollectBlksBclos(blks, 0n, xaAirVNblks(blks), tbl, new Map(), null)));
+}
+
+/** Per-function builtin-closure label lists for a lowered function list (module order). */
+export function xaAirRtFnsBcloLists(fns: unknown, tbl: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtFnsBcloLists(tail(fns), tbl, cons(xaAirRtFnBcloList(head(fns), tbl), acc));
+  }
+}
+
+/** Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair. */
+export function xaAirRtMergeBcloList(xs: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return cons(seen, acc);
+  } else if (al_truthy(xaSbHasP(head(xs), seen))) {
+    return xaAirRtMergeBcloList(tail(xs), seen, acc);
+  } else {
+    return xaAirRtMergeBcloList(tail(xs), xaSbPut(head(xs), true, seen), cons(head(xs), acc));
+  }
+}
+
+/**
+ * Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+ * matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+ */
+export function xaAirRtMergeFnBcloLists(lists: unknown, seen: unknown, acc: unknown): unknown {
+  if ((lists === null)) {
+    return cons(seen, acc);
+  } else {
+    const m = xaAirRtMergeBcloList(head(lists), seen, acc);
+    return xaAirRtMergeFnBcloLists(tail(lists), head(m), tail(m));
+  }
+}
+
+/**
+ * Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+ * (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+ */
+export function xaAirRtBcloRefsFromFnLists(fnLists: unknown, data: unknown, cmod: unknown, tbl: unknown): unknown {
+  const r0 = xaAirRtMergeFnBcloLists(fnLists, new Map(), null);
+  const r1 = xaAirRtScanSexpBclos(data, tbl, head(r0), tail(r0));
+  const r2 = ((cmod === null) ? r1 : xaAirRtScanSexpBclos(xaCmodXcmdata(cmod), tbl, head(r1), tail(r1)));
+  const r3 = ((cmod === null) ? r2 : xaAirRtScanSexpBclos(xaCmodXcmquos(cmod), tbl, head(r2), tail(r2)));
+  return reverse(tail(r3));
 }
 
 export function xaAirRtShakenModAndLblMapOpts(target: unknown, userLmod: unknown, extraRoots: unknown, fixEffP: unknown): unknown {

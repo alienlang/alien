@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 367 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 376 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -80,16 +80,6 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
-	}
-}
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
 	}
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
@@ -883,27 +873,45 @@ func xaAirRaMfnAttrs(f any) any {
 }
 
 // Canonicalizes AIR value types (including narrow ints, f32/f64, and vector forms) to allocator rep strings.
+// Already-canonical lowercase spellings (the common case) return without allocating a downcased copy.
 func xaAirRaNormRep(ty any) any {
-	if symbolp(ty) {
-		return xaAirRaNormRep(stringDowncase(symbolToString(ty)))
-	} else if stringp(ty) {
-		s := stringDowncase(ty)
-		if alEqual(s, "val") {
+	if stringp(ty) {
+		if alEqual(ty, "val") {
 			return "val"
-		} else if (alEqual(s, "i64") || alEqual(s, "i32") || alEqual(s, "i16") || alEqual(s, "i8")) {
+		} else if alEqual(ty, "i64") {
 			return "i64"
-		} else if (alEqual(s, "f64") || alEqual(s, "f32")) {
-			return "f64"
-		} else if alEqual(s, "ptr") {
+		} else if alEqual(ty, "ptr") {
 			return "ptr"
-		} else if alEqual(s, "b1") {
+		} else if alEqual(ty, "f64") {
+			return "f64"
+		} else if alEqual(ty, "b1") {
 			return "b1"
-		} else if alEqual(s, "simd") {
-			return "simd"
 		} else {
-			return "val"
+			return xaAirRaNormRepSlow(ty)
 		}
+	} else if symbolp(ty) {
+		return xaAirRaNormRep(stringDowncase(symbolToString(ty)))
 	} else if (pairp(ty) && (alEqual(alHead(ty), alSym("vec")) || alEqual(alHead(ty), alSym("v")))) {
+		return "simd"
+	} else {
+		return "val"
+	}
+}
+
+// Case-insensitive fallback of `xa-air-ra-norm-rep` for string types outside the canonical fast path.
+func xaAirRaNormRepSlow(ty any) any {
+	s := stringDowncase(ty)
+	if alEqual(s, "val") {
+		return "val"
+	} else if (alEqual(s, "i64") || alEqual(s, "i32") || alEqual(s, "i16") || alEqual(s, "i8")) {
+		return "i64"
+	} else if (alEqual(s, "f64") || alEqual(s, "f32")) {
+		return "f64"
+	} else if alEqual(s, "ptr") {
+		return "ptr"
+	} else if alEqual(s, "b1") {
+		return "b1"
+	} else if alEqual(s, "simd") {
 		return "simd"
 	} else {
 		return "val"
@@ -1401,26 +1409,9 @@ func xaAirRaFromAirFn(airFn any, target any) any {
 	return xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0, bres), nth(1, bres), nth(2, bres), xaAirFnAttrs(airFn))
 }
 
-// Sliding-window substring search helper used to match cold block naming heuristics.
-func xaAirRaStrHasLoop(hay any, needle any, i any, lim any, nl any) any {
-	if (i > lim) {
-		return nil
-	} else if alEqual(alSub(hay, i, alWrap((i + nl))), needle) {
-		return true
-	} else {
-		return xaAirRaStrHasLoop(hay, needle, alWrap((i + 1)), lim, nl)
-	}
-}
-
-// Returns true if `needle` occurs anywhere inside `hay`.
+// Returns true if `needle` occurs anywhere inside `hay` (non-allocating native substring search).
 func xaAirRaStrHasP(hay any, needle any) any {
-	lh := alLen(hay)
-	ln := alLen(needle)
-	if (lh < ln) {
-		return nil
-	} else {
-		return xaAirRaStrHasLoop(hay, needle, 0, alWrap((lh - ln)), ln)
-	}
+	return (stringFind(hay, needle, 0) >= 0)
 }
 
 // Heuristically identifies cold blocks (cold/handler attr, trap/tailcall terminator, or slow/err/oob label) to defer in layout.
@@ -1436,23 +1427,33 @@ func xaAirRaRpoColdBlkP(blk any) any {
 }() }) })
 }
 
-// Orders DFS successors with cold blocks pushed first so reverse postorder places hot paths before cold paths.
-func xaAirRaRpoSplitSuccs(succs any, blks any, hotAcc any, coldAcc any) any {
+// Evaluates `xa-air-ra-rpo-cold-blk-p` once per block into a vector so successor ordering never re-derives it per edge.
+func xaAirRaRpoColdVecLoop(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirRaRpoColdVecLoop(blks, alWrap((i + 1)), n, alCons(xaAirRaRpoColdBlkP(alVecRef(blks, i)), acc))
+	}
+}
+
+// Orders DFS successors with cold blocks pushed first so reverse postorder places hot paths before cold paths
+// (`cold-v` holds the precomputed per-block cold predicate).
+func xaAirRaRpoSplitSuccs(succs any, coldV any, hotAcc any, coldAcc any) any {
 	if (succs == nil) {
 		return xaAppendFast(reverse(coldAcc), reverse(hotAcc))
 	} else {
 		s := alHead(succs)
-		coldP := alAnd((s >= 0), func() any { return alAnd((s < alLen(blks)), func() any { return xaAirRaRpoColdBlkP(alVecRef(blks, s)) }) })
+		coldP := alAnd((s >= 0), func() any { return alAnd((s < alLen(coldV)), func() any { return alVecRef(coldV, s) }) })
 		if alTruthy(coldP) {
-			return xaAirRaRpoSplitSuccs(alTail(succs), blks, hotAcc, alCons(s, coldAcc))
+			return xaAirRaRpoSplitSuccs(alTail(succs), coldV, hotAcc, alCons(s, coldAcc))
 		} else {
-			return xaAirRaRpoSplitSuccs(alTail(succs), blks, alCons(s, hotAcc), coldAcc)
+			return xaAirRaRpoSplitSuccs(alTail(succs), coldV, alCons(s, hotAcc), coldAcc)
 		}
 	}
 }
 
 // Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
-func xaAirRaRpoDfsLoop(stk any, blks any, nblks any, vis any, rpo any) any {
+func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, nblks any, vis any, rpo any) any {
 	if (stk == nil) {
 		return alCons(vis, rpo)
 	} else {
@@ -1461,30 +1462,30 @@ func xaAirRaRpoDfsLoop(stk any, blks any, nblks any, vis any, rpo any) any {
 		bid := alHead(top)
 		remSuccs := alTail(top)
 		if (remSuccs == nil) {
-			return xaAirRaRpoDfsLoop(remStk, blks, nblks, vis, alCons(bid, rpo))
+			return xaAirRaRpoDfsLoop(remStk, blks, coldV, nblks, vis, alCons(bid, rpo))
 		} else {
 			s := alHead(remSuccs)
 			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
 			if ((s >= 0) && (s < nblks) && (!(alTruthy(xaSbHasP(s, vis))))) {
-				ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, s)), blks, nil, nil)
-				return xaAirRaRpoDfsLoop(alCons(alCons(s, ssuccs), nstk), blks, nblks, xaSbPut(s, true, vis), rpo)
+				ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, s)), coldV, nil, nil)
+				return xaAirRaRpoDfsLoop(alCons(alCons(s, ssuccs), nstk), blks, coldV, nblks, xaSbPut(s, true, vis), rpo)
 			} else {
-				return xaAirRaRpoDfsLoop(nstk, blks, nblks, vis, rpo)
+				return xaAirRaRpoDfsLoop(nstk, blks, coldV, nblks, vis, rpo)
 			}
 		}
 	}
 }
 
 // Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, vis any, acc any) any {
+func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, vis any, acc any) any {
 	if (i >= nblks) {
 		return acc
 	} else if (!(alTruthy(xaSbHasP(i, vis)))) {
-		ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, i)), blks, nil, nil)
-		res := xaAirRaRpoDfsLoop([]any{alCons(i, ssuccs)}, blks, nblks, xaSbPut(i, true, vis), nil)
-		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, alHead(res), xaAppendFast(acc, alTail(res)))
+		ssuccs := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, i)), coldV, nil, nil)
+		res := xaAirRaRpoDfsLoop([]any{alCons(i, ssuccs)}, blks, coldV, nblks, xaSbPut(i, true, vis), nil)
+		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, alHead(res), xaAppendFast(acc, alTail(res)))
 	} else {
-		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, vis, acc)
+		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, vis, acc)
 	}
 }
 
@@ -1510,10 +1511,11 @@ func xaAirRaRpoOrder(mfn any) any {
 	if (nblks == 0) {
 		return nil
 	} else {
-		s0 := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, 0)), blks, nil, nil)
-		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, nblks, xaSbPut(0, true, map[any]any{}), nil)
+		coldV := xaAirRaRpoColdVecLoop(blks, 0, nblks, nil)
+		s0 := xaAirRaRpoSplitSuccs(xaAirRaMblkSuccs(alVecRef(blks, 0)), coldV, nil, nil)
+		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, coldV, nblks, xaSbPut(0, true, map[any]any{}), nil)
 		reachRpo := alTail(res0)
-		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, alHead(res0), reachRpo)
+		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, alHead(res0), reachRpo)
 		return allRpo
 	}
 }
@@ -2224,16 +2226,37 @@ func xaAirRaIvExtendVidsRange(vids any, lo any, hi any, spans any) any {
 	}
 }
 
-// Extends linear spans at `pos` for every vreg ID in a list (such as block live-in or live-out sets).
-func xaAirRaIvExtendVidsList(vids any, pos any, spans any) any {
-	if (vids == nil) {
-		return spans
+// Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
+// order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
+func xaAirRaIvNoteStart(vid any, pos any, starts any) any {
+	if alTruthy(xaSbHasP(vid, starts)) {
+		return starts
 	} else {
-		return xaAirRaIvExtendVidsList(alTail(vids), pos, xaAirRaIvExtendSpan(alHead(vids), pos, spans))
+		return xaSbPut(vid, pos, starts)
 	}
 }
 
-// Extends spans for an instruction's use operands at `ipos` and records first fixed-register preferences.
+// Start update for an early-clobber def at `ipos`: the only event that can sit below an already-recorded start,
+// namely a normal def (`ipos+1`) of the same vreg listed earlier in the same instruction; keeps the minimum.
+func xaAirRaIvNoteStartMin(vid any, pos any, starts any) any {
+	cur := xaSbGetVal(vid, starts)
+	if ((cur == nil) || (pos < cur)) {
+		return xaSbPut(vid, pos, starts)
+	} else {
+		return starts
+	}
+}
+
+// Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`.
+func xaAirRaIvNoteStartVids(vids any, pos any, starts any) any {
+	if (vids == nil) {
+		return starts
+	} else {
+		return xaAirRaIvNoteStartVids(alTail(vids), pos, xaAirRaIvNoteStart(alHead(vids), pos, starts))
+	}
+}
+
+// Records span starts for an instruction's use operands at `ipos` and first fixed-register preferences.
 func xaAirRaIvExtendUses(uses any, ipos any, spans any, fixedM any) any {
 	if (uses == nil) {
 		return alCons(spans, fixedM)
@@ -2241,13 +2264,13 @@ func xaAirRaIvExtendUses(uses any, ipos any, spans any, fixedM any) any {
 		u := alHead(uses)
 		vid := xaAirRaOpndVid(u)
 		con := xaAirRaOpndCon(u)
-		sp1 := xaAirRaIvExtendSpan(vid, ipos, spans)
+		sp1 := xaAirRaIvNoteStart(vid, ipos, spans)
 		fm1 := func() any { if (pairp(con) && alEq(alHead(con), alSym("fixed")) && (!(alTruthy(xaSbHasP(vid, fixedM))))) { return xaSbPut(vid, nth(1, con), fixedM) }; return fixedM }()
 		return xaAirRaIvExtendUses(alTail(uses), ipos, sp1, fm1)
 	}
 }
 
-// Extends spans for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) and records fixed, tied, and arena metadata.
+// Records span starts for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) plus fixed, tied, and arena metadata.
 func xaAirRaIvExtendDefs(defs any, uses any, ipos any, curRid any, spans any, fixedM any, tiedM any, arenaM any) any {
 	if (defs == nil) {
 		return []any{spans, fixedM, tiedM, arenaM}
@@ -2256,7 +2279,7 @@ func xaAirRaIvExtendDefs(defs any, uses any, ipos any, curRid any, spans any, fi
 		vid := xaAirRaOpndVid(d)
 		con := xaAirRaOpndCon(d)
 		dpos := func() any { if alEq(con, alSym("early")) { return ipos }; return alWrap((ipos + 1)) }()
-		sp1 := xaAirRaIvExtendSpan(vid, dpos, spans)
+		sp1 := func() any { if alEq(con, alSym("early")) { return xaAirRaIvNoteStartMin(vid, dpos, spans) }; return xaAirRaIvNoteStart(vid, dpos, spans) }()
 		fm1 := func() any { if (pairp(con) && alEq(alHead(con), alSym("fixed")) && (!(alTruthy(xaSbHasP(vid, fixedM))))) { return xaSbPut(vid, nth(1, con), fixedM) }; return fixedM }()
 		tm1 := func() any {
 	if (pairp(con) && alEq(alHead(con), alSym("tied")) && pairp(alTail(con))) {
@@ -2343,16 +2366,7 @@ func xaAirRaIvWalkInsts(minsts any, i any, n any, blkStart any, bid any, idMap a
 	}
 }
 
-// Extends each block parameter's span across `[blk-start, blk-start+1]` so parameters cover block entry.
-func xaAirRaIvExtendParams(params any, blkStart any, spans any) any {
-	if (params == nil) {
-		return spans
-	} else {
-		return xaAirRaIvExtendParams(alTail(params), blkStart, xaAirRaIvExtendRange(alHead(params), blkStart, alWrap((blkStart + 1)), spans))
-	}
-}
-
-// Walks blocks in RPO order to assign linear positions and accumulate interval spans and instruction metadata.
+// Walks blocks in RPO order to assign linear positions and accumulate span starts and instruction metadata.
 func xaAirRaIvWalkBlks(ord any, blks any, liveIn any, liveOut any, idMap any, arenaIn any, curPos any, spans any, fixedM any, tiedM any, arenaM any, frAcc any, spAcc any, callAcc any, clobAcc any, aeAcc any, fclobAcc any, blkSpans any) any {
 	if (ord == nil) {
 		return []any{spans, fixedM, tiedM, arenaM, reverse(frAcc), reverse(spAcc), reverse(callAcc), reverse(clobAcc), reverse(aeAcc), reverse(fclobAcc), blkSpans}
@@ -2366,14 +2380,94 @@ func xaAirRaIvWalkBlks(ord any, blks any, liveIn any, liveOut any, idMap any, ar
 		minsts := xaAirRaMblkMinsts(blk)
 		astk := xaSbGetVal(bid, arenaIn)
 		inRid := func() any { if pairp(astk) { return alHead(astk) }; return nil }()
-		sp0 := xaAirRaIvExtendVidsList(inVids, blkStart, spans)
-		sp1 := xaAirRaIvExtendParams(params, blkStart, sp0)
+		sp0 := xaAirRaIvNoteStartVids(inVids, blkStart, spans)
+		sp1 := xaAirRaIvNoteStartVids(params, blkStart, sp0)
 		am0 := xaAirRaIvMarkVidsArena(params, inRid, arenaM)
 		wres := xaAirRaIvWalkInsts(minsts, 0, alLen(minsts), blkStart, bid, idMap, astk, sp1, fixedM, tiedM, am0, nil, frAcc, spAcc, callAcc, clobAcc, aeAcc, fclobAcc)
 		blkEnd := nth(0, wres)
-		sp2 := xaAirRaIvExtendVidsList(outVids, blkEnd, nth(1, wres))
+		sp2 := xaAirRaIvNoteStartVids(outVids, blkEnd, nth(1, wres))
 		bs1 := xaSbPut(bid, alCons(blkStart, blkEnd), blkSpans)
 		return xaAirRaIvWalkBlks(alTail(ord), blks, liveIn, liveOut, idMap, arenaIn, blkEnd, sp2, nth(2, wres), nth(3, wres), nth(4, wres), nth(5, wres), nth(6, wres), nth(7, wres), nth(8, wres), nth(9, wres), nth(10, wres), bs1)
+	}
+}
+
+// Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
+func xaAirRaIvNoteEnd(vid any, pos any, starts any, spans any) any {
+	if alTruthy(xaSbHasP(vid, spans)) {
+		return spans
+	} else {
+		return xaSbPut(vid, alCons(xaSbGetVal(vid, starts), pos), spans)
+	}
+}
+
+// Reverse-walk span ends for every vreg ID in a list at `pos`.
+func xaAirRaIvNoteEndVids(vids any, pos any, starts any, spans any) any {
+	if (vids == nil) {
+		return spans
+	} else {
+		return xaAirRaIvNoteEndVids(alTail(vids), pos, starts, xaAirRaIvNoteEnd(alHead(vids), pos, starts, spans))
+	}
+}
+
+// Reverse-walk span ends for MIR operands sitting at `pos` (instruction uses).
+func xaAirRaIvNoteEndUses(uses any, pos any, starts any, spans any) any {
+	if (uses == nil) {
+		return spans
+	} else {
+		return xaAirRaIvNoteEndUses(alTail(uses), pos, starts, xaAirRaIvNoteEnd(xaAirRaOpndVid(alHead(uses)), pos, starts, spans))
+	}
+}
+
+// Reverse-walk end update for a normal def at `ipos+1`: the only event that can sit above an already-recorded end,
+// namely an early-clobber def (`ipos`) of the same vreg listed earlier in the same instruction; keeps the maximum.
+func xaAirRaIvNoteEndMax(vid any, pos any, starts any, spans any) any {
+	cur := xaSbGetVal(vid, spans)
+	if (cur == nil) {
+		return xaSbPut(vid, alCons(xaSbGetVal(vid, starts), pos), spans)
+	} else if (alTail(cur) < pos) {
+		return xaSbPut(vid, alCons(alHead(cur), pos), spans)
+	} else {
+		return spans
+	}
+}
+
+// Reverse-walk span ends for def operands (`ipos` for early-clobber, `ipos+1` otherwise).
+func xaAirRaIvNoteEndDefs(defs any, ipos any, starts any, spans any) any {
+	if (defs == nil) {
+		return spans
+	} else {
+		d := alHead(defs)
+		return xaAirRaIvNoteEndDefs(alTail(defs), ipos, starts, func() any { if alEq(xaAirRaOpndCon(d), alSym("early")) { return xaAirRaIvNoteEnd(xaAirRaOpndVid(d), ipos, starts, spans) }; return xaAirRaIvNoteEndMax(xaAirRaOpndVid(d), alWrap((ipos + 1)), starts, spans) }())
+	}
+}
+
+// Visits one block's instructions last-to-first (defs before uses) recording span ends.
+func xaAirRaIvRevInsts(minsts any, i any, blkStart any, starts any, spans any) any {
+	if (i < 0) {
+		return spans
+	} else {
+		ipos := alWrap((blkStart + alWrap((2 * alWrap((i + 1))))))
+		mi := alVecRef(minsts, i)
+		s1 := xaAirRaIvNoteEndDefs(xaAirRaMinstDefs(mi), ipos, starts, spans)
+		return xaAirRaIvRevInsts(minsts, alWrap((i - 1)), blkStart, starts, xaAirRaIvNoteEndUses(xaAirRaMinstUses(mi), ipos, starts, s1))
+	}
+}
+
+// Reverse of the forward interval walk over `rord` (reversed block order): live-out, instructions, params
+// (`blk-start+1`), live-in; yields each vreg's `(min . max)` position span with one map insert per vreg.
+func xaAirRaIvRevBlks(rord any, blks any, liveIn any, liveOut any, blkSpans any, starts any, spans any) any {
+	if (rord == nil) {
+		return spans
+	} else {
+		bid := alHead(rord)
+		blk := alVecRef(blks, bid)
+		bs := xaSbGetVal(bid, blkSpans)
+		blkStart := alHead(bs)
+		minsts := xaAirRaMblkMinsts(blk)
+		s1 := xaAirRaIvNoteEndVids(alVecRef(liveOut, bid), alTail(bs), starts, spans)
+		s2 := xaAirRaIvRevInsts(minsts, alWrap((alLen(minsts) - 1)), blkStart, starts, s1)
+		s3 := xaAirRaIvNoteEndVids(xaAirRaMblkParams(blk), alWrap((blkStart + 1)), starts, s2)
+		return xaAirRaIvRevBlks(alTail(rord), blks, liveIn, liveOut, blkSpans, starts, xaAirRaIvNoteEndVids(alVecRef(liveIn, bid), blkStart, starts, s3))
 	}
 }
 
@@ -2481,7 +2575,6 @@ func xaAirRaBuildIntervalsCore(mfn any, order any, liveIn any, liveOut any, sing
 	arenaIn := alTail(acfg)
 	mustSpillM := func() any { if (alTruthy(singleBlkP) || (xaAirRaMfnHasCatch(mfn) == nil)) { return map[any]any{} }; return xaAirRaComputeMustSpillLoop(blks, order, liveIn, map[any]any{}) }()
 	wres := xaAirRaIvWalkBlks(order, blks, liveIn, liveOut, idMap, arenaIn, 0, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil, nil, nil, nil, nil, map[any]any{})
-	spans0 := nth(0, wres)
 	fixedM := nth(1, wres)
 	tiedM := nth(2, wres)
 	arenaM := nth(3, wres)
@@ -2492,6 +2585,7 @@ func xaAirRaBuildIntervalsCore(mfn any, order any, liveIn any, liveOut any, sing
 	aeList := nth(8, wres)
 	fclobList := nth(9, wres)
 	blkSpans := nth(10, wres)
+	spans0 := xaAirRaIvRevBlks(reverse(order), blks, liveIn, liveOut, blkSpans, nth(0, wres), map[any]any{})
 	spans1 := func() any { if alTruthy(singleBlkP) { return spans0 }; return xaAirRaIvBackedgeLoop(order, blks, blkSpans, liveIn, spans0) }()
 	spVec := xaAirListToVec(spList)
 	callVec := xaAirListToVec(callList)
@@ -2509,11 +2603,9 @@ func xaAirRaParcopySlotP(loc any) any {
 	return (pairp(loc) && (alEq(alHead(loc), alSym("gc-slot")) || alEq(alHead(loc), alSym("raw-slot")) || alEq(alHead(loc), alSym("simd-slot")) || alEq(alHead(loc), alSym("scratch-slot"))))
 }
 
-// Prefix-matching helper used to classify FP and SIMD register names.
+// Prefix-matching helper used to classify FP and SIMD register names (non-allocating).
 func xaAirRaParcopyStartsWithP(s any, pfx any) any {
-	ls := alLen(s)
-	lp := alLen(pfx)
-	return ((ls >= lp) && alEqual(alSub(s, 0, lp), pfx))
+	return stringEqAt(s, 0, pfx)
 }
 
 // Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
