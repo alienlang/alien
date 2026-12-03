@@ -1075,7 +1075,7 @@ function xavRtCcaPreserveSet() {
  * fails closed and clobbers ALL xmm0..15 (65535)!
  */
 function xavRtXmmPreserveSet() {
-  return xavBuildSetLoop(["rt_alloc", "rt_gc", "rt_alloc_cell", "rt_alloc_clo", "rt_cons_slow", "rt_f64_box_slow", "rt_f64_xmm0_to_int", "rt_rem_slot", "rt_cell_set", "rt_val_to_i64", "rt_i64_to_val", "rt_intern_buf", "rt_cstr_to_num", "rt_slice_chk", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_eq", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_cons", "rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_list", "rt_b_append", "rt_b_reverse", "rt_fbip_reverse", "rt_b_nth", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_len", "rt_b_length", "rt_b_elt", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_vec", "rt_b_vec_ref", "rt_b_vec_set", "rt_fbip_vec_set", "rt_b_i64_vec_make", "rt_b_i64_vec_from_list", "rt_b_i64_vec_ref", "rt_b_i64_vec_set", "rt_fbip_i64_vec_set", "rt_b_i64_vec_sum", "rt_b_i32_vec_make", "rt_b_i32_vec_from_list", "rt_b_i32_vec_ref", "rt_b_i32_vec_set", "rt_fbip_i32_vec_set", "rt_b_i32_vec_sum", "rt_b_u8_vec_make", "rt_b_u8_vec_from_list", "rt_b_u8_vec_ref", "rt_b_u8_vec_set", "rt_fbip_u8_vec_set", "rt_b_u8_vec_sum", "rt_b_f64_vec_ref", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_string_append", "rt_str_append2", "rt_b_string_downcase", "rt_b_string_join", "rt_b_string_eq_at", "rt_b_string_find", "rt_str_range_eq", "rt_b_substring", "rt_b_sub", "rt_b_slice", "rt_b_slice_eq", "rt_b_slice_ref", "rt_b_slice_to_string", "rt_b_slice_to_symbol", "rt_str_range_to_str", "rt_str_range_to_sym", "rt_b_string_to_number", "rt_b_number_to_string", "rt_b_string_to_symbol", "rt_b_symbol_to_string", "rt_b_sym", "rt_b_bytes_byte", "rt_b_bytes_concat", "rt_b_bytes_scan_atom", "rt_b_bytes_u32", "rt_b_bytes_u32_at", "rt_b_bytes_u64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at", "rt_b_bytes_patch_u32", "rt_b_bytes_write_file", "rt_b_make_map", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_read_file", "rt_b_read_line", "rt_b_write_file", "rt_b_append_file", "rt_b_write_elf_raw", "rt_b_mmap_file", "rt_b_sys_argv", "rt_b_cli_args", "rt_b_sys_mkdir", "rt_b_sys_readdir", "rt_b_sys_rename", "rt_b_sys_stat", "rt_b_sys_lstat", "rt_b_sys_readlink", "rt_b_sys_getcwd", "rt_b_sys_time_ns", "rt_b_sys_unlink", "rt_b_sha256", "rt_b_hmac_sha256", "rt_b_self", "rt_b_send", "rt_b_make_pid", "rt_b_monitor", "rt_b_node_connect", "rt_b_node_listen", "rt_b_unix_accept", "rt_b_unix_close", "rt_b_unix_connect", "rt_b_unix_listen", "rt_b_unix_read_line", "rt_b_unix_read_line_bounded", "rt_b_unix_write", "rt_b_unix_write_bounded"], new Map());
+  return xavBuildSetLoop(["rt_alloc", "rt_gc", "rt_alloc_cell", "rt_alloc_clo", "rt_cons_slow", "rt_f64_box_slow", "rt_f64_xmm0_to_int", "rt_rem_slot", "rt_cell_set", "rt_val_to_i64", "rt_i64_to_val", "rt_intern_buf", "rt_cstr_to_num", "rt_slice_chk", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_eq", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_cons", "rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_list", "rt_b_append", "rt_b_reverse", "rt_fbip_reverse", "rt_b_nth", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_len", "rt_b_length", "rt_b_elt", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_vec", "rt_b_vec_ref", "rt_b_vec_set", "rt_fbip_vec_set", "rt_b_i64_vec_make", "rt_b_i64_vec_from_list", "rt_b_i64_vec_ref", "rt_b_i64_vec_set", "rt_fbip_i64_vec_set", "rt_b_i64_vec_sum", "rt_b_i32_vec_make", "rt_b_i32_vec_from_list", "rt_b_i32_vec_ref", "rt_b_i32_vec_set", "rt_fbip_i32_vec_set", "rt_b_i32_vec_sum", "rt_b_u8_vec_make", "rt_b_u8_vec_from_list", "rt_b_u8_vec_ref", "rt_b_u8_vec_set", "rt_fbip_u8_vec_set", "rt_b_u8_vec_sum", "rt_b_f64_vec_ref", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_string_append", "rt_str_append2", "rt_b_string_downcase", "rt_b_string_join", "rt_b_string_eq_at", "rt_b_string_find", "rt_str_range_eq", "rt_b_substring", "rt_b_sub", "rt_b_slice", "rt_b_slice_eq", "rt_b_slice_ref", "rt_b_slice_to_string", "rt_b_slice_to_symbol", "rt_str_range_to_str", "rt_str_range_to_sym", "rt_b_string_to_number", "rt_b_number_to_string", "rt_b_string_to_symbol", "rt_b_symbol_to_string", "rt_b_sym", "rt_b_bytes_byte", "rt_b_bytes_concat", "rt_b_bytes_scan_atom", "rt_b_bytes_u32", "rt_b_bytes_u32_at", "rt_b_bytes_u64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at", "rt_b_bytes_patch_u32", "rt_b_bytes_write_file", "rt_b_make_map", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_read_file", "rt_b_read_line", "rt_b_write_file", "rt_b_append_file", "rt_b_write_elf_raw", "rt_b_mmap_file", "rt_b_sys_argv", "rt_b_cli_args", "rt_b_sys_mkdir", "rt_b_sys_readdir", "rt_b_sys_rename", "rt_b_sys_stat", "rt_b_sys_lstat", "rt_b_sys_readlink", "rt_b_sys_getcwd", "rt_b_sys_time_ns", "rt_b_sys_unlink", "rt_b_self", "rt_b_send", "rt_b_make_pid", "rt_b_monitor", "rt_b_node_listen", "rt_b_unix_accept", "rt_b_unix_close", "rt_b_unix_connect", "rt_b_unix_listen", "rt_b_unix_read_line", "rt_b_unix_read_line_bounded", "rt_b_unix_write", "rt_b_unix_write_bounded"], new Map());
 }
 
 /**
@@ -1090,7 +1090,8 @@ function xavRtXmmPartialMap() {
   const m4 = mapPut(m3, "rt_b_f64_vec_dot", 63n);
   const m5 = mapPut(m4, "rt_b_bytes_skip_ws", 255n);
   const m6 = mapPut(m5, "rt_b_f64_vec_axpy", 511n);
-  return mapPut(m6, "rt_fbip_f64_vec_axpy", 511n);
+  const m7 = mapPut(m6, "rt_fbip_f64_vec_axpy", 511n);
+  return xavBuildMaskMapLoop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 2047n, m7);
 }
 
 /** Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map) */
@@ -2297,6 +2298,12 @@ function xavInstRwMasks(ins) {
     case 102n:
     case 118n:
     case 119n:
+    case 153n:
+    case 154n:
+    case 156n:
+    case 157n:
+    case 159n:
+    case 160n:
     {
       const d = nth(1n, ins);
       const s = nth(2n, ins);
@@ -2307,8 +2314,16 @@ function xavInstRwMasks(ins) {
     case 116n:
     case 117n:
     case 133n:
+    case 152n:
+    case 155n:
     {
       return [0n, 0n, xavBit(nth(2n, ins)), xavBit(nth(1n, ins))];
+    }
+    case 158n:
+    {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      return [0n, 0n, (1n | (xavBit(d) | xavBit(s))), xavBit(d)];
     }
     case 91n:
     {
@@ -2320,6 +2335,7 @@ function xavInstRwMasks(ins) {
     case 115n:
     case 122n:
     case 128n:
+    case 151n:
     {
       return [xavBit(nth(1n, ins)), 0n, xavBit(nth(3n, ins)), 0n];
     }
@@ -2494,6 +2510,10 @@ function xavMemAccessInfo(ins) {
       return [5n, nth(1n, ins), nth(2n, ins), 8n];
     }
     case 98n:
+    {
+      return [5n, nth(1n, ins), nth(2n, ins), 16n];
+    }
+    case 151n:
     {
       return [5n, nth(1n, ins), nth(2n, ins), 16n];
     }
@@ -3859,7 +3879,7 @@ function xavGenSseMemDisps(op, xr, base, disps, acc) {
     return acc;
   } else {
     const d = head(disps);
-    const ins = (((op === 96n) || (op === 98n) || (op === 107n) || (op === 136n) || (op === 115n) || (op === 122n) || (op === 128n)) ? [op, base, d, xr] : [op, xr, base, d]);
+    const ins = (((op === 96n) || (op === 98n) || (op === 107n) || (op === 136n) || (op === 115n) || (op === 122n) || (op === 128n) || (op === 151n)) ? [op, base, d, xr] : [op, xr, base, d]);
     return xavGenSseMemDisps(op, xr, base, tail(disps), cons(ins, acc));
   }
 }
@@ -3958,7 +3978,11 @@ function xavGenR5Ops(ccs, a0) {
   const __th_13 = xavGenCross(43n, [[0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], dst, ids], __th_12);
   const __th_14 = xavGenCross(44n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_13);
   const __th_15 = xavGenCross(45n, [[0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], dst, ids], __th_14);
-  return xavGenCross(120n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_15);
+  const __th_16 = xavGenCross(120n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_15);
+  const __th_17 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_16);
+  const __th_18 = xavGenRrOps([152n, 153n, 154n, 156n, 158n, 159n, 160n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_17);
+  const __th_19 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_18);
+  return xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_19);
 }
 
 /**
@@ -5710,15 +5734,15 @@ function xavAirVerifyMod(modForm) {
   }
 }
 
-/** Structural & operand bounds check for ALL 0..150 AIR-emitted x86-64 opcodes (incl. R5 140..150 & 5-arg SIB!) */
+/** Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!) */
 function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
   if ((!pairp(ins))) {
     return (fnName + "@" + String(idx) + ": MIR instruction is not a list");
   } else {
     const op = head(ins);
     const alen = xavListLen(ins);
-    if (((!numberp(op)) || (op < 0n) || (op > 150n) || (op === 146n) || (op === 147n) || (op === 149n))) {
-      return (fnName + "@" + String(idx) + ": MIR opcode out of range 0..150: " + String(op));
+    if (((!numberp(op)) || (op < 0n) || (op > 160n) || (op === 146n) || (op === 147n) || (op === 149n))) {
+      return (fnName + "@" + String(idx) + ": MIR opcode out of range 0..160: " + String(op));
     } else if (((op === 40n) || (op === 42n) || (op === 44n) || (op === 120n))) {
       if ((!(((alen === 4n) || (alen === 5n)) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && al_truthy(xavRegOkP(nth(3n, ins))) && ((alen === 4n) || al_truthy(xavI32OkP(nth(4n, ins))))))) {
         return (fnName + "@" + String(idx) + ": invalid SIB load operand in op " + String(op));
@@ -5784,6 +5808,24 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries) {
         return null;
       } else {
         return (fnName + "@" + String(idx) + ": invalid mov-gsi64 operand in op 150");
+      }
+    } else if ((op === 151n)) {
+      if (((alen === 4n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavI32OkP(nth(2n, ins))) && al_truthy(xavRegOkP(nth(3n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid movdqu-mx operand in op 151");
+      }
+    } else if (((op === 152n) || (op === 153n) || (op === 154n) || (op === 156n) || (op === 158n) || (op === 159n) || (op === 160n))) {
+      if (((alen === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid SSE/SHA-NI reg-reg operand in op " + String(op));
+      }
+    } else if (((op === 155n) || (op === 157n))) {
+      if (((alen === 4n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins))) && numberp(nth(3n, ins)) && (nth(3n, ins) >= 0n) && (nth(3n, ins) <= 255n))) {
+        return null;
+      } else {
+        return (fnName + "@" + String(idx) + ": invalid SSE/SSSE3 xxi imm8 operand in op " + String(op));
       }
     } else {
       return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries);
@@ -7038,7 +7080,7 @@ function xavPrintHelp() {
   print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)");
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
   print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
-  print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150) size + ELF64 vs GAS cross-check");
+  print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check");
   print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");

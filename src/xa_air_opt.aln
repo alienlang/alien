@@ -2660,7 +2660,8 @@
     (xa-air-err "xa-air-opt-h-mod: expected air-mod record")
     (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
            (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) nil))
-           (fns (xa-air-l-fix-effects fns1)))
+           (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
+           (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns (xa-air-mod-attrs hmod1))))))
 
 ;; Public AIR-H module optimizer entry point with bounded inlining enabled.
@@ -4333,7 +4334,8 @@
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns1 (xa-air-opt-l-fns-loop (xa-air-mod-funcs lmod) nil))
-           (fns (xa-air-l-fix-effects fns1)))
+           (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
+           (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
 
 ;;; ============================================================================
@@ -4884,6 +4886,18 @@
          (cap-p (xa-air-parse-str cap-src))
          (cap-o (if (xa-air-err-p cap-p) cap-p (xa-air-opt-h-mod (cdr cap-p))))
          (fn-cap-rej (if (xa-air-err-p cap-o) nil (xa-air-opt-st-find-fn (cdr cap-o) "cap_caller")))
+         (eff-src
+           (cat
+             "(air-module unpriv_eff_test\n"
+             "  (func f ((a val) (b val)) -> (val)\n"
+             "    (attrs (effects read write alloc move hp trap div) (caps))\n"
+             "    (block entry ((a val) (b val))\n"
+             "      (= (p val) (call.rt (sym rt_b_cons) a b) (eff read))\n"
+             "      (ret p))))\n"))
+         (eff-p (xa-air-parse-str eff-src))
+         (eff-o (if (xa-air-err-p eff-p) eff-p (xa-air-opt-l-mod (cdr eff-p))))
+         (eff-v (if (xa-air-err-p eff-o) (list nil nil) (xa-air-verify-mod (cdr eff-o))))
+         (fn-eff-unpriv (if (xa-air-err-p eff-o) nil (xa-air-opt-st-find-fn (cdr eff-o) "f")))
          (checks
            (list
              (xa-air-opt-st-check (not (null (car hver))) "h-verify")
@@ -4969,7 +4983,10 @@
                                        (fx= (xa-air-opt-st-count-op fn-lsd "l.mulh") 3)
                                        (fx= (xa-air-opt-st-count-op fn-lsd "l.and") 0)) "l-sdivrem-sr-tag0")
              (xa-air-opt-st-check (not (null (car e2e-hv))) "e2e-h-verify")
-             (xa-air-opt-st-check (not (null (car e2e-lv))) "e2e-l-verify")))
+             (xa-air-opt-st-check (not (null (car e2e-lv))) "e2e-l-verify")
+             (xa-air-opt-st-check (and (not (null (car eff-v)))
+                                       (not (null fn-eff-unpriv))
+                                       (fx= (xa-air-fn-effects fn-eff-unpriv) 127)) "l-unpriv-callrt-no-eff-forge")))
          (fails (xa-air-opt-st-collect-fails checks nil)))
     (if (null fails)
       (list t "xa-air-opt-selftest" (xa-list-len checks))

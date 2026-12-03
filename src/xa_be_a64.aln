@@ -2032,7 +2032,8 @@
       (equal rt-name "rt_big_cmp_abs")
       (equal rt-name "rt_el_core")
       (equal rt-name "rt_ryu_ent_mv")
-      (equal rt-name "rt_ryu_format")))
+      (equal rt-name "rt_ryu_format")
+      (equal rt-name "rt_sha256_blocks_shani")))
 
 ;; Lookup table for 0- and 1-argument fixed-arity AArch64 runtime helpers (delegates >=2 to -2).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
@@ -2169,7 +2170,8 @@
          (equal rt-name "rt_b_u8_vec_find") (equal rt-name "rt_call_clo")
          (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
          (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_to_str")
-         (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_ryu_format"))
+         (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_ryu_format")
+         (equal rt-name "rt_sha256_blocks_shani"))
      3)
     ((or (equal rt-name "rt_b_pfold") (equal rt-name "rt_alloc_clo")
          (equal rt-name "rt_map_get_str_range") (equal rt-name "rt_str_range_eq")
@@ -9484,7 +9486,8 @@
     (list 'lbl "a64_opt_raw") (list 'u64 0)
     (list 'lbl "a64_bench_t0") (list 'zeros 16)
     (list 'lbl "a64_bench_t1") (list 'zeros 16)
-    (list 'lbl "rt_has_avx2_fma") (list 'u64 1)))
+    (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
+    (list 'lbl "rt_has_sha_ni") (list 'u64 0)))
 
 ;; Emit core runtime globals followed by an empty `rt_jit_symtab` terminator.
 (def xa-be-a64-rt-data-globals ()
@@ -11206,7 +11209,10 @@
     (list 'ldr-x 24 28 384)
     (list 'ldr-x 25 28 392)
     (list 'ldr-x 16 28 360)
-    (list 'br 16)))
+    (list 'br 16)
+    ;; AArch64 stub for x86-64 SHA-NI multi-block trampoline (unreachable since rt_has_sha_ni == 0 on AArch64)
+    (list 'lbl "rt_sha256_blocks_shani")
+    (list 'ret)))
 
 ;; Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 (def xa-be-a64-trampoline-ir ()

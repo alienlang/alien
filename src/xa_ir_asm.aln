@@ -1,4 +1,4 @@
-;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..150), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
+;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..160), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
@@ -148,9 +148,11 @@
     ((equal op "mov-mr16") 144)
     ((equal op "movsx-rr") 145)
     ((equal op "mov-gsi64") 150)
+    ((equal op "movdqu-mx") 151)
+    ((equal op "movdqa-xx") 152)
     (t (xa-op-id-bad op))))
 
-;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
+;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 (def xa-op-id-p (op)
   (cond
     ((equal op "push") 18)
@@ -162,9 +164,14 @@
     ((equal op "por-xx") 83)
     ((equal op "pmovmskb-rx") 84)
     ((equal op "punpcklqdq-xx") 85)
+    ((equal op "punpckhqdq-xx") 153)
+    ((equal op "paddd-xx") 154)
+    ((equal op "pshufd-xxi") 155)
+    ((equal op "pshufb-xx") 156)
+    ((equal op "palignr-xxi") 157)
     (t (xa-op-id-bad op))))
 
-;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
+;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 (def xa-op-id-s (op)
   (cond
     ((equal op "sub-ri") 12)
@@ -180,6 +187,9 @@
     ((equal op "subsd-xx") 87)
     ((equal op "sqrtsd-xx") 90)
     ((equal op "setcc") 140)
+    ((equal op "sha256rnds2-xx") 158)
+    ((equal op "sha256msg1-xx") 159)
+    ((equal op "sha256msg2-xx") 160)
     (t (xa-op-id-bad op))))
 
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
@@ -215,7 +225,7 @@
     ((equal op "vcvtps2pd-ym") 134)
     (t (xa-op-id-bad op))))
 
-;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
+;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
 (def xa-op-id (op)
   (cond
     ((numberp op) op)
@@ -2835,7 +2845,7 @@
 (def xa-gas-lbl (lbl)
   (if (numberp lbl) (cat ".L" (str lbl)) lbl))
 
-;; Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
+;; Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
   (let ((op (car ins)))
     (case op
@@ -2967,6 +2977,16 @@
       (145 (xa-gas-movsx-rr (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (148 (xa-cat5 "  lea " (xa-reg-name (nth 1 ins)) ", " (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 4 ins)) (nth 5 ins)) "\n"))
       (150 (xa-cat5 "  mov qword ptr gs:[" (str (nth 1 ins)) "], " (str (nth 2 ins)) "\n"))
+      (151 (xa-gas-mr "  movdqu xmmword ptr " (nth 1 ins) (nth 2 ins) (xa-xmm-name (nth 3 ins))))
+      (152 (xa-gas-xx "  movdqa " (nth 1 ins) (nth 2 ins)))
+      (153 (xa-gas-xx "  punpckhqdq " (nth 1 ins) (nth 2 ins)))
+      (154 (xa-gas-xx "  paddd " (nth 1 ins) (nth 2 ins)))
+      (155 (xa-cat5 "  pshufd " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+      (156 (xa-gas-xx "  pshufb " (nth 1 ins) (nth 2 ins)))
+      (157 (xa-cat5 "  palignr " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+      (158 (xa-cat5 "  sha256rnds2 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) ", xmm0\n"))
+      (159 (xa-gas-xx "  sha256msg1 " (nth 1 ins) (nth 2 ins)))
+      (160 (xa-gas-xx "  sha256msg2 " (nth 1 ins) (nth 2 ins)))
       (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins)))))))
 
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -3151,6 +3171,15 @@
     (145 (if (fx= (nth 1 ins) 32) 3 4))
     (148 (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (nth 5 ins))))
     (150 13)
+    (151
+      (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
+        (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
+    ((152 153 154 158 159 160)
+      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
+    ((155 156)
+      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
+    (157
+      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     (else 3)))
 
 ;; Add 1 to an instruction tail size (Stage-0 sizing helper).
@@ -3272,7 +3301,7 @@
          (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
     (cons (xa-pk3 rex 137 mrm) acc)))
 
-;; Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
+;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
 (def xa-enc-inst-raw (ins vaddr lbls acc)
   (let ((op (car ins)))
     (case op
@@ -3403,6 +3432,16 @@
       (145 (xa-enc-movsx-rr-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (148 (xa-enc-idxop-disp-raw 1 141 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins) acc))
       (150 (xa-enc-mov-gsi64-raw (nth 1 ins) (nth 2 ins) acc))
+      (151 (xa-enc-pfx-xmem-raw 243 127 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
+      (152 (xa-enc-xx-raw 102 111 (nth 1 ins) (nth 2 ins) acc))
+      (153 (xa-enc-xx-raw 102 109 (nth 1 ins) (nth 2 ins) acc))
+      (154 (xa-enc-xx-raw 102 254 (nth 1 ins) (nth 2 ins) acc))
+      (155 (xa-enc-xxi-raw 102 112 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (156 (xa-enc-pfx-0f38-xx-raw 102 0 (nth 1 ins) (nth 2 ins) acc))
+      (157 (xa-enc-pfx-0f3a-xxi-raw 102 15 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (158 (xa-enc-0f38-xx-raw 203 (nth 1 ins) (nth 2 ins) acc))
+      (159 (xa-enc-0f38-xx-raw 204 (nth 1 ins) (nth 2 ins) acc))
+      (160 (xa-enc-0f38-xx-raw 205 (nth 1 ins) (nth 2 ins) acc))
       (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
 
 ;; Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
@@ -3559,10 +3598,12 @@
 
 ;; Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
 (def xa-enc-pfx-xmem-raw (pfx opc2 xmm base disp acc)
-  (let* ((xhi (xa-reg-hi xmm))
-         (bhi (xa-reg-hi base))
-         (xlo (xa-reg-lo xmm))
-         (blo (xa-reg-lo base))
+  (let* ((x (xa-chk-reg16 xmm "pfx-xmem"))
+         (b (xa-chk-reg16 base "pfx-xmem"))
+         (xhi (xa-reg-hi x))
+         (bhi (xa-reg-hi b))
+         (xlo (xa-reg-lo x))
+         (blo (xa-reg-lo b))
          (a1 (if (or (= xhi 1) (= bhi 1))
                (cons (xa-pk4 pfx (xa-rex 0 xhi 0 bhi) 15 opc2) acc)
                (cons (xa-pk3 pfx 15 opc2) acc))))
@@ -3574,12 +3615,66 @@
 
 ;; Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
 (def xa-enc-xx-raw (pfx opc2 xdst xsrc acc)
-  (let* ((dhi (xa-reg-hi xdst))
-         (shi (xa-reg-hi xsrc))
-         (mrm (xa-modrm 3 (xa-reg-lo xdst) (xa-reg-lo xsrc))))
+  (let* ((d (xa-chk-reg16 xdst "xx"))
+         (s (xa-chk-reg16 xsrc "xx"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
     (if (or (= dhi 1) (= shi 1))
       (cons (xa-pk5 pfx (xa-rex 0 dhi 0 shi) 15 opc2 mrm) acc)
       (cons (xa-pk4 pfx 15 opc2 mrm) acc))))
+
+;; Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+(def xa-chk-u8 (n what)
+  (if (and (numberp n) (>= n 0) (<= n 255))
+    n
+    (error (cat "Invalid u8 immediate in " what ": " (str n)))))
+
+;; Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+(def xa-enc-xxi-raw (pfx opc2 xdst xsrc imm8 acc)
+  (let* ((d (xa-chk-reg16 xdst "xxi"))
+         (s (xa-chk-reg16 xsrc "xxi"))
+         (ib (xa-chk-u8 imm8 "xxi"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 opc2 mrm ib) acc)
+      (cons (xa-pk5 pfx 15 opc2 mrm ib) acc))))
+
+;; Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+(def xa-enc-pfx-0f38-xx-raw (pfx opc3 xdst xsrc acc)
+  (let* ((d (xa-chk-reg16 xdst "pfx-0f38"))
+         (s (xa-chk-reg16 xsrc "pfx-0f38"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
+      (cons (xa-pk5 pfx 15 56 opc3 mrm) acc))))
+
+;; Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+(def xa-enc-pfx-0f3a-xxi-raw (pfx opc3 xdst xsrc imm8 acc)
+  (let* ((d (xa-chk-reg16 xdst "pfx-0f3a"))
+         (s (xa-chk-reg16 xsrc "pfx-0f3a"))
+         (ib (xa-chk-u8 imm8 "pfx-0f3a"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk1 ib) (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 58 opc3 mrm) acc))
+      (cons (xa-pk6 pfx 15 58 opc3 mrm ib) acc))))
+
+;; Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+(def xa-enc-0f38-xx-raw (opc3 xdst xsrc acc)
+  (let* ((d (xa-chk-reg16 xdst "0f38-xx"))
+         (s (xa-chk-reg16 xsrc "0f38-xx"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk5 (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
+      (cons (xa-pk4 15 56 opc3 mrm) acc))))
 
 ;; Encode scalar f64 movsd memory load or store with 0xF2 prefix.
 (def xa-enc-movsdmem-raw (opc2 xmm base disp acc)
