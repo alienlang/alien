@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 468 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 471 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2907,22 +2907,23 @@ def xa_push_u64_raw(n, acc):
         a1 = cons(xa_pk_u32(lo), acc)
         return cons(xa_pk_u32(hi), a1)
 
-# Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks.
+# Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
+# recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
 def xa_push_nops_raw(cnt, acc):
     if (cnt <= 0):
         return acc
     elif (cnt >= 7):
-        return xa_push_nops_raw(al_wrap((cnt - 7)), cons(545094505486913680, acc))
+        return xa_push_nops_raw(al_wrap((cnt - 7)), cons(504403158273892111, acc))
     else:
         __xar_case_k = cnt
         if al_equal(__xar_case_k, 6):
-            return cons(432504514802651280, acc)
+            return cons(432345565370453862, acc)
         elif al_equal(__xar_case_k, 5):
-            return cons(360288591090323600, acc)
+            return cons(360287970194104079, acc)
         elif al_equal(__xar_case_k, 4):
-            return cons(288230378577105040, acc)
+            return cons(288230376155913999, acc)
         elif al_equal(__xar_case_k, 3):
-            return cons(216172782123258000, acc)
+            return cons(216172782113791759, acc)
         elif al_equal(__xar_case_k, 2):
             return cons(144115188075892880, acc)
         else:
@@ -3026,7 +3027,11 @@ def xa_peep_emit(ins, acc):
             elif (al_num_eq(op1, 2) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)) and al_num_eq(nth(3, prev), nth(3, ins)) and (not al_num_eq(nth(1, prev), nth(2, prev)))):
                 return acc
             else:
-                return cons(ins, acc)
+                fw = xa_peep_fwd_storeload2(ins, acc)
+                if (fw is None):
+                    return cons(ins, acc)
+                else:
+                    return fw
         elif al_equal(__xar_case_k, 4):
             if ((al_num_eq(op1, 4) or al_num_eq(op1, 1)) and al_num_eq(nth(1, prev), nth(1, ins))):
                 return xa_peep_emit(ins, tail(acc))
@@ -3239,6 +3244,68 @@ def xa_o2_thread_inst(ins, ftbl):
         else:
             return ins
 
+# Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
+# forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
+def xa_peep_fwd_dst(x):
+    __xar_case_k = head(x)
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44):
+        return nth(1, x)
+    elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28):
+        return -1
+    else:
+        return None
+
+# Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
+# [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
+# conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
+# slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+def xa_peep_fwd_find(xs, off, k, wmask):
+    if ((xs is None) or (k <= 0)):
+        return None
+    else:
+        x = head(xs)
+        op = head(x)
+        if al_num_eq(op, 3):
+            if (not al_num_eq(nth(1, x), 5)):
+                return None
+            elif al_num_eq(nth(2, x), off):
+                sr = nth(3, x)
+                if (al_num_eq(sr, 5) or al_num_eq(sr, 4) or (not al_num_eq((wmask & al_wrap((1 << (sr & 63)))), 0))):
+                    return None
+                else:
+                    return sr
+            elif ((al_wrap((nth(2, x) - off)) >= 8) or (al_wrap((off - nth(2, x))) >= 8)):
+                return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+            else:
+                return None
+        elif al_num_eq(op, 5):
+            return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+        else:
+            xd = xa_peep_fwd_dst(x)
+            if (xd is None):
+                return None
+            elif al_num_eq(xd, -1):
+                return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), wmask)
+            elif al_num_eq(xd, 5):
+                return None
+            else:
+                return xa_peep_fwd_find(tail(xs), off, al_wrap((k - 1)), (wmask | al_wrap((1 << (xd & 63)))))
+
+# Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
+# when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
+# reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+def xa_peep_fwd_storeload2(ins, acc):
+    if ((acc is None) or (not al_num_eq(nth(2, ins), 5))):
+        return None
+    else:
+        sr = xa_peep_fwd_find(acc, nth(3, ins), 6, 0)
+        if (sr is None):
+            return None
+        elif al_num_eq(sr, nth(1, ins)):
+            return acc
+        else:
+            return cons([1, nth(1, ins), sr], acc)
+
 # O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
 def xa_peep_o2_fold_lea(prev, ins, op2, acc, next_ins):
     if al_num_eq(nth(1, prev), nth(1, ins)):
@@ -3345,7 +3412,11 @@ def xa_peep_o2_emit(ins, acc, next_ins):
             elif (al_num_eq(op1, 2) and al_num_eq(nth(1, prev), nth(1, ins)) and al_num_eq(nth(2, prev), nth(2, ins)) and al_num_eq(nth(3, prev), nth(3, ins)) and (not al_num_eq(nth(1, prev), nth(2, prev)))):
                 return acc
             else:
-                return cons(ins, acc)
+                fw = xa_peep_fwd_storeload2(ins, acc)
+                if (fw is None):
+                    return cons(ins, acc)
+                else:
+                    return fw
         elif al_equal(__xar_case_k, 3):
             if (al_num_eq(op1, 2) and al_num_eq(nth(2, prev), 5) and al_num_eq(nth(1, ins), 5) and al_num_eq(nth(1, prev), nth(3, ins)) and al_num_eq(nth(3, prev), nth(2, ins)) and (not al_num_eq(nth(1, prev), 5))):
                 return acc

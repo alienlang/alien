@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 468 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 471 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3571,29 +3571,32 @@ export function xaPushU64Raw(n: unknown, acc: unknown): unknown {
   }
 }
 
-/** Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks. */
+/**
+ * Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
+ * recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
+ */
 export function xaPushNopsRaw(cnt: unknown, acc: unknown): unknown {
   if ((cnt <= 0n)) {
     return acc;
   } else if ((cnt >= 7n)) {
-    return xaPushNopsRaw(al_wrap((cnt - 7n)), cons(545094505486913680n, acc));
+    return xaPushNopsRaw(al_wrap((cnt - 7n)), cons(504403158273892111n, acc));
   } else {
     switch (cnt) {
       case 6n:
       {
-        return cons(432504514802651280n, acc);
+        return cons(432345565370453862n, acc);
       }
       case 5n:
       {
-        return cons(360288591090323600n, acc);
+        return cons(360287970194104079n, acc);
       }
       case 4n:
       {
-        return cons(288230378577105040n, acc);
+        return cons(288230376155913999n, acc);
       }
       case 3n:
       {
-        return cons(216172782123258000n, acc);
+        return cons(216172782113791759n, acc);
       }
       case 2n:
       {
@@ -3743,7 +3746,12 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
         } else if (((op1 === 2n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)) && (nth(3n, prev) === nth(3n, ins)) && (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
-          return cons(ins, acc);
+          const fw = xaPeepFwdStoreload2(ins, acc);
+          if ((fw === null)) {
+            return cons(ins, acc);
+          } else {
+            return fw;
+          }
         }
       }
       case 4n:
@@ -4066,6 +4074,120 @@ export function xaO2ThreadInst(ins: unknown, ftbl: unknown): unknown {
   }
 }
 
+/**
+ * Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
+ * forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
+ */
+export function xaPeepFwdDst(x: unknown): unknown {
+  switch (head(x)) {
+    case 1n:
+    case 2n:
+    case 4n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 11n:
+    case 12n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 37n:
+    case 77n:
+    case 61n:
+    case 62n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    {
+      return nth(1n, x);
+    }
+    case 10n:
+    case 13n:
+    case 22n:
+    case 28n:
+    {
+      return -1n;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
+ * [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
+ * conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
+ * slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+ */
+export function xaPeepFwdFind(xs: unknown, off: unknown, k: unknown, wmask: unknown): unknown {
+  if (((xs === null) || (k <= 0n))) {
+    return null;
+  } else {
+    const x = head(xs);
+    const op = head(x);
+    if ((op === 3n)) {
+      if ((!(nth(1n, x) === 5n))) {
+        return null;
+      } else if ((nth(2n, x) === off)) {
+        const sr = nth(3n, x);
+        if (((sr === 5n) || (sr === 4n) || (!((wmask & al_wrap((1n << (sr & 63n)))) === 0n)))) {
+          return null;
+        } else {
+          return sr;
+        }
+      } else if (((al_wrap((nth(2n, x) - off)) >= 8n) || (al_wrap((off - nth(2n, x))) >= 8n))) {
+        return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), wmask);
+      } else {
+        return null;
+      }
+    } else if ((op === 5n)) {
+      return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), wmask);
+    } else {
+      const xd = xaPeepFwdDst(x);
+      if ((xd === null)) {
+        return null;
+      } else if ((xd === -1n)) {
+        return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), wmask);
+      } else if ((xd === 5n)) {
+        return null;
+      } else {
+        return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), (wmask | al_wrap((1n << (xd & 63n)))));
+      }
+    }
+  }
+}
+
+/**
+ * Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
+ * when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
+ * reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+ */
+export function xaPeepFwdStoreload2(ins: unknown, acc: unknown): unknown {
+  if (((acc === null) || (!(nth(2n, ins) === 5n)))) {
+    return null;
+  } else {
+    const sr = xaPeepFwdFind(acc, nth(3n, ins), 6n, 0n);
+    if ((sr === null)) {
+      return null;
+    } else if ((sr === nth(1n, ins))) {
+      return acc;
+    } else {
+      return cons([1n, nth(1n, ins), sr], acc);
+    }
+  }
+}
+
 /** O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32. */
 export function xaPeepO2FoldLea(prev: unknown, ins: unknown, op2: unknown, acc: unknown, nextIns: unknown): unknown {
   if ((nth(1n, prev) === nth(1n, ins))) {
@@ -4337,7 +4459,12 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
         } else if (((op1 === 2n) && (nth(1n, prev) === nth(1n, ins)) && (nth(2n, prev) === nth(2n, ins)) && (nth(3n, prev) === nth(3n, ins)) && (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
-          return cons(ins, acc);
+          const fw = xaPeepFwdStoreload2(ins, acc);
+          if ((fw === null)) {
+            return cons(ins, acc);
+          } else {
+            return fw;
+          }
         }
       }
       case 3n:

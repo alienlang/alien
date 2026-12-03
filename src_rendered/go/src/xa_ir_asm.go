@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 468 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 471 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3415,23 +3415,24 @@ func xaPushU64Raw(n any, acc any) any {
 	}
 }
 
-// Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks.
+// Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
+// recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
 func xaPushNopsRaw(cnt any, acc any) any {
 	if (cnt <= 0) {
 		return acc
 	} else if (cnt >= 7) {
-		return xaPushNopsRaw(alWrap((cnt - 7)), alCons(545094505486913680, acc))
+		return xaPushNopsRaw(alWrap((cnt - 7)), alCons(504403158273892111, acc))
 	} else {
 		__xar_case_k := cnt
 		switch __xar_case_k {
 		case 6:
-			return alCons(432504514802651280, acc)
+			return alCons(432345565370453862, acc)
 		case 5:
-			return alCons(360288591090323600, acc)
+			return alCons(360287970194104079, acc)
 		case 4:
-			return alCons(288230378577105040, acc)
+			return alCons(288230376155913999, acc)
 		case 3:
-			return alCons(216172782123258000, acc)
+			return alCons(216172782113791759, acc)
 		case 2:
 			return alCons(144115188075892880, acc)
 		default:
@@ -3560,7 +3561,12 @@ func xaPeepEmit(ins any, acc any) any {
 			} else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
 				return acc
 			} else {
-				return alCons(ins, acc)
+				fw := xaPeepFwdStoreload2(ins, acc)
+				if (fw == nil) {
+					return alCons(ins, acc)
+				} else {
+					return fw
+				}
 			}
 		case 4:
 			if (((op1 == 4) || (op1 == 1)) && (nth(1, prev) == nth(1, ins))) {
@@ -3824,6 +3830,80 @@ func xaO2ThreadInst(ins any, ftbl any) any {
 	}
 }
 
+// Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
+// forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
+func xaPeepFwdDst(x any) any {
+	__xar_case_k := alHead(x)
+	switch __xar_case_k {
+	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44:
+		return nth(1, x)
+	case 10, 13, 22, 28:
+		return -1
+	default:
+		return nil
+	}
+}
+
+// Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
+// [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
+// conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
+// slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+func xaPeepFwdFind(xs any, off any, k any, wmask any) any {
+	if ((xs == nil) || (k <= 0)) {
+		return nil
+	} else {
+		x := alHead(xs)
+		op := alHead(x)
+		if (op == 3) {
+			if (!(nth(1, x) == 5)) {
+				return nil
+			} else if (nth(2, x) == off) {
+				sr := nth(3, x)
+				if ((sr == 5) || (sr == 4) || (!((wmask & alWrap((1 << sr))) == 0))) {
+					return nil
+				} else {
+					return sr
+				}
+			} else if ((alWrap((nth(2, x) - off)) >= 8) || (alWrap((off - nth(2, x))) >= 8)) {
+				return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), wmask)
+			} else {
+				return nil
+			}
+		} else if (op == 5) {
+			return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), wmask)
+		} else {
+			xd := xaPeepFwdDst(x)
+			if (xd == nil) {
+				return nil
+			} else if (xd == -1) {
+				return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), wmask)
+			} else if (xd == 5) {
+				return nil
+			} else {
+				return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), (wmask | alWrap((1 << xd))))
+			}
+		}
+	}
+}
+
+// Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
+// when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
+// reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+func xaPeepFwdStoreload2(ins any, acc any) any {
+	if ((acc == nil) || (!(nth(2, ins) == 5))) {
+		return nil
+	} else {
+		sr := xaPeepFwdFind(acc, nth(3, ins), 6, 0)
+		if (sr == nil) {
+			return nil
+		} else if (sr == nth(1, ins)) {
+			return acc
+		} else {
+			return alCons([]any{1, nth(1, ins), sr}, acc)
+		}
+	}
+}
+
 // O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
 func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any, nextIns any) any {
 	if (nth(1, prev) == nth(1, ins)) {
@@ -3952,7 +4032,12 @@ func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 			} else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
 				return acc
 			} else {
-				return alCons(ins, acc)
+				fw := xaPeepFwdStoreload2(ins, acc)
+				if (fw == nil) {
+					return alCons(ins, acc)
+				} else {
+					return fw
+				}
 			}
 		case 3:
 			if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {

@@ -17,7 +17,8 @@
 (def xa-rt-data-hs-slots-onto (n acc)
   (if (equal n 0) acc (xa-rt-data-hs-slots-onto (- n 1) (xa-op1 "quad-data" 0 acc))))
 
-;; Emit .data globals for randomized hashing, AVX2/FMA detection, TCP backpressure/handshake tables, monitor freelist, and Unix fd registry.
+;; Emit .data globals for randomized hashing, AVX2/FMA detection, TCP backpressure/handshake tables, monitor freelist,
+;; Unix fd registry, and the main-thread nursery reservation bounds used for with-arena region growth (0 = none).
 (def xa-rt-emit-extra-scalars-onto (acc)
   (->> acc
     (xa-rt-data-q "rt_hash_seed" 0)
@@ -33,7 +34,9 @@
     (xa-rt-data-q "rt_mon_fl_lock" 0)
     (xa-rt-data-q "rt_ux_fd_lock" 0)
     (xa-rt-data-q "rt_ux_fd_generation" 0)
-    (xa-rt-data-q "rt_flag_pure_binary" 0)))
+    (xa-rt-data-q "rt_flag_pure_binary" 0)
+    (xa-rt-data-q "rt_nur_rsv_base" 0)
+    (xa-rt-data-q "rt_nur_rsv_end" 0)))
 
 ;; Emit core runtime .data globals, static GC root range, Unix fd table, and pre-allocated static empty map/strings/t symbol.
 (def xa-rt-emit-data-scalars-onto (acc)
@@ -1075,6 +1078,7 @@
     (label "rt_gc_jchain_done")))
 
 ;; Adaptively double the young nursery (up to 32 MiB main / 16 MiB pool) after minor GC when live survival exceeds 25% of nursery.
+;; Moving the reserved main nursery unmaps its whole with-arena reservation and disables region growth (rt_nur_rsv_* = 0).
 (def xa-rt-emit-gc-nursery-grow-onto (acc)
   (xa-asm acc
     (mov-rgs 0 272)
@@ -1116,6 +1120,15 @@
     (mov-rr 14 0)
     (mov-rgs 7 16)
     (mov-rgs 6 32)
+    (mov-rrip 0 "rt_nur_rsv_base")
+    (cmp-rr 0 7)
+    (jcc "ne" "rt_gc_ng_unmap")
+    (mov-rrip 6 "rt_nur_rsv_end")
+    (sub-rr 6 7)
+    (mov-ri 0 0)
+    (mov-ripr "rt_nur_rsv_base" 0)
+    (mov-ripr "rt_nur_rsv_end" 0)
+    (label "rt_gc_ng_unmap")
     (mov-ri 0 11)
     (syscall)
     (mov-rm 1 5 -96)
@@ -1242,6 +1255,7 @@
     (mov-gsr 152 1)
     (mov-gsr 56 3)
     xa-rt-emit-gc-nursery-grow-onto
+    (xa-rt-emit-gc-nursery-shrink-onto "rt_gc_nshr_mn")
     (call "rt_gc_sync_arenas")
     (mov-rr 12 14)
     (mov-rr 13 15)
@@ -1276,6 +1290,7 @@
     (jmp "rt_gc_semiup")
     (label "rt_gc_semidn")
     (mov-gsr 80 1)
+    (xa-rt-emit-gc-nursery-shrink-onto "rt_gc_nshr_mj")
     (call "rt_gc_sync_arenas")
     (mov-rr 12 14)
     (mov-rr 13 15)
@@ -1359,6 +1374,63 @@
     (label "rt_gcsr_done")
     (ret)))
 
+;; Skip the nursery reservation (jump to rt_itt_nmap1) unless getrlimit(res) succeeds with an unlimited soft limit:
+;; a finite RLIMIT_AS (9) or RLIMIT_DATA (2, which counts private anonymous mappings) must not be eaten by it.
+(def xa-rt-emit-itt-rlim-inf-onto (res acc)
+  (xa-asm acc
+    (sub-ri 4 16)
+    (lea-rm 6 5 -64)
+    (mov-ri 7 res)
+    (mov-ri 0 97)
+    (syscall)
+    (mov-rm 6 5 -64)
+    (add-ri 4 16)
+    (cmp-ri 0 0)
+    (jcc "ne" "rt_itt_nmap1")
+    (cmp-ri 6 -1)
+    (jcc "ne" "rt_itt_nmap1")))
+
+;; Map the thread nursery of soft size [rbp-40]; rax = base. The main thread (kind [rbp-16] = 0) first tries to reserve
+;; 4x that size as demand-paged MAP_NORESERVE memory and records it in rt_nur_rsv_base/end, so a with-arena scope that
+;; outgrows the nursery keeps bump-allocating there (xa-rt-emit-arena-grow-onto) instead of copying its live
+;; temporaries in a minor GC. With a finite RLIMIT_AS/RLIMIT_DATA, or if that mapping fails (e.g. strict overcommit),
+;; it maps just the nursery, with no growth.
+(def xa-rt-emit-itt-nursery-map-onto (acc)
+  (xa-asm acc
+    (mov-rm 2 5 -16)
+    (cmp-ri 2 0)
+    (jcc "ne" "rt_itt_nmap1")
+    (xa-rt-emit-itt-rlim-inf-onto 9)
+    (xa-rt-emit-itt-rlim-inf-onto 2)
+    (mov-rm 6 5 -40)
+    (shl-ri 6 2)
+    (mov-ri 0 9)
+    (mov-ri 7 0)
+    (mov-ri 2 3)
+    (mov-ri 10 16418)
+    (mov-ri 8 -1)
+    (mov-ri 9 0)
+    (syscall)
+    (cmp-ri 0 -4096)
+    (jcc "a" "rt_itt_nmap1")
+    (mov-ripr "rt_nur_rsv_base" 0)
+    (mov-rm 6 5 -40)
+    (shl-ri 6 2)
+    (add-rr 6 0)
+    (mov-ripr "rt_nur_rsv_end" 6)
+    (jmp "rt_itt_nrsv")
+    (label "rt_itt_nmap1")
+    (mov-rm 6 5 -40)
+    (mov-ri 0 9)
+    (mov-ri 7 0)
+    (mov-ri 2 3)
+    (mov-ri 10 34)
+    (mov-ri 8 -1)
+    (mov-ri 9 0)
+    (syscall)
+    xa-rt-itt-chk
+    (label "rt_itt_nrsv")))
+
 ;; Emit rt_init_thread_tls (map TLS, nursery, old space, remset; set GS) and rt_init (bootstrap static values, t symbol, and 256 1-byte cached strings).
 (def xa-rt-emit-init-onto (acc)
   (xa-asm acc
@@ -1413,15 +1485,7 @@
     (label "rt_itt_nmm")
     (mov-mr 5 -40 1)
     (mov-gsr 32 1)
-    (mov-rr 6 1)
-    (mov-ri 0 9)
-    (mov-ri 7 0)
-    (mov-ri 2 3)
-    (mov-ri 10 34)
-    (mov-ri 8 -1)
-    (mov-ri 9 0)
-    (syscall)
-    xa-rt-itt-chk
+    xa-rt-emit-itt-nursery-map-onto
     (mov-rr 12 0)
     (mov-gsr 16 0)
     (mov-rm 6 5 -40)
@@ -9164,6 +9228,7 @@
     (shr-ri 0 1)
     (cmp-rr 7 0)
     (jcc "a" "rt_alloc_large")
+    xa-rt-emit-arena-grow-onto
     (label "rt_alloc_retry")
     (mov-rm 7 5 -40)
     (call "rt_gc")
@@ -9209,6 +9274,59 @@
     (add-rr 13 2)
     (label "rt_as_epi")
     xa-rt-epi-onto))
+
+;; with-arena region growth: when the main-thread nursery is exhausted while a with-arena frame is open (outside the
+;; sandbox), raise the young-space end TLS[24] and r13 by one nursery size (capped at rt_nur_rsv_end) and retry the
+;; bump instead of collecting, so the scope's temporaries are never copied and its O(1) exit reset stays valid. Once
+;; the reservation is used up this falls through to the normal GC; the outermost scope's reset or the next GC shrinks
+;; the nursery back (xa-rt-emit-arena-exit-shrink-onto, xa-rt-emit-gc-nursery-shrink-onto).
+(def xa-rt-emit-arena-grow-onto (acc)
+  (xa-asm acc
+    (mov-rgs 0 65496)
+    (cmp-ri 0 0)
+    (jcc "e" "rt_alloc_retry")
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" "rt_alloc_retry")
+    (mov-rgs 0 16)
+    (mov-rrip 1 "rt_nur_rsv_base")
+    (cmp-rr 0 1)
+    (jcc "ne" "rt_alloc_retry")
+    (mov-rrip 1 "rt_nur_rsv_end")
+    (mov-rgs 0 24)
+    (cmp-rr 0 1)
+    (jcc "ae" "rt_alloc_retry")
+    (mov-rgs 2 32)
+    (add-rr 0 2)
+    (cmp-rr 0 1)
+    (cmovcc "a" 0 1)
+    (mov-gsr 24 0)
+    (mov-rr 13 0)
+    (mov-rm 7 5 -40)
+    (mov-rr 0 12)
+    (add-rr 0 7)
+    (cmp-rr 0 13)
+    (jcc "a" "rt_alloc_retry")
+    (mov-rr 1 12)
+    (mov-rr 12 0)
+    (mov-rr 0 1)
+    (jmp "rt_as_done")))
+
+;; After a collection of the main-thread nursery (r14 = its base), drop any with-arena growth: young space ends again
+;; at base + TLS[32] (r15 and TLS[24]); everything that lived in the grown part has just been promoted. Skipped while a
+;; sandbox is active (TLS[320] = 2): its exit restores r13 from TLS[368], saved against the unshrunk TLS[24].
+(def xa-rt-emit-gc-nursery-shrink-onto (lbl acc)
+  (xa-asm acc
+    (mov-rrip 0 "rt_nur_rsv_base")
+    (cmp-rr 0 14)
+    (jcc "ne" lbl)
+    (mov-rgs 0 320)
+    (cmp-ri 0 2)
+    (jcc "e" lbl)
+    (mov-rgs 15 32)
+    (add-rr 15 14)
+    (mov-gsr 24 15)
+    (label lbl)))
 
 ;; Probe thread stack limit TLS[504] at the entry of rt_alloc_slow before opening a GC frame.
 (def xa-rt-emit-alloc-slow-stkchk-onto (acc)
@@ -11582,6 +11700,33 @@
     (ret)
     xa-rt-emit-arena-unwind-depth-onto))
 
+;; When the outermost with-arena has exited (depth now 0) outside the sandbox and r12 is at or below the main nursery's
+;; base + TLS[32], drop any region growth (TLS[24] = r13 = that soft end, only when TLS[24] is above it), so code after
+;; the scope does not inherit the grown nursery. Scratch registers ra/rb only; lbl must be unique. Error unwinds
+;; (rt_arena_unwind_to*) leave the shrink to the next GC, which keeps r13 consistent with the sandbox's saved TLS[368].
+(def xa-rt-emit-arena-exit-shrink-onto (lbl ra rb acc)
+  (xa-asm acc
+    (mov-rgs ra 65496)
+    (cmp-ri ra 0)
+    (jcc "ne" lbl)
+    (mov-rgs ra 320)
+    (cmp-ri ra 2)
+    (jcc "e" lbl)
+    (mov-rgs ra 16)
+    (mov-rrip rb "rt_nur_rsv_base")
+    (cmp-rr ra rb)
+    (jcc "ne" lbl)
+    (mov-rgs rb 32)
+    (add-rr ra rb)
+    (cmp-rr 12 ra)
+    (jcc "a" lbl)
+    (mov-rgs rb 24)
+    (cmp-rr rb ra)
+    (jcc "be" lbl)
+    (mov-gsr 24 ra)
+    (mov-rr 13 ra)
+    (label lbl)))
+
 ;; Emit rt_arena_do_reset: rewind bump pointer r12 back to the arena mark, charging sandbox used bytes before reclaiming nursery space.
 (def xa-rt-emit-arena-reset-onto (acc)
   (xa-asm acc
@@ -11590,6 +11735,7 @@
     (cmp-ri 1 2)
     (jcc "e" "rt_drst_sb")
     (mov-rr 12 7)
+    (xa-rt-emit-arena-exit-shrink-onto "rt_drst_nshr" 1 2)
     (ret)
     (label "rt_drst_sb")
     (mov-rgs 2 408)
@@ -11722,6 +11868,7 @@
     (label "rt_ae_mv_zmark")
     (mov-ri 9 0)
     (mov-gsr 65488 9)
+    (xa-rt-emit-arena-exit-shrink-onto "rt_ae_mv_nshr" 9 10)
     (label "rt_ae_mv_ret")
     (mov-rr 0 7)
     (ret)
@@ -11787,6 +11934,7 @@
     (mov-rr 7 9)
     (jmp "rt_arena_do_reset")
     (label "rt_ae_ret_unchanged")
+    (xa-rt-emit-arena-exit-shrink-onto "rt_ae_nshr" 10 11)
     (mov-rr 0 7)
     (ret)
     xa-rt-emit-arena-evac-main-onto))

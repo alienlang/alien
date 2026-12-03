@@ -5830,8 +5830,8 @@ func xavAmirUpdateVkind(ins any, prevIns any, prevVk any, prevAux any, prevNfx a
 	case 37:
 		d := nth(1, ins)
 		s := nth(2, ins)
-		isConstFx := alAnd((!(prevIns == nil)), func() any { return alAnd((alHead(prevIns) == 4), func() any { return alOr(alAnd((nth(1, prevIns) == s), func() any { return xavAmirFxHasP(aux, d) }), func() any { return alAnd((nth(1, prevIns) == d), func() any { return xavAmirFxHasP(aux, s) }) }) }) })
-		if alTruthy(isConstFx) {
+		isFxProd := alOr(xavAmirFxHasP(aux, d), func() any { return xavAmirFxHasP(aux, s) })
+		if alTruthy(isFxProd) {
 			return alValues(xavVkSet(vk, d, 1), rslots, xavNfxClr(nfx, d))
 		} else {
 			return xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, rslots, nil, nfx, codeLbls)

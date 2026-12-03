@@ -5146,13 +5146,11 @@
                   (xav-amir-hdr-has-p prev-aux dst))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
-      ;; imul-rr (37 d s): AIR fixnum constant multiply preserves fixnum tag ONLY when d (or s) is proven fixnum (fx-mask), never nil/ptr!
+      ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
       ((37)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
-              (is-const-fx (and (not (null prev-ins)) (fx= (car prev-ins) 4)
-                                (or (and (fx= (nth 1 prev-ins) s) (xav-amir-fx-has-p aux d))
-                                    (and (fx= (nth 1 prev-ins) d) (xav-amir-fx-has-p aux s))))))
-         (if is-const-fx
+              (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
+         (if is-fx-prod
            (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
       ;; add-ri (11 dst imm): if dst holds a fresh alloc ptr and 1 <= imm <= 6, l.tag produces tagged ptr (1) + nfx=1!

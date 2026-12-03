@@ -4511,8 +4511,8 @@ def xav_amir_update_vkind(ins, prev_ins, prev_vk, prev_aux, prev_nfx, rsp, frame
     elif al_equal(__xar_case_k, 37):
         d = nth(1, ins)
         s = nth(2, ins)
-        is_const_fx = ((al_or((xav_amir_fx_has_p(aux, d) if al_num_eq(nth(1, prev_ins), s) else None), lambda: (xav_amir_fx_has_p(aux, s) if al_num_eq(nth(1, prev_ins), d) else None)) if al_num_eq(head(prev_ins), 4) else None) if (not (prev_ins is None)) else None)
-        if al_truthy(is_const_fx):
+        is_fx_prod = al_or(xav_amir_fx_has_p(aux, d), lambda: xav_amir_fx_has_p(aux, s))
+        if al_truthy(is_fx_prod):
             return (xav_vk_set(vk, d, 1), rslots, xav_nfx_clr(nfx, d))
         else:
             return xav_update_vkind(ins, prev_ins, prev_vk, prev_nfx, rsp, framed, nslots, vk, rslots, None, nfx, code_lbls)

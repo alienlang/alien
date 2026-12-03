@@ -5447,8 +5447,8 @@ end, Nfx};
         end;
         37 -> D_3 = al_nth(1, Ins),
         S = al_nth(2, Ins),
-        IsConstFx = case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 4) of true -> case case (al_nth(1, PrevIns) =:= S) of true -> xav_amir_fx_has_p(Aux, D_3); false -> nil end of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (al_nth(1, PrevIns) =:= D_3) of true -> xav_amir_fx_has_p(Aux, S); false -> nil end end; false -> nil end; false -> nil end,
-        case al_truthy(IsConstFx) of
+        IsFxProd = case xav_amir_fx_has_p(Aux, D_3) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xav_amir_fx_has_p(Aux, S) end,
+        case al_truthy(IsFxProd) of
             true -> {values, xav_vk_set(Vk, D_3, 1), Rslots, xav_nfx_clr(Nfx, D_3)};
             false -> xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, nil, Nfx, CodeLbls)
         end;
