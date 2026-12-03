@@ -119,6 +119,42 @@
     ((and (pairp xs) (symbolp (car xs))) (xao-all-symbols-p (cdr xs)))
     (t nil)))
 
+;; Verify that every element of a proper list is a non-nil symbol (for function and type parameter headers).
+(def xao-all-non-nil-syms-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))))
+     (xao-all-non-nil-syms-p (cdr xs)))
+    (t nil)))
+
+;; Validate a def/def-/defun/defun-local header: a non-nil symbol or a proper list (name tp1 ...) of non-nil symbols.
+(def xao-fn-hdr-valid-p (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr))) t)
+    ((and (pairp hdr) (xao-proper-list-p hdr)
+          (symbolp (car hdr)) (not (null (car hdr)))
+          (pairp (cdr hdr)) (xao-all-non-nil-syms-p (cdr hdr)))
+     t)
+    (t nil)))
+
+;; Extract the function name symbol from a plain or parameterized (name tp1 ...) function header, or nil if invalid.
+(def xao-fn-hdr-name (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr))) hdr)
+    ((and (pairp hdr) (xao-proper-list-p hdr)
+          (symbolp (car hdr)) (not (null (car hdr)))
+          (pairp (cdr hdr)) (xao-all-non-nil-syms-p (cdr hdr)))
+     (car hdr))
+    (t nil)))
+
+;; Extract the explicit type parameter list from a parameterized (name tp1 ...) function header, or nil.
+(def xao-fn-hdr-tparams (hdr)
+  (if (and (pairp hdr) (xao-proper-list-p hdr)
+           (symbolp (car hdr)) (not (null (car hdr)))
+           (pairp (cdr hdr)) (xao-all-non-nil-syms-p (cdr hdr)))
+    (cdr hdr)
+    nil))
+
 ;; Prepend a symbol onto a list only if not already present.
 (def xao-add-uniq-sym (sym xs)
   (if (member sym xs) xs (cons sym xs)))
@@ -703,23 +739,29 @@
           (if (null err) (xao-check-thread-params (cdr ps)) err))
         (xao-check-thread-params (cdr ps))))))
 
-(def xao-check-thread-def-rest (rest)
+;; Validate ->> steps in a defun tail (return refinement, caps, contracts, body) with in-scope type parameters.
+(def xao-check-thread-def-rest-with (rest tpset)
   (cond
     ((and (pairp rest) (symbolp (car rest)) (equal (string-downcase (str (car rest))) "->")
           (pairp (cdr rest)) (pairp (cddr rest)))
      (let* ((rt (cadr rest))
-            (err0 (if (and (pairp rt) (xao-proper-list-p rt) (fx= (xao-proper-list-len rt) 2) (pairp (cadr rt)))
-                    (xao-check-thread-expr (cadr rt))
+            (pred (cdr (xao-split-ret-refinement-with rt tpset)))
+            (err0 (if (not (null pred))
+                    (xao-check-thread-expr pred)
                     nil)))
-       (if (null err0) (xao-check-thread-def-rest (cddr rest)) err0)))
+       (if (null err0) (xao-check-thread-def-rest-with (cddr rest) tpset) err0)))
     ((and (pairp rest) (symbolp (car rest)) (fx> (len (str (car rest))) 0)
           (fx= (at (str (car rest)) 0) 33) (pairp (cdr rest)))
-     (xao-check-thread-def-rest (cdr rest)))
+     (xao-check-thread-def-rest-with (cdr rest) tpset))
     ((and (pairp rest) (pairp (car rest)) (symbolp (car (car rest)))
           (fx> (len (str (car (car rest)))) 0) (fx= (at (str (car (car rest))) 0) 33)
           (pairp (cdr rest)))
-     (xao-check-thread-def-rest (cdr rest)))
+     (xao-check-thread-def-rest-with (cdr rest) tpset))
     (t (xao-check-thread-list rest))))
+
+;; Validate ->> steps in a defun tail without enclosing function type parameters.
+(def xao-check-thread-def-rest (rest)
+  (xao-check-thread-def-rest-with rest nil))
 
 (def xao-check-thread-top (forms)
   (if (null forms)
@@ -733,14 +775,17 @@
                 (let ((hn (string-downcase (str (car f)))))
                   (cond
                     ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data")
-                         (equal hn "import") (equal hn "export"))
+                         (equal hn "type") (equal hn "import") (equal hn "export"))
                      nil)
                     ((and (equal hn "module") (pairp (cdr f)))
                      (xao-check-thread-top (cddr f)))
                     ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
-                          (fx>= (xao-proper-list-len f) 4) (xao-proper-list-p (nth 2 f)))
-                     (let ((pe (xao-check-thread-params (nth 2 f))))
-                       (if (null pe) (xao-check-thread-def-rest (cdr (cddr f))) pe)))
+                          (fx>= (xao-proper-list-len f) 4)
+                          (xao-fn-hdr-valid-p (cadr f))
+                          (xao-proper-list-p (nth 2 f)))
+                     (let* ((tpset (xao-tparams-set (xao-fn-hdr-tparams (cadr f)) (map)))
+                            (pe (xao-check-thread-params (nth 2 f))))
+                       (if (null pe) (xao-check-thread-def-rest-with (cdr (cddr f)) tpset) pe)))
                     ((and (equal hn "defmacro") (fx>= (xao-proper-list-len f) 4))
                      (xao-check-thread-list (cdr (cddr f))))
                     ((and (or (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem"))
@@ -767,13 +812,13 @@
           (t (cons nil (cat "improper (dotted) list outside quote: " (format-sexp (xao-fl-dec bad))))))))))
 
 ;;; ============================================================================
-;;; Section 3: Pure-Total Expression Classifier (xao-pure-expr-p)
+;;; Section 3: Pure (Non-Effectful) Expression Classifier (xao-pure-expr-p)
 ;;; ============================================================================
 
-;; Conservative pure-total allowlist: ops that have no side effects, do not
-;; perform I/O/actor/JIT/mutation, and do not trap on valid typed inputs
-;; (note: /, mod, fx/, fxmod, vec-ref, string-ref, nth, elt, at, error, etc.
-;; are intentionally excluded from the unconditional allowlist).
+;; Conservative pure (non-effectful) allowlist: ops with no side effects,
+;; I/O, actor, JIT, or mutation. Totality / trap-freedom is tracked separately
+;; by xao-total-expr-p so partial pure ops (car, f32-vec-ref, *-get-or,
+;; list-head-or, try-parse-lisp, etc.) are never dropped or reordered across traps.
 (def xao-pure-op-p (sym)
   (case sym
     (+ t)
@@ -817,6 +862,12 @@
     (string-length t)
     (vec-len t)
     (map-len t)
+    (map-get-or t)
+    (get-or t)
+    (vec-get-or t)
+    (pvec-get-or t)
+    (list-head-or t)
+    (try-parse-lisp t)
     (f64 t)
     (%f64 t)
     (f64+ t)
@@ -1017,10 +1068,144 @@
       (equal s "list") (equal s "fn") (equal s "function")
       (equal s "values") (equal s "struct")))
 
-;; Recognize built-in parameterized type constructors (vec, list, map, pair, values, fn, struct).
+;; Recognize container base types eligible for the ! uniqueness prefix.
+(def xao-type-fbip-base-p (s)
+  (or (equal s "vec") (equal s "map") (equal s "i64-vec") (equal s "f64-vec")
+      (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
+
+;; Recognize built-in parameterized type constructors (vec, !vec, list, pvec, map, !map, pair, values, fn, struct).
 (def xao-builtin-type-ctor-p (s)
-  (or (equal s "vec") (equal s "list") (equal s "map") (equal s "pair")
+  (or (equal s "vec") (equal s "!vec") (equal s "list") (equal s "pvec")
+      (equal s "map") (equal s "!map") (equal s "pair")
       (equal s "values") (equal s "fn") (equal s "struct")))
+
+;; Push type arguments onto an explicit validation worklist tagged with inner-argument context.
+(def xao-push-targs-tag (xs tag stk)
+  (if (null xs)
+    stk
+    (xao-push-targs-tag (cdr xs) tag (cons (cons (car xs) tag) stk))))
+
+;; Explicit-stack validator checking syntactic well-formedness and arity of surface type expressions.
+(def xao-type-expr-loop (stk tpset allow-user)
+  (if (null stk)
+    t
+    (let* ((item (car stk))
+           (expr (car item))
+           (intarg (cdr item))
+           (rem (cdr stk)))
+      (cond
+        ((and (symbolp expr) (not (null expr)))
+         (let ((s (string-downcase (str expr))))
+           (cond
+             ((and (fx>= (len s) 1) (fx= (at s 0) 33))
+              (if (and (null intarg) (fx> (len s) 1) (xao-type-fbip-base-p (sub s 1 (len s))))
+                (xao-type-expr-loop rem tpset allow-user)
+                nil))
+             ((xao-builtin-type-name-p s)
+              (if (or (equal s "values") (equal s "struct") (equal s "t") (equal s "nil"))
+                nil
+                (xao-type-expr-loop rem tpset allow-user)))
+             ((and (not (null tpset)) (has tpset s))
+              (xao-type-expr-loop rem tpset allow-user))
+             ((and allow-user (fx> (len s) 0) (not (equal s "_"))
+                   (not (equal s "data")) (not (equal s "module"))
+                   (not (equal s "import")) (not (equal s "type")))
+              (xao-type-expr-loop rem tpset allow-user))
+             (t nil))))
+        ((and (pairp expr) (xao-proper-list-p expr) (symbolp (car expr)) (not (null (car expr))))
+         (let* ((hd (car expr))
+                (s (string-downcase (str hd)))
+                (args (cdr expr))
+                (argc (xao-proper-list-len args)))
+           (cond
+             ((equal s "!vec")
+              (if (and (null intarg) (fx= argc 1))
+                (xao-type-expr-loop (xao-push-targs-tag (reverse args) t rem) tpset allow-user)
+                nil))
+             ((equal s "!map")
+              (if (and (null intarg) (fx= argc 2))
+                (xao-type-expr-loop (xao-push-targs-tag (reverse args) t rem) tpset allow-user)
+                nil))
+             ((or (equal s "vec") (equal s "list") (equal s "pvec"))
+              (if (fx= argc 1)
+                (xao-type-expr-loop (xao-push-targs-tag (reverse args) t rem) tpset allow-user)
+                nil))
+             ((or (equal s "map") (equal s "pair"))
+              (if (fx= argc 2)
+                (xao-type-expr-loop (xao-push-targs-tag (reverse args) t rem) tpset allow-user)
+                nil))
+             ((equal s "values")
+              (if (fx>= argc 1)
+                (xao-type-expr-loop (xao-push-targs-tag (reverse args) t rem) tpset allow-user)
+                nil))
+             ((equal s "struct")
+              (if (and (fx= argc 1) (symbolp (car args)) (not (null (car args))))
+                (xao-type-expr-loop rem tpset allow-user)
+                nil))
+             ((equal s "fn")
+              (if (and (fx= argc 2) (xao-proper-list-p (car args)))
+                (xao-type-expr-loop
+                  (xao-push-targs-tag (reverse (car args)) t (cons (cons (cadr args) t) rem))
+                  tpset allow-user)
+                nil))
+             ((and allow-user
+                   (fx>= argc 1)
+                   (fx> (len s) 0)
+                   (not (fx= (at s 0) 33))
+                   (not (xao-builtin-type-name-p s))
+                   (not (equal s "_"))
+                   (not (equal s "data")) (not (equal s "module"))
+                   (not (equal s "import")) (not (equal s "type"))
+                   (not (xao-ret-pred-head-p expr))
+                   (not (xao-pure-op-p hd))
+                   (not (xao-special-opaque-head-p hd))
+                   (not (xao-defun-head-p hd))
+                   (not (eq hd 'if))
+                   (not (xao-ret-mentions-result-p expr)))
+              (xao-type-expr-loop (xao-push-targs-tag (reverse args) t rem) tpset allow-user))
+             (t nil))))
+        (t nil)))))
+
+;; Check whether an expression is a well-formed built-in/parameterized type within type-parameter scope `tpset`.
+(def xao-type-expr-p-with (expr tpset allow-user)
+  (xao-type-expr-loop (list (cons expr nil)) tpset allow-user))
+
+;; Explicit-stack walk checking whether an expression contains an unquoted reference to `result`.
+(def xao-ret-mentions-result-loop (stk)
+  (if (null stk)
+    nil
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp expr) (not (null expr)))
+         (if (equal (string-downcase (str expr)) "result")
+           t
+           (xao-ret-mentions-result-loop rem)))
+        ((pairp expr)
+         (let ((hd (car expr)))
+           (if (and (symbolp hd) (not (null hd))
+                    (let ((hs (string-downcase (str hd))))
+                      (or (equal hs "quote") (equal hs "__xa_vec_lit") (equal hs "%f64"))))
+             (xao-ret-mentions-result-loop rem)
+             (xao-ret-mentions-result-loop (cons (car expr) (cons (cdr expr) rem))))))
+        (t (xao-ret-mentions-result-loop rem))))))
+
+;; Return true when a return-annotation subform mentions `result` unquoted (indicating a refinement predicate).
+(def xao-ret-mentions-result-p (expr)
+  (xao-ret-mentions-result-loop (list expr)))
+
+;; Recognize known refinement predicate heads to distinguish refinements from nested parameterized types.
+(def xao-ret-pred-head-p (p0)
+  (and (pairp p0)
+       (symbolp (car p0))
+       (not (null (car p0)))
+       (let ((s (string-downcase (str (car p0)))))
+         (or (equal s "=") (equal s "<") (equal s ">") (equal s "<=") (equal s ">=")
+             (equal s "fx=") (equal s "fx<") (equal s "fx>") (equal s "fx<=") (equal s "fx>=")
+             (equal s "f64=") (equal s "f64<") (equal s "f64>")
+             (equal s "and") (equal s "or") (equal s "not") (equal s "eq") (equal s "equal")
+             (equal s "null") (equal s "pairp") (equal s "vecp") (equal s "pvecp") (equal s "mapp")
+             (equal s "numberp") (equal s "stringp") (equal s "symbolp") (equal s "->>")))))
 
 ;; Extract the type name symbol from a plain or generic struct/data header.
 (def xao-type-hdr-name (hdr)
@@ -1035,24 +1220,44 @@
     (cdr hdr)
     nil))
 
-;; Strip a refinement predicate from a return-type spec to obtain its underlying base type.
-(def xao-split-ret-base-type (rawret)
+;; Split a return spec into (base-type . pred-or-nil), respecting parameterized containers and in-scope type params.
+(def xao-split-ret-refinement-with (rawret tpset)
   (if (and (pairp rawret) (xao-list-len-eq rawret 2) (pairp (cadr rawret)))
     (let ((t0 (car rawret))
           (p0 (cadr rawret)))
-      (if (symbolp t0)
-        (let ((ts (string-downcase (str t0))))
-          (if (or (equal ts "values") (equal ts "fn") (equal ts "struct")
-                  (and (xao-builtin-type-ctor-p ts)
-                       (or (xao-known-field-type-p p0) (symbolp p0))))
-            rawret
-            t0))
-        t0))
-    rawret))
+      (cond
+        ((and (symbolp t0) (not (null t0)))
+         (let ((ts (string-downcase (str t0))))
+           (cond
+             ((or (equal ts "values") (equal ts "fn") (equal ts "struct"))
+              (cons rawret nil))
+             ((or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec"))
+              (if (or (xao-ret-mentions-result-p p0) (xao-ret-pred-head-p p0))
+                (cons t0 p0)
+                (cons rawret nil)))
+             ((or (xao-sym-bang-p t0)
+                  (xao-builtin-type-name-p ts)
+                  (and (not (null tpset)) (has tpset ts)))
+              (cons t0 p0))
+             ((or (xao-ret-mentions-result-p p0) (xao-ret-pred-head-p p0))
+              (cons t0 p0))
+             ((xao-type-expr-loop (list (cons p0 t)) tpset t)
+              (cons rawret nil))
+             (t (cons t0 p0)))))
+        (t (cons t0 p0))))
+    (cons rawret nil)))
 
-;; Detect user-defined struct return types whose i64 params may carry BigInts rather than 61-bit fixnums.
-(def xao-user-struct-ret-p (ret-ty)
-  (let ((base (xao-split-ret-base-type ret-ty)))
+;; Strip a refinement predicate from a return-type spec within type-parameter scope `tpset`.
+(def xao-split-ret-base-type-with (rawret tpset)
+  (car (xao-split-ret-refinement-with rawret tpset)))
+
+;; Strip a refinement predicate from a return-type spec to obtain its underlying base type.
+(def xao-split-ret-base-type (rawret)
+  (car (xao-split-ret-refinement-with rawret nil)))
+
+;; Detect user-defined struct (or unresolved type-param) return types whose i64 params may carry BigInts.
+(def xao-user-struct-ret-p-with (ret-ty tpset)
+  (let ((base (xao-split-ret-base-type-with ret-ty tpset)))
     (cond
       ((null base) nil)
       ((xao-sym-bang-p base) nil)
@@ -1062,6 +1267,10 @@
        (let ((hs (string-downcase (str (car base)))))
          (or (equal hs "struct") (not (xao-builtin-type-ctor-p hs)))))
       (t nil))))
+
+;; Detect user-defined struct return types without enclosing function type parameters.
+(def xao-user-struct-ret-p (ret-ty)
+  (xao-user-struct-ret-p-with ret-ty nil))
 
 ;; Extract the declared return type after '->' from a parsed def/defun header prefix.
 (def xao-prefix-ret-type (prefix)
@@ -1275,7 +1484,7 @@
                (stk2 (if has-g (cons (cons guard csh) stk1) stk1)))
           (xao-push-match-clauses-sh (cdr clauses) sh stk2))))))
 
-;; Iterative shadow- and impurity-aware purity analyzer certifying expressions safe to drop or duplicate.
+;; Iterative shadow- and impurity-aware classifier certifying expressions are non-effectful (totality is checked separately by xao-total-expr-p).
 (def xao-pure-expr-loop (stk impure-fns)
   (if (null stk)
     t
@@ -1378,8 +1587,8 @@
         ((and (pairp f)
               (xao-defun-head-p (car f))
               (fx>= (xao-proper-list-len f) 4)
-              (symbolp (cadr f)))
-         (let* ((fname (cadr f))
+              (xao-fn-hdr-valid-p (cadr f)))
+         (let* ((fname (xao-fn-hdr-name (cadr f)))
                 (qsym (if (null mod-pfx) fname (sym (cat mod-pfx "/" (string-downcase (str fname))))))
                 (params (nth 2 f)))
            (if (and (has imp fname) (has imp qsym))
@@ -1513,7 +1722,13 @@
          (rsz (xao-pat-size prhs)))
     (vec name is-bidi allv plhs prhs fpure bpure lsz rsz fwd-reqs bwd-reqs)))
 
-;; Construct a custom rewrite law vector, automatically requiring purity for any variable reordered, dropped, or duplicated.
+;; Build (var . total) guard requirements for every variable in `vars`.
+(def xao-total-reqs-for-vars (vars acc)
+  (if (null vars)
+    (reverse acc)
+    (xao-total-reqs-for-vars (cdr vars) (cons (cons (car vars) 'total) acc))))
+
+;; Construct a custom rewrite law vector, requiring purity and totality for any variable reordered, dropped, or duplicated.
 (def xao-make-law (name is-bidi vars lhs-sexp rhs-sexp)
   (let* ((plhs (xao-compile-pat lhs-sexp vars))
          (prhs (xao-compile-pat rhs-sexp vars))
@@ -1525,9 +1740,10 @@
          (same-seq (equal lseq rseq))
          (fpure (if same-seq nil allv))
          (bpure (if same-seq nil allv))
+         (treqs (if same-seq nil (xao-total-reqs-for-vars allv nil)))
          (lsz (xao-pat-size plhs))
          (rsz (xao-pat-size prhs)))
-    (vec name is-bidi allv plhs prhs fpure bpure lsz rsz nil nil)))
+    (vec name is-bidi allv plhs prhs fpure bpure lsz rsz treqs treqs)))
 
 ;; Return the symbol name of a compiled rewrite law.
 (def xao-law-name (law) (at law 0))
@@ -4445,8 +4661,9 @@
                  (equal s "map") (equal s "vec") (equal s "vector") (equal s "pvec")
                  (equal s "i64-vec") (equal s "f64-vec") (equal s "f32-vec")
                  (equal s "i32-vec") (equal s "u8-vec") (equal s "pid")
-                 (equal s "slice") (equal s "pair"))))
-      (pairp x)))
+                 (equal s "slice") (equal s "pair")
+                 (equal s "fn") (equal s "function"))))
+      (and (pairp x) (xao-proper-list-p x) (symbolp (car x)) (not (null (car x))))))
 
 ;; Collect generic struct type parameter names into a lowercase set for field-list disambiguation.
 (def xao-tparams-set (tps (acc !map)) -> !map
@@ -4485,7 +4702,9 @@
         (xao-collect-top-shadow (cdr forms) acc)
         (let ((hd (car f)))
           (cond
-            ((and (or (xao-defun-head-p hd) (eq hd 'defvar)) (symbolp (cadr f)))
+            ((and (xao-defun-head-p hd) (xao-fn-hdr-valid-p (cadr f)))
+             (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (xao-fn-hdr-name (cadr f)))))
+            ((and (eq hd 'defvar) (symbolp (cadr f)))
              (xao-collect-top-shadow (cdr forms) (xao-put-sym-both acc (cadr f))))
             ((or (eq hd 'defstruct) (eq hd 'struct))
              (let ((sn-sym (xao-type-hdr-name (cadr f))))
@@ -4700,12 +4919,14 @@
 
 ;; Pure per-defun optimizer returning (values opt-form dcnt rcnt vcnt crecs-list)
 (def xao-opt-one-defun-form (f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
-  (let ((kw (nth 0 f))
-        (fname (nth 1 f))
-        (params (nth 2 f))
-        (rest (cdr (cddr f))))
+  (let* ((kw (nth 0 f))
+         (fhdr (nth 1 f))
+         (fname (xao-fn-hdr-name fhdr))
+         (tpset (xao-tparams-set (xao-fn-hdr-tparams fhdr) (map)))
+         (params (nth 2 f))
+         (rest (cdr (cddr f))))
     (bind (prefix body) (xao-split-def-parts rest)
-      (let ((allow-big (xao-user-struct-ret-p (xao-prefix-ret-type prefix))))
+      (let ((allow-big (xao-user-struct-ret-p-with (xao-prefix-ret-type prefix) tpset)))
         (bind (psh piv0) (xao-split-param-info params top-shadow (map) allow-big)
           (let* ((setq-vars (xao-collect-setq-vars-list body nil))
                  (has-setq (not (null setq-vars)))
@@ -4719,7 +4940,7 @@
                      (use-certs (if revert-p nil body-certs))
                      (use-chg (if revert-p nil chg))
                      (use-ok (if revert-p t ok))
-                     (nf (if (or revert-p (null chg)) f (cons kw (cons fname (cons params (xao-append-fast prefix use-obody))))))
+                     (nf (if (or revert-p (null chg)) f (cons kw (cons fhdr (cons params (xao-append-fast prefix use-obody))))))
                      (nrcnt (if use-chg 1 0))
                      (custom-p (and use-chg use-ok (xao-certs-use-custom-p body-certs bmap)))
                      (nvcnt (cond ((not (and use-chg use-ok)) 0)
@@ -4747,6 +4968,7 @@
     ((and (pairp f)
           (xao-defun-head-p (car f))
           (fx>= (xao-proper-list-len f) 4)
+          (xao-fn-hdr-valid-p (cadr f))
           (xao-proper-list-p (nth 2 f)))
      (xao-opt-one-defun-form f laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap))
     (t
@@ -6713,6 +6935,224 @@
                     (cat "t-bad=" (if t-bad "ok" "FAIL") " t-good=" (if t-good "ok" "FAIL"))))))
     (and r5-5 r5-6 r5-7 r4-5 r4-13)))
 
+;; Self-test Wave 2C: (type ...) decls, (def (f a b) ...) headers, parameterized/unique containers, and 6 pure stdlib helpers.
+(def xao-st-test-w2c (laws tmp-dir) (!io !fs !try)
+  (let* (;; 1. Top-level and module-level (type ...) declarations passed through without triggering macro-guard strict mode
+         (type-src
+           (cat
+             "(type IntVec (vec i64))\n"
+             "(type (PairOf a b) (pair a b))\n"
+             "(def use-type ((x i64)) -> i64 (+ x 0))\n"
+             "(module TM\n"
+             "  (type LocalPV (pvec i64))\n"
+             "  (type (Res ok err) (pair ok err))\n"
+             "  (def inner ((n i64)) -> i64 (* n 1)))\n"))
+         (type-exp
+           '((type IntVec (vec i64))
+             (type (PairOf a b) (pair a b))
+             (def use-type ((x i64)) -> i64 x)
+             (module TM
+               (type LocalPV (pvec i64))
+               (type (Res ok err) (pair ok err))
+               (def inner ((n i64)) -> i64 n))))
+         (pt (xao-parse-program type-src))
+         (t-type-ok
+           (and (car pt)
+                (bind (of _sv _cr) (xao-optimize-program-guarded (cdr pt) laws 4 250 nil tmp-dir)
+                  (equal of type-exp))
+                ;; (type ...) skipped by xao-check-thread-top even when file contains >> or |
+                (not (null (car (xao-parse-program "(type (Alias a) (fn (a) a))\n(def f (x) (->> x (+ 1)))\n"))))))
+         (r1 (xao-st-report "w2c-type-decls-passthrough" t-type-ok
+               (if t-type-ok "top-level and module (type ...) passed through without strict-mode fallback"
+                 "type decl passthrough or strict-mode check failed")))
+         ;; 2. Function-level type params (def (name a b) ...), (def- (id a) ...), refinements, shadow, impurity, Lean cert
+         (gen-src
+           (cat
+             "(def (swap a b) ((x a) (y b)) -> (pair b a) (cons y (if t x y)))\n"
+             "(def- (id a) ((x a)) -> (a (not (null result))) (if t x x))\n"
+             "(def (keep-big a) ((n i64) (x a)) -> a (+ n 0))\n"
+             "(def (opt-i64 a) ((n i64) (x a)) -> i64 (+ n 0))\n"
+             "(defun-local (loc-id a) ((n i64) (x a)) -> i64 (* n 1))\n"
+             "(module GM\n"
+             "  (def (m-opt a) ((n i64) (x a)) -> i64 (+ n 0)))\n"))
+         (gen-exp
+           '((def (swap a b) ((x a) (y b)) -> (pair b a) (cons y x))
+             (def- (id a) ((x a)) -> (a (not (null result))) x)
+             (def (keep-big a) ((n i64) (x a)) -> a (+ n 0))
+             (def (opt-i64 a) ((n i64) (x a)) -> i64 n)
+             (defun-local (loc-id a) ((n i64) (x a)) -> i64 n)
+             (module GM
+               (def (m-opt a) ((n i64) (x a)) -> i64 n))))
+         (pg (xao-parse-program gen-src))
+         (gen-opt-ok
+           (and (car pg)
+                (bind (of _sv _cr) (xao-optimize-program-guarded (cdr pg) laws 4 250 nil tmp-dir)
+                  (equal of gen-exp))))
+         (gen-sh-src "(def (car a) ((x a)) -> a x)\n(def f (x) (car (cons x 1)))\n")
+         (gen-sh-ok (xao-st-check-prog "w2c-gen-fn-shadow" gen-sh-src
+                      '((def (car a) ((x a)) -> a x) (def f (x) (car (cons x 1)))) laws))
+         (gen-imp-forms (cdr (xao-parse-program "(def (imp a) ((x a)) -> a !io (print x) x)\n(def (ok a) ((x a)) -> a x)\n")))
+         (gen-imp-map (xao-find-impure-defuns gen-imp-forms))
+         (gen-imp-ok (and (has gen-imp-map 'imp) (not (has gen-imp-map 'ok))))
+         (gen-mac-src "(defmacro mym (x) x)\n(def (use-m a) ((n i64) (x a)) -> i64 (mym (+ n 0)))\n")
+         (gen-mac-p (xao-parse-program gen-mac-src))
+         (gen-mac-ok
+           (and (car gen-mac-p)
+                (bind (of _sv _cr) (xao-optimize-program-guarded (cdr gen-mac-p) laws 4 250 nil tmp-dir)
+                  (equal of '((defmacro mym (x) x) (def (use-m a) ((n i64) (x a)) -> i64 (mym (+ n 0))))))))
+         (gen-cert-p (xao-parse-program "(def (id-lean a) ((x i64) (y a)) -> i64 (+ x 0))"))
+         (gen-cert-ok
+           (and (car gen-cert-p)
+                (bind (of _sv cr) (xao-optimize-program-cert-ex (cdr gen-cert-p) laws 4 250 t)
+                  (and (equal of '((def (id-lean a) ((x i64) (y a)) -> i64 x)))
+                       (xao-str-contains-p (xao-emit-lean-proof-text cr laws) "theorem opt_id_lean_sound")))))
+         (gen-bad-p (xao-parse-program "(def (bad) (x) (+ x 0))\n(def (bad2 1) (x) (+ x 0))\n"))
+         (gen-bad-ok
+           (and (car gen-bad-p)
+                (bind (of _sv _cr) (xao-optimize-program-guarded (cdr gen-bad-p) laws 4 250 nil tmp-dir)
+                  (equal of '((def (bad) (x) (+ x 0)) (def (bad2 1) (x) (+ x 0)))))))
+         (gen-thr-ok
+           (and (null (car (xao-parse-program "(def (f a) ((x a)) -> (a (->>)) x)")))
+                (not (null (car (xao-parse-program "(def (f a) ((x a)) -> (a (->> result)) x)"))))))
+         (r2 (xao-st-report "w2c-gen-fn-headers"
+               (and gen-opt-ok gen-sh-ok gen-imp-ok gen-mac-ok gen-cert-ok gen-bad-ok gen-thr-ok)
+               "generic fn headers preserved, optimized, shadowed, impurity/macro/cert/refinement checked"))
+         ;; 3. Parameterized & unique containers + nested types + refined returns
+         (tp-a (put (map) "a" t))
+         (ctors-ok
+           (and (xao-builtin-type-ctor-p "pvec")
+                (xao-builtin-type-ctor-p "!vec")
+                (xao-builtin-type-ctor-p "!map")
+                (xao-builtin-type-ctor-p "fn")
+                (xao-known-field-type-p 'pvec)
+                (xao-known-field-type-p 'fn)
+                (xao-known-field-type-p '(!vec i64))
+                (xao-known-field-type-p '(pvec (vec i64)))
+                (xao-known-field-type-p '(!map str (pvec i64)))
+                (xao-known-field-type-p '(fn (i64) i64))
+                (xao-type-expr-p-with '(pvec i64) nil nil)
+                (xao-type-expr-p-with '(!vec i64) nil nil)
+                (xao-type-expr-p-with '(!map str i64) nil nil)
+                (xao-type-expr-p-with '(pvec (vec i64)) nil nil)
+                (xao-type-expr-p-with '(!vec (list i64)) nil nil)
+                (xao-type-expr-p-with '(!map str (pvec i64)) nil nil)
+                (xao-type-expr-p-with '(fn ((pvec a) i64) (pair a bool)) tp-a nil)
+                (null (xao-type-expr-p-with '(vec (!vec i64)) nil nil))
+                (null (xao-type-expr-p-with '(!vec i64 str) nil nil))
+                ;; Return refinement splitting & non-struct classification
+                (equal (xao-split-ret-base-type '(pvec (vec i64))) '(pvec (vec i64)))
+                (equal (xao-split-ret-base-type '(!vec (list i64))) '(!vec (list i64)))
+                (equal (xao-split-ret-base-type '(!map str (pvec i64))) '(!map str (pvec i64)))
+                (equal (xao-split-ret-base-type '((!vec i64) (> (vec-len result) 0))) '(!vec i64))
+                (equal (xao-split-ret-base-type '((pvec i64) (> (pvec-len result) 0))) '(pvec i64))
+                (equal (xao-split-ret-base-type '((!map str i64) (> (map-len result) 0))) '(!map str i64))
+                (equal (xao-split-ret-base-type '((fn (i64) i64) (not (null result)))) '(fn (i64) i64))
+                (equal (xao-split-ret-base-type '(pvec (> (pvec-len result) 0))) 'pvec)
+                (equal (xao-split-ret-base-type '(!vec (> (vec-len result) 0))) '!vec)
+                (equal (xao-split-ret-base-type-with '(a (> result 0)) tp-a) 'a)
+                ;; M2 + LOW #2 regressions: nested user generic types, refinement vs type arg, intarg=!vec, bare !
+                (equal (xao-split-ret-refinement-with '(Option (Box i64)) nil) (cons '(Option (Box i64)) nil))
+                (equal (xao-split-ret-refinement-with '(Option (PairOf i64 str)) nil) (cons '(Option (PairOf i64 str)) nil))
+                (equal (xao-split-ret-refinement-with '(Option (> result 0)) nil) (cons 'Option '(> result 0)))
+                (equal (xao-split-ret-refinement-with '(MyBox (!vec i64)) nil) (cons 'MyBox '(!vec i64)))
+                (null (xao-type-expr-loop (list (cons '(!vec i64) t)) nil t))
+                (null (xao-type-expr-p-with '! nil t))
+                (null (xao-user-struct-ret-p '(pvec i64)))
+                (null (xao-user-struct-ret-p '(!vec i64)))
+                (null (xao-user-struct-ret-p '(!map str i64)))
+                (null (xao-user-struct-ret-p '(fn (i64) i64)))
+                (null (xao-user-struct-ret-p '(pvec (vec i64))))
+                (null (xao-user-struct-ret-p '(!vec (list i64))))
+                (null (xao-user-struct-ret-p '((!vec i64) (> (vec-len result) 0))))
+                (null (xao-user-struct-ret-p '((pvec i64) (> (pvec-len result) 0))))
+                (null (xao-user-struct-ret-p '((fn (i64) i64) (not (null result)))))
+                (xao-user-struct-ret-p-with 'a tp-a)
+                (xao-user-struct-ret-p '(Option i64))
+                (xao-user-struct-ret-p '(struct Foo))
+                ;; ->> validation inside refined container return vs nested container type
+                (null (car (xao-parse-program "(def f ((v (!vec i64))) -> ((!vec i64) (->>)) v)")))
+                (not (null (car (xao-parse-program "(def f ((v (pvec (vec i64)))) -> (pvec (vec i64)) (->> v))"))))))
+         (cont-src
+           (cat
+             "(def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 (+ n 0)))\n"
+             "(def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv (+ n 0)))\n"
+             "(def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m \"k\" (+ n 0)))\n"
+             "(def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y (+ n 0))))\n"
+             "(def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec (+ n 0))))\n"
+             "(def c6 ((n i64)) -> (!vec (list i64)) (vec (list (+ n 0))))\n"))
+         (cont-exp
+           '((def c1 ((v (!vec i64)) (n i64)) -> ((!vec i64) (> (vec-len result) 0)) (vec-set v 0 n))
+             (def c2 ((pv (pvec i64)) (n i64)) -> ((pvec i64) (> (pvec-len result) 0)) (pvec-push pv n))
+             (def c3 ((m (!map str i64)) (n i64)) -> (!map str i64) (map-put m "k" n))
+             (def c4 ((n i64)) -> ((fn (i64) i64) (not (null result))) (lambda ((y i64)) (+ y n)))
+             (def c5 ((n i64)) -> (pvec (vec i64)) (pvec-push (pvec-empty) (vec n)))
+             (def c6 ((n i64)) -> (!vec (list i64)) (vec (list n)))))
+         (cont-prog-ok (xao-st-check-prog "w2c-containers-prog" cont-src cont-exp laws))
+         (r3 (xao-st-report "w2c-param-unique-containers" (and ctors-ok cont-prog-ok)
+               "(!vec T), (pvec T), (!map K V), (fn ...), nested types and refinements handled"))
+         ;; 4. Six new pure stdlib helpers: pure (non-effectful), NOT total (trapping guards stay sound!)
+         (helpers-pure-ok
+           (and (xao-pure-op-p 'map-get-or) (xao-pure-op-p 'get-or)
+                (xao-pure-op-p 'vec-get-or) (xao-pure-op-p 'pvec-get-or)
+                (xao-pure-op-p 'list-head-or) (xao-pure-op-p 'try-parse-lisp)
+                (xao-pure-expr-p '(map-get-or m k 0))
+                (xao-pure-expr-p '(get-or m k 0))
+                (xao-pure-expr-p '(vec-get-or v 0 0))
+                (xao-pure-expr-p '(pvec-get-or pv 0 0))
+                (xao-pure-expr-p '(list-head-or xs 0))
+                (xao-pure-expr-p '(try-parse-lisp s))
+                (null (xao-total-expr-p '(map-get-or m k 0) (map) (map)))
+                (null (xao-total-expr-p '(get-or m k 0) (map) (map)))
+                (null (xao-total-expr-p '(vec-get-or v 0 0) (map) (map)))
+                (null (xao-total-expr-p '(pvec-get-or pv 0 0) (map) (map)))
+                (null (xao-total-expr-p '(list-head-or xs 0) (map) (map)))
+                (null (xao-total-expr-p '(try-parse-lisp s) (map) (map)))))
+         (helpers-sound-ok
+           (and
+             ;; Never drop potentially-trapping calls in if-cond, car-cons, cdr-cons, or mul-zero
+             (xao-st-kept "w2c-map-get-or-cond-kept" '(if (map-get-or m k 0) 1 1) laws)
+             (xao-st-kept "w2c-get-or-carcons-kept" '(car (cons 1 (get-or m k 0))) laws)
+             (xao-st-kept "w2c-vec-get-or-cdrcons-kept" '(cdr (cons (vec-get-or v 0 0) 1)) laws)
+             (xao-st-kept "w2c-pvec-get-or-mul0-kept" '(* (pvec-get-or pv 0 0) 0) laws)
+             (xao-st-kept "w2c-list-head-or-cond-kept" '(if (list-head-or xs 0) 1 1) laws)
+             (xao-st-kept "w2c-try-parse-lisp-cond-kept" '(if (try-parse-lisp s) 1 1) laws)
+             (xao-st-kept "w2c-try-parse-lisp-carcons-kept" '(car (cons 1 (try-parse-lisp s))) laws)
+             ;; Safe pure if-same collapse when condition is total and args are pure
+             (xao-st-check-opt "w2c-map-get-or-ifsame" '(if c (map-get-or m k 0) (map-get-or m k 0)) '(map-get-or m k 0) laws)
+             (xao-st-check-opt "w2c-get-or-ifsame" '(if c (get-or m k 0) (get-or m k 0)) '(get-or m k 0) laws)
+             (xao-st-check-opt "w2c-vec-get-or-ifsame" '(if c (vec-get-or v i 0) (vec-get-or v i 0)) '(vec-get-or v i 0) laws)
+             (xao-st-check-opt "w2c-pvec-get-or-ifsame" '(if c (pvec-get-or pv i 0) (pvec-get-or pv i 0)) '(pvec-get-or pv i 0) laws)
+             (xao-st-check-opt "w2c-list-head-or-ifsame" '(if c (list-head-or xs 0) (list-head-or xs 0)) '(list-head-or xs 0) laws)
+             (xao-st-check-opt "w2c-try-parse-lisp-ifsame" '(if c (try-parse-lisp s) (try-parse-lisp s)) '(try-parse-lisp s) laws)
+             ;; Impure argument or lexical shadow still blocks rewrite
+             (xao-st-kept "w2c-map-get-or-impure-arg" '(if c (map-get-or (print 1) k 0) (map-get-or (print 1) k 0)) laws)
+             (xao-st-check-prog "w2c-shadow-map-get-or"
+               "(def map-get-or (m k d) !io (print k) d)\n(def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))"
+               '((def map-get-or (m k d) !io (print k) d)
+                 (def f (c m k) (if c (map-get-or m k 0) (map-get-or m k 0)))) laws)))
+         (helpers-imp-forms (cdr (xao-parse-program "(def lk (m k) (map-get-or m k 0))\n(def tp (s) (try-parse-lisp s))\n")))
+         (helpers-imp-map (xao-find-impure-defuns helpers-imp-forms))
+         (helpers-imp-ok (and (not (has helpers-imp-map 'lk)) (not (has helpers-imp-map 'tp))))
+         ;; M1 regression: custom dropping law must NOT drop partial pure helpers, while dropping provably total args
+         (drop-lres (xao-parse-law-forms '((law drop-snd (x y) (keep-first x y) x))))
+         (drop-laws (if (car drop-lres) (xao-append-fast laws (cdr drop-lres)) laws))
+         (m1-add-p (xao-parse-program "(def f ((a i64) (x any)) (keep-first x (+ a 1)))"))
+         (m1-add-ok
+           (and (car m1-add-p)
+                (bind (of sv _cr) (xao-optimize-program-guarded (cdr m1-add-p) drop-laws 4 250 nil tmp-dir)
+                  (and (equal of '((def f ((a i64) (x any)) x)))
+                       (fx= (at sv 1) 1) (fx= (at sv 2) 0) (fx= (at sv 5) 1)))))
+         (m1-custom-ok
+           (and (car drop-lres)
+                (xao-st-kept "w2c-m1-custom-drop-map-get-or-kept" '(keep-first x (map-get-or m "k" 0)) drop-laws)
+                (xao-st-kept "w2c-m1-custom-drop-try-parse-kept" '(keep-first x (try-parse-lisp s)) drop-laws)
+                (xao-st-check-opt "w2c-m1-custom-drop-lit-ok" '(keep-first x 42) 'x drop-laws)
+                (xao-st-report "w2c-m1-custom-drop-total-add-ok" m1-add-ok
+                  "custom dropping law drops provably total (+ a 1) on i64 param")))
+         (r4 (xao-st-report "w2c-pure-stdlib-helpers" (and helpers-pure-ok helpers-sound-ok helpers-imp-ok m1-custom-ok)
+               "6 pure stdlib helpers pure/non-total classification and soundness guards verified")))
+    (and r1 r2 r3 r4)))
+
 ;; Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 (def xao-run-self-test-in (tmp-dir) (!io !fs !exec !try)
   (let* ((t0 (sys-time-ns))
@@ -6776,6 +7216,7 @@
                  (def s4 ((x i64) (k symbol)) (match k (quote (setq x "boom") (+ x 0))))) laws)
              (xao-st-test-macro-guard-and-laws laws)
              (xao-st-test-r5-r4-soundness laws tmp-dir)
+             (xao-st-test-w2c laws tmp-dir)
              (let ((bad-ver (xao-verify-one-step-ctx
                               '(->> 5 (- x 0)) '(->> 5 x)
                               "sub_zero_r" 0 (xao-build-law-map laws) (map) (map) (put (map) 'x t))))
@@ -7107,7 +7548,7 @@
            (xao-mg-protect-loop (cdr forms) macros strict shadow
                                 (cons (cons 'module (cons (cadr f) sub)) acc) o2 n2)))
         ((and (pairp f) (xao-defun-head-p (car f)) (xao-proper-list-p f)
-              (fx>= (xao-proper-list-len f) 4) (symbolp (cadr f))
+              (fx>= (xao-proper-list-len f) 4) (xao-fn-hdr-valid-p (cadr f))
               (xao-proper-list-p (nth 2 f))
               (xao-mg-walk (cdr (cddr f)) macros strict shadow))
          (xao-mg-protect-loop (cdr forms) macros strict shadow
@@ -7143,7 +7584,7 @@
 ;; then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
 (def xao-mg-decl-head-p (hd)
   (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data)
-      (eq hd 'module) (eq hd 'import) (eq hd 'export)))
+      (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)))
 
 ;; Test whether a form mentions a given symbol anywhere in its tree (used to spot macro-generating macros).
 (def xao-mg-mentions-p (stk sym)
