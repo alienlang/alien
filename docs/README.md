@@ -19,7 +19,7 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 
 ## Benchmarks & Examples
 
-- **[Benchmarks & Charts](benchmarks.md)** — Auto-updated 6-language SVG charts and tables for pure compile time, steady-state execution, Edit-Compile-Run latency, Lean 4 formal verifiability, agent token efficiency, code/binary footprint, and additional x86-64 performance measurements.
+- **[Benchmarks & Charts](benchmarks.md)** — Auto-updated 6-language SVG charts and tables for pure compile time, steady-state execution, Lean 4 formal verifiability, agent token efficiency, code/binary footprint, and additional x86-64 performance measurements.
 - **[Benchmark Methodology](../bench/BENCHMARK.md)** — 6-language Mini-Alien benchmark methodology, optimization history, and full records ([`bench/SPEC.md`](../bench/SPEC.md)).
 - **[Rendered Source Views](../src_rendered/)** — Auto-generated human-readable views of the Alien compiler, tools, stdlib, and examples in Python, JavaScript, TypeScript, Rust, Go, and Erlang (`make render-src`).
 - **[Examples](../examples/)** — Runnable `.aln` demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
