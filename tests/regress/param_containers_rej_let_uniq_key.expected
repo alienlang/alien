@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in main: argument to map-put expected str, got i64
