@@ -354,7 +354,7 @@
     (let ((cc (char-code-at s idx)))
       (if (or (equal cc term) (equal cc 92)) idx (xa-std-scan-run s (+ idx 1) n term)))))
 
-;; Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated.
+;; Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated.
 (def xa-std-scan-str (s idx n acc term)
   (let* ((e (xa-std-scan-run s idx n term))
          (acc2 (if (> e idx) (cons (sub s idx e) acc) acc)))
@@ -372,7 +372,7 @@
          (rep (xa-std-unesc nxtch)))
     (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
 
-;; Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
+;; Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
 (def xa-std-tok-loop (s idx n acc)
   (if (>= idx n)
     (cons t (reverse acc))
@@ -516,13 +516,13 @@
     (xa-std-build-list-rev (cdr (cdr ritems)) (xa-std-undot (car ritems)))
     (xa-std-fix-dots ritems nil)))
 
-;; Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals.
+;; Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
 (def xa-std-close-vec (ritems)
   (if (xa-std-dot-penult-p ritems)
     (cons nil "Dotted pair syntax not allowed inside vector literal")
     (cons t (apply vec (xa-std-fix-dots ritems nil)))))
 
-;; Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction.
+;; Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
 (def xa-std-close-frame (fkind ritems)
   (if (equal fkind 2)
     (xa-std-close-vec ritems)
@@ -536,7 +536,7 @@
          (nqstk (cons nil (cdr qstk))))
     (xa-std-parse-loop toks nstk kstk nqstk)))
 
-;; Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms.
+;; Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
 (def xa-std-parse-end (stk qstk)
   (if (or (pairp (cdr stk)) (not (null (car qstk))))
     (vec 'err "Unclosed '(' or '#(' or dangling quote")
@@ -564,7 +564,7 @@
          (let ((atom (xa-std-parse-atom val)))
            (xa-std-attach atom stk kstk qstk rem)))))))
 
-;; Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes.
+;; Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
 (def xa-std-parse-rparen (rem stk kstk qstk)
   (cond
     ((null (cdr stk)) (vec 'err "Unexpected ')'"))
@@ -575,6 +575,7 @@
          (vec 'err (cdr closed))
          (xa-std-attach (cdr closed) (cdr stk) (cdr kstk) (cdr qstk) rem))))))
 
+;; Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, returning #(ok forms) or #(err msg) on syntax faults.
 (def xa-std-parse-lisp-try (src)
   (let ((tres (xa-std-tok-loop src 0 (string-length src) nil)))
     (if (null (car tres))
