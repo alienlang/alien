@@ -5002,20 +5002,20 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_f64_unbox expects 1 arg"})
 		}
-	} else if alEqual(rname, "rt_val_to_i64") {
+	} else if (alEqual(rname, "rt_val_to_i64") || alEqual(rname, "rt_val_to_raw_i64")) {
 		if (xaireListLen(vals) == 1) {
 			okd, dv := xaireDeref(nth(0, vals), dgen)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!numberp(dv)) {
-				return alValues(nil, []any{alSym("trap"), "type", "rt_val_to_i64 expects integer"})
+				return alValues(nil, []any{alSym("trap"), "type", alCat(rname, " expects integer")})
 			} else if ((dv < -9223372036854775808) || (dv > 9223372036854775807)) {
-				return alValues(nil, []any{alSym("trap"), "overflow", "rt_val_to_i64 integer out of i64 range"})
+				return alValues(nil, []any{alSym("trap"), "overflow", func() any { if alEqual(rname, "rt_val_to_raw_i64") { return "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)" }; return "rt_val_to_i64 integer out of i64 range" }()})
 			} else {
 				return alValues(true, []any{xaireMkI64(dv)})
 			}
 		} else {
-			return alValues(nil, []any{alSym("trap"), "arity", "rt_val_to_i64 expects 1 arg"})
+			return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects 1 arg")})
 		}
 	} else if alEqual(rname, "rt_i64_to_val") {
 		if (xaireListLen(vals) == 1) {
@@ -10110,16 +10110,10 @@ func xaireParseCliArgsStr(s any) XaaeParseRes {
 			fs := alTail(pr)
 			if (fs == nil) {
 				return xaireOk(nil)
-			} else if ((alTail(fs) == nil) && ((alHead(fs) == nil) || pairp(alHead(fs)))) {
-				if alTruthy(xaireProperListP(alHead(fs))) {
-					return xaireOk(alHead(fs))
-				} else {
-					return xaireErr("improper list in --args")
-				}
-			} else if alTruthy(xaireProperListP(fs)) {
-				return xaireOk(fs)
+			} else if ((alTail(fs) == nil) && alTruthy(xaireProperListP(alHead(fs)))) {
+				return xaireOk(alHead(fs))
 			} else {
-				return xaireErr("improper list in --args")
+				return xaireErr("invalid --args: expected exactly one proper list")
 			}
 		}
 	}

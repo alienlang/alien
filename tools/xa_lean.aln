@@ -3243,7 +3243,24 @@
       "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n"
       "    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))\n"
       "  | x, _, _ => x\n"
-      "@[simp] def aValToF32Bits (v : AVal) : UInt32 := (aValToFloat v).toFloat32.toBits\n"
+      "-- Round an integer's magnitude directly to f32, using the significand's low bit for ties.\n"
+      "@[simp] def aIntToF32Bits (n : Int) : UInt32 :=\n"
+      "  let mag := n.natAbs\n"
+      "  let e := mag.log2\n"
+      "  let sign : Nat := if n < 0 then 2147483648 else 0\n"
+      "  if mag = 0 then 0\n"
+      "  else if e > 127 then UInt32.ofNat (sign + 2139095040)\n"
+      "  else\n"
+      "    let step := 2 ^ (e - 23)\n"
+      "    let q := mag / step\n"
+      "    let r := mag % step\n"
+      "    let mant := if e < 23 then q * 2 ^ (23 - e)\n"
+      "                else if 2 * r > step ∨ (2 * r = step ∧ q % 2 = 1) then q + 1 else q\n"
+      "    UInt32.ofNat (sign + (e + 126) * 8388608 + mant)\n"
+      "@[simp] def aIntToF32Float (n : Int) : Float := (Float32.ofBits (aIntToF32Bits n)).toFloat\n"
+      "@[simp] def aValToF32Bits : AVal -> UInt32\n"
+      "  | AVal.int n => aIntToF32Bits n\n"
+      "  | v => (aValToFloat v).toFloat32.toBits\n"
       "@[simp] def aI32Wrap (n : Int) : Int :=\n"
       "  let m := Int.emod n 4294967296\n"
       "  if m >= 2147483648 then m - 4294967296 else m\n"
@@ -4989,6 +5006,10 @@
 (def xal-f32vec-max-len () 134217724)
 ;; Maximum safe element count (2^28) accepted for `u8-vec-make` in typed vector bounds tracking.
 (def xal-u8vec-max-len () 268435456)
+;; Lowest packed i64 lane, used to bound writes and reads in the extractor.
+(def xal-i64-min-val () -9223372036854775808)
+;; Highest packed i64 lane, used to bound writes and reads in the extractor.
+(def xal-i64-max-val () 9223372036854775807)
 ;; Minimum signed 32-bit integer value (-2^31) used by i32 interval and wrapping checks.
 (def xal-i32-min-val () (- 0 2147483648))
 ;; Maximum signed 32-bit integer value (2^31 - 1) used by i32 interval and wrapping checks.
@@ -5326,6 +5347,8 @@
             (cons (if (or (null (car ba)) (null (cdr bb))) nil (- (car ba) (cdr bb)))
                   (if (or (null (cdr ba)) (null (car bb))) nil (- (cdr ba) (car bb))))))
          ((and (eq hd 'u8-vec-ref) (fx= alen 3)) (cons 0 255))
+         ((and (eq hd 'i64-vec-ref) (fx= alen 3))
+          (cons (xal-i64-min-val) (xal-i64-max-val)))
          ((and (eq hd 'i32-vec-ref) (fx= alen 3))
           (cons (xal-i32-min-val) (xal-i32-max-val)))
          (t
@@ -5738,6 +5761,13 @@
     (and (not (null (car b))) (>= (car b) 0)
          (not (null (cdr b))) (<= (cdr b) maxcap))))
 
+;; Proves a packed lane is either a fixnum or an integer within the full signed 64-bit range.
+(def xal-i64-val-safe-p (vexpr vt)
+  (or (xal-fix61-expr-p vexpr vt)
+      (let ((b (xal-expr-ibound vexpr vt)))
+        (and (not (null (car b))) (>= (car b) (xal-i64-min-val))
+             (not (null (cdr b))) (<= (cdr b) (xal-i64-max-val))))))
+
 ;; Verifies that an integer expression's interval fits inside signed 32-bit `[-2^31, 2^31-1]` without wrapping mismatch.
 (def xal-i32-val-safe-p (vexpr vt)
   (let ((b (xal-expr-ibound vexpr vt)))
@@ -5797,22 +5827,24 @@
     (t nil)))
 
 ;; Validates that every element in a literal list fits the target typed vector's element domain.
-(def xal-vec-elems-safe-p (kind xs vt)
+(def xal-vec-elems-safe-p (kind xs vt quoted)
   (if (null xs)
     t
     (let ((ok
             (cond
-              ((eq kind 'i64) (xal-fix61-expr-p (car xs) vt))
+              ((eq kind 'i64)
+               (and (or (null quoted) (numberp (car xs))) (xal-i64-val-safe-p (car xs) vt)))
               ((eq kind 'i32) (xal-i32-val-safe-p (car xs) vt))
               ((eq kind 'u8) (xal-u8-val-safe-p (car xs) vt))
               (t (xal-f32-val-safe-p (car xs) vt)))))
-      (if ok (xal-vec-elems-safe-p kind (cdr xs) vt) nil))))
+      (if ok (xal-vec-elems-safe-p kind (cdr xs) vt quoted) nil))))
 
 ;; Proves a `*-vec-from-list` call uses a compile-time list within capacity whose elements cannot trap.
 (def xal-vec-from-list-safe-p (kind lexpr maxcap vt)
   (xal-let-ok-nil ((elems (xal-literal-list-elems lexpr)))
     (let ((k (xal-proper-list-len elems)))
-      (and (>= k 0) (<= k maxcap) (xal-vec-elems-safe-p kind elems vt)))))
+      (and (>= k 0) (<= k maxcap)
+           (xal-vec-elems-safe-p kind elems vt (xaln-tag-p lexpr 'quote))))))
 
 ;; Proves a vector index satisfies `0 <= idx < len(v)` via interval bounds or symbolic `< vlen` facts.
 (def xal-vec-idx-safe-p (vexpr iexpr vt)
@@ -5854,7 +5886,7 @@
 
 ;; Lists typed-vector primitives that require static bounds, domain, or equal-length proofs before typed lowering.
 (def xal-vec-safe-op-p (hd)
-  (or (eq hd 'i64-vec-make) (eq hd 'i64-vec-ref) (eq hd 'i64-vec-set)
+  (or (eq hd 'i64-vec-make) (eq hd 'i64-vec-from-list) (eq hd 'i64-vec-ref) (eq hd 'i64-vec-set)
       (eq hd 'i32-vec-make) (eq hd 'i32-vec-from-list) (eq hd 'i32-vec-ref)
       (eq hd 'i32-vec-set) (eq hd 'i32-vec-add) (eq hd 'i32-vec-dot)
       (eq hd 'u8-vec-make) (eq hd 'u8-vec-from-list) (eq hd 'u8-vec-ref)
@@ -5869,12 +5901,14 @@
     (cond
       ((and (eq op 'i64-vec-make) (fx= alen 2))
        (and (xal-vec-len-arg-safe-p (nth 0 args) (xal-i64vec-max-len) vt)
-            (xal-fix61-expr-p (nth 1 args) vt)))
+            (xal-i64-val-safe-p (nth 1 args) vt)))
+      ((and (eq op 'i64-vec-from-list) (fx= alen 1))
+       (xal-vec-from-list-safe-p 'i64 (nth 0 args) (xal-i64vec-max-len) vt))
       ((and (eq op 'i64-vec-ref) (fx= alen 2))
        (xal-vec-idx-safe-p (nth 0 args) (nth 1 args) vt))
       ((and (eq op 'i64-vec-set) (fx= alen 3))
        (and (xal-vec-idx-safe-p (nth 0 args) (nth 1 args) vt)
-            (xal-fix61-expr-p (nth 2 args) vt)))
+            (xal-i64-val-safe-p (nth 2 args) vt)))
       ((and (eq op 'i32-vec-make) (fx= alen 2))
        (and (xal-vec-len-arg-safe-p (nth 0 args) (xal-i32vec-max-len) vt)
             (xal-i32-val-safe-p (nth 1 args) vt)))
@@ -6579,13 +6613,13 @@
 (def xal-typed-vec-len-kind-p (k)
   (or (eq k 'i64vec) (eq k 'f64vec) (eq k 'f32vec) (eq k 'i32vec) (eq k 'u8vec)))
 
-;; Translates an expression to a Lean `Float` term, inserting `Int.toFloat` when given an integer operand.
+;; Translates an f32 operation's input, rounding integers to f32 before widening for the typed model.
 (def xal-typed-as-float (expr vt tsigs tenv)
   (let ((r (xal-typed-expr expr vt tsigs tenv nil 'float)))
     (cond
       ((null r) nil)
       ((xaln-tag-p r 'float) (cdr r))
-      ((xaln-tag-p r 'int) (cat "(Int.toFloat " (cdr r) ")"))
+      ((xaln-tag-p r 'int) (cat "(aIntToF32Float " (cdr r) ")"))
       (t nil))))
 
 ;; Translates literal `f32-vec-from-list` elements into Lean `Float` expressions rounded via `aF32Cast`.
@@ -7444,13 +7478,13 @@
       result-name
       (xal-lean-var sym))))
 
-;; Translates a contract subterm to a Lean `Float` expression, coercing integers with `Int.toFloat`.
+;; Translates a contract's f32 input using the same direct integer rounding as the runtime model.
 (def xal-contract-as-float (expr vt tsigs tenv)
   (let ((r (xal-contract-term expr vt tsigs tenv 'float)))
     (cond
       ((null r) nil)
       ((xaln-tag-p r 'float) (cdr r))
-      ((xaln-tag-p r 'int) (cat "(Int.toFloat " (cdr r) ")"))
+      ((xaln-tag-p r 'int) (cat "(aIntToF32Float " (cdr r) ")"))
       (t nil))))
 
 ;; Translates literal float-vector element terms inside contracts, rounding each with `aF32Cast`.
@@ -9832,13 +9866,16 @@
         (let ((ks (string-downcase (str kw))))
           (cond
             ((equal ks ":as")
-             (if (or (not (null alias)) (not (pairp (cdr opts)))
-                     (not (symbolp (cadr opts))) (null (cadr opts)) (eq (cadr opts) t))
-               (cons nil (cat "Module error: invalid :as option in import of " tname))
-               (let ((al (string-downcase (str (cadr opts)))))
-                 (if (not (xal-mod-valid-seg-p al))
-                   (cons nil (cat "Module error: invalid import alias " (str (cadr opts))))
-                   (xal-mod-parse-imp-opts (cddr opts) tname expmap al onlyset hasonly)))))
+             (cond
+               ((not (null alias))
+                (cons nil (cat "Module error: duplicate :as option in import of " tname)))
+               ((or (not (pairp (cdr opts))) (not (symbolp (cadr opts))) (null (cadr opts)) (eq (cadr opts) t))
+                (cons nil (cat "Module error: invalid :as option in import of " tname)))
+               (t
+                (let ((al (string-downcase (str (cadr opts)))))
+                  (if (not (xal-mod-valid-seg-p al))
+                    (cons nil (cat "Module error: invalid import alias " (str (cadr opts))))
+                    (xal-mod-parse-imp-opts (cddr opts) tname expmap al onlyset hasonly))))))
             ((equal ks ":only")
              (if (or hasonly (not (pairp (cdr opts))) (not (xal-proper-list-p (cadr opts))))
                (cons nil (cat "Module error: invalid :only option in import of " tname))
@@ -11563,6 +11600,11 @@
                        "theorem st_i64vec_disjoint : TypedTest.aI64VecP (.vec [.str \"a\"]) = .nil ∧ TypedTest.aVecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = .nil ∧ TypedTest.aI64VecP (TypedTest.aI64VecMake (.int 2) (.int 0)) = TypedTest.aTrue := by decide\n"
                        "theorem st_neg_idx_set : TypedTest.aVecSet (.vec [.int 1, .int 2]) (.int (-1)) (.int 9) = .vec [.int 1, .int 9] ∧ TypedTest.aI64VecRef (TypedTest.aI64VecSet (TypedTest.aI64VecMake (.int 3) (.int 1)) (.int (-1)) (.int 7)) (.int (-1)) = .int 7 := by decide\n"
                        "theorem st_i64vec_sum_exact : TypedTest.aI64VecSum (TypedTest.aI64VecFromList (TypedTest.aList [.int 1152921504606846975, .int 1])) = .int 1152921504606846976 := by decide\n"
+                       "open TypedTest in\n"
+                       "theorem st_f32_int_single_round :\n"
+                       "    aValToF32Bits (.int 9007199791611904) = 1509949440 ∧\n"
+                       "    aValToF32Bits (.int (-9007199791611905)) = 3657433089 ∧\n"
+                       "    aPut (aF32VecMake (.int 1) (.int 0)) (.int 0) (.int 9007199791611905) = .f32vec [1509949441] := by decide\n"
                        "theorem st_utf8_bytes : TypedTest.aLen (.str \"\\u00e9\") = .int 2 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 0) = .int 195 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int 1) = .int 169 ∧ TypedTest.aCharCodeAt (.str \"\\u00e9\") (.int (-1)) = .int 169 ∧ TypedTest.aSubstring (.str \"\\u00e9a\") (.int 0) (.int 2) = .str \"\\u00e9\" := by decide\n"
                        "theorem st_eq_heap_err : TypedTest.aEq (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = .err \"eq-heap\" ∧ TypedTest.aEq (.int 1152921504606846976) (.int 1152921504606846976) = .err \"eq-bigint\" ∧ TypedTest.aEqual (.pair (.int 1) (.int 2)) (.pair (.int 1) (.int 2)) = TypedTest.aTrue := by simp\n"
                        "theorem st_map_eq_order : TypedTest.aEqual (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"a\") (.int 1)) (.sym \"b\") (.int 2)) (TypedTest.aMapPut (TypedTest.aMapPut TypedTest.aMapEmpty (.sym \"b\") (.int 2)) (.sym \"a\") (.int 1)) = TypedTest.aTrue := by simp\n"
@@ -11585,6 +11627,7 @@
                        "#print axioms st_i64vec_disjoint\n"
                        "#print axioms st_neg_idx_set\n"
                        "#print axioms st_i64vec_sum_exact\n"
+                       "#print axioms st_f32_int_single_round\n"
                        "#print axioms st_utf8_bytes\n"
                        "#print axioms st_eq_heap_err\n"
                        "#print axioms st_map_eq_order\n"
@@ -11681,9 +11724,9 @@
                "(def vec-smoke ((xs i64-vec) (_fv f64-vec)) -> i64\n"
                "  (+ (i64-vec-len xs) (i64-vec-sum xs)))\n"
                "(def vec-ops-smoke ()\n"
-               "  (let* ((v0 (i64-vec-make 3 2))\n"
-               "         (v1 (i64-vec-set v0 1 5))\n"
-               "         (v2 (i64-vec-from-list '(1 2 3))))\n"
+               "  (let* ((v0 (i64-vec-make 3 9223372036854775807))\n"
+               "         (v1 (i64-vec-set v0 1 -9223372036854775808))\n"
+               "         (v2 (i64-vec-from-list '(1 -9223372036854775808 9223372036854775807))))\n"
                "    (list (i64-vecp v1) (i64-vec-ref v1 1) (i64-vec-sum v2))))\n"))
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
@@ -12023,7 +12066,9 @@
                "(def bad-iv-ref () -> i64 (ensures (= result 0)) (i64-vec-ref (i64-vec-make 2 7) 99))"
                "(def bad-iv-ref-u () (i64-vec-ref (i64-vec-make 2 7) 99))"
                "(def bad-iv-neg () -> i64 (ensures (= result 0)) (i64-vec-len (i64-vec-make -5 1)))"
-               "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 (+ 1152921504606846975 1))))"
+               "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))"
+               "(def bad-iv-list () (i64-vec-from-list '(-9223372036854775809)))"
+               "(def bad-iv-quoted () (i64-vec-from-list '((+ 1 2))))"
                "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))"
                "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))"
                "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))"

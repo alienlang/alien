@@ -58,7 +58,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 	@if [ "$(NO_RENDER)" = "0" ]; then $(run-render-src); fi
@@ -303,6 +303,11 @@ deps: build/alien-runner
 # deps preflight runs inside alien-runner after `all` (no `make -j` race between deps and all)
 test: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner test
+
+# Run only the lib/exp suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
+# str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of exp.path
+test-exp: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_exp_pkg_test.aln all
 
 air-m2-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m2_selftest.aln

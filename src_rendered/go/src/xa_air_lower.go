@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 462 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 464 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -220,12 +220,12 @@ func xaAirLKwFreeP(nm string, env any, fnSigs any) bool {
 //  0: cur-fn            1: cur-arity         2: cur-ret-count     3: fn-sigs
 //  4: data-tbl          5: data-rev          6: next-data-id      7: next-bid
 //  8: used-names        9: loop-hdr-p       10: arena-depth      11: catch-stack
-// 12: req-caps         13: fn-caps          14: ret-guards       15: self-target
-// 16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
-// 20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
-// 24: root-fn
+//  12: req-caps         13: fn-caps          14: ret-guards       15: (self-target . pguards)
+//  16: pure-clo-p       17: is-main-p        18: next-lam-id      19: lifted-fns-rev
+//  20: setq-names       21: mut-keys         22: mut-vals         23: next-mut-id
+//  24: root-fn
 func xaAirLMkSt(fnSigs any, dataTbl any, dataRev any, nextDataId any) any {
-	return []any{0, nil, nil, nil, []any{nil, 0, 1, fnSigs, dataTbl, dataRev, nextDataId, 0, map[any]any{}, nil, 0, nil, 0, 0, nil, "entry", nil, nil, 0, nil, nil, nil, nil, 0, nil, nil}}
+	return []any{0, nil, nil, nil, []any{nil, 0, 1, fnSigs, dataTbl, dataRev, nextDataId, 0, map[any]any{}, nil, 0, nil, 0, 0, nil, alCons("entry", nil), nil, nil, 0, nil, nil, nil, nil, 0, nil, nil}}
 }
 
 // Read the name of the function currently being lowered from cold state.
@@ -350,7 +350,12 @@ func xaAirLStRetguards(st any) any {
 
 // Read the target block label for self-tail-call jumps (`entry` or `body_0` after parameter guards).
 func xaAirLStSelftgt(st any) any {
-	return alVecRef(alVecRef(st, 4), 15)
+	return alHead(alVecRef(alVecRef(st, 4), 15))
+}
+
+// Read the per-parameter scalar guard kinds re-enforced on self-tail-call back-edges, or nil when none exist.
+func xaAirLStPguards(st any) any {
+	return alTail(alVecRef(alVecRef(st, 4), 15))
 }
 
 // Read whether closures in this module are statically verified pure (omitting `dyn` caps on calls).
@@ -410,9 +415,9 @@ func xaAirLStWithCold(st any, ncold any) any {
 
 // Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
 // and lifted lambdas.
-func xaAirLStResetFn(st any, fname any, arity any, retcnt any, used any, fnCaps any, retGuards any, selfTgt any) any {
+func xaAirLStResetFn(st any, fname any, arity any, retcnt any, used any, fnCaps any, retGuards any, selfTgt any, pguards any) any {
 	c := alVecRef(st, 4)
-	return []any{0, nil, nil, nil, []any{fname, arity, retcnt, alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), 0, used, nil, 0, nil, 0, fnCaps, retGuards, selfTgt, alVecRef(c, 16), alVecRef(c, 17), alVecRef(c, 18), alVecRef(c, 19), alVecRef(c, 20), nil, map[any]any{}, 0, alVecRef(c, 24), nil}}
+	return []any{0, nil, nil, nil, []any{fname, arity, retcnt, alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), 0, used, nil, 0, nil, 0, fnCaps, retGuards, alCons(selfTgt, pguards), alVecRef(c, 16), alVecRef(c, 17), alVecRef(c, 18), alVecRef(c, 19), alVecRef(c, 20), nil, map[any]any{}, 0, alVecRef(c, 24), nil}}
 }
 
 // Replace the currently open basic block header and instruction list in the lowering state.
@@ -516,9 +521,9 @@ func xaAirLStSetLam(st any, fnSigs any, lamId any, liftedFns any) any {
 
 // Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 // lambda counters.
-func xaAirLStMkLam(st any, lamName any, arity any, retcnt any, fnSigs0 any, selfTgt any, nlamId any, sq any, root0 any, used0 any) any {
+func xaAirLStMkLam(st any, lamName any, arity any, retcnt any, fnSigs0 any, selfTgt any, pguards any, nlamId any, sq any, root0 any, used0 any) any {
 	c := alVecRef(st, 4)
-	return []any{0, nil, nil, nil, []any{lamName, arity, retcnt, fnSigs0, alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), 0, used0, nil, 0, nil, 0, alVecRef(c, 13), nil, selfTgt, alVecRef(c, 16), nil, nlamId, alVecRef(c, 19), sq, nil, map[any]any{}, 0, root0, nil}}
+	return []any{0, nil, nil, nil, []any{lamName, arity, retcnt, fnSigs0, alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), 0, used0, nil, 0, nil, 0, alVecRef(c, 13), nil, alCons(selfTgt, pguards), alVecRef(c, 16), nil, nlamId, alVecRef(c, 19), sq, nil, map[any]any{}, 0, root0, nil}}
 }
 
 // Restore the enclosing function's lowering state after compiling a lambda, merging back data,
@@ -2329,6 +2334,19 @@ func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
 	}
 }
 
+// Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
+// recursive iterations enforce declared scalar parameter types identically to function entry.
+func xaAirLApplyPguardsLoop(vnames any, pguards any, st any, acc any) any {
+	if ((vnames == nil) || (pguards == nil)) {
+		return alCons(xaRevPrepend(acc, vnames), st)
+	} else if (alHead(pguards) == nil) {
+		return xaAirLApplyPguardsLoop(alTail(vnames), alTail(pguards), st, alCons(alHead(vnames), acc))
+	} else {
+		r := xaAirLEmit1("pg", "val", "h.check", []any{[]any{alSym("imm-kind"), alHead(pguards)}, []any{alSym("var"), alHead(vnames)}}, st)
+		return xaAirLApplyPguardsLoop(alTail(vnames), alTail(pguards), alTail(r), alCons(alHead(r), acc))
+	}
+}
+
 // Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
 func xaAirLApplyRetguardsLoop(rvars any, rguards any, st any, acc any) any {
 	if ((rvars == nil) || (rguards == nil)) {
@@ -2884,9 +2902,12 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		} else if (retcnt > 8) {
 			return xaAirLCont([]any{alSym("err"), alCat("air-lower: call exceeds max 8 return values calling ", fname)}, kstk, st0)
 		} else if (alTruthy(effTail) && alEqual(fname, xaAirLStFn(st0)) && (xaListLen(vnames) == xaAirLStArity(st0))) {
-			__th_1 := st0
+			pguards := xaAirLStPguards(st0)
+			pgr := func() any { if (pguards == nil) { return alCons(vnames, st0) }; return xaAirLApplyPguardsLoop(vnames, pguards, st0, nil) }()
+			cvargs := xaAirLMapVars(alHead(pgr), nil)
+			__th_1 := alTail(pgr)
 			__th_2 := xaAirLStSetLoophdr(__th_1)
-			__th_3 := xaAirLCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), selfTgt, vargs}}, nil, nil), __th_2)
+			__th_3 := xaAirLCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), selfTgt, cvargs}}, nil, nil), __th_2)
 			return xaAirLCont([]any{alSym("term")}, kstk, __th_3)
 		} else if (alTruthy(effTail) && (!alTruthy(hasRg)) && (retcnt == xaAirLStRetcnt(st0))) {
 			st1 := xaAirLCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), fname}, vargs), nil, nil), st0)
@@ -3570,7 +3591,7 @@ func xaAirLLowerLambda(pforms any, body0 any, env any, st any) any {
 					sq := xaAirLScanSetqNames(body)
 					eu := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
 					used0 := alTail(eu)
-					stLam1 := xaAirLStMkLam(st, lamName, xaListLen(params), retcnt, fnSigs0, selfTgt, nlamId, sq, root0, used0)
+					stLam1 := xaAirLStMkLam(st, lamName, xaListLen(params), retcnt, fnSigs0, selfTgt, func() any { if alTruthy(hasPguards) { return pguards }; return nil }(), nlamId, sq, root0, used0)
 					stEnt0 := xaAirLOpenBlk("entry", params, nil, stLam1)
 					capRes := func() any {
 	if (caps == nil) {
@@ -3691,7 +3712,7 @@ func xaAirLEmitRawF64Struct(tagQ any, vnames any, st any) any {
 	return xaAirLEmit1("rfs", "val", "l.tag", []any{[]any{alSym("var"), p}, []any{alSym("imm-i"), 5}}, __th_2)
 }
 
-// Emit inline fixnum-shift fast paths plus bignum `rt_val_to_i64` / `trap i64` slow paths to unbox
+// Emit inline fixnum-shift fast paths plus bignum `rt_val_to_raw_i64` / `trap i64` slow paths to unbox
 // raw-i64-struct fields.
 func xaAirLUnboxI64Loop(vnames any, st any, acc any) any {
 	if (vnames == nil) {
@@ -3717,7 +3738,7 @@ func xaAirLUnboxI64Loop(vnames any, st any, acc any) any {
 		st4b := xaAirLOpenBlk(alHead(bt), nil, []any{"cold"}, st4a)
 		st4c := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "i64"}, []any{alSym("var"), v}}, nil, nil), st4b)
 		st4d := xaAirLOpenBlk(alHead(bb), nil, []any{"cold"}, st4c)
-		rsr := xaAirLEmit1("irs", "i64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_val_to_i64"}, []any{alSym("var"), v}}, st4d)
+		rsr := xaAirLEmit1("irs", "i64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_val_to_raw_i64"}, []any{alSym("var"), v}}, st4d)
 		st5 := xaAirLCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), alHead(bd), []any{[]any{alSym("var"), alHead(rsr)}}}}, nil, nil), alTail(rsr))
 		rvr := xaAirLFreshVal("iru_", st5)
 		st6 := xaAirLOpenBlk(alHead(bd), []any{[]any{alHead(rvr), "i64", nil}}, nil, alTail(rvr))
@@ -5404,7 +5425,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 		sq := xaAirLScanSetqNames(body)
 		eu0 := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
 		used0 := alTail(eu0)
-		st0 := xaAirLStResetFn(st, fname, xaListLen(params), retcnt, used0, caps, rguards, selfTgt)
+		st0 := xaAirLStResetFn(st, fname, xaListLen(params), retcnt, used0, caps, rguards, selfTgt, func() any { if alTruthy(hasPguards) { return pguards }; return nil }())
 		st0a := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, fname)
 		stEnt := xaAirLOpenBlk("entry", params, nil, st0a)
 		prep := func() any {

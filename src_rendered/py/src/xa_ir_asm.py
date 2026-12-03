@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 476 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 481 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3369,9 +3369,9 @@ def xa_peep_op_modifies_reg_p(ins, reg):
     __xar_case_k = op
     if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134):
         return None
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148):
         return al_bool(al_num_eq(nth(1, ins), reg))
-    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140):
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(2, ins), reg))
     else:
         return True
@@ -6361,6 +6361,57 @@ def xa_stream_resolve_ref(el, rem, tbl, out):
     pk = xa_pk_u32(rel)
     return xa_stream_resolve_loop(rem, tbl, cons(pk, out))
 
+# Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+def xa_stream_resolve_chunk_task(task):
+    return xa_stream_resolve_chunk(head(task), tail(task))
+
+# Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+def xa_stream_collect_vec_tasks(revacc, tbl, cnt, acc):
+    if (revacc is None):
+        return cons(cnt, acc)
+    else:
+        el = head(revacc)
+        if vecp(el):
+            return xa_stream_collect_vec_tasks(tail(revacc), tbl, al_wrap((cnt + 1)), cons(cons(el, tbl), acc))
+        else:
+            return xa_stream_collect_vec_tasks(tail(revacc), tbl, cnt, acc)
+
+# Convert a list of tasks into a vector for `pmap-vec`.
+def xa_stream_tasks_to_vec(xs):
+    if (xs is None):
+        return []
+    else:
+        return vec(*xs)
+
+# Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+def xa_stream_resolve_par_loop(revacc, tbl, res_vec, vidx, out):
+    if (revacc is None):
+        return out
+    else:
+        el = head(revacc)
+        if pairp(el):
+            lbl = head(el)
+            dst = xa_lookup_label(lbl, tbl)
+            nxt = tail(el)
+            rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl)
+            pk = xa_pk_u32(rel)
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(pk, out))
+        elif vecp(el):
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, al_wrap((vidx + 1)), cons(al_at(res_vec, vidx), out))
+        else:
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(el, out))
+
+# Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
+def xa_stream_resolve_all(revacc, tbl):
+    vc = xa_stream_collect_vec_tasks(revacc, tbl, 0, None)
+    cnt = head(vc)
+    if (cnt >= 4):
+        tasks = xa_stream_tasks_to_vec(reverse(tail(vc)))
+        res_vec = pmap_vec(xa_stream_resolve_chunk_task, tasks)
+        return xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, None)
+    else:
+        return xa_stream_resolve_loop(revacc, tbl, None)
+
 # Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 def xa_stream_resolve_loop(revacc, tbl, out):
     if (revacc is None):
@@ -6398,7 +6449,7 @@ def xa_stream_finish_elf(sst, rtdata, udata, bsssize):
     r4 = xa_push_zeros_raw(padlen, codeacc)
     r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4)
     r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a)
-    bodychunks = xa_stream_resolve_loop(r5, tbl3, None)
+    bodychunks = xa_stream_resolve_all(r5, tbl3)
     h0 = xa_push_elf_ehdr_raw(entry, None)
     h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0)
     h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1)

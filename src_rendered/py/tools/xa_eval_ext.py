@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 735 fns, 0 structs | 123 effectful]
+# [Alien pure view (python) | 736 fns, 0 structs | 123 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5072,7 +5072,9 @@ def xae_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
         else:
             ks = string_downcase(str(kw))
             if al_equal(ks, ":as"):
-                if ((not (alias is None)) or (not pairp(tail(opts))) or (not symbolp(head(tail(opts))))):
+                if (not (alias is None)):
+                    return xae_raise(("Module error: duplicate :as option in import of " + tname))
+                elif ((not pairp(tail(opts))) or (not symbolp(head(tail(opts))))):
                     return xae_raise(("Module error: invalid :as option in import of " + tname))
                 else:
                     al = string_downcase(str(head(tail(opts))))
@@ -8996,16 +8998,20 @@ def xae_expect_i64vec(v, name):
     else:
         return xae_raise(("i64-vec operation expects an i64-vec, got " + xae_type_name(v)))
 
-# Validates a proper list of 61-bit fixnum integers for i64-vec-from-list.
-def xae_check_i64_list(xs, who):
+# Checks a packed i64 lane before calling the native builtin, preserving its integer error.
+def xae_expect_i64_elem(v):
+    if al_truthy(xae_fix64p(v)):
+        return v
+    else:
+        return xae_raise("Expected integer")
+
+# Validates a proper list of signed 64-bit integers for i64-vec-from-list.
+def xae_check_i64_list(xs):
     if (xs is None):
         return True
     elif pairp(xs):
-        x = xae_expect_int(head(xs), who)
-        if al_truthy(xae_fix61p(x)):
-            return xae_check_i64_list(tail(xs), who)
-        else:
-            return xae_raise("Expected integer")
+        xae_expect_i64_elem(head(xs))
+        return xae_check_i64_list(tail(xs))
     else:
         return xae_raise("Expected pair")
 
@@ -9013,25 +9019,25 @@ xae_def_b(xae_b_i64_vecp, "i64-vecp", i64_vecp, any)
 
 xae_def_b(xae_b_i64_vec_len, "i64-vec-len", i64_vec_len, i64vec)
 
-# Builtin handler for i64-vec-make enforcing size 0..33554432 and 61-bit fixnum fill value.
+# Builtin handler for i64-vec-make enforcing size 0..33554432 and a signed 64-bit fill value.
 def xae_b_i64_vec_make(args, genv):
     xae_arity2(args, "i64-vec-make")
     n = xae_expect_idx(head(args), "i64-vec-make")
     if ((n < 0) or (n > 33554432)):
         return xae_raise("Vector size out of range (valid sizes are 0 to 33554432 elements)")
     else:
-        fill = xae_expect_idx(head(tail(args)), "i64-vec-make")
+        fill = xae_expect_i64_elem(head(tail(args)))
         return ([fill] * n)
 
-# Builtin handler for i64-vec-from-list checking fixnum list elements before constructing a packed i64-vec.
+# Builtin handler for i64-vec-from-list checking signed 64-bit elements before constructing a packed i64-vec.
 def xae_b_i64_vec_from_list(args, genv):
     xs = xae_arity1(args, "i64-vec-from-list")
-    xae_check_i64_list(xs, "i64-vec-from-list")
+    xae_check_i64_list(xs)
     return list(xs)
 
 xae_def_b_ref(xae_b_i64_vec_ref, "i64-vec-ref", i64vec, int, i64_vec_len, i64_vec_ref)
 
-# Builtin handler for i64-vec-set supporting negative indexing and enforcing 61-bit fixnum index and element values.
+# Builtin handler for i64-vec-set supporting negative fixnum indices and signed 64-bit elements.
 def xae_b_i64_vec_set(args, genv):
     xae_arity3(args, "i64-vec-set")
     v = xae_expect_i64vec(head(args), "i64-vec-set")
@@ -9041,7 +9047,7 @@ def xae_b_i64_vec_set(args, genv):
     if ((ridx < 0) or (ridx >= n)):
         return xae_raise("Index out of bounds")
     else:
-        val = xae_expect_idx(nth(2, args), "i64-vec-set")
+        val = xae_expect_i64_elem(nth(2, args))
         return i64_vec_set(v, ridx, val)
 
 xae_def_b(xae_b_i64_vec_sum, "i64-vec-sum", i64_vec_sum, i64vec)

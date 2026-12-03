@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 475 fns, 0 structs | 110 effectful]
-// effects: sys-exec=21, spawn=5, pmap=2
+// [Alien pure view (js) | 504 fns, 0 structs | 123 effectful]
+// effects: sys-exec=21, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -926,6 +926,110 @@ function xalReadPlanObjects(key, paths, acc) {
     } else {
       return xalReadPlanObjects(key, tail(paths), cons(raw, acc));
     }
+  }
+}
+
+/** Actor worker authenticating plan .xao2 object files in parallel until receiving nil shutdown (catching I/O traps cleanly). */
+/** @caps (!fs-ro !actors !try) */
+function xalPlanObjWorker(parent, key) {
+  const cont = (() => {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg === null)) {
+    return null;
+  } else {
+    const job = __xar_msg;
+    const r = xaTry((() => {
+  return xalReadAuthenticNotry(key, tail(job));
+}));
+    const raw = (al_eq(al_at(r, 0n), sym("ok")) ? al_at(r, 1n) : null);
+    send(parent, [sym("ok"), self(), head(job), raw]);
+    return true;
+  }
+})();
+  if (al_truthy(cont)) {
+    return xalPlanObjWorker(parent, key);
+  } else {
+    return null;
+  }
+}
+
+/** Spawn n actor workers for parallel plan-object HMAC authentication. */
+/** @caps (!fs-ro !actors !try) */
+function xalSpawnPlanWorkers(parent, key, n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xalSpawnPlanWorkers(parent, key, al_wrap((n - 1n)), cons(spawn(xalPlanObjWorker, [parent, key]), acc));
+  }
+}
+
+/** Coordinator loop feeding indexed plan object paths to workers and collecting authenticated byte buffers. */
+/** @caps !actors */
+function xalPlanPoolLoop(remJobs, pending, resMap) {
+  if ((pending <= 0n)) {
+    return resMap;
+  } else {
+    const msg = (() => {
+  const __xar_msg = recv(); // recv-match
+  if ((Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("ok")) && true && true && true)) {
+    const wpid = __xar_msg[1];
+    const idx = __xar_msg[2];
+    const raw = __xar_msg[3];
+    return [wpid, idx, raw];
+  } else {
+    return null;
+  }
+})();
+    const wpid = al_at(msg, 0n);
+    const idx = al_at(msg, 1n);
+    const raw = al_at(msg, 2n);
+    const nmap = mapPut(resMap, idx, raw);
+    if ((remJobs === null)) {
+      send(wpid, null);
+      return xalPlanPoolLoop(null, al_wrap((pending - 1n)), nmap);
+    } else {
+      send(wpid, head(remJobs));
+      return xalPlanPoolLoop(tail(remJobs), pending, nmap);
+    }
+  }
+}
+
+/** Build indexed `(idx . path)` jobs for parallel plan-object authentication. */
+function xalMkIdxPathJobs(paths, idx, acc) {
+  if ((paths === null)) {
+    return reverse(acc);
+  } else {
+    return xalMkIdxPathJobs(tail(paths), al_wrap((idx + 1n)), cons(cons(idx, head(paths)), acc));
+  }
+}
+
+/** Reassemble indexed plan-object byte buffers in exact order, returning `(values nil nil)` if any failed auth. */
+function xalCollectPlanRaws(resMap, i, n, acc) {
+  if ((i >= n)) {
+    return [reverse(acc), true];
+  } else {
+    const raw = resMap.get(i);
+    if ((raw === null)) {
+      return [null, null];
+    } else {
+      return xalCollectPlanRaws(resMap, al_wrap((i + 1n)), n, cons(raw, acc));
+    }
+  }
+}
+
+/** Authenticate all plan .xao2 files in parallel across workers when workers > 1, else sequentially. */
+/** @caps (!fs-ro !actors !try) */
+function xalReadPlanObjectsPar(key, paths, workers) {
+  if (((workers <= 1n) || (paths === null) || (tail(paths) === null))) {
+    return xalReadPlanObjects(key, paths, null);
+  } else {
+    const jobs = xalMkIdxPathJobs(paths, 0n, null);
+    const n = xalListLen(jobs);
+    const nw = xalMin2(workers, n);
+    const pids = xalSpawnPlanWorkers(self(), key, nw, null);
+    const [rem, pend] = xalDispatchInit(pids, jobs, 0n);
+    const resMap = xalPlanPoolLoop(rem, pend, new Map());
+    return xalCollectPlanRaws(resMap, 0n, n, null);
   }
 }
 
@@ -3388,6 +3492,291 @@ function xalDupParse(src) {
     return cons(true, al_at(r, 1n));
   } else {
     return cons(null, null);
+  }
+}
+
+/** Extract `(name . is-pub)` top-level definition entries from parsed forms in source order. */
+function xalDupExtractDefs(forms, acc) {
+  if ((forms === null)) {
+    return reverse(acc);
+  } else {
+    const d = xalDupDefName(head(forms));
+    return xalDupExtractDefs(tail(forms), (al_truthy(d) ? cons(d, acc) : acc));
+  }
+}
+
+/** Skip a double-quoted string returning the index after its closing quote, or -1 if unterminated. */
+function xalDupSkipStr(s, i, n) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 34n)) {
+      return al_wrap((i + 1n));
+    } else if ((c === 92n)) {
+      if ((al_wrap((i + 1n)) >= n)) {
+        return -1n;
+      } else {
+        return xalDupSkipStr(s, al_wrap((i + 2n)), n);
+      }
+    } else {
+      return xalDupSkipStr(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Skip a '|...|' escaped symbol returning the index after its closing bar, or -1 if unterminated. */
+function xalDupSkipBar(s, i, n) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 124n)) {
+      return al_wrap((i + 1n));
+    } else if ((c === 92n)) {
+      if ((al_wrap((i + 1n)) >= n)) {
+        return -1n;
+      } else {
+        return xalDupSkipBar(s, al_wrap((i + 2n)), n);
+      }
+    } else {
+      return xalDupSkipBar(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/**
+ * Fast zero-AST depth-0 scanner extracting top-level `(def|defun|def-|defun-local name ...)` entries,
+ * returning `(t . defs)` or `(nil . nil)` when rare escapes, `#(`, dotted pairs, dangling quotes, or syntax require full `parse-lisp` fallback.
+ */
+function xalDupFastLoop(s, i, n, depth, st, isPub, qp, acc) {
+  if ((i >= n)) {
+    if (((depth === 0n) && (!al_truthy(qp)))) {
+      return cons(true, reverse(acc));
+    } else {
+      return cons(null, null);
+    }
+  } else {
+    const c = al_at(s, i);
+    if (((c === 32n) || (c === 10n) || (c === 9n) || (c === 13n))) {
+      return xalDupFastLoop(s, bytesSkipWs(s, al_wrap((i + 1n))), n, depth, st, isPub, qp, acc);
+    } else if ((c < 32n)) {
+      return cons(null, null);
+    } else if ((c === 59n)) {
+      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
+      return xalDupFastLoop(s, ((nl < 0n) ? n : al_wrap((nl + 1n))), n, depth, st, isPub, qp, acc);
+    } else if ((c === 34n)) {
+      const ni = xalDupSkipStr(s, al_wrap((i + 1n)), n);
+      if ((ni < 0n)) {
+        return cons(null, null);
+      } else {
+        return xalDupFastLoop(s, ni, n, depth, (((st === 1n) || (st === 2n)) ? 0n : st), (((st === 1n) || (st === 2n)) ? null : isPub), null, acc);
+      }
+    } else if ((c === 124n)) {
+      if (((st === 1n) || (st === 2n))) {
+        return cons(null, null);
+      } else {
+        const ni = xalDupSkipBar(s, al_wrap((i + 1n)), n);
+        if ((ni < 0n)) {
+          return cons(null, null);
+        } else {
+          return xalDupFastLoop(s, ni, n, depth, st, isPub, null, acc);
+        }
+      }
+    } else if (((c === 39n) || (c === 96n))) {
+      if (((st === 1n) || (st === 2n) || (depth === 0n))) {
+        return cons(null, null);
+      } else {
+        return xalDupFastLoop(s, al_wrap((i + 1n)), n, depth, st, isPub, true, acc);
+      }
+    } else if ((c === 44n)) {
+      if (((st === 1n) || (st === 2n) || (depth === 0n))) {
+        return cons(null, null);
+      } else {
+        const ni = (((al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n)) ? al_wrap((i + 2n)) : al_wrap((i + 1n)));
+        return xalDupFastLoop(s, ni, n, depth, st, isPub, true, acc);
+      }
+    } else if (((c === 35n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 40n))) {
+      return cons(null, null);
+    } else if ((c === 40n)) {
+      if ((depth === 0n)) {
+        return xalDupFastLoop(s, al_wrap((i + 1n)), n, 1n, 1n, null, null, acc);
+      } else {
+        return xalDupFastLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), 0n, null, null, acc);
+      }
+    } else if ((c === 41n)) {
+      if (((depth <= 0n) || al_truthy(qp))) {
+        return cons(null, null);
+      } else {
+        return xalDupFastLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), 0n, null, null, acc);
+      }
+    } else {
+      const e = bytesScanAtom(s, al_wrap((i + 1n)));
+      if (((al_wrap((e - i)) === 1n) && (c === 46n))) {
+        return cons(null, null);
+      } else if ((st === 1n)) {
+        const tok = stringDowncase(al_sub(s, i, e));
+        if ((al_equal(tok, "def") || al_equal(tok, "defun"))) {
+          return xalDupFastLoop(s, e, n, depth, 2n, true, null, acc);
+        } else if ((al_equal(tok, "def-") || al_equal(tok, "defun-local"))) {
+          return xalDupFastLoop(s, e, n, depth, 2n, null, null, acc);
+        } else {
+          return xalDupFastLoop(s, e, n, depth, 0n, null, null, acc);
+        }
+      } else if ((st === 2n)) {
+        const nm = stringDowncase(al_sub(s, i, e));
+        if (((al_len(nm) === 0n) || (c === 35n) || al_equal(nm, ".") || al_equal(nm, "nil") || ((c >= 48n) && (c <= 57n)) || (((c === 45n) || (c === 43n)) && (al_len(nm) > 1n) && ((al_at(s, al_wrap((i + 1n))) === 46n) || ((al_at(s, al_wrap((i + 1n))) >= 48n) && (al_at(s, al_wrap((i + 1n))) <= 57n)))))) {
+          return cons(null, null);
+        } else {
+          return xalDupFastLoop(s, e, n, depth, 0n, null, null, cons(cons(nm, isPub), acc));
+        }
+      } else {
+        return xalDupFastLoop(s, e, n, depth, 0n, null, null, acc);
+      }
+    }
+  }
+}
+
+/** Extract top-level def entries using the zero-AST fast scanner, falling back to full `parse-lisp` on rare syntax. */
+/** @caps !try */
+function xalDupDefsForSrc(src) {
+  const n = al_len(src);
+  const start = xalSkipShebang(src, n);
+  const fr = xalDupFastLoop(src, start, n, 0n, 0n, null, null, null);
+  if (al_truthy(head(fr))) {
+    return tail(fr);
+  } else {
+    const pr = xalDupParse(src);
+    if (al_truthy(head(pr))) {
+      return xalDupExtractDefs(tail(pr), null);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Actor worker scanning manifest source files in parallel to extract top-level definition lists (catching I/O errors cleanly). */
+/** @caps (!fs-ro !actors !try) */
+function xalDupWorkerLoop(parent) {
+  const cont = (() => {
+  const __xar_msg = recv(); // recv-match
+  if ((__xar_msg === null)) {
+    return null;
+  } else {
+    const job = __xar_msg;
+    const src = xalReadInput(tail(job));
+    if ((src === null)) {
+      send(parent, [sym("err"), self(), head(job), ("Cannot read " + tail(job))]);
+    } else {
+      send(parent, [sym("ok"), self(), head(job), xalDupDefsForSrc(src)]);
+    }
+    return true;
+  }
+})();
+  if (al_truthy(cont)) {
+    return xalDupWorkerLoop(parent);
+  } else {
+    return null;
+  }
+}
+
+/** Spawn n actor workers for parallel duplicate-definition parsing. */
+/** @caps (!fs-ro !actors !try) */
+function xalSpawnDupWorkers(parent, n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xalSpawnDupWorkers(parent, al_wrap((n - 1n)), cons(spawn(xalDupWorkerLoop, [parent]), acc));
+  }
+}
+
+/** Coordinator loop feeding indexed file paths to duplicate-scan workers, draining cleanly on worker errors. */
+/** @caps !actors */
+function xalDupPoolLoop(remJobs, pending, resMap, firstErr) {
+  if ((pending <= 0n)) {
+    return [resMap, firstErr];
+  } else {
+    const msg = (() => {
+  const __xar_msg = recv(); // recv-match
+  if ((Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("ok")) && true && true && true)) {
+    const wpid = __xar_msg[1];
+    const idx = __xar_msg[2];
+    const defs = __xar_msg[3];
+    return [sym("ok"), wpid, idx, defs];
+  } else if ((Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("err")) && true && true && true)) {
+    const wpid = __xar_msg[1];
+    const idx = __xar_msg[2];
+    const err = __xar_msg[3];
+    return [sym("err"), wpid, idx, err];
+  } else {
+    return null;
+  }
+})();
+    const tag = al_at(msg, 0n);
+    const wpid = al_at(msg, 1n);
+    const idx = al_at(msg, 2n);
+    const val = al_at(msg, 3n);
+    const nerr = (((firstErr === null) && al_eq(tag, sym("err"))) ? (stringp(val) ? val : formatSexp(val)) : firstErr);
+    const nmap = (al_eq(tag, sym("ok")) ? mapPut(resMap, idx, val) : resMap);
+    if (((remJobs === null) || (!(nerr === null)))) {
+      send(wpid, null);
+      return xalDupPoolLoop(null, al_wrap((pending - 1n)), nmap, nerr);
+    } else {
+      send(wpid, head(remJobs));
+      return xalDupPoolLoop(tail(remJobs), pending, nmap, nerr);
+    }
+  }
+}
+
+/** Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision. */
+function xalDupMergeOne(defs, path, seen, strict) {
+  if ((defs === null)) {
+    return seen;
+  } else {
+    const d = head(defs);
+    const nm = head(d);
+    const prev = seen.get(nm);
+    const pubPath = (al_truthy(prev) ? tail(prev) : null);
+    if ((al_truthy(strict) && al_truthy(prev) && (!(al_equal(head(prev), path))))) {
+      return ("Duplicate definition of " + nm + " (in " + head(prev) + " and " + path + ")");
+    } else if ((al_truthy(tail(d)) && al_truthy(pubPath) && (!(al_equal(pubPath, path))))) {
+      return ("Duplicate definition of " + nm + " (in " + pubPath + " and " + path + ")");
+    } else {
+      return xalDupMergeOne(tail(defs), path, mapPut(seen, nm, cons((al_truthy(prev) ? head(prev) : path), (al_truthy(tail(d)) ? (al_truthy(pubPath) ? pubPath : path) : pubPath))), strict);
+    }
+  }
+}
+
+/** Merge per-file extracted definition lists in deterministic manifest order to detect cross-file duplicates. */
+function xalDupMergeAll(paths, idx, resMap, seen, strict) {
+  if ((paths === null)) {
+    return null;
+  } else {
+    const r = xalDupMergeOne(resMap.get(idx), head(paths), seen, strict);
+    if (stringp(r)) {
+      return r;
+    } else {
+      return xalDupMergeAll(tail(paths), al_wrap((idx + 1n)), resMap, r, strict);
+    }
+  }
+}
+
+/** Check manifest source files for cross-file duplicate public definitions in parallel when workers > 1. */
+/** @caps (!fs-ro !actors !try) */
+function xalManifestDupErrPar(paths, workers) {
+  if (((workers <= 1n) || (paths === null) || (tail(paths) === null))) {
+    return xalDupScanFiles(paths, new Map(), null);
+  } else {
+    const jobs = xalMkIdxPathJobs(paths, 0n, null);
+    const nw = xalMin2(workers, xalListLen(jobs));
+    const pids = xalSpawnDupWorkers(self(), nw, null);
+    const [rem, pend] = xalDispatchInit(pids, jobs, 0n);
+    const [resMap, werr] = xalDupPoolLoop(rem, pend, new Map(), null);
+    if ((!(werr === null))) {
+      return ("Cannot read source during duplicate check: " + werr);
+    } else {
+      return xalDupMergeAll(paths, 0n, resMap, new Map(), null);
+    }
   }
 }
 
@@ -6047,6 +6436,41 @@ function xalDecPlanPaths(buf, pos, n, rem, cacheDir, acc) {
   }
 }
 
+/** Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification in parallel. */
+/** @caps (!fs-ro !actors !try) */
+function xalTryLoadPlanPar(key, planPath, mkey, cacheDir, workers) {
+  const buf = xalReadAuthentic(key, planPath);
+  if ((buf === null)) {
+    return [null, null, null, null];
+  } else if ((al_len(buf) < 76n)) {
+    throw new Error("Truncated _plan_v2.bin header");
+  } else {
+    if (((al_len(buf) < 76n) || (!(al_truthy(stringEqAt(buf, 0n, "XPL2")))))) {
+      throw new Error("Invalid _plan_v2.bin header");
+    } else if ((!(al_truthy(stringEqAt(buf, 4n, mkey))))) {
+      return [null, null, null, null];
+    } else {
+      const incStd = al_bool((!(xalReadU32At(buf, 68n) === 0n)));
+      const cnt = xalReadU32At(buf, 72n);
+      if (((cnt < 0n) || (cnt > 1000000n))) {
+        throw new Error("Invalid _plan_v2.bin entry count");
+      } else {
+        const [paths, ok] = xalDecPlanPaths(buf, 76n, al_len(buf), cnt, cacheDir, null);
+        if ((!al_truthy(ok))) {
+          return [null, null, null, null];
+        } else {
+          const [raws, authentic] = xalReadPlanObjectsPar(key, paths, workers);
+          if (al_truthy(authentic)) {
+            return [true, incStd, paths, raws];
+          } else {
+            return [null, null, null, null];
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification. */
 /** @param {string} key @param {string} planPath @param {string} mkey @param {string} cacheDir @caps (!fs-ro !try) */
 function xalTryLoadPlan(key, planPath, mkey, cacheDir) {
@@ -6056,7 +6480,6 @@ function xalTryLoadPlan(key, planPath, mkey, cacheDir) {
   } else if ((al_len(buf) < 76n)) {
     throw new Error("Truncated _plan_v2.bin header");
   } else {
-    const st = null;
     if (((al_len(buf) < 76n) || (!(al_truthy(stringEqAt(buf, 0n, "XPL2")))))) {
       throw new Error("Invalid _plan_v2.bin header");
     } else if ((!(al_truthy(stringEqAt(buf, 4n, mkey))))) {
@@ -6571,35 +6994,201 @@ function xalXifPath(cacheDir, compKey, h16) {
   return xalPathJoin(cacheDir, ("xif_" + xalHash16Multi([compKey, "xif3", h16]) + ".xif"));
 }
 
-/** Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses. */
-/** @param {XalStrList} origPaths @param {XalStrList} paths @param {XalStrList} hashes @param {XalIntList} sizes @param {bigint} idx @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalVecList} jobsRev @param {XalStrList} outRev @caps (!fs-ro !try) */
+/** Check whether a byte is a true parse-lisp delimiter (whitespace 9/10/13/32 or syntax delimiters). */
+/** @param {bigint} c @returns {boolean} */
+function xalPrescanDelimP(c) {
+  return (al_bool((c === 32n)) || (al_bool((c === 10n)) || (al_bool((c === 9n)) || (al_bool((c === 13n)) || (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 59n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 44n)) || al_bool((c === 96n))))))))))));
+}
+
+/** Scan end index of an unescaped Lisp atom token starting at i, stopping on true parse-lisp delimiters, escapes, or non-WS control bytes. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xalPrescanAtomEnd(s, i, n) {
+  if ((i >= n)) {
+    return i;
+  } else {
+    const c = al_at(s, i);
+    if ((al_truthy(xalPrescanDelimP(c)) || (c < 32n) || (c === 124n) || (c === 92n))) {
+      return i;
+    } else {
+      return xalPrescanAtomEnd(s, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Test whether a top-level form head keyword requires XIF1 interface extraction. */
+/** @param {string} tok @returns {boolean} */
+function xalIfaceHeadKwP(tok) {
+  return (al_equal(tok, "defmacro") || (al_equal(tok, "module") || (al_equal(tok, "struct") || (al_equal(tok, "defstruct") || (al_equal(tok, "data") || al_equal(tok, "type"))))));
+}
+
+/** Conservatively scan source text to test whether xa-xao-iface could emit any non-empty triggers, metas, or sigs. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} depth @param {bigint} hst @returns {boolean} */
+function xalUnitMayHaveIfaceLoop(s, i, n, depth, hst) {
+  if ((i >= n)) {
+    return al_bool((!(depth === 0n)));
+  } else {
+    const c = al_at(s, i);
+    if (((c === 32n) || (c === 10n) || (c === 9n) || (c === 13n))) {
+      return xalUnitMayHaveIfaceLoop(s, bytesSkipWs(s, al_wrap((i + 1n))), n, depth, hst);
+    } else if ((c < 32n)) {
+      return true;
+    } else if ((c === 59n)) {
+      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
+      return xalUnitMayHaveIfaceLoop(s, ((nl < 0n) ? n : al_wrap((nl + 1n))), n, depth, hst);
+    } else if ((c === 34n)) {
+      if (((hst >= 1n) && (hst <= 4n))) {
+        return true;
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, xalMacSkipStr(s, al_wrap((i + 1n)), n), n, depth, ((hst === 5n) ? 0n : hst));
+      }
+    } else if ((c === 124n)) {
+      if (((hst >= 1n) && (hst <= 5n))) {
+        return true;
+      } else {
+        const res = xalMacScanBar(s, al_wrap((i + 1n)), n, 0n, true);
+        if (al_truthy(head(res))) {
+          return true;
+        } else {
+          return xalUnitMayHaveIfaceLoop(s, tail(res), n, depth, 0n);
+        }
+      }
+    } else if ((c === 92n)) {
+      if (((hst >= 1n) && (hst <= 5n))) {
+        return true;
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, bytesScanAtom(s, al_wrap((i + 1n))), n, depth, 0n);
+      }
+    } else if (((c === 39n) || (c === 96n) || (c === 44n))) {
+      if (((hst >= 1n) && (hst <= 4n))) {
+        return true;
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, depth, 0n);
+      }
+    } else if (((c === 35n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 40n))) {
+      if (((hst >= 1n) && (hst <= 4n))) {
+        return true;
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, depth, 0n);
+      }
+    } else if ((c === 40n)) {
+      if ((depth === 0n)) {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, 1n, 1n);
+      } else if ((hst === 1n)) {
+        return true;
+      } else if ((hst === 2n)) {
+        return true;
+      } else if ((hst === 3n)) {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), 4n);
+      } else if ((hst === 4n)) {
+        return true;
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), 0n);
+      }
+    } else if ((c === 41n)) {
+      if ((depth <= 0n)) {
+        return true;
+      } else if (((depth === 2n) && (hst === 4n))) {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, 1n, 5n);
+      } else if ((depth === 1n)) {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, 0n, 0n);
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), 0n);
+      }
+    } else {
+      const e = bytesScanAtom(s, al_wrap((i + 1n)));
+      if ((((c === 100n) || (c === 68n)) && al_truthy(xalMacMatchAtP(s, i, n)))) {
+        return true;
+      } else if ((hst === 1n)) {
+        const tok = stringDowncase(al_sub(s, i, e));
+        if (al_truthy(xalIfaceHeadKwP(tok))) {
+          return true;
+        } else if ((al_equal(tok, "def") || al_equal(tok, "defun"))) {
+          return xalUnitMayHaveIfaceLoop(s, e, n, depth, 2n);
+        } else {
+          return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0n);
+        }
+      } else if ((hst === 2n)) {
+        return xalUnitMayHaveIfaceLoop(s, e, n, depth, 3n);
+      } else if ((hst === 3n)) {
+        if (al_equal(stringDowncase(al_sub(s, i, e)), "nil")) {
+          return xalUnitMayHaveIfaceLoop(s, e, n, depth, 5n);
+        } else {
+          return true;
+        }
+      } else if ((hst === 4n)) {
+        if ((c === 33n)) {
+          return true;
+        } else {
+          return xalUnitMayHaveIfaceLoop(s, e, n, depth, 4n);
+        }
+      } else if ((hst === 5n)) {
+        if (((al_wrap((e - i)) === 2n) && (c === 45n) && (al_at(s, al_wrap((i + 1n))) === 62n))) {
+          return true;
+        } else {
+          return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0n);
+        }
+      } else {
+        return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0n);
+      }
+    }
+  }
+}
+
+/** Conservative fast check deciding whether a unit's source may have a non-empty XIF1 interface. */
+/** @returns {boolean} */
+function xalUnitMayHaveIfaceP(src) {
+  if ((src === null)) {
+    return true;
+  } else {
+    const n = al_len(src);
+    return xalUnitMayHaveIfaceLoop(src, xalSkipShebang(src, n), n, 0n, 0n);
+  }
+}
+
+/** Probe HMAC-authenticated .xif interface files (skipping provably empty interfaces) and enqueue 'iface' jobs for misses. */
+/** @param {XalStrList} origPaths @param {XalStrList} paths @param {XalStrList} hashes @param {XalIntList} sizes @param {bigint} idx @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalVecList} jobsRev @param {readonly unknown[]} outRev @caps (!fs-ro !try) */
 function xalXifCollectLoop(origPaths, paths, hashes, sizes, idx, compKey, cacheDir, compilerBin, secret, jobsRev, outRev) {
   if ((paths === null)) {
     return [reverse(jobsRev), reverse(outRev)];
   } else {
+    const p = head(paths);
     const h16 = head(hashes);
     const xp = xalXifPath(cacheDir, compKey, h16);
     const txt = xalReadAuthentic(secret, xp);
-    const jobs2 = (al_truthy(txt) ? jobsRev : cons([sym("iface"), compilerBin, head(paths), null, [cacheDir, idx, h16, head(origPaths)], xp, head(sizes), secret], jobsRev));
-    return xalXifCollectLoop(tail(origPaths), tail(paths), tail(hashes), tail(sizes), al_wrap((idx + 1n)), compKey, cacheDir, compilerBin, secret, jobs2, cons(xp, outRev));
+    if (al_truthy(txt)) {
+      return xalXifCollectLoop(tail(origPaths), tail(paths), tail(hashes), tail(sizes), al_wrap((idx + 1n)), compKey, cacheDir, compilerBin, secret, jobsRev, cons(xp, outRev));
+    } else {
+      const src = xalReadMatchingSource(p, h16);
+      if (((!(src === null)) && (!al_truthy(xalUnitMayHaveIfaceP(src))))) {
+        return xalXifCollectLoop(tail(origPaths), tail(paths), tail(hashes), tail(sizes), al_wrap((idx + 1n)), compKey, cacheDir, compilerBin, secret, jobsRev, cons(null, outRev));
+      } else {
+        const job = [sym("iface"), compilerBin, p, null, [cacheDir, idx, h16, head(origPaths)], xp, head(sizes), secret];
+        return xalXifCollectLoop(tail(origPaths), tail(paths), tail(hashes), tail(sizes), al_wrap((idx + 1n)), compKey, cacheDir, compilerBin, secret, cons(job, jobsRev), cons(xp, outRev));
+      }
+    }
   }
 }
 
-/** Authenticate and parse every unit's .xif interface file into an index->interface map. */
-/** @param {XalStrList} xps @param {string} secret @param {bigint} idx @param {XalIdxVecMap} acc @caps (!fs-ro !try) */
+/** Authenticate and parse every unit's .xif interface file (or empty placeholder nil) into an index->interface map. */
+/** @param {readonly unknown[]} xps @param {string} secret @param {bigint} idx @param {XalIdxVecMap} acc @caps (!fs-ro !try) */
 function xalXifLoadAll(xps, secret, idx, acc) {
   if ((xps === null)) {
     return [acc, null];
   } else {
-    const txt = xalReadAuthentic(secret, head(xps));
-    if ((txt === null)) {
-      return [null, ("Cannot read module interface: " + head(xps))];
+    const xp = head(xps);
+    if ((xp === null)) {
+      return xalXifLoadAll(tail(xps), secret, al_wrap((idx + 1n)), mapPut(acc, idx, [null, null, null]));
     } else {
-      const [rec, perr] = xalXifParse(txt);
-      if (al_truthy(perr)) {
-        return [null, (perr + ": " + head(xps))];
+      const txt = xalReadAuthentic(secret, xp);
+      if ((txt === null)) {
+        return [null, ("Cannot read module interface: " + xp)];
       } else {
-        return xalXifLoadAll(tail(xps), secret, al_wrap((idx + 1n)), mapPut(acc, idx, rec));
+        const [rec, perr] = xalXifParse(txt);
+        if (al_truthy(perr)) {
+          return [null, (perr + ": " + xp)];
+        } else {
+          return xalXifLoadAll(tail(xps), secret, al_wrap((idx + 1n)), mapPut(acc, idx, rec));
+        }
       }
     }
   }
@@ -6933,13 +7522,14 @@ function xalMacDelimP(c) {
   return (al_bool((c <= 32n)) || (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 59n)) || (al_bool((c === 34n)) || (al_bool((c === 39n)) || (al_bool((c === 44n)) || al_bool((c === 96n)))))))));
 }
 
-/** Skip from ';' to the end of the line during defmacro prescanning. */
+/** Skip from ';' to the end of the line during defmacro prescanning using vectorized byte search. */
 /** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
 function xalMacSkipCmt(s, i, n) {
-  if (((i >= n) || (al_at(s, i) === 10n))) {
-    return i;
+  const nl = bytesFindByte(s, i, 10n);
+  if ((nl < 0n)) {
+    return n;
   } else {
-    return xalMacSkipCmt(s, al_wrap((i + 1n)), n);
+    return nl;
   }
 }
 
@@ -7091,21 +7681,107 @@ function xalAnyHasDefmacroLoop(fstats) {
   }
 }
 
-/** Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction. */
-/** @param {XalVecList} fstats @param {XalStrList} acc @param {XalStrList} shasRev @caps (!fs-ro !try) */
-function xalPackageUnitSrcsLoop(fstats, acc, shasRev) {
+/** Serialize all manifest unit sources as quoted S-expression strings while retaining raw sources and precomputed SHA-256 digests. */
+/** @param {XalVecList} fstats @param {XalStrList} acc @param {XalStrList} shasRev @param {XalStrList} srcsRev @caps (!fs-ro !try) */
+function xalPackageUnitSrcsLoop(fstats, acc, shasRev, srcsRev) {
   if ((fstats === null)) {
-    return [bytesConcat(reverse(acc)), reverse(shasRev), null];
+    return [bytesConcat(reverse(acc)), reverse(shasRev), reverse(srcsRev), null];
   } else {
     const fs = head(fstats);
     const p = al_at(fs, 1n);
     const h16 = al_at(fs, 4n);
     const src = xalReadMatchingSource(p, h16);
     if ((src === null)) {
-      return [null, null, ("Source changed during XAO build: " + p)];
+      return [null, null, null, ("Source changed during XAO build: " + p)];
     } else {
-      return xalPackageUnitSrcsLoop(tail(fstats), cons("\n", cons(formatSexp(src), acc)), cons(xalSha256Hex(src), shasRev));
+      return xalPackageUnitSrcsLoop(tail(fstats), cons("\n", cons(formatSexp(src), acc)), cons(h16, shasRev), cons(src, srcsRev));
     }
+  }
+}
+
+/** Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items. */
+function xalPreludeMacroNamesLoop(items, acc) {
+  if ((items === null)) {
+    return acc;
+  } else {
+    const it = head(items);
+    if ((pairp(it) && symbolp(head(it)))) {
+      const tag = stringDowncase(String(head(it)));
+      if ((al_equal(tag, "xao-pre-item") && pairp(tail(it)) && pairp(tail(tail(it))) && (tail(tail(tail(it))) === null))) {
+        const form = nth(2n, it);
+        if ((pairp(form) && symbolp(head(form)) && al_equal(stringDowncase(String(head(form))), "defmacro") && pairp(tail(form)) && symbolp(nth(1n, form)))) {
+          return xalPreludeMacroNamesLoop(tail(items), mapPut(acc, stringDowncase(String(nth(1n, form))), true));
+        } else {
+          return xalPreludeMacroNamesLoop(tail(items), acc);
+        }
+      } else if (al_equal(tag, "xao-pre-alias")) {
+        return xalPreludeMacroNamesLoop(tail(items), acc);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parse cached macro prelude text into a lowercase macro-name set, or return nil to force conservative full expansion. */
+/** @caps !try */
+function xalPreludeMacroNames(preTxt) {
+  const pr = xalDupParse(preTxt);
+  if (al_truthy(head(pr))) {
+    return xalPreludeMacroNamesLoop(tail(pr), new Map());
+  } else {
+    return null;
+  }
+}
+
+/** Conservatively scan a unit's source for defmacro/module/import/__xam_* /escapes/control bytes or any macro name in pmset. */
+function xalUnitNeedsMexpLoop(s, i, n, pmset) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const c = al_at(s, i);
+    if (((c === 32n) || (c === 10n) || (c === 9n) || (c === 13n))) {
+      return xalUnitNeedsMexpLoop(s, bytesSkipWs(s, al_wrap((i + 1n))), n, pmset);
+    } else if ((c < 32n)) {
+      return true;
+    } else if ((c === 59n)) {
+      return xalUnitNeedsMexpLoop(s, xalMacSkipCmt(s, al_wrap((i + 1n)), n), n, pmset);
+    } else if ((c === 34n)) {
+      return xalUnitNeedsMexpLoop(s, xalMacSkipStr(s, al_wrap((i + 1n)), n), n, pmset);
+    } else if (((c === 124n) || (c === 92n))) {
+      return true;
+    } else if (al_truthy(xalPrescanDelimP(c))) {
+      return xalUnitNeedsMexpLoop(s, al_wrap((i + 1n)), n, pmset);
+    } else {
+      const e = xalPrescanAtomEnd(s, i, n);
+      if (((e < n) && ((al_at(s, e) === 124n) || (al_at(s, e) === 92n) || ((al_at(s, e) < 32n) && (!((al_at(s, e) === 9n) || (al_at(s, e) === 10n) || (al_at(s, e) === 13n))))))) {
+        return true;
+      } else {
+        const tok = stringDowncase(al_sub(s, i, e));
+        const tl = al_len(tok);
+        if ((al_equal(tok, "defmacro") || al_equal(tok, "module") || al_equal(tok, "import"))) {
+          return true;
+        } else if (((tl >= 6n) && al_truthy(stringEqAt(tok, 0n, "__xam_")))) {
+          return true;
+        } else if (pmset.has(tok)) {
+          return true;
+        } else {
+          return xalUnitNeedsMexpLoop(s, e, n, pmset);
+        }
+      }
+    }
+  }
+}
+
+/** Return true if a unit may require xa-xao-expand-unit against prelude macro set pmset (nil pmset forces conservative true). */
+function xalUnitNeedsMexpP(src, pmset) {
+  if (((pmset === null) || (src === null))) {
+    return true;
+  } else {
+    const n = al_len(src);
+    return xalUnitNeedsMexpLoop(src, xalSkipShebang(src, n), n, pmset);
   }
 }
 
@@ -7115,11 +7791,11 @@ function xalXmePath(cacheDir, compKey, idx, srcSha, preSha) {
   return xalPathJoin(cacheDir, ("xme_" + xalSha256MultiHex([compKey, "xme2", String(idx), srcSha, preSha]) + ".xme"));
 }
 
-/** Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses. */
-/** @param {XalVecList} fstats @param {XalStrList} srcShas @param {string} prePath @param {string} preSha @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrSet} queued @param {XalVecList} jobsRev @param {XalStrList} pathsRev @caps (!fs-ro !try) */
-function xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, pathsRev) {
+/** Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses. */
+/** @param {XalVecList} fstats @param {XalStrList} srcShas @param {XalStrList} srcs @param {string} prePath @param {string} preSha @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {XalStrSet} queued @param {XalVecList} jobsRev @param {readonly unknown[]} entriesRev @caps (!fs-ro !try) */
+function xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, entriesRev) {
   if ((fstats === null)) {
-    return [reverse(jobsRev), reverse(pathsRev)];
+    return [reverse(jobsRev), reverse(entriesRev)];
   } else {
     const fs = head(fstats);
     const idx = al_at(fs, 0n);
@@ -7127,31 +7803,42 @@ function xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, 
     const sz = al_at(fs, 2n);
     const h16 = al_at(fs, 4n);
     const srcSha = head(srcShas);
-    const xp = xalXmePath(cacheDir, compKey, idx, srcSha, preSha);
-    const need = (al_bool((!queued.has(xp))) && al_bool((!(al_truthy(xalAuthenticP(secret, xp))))));
-    const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
-    const jobs2 = (al_truthy(need) ? cons([sym("mexp"), compilerBin, p, prePath, [cacheDir, idx, h16, srcSha, preSha, compKey], xp, sz, secret], jobsRev) : jobsRev);
-    return xalXmeCollectLoop(tail(fstats), tail(srcShas), prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(xp, pathsRev));
-  }
-}
-
-/** Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation. */
-/** @param {XalStrList} xps @param {string} secret @param {bigint} idx @param {XalVecList} fstatsRev @caps (!fs-ro !try) */
-function xalXmeLoadFstats(xps, secret, idx, fstatsRev) {
-  if ((xps === null)) {
-    return [reverse(fstatsRev), null];
-  } else {
-    const xp = head(xps);
-    const txt = xalReadAuthentic(secret, xp);
-    if ((txt === null)) {
-      return [null, ("Cannot read cached macro expansion: " + xp)];
+    const src = head(srcs);
+    if ((!(al_truthy(xalUnitNeedsMexpP(src, pmset))))) {
+      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, cons(cons(null, fs), entriesRev));
     } else {
-      return xalXmeLoadFstats(tail(xps), secret, al_wrap((idx + 1n)), cons([idx, xp, al_len(txt), 0n, xalHash16(txt)], fstatsRev));
+      const xp = xalXmePath(cacheDir, compKey, idx, srcSha, preSha);
+      const need = (al_bool((!queued.has(xp))) && al_bool((!(al_truthy(xalAuthenticP(secret, xp))))));
+      const queued2 = (al_truthy(need) ? mapPut(queued, xp, true) : queued);
+      const jobs2 = (al_truthy(need) ? cons([sym("mexp"), compilerBin, p, prePath, [cacheDir, idx, h16, srcSha, preSha, compKey], xp, sz, secret], jobsRev) : jobsRev);
+      return xalXmeCollectLoop(tail(fstats), tail(srcShas), tail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, cons(cons(true, xp), entriesRev));
     }
   }
 }
 
-/** When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme). */
+/** Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly. */
+/** @param {readonly unknown[]} entries @param {string} secret @param {bigint} idx @param {XalStrList} pathsRev @param {XalVecList} fstatsRev @caps (!fs-ro !try) */
+function xalXmeLoadFstats(entries, secret, idx, pathsRev, fstatsRev) {
+  if ((entries === null)) {
+    return [reverse(pathsRev), reverse(fstatsRev), null];
+  } else {
+    const ent = head(entries);
+    if ((head(ent) === null)) {
+      const fs = tail(ent);
+      return xalXmeLoadFstats(tail(entries), secret, al_wrap((idx + 1n)), cons(al_at(fs, 1n), pathsRev), cons(fs, fstatsRev));
+    } else {
+      const xp = tail(ent);
+      const txt = xalReadAuthentic(secret, xp);
+      if ((txt === null)) {
+        return [null, null, ("Cannot read cached macro expansion: " + xp)];
+      } else {
+        return xalXmeLoadFstats(tail(entries), secret, al_wrap((idx + 1n)), cons(xp, pathsRev), cons([idx, xp, al_len(txt), 0n, xalHash16(txt)], fstatsRev));
+      }
+    }
+  }
+}
+
+/** When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme). */
 /** @param {XalStrList} userPaths @param {XalVecList} fstats @param {string} compKey @param {string} cacheDir @param {string} compilerBin @param {string} secret @param {bigint} nw @caps (!io !fs !exec !actors !try) */
 function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw) {
   const [hasMac, herr] = xalAnyHasDefmacroLoop(fstats);
@@ -7160,7 +7847,7 @@ function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin
   } else if ((hasMac === null)) {
     return [userPaths, fstats, null];
   } else {
-    const [allSrc, srcShas, cerr] = xalPackageUnitSrcsLoop(fstats, null, null);
+    const [allSrc, srcShas, srcs, cerr] = xalPackageUnitSrcsLoop(fstats, null, null, null);
     if (al_truthy(cerr)) {
       return [null, null, cerr];
     } else {
@@ -7209,16 +7896,17 @@ function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin
                 } else if ((!(al_truthy(al_at(preRes, 1n))))) {
                   return [null, null, ("Failed writing macro prelude cache: " + prePath)];
                 } else {
-                  const [jobs, xps] = xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
+                  const pmset = xalPreludeMacroNames(preTxt);
+                  const [jobs, entries] = xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, new Map(), null, null);
                   const jerr = xalRunCompileJobs(jobs, nw);
                   if (al_truthy(jerr)) {
                     return [null, null, jerr];
                   } else {
-                    const [effFstats, lerr] = xalXmeLoadFstats(xps, secret, 0n, null);
+                    const [effPaths, effFstats, lerr] = xalXmeLoadFstats(entries, secret, 0n, null, null);
                     if (al_truthy(lerr)) {
                       return [null, null, lerr];
                     } else {
-                      return [xps, effFstats, null];
+                      return [effPaths, effFstats, null];
                     }
                   }
                 }
@@ -7447,7 +8135,7 @@ function xalNormTarget(tgt) {
   }
 }
 
-/** Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline. */
+/** Top-level incremental manifest builder: validate target/cache/key, retain compiler bytes in RAM for TOCTOU-free lazy snapshotting, and run the build pipeline. */
 /** @param {string} manifestPath @param {string} outElf @param {string} compilerBin @param {string} cacheDir @param {XalIntPair} wbPair @caps (!io !fs !exec !actors !try) */
 function xalBuildManifestTarget(manifestPath, outElf, compilerBin, cacheDir, wbPair, target) {
   const ntgt = xalNormTarget((((target === null) || al_equal(target, "")) ? "x86_64-linux" : target));
@@ -7466,32 +8154,8 @@ function xalBuildManifestTarget(manifestPath, outElf, compilerBin, cacheDir, wbP
         if (al_truthy(serr)) {
           return [null, serr];
         } else {
-          const planPath = xalPathJoin(privateDir, xalPlanFileNameFor(ntgt));
-          const [calias, cerr] = xalOutputCacheAlias(outElf, privateDir, keyPath, planPath, null);
-          if (al_truthy(cerr)) {
-            return [null, cerr];
-          } else if (al_truthy(calias)) {
-            return [null, calias];
-          } else {
-            const [dir, err] = xalOutputStaging(outElf);
-            if (al_truthy(err)) {
-              return [null, err];
-            } else {
-              const snapshot = xalPathJoin(dir, "compiler");
-              const key = xalCompilerCacheKey(ntgt, bytes);
-              const written = xaTry((() => {
-  return bytesWriteFile(bytes, snapshot, 448n);
-}));
-              if (al_eq(al_at(written, 0n), sym("ok"))) {
-                const [stats, buildErr] = xalBuildManifestPrivate(manifestPath, outElf, [snapshot, key, compilerBin, secret, ntgt, keyPath, dir], privateDir, wbPair);
-                xalRmTempDir(dir);
-                return [stats, buildErr];
-              } else {
-                xalRmTempDir(dir);
-                return [null, "Cannot write the native compiler snapshot"];
-              }
-            }
-          }
+          const key = xalCompilerCacheKey(ntgt, bytes);
+          return xalBuildManifestPrivate(manifestPath, outElf, [null, key, compilerBin, secret, ntgt, keyPath, null, bytes], privateDir, wbPair);
         }
       }
     }
@@ -7595,7 +8259,61 @@ function xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath,
   }
 }
 
-/** Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking. */
+/** Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan. */
+/** @param {XalStrList} userPaths @param {XalVecList} fstats @param {string} mkey @param {string} planPath @param {string} manifestPath @param {string} outElf @param {string} compilerBin @param {string} compKey @param {string} compilerLabel @param {string} secret @param {string} target @param {boolean} isA64 @param {string} cacheDir @param {bigint} nw @param {bigint} bssSize @param {bigint} tTot0 @param {bigint} tScan0 @caps (!io !fs !exec !actors !try) */
+function xalRunMissBuild(userPaths, fstats, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0) {
+  const rtX2 = xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"));
+  const rtHit = xalAuthenticP(secret, rtX2);
+  const rtEntry = (al_truthy(isA64) ? "xa-compile-rt-xao-a64" : "xa-compile-rt-xao");
+  const rtJob = ((!al_truthy(rtHit)) ? [sym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000n, secret] : null);
+  const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);
+  const rtSeqJob = ((al_truthy(rtJob) && (nw <= 1n)) ? rtJob : null);
+  const pres = xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0);
+  const rtErr = xalJoinRtActor(rtPid);
+  const pipeErr = al_at(pres, 4n);
+  if (al_truthy(pipeErr)) {
+    return [null, pipeErr];
+  } else if (al_truthy(rtErr)) {
+    return [null, rtErr];
+  } else {
+    const allX2s = al_at(pres, 0n);
+    const meta = al_at(pres, 1n);
+    const scanNs = al_at(pres, 2n);
+    const compNs = al_wrap((sysTimeNs() - al_at(pres, 3n)));
+    const _sp = xalSavePlan(secret, planPath, mkey, al_at(meta, 5n), allX2s);
+    return xalFinishBuild(allX2s, null, meta, tTot0, scanNs, compNs);
+  }
+}
+
+/** Materialize the in-memory compiler bytes into a private staging snapshot only on plan miss, then run the build and clean up. */
+/** @param {XalStrList} userPaths @param {XalVecList} fstats @param {string} mkey @param {string} planPath @param {string} manifestPath @param {string} outElf @param {string} compKey @param {string} compilerLabel @param {string} secret @param {string} target @param {boolean} isA64 @param {string} cacheDir @param {bigint} nw @param {bigint} bssSize @param {bigint} tTot0 @param {bigint} tScan0 @caps (!io !fs !exec !actors !try) */
+function xalRunMissWithCompiler(userPaths, fstats, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0) {
+  if ((!(compilerBin === null))) {
+    return xalRunMissBuild(userPaths, fstats, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0);
+  } else if ((compBytes === null)) {
+    return [null, "Cannot write the native compiler snapshot"];
+  } else {
+    const [dir, err] = xalOutputStaging(outElf);
+    if (al_truthy(err)) {
+      return [null, err];
+    } else {
+      const snapshot = xalPathJoin(dir, "compiler");
+      const written = xaTry((() => {
+  return bytesWriteFile(compBytes, snapshot, 448n);
+}));
+      if (al_eq(al_at(written, 0n), sym("ok"))) {
+        const [stats, buildErr] = xalRunMissBuild(userPaths, fstats, mkey, planPath, manifestPath, outElf, snapshot, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0);
+        xalRmTempDir(dir);
+        return [stats, buildErr];
+      } else {
+        xalRmTempDir(dir);
+        return [null, "Cannot write the native compiler snapshot"];
+      }
+    }
+  }
+}
+
+/** Run an incremental manifest build using a private compiler snapshot (lazy on plan hit), checking aliases, trying the XPL2 plan fast path, and linking. */
 /** @param {string} manifestPath @param {string} outElf @param {readonly unknown[]} compiler @param {string} cacheDir @param {XalIntPair} wbPair @caps (!io !fs !exec !actors !try) */
 function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPair) {
   const workers = head(wbPair);
@@ -7608,6 +8326,7 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
   const rawTarget = al_vec_get_or(compiler, 4n, "x86_64-linux");
   const keyPath = al_vec_get_or(compiler, 5n, null);
   const stagingDir = al_vec_get_or(compiler, 6n, null);
+  const compBytes = al_vec_get_or(compiler, 7n, null);
   const target = xalNormTarget((((rawTarget === null) || al_equal(rawTarget, "")) ? "x86_64-linux" : rawTarget));
   const isA64 = al_equal(target, "aarch64-linux");
   if ((target === null)) {
@@ -7628,11 +8347,8 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
     } else {
       const [userPaths, merr] = xalReadManifest(manifestPath);
       const [alias, aliasErr] = ((!al_truthy(merr)) ? xalOutputInputAlias(outElf, cons(compilerLabel, cons(manifestPath, userPaths))) : [null, null]);
-      const dupErr = (al_truthy(merr) ? null : xalManifestDupErr(userPaths));
       if (al_truthy(merr)) {
         return [null, merr];
-      } else if (stringp(dupErr)) {
-        return [null, dupErr];
       } else if (al_truthy(aliasErr)) {
         return [null, aliasErr];
       } else if (al_truthy(alias)) {
@@ -7644,33 +8360,18 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
         } else {
           const nUser = xalListLen(userPaths);
           const mkey = xalManifestKey(compKey, fstats);
-          const [planOk, pIncStd, pX2s, pRaws] = xalTryLoadPlan(secret, planPath, mkey, cacheDir);
+          const [planOk, pIncStd, pX2s, pRaws] = xalTryLoadPlanPar(secret, planPath, mkey, cacheDir, nw);
           if (al_truthy(planOk)) {
             const scanNs = al_wrap((sysTimeNs() - tScan0));
             const nAll = xalListLen(pX2s);
             const meta = [outElf, manifestPath, compilerLabel, cacheDir, nUser, pIncStd, nAll, 0n, nUser, 0n, true, true, nw, bssSize, secret];
             return xalFinishBuild(pX2s, pRaws, meta, tTot0, scanNs, 0n);
           } else {
-            const rtX2 = xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"));
-            const rtHit = xalAuthenticP(secret, rtX2);
-            const rtEntry = (al_truthy(isA64) ? "xa-compile-rt-xao-a64" : "xa-compile-rt-xao");
-            const rtJob = ((!al_truthy(rtHit)) ? [sym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000n, secret] : null);
-            const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);
-            const rtSeqJob = ((al_truthy(rtJob) && (nw <= 1n)) ? rtJob : null);
-            const pres = xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0);
-            const rtErr = xalJoinRtActor(rtPid);
-            const pipeErr = al_at(pres, 4n);
-            if (al_truthy(pipeErr)) {
-              return [null, pipeErr];
-            } else if (al_truthy(rtErr)) {
-              return [null, rtErr];
+            const dupErr = xalManifestDupErrPar(userPaths, nw);
+            if (stringp(dupErr)) {
+              return [null, dupErr];
             } else {
-              const allX2s = al_at(pres, 0n);
-              const meta = al_at(pres, 1n);
-              const scanNs = al_at(pres, 2n);
-              const compNs = al_wrap((sysTimeNs() - al_at(pres, 3n)));
-              const _sp = xalSavePlan(secret, planPath, mkey, al_at(meta, 5n), allX2s);
-              return xalFinishBuild(allX2s, null, meta, tTot0, scanNs, compNs);
+              return xalRunMissWithCompiler(userPaths, fstats, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0);
             }
           }
         }

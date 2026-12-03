@@ -4,6 +4,7 @@
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
 
 (module exp.bench
+  (import exp.str :as s)
   (export median-i64 min-i64 max-i64 median-f64 min-f64
           fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
           time-cmd-reps run-ab-bench)
@@ -255,71 +256,19 @@
   ;; Formatting & Ratio Gate Predicates
   ;; -------------------------------------------------------------------------
 
-  ;; Pad a short fractional digit string on the right with '0' to width places (1 or 2).
-  (def- pad-zero-right ((s str) (places i64)) -> str
-    (let ((n (len s)))
-      (cond
-        ((fx>= n places) s)
-        ((fx= (fx- places n) 1) (cat s "0"))
-        (t (cat s "00")))))
-
-  ;; Round a finite f64 (or integer) directly from its exact Ryu decimal string to avoid double-rounding and magnitude loss.
-  (def- fmt-f64-fixed (x (places i64)) -> str
-    (let ((v (if (numberp x) (f64 x) x))
-          (zero-out (if (fx= places 1) "0.0" "0.00"))
-          (zero-frac (if (fx= places 1) "0" "00")))
-      (cond
-        ((not (f64= v v)) "NaN")
-        ((f64= v (f64 "inf")) "inf")
-        ((f64= v (f64 "-inf")) "-inf")
-        ((f64= v 0.0) zero-out)
-        (t
-         (let* ((neg (f64< v 0.0))
-                (av (if neg (f64* v -1.0) v))
-                (raw (f64->str av)))
-           (cond
-             ((or (fx>= (bytes-find-byte raw 0 101) 0)
-                  (fx>= (bytes-find-byte raw 0 69) 0))
-              (if (f64< av 1.0) zero-out (f64->str v)))
-             (t
-              (let ((dot (bytes-find-byte raw 0 46)))
-                (if (fx< dot 0)
-                  (cat (if (and neg (not (equal raw "0"))) "-" "")
-                       raw
-                       "."
-                       zero-frac)
-                  (let* ((wstr (sub raw 0 dot))
-                         (fstr (sub raw (fx+ dot 1) (len raw)))
-                         (flen (len fstr)))
-                    (if (fx<= flen places)
-                      (let* ((padded (pad-zero-right fstr places))
-                             (is-zero (and (equal wstr "0") (equal padded zero-frac))))
-                        (cat (if (and neg (not is-zero)) "-" "")
-                             wstr
-                             "."
-                             padded))
-                      (let* ((keep (sub fstr 0 places))
-                             (round-up (fx>= (at fstr places) 53))
-                             (base (string-to-number (cat wstr keep)))
-                             (rounded (if round-up (+ base 1) base))
-                             (scale (if (fx= places 1) 10 100))
-                             (out-w (/ rounded scale))
-                             (out-f (mod rounded scale))
-                             (out-fstr (if (and (fx= places 2) (< out-f 10))
-                                         (cat "0" (str out-f))
-                                         (str out-f))))
-                        (cat (if (and neg (> rounded 0)) "-" "")
-                             (str out-w)
-                             "."
-                             out-fstr)))))))))))))
-
-  ;; Format a number with 1 decimal place from its exact Ryu decimal representation (e.g. 1.25 -> "1.3").
+  ;; Format a number with exactly 1 decimal place via exp.str/fmt-f64-1: exact integers keep every digit, f64 values
+  ;; round once from their exact binary value (half away from zero at exact ties: 1.25 -> "1.3"), never in exponent
+  ;; form; NaN prints as "NaN".
   (def fmt-f64-1 (x) -> str
-    (fmt-f64-fixed x 1))
+    (if (and (f64p x) (not (f64= x x)))
+      "NaN"
+      (s/fmt-f64-1 x)))
 
-  ;; Format a number with 2 decimal places from its exact Ryu decimal representation (e.g. 1.256 -> "1.26").
+  ;; Format a number with exactly 2 decimal places via exp.str/fmt-f64-2 (exact, no exponent form; NaN -> "NaN").
   (def fmt-f64-2 (x) -> str
-    (fmt-f64-fixed x 2))
+    (if (and (f64p x) (not (f64= x x)))
+      "NaN"
+      (s/fmt-f64-2 x)))
 
   ;; Format num/den as "<ratio>x" (2 decimal places), or "N/A" when den <= 0 or either operand is NaN.
   (def ratio-str (num den) -> str
@@ -391,17 +340,18 @@
                                   (cons (at r1 3) old-ms)
                                   (cons (at r2 3) new-ms))))))))
 
-  ;; Verify exact output digest parity and run interleaved A/B timings for each entrypoint in fn-names.
-  (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (prefix StrList) (runs i64) (acc (list BenchVec))) -> BenchVec (!io !exec)
+  ;; Verify exact output digest parity (warmup runs under warm-pfx, e.g. the memory cap + pin) and run interleaved
+  ;; A/B timings for each entrypoint in fn-names under time-pfx (pin only), so wrapper startup never skews samples.
+  (def- ab-fns-loop ((fns StrList) (old-bin str) (new-bin str) (warm-pfx StrList) (time-pfx StrList) (runs i64) (acc (list BenchVec))) -> BenchVec (!io !exec)
     (if (null fns)
       (vec t (reverse acc) "")
       (let ((fn (car fns)))
         (if (not (valid-nonempty-str-p fn))
           (vec nil nil "run-ab-bench: invalid function name")
-          (let* ((old-cmd (append prefix (list old-bin "--call" fn)))
-                 (new-cmd (append prefix (list new-bin "--call" fn)))
-                 (ro (exec-timed-f64 old-cmd))
-                 (rn (exec-timed-f64 new-cmd)))
+          (let* ((old-cmd (append time-pfx (list old-bin "--call" fn)))
+                 (new-cmd (append time-pfx (list new-bin "--call" fn)))
+                 (ro (exec-timed-f64 (append warm-pfx (list old-bin "--call" fn))))
+                 (rn (exec-timed-f64 (append warm-pfx (list new-bin "--call" fn)))))
             (cond
               ((not (fx= (at ro 0) 0))
                (vec nil nil (cat "old warmup failed for " fn " (rc=" (str (at ro 0)) "): " (trim-str (at ro 2)))))
@@ -416,7 +366,7 @@
                    (let* ((oms (at ir 1))
                           (nms (at ir 2))
                           (entry (vec fn (min-f64 oms) (median-f64 oms) (min-f64 nms) (median-f64 nms) (trim-str (at ro 1)) runs)))
-                     (ab-fns-loop (cdr fns) old-bin new-bin prefix runs (cons entry acc))))))))))))
+                     (ab-fns-loop (cdr fns) old-bin new-bin warm-pfx time-pfx runs (cons entry acc))))))))))))
 
   ;; Validate remaining bytes of a taskset CPU list specification ([0-9,:-]).
   (def- valid-cpu-list-loop ((s str) (i i64) (n i64)) -> bool
@@ -443,6 +393,9 @@
       (t nil)))
 
   ;; Interleaved old/new compiler A/B benchmark engine with exact output digest parity and min/median ms results.
+  ;; cap-argv (e.g. systemd-run --scope -p MemoryMax=...) wraps the compiles and the untimed parity warmups only:
+  ;; timed samples run the binaries directly (plus taskset when pinned) so the wrapper's startup is never measured;
+  ;; cap the whole bench process if the timed runs need a memory bound too.
   (def run-ab-bench (old-comp new-comp src-aln fn-names runs pin-cpu work-dir cap-argv) -> BenchVec (!io !fs !exec)
     (let ((pin-s (norm-pin pin-cpu)))
       (cond
@@ -476,7 +429,7 @@
                  (vec nil nil (cat "new compiler failed (rc=" (str (norm-rc (car c2))) "): " (trim-str (nth 2 c2))))
                  (let* ((tset (if (null pin-s) nil (probe-sys-exec "taskset" (list "/usr/bin" "/bin" "/usr/local/bin"))))
                         (pin-pfx (if (and (not (null pin-s)) (not (null tset)))
-                                   (list tset "-c" pin-s)
+                                   (list tset "-c" "--" pin-s)
                                    nil))
-                        (run-pfx (append cap pin-pfx)))
-                   (ab-fns-loop fn-names old-bin new-bin run-pfx runs nil)))))))))))
+                        (warm-pfx (append cap pin-pfx)))
+                   (ab-fns-loop fn-names old-bin new-bin warm-pfx pin-pfx runs nil)))))))))))

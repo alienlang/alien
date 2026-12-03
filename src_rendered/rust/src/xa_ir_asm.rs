@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 476 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 481 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3967,10 +3967,10 @@ pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
         3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 145 | 148 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 => {
             (nth(1, ins) == reg)
         }
-        76 | 140 => {
+        76 | 140 | 145 => {
             (nth(2, ins) == reg)
         }
         _ => {
@@ -7838,6 +7838,68 @@ pub fn xa_stream_resolve_ref(el: Val, rem: Val, tbl: Val, out: Val) -> Val {
     xa_stream_resolve_loop(rem, tbl, cons(pk, out))
 }
 
+/// Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+pub fn xa_stream_resolve_chunk_task(task: Val) -> Val {
+    xa_stream_resolve_chunk(head(task), tail(task))
+}
+
+/// Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+pub fn xa_stream_collect_vec_tasks(revacc: Val, tbl: Val, cnt: Val, acc: Val) -> Val {
+    if revacc.is_none() {
+        cons(cnt, acc)
+    } else {
+        let el = head(revacc);
+        if vecp(el) {
+            xa_stream_collect_vec_tasks(tail(revacc), tbl, al_wrap((cnt + 1)), cons(cons(el, tbl), acc))
+        } else {
+            xa_stream_collect_vec_tasks(tail(revacc), tbl, cnt, acc)
+        }
+    }
+}
+
+/// Convert a list of tasks into a vector for `pmap-vec`.
+pub fn xa_stream_tasks_to_vec(xs: Val) -> Val {
+    if xs.is_none() {
+        vec![]
+    } else {
+        apply(vec, xs)
+    }
+}
+
+/// Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+pub fn xa_stream_resolve_par_loop(revacc: Val, tbl: Val, res_vec: Val, vidx: Val, out: Val) -> Val {
+    if revacc.is_none() {
+        out
+    } else {
+        let el = head(revacc);
+        if pairp(el) {
+            let lbl = head(el);
+            let dst = xa_lookup_label(lbl, tbl);
+            let nxt = tail(el);
+            let rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl);
+            let pk = xa_pk_u32(rel);
+            xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(pk, out))
+        } else if vecp(el) {
+            xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, al_wrap((vidx + 1)), cons(al_at(res_vec, vidx), out))
+        } else {
+            xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(el, out))
+        }
+    }
+}
+
+/// Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
+pub fn xa_stream_resolve_all(revacc: Val, tbl: Val) -> Val {
+    let vc = xa_stream_collect_vec_tasks(revacc, tbl, 0, None);
+    let cnt = head(vc);
+    if (cnt >= 4) {
+        let tasks = xa_stream_tasks_to_vec(reverse(tail(vc)));
+        let res_vec = pmap_vec(xa_stream_resolve_chunk_task, tasks);
+        xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, None)
+    } else {
+        xa_stream_resolve_loop(revacc, tbl, None)
+    }
+}
+
 /// Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 pub fn xa_stream_resolve_loop(revacc: Val, tbl: Val, out: Val) -> Val {
     if revacc.is_none() {
@@ -7878,7 +7940,7 @@ pub fn xa_stream_finish_elf(sst: Val, rtdata: Val, udata: Val, bsssize: Val) -> 
     let r4 = xa_push_zeros_raw(padlen, codeacc);
     let r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4);
     let r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);
-    let bodychunks = xa_stream_resolve_loop(r5, tbl3, None);
+    let bodychunks = xa_stream_resolve_all(r5, tbl3);
     let h0 = xa_push_elf_ehdr_raw(entry, None);
     let h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0);
     let h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1);

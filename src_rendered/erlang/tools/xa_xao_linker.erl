@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 475 fns, 0 structs | 110 effectful]
-% effects: sys-exec=21, spawn=5, pmap=2
+% [Alien pure view (erlang) | 504 fns, 0 structs | 123 effectful]
+% effects: sys-exec=21, spawn=7, pmap=2
 -module(alien_mod).
--export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_read_str_at/2, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_u64bin_to_v256_loop/4, xal_u64bin_to_v256/1, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_read_regular/1, xal_read_regular_notry/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_publish_elf/2, xal_hex_ch/1, xal_u32_hex8/1, xal_hex_bytes_loop/4, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_bytes_hex_loop/4, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_pack_exports_loop/4, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_decode_xao2/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_imports_loop/3, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/6, xal_a64_scan_obj_rels/10, xal_build_sym_v256_map/2, xal_a64_scan_objs/8, xal_a64_scan_inits/7, xal_collect_a64_veneers/8, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/5, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/4, xal_collect_exps_obj/9, xal_collect_exps_all/7, xal_collect_exps_fast/2, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/8, xal_build_exps_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/11, xal_patch_text_a64_loop/12, xal_patch_cdata_loop/10, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats/3, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_compiler_cache_key/2, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_bad_rel_segs_p/4, xal_valid_plan_path_p/2, xal_dec_plan_paths/6, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_valid_meta_p/1, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/6, xal_xif_parse/1, xal_xif_path/3, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/2, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_scan_cands/7, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_for/4, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_may_have_defmacro_p/1, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/3, xal_xme_path/5, xal_xme_collect_loop/11, xal_xme_load_fstats/4, xal_prepare_macro_fstats/7, xal_plan_user_objs/22, xal_plan_all_objs/6, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_prepare_cache_dir/1, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias/2, xal_norm_target/1, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/17, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_a64_tests/0, xal_run_self_test_all/0, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
+-export([xal_min2/2, xal_max2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_read_str_at/2, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_u64bin_to_v256_loop/4, xal_u64bin_to_v256/1, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_read_regular/1, xal_read_regular_notry/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_read_plan_objects_par/3, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_resolve_cache_secret/0, xal_output_staging/1, xal_publish_elf/2, xal_hex_ch/1, xal_u32_hex8/1, xal_hex_bytes_loop/4, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_bytes_hex_loop/4, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_pack_exports_loop/4, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_decode_xao2/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_imports_loop/3, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_forms/4, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_manifest_dup_err_par/2, xal_manifest_dup_err/1, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_ehdr/1, xal_pack_phdr_align/6, xal_pack_phdr/5, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/6, xal_a64_scan_obj_rels/10, xal_build_sym_v256_map/2, xal_a64_scan_objs/8, xal_a64_scan_inits/7, xal_collect_a64_veneers/8, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/5, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/4, xal_collect_exps_obj/9, xal_collect_exps_all/7, xal_collect_exps_fast/2, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/8, xal_build_exps_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/11, xal_patch_text_a64_loop/12, xal_patch_cdata_loop/10, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/5, xal_check_obj_uniq_rels/6, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/6, xal_check_obj_cap_rels/7, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats/3, xal_hash_all_sources/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq/2, xal_spawn_scan_workers/3, xal_run_scan_misses/2, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/2, xal_compile_one_xao_nt/7, xal_compile_one_xao/6, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq/4, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_compiler_cache_key/2, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_bad_rel_segs_p/4, xal_valid_plan_path_p/2, xal_dec_plan_paths/6, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_valid_meta_p/1, xal_xif_valid_stub_p/2, xal_xif_parse_sig/1, xal_xif_parse_loop/6, xal_xif_parse/1, xal_xif_path/3, xal_prescan_delim_p/1, xal_prescan_atom_end/3, xal_iface_head_kw_p/1, xal_unit_may_have_iface_loop/5, xal_unit_may_have_iface_p/1, xal_xif_collect_loop/11, xal_xif_load_all/4, xal_ensure_ifaces/9, xal_xif_meta_name_loop/5, xal_xif_meta_name/1, xal_xif_dup_metas/4, xal_xif_dup_check/5, xal_xif_index_trigs/3, xal_xif_index_sigs/4, xal_xif_index_loop/6, xal_xif_context/2, xal_xif_seed_gmap/3, xal_xif_self_names/2, xal_xif_add_idxs/3, xal_xif_add_sig/4, xal_xif_add_sig_names/4, xal_xif_scan_cands/7, xal_xif_scan_imports/7, xal_xif_meta_items/3, xal_xif_meta_items_one/2, xal_xif_sig_items/3, xal_xif_pairs/2, xal_xif_cars/2, xal_xif_sort_fx/1, xal_xif_text_for/4, xal_xif_drop_self/3, xal_collect_global_decls_h16/3, xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_may_have_defmacro_p/1, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop/4, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path/5, xal_xme_collect_loop/13, xal_xme_load_fstats/5, xal_prepare_macro_fstats/7, xal_plan_user_objs/22, xal_plan_all_objs/6, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_finish_build/6, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_prepare_cache_dir/1, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias/2, xal_norm_target/1, xal_build_manifest_target/6, xal_build_manifest/5, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/17, xal_run_miss_build/17, xal_run_miss_with_compiler/18, xal_build_manifest_private/5, xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_a64_tests/0, xal_run_self_test_all/0, xal_usage_line/0, xal_help_arg_p/1, xa_cli_main/0]).
 -export_type([xal_strlist/0, xal_intlist/0, xal_veclist/0, xal_intmap/0, xal_strset/0, xal_vecmap/0, xal_idxintmap/0, xal_idxset/0, xal_idxstrmap/0, xal_idxvecmap/0, xal_uniqstrset/0, xal_uniqintmap/0, xal_uniqvecmap/0, xal_uniqanymap/0, xal_ownermaskmap/0, xal_uniqownermaskmap/0, xal_strintpair/0, xal_intstrpair/0, xal_intpair/0, xal_idxobjpair/0, xal_stranypair/0, xal_strv256/0, xal_intv256/0]).
 
 -type xal_strlist() :: list(string()).
@@ -786,6 +786,89 @@ xal_read_plan_objects(Key, Paths, Acc) ->
                 true -> {values, nil, nil};
                 false -> xal_read_plan_objects(Key, al_cdr(Paths), [Raw | Acc])
             end
+    end.
+
+%% Actor worker authenticating plan .xao2 object files in parallel until receiving nil shutdown (catching I/O traps cleanly).
+% !caps: (!fs-ro !actors !try)
+xal_plan_obj_worker(Parent, Key) ->
+    Cont = receive
+        nil -> nil;
+        Job -> R = al_try(fun() -> xal_read_authentic_notry(Key, al_cdr(Job)) end),
+        Raw = case (al_at(R, 0) =:= ok) of
+            true -> al_at(R, 1);
+            false -> nil
+        end,
+        (Parent ! al_vec([ok, self(), al_car(Job), Raw])),
+        true
+    end,
+    case al_truthy(Cont) of
+        true -> xal_plan_obj_worker(Parent, Key);
+        false -> nil
+    end.
+
+%% Spawn n actor workers for parallel plan-object HMAC authentication.
+% !caps: (!fs-ro !actors !try)
+xal_spawn_plan_workers(Parent, Key, N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xal_spawn_plan_workers(Parent, Key, al_wrap((N - 1)), [spawn(fun() -> xal_plan_obj_worker(Parent, Key) end) | Acc])
+    end.
+
+%% Coordinator loop feeding indexed plan object paths to workers and collecting authenticated byte buffers.
+% !caps: !actors
+xal_plan_pool_loop(RemJobs, Pending, ResMap) ->
+    case (Pending =< 0) of
+        true -> ResMap;
+        false ->
+            Msg = receive
+                {al_vec, [ok, Wpid, Idx, Raw]} -> al_vec([Wpid, Idx, Raw])
+            end,
+            Wpid_1 = al_at(Msg, 0),
+            Idx_1 = al_at(Msg, 1),
+            Raw_1 = al_at(Msg, 2),
+            Nmap = al_put(ResMap, Idx_1, Raw_1),
+            case (RemJobs =:= nil orelse RemJobs =:= []) of
+                true ->
+                    (Wpid_1 ! nil),
+                    xal_plan_pool_loop(nil, al_wrap((Pending - 1)), Nmap);
+                false ->
+                    (Wpid_1 ! al_car(RemJobs)),
+                    xal_plan_pool_loop(al_cdr(RemJobs), Pending, Nmap)
+            end
+    end.
+
+%% Build indexed `(idx . path)` jobs for parallel plan-object authentication.
+xal_mk_idx_path_jobs(Paths, Idx, Acc) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xal_mk_idx_path_jobs(al_cdr(Paths), al_wrap((Idx + 1)), [[Idx | al_car(Paths)] | Acc])
+    end.
+
+%% Reassemble indexed plan-object byte buffers in exact order, returning `(values nil nil)` if any failed auth.
+xal_collect_plan_raws(ResMap, I, N, Acc) ->
+    case (I >= N) of
+        true -> {values, lists:reverse(Acc), true};
+        false ->
+            Raw = maps:get(I, ResMap, nil),
+            case (Raw =:= nil orelse Raw =:= []) of
+                true -> {values, nil, nil};
+                false -> xal_collect_plan_raws(ResMap, al_wrap((I + 1)), N, [Raw | Acc])
+            end
+    end.
+
+%% Authenticate all plan .xao2 files in parallel across workers when workers > 1, else sequentially.
+% !caps: (!fs-ro !actors !try)
+xal_read_plan_objects_par(Key, Paths, Workers) ->
+    case ((Workers =< 1) orelse (Paths =:= nil orelse Paths =:= []) orelse al_null(al_cdr(Paths))) of
+        true -> xal_read_plan_objects(Key, Paths, nil);
+        false ->
+            Jobs = xal_mk_idx_path_jobs(Paths, 0, nil),
+            N = xal_list_len(Jobs),
+            Nw = xal_min2(Workers, N),
+            Pids = xal_spawn_plan_workers(self(), Key, Nw, nil),
+            {values, Rem, Pend} = xal_dispatch_init(Pids, Jobs, 0),
+            ResMap = xal_plan_pool_loop(Rem, Pend, #{}),
+            xal_collect_plan_raws(ResMap, 0, N, nil)
     end.
 
 %% Atomically write a cached artifact and its mode-0600 HMAC-SHA256 sidecar tag.
@@ -3329,6 +3412,296 @@ xal_dup_parse(Src) ->
     case (al_at(R, 0) =:= ok) of
         true -> [true | al_at(R, 1)];
         false -> [nil]
+    end.
+
+%% Extract `(name . is-pub)` top-level definition entries from parsed forms in source order.
+xal_dup_extract_defs(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = xal_dup_def_name(al_car(Forms)),
+            xal_dup_extract_defs(al_cdr(Forms), case al_truthy(D) of
+    true -> [D | Acc];
+    false -> Acc
+end)
+    end.
+
+%% Skip a double-quoted string returning the index after its closing quote, or -1 if unterminated.
+xal_dup_skip_str(S, I, N) ->
+    case (I >= N) of
+        true -> -1;
+        false ->
+            C = al_at(S, I),
+            case (C =:= 34) of
+                true -> al_wrap((I + 1));
+                false -> case (C =:= 92) of
+                    true -> case (al_wrap((I + 1)) >= N) of
+                        true -> -1;
+                        false -> xal_dup_skip_str(S, al_wrap((I + 2)), N)
+                    end;
+                    false -> xal_dup_skip_str(S, al_wrap((I + 1)), N)
+                end
+            end
+    end.
+
+%% Skip a '|...|' escaped symbol returning the index after its closing bar, or -1 if unterminated.
+xal_dup_skip_bar(S, I, N) ->
+    case (I >= N) of
+        true -> -1;
+        false ->
+            C = al_at(S, I),
+            case (C =:= 124) of
+                true -> al_wrap((I + 1));
+                false -> case (C =:= 92) of
+                    true -> case (al_wrap((I + 1)) >= N) of
+                        true -> -1;
+                        false -> xal_dup_skip_bar(S, al_wrap((I + 2)), N)
+                    end;
+                    false -> xal_dup_skip_bar(S, al_wrap((I + 1)), N)
+                end
+            end
+    end.
+
+%% Fast zero-AST depth-0 scanner extracting top-level `(def|defun|def-|defun-local name ...)` entries,
+%% returning `(t . defs)` or `(nil . nil)` when rare escapes, `#(`, dotted pairs, dangling quotes, or syntax require full `parse-lisp` fallback.
+xal_dup_fast_loop(S, I, N, Depth, St, IsPub, Qp, Acc) ->
+    case (I >= N) of
+        true ->
+            case ((Depth =:= 0) andalso (not al_truthy(Qp))) of
+                true -> [true | lists:reverse(Acc)];
+                false -> [nil]
+            end;
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 32) orelse (C =:= 10) orelse (C =:= 9) orelse (C =:= 13)) of
+                true -> xal_dup_fast_loop(S, bytes_skip_ws(S, al_wrap((I + 1))), N, Depth, St, IsPub, Qp, Acc);
+                false -> case (C < 32) of
+                    true -> [nil];
+                    false -> case (C =:= 59) of
+                        true -> Nl = bytes_find_byte(S, al_wrap((I + 1)), 10),
+                        xal_dup_fast_loop(S, case (Nl < 0) of
+    true -> N;
+    false -> al_wrap((Nl + 1))
+end, N, Depth, St, IsPub, Qp, Acc);
+                        false -> case (C =:= 34) of
+                            true -> Ni = xal_dup_skip_str(S, al_wrap((I + 1)), N),
+                            case (Ni < 0) of
+                                true -> [nil];
+                                false ->
+                                    xal_dup_fast_loop(S, Ni, N, Depth, case ((St =:= 1) orelse (St =:= 2)) of
+    true -> 0;
+    false -> St
+end, case ((St =:= 1) orelse (St =:= 2)) of
+    true -> nil;
+    false -> IsPub
+end, nil, Acc)
+                            end;
+                            false -> case (C =:= 124) of
+                                true -> case ((St =:= 1) orelse (St =:= 2)) of
+                                    true -> [nil];
+                                    false ->
+                                        Ni_1 = xal_dup_skip_bar(S, al_wrap((I + 1)), N),
+                                        case (Ni_1 < 0) of
+                                            true -> [nil];
+                                            false -> xal_dup_fast_loop(S, Ni_1, N, Depth, St, IsPub, nil, Acc)
+                                        end
+                                end;
+                                false -> case ((C =:= 39) orelse (C =:= 96)) of
+                                    true -> case ((St =:= 1) orelse (St =:= 2) orelse (Depth =:= 0)) of
+                                        true -> [nil];
+                                        false -> xal_dup_fast_loop(S, al_wrap((I + 1)), N, Depth, St, IsPub, true, Acc)
+                                    end;
+                                    false -> case (C =:= 44) of
+                                        true -> case ((St =:= 1) orelse (St =:= 2) orelse (Depth =:= 0)) of
+                                            true -> [nil];
+                                            false ->
+                                                Ni_2 = case ((al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)) of
+                                                    true -> al_wrap((I + 2));
+                                                    false -> al_wrap((I + 1))
+                                                end,
+                                                xal_dup_fast_loop(S, Ni_2, N, Depth, St, IsPub, true, Acc)
+                                        end;
+                                        false -> case ((C =:= 35) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 40)) of
+                                            true -> [nil];
+                                            false -> case (C =:= 40) of
+                                                true -> case (Depth =:= 0) of
+                                                    true -> xal_dup_fast_loop(S, al_wrap((I + 1)), N, 1, 1, nil, nil, Acc);
+                                                    false -> xal_dup_fast_loop(S, al_wrap((I + 1)), N, al_wrap((Depth + 1)), 0, nil, nil, Acc)
+                                                end;
+                                                false -> case (C =:= 41) of
+                                                    true -> case ((Depth =< 0) orelse al_truthy(Qp)) of
+                                                        true -> [nil];
+                                                        false -> xal_dup_fast_loop(S, al_wrap((I + 1)), N, al_wrap((Depth - 1)), 0, nil, nil, Acc)
+                                                    end;
+                                                    false -> E = bytes_scan_atom(S, al_wrap((I + 1))),
+                                                    case ((al_wrap((E - I)) =:= 1) andalso (C =:= 46)) of
+                                                        true -> [nil];
+                                                        false -> case (St =:= 1) of
+                                                            true -> Tok = string:lowercase(al_sub(S, I, E)),
+                                                            case ((Tok =:= "def") orelse (Tok =:= "defun")) of
+                                                                true -> xal_dup_fast_loop(S, E, N, Depth, 2, true, nil, Acc);
+                                                                false -> case ((Tok =:= "def-") orelse (Tok =:= "defun-local")) of
+                                                                    true -> xal_dup_fast_loop(S, E, N, Depth, 2, nil, nil, Acc);
+                                                                    false -> xal_dup_fast_loop(S, E, N, Depth, 0, nil, nil, Acc)
+                                                                end
+                                                            end;
+                                                            false -> case (St =:= 2) of
+                                                                true -> Nm = string:lowercase(al_sub(S, I, E)),
+                                                                case ((al_len(Nm) =:= 0) orelse (C =:= 35) orelse (Nm =:= ".") orelse (Nm =:= "nil") orelse ((C >= 48) andalso (C =< 57)) orelse (((C =:= 45) orelse (C =:= 43)) andalso (al_len(Nm) > 1) andalso ((al_at(S, al_wrap((I + 1))) =:= 46) orelse ((al_at(S, al_wrap((I + 1))) >= 48) andalso (al_at(S, al_wrap((I + 1))) =< 57))))) of
+                                                                    true -> [nil];
+                                                                    false -> xal_dup_fast_loop(S, E, N, Depth, 0, nil, nil, [[Nm | IsPub] | Acc])
+                                                                end;
+                                                                false -> xal_dup_fast_loop(S, E, N, Depth, 0, nil, nil, Acc)
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Extract top-level def entries using the zero-AST fast scanner, falling back to full `parse-lisp` on rare syntax.
+% !caps: !try
+xal_dup_defs_for_src(Src) ->
+    N = al_len(Src),
+    Start = xal_skip_shebang(Src, N),
+    Fr = xal_dup_fast_loop(Src, Start, N, 0, 0, nil, nil, nil),
+    case al_truthy(al_car(Fr)) of
+        true -> al_cdr(Fr);
+        false ->
+            Pr = xal_dup_parse(Src),
+            case al_truthy(al_car(Pr)) of
+                true -> xal_dup_extract_defs(al_cdr(Pr), nil);
+                false -> nil
+            end
+    end.
+
+%% Actor worker scanning manifest source files in parallel to extract top-level definition lists (catching I/O errors cleanly).
+% !caps: (!fs-ro !actors !try)
+xal_dup_worker_loop(Parent) ->
+    Cont = receive
+        nil -> nil;
+        Job -> Src = xal_read_input(al_cdr(Job)),
+        case (Src =:= nil orelse Src =:= []) of
+            true -> (Parent ! al_vec([err, self(), al_car(Job), ("Cannot read " ++ al_cdr(Job))]));
+            false -> (Parent ! al_vec([ok, self(), al_car(Job), xal_dup_defs_for_src(Src)]))
+        end,
+        true
+    end,
+    case al_truthy(Cont) of
+        true -> xal_dup_worker_loop(Parent);
+        false -> nil
+    end.
+
+%% Spawn n actor workers for parallel duplicate-definition parsing.
+% !caps: (!fs-ro !actors !try)
+xal_spawn_dup_workers(Parent, N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xal_spawn_dup_workers(Parent, al_wrap((N - 1)), [spawn(fun() -> xal_dup_worker_loop(Parent) end) | Acc])
+    end.
+
+%% Coordinator loop feeding indexed file paths to duplicate-scan workers, draining cleanly on worker errors.
+% !caps: !actors
+xal_dup_pool_loop(RemJobs, Pending, ResMap, FirstErr) ->
+    case (Pending =< 0) of
+        true -> {values, ResMap, FirstErr};
+        false ->
+            Msg = receive
+                {al_vec, [ok, Wpid, Idx, Defs]} -> al_vec([ok, Wpid, Idx, Defs]);
+                {al_vec, [err, Wpid_1, Idx_1, Err]} -> al_vec([err, Wpid_1, Idx_1, Err])
+            end,
+            Tag = al_at(Msg, 0),
+            Wpid_2 = al_at(Msg, 1),
+            Idx_2 = al_at(Msg, 2),
+            Val = al_at(Msg, 3),
+            Nerr = case ((FirstErr =:= nil orelse FirstErr =:= []) andalso (Tag =:= err)) of
+                true ->
+                    case is_list(Val) of
+                        true -> Val;
+                        false -> format_sexp(Val)
+                    end;
+                false -> FirstErr
+            end,
+            Nmap = case (Tag =:= ok) of
+                true -> al_put(ResMap, Idx_2, Val);
+                false -> ResMap
+            end,
+            case ((RemJobs =:= nil orelse RemJobs =:= []) orelse (not (Nerr =:= nil orelse Nerr =:= []))) of
+                true ->
+                    (Wpid_2 ! nil),
+                    xal_dup_pool_loop(nil, al_wrap((Pending - 1)), Nmap, Nerr);
+                false ->
+                    (Wpid_2 ! al_car(RemJobs)),
+                    xal_dup_pool_loop(al_cdr(RemJobs), Pending, Nmap, Nerr)
+            end
+    end.
+
+%% Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision.
+xal_dup_merge_one(Defs, Path, Seen, Strict) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Seen;
+        false ->
+            D = al_car(Defs),
+            Nm = al_car(D),
+            Prev = maps:get(Nm, Seen, nil),
+            PubPath = case al_truthy(Prev) of
+                true -> al_cdr(Prev);
+                false -> nil
+            end,
+            case (al_truthy(Strict) andalso al_truthy(Prev) andalso (not (al_car(Prev) =:= Path))) of
+                true -> ("Duplicate definition of " ++ Nm ++ " (in " ++ al_car(Prev) ++ " and " ++ Path ++ ")");
+                false -> case (al_truthy(al_cdr(D)) andalso al_truthy(PubPath) andalso (not (PubPath =:= Path))) of
+                    true -> ("Duplicate definition of " ++ Nm ++ " (in " ++ PubPath ++ " and " ++ Path ++ ")");
+                    false -> xal_dup_merge_one(al_cdr(Defs), Path, al_put(Seen, Nm, [case al_truthy(Prev) of
+    true -> al_car(Prev);
+    false -> Path
+end | case al_truthy(al_cdr(D)) of
+    true ->
+        case al_truthy(PubPath) of
+            true -> PubPath;
+            false -> Path
+        end;
+    false -> PubPath
+end]), Strict)
+                end
+            end
+    end.
+
+%% Merge per-file extracted definition lists in deterministic manifest order to detect cross-file duplicates.
+xal_dup_merge_all(Paths, Idx, ResMap, Seen, Strict) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> nil;
+        false ->
+            R = xal_dup_merge_one(maps:get(Idx, ResMap, nil), al_car(Paths), Seen, Strict),
+            case is_list(R) of
+                true -> R;
+                false -> xal_dup_merge_all(al_cdr(Paths), al_wrap((Idx + 1)), ResMap, R, Strict)
+            end
+    end.
+
+%% Check manifest source files for cross-file duplicate public definitions in parallel when workers > 1.
+% !caps: (!fs-ro !actors !try)
+xal_manifest_dup_err_par(Paths, Workers) ->
+    case ((Workers =< 1) orelse (Paths =:= nil orelse Paths =:= []) orelse al_null(al_cdr(Paths))) of
+        true -> xal_dup_scan_files(Paths, #{}, nil);
+        false ->
+            Jobs = xal_mk_idx_path_jobs(Paths, 0, nil),
+            Nw = xal_min2(Workers, xal_list_len(Jobs)),
+            Pids = xal_spawn_dup_workers(self(), Nw, nil),
+            {values, Rem, Pend} = xal_dispatch_init(Pids, Jobs, 0),
+            {values, ResMap, Werr} = xal_dup_pool_loop(Rem, Pend, #{}, nil),
+            case (not (Werr =:= nil orelse Werr =:= [])) of
+                true -> ("Cannot read source during duplicate check: " ++ Werr);
+                false -> xal_dup_merge_all(Paths, 0, ResMap, #{}, nil)
+            end
     end.
 
 %% Check manifest source files for cross-file duplicate public definitions (private helpers are unit-scoped in XAO).
@@ -6089,6 +6462,39 @@ xal_dec_plan_paths(Buf, Pos, N, Rem, CacheDir, Acc) ->
         end
     end.
 
+%% Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification in parallel.
+% !caps: (!fs-ro !actors !try)
+xal_try_load_plan_par(Key, PlanPath, Mkey, CacheDir, Workers) ->
+    Buf = xal_read_authentic(Key, PlanPath),
+    case (Buf =:= nil orelse Buf =:= []) of
+        true -> {values, nil, nil, nil, nil};
+        false -> case (al_len(Buf) < 76) of
+            true -> error("Truncated _plan_v2.bin header");
+            false -> case ((al_len(Buf) < 76) orelse (not al_truthy(string_eq_at(Buf, 0, "XPL2")))) of
+                true -> error("Invalid _plan_v2.bin header");
+                false -> case (not al_truthy(string_eq_at(Buf, 4, Mkey))) of
+                    true -> {values, nil, nil, nil, nil};
+                    false -> IncStd = (not (xal_read_u32_at(Buf, 68) =:= 0)),
+                    Cnt = xal_read_u32_at(Buf, 72),
+                    case ((Cnt < 0) orelse (Cnt > 1000000)) of
+                        true -> error("Invalid _plan_v2.bin entry count");
+                        false ->
+                            {values, Paths, Ok} = xal_dec_plan_paths(Buf, 76, al_len(Buf), Cnt, CacheDir, nil),
+                            case (not al_truthy(Ok)) of
+                                true -> {values, nil, nil, nil, nil};
+                                false ->
+                                    {values, Raws, Authentic} = xal_read_plan_objects_par(Key, Paths, Workers),
+                                    case al_truthy(Authentic) of
+                                        true -> {values, true, IncStd, Paths, Raws};
+                                        false -> {values, nil, nil, nil, nil}
+                                    end
+                            end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification.
 % !caps: (!fs-ro !try)
 % -spec xal_try_load_plan(string(), string(), string(), string()) -> any().
@@ -6098,8 +6504,7 @@ xal_try_load_plan(Key, PlanPath, Mkey, CacheDir) ->
         true -> {values, nil, nil, nil, nil};
         false -> case (al_len(Buf) < 76) of
             true -> error("Truncated _plan_v2.bin header");
-            false -> St = nil,
-            case ((al_len(Buf) < 76) orelse (not al_truthy(string_eq_at(Buf, 0, "XPL2")))) of
+            false -> case ((al_len(Buf) < 76) orelse (not al_truthy(string_eq_at(Buf, 0, "XPL2")))) of
                 true -> error("Invalid _plan_v2.bin header");
                 false -> case (not al_truthy(string_eq_at(Buf, 4, Mkey))) of
                     true -> {values, nil, nil, nil, nil};
@@ -6592,38 +6997,210 @@ xal_xif_parse(Text) ->
 xal_xif_path(CacheDir, CompKey, H16) ->
     xal_path_join(CacheDir, ("xif_" ++ xal_hash16_multi([CompKey, "xif3", H16]) ++ ".xif")).
 
-%% Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
+%% Check whether a byte is a true parse-lisp delimiter (whitespace 9/10/13/32 or syntax delimiters).
+% -spec xal_prescan_delim_p(integer()) -> boolean().
+xal_prescan_delim_p(C) ->
+    ((C =:= 32) orelse (C =:= 10) orelse (C =:= 9) orelse (C =:= 13) orelse (C =:= 40) orelse (C =:= 41) orelse (C =:= 59) orelse (C =:= 34) orelse (C =:= 39) orelse (C =:= 44) orelse (C =:= 96)).
+
+%% Scan end index of an unescaped Lisp atom token starting at i, stopping on true parse-lisp delimiters, escapes, or non-WS control bytes.
+% -spec xal_prescan_atom_end(string(), integer(), integer()) -> integer().
+xal_prescan_atom_end(S, I, N) ->
+    case (I >= N) of
+        true -> I;
+        false ->
+            C = al_at(S, I),
+            case (al_truthy(xal_prescan_delim_p(C)) orelse (C < 32) orelse (C =:= 124) orelse (C =:= 92)) of
+                true -> I;
+                false -> xal_prescan_atom_end(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Test whether a top-level form head keyword requires XIF1 interface extraction.
+% -spec xal_iface_head_kw_p(string()) -> boolean().
+xal_iface_head_kw_p(Tok) ->
+    ((Tok =:= "defmacro") orelse (Tok =:= "module") orelse (Tok =:= "struct") orelse (Tok =:= "defstruct") orelse (Tok =:= "data") orelse (Tok =:= "type")).
+
+%% Conservatively scan source text to test whether xa-xao-iface could emit any non-empty triggers, metas, or sigs.
+% -spec xal_unit_may_have_iface_loop(string(), integer(), integer(), integer(), integer()) -> boolean().
+xal_unit_may_have_iface_loop(S, I, N, Depth, Hst) ->
+    case (I >= N) of
+        true -> (not (Depth =:= 0));
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 32) orelse (C =:= 10) orelse (C =:= 9) orelse (C =:= 13)) of
+                true -> xal_unit_may_have_iface_loop(S, bytes_skip_ws(S, al_wrap((I + 1))), N, Depth, Hst);
+                false -> case (C < 32) of
+                    true -> true;
+                    false -> case (C =:= 59) of
+                        true -> Nl = bytes_find_byte(S, al_wrap((I + 1)), 10),
+                        xal_unit_may_have_iface_loop(S, case (Nl < 0) of
+    true -> N;
+    false -> al_wrap((Nl + 1))
+end, N, Depth, Hst);
+                        false -> case (C =:= 34) of
+                            true -> case ((Hst >= 1) andalso (Hst =< 4)) of
+                                true -> true;
+                                false ->
+                                    xal_unit_may_have_iface_loop(S, xal_mac_skip_str(S, al_wrap((I + 1)), N), N, Depth, case (Hst =:= 5) of
+    true -> 0;
+    false -> Hst
+end)
+                            end;
+                            false -> case (C =:= 124) of
+                                true -> case ((Hst >= 1) andalso (Hst =< 5)) of
+                                    true -> true;
+                                    false ->
+                                        Res = xal_mac_scan_bar(S, al_wrap((I + 1)), N, 0, true),
+                                        case al_truthy(al_car(Res)) of
+                                            true -> true;
+                                            false -> xal_unit_may_have_iface_loop(S, al_cdr(Res), N, Depth, 0)
+                                        end
+                                end;
+                                false -> case (C =:= 92) of
+                                    true -> case ((Hst >= 1) andalso (Hst =< 5)) of
+                                        true -> true;
+                                        false -> xal_unit_may_have_iface_loop(S, bytes_scan_atom(S, al_wrap((I + 1))), N, Depth, 0)
+                                    end;
+                                    false -> case ((C =:= 39) orelse (C =:= 96) orelse (C =:= 44)) of
+                                        true -> case ((Hst >= 1) andalso (Hst =< 4)) of
+                                            true -> true;
+                                            false -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, Depth, 0)
+                                        end;
+                                        false -> case ((C =:= 35) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 40)) of
+                                            true -> case ((Hst >= 1) andalso (Hst =< 4)) of
+                                                true -> true;
+                                                false -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, Depth, 0)
+                                            end;
+                                            false -> case (C =:= 40) of
+                                                true -> case (Depth =:= 0) of
+                                                    true -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, 1, 1);
+                                                    false -> case (Hst =:= 1) of
+                                                        true -> true;
+                                                        false -> case (Hst =:= 2) of
+                                                            true -> true;
+                                                            false -> case (Hst =:= 3) of
+                                                                true -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, al_wrap((Depth + 1)), 4);
+                                                                false -> case (Hst =:= 4) of
+                                                                    true -> true;
+                                                                    false -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, al_wrap((Depth + 1)), 0)
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end;
+                                                false -> case (C =:= 41) of
+                                                    true -> case (Depth =< 0) of
+                                                        true -> true;
+                                                        false -> case ((Depth =:= 2) andalso (Hst =:= 4)) of
+                                                            true -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, 1, 5);
+                                                            false -> case (Depth =:= 1) of
+                                                                true -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, 0, 0);
+                                                                false -> xal_unit_may_have_iface_loop(S, al_wrap((I + 1)), N, al_wrap((Depth - 1)), 0)
+                                                            end
+                                                        end
+                                                    end;
+                                                    false -> E = bytes_scan_atom(S, al_wrap((I + 1))),
+                                                    case (((C =:= 100) orelse (C =:= 68)) andalso al_truthy(xal_mac_match_at_p(S, I, N))) of
+                                                        true -> true;
+                                                        false -> case (Hst =:= 1) of
+                                                            true -> Tok = string:lowercase(al_sub(S, I, E)),
+                                                            case al_truthy(xal_iface_head_kw_p(Tok)) of
+                                                                true -> true;
+                                                                false -> case ((Tok =:= "def") orelse (Tok =:= "defun")) of
+                                                                    true -> xal_unit_may_have_iface_loop(S, E, N, Depth, 2);
+                                                                    false -> xal_unit_may_have_iface_loop(S, E, N, Depth, 0)
+                                                                end
+                                                            end;
+                                                            false -> case (Hst =:= 2) of
+                                                                true -> xal_unit_may_have_iface_loop(S, E, N, Depth, 3);
+                                                                false -> case (Hst =:= 3) of
+                                                                    true -> case (string:lowercase(al_sub(S, I, E)) =:= "nil") of
+                                                                        true -> xal_unit_may_have_iface_loop(S, E, N, Depth, 5);
+                                                                        false -> true
+                                                                    end;
+                                                                    false -> case (Hst =:= 4) of
+                                                                        true -> case (C =:= 33) of
+                                                                            true -> true;
+                                                                            false -> xal_unit_may_have_iface_loop(S, E, N, Depth, 4)
+                                                                        end;
+                                                                        false -> case (Hst =:= 5) of
+                                                                            true -> case ((al_wrap((E - I)) =:= 2) andalso (C =:= 45) andalso (al_at(S, al_wrap((I + 1))) =:= 62)) of
+                                                                                true -> true;
+                                                                                false -> xal_unit_may_have_iface_loop(S, E, N, Depth, 0)
+                                                                            end;
+                                                                            false -> xal_unit_may_have_iface_loop(S, E, N, Depth, 0)
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Conservative fast check deciding whether a unit's source may have a non-empty XIF1 interface.
+% -spec xal_unit_may_have_iface_p(any()) -> boolean().
+xal_unit_may_have_iface_p(Src) ->
+    case (Src =:= nil orelse Src =:= []) of
+        true -> true;
+        false ->
+            N = al_len(Src),
+            xal_unit_may_have_iface_loop(Src, xal_skip_shebang(Src, N), N, 0, 0)
+    end.
+
+%% Probe HMAC-authenticated .xif interface files (skipping provably empty interfaces) and enqueue 'iface' jobs for misses.
 % !caps: (!fs-ro !try)
-% -spec xal_xif_collect_loop(xal_strlist(), xal_strlist(), xal_strlist(), xal_intlist(), integer(), string(), string(), string(), string(), xal_veclist(), xal_strlist()) -> any().
+% -spec xal_xif_collect_loop(xal_strlist(), xal_strlist(), xal_strlist(), xal_intlist(), integer(), string(), string(), string(), string(), xal_veclist(), list()) -> any().
 xal_xif_collect_loop(OrigPaths, Paths, Hashes, Sizes, Idx, CompKey, CacheDir, CompilerBin, Secret, JobsRev, OutRev) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> {values, lists:reverse(JobsRev), lists:reverse(OutRev)};
         false ->
+            P = al_car(Paths),
             H16 = al_car(Hashes),
             Xp = xal_xif_path(CacheDir, CompKey, H16),
             Txt = xal_read_authentic(Secret, Xp),
-            Jobs2 = case al_truthy(Txt) of
-                true -> JobsRev;
-                false -> [al_vec([iface, CompilerBin, al_car(Paths), nil, al_vec([CacheDir, Idx, H16, al_car(OrigPaths)]), Xp, al_car(Sizes), Secret]) | JobsRev]
-            end,
-            xal_xif_collect_loop(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_wrap((Idx + 1)), CompKey, CacheDir, CompilerBin, Secret, Jobs2, [Xp | OutRev])
+            case al_truthy(Txt) of
+                true -> xal_xif_collect_loop(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_wrap((Idx + 1)), CompKey, CacheDir, CompilerBin, Secret, JobsRev, [Xp | OutRev]);
+                false ->
+                    Src = xal_read_matching_source(P, H16),
+                    case ((not (Src =:= nil orelse Src =:= [])) andalso (not al_truthy(xal_unit_may_have_iface_p(Src)))) of
+                        true -> xal_xif_collect_loop(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_wrap((Idx + 1)), CompKey, CacheDir, CompilerBin, Secret, JobsRev, [nil | OutRev]);
+                        false ->
+                            Job = al_vec([iface, CompilerBin, P, nil, al_vec([CacheDir, Idx, H16, al_car(OrigPaths)]), Xp, al_car(Sizes), Secret]),
+                            xal_xif_collect_loop(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_wrap((Idx + 1)), CompKey, CacheDir, CompilerBin, Secret, [Job | JobsRev], [Xp | OutRev])
+                    end
+            end
     end.
 
-%% Authenticate and parse every unit's .xif interface file into an index->interface map.
+%% Authenticate and parse every unit's .xif interface file (or empty placeholder nil) into an index->interface map.
 % !caps: (!fs-ro !try)
-% -spec xal_xif_load_all(xal_strlist(), string(), integer(), xal_idxvecmap()) -> any().
+% -spec xal_xif_load_all(list(), string(), integer(), xal_idxvecmap()) -> any().
 xal_xif_load_all(Xps, Secret, Idx, Acc) ->
     case (Xps =:= nil orelse Xps =:= []) of
         true -> {values, Acc, nil};
         false ->
-            Txt = xal_read_authentic(Secret, al_car(Xps)),
-            case (Txt =:= nil orelse Txt =:= []) of
-                true -> {values, nil, ("Cannot read module interface: " ++ al_car(Xps))};
+            Xp = al_car(Xps),
+            case (Xp =:= nil orelse Xp =:= []) of
+                true -> xal_xif_load_all(al_cdr(Xps), Secret, al_wrap((Idx + 1)), al_put(Acc, Idx, al_vec([nil, nil, nil])));
                 false ->
-                    {values, Rec, Perr} = xal_xif_parse(Txt),
-                    case al_truthy(Perr) of
-                        true -> {values, nil, (Perr ++ ": " ++ al_car(Xps))};
-                        false -> xal_xif_load_all(al_cdr(Xps), Secret, al_wrap((Idx + 1)), al_put(Acc, Idx, Rec))
+                    Txt = xal_read_authentic(Secret, Xp),
+                    case (Txt =:= nil orelse Txt =:= []) of
+                        true -> {values, nil, ("Cannot read module interface: " ++ Xp)};
+                        false ->
+                            {values, Rec, Perr} = xal_xif_parse(Txt),
+                            case al_truthy(Perr) of
+                                true -> {values, nil, (Perr ++ ": " ++ Xp)};
+                                false -> xal_xif_load_all(al_cdr(Xps), Secret, al_wrap((Idx + 1)), al_put(Acc, Idx, Rec))
+                            end
                     end
             end
     end.
@@ -6946,12 +7523,13 @@ xal_mac_tolower(C) ->
 xal_mac_delim_p(C) ->
     ((C =< 32) orelse (C =:= 40) orelse (C =:= 41) orelse (C =:= 59) orelse (C =:= 34) orelse (C =:= 39) orelse (C =:= 44) orelse (C =:= 96)).
 
-%% Skip from ';' to the end of the line during defmacro prescanning.
+%% Skip from ';' to the end of the line during defmacro prescanning using vectorized byte search.
 % -spec xal_mac_skip_cmt(string(), integer(), integer()) -> integer().
 xal_mac_skip_cmt(S, I, N) ->
-    case ((I >= N) orelse (al_at(S, I) =:= 10)) of
-        true -> I;
-        false -> xal_mac_skip_cmt(S, al_wrap((I + 1)), N)
+    Nl = bytes_find_byte(S, I, 10),
+    case (Nl < 0) of
+        true -> N;
+        false -> Nl
     end.
 
 %% Skip a double-quoted string literal (respecting backslash escapes) during defmacro prescanning.
@@ -7106,21 +7684,106 @@ xal_any_has_defmacro_loop(Fstats) ->
             end
     end.
 
-%% Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction.
+%% Serialize all manifest unit sources as quoted S-expression strings while retaining raw sources and precomputed SHA-256 digests.
 % !caps: (!fs-ro !try)
-% -spec xal_package_unit_srcs_loop(xal_veclist(), xal_strlist(), xal_strlist()) -> any().
-xal_package_unit_srcs_loop(Fstats, Acc, ShasRev) ->
+% -spec xal_package_unit_srcs_loop(xal_veclist(), xal_strlist(), xal_strlist(), xal_strlist()) -> any().
+xal_package_unit_srcs_loop(Fstats, Acc, ShasRev, SrcsRev) ->
     case (Fstats =:= nil orelse Fstats =:= []) of
-        true -> {values, bytes_concat(lists:reverse(Acc)), lists:reverse(ShasRev), nil};
+        true -> {values, bytes_concat(lists:reverse(Acc)), lists:reverse(ShasRev), lists:reverse(SrcsRev), nil};
         false ->
             Fs = al_car(Fstats),
             P = al_at(Fs, 1),
             H16 = al_at(Fs, 4),
             Src = xal_read_matching_source(P, H16),
             case (Src =:= nil orelse Src =:= []) of
-                true -> {values, nil, nil, ("Source changed during XAO build: " ++ P)};
-                false -> xal_package_unit_srcs_loop(al_cdr(Fstats), ["\n" | [format_sexp(Src) | Acc]], [xal_sha256_hex(Src) | ShasRev])
+                true -> {values, nil, nil, nil, ("Source changed during XAO build: " ++ P)};
+                false -> xal_package_unit_srcs_loop(al_cdr(Fstats), ["\n" | [format_sexp(Src) | Acc]], [H16 | ShasRev], [Src | SrcsRev])
             end
+    end.
+
+%% Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items.
+xal_prelude_macro_names_loop(Items, Acc) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> Acc;
+        false ->
+            It = al_car(Items),
+            case ((is_list(It) andalso It =/= []) andalso is_atom(al_car(It))) of
+                true ->
+                    Tag = string:lowercase(al_str(al_car(It))),
+                    case ((Tag =:= "xao-pre-item") andalso al_pairp(al_cdr(It)) andalso al_pairp(al_cdr(al_cdr(It))) andalso al_null(al_cdr(al_cdr(al_cdr(It))))) of
+                        true -> Form = al_nth(2, It),
+                        case ((is_list(Form) andalso Form =/= []) andalso is_atom(al_car(Form)) andalso (string:lowercase(al_str(al_car(Form))) =:= "defmacro") andalso al_pairp(al_cdr(Form)) andalso is_atom(al_nth(1, Form))) of
+                            true -> xal_prelude_macro_names_loop(al_cdr(Items), al_put(Acc, string:lowercase(al_str(al_nth(1, Form))), true));
+                            false -> xal_prelude_macro_names_loop(al_cdr(Items), Acc)
+                        end;
+                        false -> case (Tag =:= "xao-pre-alias") of
+                            true -> xal_prelude_macro_names_loop(al_cdr(Items), Acc);
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Parse cached macro prelude text into a lowercase macro-name set, or return nil to force conservative full expansion.
+% !caps: !try
+xal_prelude_macro_names(PreTxt) ->
+    Pr = xal_dup_parse(PreTxt),
+    case al_truthy(al_car(Pr)) of
+        true -> xal_prelude_macro_names_loop(al_cdr(Pr), #{});
+        false -> nil
+    end.
+
+%% Conservatively scan a unit's source for defmacro/module/import/__xam_*/escapes/control bytes or any macro name in pmset.
+xal_unit_needs_mexp_loop(S, I, N, Pmset) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 32) orelse (C =:= 10) orelse (C =:= 9) orelse (C =:= 13)) of
+                true -> xal_unit_needs_mexp_loop(S, bytes_skip_ws(S, al_wrap((I + 1))), N, Pmset);
+                false -> case (C < 32) of
+                    true -> true;
+                    false -> case (C =:= 59) of
+                        true -> xal_unit_needs_mexp_loop(S, xal_mac_skip_cmt(S, al_wrap((I + 1)), N), N, Pmset);
+                        false -> case (C =:= 34) of
+                            true -> xal_unit_needs_mexp_loop(S, xal_mac_skip_str(S, al_wrap((I + 1)), N), N, Pmset);
+                            false -> case ((C =:= 124) orelse (C =:= 92)) of
+                                true -> true;
+                                false -> case al_truthy(xal_prescan_delim_p(C)) of
+                                    true -> xal_unit_needs_mexp_loop(S, al_wrap((I + 1)), N, Pmset);
+                                    false -> E = xal_prescan_atom_end(S, I, N),
+                                    case ((E < N) andalso ((al_at(S, E) =:= 124) orelse (al_at(S, E) =:= 92) orelse ((al_at(S, E) < 32) andalso (not ((al_at(S, E) =:= 9) orelse (al_at(S, E) =:= 10) orelse (al_at(S, E) =:= 13)))))) of
+                                        true -> true;
+                                        false ->
+                                            Tok = string:lowercase(al_sub(S, I, E)),
+                                            Tl = al_len(Tok),
+                                            case ((Tok =:= "defmacro") orelse (Tok =:= "module") orelse (Tok =:= "import")) of
+                                                true -> true;
+                                                false -> case ((Tl >= 6) andalso al_truthy(string_eq_at(Tok, 0, "__xam_"))) of
+                                                    true -> true;
+                                                    false -> case maps:is_key(Tok, Pmset) of
+                                                        true -> true;
+                                                        false -> xal_unit_needs_mexp_loop(S, E, N, Pmset)
+                                                    end
+                                                end
+                                            end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Return true if a unit may require xa-xao-expand-unit against prelude macro set pmset (nil pmset forces conservative true).
+xal_unit_needs_mexp_p(Src, Pmset) ->
+    case ((Pmset =:= nil orelse Pmset =:= []) orelse (Src =:= nil orelse Src =:= [])) of
+        true -> true;
+        false ->
+            N = al_len(Src),
+            xal_unit_needs_mexp_loop(Src, xal_skip_shebang(Src, N), N, Pmset)
     end.
 
 %% Compute the content-addressed cache path ('xme_<sha256>.xme') for one macro-expanded unit.
@@ -7128,12 +7791,12 @@ xal_package_unit_srcs_loop(Fstats, Acc, ShasRev) ->
 xal_xme_path(CacheDir, CompKey, Idx, SrcSha, PreSha) ->
     xal_path_join(CacheDir, ("xme_" ++ xal_sha256_multi_hex([CompKey, "xme2", al_str(Idx), SrcSha, PreSha]) ++ ".xme")).
 
-%% Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses.
+%% Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 % !caps: (!fs-ro !try)
-% -spec xal_xme_collect_loop(xal_veclist(), xal_strlist(), string(), string(), string(), string(), string(), string(), xal_strset(), xal_veclist(), xal_strlist()) -> any().
-xal_xme_collect_loop(Fstats, SrcShas, PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, Queued, JobsRev, PathsRev) ->
+% -spec xal_xme_collect_loop(xal_veclist(), xal_strlist(), xal_strlist(), any(), string(), string(), string(), string(), string(), string(), xal_strset(), xal_veclist(), list()) -> any().
+xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, Queued, JobsRev, EntriesRev) ->
     case (Fstats =:= nil orelse Fstats =:= []) of
-        true -> {values, lists:reverse(JobsRev), lists:reverse(PathsRev)};
+        true -> {values, lists:reverse(JobsRev), lists:reverse(EntriesRev)};
         false ->
             Fs = al_car(Fstats),
             Idx = al_at(Fs, 0),
@@ -7141,35 +7804,47 @@ xal_xme_collect_loop(Fstats, SrcShas, PrePath, PreSha, CompKey, CacheDir, Compil
             Sz = al_at(Fs, 2),
             H16 = al_at(Fs, 4),
             SrcSha = al_car(SrcShas),
-            Xp = xal_xme_path(CacheDir, CompKey, Idx, SrcSha, PreSha),
-            Need = ((not maps:is_key(Xp, Queued)) andalso (not al_truthy(xal_authentic_p(Secret, Xp)))),
-            Queued2 = case al_truthy(Need) of
-                true -> al_put(Queued, Xp, true);
-                false -> Queued
-            end,
-            Jobs2 = case al_truthy(Need) of
-                true -> [al_vec([mexp, CompilerBin, P, PrePath, al_vec([CacheDir, Idx, H16, SrcSha, PreSha, CompKey]), Xp, Sz, Secret]) | JobsRev];
-                false -> JobsRev
-            end,
-            xal_xme_collect_loop(al_cdr(Fstats), al_cdr(SrcShas), PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, Queued2, Jobs2, [Xp | PathsRev])
-    end.
-
-%% Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation.
-% !caps: (!fs-ro !try)
-% -spec xal_xme_load_fstats(xal_strlist(), string(), integer(), xal_veclist()) -> any().
-xal_xme_load_fstats(Xps, Secret, Idx, FstatsRev) ->
-    case (Xps =:= nil orelse Xps =:= []) of
-        true -> {values, lists:reverse(FstatsRev), nil};
-        false ->
-            Xp = al_car(Xps),
-            Txt = xal_read_authentic(Secret, Xp),
-            case (Txt =:= nil orelse Txt =:= []) of
-                true -> {values, nil, ("Cannot read cached macro expansion: " ++ Xp)};
-                false -> xal_xme_load_fstats(al_cdr(Xps), Secret, al_wrap((Idx + 1)), [al_vec([Idx, Xp, al_len(Txt), 0, xal_hash16(Txt)]) | FstatsRev])
+            Src = al_car(Srcs),
+            case (not al_truthy(xal_unit_needs_mexp_p(Src, Pmset))) of
+                true -> xal_xme_collect_loop(al_cdr(Fstats), al_cdr(SrcShas), al_cdr(Srcs), Pmset, PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, Queued, JobsRev, [[nil | Fs] | EntriesRev]);
+                false ->
+                    Xp = xal_xme_path(CacheDir, CompKey, Idx, SrcSha, PreSha),
+                    Need = ((not maps:is_key(Xp, Queued)) andalso (not al_truthy(xal_authentic_p(Secret, Xp)))),
+                    Queued2 = case al_truthy(Need) of
+                        true -> al_put(Queued, Xp, true);
+                        false -> Queued
+                    end,
+                    Jobs2 = case al_truthy(Need) of
+                        true -> [al_vec([mexp, CompilerBin, P, PrePath, al_vec([CacheDir, Idx, H16, SrcSha, PreSha, CompKey]), Xp, Sz, Secret]) | JobsRev];
+                        false -> JobsRev
+                    end,
+                    xal_xme_collect_loop(al_cdr(Fstats), al_cdr(SrcShas), al_cdr(Srcs), Pmset, PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, Queued2, Jobs2, [[true | Xp] | EntriesRev])
             end
     end.
 
-%% When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme).
+%% Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly.
+% !caps: (!fs-ro !try)
+% -spec xal_xme_load_fstats(list(), string(), integer(), xal_strlist(), xal_veclist()) -> any().
+xal_xme_load_fstats(Entries, Secret, Idx, PathsRev, FstatsRev) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> {values, lists:reverse(PathsRev), lists:reverse(FstatsRev), nil};
+        false ->
+            Ent = al_car(Entries),
+            case al_null(al_car(Ent)) of
+                true ->
+                    Fs = al_cdr(Ent),
+                    xal_xme_load_fstats(al_cdr(Entries), Secret, al_wrap((Idx + 1)), [al_at(Fs, 1) | PathsRev], [Fs | FstatsRev]);
+                false ->
+                    Xp = al_cdr(Ent),
+                    Txt = xal_read_authentic(Secret, Xp),
+                    case (Txt =:= nil orelse Txt =:= []) of
+                        true -> {values, nil, nil, ("Cannot read cached macro expansion: " ++ Xp)};
+                        false -> xal_xme_load_fstats(al_cdr(Entries), Secret, al_wrap((Idx + 1)), [Xp | PathsRev], [al_vec([Idx, Xp, al_len(Txt), 0, xal_hash16(Txt)]) | FstatsRev])
+                    end
+            end
+    end.
+
+%% When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme).
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_prepare_macro_fstats(xal_strlist(), xal_veclist(), string(), string(), string(), string(), integer()) -> any().
 xal_prepare_macro_fstats(UserPaths, Fstats, CompKey, CacheDir, CompilerBin, Secret, Nw) ->
@@ -7178,7 +7853,7 @@ xal_prepare_macro_fstats(UserPaths, Fstats, CompKey, CacheDir, CompilerBin, Secr
         true -> {values, nil, nil, Herr};
         false -> case (HasMac =:= nil orelse HasMac =:= []) of
             true -> {values, UserPaths, Fstats, nil};
-            false -> {values, AllSrc, SrcShas, Cerr} = xal_package_unit_srcs_loop(Fstats, nil, nil),
+            false -> {values, AllSrc, SrcShas, Srcs, Cerr} = xal_package_unit_srcs_loop(Fstats, nil, nil, nil),
             case al_truthy(Cerr) of
                 true -> {values, nil, nil, Cerr};
                 false ->
@@ -7229,15 +7904,16 @@ xal_prepare_macro_fstats(UserPaths, Fstats, CompKey, CacheDir, CompilerBin, Secr
                                                                 {values, nil, nil, ("Failed writing macro prelude cache: " ++ PrePath ++ " (" ++ al_at(PreRes, 1) ++ ")")};
                                                                 false -> case (not al_truthy(al_at(PreRes, 1))) of
                                                                     true -> {values, nil, nil, ("Failed writing macro prelude cache: " ++ PrePath)};
-                                                                    false -> {values, Jobs, Xps} = xal_xme_collect_loop(Fstats, SrcShas, PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, #{}, nil, nil),
+                                                                    false -> Pmset = xal_prelude_macro_names(PreTxt),
+                                                                    {values, Jobs, Entries} = xal_xme_collect_loop(Fstats, SrcShas, Srcs, Pmset, PrePath, PreSha, CompKey, CacheDir, CompilerBin, Secret, #{}, nil, nil),
                                                                     Jerr = xal_run_compile_jobs(Jobs, Nw),
                                                                     case al_truthy(Jerr) of
                                                                         true -> {values, nil, nil, Jerr};
                                                                         false ->
-                                                                            {values, EffFstats, Lerr} = xal_xme_load_fstats(Xps, Secret, 0, nil),
+                                                                            {values, EffPaths, EffFstats, Lerr} = xal_xme_load_fstats(Entries, Secret, 0, nil, nil),
                                                                             case al_truthy(Lerr) of
                                                                                 true -> {values, nil, nil, Lerr};
-                                                                                false -> {values, Xps, EffFstats, nil}
+                                                                                false -> {values, EffPaths, EffFstats, nil}
                                                                             end
                                                                     end
                                                                 end
@@ -7479,7 +8155,7 @@ xal_norm_target(Tgt) ->
         end
     end.
 
-%% Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline.
+%% Top-level incremental manifest builder: validate target/cache/key, retain compiler bytes in RAM for TOCTOU-free lazy snapshotting, and run the build pipeline.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_build_manifest_target(string(), string(), string(), string(), xal_intpair(), any()) -> any().
 xal_build_manifest_target(ManifestPath, OutElf, CompilerBin, CacheDir, WbPair, Target) ->
@@ -7502,31 +8178,8 @@ end),
                             case al_truthy(Serr) of
                                 true -> {values, nil, Serr};
                                 false ->
-                                    PlanPath = xal_path_join(PrivateDir, xal_plan_file_name_for(Ntgt)),
-                                    {values, Calias, Cerr} = xal_output_cache_alias(OutElf, PrivateDir, KeyPath, PlanPath, nil),
-                                    case al_truthy(Cerr) of
-                                        true -> {values, nil, Cerr};
-                                        false -> case al_truthy(Calias) of
-                                            true -> {values, nil, Calias};
-                                            false -> {values, Dir, Err} = xal_output_staging(OutElf),
-                                            case al_truthy(Err) of
-                                                true -> {values, nil, Err};
-                                                false ->
-                                                    Snapshot = xal_path_join(Dir, "compiler"),
-                                                    Key = xal_compiler_cache_key(Ntgt, Bytes),
-                                                    Written = al_try(fun() -> bytes_write_file(Bytes, Snapshot, 448) end),
-                                                    case (al_at(Written, 0) =:= ok) of
-                                                        true ->
-                                                            {values, Stats, BuildErr} = xal_build_manifest_private(ManifestPath, OutElf, al_vec([Snapshot, Key, CompilerBin, Secret, Ntgt, KeyPath, Dir]), PrivateDir, WbPair),
-                                                            xal_rm_temp_dir(Dir),
-                                                            {values, Stats, BuildErr};
-                                                        false ->
-                                                            xal_rm_temp_dir(Dir),
-                                                            {values, nil, "Cannot write the native compiler snapshot"}
-                                                    end
-                                            end
-                                        end
-                                    end
+                                    Key = xal_compiler_cache_key(Ntgt, Bytes),
+                                    xal_build_manifest_private(ManifestPath, OutElf, al_vec([nil, Key, CompilerBin, Secret, Ntgt, KeyPath, nil, Bytes]), PrivateDir, WbPair)
                             end
                     end
             end
@@ -7661,7 +8314,72 @@ end)),
             end
     end.
 
-%% Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking.
+%% Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+% !caps: (!io !fs !exec !actors !try)
+% -spec xal_run_miss_build(xal_strlist(), xal_veclist(), string(), string(), string(), string(), string(), string(), string(), string(), string(), boolean(), string(), integer(), integer(), integer(), integer()) -> any().
+xal_run_miss_build(UserPaths, Fstats, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0) ->
+    RtX2 = xal_path_join(CacheDir, ("_runtime_" ++ CompKey ++ ".xao2")),
+    RtHit = xal_authentic_p(Secret, RtX2),
+    RtEntry = case al_truthy(IsA64) of
+        true -> "xa-compile-rt-xao-a64";
+        false -> "xa-compile-rt-xao"
+    end,
+    RtJob = case (not al_truthy(RtHit)) of
+        true -> al_vec([base, CompilerBin, RtEntry, "_runtime", CacheDir, RtX2, 200000, Secret]);
+        false -> nil
+    end,
+    RtPid = case (al_truthy(RtJob) andalso (Nw > 1)) of
+        true -> spawn(fun() -> xal_rt_compile_worker(self(), RtJob) end);
+        false -> nil
+    end,
+    RtSeqJob = case (al_truthy(RtJob) andalso (Nw =< 1)) of
+        true -> RtJob;
+        false -> nil
+    end,
+    Pres = xal_incr_pipeline(UserPaths, Fstats, RtX2, RtHit, RtSeqJob, ManifestPath, OutElf, CompilerBin, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TScan0),
+    RtErr = xal_join_rt_actor(RtPid),
+    PipeErr = al_at(Pres, 4),
+    case al_truthy(PipeErr) of
+        true -> {values, nil, PipeErr};
+        false -> case al_truthy(RtErr) of
+            true -> {values, nil, RtErr};
+            false -> AllX2s = al_at(Pres, 0),
+            Meta = al_at(Pres, 1),
+            ScanNs = al_at(Pres, 2),
+            CompNs = al_wrap((sys_time_ns() - al_at(Pres, 3))),
+            _Sp = xal_save_plan(Secret, PlanPath, Mkey, al_at(Meta, 5), AllX2s),
+            xal_finish_build(AllX2s, nil, Meta, TTot0, ScanNs, CompNs)
+        end
+    end.
+
+%% Materialize the in-memory compiler bytes into a private staging snapshot only on plan miss, then run the build and clean up.
+% !caps: (!io !fs !exec !actors !try)
+% -spec xal_run_miss_with_compiler(xal_strlist(), xal_veclist(), string(), string(), string(), string(), any(), any(), string(), string(), string(), string(), boolean(), string(), integer(), integer(), integer(), integer()) -> any().
+xal_run_miss_with_compiler(UserPaths, Fstats, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompBytes, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0) ->
+    case (not (CompilerBin =:= nil orelse CompilerBin =:= [])) of
+        true -> xal_run_miss_build(UserPaths, Fstats, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0);
+        false -> case (CompBytes =:= nil orelse CompBytes =:= []) of
+            true -> {values, nil, "Cannot write the native compiler snapshot"};
+            false -> {values, Dir, Err} = xal_output_staging(OutElf),
+            case al_truthy(Err) of
+                true -> {values, nil, Err};
+                false ->
+                    Snapshot = xal_path_join(Dir, "compiler"),
+                    Written = al_try(fun() -> bytes_write_file(CompBytes, Snapshot, 448) end),
+                    case (al_at(Written, 0) =:= ok) of
+                        true ->
+                            {values, Stats, BuildErr} = xal_run_miss_build(UserPaths, Fstats, Mkey, PlanPath, ManifestPath, OutElf, Snapshot, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0),
+                            xal_rm_temp_dir(Dir),
+                            {values, Stats, BuildErr};
+                        false ->
+                            xal_rm_temp_dir(Dir),
+                            {values, nil, "Cannot write the native compiler snapshot"}
+                    end
+            end
+        end
+    end.
+
+%% Run an incremental manifest build using a private compiler snapshot (lazy on plan hit), checking aliases, trying the XPL2 plan fast path, and linking.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xal_build_manifest_private(string(), string(), list(), string(), xal_intpair()) -> any().
 xal_build_manifest_private(ManifestPath, OutElf, Compiler, CacheDir, WbPair) ->
@@ -7675,6 +8393,7 @@ xal_build_manifest_private(ManifestPath, OutElf, Compiler, CacheDir, WbPair) ->
     RawTarget = al_vec_get_or(Compiler, 4, "x86_64-linux"),
     KeyPath = al_vec_get_or(Compiler, 5, nil),
     StagingDir = al_vec_get_or(Compiler, 6, nil),
+    CompBytes = al_vec_get_or(Compiler, 7, nil),
     Target = xal_norm_target(case ((RawTarget =:= nil orelse RawTarget =:= []) orelse (RawTarget =:= "")) of
     true -> "x86_64-linux";
     false -> RawTarget
@@ -7702,67 +8421,32 @@ end),
                             true -> xal_output_input_alias(OutElf, [CompilerLabel | [ManifestPath | UserPaths]]);
                             false -> {values, nil, nil}
                         end,
-                        DupErr = case al_truthy(Merr) of
-                            true -> nil;
-                            false -> xal_manifest_dup_err(UserPaths)
-                        end,
                         case al_truthy(Merr) of
                             true -> {values, nil, Merr};
-                            false -> case is_list(DupErr) of
-                                true -> {values, nil, DupErr};
-                                false -> case al_truthy(AliasErr) of
-                                    true -> {values, nil, AliasErr};
-                                    false -> case al_truthy(Alias) of
-                                        true -> {values, nil, ("XAO output aliases a build input: " ++ Alias)};
-                                        false -> {values, Fstats, Ferr} = xal_hash_all_sources(UserPaths, Nw),
-                                        case al_truthy(Ferr) of
-                                            true -> {values, nil, Ferr};
-                                            false ->
-                                                NUser = xal_list_len(UserPaths),
-                                                Mkey = xal_manifest_key(CompKey, Fstats),
-                                                {values, PlanOk, PIncStd, PX2s, PRaws} = xal_try_load_plan(Secret, PlanPath, Mkey, CacheDir),
-                                                case al_truthy(PlanOk) of
-                                                    true ->
-                                                        ScanNs = al_wrap((sys_time_ns() - TScan0)),
-                                                        NAll = xal_list_len(PX2s),
-                                                        Meta = al_vec([OutElf, ManifestPath, CompilerLabel, CacheDir, NUser, PIncStd, NAll, 0, NUser, 0, true, true, Nw, BssSize, Secret]),
-                                                        xal_finish_build(PX2s, PRaws, Meta, TTot0, ScanNs, 0);
-                                                    false ->
-                                                        RtX2 = xal_path_join(CacheDir, ("_runtime_" ++ CompKey ++ ".xao2")),
-                                                        RtHit = xal_authentic_p(Secret, RtX2),
-                                                        RtEntry = case al_truthy(IsA64) of
-                                                            true -> "xa-compile-rt-xao-a64";
-                                                            false -> "xa-compile-rt-xao"
-                                                        end,
-                                                        RtJob = case (not al_truthy(RtHit)) of
-                                                            true -> al_vec([base, CompilerBin, RtEntry, "_runtime", CacheDir, RtX2, 200000, Secret]);
-                                                            false -> nil
-                                                        end,
-                                                        RtPid = case (al_truthy(RtJob) andalso (Nw > 1)) of
-                                                            true -> spawn(fun() -> xal_rt_compile_worker(self(), RtJob) end);
-                                                            false -> nil
-                                                        end,
-                                                        RtSeqJob = case (al_truthy(RtJob) andalso (Nw =< 1)) of
-                                                            true -> RtJob;
-                                                            false -> nil
-                                                        end,
-                                                        Pres = xal_incr_pipeline(UserPaths, Fstats, RtX2, RtHit, RtSeqJob, ManifestPath, OutElf, CompilerBin, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TScan0),
-                                                        RtErr = xal_join_rt_actor(RtPid),
-                                                        PipeErr = al_at(Pres, 4),
-                                                        case al_truthy(PipeErr) of
-                                                            true -> {values, nil, PipeErr};
-                                                            false -> case al_truthy(RtErr) of
-                                                                true -> {values, nil, RtErr};
-                                                                false -> AllX2s = al_at(Pres, 0),
-                                                                Meta_1 = al_at(Pres, 1),
-                                                                ScanNs_1 = al_at(Pres, 2),
-                                                                CompNs = al_wrap((sys_time_ns() - al_at(Pres, 3))),
-                                                                _Sp = xal_save_plan(Secret, PlanPath, Mkey, al_at(Meta_1, 5), AllX2s),
-                                                                xal_finish_build(AllX2s, nil, Meta_1, TTot0, ScanNs_1, CompNs)
-                                                            end
-                                                        end
-                                                end
-                                        end
+                            false -> case al_truthy(AliasErr) of
+                                true -> {values, nil, AliasErr};
+                                false -> case al_truthy(Alias) of
+                                    true -> {values, nil, ("XAO output aliases a build input: " ++ Alias)};
+                                    false -> {values, Fstats, Ferr} = xal_hash_all_sources(UserPaths, Nw),
+                                    case al_truthy(Ferr) of
+                                        true -> {values, nil, Ferr};
+                                        false ->
+                                            NUser = xal_list_len(UserPaths),
+                                            Mkey = xal_manifest_key(CompKey, Fstats),
+                                            {values, PlanOk, PIncStd, PX2s, PRaws} = xal_try_load_plan_par(Secret, PlanPath, Mkey, CacheDir, Nw),
+                                            case al_truthy(PlanOk) of
+                                                true ->
+                                                    ScanNs = al_wrap((sys_time_ns() - TScan0)),
+                                                    NAll = xal_list_len(PX2s),
+                                                    Meta = al_vec([OutElf, ManifestPath, CompilerLabel, CacheDir, NUser, PIncStd, NAll, 0, NUser, 0, true, true, Nw, BssSize, Secret]),
+                                                    xal_finish_build(PX2s, PRaws, Meta, TTot0, ScanNs, 0);
+                                                false ->
+                                                    DupErr = xal_manifest_dup_err_par(UserPaths, Nw),
+                                                    case is_list(DupErr) of
+                                                        true -> {values, nil, DupErr};
+                                                        false -> xal_run_miss_with_compiler(UserPaths, Fstats, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompBytes, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0)
+                                                    end
+                                            end
                                     end
                                 end
                             end

@@ -492,7 +492,9 @@
         (let* ((c0 i64 (hp-get))
                (l0 i64 (hl-get))
                (n0 i64 (+ c0 sz)))
-          (if (not (and (u>= n0 c0) (u<= n0 l0)))
+          ;; Inside a with-arena frame the main nursery grows into its reservation before collecting.
+          (if (and (not (and (u>= n0 c0) (u<= n0 l0)))
+                   (or (u< n0 c0) (== (call "rt_w1s_arena_grow" n0) 0)))
             (progn
               (call-void "rt_gc_entry")
               (let* ((c1 i64 (hp-get))

@@ -748,6 +748,10 @@
 (def (xav-build-mask-map-loop k v) ((xs (list k)) (mask v) (m (map k v))) -> (map k v)
   (xav-list-fold (lambda (acc x) (put acc x mask)) m xs))
 
+;; Identifies the checked signed integer unboxers whose result stays raw in rax.
+(def xav-rt-i64-unbox-p (tgt)
+  (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")))
+
 ;; Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 (def xav-rt-strict-noalloc-set () -> xai-str-set
   (xav-build-set-loop
@@ -765,12 +769,12 @@
       "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge" "rt_b_fx_eq"
       "rt_b_fxand" "rt_b_fxor" "rt_b_fxxor" "rt_b_fxshl" "rt_b_fxshr"
       "rt_b_bytes_skip_ws" "rt_b_bytes_scan_atom" "rt_b_bytes_find_byte" "rt_b_bytes_u32_at"
-      "rt_b_i64_vec_ref" "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"
+      "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"
       "rt_b_u8_vec_find" "rt_b_u8_vec_sum" "rt_b_nth" "rt_b_assoc" "rt_b_member"
       "rt_b_map_get_raw" "rt_b_map_has_raw" "rt_b_map_has_sym_raw" "rt_map_get_str_range"
       "rt_b_string_eq_at" "rt_b_string_find" "rt_b_slice_eq" "rt_str_range_eq"
       "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
-      "rt_val_to_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap")
+      "rt_val_to_i64" "rt_val_to_raw_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap")
     (map)))
 
 ;; Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
@@ -797,7 +801,7 @@
       ;; Allocator / GC / runtime internals / sandbox leaf guards
       "rt_alloc" "rt_gc" "rt_alloc_cell" "rt_alloc_clo" "rt_cons_slow"
       "rt_f64_box_slow" "rt_f64_xmm0_to_int" "rt_rem_slot" "rt_cell_set"
-      "rt_val_to_i64" "rt_i64_to_val" "rt_intern_buf" "rt_cstr_to_num"
+      "rt_val_to_i64" "rt_val_to_raw_i64" "rt_i64_to_val" "rt_intern_buf" "rt_cstr_to_num"
       "rt_slice_chk" "rt_sandbox_tick" "rt_sb_chk_cap"
       ;; Integer / exact arithmetic & comparisons
       "rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2" "rt_neg" "rt_cmp" "rt_cmp_i"
@@ -2551,8 +2555,8 @@
                                               ;; rt_alloc sets rax-alloc-ptr(4096) so slow-path (mov r10, rax; lea [r10+tag]) verifies!
                                               (nfl0 (xav-flag-clr fl-w 7168))
                                               (nfl (if (equal tgt "rt_alloc") (xav-flag-set nfl0 4096) nfl0))
-                                              ;; Return value kind in rax: rt_val_to_i64 / rt_alloc / $f64 leave raw (2), others tagged (1)
-                                              (ret-vk (if (or is-f64abi-tgt (equal tgt "rt_val_to_i64") (equal tgt "rt_alloc")) 2 1))
+                                              ;; Integer unboxers, rt_alloc, and $f64 leave a raw result in rax.
+                                              (ret-vk (if (or is-f64abi-tgt (xav-rt-i64-unbox-p tgt) (equal tgt "rt_alloc")) 2 1))
                                               (vk1 (xav-vk-set vk 0 ret-vk))
                                               ;; For non-$f64 user/closure/indirect calls, MV return regs rdx/rcx/r8 become tagged (1)
                                               ;; (gcl still strictly guards reading them unless mv-arity >= 2/3/4 or mv-let cmovge!)
@@ -5655,7 +5659,7 @@
                                                            (equal tgt "rt_call_clo")
                                                            (equal tgt "rt_b_apply")
                                                            (not (xav-str-starts-with-p tgt "rt_")))))
-                                    (ret-vk (if (or is-f64abi-tgt is-alloc-call (equal tgt "rt_val_to_i64")) 2 1))
+                                    (ret-vk (if (or is-f64abi-tgt is-alloc-call (xav-rt-i64-unbox-p tgt)) 2 1))
                                     (vk0 (xav-vk-clobber-mask-loop vk gset 0))
                                     (vk1a (xav-vk-set vk0 0 ret-vk))
                                     (vk1 (if is-user-call
