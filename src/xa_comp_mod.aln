@@ -13427,8 +13427,11 @@
           (xa-air-m4b-par-fused-chunk-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
             (xa-par-reset-code new-mod) nsst nsdefs target jit1 nb-seen nb-acc (car rr) (cdr rr) pctx))))))
 
-;; Fused M4b parallel worker: lowers a slice of defs to AIR, registers lifted lambdas, and compiles each function
-;; into a packed x86-64 chunk; task slot 8 carries `(pre-jit-p . prof)`.
+;; Whether source-level instrumentation requires preserving M4b calls as written.
+(def xa-air-m4b-no-inline-p (cmod prof)
+  (or prof (xa-cmod-trace-fn cmod) (xa-cmod-contracts-p cmod)))
+
+;; Inline and specialize the user code in one parallel M4b worker's data namespace.
 (def xa-air-m4b-par-fused-chunk (task)
   (let* ((k (nth 0 task))
          (base-id (nth 1 task))
@@ -13439,8 +13442,9 @@
          (fn-lbl-map0 (nth 6 task))
          (top-fn (nth 7 task))
          (wopts (nth 8 task))
-         (init-jit-p (car wopts))
-         (prof (cdr wopts))
+         (init-jit-p (nth 0 wopts))
+         (prof (nth 1 wopts))
+         (inline-p (nth 2 wopts))
          (st0 (xa-air-l-mk-st fn-sigs (map) nil base-did))
          (st0a (xa-air-l-st-set-opts st0 t nil nil top-fn))
          (lr (xa-air-l-lower-defs-loop chunk-defs st0a nil)))
@@ -13450,15 +13454,18 @@
              (chunk-data (cdr (cdr lr)))
              (data-map (xa-air-build-data-map-loop chunk-data (map)))
              (data-kinds (xa-air-h2l-build-data-kinds chunk-data (map)))
+             ;; Keep generic inlining out of the fused worker: general cloning increases final
+             ;; compiler size. Specialize only calls whose closure target is already in this slice.
+             (hfuncs1 (if inline-p (xa-air-opt-h-known-clo-local hfuncs) hfuncs))
              (objpfx (xa-cat3 "_c" (str k) "_"))
-             (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop hfuncs fn-lbl-map0 objpfx 0))
+             (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop hfuncs1 fn-lbl-map0 objpfx 0))
              (m0a (xa-cmod-upd cmodp :code nil :cold nil :id base-id :lams nil
                     :symord nil :strord nil :bigord nil :quos nil :data nil))
-             (m0 (xa-cmod-upd m0a :data (xa-air-emit-lam-clos-loop hfuncs fn-lbl-map top-fn fn-lbl-map0 (xa-cmod-xcmdata m0a))))
+             (m0 (xa-cmod-upd m0a :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 (xa-cmod-xcmdata m0a))))
              (bclo-tbl (if init-jit-p (map) (xa-air-rt-bclo-table)))
              (target (xa-air-ra-target-x64))
              (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
-             (res (xa-air-m4b-par-fused-chunk-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl
+             (res (xa-air-m4b-par-fused-chunk-loop hfuncs1 data-kinds fn-lbl-map data-map bclo-tbl
                     m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx))
              (mf (nth 0 res))
              (csst (nth 1 res))
@@ -13660,6 +13667,7 @@
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (sb (xa-cmod-sandbox-p cmod0))
          (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
+         (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
          (par-fused-p (and (null sb) (null verify-p) (fx>= n-f0 64))))
     (if par-fused-p
       (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -13679,7 +13687,7 @@
                  (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
                  ;; Workers keep `funs` under --profile so each function can be tagged with its profiler fid.
                  (cmodw (xa-air-strip-cmod-worker cmodp prof))
-                 (wopts (cons pre-jit-p prof))
+                 (wopts (list pre-jit-p prof (and (xa-cmod-o2-p cmod0) (null no-inl))))
                  (id0 (xa-cmod-xcmid cmodp))
                  (tasks (xa-air-split-fused-chunks-loop defs 0 nworkers 0 0 id0 cmodw fn-sigs fn-lbl-map0 top-fn wopts nil))
                  (raw-vec (pmap-vec xa-air-m4b-par-fused-chunk tasks))
@@ -13744,8 +13752,14 @@
              (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
              (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
              (data-map (xa-air-build-data-map-loop mod-data (map)))
-             (no-inl (or (not (null prof)) (not (null (xa-cmod-trace-fn cmod0)))))
-             (lmod0 (xa-air-opt-compile-hmod-opts nil hmod no-inl))
+             (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null verify-p)))
+             (hfuncs1 (if inline-p
+                        (xa-air-opt-h-inline-m4b-fns hfuncs0 (xa-air-opt-h-inline-build-data-kinds mod-data (map)))
+                        hfuncs0))
+             (hmod1 (if inline-p
+                      (xa-air-mk-mod (xa-air-mod-name hmod) mod-data hfuncs1 (xa-air-mod-attrs hmod))
+                      hmod))
+             (lmod0 (xa-air-opt-compile-hmod-opts nil hmod1 (or inline-p no-inl)))
              (lmod (if (null prof)
                      lmod0
                      (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)

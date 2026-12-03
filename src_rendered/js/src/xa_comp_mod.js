@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 888 fns, 0 structs | 135 effectful]
+// [Alien pure view (js) | 889 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -13725,10 +13725,12 @@ function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl
   }
 }
 
-/**
- * Fused M4b parallel worker: lowers a slice of defs to AIR, registers lifted lambdas, and compiles each function
- * into a packed x86-64 chunk; task slot 8 carries `(pre-jit-p . prof)`.
- */
+/** Whether source-level instrumentation requires preserving M4b calls as written. */
+function xaAirM4bNoInlineP(cmod, prof) {
+  return (al_truthy(prof) ? prof : al_or(xaCmodTraceFn(cmod), () => xaCmodContractsP(cmod)));
+}
+
+/** Inline and specialize the user code in one parallel M4b worker's data namespace. */
 function xaAirM4bParFusedChunk(task) {
   const k = nth(0n, task);
   const baseId = nth(1n, task);
@@ -13739,8 +13741,9 @@ function xaAirM4bParFusedChunk(task) {
   const fnLblMap0 = nth(6n, task);
   const topFn = nth(7n, task);
   const wopts = nth(8n, task);
-  const initJitP = head(wopts);
-  const prof = tail(wopts);
+  const initJitP = nth(0n, wopts);
+  const prof = nth(1n, wopts);
+  const inlineP = nth(2n, wopts);
   const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
   const st0a = xaAirLStSetOpts(st0, true, null, null, topFn);
   const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
@@ -13751,14 +13754,15 @@ function xaAirM4bParFusedChunk(task) {
     const chunkData = tail(tail(lr));
     const dataMap = xaAirBuildDataMapLoop(chunkData, new Map());
     const dataKinds = xaAirH2lBuildDataKinds(chunkData, new Map());
+    const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHKnownCloLocal(hfuncs) : hfuncs);
     const objpfx = xaCat3("_c", String(k), "_");
-    const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs, fnLblMap0, objpfx, 0n);
+    const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0n);
     const m0a = xaCmodUpd(cmodp, _code, null, _cold, null, _id, baseId, _lams, null, _symord, null, _strord, null, _bigord, null, _quos, null, _data, null);
-    const m0 = xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)));
+    const m0 = xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)));
     const bcloTbl = (al_truthy(initJitP) ? new Map() : xaAirRtBcloTable());
     const target = xaAirRaTargetX64();
     const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
-    const res = xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
+    const res = xaAirM4bParFusedChunkLoop(hfuncs1, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
     const mf = nth(0n, res);
     const csst = nth(1n, res);
     const sdefs = nth(2n, res);
@@ -13979,6 +13983,7 @@ function xaCompileAirM4bCmodElf(cmod0, prof) {
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const sb = xaCmodSandboxP(cmod0);
   const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
+  const noInl = xaAirM4bNoInlineP(cmod0, prof);
   const parFusedP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 64n))));
   if (al_truthy(parFusedP)) {
     const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
@@ -13995,7 +14000,7 @@ function xaCompileAirM4bCmodElf(cmod0, prof) {
       const nworkers = ((nF0 >= 160n) ? 8n : 4n);
       const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
       const cmodw = xaAirStripCmodWorker(cmodp, prof);
-      const wopts = cons(preJitP, prof);
+      const wopts = [preJitP, prof, (al_truthy(xaCmodO2P(cmod0)) ? al_bool((noInl === null)) : null)];
       const id0 = xaCmodXcmid(cmodp);
       const tasks = xaAirSplitFusedChunksLoop(defs, 0n, nworkers, 0n, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null);
       const rawVec = pmapVec(xaAirM4bParFusedChunk, tasks);
@@ -14050,8 +14055,10 @@ function xaCompileAirM4bCmodElf(cmod0, prof) {
     const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
     const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
     const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-    const noInl = (al_bool((!(prof === null))) || al_bool((!(xaCmodTraceFn(cmod0) === null))));
-    const lmod0 = xaAirOptCompileHmodOpts(null, hmod, noInl);
+    const inlineP = (al_truthy(xaCmodO2P(cmod0)) ? (al_bool((noInl === null)) && al_bool((verifyP === null))) : null);
+    const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHInlineM4bFns(hfuncs0, xaAirOptHInlineBuildDataKinds(modData, new Map())) : hfuncs0);
+    const hmod1 = (al_truthy(inlineP) ? xaAirMkMod(xaAirModName(hmod), modData, hfuncs1, xaAirModAttrs(hmod)) : hmod);
+    const lmod0 = xaAirOptCompileHmodOpts(null, hmod1, (al_truthy(inlineP) ? inlineP : noInl));
     const lmod = ((prof === null) ? lmod0 : xaAirMkMod(xaAirModName(lmod0), xaAirModData(lmod0), xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null), xaAirModAttrs(lmod0)));
     const usesJitP = xaAirRtModUsesJitP(lmod);
     const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);

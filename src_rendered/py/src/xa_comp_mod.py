@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 888 fns, 0 structs | 135 effectful]
+# [Alien pure view (python) | 889 fns, 0 structs | 135 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -11145,8 +11145,11 @@ def xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bc
             nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs)
             return xa_air_m4b_par_fused_chunk_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx)
 
-# Fused M4b parallel worker: lowers a slice of defs to AIR, registers lifted lambdas, and compiles each function
-# into a packed x86-64 chunk; task slot 8 carries `(pre-jit-p . prof)`.
+# Whether source-level instrumentation requires preserving M4b calls as written.
+def xa_air_m4b_no_inline_p(cmod, prof):
+    return (prof if al_truthy(prof) else al_or(xa_cmod_trace_fn(cmod), lambda: xa_cmod_contracts_p(cmod)))
+
+# Inline and specialize the user code in one parallel M4b worker's data namespace.
 def xa_air_m4b_par_fused_chunk(task):
     k = nth(0, task)
     base_id = nth(1, task)
@@ -11157,8 +11160,9 @@ def xa_air_m4b_par_fused_chunk(task):
     fn_lbl_map0 = nth(6, task)
     top_fn = nth(7, task)
     wopts = nth(8, task)
-    init_jit_p = head(wopts)
-    prof = tail(wopts)
+    init_jit_p = nth(0, wopts)
+    prof = nth(1, wopts)
+    inline_p = nth(2, wopts)
     st0 = xa_air_l_mk_st(fn_sigs, {}, None, base_did)
     st0a = xa_air_l_st_set_opts(st0, True, None, None, top_fn)
     lr = xa_air_l_lower_defs_loop(chunk_defs, st0a, None)
@@ -11169,14 +11173,15 @@ def xa_air_m4b_par_fused_chunk(task):
         chunk_data = tail(tail(lr))
         data_map = xa_air_build_data_map_loop(chunk_data, {})
         data_kinds = xa_air_h2l_build_data_kinds(chunk_data, {})
+        hfuncs1 = (xa_air_opt_h_known_clo_local(hfuncs) if al_truthy(inline_p) else hfuncs)
         objpfx = xa_cat3("_c", str(k), "_")
-        fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs, fn_lbl_map0, objpfx, 0)
+        fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs1, fn_lbl_map0, objpfx, 0)
         m0a = xa_cmod_upd(cmodp, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None)
-        m0 = xa_cmod_upd(m0a, _data, xa_air_emit_lam_clos_loop(hfuncs, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a)))
+        m0 = xa_cmod_upd(m0a, _data, xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, xa_cmod_xcmdata(m0a)))
         bclo_tbl = ({} if al_truthy(init_jit_p) else xa_air_rt_bclo_table())
         target = xa_air_ra_target_x64()
         pctx = (None if (prof is None) else cons(xa_cmod_xcmfuns(m0), top_fn))
-        res = xa_air_m4b_par_fused_chunk_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, {}, None, {}, None, pctx)
+        res = xa_air_m4b_par_fused_chunk_loop(hfuncs1, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, {}, None, {}, None, pctx)
         mf = nth(0, res)
         csst = nth(1, res)
         sdefs = nth(2, res)
@@ -11326,6 +11331,7 @@ def xa_compile_air_m4b_cmod_elf(cmod0, prof):
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     sb = xa_cmod_sandbox_p(cmod0)
     verify_p = (sb if al_truthy(sb) else al_bool((not (xa_cmod_caps(cmod0) is None))))
+    no_inl = xa_air_m4b_no_inline_p(cmod0, prof)
     par_fused_p = (al_bool((sb is None)) and (al_bool((verify_p is None)) and al_bool((n_f0 >= 64))))
     if al_truthy(par_fused_p):
         fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
@@ -11342,7 +11348,7 @@ def xa_compile_air_m4b_cmod_elf(cmod0, prof):
             nworkers = (8 if (n_f0 >= 160) else 4)
             cmodp = xa_par_preintern_loop(xa_cmod_xcmtops(cmod0), xa_par_preintern_defuns(xa_cmod_xcmfunord(cmod0), cmod0))
             cmodw = xa_air_strip_cmod_worker(cmodp, prof)
-            wopts = cons(pre_jit_p, prof)
+            wopts = [pre_jit_p, prof, (al_bool((no_inl is None)) if al_truthy(xa_cmod_o2_p(cmod0)) else None)]
             id0 = xa_cmod_xcmid(cmodp)
             tasks = xa_air_split_fused_chunks_loop(defs, 0, nworkers, 0, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None)
             raw_vec = pmap_vec(xa_air_m4b_par_fused_chunk, tasks)
@@ -11390,8 +11396,10 @@ def xa_compile_air_m4b_cmod_elf(cmod0, prof):
         fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
         cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
         data_map = xa_air_build_data_map_loop(mod_data, {})
-        no_inl = (al_bool((not (prof is None))) or al_bool((not (xa_cmod_trace_fn(cmod0) is None))))
-        lmod0 = xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
+        inline_p = ((al_bool((no_inl is None)) and al_bool((verify_p is None))) if al_truthy(xa_cmod_o2_p(cmod0)) else None)
+        hfuncs1 = (xa_air_opt_h_inline_m4b_fns(hfuncs0, xa_air_opt_h_inline_build_data_kinds(mod_data, {})) if al_truthy(inline_p) else hfuncs0)
+        hmod1 = (xa_air_mk_mod(xa_air_mod_name(hmod), mod_data, hfuncs1, xa_air_mod_attrs(hmod)) if al_truthy(inline_p) else hmod)
+        lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (inline_p if al_truthy(inline_p) else no_inl))
         lmod = (lmod0 if (prof is None) else xa_air_mk_mod(xa_air_mod_name(lmod0), xa_air_mod_data(lmod0), xa_air_attach_prof_fids_loop(xa_air_mod_funcs(lmod0), xa_cmod_xcmfuns(cmod0b), top_fn, None), xa_air_mod_attrs(lmod0)))
         uses_jit_p = xa_air_rt_mod_uses_jit_p(lmod)
         jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b)
