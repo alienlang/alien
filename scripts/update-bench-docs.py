@@ -5,9 +5,10 @@ Reads:
   - bench/results.json
   - bench/verify/verif_results.json
 
-Generates 4 self-contained publication-grade SVG charts under docs/assets/:
-  - docs/assets/bench-edit-compile-run.svg
+Generates 5 self-contained publication-grade SVG charts under docs/assets/:
+  - docs/assets/bench-compile-time.svg
   - docs/assets/bench-steady-state.svg
+  - docs/assets/bench-edit-compile-run.svg
   - docs/assets/bench-verification.svg
   - docs/assets/bench-code-and-binary.svg
 
@@ -265,6 +266,154 @@ def svg_header(width: int, height: int, title: str, desc: str) -> list[str]:
     ]
 
 
+def build_svg_compile_time(results: dict[str, Any]) -> str:
+    """Chart 0: Pure Compile Time — Cold Build Only (ms, lower is better)."""
+    W = 820
+    arms = [
+        ("alien_pure", "Alien -O1", "static, 0 libc"),
+        ("alien_o2", "Alien -O2", "static, 0 libc"),
+        ("c_o0", "C -O0", "gcc -O0"),
+        ("rust_o0", "Rust -O0", "rustc -O0"),
+        ("c_o2", "C -O2", "gcc -O2"),
+        ("rust_o", "Rust -O", "rustc -O"),
+    ]
+
+    rows: list[tuple[str, str, str, float | None]] = []
+    vals: list[float] = []
+    for ak, label, sub in arms:
+        v = get_compile_ms(results, ak)
+        rows.append((ak, label, sub, v))
+        if v is not None:
+            vals.append(v)
+
+    max_val = max(vals) if vals else 4000.0
+    axis_max, ticks = nice_axis_max(max_val, target_ticks=5)
+
+    code = results.get("code", {})
+    locs = [
+        valid_nonneg_int(code.get(k, {}).get("loc"))
+        for k in ("alien", "c", "rust")
+        if isinstance(code, dict) and isinstance(code.get(k), dict)
+    ]
+    valid_locs = [x for x in locs if x is not None]
+    loc_range = (
+        f"{min(valid_locs):,}\u2013{max(valid_locs):,} LOC"
+        if len(valid_locs) >= 2
+        else "Mini-Alien core"
+    )
+    py_ldd = get_compile_ldd(results, "python", "CPython")
+
+    c_c2 = get_compile_ms(results, "c_o2")
+    c_ro = get_compile_ms(results, "rust_o")
+
+    left_x = 164.0
+    plot_w = 544.0
+    bar_h = 20.0
+    bar_pitch = 30.0
+    plot_top = 72.0
+    plot_bottom = plot_top + len(rows) * bar_pitch - (bar_pitch - bar_h)
+    axis_y = plot_bottom + 18.0
+    footer_y = axis_y + 20.0
+    H = int(math.ceil(footer_y + 14.0))
+
+    lines = svg_header(
+        W,
+        H,
+        "Pure Compile Time — Cold Build Only (ms)",
+        "Horizontal bar chart of cold compilation time only (execution excluded, lower is better).",
+    )
+
+    lines.append(
+        f'  <text x="22" y="29" font-size="16" font-weight="700" fill="{TEXT_PRIMARY}">'
+        f"Pure Compile Time \u2014 Cold Build Only (ms)</text>"
+    )
+    lines.append(
+        f'  <text x="22" y="46" font-size="11.5" fill="{TEXT_SECONDARY}">'
+        f"Lower is better \u00b7 Mini-Alien core ({xesc(loc_range)}) \u00b7 Compile only (no execution) \u00b7 Alien emits static 0-libc ELF64</text>"
+    )
+    lines.append(
+        f'  <line x1="22" y1="60" x2="{W - 22}" y2="60" stroke="{GRID_COLOR}" stroke-width="1"/>'
+    )
+
+    for tick in ticks:
+        tx = left_x + (tick / axis_max) * plot_w
+        stroke = BORDER_COLOR if tick == 0 else GRID_COLOR
+        lines.append(
+            f'  <line x1="{tx:.1f}" y1="{plot_top - 4:.1f}" x2="{tx:.1f}" y2="{plot_bottom + 4:.1f}" '
+            f'stroke="{stroke}" stroke-width="1"/>'
+        )
+        tlabel = f"{fmt_tick(tick)} ms" if tick == ticks[-1] else fmt_tick(tick)
+        lines.append(
+            f'  <text x="{tx:.1f}" y="{axis_y:.1f}" text-anchor="middle" font-size="10.5" fill="{TEXT_SECONDARY}">'
+            f"{xesc(tlabel)}</text>"
+        )
+
+    for idx, (ak, label, sub, val) in enumerate(rows):
+        by = plot_top + idx * bar_pitch
+        cy = by + bar_h / 2.0 + 3.8
+        col = COLORS[ak]
+        is_alien = ak.startswith("alien_")
+        lfw = "700" if is_alien else "600"
+        lcol = TEXT_PRIMARY if is_alien else TEXT_SECONDARY
+
+        lines.append(
+            f'  <text x="{left_x - 12:.1f}" y="{by + 9.5:.1f}" text-anchor="end" '
+            f'font-size="11.5" font-weight="{lfw}" fill="{lcol}">{xesc(label)}</text>'
+        )
+        lines.append(
+            f'  <text x="{left_x - 12:.1f}" y="{by + 20.0:.1f}" text-anchor="end" '
+            f'font-size="9.2" fill="{TEXT_MUTED}">{xesc(sub)}</text>'
+        )
+
+        if val is None:
+            lines.append(
+                f'  <text x="{left_x + 6:.1f}" y="{cy:.1f}" font-size="10" '
+                f'font-style="italic" fill="{TEXT_MUTED}">n/a</text>'
+            )
+            continue
+
+        bw = max(2.0, (val / axis_max) * plot_w)
+        lines.append(
+            f'  <rect x="{left_x:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
+            f'rx="3" fill="{col}"/>'
+        )
+        vtxt = f"{val:,.1f} ms"
+        vcol = COLORS["alien_pure"] if is_alien else TEXT_SECONDARY
+        vfw = "700" if is_alien else "500"
+        vx = left_x + bw + 7.0
+        lines.append(
+            f'  <text x="{vx:.1f}" y="{cy:.1f}" font-size="10.5" '
+            f'font-weight="{vfw}" fill="{vcol}">{xesc(vtxt)}</text>'
+        )
+
+        if is_alien and val > 0:
+            bparts: list[str] = []
+            if c_c2 and c_c2 > val:
+                bparts.append(f"{c_c2 / val:.1f}x vs C -O2")
+            if c_ro and c_ro > val:
+                bparts.append(f"{c_ro / val:.1f}x vs Rust -O")
+            if bparts:
+                badge = " \u00b7 ".join(bparts)
+                bx = vx + len(vtxt) * 6.5 + 10.0
+                pill_w = len(badge) * 5.7 + 16.0
+                if bx + pill_w <= W - 16:
+                    lines.append(
+                        f'  <rect x="{bx:.1f}" y="{by + 1.5:.1f}" width="{pill_w:.1f}" height="{bar_h - 3.0:.1f}" '
+                        f'rx="4" fill="{BADGE_BG}" stroke="{BADGE_BORDER}" stroke-width="0.8"/>'
+                    )
+                    lines.append(
+                        f'  <text x="{bx + pill_w / 2.0:.1f}" y="{cy - 0.3:.1f}" text-anchor="middle" '
+                        f'font-size="9.5" font-weight="700" fill="{BADGE_TEXT}">{xesc(badge)}</text>'
+                    )
+
+    lines.append(
+        f'  <text x="22" y="{footer_y:.1f}" font-size="10" fill="{TEXT_MUTED}">'
+        f"Source: bench/results.json \u00b7 Python ({xesc(py_ldd)}) is interpreted (no ahead-of-time compile step)</text>"
+    )
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
 def build_svg_edit_compile_run(results: dict[str, Any]) -> str:
     """Chart 1: Edit -> Compile -> Run latency (ms, lower is better)."""
     W = 820
@@ -335,18 +484,18 @@ def build_svg_edit_compile_run(results: dict[str, Any]) -> str:
     lines = svg_header(
         W,
         H,
-        "Alien vs C, Rust, and Python Edit-Compile-Run Latency",
-        "Grouped horizontal bar chart comparing Edit-Compile-Run median latency in milliseconds (lower is better).",
+        "End-to-End Agent Loop: Cold Compile + Single Run on Small Programs (ms)",
+        "Grouped horizontal bar chart of cold compile plus single run latency in milliseconds on small programs (lower is better; compile time dominates).",
     )
 
     # Header
     lines.append(
         f'  <text x="22" y="29" font-size="16" font-weight="700" fill="{TEXT_PRIMARY}">'
-        f"Edit \u2192 Compile \u2192 Run Latency (ms)</text>"
+        f"End-to-End Agent Loop: Cold Compile + Single Run (Small Programs, ms)</text>"
     )
     lines.append(
         f'  <text x="22" y="46" font-size="11.5" fill="{TEXT_SECONDARY}">'
-        f"Lower is better \u00b7 Median cold compile + run wall time \u00b7 Bit-for-bit identical output across all arms</text>"
+        f"Lower is better \u00b7 Compile time dominates on ~100 ms workloads \u2014 see Pure Compile &amp; Pure Runtime charts for breakdown</text>"
     )
 
     # Legend (single clean row)
@@ -438,32 +587,33 @@ def build_svg_edit_compile_run(results: dict[str, Any]) -> str:
     # Footer
     lines.append(
         f'  <text x="22" y="{footer_y:.1f}" font-size="10" fill="{TEXT_MUTED}">'
-        f"Source: bench/results.json \u00b7 Alien -O1/-O2 emit static 0-libc ELF64 binaries \u00b7 "
-        f"Python ({xesc(py_ldd)}) has no separate compile step</text>"
+        f"Source: bench/results.json \u00b7 Short single runs (~60\u2013340 ms) weight compile speed heavily \u00b7 "
+        f"Python ({xesc(py_ldd)}) has no compile step</text>"
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
 def build_svg_steady_state(results: dict[str, Any]) -> str:
-    """Chart 2: Steady-State Runtime (ms, lower is better) across 3 core workloads."""
+    """Chart 2: Pure Runtime — Steady-State Execution Only (compile time excluded, lower is better)."""
     W = 820
+    # Show native compiled arms on an uncompressed axis so Alien -O2 vs C -O2 vs Rust -O
+    # differences are clearly visible; report Python baselines accurately in the footer.
     arms = [
         ("alien_pure", "Alien -O1"),
         ("alien_o2", "Alien -O2"),
         ("c_o2", "C -O2"),
         ("rust_o", "Rust -O"),
-        ("python", "Python"),
     ]
 
     pa_kv = parse_out_kv(get_workload_out(results, "parse_audit"))
     pb_kv = parse_out_kv(get_workload_out(results, "parallel_batch"))
     pa_nodes = pa_kv.get("nodes", 0)
-    pa_sub = "5.4 MB · 576k nodes" if pa_nodes == 576275 else (
+    pa_sub = "5.4 MB \u00b7 576k nodes" if pa_nodes == 576275 else (
         f"{fmt_count_short(pa_nodes)} nodes" if pa_nodes else "5.4 MB corpus"
     )
     pb_files = pb_kv.get("files", 56)
-    pb_sub = f"{pb_files} files · 4 cores"
+    pb_sub = f"{pb_files} files \u00b7 4 cores"
 
     wdefs = [
         ("parse_audit", "parse-audit", pa_sub, True),
@@ -473,54 +623,60 @@ def build_svg_steady_state(results: dict[str, Any]) -> str:
 
     groups: list[tuple[str, str, list[tuple[str, float | None]], str | None]] = []
     all_vals: list[float] = []
+    py_notes: list[str] = []
     for wkey, wlabel, wsub, annotate_rust in wdefs:
         rows = [(ak, get_workload_ms(results, wkey, ak)) for ak, _ in arms]
         for _, v in rows:
             if v is not None:
                 all_vals.append(v)
+        py_v = get_workload_ms(results, wkey, "python")
+        if py_v is not None:
+            py_notes.append(f"{wlabel} {py_v:,.1f} ms")
         badge: str | None = None
         if annotate_rust:
             a2 = get_workload_ms(results, wkey, "alien_o2")
             ro = get_workload_ms(results, wkey, "rust_o")
             if a2 is not None and ro is not None and a2 > 0 and ro > a2:
-                badge = f"{ro / a2:.2f}x faster vs Rust -O"
+                badge = f"{ro / a2:.2f}x vs Rust -O"
         groups.append((wlabel, wsub, rows, badge))
 
-    max_val = max(all_vals) if all_vals else 1000.0
-    axis_max, ticks = nice_axis_max(max_val, target_ticks=6)
+    max_val = max(all_vals) if all_vals else 400.0
+    axis_max, ticks = nice_axis_max(max_val, target_ticks=5)
 
     left_x = 164.0
     plot_w = 548.0
-    bar_h = 13.0
-    bar_pitch = 16.5
-    group_h = len(arms) * bar_pitch - (bar_pitch - bar_h)  # 79px
+    bar_h = 14.0
+    bar_pitch = 18.0
+    group_h = len(arms) * bar_pitch - (bar_pitch - bar_h)  # 68px
     group_gap = 20.0
     plot_top = 86.0
     plot_bottom = plot_top + len(groups) * group_h + (len(groups) - 1) * group_gap
     axis_y = plot_bottom + 16.0
     footer_y = axis_y + 20.0
-    H = int(math.ceil(footer_y + 14.0))
+    footer2_y = footer_y + 14.0
+    H = int(math.ceil(footer2_y + 14.0))
 
+    py_ldd = get_compile_ldd(results, "python", "CPython")
     lines = svg_header(
         W,
         H,
-        "Alien vs C, Rust, and Python Steady-State Execution Time",
-        "Grouped horizontal bar chart of steady-state runtime in milliseconds (lower is better).",
+        "Pure Runtime — Steady-State Execution Only (Compile Time Excluded, ms)",
+        "Grouped horizontal bar chart of pure steady-state execution time in milliseconds with compile time excluded (lower is better).",
     )
 
     lines.append(
         f'  <text x="22" y="29" font-size="16" font-weight="700" fill="{TEXT_PRIMARY}">'
-        f"Steady-State Runtime (ms)</text>"
+        f"Pure Runtime \u2014 Steady-State Execution Only (Compile Time Excluded, ms)</text>"
     )
     lines.append(
         f'  <text x="22" y="46" font-size="11.5" fill="{TEXT_SECONDARY}">'
-        f"Lower is better \u00b7 Median steady-state runtime (5 runs for compiled arms, 3 for Python) \u00b7 Bit-for-bit identical stdout</text>"
+        f"Lower is better \u00b7 Excludes all compile time \u00b7 Median of 5 runs (native compiled arms) \u00b7 Bit-for-bit identical stdout</text>"
     )
 
     # Legend
     lx = 22.0
     ly = 65.0
-    legend_widths = [92, 92, 78, 86, 80]
+    legend_widths = [96, 96, 82, 88]
     for (arm_key, arm_label), lw in zip(arms, legend_widths):
         col = COLORS[arm_key]
         is_alien = arm_key.startswith("alien_")
@@ -613,8 +769,17 @@ def build_svg_steady_state(results: dict[str, Any]) -> str:
                             f'font-size="9.5" font-weight="700" fill="{BADGE_TEXT}">{xesc(badge)}</text>'
                         )
 
+    py_line = (
+        f"Python ({py_ldd}, median of 3 runs, off-scale): " + " \u00b7 ".join(py_notes)
+        if py_notes
+        else f"Python ({py_ldd}) steady-state values are shown in the table below"
+    )
     lines.append(
-        f'  <text x="22" y="{footer_y:.1f}" font-size="10" fill="{TEXT_MUTED}">'
+        f'  <text x="22" y="{footer_y:.1f}" font-size="10" fill="{TEXT_SECONDARY}">'
+        f"{xesc(py_line)}</text>"
+    )
+    lines.append(
+        f'  <text x="22" y="{footer2_y:.1f}" font-size="10" fill="{TEXT_MUTED}">'
         f"Source: bench/results.json \u00b7 live-codegen omitted here (JIT vs compiler fork; see table below)</text>"
     )
     lines.append("</svg>")
@@ -1372,20 +1537,34 @@ def build_steady_summary(results: dict[str, Any]) -> str:
             else:
                 comp_clause = f", with cold compile ratio `{lo_r:.2f}x`\u2013`{hi_r:.2f}x` vs {others_s}"
 
+    pa_c2 = get_workload_ms(results, "parse_audit", "c_o2")
+    pb_c2 = get_workload_ms(results, "parallel_batch", "c_o2")
+    c_clause = ""
+    if pa_a2 and pb_a2 and pa_c2 and pb_c2 and pa_c2 > 0 and pb_c2 > 0:
+        if pa_a2 >= pa_c2 and pb_a2 >= pb_c2:
+            pcts = [((pa_a2 - pa_c2) / pa_c2) * 100.0, ((pb_a2 - pb_c2) / pb_c2) * 100.0]
+            lo_p, hi_p = round(min(pcts)), round(max(pcts))
+            pct_s = f"{lo_p}%" if lo_p == hi_p else f"{lo_p}\u2013{hi_p}%"
+            c_clause = f", and trails `gcc -O2` by {pct_s} (`{pa_c2:.1f}` / `{pb_c2:.1f} ms`)"
+        elif pa_c2 > pa_a2 and pb_c2 > pb_a2:
+            c_clause = f", and beats `gcc -O2` (`{pa_c2:.1f}` / `{pb_c2:.1f} ms`)"
+        else:
+            c_clause = f" (`gcc -O2`: `{pa_c2:.1f}` / `{pb_c2:.1f} ms`)"
+
     if beats_parts and not other_parts:
         return (
-            f"In steady-state execution on the {corpus_phrase}, Alien `-O2` beats `rustc -O` by "
-            f"{' and '.join(beats_parts)}{comp_clause}."
+            f"In pure steady-state runtime (compile time excluded) on the {corpus_phrase}, Alien `-O2` beats `rustc -O` by "
+            f"{' and '.join(beats_parts)}{c_clause}{comp_clause}."
         )
     if beats_parts and other_parts:
         return (
-            f"In steady-state execution on the {corpus_phrase}, Alien `-O2` beats `rustc -O` by "
-            f"{' and '.join(beats_parts)} and runs {' and '.join(other_parts)}{comp_clause}."
+            f"In pure steady-state runtime (compile time excluded) on the {corpus_phrase}, Alien `-O2` beats `rustc -O` by "
+            f"{' and '.join(beats_parts)} and runs {' and '.join(other_parts)}{c_clause}{comp_clause}."
         )
     if other_parts:
         return (
-            f"In steady-state execution on the {corpus_phrase}, Alien `-O2` runs "
-            f"{' and '.join(other_parts)}{comp_clause}."
+            f"In pure steady-state runtime (compile time excluded) on the {corpus_phrase}, Alien `-O2` runs "
+            f"{' and '.join(other_parts)}{c_clause}{comp_clause}."
         )
 
     fallback_parts: list[str] = []
@@ -1395,8 +1574,8 @@ def build_steady_summary(results: dict[str, Any]) -> str:
         fallback_parts.append(f"`parallel-batch` in `{fmt_ms(pb_a2, 1)} ms`")
     if fallback_parts:
         return (
-            f"In steady-state execution on the {corpus_phrase}, Alien `-O2` runs "
-            f"{' and '.join(fallback_parts)}{comp_clause}."
+            f"In pure steady-state runtime (compile time excluded) on the {corpus_phrase}, Alien `-O2` runs "
+            f"{' and '.join(fallback_parts)}{c_clause}{comp_clause}."
         )
 
     pa_a1 = get_workload_ms(results, "parse_audit", "alien_pure")
@@ -1916,11 +2095,12 @@ def main(argv: list[str] | None = None) -> int:
     if verif_path.is_file():
         verif = json.loads(verif_path.read_text(encoding="utf-8"))
 
-    # 1. Generate and validate all 4 SVGs
+    # 1. Generate and validate all 5 SVGs
     assets_dir = root / "docs" / "assets"
     svg_outputs: dict[Path, str] = {
-        assets_dir / "bench-edit-compile-run.svg": build_svg_edit_compile_run(results),
+        assets_dir / "bench-compile-time.svg": build_svg_compile_time(results),
         assets_dir / "bench-steady-state.svg": build_svg_steady_state(results),
+        assets_dir / "bench-edit-compile-run.svg": build_svg_edit_compile_run(results),
         assets_dir / "bench-verification.svg": build_svg_verification(verif),
         assets_dir / "bench-code-and-binary.svg": build_svg_code_and_binary(results),
     }
