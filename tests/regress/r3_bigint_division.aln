@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Check every sign combination with a divisor that also needs multiple limbs.
+(def divide (a b) (list (/ a b) (mod a b)))
+
+;; Parse and print values wider than u64; verify division is floor, not rational/truncating.
+(def main ()
+  (let* ((a (int "-340282366920938463463374607431768211457"))
+         (b (int "18446744073709551617"))
+         (pos (- a)))
+    (list (str a) (str (* b (- b))) (divide pos b) (divide a b)
+          (divide pos (- b)) (divide a (- b)) (/ 6 -8) (mod 6 -8)
+          (equal (int (str a)) a))))

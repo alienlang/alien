@@ -1,4 +1,4 @@
-;;; lib/exp/json.aln — RFC 8259 compliant JSON parser & serializer
+;;; lib/exp/json.aln -- RFC 8259 compliant JSON parser & serializer
 ;;;
 ;;; Pure-by-default, zero external dependencies, --caps none compatible.
 ;;; Representation:
@@ -22,10 +22,19 @@
           json-null-p json-true-p json-false-p json-bool-p
           quote-str json-quote-str)
 
+  ;; Persistent map representing a decoded JSON object with string keys.
   (type JsonObj (map str any))
+
+  ;; Flat vector representing a decoded JSON array.
   (type JsonArr (vec any))
+
+  ;; Accumulated string fragments joined during JSON string serialization.
   (type StrParts (list str))
+
+  ;; String key membership set used for duplicate-key tracking during parsing.
   (type KeySet (map str bool))
+
+  ;; Tagged JSON parse result: `(t . value)` on success, `(nil . err-msg)` on failure.
   (type ParseResult (pair bool any))
 
   ;; ---------------------------------------------------------------------------

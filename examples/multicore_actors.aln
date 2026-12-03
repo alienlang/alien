@@ -1,10 +1,16 @@
 ;;; examples/multicore_actors.aln -- Erlang-style multicore actors + selective recv-match + 1 MiB zero-copy + SIMD vecs
 ;;; Run: build/alien --file examples/multicore_actors.aln --run demo
 
+;; Integer identifier assigned to each spawned Fibonacci worker actor.
 (type WorkerId i64)
+
+;; Ordered list of spawned worker actor PIDs.
 (type WorkerPids (list pid))
+
+;; Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 (type EchoTuple (list any))
 
+;; Message protocol ADT exchanged between the demo parent and worker/echo actors.
 (data ActorMsg
   (WorkResult (id WorkerId) (val i64))
   (BinBatch (buf str) (f32s f32-vec) (u8s u8-vec))

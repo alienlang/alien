@@ -1,13 +1,25 @@
 ;;; xa_comp_mod.aln -- Function/module/XAO/streaming/pure ELF64 & W^X JIT compiler entrypoints
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;; Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+;; List of strings used across compiler-driver symbol, export, and path tables.
 (type xa-comp-str-list (list str))
+
+;; Pair of strings used for compiler-driver name/label mappings.
 (type xa-comp-str-pair (pair str str))
+
+;; Map from string labels or symbols to 64-bit offsets or indices.
 (type xa-comp-u64-map (map str i64))
+
+;; Generic association list mapping keys of type `k` to values of type `v`.
 (type (xa-comp-alist k v) (list (pair k v)))
+
+;; String-keyed association list alias for compiler-driver tables.
 (type (xa-comp-str-alist v) (list (pair str v)))
+
+;; Fixnum-keyed association list alias for compiler-driver tables.
 (type (xa-comp-fx-alist v) (list (pair i64 v)))
+
+;; Checked unary predicate function type used by compiler-driver filters.
 (type (xa-comp-pred a) (fn (a) bool))
 
 ;; Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
@@ -2588,6 +2600,7 @@
         (quad-data arity)
         (xa-emit-data-exports-body (cdr names) mod)))))
 
+;; Emit the function exports table entries followed by the three-qword zero terminator.
 (def xa-emit-data-exports (names mod acc)
   (xa-emit-exports-term-onto (xa-emit-data-exports-body names mod acc)))
 
@@ -6662,8 +6675,8 @@
 
 ;; Check whether a symbol name begins with the expander's reserved `__xam_` prefix.
 (def xa-umac-xam-pfx-p (s)
-  (let ((low (string-downcase s)))
-    (and (>= (len low) 6) (equal (sub low 0 6) "__xam_"))))
+  (and (fx>= (len s) 6) (fx= (at s 0) 95) (fx= (at s 1) 95)
+       (equal (sub (string-downcase s) 0 6) "__xam_")))
 
 ;; Verify the digit-and-underscore suffix of a compiler-generated `__xam_p<digits>_<name>` hygienic macro parameter.
 (def xa-umac-xam-pre-digits-p (low i n)
@@ -6738,7 +6751,7 @@
     (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
     (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
     (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-    (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data")
+    (equal hn "defmacro") (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type")
     (equal hn "module") (equal hn "import") (equal hn "export") (equal hn "law")
     (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
     (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")
@@ -7653,18 +7666,33 @@
                (seed2 (if (null rem) seed-mgs (xa-umac-mg-uniq-loop (list pairs) (xa-umac-list-to-avl seed-mgs nil) seed-mgs))))
           (xa-umac-exec-batches bundle rem nid ntot amap2 nil bsize left2 rset seed2))))))
 
+;; Tail-recursive worklist loop checking top-level, `module`, and `progn` forms for forbidden `__xam_*` definitions.
+(def xa-umac-chk-no-xam-defs-loop (stk)
+  (if (null (pairp stk))
+    t
+    (let ((f (car stk))
+          (rem (cdr stk)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+             (let ((fn (xa-def-hdr-name (nth 1 f))))
+               (if (and (not (null fn)) (xa-umac-xam-pfx-p (str fn)))
+                 (error (cat "Forbidden internal macro symbol in user code: " (str fn)))
+                 (xa-umac-chk-no-xam-defs-loop rem))))
+            ((and (equal hn "module") (pairp (cdr (cdr f))))
+             (xa-umac-chk-no-xam-defs-loop (xa-mod-push-any (cdr (cdr f)) rem)))
+            ((equal hn "progn")
+             (xa-umac-chk-no-xam-defs-loop (xa-mod-push-any (cdr f) rem)))
+            ((and (equal hn "__xa_mod_top") (pairp (cdr (cdr f))))
+             (xa-umac-chk-no-xam-defs-loop (cons (nth 2 f) rem)))
+            (t (xa-umac-chk-no-xam-defs-loop rem))))
+        (xa-umac-chk-no-xam-defs-loop rem)))))
+
 ;; A user program may not define names in the expander's reserved __xam_ namespace (they would shadow the
 ;; sandbox walker's helpers); matches alien-eval's "Forbidden internal macro symbol in user code".
 (def xa-umac-chk-no-xam-defs (forms)
-  (if (null forms)
-    t
-    (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f))
-               (let ((hn (string-downcase (str (car f)))))
-                 (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
-               (xa-umac-xam-pfx-p (str (nth 1 f))))
-        (error (cat "Forbidden internal macro symbol in user code: " (str (nth 1 f))))
-        (xa-umac-chk-no-xam-defs (cdr forms))))))
+  (xa-umac-chk-no-xam-defs-loop forms))
 
 ;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 ;; check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
@@ -7697,10 +7725,13 @@
 (def xa-umac-chk-fn-macro-clash (forms mset)
   (if (null forms)
     t
-    (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f)))
+    (let* ((f (car forms))
+           (fn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+                 (xa-def-hdr-name (nth 1 f))
+                 nil)))
+      (if (not (null fn))
         (let ((hn (string-downcase (str (car f))))
-              (nm (string-downcase (str (nth 1 f)))))
+              (nm (string-downcase (str fn))))
           (if (and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                    (not (null (xa-avl-get nm mset))))
             (error (cat "Name defined as both a function and a macro: " nm))
@@ -7710,21 +7741,24 @@
 ;; Prune compile-time-only private macro helpers (`def-` / `defun-local`) that were
 ;; pulled into a macro expansion wave and are unreferenced by surviving runtime code.
 (def xa-umac-priv-def-name (f)
-  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f))
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
            (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f)))))
-    (let ((hd (string-downcase (str (car f)))))
-      (if (or (equal hd "def-") (equal hd "defun-local"))
-        (string-downcase (str (nth 1 f)))
+    (let ((hd (string-downcase (str (car f))))
+          (fn (xa-def-hdr-name (nth 1 f))))
+      (if (and (not (null fn)) (or (equal hd "def-") (equal hd "defun-local")))
+        (string-downcase (str fn))
         nil))
     nil))
 
 ;; Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form.
 (def xa-umac-any-def-name (f)
-  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f)))
-    (let ((hd (string-downcase (str (car f)))))
-      (if (or (equal hd "def") (equal hd "defun")
-              (equal hd "def-") (equal hd "defun-local"))
-        (string-downcase (str (nth 1 f)))
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+    (let ((hd (string-downcase (str (car f))))
+          (fn (xa-def-hdr-name (nth 1 f))))
+      (if (and (not (null fn))
+               (or (equal hd "def") (equal hd "defun")
+                   (equal hd "def-") (equal hd "defun-local")))
+        (string-downcase (str fn))
         nil))
     nil))
 
@@ -7953,10 +7987,13 @@
 ;; macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 ;; from the expanded program so the run-time code is exactly the module's own definitions
 (def xa-mh-copy-form-p (f)
-  (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f))
-       (let ((hn (string-downcase (str (car f)))))
-         (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
-       (>= (string-find (string-downcase (str (nth 1 f))) "/__xa_mh_" 0) 0)))
+  (let ((fn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+              (xa-def-hdr-name (nth 1 f))
+              nil)))
+    (and (not (null fn))
+         (let ((hn (string-downcase (str (car f)))))
+           (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")))
+         (>= (string-find (string-downcase (str fn)) "/__xa_mh_" 0) 0))))
 
 ;; Filter out `<mod>/__xa_mh_*` macro-time helper copies from an expanded form list.
 (def xa-mh-strip-loop (forms acc)
@@ -7973,7 +8010,8 @@
 ;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
 (def xa-expand-user-macros-safe-opts (forms0 allow-stash) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
-    (cons t forms0)
+    (let ((_chkx (xa-umac-chk-no-xam-defs forms0)))
+      (cons t forms0))
     (let* ((pr (xa-umac-prep-opts forms0 allow-stash))
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
@@ -7998,7 +8036,11 @@
     (cond
       ((not (equal (at htry 0) 'ok))
        (cons nil (if (stringp (at htry 1)) (at htry 1) (format-sexp (at htry 1)))))
-      ((null (at htry 1)) (cons t forms0))
+      ((null (at htry 1))
+       (let ((xtry (xa-try (lambda () (xa-umac-chk-no-xam-defs forms0)))))
+         (if (equal (at xtry 0) 'ok)
+           (cons t forms0)
+           (cons nil (if (stringp (at xtry 1)) (at xtry 1) (format-sexp (at xtry 1)))))))
       (t
        (let ((ptry (xa-try (lambda () (xa-umac-prep forms0)))))
          (if (not (equal (at ptry 0) 'ok))
@@ -8023,7 +8065,8 @@
 ;; Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
 (def xa-expand-user-macros-opts (forms0 allow-stash) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
-    forms0
+    (let ((_chkx (xa-umac-chk-no-xam-defs forms0)))
+      forms0)
     (let ((r (xa-expand-user-macros-safe-opts forms0 allow-stash)))
       (if (car r)
         (cdr r)
@@ -8039,6 +8082,7 @@
     (xa-expand-user-macros forms0)
     (let* ((forms (xa-norm-vec-lits forms0))
            (_chk (xa-check-no-internal-ops forms))
+           (_chkx (xa-umac-chk-no-xam-defs forms))
            (_nchk (xa-mod-chk-nested-modimp forms))
            (hasm (xa-mod-has-forms-p forms)))
       (if hasm
@@ -8230,13 +8274,15 @@
 (def xa-xao-collect-priv-rmap (forms uid rmap)
   (if (null (pairp forms))
     rmap
-    (let ((f (car forms)))
-      (if (and (pairp f) (xa-proper-list-p f) (symbolp (car f)) (>= (xa-list-len f) 4)
-               (symbolp (nth 1 f)))
+    (let* ((f (car forms))
+           (fn (if (and (pairp f) (xa-proper-list-p f) (symbolp (car f)) (>= (xa-list-len f) 4))
+                 (xa-def-hdr-name (nth 1 f))
+                 nil)))
+      (if (not (null fn))
         (let ((hn (string-downcase (str (car f)))))
           (if (or (equal hn "def-") (equal hn "defun-local"))
             (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-                   (nm (string-downcase (str (nth 1 f)))))
+                   (nm (string-downcase (str fn))))
               (if (nth 2 sig)
                 (xa-xao-collect-priv-rmap (cdr forms) uid rmap)
                 (let ((mangled (sym (cat "__xam_p" (cat (str uid) (cat "_" nm))))))
@@ -8453,10 +8499,16 @@
 (def xa-xao-arw-def-form (f rmap)
   (if (null rmap)
     f
-    (let* ((nm (string-downcase (str (nth 1 f))))
+    (let* ((hdr (nth 1 f))
+           (fn (xa-def-hdr-name hdr))
+           (nm (string-downcase (str fn)))
            (hit (xa-avl-get nm rmap))
            (out-hd (if (null hit) (car f) 'def))
-           (out-nm (if (null hit) (nth 1 f) (cdr hit)))
+           (out-hdr
+             (cond
+               ((null hit) hdr)
+               ((pairp hdr) (cons (cdr hit) (cdr hdr)))
+               (t (cdr hit))))
            (ps (nth 2 f))
            (lex (xa-umac-bind-ps-avl ps nil))
            (nps (xa-xao-arw-params-loop ps rmap lex nil))
@@ -8465,7 +8517,7 @@
            (nbody (xa-xao-arw-exprs (nth 4 sig) rmap lex nil))
            (withcap (if (nth 2 sig) (cons (nth 3 sig) nbody) nbody))
            (nrest (if (car sig) (cons '-> (cons nret withcap)) withcap)))
-      (cons out-hd (cons out-nm (cons nps nrest))))))
+      (cons out-hd (cons out-hdr (cons nps nrest))))))
 
 ;; Alpha-rename a `defmacro` body so references to unit helpers target their mangled prelude copies.
 (def xa-xao-arw-mac-form (mf rmap)
@@ -8488,13 +8540,15 @@
 (def xa-xao-collect-pub-rmap (forms uid rmap)
   (if (null (pairp forms))
     rmap
-    (let ((f (car forms)))
-      (if (and (pairp f) (xa-proper-list-p f) (symbolp (car f)) (>= (xa-list-len f) 4)
-               (symbolp (nth 1 f)))
+    (let* ((f (car forms))
+           (fn (if (and (pairp f) (xa-proper-list-p f) (symbolp (car f)) (>= (xa-list-len f) 4))
+                 (xa-def-hdr-name (nth 1 f))
+                 nil)))
+      (if (not (null fn))
         (let ((hn (string-downcase (str (car f)))))
           (if (or (equal hn "def") (equal hn "defun"))
             (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-                   (nm (string-downcase (str (nth 1 f)))))
+                   (nm (string-downcase (str fn))))
               (if (nth 2 sig)
                 (xa-xao-collect-pub-rmap (cdr forms) uid rmap)
                 (let ((mangled (sym (cat "__xam_p" (cat (str uid) (cat "_" nm))))))
@@ -8598,16 +8652,18 @@
         (let ((hn (string-downcase (str (car f)))))
           (cond
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
-                  (>= (xa-list-len f) 4) (symbolp (nth 1 f)))
+                  (>= (xa-list-len f) 4)
+                  (not (null (xa-def-hdr-name (nth 1 f)))))
              (let ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))))
                (if (nth 2 sig)
                  (xa-xao-index-unit-helpers (cdr forms) uid rmap hmap tmap priv-raw pub-raw)
-                 (let* ((orig-nm (string-downcase (str (nth 1 f))))
+                 (let* ((orig-nm (string-downcase (str (xa-def-hdr-name (nth 1 f)))))
                         (is-pub (or (equal hn "def") (equal hn "defun")))
                         (is-mod-priv (and (null is-pub) (>= (string-find orig-nm "/" 0) 0)))
                         (nf (xa-xao-arw-def-form f rmap))
-                        (nm (string-downcase (str (nth 1 nf))))
-                        (entry (list uid orig-nm (nth 2 f) (nth 1 nf)))
+                        (nfn (xa-def-hdr-name (nth 1 nf)))
+                        (nm (string-downcase (str nfn)))
+                        (entry (list uid orig-nm (nth 2 f) nfn))
                         (pr1 (if (or is-pub is-mod-priv)
                                priv-raw
                                (xa-avl-put (cat (str uid) (cat ":" orig-nm)) entry priv-raw)))
@@ -9032,7 +9088,7 @@
     (let* ((it (car helpers))
            (hf (cdr it)))
       (if (xa-xao-is-mangled-helper-p hf)
-        (let ((onm (xa-xao-mangled-orig-name (str (nth 1 hf)))))
+        (let ((onm (xa-xao-mangled-orig-name (str (xa-def-hdr-name (nth 1 hf))))))
           (if (or (null onm) (not (null (xa-avl-get onm seen))))
             (xa-xao-collect-pub-aliases (cdr helpers) pub-raw seen acc)
             (let ((hit (xa-avl-get onm pub-raw)))
@@ -9159,8 +9215,8 @@
         (let ((hn (string-downcase (str (car f)))))
           (cond
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
-                  (symbolp (nth 1 f)))
-             (xa-xao-unit-fn-names (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) t acc)))
+                  (not (null (xa-def-hdr-name (nth 1 f)))))
+             (xa-xao-unit-fn-names (cdr forms) (xa-avl-put (string-downcase (str (xa-def-hdr-name (nth 1 f)))) t acc)))
             ((and (or (equal hn "struct") (equal hn "defstruct"))
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
@@ -9184,9 +9240,11 @@
 
 ;; Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
 (def xa-xao-is-mangled-helper-p (f)
-  (and (pairp f) (symbolp (car f)) (pairp (cdr f)) (symbolp (nth 1 f))
-       (equal (string-downcase (str (car f))) "def")
-       (xa-umac-xam-pre-p (str (nth 1 f)))))
+  (let ((fn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+                     (equal (string-downcase (str (car f))) "def"))
+              (xa-def-hdr-name (nth 1 f))
+              nil)))
+    (and (not (null fn)) (xa-umac-xam-pre-p (str fn)))))
 
 ;; Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
 (def xa-xao-extract-other-prelude (pitems uid-str ufn-names acc)
@@ -10006,6 +10064,7 @@
            (nk2 (if (fx>= nk nworkers) 0 nk)))
       (xa-air-rr-deal-loop (cdr items) nk2 nworkers nbmap))))
 
+;; Pack round-robin dealt worker buckets into a vector of parallel compile tasks with disjoint label-ID ranges.
 (def xa-air-rr-build-chunks-loop (bmap k nworkers id0 id-step a1 a2 a3 a4 a5 acc)
   (if (fx>= k nworkers)
     (xa-air-list-to-vec (reverse acc))
@@ -10014,6 +10073,7 @@
                       a1 a2 a3 a4 a5)))
       (xa-air-rr-build-chunks-loop bmap (fx+ k 1) nworkers id0 id-step a1 a2 a3 a4 a5 (cons task acc)))))
 
+;; Split a worklist round-robin across `nworkers` parallel compile tasks with non-overlapping label-ID blocks.
 (def xa-air-split-chunks-rr (items nworkers id0 id-step a1 a2 a3 a4 a5)
   (let ((bmap (xa-air-rr-deal-loop items 0 nworkers (map))))
     (xa-air-rr-build-chunks-loop bmap 0 nworkers id0 id-step a1 a2 a3 a4 a5 nil)))
@@ -11294,7 +11354,7 @@
     (xa-rt-data-cstr "m4b_fl_tsep" "--turn-sep")
     (xa-rt-data-cstr "m4b_fl_sfile" "--script-file")
     (xa-rt-data-cstr "m4b_env_no_shani" "ALIEN_NO_SHA_NI=")
-    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function\n")
+    (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a 0-arg function\n")
     (xa-air-m4b-data-tstr "m4b_msg_sb_try" "xa-try is not available inside a sandbox")
     (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return\n")
     (xa-air-m4b-data-tstr "m4b_msg_bad_call" "Unknown exported function\n")
@@ -13507,6 +13567,7 @@
         (jcc "ne" "rt_err_type")
         (jmp "rt_i64_to_val")))))
 
+;; Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 (def xa-air-m4b-dedup-refs-loop (xs seen acc)
   (if (null xs)
     (cons seen acc)
@@ -13631,6 +13692,7 @@
                            (xa-cmod-xcmdata mf))))
         (list pchunk jit-f bclos (if jit-f nil rt-refs))))))
 
+;; Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
 (def xa-air-m4b-unpack-fused-loop (raw-vec idx n chunks-rev jit-p bseen bacc rseen racc has-quos-p)
   (if (fx>= idx n)
     (list (xa-air-list-to-vec (reverse chunks-rev)) jit-p (reverse bacc) racc has-quos-p)

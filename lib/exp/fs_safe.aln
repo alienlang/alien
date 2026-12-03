@@ -1,4 +1,4 @@
-;;; lib/exp/fs_safe.aln — Syscall-backed canonical filesystem confinement helpers
+;;; lib/exp/fs_safe.aln -- Syscall-backed canonical filesystem confinement helpers
 ;;;
 ;;; Syscall-backed canonical filesystem confinement helpers using:
 ;;;   sys-lstat, sys-readlink, sys-readdir, sys-getcwd (capabilities: !fs-ro !try)
@@ -24,11 +24,22 @@
           resolve-canonical
           walk-files-safe)
 
+  ;; Ordered list of filesystem path strings.
   (type PathList (list str))
+
+  ;; Memoization map caching resolved canonical paths and stat lookups.
   (type MemoMap (map str any))
+
+  ;; Tagged path resolution result: `(t . resolved-path)` on success, `(nil . err-msg)` on failure.
   (type PathResult (pair bool str))
+
+  ;; Tagged directory-walk result: `(t . file-list)` on success, `(nil . err-msg)` on failure.
   (type WalkResult (pair bool any))
+
+  ;; Resolution state vector carrying canonical path, memo cache, and symlink hop count.
   (type ResolveVec (vec any))
+
+  ;; Traversal state vector carrying accumulated files, visited directories, and memo cache.
   (type WalkState (vec any))
 
   ;; ---------------------------------------------------------------------------

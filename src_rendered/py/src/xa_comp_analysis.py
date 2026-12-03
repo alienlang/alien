@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1846 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1848 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -8771,7 +8771,7 @@ def xa_mod_rw_expr_list(xs, lex, env, kstk):
 
 # Extends a module-rewriting lexical scope AVL set with a list of bare or typed parameter symbols.
 def xa_mod_lex_add_list(syms, set_2):
-    if (syms is None):
+    if (not pairp(syms)):
         return set_2
     else:
         s = head(syms)
@@ -8799,6 +8799,26 @@ def xa_mod_bnds_pair_list_p(xs):
             return xa_mod_bnds_pair_list_p(tail(xs))
         else:
             return None
+
+# Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+def xa_mod_proper_list_p(xs):
+    if (xs is None):
+        return True
+    elif (pairp(xs) is None):
+        return None
+    else:
+        return xa_mod_proper_list_p(tail(xs))
+
+# Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+def xa_mod_all_proper_pairs_p(xs):
+    if (xs is None):
+        return True
+    elif (pairp(xs) is None):
+        return None
+    elif (pairp(head(xs)) and al_truthy(xa_mod_proper_list_p(tail(head(xs))))):
+        return xa_mod_all_proper_pairs_p(tail(xs))
+    else:
+        return None
 
 # ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
 # whose result reaches a macro result) can become part of an expansion ----
@@ -10020,6 +10040,8 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
             return xa_mod_rw_expr_cont(xa_mod_rw_csym(expr, lex, env, True), lex, env, kstk)
         else:
             return xa_mod_rw_expr_cont(expr, lex, env, kstk)
+    elif (xa_mod_proper_list_p(tail(expr)) is None):
+        return xa_mod_rw_expr_cont(expr, lex, env, kstk)
     else:
         hd = head(expr)
         args = tail(expr)
@@ -10052,9 +10074,9 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
                 raise RuntimeError("Module error: module must be at top level")
             elif al_equal(hn, "import"):
                 raise RuntimeError("Module error: (import ...) is only allowed at top level or inside (module ...)")
-            elif (al_equal(hn, "let") or
-                al_equal(hn, "let*") or
-                (al_equal(hn, "par-let") and pairp(args) and al_truthy(xa_mod_bnds_pair_list_p(head(args))))):
+            elif ((al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")) and
+                pairp(args) and
+                al_truthy(xa_mod_bnds_pair_list_p(head(args)))):
                 bnds = head(args)
                 body = tail(args)
                 if (bnds is None):
@@ -10063,21 +10085,23 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
                     b0 = head(bnds)
                     nlhs = xa_mod_rw_bnd_pair(b0, lex, None, env)
                     return xa_mod_rw_expr_eval(nth(1, b0), lex, env, cons([2, hd, None, tail(bnds), body, nlhs, lex, al_equal(hn, "let*"), lex], kstk))
-            elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
+            elif ((al_equal(hn, "mv-let") or al_equal(hn, "bind")) and
+                pairp(args) and
+                pairp(tail(args)) and
+                al_truthy(xa_mod_proper_list_p(head(args)))):
                 nlex = xa_mod_lex_add_list(head(args), lex)
                 return xa_mod_rw_expr_eval(nth(1, args), lex, env, cons([3, hd, head(args), tail(tail(args)), nlex], kstk))
-            elif al_equal(hn, "lambda"):
+            elif (al_equal(hn, "lambda") and pairp(args) and al_truthy(xa_mod_proper_list_p(head(args)))):
                 pr = xa_mod_rw_params(head(args), lex, env)
                 return xa_mod_rw_expr_list(tail(args), nth(1, pr), env, cons([1, [hd, nth(0, pr)]], kstk))
-            elif al_equal(hn, "case"):
+            elif (al_equal(hn, "case") and pairp(args) and al_truthy(xa_mod_all_proper_pairs_p(tail(args)))):
                 return xa_mod_rw_expr_eval(head(args), lex, env, cons([4, hd, tail(args), lex], kstk))
-            elif al_equal(hn, "cond"):
+            elif (al_equal(hn, "cond") and al_truthy(xa_mod_all_proper_pairs_p(args))):
                 return xa_mod_rw_expr_cond(args, lex, env, kstk)
-            elif (al_equal(hn, "match") or al_equal(hn, "recv-match")):
-                if al_equal(hn, "match"):
-                    return xa_mod_rw_expr_eval(head(args), lex, env, cons([6, hd, tail(args), lex], kstk))
-                else:
-                    return xa_mod_rw_expr_matchcls(args, True, lex, env, cons([1, [hd]], kstk))
+            elif (al_equal(hn, "match") and pairp(args) and al_truthy(xa_mod_all_proper_pairs_p(tail(args)))):
+                return xa_mod_rw_expr_eval(head(args), lex, env, cons([6, hd, tail(args), lex], kstk))
+            elif (al_equal(hn, "recv-match") and al_truthy(xa_mod_all_proper_pairs_p(args))):
+                return xa_mod_rw_expr_matchcls(args, True, lex, env, cons([1, [hd]], kstk))
             elif (al_equal(hn, "if") or
                 al_equal(hn, "and") or
                 al_equal(hn, "or") or
@@ -10087,7 +10111,16 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
                 al_equal(hn, "return-val") or
                 al_equal(hn, "values") or
                 al_equal(hn, "with-arena") or
+                al_equal(hn, "let") or
+                al_equal(hn, "let*") or
                 al_equal(hn, "par-let") or
+                al_equal(hn, "mv-let") or
+                al_equal(hn, "bind") or
+                al_equal(hn, "lambda") or
+                al_equal(hn, "case") or
+                al_equal(hn, "cond") or
+                al_equal(hn, "match") or
+                al_equal(hn, "recv-match") or
                 al_equal(hn, "future") or
                 al_equal(hn, "->>")):
                 return xa_mod_rw_expr_list(args, lex, env, cons([1, [hd]], kstk))

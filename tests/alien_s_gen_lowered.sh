@@ -59,10 +59,14 @@ gen_native() {
 gen_vm() {
   if [ -z "$vmbin" ]; then
     command -v "${CC:-cc}" >/dev/null 2>&1 || return 3
-    "${CC:-cc}" -O2 -std=c11 -o "$W/stage0_vm" bootstrap/stage0_vm.c -lm; vmbin="$W/stage0_vm"
+    "${CC:-cc}" -O2 -std=c11 -o "$W/stage0_vm" bootstrap/stage0_vm.c -lm || return 1
+    vmbin="$W/stage0_vm"
   fi
-  "$vmbin" "$W/gen_all.aln" '(xa-sys-gen-region)' > "$W/region.raw"
-  size=$(wc -c < "$W/region.raw"); head -c $((size - 1)) "$W/region.raw" > "$W/region.vm"
+  # This function is called in an || list, so errexit does not stop failed subcommands.
+  "$vmbin" "$W/gen_all.aln" '(xa-sys-gen-region)' > "$W/region.raw" || return 1
+  size=$(wc -c < "$W/region.raw") || return 1
+  if [ "$size" -le 1 ]; then echo "error: C VM produced no lowered artifact" >&2; return 1; fi
+  head -c $((size - 1)) "$W/region.raw" > "$W/region.vm"
 }
 b=$(grep -n '^;; ==== BEGIN GENERATED' "$F" | cut -d: -f1); e=$(grep -n '^;; ==== END GENERATED' "$F" | cut -d: -f1)
 [ -n "$b" ] && [ -n "$e" ] && [ "$b" -lt "$e" ] || { echo "markers not found in $F" >&2; exit 1; }

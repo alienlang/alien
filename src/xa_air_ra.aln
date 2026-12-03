@@ -2843,12 +2843,14 @@
         (xa-air-ra-clob-filter-sps (cdr sps) explicit-pos-m acc)
         (xa-air-ra-clob-filter-sps (cdr sps) explicit-pos-m (cons p acc))))))
 
+;; Checks whether an integer list is already strictly ascending after `prev`.
 (def xa-air-ra-strict-asc-loop (xs prev)
   (cond
     ((null xs) t)
     ((fx<= (car xs) prev) nil)
     (t (xa-air-ra-strict-asc-loop (cdr xs) (car xs)))))
 
+;; Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical.
 (def xa-air-ra-ensure-iset (xs)
   (cond
     ((null xs) nil)
@@ -3806,6 +3808,7 @@
            (acc1 (xa-air-ra-resolve-blk-ecs (xa-air-ra-mblk-edge-copies blk) bid loc-map vrep-m tmp-reg acc)))
       (xa-air-ra-resolve-all-parcopies (cdr ord) blks loc-map vrep-m tmp-reg acc1))))
 
+;; Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 (def xa-air-ra-offset-gc-loc-only (vregs i n k loc-map)
   (if (fx>= i n)
     loc-map
@@ -3816,6 +3819,7 @@
           (put loc-map vid (list 'gc-slot (fx+ k (nth 1 loc)))))
         (xa-air-ra-offset-gc-loc-only vregs (fx+ i 1) n k loc-map)))))
 
+;; Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
 (def xa-air-ra-build-simd-vrep-map (vregs i n m)
   (if (fx>= i n)
     m
@@ -3825,6 +3829,7 @@
         (xa-air-ra-build-simd-vrep-map vregs (fx+ i 1) n (put m (xa-air-ra-vreg-id vr) rep))
         (xa-air-ra-build-simd-vrep-map vregs (fx+ i 1) n m)))))
 
+;; Returns true if any block in `ord` carries parallel edge copies requiring resolution.
 (def xa-air-ra-has-any-ecs-p (ord blks)
   (cond
     ((null ord) nil)
@@ -4024,6 +4029,7 @@
       ivinfo
       (nth 0 splan))))
 
+;; Finalizes frame layout and RA result with optional parcopy skipping while always building move lists.
 (def xa-air-ra-finalize-frame-and-res-opt (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p)
   (xa-air-ra-finalize-frame-and-res-opts mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p t))
 
@@ -4293,6 +4299,7 @@
             'full mfn target order ivinfo ivs
             (vec-ref st 0) (vec-ref st 4) (vec-ref st 7) (vec-ref st 8) nil need-moves-p))))))
 
+;; Full linear-scan register allocator entry point with move-list generation enabled.
 (def xa-air-ra-allocate (mfn target)
   (xa-air-ra-allocate-opts mfn target t))
 
@@ -4579,6 +4586,7 @@
       'fast mfn target order ivinfo ivs
       (nth 0 ares) (nth 1 ares) (nth 2 ares) (nth 3 ares) nil need-moves-p)))
 
+;; Fast O(N) sandbox register allocator entry point with move-list generation enabled.
 (def xa-air-ra-allocate-fast (mfn target)
   (xa-air-ra-allocate-fast-opts mfn target t))
 

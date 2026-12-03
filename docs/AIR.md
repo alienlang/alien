@@ -717,6 +717,16 @@ the front end never thinks about them.
   reloaded before the fill loop.
 - `hp`/`hl` are pinned registers on every target (x86
   `r12`/`r13`), so the fast path is 3–5 instructions.
+- **Cold-safepoint `l.alloc` (x86-64)**: plain `l.alloc`
+  carries MIR flag `256` (`cold-safepoint`). Its inline
+  bump fast path clobbers only `rax`/`rcx` (`r11` stays
+  reserved), keeping other caller-saved registers live
+  across allocations on the hot path. The out-of-line
+  `rt_alloc` slow path saves every caller-saved register
+  live across the safepoint into RA-planned save slots
+  (`xa-air-ra-res-save-plan`: counted GC slots for `val`,
+  raw slots otherwise), calls `rt_alloc`, reloads those
+  registers, and resets GC save slots to `nil` (`7`).
 - **Coalescing** (L pass) merges consecutive constant
   allocs with no safepoint/`move`/`hp`/`trap` between
   into one bump (today's batched cons fast paths).
@@ -847,15 +857,34 @@ intervals from a backward liveness worklist.
 
 - At a safepoint or call, live `val`s must be in `root`
   registers or GC slots, and live raws in `rawsave`/
-  `fpsave` or the raw area. Spill slots are typed. SIMD
-  values always spill around calls (only the low 64
-  bits of A64 `d8–d15` are callee-saved).
+  `fpsave` or the raw area (except across cold-safepoint
+  `l.alloc`, whose out-of-line slow path spills and
+  reloads live caller-saved registers per the RA save
+  plan; see §6.3). Spill slots are typed. SIMD values
+  always spill around calls (only the low 64 bits of A64
+  `d8–d15` are callee-saved).
+- **Hole-aware crossing & post-RA checking**: rather than
+  treating every vreg whose linear span `[s, e]` covers a
+  call, safepoint, or clobber as crossing it (including
+  dead holes such as an opposite branch arm), the full
+  linear-scan allocator (`src/xa_air_ra.aln`) computes
+  hole-aware crossed positions (`xa-air-ra-xp-context`:
+  positions where the vreg has a later use in that block
+  or is live-out). The post-RA soundness checker
+  (`xa-air-ra-check-result`) validates every allocation
+  against hole-aware crossings and cold-safepoint save
+  plans.
 - Before `arena.exit`, RA/frame lowering scrubs every
   dead GC slot and root register that may hold an arena
   pointer to `nil` (§6.1).
 - Block-parameter edges are deconstructed into parallel
   copies on MIR edges, resolved with topological peel +
   cycle break (`xa-self-pick-peel` + reserved temp).
+  Edge-copy partner maps (`ein`/`eout`) supply
+  copy-coalescing hints to linear scan, preferring
+  adjacent copy sources ending at the block-parameter
+  boundary and protecting adjacent register ownership
+  against conflicting evictions.
 - Hints carried over from today's allocator: frequency-
   ordered params, loop-carried values first, call-free
   loops may use `scratch`, float loop state pinned.
@@ -1088,8 +1117,8 @@ exists on x86-64:
 | f64 unboxing, `$f64` ABI | H: rep selection |
 | FBIP `rt_fbip_*` | H: reuse ops (§4.2) |
 | exact MV, MV leaf finish | H: static arity |
-| dense case jump tables | H→L: `switch` |
-| symbol PHF / by-length | H→L: `h.case` |
+| dense case jump tables | H→L: `switch` / balanced BST (`xa-air-l-emit-case-plan`) |
+| symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check (`xa-air-l-symcase-emit`) |
 | inline HAMT root probe | H→L: `h.map.get` |
 | magic div/mod + floor fixup | L: strength red. |
 | self-TCO, param peel | H: loop + par-copy |
@@ -1107,6 +1136,21 @@ exists on x86-64:
 | 4-chunk parallel codegen | kept (§2) |
 | `--trace` / `--profile` | H: instrumentation |
 
+- **Portable O(1) `case` dispatch** (`src/xa_air_lower.aln`,
+  `xa-air-l-emit-case-plan`): lowers `case` portably for
+  both x86-64 and AArch64 by tag-partitioning the
+  scrutinee into (1) O(1) multiplicative perfect-hash
+  symbol dispatch (name length + 0–3 sampled ASCII bytes,
+  clamped offsets for mixed-length sets, power-of-two
+  table size up to 256 -> dense `switch` + exact `h.eq`
+  slot verification, with non-PHF symbols falling through
+  to a short chain), (2) unboxed fixnum dispatch via
+  dense `switch` jump tables or O(log n) balanced binary
+  search trees (`xa-air-l-case-fx-emit-bst`), and (3) a
+  linear fallback chain for remaining keys. On x86-64,
+  `switch` indices proven masked into `[0, span)` by a
+  preceding `l.and` that clears the result type's sign
+  bit elide their jump-table bounds check.
 - **Shrink-wrapping** today is AST-planned body
   duplication (light path, then `.LswH` heavy path with
   the full prologue). In AIR it is a function-entry

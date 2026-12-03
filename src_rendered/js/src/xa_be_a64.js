@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 598 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 657 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,19 +66,25 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Backend AArch64 type aliases (Wave 1+2 parameterized containers). */
+/** List of AArch64 register names, labels, or symbol strings. */
 /** @typedef {readonly string[]} XaBeA64StrList */
 
+/** List of 64-bit integer register IDs, offsets, or immediates for AArch64 codegen. */
 /** @typedef {readonly bigint[]} XaBeA64I64List */
 
+/** Pair of 64-bit integers representing AArch64 offsets, bounds, or register pairs. */
 /** @typedef {[bigint, bigint]} XaBeA64I64Pair */
 
+/** Map from integer vreg or slot indices to 64-bit stack frame offsets. */
 /** @typedef {ReadonlyMap<bigint, bigint>} XaBeA64SlotMap */
 
+/** Association list pairing physical register names with saved stack offsets. */
 /** @typedef {readonly [string, bigint][]} XaBeA64RegOffList */
 
+/** List of integer register-ID pairs used for AArch64 `stp`/`ldp` pair grouping. */
 /** @typedef {readonly [bigint, bigint][]} XaBeA64RegPairList */
 
+/** Generic association list mapping keys of type `k` to values of type `v`. */
 /** @template K, V @typedef {readonly [K, V][]} XaBeA64Alist */
 
 /**
@@ -514,6 +520,11 @@ function xaBeA64Dproc2Word(base, rd, rn, rm) {
   return xaBeA64U32((base | (al_wrap((xaBeA64ChkReg31(rm, "rm") << 16n)) | (al_wrap((xaBeA64ChkReg31(rn, "rn") << 5n)) | xaBeA64ChkReg31(rd, "rd")))));
 }
 
+/** Encode a shifted 3-register ARMv8 ALU/logical instruction word (rd, rn, rm, shift 0..63). */
+function xaBeA64Dproc2ShWord(base, rd, rn, rm, sh) {
+  return xaBeA64U32((xaBeA64Dproc2Word(base, rd, rn, rm) | al_wrap((xaBeA64ChkU(sh, 63n, "shift") << 10n))));
+}
+
 /** Encode a 4-register ARMv8 multiply-accumulate instruction word (MADD/MSUB/FMADD: rd, rn, rm, ra). */
 function xaBeA64Dproc3Word(base, rd, rn, rm, ra) {
   return xaBeA64U32((base | (al_wrap((xaBeA64ChkReg31(rm, "rm") << 16n)) | (al_wrap((xaBeA64ChkReg31(ra, "ra") << 10n)) | (al_wrap((xaBeA64ChkReg31(rn, "rn") << 5n)) | xaBeA64ChkReg31(rd, "rd"))))));
@@ -888,11 +899,63 @@ function xaBeA64InstWord(ins, pcVaddr, lbls) {
     }
     case sym("add-r-lsl"):
     {
-      return xaBeA64U32((xaBeA64Dproc2Word(2332033024n, a1, a2, a3) | al_wrap((xaBeA64ChkU(a4, 63n, "lsl") << 10n))));
+      return xaBeA64Dproc2ShWord(2332033024n, a1, a2, a3, a4);
+    }
+    case sym("add-r-lsr"):
+    {
+      return xaBeA64Dproc2ShWord(2336227328n, a1, a2, a3, a4);
+    }
+    case sym("add-r-asr"):
+    {
+      return xaBeA64Dproc2ShWord(2340421632n, a1, a2, a3, a4);
     }
     case sym("sub-r-lsl"):
     {
-      return xaBeA64U32((xaBeA64Dproc2Word(3405774848n, a1, a2, a3) | al_wrap((xaBeA64ChkU(a4, 63n, "lsl") << 10n))));
+      return xaBeA64Dproc2ShWord(3405774848n, a1, a2, a3, a4);
+    }
+    case sym("sub-r-lsr"):
+    {
+      return xaBeA64Dproc2ShWord(3409969152n, a1, a2, a3, a4);
+    }
+    case sym("sub-r-asr"):
+    {
+      return xaBeA64Dproc2ShWord(3414163456n, a1, a2, a3, a4);
+    }
+    case sym("and-r-lsl"):
+    {
+      return xaBeA64Dproc2ShWord(2315255808n, a1, a2, a3, a4);
+    }
+    case sym("and-r-lsr"):
+    {
+      return xaBeA64Dproc2ShWord(2319450112n, a1, a2, a3, a4);
+    }
+    case sym("and-r-asr"):
+    {
+      return xaBeA64Dproc2ShWord(2323644416n, a1, a2, a3, a4);
+    }
+    case sym("orr-r-lsl"):
+    {
+      return xaBeA64Dproc2ShWord(2852126720n, a1, a2, a3, a4);
+    }
+    case sym("orr-r-lsr"):
+    {
+      return xaBeA64Dproc2ShWord(2856321024n, a1, a2, a3, a4);
+    }
+    case sym("orr-r-asr"):
+    {
+      return xaBeA64Dproc2ShWord(2860515328n, a1, a2, a3, a4);
+    }
+    case sym("eor-r-lsl"):
+    {
+      return xaBeA64Dproc2ShWord(3388997632n, a1, a2, a3, a4);
+    }
+    case sym("eor-r-lsr"):
+    {
+      return xaBeA64Dproc2ShWord(3393191936n, a1, a2, a3, a4);
+    }
+    case sym("eor-r-asr"):
+    {
+      return xaBeA64Dproc2ShWord(3397386240n, a1, a2, a3, a4);
     }
     case sym("add-ext"):
     {
@@ -1303,6 +1366,22 @@ function xaBeA64InstWord(ins, pcVaddr, lbls) {
     case sym("ldp-off"):
     {
       return xaBeA64PairWord(2839543808n, a1, a2, a3, a4);
+    }
+    case sym("stp-d-off"):
+    {
+      return xaBeA64PairWord(1828716544n, a1, a2, a3, a4);
+    }
+    case sym("ldp-d-off"):
+    {
+      return xaBeA64PairWord(1832910848n, a1, a2, a3, a4);
+    }
+    case sym("stp-q-off"):
+    {
+      return xaBeA64PairWord(2902458368n, a1, a2, a3, a4);
+    }
+    case sym("ldp-q-off"):
+    {
+      return xaBeA64PairWord(2906652672n, a1, a2, a3, a4);
     }
     case sym("ldar-x"):
     {
@@ -2275,7 +2354,7 @@ function xaBeA64OffDirectP(off, scale) {
   );
 }
 
-/** Emit a load from `[rn + off]` using LDUR/LDR when in range, else materialize the effective address first. */
+/** Emit a load from `[rn + off]` using LDUR/LDR, 2-insn `add-i12/sub-i12 + mem` for 24-bit offsets, else addr + LDR. */
 function xaBeA64EmitLoadOffOnto(wk, rt, rn, off, tmpHint, acc) {
   const scale = xaBeA64WkScale(wk);
   if (((off >= -256n) && (off <= 255n))) {
@@ -2285,13 +2364,40 @@ function xaBeA64EmitLoadOffOnto(wk, rt, rn, off, tmpHint, acc) {
   } else {
     const isFp = (al_eq(wk, sym("d")) || (al_eq(wk, sym("s")) || al_eq(wk, sym("q"))));
     const areg = ((!al_truthy(isFp)) ? (((rt >= 0n) && (rt <= 30n) && (!(rt === rn))) ? rt : tmpHint) : tmpHint);
-    const acc1 = xaBeA64EmitAddOffOnto(areg, rn, off, ((areg === 17n) ? 16n : 17n), acc);
-    return cons([xaBeA64LdScaledOp(wk), rt, areg, 0n], acc1);
+    if (((off > 0n) && (off <= 16777215n))) {
+      const hi = al_div(off, 4096n);
+      const lo = (off & 4095n);
+      if ((al_mod(lo, scale) === 0n)) {
+        const __th_1 = acc;
+        const __th_2 = cons([sym("add-i12"), areg, rn, hi], __th_1);
+        return cons([xaBeA64LdScaledOp(wk), rt, areg, lo], __th_2);
+      } else if ((lo <= 255n)) {
+        const __th_1 = acc;
+        const __th_2 = cons([sym("add-i12"), areg, rn, hi], __th_1);
+        return cons([xaBeA64LdUnscaledOp(wk), rt, areg, lo], __th_2);
+      } else {
+        const acc1 = xaBeA64EmitAddOffOnto(areg, rn, off, ((areg === 17n) ? 16n : 17n), acc);
+        return cons([xaBeA64LdScaledOp(wk), rt, areg, 0n], acc1);
+      }
+    } else if (((off < -256n) &&
+      (off >= -16777215n) &&
+      (al_div((0n - off), 4096n) > 0n) &&
+      (((0n - off) & 4095n) <= 256n))) {
+      const a = (0n - off);
+      const hi = al_div(a, 4096n);
+      const lo = (a & 4095n);
+      const __th_1 = acc;
+      const __th_2 = cons([sym("sub-i12"), areg, rn, hi], __th_1);
+      return cons([xaBeA64LdUnscaledOp(wk), rt, areg, al_wrap((0n - lo))], __th_2);
+    } else {
+      const acc1 = xaBeA64EmitAddOffOnto(areg, rn, off, ((areg === 17n) ? 16n : 17n), acc);
+      return cons([xaBeA64LdScaledOp(wk), rt, areg, 0n], acc1);
+    }
   }
 }
 
 /**
- * Emit a store to `[rn + off]` using STUR/STR when in range, else compute the address cleanly
+ * Emit a store to `[rn + off]` using STUR/STR, 2-insn `add-i12/sub-i12 + mem` for 24-bit offsets, else addr + STR
  * (preserving live `rt`/`rn` and adjusting `off` by +16 if an emergency stack push is needed when `rn == sp`).
  */
 function xaBeA64EmitStoreOffOnto(wk, rt, rn, off, tmpHint, acc) {
@@ -2313,6 +2419,31 @@ function xaBeA64EmitStoreOffOnto(wk, rt, rn, off, tmpHint, acc) {
       const __th_5 = cons([xaBeA64StScaledOp(wk), rt, sreg, 0n], __th_4);
       const __th_6 = cons([sym("ldr-x"), sreg, 31n, 0n], __th_5);
       return cons([sym("add-i"), 31n, 31n, 16n], __th_6);
+    } else if (((off > 0n) && (off <= 16777215n))) {
+      const hi = al_div(off, 4096n);
+      const lo = (off & 4095n);
+      if ((al_mod(lo, scale) === 0n)) {
+        const __th_1 = acc;
+        const __th_2 = cons([sym("add-i12"), areg, rn, hi], __th_1);
+        return cons([xaBeA64StScaledOp(wk), rt, areg, lo], __th_2);
+      } else if ((lo <= 255n)) {
+        const __th_1 = acc;
+        const __th_2 = cons([sym("add-i12"), areg, rn, hi], __th_1);
+        return cons([xaBeA64StUnscaledOp(wk), rt, areg, lo], __th_2);
+      } else {
+        const acc1 = xaBeA64EmitAddOffOnto(areg, rn, off, ((areg === 17n) ? 16n : 17n), acc);
+        return cons([xaBeA64StScaledOp(wk), rt, areg, 0n], acc1);
+      }
+    } else if (((off < -256n) &&
+      (off >= -16777215n) &&
+      (al_div((0n - off), 4096n) > 0n) &&
+      (((0n - off) & 4095n) <= 256n))) {
+      const a = (0n - off);
+      const hi = al_div(a, 4096n);
+      const lo = (a & 4095n);
+      const __th_1 = acc;
+      const __th_2 = cons([sym("sub-i12"), areg, rn, hi], __th_1);
+      return cons([xaBeA64StUnscaledOp(wk), rt, areg, al_wrap((0n - lo))], __th_2);
     } else {
       const acc1 = xaBeA64EmitAddOffOnto(areg, rn, off, ((areg === 17n) ? 16n : 17n), acc);
       return cons([xaBeA64StScaledOp(wk), rt, areg, 0n], acc1);
@@ -2772,6 +2903,7 @@ function xaBeA64PeepAlDelSlotOff(off, al, acc) {
   }
 }
 
+/** Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string). */
 function xaBeA64PeepLocalLblP(lbl) {
   return (
     numberp(lbl) ||
@@ -2785,6 +2917,7 @@ function xaBeA64PeepLocalLblP(lbl) {
   );
 }
 
+/** Collect the set of all labels referenced by branches, address loads, or jump-table entries in an AArch64 IR list. */
 function xaBeA64PeepCountRefs(xs, refM) {
   if ((xs === null)) {
     return refM;
@@ -2827,12 +2960,137 @@ function xaBeA64PeepCountRefs(xs, refM) {
   }
 }
 
+/** Return the first non-label instruction at or after the front of `xs`, or nil. */
+function xaBeA64PeepFirstNonlbl(xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_eq(head(head(xs)), sym("lbl"))) {
+    return xaBeA64PeepFirstNonlbl(tail(xs));
+  } else {
+    return head(xs);
+  }
+}
+
+/** Map local labels whose first non-label instruction is an unconditional local branch `(b M)` to `M`. */
+function xaBeA64PeepBuildJmpMap(xs, jmpM) {
+  if ((xs === null)) {
+    return jmpM;
+  } else {
+    const ins = head(xs);
+    if ((al_eq(head(ins), sym("lbl")) && al_truthy(xaBeA64PeepLocalLblP(nth(1n, ins))))) {
+      const l = nth(1n, ins);
+      const nxt = xaBeA64PeepFirstNonlbl(tail(xs));
+      if ((pairp(nxt) &&
+        al_eq(head(nxt), sym("b")) &&
+        al_truthy(xaBeA64PeepLocalLblP(nth(1n, nxt))) &&
+        (!(al_equal(nth(1n, nxt), l))))) {
+        return xaBeA64PeepBuildJmpMap(tail(xs), mapPut(jmpM, l, nth(1n, nxt)));
+      } else {
+        return xaBeA64PeepBuildJmpMap(tail(xs), jmpM);
+      }
+    } else {
+      return xaBeA64PeepBuildJmpMap(tail(xs), jmpM);
+    }
+  }
+}
+
+/** Follow a local jump-threading chain up to `fuel` hops, stopping on cycles or non-threaded targets. */
+function xaBeA64PeepResolveJmp(lbl, jmpM, fuel) {
+  if ((fuel <= 0n)) {
+    return lbl;
+  } else {
+    const nxt = jmpM.get(lbl);
+    if (((nxt === null) || al_equal(nxt, lbl))) {
+      return lbl;
+    } else {
+      return xaBeA64PeepResolveJmp(nxt, jmpM, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Rewrite local branch targets through `jmp-m` to eliminate jump-to-jump chains (leaving adr-lbl/bl/data untouched). */
+function xaBeA64PeepRewriteJmps(xs, jmpM, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const nins = (() => {
+      switch (op) {
+        case sym("b"):
+        {
+          const l = nth(1n, ins);
+          const nl = (jmpM.has(l) ? xaBeA64PeepResolveJmp(l, jmpM, 8n) : l);
+          if (al_equal(nl, l)) {
+            return ins;
+          } else {
+            return [sym("b"), nl];
+          }
+        }
+        case sym("bcond"):
+        case sym("cbz"):
+        case sym("cbnz"):
+        {
+          const l = nth(2n, ins);
+          const nl = (jmpM.has(l) ? xaBeA64PeepResolveJmp(l, jmpM, 8n) : l);
+          if (al_equal(nl, l)) {
+            return ins;
+          } else {
+            return [op, nth(1n, ins), nl];
+          }
+        }
+        case sym("tbz"):
+        case sym("tbnz"):
+        {
+          const l = nth(3n, ins);
+          const nl = (jmpM.has(l) ? xaBeA64PeepResolveJmp(l, jmpM, 8n) : l);
+          if (al_equal(nl, l)) {
+            return ins;
+          } else {
+            return [op, nth(1n, ins), nth(2n, ins), nl];
+          }
+        }
+        default:
+        {
+          return ins;
+        }
+      }
+    })();
+    return xaBeA64PeepRewriteJmps(tail(xs), jmpM, cons(nins, acc));
+  }
+}
+
+/** Thread local `L: b M` chains so empty jump blocks become unreferenced and conditional branches target `M` directly. */
+function xaBeA64PeepThreadJmps(irList) {
+  const jm = xaBeA64PeepBuildJmpMap(irList, new Map());
+  if ((al_len(jm) === 0n)) {
+    return irList;
+  } else {
+    return xaBeA64PeepRewriteJmps(irList, jm, null);
+  }
+}
+
+/** Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`. */
+function xaBeA64PeepSkipUnrefLbls(xs, refM) {
+  if ((xs === null)) {
+    return xs;
+  } else if ((al_eq(head(head(xs)), sym("lbl")) &&
+    al_truthy(xaBeA64PeepLocalLblP(nth(1n, head(xs)))) &&
+    (!(refM.has(nth(1n, head(xs))))))) {
+    return xaBeA64PeepSkipUnrefLbls(tail(xs), refM);
+  } else {
+    return xs;
+  }
+}
+
+/** Identify instructions that unconditionally overwrite NZCV flags or transfer across a flag-clobbering ABI boundary. */
 function xaBeA64PeepFlagSinkP(op) {
   switch (op) {
     case sym("cmp-i"):
     case sym("cmn-i"):
     case sym("cmp-r"):
     case sym("cmp-sp"):
+    case sym("cmp-r-asr63"):
     case sym("tst-bm"):
     case sym("tst-bm0"):
     case sym("tst-r"):
@@ -2842,12 +3100,11 @@ function xaBeA64PeepFlagSinkP(op) {
     case sym("subs-r"):
     case sym("fcmp-d"):
     case sym("fcmp-s"):
-    case sym("b"):
-    case sym("b-far"):
     case sym("bl"):
     case sym("blr"):
     case sym("ret"):
     case sym("svc"):
+    case sym("brk"):
     {
       return true;
     }
@@ -2858,26 +3115,276 @@ function xaBeA64PeepFlagSinkP(op) {
   }
 }
 
-function xaBeA64PeepFlagsDeadAfterP(rest) {
+/** Identify instructions that read NZCV condition flags. */
+function xaBeA64PeepFlagReaderP(op) {
+  return (
+    al_eq(op, sym("bcond")) ||
+    (al_eq(op, sym("bcond-far")) || (al_eq(op, sym("cset")) || al_eq(op, sym("csel"))))
+  );
+}
+
+/** Look up to `fuel` flag-transparent instructions ahead (and across known-dead `b` targets) to prove NZCV flags dead. */
+function xaBeA64PeepFlagsDeadNextP(rest, flagM, fuel) {
   if ((rest === null)) {
     return true;
+  } else if ((fuel <= 0n)) {
+    return null;
   } else {
-    const op1 = head(head(rest));
-    if (al_truthy(xaBeA64PeepFlagSinkP(op1))) {
+    const ins = head(rest);
+    const op = head(ins);
+    if (al_truthy(xaBeA64PeepFlagSinkP(op))) {
       return true;
-    } else if ((al_eq(op1, sym("bcond")) ||
-      al_eq(op1, sym("bcond-far")) ||
-      al_eq(op1, sym("cset")) ||
-      al_eq(op1, sym("csel")))) {
+    } else if (al_truthy(xaBeA64PeepFlagReaderP(op))) {
       return null;
-    } else if (pairp(tail(rest))) {
-      return xaBeA64PeepFlagSinkP(head(head(tail(rest))));
+    } else if (al_eq(op, sym("b"))) {
+      return (al_bool((!(flagM === null))) && al_bool(flagM.has(nth(1n, ins))));
+    } else if ((al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("tbz")) ||
+      al_eq(op, sym("tbnz")) ||
+      al_eq(op, sym("cbz-far")) ||
+      al_eq(op, sym("cbnz-far")) ||
+      al_eq(op, sym("tbz-far")) ||
+      al_eq(op, sym("tbnz-far")) ||
+      al_eq(op, sym("b-far")) ||
+      al_eq(op, sym("br")))) {
+      return null;
     } else {
+      return xaBeA64PeepFlagsDeadNextP(tail(rest), flagM, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`. */
+function xaBeA64PeepFlagsDeadBothP(rest, tgt, flagM) {
+  return (
+    al_truthy(xaBeA64PeepFlagsDeadNextP(rest, flagM, 16n))
+      ? (al_bool((!al_truthy(xaBeA64PeepLocalLblP(tgt)))) || al_bool(flagM.has(tgt)))
+      : null
+  );
+}
+
+/**
+ * Return true when a straight-line label body reaches single-GPR `ret` (`str-x 31 28 224` + epilogue + `ret`)
+ * without reading any caller-saved GPR `x1..x17`.
+ */
+function xaBeA64PeepRet1BodyP(xs, seenClr, fuel) {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    switch (op) {
+      case sym("ret"):
+      {
+        return seenClr;
+      }
+      case sym("lbl"):
+      {
+        return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+      }
+      case sym("str-x"):
+      {
+        if ((al_equal(nth(1n, ins), 31n) && al_equal(nth(2n, ins), 28n) && al_equal(nth(3n, ins), 224n))) {
+          return xaBeA64PeepRet1BodyP(tail(xs), true, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      case sym("movz"):
+      case sym("movn"):
+      case sym("adr-lbl"):
+      {
+        if (al_equal(nth(1n, ins), 0n)) {
+          return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      case sym("add-i"):
+      case sym("sub-i"):
+      case sym("ldr-x"):
+      case sym("ldur-x"):
+      {
+        if (((al_equal(nth(1n, ins), 0n) && al_equal(nth(2n, ins), 0n)) ||
+          (al_equal(nth(2n, ins), 29n) && (nth(1n, ins) >= 19n) && (nth(1n, ins) <= 28n)))) {
+          return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      case sym("ldp-off"):
+      {
+        if ((al_equal(nth(3n, ins), 29n) &&
+          (nth(1n, ins) >= 19n) &&
+          (nth(1n, ins) <= 28n) &&
+          (nth(2n, ins) >= 19n) &&
+          (nth(2n, ins) <= 28n))) {
+          return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      case sym("ldur-d"):
+      case sym("ldp-d-off"):
+      {
+        if (al_equal(nth((al_eq(op, sym("ldp-d-off")) ? 3n : 2n), ins), 29n)) {
+          return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      case sym("mov-rr"):
+      {
+        if (((al_equal(nth(1n, ins), 31n) && al_equal(nth(2n, ins), 29n)) ||
+          (al_equal(nth(1n, ins), 0n) && (nth(2n, ins) >= 19n) && (nth(2n, ins) <= 28n)))) {
+          return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      case sym("ldp-post"):
+      {
+        if ((al_equal(nth(1n, ins), 29n) && al_equal(nth(2n, ins), 30n) && al_equal(nth(3n, ins), 31n))) {
+          return xaBeA64PeepRet1BodyP(tail(xs), seenClr, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** Collect referenced labels (`ref-m`), labels discarding NZCV flags (`flag-m`), and single-return labels (`ret1-m`). */
+function xaBeA64PeepLabelInfo(xs, refM, flagM, ret1M) {
+  if ((xs === null)) {
+    return [refM, flagM, ret1M];
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    switch (op) {
+      case sym("lbl"):
+      {
+        const l = nth(1n, ins);
+        const fm1 = (al_truthy(xaBeA64PeepFlagsDeadNextP(tail(xs), null, 16n)) ? mapPut(flagM, l, true) : flagM);
+        const r1m = (al_truthy(xaBeA64PeepRet1BodyP(tail(xs), null, 14n)) ? mapPut(ret1M, l, true) : ret1M);
+        return xaBeA64PeepLabelInfo(tail(xs), refM, fm1, r1m);
+      }
+      case sym("b"):
+      case sym("b-far"):
+      case sym("u64-lbl"):
+      case sym("addr"):
+      {
+        const l = nth(1n, ins);
+        return xaBeA64PeepLabelInfo(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, ret1M);
+      }
+      case sym("bcond"):
+      case sym("bcond-far"):
+      case sym("cbz"):
+      case sym("cbz-far"):
+      case sym("cbnz"):
+      case sym("cbnz-far"):
+      case sym("adr-lbl"):
+      {
+        const l = nth(2n, ins);
+        return xaBeA64PeepLabelInfo(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, ret1M);
+      }
+      case sym("tbz"):
+      case sym("tbz-far"):
+      case sym("tbnz"):
+      case sym("tbnz-far"):
+      {
+        const l = nth(3n, ins);
+        return xaBeA64PeepLabelInfo(tail(xs), (refM.has(l) ? refM : mapPut(refM, l, true)), flagM, ret1M);
+      }
+      default:
+      {
+        return xaBeA64PeepLabelInfo(tail(xs), refM, flagM, ret1M);
+      }
+    }
+  }
+}
+
+/** Map an unscaled/scaled GPR load opcode to its register-offset opcode and log2 scale `(op . lsl-shift)`. */
+function xaBeA64PeepLoadRxInfo(op) {
+  switch (op) {
+    case sym("ldur-x"):
+    case sym("ldr-x"):
+    {
+      return cons(sym("ldr-rx"), 3n);
+    }
+    case sym("ldur-w"):
+    case sym("ldr-w"):
+    {
+      return cons(sym("ldr-rw"), 2n);
+    }
+    case sym("ldursw-x"):
+    case sym("ldrsw-x"):
+    {
+      return cons(sym("ldrsw-rx"), 2n);
+    }
+    case sym("ldur-h"):
+    case sym("ldr-h"):
+    {
+      return cons(sym("ldr-rh"), 1n);
+    }
+    case sym("ldursh-x"):
+    case sym("ldrsh-x"):
+    {
+      return cons(sym("ldrsh-rx"), 1n);
+    }
+    case sym("ldur-b"):
+    case sym("ldr-b"):
+    {
+      return cons(sym("ldr-rb"), 0n);
+    }
+    case sym("ldursb-x"):
+    case sym("ldrsb-x"):
+    {
+      return cons(sym("ldrsb-rx"), 0n);
+    }
+    default:
+    {
       return null;
     }
   }
 }
 
+/** Map an unscaled/scaled GPR store opcode to its register-offset opcode and log2 scale `(op . lsl-shift)`. */
+function xaBeA64PeepStoreRxInfo(op) {
+  switch (op) {
+    case sym("stur-x"):
+    case sym("str-x"):
+    {
+      return cons(sym("str-rx"), 3n);
+    }
+    case sym("stur-w"):
+    case sym("str-w"):
+    {
+      return cons(sym("str-rw"), 2n);
+    }
+    case sym("stur-h"):
+    case sym("str-h"):
+    {
+      return cons(sym("str-rh"), 1n);
+    }
+    case sym("stur-b"):
+    case sym("str-b"):
+    {
+      return cons(sym("str-rb"), 0n);
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Map an AArch64 integer load opcode to its width/signedness kind symbol (`x`/`w`/`sw`/`h`/`sh`/`b`/`sb`), or nil. */
 function xaBeA64PeepLoadWk(op) {
   switch (op) {
     case sym("ldr-x"):
@@ -2922,6 +3429,7 @@ function xaBeA64PeepLoadWk(op) {
   }
 }
 
+/** Fold `add-i`/`sub-i rd, base, imm` into an immediately following load from `[rd + off]` into `rd`, or nil. */
 function xaBeA64PeepFoldAddLoad(ins, ins1) {
   const op = head(ins);
   const rd = nth(1n, ins);
@@ -3022,19 +3530,129 @@ function xaBeA64PeepLeadingLblP(xs, targetLbl) {
 function xaBeA64PeepKillsGprP(ins, d) {
   const op = head(ins);
   switch (op) {
-    case sym("mov-rr"):
-    {
-      return (al_equal(nth(1n, ins), d) && al_bool((!(al_equal(nth(2n, ins), d)))));
-    }
     case sym("movz"):
     case sym("movn"):
+    case sym("adr-lbl"):
+    case sym("cset"):
+    case sym("mrs-cntvct"):
+    case sym("mrs-tpidr"):
+    case sym("mrs-ctr-el0"):
+    case sym("fmov-xd"):
+    case sym("fmov-xs"):
+    case sym("fcvtzs-xd"):
+    case sym("v-umov-b"):
+    case sym("v-umov-h"):
+    case sym("v-umov-s"):
+    case sym("v-umov-d"):
+    case sym("v-smov-b"):
+    case sym("v-smov-h"):
+    case sym("v-smov-s"):
     {
       return al_equal(nth(1n, ins), d);
     }
+    case sym("mov-rr"):
+    case sym("mvn-r"):
+    case sym("neg-r"):
+    case sym("clz"):
+    case sym("rbit"):
+    case sym("rev"):
+    case sym("rev32"):
+    case sym("ror-i32"):
+    case sym("add-i"):
+    case sym("sub-i"):
+    case sym("add-i12"):
+    case sym("sub-i12"):
+    case sym("adds-i"):
+    case sym("subs-i"):
+    case sym("and-bm"):
+    case sym("and-bm0"):
+    case sym("orr-bm"):
+    case sym("orr-bm0"):
+    case sym("eor-bm"):
+    case sym("eor-bm0"):
+    case sym("ubfm"):
+    case sym("sbfm"):
     case sym("ldur-x"):
     case sym("ldr-x"):
+    case sym("ldur-w"):
+    case sym("ldr-w"):
+    case sym("ldursw-x"):
+    case sym("ldrsw-x"):
+    case sym("ldur-h"):
+    case sym("ldr-h"):
+    case sym("ldursh-x"):
+    case sym("ldrsh-x"):
+    case sym("ldur-b"):
+    case sym("ldr-b"):
+    case sym("ldursb-x"):
+    case sym("ldrsb-x"):
     {
       return (al_equal(nth(1n, ins), d) && al_bool((!(al_equal(nth(2n, ins), d)))));
+    }
+    case sym("add-r"):
+    case sym("sub-r"):
+    case sym("adds-r"):
+    case sym("subs-r"):
+    case sym("add-r-lsl"):
+    case sym("add-r-lsr"):
+    case sym("add-r-asr"):
+    case sym("sub-r-lsl"):
+    case sym("sub-r-lsr"):
+    case sym("sub-r-asr"):
+    case sym("and-r"):
+    case sym("orr-r"):
+    case sym("eor-r"):
+    case sym("orn-r"):
+    case sym("and-r-lsl"):
+    case sym("and-r-lsr"):
+    case sym("and-r-asr"):
+    case sym("orr-r-lsl"):
+    case sym("orr-r-lsr"):
+    case sym("orr-r-asr"):
+    case sym("eor-r-lsl"):
+    case sym("eor-r-lsr"):
+    case sym("eor-r-asr"):
+    case sym("mul"):
+    case sym("smulh"):
+    case sym("umulh"):
+    case sym("sdiv"):
+    case sym("udiv"):
+    case sym("lslv"):
+    case sym("lsrv"):
+    case sym("asrv"):
+    case sym("rorv"):
+    case sym("rorv32"):
+    case sym("csel"):
+    case sym("ldr-rx"):
+    case sym("ldr-rw"):
+    case sym("ldrsw-rx"):
+    case sym("ldr-rh"):
+    case sym("ldrsh-rx"):
+    case sym("ldr-rb"):
+    case sym("ldrsb-rx"):
+    {
+      return (
+        al_equal(nth(1n, ins), d) &&
+        (al_bool((!(al_equal(nth(2n, ins), d)))) && al_bool((!(al_equal(nth(3n, ins), d)))))
+      );
+    }
+    case sym("madd"):
+    case sym("msub"):
+    {
+      return (
+        al_equal(nth(1n, ins), d) &&
+        (
+          al_bool((!(al_equal(nth(2n, ins), d)))) &&
+          (al_bool((!(al_equal(nth(3n, ins), d)))) && al_bool((!(al_equal(nth(4n, ins), d)))))
+        )
+      );
+    }
+    case sym("ldp-off"):
+    {
+      return (
+        (al_equal(nth(1n, ins), d) || al_equal(nth(2n, ins), d)) &&
+        al_bool((!(al_equal(nth(3n, ins), d))))
+      );
     }
     default:
     {
@@ -3043,16 +3661,392 @@ function xaBeA64PeepKillsGprP(ins, d) {
   }
 }
 
-/** Fold two consecutive in-place `add-i`/`sub-i` instructions on GPR `d < 29` when their combined delta fits in `[-4095, 4095]`. */
+/** Fold `(mov-rr d s)` directly into a following instruction that unconditionally overwrites all 64 bits of `d`. */
+function xaBeA64PeepFoldMovOp(d, s, ins1) {
+  const op1 = head(ins1);
+  switch (op1) {
+    case sym("mvn-r"):
+    case sym("neg-r"):
+    case sym("clz"):
+    case sym("rbit"):
+    case sym("rev"):
+    case sym("rev32"):
+    {
+      if ((al_equal(nth(1n, ins1), d) && al_equal(nth(2n, ins1), d))) {
+        return [op1, d, s];
+      } else {
+        return null;
+      }
+    }
+    case sym("add-i"):
+    case sym("sub-i"):
+    case sym("add-i12"):
+    case sym("sub-i12"):
+    case sym("adds-i"):
+    case sym("subs-i"):
+    case sym("ror-i32"):
+    case sym("ldur-x"):
+    case sym("ldr-x"):
+    case sym("ldur-w"):
+    case sym("ldr-w"):
+    case sym("ldursw-x"):
+    case sym("ldrsw-x"):
+    case sym("ldur-h"):
+    case sym("ldr-h"):
+    case sym("ldursh-x"):
+    case sym("ldrsh-x"):
+    case sym("ldur-b"):
+    case sym("ldr-b"):
+    case sym("ldursb-x"):
+    case sym("ldrsb-x"):
+    {
+      if ((al_equal(nth(1n, ins1), d) && al_equal(nth(2n, ins1), d))) {
+        return [op1, d, s, nth(3n, ins1)];
+      } else {
+        return null;
+      }
+    }
+    case sym("and-bm"):
+    case sym("and-bm0"):
+    case sym("orr-bm"):
+    case sym("orr-bm0"):
+    case sym("eor-bm"):
+    case sym("eor-bm0"):
+    case sym("ubfm"):
+    case sym("sbfm"):
+    {
+      if ((al_equal(nth(1n, ins1), d) && al_equal(nth(2n, ins1), d))) {
+        return [op1, d, s, nth(3n, ins1), nth(4n, ins1)];
+      } else {
+        return null;
+      }
+    }
+    case sym("add-r"):
+    case sym("sub-r"):
+    case sym("adds-r"):
+    case sym("subs-r"):
+    case sym("and-r"):
+    case sym("orr-r"):
+    case sym("eor-r"):
+    case sym("orn-r"):
+    case sym("mul"):
+    case sym("smulh"):
+    case sym("umulh"):
+    case sym("sdiv"):
+    case sym("udiv"):
+    case sym("lslv"):
+    case sym("lsrv"):
+    case sym("asrv"):
+    case sym("rorv"):
+    case sym("rorv32"):
+    {
+      if ((al_equal(nth(1n, ins1), d) && (al_equal(nth(2n, ins1), d) || al_equal(nth(3n, ins1), d)))) {
+        return [
+          op1,
+          d,
+          (al_equal(nth(2n, ins1), d) ? s : nth(2n, ins1)),
+          (al_equal(nth(3n, ins1), d) ? s : nth(3n, ins1))
+        ];
+      } else {
+        return null;
+      }
+    }
+    case sym("add-r-lsl"):
+    case sym("add-r-lsr"):
+    case sym("add-r-asr"):
+    case sym("sub-r-lsl"):
+    case sym("sub-r-lsr"):
+    case sym("sub-r-asr"):
+    case sym("and-r-lsl"):
+    case sym("and-r-lsr"):
+    case sym("and-r-asr"):
+    case sym("orr-r-lsl"):
+    case sym("orr-r-lsr"):
+    case sym("orr-r-asr"):
+    case sym("eor-r-lsl"):
+    case sym("eor-r-lsr"):
+    case sym("eor-r-asr"):
+    case sym("csel"):
+    case sym("ldr-rx"):
+    case sym("ldr-rw"):
+    case sym("ldrsw-rx"):
+    case sym("ldr-rh"):
+    case sym("ldrsh-rx"):
+    case sym("ldr-rb"):
+    case sym("ldrsb-rx"):
+    {
+      if ((al_equal(nth(1n, ins1), d) && (al_equal(nth(2n, ins1), d) || al_equal(nth(3n, ins1), d)))) {
+        return [
+          op1,
+          d,
+          (al_equal(nth(2n, ins1), d) ? s : nth(2n, ins1)),
+          (al_equal(nth(3n, ins1), d) ? s : nth(3n, ins1)),
+          nth(4n, ins1)
+        ];
+      } else {
+        return null;
+      }
+    }
+    case sym("madd"):
+    case sym("msub"):
+    {
+      if ((al_equal(nth(1n, ins1), d) &&
+        (al_equal(nth(2n, ins1), d) || al_equal(nth(3n, ins1), d) || al_equal(nth(4n, ins1), d)))) {
+        return [
+          op1,
+          d,
+          (al_equal(nth(2n, ins1), d) ? s : nth(2n, ins1)),
+          (al_equal(nth(3n, ins1), d) ? s : nth(3n, ins1)),
+          (al_equal(nth(4n, ins1), d) ? s : nth(4n, ins1))
+        ];
+      } else {
+        return null;
+      }
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Return true when straight-line instruction `ins` definitely does not read GPR `d`. */
+function xaBeA64PeepNotReadsGprP(ins, d) {
+  const op = head(ins);
+  switch (op) {
+    case sym("lbl"):
+    case sym("movz"):
+    case sym("movn"):
+    case sym("adr-lbl"):
+    case sym("cset"):
+    {
+      return true;
+    }
+    case sym("mov-rr"):
+    case sym("mvn-r"):
+    case sym("neg-r"):
+    case sym("clz"):
+    case sym("rbit"):
+    case sym("rev"):
+    case sym("rev32"):
+    case sym("ror-i32"):
+    case sym("add-i"):
+    case sym("sub-i"):
+    case sym("add-i12"):
+    case sym("sub-i12"):
+    case sym("adds-i"):
+    case sym("subs-i"):
+    case sym("and-bm"):
+    case sym("and-bm0"):
+    case sym("orr-bm"):
+    case sym("orr-bm0"):
+    case sym("eor-bm"):
+    case sym("eor-bm0"):
+    case sym("ubfm"):
+    case sym("sbfm"):
+    case sym("ldur-x"):
+    case sym("ldr-x"):
+    case sym("ldur-w"):
+    case sym("ldr-w"):
+    case sym("ldursw-x"):
+    case sym("ldrsw-x"):
+    case sym("ldur-h"):
+    case sym("ldr-h"):
+    case sym("ldursh-x"):
+    case sym("ldrsh-x"):
+    case sym("ldur-b"):
+    case sym("ldr-b"):
+    case sym("ldursb-x"):
+    case sym("ldrsb-x"):
+    {
+      return al_bool((!(al_equal(nth(2n, ins), d))));
+    }
+    case sym("cmp-i"):
+    case sym("cmn-i"):
+    case sym("tst-bm"):
+    case sym("tst-bm0"):
+    {
+      return al_bool((!(al_equal(nth(1n, ins), d))));
+    }
+    case sym("cmp-r"):
+    case sym("cmp-sp"):
+    case sym("cmp-r-asr63"):
+    case sym("tst-r"):
+    {
+      return (al_bool((!(al_equal(nth(1n, ins), d)))) && al_bool((!(al_equal(nth(2n, ins), d)))));
+    }
+    case sym("stur-x"):
+    case sym("str-x"):
+    case sym("stur-w"):
+    case sym("str-w"):
+    case sym("stur-h"):
+    case sym("str-h"):
+    case sym("stur-b"):
+    case sym("str-b"):
+    {
+      return (al_bool((!(al_equal(nth(1n, ins), d)))) && al_bool((!(al_equal(nth(2n, ins), d)))));
+    }
+    case sym("ldur-d"):
+    case sym("ldr-d"):
+    case sym("ldur-s"):
+    case sym("ldr-s"):
+    case sym("ldur-q"):
+    case sym("ldr-q"):
+    case sym("stur-d"):
+    case sym("str-d"):
+    case sym("stur-s"):
+    case sym("str-s"):
+    case sym("stur-q"):
+    case sym("str-q"):
+    {
+      return al_bool((!(al_equal(nth(2n, ins), d))));
+    }
+    case sym("stp-off"):
+    case sym("ldp-off"):
+    {
+      return (
+        al_bool((!(al_equal(nth(1n, ins), d)))) &&
+        (al_bool((!(al_equal(nth(2n, ins), d)))) && al_bool((!(al_equal(nth(3n, ins), d)))))
+      );
+    }
+    case sym("stp-d-off"):
+    case sym("ldp-d-off"):
+    case sym("stp-q-off"):
+    case sym("ldp-q-off"):
+    {
+      return al_bool((!(al_equal(nth(3n, ins), d))));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or scratch x16/x17 reaching b/bl/ret). */
+function xaBeA64PeepGprDeadInP(xs, d, fuel) {
+  if ((xs === null)) {
+    return (al_bool((d === 16n)) || al_bool((d === 17n)));
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (al_truthy(xaBeA64PeepKillsGprP(ins, d))) {
+      return true;
+    } else if ((((d === 16n) || (d === 17n)) &&
+      (al_eq(op, sym("b")) || al_eq(op, sym("bl")) || al_eq(op, sym("ret"))))) {
+      return true;
+    } else if (al_truthy(xaBeA64PeepNotReadsGprP(ins, d))) {
+      return xaBeA64PeepGprDeadInP(tail(xs), d, al_wrap((fuel - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fold `(mov-rr d s)` on scratch `x16`/`x17` into a following load/store mentioning `d` when `d` is proven dead. */
+function xaBeA64PeepFoldMovMem(d, s, ins1, rest) {
+  if ((!((d === 16n) || (d === 17n)))) {
+    return null;
+  } else {
+    const op1 = head(ins1);
+    switch (op1) {
+      case sym("ldur-x"):
+      case sym("ldr-x"):
+      case sym("ldur-w"):
+      case sym("ldr-w"):
+      case sym("ldursw-x"):
+      case sym("ldrsw-x"):
+      case sym("ldur-h"):
+      case sym("ldr-h"):
+      case sym("ldursh-x"):
+      case sym("ldrsh-x"):
+      case sym("ldur-b"):
+      case sym("ldr-b"):
+      case sym("ldursb-x"):
+      case sym("ldrsb-x"):
+      case sym("ldur-d"):
+      case sym("ldr-d"):
+      case sym("ldur-s"):
+      case sym("ldr-s"):
+      case sym("ldur-q"):
+      case sym("ldr-q"):
+      case sym("stur-d"):
+      case sym("str-d"):
+      case sym("stur-s"):
+      case sym("str-s"):
+      case sym("stur-q"):
+      case sym("str-q"):
+      {
+        if ((al_equal(nth(2n, ins1), d) && al_truthy(xaBeA64PeepGprDeadInP(rest, d, 4n)))) {
+          return [op1, nth(1n, ins1), s, nth(3n, ins1)];
+        } else {
+          return null;
+        }
+      }
+      case sym("stur-x"):
+      case sym("str-x"):
+      case sym("stur-w"):
+      case sym("str-w"):
+      case sym("stur-h"):
+      case sym("str-h"):
+      case sym("stur-b"):
+      case sym("str-b"):
+      {
+        if (((al_equal(nth(1n, ins1), d) || al_equal(nth(2n, ins1), d)) &&
+          al_truthy(xaBeA64PeepGprDeadInP(rest, d, 4n)))) {
+          return [
+            op1,
+            (al_equal(nth(1n, ins1), d) ? s : nth(1n, ins1)),
+            (al_equal(nth(2n, ins1), d) ? s : nth(2n, ins1)),
+            nth(3n, ins1)
+          ];
+        } else {
+          return null;
+        }
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** Retarget a 3-address GPR-defining instruction directly to `rd2` when followed by `mov-rr rd2 rd; <kills rd>`. */
+function xaBeA64PeepTryRetarget(ins, r1) {
+  if ((!(pairp(r1) && al_eq(head(head(r1)), sym("mov-rr")) && pairp(tail(r1))))) {
+    return null;
+  } else {
+    const rd = nth(1n, ins);
+    const mv = head(r1);
+    const rd2 = nth(1n, mv);
+    const ms = nth(2n, mv);
+    if (((rd < 31n) &&
+      (!(rd === 29n)) &&
+      al_equal(ms, rd) &&
+      (rd2 < 31n) &&
+      (!(rd2 === 29n)) &&
+      (!(rd2 === rd)) &&
+      al_truthy(xaBeA64PeepKillsGprP(head(tail(r1)), rd)))) {
+      return cons(head(ins), cons(rd2, tail(tail(ins))));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fold two consecutive `add-i`/`sub-i` instructions writing GPR `d < 29` when their combined delta fits in `[-4095, 4095]`. */
 function xaBeA64PeepFoldAddAdd(ins, ins1) {
   const op2 = head(ins1);
   if ((!(al_eq(op2, sym("add-i")) || al_eq(op2, sym("sub-i"))))) {
     return null;
   } else {
     const d = nth(1n, ins);
-    const rn1 = nth(2n, ins);
+    const base = nth(2n, ins);
     if (((!(d < 29n)) ||
-      (!(rn1 === d)) ||
+      (!(base < 29n)) ||
       (!(al_equal(nth(1n, ins1), d))) ||
       (!(al_equal(nth(2n, ins1), d))))) {
       return null;
@@ -3061,14 +4055,411 @@ function xaBeA64PeepFoldAddAdd(ins, ins1) {
       const d2 = (al_eq(op2, sym("sub-i")) ? al_wrap((0n - nth(3n, ins1))) : nth(3n, ins1));
       const tot = al_wrap((d1 + d2));
       if ((tot === 0n)) {
-        return sym("nop");
+        if ((d === base)) {
+          return sym("nop");
+        } else {
+          return [sym("mov-rr"), d, base];
+        }
       } else if (((tot > 0n) && (tot <= 4095n))) {
-        return [sym("add-i"), d, d, tot];
+        return [sym("add-i"), d, base, tot];
       } else if (((tot < 0n) && (tot >= -4095n))) {
-        return [sym("sub-i"), d, d, al_wrap((0n - tot))];
+        return [sym("sub-i"), d, base, al_wrap((0n - tot))];
       } else {
         return null;
       }
+    }
+  }
+}
+
+/** Fold `(mul d rn rm)` + `(add-r/sub-r d ...)` overwriting `d` into single-instruction `madd`/`msub`. */
+function xaBeA64PeepFoldMulAdd(ins, ins1) {
+  const d = nth(1n, ins);
+  const op1 = head(ins1);
+  if (((!(d < 31n)) || (d === 29n) || (!(al_equal(nth(1n, ins1), d))))) {
+    return null;
+  } else if (al_eq(op1, sym("add-r"))) {
+    const a = nth(2n, ins1);
+    const b = nth(3n, ins1);
+    if ((al_equal(a, d) && (!(al_equal(b, d))) && (b < 31n))) {
+      return [sym("madd"), d, nth(2n, ins), nth(3n, ins), b];
+    } else if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
+      return [sym("madd"), d, nth(2n, ins), nth(3n, ins), a];
+    } else {
+      return null;
+    }
+  } else if (al_eq(op1, sym("sub-r"))) {
+    const a = nth(2n, ins1);
+    const b = nth(3n, ins1);
+    if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
+      return [sym("msub"), d, nth(2n, ins), nth(3n, ins), a];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Map unshifted 3-reg ALU/logical op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic. */
+function xaBeA64PeepShOp(op1, sk) {
+  switch (op1) {
+    case sym("add-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("add-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("add-r-lsr");
+        }
+        default:
+        {
+          return sym("add-r-asr");
+        }
+      }
+    }
+    case sym("sub-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("sub-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("sub-r-lsr");
+        }
+        default:
+        {
+          return sym("sub-r-asr");
+        }
+      }
+    }
+    case sym("and-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("and-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("and-r-lsr");
+        }
+        default:
+        {
+          return sym("and-r-asr");
+        }
+      }
+    }
+    case sym("orr-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("orr-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("orr-r-lsr");
+        }
+        default:
+        {
+          return sym("orr-r-asr");
+        }
+      }
+    }
+    case sym("eor-r"):
+    {
+      switch (sk) {
+        case sym("lsl"):
+        {
+          return sym("eor-r-lsl");
+        }
+        case sym("lsr"):
+        {
+          return sym("eor-r-lsr");
+        }
+        default:
+        {
+          return sym("eor-r-asr");
+        }
+      }
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Fold constant shift (`ubfm`/`sbfm`) + overwriting 3-reg ALU/logical op into one shifted-register instruction. */
+function xaBeA64PeepFoldShiftAlu(ins, ins1) {
+  const op0 = head(ins);
+  const d = nth(1n, ins);
+  const rn = nth(2n, ins);
+  const immr = nth(3n, ins);
+  const imms = nth(4n, ins);
+  const op1 = head(ins1);
+  const shInfo = ((al_eq(op0, sym("ubfm")) && (imms === 63n)) ? cons(sym("lsr"), immr) : ((al_eq(op0, sym("sbfm")) && (imms === 63n)) ? cons(sym("asr"), immr) : ((al_eq(op0, sym("ubfm")) && (immr >= 1n) && (imms === al_wrap((immr - 1n)))) ? cons(sym("lsl"), al_wrap((64n - immr))) : null)));
+  if (((shInfo === null) ||
+    (!(d < 31n)) ||
+    (d === 29n) ||
+    (!(rn < 31n)) ||
+    (!(al_equal(nth(1n, ins1), d))))) {
+    return null;
+  } else {
+    const mop = xaBeA64PeepShOp(op1, head(shInfo));
+    if ((mop === null)) {
+      return null;
+    } else {
+      const a = nth(2n, ins1);
+      const b = nth(3n, ins1);
+      if ((al_equal(b, d) && (!(al_equal(a, d))) && (a < 31n))) {
+        return [mop, d, a, rn, tail(shInfo)];
+      } else if (((!(al_eq(op1, sym("sub-r")))) && al_equal(a, d) && (!(al_equal(b, d))) && (b < 31n))) {
+        return [mop, d, b, rn, tail(shInfo)];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Remove any extension-knowledge entry for register `r` from `ext-m`. */
+function xaBeA64PeepAlDelExt(r, al, acc) {
+  if ((al === null)) {
+    return acc;
+  } else {
+    const p = head(al);
+    if ((head(p) === r)) {
+      return xaBeA64PeepAlDelExt(r, tail(al), acc);
+    } else {
+      return xaBeA64PeepAlDelExt(r, tail(al), cons(p, acc));
+    }
+  }
+}
+
+/** Return the known sign/zero-extension tag `(sext|zext . top-bit)` produced by a single-GPR-def opcode, or nil. */
+function xaBeA64PeepOpExt(op) {
+  switch (op) {
+    case sym("v-smov-b"):
+    case sym("ldrsb-x"):
+    case sym("ldursb-x"):
+    case sym("ldrsb-rx"):
+    {
+      return cons(sym("sext"), 7n);
+    }
+    case sym("v-smov-h"):
+    case sym("ldrsh-x"):
+    case sym("ldursh-x"):
+    case sym("ldrsh-rx"):
+    {
+      return cons(sym("sext"), 15n);
+    }
+    case sym("v-smov-s"):
+    case sym("ldrsw-x"):
+    case sym("ldursw-x"):
+    case sym("ldrsw-rx"):
+    {
+      return cons(sym("sext"), 31n);
+    }
+    case sym("v-umov-b"):
+    case sym("ldr-b"):
+    case sym("ldur-b"):
+    case sym("ldr-rb"):
+    {
+      return cons(sym("zext"), 7n);
+    }
+    case sym("v-umov-h"):
+    case sym("ldr-h"):
+    case sym("ldur-h"):
+    case sym("ldr-rh"):
+    {
+      return cons(sym("zext"), 15n);
+    }
+    case sym("v-umov-s"):
+    case sym("ldr-w"):
+    case sym("ldur-w"):
+    case sym("ldr-rw"):
+    {
+      return cons(sym("zext"), 31n);
+    }
+    case sym("cset"):
+    {
+      return cons(sym("zext"), 0n);
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Return true when `ext-entry` proves `(sbfm/ubfm _ rn 0 imms)` is a no-op (`sxt-p` selects sign- vs zero-extension). */
+function xaBeA64PeepExtRedundantP(extEntry, sxtP, imms) {
+  if ((extEntry === null)) {
+    return null;
+  } else {
+    const ek = head(extEntry);
+    const eb = tail(extEntry);
+    if (al_truthy(sxtP)) {
+      return (
+        (al_eq(ek, sym("sext")) && al_bool((eb <= imms))) ||
+        (al_eq(ek, sym("zext")) && al_bool((eb < imms)))
+      );
+    } else {
+      return (al_eq(ek, sym("zext")) && al_bool((eb <= imms)));
+    }
+  }
+}
+
+/** Extract `(kind is-ld rt rn off sz)` for a single 64-bit GPR, 64-bit FP, or 128-bit SIMD load/store, else nil. */
+function xaBeA64PeepMemInfo(ins) {
+  const op = head(ins);
+  switch (op) {
+    case sym("ldr-x"):
+    case sym("ldur-x"):
+    {
+      return [sym("x"), true, nth(1n, ins), nth(2n, ins), nth(3n, ins), 8n];
+    }
+    case sym("str-x"):
+    case sym("stur-x"):
+    {
+      return [sym("x"), null, nth(1n, ins), nth(2n, ins), nth(3n, ins), 8n];
+    }
+    case sym("ldr-d"):
+    case sym("ldur-d"):
+    {
+      return [sym("d"), true, nth(1n, ins), nth(2n, ins), nth(3n, ins), 8n];
+    }
+    case sym("str-d"):
+    case sym("stur-d"):
+    {
+      return [sym("d"), null, nth(1n, ins), nth(2n, ins), nth(3n, ins), 8n];
+    }
+    case sym("ldr-q"):
+    case sym("ldur-q"):
+    {
+      return [sym("q"), true, nth(1n, ins), nth(2n, ins), nth(3n, ins), 16n];
+    }
+    case sym("str-q"):
+    case sym("stur-q"):
+    {
+      return [sym("q"), null, nth(1n, ins), nth(2n, ins), nth(3n, ins), 16n];
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Attempt to merge two adjacent loads or two adjacent stores into one `ldp-*`/`stp-*` pair instruction, or nil. */
+function xaBeA64PeepTryPairLdst(ins0, ins1) {
+  const m0 = xaBeA64PeepMemInfo(ins0);
+  if ((m0 === null)) {
+    return null;
+  } else {
+    const m1 = xaBeA64PeepMemInfo(ins1);
+    if ((m1 === null)) {
+      return null;
+    } else {
+      const k0 = nth(0n, m0);
+      const ld0 = nth(1n, m0);
+      const rt0 = nth(2n, m0);
+      const rn0 = nth(3n, m0);
+      const o0 = nth(4n, m0);
+      const sz = nth(5n, m0);
+      const k1 = nth(0n, m1);
+      const ld1 = nth(1n, m1);
+      const rt1 = nth(2n, m1);
+      const rn1 = nth(3n, m1);
+      const o1 = nth(4n, m1);
+      if ((!(al_eq(k0, k1) && al_eq(ld0, ld1) && (rn0 === rn1)))) {
+        return null;
+      } else {
+        const fwd = al_bool((o1 === al_wrap((o0 + sz))));
+        const rev = (al_bool((!al_truthy(fwd))) && al_bool((o0 === al_wrap((o1 + sz)))));
+        if ((!(al_truthy(fwd) || al_truthy(rev)))) {
+          return null;
+        } else {
+          const lo = (al_truthy(fwd) ? o0 : o1);
+          const rlo = (al_truthy(fwd) ? rt0 : rt1);
+          const rhi = (al_truthy(fwd) ? rt1 : rt0);
+          const okAlign = al_bool((al_mod(lo, sz) === 0n));
+          const q = (al_truthy(okAlign) ? al_div(lo, sz) : 999n);
+          const okRange = (al_truthy(okAlign) ? (al_bool((q >= -64n)) && al_bool((q <= 63n))) : null);
+          const okRegs = (
+            al_truthy(ld0)
+              ? (
+                al_bool((!(rt0 === rt1))) &&
+                (
+                  al_bool((!(al_eq(k0, sym("x"))))) ||
+                  (al_bool((rt0 < 31n)) && (al_bool((rt1 < 31n)) && al_bool((!(rt0 === rn0)))))
+                )
+              )
+              : (
+                al_bool((!(al_eq(k0, sym("x"))))) ||
+                (
+                  (al_bool((rt0 < 31n)) && al_bool((rt1 < 31n))) ||
+                  (al_bool((rt0 === 31n)) && al_bool((rt1 === 31n)))
+                )
+              )
+          );
+          if ((al_truthy(okRange) && al_truthy(okRegs))) {
+            const pop = (() => {
+              switch (k0) {
+                case sym("x"):
+                {
+                  if (al_truthy(ld0)) {
+                    return sym("ldp-off");
+                  } else {
+                    return sym("stp-off");
+                  }
+                }
+                case sym("d"):
+                {
+                  if (al_truthy(ld0)) {
+                    return sym("ldp-d-off");
+                  } else {
+                    return sym("stp-d-off");
+                  }
+                }
+                default:
+                {
+                  if (al_truthy(ld0)) {
+                    return sym("ldp-q-off");
+                  } else {
+                    return sym("stp-q-off");
+                  }
+                }
+              }
+            })();
+            return [pop, rlo, rhi, rn0, q];
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Linear post-peephole pass pairing adjacent same-base loads/stores into `ldp`/`stp` (`X`, `D`, and `Q` forms). */
+function xaBeA64PeepPairLdst(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((tail(xs) === null)) {
+    return reverse(cons(head(xs), acc));
+  } else {
+    const p = xaBeA64PeepTryPairLdst(head(xs), head(tail(xs)));
+    if ((!(p === null))) {
+      return xaBeA64PeepPairLdst(tail(tail(xs)), cons(p, acc));
+    } else {
+      return xaBeA64PeepPairLdst(tail(xs), cons(head(xs), acc));
     }
   }
 }
@@ -3090,9 +4481,24 @@ function xaBeA64PeepSingleGprDefP(op) {
     case sym("adds-r"):
     case sym("subs-r"):
     case sym("add-r-lsl"):
-    case sym("sub-r-lsl"):
     case sym("add-r-lsr"):
     case sym("add-r-asr"):
+    case sym("sub-r-lsl"):
+    case sym("sub-r-lsr"):
+    case sym("sub-r-asr"):
+    case sym("and-r"):
+    case sym("orr-r"):
+    case sym("eor-r"):
+    case sym("orn-r"):
+    case sym("and-r-lsl"):
+    case sym("and-r-lsr"):
+    case sym("and-r-asr"):
+    case sym("orr-r-lsl"):
+    case sym("orr-r-lsr"):
+    case sym("orr-r-asr"):
+    case sym("eor-r-lsl"):
+    case sym("eor-r-lsr"):
+    case sym("eor-r-asr"):
     case sym("mul"):
     case sym("smulh"):
     case sym("umulh"):
@@ -3100,34 +4506,37 @@ function xaBeA64PeepSingleGprDefP(op) {
     case sym("udiv"):
     case sym("madd"):
     case sym("msub"):
-    case sym("and-r"):
-    case sym("orr-r"):
-    case sym("eor-r"):
-    case sym("orn-r"):
     case sym("and-bm"):
     case sym("and-bm0"):
     case sym("orr-bm"):
     case sym("orr-bm0"):
     case sym("eor-bm"):
     case sym("eor-bm0"):
-    case sym("lsl-v"):
-    case sym("lsr-v"):
-    case sym("asr-v"):
+    case sym("lslv"):
+    case sym("lsrv"):
+    case sym("asrv"):
+    case sym("rorv"):
+    case sym("rorv32"):
+    case sym("ror-i32"):
     case sym("ubfm"):
     case sym("sbfm"):
-    case sym("extr"):
-    case sym("rorv"):
     case sym("rbit"):
     case sym("clz"):
     case sym("rev"):
     case sym("rev32"):
-    case sym("rev16"):
     case sym("cset"):
     case sym("csel"):
     case sym("adr-lbl"):
     case sym("fmov-xd"):
     case sym("fmov-xs"):
     case sym("fcvtzs-xd"):
+    case sym("v-umov-b"):
+    case sym("v-umov-h"):
+    case sym("v-umov-s"):
+    case sym("v-umov-d"):
+    case sym("v-smov-b"):
+    case sym("v-smov-h"):
+    case sym("v-smov-s"):
     case sym("ldr-x"):
     case sym("ldur-x"):
     case sym("ldr-w"):
@@ -3203,32 +4612,133 @@ function xaBeA64PeepTrimAccLbl(acc, lbl) {
   }
 }
 
-function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc) {
+/**
+ * Fold `(add-r rd rn rm)` or `(add-r-lsl rd rn rm sh)` into a following `[rd, #0]` load (overwriting `rd`)
+ * or store (when `rd` is proven dead afterwards) using register-offset `ldr-r*` / `str-r*`.
+ */
+function xaBeA64PeepFoldAddrRx(ins, ins1, rest) {
+  const op = head(ins);
+  const rd = nth(1n, ins);
+  const rn = nth(2n, ins);
+  const rm = nth(3n, ins);
+  const sh = (al_eq(op, sym("add-r-lsl")) ? nth(4n, ins) : 0n);
+  if ((!((rd < 31n) &&
+    (rn < 31n) &&
+    (rm < 31n) &&
+    (!(rd === 29n)) &&
+    al_equal(nth(2n, ins1), rd) &&
+    al_equal(nth(3n, ins1), 0n)))) {
+    return null;
+  } else {
+    const li = xaBeA64PeepLoadRxInfo(head(ins1));
+    if (((!(li === null)) && al_equal(nth(1n, ins1), rd))) {
+      if ((sh === 0n)) {
+        return [head(li), rd, rn, rm, 0n];
+      } else if (((tail(li) > 0n) && (sh === tail(li)))) {
+        return [head(li), rd, rn, rm, 1n];
+      } else {
+        return null;
+      }
+    } else {
+      const si = xaBeA64PeepStoreRxInfo(head(ins1));
+      if (((!(si === null)) &&
+        (!(al_equal(nth(1n, ins1), rd))) &&
+        al_truthy(xaBeA64PeepGprDeadInP(rest, rd, 4n)))) {
+        if ((sh === 0n)) {
+          return [head(si), nth(1n, ins1), rn, rm, 0n];
+        } else if (((tail(si) > 0n) && (sh === tail(si)))) {
+          return [head(si), nth(1n, ins1), rn, rm, 1n];
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Fold `(mov-rr d s) (cmp-i/tst-bm d ...) (bcond cc tgt) <op overwriting d>` when `1 <= d <= 17` and `tgt` is in `ret1-m`. */
+function xaBeA64PeepFoldMovCmpBr(d, s, r1, ret1M) {
+  if ((!((d >= 1n) && (d <= 17n) && pairp(r1) && pairp(tail(r1)) && pairp(tail(tail(r1)))))) {
+    return null;
+  } else {
+    const ins1 = head(r1);
+    const op1 = head(ins1);
+    const ins2 = head(tail(r1));
+    const ins3 = head(tail(tail(r1)));
+    if (((al_eq(op1, sym("cmp-i")) || al_eq(op1, sym("tst-bm")) || al_eq(op1, sym("tst-bm0"))) &&
+      al_equal(nth(1n, ins1), d) &&
+      al_eq(head(ins2), sym("bcond")) &&
+      ret1M.has(nth(2n, ins2)))) {
+      const f3 = xaBeA64PeepFoldMovOp(d, s, ins3);
+      if ((f3 === null)) {
+        return null;
+      } else {
+        const i1p = (
+          al_eq(op1, sym("cmp-i"))
+            ? [sym("cmp-i"), s, nth(2n, ins1)]
+            : [op1, s, nth(2n, ins1), nth(3n, ins1)]
+        );
+        return cons(i1p, cons(ins2, cons(f3, tail(tail(tail(r1))))));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Single-pass O(n) local peephole optimizer over lowered AArch64 IR tracking copies, CSE, frame slots, Q-slots, and extensions. */
+function xaBeA64PeepRun(xs, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
     const ins = head(xs);
     const r1 = tail(xs);
     const op = head(ins);
+    const refM = nth(0n, info);
+    const flagM = nth(1n, info);
+    const ret1M = nth(2n, info);
     switch (op) {
       case sym("lbl"):
       {
         const lbl = nth(1n, ins);
         const acc1 = xaBeA64PeepTrimAccLbl(acc, nth(1n, ins));
-        if (((!al_truthy(hasJtblP)) && al_truthy(xaBeA64PeepLocalLblP(lbl)) && (!refM.has(lbl)))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc1));
+        if ((al_truthy(xaBeA64PeepLocalLblP(lbl)) && (!refM.has(lbl)))) {
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc1);
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, cons(ins, acc1));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, null, null, null, null, null, cons(ins, acc1));
         }
       }
       case sym("mov-rr"):
       {
         const d = nth(1n, ins);
         const s = nth(2n, ins);
+        const fmo = (
+          ((d < 31n) && (s < 31n) && (!(d === 29n)) && (!(d === s)) && pairp(r1))
+            ? (() => {
+              const f0 = xaBeA64PeepFoldMovOp(d, s, head(r1));
+              if ((!(f0 === null))) {
+                return f0;
+              } else {
+                return xaBeA64PeepFoldMovMem(d, s, head(r1), tail(r1));
+              }
+            })()
+            : null
+        );
+        const fmc = (
+          ((fmo === null) && (d < 31n) && (s < 31n) && (!(d === 29n)) && (!(d === s)))
+            ? xaBeA64PeepFoldMovCmpBr(d, s, r1, ret1M)
+            : null
+        );
         if (al_equal(d, s)) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((!(fmo === null))) {
+          return xaBeA64PeepRun(cons(fmo, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((!(fmc === null))) {
+          return xaBeA64PeepRun(fmc, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else if (((d < 31n) && (!(d === 29n)) && pairp(r1) && al_truthy(xaBeA64PeepKillsGprP(head(r1), d)))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else if (((d < 31n) &&
           (s < 31n) &&
           (!(copyM === null)) &&
@@ -3240,20 +4750,23 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
               (al_bool((!(c2 === null))) && al_bool((c2 === d)))
             );
           })()))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else if (((d < 31n) && (s < 31n))) {
           const cm1 = cons(cons(d, s), ((copyM === null) ? null : xaBeA64PeepAlDelCopy(d, copyM, null)));
           const am1 = ((andM === null) ? null : xaBeA64PeepAlDelAnd(d, andM, null));
           const sm1 = ((slotM === null) ? null : xaBeA64PeepAlDelSlotReg(d, slotM, null));
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
+          const sext = ((extM === null) ? null : xaBeA64PeepAlGet(s, extM));
+          const em0 = ((extM === null) ? null : xaBeA64PeepAlDelExt(d, extM, null));
+          const em1 = ((sext === null) ? em0 : cons(cons(d, sext), em0));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, null, null, null, null, null, cons(ins, acc));
         }
       }
       case sym("b"):
       {
         if (al_truthy(xaBeA64PeepLeadingLblP(r1, nth(1n, ins)))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else if ((pairp(acc) &&
           al_truthy((() => {
             const op0 = head(head(acc));
@@ -3269,12 +4782,12 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
           })()))) {
           const inv = xaBeA64PeepInvertBr(head(acc), nth(1n, ins));
           if ((!(inv === null))) {
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, cons(inv, tail(acc)));
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, null, null, null, null, null, cons(inv, tail(acc)));
           } else {
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, cons(ins, acc));
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, null, null, null, null, null, cons(ins, acc));
           }
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, null, null, null, null, null, cons(ins, acc));
         }
       }
       case sym("bcond"):
@@ -3284,19 +4797,21 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("tbnz"):
       {
         const tgt = xaBeA64PeepBrTgt(ins);
+        const r1s = xaBeA64PeepSkipUnrefLbls(r1, refM);
         if (al_truthy(xaBeA64PeepLeadingLblP(r1, tgt))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
-        } else if ((pairp(r1) &&
-          al_eq(head(head(r1)), sym("b")) &&
-          al_truthy(xaBeA64PeepLeadingLblP(tail(r1), tgt)))) {
-          const inv = xaBeA64PeepInvertBr(ins, nth(1n, head(r1)));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((pairp(r1s) &&
+          al_eq(head(head(r1s)), sym("b")) &&
+          al_truthy(xaBeA64PeepLeadingLblP(tail(r1s), tgt)))) {
+          const tgt2 = nth(1n, head(r1s));
+          const inv = xaBeA64PeepInvertBr(ins, tgt2);
           if ((!(inv === null))) {
-            return xaBeA64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(inv, acc));
+            return xaBeA64PeepRun(tail(r1s), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, (al_truthy(xaBeA64PeepLeadingLblP(tail(r1s), tgt2)) ? acc : cons(inv, acc)));
           } else {
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
           }
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
         }
       }
       case sym("cmp-i"):
@@ -3306,40 +4821,117 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
           pairp(r1) &&
           al_eq(head(head(r1)), sym("bcond")) &&
           (al_equal(nth(1n, head(r1)), "eq") || al_equal(nth(1n, head(r1)), "ne")) &&
-          al_truthy(xaBeA64PeepFlagsDeadAfterP(tail(r1))))) {
+          al_truthy(xaBeA64PeepFlagsDeadBothP(tail(r1), nth(2n, head(r1)), flagM)))) {
           const cb = [(al_equal(nth(1n, head(r1)), "eq") ? sym("cbz") : sym("cbnz")), nth(1n, ins), nth(2n, head(r1))];
-          return xaBeA64PeepRun(cons(cb, tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+          return xaBeA64PeepRun(cons(cb, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
+        }
+      }
+      case sym("tst-bm"):
+      {
+        if ((al_equal(nth(3n, ins), 0n) &&
+          (nth(1n, ins) < 31n) &&
+          pairp(r1) &&
+          al_eq(head(head(r1)), sym("bcond")) &&
+          (al_equal(nth(1n, head(r1)), "eq") || al_equal(nth(1n, head(r1)), "ne")) &&
+          al_truthy(xaBeA64PeepFlagsDeadBothP(tail(r1), nth(2n, head(r1)), flagM)))) {
+          const tb = [
+            (al_equal(nth(1n, head(r1)), "eq") ? sym("tbz") : sym("tbnz")),
+            nth(1n, ins),
+            (al_wrap((64n - nth(2n, ins))) & 63n),
+            nth(2n, head(r1))
+          ];
+          return xaBeA64PeepRun(cons(tb, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else {
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
         }
       }
       case sym("add-i"):
       case sym("sub-i"):
       {
+        const retgt = xaBeA64PeepTryRetarget(ins, r1);
         if ((al_equal(nth(1n, ins), nth(2n, ins)) && al_equal(nth(3n, ins), 0n))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else {
           const aa = (pairp(r1) ? xaBeA64PeepFoldAddAdd(ins, head(r1)) : null);
           if (al_eq(aa, sym("nop"))) {
-            return xaBeA64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+            return xaBeA64PeepRun(tail(r1), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
           } else if ((!(aa === null))) {
-            return xaBeA64PeepRun(cons(aa, tail(r1)), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+            return xaBeA64PeepRun(cons(aa, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
           } else {
             const folded = (pairp(r1) ? xaBeA64PeepFoldAddLoad(ins, head(r1)) : null);
             if ((!(folded === null))) {
-              const rd = nth(1n, folded);
-              const cm1 = ((copyM === null) ? null : xaBeA64PeepAlDelCopy(rd, copyM, null));
-              const am1 = ((andM === null) ? null : xaBeA64PeepAlDelAnd(rd, andM, null));
-              const sm1 = ((slotM === null) ? null : xaBeA64PeepAlDelSlotReg(rd, slotM, null));
-              return xaBeA64PeepRun(tail(r1), refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(folded, acc));
+              return xaBeA64PeepRun(cons(folded, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
             } else {
               const d = nth(1n, ins);
-              const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
-              const am1 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
-              const sm1 = (al_equal(nth(2n, ins), 29n) ? null : (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM));
-              return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
+              const rn = nth(2n, ins);
+              const imm = nth(3n, ins);
+              const sig = (((d < 31n) && (rn < 31n) && (!(d === rn)) && (!(rn === 29n))) ? [rn, op, imm] : null);
+              const cur = (((sig === null) || (andM === null)) ? null : xaBeA64PeepAlGet(d, andM));
+              if (((!(sig === null)) && al_equal(cur, sig))) {
+                return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+              } else {
+                const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
+                const am0 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
+                const am1 = ((sig === null) ? am0 : cons(cons(d, sig), am0));
+                const em1 = (((d < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(d, extM, null) : extM);
+                const fpRef = al_equal(rn, 29n);
+                const sm1 = (al_truthy(fpRef) ? null : (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM));
+                const qsm1 = (al_truthy(fpRef) ? null : qslotM);
+                return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qsm1, em1, cons(ins, acc));
+              }
             }
           }
+        }
+      }
+      case sym("ubfm"):
+      case sym("sbfm"):
+      {
+        const d = nth(1n, ins);
+        const rn = nth(2n, ins);
+        const immr = nth(3n, ins);
+        const imms = nth(4n, ins);
+        const retgt = xaBeA64PeepTryRetarget(ins, r1);
+        const shAlu = (((retgt === null) && pairp(r1)) ? xaBeA64PeepFoldShiftAlu(ins, head(r1)) : null);
+        if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if (((immr === 0n) &&
+          (d < 31n) &&
+          (rn < 31n) &&
+          (!(extM === null)) &&
+          al_truthy(xaBeA64PeepExtRedundantP(xaBeA64PeepAlGet(rn, extM), al_eq(op, sym("sbfm")), imms)))) {
+          if ((d === rn)) {
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          } else {
+            return xaBeA64PeepRun(cons([sym("mov-rr"), d, rn], r1), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          }
+        } else if ((al_eq(op, sym("ubfm")) &&
+          (imms === 63n) &&
+          (d < 31n) &&
+          (rn < 31n) &&
+          pairp(r1) &&
+          al_eq(head(head(r1)), sym("and-bm")) &&
+          al_equal(nth(1n, head(r1)), d) &&
+          al_equal(nth(2n, head(r1)), d) &&
+          al_equal(nth(3n, head(r1)), 0n) &&
+          (al_wrap((immr + nth(4n, head(r1)))) <= 63n))) {
+          return xaBeA64PeepRun(cons([sym("ubfm"), d, rn, immr, al_wrap((immr + nth(4n, head(r1))))], tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((!(shAlu === null))) {
+          return xaBeA64PeepRun(cons(shAlu, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else {
+          const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
+          const am1 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
+          const sm1 = (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM);
+          const em0 = (((d < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(d, extM, null) : extM);
+          const em1 = (
+            ((immr === 0n) && (d < 31n))
+              ? cons(cons(d, cons((al_eq(op, sym("sbfm")) ? sym("sext") : sym("zext")), imms)), em0)
+              : em0
+          );
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
         }
       }
       case sym("and-bm"):
@@ -3347,54 +4939,106 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       {
         const d = nth(1n, ins);
         const rn = nth(2n, ins);
-        if (((d < 31n) && (rn < 31n))) {
-          const sig = [rn, op, nth(3n, ins), nth(4n, ins)];
+        const immr = nth(3n, ins);
+        const imms = nth(4n, ins);
+        const retgt = xaBeA64PeepTryRetarget(ins, r1);
+        if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((al_eq(op, sym("and-bm")) &&
+          (immr === 0n) &&
+          (d < 31n) &&
+          (rn < 31n) &&
+          (!(extM === null)) &&
+          al_truthy(xaBeA64PeepExtRedundantP(xaBeA64PeepAlGet(rn, extM), null, imms)))) {
+          if ((d === rn)) {
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          } else {
+            return xaBeA64PeepRun(cons([sym("mov-rr"), d, rn], r1), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          }
+        } else if (((d < 31n) && (rn < 31n))) {
+          const sig = [rn, op, immr, imms];
           const cur = ((andM === null) ? null : xaBeA64PeepAlGet(d, andM));
           if (al_equal(cur, sig)) {
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
           } else {
             const cm1 = ((copyM === null) ? null : xaBeA64PeepAlDelCopy(d, copyM, null));
             const am0 = ((andM === null) ? null : xaBeA64PeepAlDelAnd(d, andM, null));
             const am1 = ((d === rn) ? am0 : cons(cons(d, sig), am0));
             const sm1 = ((slotM === null) ? null : xaBeA64PeepAlDelSlotReg(d, slotM, null));
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
+            const em0 = ((extM === null) ? null : xaBeA64PeepAlDelExt(d, extM, null));
+            const em1 = (
+              (al_eq(op, sym("and-bm")) && (immr === 0n))
+                ? cons(cons(d, cons(sym("zext"), imms)), em0)
+                : em0
+            );
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
           }
         } else if ((d < 31n)) {
           const cm1 = ((copyM === null) ? null : xaBeA64PeepAlDelCopy(d, copyM, null));
           const am1 = ((andM === null) ? null : xaBeA64PeepAlDelAnd(d, andM, null));
           const sm1 = ((slotM === null) ? null : xaBeA64PeepAlDelSlotReg(d, slotM, null));
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
+          const em0 = ((extM === null) ? null : xaBeA64PeepAlDelExt(d, extM, null));
+          const em1 = (
+            (al_eq(op, sym("and-bm")) && (immr === 0n))
+              ? cons(cons(d, cons(sym("zext"), imms)), em0)
+              : em0
+          );
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
+        }
+      }
+      case sym("mul"):
+      {
+        const retgt = xaBeA64PeepTryRetarget(ins, r1);
+        const ma = (((retgt === null) && pairp(r1)) ? xaBeA64PeepFoldMulAdd(ins, head(r1)) : null);
+        if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else if ((!(ma === null))) {
+          return xaBeA64PeepRun(cons(ma, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else {
+          const d = nth(1n, ins);
+          const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
+          const am1 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
+          const sm1 = (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM);
+          const em1 = (((d < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(d, extM, null) : extM);
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
         }
       }
       case sym("ldur-x"):
       {
-        const rt = nth(1n, ins);
-        const rn = nth(2n, ins);
-        const off = nth(3n, ins);
-        if ((al_equal(rn, 29n) && (rt < 31n) && (off < 0n) && (off >= safeSlotMin))) {
-          const cached = ((slotM === null) ? null : xaBeA64PeepAlGet(off, slotM));
-          if (((!(cached === null)) && (cached === rt))) {
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
-          } else if ((!(cached === null))) {
-            return xaBeA64PeepRun(cons([sym("mov-rr"), rt, cached], r1), refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
-          } else {
-            const cm1 = ((copyM === null) ? null : xaBeA64PeepAlDelCopy(rt, copyM, null));
-            const am1 = ((andM === null) ? null : xaBeA64PeepAlDelAnd(rt, andM, null));
-            const sm0 = (
-              (slotM === null)
-                ? null
-                : xaBeA64PeepAlDelSlotReg(rt, xaBeA64PeepAlDelSlotOff(off, slotM, null), null)
-            );
-            const sm1 = ((rt === 29n) ? sm0 : cons(cons(off, rt), sm0));
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
-          }
+        const retgt = xaBeA64PeepTryRetarget(ins, r1);
+        if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
         } else {
-          const cm1 = (((rt < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(rt, copyM, null) : copyM);
-          const am1 = (((rt < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(rt, andM, null) : andM);
-          const sm1 = (((rt < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(rt, slotM, null) : slotM);
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
+          const rt = nth(1n, ins);
+          const rn = nth(2n, ins);
+          const off = nth(3n, ins);
+          if ((al_equal(rn, 29n) && (rt < 31n) && (off < 0n) && (off >= safeSlotMin))) {
+            const cached = ((slotM === null) ? null : xaBeA64PeepAlGet(off, slotM));
+            if (((!(cached === null)) && (cached === rt))) {
+              return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+            } else if ((!(cached === null))) {
+              return xaBeA64PeepRun(cons([sym("mov-rr"), rt, cached], r1), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+            } else {
+              const cm1 = ((copyM === null) ? null : xaBeA64PeepAlDelCopy(rt, copyM, null));
+              const am1 = ((andM === null) ? null : xaBeA64PeepAlDelAnd(rt, andM, null));
+              const sm0 = (
+                (slotM === null)
+                  ? null
+                  : xaBeA64PeepAlDelSlotReg(rt, xaBeA64PeepAlDelSlotOff(off, slotM, null), null)
+              );
+              const sm1 = ((rt === 29n) ? sm0 : cons(cons(off, rt), sm0));
+              const em1 = ((extM === null) ? null : xaBeA64PeepAlDelExt(rt, extM, null));
+              return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
+            }
+          } else {
+            const cm1 = (((rt < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(rt, copyM, null) : copyM);
+            const am1 = (((rt < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(rt, andM, null) : andM);
+            const sm1 = (((rt < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(rt, slotM, null) : slotM);
+            const em1 = (((rt < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(rt, extM, null) : extM);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
+          }
         }
       }
       case sym("stur-x"):
@@ -3403,24 +5047,70 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
         const rn = nth(2n, ins);
         const off = nth(3n, ins);
         if ((!(al_equal(rn, 29n)))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
         } else if (((off < 0n) && (off >= safeSlotMin))) {
           const cached = ((slotM === null) ? null : xaBeA64PeepAlGet(off, slotM));
           if (((rt < 31n) && (!(cached === null)) && (cached === rt))) {
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
           } else {
             const sm0 = ((slotM === null) ? null : xaBeA64PeepAlDelSlotOff(off, slotM, null));
             const sm1 = (((rt < 31n) && (!(rt === 29n))) ? cons(cons(off, rt), sm0) : sm0);
-            return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, sm1, cons(ins, acc));
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, sm1, null, extM, cons(ins, acc));
           }
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, null, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, null, null, extM, cons(ins, acc));
+        }
+      }
+      case sym("ldur-q"):
+      {
+        const rt = nth(1n, ins);
+        const rn = nth(2n, ins);
+        const off = nth(3n, ins);
+        if ((al_equal(rn, 29n) && (off < 0n) && (off >= safeSlotMin))) {
+          const cached = ((qslotM === null) ? null : xaBeA64PeepAlGet(off, qslotM));
+          if (((!(cached === null)) && (cached === rt))) {
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          } else if ((!(cached === null))) {
+            const qsm1 = xaBeA64PeepAlDelSlotReg(rt, qslotM, null);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qsm1, extM, cons([sym("v-mov"), rt, cached], acc));
+          } else {
+            const qsm0 = (
+              (qslotM === null)
+                ? null
+                : xaBeA64PeepAlDelSlotReg(rt, xaBeA64PeepAlDelSlotOff(off, qslotM, null), null)
+            );
+            const qsm1 = cons(cons(off, rt), qsm0);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qsm1, extM, cons(ins, acc));
+          }
+        } else {
+          const qsm1 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotReg(rt, qslotM, null));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qsm1, extM, cons(ins, acc));
+        }
+      }
+      case sym("stur-q"):
+      {
+        const rt = nth(1n, ins);
+        const rn = nth(2n, ins);
+        const off = nth(3n, ins);
+        if ((!(al_equal(rn, 29n)))) {
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
+        } else if (((off < 0n) && (off >= safeSlotMin))) {
+          const cached = ((qslotM === null) ? null : xaBeA64PeepAlGet(off, qslotM));
+          if (((!(cached === null)) && (cached === rt))) {
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          } else {
+            const qsm0 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotOff(off, qslotM, null));
+            const qsm1 = cons(cons(off, rt), qsm0);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, null, qsm1, extM, cons(ins, acc));
+          }
+        } else {
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, null, null, extM, cons(ins, acc));
         }
       }
       case sym("cmn-i"):
       case sym("cmp-r"):
       case sym("cmp-sp"):
-      case sym("tst-bm"):
+      case sym("cmp-r-asr63"):
       case sym("tst-bm0"):
       case sym("tst-r"):
       case sym("fcmp-d"):
@@ -3430,12 +5120,14 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("cbnz-far"):
       case sym("tbz-far"):
       case sym("tbnz-far"):
+      {
+        return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
+      }
       case sym("ldr-d"):
       case sym("ldur-d"):
       case sym("ldr-s"):
       case sym("ldur-s"):
       case sym("ldr-q"):
-      case sym("ldur-q"):
       case sym("ldr-rd"):
       case sym("ldr-rs"):
       case sym("ldr-rq"):
@@ -3458,6 +5150,21 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("fcvt-sd"):
       case sym("fmov-ss"):
       case sym("fmov-sx"):
+      case sym("cnt-8b"):
+      case sym("addv-8b"):
+      case sym("v-mov"):
+      case sym("v-fcvtl"):
+      case sym("v-fcvtl2"):
+      case sym("v-sxtl"):
+      case sym("v-addp-d"):
+      case sym("v-faddp-d"):
+      case sym("v-dup-s"):
+      case sym("v-dup-d"):
+      case sym("v-movi0"):
+      {
+        const qsm1 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotReg(nth(1n, ins), qslotM, null));
+        return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qsm1, extM, cons(ins, acc));
+      }
       case sym("v-add"):
       case sym("v-mul"):
       case sym("v-mla"):
@@ -3467,24 +5174,37 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("v-fmla"):
       case sym("v-fcmeq"):
       case sym("v-orr"):
-      case sym("v-mov"):
-      case sym("v-fcvtl"):
-      case sym("v-fcvtl2"):
-      case sym("v-sxtl"):
       case sym("v-ushr"):
       case sym("v-usra"):
       case sym("v-addv"):
       case sym("v-sminv"):
       case sym("v-smaxv"):
-      case sym("v-addp-d"):
-      case sym("v-faddp-d"):
       case sym("v-dup-gpr"):
       case sym("v-dup-elt"):
-      case sym("v-dup-s"):
-      case sym("v-dup-d"):
-      case sym("v-movi0"):
       {
-        return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+        const qsm1 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotReg(nth(2n, ins), qslotM, null));
+        return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qsm1, extM, cons(ins, acc));
+      }
+      case sym("ldp-d-off"):
+      case sym("ldp-q-off"):
+      {
+        const qsm0 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotReg(nth(1n, ins), qslotM, null));
+        const qsm1 = ((qsm0 === null) ? null : xaBeA64PeepAlDelSlotReg(nth(2n, ins), qsm0, null));
+        return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qsm1, extM, cons(ins, acc));
+      }
+      case sym("ldp-off"):
+      {
+        const r0 = nth(1n, ins);
+        const r2 = nth(2n, ins);
+        const cm0 = (((r0 < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(r0, copyM, null) : copyM);
+        const cm1 = (((r2 < 31n) && (!(cm0 === null))) ? xaBeA64PeepAlDelCopy(r2, cm0, null) : cm0);
+        const am0 = (((r0 < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(r0, andM, null) : andM);
+        const am1 = (((r2 < 31n) && (!(am0 === null))) ? xaBeA64PeepAlDelAnd(r2, am0, null) : am0);
+        const sm0 = (((r0 < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(r0, slotM, null) : slotM);
+        const sm1 = (((r2 < 31n) && (!(sm0 === null))) ? xaBeA64PeepAlDelSlotReg(r2, sm0, null) : sm0);
+        const em0 = (((r0 < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(r0, extM, null) : extM);
+        const em1 = (((r2 < 31n) && (!(em0 === null))) ? xaBeA64PeepAlDelExt(r2, em0, null) : em0);
+        return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
       }
       case sym("str-x"):
       case sym("str-w"):
@@ -3498,12 +5218,11 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("str-s"):
       case sym("stur-s"):
       case sym("str-q"):
-      case sym("stur-q"):
       {
         if ((!(al_equal(nth(2n, ins), 29n)))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, null, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, null, null, extM, cons(ins, acc));
         }
       }
       case sym("str-rx"):
@@ -3515,57 +5234,113 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("str-rq"):
       {
         if ((al_equal(nth(2n, ins), 29n) || al_equal(nth(3n, ins), 29n))) {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, null, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, null, null, extM, cons(ins, acc));
         } else {
-          return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, cons(ins, acc));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
         }
       }
       case sym("stp-off"):
+      case sym("stp-d-off"):
+      case sym("stp-q-off"):
       {
-        return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, null, cons(ins, acc));
+        if ((!(al_equal(nth(3n, ins), 29n)))) {
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, cons(ins, acc));
+        } else {
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, null, null, extM, cons(ins, acc));
+        }
       }
       case sym("movz"):
       case sym("movn"):
+      {
+        const retgt = xaBeA64PeepTryRetarget(ins, r1);
+        if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else {
+          const d = nth(1n, ins);
+          const sig = (((d < 31n) && (!(d === 29n))) ? [-1n, op, nth(2n, ins), nth(3n, ins)] : null);
+          const cur = (((sig === null) || (andM === null)) ? null : xaBeA64PeepAlGet(d, andM));
+          if (((!(sig === null)) && al_equal(cur, sig))) {
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          } else {
+            const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
+            const am0 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
+            const am1 = ((sig === null) ? am0 : cons(cons(d, sig), am0));
+            const sm1 = (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM);
+            const em1 = (((d < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(d, extM, null) : extM);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qslotM, em1, cons(ins, acc));
+          }
+        }
+      }
+      case sym("add-r"):
+      case sym("add-r-lsl"):
+      {
+        const rx = (pairp(r1) ? xaBeA64PeepFoldAddrRx(ins, head(r1), tail(r1)) : null);
+        if ((!(rx === null))) {
+          return xaBeA64PeepRun(cons(rx, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else {
+          const retgt = xaBeA64PeepTryRetarget(ins, r1);
+          if ((!(retgt === null))) {
+            return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+          } else {
+            const d = nth(1n, ins);
+            const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
+            const am1 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
+            const fpRef = (al_equal(nth(2n, ins), 29n) || al_equal(nth(3n, ins), 29n));
+            const sm1 = (al_truthy(fpRef) ? null : (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM));
+            const qsm1 = (al_truthy(fpRef) ? null : qslotM);
+            const em1 = (((d < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(d, extM, null) : extM);
+            return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qsm1, em1, cons(ins, acc));
+          }
+        }
+      }
       case sym("movk"):
       case sym("add-i12"):
       case sym("sub-i12"):
       case sym("adds-i"):
       case sym("subs-i"):
-      case sym("add-r"):
       case sym("sub-r"):
       case sym("adds-r"):
       case sym("subs-r"):
-      case sym("add-r-lsl"):
-      case sym("sub-r-lsl"):
       case sym("add-r-lsr"):
       case sym("add-r-asr"):
-      case sym("mul"):
+      case sym("sub-r-lsl"):
+      case sym("sub-r-lsr"):
+      case sym("sub-r-asr"):
+      case sym("and-r"):
+      case sym("orr-r"):
+      case sym("eor-r"):
+      case sym("orn-r"):
+      case sym("and-r-lsl"):
+      case sym("and-r-lsr"):
+      case sym("and-r-asr"):
+      case sym("orr-r-lsl"):
+      case sym("orr-r-lsr"):
+      case sym("orr-r-asr"):
+      case sym("eor-r-lsl"):
+      case sym("eor-r-lsr"):
+      case sym("eor-r-asr"):
       case sym("smulh"):
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
       case sym("madd"):
       case sym("msub"):
-      case sym("and-r"):
-      case sym("orr-r"):
-      case sym("eor-r"):
-      case sym("orn-r"):
       case sym("orr-bm"):
       case sym("orr-bm0"):
       case sym("eor-bm"):
       case sym("eor-bm0"):
-      case sym("lsl-v"):
-      case sym("lsr-v"):
-      case sym("asr-v"):
-      case sym("ubfm"):
-      case sym("sbfm"):
-      case sym("extr"):
+      case sym("lslv"):
+      case sym("lsrv"):
+      case sym("asrv"):
       case sym("rorv"):
+      case sym("rorv32"):
+      case sym("ror-i32"):
       case sym("rbit"):
       case sym("clz"):
       case sym("rev"):
       case sym("rev32"):
-      case sym("rev16"):
+      case sym("neg-r"):
+      case sym("mvn-r"):
       case sym("cset"):
       case sym("csel"):
       case sym("adr-lbl"):
@@ -3600,31 +5375,48 @@ function xaBeA64PeepRun(xs, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, acc
       case sym("ldr-rb"):
       case sym("ldrsb-rx"):
       {
-        const d = nth(1n, ins);
-        const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
-        const am1 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
-        const sm1 = ((((al_eq(op, sym("add-r")) ||
-              al_eq(op, sym("sub-r")) ||
-              al_eq(op, sym("add-i12")) ||
-              al_eq(op, sym("sub-i12"))) &&
-            al_equal(nth(2n, ins), 29n)) ||
-          (al_eq(op, sym("add-r")) && al_equal(nth(3n, ins), 29n))) ? null : (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM));
-        return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, cm1, am1, sm1, cons(ins, acc));
+        const retgt = (al_eq(op, sym("movk")) ? null : xaBeA64PeepTryRetarget(ins, r1));
+        if ((!(retgt === null))) {
+          return xaBeA64PeepRun(cons(retgt, tail(r1)), info, safeSlotMin, hasJtblP, copyM, andM, slotM, qslotM, extM, acc);
+        } else {
+          const d = nth(1n, ins);
+          const cm1 = (((d < 31n) && (!(copyM === null))) ? xaBeA64PeepAlDelCopy(d, copyM, null) : copyM);
+          const am1 = (((d < 31n) && (!(andM === null))) ? xaBeA64PeepAlDelAnd(d, andM, null) : andM);
+          const fpRef = (
+            (
+              (
+                al_eq(op, sym("add-r")) ||
+                (al_eq(op, sym("sub-r")) || (al_eq(op, sym("add-i12")) || al_eq(op, sym("sub-i12"))))
+              ) &&
+              al_equal(nth(2n, ins), 29n)
+            ) ||
+            (al_eq(op, sym("add-r")) && al_equal(nth(3n, ins), 29n))
+          );
+          const sm1 = (al_truthy(fpRef) ? null : (((d < 31n) && (!(slotM === null))) ? xaBeA64PeepAlDelSlotReg(d, slotM, null) : slotM));
+          const qsm1 = (al_truthy(fpRef) ? null : qslotM);
+          const em0 = (((d < 31n) && (!(extM === null))) ? xaBeA64PeepAlDelExt(d, extM, null) : extM);
+          const oext = ((d < 31n) ? xaBeA64PeepOpExt(op) : null);
+          const em1 = ((oext === null) ? em0 : cons(cons(d, oext), em0));
+          return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, cm1, am1, sm1, qsm1, em1, cons(ins, acc));
+        }
       }
       default:
       {
-        return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, null, null, null, cons(ins, acc));
+        return xaBeA64PeepRun(r1, info, safeSlotMin, hasJtblP, null, null, null, null, null, cons(ins, acc));
       }
     }
   }
 }
 
+/** Run jump-threading, local peephole optimization, and adjacent LDP/STP pairing on an AArch64 IR list. */
 function xaBeA64PeepholeEx(irList, safeSlotMin, hasJtblP) {
   if ((irList === null)) {
     return irList;
   } else {
-    const refM = xaBeA64PeepCountRefs(irList, new Map());
-    return xaBeA64PeepRun(irList, refM, safeSlotMin, hasJtblP, null, null, null, null);
+    const ir1 = xaBeA64PeepThreadJmps(irList);
+    const info = xaBeA64PeepLabelInfo(ir1, new Map(), new Map(), new Map());
+    const ir2 = xaBeA64PeepRun(ir1, info, safeSlotMin, hasJtblP, null, null, null, null, null, null);
+    return xaBeA64PeepPairLdst(ir2, null);
   }
 }
 
@@ -5618,6 +7410,7 @@ function xaBeA64ScanBlkFrame(insts, i, n, mx, hc) {
   }
 }
 
+/** Scan all blocks and terminators to find max call-staging need and whether the function requires a call frame. */
 function xaBeA64ScanFnFrame(blks, i, n, mx, hc) {
   if ((i >= n)) {
     return cons(mx, hc);
@@ -5754,7 +7547,7 @@ function xaBeA64BuildFrameOpts(airFn, mfn, raRes, vrepM, forceFrameP) {
   const stageStart = effNgcRa;
   const rscan = xaBeA64ScanRawSlots(vregs, 0n, nv, locMap, new Map(), -1n);
   const simdM = head(rscan);
-  const maxRawIdx = tail(rscan);
+  const maxRawIdx = xaBeA64PlanMaxRaw(xaAirRaResSavePlan(raRes), tail(rscan));
   const hasRaw = al_bool((maxRawIdx >= 0n));
   const profH = xaAirVGetAttr(xaAirFnAttrs(airFn), "prof-fid");
   const profFid = (((!(profH === null)) && numberp(tail(profH))) ? tail(profH) : null);
@@ -6577,6 +8370,7 @@ function xaBeA64MoveOpToXloc(dstXloc, op, locMap, vmap, fr, boxIntP, dataMap, st
   }
 }
 
+/** Classify an AIR-L opcode's fixed AArch64 input register constraint family (0 none, 1 memcpy/memset, 2 l.sys). */
 function xaBeA64MirUseKind(opstr) {
   const n = al_len(opstr);
   if (((n < 5n) || (!(al_at(opstr, 0n) === 108n)))) {
@@ -6620,6 +8414,7 @@ function xaBeA64MirMkUseCfg(opstr, target, fixedCallP, retP) {
   return [ukind, argRegs, tfp, fixedCallP, nTargs];
 }
 
+/** Fast path translating AIR operand uses with no fixed-register constraints into `'any`/`'fp` MIR use descriptors. */
 function xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, acc) {
   if ((rawArgs === null)) {
     return reverse(acc);
@@ -6705,6 +8500,7 @@ function xaBeA64MirBuildDefsLoop(dvids, idx, vrepM, sysP, trets, nTrets, tfp, ca
   }
 }
 
+/** Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers. */
 function xaBeA64MirBuildDefs(dvids, idx, vrepM, opstr, target, callP, retP, gidx, fidx, acc) {
   const callOrRet = (al_truthy(callP) ? callP : retP);
   const sysP = (al_bool((!al_truthy(callOrRet))) && al_equal(opstr, "l.sys"));
@@ -6712,6 +8508,29 @@ function xaBeA64MirBuildDefs(dvids, idx, vrepM, opstr, target, callP, retP, gidx
   const nTrets = (al_truthy(callOrRet) ? xaListLen(trets) : 0n);
   const tfp = (al_truthy(callOrRet) ? xaAirRaTgtFp(target) : null);
   return xaBeA64MirBuildDefsLoop(dvids, idx, vrepM, sysP, trets, nTrets, tfp, callOrRet, gidx, fidx, acc);
+}
+
+/** Return true when plain `l.alloc` arguments qualify for the constant-size bump-pointer fast path. */
+function xaBeA64AllocConstFastP(args) {
+  if (((args === null) || (tail(args) === null))) {
+    return null;
+  } else {
+    const opSz = nth(0n, args);
+    const opHdr = nth(1n, args);
+    const szImmP = (al_eq(xaAirVOpTag(opSz), sym("imm-i")) ? xaBeA64I32Fits(xaAirVOpArg1(opSz)) : null);
+    const immRawSz = (al_truthy(szImmP) ? xaAirVOpArg1(opSz) : 0n);
+    return (
+      al_truthy(szImmP)
+        ? (
+          al_bool((immRawSz > 0n)) &&
+          (
+            al_bool((immRawSz <= 536870912n)) &&
+            (al_bool((al_mod(immRawSz, 8n) === 0n)) && al_eq(xaAirVOpTag(opHdr), sym("imm-i")))
+          )
+        )
+        : null
+    );
+  }
 }
 
 /** Lower one AIR instruction into an RA MIR instruction with safepoint/call/arena/catch flags and clobbers. */
@@ -6723,12 +8542,14 @@ function xaBeA64MirInst(ins, vmap, vrepM, target, allCallerClobs) {
   if ((c0 === 108n)) {
     const c2 = ((al_len(opstr) > 2n) ? al_at(opstr, 2n) : 0n);
     const allocP = (al_bool((c2 === 97n)) && (al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill")));
+    const coldAllocP = (al_truthy(allocP) ? al_equal(opstr, "l.alloc") : null);
+    const coldConstP = (al_truthy(coldAllocP) ? xaBeA64AllocConstFastP(rawArgs) : null);
     const wbP = (al_bool((c2 === 115n)) && al_equal(opstr, "l.store.wb"));
     const memsetP = (al_bool((c2 === 109n)) && al_equal(opstr, "l.memset"));
     const memcpyP = (al_bool((c2 === 109n)) && al_equal(opstr, "l.memcpy"));
     const sysP = (al_bool((c2 === 115n)) && al_equal(opstr, "l.sys"));
-    const flags = (al_truthy(allocP) ? 1n : 0n);
-    const clobbers = ((al_truthy(allocP) || al_truthy(wbP) || al_truthy(memsetP)) ? allCallerClobs : (al_truthy(sysP) ? ["x0", "x1", "x2", "x3", "x4", "x5", "x8"] : (al_truthy(memcpyP) ? ["x0", "x1", "x2", "x3"] : null)));
+    const flags = (al_truthy(coldAllocP) ? 257n : (al_truthy(allocP) ? 1n : 0n));
+    const clobbers = (al_truthy(coldConstP) ? null : (al_truthy(coldAllocP) ? ["x0", "x1"] : ((al_truthy(allocP) || al_truthy(wbP) || al_truthy(memsetP)) ? allCallerClobs : (al_truthy(sysP) ? ["x0", "x1", "x2", "x3", "x4", "x5", "x8"] : (al_truthy(memcpyP) ? ["x0", "x1", "x2", "x3"] : null)))));
     const ukind = ((al_truthy(memcpyP) || al_truthy(memsetP)) ? 1n : (al_truthy(sysP) ? 2n : 0n));
     const uses = (
       (ukind === 0n)
@@ -6873,6 +8694,7 @@ function xaBeA64MirInstsLoop(insts, i, n, vmap, vrepM, target, allCallerClobs, a
   }
 }
 
+/** Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask. */
 function xaBeA64MirInstsRev(insts, i, n, vmap, vrepM, target, allCallerClobs, acc, fmask) {
   if ((i >= n)) {
     return cons(acc, fmask);
@@ -7042,7 +8864,16 @@ function xaBeA64InitNilSlotsLoop(idx, lim, st) {
   }
 }
 
-/** Save raw callee-saved GPRs or FPRs to their frame slots, pairing adjacent GPRs into `stp-off` when in range. */
+/** Pair each callee-saved root GPR with its counted GC slot offset (`-16, -24, ...`). */
+function xaBeA64RootRegOffs(regs, idx, acc) {
+  if ((regs === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeA64RootRegOffs(tail(regs), al_wrap((idx + 1n)), cons(cons(head(regs), xaBeA64GcSlotOff(idx)), acc));
+  }
+}
+
+/** Save raw callee-saved GPRs or FPRs to their frame slots, pairing adjacent GPR/FP slots into `stp-off`/`stp-d-off`. */
 function xaBeA64SaveRawPairs(wk, pairs, st) {
   if ((pairs === null)) {
     return st;
@@ -7050,12 +8881,13 @@ function xaBeA64SaveRawPairs(wk, pairs, st) {
     const p0 = head(pairs);
     const r0 = (al_eq(wk, sym("d")) ? xaBeA64FprId(head(p0)) : xaBeA64GprId(head(p0)));
     const off0 = tail(p0);
-    if ((al_eq(wk, sym("x")) && pairp(tail(pairs)))) {
+    if (((al_eq(wk, sym("x")) || al_eq(wk, sym("d"))) && pairp(tail(pairs)))) {
       const p1 = head(tail(pairs));
-      const r1 = xaBeA64GprId(head(p1));
+      const r1 = (al_eq(wk, sym("d")) ? xaBeA64FprId(head(p1)) : xaBeA64GprId(head(p1)));
       const off1 = tail(p1);
+      const pop = (al_eq(wk, sym("d")) ? sym("stp-d-off") : sym("stp-off"));
       if (((off1 === al_wrap((off0 - 8n))) && (off1 >= -512n) && (off1 <= 504n) && ((off1 & 7n) === 0n))) {
-        return xaBeA64SaveRawPairs(wk, tail(tail(pairs)), xaBeA64Emit([sym("stp-off"), r1, r0, 29n, al_div(off1, 8n)], st));
+        return xaBeA64SaveRawPairs(wk, tail(tail(pairs)), xaBeA64Emit([pop, r1, r0, 29n, al_div(off1, 8n)], st));
       } else {
         return xaBeA64SaveRawPairs(wk, tail(pairs), xaBeA64EmitStoreOff(wk, r0, 29n, off0, 17n, st));
       }
@@ -7086,7 +8918,7 @@ function xaBeA64RestoreRootsCounted(regs, idx, st) {
   }
 }
 
-/** Restore raw callee-saved GPRs or FPRs from their frame slots, pairing adjacent GPR loads via `ldp-off`. */
+/** Restore raw callee-saved GPRs or FPRs from their frame slots, pairing adjacent GPR/FP loads via `ldp-off`/`ldp-d-off`. */
 function xaBeA64RestoreRawPairs(wk, pairs, st) {
   if ((pairs === null)) {
     return st;
@@ -7094,16 +8926,17 @@ function xaBeA64RestoreRawPairs(wk, pairs, st) {
     const p0 = head(pairs);
     const r0 = (al_eq(wk, sym("d")) ? xaBeA64FprId(head(p0)) : xaBeA64GprId(head(p0)));
     const off0 = tail(p0);
-    if ((al_eq(wk, sym("x")) && pairp(tail(pairs)))) {
+    if (((al_eq(wk, sym("x")) || al_eq(wk, sym("d"))) && pairp(tail(pairs)))) {
       const p1 = head(tail(pairs));
-      const r1 = xaBeA64GprId(head(p1));
+      const r1 = (al_eq(wk, sym("d")) ? xaBeA64FprId(head(p1)) : xaBeA64GprId(head(p1)));
       const off1 = tail(p1);
+      const pop = (al_eq(wk, sym("d")) ? sym("ldp-d-off") : sym("ldp-off"));
       if (((!(r0 === r1)) &&
         (off1 === al_wrap((off0 - 8n))) &&
         (off1 >= -512n) &&
         (off1 <= 504n) &&
         ((off1 & 7n) === 0n))) {
-        return xaBeA64RestoreRawPairs(wk, tail(tail(pairs)), xaBeA64Emit([sym("ldp-off"), r1, r0, 29n, al_div(off1, 8n)], st));
+        return xaBeA64RestoreRawPairs(wk, tail(tail(pairs)), xaBeA64Emit([pop, r1, r0, 29n, al_div(off1, 8n)], st));
       } else {
         return xaBeA64RestoreRawPairs(wk, tail(pairs), xaBeA64EmitLoadOff(wk, r0, 29n, off0, 17n, st));
       }
@@ -7256,32 +9089,34 @@ function xaBeA64EmitPrologueOpts(fnLbl, aliases, noguardP, fr, st) {
   if (al_truthy(framelessP)) {
     return st1;
   } else {
-    const st2 = (() => {
+    const hdrN = (al_truthy(countedP) ? nTot : 0n);
+    const st2a = (() => {
       const __th_1 = st1;
       const __th_2 = xaBeA64Emit([sym("stp-pre"), 29n, 30n, 31n, -2n], __th_1);
       const __th_3 = xaBeA64Emit([sym("mov-rr"), 29n, 31n], __th_2);
-      const __th_4 = xaBeA64SubSp(totBelow, __th_3);
-      const __th_5 = xaBeA64EmitImm64(16n, (al_truthy(countedP) ? nTot : 0n), __th_4);
-      return xaBeA64Emit([sym("stur-x"), 16n, 29n, -8n], __th_5);
+      return xaBeA64SubSp(totBelow, __th_3);
     })();
-    const st3 = (
-      al_truthy(countedP)
-        ? (() => {
-          const s3a = xaBeA64SaveRegsOntoGc(savedRoots, 0n, st2);
-          if ((nTot > kRoots)) {
-            const __th_1 = s3a;
-            const __th_2 = xaBeA64Emit([sym("movz"), 16n, 7n, 0n], __th_1);
-            return xaBeA64InitNilSlotsLoop(kRoots, nTot, __th_2);
-          } else {
-            return s3a;
-          }
+    const st2 = (
+      (hdrN === 0n)
+        ? xaBeA64Emit([sym("stur-x"), 31n, 29n, -8n], st2a)
+        : (() => {
+          const __th_1 = st2a;
+          const __th_2 = xaBeA64EmitImm64(16n, hdrN, __th_1);
+          return xaBeA64Emit([sym("stur-x"), 16n, 29n, -8n], __th_2);
         })()
-        : xaBeA64SaveRawPairs(sym("x"), xaBeA64FrSavedRawOffs(fr), st2)
     );
+    const st3 = ((al_truthy(countedP) && (nTot === kRoots)) ? xaBeA64SaveRawPairs(sym("x"), xaAppendFast(xaBeA64RootRegOffs(savedRoots, 0n, null), xaBeA64FrSavedRawsave(fr)), st2) : (al_truthy(countedP) ? (() => {
+      const s3a = xaBeA64SaveRegsOntoGc(savedRoots, 0n, st2);
+      const s3b = (() => {
+        const __th_1 = s3a;
+        const __th_2 = xaBeA64Emit([sym("movz"), 16n, 7n, 0n], __th_1);
+        return xaBeA64InitNilSlotsLoop(kRoots, nTot, __th_2);
+      })();
+      return xaBeA64SaveRawPairs(sym("x"), xaBeA64FrSavedRawsave(fr), s3b);
+    })() : xaBeA64SaveRawPairs(sym("x"), xaAppendFast(xaBeA64FrSavedRawOffs(fr), xaBeA64FrSavedRawsave(fr)), st2)));
     const __th_1 = st3;
-    const __th_2 = xaBeA64SaveRawPairs(sym("x"), xaBeA64FrSavedRawsave(fr), __th_1);
-    const __th_3 = xaBeA64SaveRawPairs(sym("d"), xaBeA64FrSavedFpsave(fr), __th_2);
-    return xaBeA64EmitProfEntry(fr, __th_3);
+    const __th_2 = xaBeA64SaveRawPairs(sym("d"), xaBeA64FrSavedFpsave(fr), __th_1);
+    return xaBeA64EmitProfEntry(fr, __th_2);
   }
 }
 
@@ -7290,13 +9125,16 @@ function xaBeA64EmitEpilogue(fr, st) {
   if (al_truthy(xaBeA64FrFramelessP(fr))) {
     return st;
   } else {
-    const st1 = (
-      al_truthy(xaBeA64FrCountedP(fr))
-        ? xaBeA64RestoreRootsCounted(xaBeA64FrSavedRoots(fr), 0n, st)
-        : xaBeA64RestoreRawPairs(sym("x"), xaBeA64FrSavedRawOffs(fr), st)
+    const gprPairs = xaAppendFast(
+      (
+        al_truthy(xaBeA64FrCountedP(fr))
+          ? xaBeA64RootRegOffs(xaBeA64FrSavedRoots(fr), 0n, null)
+          : xaBeA64FrSavedRawOffs(fr)
+      ),
+      xaBeA64FrSavedRawsave(fr)
     );
-    const __th_1 = st1;
-    const __th_2 = xaBeA64RestoreRawPairs(sym("x"), xaBeA64FrSavedRawsave(fr), __th_1);
+    const __th_1 = st;
+    const __th_2 = xaBeA64RestoreRawPairs(sym("x"), gprPairs, __th_1);
     const __th_3 = xaBeA64RestoreRawPairs(sym("d"), xaBeA64FrSavedFpsave(fr), __th_2);
     const __th_4 = xaBeA64Emit([sym("mov-rr"), 31n, 29n], __th_3);
     return xaBeA64Emit([sym("ldp-post"), 29n, 30n, 31n, 2n], __th_4);
@@ -7493,7 +9331,20 @@ function xaBeA64EmitAluGpr(rrOp, kind, dstXloc, opA, opB, dty, locMap, vmap, fr,
       : null
   );
   const rD = ((dg >= 0n) ? dg : 16n);
-  if ((!(asImm === null))) {
+  if ((al_eq(kind, sym("sub")) &&
+    al_eq(xaAirVOpTag(lhs), sym("imm-i")) &&
+    al_equal(xaAirVOpArg1(lhs), 0n))) {
+    const rb = ((rg >= 0n) ? rg : rD);
+    const __th_1 = ((rg >= 0n) ? st : xaBeA64LoadOpGpr(rhs, rD, locMap, vmap, fr, null, dataMap, st));
+    const __th_2 = xaBeA64Emit([sym("neg-r"), rD, rb], __th_1);
+    const __th_3 = xaBeA64WrapRegWidth(rD, dty, true, __th_2);
+    return xaBeA64StoreGpr(dstXloc, rD, __th_3);
+  } else if ((al_truthy(isAddsub) &&
+    al_truthy(rImmP) &&
+    al_equal(rImm, 0n) &&
+    (!(al_equal(dty, "i8") || al_equal(dty, "i16") || al_equal(dty, "i32") || al_equal(dty, "b1"))))) {
+    return xaBeA64MoveOpToXloc(dstXloc, lhs, locMap, vmap, fr, null, dataMap, st);
+  } else if ((!(asImm === null))) {
     const ra = ((lg >= 0n) ? lg : 16n);
     const __th_1 = ((lg >= 0n) ? st : xaBeA64LoadOpGpr(lhs, ra, locMap, vmap, fr, null, dataMap, st));
     const __th_2 = xaBeA64Emit([head(asImm), rD, ra, tail(asImm)], __th_1);
@@ -7677,6 +9528,7 @@ function xaBeA64EmitAluOvfCore(opKind, dRes, dFlag, matFlagP, opA, opB, locMap, 
   }
 }
 
+/** Reverse an AArch64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown. */
 function xaBeA64SwapCc(cc) {
   if (al_equal(cc, "eq")) {
     return "eq";
@@ -7703,6 +9555,7 @@ function xaBeA64SwapCc(cc) {
   }
 }
 
+/** Emit integer comparison into NZCV flags, swapping operands to fold a 12-bit LHS immediate, returning `(eff-cc . st)`. */
 function xaBeA64EmitCmpFlagsCc(cc0, forbid, opA0, opB0, locMap, vmap, fr, dataMap, st) {
   const aImm0 = (al_eq(xaAirVOpTag(opA0), sym("imm-i")) ? xaAirVOpArg1(opA0) : null);
   const swapCc = (
@@ -7891,10 +9744,9 @@ function xaBeA64EmitDivrem(opstr, d0Ty, dstXloc, opA, opB, locMap, vmap, fr, dat
   const ldivz = head(lzR);
   const s4 = (() => {
     const __th_1 = tail(lzR);
-    const __th_2 = xaBeA64Emit([sym("cmp-i"), rb, 0n], __th_1);
-    const __th_3 = xaBeA64Emit([sym("bcond"), "eq", ldivz], __th_2);
-    const __th_4 = xaBeA64EmitCold([sym("lbl"), ldivz], __th_3);
-    return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_4);
+    const __th_2 = xaBeA64Emit([sym("cbz"), rb, ldivz], __th_1);
+    const __th_3 = xaBeA64EmitCold([sym("lbl"), ldivz], __th_2);
+    return xaBeA64EmitTrapCallCold("rt_div_zero", fr, __th_3);
   })();
   const s5 = (
     al_truthy(remP)
@@ -8036,6 +9888,19 @@ function xaBeA64EmitLoadEx(dstXloc, args, dty, atomP, zextP, locMap, vmap, fr, d
     } else {
       return xaBeA64LoadFromMem(dstXloc, mty, bg, disp, fr, st);
     }
+  } else if (al_truthy(offImmP)) {
+    const disp = xaAirVOpArg1(opOff);
+    const s1 = xaBeA64LoadOpGpr(opBase, 16n, locMap, vmap, fr, null, dataMap, st);
+    if ((al_truthy(zextP) && (al_equal(mty, "i8") || al_equal(mty, "i16") || al_equal(mty, "i32")))) {
+      const dg = xaBeA64OpGprId(dstXloc);
+      const rd = ((dg >= 0n) ? dg : 16n);
+      const wk = (al_equal(mty, "i8") ? sym("b") : (al_equal(mty, "i16") ? sym("h") : sym("w")));
+      const __th_1 = s1;
+      const __th_2 = xaBeA64EmitLoadOff(wk, rd, 16n, disp, 17n, __th_1);
+      return xaBeA64StoreGpr(dstXloc, rd, __th_2);
+    } else {
+      return xaBeA64LoadFromMem(dstXloc, mty, 16n, disp, fr, s1);
+    }
   } else if (al_truthy(xaBeA64RegOffRegsOkP(bg, og))) {
     if ((al_equal(mty, "f64") || al_equal(mty, "f32"))) {
       const dx = xaBeA64OpFprId(dstXloc);
@@ -8079,6 +9944,7 @@ function xaBeA64EmitLoadEx(dstXloc, args, dty, atomP, zextP, locMap, vmap, fr, d
   }
 }
 
+/** Lower `l.load*` without forced zero-extension via `xa-be-a64-emit-load-ex`. */
 function xaBeA64EmitLoad(dstXloc, args, dty, atomP, locMap, vmap, fr, dataMap, st) {
   return xaBeA64EmitLoadEx(dstXloc, args, dty, atomP, null, locMap, vmap, fr, dataMap, st);
 }
@@ -8212,6 +10078,10 @@ function xaBeA64EmitStore(args, atomP, locMap, vmap, fr, dataMap, st) {
   const og = (al_truthy(oVarP) ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opOff), locMap, vmap, fr)) : -1n);
   if (((bg >= 0n) && al_truthy(offImmP) && (!al_truthy(atomP)))) {
     return xaBeA64StoreToMem(mty, bg, xaAirVOpArg1(opOff), opVal, null, locMap, vmap, fr, dataMap, st);
+  } else if ((al_truthy(offImmP) && (!al_truthy(atomP)))) {
+    const __th_1 = st;
+    const __th_2 = xaBeA64LoadOpGpr(opBase, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeA64StoreToMem(mty, 16n, xaAirVOpArg1(opOff), opVal, null, locMap, vmap, fr, dataMap, __th_2);
   } else if (((!al_truthy(atomP)) &&
     al_truthy(xaBeA64RegOffRegsOkP(bg, og)) &&
     (!(al_equal(mty, "b1"))) &&
@@ -8434,6 +10304,7 @@ function xaBeA64EmitLoadxEx(dstXloc, args, dty, zextP, locMap, vmap, fr, dataMap
   }
 }
 
+/** Lower indexed `l.loadx` without forced zero-extension via `xa-be-a64-emit-loadx-ex`. */
 function xaBeA64EmitLoadx(dstXloc, args, dty, locMap, vmap, fr, dataMap, st) {
   return xaBeA64EmitLoadxEx(dstXloc, args, dty, null, locMap, vmap, fr, dataMap, st);
 }
@@ -8564,13 +10435,116 @@ function xaBeA64EmitStoreWb(args, locMap, vmap, fr, dataMap, st) {
   return xaBeA64EmitCold([sym("b"), lskip], __th_16);
 }
 
+/** Index the RA cold-safepoint save plan by linear instruction position. */
+function xaBeA64SavePlanMap(plan, m) {
+  if ((plan === null)) {
+    return m;
+  } else {
+    return xaBeA64SavePlanMap(tail(plan), mapPut(m, head(head(plan)), tail(head(plan))));
+  }
+}
+
+/** Look up RA cold-safepoint save entries `((reg save-loc rk) ...)` for linear position `ipos`, or nil. */
+function xaBeA64CspSaves(ctx, ipos) {
+  if ((al_len(ctx) > 10n)) {
+    return (al_at(ctx, 10n)).get(ipos);
+  } else {
+    return null;
+  }
+}
+
+/** Find the highest raw save slot index across one cold-safepoint position's save entries, at least `mx`. */
+function xaBeA64PairsMaxRaw(pairs, mx) {
+  if ((pairs === null)) {
+    return mx;
+  } else if (al_truthy(xaAirRaRawSlotP(nth(1n, head(pairs))))) {
+    return xaBeA64PairsMaxRaw(tail(pairs), xaBeA64Max2(mx, nth(1n, nth(1n, head(pairs)))));
+  } else {
+    return xaBeA64PairsMaxRaw(tail(pairs), mx);
+  }
+}
+
+/** Find the highest raw save slot index in a cold-safepoint save plan, at least `mx`. */
+function xaBeA64PlanMaxRaw(plan, mx) {
+  if ((plan === null)) {
+    return mx;
+  } else {
+    return xaBeA64PlanMaxRaw(tail(plan), xaBeA64PairsMaxRaw(tail(head(plan)), mx));
+  }
+}
+
+/** Emit cold-path stores saving every caller-saved register live across a cold safepoint into its save slot. */
+function xaBeA64EmitCspSavesColdOnto(saves, fr, coldAcc) {
+  if ((saves === null)) {
+    return coldAcc;
+  } else {
+    const sv = head(saves);
+    const rx = xaBeA64ResolveLoc(nth(0n, sv), fr);
+    const sx = xaBeA64ResolveLoc(nth(1n, sv), fr);
+    const wk = (al_eq(head(rx), sym("fpr")) ? sym("d") : sym("x"));
+    return xaBeA64EmitCspSavesColdOnto(tail(saves), fr, xaBeA64EmitStoreOffOnto(wk, tail(rx), 29n, tail(sx), 17n, coldAcc));
+  }
+}
+
+/** Emit cold-path reloads restoring every caller-saved register after a cold-safepoint slow call. */
+function xaBeA64EmitCspReloadsColdOnto(saves, fr, coldAcc) {
+  if ((saves === null)) {
+    return coldAcc;
+  } else {
+    const sv = head(saves);
+    const rx = xaBeA64ResolveLoc(nth(0n, sv), fr);
+    const sx = xaBeA64ResolveLoc(nth(1n, sv), fr);
+    const wk = (al_eq(head(rx), sym("fpr")) ? sym("d") : sym("x"));
+    return xaBeA64EmitCspReloadsColdOnto(tail(saves), fr, xaBeA64EmitLoadOffOnto(wk, tail(rx), 29n, tail(sx), 17n, coldAcc));
+  }
+}
+
+/** Reset every counted GC save slot in `saves` to tagged nil (7) on the cold path so no stale root outlives the call. */
+function xaBeA64EmitCspScrubGcColdOnto(saves, fr, nilLoaded, coldAcc) {
+  if ((saves === null)) {
+    return coldAcc;
+  } else {
+    const sv = head(saves);
+    const sl = nth(1n, sv);
+    if ((!al_truthy(xaAirRaGcSlotP(sl)))) {
+      return xaBeA64EmitCspScrubGcColdOnto(tail(saves), fr, nilLoaded, coldAcc);
+    } else {
+      const off = tail(xaBeA64ResolveLoc(sl, fr));
+      const c0 = (al_truthy(nilLoaded) ? coldAcc : cons([sym("movz"), 16n, 7n, 0n], coldAcc));
+      const c1 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 29n, off, 17n, c0);
+      const keepNil = (al_bool((off >= -16777215n)) && al_bool((off <= 16777215n)));
+      return xaBeA64EmitCspScrubGcColdOnto(tail(saves), fr, keepNil, c1);
+    }
+  }
+}
+
+/** Emit cold-path saves for a cold safepoint onto codegen state. */
+function xaBeA64EmitCspSavesCold(saves, fr, st) {
+  if ((saves === null)) {
+    return st;
+  } else {
+    return [nth(0n, st), xaBeA64EmitCspSavesColdOnto(saves, fr, nth(1n, st)), nth(2n, st)];
+  }
+}
+
+/** Emit cold-path reloads followed by GC-save-slot nil scrubbing onto codegen state. */
+function xaBeA64EmitCspRestoresCold(saves, fr, st) {
+  if ((saves === null)) {
+    return st;
+  } else {
+    const c1 = xaBeA64EmitCspReloadsColdOnto(saves, fr, nth(1n, st));
+    const c2 = xaBeA64EmitCspScrubGcColdOnto(saves, fr, null, c1);
+    return [nth(0n, st), c2, nth(2n, st)];
+  }
+}
+
 /**
  * Emit fast bump-pointer allocation (`x27`/`x26`) for constant 8B-aligned sizes, supporting batched
- * nursery checks (`alloc-batch-total` / `alloc-batch-member`) and cold `rt_alloc` fallback.
+ * nursery checks (`alloc-batch-total` / `alloc-batch-member`) and cold-safepoint `rt_alloc` fallback.
  */
-function xaBeA64EmitAllocConstFast(dstXloc, n, ntot, hdr, batchMemberP, st) {
+function xaBeA64EmitAllocConstFast(dstXloc, n, ntot, hdr, batchMemberP, saves, fr, st) {
   const dg = xaBeA64OpGprId(dstXloc);
-  const rDst = ((dg >= 0n) ? dg : 0n);
+  const rDst = ((dg >= 0n) ? dg : 17n);
   if (al_truthy(batchMemberP)) {
     const __th_1 = st;
     const __th_2 = xaBeA64Emit([sym("mov-rr"), rDst, 27n], __th_1);
@@ -8593,12 +10567,12 @@ function xaBeA64EmitAllocConstFast(dstXloc, n, ntot, hdr, batchMemberP, st) {
     const st1 = (
       (ntot === n)
         ? xaBeA64Emit([sym("mov-rr"), 27n, 16n], st1a)
-        : xaBeA64EmitAddOff(27n, 27n, n, 17n, st1a)
+        : xaBeA64EmitAddOff(27n, 27n, n, 16n, st1a)
     );
     const st2 = (() => {
       const __th_1 = st1;
       const __th_2 = xaBeA64EmitCold([sym("lbl"), lslow], __th_1);
-      return xaBeA64EmitCold([sym("mov-rr"), 0n, 27n], __th_2);
+      return xaBeA64EmitCspSavesCold(saves, fr, __th_2);
     })();
     const st2b = [nth(0n, st2), xaBeA64EmitImm64Onto(0n, ntot, nth(1n, st2)), nth(2n, st2)];
     const st2c = xaBeA64EmitCold([sym("bl"), "rt_alloc"], st2b);
@@ -8610,23 +10584,47 @@ function xaBeA64EmitAllocConstFast(dstXloc, n, ntot, hdr, batchMemberP, st) {
         })()
         : st2c
     );
-    const st4 = ((rDst === 0n) ? st3 : xaBeA64EmitCold([sym("mov-rr"), rDst, 0n], st3));
-    const st5 = (() => {
+    if ((dg >= 0n)) {
+      const st4 = ((dg === 0n) ? st3 : xaBeA64EmitCold([sym("mov-rr"), dg, 0n], st3));
+      const st5 = (() => {
+        const __th_1 = st4;
+        const __th_2 = xaBeA64EmitCspRestoresCold(saves, fr, __th_1);
+        const __th_3 = xaBeA64EmitCold([sym("b"), ldone], __th_2);
+        const __th_4 = xaBeA64Emit([sym("lbl"), ldone], __th_3);
+        const __th_5 = xaBeA64EmitImm64(16n, hdr, __th_4);
+        return xaBeA64Emit([sym("str-x"), 16n, dg, 0n], __th_5);
+      })();
+      return st5;
+    } else {
+      const cHdr = (() => {
+        const __th_1 = nth(1n, st3);
+        const __th_2 = xaBeA64EmitImm64Onto(16n, hdr, __th_1);
+        return cons([sym("str-x"), 16n, 0n, 0n], __th_2);
+      })();
+      const cSt = (
+        al_eq(head(dstXloc), sym("mem"))
+          ? xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, tail(dstXloc), 17n, cHdr)
+          : cons([sym("fmov-dx"), tail(dstXloc), 0n], cHdr)
+      );
+      const st4 = (() => {
+        const __th_1 = [nth(0n, st3), cSt, nth(2n, st3)];
+        const __th_2 = xaBeA64EmitCspRestoresCold(saves, fr, __th_1);
+        return xaBeA64EmitCold([sym("b"), ldone], __th_2);
+      })();
       const __th_1 = st4;
-      const __th_2 = xaBeA64EmitCold([sym("b"), ldone], __th_1);
-      const __th_3 = xaBeA64Emit([sym("lbl"), ldone], __th_2);
-      const __th_4 = xaBeA64EmitImm64(16n, hdr, __th_3);
-      return xaBeA64Emit([sym("str-x"), 16n, rDst, 0n], __th_4);
-    })();
-    return xaBeA64StoreGpr(dstXloc, rDst, st5);
+      const __th_2 = xaBeA64EmitImm64(16n, hdr, __th_1);
+      const __th_3 = xaBeA64Emit([sym("str-x"), 16n, 17n, 0n], __th_2);
+      const __th_4 = xaBeA64StoreGpr(dstXloc, 17n, __th_3);
+      return xaBeA64Emit([sym("lbl"), ldone], __th_4);
+    }
   }
 }
 
 /**
  * Lower `l.alloc` and `l.alloc.fill`: const bump fast path or dynamic bounds/alignment check,
- * cold `rt_alloc` slow path, fill loop, and conditional old-gen/arena write-barrier recording.
+ * cold `rt_alloc` slow path (with cold-safepoint saves/restores for `l.alloc`), fill loop, and write barrier.
  */
-function xaBeA64EmitAlloc(dstXloc, args, attrs, fillP, valtbl, locMap, vmap, fr, dataMap, st) {
+function xaBeA64EmitAlloc(dstXloc, args, attrs, fillP, valtbl, locMap, vmap, fr, dataMap, saves, st) {
   const opSz = nth(0n, args);
   const opHdr = nth(1n, args);
   const szImmP = (al_eq(xaAirVOpTag(opSz), sym("imm-i")) ? xaBeA64I32Fits(xaAirVOpArg1(opSz)) : null);
@@ -8644,21 +10642,7 @@ function xaBeA64EmitAlloc(dstXloc, args, attrs, fillP, valtbl, locMap, vmap, fr,
       })()
       : 0n
   );
-  const constFastP = (
-    (!al_truthy(fillP))
-      ? (
-        al_truthy(szImmP)
-          ? (
-            al_bool((!al_truthy(immOob))) &&
-            (
-              al_bool((immRawSz > 0n)) &&
-              (al_bool((al_mod(immRawSz, 8n) === 0n)) && al_eq(xaAirVOpTag(opHdr), sym("imm-i")))
-            )
-          )
-          : null
-      )
-      : null
-  );
+  const constFastP = ((!al_truthy(fillP)) ? xaBeA64AllocConstFastP(args) : null);
   if (al_truthy(constFastP)) {
     const batchMemberP = xaBeA64AttrFlagP(attrs, "alloc-batch-member");
     const btH = xaAirVGetAttr(attrs, "alloc-batch-total");
@@ -8667,7 +10651,7 @@ function xaBeA64EmitAlloc(dstXloc, args, attrs, fillP, valtbl, locMap, vmap, fr,
         ? tail(btH)
         : immEffSz
     );
-    return xaBeA64EmitAllocConstFast(dstXloc, immEffSz, ntot, xaAirVOpArg1(opHdr), batchMemberP, st);
+    return xaBeA64EmitAllocConstFast(dstXloc, immEffSz, ntot, xaAirVOpArg1(opHdr), batchMemberP, saves, fr, st);
   } else {
     const opFill = (al_truthy(fillP) ? nth(2n, args) : null);
     const valFillP = (
@@ -8756,14 +10740,15 @@ function xaBeA64EmitAlloc(dstXloc, args, attrs, fillP, valtbl, locMap, vmap, fr,
           return xaBeA64Emit([sym("str-x"), 1n, 0n, 0n], __th_5);
         })()
     );
-    const cBody = (() => {
-      const tA = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 29n, tmp0, 17n, cons([sym("lbl"), lslow], nth(1n, st4)));
-      return tA;
+    const st5a = (() => {
+      const __th_1 = st4;
+      const __th_2 = xaBeA64EmitCold([sym("lbl"), lslow], __th_1);
+      return xaBeA64EmitCspSavesCold(saves, fr, __th_2);
     })();
-    const st5a = [nth(0n, st4), cBody, nth(2n, st4)];
     const st5b = (() => {
-      const __th_1 = st5a;
-      return xaBeA64EmitCold([sym("bl"), "rt_alloc"], __th_1);
+      const __th_1 = [nth(0n, st5a), xaBeA64EmitLoadOffOnto(sym("x"), 0n, 29n, tmp0, 17n, nth(1n, st5a)), nth(2n, st5a)];
+      const __th_2 = xaBeA64EmitCold([sym("bl"), "rt_alloc"], __th_1);
+      return xaBeA64EmitCspRestoresCold(saves, fr, __th_2);
     })();
     const cBody2 = (() => {
       const l1 = xaBeA64EmitLoadOffOnto(sym("x"), 1n, 29n, tmp1, 17n, nth(1n, st5b));
@@ -8824,31 +10809,30 @@ function xaBeA64EmitAlloc(dstXloc, args, attrs, fillP, valtbl, locMap, vmap, fr,
           const __th_9 = xaBeA64Emit([sym("cmp-r"), 16n, 5n], __th_8);
           const __th_10 = xaBeA64Emit([sym("bcond"), "cs", lwb], __th_9);
           const __th_11 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 65496n, 17n, __th_10);
-          const __th_12 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_11);
-          const __th_13 = xaBeA64Emit([sym("bcond"), "ne", lwb], __th_12);
-          const __th_14 = xaBeA64Emit([sym("b"), lskip], __th_13);
-          const __th_15 = xaBeA64Emit([sym("lbl"), lwb], __th_14);
-          const __th_16 = xaBeA64EmitStoreOff(sym("x"), 0n, 29n, tmp1, 17n, __th_15);
-          const __th_17 = xaBeA64Emit([sym("add-i"), 3n, 0n, wbStart], __th_16);
-          const __th_18 = xaBeA64EmitStoreOff(sym("x"), 3n, 29n, tmp2, 17n, __th_17);
-          const __th_19 = xaBeA64EmitStoreOff(sym("x"), 4n, 29n, tmp3, 17n, __th_18);
-          const __th_20 = xaBeA64Emit([sym("lbl"), lwbn], __th_19);
-          const __th_21 = xaBeA64EmitLoadOff(sym("x"), 3n, 29n, tmp2, 17n, __th_20);
-          const __th_22 = xaBeA64EmitLoadOff(sym("x"), 4n, 29n, tmp3, 17n, __th_21);
-          const __th_23 = xaBeA64Emit([sym("cmp-r"), 3n, 4n], __th_22);
-          const __th_24 = xaBeA64Emit([sym("bcond"), "cs", lwbdn], __th_23);
-          const __th_25 = xaBeA64Emit([sym("mov-rr"), 0n, 3n], __th_24);
-          const __th_26 = xaBeA64EmitLoadOff(sym("x"), 1n, 29n, fillStageOff, 17n, __th_25);
-          const __th_27 = xaBeA64Emit([sym("bl"), "rt_rem_slot"], __th_26);
-          const __th_28 = xaBeA64EmitLoadOff(sym("x"), 3n, 29n, tmp2, 17n, __th_27);
-          const __th_29 = xaBeA64Emit([sym("add-i"), 3n, 3n, 8n], __th_28);
-          const __th_30 = xaBeA64EmitStoreOff(sym("x"), 3n, 29n, tmp2, 17n, __th_29);
-          const __th_31 = xaBeA64Emit([sym("b"), lwbn], __th_30);
-          const __th_32 = xaBeA64Emit([sym("lbl"), lwbdn], __th_31);
-          const __th_33 = xaBeA64EmitLoadOff(sym("x"), 0n, 29n, tmp1, 17n, __th_32);
-          const __th_34 = xaBeA64Emit([sym("lbl"), lskip], __th_33);
-          const __th_35 = xaBeA64Emit([sym("movz"), 16n, 7n, 0n], __th_34);
-          return xaBeA64EmitStoreOff(sym("x"), 16n, 29n, fillStageOff, 17n, __th_35);
+          const __th_12 = xaBeA64Emit([sym("cbnz"), 16n, lwb], __th_11);
+          const __th_13 = xaBeA64Emit([sym("b"), lskip], __th_12);
+          const __th_14 = xaBeA64Emit([sym("lbl"), lwb], __th_13);
+          const __th_15 = xaBeA64EmitStoreOff(sym("x"), 0n, 29n, tmp1, 17n, __th_14);
+          const __th_16 = xaBeA64Emit([sym("add-i"), 3n, 0n, wbStart], __th_15);
+          const __th_17 = xaBeA64EmitStoreOff(sym("x"), 3n, 29n, tmp2, 17n, __th_16);
+          const __th_18 = xaBeA64EmitStoreOff(sym("x"), 4n, 29n, tmp3, 17n, __th_17);
+          const __th_19 = xaBeA64Emit([sym("lbl"), lwbn], __th_18);
+          const __th_20 = xaBeA64EmitLoadOff(sym("x"), 3n, 29n, tmp2, 17n, __th_19);
+          const __th_21 = xaBeA64EmitLoadOff(sym("x"), 4n, 29n, tmp3, 17n, __th_20);
+          const __th_22 = xaBeA64Emit([sym("cmp-r"), 3n, 4n], __th_21);
+          const __th_23 = xaBeA64Emit([sym("bcond"), "cs", lwbdn], __th_22);
+          const __th_24 = xaBeA64Emit([sym("mov-rr"), 0n, 3n], __th_23);
+          const __th_25 = xaBeA64EmitLoadOff(sym("x"), 1n, 29n, fillStageOff, 17n, __th_24);
+          const __th_26 = xaBeA64Emit([sym("bl"), "rt_rem_slot"], __th_25);
+          const __th_27 = xaBeA64EmitLoadOff(sym("x"), 3n, 29n, tmp2, 17n, __th_26);
+          const __th_28 = xaBeA64Emit([sym("add-i"), 3n, 3n, 8n], __th_27);
+          const __th_29 = xaBeA64EmitStoreOff(sym("x"), 3n, 29n, tmp2, 17n, __th_28);
+          const __th_30 = xaBeA64Emit([sym("b"), lwbn], __th_29);
+          const __th_31 = xaBeA64Emit([sym("lbl"), lwbdn], __th_30);
+          const __th_32 = xaBeA64EmitLoadOff(sym("x"), 0n, 29n, tmp1, 17n, __th_31);
+          const __th_33 = xaBeA64Emit([sym("lbl"), lskip], __th_32);
+          const __th_34 = xaBeA64Emit([sym("movz"), 16n, 7n, 0n], __th_33);
+          return xaBeA64EmitStoreOff(sym("x"), 16n, 29n, fillStageOff, 17n, __th_34);
         })();
         return xaBeA64StoreGpr(dstXloc, 0n, st8);
       }
@@ -9585,26 +11569,25 @@ function xaBeA64EmitCatchEnter(args, blkLblMap, bmap, st) {
   const lerr = head(leR);
   const __th_1 = tail(leR);
   const __th_2 = xaBeA64Emit([sym("ldr-x"), 1n, 28n, 208n], __th_1);
-  const __th_3 = xaBeA64Emit([sym("cmp-i"), 1n, 0n], __th_2);
-  const __th_4 = xaBeA64Emit([sym("bcond"), "eq", lzer], __th_3);
-  const __th_5 = xaBeA64Emit([sym("add-i"), 2n, 1n, 32n], __th_4);
-  const __th_6 = xaBeA64EmitAddOff(0n, 28n, 63392n, 17n, __th_5);
-  const __th_7 = xaBeA64Emit([sym("cmp-r"), 2n, 0n], __th_6);
-  const __th_8 = xaBeA64Emit([sym("bcond"), "cs", lerr], __th_7);
-  const __th_9 = xaBeA64EmitCold([sym("lbl"), lerr], __th_8);
-  const __th_10 = xaBeA64EmitCold([sym("bl"), "rt_err_catch_depth"], __th_9);
-  const __th_11 = xaBeA64EmitCold([sym("brk"), 0n], __th_10);
-  const __th_12 = xaBeA64Emit([sym("b"), lpush], __th_11);
-  const __th_13 = xaBeA64Emit([sym("lbl"), lzer], __th_12);
-  const __th_14 = xaBeA64EmitAddOff(2n, 28n, 8704n, 17n, __th_13);
-  const __th_15 = xaBeA64Emit([sym("lbl"), lpush], __th_14);
-  const __th_16 = xaBeA64Emit([sym("str-x"), 1n, 2n, 0n], __th_15);
-  const __th_17 = xaBeA64Emit([sym("str-x"), 29n, 2n, 8n], __th_16);
-  const __th_18 = xaBeA64Emit([sym("mov-rr"), 0n, 31n], __th_17);
-  const __th_19 = xaBeA64Emit([sym("str-x"), 0n, 2n, 16n], __th_18);
-  const __th_20 = xaBeA64Emit([sym("adr-lbl"), 0n, hlbl], __th_19);
-  const __th_21 = xaBeA64Emit([sym("str-x"), 0n, 2n, 24n], __th_20);
-  return xaBeA64Emit([sym("str-x"), 2n, 28n, 208n], __th_21);
+  const __th_3 = xaBeA64Emit([sym("cbz"), 1n, lzer], __th_2);
+  const __th_4 = xaBeA64Emit([sym("add-i"), 2n, 1n, 32n], __th_3);
+  const __th_5 = xaBeA64EmitAddOff(0n, 28n, 63392n, 17n, __th_4);
+  const __th_6 = xaBeA64Emit([sym("cmp-r"), 2n, 0n], __th_5);
+  const __th_7 = xaBeA64Emit([sym("bcond"), "cs", lerr], __th_6);
+  const __th_8 = xaBeA64EmitCold([sym("lbl"), lerr], __th_7);
+  const __th_9 = xaBeA64EmitCold([sym("bl"), "rt_err_catch_depth"], __th_8);
+  const __th_10 = xaBeA64EmitCold([sym("brk"), 0n], __th_9);
+  const __th_11 = xaBeA64Emit([sym("b"), lpush], __th_10);
+  const __th_12 = xaBeA64Emit([sym("lbl"), lzer], __th_11);
+  const __th_13 = xaBeA64EmitAddOff(2n, 28n, 8704n, 17n, __th_12);
+  const __th_14 = xaBeA64Emit([sym("lbl"), lpush], __th_13);
+  const __th_15 = xaBeA64Emit([sym("str-x"), 1n, 2n, 0n], __th_14);
+  const __th_16 = xaBeA64Emit([sym("str-x"), 29n, 2n, 8n], __th_15);
+  const __th_17 = xaBeA64Emit([sym("mov-rr"), 0n, 31n], __th_16);
+  const __th_18 = xaBeA64Emit([sym("str-x"), 0n, 2n, 16n], __th_17);
+  const __th_19 = xaBeA64Emit([sym("adr-lbl"), 0n, hlbl], __th_18);
+  const __th_20 = xaBeA64Emit([sym("str-x"), 0n, 2n, 24n], __th_19);
+  return xaBeA64Emit([sym("str-x"), 2n, 28n, 208n], __th_20);
 }
 
 /**
@@ -9915,22 +11898,21 @@ function xaBeA64EmitAtomic(kind, mty, dsts, args, locMap, vmap, fr, dataMap, st)
   const s5 = (() => {
     const __th_1 = s4;
     const __th_2 = xaBeA64Emit([stlxrOp, t3, 17n, t2], __th_1);
-    const __th_3 = xaBeA64Emit([sym("cmp-i"), t3, 0n], __th_2);
-    const __th_4 = xaBeA64Emit([sym("bcond"), "ne", lloop], __th_3);
-    const __th_5 = xaBeA64Emit([sym("movz"), 17n, 1n, 0n], __th_4);
-    const __th_6 = xaBeA64Emit([sym("b"), ldone], __th_5);
-    const __th_7 = xaBeA64Emit([sym("lbl"), lfail], __th_6);
-    const __th_8 = xaBeA64Emit([sym("clrex")], __th_7);
-    const __th_9 = xaBeA64Emit([sym("movz"), 17n, 0n, 0n], __th_8);
-    const __th_10 = xaBeA64Emit([sym("lbl"), ldone], __th_9);
-    const __th_11 = xaBeA64Emit([sym("dmb-ish")], __th_10);
-    const __th_12 = xaBeA64Emit([sym("ldp-post"), t2, t3, 31n, 2n], __th_11);
-    const __th_13 = xaBeA64Emit([sym("mov-rr"), t0, 16n], __th_12);
-    const __th_14 = xaBeA64Emit([sym("mov-rr"), t1, 17n], __th_13);
-    const __th_15 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, __th_14);
-    const __th_16 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_15);
-    const __th_17 = xaBeA64EmitStoreOff(sym("x"), t1, 29n, tmp0, 17n, __th_16);
-    return xaBeA64EmitLoadOff(sym("x"), t1, 29n, tmp1, 17n, __th_17);
+    const __th_3 = xaBeA64Emit([sym("cbnz"), t3, lloop], __th_2);
+    const __th_4 = xaBeA64Emit([sym("movz"), 17n, 1n, 0n], __th_3);
+    const __th_5 = xaBeA64Emit([sym("b"), ldone], __th_4);
+    const __th_6 = xaBeA64Emit([sym("lbl"), lfail], __th_5);
+    const __th_7 = xaBeA64Emit([sym("clrex")], __th_6);
+    const __th_8 = xaBeA64Emit([sym("movz"), 17n, 0n, 0n], __th_7);
+    const __th_9 = xaBeA64Emit([sym("lbl"), ldone], __th_8);
+    const __th_10 = xaBeA64Emit([sym("dmb-ish")], __th_9);
+    const __th_11 = xaBeA64Emit([sym("ldp-post"), t2, t3, 31n, 2n], __th_10);
+    const __th_12 = xaBeA64Emit([sym("mov-rr"), t0, 16n], __th_11);
+    const __th_13 = xaBeA64Emit([sym("mov-rr"), t1, 17n], __th_12);
+    const __th_14 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp3, 17n, __th_13);
+    const __th_15 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_14);
+    const __th_16 = xaBeA64EmitStoreOff(sym("x"), t1, 29n, tmp0, 17n, __th_15);
+    return xaBeA64EmitLoadOff(sym("x"), t1, 29n, tmp1, 17n, __th_16);
   })();
   const s6 = (
     (d0Xloc === null)
@@ -11370,18 +13352,17 @@ function xaBeA64LowerInst(ins, ipos, airFn, ctx, st) {
       const ldn = head(ldnR);
       const __th_1 = tail(ldnR);
       const __th_2 = xaBeA64LoadOpGpr(opC, 16n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_2);
-      const __th_4 = xaBeA64Emit([sym("bcond"), "eq", lf], __th_3);
-      const __th_5 = xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, null, dataMap, __th_4);
-      const __th_6 = xaBeA64Emit([sym("b"), ldn], __th_5);
-      const __th_7 = xaBeA64Emit([sym("lbl"), lf], __th_6);
-      const __th_8 = xaBeA64MoveOpToXloc(d0Xloc, opF, locMap, vmap, fr, null, dataMap, __th_7);
-      return xaBeA64Emit([sym("lbl"), ldn], __th_8);
+      const __th_3 = xaBeA64Emit([sym("cbz"), 16n, lf], __th_2);
+      const __th_4 = xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, null, dataMap, __th_3);
+      const __th_5 = xaBeA64Emit([sym("b"), ldn], __th_4);
+      const __th_6 = xaBeA64Emit([sym("lbl"), lf], __th_5);
+      const __th_7 = xaBeA64MoveOpToXloc(d0Xloc, opF, locMap, vmap, fr, null, dataMap, __th_6);
+      return xaBeA64Emit([sym("lbl"), ldn], __th_7);
     }
   } else if (al_equal(opstr, "l.alloc")) {
-    return xaBeA64EmitAlloc(d0Xloc, args, xaAirInstAttrs(ins), null, valtbl, locMap, vmap, fr, dataMap, st);
+    return xaBeA64EmitAlloc(d0Xloc, args, xaAirInstAttrs(ins), null, valtbl, locMap, vmap, fr, dataMap, xaBeA64CspSaves(ctx, ipos), st);
   } else if (al_equal(opstr, "l.alloc.fill")) {
-    return xaBeA64EmitAlloc(d0Xloc, args, xaAirInstAttrs(ins), true, valtbl, locMap, vmap, fr, dataMap, st);
+    return xaBeA64EmitAlloc(d0Xloc, args, xaAirInstAttrs(ins), true, valtbl, locMap, vmap, fr, dataMap, null, st);
   } else if (al_equal(opstr, "l.tag")) {
     const tg = xaAirVOpArg1(nth(1n, args));
     const rD = ((xaBeA64OpGprId(d0Xloc) >= 0n) ? xaBeA64OpGprId(d0Xloc) : 16n);
@@ -12120,17 +14101,24 @@ function xaBeA64EmitTailcallClo(args, attrs, airFn, ctx, st) {
   const tg = xaBeA64RetguardCode(attrs);
   const lslowR = xaBeA64NewLbl(".Ltcslw_", st);
   const lslow = head(lslowR);
-  const st1 = (() => {
+  const st1a = (() => {
     const __th_1 = tail(lslowR);
     const __th_2 = xaBeA64LoadOpGpr(opClo, 16n, locMap, vmap, fr, null, dataMap, __th_1);
     const __th_3 = xaBeA64Emit([sym("and-bm"), 17n, 16n, 0n, 2n], __th_2);
     const __th_4 = xaBeA64Emit([sym("cmp-i"), 17n, 4n], __th_3);
     const __th_5 = xaBeA64Emit([sym("bcond"), "ne", lslow], __th_4);
-    const __th_6 = xaBeA64Emit([sym("ldur-x"), 17n, 16n, 12n], __th_5);
-    const __th_7 = xaBeA64EmitImm64(16n, argc, __th_6);
-    const __th_8 = xaBeA64Emit([sym("cmp-r"), 17n, 16n], __th_7);
-    return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_8);
+    return xaBeA64Emit([sym("ldur-x"), 17n, 16n, 12n], __th_5);
   })();
+  const st1 = ((argc === 0n) ? xaBeA64Emit([sym("cbnz"), 17n, lslow], st1a) : ((argc <= 4095n) ? (() => {
+    const __th_1 = st1a;
+    const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, argc], __th_1);
+    return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_2);
+  })() : (() => {
+    const __th_1 = st1a;
+    const __th_2 = xaBeA64EmitImm64(16n, argc, __th_1);
+    const __th_3 = xaBeA64Emit([sym("cmp-r"), 17n, 16n], __th_2);
+    return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_3);
+  })()));
   const cloPair = (
     al_eq(xaAirVOpTag(opClo), sym("var"))
       ? [cons("x9", locMap.get(vmap.get(xaAirVOpArg1(opClo))))]
@@ -12217,14 +14205,10 @@ function xaBeA64EmitSwitchArms(srcBid, opScrut, scrutValP, arms, defBref, nextBi
       const __th_2 = xaBeA64LoadConstReg(keyOp, 16n, scrutValP, dataMap, __th_1);
       return xaBeA64Emit([sym("cmp-r"), sg, 16n], __th_2);
     })() : (() => {
-      const t0 = xaBeA64PickGprTemp(null);
-      const tmp0 = xaBeA64FrTmp0(fr);
       const __th_1 = st;
-      const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
-      const __th_3 = xaBeA64LoadOpGpr(opScrut, t0, locMap, vmap, fr, null, dataMap, __th_2);
-      const __th_4 = xaBeA64LoadConstReg(keyOp, 16n, scrutValP, dataMap, __th_3);
-      const __th_5 = xaBeA64Emit([sym("cmp-r"), t0, 16n], __th_4);
-      return xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_5);
+      const __th_2 = xaBeA64LoadOpGpr(opScrut, 17n, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeA64LoadConstReg(keyOp, 16n, scrutValP, dataMap, __th_2);
+      return xaBeA64Emit([sym("cmp-r"), 17n, 16n], __th_3);
     })()));
     if ((!al_truthy(hasEc))) {
       return xaBeA64EmitSwitchArms(srcBid, opScrut, scrutValP, tail(arms), defBref, nextBid, airFn, ctx, xaBeA64Emit([sym("bcond"), "eq", dstLbl], stCmp));
@@ -12243,23 +14227,67 @@ function xaBeA64EmitSwitchArms(srcBid, opScrut, scrutValP, arms, defBref, nextBi
   }
 }
 
-/** Assign unique trampoline labels for each distinct jump-table switch key (preserving first arm on duplicates). */
-function xaBeA64JtblPrepArms(srcBid, arms, kmap, tramps, ctx, st) {
+/**
+ * True when switch scrutinee `nm` is defined in block `bid` by `l.and` with a constant sign-safe mask in [0, span),
+ * so the jump-table index is always in range and its bounds check is redundant.
+ */
+function xaBeA64SwitchMaskedP(airFn, bid, nm, span) {
+  const insts = xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(airFn), bid));
+  return xaBeA64SwitchMaskedLoop(insts, al_wrap((xaAirVNinsts(insts) - 1n)), nm, span);
+}
+
+/**
+ * Scans a block backwards for the definition of `nm` (see xa-be-a64-switch-masked-p). Narrow results stay
+ * sign-extended in their 64-bit register, so i8 masks must clear bit 7 (< 128); other integer types need < span.
+ */
+function xaBeA64SwitchMaskedLoop(insts, i, nm, span) {
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const dsts = xaAirInstDsts(ins);
+    if ((pairp(dsts) && al_equal(xaAirVDstName(head(dsts)), nm))) {
+      const args = xaAirInstArgs(ins);
+      const a1 = ((pairp(args) && pairp(tail(args))) ? nth(1n, args) : null);
+      const m = ((pairp(a1) && al_eq(xaAirVOpTag(a1), sym("imm-i"))) ? xaAirVOpArg1(a1) : null);
+      const dty = String(xaAirVDstType(head(dsts)));
+      const lim = ((al_equal(dty, "i64") || al_equal(dty, "i32") || al_equal(dty, "i16")) ? span : (al_equal(dty, "i8") ? ((span < 128n) ? span : 128n) : 0n));
+      return (
+        al_equal(String(xaAirInstOp(ins)), "l.and") &&
+        (numberp(m) && (al_bool((m >= 0n)) && al_bool((m < lim))))
+      );
+    } else {
+      return xaBeA64SwitchMaskedLoop(insts, al_wrap((i - 1n)), nm, span);
+    }
+  }
+}
+
+/** Assign direct block labels (when edge-copy-free) or trampoline labels for each distinct jump-table switch key. */
+function xaBeA64JtblPrepArms(srcBid, arms, kmap, tramps, airFn, ctx, st) {
   if ((arms === null)) {
     return [kmap, reverse(tramps), st];
   } else {
     const arm = head(arms);
     const key = xaAirVOpArg1(arm);
-    const bref = xaAirVOpArg2(arm);
+    const bref0 = xaAirVOpArg2(arm);
+    const bjoinM = al_at(ctx, 9n);
+    const bref = ((bjoinM === null) ? bref0 : xaBeA64ResolveBref(bref0, bjoinM, 6n));
     if (kmap.has(key)) {
-      return xaBeA64JtblPrepArms(srcBid, tail(arms), kmap, tramps, ctx, st);
+      return xaBeA64JtblPrepArms(srcBid, tail(arms), kmap, tramps, airFn, ctx, st);
     } else {
       const bname = xaAirVOpArg1(bref);
       const dstBid = (al_at(ctx, 7n)).get(bname);
       const dstLbl = (al_at(ctx, 6n)).get(dstBid);
-      const lp = xaBeA64NewDataLbl("xjta_", st);
-      const tlbl = head(lp);
-      return xaBeA64JtblPrepArms(srcBid, tail(arms), mapPut(kmap, key, tlbl), cons([tlbl, bref, dstLbl], tramps), ctx, tail(lp));
+      const movs = xaBeA64BrefEdgeMovs(bref, airFn, ctx);
+      const hasEc = al_or(xaBeA64EdgeHasConstP(xaAirVOpArg2(bref)), () => pairp(movs));
+      const directLbl = (((!al_truthy(hasEc)) && (al_len(ctx) > 11n)) ? (al_at(ctx, 11n)).get(dstBid) : null);
+      if ((!(directLbl === null))) {
+        return xaBeA64JtblPrepArms(srcBid, tail(arms), mapPut(kmap, key, directLbl), tramps, airFn, ctx, st);
+      } else {
+        const lp = xaBeA64NewDataLbl("xjta_", st);
+        const tlbl = head(lp);
+        return xaBeA64JtblPrepArms(srcBid, tail(arms), mapPut(kmap, key, tlbl), cons([tlbl, bref, dstLbl], tramps), airFn, ctx, tail(lp));
+      }
     }
   }
 }
@@ -12294,8 +14322,8 @@ function xaBeA64EmitJtblTramps(srcBid, tramps, airFn, ctx, st) {
 }
 
 /**
- * Lower a dense integer `switch` into an O(1) bounds-checked jump table (`adr-lbl`, `add-r-lsl`, `br x16`),
- * handling fixnum tag checks for `val` scrutinees and restoring temp `t0` on both arm and default paths.
+ * Lower a dense integer `switch` into an O(1) jump table (`adr-lbl`, `ldr-rx [x16, idx, lsl #3]`, `br x16`)
+ * using direct register indexing, masked bounds elision, and zero-trampoline direct block labels where possible.
  */
 function xaBeA64EmitSwitchJtbl(srcBid, info, nextBid, airFn, ctx, st) {
   const opScrut = nth(0n, info);
@@ -12303,16 +14331,21 @@ function xaBeA64EmitSwitchJtbl(srcBid, info, nextBid, airFn, ctx, st) {
   const mn = nth(2n, info);
   const span = nth(3n, info);
   const arms = nth(4n, info);
-  const defBref = nth(5n, info);
+  const bjoinM = al_at(ctx, 9n);
+  const defBref = ((bjoinM === null) ? nth(5n, info) : xaBeA64ResolveBref(nth(5n, info), bjoinM, 6n));
   const fr = al_at(ctx, 4n);
   const locMap = al_at(ctx, 2n);
   const vmap = al_at(ctx, 3n);
   const dataMap = al_at(ctx, 1n);
-  const dlR = xaBeA64NewLbl(".Lswdr_", st);
-  const defEntry = head(dlR);
-  const dtR = xaBeA64NewDataLbl("xjtd_", tail(dlR));
+  const defBid = (al_at(ctx, 7n)).get(xaAirVOpArg1(defBref));
+  const defLocalLbl = (al_at(ctx, 6n)).get(defBid);
+  const defMovs = xaBeA64BrefEdgeMovs(defBref, airFn, ctx);
+  const defHasEc = al_or(xaBeA64EdgeHasConstP(xaAirVOpArg2(defBref)), () => pairp(defMovs));
+  const directDefLbl = (((!al_truthy(defHasEc)) && (al_len(ctx) > 11n)) ? (al_at(ctx, 11n)).get(defBid) : null);
+  const dtR = ((!(directDefLbl === null)) ? cons(directDefLbl, st) : xaBeA64NewDataLbl("xjtd_", st));
   const defTarget = head(dtR);
-  const pr = xaBeA64JtblPrepArms(srcBid, arms, new Map(), null, ctx, tail(dtR));
+  const defBrLbl = ((!(directDefLbl === null)) ? defLocalLbl : defTarget);
+  const pr = xaBeA64JtblPrepArms(srcBid, arms, new Map(), null, airFn, ctx, tail(dtR));
   const kmap = nth(0n, pr);
   const tramps = nth(1n, pr);
   const st1 = nth(2n, pr);
@@ -12326,41 +14359,62 @@ function xaBeA64EmitSwitchJtbl(srcBid, info, nextBid, airFn, ctx, st) {
     return xaBeA64EmitJtblData(mn, (mn + span), kmap, defTarget, __th_3);
   })();
   const st3 = [nth(0n, st2), nth(1n, st2), cm1];
-  const t0 = xaBeA64PickGprTemp(null);
-  const tmp0 = xaBeA64FrTmp0(fr);
-  const st4 = (() => {
-    const __th_1 = st3;
-    const __th_2 = xaBeA64EmitStoreOff(sym("x"), t0, 29n, tmp0, 17n, __th_1);
-    return xaBeA64LoadOpGpr(opScrut, t0, locMap, vmap, fr, null, dataMap, __th_2);
-  })();
-  const st5 = (
-    al_truthy(scrutValP)
-      ? (() => {
-        const __th_1 = st4;
-        const __th_2 = xaBeA64Emit([sym("and-bm"), 16n, t0, 0n, 2n], __th_1);
-        const __th_3 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_2);
-        const __th_4 = xaBeA64Emit([sym("bcond"), "ne", defEntry], __th_3);
-        return xaBeA64Emit([sym("sbfm"), t0, t0, 3n, 63n], __th_4);
-      })()
-      : st4
+  const sg = (
+    al_eq(xaAirVOpTag(opScrut), sym("var"))
+      ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opScrut), locMap, vmap, fr))
+      : -1n
   );
-  const st6 = (al_equal(mn, 0n) ? st5 : xaBeA64EmitAddOff(t0, t0, (0n - mn), 16n, st5));
-  const st7 = (() => {
-    const __th_1 = st6;
-    const __th_2 = xaBeA64EmitImm64(16n, span, __th_1);
-    const __th_3 = xaBeA64Emit([sym("cmp-r"), t0, 16n], __th_2);
-    const __th_4 = xaBeA64Emit([sym("bcond"), "cs", defEntry], __th_3);
-    const __th_5 = xaBeA64Emit([sym("adr-lbl"), 16n, jtblLbl], __th_4);
-    const __th_6 = xaBeA64Emit([sym("add-r-lsl"), 16n, 16n, t0, 3n], __th_5);
-    const __th_7 = xaBeA64Emit([sym("ldr-x"), 16n, 16n, 0n], __th_6);
-    const __th_8 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_7);
-    const __th_9 = xaBeA64Emit([sym("br"), 16n], __th_8);
-    const __th_10 = xaBeA64EmitJtblTramps(srcBid, tramps, airFn, ctx, __th_9);
-    const __th_11 = xaBeA64Emit([sym("lbl"), defEntry], __th_10);
-    const __th_12 = xaBeA64EmitLoadOff(sym("x"), t0, 29n, tmp0, 17n, __th_11);
-    return xaBeA64Emit([sym("lbl"), defTarget], __th_12);
-  })();
-  return xaBeA64EmitJumpToBref(srcBid, defBref, nextBid, airFn, ctx, st7);
+  const st4 = (
+    ((mn === 0n) &&
+      (!al_truthy(scrutValP)) &&
+      (sg >= 0n) &&
+      (sg < 31n) &&
+      (!(sg === 16n)) &&
+      (!(sg === 17n)))
+      ? (() => {
+        const sChk = (
+          al_truthy(xaBeA64SwitchMaskedP(airFn, srcBid, xaAirVOpArg1(opScrut), span))
+            ? st3
+            : (() => {
+              const __th_1 = st3;
+              const __th_2 = xaBeA64Emit([sym("cmp-i"), sg, span], __th_1);
+              return xaBeA64Emit([sym("bcond"), "cs", defBrLbl], __th_2);
+            })()
+        );
+        const __th_1 = sChk;
+        const __th_2 = xaBeA64Emit([sym("adr-lbl"), 16n, jtblLbl], __th_1);
+        const __th_3 = xaBeA64Emit([sym("ldr-rx"), 16n, 16n, sg, 1n], __th_2);
+        return xaBeA64Emit([sym("br"), 16n], __th_3);
+      })()
+      : (() => {
+        const sLd = xaBeA64LoadOpGpr(opScrut, 17n, locMap, vmap, fr, null, dataMap, st3);
+        const sUn = (
+          al_truthy(scrutValP)
+            ? (() => {
+              const __th_1 = sLd;
+              const __th_2 = xaBeA64Emit([sym("tst-bm"), 17n, 0n, 2n], __th_1);
+              const __th_3 = xaBeA64Emit([sym("bcond"), "ne", defBrLbl], __th_2);
+              return xaBeA64Emit([sym("sbfm"), 17n, 17n, 3n, 63n], __th_3);
+            })()
+            : sLd
+        );
+        const sRb = (al_equal(mn, 0n) ? sUn : xaBeA64EmitAddOff(17n, 17n, (0n - mn), 16n, sUn));
+        const __th_1 = sRb;
+        const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, span], __th_1);
+        const __th_3 = xaBeA64Emit([sym("bcond"), "cs", defBrLbl], __th_2);
+        const __th_4 = xaBeA64Emit([sym("adr-lbl"), 16n, jtblLbl], __th_3);
+        const __th_5 = xaBeA64Emit([sym("ldr-rx"), 16n, 16n, 17n, 1n], __th_4);
+        return xaBeA64Emit([sym("br"), 16n], __th_5);
+      })()
+  );
+  const st5 = xaBeA64EmitJtblTramps(srcBid, tramps, airFn, ctx, st4);
+  if ((!(directDefLbl === null))) {
+    return st5;
+  } else {
+    const __th_1 = st5;
+    const __th_2 = xaBeA64Emit([sym("lbl"), defTarget], __th_1);
+    return xaBeA64EmitJumpToBref(srcBid, defBref, nextBid, airFn, ctx, __th_2);
+  }
 }
 
 /** Construct a `bcond`, `cbz`/`cbnz`, or `tbz`/`tbnz` branch instruction depending on `zreg`. */
@@ -12620,6 +14674,7 @@ function xaBeA64BrefVarCountLoop(cname, ops, acc) {
   }
 }
 
+/** Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter. */
 function xaBeA64BrefSubstSafeLoop(cname, bparams, ops) {
   if (((bparams === null) || (ops === null))) {
     return true;
@@ -12632,6 +14687,7 @@ function xaBeA64BrefSubstSafeLoop(cname, bparams, ops) {
   }
 }
 
+/** Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block. */
 function xaBeA64BrefSubstSafeP(cname, bref, airFn, bmap) {
   const bname = xaAirVOpArg1(bref);
   const bargs = xaAirVOpArg2(bref);
@@ -12644,6 +14700,7 @@ function xaBeA64BrefSubstSafeP(cname, bref, airFn, bmap) {
   }
 }
 
+/** Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`. */
 function xaBeA64BrefSubstArgs(cname, immVal, ops, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -12660,6 +14717,7 @@ function xaBeA64BrefSubstArgs(cname, immVal, ops, acc) {
   }
 }
 
+/** Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments. */
 function xaBeA64BrefSubst(cname, immVal, bref) {
   const bargs = xaAirVOpArg2(bref);
   if ((bargs === null)) {
@@ -12669,6 +14727,7 @@ function xaBeA64BrefSubst(cname, immVal, bref) {
   }
 }
 
+/** Verify that condition variable `cname` is consumed only by this `br` (plus type-safe edge-arg uses that can be substituted). */
 function xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP) {
   const uc = useCntM.get(cname);
   const tbref = nth(1n, targs);
@@ -12699,6 +14758,7 @@ function xaBeA64BrCondOnlyInTermP(cname, targs, useCntM, airFn, bmap, fromBjoinP
   );
 }
 
+/** Pattern-match `l.and x, (1 << bit)` + `l.eq`/`l.ne 0|mask` + `br` for fusion into AArch64 `tbz`/`tbnz`, or nil. */
 function xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, airFn, bmap, fromBjoinP) {
   if (((ni < 2n) || (term === null) || (!(al_equal(String(xaAirTermOp(term)), "br"))))) {
     return null;
@@ -12790,6 +14850,7 @@ function xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, airFn, bmap, fromBjoinP) 
   }
 }
 
+/** Match a `tbz`/`tbnz`-fusible bit test and branch without edge-argument substitution context. */
 function xaBeA64MatchTbzBr(insts, ni, term, useCntM) {
   return xaBeA64MatchTbzBrEx(insts, ni, term, useCntM, null, null, null);
 }
@@ -12935,6 +14996,7 @@ function xaBeA64MatchTstBrEx(insts, ni, term, useCntM, ctx, airFn, fromBjoinP) {
   }
 }
 
+/** Match a `tst-bm`/`tst-r`-fusible mask test and branch without edge-argument substitution context. */
 function xaBeA64MatchTstBr(insts, ni, term, useCntM, ctx) {
   return xaBeA64MatchTstBrEx(insts, ni, term, useCntM, ctx, null, null);
 }
@@ -13030,6 +15092,7 @@ function xaBeA64FusibleBrPEx(insts, ni, term, useCntM, airFn, bmap, fromBjoinP) 
   }
 }
 
+/** Check whether a block's `br` is fusible with the preceding compare/ovf instruction without edge-arg substitution. */
 function xaBeA64FusibleBrP(insts, ni, term, useCntM) {
   return xaBeA64FusibleBrPEx(insts, ni, term, useCntM, null, null, null);
 }
@@ -13292,36 +15355,34 @@ function xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
         );
         const __th_2 = xaBeA64LoadImmTypedArgs(tail(mvPairs), locMap, vmap, fr, dataMap, __th_1);
         const __th_3 = xaBeA64Emit([sym("ldr-x"), 9n, 28n, 208n], __th_2);
-        const __th_4 = xaBeA64Emit([sym("cmp-i"), 9n, 0n], __th_3);
-        const __th_5 = xaBeA64Emit([sym("bcond"), "eq", "rt_unwind_return"], __th_4);
-        const __th_6 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 65496n, 17n, __th_5);
-        const __th_7 = xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_6);
-        const __th_8 = xaBeA64Emit([sym("bcond"), "eq", lnoa], __th_7);
-        const __th_9 = xaBeA64Emit([sym("stp-pre"), 0n, 1n, 31n, -2n], __th_8);
-        const __th_10 = xaBeA64Emit([sym("stp-pre"), 2n, 3n, 31n, -2n], __th_9);
-        const __th_11 = xaBeA64Emit([sym("stp-pre"), 4n, 5n, 31n, -2n], __th_10);
-        const __th_12 = xaBeA64Emit([sym("stp-pre"), 6n, 7n, 31n, -2n], __th_11);
-        const __th_13 = xaBeA64Emit([sym("stp-pre"), 9n, 30n, 31n, -2n], __th_12);
-        const __th_14 = xaBeA64Emit([sym("ldr-x"), 0n, 9n, 8n], __th_13);
-        const __th_15 = xaBeA64Emit([sym("mov-rr"), 1n, 9n], __th_14);
-        const __th_16 = xaBeA64Emit([sym("bl"), "rt_arena_unwind_to"], __th_15);
-        const __th_17 = xaBeA64Emit([sym("ldp-post"), 9n, 30n, 31n, 2n], __th_16);
-        const __th_18 = xaBeA64Emit([sym("ldp-post"), 6n, 7n, 31n, 2n], __th_17);
-        const __th_19 = xaBeA64Emit([sym("ldp-post"), 4n, 5n, 31n, 2n], __th_18);
-        const __th_20 = xaBeA64Emit([sym("ldp-post"), 2n, 3n, 31n, 2n], __th_19);
-        const __th_21 = xaBeA64Emit([sym("ldp-post"), 0n, 1n, 31n, 2n], __th_20);
-        const __th_22 = xaBeA64Emit([sym("lbl"), lnoa], __th_21);
-        const __th_23 = xaBeA64EmitImm64(16n, m, __th_22);
-        const __th_24 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_23);
-        const __th_25 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 8n], __th_24);
-        const __th_26 = xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_25);
-        const __th_27 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 0n], __th_26);
-        const __th_28 = xaBeA64Emit([sym("str-x"), 16n, 28n, 208n], __th_27);
-        const __th_29 = xaBeA64Emit([sym("ldr-x"), 29n, 9n, 8n], __th_28);
-        const __th_30 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 16n], __th_29);
-        const __th_31 = xaBeA64Emit([sym("mov-rr"), 31n, 16n], __th_30);
-        const __th_32 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 24n], __th_31);
-        return xaBeA64Emit([sym("br"), 16n], __th_32);
+        const __th_4 = xaBeA64Emit([sym("cbz"), 9n, "rt_unwind_return"], __th_3);
+        const __th_5 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 65496n, 17n, __th_4);
+        const __th_6 = xaBeA64Emit([sym("cbz"), 16n, lnoa], __th_5);
+        const __th_7 = xaBeA64Emit([sym("stp-pre"), 0n, 1n, 31n, -2n], __th_6);
+        const __th_8 = xaBeA64Emit([sym("stp-pre"), 2n, 3n, 31n, -2n], __th_7);
+        const __th_9 = xaBeA64Emit([sym("stp-pre"), 4n, 5n, 31n, -2n], __th_8);
+        const __th_10 = xaBeA64Emit([sym("stp-pre"), 6n, 7n, 31n, -2n], __th_9);
+        const __th_11 = xaBeA64Emit([sym("stp-pre"), 9n, 30n, 31n, -2n], __th_10);
+        const __th_12 = xaBeA64Emit([sym("ldr-x"), 0n, 9n, 8n], __th_11);
+        const __th_13 = xaBeA64Emit([sym("mov-rr"), 1n, 9n], __th_12);
+        const __th_14 = xaBeA64Emit([sym("bl"), "rt_arena_unwind_to"], __th_13);
+        const __th_15 = xaBeA64Emit([sym("ldp-post"), 9n, 30n, 31n, 2n], __th_14);
+        const __th_16 = xaBeA64Emit([sym("ldp-post"), 6n, 7n, 31n, 2n], __th_15);
+        const __th_17 = xaBeA64Emit([sym("ldp-post"), 4n, 5n, 31n, 2n], __th_16);
+        const __th_18 = xaBeA64Emit([sym("ldp-post"), 2n, 3n, 31n, 2n], __th_17);
+        const __th_19 = xaBeA64Emit([sym("ldp-post"), 0n, 1n, 31n, 2n], __th_18);
+        const __th_20 = xaBeA64Emit([sym("lbl"), lnoa], __th_19);
+        const __th_21 = xaBeA64EmitImm64(16n, m, __th_20);
+        const __th_22 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_21);
+        const __th_23 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 8n], __th_22);
+        const __th_24 = xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_23);
+        const __th_25 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 0n], __th_24);
+        const __th_26 = xaBeA64Emit([sym("str-x"), 16n, 28n, 208n], __th_25);
+        const __th_27 = xaBeA64Emit([sym("ldr-x"), 29n, 9n, 8n], __th_26);
+        const __th_28 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 16n], __th_27);
+        const __th_29 = xaBeA64Emit([sym("mov-rr"), 31n, 16n], __th_28);
+        const __th_30 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 24n], __th_29);
+        return xaBeA64Emit([sym("br"), 16n], __th_30);
       }
     } else if (al_equal(opstr, "trap")) {
       const kind = String(xaAirVOpArg1(head(args)));
@@ -13374,14 +15435,17 @@ function xaBeA64EmitHandlerEntry(blk, ctx, st) {
   const vmap = al_at(ctx, 3n);
   const params = xaAirBlkParams(blk);
   const np = xaListLen(params);
-  const s0 = (
-    al_truthy(xaBeA64FrCountedP(fr))
-      ? xaBeA64RestoreRootsCounted(xaBeA64FrSavedRoots(fr), 0n, st)
-      : xaBeA64RestoreRawPairs(sym("x"), xaBeA64FrSavedRawOffs(fr), st)
+  const gprPairs = xaAppendFast(
+    (
+      al_truthy(xaBeA64FrCountedP(fr))
+        ? xaBeA64RootRegOffs(xaBeA64FrSavedRoots(fr), 0n, null)
+        : xaBeA64FrSavedRawOffs(fr)
+    ),
+    xaBeA64FrSavedRawsave(fr)
   );
   const st1 = (() => {
-    const __th_1 = s0;
-    const __th_2 = xaBeA64RestoreRawPairs(sym("x"), xaBeA64FrSavedRawsave(fr), __th_1);
+    const __th_1 = st;
+    const __th_2 = xaBeA64RestoreRawPairs(sym("x"), gprPairs, __th_1);
     return xaBeA64RestoreRawPairs(sym("d"), xaBeA64FrSavedFpsave(fr), __th_2);
   })();
   if ((np === 0n)) {
@@ -13398,6 +15462,7 @@ function xaBeA64EmitHandlerEntry(blk, ctx, st) {
   }
 }
 
+/** Detect a single-parameter boolean-join block that immediately branches on its parameter, returning `(tbref fbref)` or nil. */
 function xaBeA64BoolJoinInfo(blk, bid, useCntM) {
   if ((bid === 0n)) {
     return null;
@@ -13515,6 +15580,7 @@ function xaBeA64BoolJoinInfo(blk, bid, useCntM) {
   }
 }
 
+/** Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading. */
 function xaBeA64BuildBoolJoins(blks, i, n, useCntM, m) {
   if ((i >= n)) {
     return m;
@@ -13525,6 +15591,7 @@ function xaBeA64BuildBoolJoins(blks, i, n, useCntM, m) {
   }
 }
 
+/** Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps. */
 function xaBeA64ResolveBref(bref, bjoinM, hops) {
   if (((hops <= 0n) || (bjoinM === null))) {
     return bref;
@@ -13541,6 +15608,7 @@ function xaBeA64ResolveBref(bref, bjoinM, hops) {
   }
 }
 
+/** Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg). */
 function xaBeA64NormTermBjoin(term, bjoinM) {
   if (((term === null) || (bjoinM === null) || (!(al_equal(String(xaAirTermOp(term)), "jump"))))) {
     return term;
@@ -13569,6 +15637,7 @@ function xaBeA64NormTermBjoin(term, bjoinM) {
   }
 }
 
+/** Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load. */
 function xaBeA64FusibleLoadZextP(ins0, ins1, useCntM) {
   const op1 = String(xaAirInstOp(ins1));
   if ((!(al_equal(op1, "l.zext")))) {
@@ -13628,25 +15697,485 @@ function xaBeA64FusibleLoadZextP(ins0, ins1, useCntM) {
   }
 }
 
-/** Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing. */
+/** Check whether an AIR type string represents a full 64-bit GPR value (`i64`, `val`, or `ptr`). */
+function xaBeA64Ty64P(ty) {
+  const s = String(ty);
+  return (al_equal(s, "i64") || (al_equal(s, "val") || al_equal(s, "ptr")));
+}
+
+/** Map a 64-bit ALU op and shift op to the corresponding AArch64 shifted-register mnemonic, or nil. */
+function xaBeA64ShiftedAluOp(aluOp, shOp) {
+  if ((al_equal(aluOp, "l.add") || al_equal(aluOp, "l.ptr.add"))) {
+    if (al_equal(shOp, "l.shl")) {
+      return sym("add-r-lsl");
+    } else if (al_equal(shOp, "l.shr")) {
+      return sym("add-r-lsr");
+    } else {
+      return sym("add-r-asr");
+    }
+  } else if (al_equal(aluOp, "l.sub")) {
+    if (al_equal(shOp, "l.shl")) {
+      return sym("sub-r-lsl");
+    } else if (al_equal(shOp, "l.shr")) {
+      return sym("sub-r-lsr");
+    } else {
+      return sym("sub-r-asr");
+    }
+  } else if (al_equal(aluOp, "l.and")) {
+    if (al_equal(shOp, "l.shl")) {
+      return sym("and-r-lsl");
+    } else if (al_equal(shOp, "l.shr")) {
+      return sym("and-r-lsr");
+    } else {
+      return sym("and-r-asr");
+    }
+  } else if (al_equal(aluOp, "l.or")) {
+    if (al_equal(shOp, "l.shl")) {
+      return sym("orr-r-lsl");
+    } else if (al_equal(shOp, "l.shr")) {
+      return sym("orr-r-lsr");
+    } else {
+      return sym("orr-r-asr");
+    }
+  } else if (al_equal(aluOp, "l.xor")) {
+    if (al_equal(shOp, "l.shl")) {
+      return sym("eor-r-lsl");
+    } else if (al_equal(shOp, "l.shr")) {
+      return sym("eor-r-lsr");
+    } else {
+      return sym("eor-r-asr");
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Match `c = l.<cmp>/l.fcmp ...; d = l.select c t f` (single-use c, GPR dest, branchless csel eligible). */
+function xaBeA64MatchCmpSelect(ins0, ins1, useCntM, locMap, vmap, fr) {
+  if ((!(al_equal(String(xaAirInstOp(ins1)), "l.select")))) {
+    return null;
+  } else {
+    const op0 = String(xaAirInstOp(ins0));
+    const isIcmp = xaBeA64CmpOpP(op0);
+    const isFcmp = (al_bool((!al_truthy(isIcmp))) && al_equal(op0, "l.fcmp"));
+    const d0s = xaAirInstDsts(ins0);
+    const d1s = xaAirInstDsts(ins1);
+    if ((!((al_truthy(isIcmp) || al_truthy(isFcmp)) &&
+      pairp(d0s) &&
+      (tail(d0s) === null) &&
+      pairp(d1s) &&
+      (tail(d1s) === null)))) {
+      return null;
+    } else {
+      const cname = xaAirVDstName(head(d0s));
+      const a1s = xaAirInstArgs(ins1);
+      const opC = nth(0n, a1s);
+      const opT = nth(1n, a1s);
+      const opF = nth(2n, a1s);
+      const d1 = head(d1s);
+      const d1Ty = xaAirVDstType(d1);
+      const d1Xloc = xaBeA64VregLoc(xaAirVDstName(d1), locMap, vmap, fr);
+      const dg = xaBeA64OpGprId(d1Xloc);
+      if ((!(al_equal(useCntM.get(cname), 1n) &&
+        al_eq(xaAirVOpTag(opC), sym("var")) &&
+        al_equal(xaAirVOpArg1(opC), cname) &&
+        (dg >= 0n) &&
+        (!al_truthy(xaAirVFloatTypeP(d1Ty)))))) {
+        return null;
+      } else {
+        const kt = xaBeA64SelArmKind(opT, locMap, vmap, fr);
+        const kf = xaBeA64SelArmKind(opF, locMap, vmap, fr);
+        if ((al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem")))) {
+          return null;
+        } else if (al_truthy(isIcmp)) {
+          return [sym("icmp"), op0, dg, kt, kf, opT, opF];
+        } else {
+          const fargs = xaAirInstArgs(ins0);
+          const hasPred = (pairp(fargs) && al_eq(xaAirVOpTag(head(fargs)), sym("imm-sym")));
+          const pred0 = (al_truthy(hasPred) ? stringDowncase(xaAirVOpArg1(head(fargs))) : "eq");
+          const pred = (al_equal(pred0, "==") ? "eq" : (al_equal(pred0, "!=") ? "une" : (al_equal(pred0, "<") ? "olt" : (al_equal(pred0, "<=") ? "ole" : (al_equal(pred0, ">") ? "ogt" : (al_equal(pred0, ">=") ? "oge" : pred0))))));
+          const cc1 = xaBeA64FcmpSingleCc(pred);
+          if ((cc1 === null)) {
+            return null;
+          } else {
+            return [sym("fcmp"), cc1, dg, kt, kf, opT, opF];
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Lower a fused compare + `l.select` directly into flag-setting compare + branchless `csel` without `cset`. */
+function xaBeA64EmitFusedCmpSelect(m, ins0, airFn, ctx, st) {
+  const kind = nth(0n, m);
+  const dg = nth(2n, m);
+  const kt = nth(3n, m);
+  const kf = nth(4n, m);
+  const opT = nth(5n, m);
+  const opF = nth(6n, m);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const valtbl = xaAirFnValtbl(airFn);
+  const a0s = xaAirInstArgs(ins0);
+  const cres = (
+    al_eq(kind, sym("icmp"))
+      ? xaBeA64EmitCmpFlagsCc(xaBeA64CmpOpCc(nth(1n, m)), null, nth(0n, a0s), nth(1n, a0s), locMap, vmap, fr, dataMap, st)
+      : (() => {
+        const fr0 = xaBeA64EmitFcmpFlags(a0s, valtbl, locMap, vmap, fr, dataMap, st);
+        return cons(nth(1n, m), tail(fr0));
+      })()
+  );
+  const effCc = head(cres);
+  const st1 = tail(cres);
+  const rt = (al_eq(head(kt), sym("gpr")) ? tail(kt) : (al_eq(head(kt), sym("zero")) ? 31n : 16n));
+  const rf = (al_eq(head(kf), sym("gpr")) ? tail(kf) : (al_eq(head(kf), sym("zero")) ? 31n : 17n));
+  const st2 = (
+    al_eq(head(kf), sym("mem"))
+      ? (() => {
+        const sF = xaBeA64LoadOpGpr(opF, 17n, locMap, vmap, fr, null, dataMap, st1);
+        if ((rt === 16n)) {
+          return xaBeA64LoadOpGpr(opT, 16n, locMap, vmap, fr, null, dataMap, sF);
+        } else {
+          return sF;
+        }
+      })()
+      : (() => {
+        const sT = ((rt === 16n) ? xaBeA64LoadOpGpr(opT, 16n, locMap, vmap, fr, null, dataMap, st1) : st1);
+        if ((rf === 17n)) {
+          return xaBeA64LoadOpGpr(opF, 17n, locMap, vmap, fr, null, dataMap, sT);
+        } else {
+          return sT;
+        }
+      })()
+  );
+  return xaBeA64Emit([sym("csel"), dg, rt, rf, effCc], st2);
+}
+
+/** Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`. */
+function xaBeA64MatchUbfx(ins0, ins1, useCntM, locMap, vmap, fr) {
+  if ((!(al_equal(String(xaAirInstOp(ins0)), "l.shr") && al_equal(String(xaAirInstOp(ins1)), "l.and")))) {
+    return null;
+  } else {
+    const d0s = xaAirInstDsts(ins0);
+    const d1s = xaAirInstDsts(ins1);
+    if ((!(pairp(d0s) && (tail(d0s) === null) && pairp(d1s) && (tail(d1s) === null)))) {
+      return null;
+    } else {
+      const d0 = head(d0s);
+      const d1 = head(d1s);
+      const vname = xaAirVDstName(d0);
+      const a0s = xaAirInstArgs(ins0);
+      const shOp = nth(1n, a0s);
+      if ((!(al_truthy(xaBeA64Ty64P(xaAirVDstType(d0))) &&
+        al_truthy(xaBeA64Ty64P(xaAirVDstType(d1))) &&
+        al_equal(useCntM.get(vname), 1n) &&
+        al_eq(xaAirVOpTag(shOp), sym("imm-i")) &&
+        numberp(xaAirVOpArg1(shOp)) &&
+        (!f64p(xaAirVOpArg1(shOp)))))) {
+        return null;
+      } else {
+        const a1s = xaAirInstArgs(ins1);
+        const x0 = nth(0n, a1s);
+        const x1 = nth(1n, a1s);
+        const mOp = ((al_eq(xaAirVOpTag(x0), sym("var")) &&
+          al_equal(xaAirVOpArg1(x0), vname) &&
+          al_eq(xaAirVOpTag(x1), sym("imm-i"))) ? x1 : ((al_eq(xaAirVOpTag(x1), sym("var")) &&
+          al_equal(xaAirVOpArg1(x1), vname) &&
+          al_eq(xaAirVOpTag(x0), sym("imm-i"))) ? x0 : null));
+        if (((mOp === null) || (!numberp(xaAirVOpArg1(mOp))) || f64p(xaAirVOpArg1(mOp)))) {
+          return null;
+        } else {
+          const bm = xaBeA64EncodeBitmask(xaAirVOpArg1(mOp));
+          const sh = al_mod(xaAirVOpArg1(shOp), 64n);
+          if (((!(bm === null)) &&
+            (nth(0n, bm) === 1n) &&
+            (nth(1n, bm) === 0n) &&
+            (al_wrap((sh + nth(2n, bm))) <= 63n))) {
+            return [xaBeA64VregLoc(xaAirVDstName(d1), locMap, vmap, fr), nth(0n, a0s), sh, al_wrap((sh + nth(2n, bm)))];
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Lower a fused `l.shr` + low-bitmask `l.and` directly into a single ARMv8 `ubfx` (`ubfm`) instruction. */
+function xaBeA64EmitFusedUbfx(m, ctx, st) {
+  const dstXloc = nth(0n, m);
+  const srcOp = nth(1n, m);
+  const immr = nth(2n, m);
+  const imms = nth(3n, m);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const dg = xaBeA64OpGprId(dstXloc);
+  const rd = ((dg >= 0n) ? dg : 16n);
+  const sg = xaBeA64OpGprReg(srcOp, locMap, vmap, fr);
+  const rs = ((sg >= 0n) ? sg : 16n);
+  const st1 = ((sg >= 0n) ? st : xaBeA64LoadOpGpr(srcOp, 16n, locMap, vmap, fr, null, dataMap, st));
+  const __th_1 = st1;
+  const __th_2 = xaBeA64Emit([sym("ubfm"), rd, rs, immr, imms], __th_1);
+  return xaBeA64StoreGpr(dstXloc, rd, __th_2);
+}
+
+/** Return true when immediate `op` already encodes directly in one instruction for 64-bit ALU op `op1`. */
+function xaBeA64AluImm1insnP(op1, op) {
+  if ((!(al_eq(xaAirVOpTag(op), sym("imm-i")) && numberp(xaAirVOpArg1(op)) && (!f64p(xaAirVOpArg1(op)))))) {
+    return null;
+  } else {
+    const v = xaAirVOpArg1(op);
+    if ((al_equal(op1, "l.add") || al_equal(op1, "l.ptr.add") || al_equal(op1, "l.sub"))) {
+      return (
+        (al_bool((v >= -4095n)) && al_bool((v <= 4095n))) ||
+        (
+          al_bool((v >= -16773120n)) &&
+          (al_bool((v <= 16773120n)) && al_bool((al_mod(((v < 0n) ? (0n - v) : v), 4096n) === 0n)))
+        )
+      );
+    } else if ((al_equal(op1, "l.and") || al_equal(op1, "l.or") || al_equal(op1, "l.xor"))) {
+      return al_bool((!(xaBeA64EncodeBitmask(v) === null)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Match 64-bit constant shift (`l.shl`/`l.shr`/`l.sar`) feeding 64-bit `l.add`/`l.sub`/`l.and`/`l.or`/`l.xor`/`l.ptr.add`
+ * whenever at least one operand is in a GPR and `other-op` is not already a 1-instruction immediate.
+ */
+function xaBeA64MatchShiftAlu(ins0, ins1, useCntM, locMap, vmap, fr) {
+  const op0 = String(xaAirInstOp(ins0));
+  if ((!(al_equal(op0, "l.shl") || al_equal(op0, "l.shr") || al_equal(op0, "l.sar")))) {
+    return null;
+  } else {
+    const op1 = String(xaAirInstOp(ins1));
+    const mn = xaBeA64ShiftedAluOp(op1, op0);
+    const d0s = xaAirInstDsts(ins0);
+    const d1s = xaAirInstDsts(ins1);
+    if (((mn === null) || (!(pairp(d0s) && (tail(d0s) === null) && pairp(d1s) && (tail(d1s) === null))))) {
+      return null;
+    } else {
+      const d0 = head(d0s);
+      const d1 = head(d1s);
+      const vname = xaAirVDstName(d0);
+      const a0s = xaAirInstArgs(ins0);
+      const shOp = nth(1n, a0s);
+      if ((!(al_truthy(xaBeA64Ty64P(xaAirVDstType(d0))) &&
+        al_truthy(xaBeA64Ty64P(xaAirVDstType(d1))) &&
+        al_equal(useCntM.get(vname), 1n) &&
+        al_eq(xaAirVOpTag(shOp), sym("imm-i")) &&
+        numberp(xaAirVOpArg1(shOp)) &&
+        (!f64p(xaAirVOpArg1(shOp)))))) {
+        return null;
+      } else {
+        const a1s = xaAirInstArgs(ins1);
+        const x0 = nth(0n, a1s);
+        const x1 = nth(1n, a1s);
+        const rhsMatch = (al_eq(xaAirVOpTag(x1), sym("var")) && al_equal(xaAirVOpArg1(x1), vname));
+        const lhsMatch = (
+          al_bool((!al_truthy(rhsMatch))) &&
+          (
+            al_bool((!(al_equal(op1, "l.sub")))) &&
+            (al_eq(xaAirVOpTag(x0), sym("var")) && al_equal(xaAirVOpArg1(x0), vname))
+          )
+        );
+        if ((!(al_truthy(rhsMatch) || al_truthy(lhsMatch)))) {
+          return null;
+        } else {
+          const otherOp = (al_truthy(rhsMatch) ? x0 : x1);
+          const srcOp = nth(0n, a0s);
+          const og = xaBeA64OpGprReg(otherOp, locMap, vmap, fr);
+          const sg = xaBeA64OpGprReg(srcOp, locMap, vmap, fr);
+          if ((((og < 0n) && (sg < 0n)) || al_truthy(xaBeA64AluImm1insnP(op1, otherOp)))) {
+            return null;
+          } else {
+            return [
+              mn,
+              xaBeA64VregLoc(xaAirVDstName(d1), locMap, vmap, fr),
+              otherOp,
+              og,
+              srcOp,
+              sg,
+              al_mod(xaAirVOpArg1(shOp), 64n)
+            ];
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Lower a fused shift + ALU/logical pair into one AArch64 shifted-register instruction. */
+function xaBeA64EmitFusedShiftAlu(m, ctx, st) {
+  const mn = nth(0n, m);
+  const dstXloc = nth(1n, m);
+  const otherOp = nth(2n, m);
+  const og = nth(3n, m);
+  const srcOp = nth(4n, m);
+  const sg = nth(5n, m);
+  const cnt = nth(6n, m);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const dg = xaBeA64OpGprId(dstXloc);
+  const rd = ((dg >= 0n) ? dg : 16n);
+  const rn = ((og >= 0n) ? og : 16n);
+  const rm = ((sg >= 0n) ? sg : 16n);
+  const st1 = ((og < 0n) ? xaBeA64LoadOpGpr(otherOp, 16n, locMap, vmap, fr, null, dataMap, st) : ((sg < 0n) ? xaBeA64LoadOpGpr(srcOp, 16n, locMap, vmap, fr, null, dataMap, st) : st));
+  const __th_1 = st1;
+  const __th_2 = xaBeA64Emit([mn, rd, rn, rm, cnt], __th_1);
+  return xaBeA64StoreGpr(dstXloc, rd, __th_2);
+}
+
+/** Match 64-bit `l.mul` feeding 64-bit `l.add` or `l.sub` (as subtrahend) for single-instruction `madd`/`msub`. */
+function xaBeA64MatchMulAddsub(ins0, ins1, useCntM, locMap, vmap, fr) {
+  if ((!(al_equal(String(xaAirInstOp(ins0)), "l.mul")))) {
+    return null;
+  } else {
+    const op1 = String(xaAirInstOp(ins1));
+    const isAdd = al_equal(op1, "l.add");
+    const isSub = (al_bool((!al_truthy(isAdd))) && al_equal(op1, "l.sub"));
+    const d0s = xaAirInstDsts(ins0);
+    const d1s = xaAirInstDsts(ins1);
+    if ((!((al_truthy(isAdd) || al_truthy(isSub)) &&
+      pairp(d0s) &&
+      (tail(d0s) === null) &&
+      pairp(d1s) &&
+      (tail(d1s) === null)))) {
+      return null;
+    } else {
+      const d0 = head(d0s);
+      const d1 = head(d1s);
+      const pname = xaAirVDstName(d0);
+      if ((!(al_equal(String(xaAirVDstType(d0)), "i64") &&
+        al_equal(String(xaAirVDstType(d1)), "i64") &&
+        al_equal(useCntM.get(pname), 1n)))) {
+        return null;
+      } else {
+        const a1s = xaAirInstArgs(ins1);
+        const x0 = nth(0n, a1s);
+        const x1 = nth(1n, a1s);
+        const rhsMatch = (al_eq(xaAirVOpTag(x1), sym("var")) && al_equal(xaAirVOpArg1(x1), pname));
+        const lhsMatch = (
+          al_truthy(isAdd)
+            ? (
+              al_bool((!al_truthy(rhsMatch))) &&
+              (al_eq(xaAirVOpTag(x0), sym("var")) && al_equal(xaAirVOpArg1(x0), pname))
+            )
+            : null
+        );
+        if ((!(al_truthy(rhsMatch) || al_truthy(lhsMatch)))) {
+          return null;
+        } else {
+          const a0s = xaAirInstArgs(ins0);
+          const opA = nth(0n, a0s);
+          const opB = nth(1n, a0s);
+          const opC = (al_truthy(rhsMatch) ? x0 : x1);
+          const ag = xaBeA64OpGprReg(opA, locMap, vmap, fr);
+          const bg = xaBeA64OpGprReg(opB, locMap, vmap, fr);
+          const cg = xaBeA64OpGprReg(opC, locMap, vmap, fr);
+          const ng = al_wrap((((ag >= 0n) ? 1n : 0n) + al_wrap((((bg >= 0n) ? 1n : 0n) + ((cg >= 0n) ? 1n : 0n)))));
+          if ((ng < 2n)) {
+            return null;
+          } else {
+            return [
+              (al_truthy(isAdd) ? sym("madd") : sym("msub")),
+              xaBeA64VregLoc(xaAirVDstName(d1), locMap, vmap, fr),
+              opA,
+              ag,
+              opB,
+              bg,
+              opC,
+              cg
+            ];
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Lower a fused `l.mul` + `l.add`/`l.sub` pair into one `madd` or `msub` instruction. */
+function xaBeA64EmitFusedMulAddsub(m, ctx, st) {
+  const mop = nth(0n, m);
+  const dstXloc = nth(1n, m);
+  const opA = nth(2n, m);
+  const ag = nth(3n, m);
+  const opB = nth(4n, m);
+  const bg = nth(5n, m);
+  const opC = nth(6n, m);
+  const cg = nth(7n, m);
+  const dataMap = al_at(ctx, 1n);
+  const locMap = al_at(ctx, 2n);
+  const vmap = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const dg = xaBeA64OpGprId(dstXloc);
+  const rd = ((dg >= 0n) ? dg : 16n);
+  const ra = ((ag >= 0n) ? ag : 16n);
+  const rb = ((bg >= 0n) ? bg : 16n);
+  const rc = ((cg >= 0n) ? cg : 16n);
+  const st1 = ((ag < 0n) ? xaBeA64LoadOpGpr(opA, 16n, locMap, vmap, fr, null, dataMap, st) : ((bg < 0n) ? xaBeA64LoadOpGpr(opB, 16n, locMap, vmap, fr, null, dataMap, st) : ((cg < 0n) ? xaBeA64LoadOpGpr(opC, 16n, locMap, vmap, fr, null, dataMap, st) : st)));
+  const __th_1 = st1;
+  const __th_2 = xaBeA64Emit([mop, rd, ra, rb, rc], __th_1);
+  return xaBeA64StoreGpr(dstXloc, rd, __th_2);
+}
+
+/** Sequentially lower a block's non-fused instructions, threading RA instruction positions and applying 2-op isel fusions. */
 function xaBeA64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st) {
   if ((i >= n)) {
     return st;
   } else {
     const ins = xaAirVInstAt(insts, i);
-    if (((al_wrap((i + 1n)) < n) &&
-      al_truthy(xaBeA64FusibleLoadZextP(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), al_at(ctx, 8n))))) {
+    if ((al_wrap((i + 1n)) < n)) {
       const ins1 = xaAirVInstAt(insts, al_wrap((i + 1n)));
-      const op0 = String(xaAirInstOp(ins));
-      const zd0 = head(xaAirInstDsts(ins1));
-      const zd0Xloc = xaBeA64VregLoc(xaAirVDstName(zd0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
-      const dty0 = xaAirVDstType(head(xaAirInstDsts(ins)));
-      const st1 = (
-        al_equal(op0, "l.loadx")
-          ? xaBeA64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, true, al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st)
-          : xaBeA64EmitLoadEx(zd0Xloc, xaAirInstArgs(ins), dty0, (al_equal(op0, "l.load.acq") || al_equal(op0, "l.load.sc")), true, al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n), al_at(ctx, 1n), st)
-      );
-      return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, st1);
+      const useCntM = al_at(ctx, 8n);
+      const locMap = al_at(ctx, 2n);
+      const vmap = al_at(ctx, 3n);
+      const fr = al_at(ctx, 4n);
+      if (al_truthy(xaBeA64FusibleLoadZextP(ins, ins1, useCntM))) {
+        const op0 = String(xaAirInstOp(ins));
+        const zd0 = head(xaAirInstDsts(ins1));
+        const zd0Xloc = xaBeA64VregLoc(xaAirVDstName(zd0), locMap, vmap, fr);
+        const dty0 = xaAirVDstType(head(xaAirInstDsts(ins)));
+        const st1 = (
+          al_equal(op0, "l.loadx")
+            ? xaBeA64EmitLoadxEx(zd0Xloc, xaAirInstArgs(ins), dty0, true, locMap, vmap, fr, al_at(ctx, 1n), st)
+            : xaBeA64EmitLoadEx(zd0Xloc, xaAirInstArgs(ins), dty0, (al_equal(op0, "l.load.acq") || al_equal(op0, "l.load.sc")), true, locMap, vmap, fr, al_at(ctx, 1n), st)
+        );
+        return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, st1);
+      } else {
+        const csM = xaBeA64MatchCmpSelect(ins, ins1, useCntM, locMap, vmap, fr);
+        if ((!(csM === null))) {
+          return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, xaBeA64EmitFusedCmpSelect(csM, ins, airFn, ctx, st));
+        } else {
+          const ubM = xaBeA64MatchUbfx(ins, ins1, useCntM, locMap, vmap, fr);
+          if ((!(ubM === null))) {
+            return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, xaBeA64EmitFusedUbfx(ubM, ctx, st));
+          } else {
+            const saM = xaBeA64MatchShiftAlu(ins, ins1, useCntM, locMap, vmap, fr);
+            if ((!(saM === null))) {
+              return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, xaBeA64EmitFusedShiftAlu(saM, ctx, st));
+            } else {
+              const maM = xaBeA64MatchMulAddsub(ins, ins1, useCntM, locMap, vmap, fr);
+              if ((!(maM === null))) {
+                return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, xaBeA64EmitFusedMulAddsub(maM, ctx, st));
+              } else {
+                const ipos = al_wrap((bstart + al_wrap((2n * al_wrap((i + 1n))))));
+                const st1 = xaBeA64LowerInst(ins, ipos, airFn, ctx, st);
+                return xaBeA64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st1);
+              }
+            }
+          }
+        }
+      }
     } else {
       const ipos = al_wrap((bstart + al_wrap((2n * al_wrap((i + 1n))))));
       const st1 = xaBeA64LowerInst(ins, ipos, airFn, ctx, st);
@@ -13668,9 +16197,11 @@ function xaBeA64LowerBlksLoop(ord, airFn, ctx, st) {
     const bsh = xaAirRaIvinfoBlkSpans(ivinfo).get(bid);
     const bstart = ((bsh === null) ? 0n : head(bsh));
     const st0 = xaBeA64Emit([sym("lbl"), blbl], st);
+    const jlbl = ((al_len(ctx) > 11n) ? (al_at(ctx, 11n)).get(bid) : null);
+    const st0a = ((jlbl === null) ? st0 : xaBeA64Emit([sym("lbl"), jlbl], st0));
     const battrs = xaAirBlkAttrs(blk);
     const lhTickP = (
-      al_truthy(xaCmodSandboxP(nth(2n, st0)))
+      al_truthy(xaCmodSandboxP(nth(2n, st0a)))
         ? (
           pairp(battrs)
             ? (
@@ -13682,7 +16213,7 @@ function xaBeA64LowerBlksLoop(ord, airFn, ctx, st) {
         )
         : null
     );
-    const st0b = (al_truthy(lhTickP) ? xaBeA64EmitSbFuel(st0) : st0);
+    const st0b = (al_truthy(lhTickP) ? xaBeA64EmitSbFuel(st0a) : st0a);
     const handlerP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "handler") : null);
     const st1 = (al_truthy(handlerP) ? xaBeA64EmitHandlerEntry(blk, ctx, st0b) : st0b);
     const insts = xaAirBlkInsts(blk);
@@ -13731,6 +16262,7 @@ function xaBeA64PartitionColdOrderEx(ord, blks, bjoinM, hotAcc, coldAcc) {
   }
 }
 
+/** Partition RA block order with cold blocks deferred and no boolean-join cold overrides. */
 function xaBeA64PartitionColdOrder(ord, blks, hotAcc, coldAcc) {
   return xaBeA64PartitionColdOrderEx(ord, blks, null, hotAcc, coldAcc);
 }
@@ -13973,7 +16505,20 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
         }
       }
       case sym("add-r-lsl"):
+      case sym("add-r-lsr"):
+      case sym("add-r-asr"):
       case sym("sub-r-lsl"):
+      case sym("sub-r-lsr"):
+      case sym("sub-r-asr"):
+      case sym("and-r-lsl"):
+      case sym("and-r-lsr"):
+      case sym("and-r-asr"):
+      case sym("orr-r-lsl"):
+      case sym("orr-r-lsr"):
+      case sym("orr-r-asr"):
+      case sym("eor-r-lsl"):
+      case sym("eor-r-lsr"):
+      case sym("eor-r-asr"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -14191,9 +16736,9 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
         }
       }
       case sym("stp-pre"):
-      case sym("ldp-post"):
       case sym("stp-off"):
-      case sym("ldp-off"):
+      case sym("stp-d-off"):
+      case sym("stp-q-off"):
       {
         if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
           al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
@@ -14203,7 +16748,24 @@ function xaBeA64ChkOneInst(ins, idx, errs) {
           (nth(4n, ins) <= 63n))) {
           return errs;
         } else {
-          return cons(("invalid stp/ldp pair operand at #" + String(idx)), errs);
+          return cons(("invalid stp pair operand at #" + String(idx)), errs);
+        }
+      }
+      case sym("ldp-post"):
+      case sym("ldp-off"):
+      case sym("ldp-d-off"):
+      case sym("ldp-q-off"):
+      {
+        if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+          al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
+          (!(al_equal(nth(1n, ins), nth(2n, ins)))) &&
+          al_truthy(xaBeA64ChkReg31P(nth(3n, ins))) &&
+          al_truthy(xaBeA64ChkFxP(nth(4n, ins))) &&
+          (nth(4n, ins) >= -64n) &&
+          (nth(4n, ins) <= 63n))) {
+          return errs;
+        } else {
+          return cons(("invalid ldp pair operand at #" + String(idx)), errs);
         }
       }
       case sym("b"):
@@ -14546,7 +17108,23 @@ function xaBeA64ChkNegFpP(ins) {
           )
           : null
       ),
-      () => ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) && al_equal(nth(2n, ins), 29n))
+      () => al_or(
+        (
+          (al_eq(op, sym("stp-off")) ||
+            al_eq(op, sym("ldp-off")) ||
+            al_eq(op, sym("stp-d-off")) ||
+            al_eq(op, sym("ldp-d-off")) ||
+            al_eq(op, sym("stp-q-off")) ||
+            al_eq(op, sym("ldp-q-off")))
+            ? (
+              al_equal(nth(3n, ins), 29n)
+                ? (al_truthy(xaBeA64ChkFxP(nth(4n, ins))) ? al_bool((nth(4n, ins) < 0n)) : null)
+                : null
+            )
+            : null
+        ),
+        () => ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) && al_equal(nth(2n, ins), 29n))
+      )
     );
   }
 }
@@ -14672,11 +17250,14 @@ function xaBeA64ChkScanLoop(xs, idx, hasGuard, hasStp, hasMovfp, x16Val, nHdr, u
     );
     const unfp = (al_truthy(usesNegFp) ? usesNegFp : xaBeA64ChkNegFpP(ins));
     const nx16 = xaBeA64ChkUpdateX16(ins, x16Val);
-    const n1 = (
-      ((nHdr === null) && al_equal(ins, [sym("stur-x"), 16n, 29n, -8n]) && numberp(x16Val))
-        ? x16Val
-        : nHdr
-    );
+    const n1 = ((!(nHdr === null)) ? nHdr : (al_equal(ins, [sym("stur-x"), 31n, 29n, -8n]) ? 0n : ((al_equal(ins, [sym("stur-x"), 16n, 29n, -8n]) && numberp(x16Val)) ? x16Val : ((al_eq(op, sym("stp-off")) &&
+      al_equal(nth(3n, ins), 29n) &&
+      al_equal(nth(4n, ins), -2n) &&
+      al_equal(nth(2n, ins), 31n)) ? 0n : ((al_eq(op, sym("stp-off")) &&
+      al_equal(nth(3n, ins), 29n) &&
+      al_equal(nth(4n, ins), -2n) &&
+      al_equal(nth(2n, ins), 16n) &&
+      numberp(x16Val)) ? x16Val : null)))));
     const dl1 = (al_eq(op, sym("lbl")) ? mapPut(definedLbls, nth(1n, ins), true) : definedLbls);
     const rl1 = ((al_eq(op, sym("b")) || al_eq(op, sym("bl"))) ? cons(nth(1n, ins), refLbls) : ((al_eq(op, sym("bcond")) || al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) ? cons(nth(2n, ins), refLbls) : ((al_eq(op, sym("tbz")) || al_eq(op, sym("tbnz"))) ? cons(nth(3n, ins), refLbls) : refLbls)));
     return xaBeA64ChkScanLoop(tail(xs), al_wrap((idx + 1n)), hg1, hstp, hmfp, nx16, n1, unfp, dl1, rl1, e1);
@@ -14754,6 +17335,7 @@ function xaBeA64BlkHasFpGetP(insts, i, n) {
   }
 }
 
+/** Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds. */
 function xaBeA64FnHasJtblOrFpP(blks, i, n, hasSw, hasFp) {
   if ((i >= n)) {
     return cons(hasSw, hasFp);
@@ -14771,6 +17353,7 @@ function xaBeA64FnHasJtblOrFpP(blks, i, n, hasSw, hasFp) {
   }
 }
 
+/** Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets). */
 function xaBeA64InsFpBelowP(ins, limit) {
   if ((!pairp(ins))) {
     return null;
@@ -14798,12 +17381,25 @@ function xaBeA64InsFpBelowP(ins, limit) {
           ? (al_truthy(xaBeA64ChkFxP(nth(3n, ins))) ? al_bool((nth(3n, ins) < limit)) : null)
           : null
       );
-    } else if ((al_eq(op, sym("stp-off")) || al_eq(op, sym("ldp-off")))) {
+    } else if ((al_eq(op, sym("stp-off")) ||
+      al_eq(op, sym("ldp-off")) ||
+      al_eq(op, sym("stp-d-off")) ||
+      al_eq(op, sym("ldp-d-off")))) {
       return (
         al_equal(nth(3n, ins), 29n)
           ? (
             al_truthy(xaBeA64ChkFxP(nth(4n, ins)))
               ? al_bool((al_wrap((nth(4n, ins) * 8n)) < limit))
+              : null
+          )
+          : null
+      );
+    } else if ((al_eq(op, sym("stp-q-off")) || al_eq(op, sym("ldp-q-off")))) {
+      return (
+        al_equal(nth(3n, ins), 29n)
+          ? (
+            al_truthy(xaBeA64ChkFxP(nth(4n, ins)))
+              ? al_bool((al_wrap((nth(4n, ins) * 16n)) < limit))
               : null
           )
           : null
@@ -14826,6 +17422,7 @@ function xaBeA64InsFpBelowP(ins, limit) {
   }
 }
 
+/** Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`. */
 function xaBeA64IrUsesFpBelowP(ir, limit) {
   if ((ir === null)) {
     return null;
@@ -14836,6 +17433,7 @@ function xaBeA64IrUsesFpBelowP(ir, limit) {
   }
 }
 
+/** Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label. */
 function xaBeA64PatchPrologueSubSp(xs, oldTot, newTot, seenFp, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -14864,6 +17462,7 @@ function xaBeA64PatchPrologueSubSp(xs, oldTot, newTot, seenFp, acc) {
   }
 }
 
+/** Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced. */
 function xaBeA64TrimFrame(irList, fr) {
   const posProf = xaBeA64FrPosAfterProf(fr);
   const oldTot = xaBeA64FrTotBelow(fr);
@@ -14884,14 +17483,68 @@ function xaBeA64TrimFrame(irList, fr) {
   }
 }
 
+/** Allocate one direct string alias label (`xjtb_*`) for an edge-copy-free jump-table target block. */
+function xaBeA64JtblRegBref(bref0, airFn, ctx0, jmap, cmod) {
+  const bjoinM = al_at(ctx0, 9n);
+  const bref = ((bjoinM === null) ? bref0 : xaBeA64ResolveBref(bref0, bjoinM, 6n));
+  const dstBid = (al_at(ctx0, 7n)).get(xaAirVOpArg1(bref));
+  if (((dstBid === null) ||
+    jmap.has(dstBid) ||
+    al_truthy(xaBeA64EdgeHasConstP(xaAirVOpArg2(bref))) ||
+    pairp(xaBeA64BrefEdgeMovs(bref, airFn, ctx0)))) {
+    return cons(jmap, cmod);
+  } else {
+    const lp = xaCmodNextId(cmod);
+    const cm1 = tail(lp);
+    const lbl = xaObjSym("xjtb_", head(lp), cm1);
+    return cons(mapPut(jmap, dstBid, lbl), cm1);
+  }
+}
+
+/** Register direct jump-table block labels for all arms of one dense switch. */
+function xaBeA64JtblRegArms(arms, airFn, ctx0, jmap, cmod) {
+  if ((arms === null)) {
+    return cons(jmap, cmod);
+  } else {
+    const r = xaBeA64JtblRegBref(xaAirVOpArg2(head(arms)), airFn, ctx0, jmap, cmod);
+    return xaBeA64JtblRegArms(tail(arms), airFn, ctx0, head(r), tail(r));
+  }
+}
+
+/** Scan a function's blocks once to assign direct string labels to edge-copy-free jump-table target blocks. */
+function xaBeA64CollectJtblBlks(blks, i, n, airFn, ctx0, jmap, cmod) {
+  if ((i >= n)) {
+    return cons(jmap, cmod);
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    const tm = xaAirBlkTerm(blk);
+    if (((!(tm === null)) && al_equal(String(xaAirTermOp(tm)), "switch"))) {
+      const jinfo = xaBeA64SwitchJtblInfo(xaAirTermArgs(tm), xaAirFnValtbl(airFn));
+      if ((jinfo === null)) {
+        return xaBeA64CollectJtblBlks(blks, al_wrap((i + 1n)), n, airFn, ctx0, jmap, cmod);
+      } else {
+        const r1 = xaBeA64JtblRegBref(nth(5n, jinfo), airFn, ctx0, jmap, cmod);
+        const r2 = xaBeA64JtblRegArms(nth(4n, jinfo), airFn, ctx0, head(r1), tail(r1));
+        return xaBeA64CollectJtblBlks(blks, al_wrap((i + 1n)), n, airFn, ctx0, head(r2), tail(r2));
+      }
+    } else {
+      return xaBeA64CollectJtblBlks(blks, al_wrap((i + 1n)), n, airFn, ctx0, jmap, cmod);
+    }
+  }
+}
+
 function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, bjoinM, emitOrd, cmod1) {
   const fname = xaAirFnName(airLFn);
   const fnLbl = xaBeA64FnLbl(fname, fnLblMap);
   const fattrs = xaAirFnAttrs(airLFn);
   const noguardP = xaAirVHasAttrP(fattrs, "noguard");
   const entryAliases = xaBeA64FnEntryAliases(fattrs, null);
-  const ctx = [fnLblMap, dataMap, locMap, vmap, fr, raRes, blkLblMap, bmap, useCntM, bjoinM];
-  const st0 = [null, null, cmod1];
+  const splanM = xaBeA64SavePlanMap(xaAirRaResSavePlan(raRes), new Map());
+  const ctx0 = [fnLblMap, dataMap, locMap, vmap, fr, raRes, blkLblMap, bmap, useCntM, bjoinM, splanM];
+  const blks = xaAirFnBlocks(airLFn);
+  const jres = xaBeA64CollectJtblBlks(blks, 0n, xaAirVNblks(blks), airLFn, ctx0, new Map(), cmod1);
+  const ctx = [fnLblMap, dataMap, locMap, vmap, fr, raRes, blkLblMap, bmap, useCntM, bjoinM, splanM, head(jres)];
+  const st0 = [null, null, tail(jres)];
   const st1 = xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
   const st3 = xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2);
@@ -14899,6 +17552,7 @@ function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVid
   return cons(irList, nth(2n, st3));
 }
 
+/** Emit an AArch64 function body via `xa-be-a64-emit-fn-body-ex` with boolean-join jump threading disabled. */
 function xaBeA64EmitFnBody(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, emitOrd, cmod1) {
   return xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, fnLblMap, dataMap, blkLblMap, bmap, useCntM, null, emitOrd, cmod1);
 }
@@ -15522,7 +18176,7 @@ function xaBeA64RtBcloDataLoop(refs, bcloTbl, seen, acc) {
 function xaBeA64RtDataStrs() {
   return reverse(
     xaBeA64FlattenIrs([
-      xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg closure\n"),
+      xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
       xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
       xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
       xaBeA64RtCstrData("a64_fl_sbworker", "--sandbox-worker"),
@@ -19893,6 +22547,332 @@ function xaBeA64NeonSelftest() {
   }
 }
 
+/** Selftest helper: generate dense AIR switch arm text `(k (blk))` for keys lo..hi-1. */
+function xaBeA64JtblArmsText(k, hi, blk, acc) {
+  if ((k >= hi)) {
+    return stringJoin(reverse(acc), " ");
+  } else {
+    return xaBeA64JtblArmsText(al_wrap((k + 1n)), hi, blk, cons(("(" + (String(k) + (" (" + (blk + "))")))), acc));
+  }
+}
+
+/** Selftest helper: true when an AArch64 IR list contains `(cmp-i _ imm)`. */
+function xaBeA64IrHasCmpIP(ir, imm) {
+  if ((ir === null)) {
+    return null;
+  } else if ((pairp(head(ir)) && al_eq(head(head(ir)), sym("cmp-i")) && al_equal(nth(2n, head(ir)), imm))) {
+    return true;
+  } else {
+    return xaBeA64IrHasCmpIP(tail(ir), imm);
+  }
+}
+
+/**
+ * Self-test for AArch64 cold-safepoint l.alloc, direct jump-tables (incl. i8 mask safety),
+ * shifted-reg/madd/cmp-select isel fusions, new D/Q pair + shifted-ALU encodings, and peephole wins.
+ */
+function xaBeA64P4CodegenSelftest() {
+  const encOk = (
+    al_bool((xaBeA64InstWord([sym("stp-d-off"), 8n, 9n, 29n, -2n], 0n, null) === 1832855464n)) &&
+    (
+      al_bool((xaBeA64InstWord([sym("ldp-d-off"), 8n, 9n, 29n, -2n], 0n, null) === 1837049768n)) &&
+      (
+        al_bool((xaBeA64InstWord([sym("stp-q-off"), 0n, 1n, 0n, 2n], 0n, null) === 2902524928n)) &&
+        (
+          al_bool((xaBeA64InstWord([sym("ldp-q-off"), 0n, 1n, 1n, -2n], 0n, null) === 2910782496n)) &&
+          (
+            al_bool((xaBeA64InstWord([sym("add-r-lsr"), 0n, 1n, 2n, 5n], 0n, null) === 2336363552n)) &&
+            (
+              al_bool((xaBeA64InstWord([sym("add-r-asr"), 0n, 1n, 2n, 5n], 0n, null) === 2340557856n)) &&
+              (
+                al_bool((xaBeA64InstWord([sym("sub-r-lsr"), 0n, 1n, 2n, 5n], 0n, null) === 3410105376n)) &&
+                (
+                  al_bool((xaBeA64InstWord([sym("sub-r-asr"), 0n, 1n, 2n, 5n], 0n, null) === 3414299680n)) &&
+                  (
+                    al_bool((xaBeA64InstWord([sym("and-r-lsl"), 0n, 1n, 2n, 5n], 0n, null) === 2315392032n)) &&
+                    (
+                      al_bool((xaBeA64InstWord([sym("and-r-lsr"), 0n, 1n, 2n, 5n], 0n, null) === 2319586336n)) &&
+                      (
+                        al_bool((xaBeA64InstWord([sym("and-r-asr"), 0n, 1n, 2n, 5n], 0n, null) === 2323780640n)) &&
+                        (
+                          al_bool((xaBeA64InstWord([sym("orr-r-lsl"), 0n, 1n, 2n, 5n], 0n, null) === 2852262944n)) &&
+                          (
+                            al_bool((xaBeA64InstWord([sym("orr-r-lsr"), 0n, 1n, 2n, 5n], 0n, null) === 2856457248n)) &&
+                            (
+                              al_bool((xaBeA64InstWord([sym("orr-r-asr"), 0n, 1n, 2n, 5n], 0n, null) === 2860651552n)) &&
+                              (
+                                al_bool((xaBeA64InstWord([sym("eor-r-lsl"), 0n, 1n, 2n, 5n], 0n, null) === 3389133856n)) &&
+                                (
+                                  al_bool((xaBeA64InstWord([sym("eor-r-lsr"), 0n, 1n, 2n, 5n], 0n, null) === 3393328160n)) &&
+                                  al_bool((xaBeA64InstWord([sym("eor-r-asr"), 0n, 1n, 2n, 5n], 0n, null) === 3397522464n))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+  const cspSrc = "(air-module a64_csp_test\n              (func cons5 ((a val) (b val) (c val) (d val) (e val) (f f64)) -> (val f64)\n                (attrs (effects read write alloc move hp) (caps))\n                (block entry ((a val) (b val) (c val) (d val) (e val) (f f64))\n                  (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n                  (l.store (type val) p1 (i 8) a)\n                  (l.store (type val) p1 (i 16) b)\n                  (= (v1 val) (l.tag p1 (i 1)))\n                  (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n                  (l.store (type val) p2 (i 8) c)\n                  (l.store (type val) p2 (i 16) d)\n                  (= (v2 val) (l.tag p2 (i 1)))\n                  (= (p3 ptr) (l.alloc (i 24) (i 6152)))\n                  (l.store (type val) p3 (i 8) v1)\n                  (l.store (type val) p3 (i 16) e)\n                  (= (v3 val) (l.tag p3 (i 1)))\n                  (= (p4 ptr) (l.alloc (i 24) (i 6152)))\n                  (l.store (type val) p4 (i 8) v2)\n                  (l.store (type val) p4 (i 16) v3)\n                  (= (v4 val) (l.tag p4 (i 1)))\n                  (ret v4 f))))";
+  const cspPr = xaAirParseStr(cspSrc);
+  const cspMod = (
+    al_truthy(head(cspPr))
+      ? tail(cspPr)
+      : (() => { throw new Error(("a64 csp parse: " + tail(cspPr))); })()
+  );
+  const cspTgt = xaAirRaTargetA64();
+  const cspMir = xaBeA64BuildMir(head(xaAirModFuncs(cspMod)), cspTgt);
+  const cspRa = xaAirRaAllocateOpts(nth(0n, cspMir), cspTgt, true);
+  const cspCr = xaBeA64CompileModOpts(cspMod, new Map(), xaCmodNew(), null, true);
+  const cspIr = (al_truthy(xaAirErrP(cspCr)) ? null : nth(0n, nth(0n, tail(cspCr))));
+  const cspOk = (
+    (!al_truthy(xaAirErrP(cspCr)))
+      ? (
+        pairp(xaAirRaResSavePlan(cspRa))
+          ? (al_truthy(xaBeA64IrHasOpP(cspIr, sym("bl"))) ? xaBeA64IrHasOpP(cspIr, sym("stp-off")) : null)
+          : null
+      )
+      : null
+  );
+  const jtblSrc = stringJoin(
+    [
+      "(air-module a64_jtbl_mask",
+      "(func sw_i8 ((a i8)) -> (i64) (block entry ((a i8))",
+      "(= (x i8) (l.and a (i 128))) (switch x",
+      xaBeA64JtblArmsText(0n, 64n, "b0", null),
+      "(128 (b1)) (default (bd)))) (block b0 () (ret (i 10))) (block b1 () (ret (i 128)))",
+      "(block bd () (ret (i 42))))",
+      "(func sw_i64 ((a i64)) -> (i64) (block entry ((a i64))",
+      "(= (x i64) (l.and a (i 7))) (switch x",
+      xaBeA64JtblArmsText(0n, 8n, "b0", null),
+      "(default (bd)))) (block b0 () (ret (i 1))) (block bd () (ret (i 2)))))"
+    ],
+    " "
+  );
+  const jtPr = xaAirParseStr(jtblSrc);
+  const jtCr = (
+    al_truthy(head(jtPr))
+      ? xaBeA64CompileModOpts(tail(jtPr), new Map(), xaCmodNew(), null, true)
+      : xaAirErr("jt parse")
+  );
+  const jtIrs = (al_truthy(xaAirErrP(jtCr)) ? null : nth(0n, tail(jtCr)));
+  const jtOk = (
+    pairp(jtIrs)
+      ? (
+        pairp(tail(jtIrs))
+          ? (
+            al_truthy(xaBeA64IrHasOpP(nth(0n, jtIrs), sym("ldr-rx")))
+              ? (
+                al_truthy(xaBeA64IrHasCmpIP(nth(0n, jtIrs), 129n))
+                  ? (
+                    al_truthy(xaBeA64IrHasOpP(nth(1n, jtIrs), sym("ldr-rx")))
+                      ? al_bool((!(al_truthy(xaBeA64IrHasCmpIP(nth(1n, jtIrs), 8n)))))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const fusSrc = "(air-module a64_fus_test\n              (func fus_all ((a i64) (b i64) (c i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((a i64) (b i64) (c i64))\n                  (= (lt b1) (l.ult a (i 4)))\n                  (= (cl i64) (l.select lt a (i 4)))\n                  (= (sh i64) (l.shl b (i 5)))\n                  (= (xr i64) (l.xor cl sh))\n                  (= (sh2 i64) (l.shr xr (i 16)))\n                  (= (bf i64) (l.and sh2 (i 127)))\n                  (= (p1 i64) (l.mul a b))\n                  (= (m1 i64) (l.add p1 bf))\n                  (= (p2 i64) (l.mul b c))\n                  (= (m2 i64) (l.sub m1 p2))\n                  (= (ng i64) (l.sub (i 0) m2))\n                  (ret ng))))";
+  const fusPr = xaAirParseStr(fusSrc);
+  const fusCr = (
+    al_truthy(head(fusPr))
+      ? xaBeA64CompileModOpts(tail(fusPr), new Map(), xaCmodNew(), null, true)
+      : xaAirErr("fus parse")
+  );
+  const fusIr = (al_truthy(xaAirErrP(fusCr)) ? null : nth(0n, nth(0n, tail(fusCr))));
+  const fusOk = (
+    (!al_truthy(xaAirErrP(fusCr)))
+      ? (
+        (!(al_truthy(xaBeA64IrHasOpP(fusIr, sym("cset")))))
+          ? (
+            al_truthy(xaBeA64IrHasOpP(fusIr, sym("csel")))
+              ? (
+                al_truthy(xaBeA64IrHasOpP(fusIr, sym("eor-r-lsl")))
+                  ? (
+                    al_truthy(xaBeA64IrHasOpP(fusIr, sym("ubfm")))
+                      ? (
+                        al_truthy(xaBeA64IrHasOpP(fusIr, sym("madd")))
+                          ? (al_truthy(xaBeA64IrHasOpP(fusIr, sym("msub"))) ? xaBeA64IrHasOpP(fusIr, sym("neg-r")) : null)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const pOut = xaBeA64Peephole([
+    [sym("lbl"), "p4_fn"],
+    [sym("mov-rr"), 1n, 0n],
+    [sym("and-bm"), 1n, 1n, 0n, 2n],
+    [sym("add-i"), 2n, 0n, 14n],
+    [sym("add-i"), 2n, 0n, 14n],
+    [sym("movz"), 16n, 6152n, 0n],
+    [sym("movz"), 16n, 6152n, 0n],
+    [sym("ubfm"), 3n, 0n, 16n, 63n],
+    [sym("and-bm"), 3n, 3n, 0n, 6n],
+    [sym("v-smov-b"), 4n, 0n, 0n],
+    [sym("sbfm"), 4n, 4n, 0n, 7n],
+    [sym("add-i"), 5n, 0n, 1n],
+    [sym("mov-rr"), 6n, 5n],
+    [sym("mov-rr"), 5n, 1n],
+    [sym("tst-bm"), 0n, 61n, 0n],
+    [sym("bcond"), "eq", 101n],
+    [sym("lbl"), 100n],
+    [sym("b"), 102n],
+    [sym("lbl"), 101n],
+    [sym("stur-q"), 30n, 29n, -32n],
+    [sym("ldur-q"), 30n, 29n, -32n],
+    [sym("ldur-q"), 1n, 0n, 0n],
+    [sym("ldur-q"), 2n, 0n, 16n],
+    [sym("ldur-x"), 0n, 0n, 0n],
+    [sym("ldur-x"), 1n, 0n, 8n],
+    [sym("stur-x"), 1n, 2n, 8n],
+    [sym("stur-x"), 3n, 2n, 16n],
+    [sym("add-r"), 7n, 0n, 1n],
+    [sym("ldur-x"), 7n, 7n, 0n],
+    [sym("add-r-lsl"), 8n, 0n, 1n, 3n],
+    [sym("ldur-x"), 8n, 8n, 0n],
+    [sym("mov-rr"), 2n, 1n],
+    [sym("cmp-i"), 2n, 7n],
+    [sym("bcond"), "eq", 102n],
+    [sym("and-bm"), 2n, 2n, 0n, 2n],
+    [sym("mov-rr"), 16n, 2n],
+    [sym("stur-x"), 16n, 29n, -48n],
+    [sym("lbl"), 102n],
+    [sym("movz"), 0n, 7n, 0n],
+    [sym("str-x"), 31n, 28n, 224n],
+    [sym("ret")]
+  ]);
+  const ld65k = reverse(xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 65496n, 17n, null));
+  const peepOk = (
+    al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("and-bm"), 1n, 0n, 0n, 2n]))
+      ? (
+        (xaBeA64IrCountOpLoop(pOut, sym("add-i"), 0n) === 2n)
+          ? (
+            (xaBeA64IrCountOpLoop(pOut, sym("movz"), 0n) === 2n)
+              ? (
+                al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ubfm"), 3n, 0n, 16n, 22n]))
+                  ? (
+                    (!(al_truthy(xaBeA64IrHasOpP(pOut, sym("sbfm")))))
+                      ? (
+                        al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("add-i"), 6n, 0n, 1n]))
+                          ? (
+                            al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("tbnz"), 0n, 3n, 102n]))
+                              ? (
+                                (!(al_truthy(xaBeA64IrHasOpP(pOut, sym("tst-bm")))))
+                                  ? (
+                                    (!(al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ldur-q"), 30n, 29n, -32n]))))
+                                      ? (
+                                        al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ldp-q-off"), 1n, 2n, 0n, 0n]))
+                                          ? (
+                                            al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ldur-x"), 0n, 0n, 0n]))
+                                              ? (
+                                                al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ldur-x"), 1n, 0n, 8n]))
+                                                  ? (
+                                                    al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("stp-off"), 1n, 3n, 2n, 1n]))
+                                                      ? (
+                                                        al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("stur-x"), 2n, 29n, -48n]))
+                                                          ? (
+                                                            al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ldr-rx"), 7n, 0n, 1n, 0n]))
+                                                              ? (
+                                                                al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("ldr-rx"), 8n, 0n, 1n, 1n]))
+                                                                  ? (
+                                                                    al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("cmp-i"), 1n, 7n]))
+                                                                      ? (
+                                                                        al_truthy(xaBeA64IrHasExactOpP(pOut, [sym("and-bm"), 2n, 1n, 0n, 2n]))
+                                                                          ? (
+                                                                            (xaListLen(ld65k) === 2n)
+                                                                              ? (
+                                                                                al_truthy(xaBeA64IrHasExactOpP(ld65k, [sym("add-i12"), 16n, 28n, 15n]))
+                                                                                  ? xaBeA64IrHasExactOpP(ld65k, [sym("ldr-x"), 16n, 16n, 4056n])
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const badLdp = xaBeA64CheckIrOpts([[sym("lbl"), "f"], [sym("ldp-off"), 1n, 1n, 29n, -2n], [sym("ret")]], null, 0n, true);
+  if ((al_truthy(encOk) &&
+    al_truthy(cspOk) &&
+    al_truthy(jtOk) &&
+    al_truthy(fusOk) &&
+    al_truthy(peepOk) &&
+    (head(badLdp) === null))) {
+    return true;
+  } else {
+    throw new Error(("a64 p4 codegen selftest failed: " + formatSexp(
+  [
+    sym("enc"),
+    encOk,
+    sym("csp"),
+    cspOk,
+    sym("jt"),
+    jtOk,
+    sym("fus"),
+    fusOk,
+    sym("peep"),
+    peepOk,
+    sym("bad-ldp"),
+    head(badLdp),
+    sym("p-out"),
+    pOut
+  ]
+)));
+  }
+}
+
 /**
  * Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
  * full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
@@ -21454,6 +24434,7 @@ function xaBeA64Selftest() {
   );
   if ((al_truthy(xaBeA64FarUnconditionalSelftest()) &&
     al_truthy(xaBeA64NeonSelftest()) &&
+    al_truthy(xaBeA64P4CodegenSelftest()) &&
     (head(badChk) === null) &&
     (head(badBig) === null) &&
     (head(badStl) === null) &&

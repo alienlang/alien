@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1846 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1848 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -10168,7 +10168,7 @@ func xaModRwExprList(xs any, lex any, env any, kstk any) any {
 
 // Extends a module-rewriting lexical scope AVL set with a list of bare or typed parameter symbols.
 func xaModLexAddList(syms any, set any) any {
-	if (syms == nil) {
+	if (!pairp(syms)) {
 		return set
 	} else {
 		s := alHead(syms)
@@ -10201,6 +10201,30 @@ func xaModBndsPairListP(xs any) any {
 		} else {
 			return nil
 		}
+	}
+}
+
+// Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+func xaModProperListP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) == nil) {
+		return nil
+	} else {
+		return xaModProperListP(alTail(xs))
+	}
+}
+
+// Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+func xaModAllProperPairsP(xs any) any {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) == nil) {
+		return nil
+	} else if (pairp(alHead(xs)) && alTruthy(xaModProperListP(alTail(alHead(xs))))) {
+		return xaModAllProperPairsP(alTail(xs))
+	} else {
+		return nil
 	}
 }
 
@@ -11518,6 +11542,8 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 		} else {
 			return xaModRwExprCont(expr, lex, env, kstk)
 		}
+	} else if (xaModProperListP(alTail(expr)) == nil) {
+		return xaModRwExprCont(expr, lex, env, kstk)
 	} else {
 		hd := alHead(expr)
 		args := alTail(expr)
@@ -11549,9 +11575,9 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 				panic("Module error: module must be at top level")
 			} else if alEqual(hn, "import") {
 				panic("Module error: (import ...) is only allowed at top level or inside (module ...)")
-			} else if (alEqual(hn, "let") ||
-				alEqual(hn, "let*") ||
-				(alEqual(hn, "par-let") && pairp(args) && alTruthy(xaModBndsPairListP(alHead(args))))) {
+			} else if ((alEqual(hn, "let") || alEqual(hn, "let*") || alEqual(hn, "par-let")) &&
+				pairp(args) &&
+				alTruthy(xaModBndsPairListP(alHead(args)))) {
 				bnds := alHead(args)
 				body := alTail(args)
 				if (bnds == nil) {
@@ -11561,22 +11587,23 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 					nlhs := xaModRwBndPair(b0, lex, nil, env)
 					return xaModRwExprEval(nth(1, b0), lex, env, alCons([]any{2, hd, nil, alTail(bnds), body, nlhs, lex, alEqual(hn, "let*"), lex}, kstk))
 				}
-			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alTruthy(xaModProperListP(alHead(args)))) {
 				nlex := xaModLexAddList(alHead(args), lex)
 				return xaModRwExprEval(nth(1, args), lex, env, alCons([]any{3, hd, alHead(args), alTail(alTail(args)), nlex}, kstk))
-			} else if alEqual(hn, "lambda") {
+			} else if (alEqual(hn, "lambda") && pairp(args) && alTruthy(xaModProperListP(alHead(args)))) {
 				pr := xaModRwParams(alHead(args), lex, env)
 				return xaModRwExprList(alTail(args), nth(1, pr), env, alCons([]any{1, []any{hd, nth(0, pr)}}, kstk))
-			} else if alEqual(hn, "case") {
+			} else if (alEqual(hn, "case") && pairp(args) && alTruthy(xaModAllProperPairsP(alTail(args)))) {
 				return xaModRwExprEval(alHead(args), lex, env, alCons([]any{4, hd, alTail(args), lex}, kstk))
-			} else if alEqual(hn, "cond") {
+			} else if (alEqual(hn, "cond") && alTruthy(xaModAllProperPairsP(args))) {
 				return xaModRwExprCond(args, lex, env, kstk)
-			} else if (alEqual(hn, "match") || alEqual(hn, "recv-match")) {
-				if alEqual(hn, "match") {
-					return xaModRwExprEval(alHead(args), lex, env, alCons([]any{6, hd, alTail(args), lex}, kstk))
-				} else {
-					return xaModRwExprMatchcls(args, true, lex, env, alCons([]any{1, []any{hd}}, kstk))
-				}
+			} else if (alEqual(hn, "match") && pairp(args) && alTruthy(xaModAllProperPairsP(alTail(args)))) {
+				return xaModRwExprEval(alHead(args), lex, env, alCons([]any{6, hd, alTail(args), lex}, kstk))
+			} else if (alEqual(hn, "recv-match") && alTruthy(xaModAllProperPairsP(args))) {
+				return xaModRwExprMatchcls(args, true, lex, env, alCons([]any{1, []any{hd}}, kstk))
 			} else if (alEqual(hn, "if") ||
 				alEqual(hn, "and") ||
 				alEqual(hn, "or") ||
@@ -11586,7 +11613,16 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 				alEqual(hn, "return-val") ||
 				alEqual(hn, "values") ||
 				alEqual(hn, "with-arena") ||
+				alEqual(hn, "let") ||
+				alEqual(hn, "let*") ||
 				alEqual(hn, "par-let") ||
+				alEqual(hn, "mv-let") ||
+				alEqual(hn, "bind") ||
+				alEqual(hn, "lambda") ||
+				alEqual(hn, "case") ||
+				alEqual(hn, "cond") ||
+				alEqual(hn, "match") ||
+				alEqual(hn, "recv-match") ||
 				alEqual(hn, "future") ||
 				alEqual(hn, "->>")) {
 				return xaModRwExprList(args, lex, env, alCons([]any{1, []any{hd}}, kstk))

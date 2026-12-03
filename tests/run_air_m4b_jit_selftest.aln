@@ -280,6 +280,66 @@
            (cons nil (cat "FAIL: air-m4b JIT top-level quote/backtrace parity\n  aot: " (fmt-res ra) "\n  jit: " (fmt-res rj))))
           (t (cons t (fx+ pass 1))))))))
 
+;; Check named closure diagnostics in the current JIT unit and across two nested units, plus the lambda fallback.
+(def- sec-2d-closure-names (ctx pass) (!fs-ro !fs !exec)
+  (let* ((src (write-src ctx "closure_names.aln"
+"(def two (a b) (+ a b))
+(def dyn-id (x) x)
+(def main () (!try !jit)
+  (list (xa-try (lambda () (funcall (dyn-id two) 1)))
+        (xa-try (lambda () (apply two (list 1 2 3))))
+        (xa-try (lambda () (funcall (dyn-id (lambda (x y) (+ x y))) 1)))
+        (xa-try (lambda ()
+          (xa-jit-call '((def middle (f) !jit
+                           (xa-jit-call '((def inner (g) (funcall g 1))) \"inner\" (list f))))
+                       \"middle\" (list two))))))
+"))
+         (jit (list (ctx-alien ctx) "--compiler" (ctx-m4b ctx) "--backend" "air-m4b" "--jit-aln"))
+         (run-main (list "--run" "main"))
+         (rt3 "tests/regress/rt3_errscratch_depth")
+         (adv5 "tests/regress/adv5_merge_rt_msgs"))
+    (run-checks
+      (list
+        (list "AIR JIT current and ancestor closure names" (append jit (cons src run-main)) 'eq
+              (cat "(#(err \"Arity mismatch: two expects 2 arguments, got 1\\n\") "
+                   "#(err \"Arity mismatch: two expects 2 arguments, got 3\\n\") "
+                   "#(err \"Arity mismatch: function expects 2 arguments, got 1\\n\") "
+                   "#(err \"Arity mismatch: two expects 2 arguments, got 1\\n\"))"))
+        (list "AIR JIT rt3_errscratch_depth" (append jit (cons (cat rt3 ".aln") run-main)) 'eq
+              (s/rstrip-nl (read-file (cat rt3 ".expected"))))
+        (list "AIR JIT adv5_merge_rt_msgs" (append jit (cons (cat adv5 ".aln") run-main)) 'eq
+              (s/rstrip-nl (read-file (cat adv5 ".expected")))))
+      pass)))
+
+;; Measure the exact fuel cost of 1000 calls, subtracting each backend's fixed JIT entry and loop overhead.
+(def- sec-2e-skip-ws-fuel (ctx pass) (!fs !exec)
+  (let* ((src (write-src ctx "skip_ws_fuel.aln"
+"(def measure (forms s steps) !jit
+  (xa-jit-sandbox-stats forms \"spin\" (list s 0 1000 0) \"none\" 1048576 steps))
+(def report (r overhead)
+  (list (at r 0) (at r 1) (if (eq (at r 0) 'ok) (- (at r 2) overhead) nil)))
+(def main () !jit
+  (let* ((control '((def spin (s (i i64) (n i64) (acc i64))
+                      (if (fx>= i n) acc (spin s (fx+ i 1) n (fx+ acc 1))))))
+         (skip '((def spin (s (i i64) (n i64) (acc i64))
+                   (if (fx>= i n) acc (spin s (fx+ i 1) n (fx+ acc (bytes-skip-ws s 0)))))))
+         (base (measure control \"x\" 10000))
+         (overhead (at base 2)))
+    (list (at base 0) (at base 1)
+          (report (measure skip \"x\" 10000) overhead)
+          (report (measure skip \" x\" 10000) overhead)
+          (report (measure skip \"  x\" 10000) overhead)
+          (report (measure skip \" x\" 1500) overhead))))
+"))
+         (a (ctx-alien ctx))
+         (args (list "--jit-aln" src "--run" "main"))
+         (want "(ok 1000 (ok 0 1000) (ok 1000 1000) (ok 2000 1000) (err \"Sandbox fuel limit exceeded\" nil))"))
+    (run-checks
+      (list
+        (list "legacy -O2 JIT bytes-skip-ws sandbox fuel" (append (list a "--compiler" (ctx-comp ctx) "-O2") args) 'eq want)
+        (list "AIR JIT bytes-skip-ws sandbox fuel matches legacy exactly" (append (list a "--compiler" (ctx-m4b ctx) "--backend" "air-m4b") args) 'eq want))
+      pass)))
+
 ;; ============================================================================
 ;; Section 3: CLI --backend air-m4b --jit-aln Wiring & Fail-Closed Checks
 ;; ============================================================================
@@ -670,6 +730,8 @@
          (st (if (car st) (sec-2-live ctx (cdr st)) st))
          (st (if (car st) (sec-2b-diamond ctx (cdr st)) st))
          (st (if (car st) (sec-2c-toplevel-parity ctx (cdr st)) st))
+         (st (if (car st) (sec-2d-closure-names ctx (cdr st)) st))
+         (st (if (car st) (sec-2e-skip-ws-fuel ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))
          (st (if (car st) (sec-4-note-spoof ctx (cdr st)) st))
          (st (if (car st) (sec-5-a64 ctx (cdr st)) st))

@@ -2,9 +2,13 @@
 ;;; Run: build/alien --file examples/tcp_actors.aln --out-elf build/ex_tcp_actors
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" build/ex_tcp_actors --call demo
 
+;; TCP port number used for local loopback actor node communication.
 (type Port i64)
+
+;; Integer vector payload transmitted inside TCP actor request messages.
 (type PayloadVec (vec i64))
 
+;; Message protocol ADT exchanged between the TCP server and client actor nodes.
 (data TcpMsg
   (TcpReq (n any) (values PayloadVec))
   (TcpOk (tag sym) (doubled any) (count i64)))

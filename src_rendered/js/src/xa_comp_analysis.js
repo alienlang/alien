@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1846 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1848 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -10374,7 +10374,7 @@ function xaModRwExprList(xs, lex, env, kstk) {
 
 /** Extends a module-rewriting lexical scope AVL set with a list of bare or typed parameter symbols. */
 function xaModLexAddList(syms, set_2) {
-  if ((syms === null)) {
+  if ((!pairp(syms))) {
     return set_2;
   } else {
     const s = head(syms);
@@ -10407,6 +10407,30 @@ function xaModBndsPairListP(xs) {
     } else {
       return null;
     }
+  }
+}
+
+/** Tests whether `xs` is a proper (nil-terminated) list before module rewriting. */
+function xaModProperListP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) === null)) {
+    return null;
+  } else {
+    return xaModProperListP(tail(xs));
+  }
+}
+
+/** Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses). */
+function xaModAllProperPairsP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) === null)) {
+    return null;
+  } else if ((pairp(head(xs)) && al_truthy(xaModProperListP(tail(head(xs)))))) {
+    return xaModAllProperPairsP(tail(xs));
+  } else {
+    return null;
   }
 }
 
@@ -11843,6 +11867,8 @@ function xaModRwExprEval(expr, lex, env, kstk) {
     } else {
       return xaModRwExprCont(expr, lex, env, kstk);
     }
+  } else if ((xaModProperListP(tail(expr)) === null)) {
+    return xaModRwExprCont(expr, lex, env, kstk);
   } else {
     const hd = head(expr);
     const args = tail(expr);
@@ -11876,9 +11902,9 @@ function xaModRwExprEval(expr, lex, env, kstk) {
         throw new Error("Module error: module must be at top level");
       } else if (al_equal(hn, "import")) {
         throw new Error("Module error: (import ...) is only allowed at top level or inside (module ...)");
-      } else if ((al_equal(hn, "let") ||
-        al_equal(hn, "let*") ||
-        (al_equal(hn, "par-let") && pairp(args) && al_truthy(xaModBndsPairListP(head(args)))))) {
+      } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) &&
+        pairp(args) &&
+        al_truthy(xaModBndsPairListP(head(args))))) {
         const bnds = head(args);
         const body = tail(args);
         if ((bnds === null)) {
@@ -11888,22 +11914,23 @@ function xaModRwExprEval(expr, lex, env, kstk) {
           const nlhs = xaModRwBndPair(b0, lex, null, env);
           return xaModRwExprEval(nth(1n, b0), lex, env, cons([2n, hd, null, tail(bnds), body, nlhs, lex, al_equal(hn, "let*"), lex], kstk));
         }
-      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+      } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_truthy(xaModProperListP(head(args))))) {
         const nlex = xaModLexAddList(head(args), lex);
         return xaModRwExprEval(nth(1n, args), lex, env, cons([3n, hd, head(args), tail(tail(args)), nlex], kstk));
-      } else if (al_equal(hn, "lambda")) {
+      } else if ((al_equal(hn, "lambda") && pairp(args) && al_truthy(xaModProperListP(head(args))))) {
         const pr = xaModRwParams(head(args), lex, env);
         return xaModRwExprList(tail(args), nth(1n, pr), env, cons([1n, [hd, nth(0n, pr)]], kstk));
-      } else if (al_equal(hn, "case")) {
+      } else if ((al_equal(hn, "case") && pairp(args) && al_truthy(xaModAllProperPairsP(tail(args))))) {
         return xaModRwExprEval(head(args), lex, env, cons([4n, hd, tail(args), lex], kstk));
-      } else if (al_equal(hn, "cond")) {
+      } else if ((al_equal(hn, "cond") && al_truthy(xaModAllProperPairsP(args)))) {
         return xaModRwExprCond(args, lex, env, kstk);
-      } else if ((al_equal(hn, "match") || al_equal(hn, "recv-match"))) {
-        if (al_equal(hn, "match")) {
-          return xaModRwExprEval(head(args), lex, env, cons([6n, hd, tail(args), lex], kstk));
-        } else {
-          return xaModRwExprMatchcls(args, true, lex, env, cons([1n, [hd]], kstk));
-        }
+      } else if ((al_equal(hn, "match") && pairp(args) && al_truthy(xaModAllProperPairsP(tail(args))))) {
+        return xaModRwExprEval(head(args), lex, env, cons([6n, hd, tail(args), lex], kstk));
+      } else if ((al_equal(hn, "recv-match") && al_truthy(xaModAllProperPairsP(args)))) {
+        return xaModRwExprMatchcls(args, true, lex, env, cons([1n, [hd]], kstk));
       } else if ((al_equal(hn, "if") ||
         al_equal(hn, "and") ||
         al_equal(hn, "or") ||
@@ -11913,7 +11940,16 @@ function xaModRwExprEval(expr, lex, env, kstk) {
         al_equal(hn, "return-val") ||
         al_equal(hn, "values") ||
         al_equal(hn, "with-arena") ||
+        al_equal(hn, "let") ||
+        al_equal(hn, "let*") ||
         al_equal(hn, "par-let") ||
+        al_equal(hn, "mv-let") ||
+        al_equal(hn, "bind") ||
+        al_equal(hn, "lambda") ||
+        al_equal(hn, "case") ||
+        al_equal(hn, "cond") ||
+        al_equal(hn, "match") ||
+        al_equal(hn, "recv-match") ||
         al_equal(hn, "future") ||
         al_equal(hn, "->>"))) {
         return xaModRwExprList(args, lex, env, cons([1n, [hd]], kstk));

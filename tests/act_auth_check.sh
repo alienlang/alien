@@ -14,9 +14,11 @@
 #     an invalid ALIEN_NODE_BIND is refused.
 # Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/act_auth_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
 set -eu
+usage() { echo "Usage: $0 [--backend elf|air-m4b|aarch64] [work-dir]"; }
 BACKEND="${BACKEND:-elf}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -h|--help) usage; exit 0 ;;
     --backend)
       [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
       BACKEND="$2"; shift 2 ;;
@@ -43,8 +45,9 @@ esac
 if ! command -v python3 >/dev/null 2>&1; then
   echo "[SKIP] act_auth_check ($BACKEND): python3 not found"; exit 0
 fi
-if [ "$BACKEND" = elf ]; then W_DEF="build/act_auth_check"; else W_DEF="build/act_auth_check_$BACKEND"; fi
-W="${1:-$W_DEF}"; mkdir -p "$W"
+if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
+. "$(dirname -- "$0")/act_harness_common.sh"
+act_init "${1:-${TMPDIR:-/tmp}}"
 COMP="${COMPILER:-build/alien-compiler}"
 export ALIEN_NODE_COOKIE="${ALIEN_NODE_COOKIE:-0123456789abcdef0123456789abcdef}"
 cat > "$W/srv.aln" <<'AL'
@@ -203,11 +206,21 @@ def recvn(s,n):
     return d
 def run(name,behave,want,want_rc_ok):
     global bad
-    ls=socket.socket(); ls.bind(('127.0.0.1',0)); ls.listen(1); port=ls.getsockname()[1]
+    ls=socket.socket(); ls.bind(('127.0.0.1',0)); ls.listen(1); ls.settimeout(0.2); port=ls.getsockname()[1]
     extra=[]
+    accept_errors=[]
+    connector_done=threading.Event()
     def srv():
         try:
-            c,_=ls.accept(); c.settimeout(8)
+            while True:
+                try:
+                    c,_=ls.accept(); break
+                except socket.timeout:
+                    if connector_done.is_set():
+                        accept_errors.append('connector exited before connecting'); return
+                except OSError as e:
+                    accept_errors.append(str(e)); return
+            c.settimeout(8)
             try: behave(c,extra)
             except (OSError,AssertionError): pass
             # anything the connector sends after its (at most 64-byte) response is a protocol violation toward an unauthenticated peer
@@ -218,14 +231,17 @@ def run(name,behave,want,want_rc_ok):
             c.close()
         finally: ls.close()
     t=threading.Thread(target=srv); t.start()
-    p=subprocess.run(RUNNER+[CL,'--call','main','--args','(%d)'%port],capture_output=True,text=True,timeout=40)
-    t.join()
+    try:
+        p=subprocess.run(RUNNER+[CL,'--call','main','--args','(%d)'%port],capture_output=True,text=True,timeout=40)
+    finally:
+        connector_done.set()
+        t.join()
     out=p.stdout+p.stderr
     okmsg=(want in out)
     okrc=((p.returncode==0)==want_rc_ok)
     leaked=[x for x in extra if x>0]
-    if not (okmsg and okrc) or leaked:
-        bad=1; print('FAIL:',name,'rc',p.returncode,'out',out[:200].replace('\n',' '),'extra',extra)
+    if not (okmsg and okrc) or leaked or accept_errors:
+        bad=1; print('FAIL:',name,'rc',p.returncode,'out',out[:200].replace('\n',' '),'extra',extra,'accept error',accept_errors)
     else: print('ok:',name)
 def greet(c):
     ns=os.urandom(32); c.sendall(b'ALNODE02'+ns); return ns
@@ -236,6 +252,8 @@ def good(c,x):
     if m==mac(COOKIE,b'ALNODE-C',ns,nc): c.sendall(mac(COOKIE,b'ALNODE-S',nc,ns))
 AUTH='failed ALIEN_NODE_COOKIE authentication'
 run('good fake listener accepted',good,'connected',True)
+# Stop after the first case for the startup-error probe; do not run the wire cases against a missing fixture.
+if len(sys.argv)>3 and sys.argv[3]=='--startup-only': sys.exit(bad)
 def wrongcookie(c,x):
     ns=greet(c); nc,m=resp(c); c.sendall(mac(b'Z'*32,b'ALNODE-S',nc,ns))
 run('wrong-cookie server MAC rejected',wrongcookie,AUTH,False)
@@ -274,34 +292,45 @@ fail=0
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/cl.aln" --out-elf "$W/cl" >/dev/null
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/ln.aln" --out-elf "$W/ln" >/dev/null
 # --- listener side ---
-P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-${RUN_PFX:+"$RUN_PFX"} "$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
-SP=$!
-sleep 0.5
-python3 -I "$W/srv_cases.py" "$P" || fail=1
-wait $SP || true
+act_listen "$W/srv.out" "$W/srv"
+SP=$ACT_PID
+if ! python3 -I "$W/srv_cases.py" "$ACT_PORT"; then
+  fail=1
+  kill "$SP" 2>/dev/null || :
+fi
+if ! act_wait "$SP"; then echo "FAIL: listener exited unsuccessfully"; fail=1; fi
 for v in 111 222; do
   grep -q "^(got $v)\$" "$W/srv.out" || { echo "FAIL: authenticated message $v not delivered (srv.out: $(head -c 200 "$W/srv.out"))"; fail=1; }
 done
 if grep -q "^(got 666)" "$W/srv.out"; then echo "FAIL: a frame from a peer that failed the handshake was delivered"; fail=1; fi
 [ "$(grep -c '^(got' "$W/srv.out")" -eq 4 ] || { echo "FAIL: unexpected number of delivered messages ($(grep -c '^(got' "$W/srv.out"), want 4: 111 three times + 222)"; fail=1; }
 # --- connector side ---
+# Regress the early-exit case separately: a connector that never calls connect must not hang the test thread.
+probe_rc=0
+python3 -I "$W/cl_cases.py" /bin/false '' --startup-only > "$W/startup.out" 2>&1 || probe_rc=$?
+if [ "$probe_rc" -ne 1 ] || ! grep -q 'connector exited before connecting' "$W/startup.out"; then
+  echo "FAIL: connector startup failure was not reported (log: $(head -c 400 "$W/startup.out"))"; fail=1
+fi
 python3 -I "$W/cl_cases.py" "$W/cl" "$RUN_PFX" || fail=1
 # --- cookie / bind env validation (no sockets are opened when the check fails) ---
 envchk() { # name cookie-or-UNSET binary want-substring want-ok
-  if [ "$2" = UNSET ]; then out=$(env -u ALIEN_NODE_COOKIE ${RUN_PFX:+"$RUN_PFX"} "$3" --call main --args "($PORTX)" 2>&1 || true)
-  else out=$(env ALIEN_NODE_COOKIE="$2" ${RUN_PFX:+"$RUN_PFX"} "$3" --call main --args "($PORTX)" 2>&1 || true); fi
-  case "$out" in *"$4"*) echo "ok: $1";; *) echo "FAIL: $1 (got: $(printf %s "$out" | head -c 160))"; fail=1;; esac
+  rc=0; port=$PORTX
+  [ "$3" != "$W/cl" ] || port=1 # A legal connector port; cookie validation comes before dialing.
+  if [ "$2" = UNSET ]; then out=$(env -u ALIEN_NODE_COOKIE ${RUN_PFX:+"$RUN_PFX"} "$3" --call main --args "($port)" 2>&1) || rc=$?
+  else out=$(env ALIEN_NODE_COOKIE="$2" ${RUN_PFX:+"$RUN_PFX"} "$3" --call main --args "($port)" 2>&1) || rc=$?; fi
+  case "$out" in *"$4"*) if [ "$rc" -eq "$5" ]; then echo "ok: $1"; return; fi ;; esac
+  echo "FAIL: $1 (rc=$rc, got: $(printf %s "$out" | head -c 160))"; fail=1
 }
-PORTX=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
+# A successful listener can use an ephemeral port; rejected connectors never dial.
+PORTX=0
 c15=$(printf 'a%.0s' $(seq 1 15)); c16=$(printf 'a%.0s' $(seq 1 16)); c256=$(printf 'a%.0s' $(seq 1 256)); c257=$(printf 'a%.0s' $(seq 1 257))
-envchk "node-listen without cookie refused" UNSET "$W/ln" "require env ALIEN_NODE_COOKIE"
-envchk "node-connect without cookie refused" UNSET "$W/cl" "require env ALIEN_NODE_COOKIE"
-envchk "node-listen 15-byte cookie refused" "$c15" "$W/ln" "require env ALIEN_NODE_COOKIE"
-envchk "node-connect 257-byte cookie refused" "$c257" "$W/cl" "require env ALIEN_NODE_COOKIE"
-envchk "node-listen 257-byte cookie refused" "$c257" "$W/ln" "require env ALIEN_NODE_COOKIE"
-envchk "node-listen 16-byte cookie accepted" "$c16" "$W/ln" "listening"
-envchk "node-listen 256-byte cookie accepted" "$c256" "$W/ln" "listening"
+envchk "node-listen without cookie refused" UNSET "$W/ln" "require env ALIEN_NODE_COOKIE" 1
+envchk "node-connect without cookie refused" UNSET "$W/cl" "require env ALIEN_NODE_COOKIE" 1
+envchk "node-listen 15-byte cookie refused" "$c15" "$W/ln" "require env ALIEN_NODE_COOKIE" 1
+envchk "node-connect 257-byte cookie refused" "$c257" "$W/cl" "require env ALIEN_NODE_COOKIE" 1
+envchk "node-listen 257-byte cookie refused" "$c257" "$W/ln" "require env ALIEN_NODE_COOKIE" 1
+envchk "node-listen 16-byte cookie accepted" "$c16" "$W/ln" "listening" 0
+envchk "node-listen 256-byte cookie accepted" "$c256" "$W/ln" "listening" 0
 out=$(ALIEN_NODE_BIND=999.1.1.1 ${RUN_PFX:+"$RUN_PFX"} "$W/ln" --call main --args "($PORTX)" 2>&1 || true)
 case "$out" in *"ALIEN_NODE_BIND must be a dotted-quad"*) echo "ok: invalid ALIEN_NODE_BIND refused";; *) echo "FAIL: invalid ALIEN_NODE_BIND (got: $(printf %s "$out" | head -c 160))"; fail=1;; esac
 [ $fail -eq 0 ] && echo "act_auth_check ($BACKEND): PASS"

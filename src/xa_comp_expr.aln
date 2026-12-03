@@ -1,9 +1,13 @@
 ;;; xa_comp_expr.aln -- Expression codegen: values/mv-let, O(1) case jump-tables, inline fx*/vec/map/pid, --pure checks, TCO & reg-let
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;; Expression-codegen type aliases (Wave 1+2 parameterized containers).
+;; List of integer hardware register indices for expression codegen.
 (type xa-comp-expr-reg-list (list i64))
+
+;; List of strings used for expression codegen labels and identifiers.
 (type xa-comp-expr-str-list (list str))
+
+;; Generic list of `(a . b)` pairs for expression codegen binding tables.
 (type (xa-comp-expr-pair-list a b) (list (pair a b)))
 
 ;; Discovered pure macro (via alien-fmt --discover-macros)
@@ -9448,7 +9452,7 @@
           (jcc "e" lok)
           (lea-rm 1 0 -6)
           (test-ri 1 7)
-          (jcc "ne" "rt_err_type")
+          (jcc "ne" "rt_err_not_num")
           (label lok)
           (xa-finish-tail intail ctx1))))))
 
