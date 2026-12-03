@@ -1779,7 +1779,7 @@ export function xacAppendRunFlags(baseCmd: XacStrList, opts: XacOpts): XacStrLis
 
 /** Return the ordered list of modular compiler .aln source files concatenated by --assemble. */
 export function xacCompilerModules(): XacStrList {
-  return ["xa_ir_asm.aln", "xa_rt_gc_io.aln", "xa_rt_num.aln", "xa_rt_prims.aln", "xa_rt_actors.aln", "xa_stdlib.aln", "xa_stdlib_embed.aln", "xa_air.aln", "xa_air_lower.aln", "xa_air_rt.aln", "xa_air_rt_w1_num.aln", "xa_air_rt_w1_data.aln", "xa_air_rt_w1_sys.aln", "xa_air_rt_w2_sb.aln", "xa_air_rt_w2_par.aln", "xa_air_opt.aln", "xa_air_ra.aln", "xa_be_x64.aln", "xa_be_a64.aln", "xa_comp_analysis.aln", "xa_comp_expr.aln", "xa_comp_mod.aln"];
+  return ["xa_ir_asm.aln", "xa_rt_gc_io.aln", "xa_rt_num.aln", "xa_rt_prims.aln", "xa_rt_actors.aln", "xa_stdlib.aln", "xa_stdlib_embed.aln", "xa_air.aln", "xa_air_lower.aln", "xa_air_rt.aln", "xa_air_rt_w1_num.aln", "xa_air_rt_w1_data.aln", "xa_air_rt_w1_sys.aln", "xa_air_rt_w2_sb.aln", "xa_air_rt_w2_par.aln", "xa_air_rt_x64_tmpl.aln", "xa_air_opt.aln", "xa_air_ra.aln", "xa_be_x64.aln", "xa_be_a64.aln", "xa_comp_analysis.aln", "xa_comp_expr.aln", "xa_comp_mod.aln"];
 }
 
 /** Read all compiler module files in order, inserting newline separators and verifying each exists. */

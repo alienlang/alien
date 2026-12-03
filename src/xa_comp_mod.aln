@@ -9613,24 +9613,38 @@
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
       (xa-air-compile-fns-loop funcs fn-lbl-map data-map cmod fast-ra-p sst0))))
 
-;; Worker inner loop lowering each raw runtime routine just before compiling it (so only one routine's AIR is live),
-;; recording its builtin-closure labels when `bclo-tbl` is set; codegen matches `xa-air-par-compile-chunk-loop`.
-(def xa-air-par-rt-lower-compile-loop (rforms target-s sigs bclo-tbl fn-lbl-map data-map mod sst sdefs target bacc)
+;; Compile one native runtime routine on the live path, retaining any module data it emits.
+(def xa-air-par-rt-compile-one (form target-s sigs fn-lbl-map data-map mod target)
+  (let* ((afn (xa-air-rt-lower-routine-sigs form target-s sigs))
+         (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map mod nil (not (null (xa-cmod-sandbox-p mod))) target)))
+    (if (xa-air-err-p res)
+      (error (cdr res))
+      (let* ((payload (cdr res))
+             (new-mod (nth 1 payload))
+             (ir (car payload))
+             (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir new-mod) (xa-peephole-o2 ir))))
+        (list opt (xa-par-reset-code new-mod) afn)))))
+
+;; Emit one runtime chunk in the original round-robin order, linking the preassembled template of each routine that
+;; has one (index from `xa-air-m4b-tmpl-index`). Both paths start routines with alignment directives on a 16-byte
+;; boundary, so a single template layout reproduces the live bytes at any chunk position.
+(def xa-air-par-rt-lower-compile-loop (rforms target-s sigs bclo-tbl fn-lbl-map data-map mod sst sdefs target bacc tmpl)
   (if (null rforms)
     (list mod sst sdefs (reverse bacc))
-    (let* ((afn (xa-air-rt-lower-routine-sigs (car rforms) target-s sigs))
-           (nbacc (if (null bclo-tbl) bacc (cons (xa-air-rt-fn-bclo-list afn bclo-tbl) bacc)))
-           (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map mod nil (not (null (xa-cmod-sandbox-p mod))) target)))
-      (if (xa-air-err-p res)
-        (error (cdr res))
-        (let* ((payload (cdr res))
-               (ir-list (nth 0 payload))
-               (new-mod (nth 1 payload))
-               (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
-               (nsst (xa-stream-add-fn-ir opt 0 sst))
-               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+    (let* ((form (car rforms))
+           (start (xa-air-m4b-tmpl-find tmpl (xa-air-rt-routine-name form) mod)))
+      (if (null start)
+        (let* ((res (xa-air-par-rt-compile-one form target-s sigs fn-lbl-map data-map mod target))
+               (opt (car res))
+               (sst1 (if (xa-air-m4b-tmpl-align-p opt) (xa-air-m4b-tmpl-align sst) sst))
+               (nsst (xa-stream-add-fn-ir opt 0 sst1))
+               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs))
+               (nbacc (if (null bclo-tbl) bacc (cons (xa-air-rt-fn-bclo-list (nth 2 res) bclo-tbl) bacc))))
           (xa-air-par-rt-lower-compile-loop (cdr rforms) target-s sigs bclo-tbl fn-lbl-map data-map
-            (xa-par-reset-code new-mod) nsst nsdefs target nbacc))))))
+            (nth 1 res) nsst nsdefs target nbacc tmpl))
+        (let ((res (xa-air-m4b-tmpl-link tmpl start mod sst sdefs)))
+          (xa-air-par-rt-lower-compile-loop (cdr rforms) target-s sigs bclo-tbl fn-lbl-map data-map
+            (car res) (nth 1 res) (nth 2 res) target (if (null bclo-tbl) bacc (cons (nth 3 res) bacc)) tmpl))))))
 
 ;; Parallel worker fusing runtime routine lowering with x86-64 codegen; returns the `xa-air-par-compile-chunk`
 ;; record plus a 12th element: the chunk's per-routine builtin-closure label lists (nil when not collected).
@@ -9645,8 +9659,8 @@
          (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
                :symord nil :strord nil :bigord nil :quos nil :data nil))
          (target (xa-air-ra-target-x64))
-         (res (xa-air-par-rt-lower-compile-loop chunk-rforms (car opts) sigs (cdr opts) fn-lbl-map data-map m0
-                (xa-stream-new 0 nil) nil target nil))
+         (res (xa-air-par-rt-lower-compile-loop chunk-rforms (nth 0 opts) sigs (nth 1 opts) fn-lbl-map data-map m0
+                (xa-stream-new 0 nil) nil target nil (nth 2 opts)))
          (mf (nth 0 res))
          (csst (nth 1 res))
          (cpos0 (car csst))
@@ -9690,8 +9704,9 @@
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
+             (tmpl (xa-air-m4b-tmpl-index (xa-air-m4b-tmpl-text)))
              (tasks (xa-air-split-chunks-rr rforms nworkers id0 10000000 cmodw fn-lbl-map data-map sigs
-                      (cons target-s bclo-tbl)))
+                      (list target-s bclo-tbl tmpl)))
              (res-vec (pmap-vec xa-air-par-rt-lower-compile-chunk tasks))
              (pos0 (car sst0))
              (pad0 (xa-align16-pad pos0))
@@ -13138,26 +13153,30 @@
       (xa-air-m4b-unpack-fused-loop raw-vec (fx+ idx 1) n (cons pch chunks-rev) njit
         (car br) (cdr br) (car rr) (cdr rr) nhq))))
 
+;; Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
+;; runtime when the program can JIT, else the routines its references reach plus element 4, the kept-name set.
+(def xa-air-m4b-select-rt-raw (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl)
+  (if uses-jit-p
+    (xa-air-rt-full-raw-and-lbl-map)
+    (let* ((er0 (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil))
+           (extra-roots (if has-quos-p
+                          (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
+                          er0))
+           (r1 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs extra-roots))
+           (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
+      (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
+               (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
+        (let ((r2 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs (cons "rt_sandbox_worker_main" extra-roots))))
+          (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
+        (xa-append-fast r1 (list nm1))))))
+
 ;; M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 ;; stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
 ;; collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
 (def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
-         (er0 (if uses-jit-p nil (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil)))
-         (extra-roots (if (and (not uses-jit-p) has-quos-p)
-                        (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
-                        er0))
-         ;; Raw (unlowered) runtime: (data rforms sigs lbl-map). Routines are lowered inside the codegen workers.
-         ;; For the shaken runtime, element 4 is the kept-routine name set (reused by the non-JIT stubs).
-         (raw (if uses-jit-p
-                (xa-air-rt-full-raw-and-lbl-map)
-                (let* ((r1 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs extra-roots))
-                       (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
-                  (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
-                           (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
-                    (let ((r2 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs (cons "rt_sandbox_worker_main" extra-roots))))
-                      (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
-                    (xa-append-fast r1 (list nm1))))))
+         ;; Routines are lowered inside the codegen workers; the shaken runtime's kept-name set feeds the non-JIT stubs.
+         (raw (xa-air-m4b-select-rt-raw u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))

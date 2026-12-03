@@ -939,9 +939,9 @@ function xatFirstErr(errs) {
   }
 }
 
-/** Return the canonical 22-module concatenation order for assembling `src/xa_compiler_all.aln`. */
+/** Return the canonical 23-module concatenation order for assembling `src/xa_compiler_all.aln`. */
 function xatCompilerModules() {
-  return ["xa_ir_asm", "xa_rt_gc_io", "xa_rt_num", "xa_rt_prims", "xa_rt_actors", "xa_stdlib", "xa_stdlib_embed", "xa_air", "xa_air_lower", "xa_air_rt", "xa_air_rt_w1_num", "xa_air_rt_w1_data", "xa_air_rt_w1_sys", "xa_air_rt_w2_sb", "xa_air_rt_w2_par", "xa_air_opt", "xa_air_ra", "xa_be_x64", "xa_be_a64", "xa_comp_analysis", "xa_comp_expr", "xa_comp_mod"];
+  return ["xa_ir_asm", "xa_rt_gc_io", "xa_rt_num", "xa_rt_prims", "xa_rt_actors", "xa_stdlib", "xa_stdlib_embed", "xa_air", "xa_air_lower", "xa_air_rt", "xa_air_rt_w1_num", "xa_air_rt_w1_data", "xa_air_rt_w1_sys", "xa_air_rt_w2_sb", "xa_air_rt_w2_par", "xa_air_rt_x64_tmpl", "xa_air_opt", "xa_air_ra", "xa_be_x64", "xa_be_a64", "xa_comp_analysis", "xa_comp_expr", "xa_comp_mod"];
 }
 
 /** Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`. */
@@ -2097,7 +2097,7 @@ function xatPhase0Wave12Selfcheck() {
   }
 }
 
-/** Phase 0: verify 22-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
+/** Phase 0: verify 23-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
 /** @caps (!io !fs-ro !exec) */
 function xatRunPhase0(cfg) {
   const t0 = sysTimeNs();
@@ -2108,7 +2108,7 @@ function xatRunPhase0(cfg) {
   const assembled = xatReadModsLoop(dir, xatCompilerModules(), null);
   const existing = (al_truthy(xatStatExists(allPath)) ? readFile(allPath) : "");
   if (((!(al_equal(existing, ""))) && (!(al_equal(assembled, existing))))) {
-    return ("Phase 0: 22-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
+    return ("Phase 0: 23-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
   } else {
     const rawForms = xaStdParseLisp(assembled);
     const hasMac = xatFormsHasDefmacro(rawForms);
@@ -2166,7 +2166,7 @@ function xatRunPhase0(cfg) {
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
-            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "22-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
+            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "23-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
             return null;
           }
         }
