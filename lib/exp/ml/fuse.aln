@@ -1,0 +1,1327 @@
+;;; lib/exp/ml/fuse.aln -- Pure ML graph fusion and verified Alien-S-GPU kernel synthesis.
+;;;
+;;; 100% pure (--caps none). Recognizes RMSNorm, Softmax, and maximal f32 pointwise+broadcast
+;;; clusters on MlGraph, synthesizes Alien-S-GPU kernels, and verifies every kernel via
+;;; fe/parse-kernel and gv/verify-kernel. Also provides synth-fused-adamw-kernel.
+
+(module exp.ml.fuse
+  (import exp.str :as s)
+  (import exp.ml.num :as num)
+  (import exp.ml.shape :as sh)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.graph :as gr)
+  (import exp.ml.gpu_ir :as ir)
+  (import exp.ml.gpu_fe :as fe)
+  (import exp.ml.gpu_verify :as gv)
+  (export FusedStep
+          make-fusedstep
+          fusedstep-p
+          fusedstep-step-idx
+          fusedstep-kind
+          fusedstep-kernel-ast
+          fusedstep-gir
+          fusedstep-grid-dims
+          fusedstep-block-dims
+          fusedstep-in-node-idxs
+          fusedstep-out-node-idxs
+          fusedstep-scalar-args
+          fusedstep-alias-out-map
+          fusedstep-rt-node
+          FusedPlan
+          make-fusedplan
+          fusedplan-p
+          fusedplan-graph
+          fusedplan-steps
+          fusedplan-unfused-ops
+          fusedplan-fused-launches
+          fusedplan-fused-kernels
+          fuse-graph
+          synth-fused-adamw-kernel)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public data structures
+  ;; ---------------------------------------------------------------------------
+
+  (struct FusedStep
+    (step-idx i64)
+    (kind sym)
+    (kernel-ast any)
+    (gir any)
+    (grid-dims (list i64))
+    (block-dims (list i64))
+    (in-node-idxs (list i64))
+    (out-node-idxs (list i64))
+    (scalar-args (list any))
+    (alias-out-map any)
+    (rt-node any))
+
+  (struct FusedPlan
+    (graph gr/MlGraph)
+    (steps (list FusedStep))
+    (unfused-ops i64)
+    (fused-launches i64)
+    (fused-kernels (list any)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure utilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns (ok . val).
+  (def- ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Returns (err . msg).
+  (def- err ((msg str)) -> (pair sym any)
+    (cons 'err msg))
+
+  ;; Returns true when a result pair has 'ok tag.
+  (def- ok-p ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Computes ceiling division ceil(a / b) for positive b.
+  (def- div-ceil-i64 ((a i64) (b i64)) -> i64
+    (if (fx<= a 0)
+      0
+      (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Checks equality of two i64 lists element by element.
+  (def- list-i64-eq ((a (list i64)) (b (list i64))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (list-i64-eq (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Returns true when i64 x is a member of xs.
+  (def- mem-i64 ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= x (car xs)) t)
+      (t (mem-i64 x (cdr xs)))))
+
+  ;; Returns the last element of a non-empty i64 list.
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs))
+      (car xs)
+      (last-i64 (cdr xs))))
+
+  ;; Returns the product of all elements in an i64 list.
+  (def- prod-i64 ((xs (list i64))) -> i64
+    (if (null xs)
+      1
+      (fx* (car xs) (prod-i64 (cdr xs)))))
+
+  ;; Appends two lists preserving order.
+  (def- append-any ((a any) (b any)) -> any
+    (if (null a)
+      b
+      (cons (car a) (append-any (cdr a) b))))
+
+  ;; Reverses a list.
+  (def- rev-any ((xs any) (acc any)) -> any
+    (if (null xs)
+      acc
+      (rev-any (cdr xs) (cons (car xs) acc))))
+
+  ;; Builds a map from node idx to MlNode for O(1) lookup.
+  (def- build-node-map ((nodes (list gr/MlNode)) (m any)) -> any
+    (if (null nodes)
+      m
+      (let ((n (car nodes)))
+        (build-node-map (cdr nodes) (put m (gr/mlnode-idx n) n)))))
+
+  ;; Increments consumer count for each input idx in a list.
+  (def- add-consumers-loop ((ins (list i64)) (counts any)) -> any
+    (if (null ins)
+      counts
+      (let* ((k (car ins))
+             (prev (if (has counts k) (get counts k) 0)))
+        (add-consumers-loop (cdr ins) (put counts k (fx+ prev 1))))))
+
+  ;; Counts how many downstream nodes consume each node idx.
+  (def- build-consumer-counts ((nodes (list gr/MlNode)) (counts any)) -> any
+    (if (null nodes)
+      counts
+      (build-consumer-counts
+        (cdr nodes)
+        (add-consumers-loop (gr/mlnode-input-idxs (car nodes)) counts))))
+
+  ;; Builds a map marking all graph output node idxs as true.
+  (def- build-output-set ((outs (list i64)) (m any)) -> any
+    (if (null outs)
+      m
+      (build-output-set (cdr outs) (put m (car outs) t))))
+
+  ;; Parses and verifies a synthesized Alien-S-GPU kernel AST.
+  (def- parse-and-verify ((ast any)) -> (pair sym any)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (not (ok-p pr))
+        pr
+        (let* ((gir (cdr pr))
+               (vr (gv/verify-kernel gir)))
+          vr))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Standalone fused AdamW kernel synthesizer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesizes and verifies an in-place fused AdamW Alien-S-GPU kernel.
+  (def synth-fused-adamw-kernel () -> (pair sym any)
+    (let ((ast
+            '(def-kernel fused-adamw-f32
+               ((p-in (slice f32 global))
+                (m-in (slice f32 global))
+                (v-in (slice f32 global))
+                (g (slice f32 global))
+                (p-out (slice f32 global mut))
+                (m-out (slice f32 global mut))
+                (v-out (slice f32 global mut))
+                (lr f32)
+                (beta1 f32)
+                (beta2 f32)
+                (eps f32)
+                (wd f32)
+                (bc1 f32)
+                (bc2 f32)
+                (n i32))
+               (:block (64 1 1)
+                :alias ((p-in p-out) (m-in m-out) (v-in v-out)))
+               (let* ((idx64 i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x))))
+                      (n64 i64 (cast i64 n))
+                      (one f32 1.0))
+                 (if (< idx64 n64)
+                   (let* ((p f32 (at p-in idx64))
+                          (m f32 (at m-in idx64))
+                          (v f32 (at v-in idx64))
+                          (gv f32 (at g idx64))
+                          (m-new f32 (+ (* beta1 m) (* (- one beta1) gv)))
+                          (v-new f32 (+ (* beta2 v) (* (- one beta2) (* gv gv))))
+                          (m-hat f32 (/ m-new bc1))
+                          (v-hat f32 (/ v-new bc2))
+                          (p-decayed f32 (- p (* (* lr wd) p)))
+                          (p-new f32 (- p-decayed (* lr (/ m-hat (+ (sqrt v-hat) eps))))))
+                     (put! m-out idx64 m-new)
+                     (put! v-out idx64 v-new)
+                     (put! p-out idx64 p-new)))))))
+      (parse-and-verify ast)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Row-wise RMSNorm and Softmax kernel synthesizers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synthesizes a 1-pass strided row RMSNorm Alien-S-GPU kernel AST.
+  (def- make-rmsnorm-ast ((kname sym) (has-w bool) (w-is-1d bool)) -> any
+    (let* ((params
+             (if has-w
+               '((x (slice f32 global))
+                 (w (slice f32 global))
+                 (out (slice f32 global mut))
+                 (rows i32)
+                 (cols i32)
+                 (eps f32))
+               '((x (slice f32 global))
+                 (out (slice f32 global mut))
+                 (rows i32)
+                 (cols i32)
+                 (eps f32))))
+           (store-expr
+             (cond
+               ((and has-w w-is-1d)
+                '(put! out gidx (* (* v inv-rms) (at w c2))))
+               (has-w
+                '(put! out gidx (* (* v inv-rms) (at w gidx))))
+               (t
+                '(put! out gidx (* v inv-rms))))))
+      (list 'def-kernel kname
+            params
+            '(:block (32 1 1)
+              :smem ((ssum f32 32)))
+            (list 'let '((row i32 (bid-x)))
+              (list 'if '(< row rows)
+                (list 'if '(> cols 0)
+                  (list 'let*
+                    '((tid i32 (tid-x))
+                      (tid64 i64 (cast i64 tid))
+                      (stride i64 (cast i64 (bdim-x)))
+                      (cols64 i64 (cast i64 cols))
+                      (row-base i64 (* (cast i64 row) cols64))
+                      (local-sq f32 0.0)
+                      (c1 i64 tid64))
+                    '(while (< c1 cols64)
+                       (let ((v f32 (at x (+ row-base c1))))
+                         (set! local-sq (+ local-sq (* v v))))
+                       (set! c1 (+ c1 stride)))
+                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 16)))
+                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 8)))
+                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 4)))
+                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 2)))
+                    '(set! local-sq (+ local-sq (warp-shfl-down local-sq 1)))
+                    '(shared-put! ssum tid local-sq)
+                    '(sync-threads)
+                    (list 'let*
+                      '((mean-sq f32 (/ (shared-at ssum 0) (cast f32 cols)))
+                        (inv-rms f32 (/ 1.0 (sqrt (+ mean-sq eps))))
+                        (c2 i64 tid64))
+                      (list 'while '(< c2 cols64)
+                        (list 'let* '((gidx i64 (+ row-base c2))
+                                      (v f32 (at x gidx)))
+                          store-expr)
+                        '(set! c2 (+ c2 stride)))))))))))
+
+  ;; Synthesizes a 3-pass numerically stable strided row Softmax Alien-S-GPU kernel AST.
+  (def- make-softmax-ast ((kname sym)) -> any
+    (list 'def-kernel kname
+          '((x (slice f32 global))
+            (out (slice f32 global mut))
+            (rows i32)
+            (cols i32))
+          '(:block (32 1 1)
+            :smem ((smax f32 32)
+                   (ssum f32 32)))
+          '(let ((row i32 (bid-x)))
+             (if (< row rows)
+               (if (> cols 0)
+                 (let* ((tid i32 (tid-x))
+                        (tid64 i64 (cast i64 tid))
+                        (stride i64 (cast i64 (bdim-x)))
+                        (cols64 i64 (cast i64 cols))
+                        (row-base i64 (* (cast i64 row) cols64))
+                        (log2e f32 1.4426950408889634)
+                        (local-max f32 (at x row-base))
+                        (c1 i64 tid64))
+                   (while (< c1 cols64)
+                     (let ((v f32 (at x (+ row-base c1))))
+                       (set! local-max (max local-max v)))
+                     (set! c1 (+ c1 stride)))
+                   (set! local-max (max local-max (warp-shfl-down local-max 16)))
+                   (set! local-max (max local-max (warp-shfl-down local-max 8)))
+                   (set! local-max (max local-max (warp-shfl-down local-max 4)))
+                   (set! local-max (max local-max (warp-shfl-down local-max 2)))
+                   (set! local-max (max local-max (warp-shfl-down local-max 1)))
+                   (shared-put! smax tid local-max)
+                   (sync-threads)
+                   (let* ((row-max f32 (shared-at smax 0))
+                          (local-sum f32 0.0)
+                          (c2 i64 tid64))
+                     (while (< c2 cols64)
+                       (let* ((v f32 (at x (+ row-base c2)))
+                              (ev f32 (exp2-approx (* (- v row-max) log2e))))
+                         (set! local-sum (+ local-sum ev)))
+                       (set! c2 (+ c2 stride)))
+                     (set! local-sum (+ local-sum (warp-shfl-down local-sum 16)))
+                     (set! local-sum (+ local-sum (warp-shfl-down local-sum 8)))
+                     (set! local-sum (+ local-sum (warp-shfl-down local-sum 4)))
+                     (set! local-sum (+ local-sum (warp-shfl-down local-sum 2)))
+                     (set! local-sum (+ local-sum (warp-shfl-down local-sum 1)))
+                     (shared-put! ssum tid local-sum)
+                     (sync-threads)
+                     (let ((row-sum f32 (shared-at ssum 0))
+                           (c3 i64 tid64))
+                       (while (< c3 cols64)
+                         (let* ((gidx i64 (+ row-base c3))
+                                (v f32 (at x gidx))
+                                (ev f32 (exp2-approx (* (- v row-max) log2e))))
+                           (put! out gidx (/ ev row-sum)))
+                         (set! c3 (+ c3 stride)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pattern matching helpers for RMSNorm and Softmax
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwraps an optional 'expand node, returning its source node idx.
+  (def- unwrap-expand ((nmap any) (idx i64)) -> i64
+    (if (not (has nmap idx))
+      idx
+      (let ((n (get nmap idx)))
+        (if (and (eq (gr/mlnode-kind n) 'op)
+                 (eq (gr/mlnode-op n) 'expand)
+                 (not (null (gr/mlnode-input-idxs n))))
+          (car (gr/mlnode-input-idxs n))
+          idx))))
+
+  ;; Extracts a scalar f64 value from a rank-0 const or fill node (unwrapping expand), or returns nil.
+  (def- extract-const-scalar ((nmap any) (idx i64)) -> any
+    (let ((src-idx (unwrap-expand nmap idx)))
+      (if (not (has nmap src-idx))
+        nil
+        (let ((n (get nmap src-idx)))
+          (cond
+            ((and (eq (gr/mlnode-kind n) 'const)
+                  (null (gr/mlnode-shape n))
+                  (not (null (gr/mlnode-const-tensor n))))
+             (let ((vals (ten/tensor-to-list (gr/mlnode-const-tensor n))))
+               (if (null vals) nil (car vals))))
+            ((and (eq (gr/mlnode-kind n) 'op)
+                  (eq (gr/mlnode-op n) 'fill)
+                  (null (gr/mlnode-shape n))
+                  (pairp (gr/mlnode-attrs n)))
+             (car (gr/mlnode-attrs n)))
+            (t nil))))))
+
+  ;; Returns true when node idx is an innermost-axis keepdim reduction of op-sym.
+  (def- is-inner-reduce-p ((n gr/MlNode) (op-sym sym) (in-rank i64)) -> bool
+    (if (and (eq (gr/mlnode-kind n) 'op)
+             (eq (gr/mlnode-op n) op-sym)
+             (eq (gr/mlnode-dtype n) 'f32))
+      (let ((attrs (gr/mlnode-attrs n)))
+        (if (and (pairp attrs) (pairp (cdr attrs)))
+          (let ((axis (car attrs))
+                (keepdim (car (cdr attrs))))
+            (and (not (null axis))
+                 (fx= axis (fx- in-rank 1))
+                 (not (null keepdim))))
+          nil))
+      nil))
+
+  ;; Returns true when all internal node idxs have no consumers outside the matched set and are not graph outputs.
+  (def- internals-exclusive-p ((internals (list i64)) (counts any) (out-set any) (claimed any)) -> bool
+    (if (null internals)
+      t
+      (let ((k (car internals)))
+        (if (or (has out-set k)
+                (has claimed k)
+                (fx> (if (has counts k) (get counts k) 0) 1))
+          nil
+          (internals-exclusive-p (cdr internals) counts out-set claimed)))))
+
+  ;; Checks whether node idx is an unweighted RMSNorm core: mul(x, expand?(rsqrt(add(div(sum(mul(x, x), -1, t), D), eps)))).
+  ;; Returns nil or (list x-idx eps-val internal-idxs).
+  (def- match-rmsnorm-core ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+    (if (or (not (has nmap idx)) (has claimed idx))
+      nil
+      (let ((n (get nmap idx)))
+        (if (not (and (eq (gr/mlnode-kind n) 'op)
+                      (eq (gr/mlnode-op n) 'mul)
+                      (eq (gr/mlnode-dtype n) 'f32)
+                      (fx= (length (gr/mlnode-input-idxs n)) 2)))
+          nil
+          (let* ((a-idx (car (gr/mlnode-input-idxs n)))
+                 (b-idx (car (cdr (gr/mlnode-input-idxs n))))
+                 (try1 (match-rmsnorm-core-ordered nmap idx a-idx b-idx counts out-set claimed)))
+            (if (not (null try1))
+              try1
+              (match-rmsnorm-core-ordered nmap idx b-idx a-idx counts out-set claimed)))))))
+
+  ;; Ordered helper for match-rmsnorm-core where x-idx is the input and inv-maybe-exp is the rsqrt branch.
+  ;; Filters auxiliary node idxs to those that are exclusively consumed and not graph outputs.
+  (def- filter-claimable-aux ((idxs (list i64))
+                               (counts any)
+                               (out-set any)
+                               (claimed any)
+                               (acc (list i64))) -> (list i64)
+    (if (null idxs)
+      (rev-any acc nil)
+      (let* ((k (car idxs))
+             (cnt (if (has counts k) (get counts k) 0))
+             (ok-p (and (not (has out-set k))
+                        (fx<= cnt 1)
+                        (not (has claimed k)))))
+        (filter-claimable-aux (cdr idxs) counts out-set claimed
+                              (if ok-p (cons k acc) acc)))))
+
+  (def- match-rmsnorm-core-ordered ((nmap any)
+                                    (mul-idx i64)
+                                    (x-idx i64)
+                                    (inv-maybe-exp i64)
+                                    (counts any)
+                                    (out-set any)
+                                    (claimed any)) -> any
+    (let* ((inv-idx (unwrap-expand nmap inv-maybe-exp))
+           (mul-node (if (has nmap mul-idx) (get nmap mul-idx) nil))
+           (x-node (if (has nmap x-idx) (get nmap x-idx) nil))
+           (inv-node (if (has nmap inv-idx) (get nmap inv-idx) nil)))
+      (if (or (null mul-node)
+              (null x-node)
+              (null inv-node)
+              (not (eq (gr/mlnode-dtype x-node) 'f32))
+              (null (gr/mlnode-shape x-node))
+              (not (list-i64-eq (gr/mlnode-shape mul-node) (gr/mlnode-shape x-node)))
+              (not (and (eq (gr/mlnode-kind inv-node) 'op)
+                        (eq (gr/mlnode-op inv-node) 'rsqrt)
+                        (fx= (length (gr/mlnode-input-idxs inv-node)) 1))))
+        nil
+        (let* ((x-sh (gr/mlnode-shape x-node))
+               (x-rank (length x-sh))
+               (d-dim (last-i64 x-sh))
+               (add-idx (car (gr/mlnode-input-idxs inv-node)))
+               (add-node (if (has nmap add-idx) (get nmap add-idx) nil)))
+          (if (or (fx<= d-dim 0)
+                  (fx<= (fx/ (prod-i64 x-sh) d-dim) 0)
+                  (null add-node)
+                  (not (and (eq (gr/mlnode-kind add-node) 'op)
+                            (eq (gr/mlnode-op add-node) 'add)
+                            (fx= (length (gr/mlnode-input-idxs add-node)) 2))))
+            nil
+            (let* ((a0 (car (gr/mlnode-input-idxs add-node)))
+                   (a1 (car (cdr (gr/mlnode-input-idxs add-node))))
+                   (e1 (extract-const-scalar nmap a1))
+                   (e0 (extract-const-scalar nmap a0))
+                   (ms-idx
+                     (cond
+                       ((not (null e1)) a0)
+                       ((not (null e0)) a1)
+                       (t -1)))
+                   (eps-idx
+                     (cond
+                       ((not (null e1)) a1)
+                       ((not (null e0)) a0)
+                       (t -1)))
+                   (eps-src (if (fx>= eps-idx 0) (unwrap-expand nmap eps-idx) -1))
+                   (eps-val (if (not (null e1)) e1 e0)))
+              (if (or (fx< ms-idx 0) (null eps-val) (not (has nmap ms-idx)))
+                nil
+                (let* ((ms-node (get nmap ms-idx)))
+                  (if (not (and (eq (gr/mlnode-kind ms-node) 'op)
+                                (eq (gr/mlnode-op ms-node) 'div)
+                                (fx= (length (gr/mlnode-input-idxs ms-node)) 2)))
+                    nil
+                    (let* ((s-idx (car (gr/mlnode-input-idxs ms-node)))
+                           (denom-idx (car (cdr (gr/mlnode-input-idxs ms-node))))
+                           (denom-src (unwrap-expand nmap denom-idx))
+                           (denom-val (extract-const-scalar nmap denom-idx))
+                           (s-node (if (has nmap s-idx) (get nmap s-idx) nil)))
+                      (if (or (null denom-val)
+                              (null s-node)
+                              (not (num/f64-le (num/f64-abs (f64- denom-val (f64 d-dim))) 1.0e-5))
+                              (not (is-inner-reduce-p s-node 'sum x-rank)))
+                        nil
+                        (let* ((sq-idx (car (gr/mlnode-input-idxs s-node)))
+                               (sq-node (if (has nmap sq-idx) (get nmap sq-idx) nil)))
+                          (if (or (null sq-node)
+                                  (not (and (eq (gr/mlnode-kind sq-node) 'op)
+                                            (eq (gr/mlnode-op sq-node) 'mul)
+                                            (fx= (length (gr/mlnode-input-idxs sq-node)) 2)
+                                            (fx= (car (gr/mlnode-input-idxs sq-node)) x-idx)
+                                            (fx= (car (cdr (gr/mlnode-input-idxs sq-node))) x-idx))))
+                            nil
+                            (let* ((base-internals
+                                     (if (fx= inv-maybe-exp inv-idx)
+                                       (list inv-idx add-idx ms-idx s-idx sq-idx)
+                                       (list inv-maybe-exp inv-idx add-idx ms-idx s-idx sq-idx)))
+                                   (claim-denom
+                                     (cond
+                                       ((null (filter-claimable-aux (list denom-idx) counts out-set claimed nil))
+                                        nil)
+                                       ((fx= denom-idx denom-src)
+                                        (list denom-idx))
+                                       (t
+                                        (cons denom-idx
+                                              (filter-claimable-aux (list denom-src) counts out-set claimed nil)))))
+                                   (claim-eps
+                                     (cond
+                                       ((null (filter-claimable-aux (list eps-idx) counts out-set claimed nil))
+                                        nil)
+                                       ((fx= eps-idx eps-src) (list eps-idx))
+                                       (t
+                                        (cons eps-idx
+                                              (filter-claimable-aux (list eps-src) counts out-set claimed nil)))))
+                                   (internals (append-any base-internals (append-any claim-denom claim-eps))))
+                              (if (internals-exclusive-p base-internals counts out-set claimed)
+                                (list x-idx eps-val internals)
+                                nil)))))))))))))))
+
+  ;; Tries to match a weighted or unweighted RMSNorm rooted at node idx.
+  ;; Returns nil or (list root-idx x-idx w-idx w-is-1d eps-val all-claimed-idxs).
+  (def- match-rmsnorm ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+    (if (or (not (has nmap idx)) (has claimed idx))
+      nil
+      (let ((n (get nmap idx)))
+        (if (and (eq (gr/mlnode-kind n) 'op)
+                 (eq (gr/mlnode-op n) 'mul)
+                 (eq (gr/mlnode-dtype n) 'f32)
+                 (fx= (length (gr/mlnode-input-idxs n)) 2))
+          (let* ((a-idx (car (gr/mlnode-input-idxs n)))
+                 (b-idx (car (cdr (gr/mlnode-input-idxs n))))
+                 (c1 (match-rmsnorm-weighted-ordered nmap idx a-idx b-idx counts out-set claimed)))
+            (if (not (null c1))
+              c1
+              (let ((c2 (match-rmsnorm-weighted-ordered nmap idx b-idx a-idx counts out-set claimed)))
+                (if (not (null c2))
+                  c2
+                  (let ((core (match-rmsnorm-core nmap idx counts out-set claimed)))
+                    (if (null core)
+                      nil
+                      (list idx (car core) -1 nil (nth 1 core) (cons idx (nth 2 core)))))))))
+          nil))))
+
+  ;; Ordered helper for weighted RMSNorm: mul(core, expand?(w)).
+  (def- match-rmsnorm-weighted-ordered ((nmap any)
+                                        (root-idx i64)
+                                        (core-idx i64)
+                                        (w-maybe-exp i64)
+                                        (counts any)
+                                        (out-set any)
+                                        (claimed any)) -> any
+    (if (not (internals-exclusive-p (list core-idx) counts out-set claimed))
+      nil
+      (let ((core (match-rmsnorm-core nmap core-idx counts out-set claimed)))
+        (if (null core)
+          nil
+          (let* ((x-idx (car core))
+                 (eps-val (nth 1 core))
+                 (core-internals (nth 2 core))
+                 (x-sh (gr/mlnode-shape (get nmap x-idx)))
+                 (d-dim (last-i64 x-sh))
+                 (w-idx (unwrap-expand nmap w-maybe-exp))
+                 (w-node (if (has nmap w-idx) (get nmap w-idx) nil)))
+            (if (or (null w-node) (not (eq (gr/mlnode-dtype w-node) 'f32)))
+              nil
+              (let* ((w-sh (gr/mlnode-shape w-node))
+                     (w-is-1d (and (fx= (length w-sh) 1) (fx= (car w-sh) d-dim)))
+                     (w-is-full (list-i64-eq w-sh x-sh)))
+                (if (or w-is-1d w-is-full)
+                  (let* ((w-exp-cnt (if (has counts w-maybe-exp) (get counts w-maybe-exp) 0))
+                         (w-exp-claimable (and (not (fx= w-maybe-exp w-idx))
+                                               (not (has out-set w-maybe-exp))
+                                               (fx<= w-exp-cnt 1)
+                                               (not (has claimed w-maybe-exp))))
+                         (all-ids
+                           (if w-exp-claimable
+                             (cons root-idx (cons core-idx (cons w-maybe-exp core-internals)))
+                             (cons root-idx (cons core-idx core-internals)))))
+                    (list root-idx x-idx w-idx w-is-1d eps-val all-ids))
+                  nil))))))))
+
+  ;; Tries to match an innermost-row Softmax rooted at node idx:
+  ;; div(exp(sub(x, expand?(reduce-max(x, -1, t)))), expand?(sum(exp(...), -1, t))).
+  ;; Returns nil or (list root-idx x-idx all-claimed-idxs).
+  (def- match-softmax ((nmap any) (idx i64) (counts any) (out-set any) (claimed any)) -> any
+    (if (or (not (has nmap idx)) (has claimed idx))
+      nil
+      (let ((n (get nmap idx)))
+        (if (not (and (eq (gr/mlnode-kind n) 'op)
+                      (eq (gr/mlnode-op n) 'div)
+                      (eq (gr/mlnode-dtype n) 'f32)
+                      (fx= (length (gr/mlnode-input-idxs n)) 2)))
+          nil
+          (let* ((e-idx (car (gr/mlnode-input-idxs n)))
+                 (s-maybe-exp (car (cdr (gr/mlnode-input-idxs n))))
+                 (s-idx (unwrap-expand nmap s-maybe-exp))
+                 (e-node (if (has nmap e-idx) (get nmap e-idx) nil))
+                 (s-node (if (has nmap s-idx) (get nmap s-idx) nil)))
+            (if (or (null e-node)
+                    (null s-node)
+                    (not (and (eq (gr/mlnode-kind e-node) 'op)
+                              (eq (gr/mlnode-op e-node) 'exp)
+                              (eq (gr/mlnode-dtype e-node) 'f32)
+                              (fx= (length (gr/mlnode-input-idxs e-node)) 1))))
+              nil
+              (let* ((xm-idx (car (gr/mlnode-input-idxs e-node)))
+                     (xm-node (if (has nmap xm-idx) (get nmap xm-idx) nil)))
+                (if (or (null xm-node)
+                        (not (and (eq (gr/mlnode-kind xm-node) 'op)
+                                  (eq (gr/mlnode-op xm-node) 'sub)
+                                  (fx= (length (gr/mlnode-input-idxs xm-node)) 2))))
+                  nil
+                  (let* ((x-idx (car (gr/mlnode-input-idxs xm-node)))
+                         (m-maybe-exp (car (cdr (gr/mlnode-input-idxs xm-node))))
+                         (m-idx (unwrap-expand nmap m-maybe-exp))
+                         (x-node (if (has nmap x-idx) (get nmap x-idx) nil))
+                         (m-node (if (has nmap m-idx) (get nmap m-idx) nil)))
+                    (if (or (null x-node)
+                            (null m-node)
+                            (not (eq (gr/mlnode-dtype x-node) 'f32))
+                            (null (gr/mlnode-shape x-node)))
+                      nil
+                      (let* ((x-sh (gr/mlnode-shape x-node))
+                             (x-rank (length x-sh))
+                             (d-dim (last-i64 x-sh)))
+                        (if (or (fx<= d-dim 0)
+                                (fx<= (fx/ (prod-i64 x-sh) d-dim) 0)
+                                (not (is-inner-reduce-p m-node 'reduce-max x-rank))
+                                (not (fx= (car (gr/mlnode-input-idxs m-node)) x-idx))
+                                (not (is-inner-reduce-p s-node 'sum x-rank))
+                                (not (fx= (car (gr/mlnode-input-idxs s-node)) e-idx)))
+                          nil
+                          (let* ((e-cnt (if (has counts e-idx) (get counts e-idx) 0))
+                                 (e-ok (and (not (has out-set e-idx))
+                                            (not (has claimed e-idx))
+                                            (fx<= e-cnt 2)))
+                                 (other-internals
+                                   (append-any
+                                     (if (fx= s-maybe-exp s-idx) (list s-idx) (list s-maybe-exp s-idx))
+                                     (append-any
+                                       (list xm-idx)
+                                       (if (fx= m-maybe-exp m-idx) (list m-idx) (list m-maybe-exp m-idx))))))
+                            (if (and e-ok (internals-exclusive-p other-internals counts out-set claimed))
+                              (list idx x-idx (cons idx (cons e-idx other-internals)))
+                              nil))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pointwise cluster synthesis
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns true when op symbol is a fusible f32 pointwise operation.
+  (def- pointwise-op-p ((op sym)) -> bool
+    (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
+        (eq op 'max) (eq op 'min) (eq op 'where)
+        (eq op 'neg) (eq op 'abs) (eq op 'relu)
+        (eq op 'exp) (eq op 'log) (eq op 'sqrt) (eq op 'rsqrt)
+        (eq op 'tanh) (eq op 'sigmoid) (eq op 'silu) (eq op 'gelu)))
+
+  ;; Returns true when node is a fusible f32 pointwise op (with f32 inputs).
+  (def- fusible-pointwise-node-p ((nmap any) (n gr/MlNode)) -> bool
+    (if (and (eq (gr/mlnode-kind n) 'op)
+             (eq (gr/mlnode-dtype n) 'f32)
+             (pointwise-op-p (gr/mlnode-op n))
+             (fx> (prod-i64 (gr/mlnode-shape n)) 0))
+      (if (eq (gr/mlnode-op n) 'where)
+        (let ((ins (gr/mlnode-input-idxs n)))
+          (and (fx= (length ins) 3)
+               (has nmap (car ins))
+               (let ((cdt (gr/mlnode-dtype (get nmap (car ins)))))
+                 (or (eq cdt 'f32) (eq cdt 'bool)))))
+        t)
+      nil))
+
+  ;; Classifies a cluster input node idx: returns (list real-idx mode-sym)
+  ;; where mode-sym is 'same, 'scalar, or 'inner-1d.
+  (def- classify-pw-input ((nmap any) (in-idx i64) (target-sh (list i64))) -> any
+    (let* ((n (get nmap in-idx))
+           (n-sh (gr/mlnode-shape n)))
+      (cond
+        ((and (eq (gr/mlnode-kind n) 'op)
+              (eq (gr/mlnode-op n) 'expand)
+              (not (null (gr/mlnode-input-idxs n))))
+         (let* ((src-idx (car (gr/mlnode-input-idxs n)))
+                (src-node (get nmap src-idx))
+                (src-sh (gr/mlnode-shape src-node)))
+           (cond
+             ((null src-sh) (list src-idx 'scalar))
+             ((and (fx= (length src-sh) 1)
+                   (not (null target-sh))
+                   (fx= (car src-sh) (last-i64 target-sh)))
+              (list src-idx 'inner-1d))
+             (t (list in-idx 'same)))))
+        ((null n-sh) (list in-idx 'scalar))
+        (t (list in-idx 'same)))))
+
+  ;; Builds an Alien-S-GPU expression for a pointwise op given operand symbols.
+  (def- pw-op-expr ((op sym) (args (list any)) (cond-is-bool bool)) -> any
+    (cond
+      ((eq op 'add) (list '+ (car args) (nth 1 args)))
+      ((eq op 'sub) (list '- (car args) (nth 1 args)))
+      ((eq op 'mul) (list '* (car args) (nth 1 args)))
+      ((eq op 'div) (list '/ (car args) (nth 1 args)))
+      ((eq op 'max) (list 'max (car args) (nth 1 args)))
+      ((eq op 'min) (list 'min (car args) (nth 1 args)))
+      ((eq op 'neg) (list 'neg (car args)))
+      ((eq op 'abs) (list 'abs (car args)))
+      ((eq op 'relu) (list 'max (car args) 0.0))
+      ((eq op 'sqrt) (list 'sqrt (car args)))
+      ((eq op 'rsqrt) (list '/ 1.0 (list 'sqrt (car args))))
+      ((eq op 'exp) (list 'exp2-approx (list '* (car args) 1.4426950408889634)))
+      ((eq op 'log) (list '* (list 'log2-approx (car args)) 0.6931471805599453))
+      ((eq op 'sigmoid)
+       (let ((x (car args)))
+         (list 'if (list '>= x 0.0)
+               (list '/ 1.0 (list '+ 1.0 (list 'exp2-approx (list '* (list 'neg x) 1.4426950408889634))))
+               (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* x 1.4426950408889634))))
+                     '(/ e (+ 1.0 e))))))
+      ((eq op 'tanh)
+       (let ((x (car args)))
+         (list 'if (list '>= x 0.0)
+               (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* (list '* -2.0 x) 1.4426950408889634))))
+                     '(/ (- 1.0 e) (+ 1.0 e)))
+               (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* (list '* 2.0 x) 1.4426950408889634))))
+                     '(/ (- e 1.0) (+ e 1.0))))))
+      ((eq op 'silu)
+       (let ((x (car args)))
+         (list '* x
+               (list 'if (list '>= x 0.0)
+                     (list '/ 1.0 (list '+ 1.0 (list 'exp2-approx (list '* (list 'neg x) 1.4426950408889634))))
+                     (list 'let (list (list 'e 'f32 (list 'exp2-approx (list '* x 1.4426950408889634))))
+                           '(/ e (+ 1.0 e)))))))
+      ((eq op 'gelu)
+       (let ((x (car args)))
+         (list 'let*
+               (list (list 'az 'f32 (list '* (list 'abs x) 0.7071067811865475))
+                     '(t1 f32 (/ 1.0 (+ 1.0 (* 0.3275911 az))))
+                     '(poly f32 (* t1 (+ 0.254829592
+                                         (* t1 (+ -0.284496736
+                                                  (* t1 (+ 1.421413741
+                                                           (* t1 (+ -1.453152027
+                                                                    (* t1 1.061405429))))))))))
+                     '(erfc-az f32 (* poly (exp2-approx (* (neg (* az az)) 1.4426950408889634)))))
+               (list 'if (list '>= x 0.0)
+                     (list '* (list '* 0.5 x) '(- 2.0 erfc-az))
+                     (list '* (list '* 0.5 x) 'erfc-az)))))
+      ((eq op 'where)
+       (let ((c (car args))
+             (t-val (nth 1 args))
+             (f-val (nth 2 args)))
+         (if cond-is-bool
+           (list 'if c t-val f-val)
+           (list 'if (list '!= c 0.0) t-val f-val))))
+      (t (car args))))
+
+  ;; Creates a symbol from a prefix string and integer id.
+  (def- sym-idx ((prefix str) (id i64)) -> sym
+    (sym (cat prefix (str id))))
+
+  ;; Collects unique external inputs for a pointwise cluster.
+  ;; Returns (list in-idxs in-modes in-dtypes).
+  (def- collect-cluster-inputs ((nmap any)
+                                (c-nodes (list i64))
+                                (c-set any)
+                                (target-sh (list i64))
+                                (seen any)
+                                (acc-idxs (list i64))
+                                (acc-modes (list sym))
+                                (acc-dts (list sym))) -> any
+    (if (null c-nodes)
+      (list (rev-any acc-idxs nil) (rev-any acc-modes nil) (rev-any acc-dts nil))
+      (let* ((n (get nmap (car c-nodes)))
+             (res (collect-node-inputs nmap (gr/mlnode-input-idxs n) c-set target-sh
+                                       seen acc-idxs acc-modes acc-dts)))
+        (collect-cluster-inputs nmap (cdr c-nodes) c-set target-sh
+                                (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res)))))
+
+  ;; Helper processing inputs of a single node in a pointwise cluster.
+  (def- collect-node-inputs ((nmap any)
+                             (ins (list i64))
+                             (c-set any)
+                             (target-sh (list i64))
+                             (seen any)
+                             (acc-idxs (list i64))
+                             (acc-modes (list sym))
+                             (acc-dts (list sym))) -> any
+    (if (null ins)
+      (list seen acc-idxs acc-modes acc-dts)
+      (let ((k (car ins)))
+        (if (has c-set k)
+          (collect-node-inputs nmap (cdr ins) c-set target-sh seen acc-idxs acc-modes acc-dts)
+          (let* ((cls (classify-pw-input nmap k target-sh))
+                 (real-idx (car cls))
+                 (mode (nth 1 cls)))
+            (if (or (has c-set real-idx) (has seen real-idx))
+              (collect-node-inputs nmap (cdr ins) c-set target-sh seen acc-idxs acc-modes acc-dts)
+              (let ((dt (gr/mlnode-dtype (get nmap real-idx))))
+                (collect-node-inputs nmap (cdr ins) c-set target-sh
+                                     (put seen real-idx t)
+                                     (cons real-idx acc-idxs)
+                                     (cons mode acc-modes)
+                                     (cons dt acc-dts)))))))))
+
+  ;; Builds Alien-S-GPU slice parameter declarations for cluster inputs.
+  (def- build-in-params ((in-idxs (list i64)) (in-dts (list sym)) (i i64) (acc any)) -> any
+    (if (null in-idxs)
+      (rev-any acc nil)
+      (let* ((pname (sym-idx "in" i))
+             (dt (car in-dts))
+             (elem-ty (if (eq dt 'bool) 'bool 'f32)))
+        (build-in-params (cdr in-idxs) (cdr in-dts) (fx+ i 1)
+                         (cons (list pname (list 'slice elem-ty 'global)) acc)))))
+
+  ;; Builds Alien-S-GPU slice parameter declarations for cluster outputs.
+  (def- build-out-params ((out-idxs (list i64)) (i i64) (acc any)) -> any
+    (if (null out-idxs)
+      (rev-any acc nil)
+      (let ((pname (sym-idx "out" i)))
+        (build-out-params (cdr out-idxs) (fx+ i 1)
+                          (cons (list pname '(slice f32 global mut)) acc)))))
+
+  ;; Builds a map from external real input idx to its parameter symbol (in0, in1, ...).
+  (def- build-in-sym-map ((in-idxs (list i64)) (i i64) (m any)) -> any
+    (if (null in-idxs)
+      m
+      (build-in-sym-map (cdr in-idxs) (fx+ i 1) (put m (car in-idxs) (sym-idx "in" i)))))
+
+  ;; Builds load bindings for all external cluster inputs.
+  (def- build-in-loads ((in-idxs (list i64))
+                        (in-modes (list sym))
+                        (in-dts (list sym))
+                        (i i64)
+                        (d-dim i64)
+                        (acc any)) -> any
+    (if (null in-idxs)
+      (rev-any acc nil)
+      (let* ((vname (sym-idx "v" (car in-idxs)))
+             (pname (sym-idx "in" i))
+             (mode (car in-modes))
+             (dt (car in-dts))
+             (elem-ty (if (eq dt 'bool) 'bool 'f32))
+             (idx-expr
+               (cond
+                 ((eq mode 'scalar) '(cast i64 0))
+                 ((eq mode 'inner-1d) (list '% 'idx64 (list 'cast 'i64 d-dim)))
+                 (t 'idx64))))
+        (build-in-loads (cdr in-idxs) (cdr in-modes) (cdr in-dts) (fx+ i 1) d-dim
+                        (cons (list vname elem-ty (list 'at pname idx-expr)) acc)))))
+
+  ;; Resolves operand symbol for a node input inside a pointwise cluster.
+  (def- resolve-pw-arg ((nmap any) (in-idx i64) (c-set any) (target-sh (list i64))) -> sym
+    (if (has c-set in-idx)
+      (sym-idx "v" in-idx)
+      (let ((cls (classify-pw-input nmap in-idx target-sh)))
+        (sym-idx "v" (car cls)))))
+
+  ;; Maps resolve-pw-arg over a node's input idx list.
+  (def- resolve-pw-args ((nmap any) (ins (list i64)) (c-set any) (target-sh (list i64))) -> (list any)
+    (if (null ins)
+      nil
+      (cons (resolve-pw-arg nmap (car ins) c-set target-sh)
+            (resolve-pw-args nmap (cdr ins) c-set target-sh))))
+
+  ;; Builds let* compute bindings for all nodes in a pointwise cluster.
+  (def- build-pw-binds ((nmap any) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc any)) -> any
+    (if (null c-nodes)
+      (rev-any acc nil)
+      (let* ((k (car c-nodes))
+             (n (get nmap k))
+             (op (gr/mlnode-op n))
+             (ins (gr/mlnode-input-idxs n))
+             (arg-syms (resolve-pw-args nmap ins c-set target-sh))
+             (cond-is-bool
+               (and (eq op 'where)
+                    (let ((cdt (gr/mlnode-dtype (get nmap (car ins)))))
+                      (or (eq cdt 'bool) (eq cdt 'u8)))))
+             (expr (pw-op-expr op arg-syms cond-is-bool)))
+        (build-pw-binds nmap (cdr c-nodes) c-set target-sh
+                        (cons (list (sym-idx "v" k) 'f32 expr) acc)))))
+
+  ;; Builds put! statements for all cluster outputs.
+  (def- build-pw-stores ((out-idxs (list i64)) (i i64) (acc any)) -> any
+    (if (null out-idxs)
+      (rev-any acc nil)
+      (build-pw-stores (cdr out-idxs) (fx+ i 1)
+                       (cons (list 'put! (sym-idx "out" i) 'idx64 (sym-idx "v" (car out-idxs))) acc))))
+
+  ;; Synthesizes a :block (64 1 1) Alien-S-GPU kernel AST for a pointwise cluster.
+  (def- make-pointwise-ast ((kname sym)
+                            (nmap any)
+                            (c-nodes (list i64))
+                            (c-set any)
+                            (out-idxs (list i64))
+                            (target-sh (list i64))) -> any
+    (let* ((in-info (collect-cluster-inputs nmap c-nodes c-set target-sh (map) nil nil nil))
+           (in-idxs (nth 0 in-info))
+           (in-modes (nth 1 in-info))
+           (in-dts (nth 2 in-info))
+           (d-dim (if (null target-sh) 1 (last-i64 target-sh)))
+           (params (append-any
+                     (build-in-params in-idxs in-dts 0 nil)
+                     (append-any (build-out-params out-idxs 0 nil) '((n i32)))))
+           (load-binds (build-in-loads in-idxs in-modes in-dts 0 d-dim nil))
+           (comp-binds (build-pw-binds nmap c-nodes c-set target-sh nil))
+           (stores (build-pw-stores out-idxs 0 nil))
+           (inner-body (cons 'let* (cons (append-any load-binds comp-binds) stores))))
+      (list (list 'def-kernel kname
+                  params
+                  '(:block (64 1 1))
+                  (list 'let*
+                        '((idx64 i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x))))
+                          (n64 i64 (cast i64 n)))
+                        (list 'if '(< idx64 n64) inner-body)))
+            in-idxs)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Graph fusion driver
+  ;; ---------------------------------------------------------------------------
+
+  ;; Marks a list of node idxs in a map with value val.
+  (def- mark-idxs ((idxs (list i64)) (val any) (m any)) -> any
+    (if (null idxs)
+      m
+      (mark-idxs (cdr idxs) val (put m (car idxs) val))))
+
+  ;; Pass 1 & 2: scans nodes in reverse topological order to claim RMSNorm and Softmax patterns.
+  ;; Returns (list claimed-map pattern-map member->group).
+  (def- match-patterns-loop ((rev-nodes (list gr/MlNode))
+                             (nmap any)
+                             (counts any)
+                             (out-set any)
+                             (claimed any)
+                             (pmap any)
+                             (member->group any)) -> any
+    (if (null rev-nodes)
+      (list claimed pmap member->group)
+      (let* ((n (car rev-nodes))
+             (idx (gr/mlnode-idx n)))
+        (if (has claimed idx)
+          (match-patterns-loop (cdr rev-nodes) nmap counts out-set claimed pmap member->group)
+          (let ((rm (match-rmsnorm nmap idx counts out-set claimed)))
+            (if (not (null rm))
+              (let* ((all-ids (nth 5 rm))
+                     (c2 (mark-idxs all-ids idx claimed))
+                     (p2 (put pmap idx (cons 'rmsnorm rm)))
+                     (mg2 (mark-idxs all-ids all-ids member->group)))
+                (match-patterns-loop (cdr rev-nodes) nmap counts out-set c2 p2 mg2))
+              (let ((sm (match-softmax nmap idx counts out-set claimed)))
+                (if (not (null sm))
+                  (let* ((all-ids (nth 2 sm))
+                         (c2 (mark-idxs all-ids idx claimed))
+                         (p2 (put pmap idx (cons 'softmax sm)))
+                         (mg2 (mark-idxs all-ids all-ids member->group)))
+                    (match-patterns-loop (cdr rev-nodes) nmap counts out-set c2 p2 mg2))
+                  (match-patterns-loop (cdr rev-nodes) nmap counts out-set claimed pmap member->group)))))))))
+
+  ;; Checks if any input of node n is already in c-set.
+  (def- has-input-in-set-p ((ins (list i64)) (c-set any)) -> bool
+    (cond
+      ((null ins) nil)
+      ((has c-set (car ins)) t)
+      (t (has-input-in-set-p (cdr ins) c-set))))
+
+  ;; Counts how many nodes in a cluster have an absorbed 'expand input.
+  (def- count-absorbed-expands ((nmap any) (c-nodes (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
+    (if (null c-nodes)
+      acc
+      (let* ((n (get nmap (car c-nodes)))
+             (ins (gr/mlnode-input-idxs n))
+             (added (count-node-expands nmap ins c-set target-sh 0)))
+        (count-absorbed-expands nmap (cdr c-nodes) c-set target-sh (fx+ acc added)))))
+
+  ;; Helper counting absorbed expands for one node's inputs.
+  (def- count-node-expands ((nmap any) (ins (list i64)) (c-set any) (target-sh (list i64)) (acc i64)) -> i64
+    (if (null ins)
+      acc
+      (let ((k (car ins)))
+        (if (has c-set k)
+          (count-node-expands nmap (cdr ins) c-set target-sh acc)
+          (let ((cls (classify-pw-input nmap k target-sh)))
+            (count-node-expands nmap (cdr ins) c-set target-sh
+                                (if (not (eq (nth 1 cls) 'same)) (fx+ acc 1) acc)))))))
+
+  ;; Collects cluster outputs: nodes in c-nodes that are graph outputs or consumed outside c-set.
+  (def- find-cluster-outputs ((c-nodes (list i64))
+                              (c-set any)
+                              (nmap any)
+                              (all-nodes (list gr/MlNode))
+                              (out-set any)) -> (list i64)
+    (let ((ext-used (mark-external-uses all-nodes c-set (map))))
+      (filter-cluster-outputs c-nodes out-set ext-used nil)))
+
+  ;; Marks any node idx in c-set that is consumed by a node outside c-set.
+  (def- mark-external-uses ((nodes (list gr/MlNode)) (c-set any) (acc any)) -> any
+    (if (null nodes)
+      acc
+      (let ((n (car nodes)))
+        (if (has c-set (gr/mlnode-idx n))
+          (mark-external-uses (cdr nodes) c-set acc)
+          (mark-external-uses (cdr nodes) c-set
+                              (mark-ins-in-set (gr/mlnode-input-idxs n) c-set acc))))))
+
+  ;; Marks input idxs that belong to c-set.
+  (def- mark-ins-in-set ((ins (list i64)) (c-set any) (acc any)) -> any
+    (if (null ins)
+      acc
+      (let ((k (car ins)))
+        (mark-ins-in-set (cdr ins) c-set (if (has c-set k) (put acc k t) acc)))))
+
+  ;; Filters c-nodes to those that are graph outputs or externally consumed.
+  (def- filter-cluster-outputs ((c-nodes (list i64)) (out-set any) (ext-used any) (acc (list i64))) -> (list i64)
+    (if (null c-nodes)
+      (rev-any acc nil)
+      (let ((k (car c-nodes)))
+        (filter-cluster-outputs (cdr c-nodes) out-set ext-used
+                                (if (or (has out-set k) (has ext-used k)) (cons k acc) acc)))))
+
+  ;; Greedily grows a convex pointwise cluster starting from seed node in remaining topological nodes.
+  ;; Tracks dep-set (outside nodes transitively depending on c-set, expanded across member->group)
+  ;; to guarantee global quotient acyclicity across all patterns and clusters.
+  ;; Returns (list cluster-nodes cluster-set).
+  (def- grow-pw-cluster ((rest (list gr/MlNode))
+                         (nmap any)
+                         (target-sh (list i64))
+                         (claimed any)
+                         (member->group any)
+                         (c-nodes (list i64))
+                         (c-set any)
+                         (dep-set any)) -> any
+    (if (null rest)
+      (list (rev-any c-nodes nil) c-set)
+      (let* ((n (car rest))
+             (idx (gr/mlnode-idx n))
+             (ins (gr/mlnode-input-idxs n))
+             (depends-on-outside-dep (has-input-in-set-p ins dep-set))
+             (depends-on-c (has-input-in-set-p ins c-set)))
+        (if (and (not (has claimed idx))
+                 (not depends-on-outside-dep)
+                 (fusible-pointwise-node-p nmap n)
+                 (list-i64-eq (gr/mlnode-shape n) target-sh)
+                 depends-on-c)
+          (grow-pw-cluster (cdr rest) nmap target-sh claimed member->group
+                           (cons idx c-nodes) (put c-set idx t) dep-set)
+          (let ((dep2 (if (or depends-on-c depends-on-outside-dep)
+                        (let ((dep1 (put dep-set idx t)))
+                          (if (has member->group idx)
+                            (mark-idxs (get member->group idx) t dep1)
+                            dep1))
+                        dep-set)))
+            (grow-pw-cluster (cdr rest) nmap target-sh claimed member->group c-nodes c-set dep2))))))
+
+  ;; Collects absorbed 'expand node idxs that are exclusive to a pointwise cluster.
+  (def- collect-absorbed-expands ((nmap any)
+                                  (c-nodes (list i64))
+                                  (c-set any)
+                                  (target-sh (list i64))
+                                  (counts any)
+                                  (out-set any)
+                                  (acc (list i64))) -> (list i64)
+    (if (null c-nodes)
+      acc
+      (let* ((n (get nmap (car c-nodes)))
+             (acc2 (collect-node-absorbed-expands nmap (gr/mlnode-input-idxs n) c-set target-sh counts out-set acc)))
+        (collect-absorbed-expands nmap (cdr c-nodes) c-set target-sh counts out-set acc2))))
+
+  ;; Helper collecting exclusive absorbed 'expand inputs for one node.
+  (def- collect-node-absorbed-expands ((nmap any)
+                                       (ins (list i64))
+                                       (c-set any)
+                                       (target-sh (list i64))
+                                       (counts any)
+                                       (out-set any)
+                                       (acc (list i64))) -> (list i64)
+    (if (null ins)
+      acc
+      (let ((k (car ins)))
+        (if (has c-set k)
+          (collect-node-absorbed-expands nmap (cdr ins) c-set target-sh counts out-set acc)
+          (let* ((n (get nmap k))
+                 (cls (classify-pw-input nmap k target-sh))
+                 (is-exp (and (eq (gr/mlnode-kind n) 'op)
+                              (eq (gr/mlnode-op n) 'expand)
+                              (not (eq (nth 1 cls) 'same))
+                              (not (has out-set k))
+                              (fx<= (if (has counts k) (get counts k) 0) 1))))
+            (collect-node-absorbed-expands nmap (cdr ins) c-set target-sh counts out-set
+                                           (if is-exp (cons k acc) acc)))))))
+
+  ;; Pass 3: discovers maximal pointwise clusters over unclaimed nodes.
+  ;; Returns (list claimed-map pw-map) where pw-map maps last-node-idx -> (list c-nodes c-set out-idxs target-sh).
+  (def- find-pw-clusters-loop ((nodes (list gr/MlNode))
+                               (all-nodes (list gr/MlNode))
+                               (nmap any)
+                               (counts any)
+                               (out-set any)
+                               (claimed any)
+                               (pw-map any)
+                               (member->group any)) -> any
+    (if (null nodes)
+      (list claimed pw-map)
+      (let* ((n (car nodes))
+             (idx (gr/mlnode-idx n)))
+        (if (or (has claimed idx) (not (fusible-pointwise-node-p nmap n)))
+          (find-pw-clusters-loop (cdr nodes) all-nodes nmap counts out-set claimed pw-map member->group)
+          (let* ((target-sh (gr/mlnode-shape n))
+                 (grown (grow-pw-cluster (cdr nodes) nmap target-sh claimed member->group
+                                         (list idx) (put (map) idx t) (map)))
+                 (c-nodes (nth 0 grown))
+                 (c-set (nth 1 grown))
+                 (n-ops (length c-nodes))
+                 (n-exp (count-absorbed-expands nmap c-nodes c-set target-sh 0)))
+            (if (or (fx>= n-ops 2) (and (fx>= n-ops 1) (fx>= n-exp 1)))
+              (let* ((out-idxs (find-cluster-outputs c-nodes c-set nmap all-nodes out-set))
+                     (anchor (last-i64 c-nodes))
+                     (abs-exps (collect-absorbed-expands nmap c-nodes c-set target-sh counts out-set nil))
+                     (all-c (append-any c-nodes abs-exps))
+                     (c2 (mark-idxs all-c anchor claimed))
+                     (p2 (put pw-map anchor (list c-nodes c-set out-idxs target-sh)))
+                     (mg2 (mark-idxs all-c all-c member->group)))
+                (find-pw-clusters-loop (cdr nodes) all-nodes nmap counts out-set c2 p2 mg2))
+              (find-pw-clusters-loop (cdr nodes) all-nodes nmap counts out-set claimed pw-map member->group)))))))
+
+  ;; Emits FusedSteps in topological order, synthesizing and verifying every fused kernel.
+  (def- emit-steps-loop ((nodes (list gr/MlNode))
+                         (nmap any)
+                         (claimed any)
+                         (pmap any)
+                         (pw-map any)
+                         (step-idx i64)
+                         (k-idx i64)
+                         (steps-acc (list FusedStep))
+                         (kernels-acc (list any))
+                         (launches i64)) -> (pair sym any)
+    (if (null nodes)
+      (ok (list (rev-any steps-acc nil) (rev-any kernels-acc nil) launches))
+      (let* ((n (car nodes))
+             (idx (gr/mlnode-idx n))
+             (kind (gr/mlnode-kind n)))
+        (cond
+          ((has pmap idx)
+           (let ((pat (get pmap idx)))
+             (if (eq (car pat) 'rmsnorm)
+               (let* ((x-idx (nth 2 pat))
+                      (w-idx (nth 3 pat))
+                      (w-is-1d (nth 4 pat))
+                      (eps-val (nth 5 pat))
+                      (has-w (fx>= w-idx 0))
+                      (x-sh (gr/mlnode-shape (get nmap x-idx)))
+                      (cols (last-i64 x-sh))
+                      (rows (fx/ (prod-i64 x-sh) cols))
+                      (kname (sym-idx "fused_rmsnorm_" k-idx))
+                      (ast (make-rmsnorm-ast kname has-w w-is-1d))
+                      (vr (parse-and-verify ast)))
+                 (if (not (ok-p vr))
+                   vr
+                   (let* ((gir (cdr vr))
+                          (grid (list rows 1 1))
+                          (blk (list 32 1 1))
+                          (in-idxs (if has-w (list x-idx w-idx) (list x-idx)))
+                          (sargs (list rows cols eps-val))
+                          (st (make-fusedstep step-idx 'fused-kernel ast gir grid blk
+                                              in-idxs (list idx) sargs nil nil)))
+                     (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+                                      (fx+ step-idx 1) (fx+ k-idx 1)
+                                      (cons st steps-acc)
+                                      (cons (list (ir/girkernel-name gir) gir grid) kernels-acc)
+                                      (fx+ launches 1)))))
+               (let* ((x-idx (nth 2 pat))
+                      (x-sh (gr/mlnode-shape (get nmap x-idx)))
+                      (cols (last-i64 x-sh))
+                      (rows (fx/ (prod-i64 x-sh) cols))
+                      (kname (sym-idx "fused_softmax_" k-idx))
+                      (ast (make-softmax-ast kname))
+                      (vr (parse-and-verify ast)))
+                 (if (not (ok-p vr))
+                   vr
+                   (let* ((gir (cdr vr))
+                          (grid (list rows 1 1))
+                          (blk (list 32 1 1))
+                          (sargs (list rows cols))
+                          (st (make-fusedstep step-idx 'fused-kernel ast gir grid blk
+                                              (list x-idx) (list idx) sargs nil nil)))
+                     (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+                                      (fx+ step-idx 1) (fx+ k-idx 1)
+                                      (cons st steps-acc)
+                                      (cons (list (ir/girkernel-name gir) gir grid) kernels-acc)
+                                      (fx+ launches 1))))))))
+          ((has pw-map idx)
+           (let* ((info (get pw-map idx))
+                  (c-nodes (nth 0 info))
+                  (c-set (nth 1 info))
+                  (out-idxs (nth 2 info))
+                  (target-sh (nth 3 info))
+                  (numel (prod-i64 target-sh))
+                  (kname (sym-idx "fused_pw_" k-idx))
+                  (pw-res (make-pointwise-ast kname nmap c-nodes c-set out-idxs target-sh))
+                  (ast (nth 0 pw-res))
+                  (in-idxs (nth 1 pw-res))
+                  (vr (parse-and-verify ast)))
+             (if (not (ok-p vr))
+               vr
+               (let* ((gir (cdr vr))
+                      (grid (list (div-ceil-i64 numel 64) 1 1))
+                      (blk (list 64 1 1))
+                      (st (make-fusedstep step-idx 'fused-kernel ast gir grid blk
+                                          in-idxs out-idxs (list numel) nil nil)))
+                 (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+                                  (fx+ step-idx 1) (fx+ k-idx 1)
+                                  (cons st steps-acc)
+                                  (cons (list (ir/girkernel-name gir) gir grid) kernels-acc)
+                                  (fx+ launches 1))))))
+          ((has claimed idx)
+           (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+                            step-idx k-idx steps-acc kernels-acc launches))
+          ((or (eq kind 'input) (eq kind 'const))
+           (let ((st (make-fusedstep step-idx kind nil nil nil nil nil (list idx) nil nil n)))
+             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+                              (fx+ step-idx 1) k-idx (cons st steps-acc) kernels-acc launches)))
+          (t
+           (let ((st (make-fusedstep step-idx 'rt-op nil nil nil nil
+                                     (gr/mlnode-input-idxs n) (list idx) nil nil n)))
+             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map
+                              (fx+ step-idx 1) k-idx (cons st steps-acc) kernels-acc
+                              (fx+ launches 1))))))))
+
+  ;; Builds node-idx -> step-idx map for all produced outputs in steps.
+  (def- map-step-outs ((outs (list i64)) (sidx i64) (m any)) -> any
+    (if (null outs)
+      m
+      (map-step-outs (cdr outs) sidx (put m (car outs) sidx))))
+
+  ;; Builds step-idx -> FusedStep and node-idx -> producer step-idx maps.
+  (def- build-step-maps ((steps (list FusedStep)) (smap any) (prod any)) -> any
+    (if (null steps)
+      (list smap prod)
+      (let* ((st (car steps))
+             (sidx (fusedstep-step-idx st)))
+        (build-step-maps (cdr steps)
+                         (put smap sidx st)
+                         (map-step-outs (fusedstep-out-node-idxs st) sidx prod)))))
+
+  ;; 3-color DFS post-order visit of a FusedStep and all producer steps of its inputs.
+  ;; Returns (ok (list vis ord)) or (err "fuse-graph: cycle detected in quotient graph").
+  (def- topo-visit-step ((sidx i64) (smap any) (prod any) (vis any) (ord (list FusedStep))) -> (pair sym any)
+    (cond
+      ((not (has smap sidx)) (ok (list vis ord)))
+      ((has vis sidx)
+       (if (eq (get vis sidx) 'visiting)
+         (err "fuse-graph: cycle detected in quotient graph")
+         (ok (list vis ord))))
+      (t
+       (let* ((st (get smap sidx))
+              (vis1 (put vis sidx 'visiting))
+              (r (topo-visit-ins (fusedstep-in-node-idxs st) smap prod vis1 ord)))
+         (if (not (ok-p r))
+           r
+           (let* ((res (cdr r))
+                  (vis2 (put (nth 0 res) sidx 'visited)))
+             (ok (list vis2 (cons st (nth 1 res))))))))))
+
+  ;; Visits producer steps for each input node idx in ins.
+  (def- topo-visit-ins ((ins (list i64)) (smap any) (prod any) (vis any) (ord (list FusedStep))) -> (pair sym any)
+    (if (null ins)
+      (ok (list vis ord))
+      (let* ((k (car ins))
+             (r (if (has prod k)
+                  (topo-visit-step (get prod k) smap prod vis ord)
+                  (ok (list vis ord)))))
+        (if (not (ok-p r))
+          r
+          (let ((res (cdr r)))
+            (topo-visit-ins (cdr ins) smap prod (nth 0 res) (nth 1 res)))))))
+
+  ;; Visits all steps in original order to collect a valid topological ordering.
+  (def- topo-visit-all-steps ((steps (list FusedStep)) (smap any) (prod any) (vis any) (ord (list FusedStep))) -> (pair sym any)
+    (if (null steps)
+      (ok (rev-any ord nil))
+      (let ((r (topo-visit-step (fusedstep-step-idx (car steps)) smap prod vis ord)))
+        (if (not (ok-p r))
+          r
+          (let ((res (cdr r)))
+            (topo-visit-all-steps (cdr steps) smap prod (nth 0 res) (nth 1 res)))))))
+
+  ;; Renumbers FusedSteps sequentially 0..N-1 after topological sorting.
+  (def- renumber-steps ((steps (list FusedStep)) (i i64) (acc (list FusedStep))) -> (list FusedStep)
+    (if (null steps)
+      (rev-any acc nil)
+      (renumber-steps (cdr steps) (fx+ i 1)
+                      (cons (fusedstep-with-step-idx (car steps) i) acc))))
+
+  ;; Topologically sorts FusedSteps so every step's inputs are produced strictly before use.
+  ;; Returns (ok sorted-steps) or (err msg) if a cycle exists.
+  (def- topo-sort-steps ((steps (list FusedStep))) -> (pair sym any)
+    (let* ((maps (build-step-maps steps (map) (map)))
+           (r (topo-visit-all-steps steps (nth 0 maps) (nth 1 maps) (map) nil)))
+      (if (not (ok-p r))
+        r
+        (ok (renumber-steps (cdr r) 0 nil)))))
+
+  ;; Optimizes an MlGraph, fuses RMSNorm/Softmax/pointwise patterns into verified Alien-S-GPU kernels.
+  (def fuse-graph ((g gr/MlGraph)) -> (pair sym any)
+    (let* ((opt-g (gr/graph-optimize g))
+           (nodes (gr/mlgraph-nodes opt-g))
+           (nmap (build-node-map nodes (map)))
+           (counts (build-consumer-counts nodes (map)))
+           (out-set (build-output-set (gr/mlgraph-output-idxs opt-g) (map)))
+           (pat-res (match-patterns-loop (rev-any nodes nil) nmap counts out-set (map) (map) (map)))
+           (claimed1 (nth 0 pat-res))
+           (pmap (nth 1 pat-res))
+           (mg1 (nth 2 pat-res))
+           (pw-res (find-pw-clusters-loop nodes nodes nmap counts out-set claimed1 (map) mg1))
+           (claimed2 (nth 0 pw-res))
+           (pw-map (nth 1 pw-res))
+           (er (emit-steps-loop nodes nmap claimed2 pmap pw-map 0 0 nil nil 0)))
+      (if (not (ok-p er))
+        er
+        (let* ((res (cdr er))
+               (sr (topo-sort-steps (nth 0 res))))
+          (if (not (ok-p sr))
+            sr
+            (let* ((steps (cdr sr))
+                   (kernels (nth 1 res))
+                   (launches (nth 2 res))
+                   (unfused (gr/graph-op-count opt-g)))
+              (ok (make-fusedplan opt-g steps unfused launches kernels)))))))))
