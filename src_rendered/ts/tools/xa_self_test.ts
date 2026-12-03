@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 636 fns, 0 structs | 304 effectful]
+// [Alien pure view (ts) | 640 fns, 0 structs | 305 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9182,20 +9182,33 @@ export function xatRgKnownCheckList(all: unknown, dir: unknown): unknown {
   }
 }
 
+/** Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading. */
+export function xatRgHeavySrcP(src: unknown): unknown {
+  return (al_bool((al_len(src) >= 1200n)) || al_bool((stringFind(src, "0000", 0n) >= 0n)));
+}
+
+/** Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector. */
+export function xatRgPushBkt(bkts: unknown, bidx: unknown, unit: unknown): unknown {
+  return mapPut(bkts, bidx, cons(unit, al_at(bkts, bidx)));
+}
+
+/** Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list. */
+export function xatRgFlattenBkts(bkts: unknown, idx: unknown, acc: unknown): unknown {
+  if ((idx < 0n)) {
+    return acc;
+  } else {
+    return xatRgFlattenBkts(bkts, al_wrap((idx - 1n)), xatRevPrepend(al_at(bkts, idx), acc));
+  }
+}
+
 /**
- * Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+ * Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
  * Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
  */
 /** @caps !fs */
-export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qemu: unknown, specsRev: unknown, uM4b: unknown, uAir: unknown, uAiro2: unknown, uA64: unknown, uO2: unknown, uLeg: unknown): unknown {
+export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qemu: unknown, specsRev: unknown, bkts: unknown): unknown {
   if ((files === null)) {
-    const u0 = xatRevPrepend(uLeg, null);
-    const u1 = xatRevPrepend(uO2, u0);
-    const u2 = xatRevPrepend(uA64, u1);
-    const u3 = xatRevPrepend(uAiro2, u2);
-    const u4 = xatRevPrepend(uAir, u3);
-    const u5 = xatRevPrepend(uM4b, u4);
-    return [reverse(specsRev), u5];
+    return [reverse(specsRev), xatRgFlattenBkts(bkts, 13n, null)];
   } else {
     const f = head(files);
     const name = al_sub(f, 0n, al_wrap((al_len(f) - 4n)));
@@ -9205,20 +9218,20 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qe
     const hdr = xatFirstLine(src);
     if ((!(al_truthy(xatStartswith(hdr, ";; regress:"))))) {
       const pe = ("regress " + name + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xatTrunc(hdr, 80n) + "')");
-      return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, "", null, "", null, pe], specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg);
+      return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, "", null, "", null, pe], specsRev), bkts);
     } else if ((!al_truthy(xatStatExists(ep)))) {
       const pe = ("regress " + name + ": missing " + name + ".expected");
-      return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, "", null, "", null, pe], specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg);
+      return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, "", null, "", null, pe], specsRev), bkts);
     } else {
       const mpos = stringFind(hdr, "modes=", 0n);
       const mres = xatRgModesLoop(((mpos < 0n) ? "o1,o2,gc64k,eval" : al_sub(hdr, al_wrap((mpos + 6n)), al_len(hdr))), null);
       const exp = xatFirstLine(readFile(ep));
       if ((!(head(mres) === null))) {
         const pe = ("regress " + name + ": bad header modes: " + head(mres));
-        return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, exp, null, "", null, pe], specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg);
+        return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, exp, null, "", null, pe], specsRev), bkts);
       } else if ((tail(mres) === null)) {
         const pe = ("regress " + name + ": no modes would execute");
-        return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, exp, null, "", null, pe], specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg);
+        return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, null, exp, null, "", null, pe], specsRev), bkts);
       } else {
         const modes = xatRgEffectiveModes(tail(mres));
         const known = (() => {
@@ -9233,17 +9246,19 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qe
         const cerr = xatStartswith(exp, "COMPILE-ERROR:");
         const sub = (al_truthy(cerr) ? xatTrim(al_sub(exp, 14n, al_len(exp))) : "");
         if ((!(stale === null))) {
-          return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, modes, exp, cerr, sub, known, stale], specsRev), uM4b, uAir, uAiro2, uA64, uO2, uLeg);
+          return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons([f, name, lp, modes, exp, cerr, sub, known, stale], specsRev), bkts);
         } else {
           const spec = [f, name, lp, modes, exp, cerr, sub, known, null];
-          const hasLeg = al_or(xatRgHas(modes, "o1"), () => al_or(xatRgHas(modes, "gc64k"), () => xatRgHas(modes, "eval")));
-          const nM4b = (al_truthy(xatRgHas(modes, "m4b")) ? cons([sym("rg"), (name + ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known], uM4b) : uM4b);
-          const nAir = (al_truthy(xatRgHas(modes, "air")) ? cons([sym("rg"), (name + ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known], uAir) : uAir);
-          const nAo2 = (al_truthy(xatRgHas(modes, "air-o2")) ? cons([sym("rg"), (name + ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known], uAiro2) : uAiro2);
-          const nA64 = ((al_truthy(xatRgHas(modes, "a64")) && (!(al_equal(qemu, "")))) ? cons([sym("rg"), (name + ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known], uA64) : uA64);
-          const nO2 = (al_truthy(xatRgHas(modes, "o2")) ? cons([sym("rg"), (name + ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known], uO2) : uO2);
-          const nLeg = (al_truthy(hasLeg) ? cons([sym("rg"), (name + ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known], uLeg) : uLeg);
-          return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons(spec, specsRev), nM4b, nAir, nAo2, nA64, nO2, nLeg);
+          const heavy = ((!al_truthy(cerr)) ? xatRgHeavySrcP(src) : null);
+          const hasLeg = al_or(xatRgHas(modes, "o1"), () => xatRgHas(modes, "gc64k"));
+          const b1 = (al_truthy(xatRgHas(modes, "eval")) ? xatRgPushBkt(bkts, (al_truthy(heavy) ? 0n : 13n), [sym("rg"), (name + ":eval"), sym("eval"), name, lp, exp, cerr, sub, modes, known]) : bkts);
+          const b2 = ((al_truthy(xatRgHas(modes, "a64")) && (!(al_equal(qemu, "")))) ? xatRgPushBkt(b1, (al_truthy(heavy) ? 1n : 7n), [sym("rg"), (name + ":a64"), sym("a64"), name, lp, exp, cerr, sub, modes, known]) : b1);
+          const b3 = (al_truthy(xatRgHas(modes, "air")) ? xatRgPushBkt(b2, (al_truthy(heavy) ? 2n : 8n), [sym("rg"), (name + ":air"), sym("air"), name, lp, exp, cerr, sub, modes, known]) : b2);
+          const b4 = (al_truthy(xatRgHas(modes, "air-o2")) ? xatRgPushBkt(b3, (al_truthy(heavy) ? 3n : 9n), [sym("rg"), (name + ":air-o2"), sym("air-o2"), name, lp, exp, cerr, sub, modes, known]) : b3);
+          const b5 = (al_truthy(xatRgHas(modes, "m4b")) ? xatRgPushBkt(b4, (al_truthy(heavy) ? 4n : 10n), [sym("rg"), (name + ":m4b"), sym("m4b"), name, lp, exp, cerr, sub, modes, known]) : b4);
+          const b6 = (al_truthy(xatRgHas(modes, "o2")) ? xatRgPushBkt(b5, (al_truthy(heavy) ? 5n : 11n), [sym("rg"), (name + ":o2"), sym("o2"), name, lp, exp, cerr, sub, modes, known]) : b5);
+          const b7 = (al_truthy(hasLeg) ? xatRgPushBkt(b6, (al_truthy(heavy) ? 6n : 12n), [sym("rg"), (name + ":leg"), sym("leg"), name, lp, exp, cerr, sub, modes, known]) : b6);
+          return xatRgPrepareLoop(tail(files), dir, kmap, qemu, cons(spec, specsRev), b7);
         }
       }
     }
@@ -9266,7 +9281,7 @@ export function xatRgPrepare(cfg: unknown, td: unknown): unknown {
     if ((sorted === null)) {
       return [sym("err"), ((kerr === null) ? ("Regress: 0 cases found in '" + dir + "' (empty corpus is a failure)") : kerr)];
     } else {
-      const [specs, units] = xatRgPrepareLoop(sorted, dir, kmap, qemu, null, null, null, null, null, null, null);
+      const [specs, units] = xatRgPrepareLoop(sorted, dir, kmap, qemu, null, [null, null, null, null, null, null, null, null, null, null, null, null, null, null]);
       return [sym("ok"), specs, units, qemu, kerr];
     }
   }
@@ -9283,27 +9298,32 @@ export function xatRgCheckCerrRes(ok: unknown, comb: unknown, sub: unknown, labe
   }
 }
 
+/** Execute the standalone eval regression unit for one case without requiring a compiler daemon. */
+/** @caps (!fs !exec) */
+export function xatRgExecEval(evalBin: unknown, name: unknown, lp: unknown, exp: unknown, cerr: unknown, sub: unknown): unknown {
+  return [cons("eval", xatRgNoteLine(name, "eval", ((al_equal(evalBin, "") || (xatStatExists(evalBin) === null)) ? ("regress " + name + " eval: alien-eval binary '" + evalBin + "' not found (part of the toolchain; cannot skip)") : (al_truthy(cerr) ? xatRgExpectEvalCerr([evalBin, "--eval-file", lp, "--call", "main"], sub, ("regress " + name + " eval")) : xatRgExpectLine([evalBin, "--eval-file", lp, "--call", "main"], exp, ("regress " + name + " eval"))))))];
+}
+
 /**
- * Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+ * Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
  * Returns (values pairs dm-healthy).
  */
 /** @caps (!fs !net !exec) */
-export function xatRgExecLeg(dm: unknown, comp: unknown, evalBin: unknown, td: unknown, name: unknown, lp: unknown, exp: unknown, cerr: unknown, sub: unknown, modes: unknown): unknown {
+export function xatRgExecLeg(dm: unknown, comp: unknown, td: unknown, name: unknown, lp: unknown, exp: unknown, cerr: unknown, sub: unknown, modes: unknown): unknown {
   const mO1 = xatRgHas(modes, "o1");
   const mGc = xatRgHas(modes, "gc64k");
-  const mEv = xatRgHas(modes, "eval");
   const b1 = xatPathJoin(td, ("rg_" + name + "_o1"));
-  const [resO1Gc, h1] = ((al_truthy(mO1) || al_truthy(mGc)) ? (() => {
-  const [ok0, comb0, dmh] = xatDmCompileEx(dm, comp, lp, b1, null);
-  const [ok1, comb1] = ((al_truthy(cerr) && (!al_truthy(ok0)) && (!(dm === null)) && (!(al_truthy(xatContains(comb0, sub))))) ? xatDmColdCompile(comp, lp, b1, null) : [ok0, comb0]);
-  const rO1 = (al_truthy(mO1) ? cons("o1", xatRgNoteLine(name, "O1", (al_truthy(cerr) ? xatRgCheckCerrRes(ok1, comb1, sub, ("regress " + name + " -O1")) : ((!al_truthy(ok1)) ? ("regress " + name + " -O1 failed: " + xatTrunc(comb1, 240n)) : xatRgExpectLine([b1, "--call", "main"], exp, ("regress " + name + " -O1")))))) : null);
-  const rGc = (al_truthy(mGc) ? cons("gc64k", xatRgNoteLine(name, "GC64K", (al_truthy(cerr) ? xatRgCheckCerrRes(ok1, comb1, sub, ("regress " + name + " GC64K")) : ((!al_truthy(ok1)) ? ("regress " + name + " GC64K failed: " + xatTrunc(comb1, 240n)) : xatRgExpectLine([b1, "--gc-size", "65536", "--call", "main"], exp, ("regress " + name + " GC64K")))))) : null);
-  xatSafeUnlink(b1);
-  const acc1 = ((rGc === null) ? null : [rGc]);
-  return [((rO1 === null) ? acc1 : cons(rO1, acc1)), dmh];
-})() : [null, al_bool((!(dm === null)))]);
-  const rEv = (al_truthy(mEv) ? cons("eval", xatRgNoteLine(name, "eval", ((al_equal(evalBin, "") || (xatStatExists(evalBin) === null)) ? ("regress " + name + " eval: alien-eval binary '" + evalBin + "' not found (part of the toolchain; cannot skip)") : (al_truthy(cerr) ? xatRgExpectEvalCerr([evalBin, "--eval-file", lp, "--call", "main"], sub, ("regress " + name + " eval")) : xatRgExpectLine([evalBin, "--eval-file", lp, "--call", "main"], exp, ("regress " + name + " eval")))))) : null);
-  return [((rEv === null) ? resO1Gc : xatAppendList(resO1Gc, [rEv])), h1];
+  if ((al_truthy(mO1) || al_truthy(mGc))) {
+    const [ok0, comb0, dmh] = xatDmCompileEx(dm, comp, lp, b1, null);
+    const [ok1, comb1] = ((al_truthy(cerr) && (!al_truthy(ok0)) && (!(dm === null)) && (!(al_truthy(xatContains(comb0, sub))))) ? xatDmColdCompile(comp, lp, b1, null) : [ok0, comb0]);
+    const rO1 = (al_truthy(mO1) ? cons("o1", xatRgNoteLine(name, "O1", (al_truthy(cerr) ? xatRgCheckCerrRes(ok1, comb1, sub, ("regress " + name + " -O1")) : ((!al_truthy(ok1)) ? ("regress " + name + " -O1 failed: " + xatTrunc(comb1, 240n)) : xatRgExpectLine([b1, "--call", "main"], exp, ("regress " + name + " -O1")))))) : null);
+    const rGc = (al_truthy(mGc) ? cons("gc64k", xatRgNoteLine(name, "GC64K", (al_truthy(cerr) ? xatRgCheckCerrRes(ok1, comb1, sub, ("regress " + name + " GC64K")) : ((!al_truthy(ok1)) ? ("regress " + name + " GC64K failed: " + xatTrunc(comb1, 240n)) : xatRgExpectLine([b1, "--gc-size", "65536", "--call", "main"], exp, ("regress " + name + " GC64K")))))) : null);
+    xatSafeUnlink(b1);
+    const acc1 = ((rGc === null) ? null : [rGc]);
+    return [((rO1 === null) ? acc1 : cons(rO1, acc1)), dmh];
+  } else {
+    return [null, al_bool((!(dm === null)))];
+  }
 }
 
 /** Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary. */
@@ -9347,8 +9367,10 @@ export function xatRgExecUnit(dm: unknown, comp: unknown, evalBin: unknown, qemu
   const sub = al_at(unit, 7n);
   const modes = al_at(unit, 8n);
   const known = al_at(unit, 9n);
-  if (al_eq(kind, sym("leg"))) {
-    const [ps, h] = xatRgExecLeg(dm, comp, evalBin, td, name, lp, exp, cerr, sub, modes);
+  if (al_eq(kind, sym("eval"))) {
+    return cons(xatRgExecEval(evalBin, name, lp, exp, cerr, sub), al_bool((!(dm === null))));
+  } else if (al_eq(kind, sym("leg"))) {
+    const [ps, h] = xatRgExecLeg(dm, comp, td, name, lp, exp, cerr, sub, modes);
     return cons(ps, h);
   } else if (al_eq(kind, sym("o2"))) {
     const [ps, h] = xatRgExecO2(dm, comp, td, name, lp, exp, cerr, sub);
@@ -9375,9 +9397,10 @@ export function xatRgStorePairs(resMap: unknown, name: unknown, pairs: unknown):
 export function xatRgUnitFailPairs(unit: unknown, msg: unknown): unknown {
   const kind = al_at(unit, 2n);
   const modes = al_at(unit, 8n);
-  if (al_eq(kind, sym("leg"))) {
-    const a = (al_truthy(xatRgHas(modes, "eval")) ? [cons("eval", cons(msg, null))] : null);
-    const b = (al_truthy(xatRgHas(modes, "gc64k")) ? cons(cons("gc64k", cons(msg, null)), a) : a);
+  if (al_eq(kind, sym("eval"))) {
+    return [cons("eval", cons(msg, null))];
+  } else if (al_eq(kind, sym("leg"))) {
+    const b = (al_truthy(xatRgHas(modes, "gc64k")) ? [cons("gc64k", cons(msg, null))] : null);
     if (al_truthy(xatRgHas(modes, "o1"))) {
       return cons(cons("o1", cons(msg, null)), b);
     } else {

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 636 fns, 0 structs | 304 effectful]
+% [Alien pure view (erlang) | 640 fns, 0 structs | 305 effectful]
 % effects: sys-exec=112, spawn=14, io=2
 -module(alien_mod).
--export([xat_contains/2, xat_startswith/2, xat_endswith/2, xat_is_ws_cc/1, xat_rstrip_nl_loop/2, xat_rstrip_nl/1, xat_trim_left/3, xat_trim_right/3, xat_trim/1, xat_last_slash_loop/2, xat_strip_trailing_slash/2, xat_dirname/1, xat_path_join/2, xat_scan_digits_end/3, xat_extract_int_after/2, xat_last_line_loop/2, xat_last_nonempty_line/1, xat_list_len_loop/2, xat_list_len/1, xat_rev_prepend/2, xat_append_list/2, xat_ms_since/1, xat_trunc/2, xat_gen_prefixed_loop/4, xat_gen_range_loop/3, xat_check_all_tokens/2, xat_map_put_list/2, xat_stat_exists/1, xat_which_loop/2, xat_which_local/1, xat_which/1, xat_td_of/1, xat_skip/3, xat_read_skips/1, xat_count_lines_loop/4, xat_lean_path/0, xat_lean_skip/2, xat_preflight_line/1, xat_preflight_loop/1, xat_preflight/0, xat_exec_check/3, xat_check_ldd_static/2, xat_min_objdump_insns/0, xat_count_insn_lines_loop/3, xat_objdump_verdict/2, xat_objdump_selfcheck/0, xat_objdump_note/0, xat_check_objdump_gas/2, xat_check_objdump_elf/2, xat_check_objdump_elf_run/3, xat_compile_elf/5, xat_dm_path_safe_loop/3, xat_dm_path_safe_p/1, xat_dm_escape_loop/5, xat_dm_escape/1, xat_dm_abs/2, xat_dm_rpc/3, xat_dm_kill_pid/3, xat_dm_start/3, xat_dm_stop/1, xat_dm_kill_leftovers/1, xat_dm_cold_compile/4, xat_dm_compile_ex/5, xat_dm_compile/5, xat_dm_compile_elf/6, xat_dm_expect_fail_tokens/7, xat_safe_unlink/1, xat_gas_available/0, xat_compile_gas/6, xat_oracle_check/6, xat_first_err/1, xat_compiler_modules/0, xat_read_mods_loop/3, xat_stage0_vm_names/0, xat_stage0_native_only_names/0, xat_stage0_builtins_map/0, xat_specials_map/0, xat_is_defun_head/1, xat_is_struct_head/1, xat_is_type_head/1, xat_tparams_valid_p/2, xat_def_hdr_sym/1, xat_hdr_tparams_map_loop/2, xat_hdr_tparams_map/1, xat_is_type_spec/3, xat_struct_fields/3, xat_add_struct_field_arities/4, xat_param_sym/1, xat_let_bind_sym/1, xat_lambda_body/1, xat_strip_contracts/1, xat_strip_cap/1, xat_defun_body/1, xat_collect_arities_loop/4, xat_collect_type_names_loop/2, xat_find_dup_names_loop/3, xat_audit_params/4, xat_push_same_bound/3, xat_audit_let_binds/6, xat_audit_letstar_binds/5, xat_audit_cond_push/3, xat_audit_case_push/3, xat_audit_mv_vars/4, xat_thread_bad_head_p/1, xat_proper_list_p/1, xat_audit_thread_steps/7, xat_push_qq_unq/3, xat_audit_walk/6, xat_static_audit_loop/5, xat_static_audit/2, xat_tr_push_all/3, xat_tr_push_seq/3, xat_tr_push_let_rhss/2, xat_tr_push_cond/3, xat_tr_push_case/3, xat_tr_push_thread_steps/3, xat_tr_push_thread/3, xat_tr_walk/2, xat_audit_tail_rec_loop/2, xat_audit_tail_rec/1, xat_check_ns_loop/2, xat_check_type_ns_loop/2, xat_skip_sp/3, xat_scan_sym_end/3, xat_scan_def_name_start/3, xat_scan_kw_in_str/7, xat_scan_kw_in_file/4, xat_scan_file_defuns/3, xat_scan_siblings_loop/4, xat_find_collisions_loop/3, xat_collect_strs/2, xat_find_def_form/2, xat_decode_emb/4, xat_std_def_names/2, xat_first_missing/2, xat_check_std_embed_parity/1, xat_forms_has_defmacro/1, xat_check_defmacro_ns/1, xat_phase0_wave12_selfcheck/0, xat_run_phase0/1, xat_ir_test_args_str/0, xat_run_ir_gas/5, xat_run_ir_opcodes/2, xat_parity_lisp_src/0, xat_verify_parity_bin/3, xat_phase1_finish/5, xat_phase1_parity/6, xat_run_phase1/2, xat_run_phase2/2, xat_json_unesc_loop/4, xat_extract_h2_prose/1, xat_run_phase3/3, xat_p3_codegen_src/0, xat_p3_gc_src/0, xat_p3_bt_src/0, xat_run_phase4_part1/3, xat_run_phase4_part2/2, xat_run_phase4_part3/2, xat_run_phase4_part4/2, xat_p4g_src/0, xat_p4g_run/5, xat_p4g_stack/4, xat_p4g_flags/1, xat_p4g_files/2, xat_p4g_trace/4, xat_run_phase4_part5/3, xat_run_phase4/2, xat_p5_dialect_src/1, xat_check_p5_calls/5, xat_run_phase5_dialect/3, xat_check_pure_rejects/3, xat_run_phase5_tools/2, xat_p5_actors_src/0, xat_tcp_n1_worker/3, xat_check_p5_actor_captures/1, xat_run_phase5_actors_tcp/3, xat_sec_net_hexd/1, xat_sec_net_hex4/1, xat_sec_net_src/0, xat_sec_net_argv/4, xat_sec_net_srv_worker/3, xat_sec_net_idle_worker/2, xat_sec_net_inject/1, xat_sec_net_client/4, xat_sec_net_eval_client/5, xat_sec_net_battery/3, xat_sec_net_all_in/2, xat_sec_net_wait_listen/2, xat_sec_net_have_all/2, xat_sec_net_collect/2, xat_sec_net_srv_ok/2, xat_sec_net_neg/3, xat_sec_net_pos/3, xat_sec_net_run/3, xat_sec_kat_src/0, xat_sec_kat_expect_lens_loop/2, xat_sec_kat_rep/2, xat_sec_kat_all/4, xat_sec_kat_run/3, xat_sec_net_be16/1, xat_sec_net_fake_head/1, xat_sec_net_fake_tail0/0, xat_sec_net_fake_tail1/0, xat_sec_net_mk_fake/5, xat_sec_net_esc_loop/4, xat_sec_net_chat/2, xat_sec_net_frame/0, xat_sec_net_timed_client/6, xat_sec_net_hs_checks/11, xat_sec_net_hs/3, xat_tcp_source_section/3, xat_tcp_source_ordered/3, xat_check_p5_tcp_send/1, xat_p5_find_def/2, xat_check_p5_jit_callback/1, xat_run_phase5/2, xat_verify_os_builtins/1, xat_verify_eval_bin/1, xat_verify_linker_bin/3, xat_replace_first/3, xat_xm_link_argv/5, xat_xm_link/7, xat_xm_run/4, xat_xm_reject/7, xat_xm_a0/0, xat_xm_b/0, xat_verify_linker_xmod/3, xat_verify_cli_bin/3, xat_run_phase6/2, xat_p7_v2_src/0, xat_check_p7_calls/2, xat_run_phase7/2, xat_p8_o2_src/0, xat_verify_cli_o2/5, xat_run_phase8/2, xat_p9_types_src/0, xat_p9_err_cases/0, xat_check_p9_type_errs/3, xat_run_phase9/2, xat_sec_hide/0, xat_sec_d1_bad_cases/0, xat_sec_fn_defs_caps/4, xat_sec_fn_defs/3, xat_sec_run_bad/4, xat_sec_ok_src/0, xat_sec_cut_bt/1, xat_sec_run1/3, xat_sec_compile/6, xat_sec_d1_one/4, xat_sec_d1_ok_one/5, xat_sec_d2_unbound_cases/0, xat_sec_d2_names/0, xat_sec_d2_bad_loop/6, xat_sec_d2_ok_src/0, xat_sec_d2_pure_rej_src/0, xat_sec_d2_pure_rej_loop/5, xat_sec_d2_ok_one/4, xat_sec_d2_sandbox/2, xat_sec_d2_xao/3, xat_sec_d3_cases/0, xat_sec_d3_extra_defs/0, xat_sec_d3_cmp/4, xat_sec_par_caps/7, xat_sec_par/6, xat_sec_d3/3, xat_sec_sink_defs/0, xat_sec_sink_cases/0, xat_sec_gread_defs/0, xat_sec_gread_cases/0, xat_sec_else_defs/0, xat_sec_else_cases/0, xat_sec_par_extra/3, xat_sec_slice_user_fn/3, xat_sec_ar_cases/0, xat_sec_ar_loop/5, xat_sec_ar_ok/3, xat_sec_ar_sandbox/2, xat_sec_ar_xao/3, xat_sec_ax_build/7, xat_sec_ax_run/9, xat_private_group_p/2, xat_check_xao_ancestors/7, xat_check_xao_ancestors_shared/8, xat_check_xao_output_input_aliases/4, xat_check_xao_alias_exec_budget/4, xat_sec_xao_auth/3, xat_sec_arity/4, xat_sec_sh_entries/0, xat_sec_sh_plist/3, xat_sec_sh_lam/1, xat_sec_sh_binder_cases/4, xat_sec_sh_par_def/3, xat_sec_sh_batch_exprs/6, xat_sec_sh_batch_entries/4, xat_sec_sh_udef_cases/3, xat_sec_sh_udef_loop/4, xat_sec_sh_driver_calls/3, xat_count_sub_loop/5, xat_first_diff_idx/5, xat_diff_snippet/2, xat_sec_sh_run_batch/5, xat_sec_shadow/3, xat_sec_cap_src/1, xat_sec_cap_fns/0, xat_sec_cap_run_fns/3, xat_sec_cap_no_files/2, xat_sec_cap_one/4, xat_sec_cap_daemon/3, xat_sec_cap_evil/2, xat_sec_cap/3, xat_rtfix_dot_src/0, xat_rtfix_dot_ext_exp/0, xat_rtfix_sandbox_src/0, xat_rtfix_dot/3, xat_rtfix_dot_sandbox/2, xat_rtfix_apply_src/0, xat_rtfix_apply/3, xat_rtfix_prefix/0, xat_rtfix_err_cases/0, xat_rtfix_errs_one/4, xat_rtfix_try/3, xat_f64v_src/0, xat_f64v_one/4, xat_f64v_keys/1, xat_f64v_run/3, xat_rtfix_run/3, xat_sec_types_run/2, xat_p10_perf_src/0, xat_run_p10a/2, xat_expect_fail_tokens/3, xat_expect_fail_stdout_tokens/3, xat_expect_ok_tokens/3, xat_expect_ok_exact/3, xat_run_p10b/3, xat_run_p10c/3, xat_run_p10d/2, xat_run_p10e_daemon/4, xat_check_daemon_client_isolation/3, xat_check_daemon_client_deadline/3, xat_check_build_publication/3, xat_run_p10e/3, xat_check_compiler_safety_output/2, xat_run_compiler_safety/2, xat_native_runtime_safety_src/0, xat_check_native_runtime_safety/2, xat_run_native_runtime_safety/2, xat_run_phase10/2, xat_p11_simd_i64_src/0, xat_run_p11a/2, xat_p11_adt_src/0, xat_run_p11b/3, xat_run_p11c/2, xat_run_p11d/3, xat_run_p11e/3, xat_run_phase11/2, xat_p12_rt_src/0, xat_p12_sb_src/0, xat_run_phase12/2, xat_p13a_src/0, xat_run_p13a/2, xat_p13b_src/0, xat_run_p13b/2, xat_p13c_src/0, xat_run_p13c/2, xat_sec_sandbox_src/0, xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_run_phase15/2, xat_check_cli_rejects_loop/4, xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_src/0, xat_p15e_f5_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0, xat_check_p17a/3, xat_has_lean_p/0, xat_check_p17b/3, xat_p17c_src/0, xat_p17c_hygiene_src/0, xat_check_p17c/3, xat_p17d_single_src/0, xat_check_p17d_multifile/4, xat_check_p17d_rejects/3, xat_fe_src/0, xat_fe_parse_exp/0, xat_fe_sandbox_exp/0, xat_fe_reject_cases/0, xat_fe_jit_reject_src/1, xat_check_frontend_fixes/3, xat_check_frontend_evalfast/3, xat_run_phase18/2, xat_p19_nums/3, xat_p19_src/0, xat_p19_sb_src/0, xat_p19_calls/0, xat_p19_exp_sb/0, xat_p19_run_calls/5, xat_p19_collect_names/4, xat_p19_collect_std/3, xat_p19_builtin_defs/4, xat_p19_builtin_sum/4, xat_p19_drop_jit/2, xat_p19_builtin_parity/4, xat_p19_reject_cases/0, xat_p19_jit_reject_src/1, xat_p19_evalfast/3, xat_run_phase19/2, xat_p20_params/3, xat_p20_src/0, xat_p20_calls/0, xat_p20_fifo_src/1, xat_run_phase20/2, xat_p21_src/0, xat_p21_calls/0, xat_p21_shadow_src/0, xat_p21_shadow_calls/0, xat_p21_repeat/3, xat_p21_eval_calls/3, xat_p21_seed_of/1, xat_p21_seed_check/1, xat_p21_thread_src/0, xat_p21_thread_calls/0, xat_p21_thread_run/4, xat_p21_shadow_run/3, xat_p21_fmt_cli_run/2, xat_p21_defmacro_src/0, xat_p21_defmacro_calls/0, xat_p21_defmacro_run/3, xat_p21_xao_body_labels/2, xat_p21_xao_and_lib_macros_run/2, xat_p21_audit_regressions_run/3, xat_p21_audit2_regressions_run/3, xat_run_phase21_body/3, xat_run_phase21/2, xat_first_line/1, xat_rg_out_line/1, xat_rg_compile/4, xat_rg_expect_cerr/6, xat_rg_expect_eval_cerr/3, xat_rg_expect_line/3, xat_rg_run_compiled/8, xat_rg_note_line/3, xat_rg_collect_loop/3, xat_rg_air_mode_p/1, xat_rg_air_modes/0, xat_rg_any_air/1, xat_rg_drop_noair/2, xat_rg_effective_modes/1, xat_rg_tok/1, xat_rg_known_parse_loop/2, xat_rg_known_all/1, xat_rg_known_for/3, xat_rg_known_id/2, xat_rg_known_stale/3, xat_rg_air_argv/4, xat_rg_timeout/2, xat_rg_run_air/9, xat_rg_air_result/10, xat_rg_air_filter/2, xat_rg_print_lines/2, xat_str_lt_loop/5, xat_str_lt/2, xat_insert_str/3, xat_sort_strs_loop/2, xat_sort_strs/1, xat_rg_mode_valid/1, xat_rg_modes_loop/2, xat_rg_has/2, xat_rg_collect_files/2, xat_rg_known_index_loop/2, xat_rg_known_rev_map/2, xat_rg_known_map/1, xat_rg_known_check_loop/3, xat_rg_known_check_list/2, xat_rg_prepare_loop/11, xat_rg_prepare/2, xat_rg_check_cerr_res/4, xat_rg_exec_leg/10, xat_rg_exec_o2/8, xat_rg_kind_to_air_mode/1, xat_rg_unit_needs_dm_p/1, xat_rg_exec_unit/6, xat_rg_store_pairs/3, xat_rg_unit_fail_pairs/2, xat_rg_serial_loop/7, xat_rg_worker/8, xat_rg_spawn_workers/7, xat_rg_dispatch_init/4, xat_rg_fail_queued_units/3, xat_rg_pool_loop/5, xat_rg_filter_air_run/3, xat_rg_display_modes/2, xat_rg_collect_case_modes/5, xat_rg_finish_specs/6, xat_rg_aggregate/4, xat_run_regress/2, xat_default_cfg/0, xat_all_digits/3, xat_parse_only/2, xat_parse_jobs/2, xat_int_in_list/2, xat_parse_phases_loop/2, xat_parse_phases/2, xat_parse_args_loop/2, xat_parse_args/1, xat_mktemp_dir/0, xat_run_phase_n/4, xat_total_phases/0, xat_all_phase_nums/0, xat_selected_phases/1, xat_print_skips_loop/3, xat_skip_count/1, xat_run_phase_list/8, xat_run_all/8, xat_print_fails/1, xat_flatten_str_loop/4, xat_strip_cr_loop/4, xat_flatten_fail/1, xat_map_flatten_fails/2, xat_write_worker_outs/6, xat_cleanup_and_finish_cfg/4, xat_cleanup_and_finish/3, xat_build_worker_base_args/1, xat_lpt_phase_buckets/0, xat_canonical_specs_22/0, xat_unified_worker/10, xat_unified_spawn_workers/9, xat_phase_crash_msg/2, xat_unified_fail_queued/4, xat_unified_pool_loop/6, xat_strip_one_nl/1, xat_append_skip_file/2, xat_split_lines_loop/4, xat_valid_uint_p/1, xat_filter_nonempty/2, xat_parse_summary_file/1, xat_aggregate_buckets/8, xat_run_parallel_phases/2, xat_usage_line/0, xat_main_run/2, xat_self_dir/0, xat_join_or_empty/2, xat_resolve_default/4, xat_resolve_defaults/1, xat_cookie_ok/0, xat_selected_has_6/1, xa_cli_main/0]).
+-export([xat_contains/2, xat_startswith/2, xat_endswith/2, xat_is_ws_cc/1, xat_rstrip_nl_loop/2, xat_rstrip_nl/1, xat_trim_left/3, xat_trim_right/3, xat_trim/1, xat_last_slash_loop/2, xat_strip_trailing_slash/2, xat_dirname/1, xat_path_join/2, xat_scan_digits_end/3, xat_extract_int_after/2, xat_last_line_loop/2, xat_last_nonempty_line/1, xat_list_len_loop/2, xat_list_len/1, xat_rev_prepend/2, xat_append_list/2, xat_ms_since/1, xat_trunc/2, xat_gen_prefixed_loop/4, xat_gen_range_loop/3, xat_check_all_tokens/2, xat_map_put_list/2, xat_stat_exists/1, xat_which_loop/2, xat_which_local/1, xat_which/1, xat_td_of/1, xat_skip/3, xat_read_skips/1, xat_count_lines_loop/4, xat_lean_path/0, xat_lean_skip/2, xat_preflight_line/1, xat_preflight_loop/1, xat_preflight/0, xat_exec_check/3, xat_check_ldd_static/2, xat_min_objdump_insns/0, xat_count_insn_lines_loop/3, xat_objdump_verdict/2, xat_objdump_selfcheck/0, xat_objdump_note/0, xat_check_objdump_gas/2, xat_check_objdump_elf/2, xat_check_objdump_elf_run/3, xat_compile_elf/5, xat_dm_path_safe_loop/3, xat_dm_path_safe_p/1, xat_dm_escape_loop/5, xat_dm_escape/1, xat_dm_abs/2, xat_dm_rpc/3, xat_dm_kill_pid/3, xat_dm_start/3, xat_dm_stop/1, xat_dm_kill_leftovers/1, xat_dm_cold_compile/4, xat_dm_compile_ex/5, xat_dm_compile/5, xat_dm_compile_elf/6, xat_dm_expect_fail_tokens/7, xat_safe_unlink/1, xat_gas_available/0, xat_compile_gas/6, xat_oracle_check/6, xat_first_err/1, xat_compiler_modules/0, xat_read_mods_loop/3, xat_stage0_vm_names/0, xat_stage0_native_only_names/0, xat_stage0_builtins_map/0, xat_specials_map/0, xat_is_defun_head/1, xat_is_struct_head/1, xat_is_type_head/1, xat_tparams_valid_p/2, xat_def_hdr_sym/1, xat_hdr_tparams_map_loop/2, xat_hdr_tparams_map/1, xat_is_type_spec/3, xat_struct_fields/3, xat_add_struct_field_arities/4, xat_param_sym/1, xat_let_bind_sym/1, xat_lambda_body/1, xat_strip_contracts/1, xat_strip_cap/1, xat_defun_body/1, xat_collect_arities_loop/4, xat_collect_type_names_loop/2, xat_find_dup_names_loop/3, xat_audit_params/4, xat_push_same_bound/3, xat_audit_let_binds/6, xat_audit_letstar_binds/5, xat_audit_cond_push/3, xat_audit_case_push/3, xat_audit_mv_vars/4, xat_thread_bad_head_p/1, xat_proper_list_p/1, xat_audit_thread_steps/7, xat_push_qq_unq/3, xat_audit_walk/6, xat_static_audit_loop/5, xat_static_audit/2, xat_tr_push_all/3, xat_tr_push_seq/3, xat_tr_push_let_rhss/2, xat_tr_push_cond/3, xat_tr_push_case/3, xat_tr_push_thread_steps/3, xat_tr_push_thread/3, xat_tr_walk/2, xat_audit_tail_rec_loop/2, xat_audit_tail_rec/1, xat_check_ns_loop/2, xat_check_type_ns_loop/2, xat_skip_sp/3, xat_scan_sym_end/3, xat_scan_def_name_start/3, xat_scan_kw_in_str/7, xat_scan_kw_in_file/4, xat_scan_file_defuns/3, xat_scan_siblings_loop/4, xat_find_collisions_loop/3, xat_collect_strs/2, xat_find_def_form/2, xat_decode_emb/4, xat_std_def_names/2, xat_first_missing/2, xat_check_std_embed_parity/1, xat_forms_has_defmacro/1, xat_check_defmacro_ns/1, xat_phase0_wave12_selfcheck/0, xat_run_phase0/1, xat_ir_test_args_str/0, xat_run_ir_gas/5, xat_run_ir_opcodes/2, xat_parity_lisp_src/0, xat_verify_parity_bin/3, xat_phase1_finish/5, xat_phase1_parity/6, xat_run_phase1/2, xat_run_phase2/2, xat_json_unesc_loop/4, xat_extract_h2_prose/1, xat_run_phase3/3, xat_p3_codegen_src/0, xat_p3_gc_src/0, xat_p3_bt_src/0, xat_run_phase4_part1/3, xat_run_phase4_part2/2, xat_run_phase4_part3/2, xat_run_phase4_part4/2, xat_p4g_src/0, xat_p4g_run/5, xat_p4g_stack/4, xat_p4g_flags/1, xat_p4g_files/2, xat_p4g_trace/4, xat_run_phase4_part5/3, xat_run_phase4/2, xat_p5_dialect_src/1, xat_check_p5_calls/5, xat_run_phase5_dialect/3, xat_check_pure_rejects/3, xat_run_phase5_tools/2, xat_p5_actors_src/0, xat_tcp_n1_worker/3, xat_check_p5_actor_captures/1, xat_run_phase5_actors_tcp/3, xat_sec_net_hexd/1, xat_sec_net_hex4/1, xat_sec_net_src/0, xat_sec_net_argv/4, xat_sec_net_srv_worker/3, xat_sec_net_idle_worker/2, xat_sec_net_inject/1, xat_sec_net_client/4, xat_sec_net_eval_client/5, xat_sec_net_battery/3, xat_sec_net_all_in/2, xat_sec_net_wait_listen/2, xat_sec_net_have_all/2, xat_sec_net_collect/2, xat_sec_net_srv_ok/2, xat_sec_net_neg/3, xat_sec_net_pos/3, xat_sec_net_run/3, xat_sec_kat_src/0, xat_sec_kat_expect_lens_loop/2, xat_sec_kat_rep/2, xat_sec_kat_all/4, xat_sec_kat_run/3, xat_sec_net_be16/1, xat_sec_net_fake_head/1, xat_sec_net_fake_tail0/0, xat_sec_net_fake_tail1/0, xat_sec_net_mk_fake/5, xat_sec_net_esc_loop/4, xat_sec_net_chat/2, xat_sec_net_frame/0, xat_sec_net_timed_client/6, xat_sec_net_hs_checks/11, xat_sec_net_hs/3, xat_tcp_source_section/3, xat_tcp_source_ordered/3, xat_check_p5_tcp_send/1, xat_p5_find_def/2, xat_check_p5_jit_callback/1, xat_run_phase5/2, xat_verify_os_builtins/1, xat_verify_eval_bin/1, xat_verify_linker_bin/3, xat_replace_first/3, xat_xm_link_argv/5, xat_xm_link/7, xat_xm_run/4, xat_xm_reject/7, xat_xm_a0/0, xat_xm_b/0, xat_verify_linker_xmod/3, xat_verify_cli_bin/3, xat_run_phase6/2, xat_p7_v2_src/0, xat_check_p7_calls/2, xat_run_phase7/2, xat_p8_o2_src/0, xat_verify_cli_o2/5, xat_run_phase8/2, xat_p9_types_src/0, xat_p9_err_cases/0, xat_check_p9_type_errs/3, xat_run_phase9/2, xat_sec_hide/0, xat_sec_d1_bad_cases/0, xat_sec_fn_defs_caps/4, xat_sec_fn_defs/3, xat_sec_run_bad/4, xat_sec_ok_src/0, xat_sec_cut_bt/1, xat_sec_run1/3, xat_sec_compile/6, xat_sec_d1_one/4, xat_sec_d1_ok_one/5, xat_sec_d2_unbound_cases/0, xat_sec_d2_names/0, xat_sec_d2_bad_loop/6, xat_sec_d2_ok_src/0, xat_sec_d2_pure_rej_src/0, xat_sec_d2_pure_rej_loop/5, xat_sec_d2_ok_one/4, xat_sec_d2_sandbox/2, xat_sec_d2_xao/3, xat_sec_d3_cases/0, xat_sec_d3_extra_defs/0, xat_sec_d3_cmp/4, xat_sec_par_caps/7, xat_sec_par/6, xat_sec_d3/3, xat_sec_sink_defs/0, xat_sec_sink_cases/0, xat_sec_gread_defs/0, xat_sec_gread_cases/0, xat_sec_else_defs/0, xat_sec_else_cases/0, xat_sec_par_extra/3, xat_sec_slice_user_fn/3, xat_sec_ar_cases/0, xat_sec_ar_loop/5, xat_sec_ar_ok/3, xat_sec_ar_sandbox/2, xat_sec_ar_xao/3, xat_sec_ax_build/7, xat_sec_ax_run/9, xat_private_group_p/2, xat_check_xao_ancestors/7, xat_check_xao_ancestors_shared/8, xat_check_xao_output_input_aliases/4, xat_check_xao_alias_exec_budget/4, xat_sec_xao_auth/3, xat_sec_arity/4, xat_sec_sh_entries/0, xat_sec_sh_plist/3, xat_sec_sh_lam/1, xat_sec_sh_binder_cases/4, xat_sec_sh_par_def/3, xat_sec_sh_batch_exprs/6, xat_sec_sh_batch_entries/4, xat_sec_sh_udef_cases/3, xat_sec_sh_udef_loop/4, xat_sec_sh_driver_calls/3, xat_count_sub_loop/5, xat_first_diff_idx/5, xat_diff_snippet/2, xat_sec_sh_run_batch/5, xat_sec_shadow/3, xat_sec_cap_src/1, xat_sec_cap_fns/0, xat_sec_cap_run_fns/3, xat_sec_cap_no_files/2, xat_sec_cap_one/4, xat_sec_cap_daemon/3, xat_sec_cap_evil/2, xat_sec_cap/3, xat_rtfix_dot_src/0, xat_rtfix_dot_ext_exp/0, xat_rtfix_sandbox_src/0, xat_rtfix_dot/3, xat_rtfix_dot_sandbox/2, xat_rtfix_apply_src/0, xat_rtfix_apply/3, xat_rtfix_prefix/0, xat_rtfix_err_cases/0, xat_rtfix_errs_one/4, xat_rtfix_try/3, xat_f64v_src/0, xat_f64v_one/4, xat_f64v_keys/1, xat_f64v_run/3, xat_rtfix_run/3, xat_sec_types_run/2, xat_p10_perf_src/0, xat_run_p10a/2, xat_expect_fail_tokens/3, xat_expect_fail_stdout_tokens/3, xat_expect_ok_tokens/3, xat_expect_ok_exact/3, xat_run_p10b/3, xat_run_p10c/3, xat_run_p10d/2, xat_run_p10e_daemon/4, xat_check_daemon_client_isolation/3, xat_check_daemon_client_deadline/3, xat_check_build_publication/3, xat_run_p10e/3, xat_check_compiler_safety_output/2, xat_run_compiler_safety/2, xat_native_runtime_safety_src/0, xat_check_native_runtime_safety/2, xat_run_native_runtime_safety/2, xat_run_phase10/2, xat_p11_simd_i64_src/0, xat_run_p11a/2, xat_p11_adt_src/0, xat_run_p11b/3, xat_run_p11c/2, xat_run_p11d/3, xat_run_p11e/3, xat_run_phase11/2, xat_p12_rt_src/0, xat_p12_sb_src/0, xat_run_phase12/2, xat_p13a_src/0, xat_run_p13a/2, xat_p13b_src/0, xat_run_p13b/2, xat_p13c_src/0, xat_run_p13c/2, xat_sec_sandbox_src/0, xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_run_phase15/2, xat_check_cli_rejects_loop/4, xat_run_env_stats/3, xat_p15a_src/0, xat_p15a_exp/0, xat_p15b_src/0, xat_p15c_src/0, xat_p15d_src/0, xat_check_p15a/2, xat_check_p15b/2, xat_check_p15d_tcp/2, xat_p15e_src/0, xat_p15e_f5_src/0, xat_p15e_exp/0, xat_check_p15e/3, xat_run_phase16/2, xat_p16a_pos_src/0, xat_check_p16a/3, xat_p16b_pure_src/0, xat_p16b_jit_src/0, xat_p16b_grow_chk/2, xat_check_p16b/2, xat_check_p16c_xao/3, xat_check_p16c/4, xat_check_p16d/3, xat_check_p16a_xao/3, xat_p16e_src/0, xat_p16e_jit_src/0, xat_p16e_mk_180_defuns/3, xat_p16e_reject_cases_at/2, xat_check_p16e/3, xat_run_phase17/2, xat_p17a_src/0, xat_check_p17a/3, xat_has_lean_p/0, xat_check_p17b/3, xat_p17c_src/0, xat_p17c_hygiene_src/0, xat_check_p17c/3, xat_p17d_single_src/0, xat_check_p17d_multifile/4, xat_check_p17d_rejects/3, xat_fe_src/0, xat_fe_parse_exp/0, xat_fe_sandbox_exp/0, xat_fe_reject_cases/0, xat_fe_jit_reject_src/1, xat_check_frontend_fixes/3, xat_check_frontend_evalfast/3, xat_run_phase18/2, xat_p19_nums/3, xat_p19_src/0, xat_p19_sb_src/0, xat_p19_calls/0, xat_p19_exp_sb/0, xat_p19_run_calls/5, xat_p19_collect_names/4, xat_p19_collect_std/3, xat_p19_builtin_defs/4, xat_p19_builtin_sum/4, xat_p19_drop_jit/2, xat_p19_builtin_parity/4, xat_p19_reject_cases/0, xat_p19_jit_reject_src/1, xat_p19_evalfast/3, xat_run_phase19/2, xat_p20_params/3, xat_p20_src/0, xat_p20_calls/0, xat_p20_fifo_src/1, xat_run_phase20/2, xat_p21_src/0, xat_p21_calls/0, xat_p21_shadow_src/0, xat_p21_shadow_calls/0, xat_p21_repeat/3, xat_p21_eval_calls/3, xat_p21_seed_of/1, xat_p21_seed_check/1, xat_p21_thread_src/0, xat_p21_thread_calls/0, xat_p21_thread_run/4, xat_p21_shadow_run/3, xat_p21_fmt_cli_run/2, xat_p21_defmacro_src/0, xat_p21_defmacro_calls/0, xat_p21_defmacro_run/3, xat_p21_xao_body_labels/2, xat_p21_xao_and_lib_macros_run/2, xat_p21_audit_regressions_run/3, xat_p21_audit2_regressions_run/3, xat_run_phase21_body/3, xat_run_phase21/2, xat_first_line/1, xat_rg_out_line/1, xat_rg_compile/4, xat_rg_expect_cerr/6, xat_rg_expect_eval_cerr/3, xat_rg_expect_line/3, xat_rg_run_compiled/8, xat_rg_note_line/3, xat_rg_collect_loop/3, xat_rg_air_mode_p/1, xat_rg_air_modes/0, xat_rg_any_air/1, xat_rg_drop_noair/2, xat_rg_effective_modes/1, xat_rg_tok/1, xat_rg_known_parse_loop/2, xat_rg_known_all/1, xat_rg_known_for/3, xat_rg_known_id/2, xat_rg_known_stale/3, xat_rg_air_argv/4, xat_rg_timeout/2, xat_rg_run_air/9, xat_rg_air_result/10, xat_rg_air_filter/2, xat_rg_print_lines/2, xat_str_lt_loop/5, xat_str_lt/2, xat_insert_str/3, xat_sort_strs_loop/2, xat_sort_strs/1, xat_rg_mode_valid/1, xat_rg_modes_loop/2, xat_rg_has/2, xat_rg_collect_files/2, xat_rg_known_index_loop/2, xat_rg_known_rev_map/2, xat_rg_known_map/1, xat_rg_known_check_loop/3, xat_rg_known_check_list/2, xat_rg_heavy_src_p/1, xat_rg_push_bkt/3, xat_rg_flatten_bkts/3, xat_rg_prepare_loop/6, xat_rg_prepare/2, xat_rg_check_cerr_res/4, xat_rg_exec_eval/6, xat_rg_exec_leg/9, xat_rg_exec_o2/8, xat_rg_kind_to_air_mode/1, xat_rg_unit_needs_dm_p/1, xat_rg_exec_unit/6, xat_rg_store_pairs/3, xat_rg_unit_fail_pairs/2, xat_rg_serial_loop/7, xat_rg_worker/8, xat_rg_spawn_workers/7, xat_rg_dispatch_init/4, xat_rg_fail_queued_units/3, xat_rg_pool_loop/5, xat_rg_filter_air_run/3, xat_rg_display_modes/2, xat_rg_collect_case_modes/5, xat_rg_finish_specs/6, xat_rg_aggregate/4, xat_run_regress/2, xat_default_cfg/0, xat_all_digits/3, xat_parse_only/2, xat_parse_jobs/2, xat_int_in_list/2, xat_parse_phases_loop/2, xat_parse_phases/2, xat_parse_args_loop/2, xat_parse_args/1, xat_mktemp_dir/0, xat_run_phase_n/4, xat_total_phases/0, xat_all_phase_nums/0, xat_selected_phases/1, xat_print_skips_loop/3, xat_skip_count/1, xat_run_phase_list/8, xat_run_all/8, xat_print_fails/1, xat_flatten_str_loop/4, xat_strip_cr_loop/4, xat_flatten_fail/1, xat_map_flatten_fails/2, xat_write_worker_outs/6, xat_cleanup_and_finish_cfg/4, xat_cleanup_and_finish/3, xat_build_worker_base_args/1, xat_lpt_phase_buckets/0, xat_canonical_specs_22/0, xat_unified_worker/10, xat_unified_spawn_workers/9, xat_phase_crash_msg/2, xat_unified_fail_queued/4, xat_unified_pool_loop/6, xat_strip_one_nl/1, xat_append_skip_file/2, xat_split_lines_loop/4, xat_valid_uint_p/1, xat_filter_nonempty/2, xat_parse_summary_file/1, xat_aggregate_buckets/8, xat_run_parallel_phases/2, xat_usage_line/0, xat_main_run/2, xat_self_dir/0, xat_join_or_empty/2, xat_resolve_default/4, xat_resolve_defaults/1, xat_cookie_ok/0, xat_selected_has_6/1, xa_cli_main/0]).
 
 %% Discovered pure test-assertion macros (via alien-fmt --discover-macros)
 %% Invoke a compiled binary's `--call` entrypoint and assert exact trimmed stdout.
@@ -8864,19 +8864,27 @@ xat_rg_known_check_list(All, Dir) ->
         false -> R
     end.
 
-%% Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+%% Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading.
+xat_rg_heavy_src_p(Src) ->
+    ((al_len(Src) >= 1200) orelse (string_find(Src, "0000", 0) >= 0)).
+
+%% Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector.
+xat_rg_push_bkt(Bkts, Bidx, Unit) ->
+    al_put(Bkts, Bidx, [Unit | al_at(Bkts, Bidx)]).
+
+%% Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list.
+xat_rg_flatten_bkts(Bkts, Idx, Acc) ->
+    case (Idx < 0) of
+        true -> Acc;
+        false -> xat_rg_flatten_bkts(Bkts, al_wrap((Idx - 1)), xat_rev_prepend(al_at(Bkts, Idx), Acc))
+    end.
+
+%% Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
 %% Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
 % !caps: !fs
-xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, UM4b, UAir, UAiro2, UA64, UO2, ULeg) ->
+xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, Bkts) ->
     case (Files =:= nil orelse Files =:= []) of
-        true ->
-            U0 = xat_rev_prepend(ULeg, nil),
-            U1 = xat_rev_prepend(UO2, U0),
-            U2 = xat_rev_prepend(UA64, U1),
-            U3 = xat_rev_prepend(UAiro2, U2),
-            U4 = xat_rev_prepend(UAir, U3),
-            U5 = xat_rev_prepend(UM4b, U4),
-            {values, lists:reverse(SpecsRev), U5};
+        true -> {values, lists:reverse(SpecsRev), xat_rg_flatten_bkts(Bkts, 13, nil)};
         false ->
             F = al_car(Files),
             Name = al_sub(F, 0, al_wrap((al_len(F) - 4))),
@@ -8886,10 +8894,10 @@ xat_rg_prepare_loop(Files, Dir, Kmap, Qemu, SpecsRev, UM4b, UAir, UAiro2, UA64, 
             Hdr = xat_first_line(Src),
             case (not al_truthy(xat_startswith(Hdr, ";; regress:"))) of
                 true -> Pe = ("regress " ++ Name ++ ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" ++ xat_trunc(Hdr, 80) ++ "')"),
-                xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe]) | SpecsRev], UM4b, UAir, UAiro2, UA64, UO2, ULeg);
+                xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe]) | SpecsRev], Bkts);
                 false -> case (not al_truthy(xat_stat_exists(Ep))) of
                     true -> Pe_1 = ("regress " ++ Name ++ ": missing " ++ Name ++ ".expected"),
-                    xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe_1]) | SpecsRev], UM4b, UAir, UAiro2, UA64, UO2, ULeg);
+                    xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, "", nil, "", nil, Pe_1]) | SpecsRev], Bkts);
                     false -> Mpos = string_find(Hdr, "modes=", 0),
                     Mres = xat_rg_modes_loop(case (Mpos < 0) of
     true -> "o1,o2,gc64k,eval";
@@ -8898,10 +8906,10 @@ end, nil),
                     Exp = xat_first_line(read_file(Ep)),
                     case (not al_null(al_car(Mres))) of
                         true -> Pe_2 = ("regress " ++ Name ++ ": bad header modes: " ++ al_car(Mres)),
-                        xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_2]) | SpecsRev], UM4b, UAir, UAiro2, UA64, UO2, ULeg);
+                        xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_2]) | SpecsRev], Bkts);
                         false -> case al_null(al_cdr(Mres)) of
                             true -> Pe_3 = ("regress " ++ Name ++ ": no modes would execute"),
-                            xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_3]) | SpecsRev], UM4b, UAir, UAiro2, UA64, UO2, ULeg);
+                            xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, nil, Exp, nil, "", nil, Pe_3]) | SpecsRev], Bkts);
                             false -> Modes = xat_rg_effective_modes(al_cdr(Mres)),
                             Known = begin
                                 Kv = maps:get(Name, Kmap, nil),
@@ -8917,35 +8925,68 @@ end, nil),
                                 false -> ""
                             end,
                             case (not (Stale =:= nil orelse Stale =:= [])) of
-                                true -> xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, Modes, Exp, Cerr, Sub, Known, Stale]) | SpecsRev], UM4b, UAir, UAiro2, UA64, UO2, ULeg);
+                                true -> xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [al_vec([F, Name, Lp, Modes, Exp, Cerr, Sub, Known, Stale]) | SpecsRev], Bkts);
                                 false ->
                                     Spec = al_vec([F, Name, Lp, Modes, Exp, Cerr, Sub, Known, nil]),
-                                    HasLeg = case xat_rg_has(Modes, "o1") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xat_rg_has(Modes, "gc64k") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xat_rg_has(Modes, "eval") end end,
-                                    NM4b = case al_truthy(xat_rg_has(Modes, "m4b")) of
-                                        true -> [al_vec([rg, (Name ++ ":m4b"), m4b, Name, Lp, Exp, Cerr, Sub, Modes, Known]) | UM4b];
-                                        false -> UM4b
+                                    Heavy = case (not al_truthy(Cerr)) of true -> xat_rg_heavy_src_p(Src); false -> nil end,
+                                    HasLeg = case xat_rg_has(Modes, "o1") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xat_rg_has(Modes, "gc64k") end,
+                                    B1 = case al_truthy(xat_rg_has(Modes, "eval")) of
+                                        true ->
+                                            xat_rg_push_bkt(Bkts, case al_truthy(Heavy) of
+    true -> 0;
+    false -> 13
+end, al_vec([rg, (Name ++ ":eval"), eval, Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> Bkts
                                     end,
-                                    NAir = case al_truthy(xat_rg_has(Modes, "air")) of
-                                        true -> [al_vec([rg, (Name ++ ":air"), air, Name, Lp, Exp, Cerr, Sub, Modes, Known]) | UAir];
-                                        false -> UAir
+                                    B2 = case (al_truthy(xat_rg_has(Modes, "a64")) andalso (not (Qemu =:= ""))) of
+                                        true ->
+                                            xat_rg_push_bkt(B1, case al_truthy(Heavy) of
+    true -> 1;
+    false -> 7
+end, al_vec([rg, (Name ++ ":a64"), a64, Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> B1
                                     end,
-                                    NAo2 = case al_truthy(xat_rg_has(Modes, "air-o2")) of
-                                        true -> [al_vec([rg, (Name ++ ":air-o2"), 'air-o2', Name, Lp, Exp, Cerr, Sub, Modes, Known]) | UAiro2];
-                                        false -> UAiro2
+                                    B3 = case al_truthy(xat_rg_has(Modes, "air")) of
+                                        true ->
+                                            xat_rg_push_bkt(B2, case al_truthy(Heavy) of
+    true -> 2;
+    false -> 8
+end, al_vec([rg, (Name ++ ":air"), air, Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> B2
                                     end,
-                                    NA64 = case (al_truthy(xat_rg_has(Modes, "a64")) andalso (not (Qemu =:= ""))) of
-                                        true -> [al_vec([rg, (Name ++ ":a64"), a64, Name, Lp, Exp, Cerr, Sub, Modes, Known]) | UA64];
-                                        false -> UA64
+                                    B4 = case al_truthy(xat_rg_has(Modes, "air-o2")) of
+                                        true ->
+                                            xat_rg_push_bkt(B3, case al_truthy(Heavy) of
+    true -> 3;
+    false -> 9
+end, al_vec([rg, (Name ++ ":air-o2"), 'air-o2', Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> B3
                                     end,
-                                    NO2 = case al_truthy(xat_rg_has(Modes, "o2")) of
-                                        true -> [al_vec([rg, (Name ++ ":o2"), o2, Name, Lp, Exp, Cerr, Sub, Modes, Known]) | UO2];
-                                        false -> UO2
+                                    B5 = case al_truthy(xat_rg_has(Modes, "m4b")) of
+                                        true ->
+                                            xat_rg_push_bkt(B4, case al_truthy(Heavy) of
+    true -> 4;
+    false -> 10
+end, al_vec([rg, (Name ++ ":m4b"), m4b, Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> B4
                                     end,
-                                    NLeg = case al_truthy(HasLeg) of
-                                        true -> [al_vec([rg, (Name ++ ":leg"), leg, Name, Lp, Exp, Cerr, Sub, Modes, Known]) | ULeg];
-                                        false -> ULeg
+                                    B6 = case al_truthy(xat_rg_has(Modes, "o2")) of
+                                        true ->
+                                            xat_rg_push_bkt(B5, case al_truthy(Heavy) of
+    true -> 5;
+    false -> 11
+end, al_vec([rg, (Name ++ ":o2"), o2, Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> B5
                                     end,
-                                    xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [Spec | SpecsRev], NM4b, NAir, NAo2, NA64, NO2, NLeg)
+                                    B7 = case al_truthy(HasLeg) of
+                                        true ->
+                                            xat_rg_push_bkt(B6, case al_truthy(Heavy) of
+    true -> 6;
+    false -> 12
+end, al_vec([rg, (Name ++ ":leg"), leg, Name, Lp, Exp, Cerr, Sub, Modes, Known]));
+                                        false -> B6
+                                    end,
+                                    xat_rg_prepare_loop(al_cdr(Files), Dir, Kmap, Qemu, [Spec | SpecsRev], B7)
                             end
                         end
                     end
@@ -8973,7 +9014,7 @@ xat_rg_prepare(Cfg, Td) ->
     false -> Kerr
 end]);
                 false ->
-                    {values, Specs, Units} = xat_rg_prepare_loop(Sorted, Dir, Kmap, Qemu, nil, nil, nil, nil, nil, nil, nil),
+                    {values, Specs, Units} = xat_rg_prepare_loop(Sorted, Dir, Kmap, Qemu, nil, al_vec([nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil])),
                     al_vec([ok, Specs, Units, Qemu, Kerr])
             end
     end.
@@ -8988,15 +9029,25 @@ xat_rg_check_cerr_res(Ok, Comb, Sub, Label) ->
         end
     end.
 
-%% Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+%% Execute the standalone eval regression unit for one case without requiring a compiler daemon.
+% !caps: (!fs !exec)
+xat_rg_exec_eval(EvalBin, Name, Lp, Exp, Cerr, Sub) ->
+    [["eval" | xat_rg_note_line(Name, "eval", case ((EvalBin =:= "") orelse al_null(xat_stat_exists(EvalBin))) of
+    true -> ("regress " ++ Name ++ " eval: alien-eval binary '" ++ EvalBin ++ "' not found (part of the toolchain; cannot skip)");
+    false -> case al_truthy(Cerr) of
+        true -> xat_rg_expect_eval_cerr([EvalBin, "--eval-file", Lp, "--call", "main"], Sub, ("regress " ++ Name ++ " eval"));
+        false -> xat_rg_expect_line([EvalBin, "--eval-file", Lp, "--call", "main"], Exp, ("regress " ++ Name ++ " eval"))
+    end
+end)]].
+
+%% Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
 %% Returns (values pairs dm-healthy).
 % !caps: (!fs !net !exec)
-xat_rg_exec_leg(Dm, Comp, EvalBin, Td, Name, Lp, Exp, Cerr, Sub, Modes) ->
+xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes) ->
     MO1 = xat_rg_has(Modes, "o1"),
     MGc = xat_rg_has(Modes, "gc64k"),
-    MEv = xat_rg_has(Modes, "eval"),
     B1 = xat_path_join(Td, ("rg_" ++ Name ++ "_o1")),
-    {values, ResO1Gc, H1} = case (al_truthy(MO1) orelse al_truthy(MGc)) of
+    case (al_truthy(MO1) orelse al_truthy(MGc)) of
         true ->
             {values, Ok0, Comb0, Dmh} = xat_dm_compile_ex(Dm, Comp, Lp, B1, nil),
             {values, Ok1, Comb1} = case (al_truthy(Cerr) andalso (not al_truthy(Ok0)) andalso (not (Dm =:= nil orelse Dm =:= [])) andalso (not al_truthy(xat_contains(Comb0, Sub)))) of
@@ -9035,22 +9086,7 @@ end)];
     false -> [RO1 | Acc1]
 end, Dmh};
         false -> {values, nil, (not (Dm =:= nil orelse Dm =:= []))}
-    end,
-    REv = case al_truthy(MEv) of
-        true ->
-            ["eval" | xat_rg_note_line(Name, "eval", case ((EvalBin =:= "") orelse al_null(xat_stat_exists(EvalBin))) of
-    true -> ("regress " ++ Name ++ " eval: alien-eval binary '" ++ EvalBin ++ "' not found (part of the toolchain; cannot skip)");
-    false -> case al_truthy(Cerr) of
-        true -> xat_rg_expect_eval_cerr([EvalBin, "--eval-file", Lp, "--call", "main"], Sub, ("regress " ++ Name ++ " eval"));
-        false -> xat_rg_expect_line([EvalBin, "--eval-file", Lp, "--call", "main"], Exp, ("regress " ++ Name ++ " eval"))
-    end
-end)];
-        false -> nil
-    end,
-    {values, case (REv =:= nil orelse REv =:= []) of
-    true -> ResO1Gc;
-    false -> xat_append_list(ResO1Gc, [REv])
-end, H1}.
+    end.
 
 %% Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
 % !caps: (!fs !net !exec)
@@ -9100,19 +9136,22 @@ xat_rg_exec_unit(Dm, Comp, EvalBin, Qemu, Td, Unit) ->
     Sub = al_at(Unit, 7),
     Modes = al_at(Unit, 8),
     Known = al_at(Unit, 9),
-    case (Kind =:= leg) of
-        true -> {values, Ps, H} = xat_rg_exec_leg(Dm, Comp, EvalBin, Td, Name, Lp, Exp, Cerr, Sub, Modes),
-        [Ps | H];
-        false -> case (Kind =:= o2) of
-            true -> {values, Ps_1, H_1} = xat_rg_exec_o2(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub),
-            [Ps_1 | H_1];
-            false -> M = xat_rg_kind_to_air_mode(Kind),
-            Bp = xat_path_join(Td, ("rg_" ++ Name ++ "_" ++ M)),
-            R = xat_rg_air_result(Comp, Qemu, M, Name, Lp, Bp, Exp, Cerr, Sub, Known),
-            [case (R =:= nil orelse R =:= []) of
+    case (Kind =:= eval) of
+        true -> [xat_rg_exec_eval(EvalBin, Name, Lp, Exp, Cerr, Sub) | (not (Dm =:= nil orelse Dm =:= []))];
+        false -> case (Kind =:= leg) of
+            true -> {values, Ps, H} = xat_rg_exec_leg(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub, Modes),
+            [Ps | H];
+            false -> case (Kind =:= o2) of
+                true -> {values, Ps_1, H_1} = xat_rg_exec_o2(Dm, Comp, Td, Name, Lp, Exp, Cerr, Sub),
+                [Ps_1 | H_1];
+                false -> M = xat_rg_kind_to_air_mode(Kind),
+                Bp = xat_path_join(Td, ("rg_" ++ Name ++ "_" ++ M)),
+                R = xat_rg_air_result(Comp, Qemu, M, Name, Lp, Bp, Exp, Cerr, Sub, Known),
+                [case (R =:= nil orelse R =:= []) of
     true -> nil;
     false -> [[M | R]]
 end | (not (Dm =:= nil orelse Dm =:= []))]
+            end
         end
     end.
 
@@ -9129,22 +9168,21 @@ xat_rg_store_pairs(ResMap, Name, Pairs) ->
 xat_rg_unit_fail_pairs(Unit, Msg) ->
     Kind = al_at(Unit, 2),
     Modes = al_at(Unit, 8),
-    case (Kind =:= leg) of
-        true -> A = case al_truthy(xat_rg_has(Modes, "eval")) of
-            true -> [["eval" | [Msg]]];
-            false -> nil
-        end,
-        B = case al_truthy(xat_rg_has(Modes, "gc64k")) of
-            true -> [["gc64k" | [Msg]] | A];
-            false -> A
-        end,
-        case al_truthy(xat_rg_has(Modes, "o1")) of
-            true -> [["o1" | [Msg]] | B];
-            false -> B
-        end;
-        false -> case (Kind =:= o2) of
-            true -> [["o2" | [Msg]]];
-            false -> [[xat_rg_kind_to_air_mode(Kind) | [Msg]]]
+    case (Kind =:= eval) of
+        true -> [["eval" | [Msg]]];
+        false -> case (Kind =:= leg) of
+            true -> B = case al_truthy(xat_rg_has(Modes, "gc64k")) of
+                true -> [["gc64k" | [Msg]]];
+                false -> nil
+            end,
+            case al_truthy(xat_rg_has(Modes, "o1")) of
+                true -> [["o1" | [Msg]] | B];
+                false -> B
+            end;
+            false -> case (Kind =:= o2) of
+                true -> [["o2" | [Msg]]];
+                false -> [[xat_rg_kind_to_air_mode(Kind) | [Msg]]]
+            end
         end
     end.
 

@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 68 effectful]
-# effects: sys-exec=21, io=1
+# [Alien pure view (python) | 182 fns, 0 structs | 79 effectful]
+# effects: sys-exec=34, io=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -395,20 +395,6 @@ def xar_split_slashes(s):
     else:
         return xar_split_slashes_loop(s, 0, al_len(s), 0, None)
 
-# Collapse "." and ".." segments lexically on a split segment list of an absolute path.
-def xar_norm_abs_segs_loop(segs, stk):
-    if (segs is None):
-        return reverse(stk)
-    else:
-        s = head(segs)
-        rem = tail(segs)
-        if (al_equal(s, "") or al_equal(s, ".")):
-            return xar_norm_abs_segs_loop(rem, stk)
-        elif al_equal(s, ".."):
-            return xar_norm_abs_segs_loop(rem, (None if (stk is None) else tail(stk)))
-        else:
-            return xar_norm_abs_segs_loop(rem, cons(s, stk))
-
 # Check whether a segment list contains "." or ".." dot-traversal segments.
 def xar_has_dot_seg_p(segs):
     if (segs is None):
@@ -542,6 +528,25 @@ def xar_skip_spaces_loop(buf, pos, end, k):
         else:
             return xar_skip_spaces_loop(buf, al_wrap((sp + 1)), end, al_wrap((k - 1)))
 
+# Parse a non-empty unsigned decimal integer in buf[pos..end) (at most 15 digits), returning nil on invalid bytes.
+def xar_parse_uint_slice_loop(buf, i, end, acc):
+    if (i >= end):
+        return acc
+    else:
+        c = al_at(buf, i)
+        if ((c >= 48) and (c <= 57)):
+            return xar_parse_uint_slice_loop(buf, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        else:
+            return None
+
+# Parse an unsigned fixnum decimal integer from buf[pos..end), or return nil if empty, too long, or non-numeric.
+def xar_parse_uint_slice(buf, pos, end):
+    n = al_wrap((end - pos))
+    if ((n <= 0) or (n > 15)):
+        return None
+    else:
+        return xar_parse_uint_slice_loop(buf, pos, end, 0)
+
 # Test in-place (zero allocations) whether buf[mp-s..mp-e) is a path-boundary prefix of canonical path p.
 def xar_mount_prefix_at_p(buf, mp_s, mp_e, p, plen):
     mlen = al_wrap((mp_e - mp_s))
@@ -556,51 +561,158 @@ def xar_mount_prefix_at_p(buf, mp_s, mp_e, p, plen):
     else:
         return (xar_match_at_loop(buf, mp_s, p, 0, mlen) if al_num_eq(al_at(p, mlen), 47) else None)
 
-# Find the filesystem type token immediately following " - " within a single /proc/self/mountinfo line slice.
-def xar_mountinfo_fstype_in_line(buf, pos, end):
+# Extract (fstype . super-options) following " - " within a single /proc/self/mountinfo line slice, or nil if malformed.
+def xar_mountinfo_tail_in_line(buf, pos, end):
     dash = xar_str_find_loop(buf, pos, al_wrap((end - 3)), " - ", 3)
     if (dash < 0):
         return None
     else:
         ft_s = al_wrap((dash + 3))
-        sp = bytes_find_byte(buf, ft_s, 32)
-        ft_e = (end if ((sp < 0) or (sp > end)) else sp)
-        if (ft_e > ft_s):
-            return al_sub(buf, ft_s, ft_e)
-        else:
+        sp1 = bytes_find_byte(buf, ft_s, 32)
+        ft_e = (end if ((sp1 < 0) or (sp1 > end)) else sp1)
+        if (ft_e <= ft_s):
             return None
+        else:
+            ft = al_sub(buf, ft_s, ft_e)
+            src_s = (al_wrap((ft_e + 1)) if (ft_e < end) else end)
+            sp2 = (bytes_find_byte(buf, src_s, 32) if (src_s < end) else -1)
+            sb_s = (al_wrap((sp2 + 1)) if ((sp2 >= 0) and (sp2 < end)) else end)
+            sb_opts = (al_sub(buf, sb_s, end) if (sb_s < end) else "")
+            return cons(ft, sb_opts)
 
-# Scan raw /proc/self/mountinfo bytes line-by-line with zero allocations for non-matching lines to find the longest mount for p.
-def xar_mount_scan_loop(buf, pos, n, p, plen, best, best_len):
+# Collect all /proc/self/mountinfo entries whose mount point is a path-boundary prefix of p, allocating only for matching lines.
+# Returns (t . entries) where each entry is #(mid pid mlen opts fstype sb-opts), or (nil . nil) on malformed matching lines.
+def xar_mount_collect_loop(buf, pos, n, p, plen, acc):
     if (pos >= n):
-        return best
+        return cons(True, reverse(acc))
     else:
         nl = bytes_find_byte(buf, pos, 10)
         end = (n if (nl < 0) else nl)
         nxt = (n if (nl < 0) else al_wrap((nl + 1)))
         mp_s = xar_skip_spaces_loop(buf, pos, end, 4)
         if (mp_s < 0):
-            return xar_mount_scan_loop(buf, nxt, n, p, plen, best, best_len)
+            return xar_mount_collect_loop(buf, nxt, n, p, plen, acc)
         else:
             mp_e = bytes_find_byte(buf, mp_s, 32)
             if ((mp_e < 0) or (mp_e >= end)):
-                return xar_mount_scan_loop(buf, nxt, n, p, plen, best, best_len)
+                return xar_mount_collect_loop(buf, nxt, n, p, plen, acc)
+            elif (not al_truthy(xar_mount_prefix_at_p(buf, mp_s, mp_e, p, plen))):
+                return xar_mount_collect_loop(buf, nxt, n, p, plen, acc)
             else:
-                mlen = al_wrap((mp_e - mp_s))
-                if ((mlen >= best_len) and al_truthy(xar_mount_prefix_at_p(buf, mp_s, mp_e, p, plen))):
-                    opt_s = al_wrap((mp_e + 1))
-                    opt_e0 = bytes_find_byte(buf, opt_s, 32)
-                    opt_e = (end if ((opt_e0 < 0) or (opt_e0 > end)) else opt_e0)
-                    ft = xar_mountinfo_fstype_in_line(buf, opt_e, end)
-                    if ((ft is None) or (bytes_find_byte(buf, mp_s, 92) >= 0)):
-                        if ((not (ft is None)) and (bytes_find_byte(buf, mp_s, 92) >= mp_e)):
-                            return xar_mount_scan_loop(buf, nxt, n, p, plen, [al_sub(buf, opt_s, opt_e), ft], mlen)
-                        else:
-                            return xar_mount_scan_loop(buf, nxt, n, p, plen, best, best_len)
-                    else:
-                        return xar_mount_scan_loop(buf, nxt, n, p, plen, [al_sub(buf, opt_s, opt_e), ft], mlen)
+                sp0 = bytes_find_byte(buf, pos, 32)
+                sp1 = (bytes_find_byte(buf, al_wrap((sp0 + 1)), 32) if ((sp0 >= 0) and (sp0 < end)) else -1)
+                mid = (xar_parse_uint_slice(buf, pos, sp0) if ((sp0 >= 0) and (sp0 < end)) else None)
+                pid = (xar_parse_uint_slice(buf, al_wrap((sp0 + 1)), sp1) if ((sp1 >= 0) and (sp1 < end)) else None)
+                bs = bytes_find_byte(buf, mp_s, 92)
+                has_bs = (al_bool((bs >= 0)) and al_bool((bs < mp_e)))
+                opt_s = al_wrap((mp_e + 1))
+                opt_e0 = bytes_find_byte(buf, opt_s, 32)
+                opt_e = (end if ((opt_e0 < 0) or (opt_e0 > end)) else opt_e0)
+                tail_2 = xar_mountinfo_tail_in_line(buf, opt_e, end)
+                if ((mid is None) or (pid is None) or (tail_2 is None) or al_truthy(has_bs)):
+                    return cons(None, None)
                 else:
-                    return xar_mount_scan_loop(buf, nxt, n, p, plen, best, best_len)
+                    return xar_mount_collect_loop(buf, nxt, n, p, plen, cons([mid, pid, al_wrap((mp_e - mp_s)), al_sub(buf, opt_s, opt_e), head(tail_2), tail(tail_2)], acc))
+
+# Test whether any collected mount entry has mount ID equal to target-mid.
+def xar_mount_has_mid_p(cands, target_mid):
+    if (cands is None):
+        return None
+    elif al_num_eq(al_at(head(cands), 0), target_mid):
+        return True
+    else:
+        return xar_mount_has_mid_p(tail(cands), target_mid)
+
+# Find the unique root mount entry (mount point "/" with self-parent or parent outside cands), returning nil if absent or ambiguous.
+def xar_mount_find_root_loop(xs, cands, root):
+    if (xs is None):
+        return root
+    else:
+        m = head(xs)
+        mid = al_at(m, 0)
+        pid = al_at(m, 1)
+        mlen = al_at(m, 2)
+        if (al_num_eq(mlen, 1) and (al_num_eq(pid, mid) or (not al_truthy(xar_mount_has_mid_p(cands, pid))))):
+            if (not (root is None)):
+                return None
+            else:
+                return xar_mount_find_root_loop(tail(xs), cands, m)
+        else:
+            return xar_mount_find_root_loop(tail(xs), cands, root)
+
+# Find a unique stacked over-mount child mounted at the exact same mount point as cur (follow_mount step).
+def xar_mount_find_same_child_loop(xs, cur_mid, cur_mlen, hit):
+    if (xs is None):
+        if (hit is None):
+            return cons(sym("none"), None)
+        else:
+            return cons(sym("ok"), hit)
+    else:
+        m = head(xs)
+        if (al_num_eq(al_at(m, 1), cur_mid) and al_num_eq(al_at(m, 2), cur_mlen) and (not al_num_eq(al_at(m, 0), cur_mid))):
+            if (not (hit is None)):
+                return cons(sym("ambig"), None)
+            else:
+                return xar_mount_find_same_child_loop(tail(xs), cur_mid, cur_mlen, m)
+        else:
+            return xar_mount_find_same_child_loop(tail(xs), cur_mid, cur_mlen, hit)
+
+# Find the unique direct child of cur at the shallowest strictly deeper prefix of p (matching Linux VFS left-to-right lookup).
+def xar_mount_find_shallow_child_loop(xs, cur_mid, cur_mlen, best, best_mlen, ambig):
+    if (xs is None):
+        if al_truthy(ambig):
+            return cons(sym("ambig"), None)
+        elif (best is None):
+            return cons(sym("none"), None)
+        else:
+            return cons(sym("ok"), best)
+    else:
+        m = head(xs)
+        mlen = al_at(m, 2)
+        if (al_num_eq(al_at(m, 1), cur_mid) and (mlen > cur_mlen)):
+            if (mlen < best_mlen):
+                return xar_mount_find_shallow_child_loop(tail(xs), cur_mid, cur_mlen, m, mlen, None)
+            elif al_num_eq(mlen, best_mlen):
+                return xar_mount_find_shallow_child_loop(tail(xs), cur_mid, cur_mlen, best, best_mlen, True)
+            else:
+                return xar_mount_find_shallow_child_loop(tail(xs), cur_mid, cur_mlen, best, best_mlen, ambig)
+        else:
+            return xar_mount_find_shallow_child_loop(tail(xs), cur_mid, cur_mlen, best, best_mlen, ambig)
+
+# Walk the Linux VFS mount tree from root to the active mount covering p, failing closed on ambiguity or cycles.
+def xar_mount_walk_loop(cur, cands, steps):
+    if (steps > 256):
+        return None
+    else:
+        same = xar_mount_find_same_child_loop(cands, al_at(cur, 0), al_at(cur, 2), None)
+        if al_eq(head(same), sym("ambig")):
+            return None
+        elif al_eq(head(same), sym("ok")):
+            return xar_mount_walk_loop(tail(same), cands, al_wrap((steps + 1)))
+        else:
+            nxt = xar_mount_find_shallow_child_loop(cands, al_at(cur, 0), al_at(cur, 2), None, 2147483647, None)
+            if al_eq(head(nxt), sym("ambig")):
+                return None
+            elif al_eq(head(nxt), sym("none")):
+                return cur
+            else:
+                return xar_mount_walk_loop(tail(nxt), cands, al_wrap((steps + 1)))
+
+# Resolve the active mountinfo entry #(mid pid mlen opts fstype sb-opts) covering canon-path respecting over-mounts, or nil on error.
+def xar_mount_resolve(mnt_buf, canon_path):
+    if ((mnt_buf is None) or (not al_truthy(xar_abs_path_p(canon_path))) or al_truthy(xar_has_bad_ctrl_p(canon_path)) or al_truthy(xar_str_contains_p(canon_path, " ")) or al_truthy(xar_str_contains_p(canon_path, "\\"))):
+        return None
+    else:
+        col = xar_mount_collect_loop(mnt_buf, 0, al_len(mnt_buf), canon_path, al_len(canon_path), None)
+        if (head(col) is None):
+            return None
+        else:
+            cands = tail(col)
+            root = xar_mount_find_root_loop(cands, cands, None)
+            if (root is None):
+                return None
+            else:
+                return xar_mount_walk_loop(root, cands, 0)
 
 # Read /proc/self/mountinfo raw bytes once with zero forks for fast on-demand mount lookups.
 # !caps: (!fs-ro !try)
@@ -629,28 +741,23 @@ def xar_mount_has_opt_loop(opts, pos, n, target, tlen):
 def xar_posix_dac_fstype_p(ft):
     return (al_equal(ft, "ext4") or (al_equal(ft, "btrfs") or (al_equal(ft, "xfs") or (al_equal(ft, "tmpfs") or (al_equal(ft, "ext3") or (al_equal(ft, "ext2") or (al_equal(ft, "ramfs") or (al_equal(ft, "zfs") or (al_equal(ft, "f2fs") or (al_equal(ft, "jfs") or (al_equal(ft, "bcachefs") or (al_equal(ft, "reiserfs") or al_equal(ft, "overlay")))))))))))))
 
-# Return true only when mountinfo confirms path resides on a strict POSIX-DAC local filesystem.
+# Return true only when mountinfo confirms path's active mount resides on a strict POSIX-DAC local filesystem.
 def xar_posix_dac_mount_p(mnt_buf, canon_path):
-    if ((mnt_buf is None) or (not al_truthy(xar_abs_path_p(canon_path))) or al_truthy(xar_str_contains_p(canon_path, " ")) or al_truthy(xar_str_contains_p(canon_path, "\\"))):
+    hit = xar_mount_resolve(mnt_buf, canon_path)
+    if (hit is None):
         return None
     else:
-        hit = xar_mount_scan_loop(mnt_buf, 0, al_len(mnt_buf), canon_path, al_len(canon_path), None, -1)
-        if (hit is None):
-            return None
-        else:
-            return xar_posix_dac_fstype_p(al_at(hit, 1))
+        return xar_posix_dac_fstype_p(al_at(hit, 4))
 
-# Return true only when mountinfo confirms path's mount does not carry the noexec option.
+# Return true only when mountinfo confirms path's active mount does not carry the noexec option.
 def xar_mount_exec_ok_p(mnt_buf, canon_path):
-    if ((mnt_buf is None) or (not al_truthy(xar_abs_path_p(canon_path))) or al_truthy(xar_str_contains_p(canon_path, " ")) or al_truthy(xar_str_contains_p(canon_path, "\\"))):
+    hit = xar_mount_resolve(mnt_buf, canon_path)
+    if (hit is None):
         return None
     else:
-        hit = xar_mount_scan_loop(mnt_buf, 0, al_len(mnt_buf), canon_path, al_len(canon_path), None, -1)
-        if (hit is None):
-            return None
-        else:
-            opts = al_at(hit, 0)
-            return al_bool((not al_truthy(xar_mount_has_opt_loop(opts, 0, al_len(opts), "noexec", 6))))
+        opts = al_at(hit, 3)
+        sb_opts = al_at(hit, 5)
+        return (al_bool((not al_truthy(xar_mount_has_opt_loop(opts, 0, al_len(opts), "noexec", 6)))) and al_bool((not al_truthy(xar_mount_has_opt_loop(sb_opts, 0, al_len(sb_opts), "noexec", 6)))))
 
 # Check whether a sys-stat or sys-lstat tuple represents a regular file (S_IFREG).
 def xar_reg_stat_p(st):
@@ -711,23 +818,26 @@ def xar_try_getcwd() -> Any:
     else:
         return None
 
-# Iteratively resolve path segments from root '/', enforcing intermediate directory existence and following symlinks up to 40 hops.
+# Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
 # !caps: !fs-ro
-def xar_realpath_loop(cur: str, segs: XarStrList, hops: int) -> Any:
+def xar_realpath_loop(cur: str, segs: XarStrList, hops: int, want_dir: bool) -> Any:
     if (hops > 40):
         return None
     elif (segs is None):
-        return cur
+        if (al_truthy(want_dir) and (not al_truthy(xar_dir_stat_p(sys_lstat(cur))))):
+            return None
+        else:
+            return cur
     else:
         seg = head(segs)
         rem = tail(segs)
         if (al_equal(seg, "") or al_equal(seg, ".")):
-            return xar_realpath_loop(cur, rem, hops)
+            return xar_realpath_loop(cur, rem, hops, want_dir)
         elif al_equal(seg, ".."):
             if (not al_truthy(xar_dir_stat_p(sys_lstat(cur)))):
                 return None
             else:
-                return xar_realpath_loop(xar_dirname(cur), rem, hops)
+                return xar_realpath_loop(xar_dirname(cur), rem, hops, want_dir)
         else:
             next = xar_path_join(cur, seg)
             st = sys_lstat(next)
@@ -736,15 +846,20 @@ def xar_realpath_loop(cur: str, segs: XarStrList, hops: int) -> Any:
                 if ((tgt is None) or al_num_eq(al_len(tgt), 0) or al_truthy(xar_has_bad_ctrl_p(tgt))):
                     return None
                 else:
+                    ttrail = (al_bool((al_len(tgt) > 1)) and al_bool(al_num_eq(al_at(tgt, al_wrap((al_len(tgt) - 1))), 47)))
+                    nwant = ((want_dir if al_truthy(want_dir) else ttrail) if (rem is None) else want_dir)
                     tsegs = xar_split_slashes(tgt)
                     if al_truthy(xar_abs_path_p(tgt)):
-                        return xar_realpath_loop("/", append(tsegs, rem), al_wrap((hops + 1)))
+                        return xar_realpath_loop("/", append(tsegs, rem), al_wrap((hops + 1)), nwant)
                     else:
-                        return xar_realpath_loop(cur, append(tsegs, rem), al_wrap((hops + 1)))
+                        return xar_realpath_loop(cur, append(tsegs, rem), al_wrap((hops + 1)), nwant)
             elif (rem is None):
-                return next
+                if (al_truthy(want_dir) and (not al_truthy(xar_dir_stat_p(st)))):
+                    return None
+                else:
+                    return next
             elif al_truthy(xar_dir_stat_p(st)):
-                return xar_realpath_loop(next, rem, hops)
+                return xar_realpath_loop(next, rem, hops, want_dir)
             else:
                 return None
 
@@ -755,13 +870,14 @@ def xar_realpath(path: Any) -> Any:
         return None
     else:
         want_dir = (al_bool((al_len(path) > 1)) and al_bool(al_num_eq(al_at(path, al_wrap((al_len(path) - 1))), 47)))
-        res = (xar_realpath_loop("/", xar_split_slashes(path), 0) if al_truthy(xar_abs_path_p(path)) else (lambda cwd: (None if (cwd is None) else xar_realpath_loop("/", xar_split_slashes(xar_path_join(cwd, path)), 0)))(xar_try_getcwd()))
-        if (res is None):
-            return None
-        elif (al_truthy(want_dir) and (not al_truthy(xar_dir_p(res)))):
-            return None
+        if al_truthy(xar_abs_path_p(path)):
+            return xar_realpath_loop("/", xar_split_slashes(path), 0, want_dir)
         else:
-            return res
+            cwd = xar_try_getcwd()
+            if (cwd is None):
+                return None
+            else:
+                return xar_realpath_loop("/", xar_split_slashes(xar_path_join(cwd, path)), 0, want_dir)
 
 # Return POSIX logical CWD ($PWD when valid existing directory resolving to physical CWD, else sys-getcwd) with zero forks.
 # !caps: (!fs-ro !exec !try)
@@ -780,59 +896,59 @@ def xar_logical_cwd(proc_env: Any) -> Any:
         else:
             return phys
 
-# Walk every prefix component of an absolute path via sys-lstat and return the first symlink component found.
+# Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
 # !caps: !fs-ro
-def xar_walk_symlink_segs(cur: str, segs: XarStrList) -> Any:
+def xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Any:
     if (segs is None):
         return None
     else:
-        next = xar_path_join(cur, head(segs))
-        st = sys_lstat(next)
-        if al_truthy(xar_symlink_stat_p(st)):
-            return next
+        seg = head(segs)
+        rem = tail(segs)
+        if (al_equal(seg, "") or al_equal(seg, ".")):
+            return xar_walk_abs_symlink_stack(rem, stk)
+        elif al_equal(seg, ".."):
+            return xar_walk_abs_symlink_stack(rem, (None if (stk is None) else tail(stk)))
         else:
-            return xar_walk_symlink_segs(next, tail(segs))
+            next = (("/" + seg) if (stk is None) else (head(stk) + "/" + seg))
+            st = sys_lstat(next)
+            if al_truthy(xar_symlink_stat_p(st)):
+                return next
+            else:
+                return xar_walk_abs_symlink_stack(rem, cons(next, stk))
 
-# Check both raw and lexically-collapsed prefixes of an absolute path so ghost/../sym traversal cannot evade symlink guards.
+# Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
+# !caps: !fs-ro
+def xar_walk_rel_symlink_stack(segs: XarStrList, stk: Any) -> Any:
+    if (segs is None):
+        return None
+    else:
+        seg = head(segs)
+        rem = tail(segs)
+        if (al_equal(seg, "") or al_equal(seg, ".")):
+            return xar_walk_rel_symlink_stack(rem, stk)
+        elif al_equal(seg, ".."):
+            if ((not (stk is None)) and (not al_equal(head(head(stk)), ".."))):
+                return xar_walk_rel_symlink_stack(rem, tail(stk))
+            else:
+                next = (".." if (stk is None) else (tail(head(stk)) + "/.."))
+                return xar_walk_rel_symlink_stack(rem, cons(cons("..", next), stk))
+        else:
+            next = (seg if (stk is None) else (tail(head(stk)) + "/" + seg))
+            st = sys_lstat(next)
+            if al_truthy(xar_symlink_stat_p(st)):
+                return next
+            else:
+                return xar_walk_rel_symlink_stack(rem, cons(cons(seg, next), stk))
+
+# Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
 # !caps: !fs-ro
 def xar_check_abs_symlink_hit(abs_path: str) -> Any:
-    raw_segs = xar_split_slashes(abs_path)
-    raw_hit = xar_walk_symlink_segs("/", raw_segs)
-    if (not (raw_hit is None)):
-        return raw_hit
-    elif al_truthy(xar_has_dot_seg_p(raw_segs)):
-        return xar_walk_symlink_segs("/", xar_norm_abs_segs_loop(raw_segs, None))
-    else:
-        return None
+    return xar_walk_abs_symlink_stack(xar_split_slashes(abs_path), None)
 
-# Collapse "." and ".." segments lexically on a relative path segment list while preserving leading ".." traversals.
-def xar_norm_rel_segs_loop(segs: XarStrList, stk: XarStrList) -> XarStrList:
-    if (segs is None):
-        return reverse(stk)
-    else:
-        s = head(segs)
-        rem = tail(segs)
-        if (al_equal(s, "") or al_equal(s, ".")):
-            return xar_norm_rel_segs_loop(rem, stk)
-        elif al_equal(s, ".."):
-            if ((not (stk is None)) and (not al_equal(head(stk), ".."))):
-                return xar_norm_rel_segs_loop(rem, tail(stk))
-            else:
-                return xar_norm_rel_segs_loop(rem, cons("..", stk))
-        else:
-            return xar_norm_rel_segs_loop(rem, cons(s, stk))
-
-# Check both raw and lexically-collapsed prefixes of a relative path without prepending $PWD.
+# Check every incrementally-pushed prefix of a relative path without prepending $PWD.
 # !caps: !fs-ro
 def xar_check_rel_symlink_hit(rel_path: str) -> Any:
-    raw_segs = xar_split_slashes(rel_path)
-    raw_hit = xar_walk_symlink_segs("", raw_segs)
-    if (not (raw_hit is None)):
-        return raw_hit
-    elif al_truthy(xar_has_dot_seg_p(raw_segs)):
-        return xar_walk_symlink_segs("", xar_norm_rel_segs_loop(raw_segs, None))
-    else:
-        return None
+    return xar_walk_rel_symlink_stack(xar_split_slashes(rel_path), None)
 
 # Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
 # !caps: !fs-ro
@@ -937,9 +1053,9 @@ def xar_which_first(names: XarStrList) -> Any:
         else:
             return xar_which_first(tail(names))
 
-# Resolve an explicit or auto-discovered helper binary (sibling of self, build/ fallback, or trusted PATH), canonicalizing relative hits.
+# Resolve an explicit or auto-discovered helper binary (sibling of self or trusted PATH; never untrusted CWD).
 # !caps: (!fs-ro !exec !try)
-def xar_resolve_tool(explicit: Any, self_dir: str, names: XarStrList, rel_fallbacks: XarStrList, label: str, flag: str, mnts: Any) -> XarResult:
+def xar_resolve_tool(explicit: Any, self_dir: str, names: XarStrList, label: str, flag: str, mnts: Any) -> XarResult:
     if (not (explicit is None)):
         if (al_num_eq(al_len(explicit), 0) or al_truthy(xar_has_bad_ctrl_p(explicit))):
             return cons(None, (label + " binary path is invalid"))
@@ -957,17 +1073,13 @@ def xar_resolve_tool(explicit: Any, self_dir: str, names: XarStrList, rel_fallba
         if (not (sib is None)):
             return cons(True, sib)
         else:
-            rel = xar_probe_exec(rel_fallbacks, mnts)
-            if (not (rel is None)):
-                return cons(True, rel)
+            wh = xar_which_first(names)
+            if (not (wh is None)):
+                return cons(True, wh)
             else:
-                wh = xar_which_first(names)
-                if (not (wh is None)):
-                    return cons(True, wh)
-                else:
-                    return cons(None, ("no native " + al_list_head_or(names, label) + " found (pass " + flag + " <path> or run 'make all')"))
+                return cons(None, ("no native " + al_list_head_or(names, label) + " found (pass " + flag + " <path> or run 'make all')"))
 
-# Detect the Alien repository root from the runner's build/ parent, CLI's build/ parent, or CWD with Alien markers.
+# Detect the Alien repository root strictly from the runner's or CLI's own build/ parent directory (never untrusted CWD).
 # !caps: (!fs-ro !try)
 def xar_detect_repo_root(self_dir: str, cli_path: str) -> Any:
     self_parent = (xar_dirname(self_dir) if (al_truthy(xar_abs_path_p(self_dir)) and al_equal(xar_basename(self_dir), "build")) else None)
@@ -978,11 +1090,7 @@ def xar_detect_repo_root(self_dir: str, cli_path: str) -> Any:
     elif ((not (cli_parent is None)) and al_truthy(xar_dir_p(cli_parent))):
         return cli_parent
     else:
-        cwd = xar_try_getcwd()
-        if ((not (cwd is None)) and (al_truthy(xar_regular_file_p(xar_path_join(cwd, "src/xa_compiler_all.aln"))) or al_truthy(xar_regular_file_p(xar_path_join(cwd, "lib/macros.aln"))))):
-            return cwd
-        else:
-            return None
+        return None
 
 # Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
 # !caps: !fs-ro
@@ -1038,19 +1146,132 @@ def xar_rm_temp_dir(dir: Any) -> Any:
     else:
         return None
 
-# Compute stable zero-fork stat fingerprints (canonical-path:size:mtime:mode) for compiler and CLI binaries via sys-stat.
-# !caps: (!fs-ro !try)
+# Decode an ASCII hexadecimal byte ('0'-'9', 'a'-'f', 'A'-'F') into 0..15, or -1 if invalid.
+def xar_hex_val_ci(c: int) -> int:
+    if ((c >= 48) and (c <= 57)):
+        return al_wrap((c - 48))
+    elif ((c >= 97) and (c <= 102)):
+        return al_wrap((c - 87))
+    elif ((c >= 65) and (c <= 70)):
+        return al_wrap((c - 55))
+    else:
+        return -1
+
+# Tail-recursively parse a non-empty hexadecimal unsigned integer string (at most 14 digits), returning nil on invalid bytes.
+def xar_parse_hex_uint_loop(s: str, i: int, n: int, acc: int) -> Any:
+    if (i >= n):
+        return acc
+    else:
+        v = xar_hex_val_ci(al_at(s, i))
+        if (v < 0):
+            return None
+        else:
+            return xar_parse_hex_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc << 4)) + v)))
+
+# Parse a non-empty ASCII hexadecimal unsigned integer (e.g. stat %f mode), returning nil on malformed input.
+def xar_parse_hex_uint(s: Any) -> Any:
+    n = (al_len(s) if stringp(s) else 0)
+    if (al_num_eq(n, 0) or (n > 14)):
+        return None
+    else:
+        return xar_parse_hex_uint_loop(s, 0, n, 0)
+
+# Tail-recursively split string s on single byte delimiter sep, preserving empty fields.
+def xar_split_byte_loop(s: str, i: int, n: int, sep: int, start: int, acc: XarStrList) -> XarStrList:
+    if (i >= n):
+        return reverse(cons(al_sub(s, start, n), acc))
+    elif al_num_eq(al_at(s, i), sep):
+        return xar_split_byte_loop(s, al_wrap((i + 1)), n, sep, al_wrap((i + 1)), cons(al_sub(s, start, i), acc))
+    else:
+        return xar_split_byte_loop(s, al_wrap((i + 1)), n, sep, start, acc)
+
+# Tail-recursively split stat output on LF into lines, omitting only a single final trailing LF.
+def xar_split_lines_loop(s: str, i: int, n: int, start: int, acc: XarStrList) -> XarStrList:
+    if (i >= n):
+        return reverse((cons(al_sub(s, start, i), acc) if (i > start) else acc))
+    elif al_num_eq(al_at(s, i), 10):
+        return xar_split_lines_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(al_sub(s, start, i), acc))
+    else:
+        return xar_split_lines_loop(s, al_wrap((i + 1)), n, start, acc)
+
+# Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
+def xar_parse_stat_rec(line: str) -> Any:
+    fs = xar_split_byte_loop(line, 0, al_len(line), 124, 0, None)
+    if (not al_num_eq(al_len(fs), 10)):
+        return None
+    else:
+        mode_s = nth(0, fs)
+        uid_s = nth(1, fs)
+        nlink_s = nth(2, fs)
+        dev_s = nth(3, fs)
+        ino_s = nth(4, fs)
+        sz_s = nth(5, fs)
+        mt_s = nth(6, fs)
+        ct_s = nth(7, fs)
+        mns_s = nth(8, fs)
+        cns_s = nth(9, fs)
+        mode_i = xar_parse_hex_uint(mode_s)
+        if ((mode_i is None) or (not al_truthy(xar_uint_str_p(uid_s))) or (not al_truthy(xar_uint_str_p(nlink_s))) or (not al_truthy(xar_uint_str_p(dev_s))) or (not al_truthy(xar_uint_str_p(ino_s))) or (not al_truthy(xar_uint_str_p(sz_s))) or al_num_eq(al_len(mt_s), 0) or al_num_eq(al_len(ct_s), 0) or al_num_eq(al_len(mns_s), 0) or al_num_eq(al_len(cns_s), 0)):
+            return None
+        else:
+            return [mode_i, uid_s, nlink_s, (dev_s + ":" + ino_s + ":" + sz_s + ":" + mt_s + ":" + ct_s + ":" + mns_s + ":" + cns_s + ":" + mode_s)]
+
+# Parse a list of stat output lines into parsed records, returning nil if any line is malformed.
+def xar_parse_stat_lines_loop(lines: XarStrList, acc: Any) -> Any:
+    if (lines is None):
+        return reverse(acc)
+    else:
+        rec = xar_parse_stat_rec(head(lines))
+        if (rec is None):
+            return None
+        else:
+            return xar_parse_stat_lines_loop(tail(lines), cons(rec, acc))
+
+# Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell).
+# !caps: !exec
+def xar_stat_batch(follow_p: bool, paths: XarStrList) -> XarResult:
+    flag = ("-Lc" if al_truthy(follow_p) else "-c")
+    cmd = cons("stat", cons(flag, cons("%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z", cons("--", paths))))
+    ex = sys_exec(cmd, "")
+    rc = nth(0, ex)
+    out = nth(1, ex)
+    if (not al_num_eq(rc, 0)):
+        return cons(None, "stat failed")
+    else:
+        lines = xar_split_lines_loop(out, 0, al_len(out), 0, None)
+        recs = (xar_parse_stat_lines_loop(lines, None) if al_num_eq(al_len(lines), al_len(paths)) else None)
+        if (recs is None):
+            return cons(None, "unexpected stat output")
+        else:
+            return cons(True, recs)
+
+# Verify that a stat record is a non-symlink mode-0700 directory owned by uid-str.
+def xar_stat_rec_dir_0700_p(rec: Any, uid_str: str) -> bool:
+    return (al_bool((not (rec is None))) and (al_bool(al_num_eq((al_at(rec, 0) & 61440), 16384)) and (al_bool(al_num_eq((al_at(rec, 0) & 4095), 448)) and al_equal(al_at(rec, 1), uid_str))))
+
+# Verify that a stat record is a non-symlink regular file with exact permission bits, owner uid-str, and nlink == 1.
+def xar_stat_rec_reg_p(rec: Any, uid_str: str, want_mode: int) -> bool:
+    return (al_bool((not (rec is None))) and (al_bool(al_num_eq((al_at(rec, 0) & 61440), 32768)) and (al_bool(al_num_eq((al_at(rec, 0) & 4095), want_mode)) and (al_equal(al_at(rec, 1), uid_str) and al_equal(al_at(rec, 2), "1")))))
+
+# Verify that a stat record is a non-symlink regular file (S_IFREG).
+def xar_stat_rec_any_reg_p(rec: Any) -> bool:
+    return (al_bool((not (rec is None))) and al_bool(al_num_eq((al_at(rec, 0) & 61440), 32768)))
+
+# Compute authoritative stat fingerprints (canonical-path:dev:ino:size:mtime:ctime:mode) for compiler and CLI binaries.
+# !caps: (!fs-ro !exec !try)
 def xar_stat_fingerprint(compiler: str, cli: str) -> XarResult:
-    st1 = sys_stat(compiler)
-    st2 = sys_stat(cli)
-    if ((st1 is None) or (st2 is None)):
+    rp1 = xar_realpath(compiler)
+    rp2 = xar_realpath(cli)
+    p1 = (rp1 if (not (rp1 is None)) else compiler)
+    p2 = (rp2 if (not (rp2 is None)) else cli)
+    sr = xar_stat_batch(True, [compiler, cli])
+    if (head(sr) is None):
         return cons(None, "failed to stat compiler/CLI binaries for cache fingerprint")
     else:
-        rp1 = xar_realpath(compiler)
-        rp2 = xar_realpath(cli)
-        p1 = (rp1 if (not (rp1 is None)) else compiler)
-        p2 = (rp2 if (not (rp2 is None)) else cli)
-        return cons(True, (p1 + ":" + str(nth(0, st1)) + ":" + str(nth(1, st1)) + ":" + str(nth(2, st1)) + "\n" + p2 + ":" + str(nth(0, st2)) + ":" + str(nth(1, st2)) + ":" + str(nth(2, st2))))
+        recs = tail(sr)
+        r1 = nth(0, recs)
+        r2 = nth(1, recs)
+        return cons(True, (p1 + ":" + al_at(r1, 3) + "\n" + p2 + ":" + al_at(r2, 3)))
 
 # Parse Alien source via pure try-parse-lisp, normalizing errors to (nil . msg).
 def xar_parse_lisp(src: str) -> XarResult:
@@ -1358,6 +1579,20 @@ def xar_key_append_mods(mods: list[XarVecRes], acc: XarStrList) -> XarStrList:
         entry = bytes_concat(["mod:", str(al_len(mname)), ":", mname, ":", str(al_len(mtxt)), ":", mtxt, "\n"])
         return xar_key_append_mods(tail(mods), cons(entry, acc))
 
+# Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
+def xar_compute_hint_key(opts: XarOpts, rp1: str, st1: Any, rp2: str, st2: Any, src: str, mods: list[XarVecRes]) -> str:
+    fast_fp = (rp1 + ":" + str(nth(0, st1)) + ":" + str(nth(1, st1)) + ":" + str(nth(2, st1)) + "\n" + rp2 + ":" + str(nth(0, st2)) + ":" + str(nth(1, st2)) + ":" + str(nth(2, st2)))
+    tier = ("O2" if al_truthy(al_map_get_or(opts, "o2", None)) else "O1")
+    tc = ("no-tc" if al_truthy(al_map_get_or(opts, "no-typecheck", None)) else "tc")
+    caps = al_map_get_or(opts, "caps", None)
+    caps_k = ("-" if (caps is None) else ("=" + caps))
+    cc_k = ("1" if al_truthy(al_map_get_or(opts, "check-contracts", None)) else "0")
+    fast_k = ("1" if al_truthy(al_map_get_or(opts, "fast", None)) else "0")
+    shake_k = ("1" if al_truthy(al_map_get_or(opts, "shake", None)) else "0")
+    hdr = ["alien-run-hint-v1\n", "tier:", str(al_len(tier)), ":", tier, "\n", "tc:", str(al_len(tc)), ":", tc, "\n", "caps:", str(al_len(caps_k)), ":", caps_k, "\n", "contracts:", str(al_len(cc_k)), ":", cc_k, "\n", "fast:", str(al_len(fast_k)), ":", fast_k, "\n", "shake:", str(al_len(shake_k)), ":", shake_k, "\n", "tools:", str(al_len(fast_fp)), ":", fast_fp, "\n", "script:", str(al_len(src)), ":", src, "\n"]
+    parts = append(hdr, xar_key_append_mods(mods, None))
+    return xar_sha256_hex(bytes_concat(parts))
+
 # Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 def xar_compute_cache_key(opts: XarOpts, tool_fp: str, src: str, mods: list[XarVecRes]) -> str:
     tier = ("O2" if al_truthy(al_map_get_or(opts, "o2", None)) else "O1")
@@ -1374,7 +1609,7 @@ def xar_compute_cache_key(opts: XarOpts, tool_fp: str, src: str, mods: list[XarV
 # Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
 # !caps: !exec
 def xar_ensure_cache_dir_slow(dir: str) -> XarResult:
-    sh_cmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "[ -n \"$seg\" ] || continue; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "for f in \"$d\"/script-*; do " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"")
+    sh_cmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "for f in \"$d\"/script-* \"$d\"/.hint-*; do " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"")
     ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", dir], "")
     rc = nth(0, ex)
     out = xar_strip_one_nl(nth(1, ex))
@@ -1393,25 +1628,30 @@ def xar_ensure_cache_dir_slow(dir: str) -> XarResult:
     else:
         return cons(None, ("failed to validate cache directory: " + dir))
 
-# Check whether a mode-0600 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
-# !caps: (!fs-ro !try)
+# Check whether a mode-0600 nlink=1 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
+# !caps: (!fs-ro !exec !try)
 def xar_cache_sentinel_ok_p(canon_dir: str, proc_st: XarVecRes, mnts: Any) -> bool:
     if (not (al_truthy(al_vec_get_or(proc_st, 2, None)) and al_truthy(xar_posix_dac_mount_p(mnts, canon_dir)))):
         return None
     else:
+        uid_str = al_vec_get_or(proc_st, 1, "")
         sent = xar_path_join(canon_dir, ".alien-run-v2-owner")
         st1 = sys_lstat(sent)
         if (not (al_truthy(xar_reg_stat_p(st1)) and al_num_eq((nth(2, st1) & 4095), 384))):
             return None
         else:
-            sr = xar_try_mmap_file(sent)
-            if (head(sr) is None):
+            bs = xar_stat_batch(None, [canon_dir, sent])
+            if ((head(bs) is None) or (not al_truthy(xar_stat_rec_dir_0700_p(nth(0, tail(bs)), uid_str))) or (not al_truthy(xar_stat_rec_reg_p(nth(1, tail(bs)), uid_str, 384)))):
                 return None
             else:
-                st2 = sys_lstat(sent)
-                return (al_equal(st1, st2) and al_equal(xar_trim(tail(sr)), al_vec_get_or(proc_st, 1, "")))
+                sr = xar_try_mmap_file(sent)
+                if (head(sr) is None):
+                    return None
+                else:
+                    st2 = sys_lstat(sent)
+                    return (al_equal(st1, st2) and al_equal(xar_trim(tail(sr)), uid_str))
 
-# Validate or create a mode-0700 user-owned non-symlink cache directory; warm hits run with zero forks via sys-lstat + sentinel.
+# Validate or create a mode-0700 user-owned non-symlink cache directory; verified hits avoid the shell via lstat + direct stat + sentinel.
 # !caps: (!fs-ro !exec !try)
 def xar_ensure_cache_dir(dir: Any, proc_env: Any, proc_st: XarVecRes, mnts: Any) -> XarResult:
     if ((dir is None) or al_num_eq(al_len(dir), 0) or al_truthy(xar_has_bad_ctrl_p(dir))):
@@ -1475,7 +1715,7 @@ def xar_cache_check_owners_slow(cache_dir: str, entry: str, sidecar: str) -> boo
     ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", cache_dir, entry, sidecar], "")
     return al_bool(al_num_eq(nth(0, ex), 0))
 
-# Verify an existing cached binary and its .sha256 sidecar with zero forks on POSIX-DAC mounts via double-lstat + mmap-file + sha256.
+# Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity.
 # !caps: (!fs-ro !exec !try)
 def xar_cache_check(cache_dir: str, key: str, proc_st: XarVecRes, mnts: Any) -> Any:
     entry = xar_path_join(cache_dir, ("script-" + key))
@@ -1486,7 +1726,7 @@ def xar_cache_check(cache_dir: str, key: str, proc_st: XarVecRes, mnts: Any) -> 
     if (not (al_truthy(xar_dir_stat_p(st_dir)) and al_num_eq((nth(2, st_dir) & 4095), 448) and al_truthy(xar_reg_stat_p(st_bin)) and al_num_eq((nth(2, st_bin) & 4095), 448) and al_truthy(xar_reg_stat_p(st_sha)) and al_num_eq((nth(2, st_sha) & 4095), 384))):
         return None
     else:
-        own_ok = (True if (al_truthy(al_vec_get_or(proc_st, 2, None)) and al_truthy(xar_posix_dac_mount_p(mnts, cache_dir))) else xar_cache_check_owners_slow(cache_dir, entry, sidecar))
+        own_ok = ((lambda uid_str, bs: (((xar_stat_rec_reg_p(nth(2, tail(bs)), uid_str, 384) if al_truthy(xar_stat_rec_reg_p(nth(1, tail(bs)), uid_str, 448)) else None) if al_truthy(xar_stat_rec_dir_0700_p(nth(0, tail(bs)), uid_str)) else None) if al_truthy(head(bs)) else None))(al_vec_get_or(proc_st, 1, ""), xar_stat_batch(None, [cache_dir, entry, sidecar])) if (al_truthy(al_vec_get_or(proc_st, 2, None)) and al_truthy(xar_posix_dac_mount_p(mnts, cache_dir))) else xar_cache_check_owners_slow(cache_dir, entry, sidecar))
         if (not al_truthy(own_ok)):
             return None
         else:
@@ -1547,23 +1787,72 @@ def xar_ensure_file_mode(path: str, want_mode: int, oct_str: str) -> bool:
         st2 = sys_lstat(path)
         return (al_bool(al_num_eq((nth(2, st2) & 4095), want_mode)) if al_truthy(xar_reg_stat_p(st2)) else None)
 
-# Compile script into a private staging directory inside cache-dir and atomically publish sidecar before binary.
+# Best-effort atomically write a mode-0600 speculative hint file inside stage-dir and rename it into cache-dir.
 # !caps: (!fs !exec !try)
-def xar_cache_compile_store(cache_dir: str, key: str, cli: str, compiler: str, lib_dir: Any, opts: XarOpts, script_path: str) -> XarVecRes:
-    return xar_let_ok_with(e([sym("sys-err"), e]), (stage_dir(xar_mktemp_dir_in(cache_dir, ".tmp.stage")))(), (lambda staged_bin: (lambda staged_sha: (lambda entry: (lambda sidecar: (lambda cres: ((xar_rm_temp_dir(stage_dir), cres)[-1] if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok"))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "compiler succeeded but produced no binary"])[-1] if (not al_truthy(xar_regular_file_p(staged_bin))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to chmod 0700 staged script binary"])[-1] if (not al_truthy(xar_ensure_file_mode(staged_bin, 448, "00700"))) else (lambda br: ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), tail(br)])[-1] if (head(br) is None) else (lambda bsha: (lambda wr: ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to write cache sha256 sidecar"])[-1] if (not al_eq(al_vec_get_or(wr, 0, sym("err")), sym("ok"))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"])[-1] if (not al_truthy(xar_ensure_file_mode(staged_sha, 384, "00600"))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to publish cache sha256 sidecar"])[-1] if (not al_truthy(sys_rename(staged_sha, sidecar))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to publish cached script binary"])[-1] if (not al_truthy(sys_rename(staged_bin, entry))) else (xar_rm_temp_dir(stage_dir), [sym("ok"), entry])[-1])))))(xa_try((lambda : bytes_write_file((bsha + "\n"), staged_sha, 384)))))(xar_sha256_hex(tail(br)))))(xar_try_mmap_file(staged_bin))))))(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, staged_bin)))((entry + ".sha256")))(xar_path_join(cache_dir, ("script-" + key))))(xar_path_join(stage_dir, "script.sha256")))(xar_path_join(stage_dir, "script")))
+def xar_publish_hint_in_stage(stage_dir: str, cache_dir: str, hint_key: Any, full_key: str) -> Any:
+    if ((hint_key is None) or al_num_eq(al_len(hint_key), 0)):
+        return None
+    else:
+        staged_hint = xar_path_join(stage_dir, "script.hint")
+        hint_path = xar_path_join(cache_dir, (".hint-" + hint_key))
+        wh = xa_try((lambda : bytes_write_file((full_key + "\n"), staged_hint, 384)))
+        if (al_eq(al_vec_get_or(wh, 0, sym("err")), sym("ok")) and al_truthy(xar_ensure_file_mode(staged_hint, 384, "00600"))):
+            _r = xa_try((lambda : sys_rename(staged_hint, hint_path)))
+            return None
+        else:
+            return None
 
-# Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via /usr/bin/env without an extra fork.
+# Best-effort atomically refresh a missing or stale mode-0600 speculative hint file inside cache-dir without forking.
+# !caps: (!io !fs !try)
+def xar_refresh_hint_best_effort(cache_dir: str, hint_key: Any, full_key: str) -> Any:
+    if ((hint_key is None) or al_num_eq(al_len(hint_key), 0)):
+        return None
+    else:
+        hint_path = xar_path_join(cache_dir, (".hint-" + hint_key))
+        tmp_path = xar_path_join(cache_dir, (".tmp.hint-" + str(sys_time_ns())))
+        wh = xa_try((lambda : bytes_write_file((full_key + "\n"), tmp_path, 384)))
+        if al_eq(al_vec_get_or(wh, 0, sym("err")), sym("ok")):
+            st = sys_lstat(tmp_path)
+            if (al_truthy(xar_reg_stat_p(st)) and al_num_eq((nth(2, st) & 4095), 384)):
+                rn = xa_try((lambda : sys_rename(tmp_path, hint_path)))
+                if (al_eq(al_vec_get_or(rn, 0, sym("err")), sym("ok")) and al_truthy(al_vec_get_or(rn, 1, None))):
+                    return None
+                else:
+                    _u = xa_try((lambda : sys_unlink(tmp_path)))
+                    return None
+            else:
+                _u = xa_try((lambda : sys_unlink(tmp_path)))
+                return None
+        else:
+            return None
+
+# Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint.
+# !caps: (!fs !exec !try)
+def xar_cache_compile_store(cache_dir: str, key: str, hint_key: Any, cli: str, compiler: str, lib_dir: Any, opts: XarOpts, script_path: str) -> XarVecRes:
+    return xar_let_ok_with(e([sym("sys-err"), e]), (stage_dir(xar_mktemp_dir_in(cache_dir, ".tmp.stage")))(), (lambda staged_bin: (lambda staged_sha: (lambda entry: (lambda sidecar: (lambda cres: ((xar_rm_temp_dir(stage_dir), cres)[-1] if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok"))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "compiler succeeded but produced no binary"])[-1] if (not al_truthy(xar_regular_file_p(staged_bin))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to chmod 0700 staged script binary"])[-1] if (not al_truthy(xar_ensure_file_mode(staged_bin, 448, "00700"))) else (lambda br: ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), tail(br)])[-1] if (head(br) is None) else (lambda bsha: (lambda wr: ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to write cache sha256 sidecar"])[-1] if (not al_eq(al_vec_get_or(wr, 0, sym("err")), sym("ok"))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"])[-1] if (not al_truthy(xar_ensure_file_mode(staged_sha, 384, "00600"))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to publish cache sha256 sidecar"])[-1] if (not al_truthy(sys_rename(staged_sha, sidecar))) else ((xar_rm_temp_dir(stage_dir), [sym("sys-err"), "failed to publish cached script binary"])[-1] if (not al_truthy(sys_rename(staged_bin, entry))) else (xar_publish_hint_in_stage(stage_dir, cache_dir, hint_key, key), xar_rm_temp_dir(stage_dir), [sym("ok"), entry])[-1])))))(xa_try((lambda : bytes_write_file((bsha + "\n"), staged_sha, 384)))))(xar_sha256_hex(tail(br)))))(xar_try_mmap_file(staged_bin))))))(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, staged_bin)))((entry + ".sha256")))(xar_path_join(cache_dir, ("script-" + key))))(xar_path_join(stage_dir, "script.sha256")))(xar_path_join(stage_dir, "script")))
+
+# Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
 # !caps: (!fs-ro !try)
 def xar_build_exec_argv(bin_path: str, script_path: str, script_args: XarStrList) -> XarStrList:
     abs_script = xar_realpath(script_path)
-    if ((not (abs_script is None)) and (not al_truthy(xar_has_bad_ctrl_p(abs_script))) and al_truthy(xar_regular_file_p("/usr/bin/env"))):
+    have_script = (al_bool((not (abs_script is None))) and al_bool((not al_truthy(xar_has_bad_ctrl_p(abs_script)))))
+    env_bin = ("/usr/bin/env" if al_truthy(xar_regular_file_p("/usr/bin/env")) else ("/bin/env" if al_truthy(xar_regular_file_p("/bin/env")) else None))
+    has_eq = xar_str_contains_p(bin_path, "=")
+    if (al_truthy(have_script) and (not (env_bin is None))):
         env_assign = ("ALIEN_SCRIPT_PATH=" + abs_script)
-        if al_truthy(xar_str_contains_p(bin_path, "=")):
-            return cons("/usr/bin/env", cons("--", cons(env_assign, cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args))))))))
+        if al_truthy(has_eq):
+            return cons(env_bin, cons("--", cons(env_assign, cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args))))))))
         else:
-            return cons("/usr/bin/env", cons("--", cons(env_assign, cons(bin_path, script_args))))
+            return cons(env_bin, cons("--", cons(env_assign, cons(bin_path, script_args))))
+    elif al_truthy(have_script):
+        return cons("/bin/sh", cons("-c", cons("ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"", cons("_", cons(abs_script, cons(bin_path, script_args))))))
+    elif (not (env_bin is None)):
+        if al_truthy(has_eq):
+            return cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args)))))))))
+        else:
+            return cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(bin_path, script_args)))))
     else:
-        return cons(bin_path, script_args)
+        return cons("/bin/sh", cons("-c", cons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", cons("_", cons(bin_path, script_args)))))
 
 # Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
 # !caps: (!io !fs-ro !exec !try)
@@ -1595,13 +1884,143 @@ def xar_run_no_cache(opts: XarOpts, cli: str, compiler: str, lib_dir: Any) -> in
     script_args = al_map_get_or(opts, "script-args", None)
     return xar_let_ok_with(e(xar_err(e, 1)), tmp_dir(xar_mktemp_dir("alien-run"))(), (lambda tmp_bin: (lambda cres: ((xar_rm_temp_dir(tmp_dir), xar_report_compile_fail(cres))[-1] if (not al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok"))) else (lambda rc: (xar_rm_temp_dir(tmp_dir), rc)[-1])(xar_run_compiled(tmp_bin, script_path, script_args))))(xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, tmp_bin)))(xar_path_join(tmp_dir, "script")))
 
+# Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
+# !caps: !exec
+def xar_pick_fast_cache_dir(explicit: Any, repo_root: Any, proc_env: Any, proc_st: XarVecRes) -> Any:
+    if (not (explicit is None)):
+        return explicit
+    else:
+        env_c = xar_getenv(proc_env, "ALIEN_SCRIPT_CACHE")
+        if ((not (env_c is None)) and (al_len(env_c) > 0)):
+            return env_c
+        elif (not (repo_root is None)):
+            return xar_path_join(xar_path_join(repo_root, ".build_cache"), "scripts")
+        elif (al_truthy(al_vec_get_or(proc_st, 0, None)) and (not (al_vec_get_or(proc_st, 1, None) is None))):
+            td_raw = xar_getenv(proc_env, "TMPDIR")
+            td = (td_raw if ((not (td_raw is None)) and (al_len(td_raw) > 0)) else "/tmp")
+            return (td + "/alien-script-cache-" + al_vec_get_or(proc_st, 1, ""))
+        else:
+            return None
+
+# Compute the speculative hint key for (opts, compiler, cli, src, mods) using zero-fork sys-lstat on canonical tool paths.
+# !caps: (!fs-ro !try)
+def xar_make_hint_key(opts: XarOpts, compiler: str, cli: str, src: str, mods: list[XarVecRes]) -> Any:
+    rp1 = xar_realpath(compiler)
+    rp2 = xar_realpath(cli)
+    if ((rp1 is None) or (rp2 is None)):
+        return None
+    else:
+        st1 = sys_lstat(rp1)
+        st2 = sys_lstat(rp2)
+        if (al_truthy(xar_reg_stat_p(st1)) and al_truthy(xar_reg_stat_p(st2))):
+            return xar_compute_hint_key(opts, rp1, st1, rp2, st2, src, mods)
+        else:
+            return None
+
+# Read an untrusted speculative 64-hex hint key from canon-dir/.hint-<hkey> when it is a small 0600 regular file.
+# !caps: (!fs-ro !try)
+def xar_read_valid_hint_key(canon_dir: str, hkey: str) -> Any:
+    hpath = xar_path_join(canon_dir, (".hint-" + hkey))
+    st_h = sys_lstat(hpath)
+    if (not (al_truthy(xar_reg_stat_p(st_h)) and al_num_eq((nth(2, st_h) & 4095), 384) and (nth(0, st_h) <= 128))):
+        return None
+    else:
+        hr = xar_try_mmap_file(hpath)
+        if (head(hr) is None):
+            return None
+        else:
+            cand_key = xar_trim(tail(hr))
+            if al_truthy(xar_hex64_p(cand_key)):
+                return cand_key
+            else:
+                return None
+
+# Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
+# !caps: (!fs-ro !exec !try)
+def xar_verify_fast_warm_entry(canon_dir: str, st_dir0: Any, sent: str, st_sent: Any, rp_comp: str, st_c1: Any, rp_cli: str, st_c2: Any, cand_key: str, opts: XarOpts, src: str, mods: list[XarVecRes], uid_str: str) -> XarTagResult:
+    entry = xar_path_join(canon_dir, ("script-" + cand_key))
+    sidecar = (entry + ".sha256")
+    st_bin = sys_lstat(entry)
+    st_sha = sys_lstat(sidecar)
+    if (not (al_truthy(xar_reg_stat_p(st_bin)) and al_num_eq((nth(2, st_bin) & 4095), 448) and al_truthy(xar_reg_stat_p(st_sha)) and al_num_eq((nth(2, st_sha) & 4095), 384))):
+        return cons(sym("miss"), None)
+    else:
+        bs = xar_stat_batch(None, [canon_dir, sent, rp_comp, rp_cli, entry, sidecar])
+        if (head(bs) is None):
+            return cons(sym("miss"), None)
+        else:
+            recs = tail(bs)
+            r_dir = nth(0, recs)
+            r_sent = nth(1, recs)
+            r_comp = nth(2, recs)
+            r_cli = nth(3, recs)
+            r_bin = nth(4, recs)
+            r_sha = nth(5, recs)
+            if (not (al_truthy(xar_stat_rec_dir_0700_p(r_dir, uid_str)) and al_truthy(xar_stat_rec_reg_p(r_sent, uid_str, 384)) and al_truthy(xar_stat_rec_any_reg_p(r_comp)) and al_truthy(xar_stat_rec_any_reg_p(r_cli)) and al_truthy(xar_stat_rec_reg_p(r_bin, uid_str, 448)) and al_truthy(xar_stat_rec_reg_p(r_sha, uid_str, 384)))):
+                return cons(sym("miss"), None)
+            else:
+                tool_fp = (rp_comp + ":" + al_at(r_comp, 3) + "\n" + rp_cli + ":" + al_at(r_cli, 3))
+                real_key = xar_compute_cache_key(opts, tool_fp, src, mods)
+                if (not al_equal(real_key, cand_key)):
+                    return cons(sym("miss"), None)
+                else:
+                    sent_r = xar_try_mmap_file(sent)
+                    sr = xar_try_mmap_file(sidecar)
+                    br = xar_try_mmap_file(entry)
+                    if (al_truthy(head(sent_r)) and al_equal(st_sent, sys_lstat(sent)) and al_equal(xar_trim(tail(sent_r)), uid_str) and al_truthy(head(sr)) and al_equal(st_sha, sys_lstat(sidecar)) and al_truthy(xar_hex64_p(xar_trim(tail(sr)))) and al_truthy(head(br)) and al_equal(st_bin, sys_lstat(entry)) and al_equal(st_c1, sys_lstat(rp_comp)) and al_equal(st_c2, sys_lstat(rp_cli)) and al_equal(st_dir0, sys_lstat(canon_dir)) and al_equal(xar_trim(tail(sr)), xar_sha256_hex(tail(br)))):
+                        return cons(sym("hit"), entry)
+                    else:
+                        return cons(sym("miss"), None)
+
+# Attempt a single-stat warm cache hit verifying cache-dir, sentinel (nlink=1), compiler/cli (dev/ino/ctime), entry (nlink=1), sidecar (nlink=1), and SHA-256.
+# Returns ('hit . bin-path), ('sec . err-msg), or ('miss . nil).
+# !caps: (!fs-ro !exec !try)
+def xar_try_fast_warm_hit(raw_dir: Any, opts: XarOpts, compiler: str, cli: str, src: str, mods: list[XarVecRes], proc_env: Any, proc_st: XarVecRes, mnts: Any) -> XarTagResult:
+    if ((raw_dir is None) or al_num_eq(al_len(raw_dir), 0) or al_truthy(xar_has_bad_ctrl_p(raw_dir))):
+        return cons(sym("miss"), None)
+    else:
+        shit = xar_path_symlink_hit(raw_dir, proc_env)
+        if (not (shit is None)):
+            return cons(sym("sec"), ("Security error: refusing symlinked cache directory: " + shit))
+        elif (not al_truthy(al_vec_get_or(proc_st, 2, None))):
+            return cons(sym("miss"), None)
+        else:
+            uid_str = al_vec_get_or(proc_st, 1, "")
+            clean = xar_strip_trailing_slashes(raw_dir, al_len(raw_dir))
+            st_dir0 = sys_lstat(clean)
+            if (not (al_truthy(xar_dir_stat_p(st_dir0)) and al_num_eq((nth(2, st_dir0) & 4095), 448))):
+                return cons(sym("miss"), None)
+            else:
+                canon_dir = xar_realpath(clean)
+                if ((canon_dir is None) or (not al_truthy(xar_posix_dac_mount_p(mnts, canon_dir)))):
+                    return cons(sym("miss"), None)
+                else:
+                    sent = xar_path_join(canon_dir, ".alien-run-v2-owner")
+                    st_sent = sys_lstat(sent)
+                    rp_comp = xar_realpath(compiler)
+                    rp_cli = xar_realpath(cli)
+                    if ((not (al_truthy(xar_reg_stat_p(st_sent)) and al_num_eq((nth(2, st_sent) & 4095), 384))) or (rp_comp is None) or (rp_cli is None)):
+                        return cons(sym("miss"), None)
+                    else:
+                        st_c1 = sys_lstat(rp_comp)
+                        st_c2 = sys_lstat(rp_cli)
+                        if ((not al_truthy(xar_reg_stat_p(st_c1))) or (not al_truthy(xar_reg_stat_p(st_c2)))):
+                            return cons(sym("miss"), None)
+                        else:
+                            hkey = xar_compute_hint_key(opts, rp_comp, st_c1, rp_cli, st_c2, src, mods)
+                            cand_key = xar_read_valid_hint_key(canon_dir, hkey)
+                            if (cand_key is None):
+                                return cons(sym("miss"), None)
+                            else:
+                                return xar_verify_fast_warm_entry(canon_dir, st_dir0, sent, st_sent, rp_comp, st_c1, rp_cli, st_c2, cand_key, opts, src, mods, uid_str)
+
 # Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 # !caps: (!io !fs !exec !try)
 def xar_run_cached(opts: XarOpts, cli: str, compiler: str, lib_dir: Any, repo_root: Any, proc_env: Any, proc_st: XarVecRes, mnts: Any) -> int:
     script_path = al_map_get_or(opts, "script", "")
     script_args = al_map_get_or(opts, "script-args", None)
     build_only = al_map_get_or(opts, "build-only", None)
-    return xar_let_ok_with(e(xar_err(e, 1)), (cache_dir(xar_resolve_cache_dir(al_map_get_or(opts, "cache-dir", None), repo_root, proc_env, proc_st, mnts)))(deps(xar_collect_script_deps(script_path, lib_dir)), tool_fp(xar_stat_fingerprint(compiler, cli))), (lambda src: (lambda mods: (lambda key: (lambda hit: ((lambda bin_path: ((print(bin_path), 0)[-1] if al_truthy(build_only) else xar_run_compiled(bin_path, script_path, script_args)))(tail(hit)) if (not (hit is None)) else (lambda sres: ((lambda bin_path: ((print(bin_path), 0)[-1] if al_truthy(build_only) else xar_run_compiled(bin_path, script_path, script_args)))(al_vec_get_or(sres, 1, "")) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("ok")) else (xar_report_compile_fail(sres) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("err")) else xar_err(al_vec_get_or(sres, 1, "cache compile error"), 1))))(xar_cache_compile_store(cache_dir, key, cli, compiler, lib_dir, opts, script_path))))(xar_cache_check(cache_dir, key, proc_st, mnts)))(xar_compute_cache_key(opts, tool_fp, src, mods)))(al_vec_get_or(deps, 1, None)))(al_vec_get_or(deps, 0, "")))
+    return xar_let_ok_with(e(xar_err(e, 1)), (deps(xar_collect_script_deps(script_path, lib_dir)))(), (lambda src: (lambda mods: (lambda raw_cdir: (lambda fast: (xar_err(tail(fast), 1) if al_eq(head(fast), sym("sec")) else ((lambda bin_path: ((print(bin_path), 0)[-1] if al_truthy(build_only) else xar_run_compiled(bin_path, script_path, script_args)))(tail(fast)) if al_eq(head(fast), sym("hit")) else xar_let_ok_with(e(xar_err(e, 1)), (cache_dir(xar_resolve_cache_dir(al_map_get_or(opts, "cache-dir", None), repo_root, proc_env, proc_st, mnts)))(tool_fp(xar_stat_fingerprint(compiler, cli))), (lambda key: (lambda hkey: (lambda hit: ((lambda bin_path: (xar_refresh_hint_best_effort(cache_dir, hkey, key), ((print(bin_path), 0)[-1] if al_truthy(build_only) else xar_run_compiled(bin_path, script_path, script_args)))[-1])(tail(hit)) if (not (hit is None)) else (lambda sres: ((lambda bin_path: ((print(bin_path), 0)[-1] if al_truthy(build_only) else xar_run_compiled(bin_path, script_path, script_args)))(al_vec_get_or(sres, 1, "")) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("ok")) else (xar_report_compile_fail(sres) if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("err")) else xar_err(al_vec_get_or(sres, 1, "cache compile error"), 1))))(xar_cache_compile_store(cache_dir, key, hkey, cli, compiler, lib_dir, opts, script_path))))(xar_cache_check(cache_dir, key, proc_st, mnts)))(xar_make_hint_key(opts, compiler, cli, src, mods)))(xar_compute_cache_key(opts, tool_fp, src, mods))))))(xar_try_fast_warm_hit(raw_cdir, opts, compiler, cli, src, mods, proc_env, proc_st, mnts)))(xar_pick_fast_cache_dir(al_map_get_or(opts, "cache-dir", None), repo_root, proc_env, proc_st)))(al_vec_get_or(deps, 1, None)))(al_vec_get_or(deps, 0, "")))
 
 # Check whether a single capability token is one of the 9 supported static capability names.
 def xar_caps_name_ok_p(s):
@@ -1625,9 +2044,9 @@ def xar_caps_valid_p(s):
 def xar_print_help() -> int:
     print("Usage: alien-run [options] [--] <script.aln> [script-args...]")
     print("Options:")
-    print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib if present)")
-    print("  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or build/alien-compiler)")
-    print("  --cli <path>          Path to alien CLI (default: sibling of alien-run or build/alien)")
+    print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib from runner/CLI build/ parent)")
+    print("  --compiler <path>     Path to alien-compiler (default: sibling of alien-run or PATH)")
+    print("  --cli <path>          Path to alien CLI (default: sibling of alien-run or PATH)")
     print("  --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)")
     print("  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma list)")
     print("  --check-contracts     Enable runtime requires/ensures contract checks")
@@ -1638,7 +2057,7 @@ def xar_print_help() -> int:
     print("  --no-typecheck        Skip offline static type checking for faster script launch")
     print("  -O2, --O2, --o2       Compile script with -O2 optimization")
     print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap")
-    print("  --self-test           Run built-in 14-check self-test suite")
+    print("  --self-test           Run built-in 20-check self-test suite")
     print("  -h, --help            Print usage and exit 0")
     return 0
 
@@ -1797,6 +2216,89 @@ def xar_st_exec_env_nocache(tmpdir: str, cmd: XarStrList) -> XarVecRes:
     t1 = sys_time_ns()
     return [xar_norm_rc(nth(0, ex)), nth(1, ex), nth(2, ex), (t1 - t0)]
 
+# Return t iff string s ends with exact suffix sfx.
+def xar_ends_with_p(s: str, sfx: str) -> bool:
+    slen = al_len(s)
+    flen = al_len(sfx)
+    return (xar_match_at_loop(s, al_wrap((slen - flen)), sfx, 0, flen) if (slen >= flen) else None)
+
+# Read stat inode:nlink string for path via stat -c '%i:%h' to verify hardlink rejection and inode replacement.
+# !caps: !exec
+def xar_st_ino_nlink(path: str) -> str:
+    ex = sys_exec(["stat", "-c", "%i:%h", "--", path], "")
+    out = xar_trim(nth(1, ex))
+    if al_num_eq(nth(0, ex), 0):
+        return out
+    else:
+        return ""
+
+# Run self-test checks 15..20 covering mount hierarchy (#7), hardlink guard (#8), symlink trailing-slash realpath (#21), CWD isolation (F3), tool fingerprint (F4), and ALIEN_SCRIPT_PATH unsetting (F11).
+# !caps: (!io !fs !exec !try)
+def xar_st_run_audit_checks(self_exe: str, cli: str, compiler: str, base: XarStrList, work: str, cache_dir: str, fast_script: str, st0: list[int]) -> list[int]:
+    mi1 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n")
+    mi2 = (mi1 + "103 102 0:81 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n")
+    mi3 = (mi2 + "104 102 0:82 / /a/parent rw,noexec,relatime - tmpfs tmpfs rw\n")
+    mi4 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - ext4 /dev/vda2 rw\n" + "102 100 0:80 / /a/parent rw,relatime - fuse fuse rw\n")
+    mi5 = ("100 1 0:30 / / rw,relatime - ext4 /dev/vda1 rw\n" + "101 100 0:79 / /a/parent/sub rw,relatime - tmpfs tmpfs rw\n" + "102 100 0:80 / /a/parent rw,relatime - vfat /dev/vda3 rw\n")
+    ok15 = (((al_bool((not al_truthy(xar_mount_exec_ok_p(mi3, "/a/parent/sub/comp")))) and (al_bool((not al_truthy(xar_posix_dac_mount_p(mi4, "/a/parent/sub/c")))) and al_bool((not al_truthy(xar_posix_dac_mount_p(mi5, "/a/parent/sub/c")))))) if al_truthy(xar_mount_exec_ok_p(mi2, "/a/parent/sub/comp")) else None) if (not al_truthy(xar_mount_exec_ok_p(mi1, "/a/parent/sub/comp"))) else None)
+    st15 = xar_st_record(ok15, "15. mountinfo hierarchy/over-mount guards (noexec & non-POSIX-DAC)", ("5 over-mount cases verified" if al_truthy(ok15) else "over-mount bypassed"), st0)
+    hl_cache = xar_path_join(work, "hl_cache")
+    hl_other = xar_path_join(work, "hl_other")
+    hl_script = xar_path_join(work, "hl_s.aln")
+    _mhl = sys_mkdir(hl_other)
+    _whl = write_file(hl_script, "(def xa-cli-main () !io (print \"hl-ok\") 0)\n")
+    r16_0 = xar_st_exec(append(base, ["--cache-dir", hl_cache, "--build-only", hl_script]))
+    hl_bin = xar_trim(al_vec_get_or(r16_0, 1, ""))
+    hl_sha = (hl_bin + ".sha256")
+    hl_sent = xar_path_join(hl_cache, ".alien-run-v2-owner")
+    in1 = xar_st_ino_nlink(hl_bin)
+    _l1 = sys_exec(["ln", "--", hl_bin, xar_path_join(hl_other, "b1")], "")
+    _l2 = sys_exec(["ln", "--", hl_sent, xar_path_join(hl_other, "s1")], "")
+    r16_1 = xar_st_exec(append(base, ["--cache-dir", hl_cache, hl_script]))
+    in2 = xar_st_ino_nlink(hl_bin)
+    sn2 = xar_st_ino_nlink(hl_sent)
+    _l3 = sys_exec(["ln", "--", hl_bin, xar_path_join(hl_other, "b2")], "")
+    r16_2 = xar_st_exec(append(base, ["--cache-dir", hl_cache, hl_script]))
+    in3 = xar_st_ino_nlink(hl_bin)
+    sh3 = xar_st_ino_nlink(hl_sha)
+    _l4 = sys_exec(["ln", "--", hl_sha, xar_path_join(hl_other, "h4")], "")
+    r16_3 = xar_st_exec(append(base, ["--cache-dir", hl_cache, hl_script]))
+    sh4 = xar_st_ino_nlink(hl_sha)
+    ok16 = (((((((((((((xar_ends_with_p(sh4, ":1") if (not al_equal(sh3, sh4)) else None) if al_equal(al_vec_get_or(r16_3, 1, ""), "hl-ok\n") else None) if al_num_eq(al_vec_get_or(r16_3, 0, 1), 0) else None) if al_truthy(xar_ends_with_p(in3, ":1")) else None) if (not al_equal(in2, in3)) else None) if al_equal(al_vec_get_or(r16_2, 1, ""), "hl-ok\n") else None) if al_num_eq(al_vec_get_or(r16_2, 0, 1), 0) else None) if al_truthy(xar_ends_with_p(sn2, ":1")) else None) if al_truthy(xar_ends_with_p(in2, ":1")) else None) if (not al_equal(in1, in2)) else None) if al_equal(al_vec_get_or(r16_1, 1, ""), "hl-ok\n") else None) if al_num_eq(al_vec_get_or(r16_1, 0, 1), 0) else None) if al_num_eq(al_vec_get_or(r16_0, 0, 1), 0) else None)
+    st16 = xar_st_record(ok16, "16. cache fast path enforces nlink == 1 on sentinel/binary/sidecar", ("hardlinks rejected & replaced" if al_truthy(ok16) else (in1 + " -> " + in2 + " -> " + in3 + " / " + sh3 + " -> " + sh4)), st15)
+    rp_file = xar_path_join(work, "rp_reg_file")
+    rp_dir = xar_path_join(work, "rp_real_dir")
+    rp_bad = xar_path_join(work, "rp_bad_slash")
+    rp_flink = xar_path_join(work, "rp_file_link")
+    rp_bad_ch = xar_path_join(work, "rp_bad_chain")
+    rp_good = xar_path_join(work, "rp_good_slash")
+    rp_dlink = xar_path_join(work, "rp_dir_link")
+    rp_good_ch = xar_path_join(work, "rp_good_chain")
+    _wrf = write_file(rp_file, "x")
+    _mrd = sys_mkdir(rp_dir)
+    _rl1 = sys_exec(["ln", "-s", (rp_file + "/"), rp_bad], "")
+    _rl2 = sys_exec(["ln", "-s", rp_file, rp_flink], "")
+    _rl3 = sys_exec(["ln", "-s", (rp_flink + "/"), rp_bad_ch], "")
+    _rl4 = sys_exec(["ln", "-s", (rp_dir + "/"), rp_good], "")
+    _rl5 = sys_exec(["ln", "-s", rp_dir, rp_dlink], "")
+    _rl6 = sys_exec(["ln", "-s", (rp_dlink + "/"), rp_good_ch], "")
+    rp_dir_c = xar_realpath(rp_dir)
+    ok17 = (al_bool((xar_realpath(rp_bad) is None)) and (al_bool((xar_realpath(rp_bad_ch) is None)) and (al_bool((not (rp_dir_c is None))) and (al_equal(xar_realpath(rp_good), rp_dir_c) and al_equal(xar_realpath(rp_good_ch), rp_dir_c)))))
+    st17 = xar_st_record(ok17, "17. xar-realpath preserves trailing '/' on symlink targets", ("file/ -> nil, dir/ -> dir" if al_truthy(ok17) else "trailing-slash mismatch"), st16)
+    f3_sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; fast=\"$5\"; cdir=\"$6\"; " + "mkdir -p \"$w/inst1/bin\" \"$w/evil1/build\" \"$w/inst2/bin\" \"$w/evil2/lib\"; " + "cp -- \"$self\" \"$w/inst1/bin/alien-run\"; " + "printf '#!/bin/sh\\ntouch -- \"%s/PWNED_TOOL\"\\nexit 1\\n' \"$w/evil1\" > \"$w/evil1/build/alien\"; " + "cp -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "chmod 755 -- \"$w/evil1/build/alien\" \"$w/evil1/build/alien-compiler\"; " + "cli_dir=$(dirname -- \"$cli\"); comp_dir=$(dirname -- \"$comp\"); " + "out1=$(cd \"$w/evil1\" && PATH=\"$cli_dir:$comp_dir:/usr/bin:/bin\" \"$w/inst1/bin/alien-run\" --cache-dir \"$cdir\" \"$fast\"); " + "[ \"$out1\" = \"fast-ok\" ]; [ ! -e \"$w/evil1/PWNED_TOOL\" ]; " + "cp -- \"$self\" \"$w/inst2/bin/alien-run\"; cp -- \"$cli\" \"$w/inst2/bin/alien\"; cp -- \"$comp\" \"$w/inst2/bin/alien-compiler\"; " + "printf '; marker\\n' > \"$w/evil2/lib/macros.aln\"; " + "printf '(module evilmod (export evil-val) (def evil-val () 99))\\n' > \"$w/evil2/lib/evilmod.aln\"; " + "printf '(import evilmod)\\n(def xa-cli-main () !io (print (evil-val)) 0)\\n' > \"$w/imp_evil.aln\"; " + "if (cd \"$w/evil2\" && \"$w/inst2/bin/alien-run\" --cache-dir \"$w/c_evil2\" \"$w/imp_evil.aln\" >/dev/null 2>&1); then exit 9; fi; " + "exit 0")
+    r18 = xar_st_exec(["/bin/sh", "-c", f3_sh, "_", work, self_exe, cli, compiler, fast_script, cache_dir])
+    ok18 = al_bool(al_num_eq(al_vec_get_or(r18, 0, 1), 0))
+    st18 = xar_st_record(ok18, "18. no untrusted CWD ./build/ tool or ./lib/ fallback (F3)", ("CWD hijack & lib injection blocked" if al_truthy(ok18) else ("rc=" + str(al_vec_get_or(r18, 0, -1)) + " " + al_vec_get_or(r18, 2, ""))), st17)
+    f4_sh = ("set -eu; w=\"$1\"; self=\"$2\"; cli=\"$3\"; comp=\"$4\"; " + "mkdir -p \"$w/fp/build\"; " + "cp -- \"$self\" \"$w/fp/build/alien-run\"; cp -- \"$cli\" \"$w/fp/build/alien\"; cp -- \"$comp\" \"$w/fp/build/alien-compiler\"; " + "printf '(def xa-cli-main () !io (print \"fp-v1\") 0)\\n' > \"$w/fp/s.aln\"; " + "out1=$(\"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\"); [ \"$out1\" = \"fp-v1\" ]; " + "sz=$(stat -c %s -- \"$w/fp/build/alien-compiler\"); mt=$(stat -c %Y -- \"$w/fp/build/alien-compiler\"); " + "head -c \"$sz\" /dev/zero > \"$w/fp/build/c.new\"; chmod 755 -- \"$w/fp/build/c.new\"; " + "mv -f -- \"$w/fp/build/c.new\" \"$w/fp/build/alien-compiler\"; touch -d \"@$mt\" -- \"$w/fp/build/alien-compiler\"; " + "if \"$w/fp/build/alien-run\" --cache-dir \"$w/fp/cache\" \"$w/fp/s.aln\" >/dev/null 2>&1; then exit 9; fi; " + "exit 0")
+    r19 = xar_st_exec(["/bin/sh", "-c", f4_sh, "_", work, self_exe, cli, compiler])
+    ok19 = al_bool(al_num_eq(al_vec_get_or(r19, 0, 1), 0))
+    st19 = xar_st_record(ok19, "19. compiler dev:ino:ctime fingerprint invalidates same-size swap (F4)", ("same-size/mtime swap caused cache miss" if al_truthy(ok19) else ("rc=" + str(al_vec_get_or(r19, 0, -1)))), st18)
+    f11_sh = ("set -eu; w=\"$1\"; cdir=\"$2\"; shift 2; " + "d=\"$w/d$(printf '\\001')x\"; mkdir -p -- \"$d\"; ln -s -- \"d$(printf '\\001')x\" \"$w/ctrl_link\"; " + "printf '(def xa-cli-main () (!io !exec) (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf %%s \\\\\\\"\\${ALIEN_SCRIPT_PATH-UNSET}\\\\\\\"\") \"\"))) (print (nth 1 ex)) 0))\\n' > \"$d/s.aln\"; " + "out=$(cd \"$w\" && ALIEN_SCRIPT_PATH=/outer/stale/caller.aln \"$@\" --cache-dir \"$cdir\" ctrl_link/s.aln); " + "[ \"$out\" = \"UNSET\" ]")
+    r20 = xar_st_exec(append(["/bin/sh", "-c", f11_sh, "_", work, cache_dir], base))
+    ok20 = al_bool(al_num_eq(al_vec_get_or(r20, 0, 1), 0))
+    st20 = xar_st_record(ok20, "20. stale inherited ALIEN_SCRIPT_PATH unset on unresolvable script path (F11)", ("ALIEN_SCRIPT_PATH=UNSET" if al_truthy(ok20) else ("rc=" + str(al_vec_get_or(r20, 0, -1)) + " " + al_vec_get_or(r20, 2, ""))), st19)
+    return st20
+
 # Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_safety_and_speed(base: XarStrList, work: str, cache_dir: str, st0: list[int]) -> list[int]:
@@ -1836,13 +2338,13 @@ def xar_st_run_safety_and_speed(base: XarStrList, work: str, cache_dir: str, st0
     r13_cold = xar_st_exec(append(base, ["--cache-dir", cache_dir, fast_script]))
     r13_warm = xar_st_exec(append(base, ["--cache-dir", cache_dir, fast_script]))
     ok13 = (al_bool(al_num_eq(al_vec_get_or(r13_sp, 0, 1), 0)) and (al_bool((not (want_sp is None))) and (al_equal(xar_strip_one_nl(al_vec_get_or(r13_sp, 1, "")), want_sp) and (al_bool(al_num_eq(al_vec_get_or(r13_cold, 0, 1), 0)) and (al_equal(al_vec_get_or(r13_cold, 1, ""), "fast-ok\n") and (al_bool(al_num_eq(al_vec_get_or(r13_warm, 0, 1), 0)) and (al_equal(al_vec_get_or(r13_warm, 1, ""), "fast-ok\n") and (al_bool((al_vec_get_or(r13_warm, 3, 0) < al_vec_get_or(r13_cold, 3, 0))) and al_bool((al_vec_get_or(r13_warm, 3, 0) < 50000000))))))))))
-    st13 = xar_st_record(ok13, "13. zero-fork warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xar_format_ms(al_vec_get_or(r13_cold, 3, 0)) + "ms, warm=" + xar_format_ms(al_vec_get_or(r13_warm, 3, 0)) + "ms"), st12)
+    st13 = xar_st_record(ok13, "13. fast warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", ("cold=" + xar_format_ms(al_vec_get_or(r13_cold, 3, 0)) + "ms, warm=" + xar_format_ms(al_vec_get_or(r13_warm, 3, 0)) + "ms"), st12)
     return st13
 
-# Execute the 14-check built-in self-test suite in an isolated temporary workspace.
+# Execute the 20-check built-in self-test suite in an isolated temporary workspace.
 # !caps: (!io !fs !exec !try)
 def xar_run_self_test(opts: XarOpts, self_exe: str, self_dir: str, mnts: Any) -> int:
-    return xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, ["alien"], ["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(al_map_get_or(opts, "compiler", None), self_dir, ["alien-compiler", "xa_stage2"], ["build/alien-compiler"], "compiler", "--compiler", mnts)), work(xar_mktemp_dir("alien-run-selftest"))), (lambda proc_env: (lambda gc_size: (lambda cli_rp: (lambda comp_rp: (lambda cli_abs: (lambda comp_abs: (lambda raw_base: (lambda base: (lambda lib_dir: (lambda sub_dir: (lambda cache_dir: (lambda tmp_root: (lambda real_sym_tgt: (lambda sym_cache: (lambda sym_work: (lambda sym_lib: (lambda unused_cache: (lambda mod_leaf: (lambda mod_wrap: (lambda app_script: (lambda args_script: (lambda exit_script: (lambda notc_script: (sys_mkdir(lib_dir), sys_mkdir(sub_dir), sys_mkdir(tmp_root), sys_mkdir(real_sym_tgt), sys_exec(["ln", "-s", real_sym_tgt, sym_cache], ""), sys_exec(["ln", "-s", work, sym_work], ""), sys_exec(["ln", "-s", lib_dir, sym_lib], ""), write_file(mod_leaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 10))\n"), write_file(mod_wrap, "(module wrap\n  (export wrap-val)\n  (import sub.leaf)\n  (def wrap-val () (+ (leaf-val) 5)))\n"), write_file(app_script, "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n"), write_file(args_script, "(def xa-cli-main () !io\n  (print (format-sexp (cdr (sys-argv))))\n  0)\n"), write_file(exit_script, "(def xa-cli-main () !io\n  (let ((a (cdr (sys-argv))))\n    (if (null a) 0 (string-to-number (car a)))))\n"), write_file(notc_script, "(def f ((xs (list i64))) -> i64 (len xs))\n(def xa-cli-main () !io\n  (print (str (f (list \"a\" \"b\"))))\n  0)\n"), (lambda cmd_app: (lambda r1: (lambda b1: (lambda bin1: (lambda stamp1: (lambda ok1: (lambda st1: (lambda r2: (lambda stamp2: (lambda ok2: (lambda st2: (write_file(app_script, "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n"), (lambda r3: (lambda b3: (lambda bin3: (lambda ok3: (lambda st3: (write_file(mod_leaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n"), (lambda r4: (lambda b4: (lambda bin4: (lambda ok4: (lambda st4: (lambda r5a: (lambda r5b: (lambda ok5: (lambda st5: (lambda e0: (lambda e1: (lambda e2: (lambda e42: (lambda ok6: (lambda st6: (lambda b7: (lambda bin7: (lambda d7: (lambda bad7: (lambda ok7: (lambda st7: (lambda r8a: (lambda left8a: (lambda r8b: (lambda left8b: (lambda r8c: (lambda left8c: (lambda r8d: (lambda ok8: (lambda st8: (lambda r9a: (lambda r9b: (lambda r9c: (lambda r9e: (lambda sgid_parent: (lambda _sg1: (lambda _sg2: (lambda r9d: (lambda real_cwd9: (lambda dang_pwd9: (lambda _rc9: (lambda _dp9: (lambda r9f: (lambda r9g: (lambda r9h: (lambda r9i: (lambda tgt_cnt: (lambda ok9: (lambda st9: (lambda st13: (lambda r14a: (lambda r14b: (lambda r14c: (lambda b14a: (lambda b14b: (lambda bin14a: (lambda bin14b: (lambda ok14: (lambda st_final: (xar_rm_temp_dir(work), print(("alien-run self-test: " + str(al_vec_get_or(st_final, 0, 0)) + " passed, " + str(al_vec_get_or(st_final, 1, 1)) + " failed")), (0 if al_num_eq(al_vec_get_or(st_final, 1, 1), 0) else 1))[-1])(xar_st_record(ok14, "14. --no-typecheck bypass + cache key separation", ("distinct cache keys" if al_truthy(ok14) else ("rc=" + str(al_vec_get_or(r14a, 0, -1)) + "/" + str(al_vec_get_or(r14b, 0, -1)) + "/" + str(al_vec_get_or(r14c, 0, -1)))), st13)))(((((((((((al_bool((not al_equal(bin14a, bin14b))) if al_truthy(xar_regular_file_p(bin14b)) else None) if al_truthy(xar_regular_file_p(bin14a)) else None) if al_num_eq(al_vec_get_or(b14b, 0, 1), 0) else None) if al_num_eq(al_vec_get_or(b14a, 0, 1), 0) else None) if al_equal(al_vec_get_or(r14c, 1, ""), "2\n") else None) if al_num_eq(al_vec_get_or(r14c, 0, 1), 0) else None) if al_equal(al_vec_get_or(r14b, 1, ""), "2\n") else None) if al_num_eq(al_vec_get_or(r14b, 0, 1), 0) else None) if al_truthy(al_or(xar_str_contains_p(al_vec_get_or(r14a, 2, ""), "Type error"), lambda: xar_str_contains_p(al_vec_get_or(r14a, 1, ""), "Type error"))) else None) if (not al_num_eq(al_vec_get_or(r14a, 0, 0), 0)) else None)))(xar_strip_one_nl(al_vec_get_or(b14b, 1, ""))))(xar_strip_one_nl(al_vec_get_or(b14a, 1, ""))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--no-typecheck", "--build-only", args_script]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--build-only", args_script]))))(xar_st_exec_tmpdir(tmp_root, append(base, ["--no-cache", "--no-typecheck", notc_script]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--no-typecheck", notc_script]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, notc_script]))))(xar_st_run_safety_and_speed(base, work, cache_dir, st9)))(xar_st_record(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", ("rc=" + str(al_vec_get_or(r9a, 0, -1)) + "/" + str(al_vec_get_or(r9c, 0, -1)) + "/" + str(al_vec_get_or(r9e, 0, -1)) + "/" + str(al_vec_get_or(r9g, 0, -1)) + "/" + str(al_vec_get_or(r9h, 0, -1)) + "/" + str(al_vec_get_or(r9i, 0, -1)) + ", target-entries=" + str(tgt_cnt)), st8)))((((((((((((((((((xar_str_contains_p(al_vec_get_or(r9i, 2, ""), "symlink") if (not al_num_eq(al_vec_get_or(r9i, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9h, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9h, 0, 0), 0)) else None) if al_equal(al_vec_get_or(r9g, 1, ""), "val2=42\n") else None) if al_num_eq(al_vec_get_or(r9g, 0, 1), 0) else None) if al_equal(al_vec_get_or(r9f, 1, ""), "(\"dpwd-ok\")\n") else None) if al_num_eq(al_vec_get_or(r9f, 0, 1), 0) else None) if al_equal(al_vec_get_or(r9d, 1, ""), "(\"sgid-ok\")\n") else None) if al_num_eq(al_vec_get_or(r9d, 0, 1), 0) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9e, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9e, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9c, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9c, 0, 0), 0)) else None) if al_num_eq(tgt_cnt, 0) else None) if al_num_eq(al_vec_get_or(r9b, 0, 1), 0) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9a, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9a, 0, 0), 0)) else None)))(xar_st_dir_entry_count(real_sym_tgt)))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "ghost/../sym_lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "sym_lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", sym_work], base, ["--lib-dir", "lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && exec -- \"$@\"", "_", real_cwd9, dang_pwd9], base, ["--cache-dir", "okcache", args_script, "dpwd-ok"]))))(sys_exec(["ln", "-s", xar_path_join(work, "no_such_dir/../real_cwd9"), dang_pwd9], "")))(sys_mkdir(real_cwd9)))(xar_path_join(work, "dangling_pwd9")))(xar_path_join(work, "real_cwd9")))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(sgid_parent, "subcache"), args_script, "sgid-ok"]))))(sys_exec(["chmod", "2755", "--", sgid_parent], "")))(sys_mkdir(sgid_parent)))(xar_path_join(work, "sgid_parent")))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/sub"), args_script]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", sym_cache], base, ["--cache-dir", "relcache", args_script]))))(xar_st_exec(append(base, ["--cache-dir", (sym_cache + " "), args_script]))))(xar_st_exec(append(base, ["--cache-dir", sym_cache, args_script]))))(xar_st_record(ok8, "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup", ("leftover=" + str(left8a) + "," + str(left8b) + "," + str(left8c)), st7)))(((((((((((xar_regular_file_p(xar_strip_one_nl(al_vec_get_or(r8d, 1, ""))) if al_num_eq(al_vec_get_or(r8d, 0, 1), 0) else None) if (not al_truthy(xar_dir_p(unused_cache))) else None) if al_num_eq(left8c, 0) else None) if al_equal(al_vec_get_or(r8c, 1, ""), "(\"env-nocache\")\n") else None) if al_num_eq(al_vec_get_or(r8c, 0, 1), 0) else None) if al_num_eq(left8b, 0) else None) if al_num_eq(al_vec_get_or(r8b, 0, 0), 42) else None) if al_num_eq(left8a, 0) else None) if al_equal(al_vec_get_or(r8a, 1, ""), "(\"nocache\")\n") else None) if al_num_eq(al_vec_get_or(r8a, 0, 1), 0) else None)))(xar_st_exec_env_nocache(tmp_root, append(raw_base, ["--cache-dir", cache_dir, "--build-only", args_script]))))(xar_st_dir_entry_count(tmp_root)))(xar_st_exec_env_nocache(tmp_root, append(raw_base, ["--cache-dir", unused_cache, args_script, "env-nocache"]))))(xar_st_dir_entry_count(tmp_root)))(xar_st_exec_tmpdir(tmp_root, append(base, ["--no-cache", exit_script, "42"]))))(xar_st_dir_entry_count(tmp_root)))(xar_st_exec_tmpdir(tmp_root, append(base, ["--no-cache", args_script, "nocache"]))))(xar_st_record(ok7, "7. --build-only direct exec + --no-cache conflict (rc=2)", ("verified" if al_truthy(ok7) else ("rc=" + str(al_vec_get_or(b7, 0, -1)) + "/" + str(al_vec_get_or(d7, 0, -1)) + "/" + str(al_vec_get_or(bad7, 0, -1)))), st6)))((al_bool(al_num_eq(al_vec_get_or(b7, 0, 1), 0)) and (al_bool(al_num_eq(al_vec_get_or(d7, 0, 1), 0)) and (al_equal(al_vec_get_or(d7, 1, ""), "(\"direct\" \"--ok\")\n") and al_bool(al_num_eq(al_vec_get_or(bad7, 0, 0), 2)))))))(xar_st_exec(append(base, ["--build-only", "--no-cache", args_script]))))((xar_st_exec([bin7, "direct", "--ok"]) if (al_num_eq(al_vec_get_or(b7, 0, 1), 0) and al_truthy(xar_abs_path_p(bin7)) and al_truthy(xar_executable_p(bin7))) else [1, "", "", 0])))(xar_strip_one_nl(al_vec_get_or(b7, 1, ""))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--build-only", args_script]))))(xar_st_record(ok6, "6. exact exit code propagation (0, 1, 2, 42)", (str(al_vec_get_or(e0, 0, -1)) + "," + str(al_vec_get_or(e1, 0, -1)) + "," + str(al_vec_get_or(e2, 0, -1)) + "," + str(al_vec_get_or(e42, 0, -1))), st5)))((al_bool(al_num_eq(al_vec_get_or(e0, 0, 1), 0)) and (al_bool(al_num_eq(al_vec_get_or(e1, 0, 0), 1)) and (al_bool(al_num_eq(al_vec_get_or(e2, 0, 0), 2)) and al_bool(al_num_eq(al_vec_get_or(e42, 0, 0), 42)))))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "42"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "2"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "1"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "0"]))))(xar_st_record(ok5, "5. verbatim argument forwarding (--help/--unknown/--)", ("forwarded exact" if al_truthy(ok5) else ("out=" + al_vec_get_or(r5a, 1, ""))), st4)))((al_bool(al_num_eq(al_vec_get_or(r5a, 0, 1), 0)) and (al_equal(al_vec_get_or(r5a, 1, ""), "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") and (al_bool(al_num_eq(al_vec_get_or(r5b, 0, 1), 0)) and al_equal(al_vec_get_or(r5b, 1, ""), "(\"--help\")\n"))))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--", args_script, "--help"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, args_script, "--help", "--unknown", "-h", "--", "-j", "4"]))))(xar_st_record(ok4, "4. cache invalidation on transitive module change", ("new cache key" if al_truthy(ok4) else ("out=" + al_vec_get_or(r4, 1, ""))), st3)))((al_bool(al_num_eq(al_vec_get_or(r4, 0, 1), 0)) and (al_equal(al_vec_get_or(r4, 1, ""), "val2=42\n") and al_bool((not al_equal(bin4, bin3)))))))(xar_trim(al_vec_get_or(b4, 1, ""))))(xar_st_exec(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]))))(xar_st_exec(cmd_app)))[-1])(xar_st_record(ok3, "3. cache invalidation on script change", ("new cache key" if al_truthy(ok3) else ("out=" + al_vec_get_or(r3, 1, ""))), st2)))((al_bool(al_num_eq(al_vec_get_or(r3, 0, 1), 0)) and (al_equal(al_vec_get_or(r3, 1, ""), "val2=15\n") and al_bool((not al_equal(bin3, bin1)))))))(xar_trim(al_vec_get_or(b3, 1, ""))))(xar_st_exec(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]))))(xar_st_exec(cmd_app)))[-1])(xar_st_record(ok2, "2. warm cache hit (reused + faster)", ("warm=" + xar_format_ms(al_vec_get_or(r2, 3, 0)) + "ms vs cold=" + xar_format_ms(al_vec_get_or(r1, 3, 0)) + "ms"), st1)))((al_bool(al_num_eq(al_vec_get_or(r2, 0, 1), 0)) and (al_equal(al_vec_get_or(r2, 1, ""), "val=15\n") and (al_bool((al_len(stamp1) > 0)) and (al_equal(stamp1, stamp2) and al_bool((al_vec_get_or(r2, 3, 0) < al_vec_get_or(r1, 3, 0)))))))))(xar_st_inode_stamp(bin1)))(xar_st_exec(cmd_app)))(xar_st_record(ok1, "1. cold compile + transitive --lib-dir import", ("cold=" + xar_format_ms(al_vec_get_or(r1, 3, 0)) + "ms"), [0, 0])))(((((xar_regular_file_p((bin1 + ".sha256")) if al_truthy(xar_regular_file_p(bin1)) else None) if al_num_eq(al_vec_get_or(b1, 0, 1), 0) else None) if al_equal(al_vec_get_or(r1, 1, ""), "val=15\n") else None) if al_num_eq(al_vec_get_or(r1, 0, 1), 0) else None)))(xar_st_inode_stamp(bin1)))(xar_trim(al_vec_get_or(b1, 1, ""))))(xar_st_exec(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]))))(xar_st_exec(cmd_app)))(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, app_script])))[-1])(xar_path_join(work, "notc.aln")))(xar_path_join(work, "exit_code.aln")))(xar_path_join(work, "args.aln")))(xar_path_join(work, "app.aln")))(xar_path_join(lib_dir, "wrap.aln")))(xar_path_join(sub_dir, "leaf.aln")))(xar_path_join(work, "unused_nocache_dir")))(xar_path_join(work, "sym_lib")))(xar_path_join(work, "sym_work")))(xar_path_join(work, "sym_cache")))(xar_path_join(work, "real_cache")))(xar_path_join(work, "tmproot")))(xar_path_join(work, "cache")))(xar_path_join(lib_dir, "sub")))(xar_path_join(work, "lib")))((append(["/usr/bin/env", "-u", "ALIEN_SCRIPT_NO_CACHE"], raw_base) if al_equal(xar_getenv(proc_env, "ALIEN_SCRIPT_NO_CACHE"), "1") else raw_base)))(xar_st_base_cmd(self_exe, cli_abs, comp_abs, gc_size)))((comp_rp if (not (comp_rp is None)) else compiler)))((cli_rp if (not (cli_rp is None)) else cli)))(xar_realpath(compiler)))(xar_realpath(cli)))(al_map_get_or(opts, "gc-size", None)))(xar_load_proc_env()))
+    return xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, ["alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(al_map_get_or(opts, "compiler", None), self_dir, ["alien-compiler", "xa_stage2"], "compiler", "--compiler", mnts)), work(xar_mktemp_dir("alien-run-selftest"))), (lambda proc_env: (lambda gc_size: (lambda cli_rp: (lambda comp_rp: (lambda cli_abs: (lambda comp_abs: (lambda raw_base: (lambda base: (lambda lib_dir: (lambda sub_dir: (lambda cache_dir: (lambda tmp_root: (lambda real_sym_tgt: (lambda sym_cache: (lambda sym_work: (lambda sym_lib: (lambda unused_cache: (lambda mod_leaf: (lambda mod_wrap: (lambda app_script: (lambda args_script: (lambda exit_script: (lambda notc_script: (sys_mkdir(lib_dir), sys_mkdir(sub_dir), sys_mkdir(tmp_root), sys_mkdir(real_sym_tgt), sys_exec(["ln", "-s", real_sym_tgt, sym_cache], ""), sys_exec(["ln", "-s", work, sym_work], ""), sys_exec(["ln", "-s", lib_dir, sym_lib], ""), write_file(mod_leaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 10))\n"), write_file(mod_wrap, "(module wrap\n  (export wrap-val)\n  (import sub.leaf)\n  (def wrap-val () (+ (leaf-val) 5)))\n"), write_file(app_script, "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n"), write_file(args_script, "(def xa-cli-main () !io\n  (print (format-sexp (cdr (sys-argv))))\n  0)\n"), write_file(exit_script, "(def xa-cli-main () !io\n  (let ((a (cdr (sys-argv))))\n    (if (null a) 0 (string-to-number (car a)))))\n"), write_file(notc_script, "(def f ((xs (list i64))) -> i64 (len xs))\n(def xa-cli-main () !io\n  (print (str (f (list \"a\" \"b\"))))\n  0)\n"), (lambda cmd_app: (lambda r1: (lambda b1: (lambda bin1: (lambda stamp1: (lambda ok1: (lambda st1: (lambda r2: (lambda stamp2: (lambda ok2: (lambda st2: (write_file(app_script, "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n"), (lambda r3: (lambda b3: (lambda bin3: (lambda ok3: (lambda st3: (write_file(mod_leaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n"), (lambda r4: (lambda b4: (lambda bin4: (lambda ok4: (lambda st4: (lambda r5a: (lambda r5b: (lambda ok5: (lambda st5: (lambda e0: (lambda e1: (lambda e2: (lambda e42: (lambda ok6: (lambda st6: (lambda b7: (lambda bin7: (lambda d7: (lambda bad7: (lambda ok7: (lambda st7: (lambda r8a: (lambda left8a: (lambda r8b: (lambda left8b: (lambda r8c: (lambda left8c: (lambda r8d: (lambda ok8: (lambda st8: (lambda r9a: (lambda r9b: (lambda r9c: (lambda r9e: (lambda dang_sym: (lambda _ds9: (lambda r9j: (lambda r9k: (lambda r9l: (lambda sgid_parent: (lambda _sg1: (lambda _sg2: (lambda r9d: (lambda real_cwd9: (lambda dang_pwd9: (lambda _rc9: (lambda _dp9: (lambda r9f: (lambda r9g: (lambda r9h: (lambda r9i: (lambda r9m: (lambda tgt_cnt: (lambda ok9: (lambda st9: (lambda st13: (lambda r14a: (lambda r14b: (lambda r14c: (lambda b14a: (lambda b14b: (lambda bin14a: (lambda bin14b: (lambda ok14: (lambda st14: (lambda st_final: (xar_rm_temp_dir(work), print(("alien-run self-test: " + str(al_vec_get_or(st_final, 0, 0)) + " passed, " + str(al_vec_get_or(st_final, 1, 1)) + " failed")), (0 if al_num_eq(al_vec_get_or(st_final, 1, 1), 0) else 1))[-1])(xar_st_run_audit_checks(self_exe, cli_abs, comp_abs, base, work, cache_dir, xar_path_join(work, "fast_hello.aln"), st14)))(xar_st_record(ok14, "14. --no-typecheck bypass + cache key separation", ("distinct cache keys" if al_truthy(ok14) else ("rc=" + str(al_vec_get_or(r14a, 0, -1)) + "/" + str(al_vec_get_or(r14b, 0, -1)) + "/" + str(al_vec_get_or(r14c, 0, -1)))), st13)))(((((((((((al_bool((not al_equal(bin14a, bin14b))) if al_truthy(xar_regular_file_p(bin14b)) else None) if al_truthy(xar_regular_file_p(bin14a)) else None) if al_num_eq(al_vec_get_or(b14b, 0, 1), 0) else None) if al_num_eq(al_vec_get_or(b14a, 0, 1), 0) else None) if al_equal(al_vec_get_or(r14c, 1, ""), "2\n") else None) if al_num_eq(al_vec_get_or(r14c, 0, 1), 0) else None) if al_equal(al_vec_get_or(r14b, 1, ""), "2\n") else None) if al_num_eq(al_vec_get_or(r14b, 0, 1), 0) else None) if al_truthy(al_or(xar_str_contains_p(al_vec_get_or(r14a, 2, ""), "Type error"), lambda: xar_str_contains_p(al_vec_get_or(r14a, 1, ""), "Type error"))) else None) if (not al_num_eq(al_vec_get_or(r14a, 0, 0), 0)) else None)))(xar_strip_one_nl(al_vec_get_or(b14b, 1, ""))))(xar_strip_one_nl(al_vec_get_or(b14a, 1, ""))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--no-typecheck", "--build-only", args_script]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--build-only", args_script]))))(xar_st_exec_tmpdir(tmp_root, append(base, ["--no-cache", "--no-typecheck", notc_script]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--no-typecheck", notc_script]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, notc_script]))))(xar_st_run_safety_and_speed(base, work, cache_dir, st9)))(xar_st_record(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", ("rc=" + str(al_vec_get_or(r9a, 0, -1)) + "/" + str(al_vec_get_or(r9c, 0, -1)) + "/" + str(al_vec_get_or(r9e, 0, -1)) + "/" + str(al_vec_get_or(r9g, 0, -1)) + "/" + str(al_vec_get_or(r9h, 0, -1)) + "/" + str(al_vec_get_or(r9i, 0, -1)) + ", target-entries=" + str(tgt_cnt)), st8)))((((((((((((((((((((((((((xar_str_contains_p(al_vec_get_or(r9m, 2, ""), "symlink") if (not al_num_eq(al_vec_get_or(r9m, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9i, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9i, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9h, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9h, 0, 0), 0)) else None) if al_equal(al_vec_get_or(r9g, 1, ""), "val2=42\n") else None) if al_num_eq(al_vec_get_or(r9g, 0, 1), 0) else None) if al_equal(al_vec_get_or(r9f, 1, ""), "(\"dpwd-ok\")\n") else None) if al_num_eq(al_vec_get_or(r9f, 0, 1), 0) else None) if al_equal(al_vec_get_or(r9d, 1, ""), "(\"sgid-ok\")\n") else None) if al_num_eq(al_vec_get_or(r9d, 0, 1), 0) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9l, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9l, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9k, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9k, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9j, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9j, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9e, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9e, 0, 0), 0)) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9c, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9c, 0, 0), 0)) else None) if al_num_eq(tgt_cnt, 0) else None) if al_num_eq(al_vec_get_or(r9b, 0, 1), 0) else None) if al_truthy(xar_str_contains_p(al_vec_get_or(r9a, 2, ""), "symlink")) else None) if (not al_num_eq(al_vec_get_or(r9a, 0, 0), 0)) else None)))(xar_st_dir_entry_count(real_sym_tgt)))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "ghost/../sym_lib/../lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "ghost/../sym_lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, ["--lib-dir", "sym_lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", sym_work], base, ["--lib-dir", "lib", "--cache-dir", cache_dir, "./app.aln"]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && PWD=\"$2\" && export PWD && shift 2 && exec -- \"$@\"", "_", real_cwd9, dang_pwd9], base, ["--cache-dir", "okcache", args_script, "dpwd-ok"]))))(sys_exec(["ln", "-s", xar_path_join(work, "no_such_dir/../real_cwd9"), dang_pwd9], "")))(sys_mkdir(real_cwd9)))(xar_path_join(work, "dangling_pwd9")))(xar_path_join(work, "real_cwd9")))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(sgid_parent, "subcache"), args_script, "sgid-ok"]))))(sys_exec(["chmod", "2755", "--", sgid_parent], "")))(sys_mkdir(sgid_parent)))(xar_path_join(work, "sgid_parent")))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/../sub"), args_script]))))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(work, "ghost/../dang_sym/.."), args_script]))))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/.."), args_script]))))(sys_exec(["ln", "-s", xar_path_join(real_sym_tgt, "nonexistent"), dang_sym], "")))(xar_path_join(work, "dang_sym")))(xar_st_exec(append(base, ["--cache-dir", xar_path_join(work, "ghost/../sym_cache/sub"), args_script]))))(xar_st_exec(append(["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", sym_cache], base, ["--cache-dir", "relcache", args_script]))))(xar_st_exec(append(base, ["--cache-dir", (sym_cache + " "), args_script]))))(xar_st_exec(append(base, ["--cache-dir", sym_cache, args_script]))))(xar_st_record(ok8, "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup", ("leftover=" + str(left8a) + "," + str(left8b) + "," + str(left8c)), st7)))(((((((((((xar_regular_file_p(xar_strip_one_nl(al_vec_get_or(r8d, 1, ""))) if al_num_eq(al_vec_get_or(r8d, 0, 1), 0) else None) if (not al_truthy(xar_dir_p(unused_cache))) else None) if al_num_eq(left8c, 0) else None) if al_equal(al_vec_get_or(r8c, 1, ""), "(\"env-nocache\")\n") else None) if al_num_eq(al_vec_get_or(r8c, 0, 1), 0) else None) if al_num_eq(left8b, 0) else None) if al_num_eq(al_vec_get_or(r8b, 0, 0), 42) else None) if al_num_eq(left8a, 0) else None) if al_equal(al_vec_get_or(r8a, 1, ""), "(\"nocache\")\n") else None) if al_num_eq(al_vec_get_or(r8a, 0, 1), 0) else None)))(xar_st_exec_env_nocache(tmp_root, append(raw_base, ["--cache-dir", cache_dir, "--build-only", args_script]))))(xar_st_dir_entry_count(tmp_root)))(xar_st_exec_env_nocache(tmp_root, append(raw_base, ["--cache-dir", unused_cache, args_script, "env-nocache"]))))(xar_st_dir_entry_count(tmp_root)))(xar_st_exec_tmpdir(tmp_root, append(base, ["--no-cache", exit_script, "42"]))))(xar_st_dir_entry_count(tmp_root)))(xar_st_exec_tmpdir(tmp_root, append(base, ["--no-cache", args_script, "nocache"]))))(xar_st_record(ok7, "7. --build-only direct exec + --no-cache conflict (rc=2)", ("verified" if al_truthy(ok7) else ("rc=" + str(al_vec_get_or(b7, 0, -1)) + "/" + str(al_vec_get_or(d7, 0, -1)) + "/" + str(al_vec_get_or(bad7, 0, -1)))), st6)))((al_bool(al_num_eq(al_vec_get_or(b7, 0, 1), 0)) and (al_bool(al_num_eq(al_vec_get_or(d7, 0, 1), 0)) and (al_equal(al_vec_get_or(d7, 1, ""), "(\"direct\" \"--ok\")\n") and al_bool(al_num_eq(al_vec_get_or(bad7, 0, 0), 2)))))))(xar_st_exec(append(base, ["--build-only", "--no-cache", args_script]))))((xar_st_exec([bin7, "direct", "--ok"]) if (al_num_eq(al_vec_get_or(b7, 0, 1), 0) and al_truthy(xar_abs_path_p(bin7)) and al_truthy(xar_executable_p(bin7))) else [1, "", "", 0])))(xar_strip_one_nl(al_vec_get_or(b7, 1, ""))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--build-only", args_script]))))(xar_st_record(ok6, "6. exact exit code propagation (0, 1, 2, 42)", (str(al_vec_get_or(e0, 0, -1)) + "," + str(al_vec_get_or(e1, 0, -1)) + "," + str(al_vec_get_or(e2, 0, -1)) + "," + str(al_vec_get_or(e42, 0, -1))), st5)))((al_bool(al_num_eq(al_vec_get_or(e0, 0, 1), 0)) and (al_bool(al_num_eq(al_vec_get_or(e1, 0, 0), 1)) and (al_bool(al_num_eq(al_vec_get_or(e2, 0, 0), 2)) and al_bool(al_num_eq(al_vec_get_or(e42, 0, 0), 42)))))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "42"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "2"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "1"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, exit_script, "0"]))))(xar_st_record(ok5, "5. verbatim argument forwarding (--help/--unknown/--)", ("forwarded exact" if al_truthy(ok5) else ("out=" + al_vec_get_or(r5a, 1, ""))), st4)))((al_bool(al_num_eq(al_vec_get_or(r5a, 0, 1), 0)) and (al_equal(al_vec_get_or(r5a, 1, ""), "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") and (al_bool(al_num_eq(al_vec_get_or(r5b, 0, 1), 0)) and al_equal(al_vec_get_or(r5b, 1, ""), "(\"--help\")\n"))))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, "--", args_script, "--help"]))))(xar_st_exec(append(base, ["--cache-dir", cache_dir, args_script, "--help", "--unknown", "-h", "--", "-j", "4"]))))(xar_st_record(ok4, "4. cache invalidation on transitive module change", ("new cache key" if al_truthy(ok4) else ("out=" + al_vec_get_or(r4, 1, ""))), st3)))((al_bool(al_num_eq(al_vec_get_or(r4, 0, 1), 0)) and (al_equal(al_vec_get_or(r4, 1, ""), "val2=42\n") and al_bool((not al_equal(bin4, bin3)))))))(xar_trim(al_vec_get_or(b4, 1, ""))))(xar_st_exec(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]))))(xar_st_exec(cmd_app)))[-1])(xar_st_record(ok3, "3. cache invalidation on script change", ("new cache key" if al_truthy(ok3) else ("out=" + al_vec_get_or(r3, 1, ""))), st2)))((al_bool(al_num_eq(al_vec_get_or(r3, 0, 1), 0)) and (al_equal(al_vec_get_or(r3, 1, ""), "val2=15\n") and al_bool((not al_equal(bin3, bin1)))))))(xar_trim(al_vec_get_or(b3, 1, ""))))(xar_st_exec(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]))))(xar_st_exec(cmd_app)))[-1])(xar_st_record(ok2, "2. warm cache hit (reused + faster)", ("warm=" + xar_format_ms(al_vec_get_or(r2, 3, 0)) + "ms vs cold=" + xar_format_ms(al_vec_get_or(r1, 3, 0)) + "ms"), st1)))((al_bool(al_num_eq(al_vec_get_or(r2, 0, 1), 0)) and (al_equal(al_vec_get_or(r2, 1, ""), "val=15\n") and (al_bool((al_len(stamp1) > 0)) and (al_equal(stamp1, stamp2) and al_bool((al_vec_get_or(r2, 3, 0) < al_vec_get_or(r1, 3, 0)))))))))(xar_st_inode_stamp(bin1)))(xar_st_exec(cmd_app)))(xar_st_record(ok1, "1. cold compile + transitive --lib-dir import", ("cold=" + xar_format_ms(al_vec_get_or(r1, 3, 0)) + "ms"), [0, 0])))(((((xar_regular_file_p((bin1 + ".sha256")) if al_truthy(xar_regular_file_p(bin1)) else None) if al_num_eq(al_vec_get_or(b1, 0, 1), 0) else None) if al_equal(al_vec_get_or(r1, 1, ""), "val=15\n") else None) if al_num_eq(al_vec_get_or(r1, 0, 1), 0) else None)))(xar_st_inode_stamp(bin1)))(xar_trim(al_vec_get_or(b1, 1, ""))))(xar_st_exec(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]))))(xar_st_exec(cmd_app)))(append(base, ["--lib-dir", lib_dir, "--cache-dir", cache_dir, app_script])))[-1])(xar_path_join(work, "notc.aln")))(xar_path_join(work, "exit_code.aln")))(xar_path_join(work, "args.aln")))(xar_path_join(work, "app.aln")))(xar_path_join(lib_dir, "wrap.aln")))(xar_path_join(sub_dir, "leaf.aln")))(xar_path_join(work, "unused_nocache_dir")))(xar_path_join(work, "sym_lib")))(xar_path_join(work, "sym_work")))(xar_path_join(work, "sym_cache")))(xar_path_join(work, "real_cache")))(xar_path_join(work, "tmproot")))(xar_path_join(work, "cache")))(xar_path_join(lib_dir, "sub")))(xar_path_join(work, "lib")))((append(["/usr/bin/env", "-u", "ALIEN_SCRIPT_NO_CACHE"], raw_base) if al_equal(xar_getenv(proc_env, "ALIEN_SCRIPT_NO_CACHE"), "1") else raw_base)))(xar_st_base_cmd(self_exe, cli_abs, comp_abs, gc_size)))((comp_rp if (not (comp_rp is None)) else compiler)))((cli_rp if (not (cli_rp is None)) else cli)))(xar_realpath(compiler)))(xar_realpath(cli)))(al_map_get_or(opts, "gc-size", None)))(xar_load_proc_env()))
 
 # Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test.
 # !caps: (!io !fs !exec !try)
@@ -1853,5 +2355,5 @@ def xa_cli_main() -> int:
     if (args is None):
         return xar_err("no script given (use --help for usage)", 2)
     else:
-        return xar_let_ok_with(e(xar_err(e, 2)), (opts(xar_parse_args_loop(args, xar_default_opts())))(), (xar_print_help() if al_truthy(al_map_get_or(opts, "help", None)) else ((lambda self_exe: (lambda self_dir: (lambda mnts: xar_run_self_test(opts, self_exe, self_dir, mnts))(xar_load_mountinfo()))((xar_dirname(self_exe) if al_truthy(xar_abs_path_p(self_exe)) else "")))(xar_real_self_exe(argv0)) if al_truthy(al_map_get_or(opts, "self-test", None)) else (xar_err("--build-only cannot be combined with --no-cache", 2) if (al_truthy(al_map_get_or(opts, "build-only", None)) and al_truthy(al_map_get_or(opts, "no-cache", None))) else (xar_err("missing <script.aln> (use --help for usage)", 2) if (al_map_get_or(opts, "script", None) is None) else (lambda script_path: (xar_err("invalid script path", 1) if (al_num_eq(al_len(script_path), 0) or al_truthy(xar_has_bad_ctrl_p(script_path))) else (xar_err(("script file not found or not a regular file: " + script_path), 1) if (not al_truthy(xar_regular_file_p(script_path))) else (lambda self_dir, proc_env, proc_st, mnts: xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, ["alien"], ["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(al_map_get_or(opts, "compiler", None), self_dir, ["alien-compiler", "xa_stage2"], ["build/alien-compiler"], "compiler", "--compiler", mnts))), (lambda repo_root: xar_let_ok_with(e(xar_err(e, 1)), (lib_dir(xar_resolve_lib_dir(al_map_get_or(opts, "lib-dir", None), repo_root)))(), (lambda env_no_cache: (lambda no_cache: (xar_run_no_cache(opts, cli, compiler, lib_dir) if al_truthy(no_cache) else xar_run_cached(opts, cli, compiler, lib_dir, repo_root, proc_env, proc_st, mnts)))(al_or(al_map_get_or(opts, "no-cache", None), lambda: (al_bool((not al_truthy(al_map_get_or(opts, "build-only", None)))) if al_truthy(env_no_cache) else None))))(al_equal(xar_getenv(proc_env, "ALIEN_SCRIPT_NO_CACHE"), "1"))))(xar_detect_repo_root(self_dir, cli))))(xar_real_self_dir(argv0), xar_load_proc_env(), xar_load_proc_status(), xar_load_mountinfo()))))(al_map_get_or(opts, "script", "")))))))
+        return xar_let_ok_with(e(xar_err(e, 2)), (opts(xar_parse_args_loop(args, xar_default_opts())))(), (xar_print_help() if al_truthy(al_map_get_or(opts, "help", None)) else ((lambda self_exe: (lambda self_dir: (lambda mnts: xar_run_self_test(opts, self_exe, self_dir, mnts))(xar_load_mountinfo()))((xar_dirname(self_exe) if al_truthy(xar_abs_path_p(self_exe)) else "")))(xar_real_self_exe(argv0)) if al_truthy(al_map_get_or(opts, "self-test", None)) else (xar_err("--build-only cannot be combined with --no-cache", 2) if (al_truthy(al_map_get_or(opts, "build-only", None)) and al_truthy(al_map_get_or(opts, "no-cache", None))) else (xar_err("missing <script.aln> (use --help for usage)", 2) if (al_map_get_or(opts, "script", None) is None) else (lambda script_path: (xar_err("invalid script path", 1) if (al_num_eq(al_len(script_path), 0) or al_truthy(xar_has_bad_ctrl_p(script_path))) else (xar_err(("script file not found or not a regular file: " + script_path), 1) if (not al_truthy(xar_regular_file_p(script_path))) else (lambda self_dir, proc_env, proc_st, mnts: xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, ["alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(al_map_get_or(opts, "compiler", None), self_dir, ["alien-compiler", "xa_stage2"], "compiler", "--compiler", mnts))), (lambda repo_root: xar_let_ok_with(e(xar_err(e, 1)), (lib_dir(xar_resolve_lib_dir(al_map_get_or(opts, "lib-dir", None), repo_root)))(), (lambda env_no_cache: (lambda no_cache: (xar_run_no_cache(opts, cli, compiler, lib_dir) if al_truthy(no_cache) else xar_run_cached(opts, cli, compiler, lib_dir, repo_root, proc_env, proc_st, mnts)))(al_or(al_map_get_or(opts, "no-cache", None), lambda: (al_bool((not al_truthy(al_map_get_or(opts, "build-only", None)))) if al_truthy(env_no_cache) else None))))(al_equal(xar_getenv(proc_env, "ALIEN_SCRIPT_NO_CACHE"), "1"))))(xar_detect_repo_root(self_dir, cli))))(xar_real_self_dir(argv0), xar_load_proc_env(), xar_load_proc_status(), xar_load_mountinfo()))))(al_map_get_or(opts, "script", "")))))))
 

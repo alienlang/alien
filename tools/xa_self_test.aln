@@ -14656,17 +14656,26 @@
   (let ((r (xat-rg-known-check-loop all dir "")))
     (if (equal r "") nil r)))
 
-;; Build work units for one case across LPT priority buckets: m4b, air, air-o2, a64, o2, leg(o1+gc64k+eval).
+;; Detect potentially heavy regression cases (large source or >=10000 loop/size literals) for LPT front-loading.
+(def xat-rg-heavy-src-p (src)
+  (or (fx>= (len src) 1200)
+      (fx>= (string-find src "0000" 0) 0)))
+
+;; Prepend a unit onto bucket index `bidx` of the 14-slot LPT bucket vector.
+(def xat-rg-push-bkt (bkts bidx unit)
+  (put bkts bidx (cons unit (at bkts bidx))))
+
+;; Flatten the 14-slot LPT bucket vector (0..13, heaviest first) into one ordered work-unit list.
+(def xat-rg-flatten-bkts (bkts idx acc)
+  (if (fx< idx 0)
+    acc
+    (xat-rg-flatten-bkts bkts (fx- idx 1) (xat-rev-prepend (at bkts idx) acc))))
+
+;; Build work units for one case across 14 LPT priority buckets (heavy eval/a64/air/air-o2/m4b/o2/leg first, then normal, with fast eval last).
 ;; Unit vector layout: #(rg uid kind name lp exp cerr sub modes known)
-(def xat-rg-prepare-loop (files dir kmap qemu specs-rev u-m4b u-air u-airo2 u-a64 u-o2 u-leg) !fs
+(def xat-rg-prepare-loop (files dir kmap qemu specs-rev bkts) !fs
   (if (null files)
-    (let* ((u0 (xat-rev-prepend u-leg nil))
-           (u1 (xat-rev-prepend u-o2 u0))
-           (u2 (xat-rev-prepend u-a64 u1))
-           (u3 (xat-rev-prepend u-airo2 u2))
-           (u4 (xat-rev-prepend u-air u3))
-           (u5 (xat-rev-prepend u-m4b u4)))
-      (values (reverse specs-rev) u5))
+    (values (reverse specs-rev) (xat-rg-flatten-bkts bkts 13 nil))
     (let* ((f (car files))
            (name (sub f 0 (fx- (len f) 4)))
            (lp (xat-path-join dir f))
@@ -14677,13 +14686,11 @@
         ((not (xat-startswith hdr ";; regress:"))
          (let ((pe (cat "regress " name ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')")))
            (xat-rg-prepare-loop (cdr files) dir kmap qemu
-             (cons (vec f name lp nil "" nil "" nil pe) specs-rev)
-             u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+             (cons (vec f name lp nil "" nil "" nil pe) specs-rev) bkts)))
         ((not (xat-stat-exists ep))
          (let ((pe (cat "regress " name ": missing " name ".expected")))
            (xat-rg-prepare-loop (cdr files) dir kmap qemu
-             (cons (vec f name lp nil "" nil "" nil pe) specs-rev)
-             u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+             (cons (vec f name lp nil "" nil "" nil pe) specs-rev) bkts)))
         (t
          (let* ((mpos (string-find hdr "modes=" 0))
                 (mres (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil))
@@ -14692,13 +14699,11 @@
              ((not (null (car mres)))
               (let ((pe (cat "regress " name ": bad header modes: " (car mres))))
                 (xat-rg-prepare-loop (cdr files) dir kmap qemu
-                  (cons (vec f name lp nil exp nil "" nil pe) specs-rev)
-                  u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+                  (cons (vec f name lp nil exp nil "" nil pe) specs-rev) bkts)))
              ((null (cdr mres))
               (let ((pe (cat "regress " name ": no modes would execute")))
                 (xat-rg-prepare-loop (cdr files) dir kmap qemu
-                  (cons (vec f name lp nil exp nil "" nil pe) specs-rev)
-                  u-m4b u-air u-airo2 u-a64 u-o2 u-leg)))
+                  (cons (vec f name lp nil exp nil "" nil pe) specs-rev) bkts)))
              (t
               (let* ((modes (xat-rg-effective-modes (cdr mres)))
                      (known (let ((kv (get kmap name))) (if (null kv) nil kv)))
@@ -14707,31 +14712,40 @@
                      (sub (if cerr (xat-trim (sub exp 14 (len exp))) "")))
                 (if (not (null stale))
                   (xat-rg-prepare-loop (cdr files) dir kmap qemu
-                    (cons (vec f name lp modes exp cerr sub known stale) specs-rev)
-                    u-m4b u-air u-airo2 u-a64 u-o2 u-leg)
+                    (cons (vec f name lp modes exp cerr sub known stale) specs-rev) bkts)
                   (let* ((spec (vec f name lp modes exp cerr sub known nil))
-                         (has-leg (or (xat-rg-has modes "o1") (xat-rg-has modes "gc64k") (xat-rg-has modes "eval")))
-                         (n-m4b (if (xat-rg-has modes "m4b")
-                                  (cons (vec 'rg (cat name ":m4b") 'm4b name lp exp cerr sub modes known) u-m4b)
-                                  u-m4b))
-                         (n-air (if (xat-rg-has modes "air")
-                                  (cons (vec 'rg (cat name ":air") 'air name lp exp cerr sub modes known) u-air)
-                                  u-air))
-                         (n-ao2 (if (xat-rg-has modes "air-o2")
-                                  (cons (vec 'rg (cat name ":air-o2") 'air-o2 name lp exp cerr sub modes known) u-airo2)
-                                  u-airo2))
-                         (n-a64 (if (and (xat-rg-has modes "a64") (not (equal qemu "")))
-                                  (cons (vec 'rg (cat name ":a64") 'a64 name lp exp cerr sub modes known) u-a64)
-                                  u-a64))
-                         (n-o2 (if (xat-rg-has modes "o2")
-                                 (cons (vec 'rg (cat name ":o2") 'o2 name lp exp cerr sub modes known) u-o2)
-                                 u-o2))
-                         (n-leg (if has-leg
-                                  (cons (vec 'rg (cat name ":leg") 'leg name lp exp cerr sub modes known) u-leg)
-                                  u-leg)))
+                         (heavy (and (not cerr) (xat-rg-heavy-src-p src)))
+                         (has-leg (or (xat-rg-has modes "o1") (xat-rg-has modes "gc64k")))
+                         (b1 (if (xat-rg-has modes "eval")
+                               (xat-rg-push-bkt bkts (if heavy 0 13)
+                                 (vec 'rg (cat name ":eval") 'eval name lp exp cerr sub modes known))
+                               bkts))
+                         (b2 (if (and (xat-rg-has modes "a64") (not (equal qemu "")))
+                               (xat-rg-push-bkt b1 (if heavy 1 7)
+                                 (vec 'rg (cat name ":a64") 'a64 name lp exp cerr sub modes known))
+                               b1))
+                         (b3 (if (xat-rg-has modes "air")
+                               (xat-rg-push-bkt b2 (if heavy 2 8)
+                                 (vec 'rg (cat name ":air") 'air name lp exp cerr sub modes known))
+                               b2))
+                         (b4 (if (xat-rg-has modes "air-o2")
+                               (xat-rg-push-bkt b3 (if heavy 3 9)
+                                 (vec 'rg (cat name ":air-o2") 'air-o2 name lp exp cerr sub modes known))
+                               b3))
+                         (b5 (if (xat-rg-has modes "m4b")
+                               (xat-rg-push-bkt b4 (if heavy 4 10)
+                                 (vec 'rg (cat name ":m4b") 'm4b name lp exp cerr sub modes known))
+                               b4))
+                         (b6 (if (xat-rg-has modes "o2")
+                               (xat-rg-push-bkt b5 (if heavy 5 11)
+                                 (vec 'rg (cat name ":o2") 'o2 name lp exp cerr sub modes known))
+                               b5))
+                         (b7 (if has-leg
+                               (xat-rg-push-bkt b6 (if heavy 6 12)
+                                 (vec 'rg (cat name ":leg") 'leg name lp exp cerr sub modes known))
+                               b6)))
                     (xat-rg-prepare-loop (cdr files) dir kmap qemu
-                      (cons spec specs-rev)
-                      n-m4b n-air n-ao2 n-a64 n-o2 n-leg))))))))))))
+                      (cons spec specs-rev) b7))))))))))))
 
 ;; Prepare Phase 23 corpus once: returns #(err msg) or #(ok case-specs units qemu kerr).
 (def xat-rg-prepare (cfg td) (!fs !exec)
@@ -14748,7 +14762,9 @@
           (vec 'err (if (null kerr)
                       (cat "Regress: 0 cases found in '" dir "' (empty corpus is a failure)")
                       kerr))
-          (bind (specs units) (xat-rg-prepare-loop sorted dir kmap qemu nil nil nil nil nil nil nil)
+          (bind (specs units)
+            (xat-rg-prepare-loop sorted dir kmap qemu nil
+              (vec nil nil nil nil nil nil nil nil nil nil nil nil nil nil))
             (vec 'ok specs units qemu kerr)))))))
 
 ;; Verify that an expected-compile-error regression case actually failed compilation and emitted the required substring `sub`.
@@ -14758,56 +14774,54 @@
     ((xat-contains comb sub) nil)
     (t (cat label " compile failed without '" sub "': " (xat-trunc comb 200)))))
 
-;; Execute the legacy unit (o1 + gc64k sharing ONE O1 compile, plus eval).
+;; Execute the standalone eval regression unit for one case without requiring a compiler daemon.
+(def xat-rg-exec-eval (eval-bin name lp exp cerr sub) (!fs !exec)
+  (list
+    (cons "eval"
+      (xat-rg-note-line name "eval"
+        (cond
+          ((or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
+           (cat "regress " name " eval: alien-eval binary '" eval-bin "' not found (part of the toolchain; cannot skip)"))
+          (cerr
+           (xat-rg-expect-eval-cerr (list eval-bin "--eval-file" lp "--call" "main") sub (cat "regress " name " eval")))
+          (t
+           (xat-rg-expect-line (list eval-bin "--eval-file" lp "--call" "main") exp (cat "regress " name " eval"))))))))
+
+;; Execute the legacy unit (o1 + gc64k sharing ONE O1 compile).
 ;; Returns (values pairs dm-healthy).
-(def xat-rg-exec-leg (dm comp eval-bin td name lp exp cerr sub modes) (!fs !net !exec)
+(def xat-rg-exec-leg (dm comp td name lp exp cerr sub modes) (!fs !net !exec)
   (let* ((m-o1 (xat-rg-has modes "o1"))
          (m-gc (xat-rg-has modes "gc64k"))
-         (m-ev (xat-rg-has modes "eval"))
          (b1 (xat-path-join td (cat "rg_" name "_o1"))))
-    (bind (res-o1-gc h1)
-      (if (or m-o1 m-gc)
-        (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b1 nil)
-          ;; If COMPILE-ERROR substring missed daemon's stripped error text, re-verify via cold compile.
-          (bind (ok1 comb1)
-            (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
-              (xat-dm-cold-compile comp lp b1 nil)
-              (values ok0 comb0))
-            (let* ((r-o1
-                     (if m-o1
-                       (cons "o1"
-                         (xat-rg-note-line name "O1"
-                           (cond
-                             (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " -O1")))
-                             ((not ok1) (cat "regress " name " -O1 failed: " (xat-trunc comb1 240)))
-                             (t (xat-rg-expect-line (list b1 "--call" "main") exp (cat "regress " name " -O1"))))))
-                       nil))
-                   (r-gc
-                     (if m-gc
-                       (cons "gc64k"
-                         (xat-rg-note-line name "GC64K"
-                           (cond
-                             (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " GC64K")))
-                             ((not ok1) (cat "regress " name " GC64K failed: " (xat-trunc comb1 240)))
-                             (t (xat-rg-expect-line (list b1 "--gc-size" "65536" "--call" "main") exp (cat "regress " name " GC64K"))))))
-                       nil)))
-              (xat-safe-unlink b1)
-              (let ((acc1 (if (null r-gc) nil (list r-gc))))
-                (values (if (null r-o1) acc1 (cons r-o1 acc1)) dmh)))))
-        (values nil (not (null dm))))
-      (let ((r-ev
-              (if m-ev
-                (cons "eval"
-                  (xat-rg-note-line name "eval"
-                    (cond
-                      ((or (equal eval-bin "") (null (xat-stat-exists eval-bin)))
-                       (cat "regress " name " eval: alien-eval binary '" eval-bin "' not found (part of the toolchain; cannot skip)"))
-                      (cerr
-                       (xat-rg-expect-eval-cerr (list eval-bin "--eval-file" lp "--call" "main") sub (cat "regress " name " eval")))
-                      (t
-                       (xat-rg-expect-line (list eval-bin "--eval-file" lp "--call" "main") exp (cat "regress " name " eval"))))))
-                nil)))
-        (values (if (null r-ev) res-o1-gc (xat-append-list res-o1-gc (list r-ev))) h1)))))
+    (if (or m-o1 m-gc)
+      (bind (ok0 comb0 dmh) (xat-dm-compile-ex dm comp lp b1 nil)
+        ;; If COMPILE-ERROR substring missed daemon's stripped error text, re-verify via cold compile.
+        (bind (ok1 comb1)
+          (if (and cerr (not ok0) (not (null dm)) (not (xat-contains comb0 sub)))
+            (xat-dm-cold-compile comp lp b1 nil)
+            (values ok0 comb0))
+          (let* ((r-o1
+                   (if m-o1
+                     (cons "o1"
+                       (xat-rg-note-line name "O1"
+                         (cond
+                           (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " -O1")))
+                           ((not ok1) (cat "regress " name " -O1 failed: " (xat-trunc comb1 240)))
+                           (t (xat-rg-expect-line (list b1 "--call" "main") exp (cat "regress " name " -O1"))))))
+                     nil))
+                 (r-gc
+                   (if m-gc
+                     (cons "gc64k"
+                       (xat-rg-note-line name "GC64K"
+                         (cond
+                           (cerr (xat-rg-check-cerr-res ok1 comb1 sub (cat "regress " name " GC64K")))
+                           ((not ok1) (cat "regress " name " GC64K failed: " (xat-trunc comb1 240)))
+                           (t (xat-rg-expect-line (list b1 "--gc-size" "65536" "--call" "main") exp (cat "regress " name " GC64K"))))))
+                     nil)))
+            (xat-safe-unlink b1)
+            (let ((acc1 (if (null r-gc) nil (list r-gc))))
+              (values (if (null r-o1) acc1 (cons r-o1 acc1)) dmh)))))
+      (values nil (not (null dm))))))
 
 ;; Compile and execute one regression case in `-O2` mode (using the daemon with cold-compile fallback on error-text mismatches) and clean up the binary.
 (def xat-rg-exec-o2 (dm comp td name lp exp cerr sub) (!fs !net !exec)
@@ -14848,8 +14862,10 @@
         (modes (at unit 8))
         (known (at unit 9)))
     (cond
+      ((eq kind 'eval)
+       (cons (xat-rg-exec-eval eval-bin name lp exp cerr sub) (not (null dm))))
       ((eq kind 'leg)
-       (bind (ps h) (xat-rg-exec-leg dm comp eval-bin td name lp exp cerr sub modes)
+       (bind (ps h) (xat-rg-exec-leg dm comp td name lp exp cerr sub modes)
          (cons ps h)))
       ((eq kind 'o2)
        (bind (ps h) (xat-rg-exec-o2 dm comp td name lp exp cerr sub)
@@ -14872,9 +14888,9 @@
   (let ((kind (at unit 2))
         (modes (at unit 8)))
     (cond
+      ((eq kind 'eval) (list (cons "eval" (cons msg nil))))
       ((eq kind 'leg)
-       (let* ((a (if (xat-rg-has modes "eval") (list (cons "eval" (cons msg nil))) nil))
-              (b (if (xat-rg-has modes "gc64k") (cons (cons "gc64k" (cons msg nil)) a) a)))
+       (let ((b (if (xat-rg-has modes "gc64k") (list (cons "gc64k" (cons msg nil))) nil)))
          (if (xat-rg-has modes "o1") (cons (cons "o1" (cons msg nil)) b) b)))
       ((eq kind 'o2) (list (cons "o2" (cons msg nil))))
       (t (list (cons (xat-rg-kind-to-air-mode kind) (cons msg nil)))))))

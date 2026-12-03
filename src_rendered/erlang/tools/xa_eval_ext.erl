@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 741 fns, 0 structs | 124 effectful]
+% [Alien pure view (erlang) | 764 fns, 0 structs | 139 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_crash_tag/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_make_clo_cd/8, xae_make_clo_t/10, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_env_lookup/3, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_adjust_down_msg/2, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_max_depth/1, xae_eval_nt_raw/3, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq/3, xae_eval_args_loop/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds/6, xae_bind_pairs/2, xae_eval_letstar_bnds/3, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_eval_case_clauses/4, xae_cond_default_p/3, xae_eval_cond_clauses/3, xae_eval_and/3, xae_eval_let_bnds_hd/4, xae_eval_or/3, xae_eval_catch/3, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/4, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_in/2, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_match_first_arm/5, xae_recv_stash_restore/3, xae_recv_match_loop/9, xae_eval_recv_match/3, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps/4, xae_eval_raw/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_scan_body/6, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/5, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_loop/6, xae_mtp_lambda/4, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/4, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/8, xae_print_result/2, xae_cli_has_flag/2, xae_cli_eval_file/4, xae_cli_eval_expr/2, xa_cli_main/0, al_toplevel/0]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_crash_tag/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_adjust_down_msg/2, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_max_depth/1, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds/6, xae_bind_pairs/2, xae_eval_letstar_bnds/3, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_let_bnds_hd/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_in/2, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_match_first_arm_d/6, xae_recv_match_first_arm/5, xae_recv_stash_restore/3, xae_recv_match_loop_d/10, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_scan_body/6, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/5, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_loop/6, xae_mtp_lambda/4, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/4, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/8, xae_print_result/2, xae_cli_has_flag/2, xae_cli_eval_file/4, xae_cli_eval_expr/2, xa_cli_main/0, al_toplevel/0]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -113,17 +113,33 @@ xae_to_fix61(N) ->
 %% Interpreted closures and builtins are represented as native 0-arg pure closures
 %% returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 %% all behave with 100% exact parity without tag collisions or escaping effects.
+%% Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type.
+% -spec xae_clo_flags(any(), any(), any(), any(), any()) -> integer().
+xae_clo_flags(Reqs, Ens, Decs, Ptypes, Rt) ->
+    F0 = case ((not (Reqs =:= nil orelse Reqs =:= [])) orelse (not (Ens =:= nil orelse Ens =:= [])) orelse (not (Decs =:= nil orelse Decs =:= []))) of
+        true -> 1;
+        false -> 0
+    end,
+    F1 = case (not (Ptypes =:= nil orelse Ptypes =:= [])) of
+        true -> (F0 bor 2);
+        false -> F0
+    end,
+    HasRt = ((not (Rt =:= nil orelse Rt =:= [])) andalso ((Rt =:= "any") orelse (Rt =:= "bool") orelse (not al_truthy(xae_pt_trivial_p(Rt))))),
+    case al_truthy(HasRt) of
+        true -> (F1 bor 4);
+        false -> F1
+    end.
+
+%% Builds an interpreted closure carrying contracts plus parameter/return runtime type guards in a uniform 12-slot vector.
+% -spec xae_make_clo_t(any(), any(), xae_lenv(), list(), any(), any(), any(), any(), any(), any()) -> xae_callable().
+xae_make_clo_t(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt) ->
+    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt, xae_clo_flags(Reqs, Ens, Decs, Ptypes, Rt)]),
+    fun() -> Desc end.
+
 %% Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
 % -spec xae_make_clo_cd(any(), any(), xae_lenv(), list(), any(), any(), any(), any()) -> xae_callable().
 xae_make_clo_cd(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs) ->
-    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs]),
-    fun() -> Desc end.
-
-%% Builds an interpreted closure carrying contracts plus parameter/return runtime type guards.
-% -spec xae_make_clo_t(any(), any(), xae_lenv(), list(), any(), any(), any(), any(), any(), any()) -> xae_callable().
-xae_make_clo_t(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt) ->
-    Desc = al_vec(['xae-clo', Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, Ptypes, Rt]),
-    fun() -> Desc end.
+    xae_make_clo_t(Params, Body, Lenv, Genv, Name, Reqs, Ens, Decs, nil, nil).
 
 %% Builds an interpreted closure with requires/ensures contracts and no decreases or type guards.
 % -spec xae_make_clo_c(any(), any(), xae_lenv(), list(), any(), any(), any()) -> xae_callable().
@@ -241,6 +257,11 @@ xae_genv_nest_try(Genv) ->
 xae_genv_arena_depth(Genv) ->
     al_at(Genv, 15).
 
+%% Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths.
+% -spec xae_genv_hot_redef(list()) -> integer().
+xae_genv_hot_redef(Genv) ->
+    al_at(Genv, 16).
+
 %% Returns updated evaluator state with a replaced global binding map.
 % -spec xae_genv_with_bindings(list(), xae_sym_map()) -> list().
 xae_genv_with_bindings(Genv, Nb) ->
@@ -345,10 +366,22 @@ xae_env_lookup(Sym, Lenv, Genv) ->
             end
     end.
 
-%% Inserts or overwrites a top-level symbol binding in the threaded global environment.
+%% Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
+% -spec xae_hot_bi_p(atom()) -> boolean().
+xae_hot_bi_p(Sym) ->
+    case Sym of
+        AlCase_1 when AlCase_1 =:= '='; AlCase_1 =:= '-'; AlCase_1 =:= '+'; AlCase_1 =:= '*'; AlCase_1 =:= '<'; AlCase_1 =:= '>'; AlCase_1 =:= '<='; AlCase_1 =:= '>='; AlCase_1 =:= cons; AlCase_1 =:= car; AlCase_1 =:= cdr; AlCase_1 =:= list; AlCase_1 =:= apply; AlCase_1 =:= funcall; AlCase_1 =:= null; AlCase_1 =:= 'not'; AlCase_1 =:= eq; AlCase_1 =:= 'fx+'; AlCase_1 =:= 'fx-'; AlCase_1 =:= 'fx='; AlCase_1 =:= 'fx<'; AlCase_1 =:= 'fx>'; AlCase_1 =:= 'fx<='; AlCase_1 =:= 'fx>='; AlCase_1 =:= 'f64+'; AlCase_1 =:= 'f64-' -> true;
+        _ -> nil
+    end.
+
+%% Inserts or overwrites a top-level symbol binding in the threaded global environment, invalidating hot-builtin fast paths if needed.
 % -spec xae_env_define_global(atom(), any(), list()) -> list().
 xae_env_define_global(Sym, Val, Genv) ->
-    xae_genv_with_bindings(Genv, al_put(xae_genv_bindings(Genv), Sym, Val)).
+    G1 = xae_genv_with_bindings(Genv, al_put(xae_genv_bindings(Genv), Sym, Val)),
+    case ((xae_genv_hot_redef(G1) =:= 0) andalso al_truthy(xae_hot_bi_p(Sym))) of
+        true -> al_put(G1, 16, 1);
+        false -> G1
+    end.
 
 %% Tests whether every element of a proper list satisfies a predicate (tail-recursive).
 % -spec xae_list_all_p(xae_pred(A), list(A)) -> boolean().
@@ -1628,37 +1661,63 @@ xae_max_depth(Genv) ->
         false -> 12000
     end.
 
+%% Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
+% -spec xae_sync_depth(list(), integer()) -> list().
+xae_sync_depth(Genv, D) ->
+    case (D =:= xae_genv_depth(Genv)) of
+        true -> Genv;
+        false -> xae_genv_with_depth(Genv, D)
+    end.
+
+%% Restores original genv slot 8 after a cold helper returns `(values v ng)` from a depth-synced call.
+% -spec xae_unsync_depth(list(), list(), list()) -> list().
+xae_unsync_depth(Genv, GSync, Ng) ->
+    case (Ng =:= GSync) of
+        true -> Genv;
+        false ->
+            D0 = xae_genv_depth(Genv),
+            case (D0 =:= xae_genv_depth(Ng)) of
+                true -> Ng;
+                false -> xae_genv_with_depth(Ng, D0)
+            end
+    end.
+
+%% Fast non-tail evaluation threading unboxed depth `d` without allocating a genv copy per subexpression.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_nt_raw_d(any(), any(), any(), integer()) -> any().
+xae_eval_nt_raw_d(Expr, Lenv, Genv, D) ->
+    case (is_list(Expr) andalso Expr =/= []) of
+        true ->
+            case (D >= xae_max_depth(Genv)) of
+                true -> xae_raise("Maximum recursion depth exceeded");
+                false -> xae_eval_raw_d(Expr, Lenv, Genv, al_wrap((D + 1)))
+            end;
+        false -> xae_eval_raw_d(Expr, Lenv, Genv, D)
+    end.
+
 %% Non-tail evaluation: bounds native recursion depth (clean LispError instead of
 %% SIGSEGV) and isolates pending typed-return checks of the enclosing tail chain.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval_nt_raw(Expr, Lenv, Genv) ->
-    case (is_list(Expr) andalso Expr =/= []) of
-        true ->
-            D = xae_genv_depth(Genv),
-            case (D >= xae_max_depth(Genv)) of
-                true -> xae_raise("Maximum recursion depth exceeded");
-                false ->
-                    Deeper = xae_genv_with_depth(Genv, al_wrap((D + 1))),
-                    {values, V, Ng} = xae_eval_raw(Expr, Lenv, Deeper),
-                    {values, V, case (Ng =:= Deeper) of
-    true -> Genv;
-    false -> xae_genv_with_depth(Ng, D)
-end}
-            end;
-        false -> xae_eval_raw(Expr, Lenv, Genv)
+    xae_eval_nt_raw_d(Expr, Lenv, Genv, xae_genv_depth(Genv)).
+
+%% Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_nt_d(any(), any(), any(), integer()) -> any().
+xae_eval_nt_d(Expr, Lenv, Genv, D) ->
+    case is_atom(Expr) of
+        true -> {values, xae_env_lookup(Expr, Lenv, Genv), Genv};
+        false -> case (is_list(Expr) andalso Expr =/= []) of
+            true -> {values, V, Ng} = xae_eval_nt_raw_d(Expr, Lenv, Genv, D),
+            {values, xae_single(V), Ng};
+            false -> {values, Expr, Genv}
+        end
     end.
 
 %% Evaluates atoms directly and truncates any multi-value expression result to its first value.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval_nt(Expr, Lenv, Genv) ->
-    case is_atom(Expr) of
-        true -> {values, xae_single(xae_env_lookup(Expr, Lenv, Genv)), Genv};
-        false -> case (is_list(Expr) andalso Expr =/= []) of
-            true -> {values, V, Ng} = xae_eval_nt_raw(Expr, Lenv, Genv),
-            {values, xae_single(V), Ng};
-            false -> {values, Expr, Genv}
-        end
-    end.
+    xae_eval_nt_d(Expr, Lenv, Genv, xae_genv_depth(Genv)).
 
 %% Non-tail closure application from a builtin (pmap, xa-try, ...).
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -1667,8 +1726,8 @@ xae_apply_nt(Fn, Args, Genv) ->
     case (D >= xae_max_depth(Genv)) of
         true -> xae_raise("Maximum recursion depth exceeded");
         false ->
-            {values, V, Ng} = xae_apply_tail(Fn, Args, xae_genv_with_depth(Genv, al_wrap((D + 1)))),
-            {values, xae_single(V), xae_genv_with_depth(Ng, D)}
+            {values, V, Ng} = xae_apply_tail_d(Fn, Args, Genv, al_wrap((D + 1))),
+            {values, xae_single(V), Ng}
     end.
 
 %% Task boundary (pmap, pmap-vec, pfold, force, par-let): like the compiled runtime's task barrier a (return-val ...) inside a task body
@@ -1692,46 +1751,62 @@ xae_apply_task_nt(Fn, Args, Genv) ->
             {values, xae_single(V), xae_genv_with_depth(Ng, D)}
     end.
 
-%% Evaluates an implicit progn body sequentially, preserving tail position and multi-values for the last form.
+%% Evaluates an implicit progn body sequentially with explicit unboxed depth `d`, preserving tail position on the last form.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_seq(Forms, Lenv, Genv) ->
+% -spec xae_eval_seq_d(any(), any(), any(), integer()) -> any().
+xae_eval_seq_d(Forms, Lenv, Genv, D) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> {values, nil, Genv};
         false -> case al_null(al_cdr(Forms)) of
-            true -> xae_eval_raw(al_car(Forms), Lenv, Genv);
-            false -> {values, _V, Ng} = xae_eval_nt_raw(al_car(Forms), Lenv, Genv),
-            xae_eval_seq(al_cdr(Forms), Lenv, Ng)
+            true -> xae_eval_raw_d(al_car(Forms), Lenv, Genv, D);
+            false -> {values, _V, Ng} = xae_eval_nt_raw_d(al_car(Forms), Lenv, Genv, D),
+            xae_eval_seq_d(al_cdr(Forms), Lenv, Ng, D)
         end
     end.
 
-%% Evaluates call arguments left-to-right in single-value non-tail context, rejecting improper argument lists.
+%% Evaluates an implicit progn body sequentially, preserving tail position and multi-values for the last form.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_args_loop(Exprs, Lenv, Genv, Acc) ->
+xae_eval_seq(Forms, Lenv, Genv) ->
+    xae_eval_seq_d(Forms, Lenv, Genv, xae_genv_depth(Genv)).
+
+%% Evaluates call arguments left-to-right in single-value non-tail context with unboxed depth `d`.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_args_loop_d(any(), any(), any(), integer(), any()) -> any().
+xae_eval_args_loop_d(Exprs, Lenv, Genv, D, Acc) ->
     case (Exprs =:= nil orelse Exprs =:= []) of
         true -> {values, lists:reverse(Acc), Genv};
         false -> case (is_list(Exprs) andalso Exprs =/= []) of
-            true -> {values, V, Ng} = xae_eval_nt(al_car(Exprs), Lenv, Genv),
-            xae_eval_args_loop(al_cdr(Exprs), Lenv, Ng, [V | Acc]);
+            true -> {values, V, Ng} = xae_eval_nt_d(al_car(Exprs), Lenv, Genv, D),
+            xae_eval_args_loop_d(al_cdr(Exprs), Lenv, Ng, D, [V | Acc]);
             false -> xae_raise("Malformed argument list")
         end
     end.
 
-%% Builds short call argument lists directly while preserving left-to-right effects and errors.
+%% Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_args(Exprs, Lenv, Genv) ->
+% -spec xae_eval_args_d(any(), any(), any(), integer()) -> any().
+xae_eval_args_d(Exprs, Lenv, Genv, D) ->
     case (Exprs =:= nil orelse Exprs =:= []) of
         true -> {values, nil, Genv};
         false -> case (is_list(Exprs) andalso Exprs =/= []) of
-            true -> {values, A, Ng1} = xae_eval_nt(al_car(Exprs), Lenv, Genv),
-            Rest = al_cdr(Exprs),
-            case (Rest =:= nil orelse Rest =:= []) of
+            true -> {values, A, Ng1} = xae_eval_nt_d(al_car(Exprs), Lenv, Genv, D),
+            R1 = al_cdr(Exprs),
+            case (R1 =:= nil orelse R1 =:= []) of
                 true -> {values, [A], Ng1};
-                false -> case (is_list(Rest) andalso Rest =/= []) of
-                    true -> {values, B, Ng2} = xae_eval_nt(al_car(Rest), Lenv, Ng1),
-                    More = al_cdr(Rest),
-                    case (More =:= nil orelse More =:= []) of
+                false -> case (is_list(R1) andalso R1 =/= []) of
+                    true -> {values, B, Ng2} = xae_eval_nt_d(al_car(R1), Lenv, Ng1, D),
+                    R2 = al_cdr(R1),
+                    case (R2 =:= nil orelse R2 =:= []) of
                         true -> {values, [A, B], Ng2};
-                        false -> xae_eval_args_loop(More, Lenv, Ng2, [B, A])
+                        false -> case (is_list(R2) andalso R2 =/= []) of
+                            true -> {values, C, Ng3} = xae_eval_nt_d(al_car(R2), Lenv, Ng2, D),
+                            R3 = al_cdr(R2),
+                            case (R3 =:= nil orelse R3 =:= []) of
+                                true -> {values, [A, B, C], Ng3};
+                                false -> xae_eval_args_loop_d(R3, Lenv, Ng3, D, [C, B, A])
+                            end;
+                            false -> xae_raise("Malformed argument list")
+                        end
                     end;
                     false -> xae_raise("Malformed argument list")
                 end
@@ -1739,6 +1814,11 @@ xae_eval_args(Exprs, Lenv, Genv) ->
             false -> xae_raise("Malformed argument list")
         end
     end.
+
+%% Builds short call argument lists directly while preserving left-to-right effects and errors.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_args(Exprs, Lenv, Genv) ->
+    xae_eval_args_d(Exprs, Lenv, Genv, xae_genv_depth(Genv)).
 
 %% Parses a let/let* binding LHS (bare symbol or typed pair), validating any ! uniqueness annotation.
 xae_extract_bind_lhs(Lhs) ->
@@ -1865,44 +1945,6 @@ xae_case_float_key_p(Chd) ->
         end
     end.
 
-%% Dispatches case clauses in order with else/t default handling, float-key rejection, and tail-position bodies.
-% !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_case_clauses(Key, Cls, Lenv, Genv) ->
-    case (Cls =:= nil orelse Cls =:= []) of
-        true -> {values, nil, Genv};
-        false -> case (is_list(Cls) andalso Cls =/= []) of
-            true -> Cl = al_car(Cls),
-            case (not (is_list(Cl) andalso Cl =/= [])) of
-                true -> xae_raise("Empty or malformed case clause");
-                false ->
-                    Chd = al_car(Cl),
-                    Cbody = al_cdr(Cl),
-                    Hit = case ((Chd =:= 'else') orelse (Chd =:= true)) of
-                        true -> true;
-                        false -> case al_truthy(xae_case_float_key_p(Chd)) of
-                            true -> xae_raise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)");
-                            false -> case (is_list(Chd) andalso Chd =/= []) of
-                                true -> xae_case_match_list(Key, xae_case_check_datums(Chd));
-                                false -> case (Chd =:= nil orelse Chd =:= []) of
-                                    true -> nil;
-                                    false -> (Key =:= Chd)
-                                end
-                            end
-                        end
-                    end,
-                    case al_truthy(Hit) of
-                        true ->
-                            case (Cbody =:= nil orelse Cbody =:= []) of
-                                true -> {values, nil, Genv};
-                                false -> xae_eval_seq(Cbody, Lenv, Genv)
-                            end;
-                        false -> xae_eval_case_clauses(Key, al_cdr(Cls), Lenv, Genv)
-                    end
-            end;
-            false -> xae_raise("Malformed case clauses")
-        end
-    end.
-
 %% Recognizes unshadowed t, else, or otherwise cond tests so shadowed variables still evaluate normally.
 xae_cond_default_p(Tst, Lenv, Genv) ->
     case (Tst =:= true) of
@@ -1910,55 +1952,6 @@ xae_cond_default_p(Tst, Lenv, Genv) ->
         false -> case ((Tst =:= 'else') orelse (Tst =:= otherwise)) of
             true -> (al_null(xae_lenv_find(Tst, Lenv)) andalso (not maps:is_key(Tst, xae_genv_bindings(Genv))));
             false -> nil
-        end
-    end.
-
-%% Evaluates cond clauses sequentially with single-value test semantics and tail-position body evaluation.
-% !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_cond_clauses(Cls, Lenv, Genv) ->
-    case (Cls =:= nil orelse Cls =:= []) of
-        true -> {values, nil, Genv};
-        false -> case (is_list(Cls) andalso Cls =/= []) of
-            true -> Cl = al_car(Cls),
-            case (not (is_list(Cl) andalso Cl =/= [])) of
-                true -> xae_raise("Empty cond clause");
-                false ->
-                    Tst = al_car(Cl),
-                    Body = al_cdr(Cl),
-                    case al_truthy(xae_cond_default_p(Tst, Lenv, Genv)) of
-                        true ->
-                            case (Body =:= nil orelse Body =:= []) of
-                                true -> {values, true, Genv};
-                                false -> xae_eval_seq(Body, Lenv, Genv)
-                            end;
-                        false ->
-                            {values, Cv, Ng} = xae_eval_nt(Tst, Lenv, Genv),
-                            case al_truthy(Cv) of
-                                true ->
-                                    case (Body =:= nil orelse Body =:= []) of
-                                        true -> {values, Cv, Ng};
-                                        false -> xae_eval_seq(Body, Lenv, Ng)
-                                    end;
-                                false -> xae_eval_cond_clauses(al_cdr(Cls), Lenv, Ng)
-                            end
-                    end
-            end;
-            false -> xae_raise("Malformed cond clauses")
-        end
-    end.
-
-%% Short-circuiting logical conjunction preserving tail position and multi-values on the final sub-expression.
-% !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_and(Args, Lenv, Genv) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> {values, true, Genv};
-        false -> case al_null(al_cdr(Args)) of
-            true -> xae_eval_raw(al_car(Args), Lenv, Genv);
-            false -> {values, V, Ng} = xae_eval_nt(al_car(Args), Lenv, Genv),
-            case (V =:= nil orelse V =:= []) of
-                true -> {values, nil, Ng};
-                false -> xae_eval_and(al_cdr(Args), Lenv, Ng)
-            end
         end
     end.
 
@@ -1971,21 +1964,6 @@ xae_eval_let_bnds_hd(Hd, Bnds, Lenv, Genv) ->
             {values, Pairs, Ng} = xae_eval_let_bnds(Bnds, Lenv, xae_genv_with_barrier(Genv, true), nil, #{}, al_str(Hd)),
             {values, Pairs, xae_genv_with_barrier(Ng, B0)};
         false -> xae_eval_let_bnds(Bnds, Lenv, Genv, nil, #{}, al_str(Hd))
-    end.
-
-%% Short-circuiting logical disjunction preserving tail position and multi-values on the final sub-expression.
-% !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_or(Args, Lenv, Genv) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> {values, nil, Genv};
-        false -> case al_null(al_cdr(Args)) of
-            true -> xae_eval_raw(al_car(Args), Lenv, Genv);
-            false -> {values, V, Ng} = xae_eval_nt(al_car(Args), Lenv, Genv),
-            case al_truthy(V) of
-                true -> {values, V, Ng};
-                false -> xae_eval_or(al_cdr(Args), Lenv, Ng)
-            end
-        end
     end.
 
 %% Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
@@ -2006,20 +1984,26 @@ xae_eval_catch(Body, Lenv, Genv) ->
         false -> throw({al_return, Caught})
     end.
 
-%% Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit.
+%% Evaluates a with-arena body non-tail with explicit depth `d`, enforcing the 64-level nesting limit and restoring depth on exit.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_with_arena(Args, Lenv, Genv) ->
+% -spec xae_eval_with_arena_d(any(), any(), any(), integer()) -> any().
+xae_eval_with_arena_d(Args, Lenv, Genv, D) ->
     Ad = xae_genv_arena_depth(Genv),
     case (Ad >= 64) of
         true -> xae_raise_nonl("with-arena nesting depth exceeded");
         false ->
             Deeper = xae_genv_with_arena_depth(Genv, al_wrap((Ad + 1))),
-            {values, V, Ng} = xae_eval_seq(Args, Lenv, Deeper),
+            {values, V, Ng} = xae_eval_seq_d(Args, Lenv, Deeper, D),
             {values, V, case (Ng =:= Deeper) of
     true -> Genv;
     false -> xae_genv_with_arena_depth(Ng, Ad)
 end}
     end.
+
+%% Evaluates a with-arena body non-tail while enforcing the 64-level nesting limit and restoring depth on exit.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_with_arena(Args, Lenv, Genv) ->
+    xae_eval_with_arena_d(Args, Lenv, Genv, xae_genv_depth(Genv)).
 
 %% Binds positional call arguments to parameter names while enforcing exact arity.
 % -spec xae_bind_params_loop(xae_sym_list(), list(any()), xae_lenv(), any(), integer()) -> xae_lenv().
@@ -2071,32 +2055,57 @@ xae_raise_apply_limit(Fn) ->
         false -> xae_raise(("Arity mismatch: apply of " ++ xae_callee_apply_name(Fn) ++ " with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)"))
     end.
 
-%% Validates the final apply list argument is proper while enforcing the 1030-argument cap incrementally.
-xae_walk_apply_tail(Cur, Cnt, Fn, LargeOk) ->
+%% Validates the final apply list argument is proper, checking the 1030-arg cap lazily only if length reaches 1031.
+% -spec xae_walk_apply_tail(any(), integer(), any()) -> any().
+xae_walk_apply_tail(Cur, Cnt, Fn) ->
     case (Cur =:= nil orelse Cur =:= []) of
         true -> Cnt;
         false -> case (is_list(Cur) andalso Cur =/= []) of
             true -> Ncnt = al_wrap((Cnt + 1)),
-            case ((Ncnt =:= 1031) andalso (not al_truthy(LargeOk))) of
-                true -> xae_raise_apply_limit(Fn);
-                false -> xae_walk_apply_tail(al_cdr(Cur), Ncnt, Fn, LargeOk)
+            case (Ncnt =:= 1031) of
+                true ->
+                    case al_truthy(xae_large_apply_builtin_p(Fn)) of
+                        true -> xae_walk_apply_tail_unbounded(al_cdr(Cur), Ncnt);
+                        false -> xae_raise_apply_limit(Fn)
+                    end;
+                false -> xae_walk_apply_tail(al_cdr(Cur), Ncnt, Fn)
             end;
             false -> xae_raise(("apply expects a proper list as its last argument, got " ++ xae_type_name(Cur)))
         end
     end.
 
-%% Flattens apply's prefix arguments with its validated final list into a single argument list.
+%% Validates properness of an apply tail list beyond 1030 args for exempt variadic builtins.
+% -spec xae_walk_apply_tail_unbounded(any(), integer()) -> any().
+xae_walk_apply_tail_unbounded(Cur, Cnt) ->
+    case (Cur =:= nil orelse Cur =:= []) of
+        true -> Cnt;
+        false -> case (is_list(Cur) andalso Cur =/= []) of
+            true -> xae_walk_apply_tail_unbounded(al_cdr(Cur), al_wrap((Cnt + 1)));
+            false -> xae_raise(("apply expects a proper list as its last argument, got " ++ xae_type_name(Cur)))
+        end
+    end.
+
+%% Flattens apply's prefix arguments with its validated final list, fast-pathing 0 and 1 prefix args.
+% -spec xae_flatten_apply_args(any(), any(), any(), integer()) -> any().
 xae_flatten_apply_args(Fn, Xs, Acc, Npfx) ->
     case al_null(al_cdr(Xs)) of
         true ->
             LastL = al_car(Xs),
-            LargeOk = xae_large_apply_builtin_p(Fn),
-            _Chk0 = case ((Npfx > 1030) andalso (not al_truthy(LargeOk))) of
+            _Chk0 = case ((Npfx > 1030) andalso (not al_truthy(xae_large_apply_builtin_p(Fn)))) of
                 true -> xae_raise_apply_limit(Fn);
                 false -> nil
             end,
-            _Tot = xae_walk_apply_tail(LastL, Npfx, Fn, LargeOk),
-            (lists:reverse(Acc) ++ LastL);
+            _Tot = case (Npfx > 1030) of
+                true -> xae_walk_apply_tail_unbounded(LastL, Npfx);
+                false -> xae_walk_apply_tail(LastL, Npfx, Fn)
+            end,
+            case (Acc =:= nil orelse Acc =:= []) of
+                true -> LastL;
+                false -> case al_null(al_cdr(Acc)) of
+                    true -> [al_car(Acc) | LastL];
+                    false -> xae_rev_append(Acc, LastL)
+                end
+            end;
         false -> xae_flatten_apply_args(Fn, al_cdr(Xs), [al_car(Xs) | Acc], al_wrap((Npfx + 1)))
     end.
 
@@ -2128,99 +2137,188 @@ xae_check_decreases_list(Exprs, Lenv, Genv, Cname) ->
             end
     end.
 
-%% Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.
+%% Fast-path parameter binder for 0, 1, 2, and 3 positional args before falling back to xae-bind-params-loop.
+% -spec xae_bind_params_fast(xae_sym_list(), list(any()), xae_lenv(), any()) -> xae_lenv().
+xae_bind_params_fast(Params, Args, Lenv, FnName) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> case (Args =:= nil orelse Args =:= []) of
+            true -> Lenv;
+            false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
+        end;
+        false -> case (Args =:= nil orelse Args =:= []) of
+            true -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0);
+            false -> case al_null(al_cdr(Params)) of
+                true -> case al_null(al_cdr(Args)) of
+                    true -> [[al_car(Params) | al_car(Args)] | Lenv];
+                    false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
+                end;
+                false -> case al_null(al_cdr(Args)) of
+                    true -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0);
+                    false -> case al_null(al_cdr(al_cdr(Params))) of
+                        true -> case al_null(al_cdr(al_cdr(Args))) of
+                            true -> [[al_car(al_cdr(Params)) | al_car(al_cdr(Args))] | [[al_car(Params) | al_car(Args)] | Lenv]];
+                            false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
+                        end;
+                        false -> case al_null(al_cdr(al_cdr(Args))) of
+                            true -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0);
+                            false -> case al_null(al_cdr(al_cdr(al_cdr(Params)))) of
+                                true -> case al_null(al_cdr(al_cdr(al_cdr(Args)))) of
+                                    true -> [[al_car(al_cdr(al_cdr(Params))) | al_car(al_cdr(al_cdr(Args)))] | [[al_car(al_cdr(Params)) | al_car(al_cdr(Args))] | [[al_car(Params) | al_car(Args)] | Lenv]]];
+                                    false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
+                                end;
+                                false -> xae_bind_params_loop(Params, Args, Lenv, FnName, 0)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_apply_tail(Fn, ArgVals, Genv) ->
-    case ((not al_truthy(functionp(Fn))) orelse al_truthy(xae_futurep(Fn))) of
+% -spec xae_dispatch_builtin_d(atom(), any(), any(), integer()) -> any().
+xae_dispatch_builtin_d(Bname, ArgVals, Genv, D) ->
+    case Bname of
+        '=' -> {values, xae_b_num_eq(ArgVals, Genv), Genv};
+        '-' -> {values, xae_b_sub(ArgVals, Genv), Genv};
+        '+' -> {values, xae_b_add(ArgVals, Genv), Genv};
+        '*' -> {values, xae_b_mul(ArgVals, Genv), Genv};
+        cons -> {values, xae_b_cons(ArgVals, Genv), Genv};
+        car -> {values, xae_b_car(ArgVals, Genv), Genv};
+        cdr -> {values, xae_b_cdr(ArgVals, Genv), Genv};
+        list -> {values, xae_b_list(ArgVals, Genv), Genv};
+        null -> {values, xae_b_null(ArgVals, Genv), Genv};
+        'not' -> {values, xae_b_not(ArgVals, Genv), Genv};
+        eq -> {values, xae_b_eq(ArgVals, Genv), Genv};
+        '<' -> {values, xae_b_lt(ArgVals, Genv), Genv};
+        '>' -> {values, xae_b_gt(ArgVals, Genv), Genv};
+        '<=' -> {values, xae_b_le(ArgVals, Genv), Genv};
+        '>=' -> {values, xae_b_ge(ArgVals, Genv), Genv};
+        'fx+' -> {values, xae_b_fx_add(ArgVals, Genv), Genv};
+        'fx-' -> {values, xae_b_fx_sub(ArgVals, Genv), Genv};
+        'fx*' -> {values, xae_b_fx_mul(ArgVals, Genv), Genv};
+        'fx=' -> {values, xae_b_fx_eq(ArgVals, Genv), Genv};
+        'fx<' -> {values, xae_b_fx_lt(ArgVals, Genv), Genv};
+        'fx>' -> {values, xae_b_fx_gt(ArgVals, Genv), Genv};
+        'fx<=' -> {values, xae_b_fx_le(ArgVals, Genv), Genv};
+        'fx>=' -> {values, xae_b_fx_ge(ArgVals, Genv), Genv};
+        pairp -> {values, xae_b_pairp(ArgVals, Genv), Genv};
+        equal -> {values, xae_b_equal(ArgVals, Genv), Genv};
+        cadr -> {values, xae_b_cadr(ArgVals, Genv), Genv};
+        cddr -> {values, xae_b_cddr(ArgVals, Genv), Genv};
+        _ -> GSync = xae_sync_depth(Genv, D),
+        {values, V, Ng} = xae_dispatch_builtin(Bname, ArgVals, GSync),
+        {values, V, xae_unsync_depth(Genv, GSync, Ng)}
+    end.
+
+%% Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_apply_tail_d(any(), any(), any(), integer()) -> any().
+xae_apply_tail_d(Fn, ArgVals, Genv, D) ->
+    case (not al_truthy(functionp(Fn))) of
         true -> xae_raise("Not callable");
         false ->
             Desc = Fn(),
             Kind = al_at(Desc, 0),
-            case (Kind =:= 'xae-builtin') of
-                true ->
-                    Bname = al_at(Desc, 1),
+            case (Kind =:= 'xae-clo') of
+                true -> Params = al_at(Desc, 1),
+                Body = al_at(Desc, 2),
+                Clenv = al_at(Desc, 3),
+                Cgenv = al_at(Desc, 4),
+                Cname = al_at(Desc, 5),
+                Flags = al_at(Desc, 11),
+                SameEnv = (xae_genv_id(Cgenv) =:= xae_genv_id(Genv)),
+                case ((Flags =:= 0) andalso al_truthy(SameEnv)) of
+                    true -> xae_eval_seq_d(Body, xae_bind_params_fast(Params, ArgVals, Clenv, Cname), Genv, D);
+                    false ->
+                        Reqs = al_at(Desc, 6),
+                        Ens = al_at(Desc, 7),
+                        Decs = al_at(Desc, 8),
+                        Ptypes = al_at(Desc, 9),
+                        Rt = al_at(Desc, 10),
+                        UseGenv = case al_truthy(SameEnv) of
+                            true -> Genv;
+                            false -> xae_genv_with_arena_depth(xae_genv_with_nest_try(xae_genv_with_try_depth(xae_genv_with_barrier(xae_genv_with_depth(Cgenv, D), xae_genv_barrier(Genv)), xae_genv_try_depth(Genv)), xae_genv_nest_try(Genv)), xae_genv_arena_depth(Genv))
+                        end,
+                        ChkCtr = xae_genv_ctr(UseGenv),
+                        HasRt = (not ((Flags band 4) =:= 0)),
+                        CallLenv = xae_bind_params_fast(Params, ArgVals, Clenv, Cname),
+                        case (not ((Flags band 2) =:= 0)) of
+                            true -> xae_check_ptypes(Ptypes, ArgVals, xae_genv_structs(UseGenv), Cname);
+                            false -> nil
+                        end,
+                        case (((ChkCtr =:= nil orelse ChkCtr =:= []) orelse ((Flags band 1) =:= 0)) andalso al_truthy(SameEnv)) of
+                            true ->
+                                case al_truthy(HasRt) of
+                                    true -> xae_eval_seq_rt_d(Body, CallLenv, UseGenv, Rt, Cname, D);
+                                    false -> xae_eval_seq_d(Body, CallLenv, UseGenv, D)
+                                end;
+                            false ->
+                                GSync = xae_sync_depth(UseGenv, D),
+                                {values, _Rq, Ng1} = case ((Reqs =:= nil orelse Reqs =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
+                                    true -> {values, true, GSync};
+                                    false -> xae_check_contract_list(Reqs, CallLenv, GSync, "requires", Cname)
+                                end,
+                                {values, _Dc, Ng2} = case ((Decs =:= nil orelse Decs =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
+                                    true -> {values, true, Ng1};
+                                    false -> xae_check_decreases_list(Decs, CallLenv, Ng1, Cname)
+                                end,
+                                case ((Ens =:= nil orelse Ens =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
+                                    true ->
+                                        case al_truthy(SameEnv) of
+                                            true ->
+                                                Ng2u = xae_unsync_depth(Genv, GSync, Ng2),
+                                                case al_truthy(HasRt) of
+                                                    true -> xae_eval_seq_rt_d(Body, CallLenv, Ng2u, Rt, Cname, D);
+                                                    false -> xae_eval_seq_d(Body, CallLenv, Ng2u, D)
+                                                end;
+                                            false ->
+                                                {values, Res, _Ng3} = case al_truthy(HasRt) of
+                                                    true -> xae_eval_seq_rt_d(Body, CallLenv, Ng2, Rt, Cname, D);
+                                                    false -> xae_eval_seq_d(Body, CallLenv, Ng2, D)
+                                                end,
+                                                {values, Res, Genv}
+                                        end;
+                                    false ->
+                                        {values, Res_1, Ng3} = case al_truthy(HasRt) of
+                                            true -> xae_eval_seq_rt_d(Body, CallLenv, Ng2, Rt, Cname, D);
+                                            false -> xae_eval_seq_d(Body, CallLenv, Ng2, D)
+                                        end,
+                                        Sres = xae_single(Res_1),
+                                        EnsLenv = [[result | Sres] | CallLenv],
+                                        {values, _En, Ng4} = xae_check_contract_list(Ens, EnsLenv, Ng3, "ensures", Cname),
+                                        {values, Res_1, case al_truthy(SameEnv) of
+    true -> xae_unsync_depth(Genv, GSync, Ng4);
+    false -> Genv
+end}
+                                end
+                        end
+                end;
+                false -> case (Kind =:= 'xae-builtin') of
+                    true -> Bname = al_at(Desc, 1),
                     case (Bname =:= funcall) of
                         true -> case (ArgVals =:= nil orelse ArgVals =:= []) of
                             true -> xae_raise_arity_min("funcall", 1, 0);
-                            false -> xae_apply_tail(al_car(ArgVals), al_cdr(ArgVals), Genv)
+                            false -> xae_apply_tail_d(al_car(ArgVals), al_cdr(ArgVals), Genv, D)
                         end;
                         false -> case (Bname =:= apply) of
                             true -> case ((ArgVals =:= nil orelse ArgVals =:= []) orelse al_null(al_cdr(ArgVals))) of
                                 true -> xae_raise_arity_min("apply", 2, xae_proper_list_len_loop(ArgVals, 0));
-                                false -> xae_apply_tail(al_car(ArgVals), xae_flatten_apply_args(al_car(ArgVals), al_cdr(ArgVals), nil, 0), Genv)
+                                false -> xae_apply_tail_d(al_car(ArgVals), xae_flatten_apply_args(al_car(ArgVals), al_cdr(ArgVals), nil, 0), Genv, D)
                             end;
-                            false -> xae_dispatch_builtin(Bname, ArgVals, Genv)
+                            false -> xae_dispatch_builtin_d(Bname, ArgVals, Genv, D)
                         end
                     end;
-                false ->
-                    Params = al_at(Desc, 1),
-                    Body = al_at(Desc, 2),
-                    Clenv = al_at(Desc, 3),
-                    Cgenv = al_at(Desc, 4),
-                    Cname = al_at(Desc, 5),
-                    Reqs = al_vec_get_or(Desc, 6, nil),
-                    Ens = al_vec_get_or(Desc, 7, nil),
-                    Decs = al_vec_get_or(Desc, 8, nil),
-                    Ptypes = al_vec_get_or(Desc, 9, nil),
-                    Rt = al_vec_get_or(Desc, 10, nil),
-                    SameEnv = (xae_genv_id(Cgenv) =:= xae_genv_id(Genv)),
-                    UseGenv = case al_truthy(SameEnv) of
-                        true -> Genv;
-                        false -> xae_genv_with_arena_depth(xae_genv_with_nest_try(xae_genv_with_try_depth(xae_genv_with_barrier(xae_genv_with_depth(Cgenv, xae_genv_depth(Genv)), xae_genv_barrier(Genv)), xae_genv_try_depth(Genv)), xae_genv_nest_try(Genv)), xae_genv_arena_depth(Genv))
-                    end,
-                    ChkCtr = xae_genv_ctr(UseGenv),
-                    HasRt = ((Rt =:= "any") orelse (Rt =:= "bool") orelse (not al_truthy(xae_pt_trivial_p(Rt)))),
-                    CallLenv = xae_bind_params(Params, ArgVals, Clenv, Cname),
-                    case (not (Ptypes =:= nil orelse Ptypes =:= [])) of
-                        true -> xae_check_ptypes(Ptypes, ArgVals, xae_genv_structs(UseGenv), Cname);
-                        false -> nil
-                    end,
-                    case (((ChkCtr =:= nil orelse ChkCtr =:= []) orelse ((Reqs =:= nil orelse Reqs =:= []) andalso (Decs =:= nil orelse Decs =:= []) andalso (Ens =:= nil orelse Ens =:= []))) andalso al_truthy(SameEnv)) of
-                        true ->
-                            case al_truthy(HasRt) of
-                                true -> xae_eval_seq_rt(Body, CallLenv, UseGenv, Rt, Cname);
-                                false -> xae_eval_seq(Body, CallLenv, UseGenv)
-                            end;
-                        false ->
-                            {values, _Rq, Ng1} = case ((Reqs =:= nil orelse Reqs =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
-                                true -> {values, true, UseGenv};
-                                false -> xae_check_contract_list(Reqs, CallLenv, UseGenv, "requires", Cname)
-                            end,
-                            {values, _Dc, Ng2} = case ((Decs =:= nil orelse Decs =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
-                                true -> {values, true, Ng1};
-                                false -> xae_check_decreases_list(Decs, CallLenv, Ng1, Cname)
-                            end,
-                            case ((Ens =:= nil orelse Ens =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
-                                true ->
-                                    case al_truthy(SameEnv) of
-                                        true ->
-                                            case al_truthy(HasRt) of
-                                                true -> xae_eval_seq_rt(Body, CallLenv, Ng2, Rt, Cname);
-                                                false -> xae_eval_seq(Body, CallLenv, Ng2)
-                                            end;
-                                        false ->
-                                            {values, Res, _Ng3} = case al_truthy(HasRt) of
-                                                true -> xae_eval_seq_rt(Body, CallLenv, Ng2, Rt, Cname);
-                                                false -> xae_eval_seq(Body, CallLenv, Ng2)
-                                            end,
-                                            {values, Res, Genv}
-                                    end;
-                                false ->
-                                    {values, Res_1, Ng3} = case al_truthy(HasRt) of
-                                        true -> xae_eval_seq_rt(Body, CallLenv, Ng2, Rt, Cname);
-                                        false -> xae_eval_seq(Body, CallLenv, Ng2)
-                                    end,
-                                    Sres = xae_single(Res_1),
-                                    EnsLenv = [[result | Sres] | CallLenv],
-                                    {values, _En, Ng4} = xae_check_contract_list(Ens, EnsLenv, Ng3, "ensures", Cname),
-                                    {values, Res_1, case al_truthy(SameEnv) of
-    true -> Ng4;
-    false -> Genv
-end}
-                            end
-                    end
+                    false -> xae_raise("Not callable")
+                end
             end
     end.
+
+%% Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_apply_tail(Fn, ArgVals, Genv) ->
+    xae_apply_tail_d(Fn, ArgVals, Genv, xae_genv_depth(Genv)).
 
 %% Matches a fixed-length (list ...) pattern element-by-element against a runtime list value.
 xae_match_list_elems(Pats, Val, Lenv, Genv) ->
@@ -2531,9 +2629,10 @@ xae_validate_match_clauses(Cls, Genv, IsAdt) ->
         end
     end.
 
-%% Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees.
+%% Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_match_clauses(Scrut, Cls, Lenv, Genv, IsAdt) ->
+% -spec xae_eval_match_clauses_d(any(), any(), any(), any(), any(), integer()) -> any().
+xae_eval_match_clauses_d(Scrut, Cls, Lenv, Genv, IsAdt, D) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> case al_truthy(IsAdt) of
             true -> xae_raise("Match failure");
@@ -2548,25 +2647,30 @@ xae_eval_match_clauses(Scrut, Cls, Lenv, Genv, IsAdt) ->
             Body = al_at(Sc, 3),
             Res = xae_match_pat(xae_norm_top_pat(Pat, IsAdt), Scrut, Lenv, Genv),
             case (Res =:= nil orelse Res =:= []) of
-                true -> xae_eval_match_clauses(Scrut, al_cdr(Cls), Lenv, Genv, IsAdt);
+                true -> xae_eval_match_clauses_d(Scrut, al_cdr(Cls), Lenv, Genv, IsAdt, D);
                 false -> case (not al_truthy(Hasg)) of
                     true -> case (Body =:= nil orelse Body =:= []) of
                         true -> {values, nil, Genv};
-                        false -> xae_eval_seq(Body, al_cdr(Res), Genv)
+                        false -> xae_eval_seq_d(Body, al_cdr(Res), Genv, D)
                     end;
-                    false -> {values, Gv, Ng} = xae_eval_nt(Guard, al_cdr(Res), Genv),
+                    false -> {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Genv, D),
                     case al_truthy(Gv) of
                         true ->
                             case (Body =:= nil orelse Body =:= []) of
                                 true -> {values, nil, Ng};
-                                false -> xae_eval_seq(Body, al_cdr(Res), Ng)
+                                false -> xae_eval_seq_d(Body, al_cdr(Res), Ng, D)
                             end;
-                        false -> xae_eval_match_clauses(Scrut, al_cdr(Cls), Lenv, Ng, IsAdt)
+                        false -> xae_eval_match_clauses_d(Scrut, al_cdr(Cls), Lenv, Ng, IsAdt, D)
                     end
                 end
             end
         end
     end.
+
+%% Evaluates match arms in order with optional :when guards, raising Match failure on unmatched ADT scrutinees.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_match_clauses(Scrut, Cls, Lenv, Genv, IsAdt) ->
+    xae_eval_match_clauses_d(Scrut, Cls, Lenv, Genv, IsAdt, xae_genv_depth(Genv)).
 
 %% Recognizes built-in Alien type names and reserved keywords that cannot be used as generic type parameters.
 xae_known_type_sym_p(Sym) ->
@@ -3930,36 +4034,40 @@ xae_pt_in(Pt, Xs) ->
         end
     end.
 
-%% Typed return with tail-call preservation: chk holds (depth . pending-types)
-%% of the innermost typed frame.  A typed call evaluated at the same depth is in
-%% tail position of that frame (eval-nt bumps the depth for every non-tail
-%% evaluation), so it only registers its return type (deduplicated) instead of
-%% nesting; typed self-tail loops therefore still run in O(1) stack.
+%% Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_seq_rt(Body, Lenv, Cgenv, Rt, Cname) ->
+% -spec xae_eval_seq_rt_d(any(), any(), any(), any(), any(), integer()) -> any().
+xae_eval_seq_rt_d(Body, Lenv, Cgenv, Rt, Cname, D) ->
     Cur = xae_genv_chk(Cgenv),
-    D = xae_genv_depth(Cgenv),
     case ((not (Cur =:= nil orelse Cur =:= [])) andalso (al_car(Cur) =:= D)) of
         true -> G1 = case al_truthy(xae_pt_in(Rt, al_cdr(Cur))) of
             true -> Cgenv;
             false -> xae_genv_with_chk(Cgenv, [D | [Rt | al_cdr(Cur)]])
         end,
-        xae_eval_seq(Body, Lenv, G1);
+        xae_eval_seq_d(Body, Lenv, G1, D);
         false -> case (D >= xae_max_depth(Cgenv)) of
             true -> xae_raise("Maximum recursion depth exceeded");
             false -> Nd = al_wrap((D + 1)),
-            G1_1 = xae_genv_with_chk(xae_genv_with_depth(Cgenv, Nd), [Nd | [Rt]]),
-            {values, Res, Ng} = xae_eval_seq(Body, Lenv, G1_1),
+            G1_1 = xae_genv_with_chk(Cgenv, [Nd | [Rt]]),
+            {values, Res, Ng} = xae_eval_seq_d(Body, Lenv, G1_1, Nd),
             PendPair = xae_genv_chk(Ng),
             Pend = case ((is_list(PendPair) andalso PendPair =/= []) andalso (al_car(PendPair) =:= Nd)) of
                 true -> al_cdr(PendPair);
                 false -> [Rt]
             end,
-            Ng1 = xae_genv_with_chk(xae_genv_with_depth(Ng, D), Cur),
+            Ng1 = case (Ng =:= G1_1) of
+                true -> Cgenv;
+                false -> xae_genv_with_chk(Ng, Cur)
+            end,
             xae_check_rets(Pend, xae_single(Res), xae_genv_structs(Ng1), Cname),
             {values, xae_single(Res), Ng1}
         end
     end.
+
+%% Typed return wrapper delegating to xae-eval-seq-rt-d at genv's stored depth.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_seq_rt(Body, Lenv, Cgenv, Rt, Cname) ->
+    xae_eval_seq_rt_d(Body, Lenv, Cgenv, Rt, Cname, xae_genv_depth(Cgenv)).
 
 %% Extracts normalized runtime type descriptors for each parameter in a function signature.
 xae_params_ptypes(Xs, Tpset, Smap) ->
@@ -4316,9 +4424,10 @@ xae_recv_check_pcls(Pcls, Genv, IsAdt) ->
             xae_recv_check_pcls(al_cdr(Pcls), Genv, IsAdt)
     end.
 
-%% Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
+%% Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_recv_match_first_arm(Pcls, Msg, Lenv, Genv, IsAdt) ->
+% -spec xae_recv_match_first_arm_d(any(), any(), any(), any(), any(), integer()) -> any().
+xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, D) ->
     case (Pcls =:= nil orelse Pcls =:= []) of
         true -> {values, nil, Genv};
         false ->
@@ -4329,17 +4438,22 @@ xae_recv_match_first_arm(Pcls, Msg, Lenv, Genv, IsAdt) ->
             Body = al_at(Sc, 3),
             Res = xae_match_pat(xae_norm_top_pat(Pat, IsAdt), Msg, Lenv, Genv),
             case (Res =:= nil orelse Res =:= []) of
-                true -> xae_recv_match_first_arm(al_cdr(Pcls), Msg, Lenv, Genv, IsAdt);
+                true -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Genv, IsAdt, D);
                 false -> case (not al_truthy(Hasg)) of
                     true -> {values, [al_cdr(Res) | Body], Genv};
-                    false -> {values, Gv, Ng} = xae_eval_nt(Guard, al_cdr(Res), Genv),
+                    false -> {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Genv, D),
                     case al_truthy(Gv) of
                         true -> {values, [al_cdr(Res) | Body], Ng};
-                        false -> xae_recv_match_first_arm(al_cdr(Pcls), Msg, Lenv, Ng, IsAdt)
+                        false -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Ng, IsAdt, D)
                     end
                 end
             end
     end.
+
+%% Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_recv_match_first_arm(Pcls, Msg, Lenv, Genv, IsAdt) ->
+    xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, xae_genv_depth(Genv)).
 
 %% Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
 xae_recv_stash_restore(Q, SkRev, Genv) ->
@@ -4353,22 +4467,23 @@ xae_recv_stash_restore(Q, SkRev, Genv) ->
         false -> xae_genv_with_stash(Genv, (Front ++ Cur))
     end.
 
-%% Scans stashed then newly arriving mailbox messages until an arm matches or the :after deadline expires.
+%% Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_recv_match_loop(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Genv) ->
+% -spec xae_recv_match_loop_d(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Genv, D) ->
     case (is_list(Q) andalso Q =/= []) of
         true ->
             Msg = al_car(Q),
             Nq = al_cdr(Q),
-            {values, Hit, Ng} = xae_recv_match_first_arm(Pcls, Msg, Lenv, Genv, IsAdt),
+            {values, Hit, Ng} = xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, D),
             case al_truthy(Hit) of
                 true ->
                     Rg = xae_recv_stash_restore(Nq, SkRev, Ng),
                     case al_null(al_cdr(Hit)) of
                         true -> {values, nil, Rg};
-                        false -> xae_eval_seq(al_cdr(Hit), al_car(Hit), Rg)
+                        false -> xae_eval_seq_d(al_cdr(Hit), al_car(Hit), Rg, D)
                     end;
-                false -> xae_recv_match_loop(Pcls, IsAdt, Deadline, Nq, [Msg | SkRev], HasAfter, Abody, Lenv, Ng)
+                false -> xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Nq, [Msg | SkRev], HasAfter, Abody, Lenv, Ng, D)
             end;
         false ->
             {values, Got, Ng1} = xae_recv_mbox_until(Deadline, Genv),
@@ -4377,26 +4492,27 @@ xae_recv_match_loop(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Genv
                     Rg_1 = xae_recv_stash_restore(nil, SkRev, Ng1),
                     case (Abody =:= nil orelse Abody =:= []) of
                         true -> {values, nil, Rg_1};
-                        false -> xae_eval_seq(Abody, Lenv, Rg_1)
+                        false -> xae_eval_seq_d(Abody, Lenv, Rg_1, D)
                     end;
                 false ->
                     Msg_1 = al_cdr(Got),
-                    {values, Hit_1, Ng2} = xae_recv_match_first_arm(Pcls, Msg_1, Lenv, Ng1, IsAdt),
+                    {values, Hit_1, Ng2} = xae_recv_match_first_arm_d(Pcls, Msg_1, Lenv, Ng1, IsAdt, D),
                     case al_truthy(Hit_1) of
                         true ->
                             Rg_2 = xae_recv_stash_restore(nil, SkRev, Ng2),
                             case al_null(al_cdr(Hit_1)) of
                                 true -> {values, nil, Rg_2};
-                                false -> xae_eval_seq(al_cdr(Hit_1), al_car(Hit_1), Rg_2)
+                                false -> xae_eval_seq_d(al_cdr(Hit_1), al_car(Hit_1), Rg_2, D)
                             end;
-                        false -> xae_recv_match_loop(Pcls, IsAdt, Deadline, nil, [Msg_1 | SkRev], HasAfter, Abody, Lenv, Ng2)
+                        false -> xae_recv_match_loop_d(Pcls, IsAdt, Deadline, nil, [Msg_1 | SkRev], HasAfter, Abody, Lenv, Ng2, D)
                     end
             end
     end.
 
-%% Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
+%% Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_recv_match(Clauses, Lenv, Genv) ->
+% -spec xae_eval_recv_match_d(any(), any(), any(), integer()) -> any().
+xae_eval_recv_match_d(Clauses, Lenv, Genv, D) ->
     Parsed = xae_parse_recv_clauses_loop(Clauses, nil, nil, nil),
     Pcls = al_at(Parsed, 0),
     HasAfter = al_at(Parsed, 1),
@@ -4405,7 +4521,7 @@ xae_eval_recv_match(Clauses, Lenv, Genv) ->
     xae_recv_check_pcls(Pcls, Genv, IsAdt),
     {values, Ams, Ng1} = case al_truthy(HasAfter) of
         true ->
-            {values, Av, Ng0} = xae_eval_nt(al_car(Aspec), Lenv, Genv),
+            {values, Av, Ng0} = xae_eval_nt_d(al_car(Aspec), Lenv, Genv, D),
             {values, xae_expect_int(Av, "recv-match :after"), Ng0};
         false -> {values, -1, Genv}
     end,
@@ -4426,264 +4542,585 @@ xae_eval_recv_match(Clauses, Lenv, Genv) ->
     end,
     Q = xae_genv_stash(Ng1),
     Ng2 = xae_genv_with_stash(Ng1, nil),
-    xae_recv_match_loop(Pcls, IsAdt, Deadline, Q, nil, HasAfter, Abody, Lenv, Ng2).
+    xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, nil, HasAfter, Abody, Lenv, Ng2, D).
 
-%% Dispatches all Alien special forms and falls back to symbol lookup plus tail-call application.
+%% Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_special(Hd, Args, Lenv, Genv) ->
-    case (Hd =:= 'if') of
-        true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args))) orelse (al_pairp(al_cdr(al_cdr(Args))) andalso (not al_null(al_cdr(al_cdr(al_cdr(Args))))))) of
+xae_eval_recv_match(Clauses, Lenv, Genv) ->
+    xae_eval_recv_match_d(Clauses, Lenv, Genv, xae_genv_depth(Genv)).
+
+%% Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_call_slow(any(), any(), any(), any(), integer()) -> any().
+xae_eval_call_slow(Hd, Args, Lenv, Genv, D) ->
+    Fn = xae_env_lookup(Hd, Lenv, Genv),
+    {values, ArgVals, Ng1} = xae_eval_args_d(Args, Lenv, Genv, D),
+    xae_apply_tail_d(Fn, ArgVals, Ng1, D).
+
+%% Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
+% -spec xae_hot_unshadowed_p(atom(), xae_lenv(), list()) -> boolean().
+xae_hot_unshadowed_p(Hd, Lenv, Genv) ->
+    ((xae_genv_hot_redef(Genv) =:= 0) andalso al_null(xae_lenv_find(Hd, Lenv))).
+
+%% Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_special_d(any(), any(), any(), any(), integer()) -> any().
+xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
+    case Hd of
+        'if' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args))) orelse (al_pairp(al_cdr(al_cdr(Args))) andalso (not al_null(al_cdr(al_cdr(al_cdr(Args))))))) of
             true -> xae_raise("Malformed if");
             false ->
-                {values, Cv, Ng1} = xae_eval_nt(al_car(Args), Lenv, Genv),
+                {values, Cv, Ng1} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
                 case al_truthy(Cv) of
-                    true -> xae_eval_raw(al_car(al_cdr(Args)), Lenv, Ng1);
+                    true -> xae_eval_raw_d(al_car(al_cdr(Args)), Lenv, Ng1, D);
                     false ->
                         Rest2 = al_cdr(al_cdr(Args)),
                         case (is_list(Rest2) andalso Rest2 =/= []) of
-                            true -> xae_eval_raw(al_car(Rest2), Lenv, Ng1);
+                            true -> xae_eval_raw_d(al_car(Rest2), Lenv, Ng1, D);
                             false -> {values, nil, Ng1}
                         end
                 end
         end;
-        false -> case ((Hd =:= 'let') orelse (Hd =:= 'par-let')) of
-            true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
-                true -> xae_raise(("Malformed " ++ al_str(Hd)));
-                false ->
-                    {values, Pairs, Ng1_1} = xae_eval_let_bnds_hd(Hd, al_car(Args), Lenv, Genv),
-                    Nlenv = xae_bind_pairs(Pairs, Lenv),
-                    xae_eval_seq(al_cdr(Args), Nlenv, Ng1_1)
-            end;
-            false -> case (Hd =:= future) of
-                true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                    true ->
-                        Fc = xae_genv_fcache(Genv),
-                        Fid = al_car(Fc),
-                        Ng = xae_genv_with_fcache(Genv, [al_wrap((Fid + 1)) | al_cdr(Fc)]),
-                        {values, xae_make_future_id(Fid, xae_make_clo(nil, [al_car(Args)], Lenv, Genv, "<future>")), Ng};
-                    false -> xae_raise("future expects 1 arg")
+        '=' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('=', Lenv, Genv))) of
+            true ->
+                {values, A, Ng1_1} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B, Ng2} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_1, D),
+                case (is_number(A) andalso is_number(B)) of
+                    true -> {values, (A == B), Ng2};
+                    false -> {values, xae_b_num_eq([A, B], Ng2), Ng2}
                 end;
-                false -> case (Hd =:= quote) of
-                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                        true -> {values, al_car(Args), Genv};
-                        false -> xae_raise("quote expects 1 arg")
-                    end;
-                    false -> case (Hd =:= quasiquote) of
-                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                            true -> xae_eval_qq(al_car(Args), 0, Lenv, Genv);
-                            false -> xae_raise("quasiquote expects 1 arg")
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '-' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('-', Lenv, Genv))) of
+            true ->
+                {values, A_1, Ng1_2} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_1, Ng2_1} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_2, D),
+                case (is_number(A_1) andalso is_number(B_1)) of
+                    true -> {values, (A_1 - B_1), Ng2_1};
+                    false -> {values, xae_b_sub([A_1, B_1], Ng2_1), Ng2_1}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '+' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('+', Lenv, Genv))) of
+            true ->
+                {values, A_2, Ng1_3} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_2, Ng2_2} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_3, D),
+                case (is_number(A_2) andalso is_number(B_2)) of
+                    true -> {values, (A_2 + B_2), Ng2_2};
+                    false -> {values, xae_b_add([A_2, B_2], Ng2_2), Ng2_2}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '*' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('*', Lenv, Genv))) of
+            true ->
+                {values, A_3, Ng1_4} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_3, Ng2_3} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_4, D),
+                case (is_number(A_3) andalso is_number(B_3)) of
+                    true -> {values, (A_3 * B_3), Ng2_3};
+                    false -> {values, xae_b_mul([A_3, B_3], Ng2_3), Ng2_3}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '<' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('<', Lenv, Genv))) of
+            true ->
+                {values, A_4, Ng1_5} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_4, Ng2_4} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_5, D),
+                case (is_number(A_4) andalso is_number(B_4)) of
+                    true -> {values, (A_4 < B_4), Ng2_4};
+                    false -> {values, xae_b_lt([A_4, B_4], Ng2_4), Ng2_4}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '>' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('>', Lenv, Genv))) of
+            true ->
+                {values, A_5, Ng1_6} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_5, Ng2_5} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_6, D),
+                case (is_number(A_5) andalso is_number(B_5)) of
+                    true -> {values, (A_5 > B_5), Ng2_5};
+                    false -> {values, xae_b_gt([A_5, B_5], Ng2_5), Ng2_5}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '<=' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('<=', Lenv, Genv))) of
+            true ->
+                {values, A_6, Ng1_7} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_6, Ng2_6} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_7, D),
+                case (is_number(A_6) andalso is_number(B_6)) of
+                    true -> {values, (A_6 =< B_6), Ng2_6};
+                    false -> {values, xae_b_le([A_6, B_6], Ng2_6), Ng2_6}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        '>=' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('>=', Lenv, Genv))) of
+            true ->
+                {values, A_7, Ng1_8} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_7, Ng2_7} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_8, D),
+                case (is_number(A_7) andalso is_number(B_7)) of
+                    true -> {values, (A_7 >= B_7), Ng2_7};
+                    false -> {values, xae_b_ge([A_7, B_7], Ng2_7), Ng2_7}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        cons -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p(cons, Lenv, Genv))) of
+            true ->
+                {values, A_8, Ng1_9} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_8, Ng2_8} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_9, D),
+                {values, [A_8 | B_8], Ng2_8};
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        car -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args)) andalso al_truthy(xae_hot_unshadowed_p(car, Lenv, Genv))) of
+            true ->
+                {values, A_9, Ng1_10} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, xae_safe_car(A_9, "car"), Ng1_10};
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        cdr -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args)) andalso al_truthy(xae_hot_unshadowed_p(cdr, Lenv, Genv))) of
+            true ->
+                {values, A_10, Ng1_11} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, xae_safe_cdr(A_10, "cdr"), Ng1_11};
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        list -> case al_truthy(xae_hot_unshadowed_p(list, Lenv, Genv)) of
+            true -> xae_eval_args_d(Args, Lenv, Genv, D);
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        AlCase_1 when AlCase_1 =:= null; AlCase_1 =:= 'not' -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args)) andalso al_truthy(xae_hot_unshadowed_p(Hd, Lenv, Genv))) of
+            true ->
+                {values, A_11, Ng1_12} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, (A_11 =:= nil orelse A_11 =:= []), Ng1_12};
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        eq -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p(eq, Lenv, Genv))) of
+            true ->
+                {values, A_12, Ng1_13} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_9, Ng2_9} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_13, D),
+                {values, (A_12 =:= B_9), Ng2_9};
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        funcall -> case ((is_list(Args) andalso Args =/= []) andalso al_truthy(xae_hot_unshadowed_p(funcall, Lenv, Genv))) of
+            true ->
+                {values, Fn, Ng1_14} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, Avals, Ng2_10} = xae_eval_args_d(al_cdr(Args), Lenv, Ng1_14, D),
+                xae_apply_tail_d(Fn, Avals, Ng2_10, D);
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        apply -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_truthy(xae_hot_unshadowed_p(apply, Lenv, Genv))) of
+            true ->
+                case al_null(al_cdr(al_cdr(Args))) of
+                    true ->
+                        {values, Fn_1, Ng1_15} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                        {values, LastL, Ng2_11} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_15, D),
+                        _Tot = xae_walk_apply_tail(LastL, 0, Fn_1),
+                        xae_apply_tail_d(Fn_1, LastL, Ng2_11, D);
+                    false ->
+                        {values, Fn_2, Ng1_16} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                        {values, RestVals, Ng2_12} = xae_eval_args_d(al_cdr(Args), Lenv, Ng1_16, D),
+                        xae_apply_tail_d(Fn_2, xae_flatten_apply_args(Fn_2, RestVals, nil, 0), Ng2_12, D)
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'f64+' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('f64+', Lenv, Genv))) of
+            true ->
+                {values, A_13, Ng1_17} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_10, Ng2_13} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_17, D),
+                case (is_float(A_13) andalso is_float(B_10)) of
+                    true -> {values, (A_13 + B_10), Ng2_13};
+                    false -> {values, xae_b_f64_add([A_13, B_10], Ng2_13), Ng2_13}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'f64-' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('f64-', Lenv, Genv))) of
+            true ->
+                {values, A_14, Ng1_18} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_11, Ng2_14} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_18, D),
+                case (is_float(A_14) andalso is_float(B_11)) of
+                    true -> {values, (A_14 - B_11), Ng2_14};
+                    false -> {values, xae_b_f64_sub([A_14, B_11], Ng2_14), Ng2_14}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx+' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx+', Lenv, Genv))) of
+            true ->
+                {values, A_15, Ng1_19} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_12, Ng2_15} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_19, D),
+                case (is_number(A_15) andalso al_truthy(xae_fix61p(A_15)) andalso is_number(B_12) andalso al_truthy(xae_fix61p(B_12))) of
+                    true -> {values, al_wrap((A_15 + B_12)), Ng2_15};
+                    false -> {values, xae_b_fx_add([A_15, B_12], Ng2_15), Ng2_15}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx-' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx-', Lenv, Genv))) of
+            true ->
+                {values, A_16, Ng1_20} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_13, Ng2_16} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_20, D),
+                case (is_number(A_16) andalso al_truthy(xae_fix61p(A_16)) andalso is_number(B_13) andalso al_truthy(xae_fix61p(B_13))) of
+                    true -> {values, al_wrap((A_16 - B_13)), Ng2_16};
+                    false -> {values, xae_b_fx_sub([A_16, B_13], Ng2_16), Ng2_16}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx=' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx=', Lenv, Genv))) of
+            true ->
+                {values, A_17, Ng1_21} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_14, Ng2_17} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_21, D),
+                case (is_number(A_17) andalso al_truthy(xae_fix61p(A_17)) andalso is_number(B_14) andalso al_truthy(xae_fix61p(B_14))) of
+                    true -> {values, (A_17 =:= B_14), Ng2_17};
+                    false -> {values, xae_b_fx_eq([A_17, B_14], Ng2_17), Ng2_17}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx<' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx<', Lenv, Genv))) of
+            true ->
+                {values, A_18, Ng1_22} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_15, Ng2_18} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_22, D),
+                case (is_number(A_18) andalso al_truthy(xae_fix61p(A_18)) andalso is_number(B_15) andalso al_truthy(xae_fix61p(B_15))) of
+                    true -> {values, (A_18 < B_15), Ng2_18};
+                    false -> {values, xae_b_fx_lt([A_18, B_15], Ng2_18), Ng2_18}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx>' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx>', Lenv, Genv))) of
+            true ->
+                {values, A_19, Ng1_23} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_16, Ng2_19} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_23, D),
+                case (is_number(A_19) andalso al_truthy(xae_fix61p(A_19)) andalso is_number(B_16) andalso al_truthy(xae_fix61p(B_16))) of
+                    true -> {values, (A_19 > B_16), Ng2_19};
+                    false -> {values, xae_b_fx_gt([A_19, B_16], Ng2_19), Ng2_19}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx<=' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx<=', Lenv, Genv))) of
+            true ->
+                {values, A_20, Ng1_24} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_17, Ng2_20} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_24, D),
+                case (is_number(A_20) andalso al_truthy(xae_fix61p(A_20)) andalso is_number(B_17) andalso al_truthy(xae_fix61p(B_17))) of
+                    true -> {values, (A_20 =< B_17), Ng2_20};
+                    false -> {values, xae_b_fx_le([A_20, B_17], Ng2_20), Ng2_20}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        'fx>=' -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso al_truthy(xae_hot_unshadowed_p('fx>=', Lenv, Genv))) of
+            true ->
+                {values, A_21, Ng1_25} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                {values, B_18, Ng2_21} = xae_eval_nt_d(al_car(al_cdr(Args)), Lenv, Ng1_25, D),
+                case (is_number(A_21) andalso al_truthy(xae_fix61p(A_21)) andalso is_number(B_18) andalso al_truthy(xae_fix61p(B_18))) of
+                    true -> {values, (A_21 >= B_18), Ng2_21};
+                    false -> {values, xae_b_fx_ge([A_21, B_18], Ng2_21), Ng2_21}
+                end;
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        quote -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+            true -> {values, al_car(Args), Genv};
+            false -> xae_raise("quote expects 1 arg")
+        end;
+        'let' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
+            true -> xae_raise("Malformed let");
+            false ->
+                Bnds = al_car(Args),
+                case ((is_list(Bnds) andalso Bnds =/= []) andalso al_null(al_cdr(Bnds)) andalso al_pairp(al_car(Bnds)) andalso is_atom(al_car(al_car(Bnds))) andalso al_pairp(al_cdr(al_car(Bnds))) andalso al_null(al_cdr(al_cdr(al_car(Bnds))))) of
+                    true ->
+                        B_19 = al_car(Bnds),
+                        {values, V, Ng1_26} = xae_eval_nt_d(al_car(al_cdr(B_19)), Lenv, Genv, D),
+                        xae_eval_seq_d(al_cdr(Args), [[al_car(B_19) | V] | Lenv], Ng1_26, D);
+                    false ->
+                        GSync = xae_sync_depth(Genv, D),
+                        {values, Pairs, Ng1_27} = xae_eval_let_bnds_hd('let', Bnds, Lenv, GSync),
+                        Nlenv = xae_bind_pairs(Pairs, Lenv),
+                        xae_eval_seq_d(al_cdr(Args), Nlenv, xae_unsync_depth(Genv, GSync, Ng1_27), D)
+                end
+        end;
+        'par-let' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
+            true -> xae_raise("Malformed par-let");
+            false ->
+                GSync_1 = xae_sync_depth(Genv, D),
+                {values, Pairs_1, Ng1_28} = xae_eval_let_bnds_hd('par-let', al_car(Args), Lenv, GSync_1),
+                Nlenv_1 = xae_bind_pairs(Pairs_1, Lenv),
+                xae_eval_seq_d(al_cdr(Args), Nlenv_1, xae_unsync_depth(Genv, GSync_1, Ng1_28), D)
+        end;
+        values -> {values, Vals, Ng1_29} = xae_eval_args_d(Args, Lenv, Genv, D),
+        case (Vals =:= nil orelse Vals =:= []) of
+            true -> {values, nil, Ng1_29};
+            false -> case al_null(al_cdr(Vals)) of
+                true -> {values, al_car(Vals), Ng1_29};
+                false -> {values, [fun xae_mv_sentinel/0 | Vals], Ng1_29}
+            end
+        end;
+        AlCase_2 when AlCase_2 =:= 'mv-let'; AlCase_2 =:= bind -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args))) orelse (not al_pairp(al_cdr(al_cdr(Args))))) of
+            true -> xae_raise("mv-let requires vars, producer, and body");
+            false ->
+                Vars = begin
+                    xae_reject_typed_binders(al_car(Args)),
+                    xae_strip_param_types(al_car(Args), "mv-let", xae_genv_structs(Genv), #{})
+                end,
+                ProdE = al_car(al_cdr(Args)),
+                Body = al_cdr(al_cdr(Args)),
+                {values, Prod, Ng1_30} = xae_eval_nt_raw_d(ProdE, Lenv, Genv, D),
+                Mvals = case al_truthy(xae_mvp(Prod)) of
+                    true -> al_cdr(Prod);
+                    false -> [Prod]
+                end,
+                Nlenv_2 = xae_bind_mv_vars(Vars, Mvals, Lenv),
+                xae_eval_seq_d(Body, Nlenv_2, Ng1_30, D)
+        end;
+        progn -> xae_eval_seq_d(Args, Lenv, Genv, D);
+        'with-arena' -> xae_eval_with_arena_d(Args, Lenv, Genv, D);
+        'and' -> xae_eval_and_d(Args, Lenv, Genv, D);
+        'or' -> xae_eval_or_d(Args, Lenv, Genv, D);
+        'cond' -> xae_eval_cond_clauses_d(Args, Lenv, Genv, D);
+        'case' -> case (not (is_list(Args) andalso Args =/= [])) of
+            true -> xae_raise("case requires a key expression");
+            false ->
+                {values, Kv, Ng1_31} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                xae_eval_case_clauses_d(Kv, al_cdr(Args), Lenv, Ng1_31, D)
+        end;
+        lambda -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
+            true -> xae_raise("lambda requires params and body");
+            false ->
+                _Tb = xae_reject_typed_binders(al_car(Args)),
+                Pinfo = xae_parse_params_with_reqs(al_car(Args), "lambda", xae_genv_structs(Genv), #{}),
+                Params = al_car(Pinfo),
+                Preqs = al_cdr(Pinfo),
+                Body_1 = al_cdr(Args),
+                {values, xae_make_clo_cd(Params, Body_1, Lenv, Genv, "<lambda>", Preqs, nil, nil), Genv}
+        end;
+        'let*' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
+            true -> xae_raise("let* requires bindings and body");
+            false ->
+                GSync_2 = xae_sync_depth(Genv, D),
+                {values, Nlenv_3, Ng1_32} = xae_eval_letstar_bnds(al_car(Args), Lenv, GSync_2),
+                xae_eval_seq_d(al_cdr(Args), Nlenv_3, xae_unsync_depth(Genv, GSync_2, Ng1_32), D)
+        end;
+        future -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+            true ->
+                Fc = xae_genv_fcache(Genv),
+                Fid = al_car(Fc),
+                Ng = xae_genv_with_fcache(Genv, [al_wrap((Fid + 1)) | al_cdr(Fc)]),
+                {values, xae_make_future_id(Fid, xae_make_clo(nil, [al_car(Args)], Lenv, Genv, "<future>")), Ng};
+            false -> xae_raise("future expects 1 arg")
+        end;
+        quasiquote -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+            true ->
+                GSync_3 = xae_sync_depth(Genv, D),
+                {values, V_1, Ng1_33} = xae_eval_qq(al_car(Args), 0, Lenv, GSync_3),
+                {values, V_1, xae_unsync_depth(Genv, GSync_3, Ng1_33)};
+            false -> xae_raise("quasiquote expects 1 arg")
+        end;
+        unquote -> xae_raise("unquote (,) outside quasiquote");
+        'unquote-splicing' -> xae_raise("unquote-splicing (,@) outside quasiquote");
+        '->>' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_truthy(xae_proper_list_p(Args)))) of
+            true -> xae_raise("Syntax error: ->> requires at least 1 argument");
+            false -> case al_null(al_cdr(Args)) of
+                true -> xae_eval_raw_d(al_car(Args), Lenv, Genv, D);
+                false -> _Chk = xae_thread_validate_steps(al_cdr(Args)),
+                {values, V0, Ng1_34} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                xae_eval_thread_steps_d(al_cdr(Args), V0, Lenv, Ng1_34, D)
+            end
+        end;
+        AlCase_3 when AlCase_3 =:= defvar; AlCase_3 =:= setq; AlCase_3 =:= while -> xae_raise(("Pure error: Alien is strictly pure; " ++ al_str(Hd) ++ " is not supported"));
+        'catch-return' -> GSync_4 = xae_sync_depth(Genv, D),
+        {values, V_2, Ng1_35} = xae_eval_catch(Args, Lenv, GSync_4),
+        {values, V_2, xae_unsync_depth(Genv, GSync_4, Ng1_35)};
+        'return-val' -> GSync_5 = xae_sync_depth(Genv, D),
+        {values, V_3, Ng1_36} = case (is_list(Args) andalso Args =/= []) of
+            true -> xae_eval_raw(al_car(Args), Lenv, GSync_5);
+            false -> {values, nil, GSync_5}
+        end,
+        case al_truthy(xae_genv_barrier(Ng1_36)) of
+            true -> xae_raise("return-val outside catch-return");
+            false -> throw({al_return, al_vec([fun xae_ret_sentinel/0, V_3, Ng1_36])})
+        end;
+        AlCase_4 when AlCase_4 =:= defun; AlCase_4 =:= 'defun-local'; AlCase_4 =:= def; AlCase_4 =:= 'def-' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args))) orelse (not al_pairp(al_cdr(al_cdr(Args))))) of
+            true -> xae_raise("defun requires name, params, and body");
+            false ->
+                Hinfo = xae_parse_fn_hdr(al_car(Args)),
+                Fname = al_at(Hinfo, 0),
+                Smap = xae_genv_structs(Genv),
+                Tpset = case al_null(al_at(Hinfo, 1)) of
+                    true -> al_map_get_or(Smap, '__all_tparams', #{});
+                    false -> al_at(Hinfo, 2)
+                end,
+                Pinfo_1 = xae_parse_params_with_reqs(al_car(al_cdr(Args)), "defun", Smap, Tpset),
+                Params_1 = al_car(Pinfo_1),
+                Preqs_1 = al_cdr(Pinfo_1),
+                After = al_cdr(al_cdr(Args)),
+                HasRet = ((is_list(After) andalso After =/= []) andalso is_atom(al_car(After)) andalso (string:lowercase(al_str(al_car(After))) =:= "->")),
+                Rawret = case al_truthy(HasRet) of
+                    true ->
+                        case (al_pairp(al_cdr(After)) andalso al_pairp(al_cdr(al_cdr(After)))) of
+                            true -> al_car(al_cdr(After));
+                            false -> xae_raise("defun -> requires return type and body")
                         end;
-                        false -> case (Hd =:= unquote) of
-                            true -> xae_raise("unquote (,) outside quasiquote");
-                            false -> case (Hd =:= 'unquote-splicing') of
-                                true -> xae_raise("unquote-splicing (,@) outside quasiquote");
-                                false -> case (Hd =:= values) of
-                                    true -> {values, Vals, Ng1_2} = xae_eval_args(Args, Lenv, Genv),
-                                    case (Vals =:= nil orelse Vals =:= []) of
-                                        true -> {values, nil, Ng1_2};
-                                        false -> case al_null(al_cdr(Vals)) of
-                                            true -> {values, al_car(Vals), Ng1_2};
-                                            false -> {values, [fun xae_mv_sentinel/0 | Vals], Ng1_2}
-                                        end
-                                    end;
-                                    false -> case ((Hd =:= 'mv-let') orelse (Hd =:= bind)) of
-                                        true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args))) orelse (not al_pairp(al_cdr(al_cdr(Args))))) of
-                                            true -> xae_raise("mv-let requires vars, producer, and body");
-                                            false ->
-                                                Vars = begin
-                                                    xae_reject_typed_binders(al_car(Args)),
-                                                    xae_strip_param_types(al_car(Args), "mv-let", xae_genv_structs(Genv), #{})
-                                                end,
-                                                ProdE = al_car(al_cdr(Args)),
-                                                Body = al_cdr(al_cdr(Args)),
-                                                {values, Prod, Ng1_3} = xae_eval_nt_raw(ProdE, Lenv, Genv),
-                                                Mvals = case al_truthy(xae_mvp(Prod)) of
-                                                    true -> al_cdr(Prod);
-                                                    false -> [Prod]
-                                                end,
-                                                Nlenv_1 = xae_bind_mv_vars(Vars, Mvals, Lenv),
-                                                xae_eval_seq(Body, Nlenv_1, Ng1_3)
-                                        end;
-                                        false -> case (Hd =:= 'case') of
-                                            true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                true -> xae_raise("case requires a key expression");
-                                                false ->
-                                                    {values, Kv, Ng1_4} = xae_eval_nt(al_car(Args), Lenv, Genv),
-                                                    xae_eval_case_clauses(Kv, al_cdr(Args), Lenv, Ng1_4)
-                                            end;
-                                            false -> case (Hd =:= 'and') of
-                                                true -> xae_eval_and(Args, Lenv, Genv);
-                                                false -> case (Hd =:= 'or') of
-                                                    true -> xae_eval_or(Args, Lenv, Genv);
-                                                    false -> case (Hd =:= 'cond') of
-                                                        true -> xae_eval_cond_clauses(Args, Lenv, Genv);
-                                                        false -> case (Hd =:= progn) of
-                                                            true -> xae_eval_seq(Args, Lenv, Genv);
-                                                            false -> case (Hd =:= 'with-arena') of
-                                                                true -> xae_eval_with_arena(Args, Lenv, Genv);
-                                                                false -> case (Hd =:= 'let*') of
-                                                                    true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
-                                                                        true -> xae_raise("let* requires bindings and body");
-                                                                        false ->
-                                                                            {values, Nlenv_2, Ng1_5} = xae_eval_letstar_bnds(al_car(Args), Lenv, Genv),
-                                                                            xae_eval_seq(al_cdr(Args), Nlenv_2, Ng1_5)
-                                                                    end;
-                                                                    false -> case (Hd =:= '->>') of
-                                                                        true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_truthy(xae_proper_list_p(Args)))) of
-                                                                            true -> xae_raise("Syntax error: ->> requires at least 1 argument");
-                                                                            false -> case al_null(al_cdr(Args)) of
-                                                                                true -> xae_eval_raw(al_car(Args), Lenv, Genv);
-                                                                                false -> _Chk = xae_thread_validate_steps(al_cdr(Args)),
-                                                                                {values, V0, Ng1_6} = xae_eval_nt(al_car(Args), Lenv, Genv),
-                                                                                xae_eval_thread_steps(al_cdr(Args), V0, Lenv, Ng1_6)
-                                                                            end
-                                                                        end;
-                                                                        false -> case ((Hd =:= defvar) orelse (Hd =:= setq) orelse (Hd =:= while)) of
-                                                                            true -> xae_raise(("Pure error: Alien is strictly pure; " ++ al_str(Hd) ++ " is not supported"));
-                                                                            false -> case (Hd =:= 'catch-return') of
-                                                                                true -> xae_eval_catch(Args, Lenv, Genv);
-                                                                                false -> case (Hd =:= 'return-val') of
-                                                                                    true -> {values, V, Ng1_7} = case (is_list(Args) andalso Args =/= []) of
-                                                                                        true -> xae_eval_raw(al_car(Args), Lenv, Genv);
-                                                                                        false -> {values, nil, Genv}
-                                                                                    end,
-                                                                                    case al_truthy(xae_genv_barrier(Ng1_7)) of
-                                                                                        true -> xae_raise("return-val outside catch-return");
-                                                                                        false -> throw({al_return, al_vec([fun xae_ret_sentinel/0, V, Ng1_7])})
-                                                                                    end;
-                                                                                    false -> case (Hd =:= lambda) of
-                                                                                        true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
-                                                                                            true -> xae_raise("lambda requires params and body");
-                                                                                            false ->
-                                                                                                _Tb = xae_reject_typed_binders(al_car(Args)),
-                                                                                                Pinfo = xae_parse_params_with_reqs(al_car(Args), "lambda", xae_genv_structs(Genv), #{}),
-                                                                                                Params = al_car(Pinfo),
-                                                                                                Preqs = al_cdr(Pinfo),
-                                                                                                Body_1 = al_cdr(Args),
-                                                                                                {values, xae_make_clo_cd(Params, Body_1, Lenv, Genv, "<lambda>", Preqs, nil, nil), Genv}
-                                                                                        end;
-                                                                                        false -> case ((Hd =:= defun) orelse (Hd =:= 'defun-local') orelse (Hd =:= def) orelse (Hd =:= 'def-')) of
-                                                                                            true -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args))) orelse (not al_pairp(al_cdr(al_cdr(Args))))) of
-                                                                                                true -> xae_raise("defun requires name, params, and body");
-                                                                                                false ->
-                                                                                                    Hinfo = xae_parse_fn_hdr(al_car(Args)),
-                                                                                                    Fname = al_at(Hinfo, 0),
-                                                                                                    Smap = xae_genv_structs(Genv),
-                                                                                                    Tpset = case al_null(al_at(Hinfo, 1)) of
-                                                                                                        true -> al_map_get_or(Smap, '__all_tparams', #{});
-                                                                                                        false -> al_at(Hinfo, 2)
-                                                                                                    end,
-                                                                                                    Pinfo_1 = xae_parse_params_with_reqs(al_car(al_cdr(Args)), "defun", Smap, Tpset),
-                                                                                                    Params_1 = al_car(Pinfo_1),
-                                                                                                    Preqs_1 = al_cdr(Pinfo_1),
-                                                                                                    After = al_cdr(al_cdr(Args)),
-                                                                                                    HasRet = ((is_list(After) andalso After =/= []) andalso is_atom(al_car(After)) andalso (string:lowercase(al_str(al_car(After))) =:= "->")),
-                                                                                                    Rawret = case al_truthy(HasRet) of
-                                                                                                        true ->
-                                                                                                            case (al_pairp(al_cdr(After)) andalso al_pairp(al_cdr(al_cdr(After)))) of
-                                                                                                                true -> al_car(al_cdr(After));
-                                                                                                                false -> xae_raise("defun -> requires return type and body")
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end,
-                                                                                                    Rpair = case al_truthy(HasRet) of
-                                                                                                        true -> xae_split_ret_refinement(Rawret, Smap, Tpset);
-                                                                                                        false -> [nil]
-                                                                                                    end,
-                                                                                                    _Retchk = case al_truthy(HasRet) of
-                                                                                                        true -> xae_validate_and_expand_type(al_car(Rpair), Smap, Tpset);
-                                                                                                        false -> true
-                                                                                                    end,
-                                                                                                    Rpred = al_cdr(Rpair),
-                                                                                                    After1 = case al_truthy(HasRet) of
-                                                                                                        true -> al_cdr(al_cdr(After));
-                                                                                                        false -> After
-                                                                                                    end,
-                                                                                                    Rem = xae_split_defun_cap(After1),
-                                                                                                    Cinfo = xae_split_contracts_loop(Rem, nil, nil, nil),
-                                                                                                    Reqs = (Preqs_1 ++ al_at(Cinfo, 0)),
-                                                                                                    Ens0 = al_at(Cinfo, 1),
-                                                                                                    Ens = case (Rpred =:= nil orelse Rpred =:= []) of
-                                                                                                        true -> Ens0;
-                                                                                                        false -> [Rpred | Ens0]
-                                                                                                    end,
-                                                                                                    Decs = al_at(Cinfo, 2),
-                                                                                                    Body_2 = al_at(Cinfo, 3),
-                                                                                                    _Bchk = xae_validate_exprs_types(Body_2, Smap, Tpset),
-                                                                                                    _Qchk = xae_validate_exprs_types(Reqs, Smap, Tpset),
-                                                                                                    _Echk = xae_validate_exprs_types(Ens, Smap, Tpset),
-                                                                                                    _Dchk = xae_validate_exprs_types(Decs, Smap, Tpset),
-                                                                                                    Clo = xae_make_clo_t(Params_1, Body_2, Lenv, Genv, al_str(Fname), Reqs, Ens, Decs, xae_opt_pts(xae_params_ptypes(al_car(al_cdr(Args)), Tpset, Smap)), case al_truthy(HasRet) of
+                    false -> nil
+                end,
+                Rpair = case al_truthy(HasRet) of
+                    true -> xae_split_ret_refinement(Rawret, Smap, Tpset);
+                    false -> [nil]
+                end,
+                _Retchk = case al_truthy(HasRet) of
+                    true -> xae_validate_and_expand_type(al_car(Rpair), Smap, Tpset);
+                    false -> true
+                end,
+                Rpred = al_cdr(Rpair),
+                After1 = case al_truthy(HasRet) of
+                    true -> al_cdr(al_cdr(After));
+                    false -> After
+                end,
+                Rem = xae_split_defun_cap(After1),
+                Cinfo = xae_split_contracts_loop(Rem, nil, nil, nil),
+                Reqs = (Preqs_1 ++ al_at(Cinfo, 0)),
+                Ens0 = al_at(Cinfo, 1),
+                Ens = case (Rpred =:= nil orelse Rpred =:= []) of
+                    true -> Ens0;
+                    false -> [Rpred | Ens0]
+                end,
+                Decs = al_at(Cinfo, 2),
+                Body_2 = al_at(Cinfo, 3),
+                _Bchk = xae_validate_exprs_types(Body_2, Smap, Tpset),
+                _Qchk = xae_validate_exprs_types(Reqs, Smap, Tpset),
+                _Echk = xae_validate_exprs_types(Ens, Smap, Tpset),
+                _Dchk = xae_validate_exprs_types(Decs, Smap, Tpset),
+                Clo = xae_make_clo_t(Params_1, Body_2, Lenv, Genv, al_str(Fname), Reqs, Ens, Decs, xae_opt_pts(xae_params_ptypes(al_car(al_cdr(Args)), Tpset, Smap)), case al_truthy(HasRet) of
     true -> xae_ret_marker(al_car(Rpair), Tpset, Smap);
     false -> nil
 end),
-                                                                                                    Ng_1 = xae_env_define_global(Fname, Clo, Genv),
-                                                                                                    {values, Fname, Ng_1}
-                                                                                            end;
-                                                                                            false -> case (Hd =:= export) of
-                                                                                                true -> xae_check_sym_list(Args, "export"),
-                                                                                                {values, nil, Genv};
-                                                                                                false -> case ((Hd =:= defstruct) orelse (Hd =:= struct)) of
-                                                                                                    true -> xae_eval_defstruct(Args, Genv);
-                                                                                                    false -> case (Hd =:= data) of
-                                                                                                        true -> xae_eval_data(Args, Genv);
-                                                                                                        false -> case (Hd =:= type) of
-                                                                                                            true -> xae_eval_type(Args, Genv);
-                                                                                                            false -> case (Hd =:= match) of
-                                                                                                                true -> case (not (is_list(Args) andalso Args =/= [])) of
-                                                                                                                    true -> xae_raise("match requires a scrutinee expression");
-                                                                                                                    false ->
-                                                                                                                        {values, Scrut, Ng1_8} = xae_eval_nt(al_car(Args), Lenv, Genv),
-                                                                                                                        Cls = al_cdr(Args),
-                                                                                                                        IsAdt = xae_is_adt_match_p(Cls, xae_genv_structs(Ng1_8)),
-                                                                                                                        xae_validate_match_clauses(Cls, Ng1_8, IsAdt),
-                                                                                                                        xae_eval_match_clauses(Scrut, Cls, Lenv, Ng1_8, IsAdt)
-                                                                                                                end;
-                                                                                                                false -> case (Hd =:= 'recv-match') of
-                                                                                                                    true -> xae_eval_recv_match(Args, Lenv, Genv);
-                                                                                                                    false -> case (Hd =:= module) of
-                                                                                                                        true -> xae_raise("Module error: module must be at top level");
-                                                                                                                        false -> case (Hd =:= import) of
-                                                                                                                            true -> xae_raise("Module error: import must be at top level");
-                                                                                                                            false -> case (Hd =:= '__xa_vec_lit') of
-                                                                                                                                true -> {values, al_apply(vec, Args), Genv};
-                                                                                                                                false -> case (((Hd =:= fxshl) orelse (Hd =:= fxshr)) andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso is_number(al_car(al_cdr(Args))) andalso (not al_truthy(xae_fix61p(al_car(al_cdr(Args)))))) of
-                                                                                                                                    true -> xae_eval_raw([Hd, al_car(Args), al_mod(al_car(al_cdr(Args)), 64)], Lenv, Genv);
-                                                                                                                                    false -> Fn = xae_env_lookup(Hd, Lenv, Genv),
-                                                                                                                                    {values, ArgVals, Ng1_9} = xae_eval_args(Args, Lenv, Genv),
-                                                                                                                                    xae_apply_tail(Fn, ArgVals, Ng1_9)
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+                Ng_1 = xae_env_define_global(Fname, Clo, Genv),
+                {values, Fname, Ng_1}
+        end;
+        export -> xae_check_sym_list(Args, "export"),
+        {values, nil, Genv};
+        AlCase_5 when AlCase_5 =:= defstruct; AlCase_5 =:= struct -> xae_eval_defstruct(Args, Genv);
+        data -> xae_eval_data(Args, Genv);
+        type -> xae_eval_type(Args, Genv);
+        match -> case (not (is_list(Args) andalso Args =/= [])) of
+            true -> xae_raise("match requires a scrutinee expression");
+            false ->
+                {values, Scrut, Ng1_37} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                Cls = al_cdr(Args),
+                IsAdt = xae_is_adt_match_p(Cls, xae_genv_structs(Ng1_37)),
+                xae_validate_match_clauses(Cls, Ng1_37, IsAdt),
+                xae_eval_match_clauses_d(Scrut, Cls, Lenv, Ng1_37, IsAdt, D)
+        end;
+        'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
+        module -> xae_raise("Module error: module must be at top level");
+        import -> xae_raise("Module error: import must be at top level");
+        '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
+        AlCase_6 when AlCase_6 =:= fxshl; AlCase_6 =:= fxshr -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso is_number(al_car(al_cdr(Args))) andalso (not al_truthy(xae_fix61p(al_car(al_cdr(Args)))))) of
+            true -> xae_eval_raw_d([Hd, al_car(Args), al_mod(al_car(al_cdr(Args)), 64)], Lenv, Genv, D);
+            false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+        end;
+        _ -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+    end.
+
+%% Short-circuiting logical conjunction threading unboxed depth `d` and preserving tail position on the final form.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_and_d(any(), any(), any(), integer()) -> any().
+xae_eval_and_d(Args, Lenv, Genv, D) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> {values, true, Genv};
+        false -> case al_null(al_cdr(Args)) of
+            true -> xae_eval_raw_d(al_car(Args), Lenv, Genv, D);
+            false -> {values, V, Ng} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+            case (V =:= nil orelse V =:= []) of
+                true -> {values, nil, Ng};
+                false -> xae_eval_and_d(al_cdr(Args), Lenv, Ng, D)
             end
         end
     end.
+
+%% Short-circuiting logical disjunction threading unboxed depth `d` and preserving tail position on the final form.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_or_d(any(), any(), any(), integer()) -> any().
+xae_eval_or_d(Args, Lenv, Genv, D) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> {values, nil, Genv};
+        false -> case al_null(al_cdr(Args)) of
+            true -> xae_eval_raw_d(al_car(Args), Lenv, Genv, D);
+            false -> {values, V, Ng} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+            case al_truthy(V) of
+                true -> {values, V, Ng};
+                false -> xae_eval_or_d(al_cdr(Args), Lenv, Ng, D)
+            end
+        end
+    end.
+
+%% Evaluates cond clauses sequentially with explicit unboxed depth `d` and tail-position body evaluation.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_cond_clauses_d(any(), any(), any(), integer()) -> any().
+xae_eval_cond_clauses_d(Cls, Lenv, Genv, D) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> {values, nil, Genv};
+        false -> case (is_list(Cls) andalso Cls =/= []) of
+            true -> Cl = al_car(Cls),
+            case (not (is_list(Cl) andalso Cl =/= [])) of
+                true -> xae_raise("Empty cond clause");
+                false ->
+                    Tst = al_car(Cl),
+                    Body = al_cdr(Cl),
+                    case al_truthy(xae_cond_default_p(Tst, Lenv, Genv)) of
+                        true ->
+                            case (Body =:= nil orelse Body =:= []) of
+                                true -> {values, true, Genv};
+                                false -> xae_eval_seq_d(Body, Lenv, Genv, D)
+                            end;
+                        false ->
+                            {values, Cv, Ng} = xae_eval_nt_d(Tst, Lenv, Genv, D),
+                            case al_truthy(Cv) of
+                                true ->
+                                    case (Body =:= nil orelse Body =:= []) of
+                                        true -> {values, Cv, Ng};
+                                        false -> xae_eval_seq_d(Body, Lenv, Ng, D)
+                                    end;
+                                false -> xae_eval_cond_clauses_d(al_cdr(Cls), Lenv, Ng, D)
+                            end
+                    end
+            end;
+            false -> xae_raise("Malformed cond clauses")
+        end
+    end.
+
+%% Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_case_clauses_d(any(), any(), any(), any(), integer()) -> any().
+xae_eval_case_clauses_d(Key, Cls, Lenv, Genv, D) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> {values, nil, Genv};
+        false -> case (is_list(Cls) andalso Cls =/= []) of
+            true -> Cl = al_car(Cls),
+            case (not (is_list(Cl) andalso Cl =/= [])) of
+                true -> xae_raise("Empty or malformed case clause");
+                false ->
+                    Chd = al_car(Cl),
+                    Cbody = al_cdr(Cl),
+                    Hit = case ((Chd =:= 'else') orelse (Chd =:= true)) of
+                        true -> true;
+                        false -> case al_truthy(xae_case_float_key_p(Chd)) of
+                            true -> xae_raise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)");
+                            false -> case (is_list(Chd) andalso Chd =/= []) of
+                                true -> xae_case_match_list(Key, xae_case_check_datums(Chd));
+                                false -> case (Chd =:= nil orelse Chd =:= []) of
+                                    true -> nil;
+                                    false -> (Key =:= Chd)
+                                end
+                            end
+                        end
+                    end,
+                    case al_truthy(Hit) of
+                        true ->
+                            case (Cbody =:= nil orelse Cbody =:= []) of
+                                true -> {values, nil, Genv};
+                                false -> xae_eval_seq_d(Cbody, Lenv, Genv, D)
+                            end;
+                        false -> xae_eval_case_clauses_d(Key, al_cdr(Cls), Lenv, Genv, D)
+                    end
+            end;
+            false -> xae_raise("Malformed case clauses")
+        end
+    end.
+
+%% Dispatches all Alien special forms and falls back to symbol lookup plus tail-call application.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_special(Hd, Args, Lenv, Genv) ->
+    xae_eval_special_d(Hd, Args, Lenv, Genv, xae_genv_depth(Genv)).
 
 %% Evaluates quasiquoted vector elements at nesting depth, handling ,@ splicing at depth 0.
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -4814,19 +5251,26 @@ xae_thread_build_step(Step, Val) ->
         false -> (Step ++ [Qval])
     end.
 
+%% Evaluates a ->> pipeline step-by-step with explicit unboxed depth `d`, preserving tail position on the final step.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_thread_steps_d(any(), any(), any(), any(), integer()) -> any().
+xae_eval_thread_steps_d(Steps, Val, Lenv, Genv, D) ->
+    case al_null(al_cdr(Steps)) of
+        true -> xae_eval_raw_d(xae_thread_build_step(al_car(Steps), Val), Lenv, Genv, D);
+        false ->
+            {values, Nv, Ng1} = xae_eval_nt_d(xae_thread_build_step(al_car(Steps), Val), Lenv, Genv, D),
+            xae_eval_thread_steps_d(al_cdr(Steps), Nv, Lenv, Ng1, D)
+    end.
+
 %% Evaluates a ->> pipeline step-by-step while preserving tail position for the final step.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval_thread_steps(Steps, Val, Lenv, Genv) ->
-    case al_null(al_cdr(Steps)) of
-        true -> xae_eval_raw(xae_thread_build_step(al_car(Steps), Val), Lenv, Genv);
-        false ->
-            {values, Nv, Ng1} = xae_eval_nt(xae_thread_build_step(al_car(Steps), Val), Lenv, Genv),
-            xae_eval_thread_steps(al_cdr(Steps), Nv, Lenv, Ng1)
-    end.
+    xae_eval_thread_steps_d(Steps, Val, Lenv, Genv, xae_genv_depth(Genv)).
 
-%% Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv.
+%% Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-xae_eval_raw(Expr, Lenv, Genv) ->
+% -spec xae_eval_raw_d(any(), any(), any(), integer()) -> any().
+xae_eval_raw_d(Expr, Lenv, Genv, D) ->
     case is_atom(Expr) of
         true -> {values, xae_env_lookup(Expr, Lenv, Genv), Genv};
         false -> case (not (is_list(Expr) andalso Expr =/= [])) of
@@ -4834,14 +5278,19 @@ xae_eval_raw(Expr, Lenv, Genv) ->
             false -> Hd = al_car(Expr),
             Args = al_cdr(Expr),
             case is_atom(Hd) of
-                true -> xae_eval_special(Hd, Args, Lenv, Genv);
+                true -> xae_eval_special_d(Hd, Args, Lenv, Genv, D);
                 false ->
-                    {values, Fn, Ng1} = xae_eval_nt(Hd, Lenv, Genv),
-                    {values, ArgVals, Ng2} = xae_eval_args(Args, Lenv, Ng1),
-                    xae_apply_tail(Fn, ArgVals, Ng2)
+                    {values, Fn, Ng1} = xae_eval_nt_d(Hd, Lenv, Genv, D),
+                    {values, ArgVals, Ng2} = xae_eval_args_d(Args, Lenv, Ng1, D),
+                    xae_apply_tail_d(Fn, ArgVals, Ng2, D)
             end
         end
     end.
+
+%% Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_eval_raw(Expr, Lenv, Genv) ->
+    xae_eval_raw_d(Expr, Lenv, Genv, xae_genv_depth(Genv)).
 
 %% Top-level single-value expression evaluator in an empty lexical environment.
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -11735,7 +12184,7 @@ xae_make_env_ex(IsChild) ->
     M0 = #{},
     M1 = xae_reg_builtins(M0, [cons, car, cdr, cadr, cddr, caar, cdar, list, null, 'not', pairp, symbolp, stringp, numberp, functionp, eq, equal, append, reverse, length, nth, elt, assoc, member, '+', '-', '*', '/', mod, '<', '>', '<=', '>=', '=', 'string-length', 'string-ref', substring, 'string-append', 'string-downcase', sha256, 'hmac-sha256', 'char-code', 'string-to-symbol', 'symbol-to-string', 'string-to-number', 'number-to-string', funcall, apply, 'read-file', 'mmap-file', 'write-file', 'append-file', 'read-line', 'cli-args', 'format-sexp', 'format-program', 'parse-lisp', print, 'print-err', error]),
     M2 = xae_reg_builtins(M1, [vec, 'vec-ref', 'vec-set', 'vec-len', vecp, 'make-map', 'map-get', 'map-put', 'map-del', 'map-has', 'map-len', 'map-keys', mapp, 'bytes-byte', 'bytes-u32', 'bytes-u64', 'bytes-concat', 'bytes-patch-u32', 'bytes-write-file', 'bytes-u32-at', 'bytes-u64-at', 'char-code-at', 'string-eq-at', 'string-find', 'string-join', 'fx+', 'fx-', 'fx*', 'fx/', fxmod, 'fx<', 'fx>', 'fx<=', 'fx>=', 'fx=', fxand, fxor, fxxor, fxshl, fxshr, spawn, self, pidp, 'make-pid', send, recv, 'recv-timeout', monitor, 'node-listen', 'node-connect', 'xa-jit-call', 'sys-argv', 'sys-stat', 'sys-lstat', 'sys-readlink', 'sys-getcwd', 'sys-mkdir', 'sys-rename', 'sys-unlink', 'sys-time-ns', 'sys-readdir', 'sys-exec', 'proc-spawn', 'proc-write', 'proc-read-line', 'proc-wait', pmap, 'pmap-vec', pfold, force, futurep, 'bytes-skip-ws', 'bytes-scan-atom', 'bytes-find-byte', 'bytes-i64-at', slice, slicep, 'slice-len', 'slice-ref', 'slice-to-string', 'slice-to-symbol', 'slice-eq', 'map-from-pairs', 'map-merge', 'f64-vec-from-list', 'f64-vec-len', 'f64-vec-ref', 'f64-vec-set', 'f64-vec-dot', 'f64-vec-add', 'f64-vec-mul', 'f64-vec-scale', 'f64-vec-sum', 'f64-vecp', 'f64-vec-axpy', 'i64-vec-make', 'i64-vec-from-list', 'i64-vec-len', 'i64-vec-ref', 'i64-vec-set', 'i64-vec-sum', 'i64-vecp', 'f32-vec-make', 'f32-vec-from-list', 'f32-vecp', 'f32-vec-len', 'f32-vec-ref', 'f32-vec-set', 'f32-vec-dot', 'f32-vec-add', 'f32-vec-scale', 'f32-vec-sum', 'i32-vec-make', 'i32-vec-from-list', 'i32-vecp', 'i32-vec-len', 'i32-vec-ref', 'i32-vec-set', 'i32-vec-add', 'i32-vec-dot', 'i32-vec-sum', 'u8-vec-make', 'u8-vec-from-list', 'u8-vecp', 'u8-vec-len', 'u8-vec-ref', 'u8-vec-set', 'u8-vec-find', 'u8-vec-sum', f64, 'f64->int', 'f64->str', f64p, 'f64+', 'f64-', 'f64*', 'f64/', f64sqrt, 'f64<', 'f64>', 'f64=', 'pvec-empty', pvecp, 'pvec-len', 'pvec-ref', 'pvec-set', 'pvec-push', map, len, at, put, str, sym, int, cat, sub, byte, 'xa-try', get, has, del, 'map-get-or', 'get-or', 'vec-get-or', 'pvec-get-or', 'list-head-or', 'try-parse-lisp']),
-    al_vec([M2, 0, #{}, #{}, IsChild, #{}, nil, ['env-id' | IsChild], 0, nil, nil, [0 | #{}], nil, 0, 0, 0]).
+    al_vec([M2, 0, #{}, #{}, IsChild, #{}, nil, ['env-id' | IsChild], 0, nil, nil, [0 | #{}], nil, 0, 0, 0, 0]).
 
 %% Removes a list of keys from a map (used to strip impure builtins from macro environments).
 % -spec xae_del_syms(#{K => V}, list(K)) -> #{K => V}.

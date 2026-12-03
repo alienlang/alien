@@ -372,7 +372,225 @@
       (check-backend-args alien args-aln tdir env-base "air-m4b")
       (check-backend-args alien args-aln tdir env-base "aarch64"))))
 
-;; Entry point creating an isolated scratch directory and executing all 11 CLI/tool regression groups.
+;; Run group 13: security & lifecycle regressions (#1 symlink traversal/CWD, #7/#9 noexec mounts, #10 unlinked CWD, #11 setgid daemon-dir).
+(def run-audit-sec-group (alien alien-run comp m5-aln tdir env-base fail) (!io !fs !exec)
+  (let* ((sec-d (sh/path-join tdir "sec"))
+         (victim (sh/path-join sec-d "victim"))
+         (src-d (sh/path-join sec-d "src"))
+         (lib-real (sh/path-join sec-d "lib_real"))
+         (sym-c (sh/path-join sec-d "sym_cache"))
+         (sym-l (sh/path-join sec-d "sym_lib"))
+         (_m1 (sh/mkdir-p victim))
+         (_m2 (sh/mkdir-p src-d))
+         (_m3 (sh/mkdir-p lib-real))
+         (_chv (sh/chmod "700" victim))
+         (_l1 (sh/exec-cmd (list "ln" "-s" "--" victim sym-c) ""))
+         (_l2 (sh/exec-cmd (list "ln" "-s" "--" lib-real sym-l) ""))
+         (m-aln (sh/path-join src-d "m.aln"))
+         (app-aln (sh/path-join src-d "app.aln"))
+         (_wm (write-file m-aln "(module m (export f) (def f () 42))\n"))
+         (_wa (write-file app-aln "(import m)\n(def main () (f))\n"))
+         ;; #1a: ghost/../sym_cache/sub with multi-file --xao-cache
+         (r1a (sh/exec-env env-base (list alien "--file" app-aln "--xao-cache" (sh/path-join sec-d "ghost/../sym_cache/sub") "--bin" (sh/path-join sec-d "app_bin")) ""))
+         (f1a (chk (and (not (fx= (at r1a 0) 0))
+                        (s/contains (combined-out r1a) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "sub"))))
+                   "#1a --xao-cache rejects ghost/../sym traversal"
+                   fail))
+         ;; #1b: relative --xao-cache from symlinked CWD
+         (r1b (sh/exec-in-dir sym-c env-base (list alien "--file" app-aln "--xao-cache" "rel_xao" "--bin" (sh/path-join sec-d "app_bin2")) ""))
+         (f1b (chk (and (not (fx= (at r1b 0) 0))
+                        (s/contains (combined-out r1b) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "rel_xao"))))
+                   "#1b --xao-cache rejects relative path in symlinked CWD"
+                   f1a))
+         ;; #1c: relative --expand-macros --out from symlinked CWD
+         (r1c (sh/exec-in-dir sym-c env-base (list alien "--expand-macros" "--file" app-aln "--out" "escaped.aln") ""))
+         (f1c (chk (and (not (fx= (at r1c 0) 0))
+                        (s/contains (combined-out r1c) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "escaped.aln"))))
+                   "#1c --expand-macros --out rejects relative path in symlinked CWD"
+                   f1b))
+         ;; #1d: ghost/../sym_cache/escaped2.aln for --expand-macros --out
+         (r1d (sh/exec-env env-base (list alien "--expand-macros" "--file" app-aln "--out" (sh/path-join sec-d "ghost/../sym_cache/escaped2.aln")) ""))
+         (f1d (chk (and (not (fx= (at r1d 0) 0))
+                        (s/contains (combined-out r1d) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "escaped2.aln"))))
+                   "#1d --expand-macros --out rejects ghost/../sym traversal"
+                   f1c))
+         ;; #1e: --lib-dir ghost/../sym_lib
+         (r1e (sh/exec-env env-base (list alien "--file" app-aln "--lib-dir" (sh/path-join sec-d "ghost/../sym_lib") "--bin" (sh/path-join sec-d "app_bin3")) ""))
+         (f1e (chk (and (not (fx= (at r1e 0) 0))
+                        (s/contains (combined-out r1e) "symlink"))
+                   "#1e --lib-dir rejects ghost/../sym traversal"
+                   f1d))
+         ;; #1f: relative --emit-air --out from symlinked CWD
+         (r1f (sh/exec-in-dir sym-c env-base (list alien "--emit-air" "--file" app-aln "--out" "escaped.air") ""))
+         (f1f (chk (and (not (fx= (at r1f 0) 0))
+                        (s/contains (combined-out r1f) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "escaped.air"))))
+                   "#1f --emit-air --out rejects relative path in symlinked CWD"
+                   f1e))
+         ;; #1g: single-file --xao-cache ghost/../sym_cache/sub2
+         (r1g (sh/exec-env env-base (list alien "--file" m5-aln "--xao-cache" (sh/path-join sec-d "ghost/../sym_cache/sub2") "--bin" (sh/path-join sec-d "m5_bin")) ""))
+         (f1g (chk (and (not (fx= (at r1g 0) 0))
+                        (s/contains (combined-out r1g) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "sub2"))))
+                   "#1g single-file --xao-cache rejects ghost/../sym traversal"
+                   f1f))
+         ;; #1h-j: ghost/../sym/.. and ghost/../dang_sym/.. (and ../sub) bypasses
+         (dang-s (sh/path-join sec-d "dang_sym"))
+         (_ld1 (sh/exec-cmd (list "ln" "-s" "--" (sh/path-join victim "nonexistent") dang-s) ""))
+         (r1h (sh/exec-env env-base (list alien "--file" app-aln "--xao-cache" (sh/path-join sec-d "ghost/../dang_sym/..") "--bin" (sh/path-join sec-d "app_bin4")) ""))
+         (f1h (chk (and (not (fx= (at r1h 0) 0))
+                        (s/contains (combined-out r1h) "symlink"))
+                   "#1h --xao-cache rejects ghost/../dang_sym/.. traversal"
+                   f1g))
+         (r1i (sh/exec-env env-base (list alien "--file" app-aln "--xao-cache" (sh/path-join sec-d "ghost/../dang_sym/../sub3") "--bin" (sh/path-join sec-d "app_bin5")) ""))
+         (f1i (chk (and (not (fx= (at r1i 0) 0))
+                        (s/contains (combined-out r1i) "symlink")
+                        (not (sh/exists-p (sh/path-join victim "sub3"))))
+                   "#1i --xao-cache rejects ghost/../dang_sym/../sub traversal"
+                   f1h))
+         (r1j (sh/exec-env env-base (list alien "--expand-macros" "--file" app-aln "--out" (sh/path-join sec-d "ghost/../sym_cache/../escaped3.aln")) ""))
+         (f1j (chk (and (not (fx= (at r1j 0) 0))
+                        (s/contains (combined-out r1j) "symlink"))
+                   "#1j --expand-macros --out rejects ghost/../sym/../file traversal"
+                   f1i))
+         ;; Rev-FixCLIRun #3: trailing LF in --xao-cache, --out, --daemon-dir rejected
+         (v-nl (sh/path-join sec-d "victim_nl"))
+         (_mnl (sh/mkdir-p v-nl))
+         (_cnl (sh/chmod "700" v-nl))
+         (r-nl1 (sh/exec-env env-base (list alien "--file" app-aln "--xao-cache" (cat v-nl "\n") "--bin" (sh/path-join sec-d "nl_bin")) ""))
+         (nl-ls (sh/exec-cmd (list "/bin/sh" "-c" "ls -A -- \"$1\"" "_" v-nl) ""))
+         (f-nl1 (chk (and (not (fx= (at r-nl1 0) 0))
+                          (s/contains (combined-out r-nl1) "invalid --xao-cache path")
+                          (equal (s/trim (at nl-ls 1)) ""))
+                     "Rev #3a --xao-cache rejects trailing newline and writes nothing"
+                     f1j))
+         (r-nl2 (sh/exec-env env-base (list alien "--expand-macros" "--file" app-aln "--out" (cat (sh/path-join v-nl "esc.aln") "\n")) ""))
+         (f-nl2 (chk (and (not (fx= (at r-nl2 0) 0))
+                          (s/contains (combined-out r-nl2) "invalid --out path")
+                          (not (sh/exists-p (sh/path-join v-nl "esc.aln"))))
+                     "Rev #3b --out rejects trailing newline"
+                     f-nl1))
+         (r-nl3 (sh/exec-env env-base (list alien "--daemon-start" "--daemon-dir" (cat v-nl "\n")) ""))
+         (f-nl3 (chk (and (not (fx= (at r-nl3 0) 0))
+                          (s/contains (combined-out r-nl3) "invalid --daemon-dir path"))
+                     "Rev #3c --daemon-dir rejects trailing newline"
+                     f-nl2))
+         ;; Rev-FixCLIRun #2: --daemon-dir symlink guards (trailing '/', symlinked parent, ghost/../sym/.., symlinked CWD, XDG_RUNTIME_DIR)
+         (vd (sh/path-join sec-d "victim_ddir"))
+         (sym-d (sh/path-join sec-d "sym_ddir"))
+         (_mvd (sh/mkdir-p vd))
+         (_cvd (sh/chmod "755" vd))
+         (_lvd (sh/exec-cmd (list "ln" "-s" "--" vd sym-d) ""))
+         (r-dd1 (sh/exec-env env-base (list alien "--daemon-start" "--daemon-dir" (cat sym-d "/")) ""))
+         (vd-mode (sh/exec-cmd (list "stat" "-c" "%a" "--" vd) ""))
+         (f-dd1 (chk (and (not (fx= (at r-dd1 0) 0))
+                          (s/contains (combined-out r-dd1) "symlink")
+                          (equal (s/trim (at vd-mode 1)) "755"))
+                     "Rev #2a --daemon-dir rejects trailing-slash symlink without chmodding target"
+                     f-nl3))
+         (r-dd2 (sh/exec-env env-base (list alien "--daemon-start" "--daemon-dir" (sh/path-join sym-d "sub_d")) ""))
+         (f-dd2 (chk (and (not (fx= (at r-dd2 0) 0))
+                          (s/contains (combined-out r-dd2) "symlink")
+                          (not (sh/exists-p (sh/path-join vd "sub_d"))))
+                     "Rev #2b --daemon-dir rejects symlinked parent"
+                     f-dd1))
+         (r-dd3 (sh/exec-in-dir sym-d env-base (list alien "--daemon-start" "--daemon-dir" "rel_dd") ""))
+         (f-dd3 (chk (and (not (fx= (at r-dd3 0) 0))
+                          (s/contains (combined-out r-dd3) "symlink")
+                          (not (sh/exists-p (sh/path-join vd "rel_dd"))))
+                     "Rev #2c --daemon-dir rejects relative path in symlinked CWD"
+                     f-dd2))
+         (r-dd4 (sh/exec-env env-base (list alien "--daemon-start" "--daemon-dir" (sh/path-join sec-d "ghost/../sym_ddir/..")) ""))
+         (f-dd4 (chk (and (not (fx= (at r-dd4 0) 0))
+                          (s/contains (combined-out r-dd4) "symlink"))
+                     "Rev #2d --daemon-dir rejects ghost/../sym/.. traversal"
+                     f-dd3))
+         (r-dd5 (sh/exec-env (cons (cons "XDG_RUNTIME_DIR" (cat sym-d "/")) env-base) (list alien "--daemon-start") ""))
+         (vd-ls (sh/exec-cmd (list "/bin/sh" "-c" "ls -A -- \"$1\"" "_" vd) ""))
+         (f-dd5 (chk (and (not (fx= (at r-dd5 0) 0))
+                          (s/contains (combined-out r-dd5) "symlink")
+                          (equal (s/trim (at vd-ls 1)) ""))
+                     "Rev #2e XDG_RUNTIME_DIR symlink rejected before touching target"
+                     f-dd4))
+         ;; #10: unlinked CWD fails cleanly without uncaught LispError
+         (r10a (sh/exec-env env-base
+                 (list "/bin/sh" "-c"
+                       "d=\"$1/doomed1\"; mkdir -p -- \"$d\" && cd -- \"$d\" && rmdir -- \"$d\" && \"$2\" --json --file \"$3\" --bin rel_bin --out-s rel_s --backend gas"
+                       "_" sec-d alien m5-aln)
+                 ""))
+         (o10a (combined-out r10a))
+         (f10a (chk (and (not (fx= (at r10a 0) 0))
+                         (not (s/contains o10a "LispError"))
+                         (s/contains o10a "\"ok\":false"))
+                    "#10a unlinked CWD --bin/--out-s exits cleanly without LispError"
+                    f-dd5))
+         (r10b (sh/exec-env env-base
+                 (list "/bin/sh" "-c"
+                       "d=\"$1/doomed2\"; mkdir -p -- \"$d\" && cd -- \"$d\" && rmdir -- \"$d\" && \"$2\" --json --daemon-status --daemon-dir rel_d"
+                       "_" sec-d alien)
+                 ""))
+         (o10b (combined-out r10b))
+         (f10b (chk (and (not (fx= (at r10b 0) 0))
+                         (not (s/contains o10b "LispError"))
+                         (s/contains o10b "\"ok\":false"))
+                    "#10b unlinked CWD --daemon-status exits cleanly without LispError"
+                    f10a))
+         ;; #11: setgid parent dir clears setgid bit (chmod 00700 --) so start/status/stop all succeed
+         (sg-p (sh/path-join tdir "sg"))
+         (sg-d (sh/path-join sg-p "d"))
+         (_msg (sh/mkdir-p sg-p))
+         (_csg (sh/chmod "2755" sg-p))
+         (r11-start (sh/exec-env env-base (list alien "--daemon-start" "--daemon-dir" sg-d) ""))
+         (r11-mode (sh/exec-cmd (list "stat" "-c" "%a" "--" sg-d) ""))
+         (r11-stat (sh/exec-env env-base (list alien "--daemon-status" "--daemon-dir" sg-d) ""))
+         (r11-stop (sh/exec-env env-base (list alien "--daemon-stop" "--daemon-dir" sg-d) ""))
+         (f11 (chk (and (fx= (at r11-start 0) 0)
+                        (equal (s/trim (at r11-mode 1)) "700")
+                        (fx= (at r11-stat 0) 0)
+                        (s/contains (combined-out r11-stat) "Daemon running")
+                        (fx= (at r11-stop 0) 0)
+                        (s/contains (combined-out r11-stop) "Daemon stopped"))
+                   "#11 --daemon-dir under setgid parent clears setgid (0700) and supports start/status/stop"
+                   f10b))
+         ;; #9 & #7: live unshare -rm noexec mount & over-mount checks (skip cleanly if unshare unavailable)
+         (u-probe-dir (sh/path-join sec-d "uprobe"))
+         (_mup (sh/mkdir-p u-probe-dir))
+         (u-probe (sh/exec-cmd (list "unshare" "-rm" "/bin/sh" "-c" "mount -t tmpfs -o noexec tmpfs \"$1\"" "_" u-probe-dir) "")))
+    (if (not (fx= (at u-probe 0) 0))
+      (progn
+        (print "[SKIP] #7/#9 live noexec mount & over-mount checks: unshare -rm mount unavailable")
+        f11)
+      (let* ((r9 (sh/exec-env env-base
+                   (list "unshare" "-rm" "/bin/sh" "-c"
+                         "mkdir -p -- \"$1/nm\" && mount -t tmpfs -o noexec tmpfs \"$1/nm\" && cp -- \"$2\" \"$1/nm/fc\" && chmod 0755 -- \"$1/nm/fc\" && \"$3\" --json --compiler \"$1/nm/fc\" --file \"$4\" --bin \"$1/out\""
+                         "_" sec-d comp alien m5-aln)
+                   ""))
+             (o9 (combined-out r9))
+             (f9 (chk (and (fx= (at r9 0) 1)
+                           (s/contains o9 "compiler binary is not executable")
+                           (s/contains o9 "\"ok\":false")
+                           (not (s/contains o9 "sys-exec: cannot execute")))
+                      "#9 xac-exec-ok-p respects noexec mounts (exit 1 + JSON diagnostic)"
+                      f11))
+             (s-aln (sh/path-join sec-d "ov_s.aln"))
+             (_ws (write-file s-aln "(def xa-cli-main () !io (print \"ok\") 0)\n"))
+             (r7 (sh/exec-env env-base
+                   (list "unshare" "-rm" "/bin/sh" "-c"
+                         "mkdir -p -- \"$1/ov/parent/sub\" && mount -t tmpfs tmpfs \"$1/ov/parent/sub\" && mount -t tmpfs -o noexec tmpfs \"$1/ov/parent\" && mkdir -p -- \"$1/ov/parent/sub\" && cp -- \"$2\" \"$1/ov/parent/sub/comp\" && chmod 0755 -- \"$1/ov/parent/sub/comp\" && \"$3\" --compiler \"$1/ov/parent/sub/comp\" --cache-dir \"$1/ov_rcache\" \"$4\""
+                         "_" sec-d comp alien-run s-aln)
+                   ""))
+             (o7 (combined-out r7)))
+        (chk (and (fx= (at r7 0) 1)
+                  (s/contains o7 "compiler binary is not executable")
+                  (not (s/contains o7 "sys-exec: cannot execute")))
+             "#7 alien-run respects noexec over-mount hiding earlier child mount"
+             f9)))))
+
+;; Entry point creating an isolated scratch directory and executing all 13 CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
          (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
@@ -390,6 +608,7 @@
              (_wi (write-file io-aln "(def main () !io (progn (print \"hi\") 7))\n"))
              (_wm (write-file m5-aln "(def main () 5)\n"))
              (alien (sh/path-join bin-dir "alien"))
+             (alien-run (sh/path-join bin-dir "alien-run"))
              (comp (sh/path-join bin-dir "alien-compiler"))
              (alien-fmt (sh/path-join bin-dir "alien-fmt"))
              (alien-ir-verify (sh/path-join bin-dir "alien-ir-verify"))
@@ -408,6 +627,7 @@
              (f10 (run-manifest-dup-group alien alien-link comp tdir env-base f9))
              (f11 (run-home-ww-group alien m5-aln tdir env-base f10))
              (f12 (run-args-parity-group alien air-eval tdir env-base f11))
+             (f13 (run-audit-sec-group alien alien-run comp m5-aln tdir env-base f12))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f12 0) 0 1)))))
+        (if (fx= f13 0) 0 1)))))
