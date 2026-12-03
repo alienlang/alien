@@ -1759,7 +1759,7 @@
            (dr (xa-air-ra-iv-extend-defs defs uses ipos def-rid sp1 fm1 tied-m arena-m))
            (sp2 (nth 0 dr))
            (fm2 (nth 1 dr))
-           (tm2 (nth 2 dr))
+           (tm2 (xa-air-ra-iv-copy-hint (xa-air-ra-minst-op mi) uses defs (nth 2 dr)))
            (am2 (nth 3 dr))
            (astk-next (if aenter-p
                         (let* ((rid0 (xa-sb-get-val (xa-air-ra-arena-id-key bid i) id-map))
@@ -1775,6 +1775,21 @@
       (xa-air-ra-iv-walk-insts
         minsts (fx+ i 1) n blk-start bid id-map astk-next
         sp2 fm2 tm2 am2 flag-open1 fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1))))
+
+;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
+(def xa-air-ra-copy-op-p (op)
+  (or (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits") (equal op "l.val.from.i64")))
+
+;; Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
+;; register, which linear scan can reuse when the source's interval ends at this instruction (no move).
+(def xa-air-ra-iv-copy-hint (op uses defs tied-m)
+  (if (and (pairp defs) (null (cdr defs)) (pairp uses) (null (cdr uses)) (xa-air-ra-copy-op-p op))
+    (let ((dv (xa-air-ra-opnd-vid (car defs)))
+          (uv (xa-air-ra-opnd-vid (car uses))))
+      (if (and (numberp dv) (numberp uv) (fx>= uv 0) (not (xa-sb-has-p dv tied-m)))
+        (xa-sb-put dv uv tied-m)
+        tied-m))
+    tied-m))
 
 ;; Walks blocks in RPO order to assign linear positions and accumulate span starts and instruction metadata.
 (def xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos spans fixed-m tied-m arena-m
@@ -2726,7 +2741,57 @@
             (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m best-preg best-w best-end)))
         (xa-air-ra-ls-find-evict-cand (cdr cands) s e iv-w active-regs clob-map weight-m best-preg best-w best-end)))))
 
-;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction.
+;; Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`
+;; (`nth` past the end of a 10-field interval yields nil).
+(def xa-air-ra-iv-pref (iv) (nth 10 iv))
+
+;; Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
+(def xa-air-ra-vid-rep (vregs vid)
+  (if (and (numberp vid) (fx>= vid 0) (fx< vid (vec-len vregs)))
+    (let ((vr (vec-ref vregs vid)))
+      (if (fx= (xa-air-ra-vreg-id vr) vid) (xa-air-ra-vreg-rep vr) nil))
+    nil))
+
+;; Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
+;; argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
+;; A parameter whose representation is unknown stops the mapping (no guesses past it).
+(def xa-air-ra-param-prefs (params vregs target gidx fidx m)
+  (if (null params)
+    m
+    (let* ((vid (car params))
+           (rep (xa-air-ra-vid-rep vregs vid)))
+      (if (null rep)
+        m
+        (let* ((rk (xa-air-ra-rep-kind rep))
+               (fp-p (or (eq rk 'fp) (eq rk 'simd)))
+               (args (xa-air-ra-tgt-args target))
+               (reg (cond
+                      (fp-p (if (fx< fidx 8) (nth fidx (xa-air-ra-tgt-fp target)) nil))
+                      ((fx< gidx (xa-list-len args)) (nth gidx args))
+                      (t nil))))
+          (xa-air-ra-param-prefs (cdr params) vregs target (if fp-p gidx (fx+ gidx 1)) (if fp-p (fx+ fidx 1) fidx)
+            (if (null reg) m (xa-sb-put vid reg m))))))))
+
+;; Appends a soft register preference as the 11th field of the intervals in pref-m, copying only the list prefix
+;; up to the last annotated interval (left counts the preferences still to place).
+(def xa-air-ra-add-prefs (ivs pref-m left acc)
+  (if (or (null ivs) (fx<= left 0))
+    (xa-rev-prepend acc ivs)
+    (let ((p (xa-sb-get-val (xa-air-ra-iv-vid (car ivs)) pref-m)))
+      (if (null p)
+        (xa-air-ra-add-prefs (cdr ivs) pref-m left (cons (car ivs) acc))
+        (xa-air-ra-add-prefs (cdr ivs) pref-m (fx- left 1) (cons (xa-append-fast (car ivs) (list p)) acc))))))
+
+;; Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+(def xa-air-ra-prefer-entry-params (ivs mfn target)
+  (let* ((blks (xa-air-ra-mfn-blks mfn))
+         (params (if (fx> (vec-len blks) 0) (xa-air-ra-mblk-params (vec-ref blks 0)) nil))
+         (pref-m (if (null params) nil
+                   (xa-air-ra-param-prefs params (xa-air-ra-mfn-vregs mfn) target 0 0 (map)))))
+    (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
+
+;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
+;; free regs, and density eviction.
 (def xa-air-ra-ls-step (iv target clob-map allow-gc-p allow-raw-root-p weight-m st)
   (let* ((s (xa-air-ra-iv-start iv))
          (e (xa-air-ra-iv-end iv))
@@ -2778,7 +2843,14 @@
                    (xa-air-ra-reg-free-at-p tloc s active-regs)
                    (not (xa-air-ra-reg-clobbered-p tloc s e clob-map)))))
        (xa-air-ra-ls-assign-reg iv (xa-sb-get-val tied loc-map) st))
-      ;; 3. Normal free reg from cands
+      ;; 3. Entry-parameter preference (its incoming register) if legal and free
+      ((let ((p (xa-air-ra-iv-pref iv)))
+         (and (not (null p))
+              (xa-air-ra-in-list-p p cands)
+              (xa-air-ra-reg-free-at-p p s active-regs)
+              (not (xa-air-ra-reg-clobbered-p p s e clob-map))))
+       (xa-air-ra-ls-assign-reg iv (xa-air-ra-iv-pref iv) st))
+      ;; 4. Normal free reg from cands
       (t
        (let ((reg (xa-air-ra-pick-free-reg cands s e active-regs clob-map)))
          (if (not (null reg))
@@ -3259,7 +3331,7 @@
     (let* ((order (list 0))
            (empty-v (xa-air-list-to-vec (list nil)))
            (ivinfo (xa-air-ra-build-intervals-core mfn order empty-v empty-v t))
-           (ivs (xa-air-ra-ivinfo-ivs ivinfo))
+           (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
            (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
            (clob-map (xa-air-ra-build-clob-map
                        target
@@ -3282,7 +3354,7 @@
         (let* ((live-in (nth 0 liv))
                (live-out (nth 1 liv))
                (ivinfo (xa-air-ra-build-intervals-core mfn order live-in live-out nil))
-               (ivs (xa-air-ra-ivinfo-ivs ivinfo))
+               (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
                (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
                (clob-map (xa-air-ra-build-clob-map
                            target
