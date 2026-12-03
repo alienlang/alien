@@ -3912,6 +3912,8 @@
            (if (and (>= idx 0) (< idx (len dv)))
              (values t (xaire-mk-int-typed (char-code-at dv idx) "i8"))
              (values nil nil))))
+        ((and (stringp dv) (equal mty "i64") (>= off 14) (< (- off 14) (len dv)))
+         (values t (xaire-mk-i64 (xaire-str-word dv (- off 14) 0 1 0))))
         ((and (mapp dv) (= off 3))
          (values t (xaire-mk-i64 (map-len dv))))
         ((and (mapp dv) (= off 11))
@@ -7831,8 +7833,29 @@
                      (= (aligned b1) (l.eq rem (i 0)))
                      (l.icache.flush addr (i 32))
                      (ret z0 z1 v0 v1 aligned))))")
-         (acc (xaire-st-check "47.m4b_alloca_icache" m47 "xa_main" nil 1000 nil 'done "(values 0 0 12345 67890 t)" acc)))
+         (acc (xaire-st-check "47.m4b_alloca_icache" m47 "xa_main" nil 1000 nil 'done "(values 0 0 12345 67890 t)" acc))
+         ;; 48. i64 word loads from string data (the inline `equal` against a short string literal)
+         (m48 "(air-module m48
+                 (data s1 string \"abcdefghij\")
+                 (func xa_main () -> (i64 i64 b1)
+                   (block entry ()
+                     (= x (h.const (data s1)))
+                     (= (w0 i64) (l.load i64 x (i 14)))
+                     (= (w1 i64) (l.load i64 x (i 22)))
+                     (= (m1 i64) (l.and w1 (i 65535)))
+                     (= (e b1) (l.eq m1 (i 27241)))
+                     (ret w0 w1 e))))")
+         (acc (xaire-st-check "48.str_word_load" m48 "xa_main" nil 1000 nil 'done
+                "(values 7523094288207667809 27241 t)" acc)))
     (reverse acc)))
+
+;; Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
+;; zero padding of the 8-byte-rounded data area), modelling an i64 `l.load` at `14 + idx` on a string.
+(def xaire-str-word ((s str) (idx i64) (k i64) (mul any) (acc any))
+  (if (fx>= k 8)
+    acc
+    (xaire-str-word s idx (fx+ k 1) (* mul 256)
+      (if (< (+ idx k) (len s)) (+ acc (* (char-code-at s (+ idx k)) mul)) acc))))
 
 ;; Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
 (def xaire-report-self-tests ((results xaae-any-list) (pass-cnt i64) (fail-cnt i64)) -> i64 !io

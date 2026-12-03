@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 364 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 365 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5688,6 +5688,8 @@ function xaireHostLoadShortcut(op, mty, base, off, dgen) {
       } else {
         return [null, null];
       }
+    } else if ((stringp(dv) && al_equal(mty, "i64") && (off >= 14n) && ((off - 14n) < al_len(dv)))) {
+      return [true, xaireMkI64(xaireStrWord(dv, (off - 14n), 0n, 1n, 0n))];
     } else if ((mapp(dv) && (off === 3n))) {
       return [true, xaireMkI64(al_len(dv))];
     } else if ((mapp(dv) && (off === 11n))) {
@@ -9904,7 +9906,22 @@ function xaireRunAllSelfTests() {
   const acc_71 = xaireStCheck("46.data_raw_bytes", m46, "xa_main", null, 1000n, null, sym("done"), "40", acc_70);
   const m47 = "(air-module m47\n                 (attrs privileged)\n                 (func xa_main () -> (i64 i64 i64 i64 b1)\n                   (attrs (effects read write sync) (caps))\n                   (block entry ()\n                     (= (buf ptr) (l.alloca (i 24)))\n                     (= (z0 i64) (l.load i64 buf (i 0)))\n                     (= (z1 i64) (l.load i64 buf (i 16)))\n                     (l.store i64 buf (i 0) (i 12345))\n                     (l.store i64 buf (i 8) (i 67890))\n                     (= (v0 i64) (l.load i64 buf (i 0)))\n                     (= (v1 i64) (l.load i64 buf (i 8)))\n                     (= (addr i64) (l.ptr.to.i64 buf))\n                     (= (rem i64) (l.urem addr (i 16)))\n                     (= (aligned b1) (l.eq rem (i 0)))\n                     (l.icache.flush addr (i 32))\n                     (ret z0 z1 v0 v1 aligned))))";
   const acc_72 = xaireStCheck("47.m4b_alloca_icache", m47, "xa_main", null, 1000n, null, sym("done"), "(values 0 0 12345 67890 t)", acc_71);
-  return reverse(acc_72);
+  const m48 = "(air-module m48\n                 (data s1 string \"abcdefghij\")\n                 (func xa_main () -> (i64 i64 b1)\n                   (block entry ()\n                     (= x (h.const (data s1)))\n                     (= (w0 i64) (l.load i64 x (i 14)))\n                     (= (w1 i64) (l.load i64 x (i 22)))\n                     (= (m1 i64) (l.and w1 (i 65535)))\n                     (= (e b1) (l.eq m1 (i 27241)))\n                     (ret w0 w1 e))))";
+  const acc_73 = xaireStCheck("48.str_word_load", m48, "xa_main", null, 1000n, null, sym("done"), "(values 7523094288207667809 27241 t)", acc_72);
+  return reverse(acc_73);
+}
+
+/**
+ * Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
+ * zero padding of the 8-byte-rounded data area), modelling an i64 `l.load` at `14 + idx` on a string.
+ */
+/** @param {string} s @param {bigint} idx @param {bigint} k @param {unknown} mul @param {unknown} acc */
+function xaireStrWord(s, idx, k, mul, acc) {
+  if ((k >= 8n)) {
+    return acc;
+  } else {
+    return xaireStrWord(s, idx, al_wrap((k + 1n)), (mul * 256n), (((idx + k) < al_len(s)) ? (acc + (al_at(s, (idx + k)) * mul)) : acc));
+  }
 }
 
 /** Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1. */

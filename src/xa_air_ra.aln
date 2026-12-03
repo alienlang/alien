@@ -3546,6 +3546,124 @@
   (let ((blks (xa-air-ra-mfn-blks mfn)))
     (xa-air-ra-blks-may-stage-p blks 0 (vec-len blks))))
 
+;; True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
+(def xa-air-ra-minsts-no-live-in-p (minsts i n defs)
+  (if (fx>= i n)
+    t
+    (let ((mi (vec-ref minsts i)))
+      (if (xa-air-ra-opnds-defined-p (xa-air-ra-minst-uses mi) defs)
+        (xa-air-ra-minsts-no-live-in-p minsts (fx+ i 1) n (xa-air-ra-opnds-add-defs (xa-air-ra-minst-defs mi) defs))
+        nil))))
+
+;; True when every operand's vreg is in the `defs` set.
+(def xa-air-ra-opnds-defined-p (opnds defs)
+  (cond
+    ((null opnds) t)
+    ((has defs (xa-air-ra-opnd-vid (car opnds))) (xa-air-ra-opnds-defined-p (cdr opnds) defs))
+    (t nil)))
+
+;; Adds every operand's vreg to the `defs` set.
+(def xa-air-ra-opnds-add-defs (opnds defs)
+  (if (null opnds)
+    defs
+    (xa-air-ra-opnds-add-defs (cdr opnds) (put defs (xa-air-ra-opnd-vid (car opnds)) t))))
+
+;; A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
+;; never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+(def xa-air-ra-sinkable-exit-p (blk bid)
+  (and (not (fx= bid 0))
+       (null (xa-air-ra-mblk-succs blk))
+       (null (xa-air-ra-mblk-params blk))
+       (not (xa-air-ra-mblk-handler-p blk))
+       (xa-air-ra-rpo-cold-blk-p blk)
+       (let ((minsts (xa-air-ra-mblk-minsts blk)))
+         (xa-air-ra-minsts-no-live-in-p minsts 0 (vec-len minsts) (map)))))
+
+;; Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
+(def xa-air-ra-sink-exits-loop (ord blks keep sink)
+  (if (null ord)
+    (if (null sink) (reverse keep) (xa-append-fast (reverse keep) (reverse sink)))
+    (let ((bid (car ord)))
+      (if (xa-air-ra-sinkable-exit-p (vec-ref blks bid) bid)
+        (xa-air-ra-sink-exits-loop (cdr ord) blks keep (cons bid sink))
+        (xa-air-ra-sink-exits-loop (cdr ord) blks (cons bid keep) sink)))))
+
+;; RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
+;; traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
+(def xa-air-ra-lin-order (mfn)
+  (let* ((blks (xa-air-ra-mfn-blks mfn))
+         (ord0 (xa-air-ra-sink-exits-loop (xa-air-ra-rpo-order mfn) blks nil nil))
+         (preds (xa-air-ra-unique-preds-loop blks 0 (vec-len blks) (map)))
+         (hm (xa-air-ra-trap-hoist-map ord0 blks preds (map) (map))))
+    (if (fx= (map-len (car hm)) 0)
+      ord0
+      (xa-air-ra-hoist-traps-loop ord0 (car hm) (cdr hm) nil))))
+
+;; Maps each block id to its only predecessor, or -1 when it has several (from every block's successor list).
+(def xa-air-ra-unique-preds-loop (blks i n m)
+  (if (fx>= i n)
+    m
+    (xa-air-ra-unique-preds-loop blks (fx+ i 1) n (xa-air-ra-unique-preds-succs (xa-air-ra-mblk-succs (vec-ref blks i)) i m))))
+
+;; Records predecessor `p` for each successor in `succs` (a second distinct predecessor turns the entry into -1).
+(def xa-air-ra-unique-preds-succs (succs p m)
+  (if (null succs)
+    m
+    (let* ((s (car succs))
+           (cur (get m s)))
+      (xa-air-ra-unique-preds-succs (cdr succs) p
+        (cond
+          ((null cur) (put m s p))
+          ((fx= cur p) m)
+          (t (put m s -1)))))))
+
+;; A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
+;; no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+(def xa-air-ra-hoistable-trap-p (blk bid preds)
+  (let* ((minsts (xa-air-ra-mblk-minsts blk))
+         (nm (vec-len minsts))
+         (tm (if (fx> nm 0) (vec-ref minsts (fx- nm 1)) nil))
+         (p (get preds bid)))
+    (and (not (fx= bid 0))
+         (not (null tm))
+         (equal (xa-air-ra-minst-op tm) "trap")
+         (null (xa-air-ra-mblk-succs blk))
+         (null (xa-air-ra-mblk-params blk))
+         (not (xa-air-ra-mblk-handler-p blk))
+         (xa-air-ra-rpo-cold-blk-p blk)
+         (numberp p)
+         (fx>= p 0)
+         (not (xa-air-ra-minsts-flag-p minsts 0 nm 243))
+         (not (xa-air-ra-minsts-no-live-in-p minsts 0 nm (map))))))
+
+;; True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
+(def xa-air-ra-minsts-flag-p (minsts i n mask)
+  (cond
+    ((fx>= i n) nil)
+    ((not (fx= (fxand (xa-air-ra-minst-flags (vec-ref minsts i)) mask) 0)) t)
+    (t (xa-air-ra-minsts-flag-p minsts (fx+ i 1) n mask))))
+
+;; Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
+(def xa-air-ra-trap-hoist-map (ord blks preds hset pm)
+  (if (null ord)
+    (cons hset pm)
+    (let ((bid (car ord)))
+      (if (xa-air-ra-hoistable-trap-p (vec-ref blks bid) bid preds)
+        (let ((p (get preds bid)))
+          (xa-air-ra-trap-hoist-map (cdr ord) blks preds (put hset bid t) (put pm p (cons bid (get pm p)))))
+        (xa-air-ra-trap-hoist-map (cdr ord) blks preds hset pm)))))
+
+;; Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order).
+(def xa-air-ra-hoist-traps-loop (ord hset pm acc)
+  (if (null ord)
+    (reverse acc)
+    (let ((bid (car ord)))
+      (if (has hset bid)
+        (xa-air-ra-hoist-traps-loop (cdr ord) hset pm acc)
+        (let ((hs (get pm bid)))
+          (xa-air-ra-hoist-traps-loop (cdr ord) hset pm
+            (if (null hs) (cons bid acc) (xa-append-fast hs (cons bid acc)))))))))
+
 ;; Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
 (def xa-air-ra-allocate-opts (mfn target need-moves-p)
   (if (xa-air-ra-single-blk-p mfn)
@@ -3567,7 +3685,7 @@
       (xa-air-ra-finalize-frame-and-res-opts
         'full mfn target order ivinfo ivs
         (vec-ref st 0) (vec-ref st 4) (vec-ref st 7) (vec-ref st 8) t need-moves-p))
-    (let* ((order (xa-air-ra-rpo-order mfn))
+    (let* ((order (xa-air-ra-lin-order mfn))
            (liv (xa-air-ra-liveness mfn order 0)))
       (if (not (null (nth 3 liv)))
         ;; Fail-safe DoS guard: if liveness worklist truncated, fall back to strict O(N) allocator
@@ -3842,7 +3960,7 @@
 (def xa-air-ra-allocate-fast-opts (mfn target need-moves-p)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (vregs (xa-air-ra-mfn-vregs mfn))
-         (order (xa-air-ra-rpo-order mfn))
+         (order (xa-air-ra-lin-order mfn))
          (acfg (xa-air-ra-compute-arena-cfg blks order))
          (id-map (car acfg))
          (arena-in (cdr acfg))
@@ -4274,7 +4392,7 @@
 
 ;; Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
 (def xa-air-ra-check-result (mfn target res)
-  (let* ((order (xa-air-ra-rpo-order mfn))
+  (let* ((order (xa-air-ra-lin-order mfn))
          (liv (xa-air-ra-liveness mfn order 0))
          (errs0 (if (not (null (nth 3 liv))) (list "liveness worklist truncated before fixpoint") nil))
          (ivinfo (xa-air-ra-build-intervals mfn order (nth 0 liv) (nth 1 liv)))

@@ -11,28 +11,45 @@
   (let ((v (sh/getenv name)))
     (if (and (stringp v) (fx> (len v) 0)) v fallback)))
 
-;; Verify that text starts with first segment, contains each middle segment in order, and ends with last segment.
-(def match-ordered-parts (text pos parts)
+;; Return the length of proper list xs, or -1 if xs is improper or not a list.
+(def proper-list-len (xs acc)
   (cond
-    ((null parts) t)
-    ((null (cdr parts)) (s/ends-with (sub text pos (len text)) (car parts)))
-    (t
-     (let ((hit (string-find text (car parts) pos)))
-       (if (fx< hit 0)
-         nil
-         (match-ordered-parts text (fx+ hit (len (car parts))) (cdr parts)))))))
+    ((null xs) acc)
+    ((pairp xs) (proper-list-len (cdr xs) (fx+ acc 1)))
+    (t -1)))
 
-;; Check the xa-data-s-check-parity output shape against all six exact-match entries and trailing flags.
+;; Return true if every element of proper list xs is a positive integer instruction count.
+(def pos-ints-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (numberp (car xs)) (not (f64p (car xs))) (> (car xs) 0))
+     (pos-ints-p (cdr xs)))
+    (t nil)))
+
+;; Validate one `(exact name arch n...)` entry with exact routine name, target arch, and n-counts positive integers.
+(def exact-entry-ok-p (entry name arch n-counts)
+  (and (fx= (proper-list-len entry 0) (fx+ 3 n-counts))
+       (eq (nth 0 entry) 'exact)
+       (equal (nth 1 entry) name)
+       (equal (nth 2 entry) arch)
+       (pos-ints-p (cdr (cdr (cdr entry))))))
+
+;; Structurally parse and validate xa-data-s-check-parity output (exact 8-element list, positive counts, caller flags).
 (def parity-output-ok-p (out)
-  (let ((p0 "((exact \"rt_w1d_eq_bytes_raw\" \"x86-64\" "))
-    (and (s/starts-with out p0)
-         (match-ordered-parts out (len p0)
-           (list " (exact \"rt_w1d_eq_bytes_raw\" \"aarch64\" "
-                 " (exact \"rt_w1d_find_byte_raw\" \"x86-64\" "
-                 " (exact \"rt_w1d_find_byte_raw\" \"aarch64\" "
-                 " (exact \"rt_w1d_cmp_bytes\" \"x86-64\" "
-                 " (exact \"rt_w1d_cmp_bytes\" \"aarch64\" "
-                 " (t t t t t t))")))))
+  (let ((parsed (try-parse-lisp out)))
+    (if (not (and (eq (at parsed 0) 'ok) (fx= (proper-list-len (at parsed 1) 0) 1)))
+      nil
+      (let ((res (car (at parsed 1))))
+        (and (fx= (proper-list-len res 0) 8)
+             (exact-entry-ok-p (nth 0 res) "rt_w1d_eq_bytes_raw" "x86-64" 2)
+             (exact-entry-ok-p (nth 1 res) "rt_w1x_eq_bytes" "x86-64" 1)
+             (exact-entry-ok-p (nth 2 res) "rt_w1d_eq_bytes_raw" "aarch64" 1)
+             (exact-entry-ok-p (nth 3 res) "rt_w1d_find_byte_raw" "x86-64" 1)
+             (exact-entry-ok-p (nth 4 res) "rt_w1d_find_byte_raw" "aarch64" 1)
+             (exact-entry-ok-p (nth 5 res) "rt_w1d_cmp_bytes" "x86-64" 1)
+             (exact-entry-ok-p (nth 6 res) "rt_w1d_cmp_bytes" "aarch64" 1)
+             (equal (nth 7 res) '(t t t t t t)))))))
 
 ;; Invoke a typed Alien-S ELF emitter function on the compiled selftest binary and assert it prints "ok".
 (def emit-typed-s-call (st-bin fn-name args-str) (!io !exec)
@@ -84,7 +101,7 @@
                        0)))
       (map-call4-cases arch q-elf (cdr specs) (cons entry acc)))))
 
-;; Build the 55 8-byte SWAR data-leaf native cases on 24-byte fixtures for arch and quoted elf-path.
+;; Build the 65 SWAR and 16-byte SIMD data-leaf native cases on 24/40-byte fixtures for arch and quoted elf-path.
 (def build-call4-cases (arch q-elf)
   (map-call4-cases arch q-elf
     (list
@@ -92,9 +109,12 @@
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 24 (\"buf_lc\" 0) 24 0")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 13 (\"buf_lc\" 0) 13 1")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 14 (\"buf_lc\" 0) 14 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 15 (\"buf_lb\" 0) 15 1")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 15 (\"buf_lc\" 0) 15 0")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 1) 8 (\"buf_lb\" 1) 8 1")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 3) 9 (\"buf_lb\" 3) 9 1")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 1) 16 (\"buf_lc\" 1) 16 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 17 (\"buf_le\" 0) 17 0")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 7 (\"buf_lb\" 0) 7 1")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 24 (\"buf_ld\" 0) 24 0")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 23 (\"buf_ld\" 0) 23 1")
@@ -104,6 +124,13 @@
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 24 (\"buf_lb\" 0) 23 0")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) -1 (\"buf_lb\" 0) -1 1")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_la\" 0) 8 (\"buf_lf\" 0) 8 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 40 (\"buf_xb\" 0) 40 1")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 40 (\"buf_xc\" 0) 40 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 33 (\"buf_xc\" 0) 33 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 32 (\"buf_xc\" 0) 32 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 16 (\"buf_xc\" 0) 16 1")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 40 (\"buf_xd\" 0) 40 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 39 (\"buf_xd\" 0) 39 1")
       (vec "rt_w1d_cmp_bytes" "(\"buf_la\" 0) 24 (\"buf_lb\" 0) 24 0")
       (vec "rt_w1d_cmp_bytes" "(\"buf_la\" 0) 24 (\"buf_lb\" 0) 20 1")
       (vec "rt_w1d_cmp_bytes" "(\"buf_la\" 0) 20 (\"buf_lb\" 0) 24 -1")
@@ -145,7 +172,7 @@
       (vec "rt_w1d_find_byte_raw" "(\"buf_lb\" 0) -1 0 1 -1"))
     nil))
 
-;; Build all 107 typed Alien-S and migrated SWAR data-leaf native test cases for arch and scratch elf-path.
+;; Build all 117 typed Alien-S and migrated SWAR/SIMD data-leaf native test cases for arch and scratch elf-path.
 (def build-target-cases (arch elf-path)
   (let ((q-elf (format-sexp elf-path)))
     (append

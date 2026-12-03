@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 456 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 464 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -711,6 +711,26 @@ func xaBeX64AttrFlagP(attrs any, key any) any {
 		return xaAirVHasAttrP(attrs, key)
 	} else {
 		return (!(alTail(h) == nil))
+	}
+}
+
+// True when operand `op` is a vreg defined by `l.shl x k` with a constant 3 <= k < 64: its low three bits are
+// already zero, so an `l.fix.word` tag mask on it is a no-op.
+func xaBeX64OpShl3P(op any, airFn any) any {
+	if (!(alEq(xaAirVOpTag(op), alSym("var")))) {
+		return nil
+	} else {
+		ve := xaAirVValEntry(xaAirVOpArg1(op), xaAirFnValtbl(airFn))
+		if ((ve == nil) || (!(alEqual(alStr(nth(5, ve)), "l.shl"))) || (!(numberp(nth(3, ve)))) || (!(numberp(nth(4, ve)))) || (nth(3, ve) < 0) || (nth(4, ve) < 0) || (nth(3, ve) >= xaAirVNblks(xaAirFnBlocks(airFn)))) {
+			return nil
+		} else {
+			blk := xaAirVBlkAt(xaAirFnBlocks(airFn), nth(3, ve))
+			insts := xaAirBlkInsts(blk)
+			dins := func() any { if (nth(4, ve) < xaAirVNinsts(insts)) { return xaAirVInstAt(insts, nth(4, ve)) }; return nil }()
+			dds := func() any { if (dins == nil) { return nil }; return xaAirInstDsts(dins) }()
+			a := func() any { if (dins == nil) { return nil }; return xaAirInstArgs(dins) }()
+			return ((!(dins == nil)) && alEqual(alStr(xaAirInstOp(dins)), "l.shl") && pairp(dds) && (alTail(dds) == nil) && alEqual(xaAirVDstName(alHead(dds)), xaAirVOpArg1(op)) && alEqual(alStr(xaAirVDstType(alHead(dds))), "i64") && pairp(a) && pairp(alTail(a)) && alEq(xaAirVOpTag(nth(1, a)), alSym("imm-i")) && numberp(xaAirVOpArg1(nth(1, a))) && (xaAirVOpArg1(nth(1, a)) >= 3) && (xaAirVOpArg1(nth(1, a)) < 64))
+		}
 	}
 }
 
@@ -2535,6 +2555,28 @@ func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 	}
 }
 
+// Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
+// layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
+func xaBeX64NoreturnRtP(nm any) any {
+	return (stringp(nm) && (((alLen(nm) > 7) && alEqual(alSub(nm, 0, 7), "rt_err_")) || alEqual(nm, "rt_prim_oob") || alEqual(nm, "rt_prim_oob_val") || alEqual(nm, "rt_div_zero") || alEqual(nm, "rt_fatal_str") || alEqual(nm, "rt_gc_oom") || alEqual(nm, "rt_sb_stack_err") || alEqual(nm, "rt_b_error") || alEqual(nm, "rt_sandbox_fuel_err")))
+}
+
+// True when an AIR block calls a never-returning runtime routine (so the RA lays it out and weighs it as cold).
+func xaBeX64BlkNoreturnCallP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		if ((alEqual(op, "call.rt") || alEqual(op, "call") || alEqual(op, "call.u")) && alTruthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins))))) {
+			return true
+		} else {
+			return xaBeX64BlkNoreturnCallP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
 // Lower every AIR block and terminator into RA MIR blocks, marking frame-retaining
 // tailcalls (tailcall.clo, variadic tailcall.rt) as safepoint calls and wiring abnormal catch edges.
 func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, cloSelfVids any, blkAcc any, spP any, catchP any) any {
@@ -2544,12 +2586,12 @@ func xaBeX64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		blk := xaAirVBlkAt(blocks, i)
 		bname := xaAirBlkName(blk)
 		battrs := xaAirBlkAttrs(blk)
-		coldP := alAnd(pairp(battrs), func() any { return xaAirVHasAttrP(battrs, "cold") })
+		insts := xaAirBlkInsts(blk)
+		ni := xaAirVNinsts(insts)
+		coldP := alOr(alAnd(pairp(battrs), func() any { return xaAirVHasAttrP(battrs, "cold") }), func() any { return alAnd((i > 0), func() any { return xaBeX64BlkNoreturnCallP(insts, 0, ni) }) })
 		handlerP := alAnd(pairp(battrs), func() any { return xaAirVHasAttrP(battrs, "handler") })
 		params0 := alVecRef(bpvids, i)
 		params := func() any { if ((i == 0) && pairp(cloSelfVids)) { return xaAppendFast(params0, cloSelfVids) }; return params0 }()
-		insts := xaAirBlkInsts(blk)
-		ni := xaAirVNinsts(insts)
 		miRes := xaBeX64MirInstsRev(insts, 0, ni, vmap, vrepM, target, allCallerClobs, nil, 0)
 		minstsRev := alHead(miRes)
 		bodyFmask := alTail(miRes)
@@ -5103,6 +5145,78 @@ func xaBeX64EmitRecvResults(dsts any, locMap any, vmap any, fr any, st any) any 
 	}
 }
 
+// True when no destination in `dsts` has a use (operand of any instruction, terminator or edge copy).
+func xaBeX64DstsUnusedP(dsts any, useCntM any) any {
+	if (dsts == nil) {
+		return true
+	} else if (!(alGet(useCntM, xaAirVDstName(alHead(dsts))) == nil)) {
+		return nil
+	} else {
+		return xaBeX64DstsUnusedP(alTail(dsts), useCntM)
+	}
+}
+
+// Destinations a call must receive: a multi-result call whose results after the first are never used receives only
+// its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
+func xaBeX64MvLiveDsts(dsts any, useCntM any) any {
+	if (pairp(dsts) && pairp(alTail(dsts)) && alTruthy(xaBeX64DstsUnusedP(alTail(dsts), useCntM))) {
+		return []any{alHead(dsts)}
+	} else {
+		return dsts
+	}
+}
+
+// After a call whose unused extra results were dropped, clear gs:[224] so no MV marker the callee published
+// outlives the call site (the same final marker state as the full MV receive sequence).
+func xaBeX64MvPostClear(dsts any, rdsts any, st any) any {
+	if (xaListLen(dsts) > xaListLen(rdsts)) {
+		return xaBeX64Emit([]any{150, 224, 0}, st)
+	} else {
+		return st
+	}
+}
+
+// Receive an `mv-exact` call's results (xa-air-l-exact-mv-loop): rax/rdx/rcx/r8 by one parallel copy, 4..7 from
+// gs:[232..256], no marker/count check or nil fill; then clear the marker as after any MV receive.
+func xaBeX64EmitRecvExact(dsts any, locMap any, vmap any, fr any, st any) any {
+	sp := xaBeX64SplitRecvDsts(dsts, locMap, vmap, fr, 0, nil, nil, nil, nil)
+	gprRa := nth(0, sp)
+	gprXl := nth(1, sp)
+	gprLive := nth(2, sp)
+	fpPairs := nth(3, sp)
+	fpMovs := func() any { if (fpPairs == nil) { return nil }; return xaAirRaResolveParcopy(fpPairs, "r11") }()
+	st1 := func() any { if (pairp(fpMovs) && alEq(alHead(fpMovs), alSym("err"))) { return func() any { panic(alCat("Recv FP parcopy error: ", nth(1, fpMovs))) }() }; return xaBeX64EmitParcopyMovs(fpMovs, fr, st) }()
+	pairs := xaBeX64MvBuildParcopy123(gprRa, gprLive, 0, nil)
+	movs := func() any { if (pairs == nil) { return nil }; return xaAirRaResolveParcopy(pairs, "r11") }()
+	__th_1 := func() any { if (pairp(movs) && alEq(alHead(movs), alSym("err"))) { return func() any { panic(alCat("MV exact recv parcopy error: ", nth(1, movs))) }() }; return xaBeX64EmitParcopyMovs(movs, fr, st1) }()
+	__th_2 := xaBeX64EmitRecvExact4plus(xaBeX64DropFirstN(gprXl, 4), xaBeX64DropFirstN(gprLive, 4), 4, __th_1)
+	return xaBeX64Emit([]any{150, 224, 0}, __th_2)
+}
+
+// Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations.
+func xaBeX64EmitRecvExact4plus(xlocs any, lives any, idx any, st any) any {
+	if ((xlocs == nil) || (lives == nil)) {
+		return st
+	} else if (!alTruthy(xaBeX64MvOffOkP(idx))) {
+		panic(alCat("x64 MV recv overflow: mv-roots max 4 qwords (TC 232..263), got idx ", alStr(idx)))
+	} else if (!alTruthy(alHead(lives))) {
+		return xaBeX64EmitRecvExact4plus(alTail(xlocs), alTail(lives), alWrap((idx + 1)), st)
+	} else {
+		xloc := alHead(xlocs)
+		gsOff := alWrap((232 + alWrap((8 * alWrap((idx - 4))))))
+		st1 := func() any {
+	if alEq(alHead(xloc), alSym("gpr")) {
+		return xaBeX64Emit([]any{70, alTail(xloc), gsOff}, st)
+	} else {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{70, 11, gsOff}, __th_1)
+		return xaBeX64StoreGpr(xloc, 11, __th_2)
+	}
+}()
+		return xaBeX64EmitRecvExact4plus(alTail(xlocs), alTail(lives), alWrap((idx + 1)), st1)
+	}
+}
+
 // Return true when all closure-call arguments are GPR/val (eligible for the inline direct-call fast path).
 func xaBeX64ArgsAllGprP(args any, valtbl any) any {
 	if (args == nil) {
@@ -7628,20 +7742,26 @@ func xaBeX64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 	d0Ty := func() any { if alTruthy(hasD0) { return xaAirVDstType(d0) }; return "val" }()
 	d0Xloc := func() any { if alTruthy(hasD0) { return xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr) }; return nil }()
 	if (c0 == 99) {
+		rdsts := xaBeX64MvLiveDsts(dsts, alAt(ctx, 8))
 		if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
 			cname := xaAirVCalleeName(args)
 			flbl := xaBeX64FnLbl(cname, fnLblMap)
-			st0 := func() any { if (xaListLen(dsts) > 1) { return xaBeX64Emit([]any{150, 224, 0}, st) }; return st }()
+			exactP := ((xaListLen(rdsts) > 1) && (!(xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact") == nil)))
+			st0 := func() any { if ((xaListLen(rdsts) > 1) && (!alTruthy(exactP))) { return xaBeX64Emit([]any{150, 224, 0}, st) }; return st }()
 			st1 := func() any {
 	__th_1 := st0
 	__th_2 := xaBeX64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
 	return xaBeX64Emit([]any{9, flbl}, __th_2)
 }()
-			return xaBeX64EmitRecvResults(dsts, locMap, vmap, fr, st1)
+			if alTruthy(exactP) {
+				return xaBeX64EmitRecvExact(rdsts, locMap, vmap, fr, st1)
+			} else {
+				return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitRecvResults(rdsts, locMap, vmap, fr, st1))
+			}
 		} else if alEqual(opstr, "call.rt") {
-			return xaBeX64EmitCallRt(dsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+			return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitCallRt(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st))
 		} else if alEqual(opstr, "call.clo") {
-			return xaBeX64EmitCallClo(dsts, args, locMap, vmap, fr, valtbl, dataMap, st)
+			return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st))
 		} else {
 			panic(alCat("Unsupported AIR-L instruction in xa_be_x64: ", opstr))
 		}
@@ -7792,7 +7912,7 @@ func xaBeX64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 		__th_2 := xaBeX64Emit([]any{15, rD, lbl}, __th_1)
 		return xaBeX64StoreGpr(d0Xloc, rD, __th_2)
 	} else if alEqual(opstr, "l.fix.word") {
-		if alTruthy(xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0")) {
+		if (alTruthy(xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0")) || alTruthy(xaBeX64OpShl3P(alHead(args), airFn))) {
 			return xaBeX64MoveOpToXloc(d0Xloc, alHead(args), locMap, vmap, fr, nil, dataMap, st)
 		} else {
 			rD := func() any { if (xaBeX64OpGprId(d0Xloc) >= 0) { return xaBeX64OpGprId(d0Xloc) }; return 11 }()

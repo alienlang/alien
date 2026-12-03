@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 401 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 413 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3552,6 +3552,122 @@ def xa_air_ra_mfn_may_stage_p(mfn):
     blks = xa_air_ra_mfn_blks(mfn)
     return xa_air_ra_blks_may_stage_p(blks, 0, al_len(blks))
 
+# True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
+def xa_air_ra_minsts_no_live_in_p(minsts, i, n, defs):
+    if (i >= n):
+        return True
+    else:
+        mi = al_vec_ref(minsts, i)
+        if al_truthy(xa_air_ra_opnds_defined_p(xa_air_ra_minst_uses(mi), defs)):
+            return xa_air_ra_minsts_no_live_in_p(minsts, al_wrap((i + 1)), n, xa_air_ra_opnds_add_defs(xa_air_ra_minst_defs(mi), defs))
+        else:
+            return None
+
+# True when every operand's vreg is in the `defs` set.
+def xa_air_ra_opnds_defined_p(opnds, defs):
+    if (opnds is None):
+        return True
+    elif (xa_air_ra_opnd_vid(head(opnds)) in defs):
+        return xa_air_ra_opnds_defined_p(tail(opnds), defs)
+    else:
+        return None
+
+# Adds every operand's vreg to the `defs` set.
+def xa_air_ra_opnds_add_defs(opnds, defs):
+    if (opnds is None):
+        return defs
+    else:
+        return xa_air_ra_opnds_add_defs(tail(opnds), map_put(defs, xa_air_ra_opnd_vid(head(opnds)), True))
+
+# A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
+# never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+def xa_air_ra_sinkable_exit_p(blk, bid):
+    return ((((((lambda minsts: xa_air_ra_minsts_no_live_in_p(minsts, 0, al_len(minsts), {}))(xa_air_ra_mblk_minsts(blk)) if al_truthy(xa_air_ra_rpo_cold_blk_p(blk)) else None) if (not al_truthy(xa_air_ra_mblk_handler_p(blk))) else None) if (xa_air_ra_mblk_params(blk) is None) else None) if (xa_air_ra_mblk_succs(blk) is None) else None) if (not al_num_eq(bid, 0)) else None)
+
+# Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
+def xa_air_ra_sink_exits_loop(ord, blks, keep, sink):
+    if (ord is None):
+        if (sink is None):
+            return reverse(keep)
+        else:
+            return xa_append_fast(reverse(keep), reverse(sink))
+    else:
+        bid = head(ord)
+        if al_truthy(xa_air_ra_sinkable_exit_p(al_vec_ref(blks, bid), bid)):
+            return xa_air_ra_sink_exits_loop(tail(ord), blks, keep, cons(bid, sink))
+        else:
+            return xa_air_ra_sink_exits_loop(tail(ord), blks, cons(bid, keep), sink)
+
+# RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
+# traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
+def xa_air_ra_lin_order(mfn):
+    blks = xa_air_ra_mfn_blks(mfn)
+    ord0 = xa_air_ra_sink_exits_loop(xa_air_ra_rpo_order(mfn), blks, None, None)
+    preds = xa_air_ra_unique_preds_loop(blks, 0, al_len(blks), {})
+    hm = xa_air_ra_trap_hoist_map(ord0, blks, preds, {}, {})
+    if al_num_eq(al_len(head(hm)), 0):
+        return ord0
+    else:
+        return xa_air_ra_hoist_traps_loop(ord0, head(hm), tail(hm), None)
+
+# Maps each block id to its only predecessor, or -1 when it has several (from every block's successor list).
+def xa_air_ra_unique_preds_loop(blks, i, n, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_air_ra_unique_preds_loop(blks, al_wrap((i + 1)), n, xa_air_ra_unique_preds_succs(xa_air_ra_mblk_succs(al_vec_ref(blks, i)), i, m))
+
+# Records predecessor `p` for each successor in `succs` (a second distinct predecessor turns the entry into -1).
+def xa_air_ra_unique_preds_succs(succs, p, m):
+    if (succs is None):
+        return m
+    else:
+        s = head(succs)
+        cur = m.get(s)
+        return xa_air_ra_unique_preds_succs(tail(succs), p, (map_put(m, s, p) if (cur is None) else (m if al_num_eq(cur, p) else map_put(m, s, -1))))
+
+# A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
+# no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+def xa_air_ra_hoistable_trap_p(blk, bid, preds):
+    minsts = xa_air_ra_mblk_minsts(blk)
+    nm = al_len(minsts)
+    tm = (al_vec_ref(minsts, al_wrap((nm - 1))) if (nm > 0) else None)
+    p = preds.get(bid)
+    return ((((((((numberp(p) and (al_bool((p >= 0)) and (al_bool((not al_truthy(xa_air_ra_minsts_flag_p(minsts, 0, nm, 243)))) and al_bool((not al_truthy(xa_air_ra_minsts_no_live_in_p(minsts, 0, nm, {}))))))) if al_truthy(xa_air_ra_rpo_cold_blk_p(blk)) else None) if (not al_truthy(xa_air_ra_mblk_handler_p(blk))) else None) if (xa_air_ra_mblk_params(blk) is None) else None) if (xa_air_ra_mblk_succs(blk) is None) else None) if al_equal(xa_air_ra_minst_op(tm), "trap") else None) if (not (tm is None)) else None) if (not al_num_eq(bid, 0)) else None)
+
+# True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
+def xa_air_ra_minsts_flag_p(minsts, i, n, mask):
+    if (i >= n):
+        return None
+    elif (not al_num_eq((xa_air_ra_minst_flags(al_vec_ref(minsts, i)) & mask), 0)):
+        return True
+    else:
+        return xa_air_ra_minsts_flag_p(minsts, al_wrap((i + 1)), n, mask)
+
+# Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
+def xa_air_ra_trap_hoist_map(ord, blks, preds, hset, pm):
+    if (ord is None):
+        return cons(hset, pm)
+    else:
+        bid = head(ord)
+        if al_truthy(xa_air_ra_hoistable_trap_p(al_vec_ref(blks, bid), bid, preds)):
+            p = preds.get(bid)
+            return xa_air_ra_trap_hoist_map(tail(ord), blks, preds, map_put(hset, bid, True), map_put(pm, p, cons(bid, pm.get(p))))
+        else:
+            return xa_air_ra_trap_hoist_map(tail(ord), blks, preds, hset, pm)
+
+# Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order).
+def xa_air_ra_hoist_traps_loop(ord, hset, pm, acc):
+    if (ord is None):
+        return reverse(acc)
+    else:
+        bid = head(ord)
+        if (bid in hset):
+            return xa_air_ra_hoist_traps_loop(tail(ord), hset, pm, acc)
+        else:
+            hs = pm.get(bid)
+            return xa_air_ra_hoist_traps_loop(tail(ord), hset, pm, (cons(bid, acc) if (hs is None) else xa_append_fast(hs, cons(bid, acc))))
+
 # Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
 def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
     if al_truthy(xa_air_ra_single_blk_p(mfn)):
@@ -3567,7 +3683,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
         st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, None, init_st)
         return xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, st[0], st[4], st[7], st[8], True, need_moves_p)
     else:
-        order = xa_air_ra_rpo_order(mfn)
+        order = xa_air_ra_lin_order(mfn)
         liv = xa_air_ra_liveness(mfn, order, 0)
         if (not (nth(3, liv) is None)):
             return xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p)
@@ -3778,7 +3894,7 @@ def xa_air_ra_fast_assign_safe(vregs, i, n, target, cross_m, sp_cross_m, call_cr
 def xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p):
     blks = xa_air_ra_mfn_blks(mfn)
     vregs = xa_air_ra_mfn_vregs(mfn)
-    order = xa_air_ra_rpo_order(mfn)
+    order = xa_air_ra_lin_order(mfn)
     acfg = xa_air_ra_compute_arena_cfg(blks, order)
     id_map = head(acfg)
     arena_in = tail(acfg)
@@ -4171,7 +4287,7 @@ def xa_air_ra_chk_sum_raw_sizes(keys: XaAirRaIset, raw_sizes: XaAirRaIntMap, n16
 
 # Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
 def xa_air_ra_check_result(mfn, target, res):
-    order = xa_air_ra_rpo_order(mfn)
+    order = xa_air_ra_lin_order(mfn)
     liv = xa_air_ra_liveness(mfn, order, 0)
     errs0 = (["liveness worklist truncated before fixpoint"] if (not (nth(3, liv) is None)) else None)
     ivinfo = xa_air_ra_build_intervals(mfn, order, nth(0, liv), nth(1, liv))

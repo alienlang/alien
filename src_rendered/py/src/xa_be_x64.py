@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 456 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 464 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -534,6 +534,23 @@ def xa_be_x64_attr_flag_p(attrs, key):
         return xa_air_v_has_attr_p(attrs, key)
     else:
         return al_bool((not (tail(h) is None)))
+
+# True when operand `op` is a vreg defined by `l.shl x k` with a constant 3 <= k < 64: its low three bits are
+# already zero, so an `l.fix.word` tag mask on it is a no-op.
+def xa_be_x64_op_shl3_p(op, air_fn):
+    if (not al_eq(xa_air_v_op_tag(op), sym("var"))):
+        return None
+    else:
+        ve = xa_air_v_val_entry(xa_air_v_op_arg1(op), xa_air_fn_valtbl(air_fn))
+        if ((ve is None) or (not al_equal(str(nth(5, ve)), "l.shl")) or (not numberp(nth(3, ve))) or (not numberp(nth(4, ve))) or (nth(3, ve) < 0) or (nth(4, ve) < 0) or (nth(3, ve) >= xa_air_v_nblks(xa_air_fn_blocks(air_fn)))):
+            return None
+        else:
+            blk = xa_air_v_blk_at(xa_air_fn_blocks(air_fn), nth(3, ve))
+            insts = xa_air_blk_insts(blk)
+            dins = (xa_air_v_inst_at(insts, nth(4, ve)) if (nth(4, ve) < xa_air_v_ninsts(insts)) else None)
+            dds = (None if (dins is None) else xa_air_inst_dsts(dins))
+            a = (None if (dins is None) else xa_air_inst_args(dins))
+            return (al_bool((not (dins is None))) and (al_equal(str(xa_air_inst_op(dins)), "l.shl") and (pairp(dds) and (al_bool((tail(dds) is None)) and (al_equal(xa_air_v_dst_name(head(dds)), xa_air_v_op_arg1(op)) and (al_equal(str(xa_air_v_dst_type(head(dds))), "i64") and (pairp(a) and (pairp(tail(a)) and (al_eq(xa_air_v_op_tag(nth(1, a)), sym("imm-i")) and (numberp(xa_air_v_op_arg1(nth(1, a))) and (al_bool((xa_air_v_op_arg1(nth(1, a)) >= 3)) and al_bool((xa_air_v_op_arg1(nth(1, a)) < 64)))))))))))))
 
 # Verify all switch arm keys are fixnum-sized integers and find their [min, max] bounds.
 def xa_be_x64_switch_jtbl_scan(arms, scrut_val_p, mn, mx, n):
@@ -1876,6 +1893,24 @@ def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs,
         mi = xa_be_x64_mir_inst(xa_air_v_inst_at(insts, i), vmap, vrep_m, target, all_caller_clobs)
         return xa_be_x64_mir_insts_rev(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, cons(mi, acc), (fmask | xa_air_ra_minst_flags(mi)))
 
+# Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
+# layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
+def xa_be_x64_noreturn_rt_p(nm):
+    return (stringp(nm) and ((al_bool((al_len(nm) > 7)) and al_equal(al_sub(nm, 0, 7), "rt_err_")) or (al_equal(nm, "rt_prim_oob") or (al_equal(nm, "rt_prim_oob_val") or (al_equal(nm, "rt_div_zero") or (al_equal(nm, "rt_fatal_str") or (al_equal(nm, "rt_gc_oom") or (al_equal(nm, "rt_sb_stack_err") or (al_equal(nm, "rt_b_error") or al_equal(nm, "rt_sandbox_fuel_err"))))))))))
+
+# True when an AIR block calls a never-returning runtime routine (so the RA lays it out and weighs it as cold).
+def xa_be_x64_blk_noreturn_call_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        if ((al_equal(op, "call.rt") or al_equal(op, "call") or al_equal(op, "call.u")) and al_truthy(xa_be_x64_noreturn_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins))))):
+            return True
+        else:
+            return xa_be_x64_blk_noreturn_call_p(insts, al_wrap((i + 1)), n)
+
 # Lower every AIR block and terminator into RA MIR blocks, marking frame-retaining
 # tailcalls (tailcall.clo, variadic tailcall.rt) as safepoint calls and wiring abnormal catch edges.
 def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, blk_acc, sp_p, catch_p):
@@ -1885,12 +1920,12 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         blk = xa_air_v_blk_at(blocks, i)
         bname = xa_air_blk_name(blk)
         battrs = xa_air_blk_attrs(blk)
-        cold_p = (xa_air_v_has_attr_p(battrs, "cold") if pairp(battrs) else None)
+        insts = xa_air_blk_insts(blk)
+        ni = xa_air_v_ninsts(insts)
+        cold_p = al_or((xa_air_v_has_attr_p(battrs, "cold") if pairp(battrs) else None), lambda: (xa_be_x64_blk_noreturn_call_p(insts, 0, ni) if (i > 0) else None))
         handler_p = (xa_air_v_has_attr_p(battrs, "handler") if pairp(battrs) else None)
         params0 = al_vec_ref(bpvids, i)
         params = (xa_append_fast(params0, clo_self_vids) if (al_num_eq(i, 0) and pairp(clo_self_vids)) else params0)
-        insts = xa_air_blk_insts(blk)
-        ni = xa_air_v_ninsts(insts)
         mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, None, 0)
         minsts_rev = head(mi_res)
         body_fmask = tail(mi_res)
@@ -3453,6 +3488,61 @@ def xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st):
         else:
             return xa_be_x64_emit_mv_gpr_recv_core(gpr_ra, gpr_xl, gpr_live, fr, None, st1)
 
+# True when no destination in `dsts` has a use (operand of any instruction, terminator or edge copy).
+def xa_be_x64_dsts_unused_p(dsts, use_cnt_m):
+    if (dsts is None):
+        return True
+    elif (not (use_cnt_m.get(xa_air_v_dst_name(head(dsts))) is None)):
+        return None
+    else:
+        return xa_be_x64_dsts_unused_p(tail(dsts), use_cnt_m)
+
+# Destinations a call must receive: a multi-result call whose results after the first are never used receives only
+# its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
+def xa_be_x64_mv_live_dsts(dsts, use_cnt_m):
+    if (pairp(dsts) and pairp(tail(dsts)) and al_truthy(xa_be_x64_dsts_unused_p(tail(dsts), use_cnt_m))):
+        return [head(dsts)]
+    else:
+        return dsts
+
+# After a call whose unused extra results were dropped, clear gs:[224] so no MV marker the callee published
+# outlives the call site (the same final marker state as the full MV receive sequence).
+def xa_be_x64_mv_post_clear(dsts, rdsts, st):
+    if (xa_list_len(dsts) > xa_list_len(rdsts)):
+        return xa_be_x64_emit([150, 224, 0], st)
+    else:
+        return st
+
+# Receive an `mv-exact` call's results (xa-air-l-exact-mv-loop): rax/rdx/rcx/r8 by one parallel copy, 4..7 from
+# gs:[232..256], no marker/count check or nil fill; then clear the marker as after any MV receive.
+def xa_be_x64_emit_recv_exact(dsts, loc_map, vmap, fr, st):
+    sp = xa_be_x64_split_recv_dsts(dsts, loc_map, vmap, fr, 0, None, None, None, None)
+    gpr_ra = nth(0, sp)
+    gpr_xl = nth(1, sp)
+    gpr_live = nth(2, sp)
+    fp_pairs = nth(3, sp)
+    fp_movs = (None if (fp_pairs is None) else xa_air_ra_resolve_parcopy(fp_pairs, "r11"))
+    st1 = (raise_err(("Recv FP parcopy error: " + nth(1, fp_movs))) if (pairp(fp_movs) and al_eq(head(fp_movs), sym("err"))) else xa_be_x64_emit_parcopy_movs(fp_movs, fr, st))
+    pairs = xa_be_x64_mv_build_parcopy_123(gpr_ra, gpr_live, 0, None)
+    movs = (None if (pairs is None) else xa_air_ra_resolve_parcopy(pairs, "r11"))
+    __th_1 = (raise_err(("MV exact recv parcopy error: " + nth(1, movs))) if (pairp(movs) and al_eq(head(movs), sym("err"))) else xa_be_x64_emit_parcopy_movs(movs, fr, st1))
+    __th_2 = xa_be_x64_emit_recv_exact_4plus(xa_be_x64_drop_first_n(gpr_xl, 4), xa_be_x64_drop_first_n(gpr_live, 4), 4, __th_1)
+    return xa_be_x64_emit([150, 224, 0], __th_2)
+
+# Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations.
+def xa_be_x64_emit_recv_exact_4plus(xlocs, lives, idx, st):
+    if ((xlocs is None) or (lives is None)):
+        return st
+    elif (not al_truthy(xa_be_x64_mv_off_ok_p(idx))):
+        raise RuntimeError(("x64 MV recv overflow: mv-roots max 4 qwords (TC 232..263), got idx " + str(idx)))
+    elif (not al_truthy(head(lives))):
+        return xa_be_x64_emit_recv_exact_4plus(tail(xlocs), tail(lives), al_wrap((idx + 1)), st)
+    else:
+        xloc = head(xlocs)
+        gs_off = al_wrap((232 + al_wrap((8 * al_wrap((idx - 4))))))
+        st1 = (xa_be_x64_emit([70, tail(xloc), gs_off], st) if al_eq(head(xloc), sym("gpr")) else (lambda __th_1: (lambda __th_2: xa_be_x64_store_gpr(xloc, 11, __th_2))(xa_be_x64_emit([70, 11, gs_off], __th_1)))(st))
+        return xa_be_x64_emit_recv_exact_4plus(tail(xlocs), tail(lives), al_wrap((idx + 1)), st1)
+
 # Return true when all closure-call arguments are GPR/val (eligible for the inline direct-call fast path).
 def xa_be_x64_args_all_gpr_p(args, valtbl):
     if (args is None):
@@ -4928,16 +5018,21 @@ def xa_be_x64_lower_inst(ins, ipos, air_fn, ctx, st):
     d0_ty = (xa_air_v_dst_type(d0) if al_truthy(has_d0) else "val")
     d0_xloc = (xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr) if al_truthy(has_d0) else None)
     if al_num_eq(c0, 99):
+        rdsts = xa_be_x64_mv_live_dsts(dsts, al_at(ctx, 8))
         if (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
             cname = xa_air_v_callee_name(args)
             flbl = xa_be_x64_fn_lbl(cname, fn_lbl_map)
-            st0 = (xa_be_x64_emit([150, 224, 0], st) if (xa_list_len(dsts) > 1) else st)
+            exact_p = (al_bool((xa_list_len(rdsts) > 1)) and al_bool((not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact") is None))))
+            st0 = (xa_be_x64_emit([150, 224, 0], st) if ((xa_list_len(rdsts) > 1) and (not al_truthy(exact_p))) else st)
             st1 = (lambda __th_1: (lambda __th_2: xa_be_x64_emit([9, flbl], __th_2))(xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1)))(st0)
-            return xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st1)
+            if al_truthy(exact_p):
+                return xa_be_x64_emit_recv_exact(rdsts, loc_map, vmap, fr, st1)
+            else:
+                return xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_recv_results(rdsts, loc_map, vmap, fr, st1))
         elif al_equal(opstr, "call.rt"):
-            return xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            return xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_call_rt(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st))
         elif al_equal(opstr, "call.clo"):
-            return xa_be_x64_emit_call_clo(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            return xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st))
         else:
             raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
     elif al_num_eq(c0, 104):
@@ -5075,7 +5170,7 @@ def xa_be_x64_lower_inst(ins, ipos, air_fn, ctx, st):
         __th_2 = xa_be_x64_emit([15, r_d, lbl], __th_1)
         return xa_be_x64_store_gpr(d0_xloc, r_d, __th_2)
     elif al_equal(opstr, "l.fix.word"):
-        if al_truthy(xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")):
+        if (al_truthy(xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")) or al_truthy(xa_be_x64_op_shl3_p(head(args), air_fn))):
             return xa_be_x64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
         else:
             r_d = (xa_be_x64_op_gpr_id(d0_xloc) if (xa_be_x64_op_gpr_id(d0_xloc) >= 0) else 11)

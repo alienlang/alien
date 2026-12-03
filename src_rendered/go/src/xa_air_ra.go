@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 413 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4515,6 +4515,160 @@ func xaAirRaMfnMayStageP(mfn any) any {
 	return xaAirRaBlksMayStageP(blks, 0, alLen(blks))
 }
 
+// True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
+func xaAirRaMinstsNoLiveInP(minsts any, i any, n any, defs any) any {
+	if (i >= n) {
+		return true
+	} else {
+		mi := alVecRef(minsts, i)
+		if alTruthy(xaAirRaOpndsDefinedP(xaAirRaMinstUses(mi), defs)) {
+			return xaAirRaMinstsNoLiveInP(minsts, alWrap((i + 1)), n, xaAirRaOpndsAddDefs(xaAirRaMinstDefs(mi), defs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when every operand's vreg is in the `defs` set.
+func xaAirRaOpndsDefinedP(opnds any, defs any) any {
+	if (opnds == nil) {
+		return true
+	} else if alHas(defs, xaAirRaOpndVid(alHead(opnds))) {
+		return xaAirRaOpndsDefinedP(alTail(opnds), defs)
+	} else {
+		return nil
+	}
+}
+
+// Adds every operand's vreg to the `defs` set.
+func xaAirRaOpndsAddDefs(opnds any, defs any) any {
+	if (opnds == nil) {
+		return defs
+	} else {
+		return xaAirRaOpndsAddDefs(alTail(opnds), alPut(defs, xaAirRaOpndVid(alHead(opnds)), true))
+	}
+}
+
+// A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
+// never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+func xaAirRaSinkableExitP(blk any, bid any) any {
+	return alAnd((!(bid == 0)), func() any { return alAnd((xaAirRaMblkSuccs(blk) == nil), func() any { return alAnd((xaAirRaMblkParams(blk) == nil), func() any { return alAnd((!alTruthy(xaAirRaMblkHandlerP(blk))), func() any { return alAnd(xaAirRaRpoColdBlkP(blk), func() any { return func() any {
+	minsts := xaAirRaMblkMinsts(blk)
+	return xaAirRaMinstsNoLiveInP(minsts, 0, alLen(minsts), map[any]any{})
+}() }) }) }) }) })
+}
+
+// Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
+func xaAirRaSinkExitsLoop(ord any, blks any, keep any, sink any) any {
+	if (ord == nil) {
+		if (sink == nil) {
+			return reverse(keep)
+		} else {
+			return xaAppendFast(reverse(keep), reverse(sink))
+		}
+	} else {
+		bid := alHead(ord)
+		if alTruthy(xaAirRaSinkableExitP(alVecRef(blks, bid), bid)) {
+			return xaAirRaSinkExitsLoop(alTail(ord), blks, keep, alCons(bid, sink))
+		} else {
+			return xaAirRaSinkExitsLoop(alTail(ord), blks, alCons(bid, keep), sink)
+		}
+	}
+}
+
+// RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
+// traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
+func xaAirRaLinOrder(mfn any) any {
+	blks := xaAirRaMfnBlks(mfn)
+	ord0 := xaAirRaSinkExitsLoop(xaAirRaRpoOrder(mfn), blks, nil, nil)
+	preds := xaAirRaUniquePredsLoop(blks, 0, alLen(blks), map[any]any{})
+	hm := xaAirRaTrapHoistMap(ord0, blks, preds, map[any]any{}, map[any]any{})
+	if (alLen(alHead(hm)) == 0) {
+		return ord0
+	} else {
+		return xaAirRaHoistTrapsLoop(ord0, alHead(hm), alTail(hm), nil)
+	}
+}
+
+// Maps each block id to its only predecessor, or -1 when it has several (from every block's successor list).
+func xaAirRaUniquePredsLoop(blks any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaAirRaUniquePredsLoop(blks, alWrap((i + 1)), n, xaAirRaUniquePredsSuccs(xaAirRaMblkSuccs(alVecRef(blks, i)), i, m))
+	}
+}
+
+// Records predecessor `p` for each successor in `succs` (a second distinct predecessor turns the entry into -1).
+func xaAirRaUniquePredsSuccs(succs any, p any, m any) any {
+	if (succs == nil) {
+		return m
+	} else {
+		s := alHead(succs)
+		cur := alGet(m, s)
+		return xaAirRaUniquePredsSuccs(alTail(succs), p, func() any {
+	if (cur == nil) {
+		return alPut(m, s, p)
+	} else if (cur == p) {
+		return m
+	} else {
+		return alPut(m, s, -1)
+	}
+}())
+	}
+}
+
+// A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
+// no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+func xaAirRaHoistableTrapP(blk any, bid any, preds any) any {
+	minsts := xaAirRaMblkMinsts(blk)
+	nm := alLen(minsts)
+	tm := func() any { if (nm > 0) { return alVecRef(minsts, alWrap((nm - 1))) }; return nil }()
+	p := alGet(preds, bid)
+	return alAnd((!(bid == 0)), func() any { return alAnd((!(tm == nil)), func() any { return alAnd(alEqual(xaAirRaMinstOp(tm), "trap"), func() any { return alAnd((xaAirRaMblkSuccs(blk) == nil), func() any { return alAnd((xaAirRaMblkParams(blk) == nil), func() any { return alAnd((!alTruthy(xaAirRaMblkHandlerP(blk))), func() any { return alAnd(xaAirRaRpoColdBlkP(blk), func() any { return (numberp(p) && (p >= 0) && (!(alTruthy(xaAirRaMinstsFlagP(minsts, 0, nm, 243)))) && (!(alTruthy(xaAirRaMinstsNoLiveInP(minsts, 0, nm, map[any]any{}))))) }) }) }) }) }) }) })
+}
+
+// True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
+func xaAirRaMinstsFlagP(minsts any, i any, n any, mask any) any {
+	if (i >= n) {
+		return nil
+	} else if (!((xaAirRaMinstFlags(alVecRef(minsts, i)) & mask) == 0)) {
+		return true
+	} else {
+		return xaAirRaMinstsFlagP(minsts, alWrap((i + 1)), n, mask)
+	}
+}
+
+// Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
+func xaAirRaTrapHoistMap(ord any, blks any, preds any, hset any, pm any) any {
+	if (ord == nil) {
+		return alCons(hset, pm)
+	} else {
+		bid := alHead(ord)
+		if alTruthy(xaAirRaHoistableTrapP(alVecRef(blks, bid), bid, preds)) {
+			p := alGet(preds, bid)
+			return xaAirRaTrapHoistMap(alTail(ord), blks, preds, alPut(hset, bid, true), alPut(pm, p, alCons(bid, alGet(pm, p))))
+		} else {
+			return xaAirRaTrapHoistMap(alTail(ord), blks, preds, hset, pm)
+		}
+	}
+}
+
+// Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order).
+func xaAirRaHoistTrapsLoop(ord any, hset any, pm any, acc any) any {
+	if (ord == nil) {
+		return reverse(acc)
+	} else {
+		bid := alHead(ord)
+		if alHas(hset, bid) {
+			return xaAirRaHoistTrapsLoop(alTail(ord), hset, pm, acc)
+		} else {
+			hs := alGet(pm, bid)
+			return xaAirRaHoistTrapsLoop(alTail(ord), hset, pm, func() any { if (hs == nil) { return alCons(bid, acc) }; return xaAppendFast(hs, alCons(bid, acc)) }())
+		}
+	}
+}
+
 // Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
 func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 	if alTruthy(xaAirRaSingleBlkP(mfn)) {
@@ -4530,7 +4684,7 @@ func xaAirRaAllocateOpts(mfn any, target any, needMovesP any) any {
 		st := xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, nil, initSt)
 		return xaAirRaFinalizeFrameAndResOpts(alSym("full"), mfn, target, order, ivinfo, ivs, alVecRef(st, 0), alVecRef(st, 4), alVecRef(st, 7), alVecRef(st, 8), true, needMovesP)
 	} else {
-		order := xaAirRaRpoOrder(mfn)
+		order := xaAirRaLinOrder(mfn)
 		liv := xaAirRaLiveness(mfn, order, 0)
 		if (!(nth(3, liv) == nil)) {
 			return xaAirRaAllocateFastOpts(mfn, target, needMovesP)
@@ -4784,7 +4938,7 @@ func xaAirRaFastAssignSafe(vregs any, i any, n any, target any, crossM any, spCr
 func xaAirRaAllocateFastOpts(mfn any, target any, needMovesP any) any {
 	blks := xaAirRaMfnBlks(mfn)
 	vregs := xaAirRaMfnVregs(mfn)
-	order := xaAirRaRpoOrder(mfn)
+	order := xaAirRaLinOrder(mfn)
 	acfg := xaAirRaComputeArenaCfg(blks, order)
 	idMap := alHead(acfg)
 	arenaIn := alTail(acfg)
@@ -5286,7 +5440,7 @@ func xaAirRaChkSumRawSizes(keys XaAirRaIset, rawSizes XaAirRaIntMap, n16 int64, 
 
 // Independent post-allocation soundness verifier checking liveness, R1/R2/R4 invariants, overlaps, alignment, constraints, flags, parcopies, and scrubs.
 func xaAirRaCheckResult(mfn any, target any, res any) any {
-	order := xaAirRaRpoOrder(mfn)
+	order := xaAirRaLinOrder(mfn)
 	liv := xaAirRaLiveness(mfn, order, 0)
 	errs0 := func() any { if (!(nth(3, liv) == nil)) { return []any{"liveness worklist truncated before fixpoint"} }; return nil }()
 	ivinfo := xaAirRaBuildIntervals(mfn, order, nth(0, liv), nth(1, liv))
