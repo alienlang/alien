@@ -13734,6 +13734,15 @@
         ((null jt) (cons "vec" dyn1))
         (t (cons (list "g" "vec" (list jt)) dyn1))))))
 
+;; Replaces any unbound unification variables `("uv" ...)` left after constructor argument unification with
+;; `nil` (`any`) while preserving phantom bottom `"__err__"` slots (e.g. `None`) and concrete types.
+(def xa-gtyp-erase-unbound-uvs (uvs subst acc)
+  (if (null uvs)
+    (reverse acc)
+    (let ((d (xa-gtyp-deref (car uvs) subst)))
+      (xa-gtyp-erase-unbound-uvs (cdr uvs) subst
+        (cons (if (and (pairp d) (equal (car d) "uv")) nil d) acc)))))
+
 ;; Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
 ;; variables and unifying fields, or infers untagged vector element types.
 (def xa-gtyp-eval-vec (hn args_orig arg_vals state dyn)
@@ -13762,8 +13771,9 @@
                            (dyn1 (cons (car dyn) (cdr fr)))
                            (uvs (xa-gtyp-uvs-from-tmap tps (xa-gtyp-variant-tmap tps (nth 2 tm) tmap1) nil))
                            (exps (xa-gtyp-raw-list (nth 2 tm) tmap1 st0 nil))
-                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn1)))
-                      (cons (xa-gtyp-resolve-eval (list "g" sname uvs) (car dyn2) nil) dyn2)))))))
+                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn1))
+                           (euvs (xa-gtyp-erase-unbound-uvs uvs (car dyn2) nil)))
+                      (cons (xa-gtyp-resolve-eval (list "g" sname euvs) (car dyn2) nil) dyn2)))))))
            (t (xa-gtyp-eval-vec-elems arg_vals dyn)))))
       ((and (pairp args_orig) (numberp (car args_orig)))
        (let* ((tagk (car args_orig))
@@ -13794,8 +13804,9 @@
                            (fields (cdr (nth idx rawvars)))
                            (uvs (xa-gtyp-uvs-from-tmap tps (xa-gtyp-variant-tmap tps fields tmap1) nil))
                            (exps (xa-gtyp-raw-list fields tmap1 st0 nil))
-                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn1)))
-                      (cons (xa-gtyp-resolve-eval (list "g" tname uvs) (car dyn2) nil) dyn2))))))))))
+                           (dyn2 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) exps state dyn1))
+                           (euvs (xa-gtyp-erase-unbound-uvs uvs (car dyn2) nil)))
+                      (cons (xa-gtyp-resolve-eval (list "g" tname euvs) (car dyn2) nil) dyn2))))))))))
       (t (xa-gtyp-eval-vec-elems arg_vals dyn)))))
 
 ;; Returns the element type (`"i64"` or `"f64"`) for `at`/`vec-ref` on primitive indexable types
@@ -14139,27 +14150,49 @@
             (cons "list" dyn2)
             (cons (list "g" "list" (list rt)) dyn2)))))))
 
+;; Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list.
+(def xa-gtyp-non-pair-loop (stk)
+  (if (null stk)
+    t
+    (let ((t0 (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null t0) (equal t0 "__err__") (equal t0 "pair") (equal t0 "list")) nil)
+        ((and (pairp t0) (equal (car t0) "uv")) nil)
+        ((and (pairp t0) (equal (car t0) "h"))
+         (if (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "pair"))
+           nil
+           (xa-gtyp-non-pair-loop rem)))
+        ((and (pairp t0) (equal (car t0) "g"))
+         (if (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "pair"))
+           nil
+           (xa-gtyp-non-pair-loop rem)))
+        ((and (pairp t0) (equal (car t0) "u"))
+         (xa-gtyp-non-pair-loop (cons (nth 1 t0) (cons (nth 2 t0) rem))))
+        (t (xa-gtyp-non-pair-loop rem))))))
+
 ;; Tests whether a dereferenced generic type term is statically known not to be a pair or list.
 (def xa-gtyp-non-pair-p (t0)
-  (cond
-    ((or (null t0) (equal t0 "__err__") (equal t0 "pair") (equal t0 "list")) nil)
-    ((and (pairp t0) (equal (car t0) "uv")) nil)
-    ((and (pairp t0) (equal (car t0) "h"))
-     (not (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "pair"))))
-    ((and (pairp t0) (equal (car t0) "g"))
-     (not (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "pair"))))
-    ((and (pairp t0) (equal (car t0) "u"))
-     (and (xa-gtyp-non-pair-p (nth 1 t0)) (xa-gtyp-non-pair-p (nth 2 t0))))
-    (t t)))
+  (xa-gtyp-non-pair-loop (list t0)))
+
+;; Tail-recursive explicit-stack helper testing whether any branch of a union/type term is statically non-numeric.
+(def xa-gtyp-non-num-loop (stk)
+  (if (null stk)
+    nil
+    (let ((t0 (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null t0) (equal t0 "__err__") (equal t0 "i64") (equal t0 "f64"))
+         (xa-gtyp-non-num-loop rem))
+        ((and (pairp t0) (equal (car t0) "uv"))
+         (xa-gtyp-non-num-loop rem))
+        ((and (pairp t0) (equal (car t0) "u"))
+         (xa-gtyp-non-num-loop (cons (nth 1 t0) (cons (nth 2 t0) rem))))
+        (t t)))))
 
 ;; Tests whether a dereferenced generic type term is statically known to be non-numeric.
 (def xa-gtyp-non-num-p (t0)
-  (cond
-    ((or (null t0) (equal t0 "__err__") (equal t0 "i64") (equal t0 "f64")) nil)
-    ((and (pairp t0) (equal (car t0) "uv")) nil)
-    ((and (pairp t0) (equal (car t0) "u"))
-     (or (xa-gtyp-non-num-p (nth 1 t0)) (xa-gtyp-non-num-p (nth 2 t0))))
-    (t t)))
+  (xa-gtyp-non-num-loop (list t0)))
 
 ;; Rejects any known non-numeric argument (including rigid `"tp"` vars) to `+`/`-`/`*`/`/`/`<`/`<=`/`>`/`>=`.
 (def xa-gtyp-chk-num-args (hn args state dyn)
@@ -14329,10 +14362,9 @@
          ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "list") (equal (xa-list-len (nth 2 t0)) 1))
           (cons (nth 0 (nth 2 t0)) dyn))
          ((and (xa-gtyp-non-pair-p t0)
-               (not (and (numberp (car args_orig))
-                         (null (xa-sb-has-p " ?has_gen" (nth 3 state)))
-                         (null (xa-sb-get-val (nth 0 state) (nth 2 state)))
-                         (null (xa-sb-get-val (cat " ?gfn:" (nth 0 state)) (nth 3 state))))))
+               (or (not (null (xa-sb-has-p " ?has_gen" (nth 3 state))))
+                   (not (null (xa-sb-get-val (nth 0 state) (nth 2 state))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (nth 0 state)) (nth 3 state))))))
           (error
             (cat "Type error in "
               (cat (nth 0 state)
@@ -14347,10 +14379,9 @@
          ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "list") (equal (xa-list-len (nth 2 t0)) 1))
           (cons t0 dyn))
          ((and (xa-gtyp-non-pair-p t0)
-               (not (and (numberp (car args_orig))
-                         (null (xa-sb-has-p " ?has_gen" (nth 3 state)))
-                         (null (xa-sb-get-val (nth 0 state) (nth 2 state)))
-                         (null (xa-sb-get-val (cat " ?gfn:" (nth 0 state)) (nth 3 state))))))
+               (or (not (null (xa-sb-has-p " ?has_gen" (nth 3 state))))
+                   (not (null (xa-sb-get-val (nth 0 state) (nth 2 state))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (nth 0 state)) (nth 3 state))))))
           (error
             (cat "Type error in "
               (cat (nth 0 state)
@@ -14978,6 +15009,65 @@
   (let ((res (xa-gtyp-apply-call-val hn args_orig arg_vals env state dyn)))
     (xa-gtyp-cont (car res) env kstk state (cdr res))))
 
+;; Collects unification variable ids present in a call's instantiated parameter types `iptypes` into an AVL set.
+(def xa-gtyp-collect-uvs-loop (stk acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-gtyp-collect-uvs-loop rem acc))
+        ((equal (car x) "uv")
+         (xa-gtyp-collect-uvs-loop rem (xa-avl-put (str (nth 1 x)) t acc)))
+        (t (xa-gtyp-collect-uvs-loop (cons (car x) (cons (cdr x) rem)) acc))))))
+
+;; Replaces any unbound UV in `uvset` (introduced by an untyped `nil` call argument) with `nil` (`any`) in a resolved return type.
+(def xa-gtyp-erase-uvset-eval (t0 uvset kstk)
+  (cond
+    ((not (pairp t0)) (xa-gtyp-erase-uvset-cont t0 uvset kstk))
+    ((equal (car t0) "uv")
+     (xa-gtyp-erase-uvset-cont (if (xa-sb-has-p (str (nth 1 t0)) uvset) nil t0) uvset kstk))
+    ((or (equal (car t0) "g") (equal (car t0) "m"))
+     (let ((as (nth 2 t0)))
+       (if (null as)
+         (xa-gtyp-erase-uvset-cont t0 uvset kstk)
+         (xa-gtyp-erase-uvset-eval (car as) uvset (cons (list 0 (car t0) (nth 1 t0) nil (cdr as)) kstk)))))
+    ((equal (car t0) "fn")
+     (let ((ps (nth 1 t0))
+           (rt (nth 2 t0)))
+       (if (null ps)
+         (xa-gtyp-erase-uvset-eval rt uvset (cons (list 2 nil) kstk))
+         (xa-gtyp-erase-uvset-eval (car ps) uvset (cons (list 1 nil (cdr ps) rt) kstk)))))
+    ((equal (car t0) "u")
+     (xa-gtyp-erase-uvset-eval (nth 1 t0) uvset (cons (list 3 (nth 2 t0)) kstk)))
+    (t (xa-gtyp-erase-uvset-cont t0 uvset kstk))))
+
+;; Continuation dispatcher for `xa-gtyp-erase-uvset-eval`.
+(def xa-gtyp-erase-uvset-cont (val uvset kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0)
+         (let ((ndone (cons val (nth 3 fr)))
+               (rest (nth 4 fr)))
+           (if (null rest)
+             (xa-gtyp-erase-uvset-cont (list (nth 1 fr) (nth 2 fr) (reverse ndone)) uvset rem)
+             (xa-gtyp-erase-uvset-eval (car rest) uvset (cons (list 0 (nth 1 fr) (nth 2 fr) ndone (cdr rest)) rem)))))
+        ((equal kind 1)
+         (let ((ndone (cons val (nth 1 fr)))
+               (rest (nth 2 fr)))
+           (if (null rest)
+             (xa-gtyp-erase-uvset-eval (nth 3 fr) uvset (cons (list 2 (reverse ndone)) rem))
+             (xa-gtyp-erase-uvset-eval (car rest) uvset (cons (list 1 ndone (cdr rest) (nth 3 fr)) rem)))))
+        ((equal kind 2)
+         (xa-gtyp-erase-uvset-cont (list "fn" (nth 1 fr) val) uvset rem))
+        ((equal kind 3)
+         (xa-gtyp-erase-uvset-eval (nth 1 fr) uvset (cons (list 4 val) rem)))
+        (t (xa-gtyp-erase-uvset-cont (list "u" (nth 1 fr) val) uvset rem))))))
+
 ;; Recognizes a generated constructor's tagged vector body before marking absent return parameters.
 (def xa-gtyp-call-ret-tmap (hn rawret tmap rawps funs st0)
   (if (and (pairp rawret) (symbolp (car rawret)))
@@ -15071,8 +15161,10 @@
                     (cond
                       ((not (null rawret))
                        (let* ((rtmap (xa-gtyp-call-ret-tmap hn rawret tmap1 rawps funs st0))
-                              (iret (xa-gtyp-raw-eval rawret rtmap st0 nil)))
-                         (cons (xa-gtyp-resolve-eval iret (car dyn2) nil) dyn2)))
+                              (iret (xa-gtyp-raw-eval rawret rtmap st0 nil))
+                              (r0 (xa-gtyp-resolve-eval iret (car dyn2) nil))
+                              (uvset (xa-gtyp-collect-uvs-loop iptypes nil)))
+                         (cons (if (null uvset) r0 (xa-gtyp-erase-uvset-eval r0 uvset nil)) dyn2)))
                       ((not (null grhit))
                        (let* ((ufr (xa-gtyp-fresh-uvs-eval grhit tmap1 nil nil (cdr dyn2)))
                               (dyn3 (cons (car dyn2) (nth 2 ufr))))

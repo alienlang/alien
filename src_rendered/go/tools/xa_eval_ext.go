@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 736 fns, 0 structs | 123 effectful]
+// [Alien pure view (go) | 738 fns, 0 structs | 123 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -4228,6 +4228,27 @@ func xaeOptPts(pts []any) []any {
 	}
 }
 
+// Extracts lowercase symbol strings from a generic struct/data tparam list without raising on malformed items.
+func xaeCollectSymStrs(xs any, acc XaeStrList) XaeStrList {
+	if (!pairp(xs)) {
+		return acc
+	} else if (symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
+		return xaeCollectSymStrs(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	} else {
+		return xaeCollectSymStrs(alTail(xs), acc)
+	}
+}
+
+// Records generic struct/data type-parameter strings in smap under '__all_tparams (matching compiler legacy implicit scope).
+func xaeSmapAddAllTparams(smap XaeSymMap, tps XaeStrList) XaeSymMap {
+	if (tps == nil) {
+		return smap
+	} else {
+		cur := alMapGetOr(smap, alSym("__all_tparams"), map[any]any{})
+		return alPut(smap, alSym("__all_tparams"), xaeTparamSet(tps, cur))
+	}
+}
+
 // Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 func xaeTparamSet[K any](tps []K, acc map[K]bool) map[K]bool {
 	if (tps == nil) {
@@ -4264,7 +4285,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 		tpset := xaeTparamSet(tparams, map[any]any{})
 		sname := alSym(nstr)
 		smap := xaeGenvStructs(genv)
-		smap0 := alPut(smap, alSym(alCat("__typ_decl:", nstr)), ntparams)
+		smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nstr)), ntparams), tparams)
 		r2 := alTail(args)
 		rawFields := xaeDefstructRawFields(r2, tpset, smap0)
 		fields := xaeStripParamTypes(rawFields, "defstruct", smap0, tpset)
@@ -4383,7 +4404,7 @@ func xaeEvalData(args any, genv any) (any, any) {
 				return xaeRaise(alCat("Data error: tag hash collision for ", tlow))
 			}
 		} else {
-			smap0 := alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams)
+			smap0 := xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", tlow)), ntparams), alAt(hinfo, 2))
 			vspecs := xaeDataValidateLoop(tlow, alTail(args), 0, smap0, map[any]any{}, nil, xaeTparamSet(alAt(hinfo, 2), map[any]any{}))
 			g1 := xaeGenvWithStructs(genv, alPut(alPut(smap0, bkey, tlow), alSym(alCat("__dtype:", tlow)), alCons(baseTag, xaeProperListLenLoop(vspecs, 0))))
 			arities, g2 := xaeDataCommitLoop(vspecs, baseTag, 0, g1, nil, xaeStructPt(tlow))
@@ -4736,8 +4757,8 @@ func xaeEvalSpecial(hd any, args any, lenv any, genv any) any {
 		} else {
 			hinfo := xaeParseFnHdr(alHead(args))
 			fname := alAt(hinfo, 0)
-			tpset := alAt(hinfo, 2)
 			smap := xaeGenvStructs(genv)
+			tpset := func() any { if (alAt(hinfo, 1) == nil) { return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }; return alAt(hinfo, 2) }()
 			pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset)
 			params := alHead(pinfo)
 			preqs := alTail(pinfo)
@@ -8352,10 +8373,11 @@ func xaePrescanCollectLoop(forms any, smap any, sdSeen any, alSeen any, alNames 
 				} else if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil)) && (xaeProperListLenLoop(alTail(hdr), 0) > 0)) {
 					nm := stringDowncase(alStr(alHead(hdr)))
 					ar := xaeProperListLenLoop(alTail(hdr), 0)
+					tps := xaeCollectSymStrs(alTail(hdr), nil)
 					if alHas(alSeen, nm) {
 						return xaeRaise(alCat("Type error: duplicate type definition ", nm))
 					} else {
-						return xaePrescanCollectLoop(alTail(forms), alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), alPut(sdSeen, nm, true), alSeen, alNames)
+						return xaePrescanCollectLoop(alTail(forms), xaeSmapAddAllTparams(alPut(smap, alSym(alCat("__typ_decl:", nm)), ar), tps), alPut(sdSeen, nm, true), alSeen, alNames)
 					}
 				} else {
 					return xaePrescanCollectLoop(alTail(forms), smap, sdSeen, alSeen, alNames)

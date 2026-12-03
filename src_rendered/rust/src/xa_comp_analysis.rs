@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1696 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1702 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -17427,6 +17427,17 @@ pub fn xa_gtyp_eval_vec_elems(arg_vals: Val, dyn_: Val) -> Val {
     }
 }
 
+/// Replaces any unbound unification variables `("uv" ...)` left after constructor argument unification with
+/// `nil` (`any`) while preserving phantom bottom `"__err__"` slots (e.g. `None`) and concrete types.
+pub fn xa_gtyp_erase_unbound_uvs(uvs: Val, subst: Val, acc: Val) -> Val {
+    if uvs.is_none() {
+        reverse(acc)
+    } else {
+        let d = xa_gtyp_deref(head(uvs), subst);
+        xa_gtyp_erase_unbound_uvs(tail(uvs), subst, cons((if (pairp(d) && (head(d) == "uv")) { None } else { d }), acc))
+    }
+}
+
 /// Infers and checks generic struct or ADT constructor `(vec tag ...)` calls by allocating fresh type
 /// variables and unifying fields, or infers untagged vector element types.
 pub fn xa_gtyp_eval_vec(hn: Val, args_orig: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val {
@@ -17454,7 +17465,8 @@ pub fn xa_gtyp_eval_vec(hn: Val, args_orig: Val, arg_vals: Val, state: Val, dyn_
                     let uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, nth(2, tm), tmap1), None);
                     let exps = xa_gtyp_raw_list(nth(2, tm), tmap1, st0, None);
                     let dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn1);
-                    cons(xa_gtyp_resolve_eval(vec!["g", sname, uvs], head(dyn2), None), dyn2)
+                    let euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None);
+                    cons(xa_gtyp_resolve_eval(vec!["g", sname, euvs], head(dyn2), None), dyn2)
                 }
             }
         } else {
@@ -17491,7 +17503,8 @@ pub fn xa_gtyp_eval_vec(hn: Val, args_orig: Val, arg_vals: Val, state: Val, dyn_
                     let uvs = xa_gtyp_uvs_from_tmap(tps, xa_gtyp_variant_tmap(tps, fields, tmap1), None);
                     let exps = xa_gtyp_raw_list(fields, tmap1, st0, None);
                     let dyn2 = xa_gtyp_chk_arg_pairs(hn, tail(arg_vals), exps, state, dyn1);
-                    cons(xa_gtyp_resolve_eval(vec!["g", tname, uvs], head(dyn2), None), dyn2)
+                    let euvs = xa_gtyp_erase_unbound_uvs(uvs, head(dyn2), None);
+                    cons(xa_gtyp_resolve_eval(vec!["g", tname, euvs], head(dyn2), None), dyn2)
                 }
             }
         }
@@ -17832,34 +17845,64 @@ pub fn xa_gtyp_eval_append(arg_vals: Val, dyn_: Val) -> Val {
     }
 }
 
+/// Tail-recursive explicit-stack helper testing whether every branch of a union/type term is known non-pair/non-list.
+pub fn xa_gtyp_non_pair_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let t0 = head(stk);
+        let rem = tail(stk);
+        if (t0.is_none() || (t0 == "__err__") || (t0 == "pair") || (t0 == "list")) {
+            None
+        } else if (pairp(t0) && (head(t0) == "uv")) {
+            None
+        } else if (pairp(t0) && (head(t0) == "h")) {
+            if ((nth(1, t0) == "list") || (nth(1, t0) == "pair")) {
+                None
+            } else {
+                xa_gtyp_non_pair_loop(rem)
+            }
+        } else if (pairp(t0) && (head(t0) == "g")) {
+            if ((nth(1, t0) == "list") || (nth(1, t0) == "pair")) {
+                None
+            } else {
+                xa_gtyp_non_pair_loop(rem)
+            }
+        } else if (pairp(t0) && (head(t0) == "u")) {
+            xa_gtyp_non_pair_loop(cons(nth(1, t0), cons(nth(2, t0), rem)))
+        } else {
+            xa_gtyp_non_pair_loop(rem)
+        }
+    }
+}
+
 /// Tests whether a dereferenced generic type term is statically known not to be a pair or list.
 pub fn xa_gtyp_non_pair_p(t0: Val) -> Val {
-    if (t0.is_none() || (t0 == "__err__") || (t0 == "pair") || (t0 == "list")) {
+    xa_gtyp_non_pair_loop(vec![t0])
+}
+
+/// Tail-recursive explicit-stack helper testing whether any branch of a union/type term is statically non-numeric.
+pub fn xa_gtyp_non_num_loop(stk: Val) -> Val {
+    if stk.is_none() {
         None
-    } else if (pairp(t0) && (head(t0) == "uv")) {
-        None
-    } else if (pairp(t0) && (head(t0) == "h")) {
-        (!((nth(1, t0) == "list") || (nth(1, t0) == "pair")))
-    } else if (pairp(t0) && (head(t0) == "g")) {
-        (!((nth(1, t0) == "list") || (nth(1, t0) == "pair")))
-    } else if (pairp(t0) && (head(t0) == "u")) {
-        (if al_truthy(xa_gtyp_non_pair_p(nth(1, t0))) { xa_gtyp_non_pair_p(nth(2, t0)) } else { None })
     } else {
-        true
+        let t0 = head(stk);
+        let rem = tail(stk);
+        if (t0.is_none() || (t0 == "__err__") || (t0 == "i64") || (t0 == "f64")) {
+            xa_gtyp_non_num_loop(rem)
+        } else if (pairp(t0) && (head(t0) == "uv")) {
+            xa_gtyp_non_num_loop(rem)
+        } else if (pairp(t0) && (head(t0) == "u")) {
+            xa_gtyp_non_num_loop(cons(nth(1, t0), cons(nth(2, t0), rem)))
+        } else {
+            true
+        }
     }
 }
 
 /// Tests whether a dereferenced generic type term is statically known to be non-numeric.
 pub fn xa_gtyp_non_num_p(t0: Val) -> Val {
-    if (t0.is_none() || (t0 == "__err__") || (t0 == "i64") || (t0 == "f64")) {
-        None
-    } else if (pairp(t0) && (head(t0) == "uv")) {
-        None
-    } else if (pairp(t0) && (head(t0) == "u")) {
-        al_or(xa_gtyp_non_num_p(nth(1, t0)), || xa_gtyp_non_num_p(nth(2, t0)))
-    } else {
-        true
-    }
+    xa_gtyp_non_num_loop(vec![t0])
 }
 
 /// Rejects any known non-numeric argument (including rigid `"tp"` vars) to `+`/`-`/`*`/`/`/`<`/`<=`/`>`/`>=`.
@@ -18047,7 +18090,7 @@ pub fn xa_gtyp_eval_bi_poly(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
             cons(nth(0, nth(2, t0)), dyn_)
         } else if (pairp(t0) && (head(t0) == "g") && (nth(1, t0) == "list") && (xa_list_len(nth(2, t0)) == 1)) {
             cons(nth(0, nth(2, t0)), dyn_)
-        } else if (al_truthy(xa_gtyp_non_pair_p(t0)) && (!(numberp(head(args_orig)) && (xa_sb_has_p(" ?has_gen", nth(3, state))).is_none() && (xa_sb_get_val(nth(0, state), nth(2, state))).is_none() && (xa_sb_get_val(concat(" ?gfn:", nth(0, state)), nth(3, state))).is_none()))) {
+        } else if (al_truthy(xa_gtyp_non_pair_p(t0)) && ((!(xa_sb_has_p(" ?has_gen", nth(3, state))).is_none()) || (!(xa_sb_get_val(nth(0, state), nth(2, state))).is_none()) || (!(xa_sb_get_val(concat(" ?gfn:", nth(0, state)), nth(3, state))).is_none()))) {
             panic!("{}", concat("Type error in ", concat(nth(0, state), concat(": argument to car expected pair/list, got ", xa_gtyp_fmt_eval(t0, head(dyn_), None)))));
         } else {
             cons(None, dyn_)
@@ -18058,7 +18101,7 @@ pub fn xa_gtyp_eval_bi_poly(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
             cons(nth(1, nth(2, t0)), dyn_)
         } else if (pairp(t0) && (head(t0) == "g") && (nth(1, t0) == "list") && (xa_list_len(nth(2, t0)) == 1)) {
             cons(t0, dyn_)
-        } else if (al_truthy(xa_gtyp_non_pair_p(t0)) && (!(numberp(head(args_orig)) && (xa_sb_has_p(" ?has_gen", nth(3, state))).is_none() && (xa_sb_get_val(nth(0, state), nth(2, state))).is_none() && (xa_sb_get_val(concat(" ?gfn:", nth(0, state)), nth(3, state))).is_none()))) {
+        } else if (al_truthy(xa_gtyp_non_pair_p(t0)) && ((!(xa_sb_has_p(" ?has_gen", nth(3, state))).is_none()) || (!(xa_sb_get_val(nth(0, state), nth(2, state))).is_none()) || (!(xa_sb_get_val(concat(" ?gfn:", nth(0, state)), nth(3, state))).is_none()))) {
             panic!("{}", concat("Type error in ", concat(nth(0, state), concat(": argument to cdr expected pair/list, got ", xa_gtyp_fmt_eval(t0, head(dyn_), None)))));
         } else {
             cons(None, dyn_)
@@ -18764,6 +18807,85 @@ pub fn xa_gtyp_apply_call(hn: Val, args_orig: Val, arg_vals: Val, env: Val, kstk
     xa_gtyp_cont(head(res), env, kstk, state, tail(res))
 }
 
+/// Collects unification variable ids present in a call's instantiated parameter types `iptypes` into an AVL set.
+pub fn xa_gtyp_collect_uvs_loop(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (!pairp(x)) {
+            xa_gtyp_collect_uvs_loop(rem, acc)
+        } else if (head(x) == "uv") {
+            xa_gtyp_collect_uvs_loop(rem, xa_avl_put((nth(1, x)).to_string(), true, acc))
+        } else {
+            xa_gtyp_collect_uvs_loop(cons(head(x), cons(tail(x), rem)), acc)
+        }
+    }
+}
+
+/// Replaces any unbound UV in `uvset` (introduced by an untyped `nil` call argument) with `nil` (`any`) in a resolved return type.
+pub fn xa_gtyp_erase_uvset_eval(t0: Val, uvset: Val, kstk: Val) -> Val {
+    if (!pairp(t0)) {
+        xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
+    } else if (head(t0) == "uv") {
+        xa_gtyp_erase_uvset_cont((if al_truthy(xa_sb_has_p((nth(1, t0)).to_string(), uvset)) { None } else { t0 }), uvset, kstk)
+    } else if ((head(t0) == "g") || (head(t0) == "m")) {
+        let as_ = nth(2, t0);
+        if as_.is_none() {
+            xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
+        } else {
+            xa_gtyp_erase_uvset_eval(head(as_), uvset, cons(vec![0, head(t0), nth(1, t0), None, tail(as_)], kstk))
+        }
+    } else if (head(t0) == "fn") {
+        let ps = nth(1, t0);
+        let rt = nth(2, t0);
+        if ps.is_none() {
+            xa_gtyp_erase_uvset_eval(rt, uvset, cons(vec![2, None], kstk))
+        } else {
+            xa_gtyp_erase_uvset_eval(head(ps), uvset, cons(vec![1, None, tail(ps), rt], kstk))
+        }
+    } else if (head(t0) == "u") {
+        xa_gtyp_erase_uvset_eval(nth(1, t0), uvset, cons(vec![3, nth(2, t0)], kstk))
+    } else {
+        xa_gtyp_erase_uvset_cont(t0, uvset, kstk)
+    }
+}
+
+/// Continuation dispatcher for `xa-gtyp-erase-uvset-eval`.
+pub fn xa_gtyp_erase_uvset_cont(val: Val, uvset: Val, kstk: Val) -> Val {
+    if kstk.is_none() {
+        val
+    } else {
+        let fr = head(kstk);
+        let rem = tail(kstk);
+        let kind = head(fr);
+        if (kind == 0) {
+            let ndone = cons(val, nth(3, fr));
+            let rest = nth(4, fr);
+            if rest.is_none() {
+                xa_gtyp_erase_uvset_cont(vec![nth(1, fr), nth(2, fr), reverse(ndone)], uvset, rem)
+            } else {
+                xa_gtyp_erase_uvset_eval(head(rest), uvset, cons(vec![0, nth(1, fr), nth(2, fr), ndone, tail(rest)], rem))
+            }
+        } else if (kind == 1) {
+            let ndone = cons(val, nth(1, fr));
+            let rest = nth(2, fr);
+            if rest.is_none() {
+                xa_gtyp_erase_uvset_eval(nth(3, fr), uvset, cons(vec![2, reverse(ndone)], rem))
+            } else {
+                xa_gtyp_erase_uvset_eval(head(rest), uvset, cons(vec![1, ndone, tail(rest), nth(3, fr)], rem))
+            }
+        } else if (kind == 2) {
+            xa_gtyp_erase_uvset_cont(vec!["fn", nth(1, fr), val], uvset, rem)
+        } else if (kind == 3) {
+            xa_gtyp_erase_uvset_eval(nth(1, fr), uvset, cons(vec![4, val], rem))
+        } else {
+            xa_gtyp_erase_uvset_cont(vec!["u", nth(1, fr), val], uvset, rem)
+        }
+    }
+}
+
 /// Recognizes a generated constructor's tagged vector body before marking absent return parameters.
 pub fn xa_gtyp_call_ret_tmap(hn: Val, rawret: Val, tmap: Val, rawps: Val, funs: Val, st0: Val) -> Val {
     if (pairp(rawret) && symbolp(head(rawret))) {
@@ -18864,7 +18986,9 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals: Val, env: Val, 
                     if (!rawret.is_none()) {
                         let rtmap = xa_gtyp_call_ret_tmap(hn, rawret, tmap1, rawps, funs, st0);
                         let iret = xa_gtyp_raw_eval(rawret, rtmap, st0, None);
-                        cons(xa_gtyp_resolve_eval(iret, head(dyn2), None), dyn2)
+                        let r0 = xa_gtyp_resolve_eval(iret, head(dyn2), None);
+                        let uvset = xa_gtyp_collect_uvs_loop(iptypes, None);
+                        cons((if uvset.is_none() { r0 } else { xa_gtyp_erase_uvset_eval(r0, uvset, None) }), dyn2)
                     } else if (!grhit.is_none()) {
                         let ufr = xa_gtyp_fresh_uvs_eval(grhit, tmap1, None, None, tail(dyn2));
                         let dyn3 = cons(head(dyn2), nth(2, ufr));

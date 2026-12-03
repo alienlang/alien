@@ -1910,9 +1910,9 @@ def xa_air_rt_s_guarded(specs, st):
     chk = (raise_err("xa-air-rt: checked access without guards") if (specs is None) else True)
     err = xa_air_rt_fresh_blk("soob_", st)
     r = xa_air_rt_s_guards_loop(specs, None, [sym("blk-ref"), head(err), None], None, tail(err))
-    st1 = xa_air_rt_open_blk(head(err), None, ["cold"], tail(r))
-    st2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None), st1)
-    return xa_air_rt_open_blk(head(r), None, None, st2)
+    __th_1 = xa_air_rt_open_blk(head(err), None, ["cold"], tail(r))
+    __th_2 = xa_air_rt_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "bounds"]], None, None), __th_1)
+    return xa_air_rt_open_blk(head(r), None, None, __th_2)
 
 # Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
 # "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are

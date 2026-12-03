@@ -6640,7 +6640,7 @@ func xalXifUnescLine(s string, a int64, b int64) any {
 	}
 }
 
-// Validate that an unescaped XIF1 'M' payload parses as exactly one __xa_struct_meta or __xa_data_meta form.
+// Validate that an unescaped XIF1 'M' payload parses as one __xa_struct_meta, __xa_data_meta, or 5-elem __xa_type_meta form.
 func xalXifValidMetaP(m string) bool {
 	r := tryParseLisp(m)
 	if (!(alEq(alAt(r, 0), alSym("ok")))) {
@@ -6651,13 +6651,19 @@ func xalXifValidMetaP(m string) bool {
 	f := alHead(fs)
 	return alAnd(pairp(f), func() any { return alAnd(symbolp(alHead(f)), func() any { return func() any {
 	h := stringDowncase(alStr(alHead(f)))
-	return (alEqual(h, "__xa_struct_meta") || alEqual(h, "__xa_data_meta"))
+	if (alEqual(h, "__xa_struct_meta") || alEqual(h, "__xa_data_meta")) {
+		return true
+	} else if alEqual(h, "__xa_type_meta") {
+		return (pairp(alTail(f)) && pairp(alTail(alTail(f))) && pairp(alTail(alTail(alTail(f)))) && pairp(alTail(alTail(alTail(alTail(f))))) && (alTail(alTail(alTail(alTail(alTail(f))))) == nil) && stringp(nth(1, f)) && (alLen(nth(1, f)) > 0) && numberp(nth(2, f)) && (nth(2, f) >= 0))
+	} else {
+		return nil
+	}
 }() }) })
 }() }) })
 	}
 }
 
-// Validate that an unescaped XIF1 'S' stub parses as exactly one def/defun matching the declared signature name.
+// Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
 func xalXifValidStubP(name string, stub string) bool {
 	r := tryParseLisp(stub)
 	if (!(alEq(alAt(r, 0), alSym("ok")))) {
@@ -6669,7 +6675,16 @@ func xalXifValidStubP(name string, stub string) bool {
 	return alAnd(pairp(f), func() any { return alAnd(symbolp(alHead(f)), func() any { return alAnd(func() any {
 	h := stringDowncase(alStr(alHead(f)))
 	return (alEqual(h, "def") || alEqual(h, "defun"))
-}(), func() any { return (pairp(alTail(f)) && symbolp(nth(1, f)) && pairp(alTail(alTail(f))) && alEqual(stringDowncase(alStr(nth(1, f))), stringDowncase(name))) }) }) })
+}(), func() any { return alAnd(pairp(alTail(f)), func() any { return alAnd(pairp(alTail(alTail(f))), func() any { return func() any {
+	hdr := nth(1, f)
+	if symbolp(hdr) {
+		return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
+	} else if (pairp(hdr) && symbolp(alHead(hdr)) && pairp(alTail(hdr))) {
+		return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
+	} else {
+		return nil
+	}
+}() }) }) }) }) })
 }() }) })
 	}
 }
