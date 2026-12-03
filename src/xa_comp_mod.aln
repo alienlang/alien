@@ -9398,7 +9398,8 @@
     (t
      (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
             (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
-            (lfns (xa-air-l-fix-effects (xa-air-opt-hl-fns-loop (xa-air-mod-funcs hmod1) data-kinds nil))))
+            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
+            (lfns (xa-air-l-fix-effects-opts (xa-air-opt-hl-fns-loop (xa-air-mod-funcs hmod1) data-kinds nil) priv-p)))
        (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1))))))
 
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled.
@@ -10944,6 +10945,7 @@
     (xa-rt-data-q "rt_ux_fd_generation" 0)
     (xa-rt-data-q "rt_proc_lock" 0)
     (xa-rt-data-q "rt_proc_generation" 0)
+    (xa-rt-data-q "rt_rl_stdin_poison" 0)
     (xa-rt-data-q "rt_opt_sbworker" 0)
     (xa-rt-data-q "m4b_opt_call_cstr" 0)
     (xa-rt-data-q "m4b_opt_out_cstr" 0)

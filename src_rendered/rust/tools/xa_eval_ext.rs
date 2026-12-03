@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 763 fns, 0 structs | 138 effectful]
+// [Alien pure view (rust) | 770 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2433,12 +2433,12 @@ pub fn xae_is_adt_match_p(cls: Val, smap: XaeSymMap) -> bool {
     }
 }
 
-/// Normalizes top-level t/else default arms in ADT match expressions to the wildcard pattern _.
+/// Normalizes a bare top-level else clause head to the non-binding wildcard _ in every match and recv-match
+/// (top-level t only in ADT matches), like the compiler; an else nested in a pattern is an ordinary variable.
 pub fn xae_norm_top_pat(pat: Val, is_adt: Val) -> Val {
-    if (al_truthy(is_adt) && (al_eq(pat, true) || (symbolp(pat) && al_truthy({
-    let sn = string_downcase(pat.to_string());
-    ((sn == "t") || (sn == "else"))
-})))) {
+    if (symbolp(pat) && (!pat.is_none()) && (string_downcase(pat.to_string()) == "else")) {
+        sym("_")
+    } else if (al_truthy(is_adt) && al_eq(pat, true)) {
         sym("_")
     } else {
         pat
@@ -2620,6 +2620,102 @@ pub fn xae_pat_check_dups(pat: Val, genv: Val, seen: Val) -> Val {
     }
 }
 
+/// Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
+/// alternative), mirroring the compiler's binder-consistency rule.
+pub fn xae_pat_or_vars(pat: Val, genv: Val, acc: Val) -> Val {
+    if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
+        acc
+    } else if symbolp(pat) {
+        if (al_eq(pat, sym("_")) || al_eq(pat, None) || al_eq(pat, true)) {
+            acc
+        } else {
+            let st = xae_struct_lookup(pat, xae_genv_structs(genv));
+            if ((!st.is_none()) && numberp(head(st))) {
+                acc
+            } else {
+                map_put(acc, pat, true)
+            }
+        }
+    } else if ((!pairp(pat)) || (!symbolp(head(pat)))) {
+        acc
+    } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
+        acc
+    } else if al_eq(head(pat), sym("or")) {
+        if pairp(tail(pat)) {
+            xae_pat_or_vars(head(tail(pat)), genv, acc)
+        } else {
+            acc
+        }
+    } else {
+        xae_pat_or_vars_list(tail(pat), genv, acc)
+    }
+}
+
+/// Folds xae-pat-or-vars over the sub-patterns of a compound pattern.
+pub fn xae_pat_or_vars_list(pats: Val, genv: Val, acc: Val) -> Val {
+    if pairp(pats) {
+        xae_pat_or_vars_list(tail(pats), genv, xae_pat_or_vars(head(pats), genv, acc))
+    } else {
+        acc
+    }
+}
+
+/// Tests whether every key of a variable list is present in a variable map.
+pub fn xae_var_keys_in_p(ks: Val, m: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if m.contains_key(head(ks)) {
+        xae_var_keys_in_p(tail(ks), m)
+    } else {
+        None
+    }
+}
+
+/// Rejects an or-pattern alternative whose bound variables differ from the first alternative's.
+pub fn xae_pat_check_or_alts(alts: Val, genv: Val, ref_: Val) -> Val {
+    if alts.is_none() {
+        true
+    } else {
+        let vs = xae_pat_or_vars(head(alts), genv, HashMap::new());
+        if ((vs.len() == ref_.len()) && al_truthy(xae_var_keys_in_p(map_keys(vs), ref_))) {
+            xae_pat_check_or_alts(tail(alts), genv, ref_)
+        } else {
+            xae_raise("Match error: or-pattern alternatives must bind identical variables")
+        }
+    }
+}
+
+/// Validates every or-pattern nested anywhere in a match pattern (non-empty proper list, identical binders),
+/// raising the compiler's diagnostics.
+pub fn xae_pat_check_ors(pat: Val, genv: Val) -> Val {
+    if ((!pairp(pat)) || (!symbolp(head(pat)))) {
+        true
+    } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
+        true
+    } else {
+        if al_eq(head(pat), sym("or")) {
+            if (tail(pat).is_none() || (xae_proper_list_len_loop(tail(pat), 0) < 0)) {
+                xae_raise("Match error: invalid or-pattern");
+            } else {
+                xae_pat_check_or_alts(tail(tail(pat)), genv, xae_pat_or_vars(head(tail(pat)), genv, HashMap::new()));
+            }
+        } else {
+            true;
+        }
+        xae_pat_check_ors_list(tail(pat), genv)
+    }
+}
+
+/// Applies xae-pat-check-ors to each sub-pattern of a compound pattern.
+pub fn xae_pat_check_ors_list(pats: Val, genv: Val) -> Val {
+    if pairp(pats) {
+        xae_pat_check_ors(head(pats), genv);
+        xae_pat_check_ors_list(tail(pats), genv)
+    } else {
+        true
+    }
+}
+
 /// Parses a match clause into #(pat has-guard guard-expr body-forms), validating optional :when guards.
 pub fn xae_split_match_clause(cl: Val) -> Val {
     if ((!pairp(cl)) || (xae_proper_list_len_loop(cl, 0) < 0)) {
@@ -2652,6 +2748,7 @@ pub fn xae_validate_match_clauses(cls: Val, genv: Val, is_adt: Val) -> Val {
         let pat = al_at(sc, 0);
         let npat = xae_norm_top_pat(pat, is_adt);
         xae_pat_check_dups(npat, genv, HashMap::new());
+        xae_pat_check_ors(npat, genv);
         if (al_truthy(is_adt) && (!(al_truthy(al_at(sc, 1)))) && al_eq(npat, sym("_")) && pairp(tail(cls))) {
             xae_raise("Match error: unreachable arm after wildcard")
         } else {
@@ -4433,12 +4530,14 @@ pub fn xae_recv_match_adt_p(pcls: Val, smap: Val) -> Val {
     }
 }
 
-/// Checks all parsed recv-match clauses up front for duplicate pattern binders.
+/// Checks all parsed recv-match clauses up front for duplicate pattern binders and asymmetric or-patterns.
 pub fn xae_recv_check_pcls(pcls: Val, genv: Val, is_adt: Val) -> Val {
     if pcls.is_none() {
         true
     } else {
-        xae_pat_check_dups(xae_norm_top_pat(al_at(head(pcls), 0), is_adt), genv, HashMap::new());
+        let npat = xae_norm_top_pat(al_at(head(pcls), 0), is_adt);
+        xae_pat_check_dups(npat, genv, HashMap::new());
+        xae_pat_check_ors(npat, genv);
         xae_recv_check_pcls(tail(pcls), genv, is_adt)
     }
 }
@@ -6886,13 +6985,23 @@ pub fn xae_mod_rw_type_list(xs: Val, tpset: Val, env: Val, acc: Val) -> Val {
     }
 }
 
-/// Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables.
+/// Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables
+/// (a bare top-level else clause head binds nothing; an else nested in a pattern is a variable, like the compiler).
 pub fn xae_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
+    if (symbolp(pat) && (!pat.is_none()) && (string_downcase(pat.to_string()) == "else")) {
+        cons(pat, pvars)
+    } else {
+        xae_mod_subpat_eval(pat, headp, env, pvars)
+    }
+}
+
+/// Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
+pub fn xae_mod_subpat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
     if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
         cons(pat, pvars)
     } else if symbolp(pat) {
         let sn = string_downcase(pat.to_string());
-        if ((sn == "_") || (sn == "nil") || (sn == "t") || (sn == "else")) {
+        if ((sn == "_") || (sn == "nil") || (sn == "t")) {
             cons(pat, pvars)
         } else if al_truthy(headp) {
             cons(xae_mod_rw_sym(pat, HashMap::new(), None, env), pvars)
@@ -6925,7 +7034,7 @@ pub fn xae_mod_pat_list(xs: Val, env: Val, pvars: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(reverse(acc), pvars)
     } else {
-        let r1 = xae_mod_pat_eval(head(xs), None, env, pvars);
+        let r1 = xae_mod_subpat_eval(head(xs), None, env, pvars);
         xae_mod_pat_list(tail(xs), env, tail(r1), cons(head(r1), acc))
     }
 }
@@ -7814,13 +7923,13 @@ pub fn xae_mtp_pat_has_hole(stk: Val) -> Val {
     }
 }
 
-/// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else
+/// variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
 pub fn xae_mtp_pat_syms(stk: Val, sc: Val) -> Val {
     if stk.is_none() {
         sc
     } else if symbolp(head(stk)) {
         let s = string_downcase(head(stk).to_string());
-        if (head(stk).is_none() || (s == "_") || (s == "else") || (s == "t")) {
+        if (head(stk).is_none() || (s == "_") || (s == "t")) {
             xae_mtp_pat_syms(tail(stk), sc)
         } else {
             xae_mtp_pat_syms(tail(stk), map_put(sc, s, true))
@@ -11065,29 +11174,19 @@ pub fn xae_b_sys_exec(args: Val, genv: Val) -> Val {
     }
 }
 
-/// Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+/// Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
+/// Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
 // !caps: !exec
 pub fn xae_b_proc_spawn(args: Val, genv: Val) -> Val {
-    let argv = xae_arity1(args, "proc-spawn");
-    if (!pairp(argv)) {
-        xae_raise("proc-spawn expects non-empty argv list")
-    } else {
-        xae_check_str_list(argv, "proc-spawn");
-        proc_spawn(argv)
-    }
+    proc_spawn(xae_arity1(args, "proc-spawn"))
 }
 
-/// Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+/// Builtin handler for proc-write delegating to the host runtime, which validates the handle before the data argument
+/// exactly like the compiled backends (binary-safe string write, or nil to close the child's stdin).
 // !caps: !exec
 pub fn xae_b_proc_write(args: Val, genv: Val) -> Val {
     xae_arity2(args, "proc-write");
-    let h = head(args);
-    let data = head(tail(args));
-    if (!(data.is_none() || stringp(data))) {
-        xae_raise("Expected string")
-    } else {
-        proc_write(h, data)
-    }
+    proc_write(head(args), head(tail(args)))
 }
 
 /// Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
@@ -11097,7 +11196,7 @@ pub fn xae_b_proc_read_line(args: Val, genv: Val) -> Val {
     proc_read_line(h)
 }
 
-/// Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+/// Builtin handler for proc-wait closing stdin, draining stdout to EOF, reaping the child, and returning normalized exit status.
 // !caps: !exec
 pub fn xae_b_proc_wait(args: Val, genv: Val) -> Val {
     let h = xae_arity1(args, "proc-wait");

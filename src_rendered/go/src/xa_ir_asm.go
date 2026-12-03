@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 539 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 540 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3699,6 +3699,7 @@ func xaModrm(m int64, reg int64, rm int64) int64 {
 }
 
 // O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+// It has no lookahead, so only flag-preserving shifts by 0 are dropped here (never `add/sub/or/xor r, 0`).
 func xaPeepEmit(ins any, acc any) any {
 	op2 := alHead(ins)
 	if (acc == nil) {
@@ -3710,7 +3711,7 @@ func xaPeepEmit(ins any, acc any) any {
 			} else {
 				return alCons(ins, acc)
 			}
-		case 11, 12, 32, 33, 34, 35, 36:
+		case 34, 35, 36:
 			if alEqual(nth(2, ins), 0) {
 				return acc
 			} else {
@@ -3759,7 +3760,7 @@ func xaPeepEmit(ins any, acc any) any {
 			} else {
 				return alCons(ins, acc)
 			}
-		case 11, 12, 32, 33, 34, 35, 36:
+		case 34, 35, 36:
 			if alEqual(nth(2, ins), 0) {
 				return acc
 			} else {
@@ -3836,14 +3837,15 @@ func xaPeepFoldStoreload(sreg any, dreg any, acc any) any {
 	}
 }
 
-// Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop.
+// Detect flag-preserving no-op IR instructions (self-moves, shifts by 0) to drop anywhere. `add/sub/or/xor r, 0`
+// are NOT listed: they rewrite ZF/SF/PF/CF/OF, so they may only be elided when the next real instruction kills EFLAGS.
 func xaPeepNopP(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
 	case 1, 94:
 		return (nth(1, ins) == nth(2, ins))
-	case 11, 12, 32, 33, 34, 35, 36:
+	case 34, 35, 36:
 		return alEqual(nth(2, ins), 0)
 	default:
 		return nil
@@ -3862,8 +3864,14 @@ func xaPeepLoop(xs any, acc any) any {
 		switch __xar_case_k {
 		case 0, 1, 2, 4, 19, 79, 80, 94:
 			return xaPeepLoop(r1, xaPeepEmit(i1, acc))
-		case 11, 12, 32, 33, 34, 35, 36:
+		case 34, 35, 36:
 			if alEqual(nth(2, i1), 0) {
+				return xaPeepLoop(r1, acc)
+			} else {
+				return xaPeepLoop(r1, alCons(i1, acc))
+			}
+		case 11, 12, 32, 33:
+			if alTruthy(xaPeepDeadZeroAluP(i1, xaPeepNextRealIns(r1))) {
 				return xaPeepLoop(r1, acc)
 			} else {
 				return xaPeepLoop(r1, alCons(i1, acc))
@@ -4142,6 +4150,13 @@ func xaPeepEflagsSafeNextP(ins any) any {
 	}
 }
 
+// Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
+// instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
+func xaPeepDeadZeroAluP(ins any, nextIns any) any {
+	op := alHead(ins)
+	return alAnd(((op == 11) || (op == 12) || (op == 32) || (op == 33)), func() any { return alAnd(alEqual(nth(2, ins), 0), func() any { return xaPeepEflagsSafeNextP(nextIns) }) })
+}
+
 // Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
 func xaPeepNextRealIns(xs any) any {
 	if (xs == nil) {
@@ -4175,9 +4190,14 @@ func xaPeepO2EmitMov(prev any, ins any, acc any, nextIns any) any {
 }
 
 // Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+// EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
 func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 	if (acc == nil) {
-		return alCons(ins, acc)
+		if alTruthy(xaPeepDeadZeroAluP(ins, nextIns)) {
+			return acc
+		} else {
+			return alCons(ins, acc)
+		}
 	} else {
 		prev := alHead(acc)
 		op1 := alHead(prev)
@@ -4249,7 +4269,7 @@ func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 				return alCons(ins, acc)
 			}
 		case 11:
-			if (alEqual(nth(2, ins), 0) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
+			if alTruthy(xaPeepDeadZeroAluP(ins, nextIns)) {
 				return acc
 			} else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				sum := (nth(2, prev) + nth(2, ins))
@@ -4264,7 +4284,7 @@ func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 				return alCons(ins, acc)
 			}
 		case 12:
-			if (alEqual(nth(2, ins), 0) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
+			if alTruthy(xaPeepDeadZeroAluP(ins, nextIns)) {
 				return acc
 			} else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				sum := (nth(2, prev) + nth(2, ins))
@@ -4312,7 +4332,7 @@ func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 		case 34:
 			if alEqual(nth(2, ins), 0) {
 				return acc
-			} else if ((op1 == 34) && (nth(1, prev) == nth(1, ins))) {
+			} else if ((op1 == 34) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				k1 := nth(2, prev)
 				k2 := nth(2, ins)
 				sum := (k1 + k2)
@@ -4327,7 +4347,7 @@ func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 		case 36:
 			if alEqual(nth(2, ins), 0) {
 				return acc
-			} else if ((op1 == 36) && (nth(1, prev) == nth(1, ins))) {
+			} else if ((op1 == 36) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
 				k1 := nth(2, prev)
 				k2 := nth(2, ins)
 				sum := (k1 + k2)
@@ -4339,8 +4359,14 @@ func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 			} else {
 				return alCons(ins, acc)
 			}
-		case 32, 33, 35:
+		case 35:
 			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else {
+				return alCons(ins, acc)
+			}
+		case 32, 33:
+			if alTruthy(xaPeepDeadZeroAluP(ins, nextIns)) {
 				return acc
 			} else {
 				return alCons(ins, acc)

@@ -11440,7 +11440,8 @@ pub fn xa_air_opt_compile_hmod_opts(fast_p: Val, hmod: Val, no_inline_p: Val) ->
     } else {
         let hmod1 = (if al_truthy(no_inline_p) { hmod } else { xa_air_opt_h_inline_mod(hmod) });
         let data_kinds = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), HashMap::new());
-        let lfns = xa_air_l_fix_effects(xa_air_opt_hl_fns_loop(xa_air_mod_funcs(hmod1), data_kinds, None));
+        let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod1), "privileged");
+        let lfns = xa_air_l_fix_effects_opts(xa_air_opt_hl_fns_loop(xa_air_mod_funcs(hmod1), data_kinds, None), priv_p);
         xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), lfns, xa_air_mod_attrs(hmod1))
     }
 }
@@ -12809,28 +12810,29 @@ pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
     let __th_53 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_52);
     let __th_54 = xa_rt_data_q("rt_proc_lock", 0, __th_53);
     let __th_55 = xa_rt_data_q("rt_proc_generation", 0, __th_54);
-    let __th_56 = xa_rt_data_q("rt_opt_sbworker", 0, __th_55);
-    let __th_57 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_56);
-    let __th_58 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_57);
-    let __th_59 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_58);
-    let __th_60 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_59);
-    let __th_61 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_60);
-    let __th_62 = xa_rt_data_q("m4b_opt_bench", 0, __th_61);
-    let __th_63 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_62);
-    let __th_64 = xa_rt_data_q("m4b_opt_raw", 0, __th_63);
-    let __th_65 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_64);
-    let __th_66 = xa_rt_data_q("m4b_opt_profile", 0, __th_65);
-    let __th_67 = xa_rt_data_q("m4b_opt_profjson", 0, __th_66);
-    let __th_68 = xa_rt_data_q("m4b_opt_compd", 0, __th_67);
-    let __th_69 = xa_rt_data_q("m4b_opt_rinit", 0, __th_68);
-    let __th_70 = xa_rt_data_q("m4b_opt_rstep", 0, __th_69);
-    let __th_71 = xa_rt_data_q("m4b_opt_rreply", 0, __th_70);
-    let __th_72 = xa_rt_data_q("m4b_opt_tsep", 0, __th_71);
-    let __th_73 = xa_rt_data_q("m4b_opt_sfile", 0, __th_72);
-    let __th_74 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_73);
-    let __th_75 = xa_rt_data_q("rt_has_sha_ni", 0, __th_74);
-    let __th_76 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_75);
-    xa_rt_data_q("rt_nur_rsv_end", 0, __th_76)
+    let __th_56 = xa_rt_data_q("rt_rl_stdin_poison", 0, __th_55);
+    let __th_57 = xa_rt_data_q("rt_opt_sbworker", 0, __th_56);
+    let __th_58 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_57);
+    let __th_59 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_58);
+    let __th_60 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_59);
+    let __th_61 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_60);
+    let __th_62 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_61);
+    let __th_63 = xa_rt_data_q("m4b_opt_bench", 0, __th_62);
+    let __th_64 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_63);
+    let __th_65 = xa_rt_data_q("m4b_opt_raw", 0, __th_64);
+    let __th_66 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_65);
+    let __th_67 = xa_rt_data_q("m4b_opt_profile", 0, __th_66);
+    let __th_68 = xa_rt_data_q("m4b_opt_profjson", 0, __th_67);
+    let __th_69 = xa_rt_data_q("m4b_opt_compd", 0, __th_68);
+    let __th_70 = xa_rt_data_q("m4b_opt_rinit", 0, __th_69);
+    let __th_71 = xa_rt_data_q("m4b_opt_rstep", 0, __th_70);
+    let __th_72 = xa_rt_data_q("m4b_opt_rreply", 0, __th_71);
+    let __th_73 = xa_rt_data_q("m4b_opt_tsep", 0, __th_72);
+    let __th_74 = xa_rt_data_q("m4b_opt_sfile", 0, __th_73);
+    let __th_75 = xa_rt_data_q("rt_has_avx2_fma", 0, __th_74);
+    let __th_76 = xa_rt_data_q("rt_has_sha_ni", 0, __th_75);
+    let __th_77 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_76);
+    xa_rt_data_q("rt_nur_rsv_end", 0, __th_77)
 }
 
 /// Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.

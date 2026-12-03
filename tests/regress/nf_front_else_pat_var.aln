@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; An `else` nested in a match pattern is an ordinary binding variable that shadows an outer `else` in every mode.
+(data Wrapper (WrapElse (item any)))
+
+;; Binds the variant field to `else` while an outer `else` is in scope.
+(def main ()
+  (let ((else 1))
+    (match (WrapElse 99)
+      ((WrapElse else) else))))

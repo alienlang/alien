@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 539 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 540 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3952,7 +3952,10 @@ function xaModrm(m, reg, rm) {
   return (al_wrap((m << 6n)) | (al_wrap((reg << 3n)) | rm));
 }
 
-/** O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads. */
+/**
+ * O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+ * It has no lookahead, so only flag-preserving shifts by 0 are dropped here (never `add/sub/or/xor r, 0`).
+ */
 function xaPeepEmit(ins, acc) {
   const op2 = head(ins);
   if ((acc === null)) {
@@ -3966,10 +3969,6 @@ function xaPeepEmit(ins, acc) {
           return cons(ins, acc);
         }
       }
-      case 11n:
-      case 12n:
-      case 32n:
-      case 33n:
       case 34n:
       case 35n:
       case 36n:
@@ -4032,10 +4031,6 @@ function xaPeepEmit(ins, acc) {
           return cons(ins, acc);
         }
       }
-      case 11n:
-      case 12n:
-      case 32n:
-      case 33n:
       case 34n:
       case 35n:
       case 36n:
@@ -4127,7 +4122,10 @@ function xaPeepFoldStoreload(sreg, dreg, acc) {
   }
 }
 
-/** Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop. */
+/**
+ * Detect flag-preserving no-op IR instructions (self-moves, shifts by 0) to drop anywhere. `add/sub/or/xor r, 0`
+ * are NOT listed: they rewrite ZF/SF/PF/CF/OF, so they may only be elided when the next real instruction kills EFLAGS.
+ */
 function xaPeepNopP(ins) {
   const op = head(ins);
   switch (op) {
@@ -4136,10 +4134,6 @@ function xaPeepNopP(ins) {
     {
       return al_bool((nth(1n, ins) === nth(2n, ins)));
     }
-    case 11n:
-    case 12n:
-    case 32n:
-    case 33n:
     case 34n:
     case 35n:
     case 36n:
@@ -4173,15 +4167,22 @@ function xaPeepLoop(xs, acc) {
       {
         return xaPeepLoop(r1, xaPeepEmit(i1, acc));
       }
-      case 11n:
-      case 12n:
-      case 32n:
-      case 33n:
       case 34n:
       case 35n:
       case 36n:
       {
         if (al_equal(nth(2n, i1), 0n)) {
+          return xaPeepLoop(r1, acc);
+        } else {
+          return xaPeepLoop(r1, cons(i1, acc));
+        }
+      }
+      case 11n:
+      case 12n:
+      case 32n:
+      case 33n:
+      {
+        if (al_truthy(xaPeepDeadZeroAluP(i1, xaPeepNextRealIns(r1)))) {
           return xaPeepLoop(r1, acc);
         } else {
           return xaPeepLoop(r1, cons(i1, acc));
@@ -4667,6 +4668,15 @@ function xaPeepEflagsSafeNextP(ins) {
   }
 }
 
+/**
+ * Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
+ * instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
+ */
+function xaPeepDeadZeroAluP(ins, nextIns) {
+  const op = head(ins);
+  return (((op === 11n) || (op === 12n) || (op === 32n) || (op === 33n)) ? (al_equal(nth(2n, ins), 0n) ? xaPeepEflagsSafeNextP(nextIns) : null) : null);
+}
+
 /** Scan lookahead instruction stream skipping nops and align directives to find the next real instruction. */
 function xaPeepNextRealIns(xs) {
   if ((xs === null)) {
@@ -4699,10 +4709,17 @@ function xaPeepO2EmitMov(prev, ins, acc, nextIns) {
   }
 }
 
-/** Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding. */
+/**
+ * Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+ * EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
+ */
 function xaPeepO2Emit(ins, acc, nextIns) {
   if ((acc === null)) {
-    return cons(ins, acc);
+    if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
+      return acc;
+    } else {
+      return cons(ins, acc);
+    }
   } else {
     const prev = head(acc);
     const op1 = head(prev);
@@ -4784,7 +4801,7 @@ function xaPeepO2Emit(ins, acc, nextIns) {
       }
       case 11n:
       {
-        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
           return acc;
         } else if (((op1 === 11n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
@@ -4801,7 +4818,7 @@ function xaPeepO2Emit(ins, acc, nextIns) {
       }
       case 12n:
       {
-        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
           return acc;
         } else if (((op1 === 12n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
@@ -4859,7 +4876,7 @@ function xaPeepO2Emit(ins, acc, nextIns) {
       {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
-        } else if (((op1 === 34n) && (nth(1n, prev) === nth(1n, ins)))) {
+        } else if (((op1 === 34n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const k1 = nth(2n, prev);
           const k2 = nth(2n, ins);
           const sum_2 = (k1 + k2);
@@ -4876,7 +4893,7 @@ function xaPeepO2Emit(ins, acc, nextIns) {
       {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
-        } else if (((op1 === 36n) && (nth(1n, prev) === nth(1n, ins)))) {
+        } else if (((op1 === 36n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
           const k1 = nth(2n, prev);
           const k2 = nth(2n, ins);
           const sum_2 = (k1 + k2);
@@ -4889,11 +4906,18 @@ function xaPeepO2Emit(ins, acc, nextIns) {
           return cons(ins, acc);
         }
       }
-      case 32n:
-      case 33n:
       case 35n:
       {
         if (al_equal(nth(2n, ins), 0n)) {
+          return acc;
+        } else {
+          return cons(ins, acc);
+        }
+      }
+      case 32n:
+      case 33n:
+      {
+        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
           return acc;
         } else {
           return cons(ins, acc);

@@ -463,7 +463,8 @@
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall")
           (xal-str-starts-with-p s "sys-")
-          (xal-str-starts-with-p s "proc-")
+          (equal s "proc-spawn") (equal s "proc-write")
+          (equal s "proc-read-line") (equal s "proc-wait")
           (xal-str-starts-with-p s "unix-")
           (xal-str-starts-with-p s "node-")
           (xal-str-starts-with-p s "xa-jit-")
@@ -624,12 +625,13 @@
     bnd
     (xal-pure-add-pat-vars-list (cdr pats) (xal-pure-add-pat-vars (car pats) bnd vmap) vmap)))
 
-;; Adds variables bound by a match pattern (excluding wildcards, quotes, and nullary data ctors) to scope.
+;; Adds variables bound by a match pattern (excluding wildcards, quotes, and nullary data ctors) to scope; patterns
+;; are pre-normalized by `xal-mnorm-pat`, so any `else` left in a pattern is an ordinary binder.
 (def xal-pure-add-pat-vars (pat bnd vmap)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) bnd)
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else)
+     (if (or (eq pat '_)
              (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
        bnd
        (put bnd pat t)))
@@ -3825,7 +3827,7 @@
      (cons (cat "decide (" sv " = " (xal-emit-datum pat) ")") acc))
     ((symbolp pat)
      (cond
-       ((or (eq pat '_) (eq pat 'else)) acc)
+       ((eq pat '_) acc)
        ((and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2)))
         (let* ((vi (get vmap pat))
                (tag (xal-data-tag (at vi 0) (at vi 1)))
@@ -3888,13 +3890,14 @@
                  vmap smap bnds bvs)))
       (xal-aval-pat-vec-binds (cdr pats) sv (fx+ idx 1) vmap smap (car res) (cdr res)))))
 
-;; Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern.
+;; Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern (an `else` left after
+;; `xal-mnorm-pat` binds like any variable).
 (def xal-aval-pat-binds (pat sv vmap smap bnds bvs)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (cons bnds bvs))
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else)
+     (if (or (eq pat '_)
              (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
        (cons bnds bvs)
        (cons (cons (cons (xal-lean-var pat) sv) bnds) (cons pat bvs))))
@@ -3956,10 +3959,10 @@
         ((xal-pat-has-adt-p (car cl) vmap) t)
         (t (xal-match-has-adt-p (cdr clauses) vmap))))))
 
-;; Recognizes `t` or case-insensitive `else` default pattern markers.
-(def xal-pat-t-or-else-p (pat)
-  (or (eq pat t)
-      (and (symbolp pat) (equal (string-downcase (str pat)) "else"))))
+;; Recognizes a bare `t` alternative of an `(or ...)` pattern: a literal `t`, never an ADT wildcard (an `else`
+;; alternative is an ordinary binder).
+(def xal-pat-or-lit-t-p (pat)
+  (eq pat t))
 
 ;; Tags each match clause with whether it originated from an expanded `(or ...)` pattern.
 (def xal-tag-match-clauses (clauses from-or acc)
@@ -4003,9 +4006,7 @@
                 nf int-vars tenv bvars is-adt))
             (let* ((vmap (xal-tenv-vmap tenv))
                    (smap (xal-tenv-smap tenv))
-                   (is-wild (or (eq pat '_)
-                                (and (not from-or)
-                                     (or (eq pat 'else) (and (eq pat t) is-adt)))))
+                   (is-wild (or (eq pat '_) (and (not from-or) (eq pat t) is-adt)))
                    (conds (if is-wild nil (reverse (xal-aval-pat-conds pat "__xal_m" vmap smap nil))))
                    (bres (if is-wild (cons nil nil) (xal-aval-pat-binds pat "__xal_m" vmap smap nil nil)))
                    (rbnds (car bres))
@@ -5874,16 +5875,19 @@
     (t nil)))
 
 ;; Validates that every element in a literal list fits the target typed vector's element domain.
+;; A quoted list is data, never code: its elements must be numeric literals (`(+ 1 2)` there traps at runtime).
 (def xal-vec-elems-safe-p (kind xs vt quoted)
   (if (null xs)
     t
-    (let ((ok
-            (cond
-              ((eq kind 'i64)
-               (and (or (null quoted) (numberp (car xs))) (xal-i64-val-safe-p (car xs) vt)))
-              ((eq kind 'i32) (xal-i32-val-safe-p (car xs) vt))
-              ((eq kind 'u8) (xal-u8-val-safe-p (car xs) vt))
-              (t (xal-f32-val-safe-p (car xs) vt)))))
+    (let* ((x (car xs))
+           (lit-ok (or (null quoted) (numberp x) (and (eq kind 'f32) (f64p x))))
+           (ok
+             (and lit-ok
+                  (cond
+                    ((eq kind 'i64) (xal-i64-val-safe-p x vt))
+                    ((eq kind 'i32) (xal-i32-val-safe-p x vt))
+                    ((eq kind 'u8) (xal-u8-val-safe-p x vt))
+                    (t (xal-f32-val-safe-p x vt))))))
       (if ok (xal-vec-elems-safe-p kind (cdr xs) vt quoted) nil))))
 
 ;; Proves a `*-vec-from-list` call uses a compile-time list within capacity whose elements cannot trap.
@@ -6430,7 +6434,7 @@
 (def xal-pat-irrefutable-p (pat tenv)
   (cond
     ((or (null pat) (eq pat t)) nil)
-    ((or (eq pat '_) (eq pat 'else)) t)
+    ((eq pat '_) t)
     ((symbolp pat)
      (let ((vmap (xal-tenv-vmap tenv)))
        (if (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2)))
@@ -6473,7 +6477,7 @@
            (sr (xal-split-match-clause cl)))
       (if (and (not (null (at sr 0))) (null (at sr 2)))
         (let ((p (at sr 1)))
-          (if (and (not (and from-or (xal-pat-t-or-else-p p)))
+          (if (and (not (and from-or (xal-pat-or-lit-t-p p)))
                    (or (xal-pat-irrefutable-p p tenv)
                        (and (eq p t) (pairp clauses))))
             t
@@ -6531,7 +6535,6 @@
   (cond
     ((and top-p
        (or (eq pat '_)
-         (eq pat 'else)
          (and (eq pat t) (pairp expected-k) (xaln-tag-p expected-k 'data))))
      (cons t (vec "_" vt)))
     ((null pat)
@@ -6545,7 +6548,7 @@
     ((symbolp pat)
      (let ((vmap (xal-tenv-vmap tenv)))
        (cond
-         ((or (eq pat '_) (eq pat 'else))
+         ((eq pat '_)
           (cons t (vec "_" vt)))
          ((and (not (null vmap))
             (has vmap pat)
@@ -6769,7 +6772,7 @@
       (cond
         ((eq a '_)
          (xal-eta-flat-binders (cdr args) (fx+ idx 1) vmap (cons (cat "__xal_rc" (str idx)) acc)))
-        ((and (symbolp a) (not (null a)) (not (eq a t)) (not (eq a 'else))
+        ((and (symbolp a) (not (null a)) (not (eq a t))
               (not (and (not (null vmap)) (has vmap a) (null (at (get vmap a) 2)))))
          (xal-eta-flat-binders (cdr args) (fx+ idx 1) vmap (cons (xal-lean-var a) acc)))
         (t (cons nil nil))))))
@@ -6842,7 +6845,7 @@
               (xal-typed-match-clauses-with
                 (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
                 scrut-str sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild))
-            (let ((is-or-t-else (and from-or (xal-pat-t-or-else-p pat))))
+            (let ((is-or-t-else (and from-or (xal-pat-or-lit-t-p pat))))
               (if (or (and is-or-t-else (pairp bk) (xaln-tag-p bk 'data))
                       ;; A forged/foreign unvalidated ADT/struct value reaches a catch-all arm that Lean (and the
                       ;; constructor-coverage check) deems unreachable: only explicit constructor arms are modelled.
@@ -8972,6 +8975,50 @@
     (xal-let-ok ((r (xal-check-dup-pvars-pat (car arms) seen vmap smap)))
       (xal-check-dup-pvars-or (cdr arms) seen vmap smap))))
 
+;; Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative), mirroring
+;; the compiler's binder-consistency rule.
+(def xal-or-alt-vars (pat vmap acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (if (or (eq pat '_) (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
+       acc
+       (put acc pat t)))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)))
+     (cond
+       ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) acc)
+       ((eq (car pat) 'or) (if (pairp (cdr pat)) (xal-or-alt-vars (cadr pat) vmap acc) acc))
+       (t (xal-or-alt-vars-list (cdr pat) vmap acc))))
+    (t acc)))
+
+;; Folds `xal-or-alt-vars` over the sub-patterns of a compound pattern.
+(def xal-or-alt-vars-list (pats vmap acc)
+  (if (pairp pats) (xal-or-alt-vars-list (cdr pats) vmap (xal-or-alt-vars (car pats) vmap acc)) acc))
+
+;; Tests whether every key of a variable list is present in a variable map.
+(def xal-keys-in-p (ks m)
+  (cond
+    ((null ks) t)
+    ((has m (car ks)) (xal-keys-in-p (cdr ks) m))
+    (t nil)))
+
+;; Rejects an empty `(or)` and `or` alternatives that bind different variables (the compiler's compile errors), so
+;; an alternative's body can never silently read an outer binding.
+(def xal-check-or-alts-sym (arms vmap)
+  (if (null arms)
+    (cons nil "Match error: invalid or-pattern")
+    (let ((ref (xal-or-alt-vars (car arms) vmap (map))))
+      (xal-check-or-alts-sym-loop (cdr arms) vmap ref))))
+
+;; Compares each remaining `or` alternative's bound-variable set with the first alternative's.
+(def xal-check-or-alts-sym-loop (arms vmap ref)
+  (if (null arms)
+    (cons t nil)
+    (let ((vs (xal-or-alt-vars (car arms) vmap (map))))
+      (if (and (fx= (len vs) (len ref)) (xal-keys-in-p (map-keys vs) ref))
+        (xal-check-or-alts-sym-loop (cdr arms) vmap ref)
+        (cons nil "Match error: or-pattern alternatives must bind identical variables")))))
+
 ;; Checks a sequence of sub-patterns for duplicate variable bindings after Lean identifier sanitization.
 (def xal-check-dup-pvars-list (pats seen vmap smap)
   (if (null pats)
@@ -8985,7 +9032,7 @@
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (cons t seen))
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else)
+     (if (or (eq pat '_)
              (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
        (cons t seen)
        (let ((lid (xal-lean-ident pat)))
@@ -9000,7 +9047,8 @@
          ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
           (cons t seen))
          ((eq hd 'or)
-          (xal-check-dup-pvars-or args seen vmap smap))
+          (xal-let-ok ((_sym (xal-check-or-alts-sym args vmap)))
+            (xal-check-dup-pvars-or args seen vmap smap)))
          (t
           (xal-check-dup-pvars-list args seen vmap smap)))))
     (t (cons t seen))))
@@ -9071,9 +9119,9 @@
            (pat (at item 0))
            (hasg (at item 1))
            (from-or (at item 2))
-           (is-or-t-else (and from-or (xal-pat-t-or-else-p pat))))
+           (is-or-t-else (and from-or (xal-pat-or-lit-t-p pat))))
       (if (and has-adt is-or-t-else)
-        (cons nil "Lean verify error: t/else inside (or ...) is not an ADT wildcard")
+        (cons nil "Lean verify error: t inside (or ...) is not an ADT wildcard")
         (let* ((is-last (null (cdr cls)))
                (vmap (xal-tenv-vmap tenv))
                (dmap (xal-tenv-dmap tenv))
@@ -9099,6 +9147,80 @@
               (xal-match-exhaust-step (cdr cls) has-adt (or cov-wild is-wc)
                 nbt nbf saw-guard now-prev nadt nmixed nuadts nb tenv))))))))
 
+;; Proves two patterns can never match the same value (different constructors, literals or vector arities at some
+;; common position); nil means they may overlap.
+(def xal-pats-disjoint-p (p1 p2 vmap)
+  (let ((c1 (xal-pat-ctor-name p1 vmap))
+        (c2 (xal-pat-ctor-name p2 vmap)))
+    (cond
+      ((and (not (null c1)) (not (null c2)))
+       (if (eq c1 c2)
+         (and (pairp p1) (pairp p2) (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap))
+         t))
+      ((and (numberp p1) (numberp p2)) (not (equal p1 p2)))
+      ((and (stringp p1) (stringp p2)) (not (equal p1 p2)))
+      ((or (and (null p1) (eq p2 t)) (and (eq p1 t) (null p2))) t)
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'cons) (eq (car p2) 'cons)
+            (fx= (xal-proper-list-len p1) 3) (fx= (xal-proper-list-len p2) 3))
+       (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap))
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'vec) (eq (car p2) 'vec)
+            (xal-proper-list-p p1) (xal-proper-list-p p2))
+       (if (fx= (xal-proper-list-len p1) (xal-proper-list-len p2))
+         (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap)
+         t))
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'list) (eq (car p2) 'list)
+            (xal-proper-list-p p1) (xal-proper-list-p p2))
+       (if (fx= (xal-proper-list-len p1) (xal-proper-list-len p2))
+         (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap)
+         t))
+      ((or (and (xal-pat-seq-kind-p p1 'list) (xal-pat-seq-kind-p p2 'vec))
+           (and (xal-pat-seq-kind-p p1 'vec) (xal-pat-seq-kind-p p2 'list)))
+       t)
+      (t nil))))
+
+;; Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap.
+(def xal-pat-seq-kind-p (p kind)
+  (and (pairp p) (symbolp (car p))
+       (if (eq kind 'vec) (eq (car p) 'vec) (or (eq (car p) 'cons) (eq (car p) 'list)))))
+
+;; Tests whether some pair of corresponding sub-patterns is disjoint.
+(def xal-pats-disjoint-list-p (ps1 ps2 vmap)
+  (cond
+    ((or (not (pairp ps1)) (not (pairp ps2))) nil)
+    ((xal-pats-disjoint-p (car ps1) (car ps2) vmap) t)
+    (t (xal-pats-disjoint-list-p (cdr ps1) (cdr ps2) vmap))))
+
+;; Returns the ADT constructor a pattern requires (nullary symbol or constructor head), or nil.
+(def xal-pat-ctor-name (pat vmap)
+  (cond
+    ((null vmap) nil)
+    ((and (symbolp pat) (not (null pat)) (has vmap pat) (null (at (get vmap pat) 2))) pat)
+    ((and (pairp pat) (symbolp (car pat)) (has vmap (car pat))) (car pat))
+    (t nil)))
+
+;; Tests whether an alternative is disjoint from every alternative in a list.
+(def xal-pat-disjoint-all-p (p ps vmap)
+  (cond
+    ((null ps) t)
+    ((xal-pats-disjoint-p p (car ps) vmap) (xal-pat-disjoint-all-p p (cdr ps) vmap))
+    (t nil)))
+
+;; Tests whether the alternatives of an `or` pattern are pairwise disjoint.
+(def xal-or-alts-disjoint-p (alts vmap)
+  (cond
+    ((null alts) t)
+    ((xal-pat-disjoint-all-p (car alts) (cdr alts) vmap) (xal-or-alts-disjoint-p (cdr alts) vmap))
+    (t nil)))
+
+;; A guarded `or` arm tests its guard only with the first matching alternative (the per-alternative expansion would
+;; retry later ones), so a variable-binding guarded `or` must have pairwise disjoint alternatives or fail closed.
+(def xal-check-guarded-or (pat hasg vmap)
+  (if (and hasg (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)
+           (fx> (len (xal-or-alt-vars pat vmap (map))) 0)
+           (not (xal-or-alts-disjoint-p (cdr pat) vmap)))
+    (cons nil "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint")
+    (cons t nil)))
+
 ;; Checks every arm of a `match` for duplicate pattern variables and queues guards and bodies for nested match checks.
 (def xal-check-match-dups-clauses (clauses vmap smap stk tenv)
   (if (null clauses)
@@ -9111,7 +9233,8 @@
                (hasg (if (at sr 0) (at sr 2) nil))
                (guard (at sr 3))
                (body (if (at sr 0) (at sr 4) (cdr cl))))
-          (xal-let-ok ((pr (xal-check-dup-pvars-pat pat (map) vmap smap)))
+          (xal-let-ok ((pr (xal-check-dup-pvars-pat pat (map) vmap smap))
+                       (_go (xal-check-guarded-or pat hasg vmap)))
             (let* ((stk0 (if hasg (cons guard stk) stk))
                    (stk1 (if (xal-proper-list-p body)
                            (xal-rev-append body stk0)
@@ -9335,7 +9458,7 @@
 ;; Adds non-wildcard, non-nullary-ctor variables bound by a `match` pattern to the lexical variable list.
 (def xal-scope-pattern-vars (pat vars vmap)
   (cond
-    ((and (symbolp pat) (not (eq pat t)) (not (eq pat '_)) (not (eq pat 'else))
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)) (not (eq pat '_))
           (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
      (cons pat vars))
     ((and (pairp pat) (not (xaln-tag-p pat 'quote)) (xal-proper-list-p pat))
@@ -9543,7 +9666,7 @@
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else)
+     (if (or (eq pat '_)
              (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
        acc
        (cons pat acc)))
@@ -9627,7 +9750,7 @@
         (xal-check-i64vec-cond (cdr clauses) vt fn-name vmap)
         (let* ((test (car cl))
                (body (cdr cl))
-               (is-else (or (eq test t) (eq test 'else))))
+               (is-else (eq test t)))
           (xal-let-ok ((rt (if is-else (cons t nil) (xal-check-i64vec-expr test vt fn-name vmap))))
             (let* ((vt-then (if is-else vt (xal-vt-add-nz-from-pred test vt)))
                    (rb (xal-check-i64vec-list body vt-then fn-name vmap)))
@@ -10562,7 +10685,7 @@
     ((symbolp pat)
      (let ((sn (string-downcase (str pat))))
        (cond
-         ((or (equal sn "_") (equal sn "else"))
+         ((equal sn "_")
           (xal-mod-pat-cont (cons t pat) pvars env kstk))
          (headp
           (xal-mod-pat-cont (xal-mod-rw-sym pat nil nil env) pvars env kstk))
@@ -11407,6 +11530,147 @@
 
 ;; Returns a 4-value failure tuple `(nil msg 0 0)` for `xal-translate-program`.
 (def xal-fail-mv4 (msg) (values nil msg 0 0))
+
+;;; Match-pattern normalization (compiler semantics): a bare top-level `else` clause head is the non-binding
+;;; catch-all `_`, any other `else` in a pattern is an ordinary binder, and nested `or`-patterns are distributed into
+;;; one top-level `or` of or-free disjuncts in the compiler's order, so later passes see only top-level alternatives.
+
+;; Tests whether a pattern contains an `or` sub-pattern outside quoted data.
+(def xal-pat-has-or-p (pat)
+  (cond
+    ((not (pairp pat)) nil)
+    ((not (xal-proper-list-p pat)) nil)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) nil)
+    ((eq (car pat) 'or) t)
+    (t (xal-pats-have-or-p (cdr pat)))))
+
+;; Tests whether any pattern in a list contains an `or` sub-pattern.
+(def xal-pats-have-or-p (pats)
+  (cond
+    ((not (pairp pats)) nil)
+    ((xal-pat-has-or-p (car pats)) t)
+    (t (xal-pats-have-or-p (cdr pats)))))
+
+;; Counts the or-free disjuncts of a pattern, saturating at 129 so huge products are never built.
+(def xal-pat-disj-count (pat)
+  (cond
+    ((or (not (pairp pat)) (not (xal-proper-list-p pat))
+         (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit))
+     1)
+    ((eq (car pat) 'or) (xal-pat-disj-count-sum (cdr pat) 0))
+    (t (xal-pat-disj-count-prod (cdr pat) 1))))
+
+;; Saturating sum of the disjunct counts of `or` alternatives.
+(def xal-pat-disj-count-sum (alts acc)
+  (cond
+    ((fx> acc 128) 129)
+    ((null alts) acc)
+    (t (xal-pat-disj-count-sum (cdr alts) (fx+ acc (xal-pat-disj-count (car alts)))))))
+
+;; Saturating product of the disjunct counts of compound-pattern arguments (0 when an argument is an empty `or`).
+(def xal-pat-disj-count-prod (args acc)
+  (cond
+    ((fx= acc 0) 0)
+    ((fx> acc 128) 129)
+    ((null args) acc)
+    (t (xal-pat-disj-count-prod (cdr args) (fx* acc (xal-pat-disj-count (car args)))))))
+
+;; Lists a pattern's or-free disjuncts, leftmost `or` varying slowest (the compiler's distribution order).
+(def xal-pat-disjuncts (pat)
+  (cond
+    ((or (not (pairp pat)) (not (xal-proper-list-p pat))
+         (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit))
+     (list pat))
+    ((eq (car pat) 'or) (xal-pat-disjuncts-alts (cdr pat) nil))
+    (t (xal-cons-each (car pat) (xal-pat-combos (cdr pat))))))
+
+;; Concatenates the disjuncts of each `or` alternative in order.
+(def xal-pat-disjuncts-alts (alts racc)
+  (if (null alts)
+    (reverse racc)
+    (xal-pat-disjuncts-alts (cdr alts) (xal-rev-append (xal-pat-disjuncts (car alts)) racc))))
+
+;; Cartesian product of the arguments' disjunct lists, leftmost argument varying slowest.
+(def xal-pat-combos (args)
+  (if (null args)
+    (list nil)
+    (let ((rest (xal-pat-combos (cdr args))))
+      (xal-pat-combos-each (xal-pat-disjuncts (car args)) rest nil))))
+
+;; Prefixes every combination in `rest` with each disjunct of the current argument, in order.
+(def xal-pat-combos-each (ds rest racc)
+  (if (null ds)
+    (reverse racc)
+    (xal-pat-combos-each (cdr ds) rest (xal-rev-append (xal-cons-each (car ds) rest) racc))))
+
+;; Conses `x` onto every list in `xss`.
+(def xal-cons-each (x xss)
+  (if (null xss) nil (cons (cons x (car xss)) (xal-cons-each x (cdr xss)))))
+
+;; Normalizes one match clause pattern: bare `else` -> `_`; nested `or`s distributed (empty `or`s are left for the
+;; validator to reject; more than 128 disjuncts fails closed like the compiler).
+(def xal-mnorm-pat (pat)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else")) (cons t '_))
+    ((not (xal-pat-has-or-p pat)) (cons t pat))
+    (t
+     (let ((n (xal-pat-disj-count pat)))
+       (cond
+         ((fx= n 0) (cons t pat))
+         ((fx> n 128) (cons nil "Match error: or-pattern expansion exceeds 128 branches"))
+         (t
+          (let ((ds (xal-pat-disjuncts pat)))
+            (cons t (if (null (cdr ds)) (car ds) (cons 'or ds))))))))))
+
+;; Normalizes the pattern of every clause in a `match`/`recv-match` clause list (non-pattern entries kept).
+(def xal-mnorm-clauses (cls racc)
+  (cond
+    ((null cls) (cons t (reverse racc)))
+    ((not (pairp cls)) (cons t (xal-rev-append racc cls)))
+    ((not (pairp (car cls))) (xal-mnorm-clauses (cdr cls) (cons (car cls) racc)))
+    ((and (pairp (car (car cls))) (symbolp (car (car (car cls))))
+          (equal (string-downcase (str (car (car (car cls))))) ":after"))
+     (xal-mnorm-clauses (cdr cls) (cons (car cls) racc)))
+    (t
+     (xal-let-ok ((np (xal-mnorm-pat (car (car cls)))))
+       (xal-mnorm-clauses (cdr cls) (cons (cons np (cdr (car cls))) racc))))))
+
+;; Normalizes the clause patterns of one `match`/`recv-match` form.
+(def xal-mnorm-match-form (e)
+  (cond
+    ((eq (car e) 'recv-match)
+     (xal-let-ok ((ncls (xal-mnorm-clauses (cdr e) nil)))
+       (cons t (cons (car e) ncls))))
+    ((pairp (cdr e))
+     (xal-let-ok ((ncls (xal-mnorm-clauses (cddr e) nil)))
+       (cons t (cons (car e) (cons (cadr e) ncls)))))
+    (t (cons t e))))
+
+;; Explicit-stack rewriter applying `xal-mnorm-match-form` to every `match`/`recv-match` in an expression tree;
+;; quoted data is left untouched. Returns `(t . expr)` or `(nil . err)`.
+(def xal-mnorm-eval (e kstk)
+  (cond
+    ((or (not (pairp e)) (not (xal-proper-list-p e))
+         (eq (car e) 'quote) (eq (car e) '__xa_vec_lit) (eq (car e) 'quasiquote))
+     (xal-mnorm-cont (cons t e) kstk))
+    (t
+     (let ((r (if (or (eq (car e) 'match) (eq (car e) 'recv-match)) (xal-mnorm-match-form e) (cons t e))))
+       (if (null (car r))
+         r
+         (xal-mnorm-eval (car (cdr r)) (cons (vec nil (cdr (cdr r))) kstk)))))))
+
+;; Continuation step of `xal-mnorm-eval` rebuilding normalized lists bottom-up.
+(def xal-mnorm-cont (res kstk)
+  (cond
+    ((null (car res)) res)
+    ((null kstk) res)
+    (t
+     (let* ((fr (car kstk))
+            (done (cons (cdr res) (at fr 0)))
+            (todo (at fr 1)))
+       (if (null todo)
+         (xal-mnorm-cont (cons t (reverse done)) (cdr kstk))
+         (xal-mnorm-eval (car todo) (cons (vec done (cdr todo)) (cdr kstk))))))))
 ;; Packs a 4-slot failure vector `(vec nil msg 0 0)` for arena-wrapped translation steps.
 (def xal-fail-vec4 (msg) (vec nil msg 0 0))
 
@@ -11533,7 +11797,8 @@
 ;; End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 (def xal-translate-program-opts (forms0 mod-name use-pre)
   (xal-let-ok-or xal-fail-mv4
-      ((mforms (xal-expand-modules forms0))
+      ((nforms (xal-mnorm-eval forms0 nil))
+       (mforms (xal-expand-modules nforms))
        (forms (xal-expand-thread-forms mforms))
        (pinfo (xal-verify-purity-and-parse forms)))
     (let ((parsed (cdr pinfo)))
@@ -12498,6 +12763,14 @@
                "(def bad-iv-big () -> i64 (ensures (= result 1)) (i64-vec-len (i64-vec-make 1 9223372036854775808)))"
                "(def bad-iv-list () (i64-vec-from-list '(-9223372036854775809)))"
                "(def bad-iv-quoted () (i64-vec-from-list '((+ 1 2))))"
+               "(def bad-i32-quoted () -> i64 (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '((+ 1 2)))))"
+               "(def bad-u8-quoted () -> i64 (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '((+ 1 2)))))"
+               "(def bad-f32-quoted () -> i64 (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '((+ 1 2)))))"
+               "(def bad-i32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (i32-vec-len (i32-vec-from-list '(x))))"
+               "(def bad-u8-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (u8-vec-len (u8-vec-from-list '(x))))"
+               "(def bad-f32-qsym ((x i64)) -> i64 (requires (and (>= x 0) (< x 10))) (ensures (= result 1)) (f32-vec-len (f32-vec-from-list '(x))))"
+               "(def proc-wait ((x i64)) -> i64 x) (def use-pw () -> i64 (proc-wait 1))"
+               "(def use-pr ((h i64)) (proc-read-line h))"
                "(def bad-iv-cap ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result n)) (i64-vec-len (i64-vec-make n 7)))"
                "(def bad-iv-shadow ((v i64-vec) (i i64)) -> i64 (requires (and (>= i 0) (< i (i64-vec-len v)))) (let ((i 999)) (i64-vec-ref v i)))"
                "(def bad-i32-ref ((v i32-vec)) -> i64 (ensures (= result 0)) (i32-vec-ref v 999))"
@@ -12531,7 +12804,14 @@
                "(def bad-parlet-bang-i64-c ((n i64)) -> i64 (ensures (= result 1)) (par-let (((y !i64) 1)) y))"
                "(data Opt3 (None3) (Some3 (v i64))) (def bad-or-t ((x Opt3)) -> i64 (match x ((or None3 t) 1)))"
                "(data Opt4 (None4) (Some4 (v i64))) (def bad-or-t2 ((x Opt4)) -> i64 (match x ((or None4 t) 1) ((Some4 v) v)))"
-               "(data Opt5 (None5) (Some5 (v i64))) (def bad-or-else ((x Opt5)) -> i64 (match x ((or None5 else) 1)))"))
+               "(data Opt5 (None5) (Some5 (v i64))) (def bad-or-else ((x Opt5)) -> i64 (match x ((or None5 else) 1)))"
+               ;; Neon-audit #5: or-alternatives must bind identical variables (a nested `else` binds), at any depth.
+               "(data Col6 (Red6) (Blue6)) (def bad-or-else-asym ((c Col6)) -> i64 (let ((else 1)) (match c ((or Red6 else) else))))"
+               "(data W7 (A7 (x i64)) (B7 (y i64))) (def bad-or-asym ((v W7)) -> i64 (let ((x 1)) (match v ((or (A7 x) (B7 y)) x))))"
+               "(data W8 (A8 (x i64)) (B8 (y i64))) (data Wr8 (Wr8c (w W8))) (def bad-or-nested-asym ((v Wr8)) -> i64 (let ((x 1)) (match v ((Wr8c (or (A8 x) (B8 y))) x) (_ 1))))"
+               "(def bad-or-empty (p) (match p ((cons (or) y) y) (_ 0)))"
+               ;; A guarded or-arm tests its guard with the first matching alternative only: overlapping binders fail closed.
+               "(data Pr9 (Pr9c (a i64) (b i64))) (def bad-guarded-or ((a i64) (b i64)) -> i64 (match (Pr9c a b) ((or (Pr9c x _) (Pr9c _ x)) :when (>= x 1) x) (_ 0)))"))
            (all-rej (xal-st-all-rejected-p reject-srcs))
            (rej-cnt (xal-proper-list-len reject-srcs))
            (good-src
@@ -12560,6 +12840,21 @@
                "(def string-identity ((s str)) -> str (ensures (equal result s)) s)\n"
                "(def cond-else ((else bool)) -> i64\n"
                "  (ensures (= result (if else 1 0))) (cond (else 1) (t 0)))\n"
+               "(data WrapE (WrapElse (item i64)))\n"
+               "(def else-pat ((w WrapE)) -> i64\n"
+               "  (let ((else 1)) (match w ((WrapElse else) else))))\n"
+               "(def else-pat-id ((n i64)) -> i64\n"
+               "  (ensures (= result n)) (let ((else 1)) (match (WrapElse n) ((WrapElse else) else))))\n"
+               "(def else-top ((n i64)) -> i64\n"
+               "  (ensures (= result 7)) (let ((else 7)) (match n (else else))))\n"
+               "(data W10 (A10 (x i64)) (B10 (x i64)) (C10))\n"
+               "(data Wr10 (Wr10c (w W10)))\n"
+               "(def or-nested-bind ((v Wr10)) -> i64\n"
+               "  (let ((x 1)) (match v ((Wr10c (or (A10 x) (B10 x))) x) (_ 0))))\n"
+               "(def or-direct-bind ((w W10)) -> i64\n"
+               "  (let ((x 1)) (match w ((or (A10 x) (B10 x)) x) (C10 0))))\n"
+               "(def guarded-or-disjoint ((e W10)) -> i64\n"
+               "  (match e ((or (A10 x) (B10 x)) :when (> x 0) x) (_ 0)))\n"
                "(def hy-local ((x-y i64)) -> i64\n"
                "  (ensures (equal result x-y)) (let ((x_y 16)) x-y))\n"
                "(def hy-contract ((a-b i64)) -> i64\n"
@@ -12570,7 +12865,17 @@
                "(def res-inc ((result i64)) -> i64\n"
                "  (requires (>= result 0))\n"
                "  (ensures (>= result 1))\n"
-               "  (+ result 1))\n"))
+               "  (+ result 1))\n"
+               "(def proc-item ((x i64)) -> i64\n"
+               "  (requires (>= x 0))\n"
+               "  (ensures (>= result 1))\n"
+               "  (+ x 1))\n"
+               "(def call-proc-item ((x i64)) -> i64\n"
+               "  (if (>= x 0) (proc-item x) 1))\n"
+               "(def ok-i32-quoted () -> i64\n"
+               "  (ensures (= result 3)) (i32-vec-len (i32-vec-from-list '(1 2 3))))\n"
+               "(def ok-u8-quoted () -> i64\n"
+               "  (ensures (= result 2)) (u8-vec-len (u8-vec-from-list '(7 255))))\n"))
            (pres (xal-parse-lisp good-src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
@@ -12594,12 +12899,22 @@
                        "#print axioms HardTest.hy_contract_spec\n"
                        "#print axioms HardTest.string_identity_spec\n"
                        "theorem st_cond_else : HardTest.cond_else_typed false = 0 ∧ HardTest.cond_else .nil = .int 0 := by decide\n"
+                       "theorem st_else_pat : HardTest.else_pat_typed (.wrapelse 99) = 99 ∧ HardTest.else_pat (.vec [.err \"__data_5:wrape:wrapelse\", .int 99]) = .int 99 := by decide\n"
+                       "#print axioms HardTest.else_pat_id_spec\n"
+                       "#print axioms HardTest.else_top_spec\n"
+                       "theorem st_or_nested_bind : HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:a10\", .int 5]]) = .int 5 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:b10\", .int 6]]) = .int 6 ∧ HardTest.or_nested_bind (.vec [.err \"__data_4:wr10:wr10c\", .vec [.err \"__data_3:w10:c10\"]]) = .int 0 := by decide\n"
+                       "theorem st_or_direct_bind : HardTest.or_direct_bind_typed (.a10 5) = 5 ∧ HardTest.or_direct_bind_typed (.b10 6) = 6 ∧ HardTest.or_direct_bind_typed .c10 = 0 := by decide\n"
+                       "theorem st_guarded_or_disjoint : HardTest.guarded_or_disjoint_typed (.a10 5) = 5 ∧ HardTest.guarded_or_disjoint_typed (.b10 (-2)) = 0 ∧ HardTest.guarded_or_disjoint_typed (.b10 3) = 3 := by decide\n"
                        "#print axioms HardTest.cond_else_spec\n"
                        "#print axioms HardTest.nonrec_inc_spec\n"
                        "#print axioms HardTest.mb_spec\n"
                        "#print axioms HardTest.match_or_spec\n"
                        "#print axioms HardTest.f_kw_spec\n"
-                       "#print axioms HardTest.res_inc_spec\n"))
+                       "#print axioms HardTest.res_inc_spec\n"
+                       "#print axioms HardTest.proc_item_spec\n"
+                       "#print axioms HardTest.ok_i32_quoted_spec\n"
+                       "#print axioms HardTest.ok_u8_quoted_spec\n"
+                       "theorem st_proc_item : HardTest.call_proc_item_typed 4 = 5 ∧ HardTest.call_proc_item_typed (-3) = 1 := by decide\n"))
                    (full-lean (cat lean-code extra-checks))
                    (no-sorry-src (not (xal-str-contains-p full-lean "sorry"))))
               (progn

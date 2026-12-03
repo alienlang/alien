@@ -1723,15 +1723,13 @@
                  (t (xae-is-adt-match-p (cdr cls) smap)))))
             (t (xae-is-adt-match-p (cdr cls) smap))))))))
 
-;; Normalizes top-level t/else default arms in ADT match expressions to the wildcard pattern _.
+;; Normalizes a bare top-level else clause head to the non-binding wildcard _ in every match and recv-match
+;; (top-level t only in ADT matches), like the compiler; an else nested in a pattern is an ordinary variable.
 (def xae-norm-top-pat (pat is-adt)
-  (if (and is-adt
-           (or (eq pat t)
-               (and (symbolp pat)
-                    (let ((sn (string-downcase (str pat))))
-                      (or (equal sn "t") (equal sn "else"))))))
-    '_
-    pat))
+  (cond
+    ((and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else")) '_)
+    ((and is-adt (eq pat t)) '_)
+    (t pat)))
 
 ;; Matches a single pattern (literal, variable, wildcard, list, cons, vec, or, struct, ADT variant) against a value.
 (def xae-match-pat (pat val lenv genv)
@@ -1847,6 +1845,67 @@
          ((eq hd 'or) (xae-pat-check-dups-or pargs genv seen seen))
          (t (xae-pat-check-dups-list pargs genv seen)))))))
 
+;; Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
+;; alternative), mirroring the compiler's binder-consistency rule.
+(def xae-pat-or-vars (pat genv acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (if (or (eq pat '_) (eq pat 'nil) (eq pat 't))
+       acc
+       (let ((st (xae-struct-lookup pat (xae-genv-structs genv))))
+         (if (and (not (null st)) (numberp (car st))) acc (put acc pat t)))))
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) acc)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) acc)
+    ((eq (car pat) 'or)
+     (if (pairp (cdr pat)) (xae-pat-or-vars (cadr pat) genv acc) acc))
+    (t (xae-pat-or-vars-list (cdr pat) genv acc))))
+
+;; Folds xae-pat-or-vars over the sub-patterns of a compound pattern.
+(def xae-pat-or-vars-list (pats genv acc)
+  (if (pairp pats)
+    (xae-pat-or-vars-list (cdr pats) genv (xae-pat-or-vars (car pats) genv acc))
+    acc))
+
+;; Tests whether every key of a variable list is present in a variable map.
+(def xae-var-keys-in-p (ks m)
+  (cond
+    ((null ks) t)
+    ((has m (car ks)) (xae-var-keys-in-p (cdr ks) m))
+    (t nil)))
+
+;; Rejects an or-pattern alternative whose bound variables differ from the first alternative's.
+(def xae-pat-check-or-alts (alts genv ref)
+  (if (null alts)
+    t
+    (let ((vs (xae-pat-or-vars (car alts) genv (map))))
+      (if (and (fx= (len vs) (len ref)) (xae-var-keys-in-p (map-keys vs) ref))
+        (xae-pat-check-or-alts (cdr alts) genv ref)
+        (xae-raise "Match error: or-pattern alternatives must bind identical variables")))))
+
+;; Validates every or-pattern nested anywhere in a match pattern (non-empty proper list, identical binders),
+;; raising the compiler's diagnostics.
+(def xae-pat-check-ors (pat genv)
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) t)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) t)
+    (t
+     (progn
+       (if (eq (car pat) 'or)
+         (if (or (null (cdr pat)) (fx< (xae-proper-list-len-loop (cdr pat) 0) 0))
+           (xae-raise "Match error: invalid or-pattern")
+           (xae-pat-check-or-alts (cddr pat) genv (xae-pat-or-vars (cadr pat) genv (map))))
+         t)
+       (xae-pat-check-ors-list (cdr pat) genv)))))
+
+;; Applies xae-pat-check-ors to each sub-pattern of a compound pattern.
+(def xae-pat-check-ors-list (pats genv)
+  (if (pairp pats)
+    (progn
+      (xae-pat-check-ors (car pats) genv)
+      (xae-pat-check-ors-list (cdr pats) genv))
+    t))
+
 ;; Parses a match clause into #(pat has-guard guard-expr body-forms), validating optional :when guards.
 (def xae-split-match-clause (cl)
   (if (or (not (pairp cl)) (fx< (xae-proper-list-len-loop cl 0) 0))
@@ -1873,6 +1932,7 @@
             (pat (at sc 0))
             (npat (xae-norm-top-pat pat is-adt)))
        (xae-pat-check-dups npat genv (map))
+       (xae-pat-check-ors npat genv)
        (if (and is-adt (not (at sc 1)) (eq npat '_) (pairp (cdr cls)))
          (xae-raise "Match error: unreachable arm after wildcard")
          (xae-validate-match-clauses (cdr cls) genv is-adt))))))
@@ -3311,12 +3371,13 @@
         t
         (xae-recv-match-adt-p (cdr pcls) smap)))))
 
-;; Checks all parsed recv-match clauses up front for duplicate pattern binders.
+;; Checks all parsed recv-match clauses up front for duplicate pattern binders and asymmetric or-patterns.
 (def xae-recv-check-pcls (pcls genv is-adt)
   (if (null pcls)
     t
-    (progn
-      (xae-pat-check-dups (xae-norm-top-pat (at (car pcls) 0) is-adt) genv (map))
+    (let ((npat (xae-norm-top-pat (at (car pcls) 0) is-adt)))
+      (xae-pat-check-dups npat genv (map))
+      (xae-pat-check-ors npat genv)
       (xae-recv-check-pcls (cdr pcls) genv is-adt))))
 
 ;; Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
@@ -5194,15 +5255,22 @@
     (reverse acc)
     (xae-mod-rw-type-list (cdr xs) tpset env (cons (xae-mod-rw-type (car xs) tpset env) acc))))
 
-;; Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables.
+;; Rewrites pattern constructor heads/nullary ADT variants to qualified names while collecting pattern-bound variables
+;; (a bare top-level else clause head binds nothing; an else nested in a pattern is a variable, like the compiler).
 (def xae-mod-pat-eval (pat headp env pvars)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+    (cons pat pvars)
+    (xae-mod-subpat-eval pat headp env pvars)))
+
+;; Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
+(def xae-mod-subpat-eval (pat headp env pvars)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (cons pat pvars))
     ((symbolp pat)
      (let ((sn (string-downcase (str pat))))
        (cond
-         ((or (equal sn "_") (equal sn "nil") (equal sn "t") (equal sn "else"))
+         ((or (equal sn "_") (equal sn "nil") (equal sn "t"))
           (cons pat pvars))
          (headp (cons (xae-mod-rw-sym pat (map) nil env) pvars))
          ((or (fx>= (xae-mod-last-slash sn 0 -1) 0)
@@ -5228,7 +5296,7 @@
 (def xae-mod-pat-list (xs env pvars acc)
   (if (null xs)
     (cons (reverse acc) pvars)
-    (let ((r1 (xae-mod-pat-eval (car xs) nil env pvars)))
+    (let ((r1 (xae-mod-subpat-eval (car xs) nil env pvars)))
       (xae-mod-pat-list (cdr xs) env (cdr r1) (cons (car r1) acc)))))
 
 ;; Adds parameter or binding variable names (bare or typed pairs) into a lexical shadowing map.
@@ -5953,13 +6021,13 @@
     ((pairp (car stk)) (xae-mtp-pat-has-hole (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
     (t (xae-mtp-pat-has-hole (cdr stk)))))
 
-;; variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and else
+;; variables an opaque (hole-carrying) pattern may bind: every symbol except list heads, quoted data, _ and t
 (def xae-mtp-pat-syms (stk sc)
   (cond
     ((null stk) sc)
     ((symbolp (car stk))
      (let ((s (string-downcase (str (car stk)))))
-       (if (or (null (car stk)) (equal s "_") (equal s "else") (equal s "t"))
+       (if (or (null (car stk)) (equal s "_") (equal s "t"))
          (xae-mtp-pat-syms (cdr stk) sc)
          (xae-mtp-pat-syms (cdr stk) (put sc s t)))))
     ((pairp (car stk))
@@ -8484,30 +8552,23 @@
         (xae-check-str-list argv "sys-exec")
         (sys-exec argv stdin-s)))))
 
-;; Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+;; Builtin handler for proc-spawn delegating argv validation to the host runtime so every error message (Expected pair,
+;; Expected string, NUL byte, >256 args) is byte-identical to the compiled backends.
 (def xae-b-proc-spawn (args genv) !exec
-  (let ((argv (xae-arity1 args "proc-spawn")))
-    (if (not (pairp argv))
-      (xae-raise "proc-spawn expects non-empty argv list")
-      (progn
-        (xae-check-str-list argv "proc-spawn")
-        (proc-spawn argv)))))
+  (proc-spawn (xae-arity1 args "proc-spawn")))
 
-;; Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+;; Builtin handler for proc-write delegating to the host runtime, which validates the handle before the data argument
+;; exactly like the compiled backends (binary-safe string write, or nil to close the child's stdin).
 (def xae-b-proc-write (args genv) !exec
   (xae-arity2 args "proc-write")
-  (let ((h (car args))
-        (data (cadr args)))
-    (if (not (or (null data) (stringp data)))
-      (xae-raise "Expected string")
-      (proc-write h data))))
+  (proc-write (car args) (cadr args)))
 
 ;; Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
 (def xae-b-proc-read-line (args genv) !exec
   (let ((h (xae-arity1 args "proc-read-line")))
     (proc-read-line h)))
 
-;; Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+;; Builtin handler for proc-wait closing stdin, draining stdout to EOF, reaping the child, and returning normalized exit status.
 (def xae-b-proc-wait (args genv) !exec
   (let ((h (xae-arity1 args "proc-wait")))
     (proc-wait h)))

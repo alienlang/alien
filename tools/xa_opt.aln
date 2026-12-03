@@ -1147,12 +1147,17 @@
         (xao-intvars-del-params (cdr params) iv)
         (xao-intvars-del-params (cdr params) (del iv ps))))))
 
-;; Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals.
+;; Collect variable symbols bound by a match/recv-match pattern, skipping wildcards and literals. A bare
+;; top-level `else` clause head is the catch-all and binds nothing; an `else` nested in a pattern is a variable.
 (def xao-collect-match-pat-vars (pat acc)
+  (if (eq pat 'else) acc (xao-collect-match-subpat-vars pat acc)))
+
+;; Collect variable symbols bound by a (sub-)pattern, where every symbol except `_`, `nil` and `t` binds.
+(def xao-collect-match-subpat-vars (pat acc)
   (cond
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
     ((symbolp pat)
-     (if (or (eq pat '_) (eq pat 'else))
+     (if (eq pat '_)
        acc
        (cons pat acc)))
     ((pairp pat)
@@ -1167,8 +1172,8 @@
   (cond
     ((null pats) acc)
     ((pairp pats)
-     (xao-collect-match-pat-vars-list (cdr pats) (xao-collect-match-pat-vars (car pats) acc)))
-    (t (xao-collect-match-pat-vars pats acc))))
+     (xao-collect-match-pat-vars-list (cdr pats) (xao-collect-match-subpat-vars (car pats) acc)))
+    (t (xao-collect-match-subpat-vars pats acc))))
 
 ;; Iteratively scan expressions (skipping quote) for variables mutated by setq so type facts are invalidated.
 (def xao-collect-setq-vars-loop (stk acc)
@@ -6859,8 +6864,16 @@
          (sh-ok (and (has sh-gen 'box) (has sh-gen 'make-box) (has sh-gen 'box-val)
                      (has sh-gen 'opt) (has sh-gen 'opt-p) (has sh-gen 's-v)
                      (has sh-gen 'q/h)))
-         (t7 (xao-st-report "sp234-generic-and-mod-shadow" sh-ok "generic Box/Opt and module shadows collected")))
-    (and t1 t2 t3 t4 t5 t6 t6b t7)))
+         (t7 (xao-st-report "sp234-generic-and-mod-shadow" sh-ok "generic Box/Opt and module shadows collected"))
+         (else-src
+           (cat
+             "(data Wrapper (WrapElse (item any)))\n"
+             "(def f ((else i64)) (match (WrapElse \"s\") ((WrapElse else) (* else 0)) (else (+ else 0))))\n"))
+         (else-exp
+           '((data Wrapper (WrapElse (item any)))
+             (def f ((else i64)) (match (WrapElse "s") ((WrapElse else) (* else 0)) (else else)))))
+         (t8 (xao-st-check-prog "sp234-nested-else-pattern-shadow" else-src else-exp laws)))
+    (and t1 t2 t3 t4 t5 t6 t6b t7 t8)))
 
 ;; Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.
 (def xao-st-test-parallel-parity (laws) !io

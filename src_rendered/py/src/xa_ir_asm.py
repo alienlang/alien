@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 539 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 540 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3160,6 +3160,7 @@ def xa_modrm(m: int, reg: int, rm: int) -> int:
     return (al_wrap((m << 6)) | (al_wrap((reg << 3)) | rm))
 
 # O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
+# It has no lookahead, so only flag-preserving shifts by 0 are dropped here (never `add/sub/or/xor r, 0`).
 def xa_peep_emit(ins, acc):
     op2 = head(ins)
     if (acc is None):
@@ -3169,7 +3170,7 @@ def xa_peep_emit(ins, acc):
                 return acc
             else:
                 return cons(ins, acc)
-        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
             if al_equal(nth(2, ins), 0):
                 return acc
             else:
@@ -3210,7 +3211,7 @@ def xa_peep_emit(ins, acc):
                 return xa_peep_emit(ins, tail(acc))
             else:
                 return cons(ins, acc)
-        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
             if al_equal(nth(2, ins), 0):
                 return acc
             else:
@@ -3272,13 +3273,14 @@ def xa_peep_fold_storeload(sreg, dreg, acc):
     else:
         return xa_peep_emit([1, dreg, sreg], acc)
 
-# Detect no-op IR instructions (self-moves and zero-immediate add/sub/or/xor/shifts) to drop.
+# Detect flag-preserving no-op IR instructions (self-moves, shifts by 0) to drop anywhere. `add/sub/or/xor r, 0`
+# are NOT listed: they rewrite ZF/SF/PF/CF/OF, so they may only be elided when the next real instruction kills EFLAGS.
 def xa_peep_nop_p(ins):
     op = head(ins)
     __xar_case_k = op
     if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 94):
         return al_bool(al_num_eq(nth(1, ins), nth(2, ins)))
-    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+    elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
         return al_equal(nth(2, ins), 0)
     else:
         return None
@@ -3294,8 +3296,13 @@ def xa_peep_loop(xs, acc):
         __xar_case_k = op
         if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 94):
             return xa_peep_loop(r1, xa_peep_emit(i1, acc))
-        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
+        elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
             if al_equal(nth(2, i1), 0):
+                return xa_peep_loop(r1, acc)
+            else:
+                return xa_peep_loop(r1, cons(i1, acc))
+        elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+            if al_truthy(xa_peep_dead_zero_alu_p(i1, xa_peep_next_real_ins(r1))):
                 return xa_peep_loop(r1, acc)
             else:
                 return xa_peep_loop(r1, cons(i1, acc))
@@ -3521,6 +3528,12 @@ def xa_peep_eflags_safe_next_p(ins):
         else:
             return None
 
+# Detect `add/sub/or/xor r, 0`: its only effect is on EFLAGS, so it is droppable only when the next real
+# instruction overwrites EFLAGS without reading them (else `je`/`jo`/`setcc` would observe stale flags).
+def xa_peep_dead_zero_alu_p(ins, next_ins):
+    op = head(ins)
+    return ((xa_peep_eflags_safe_next_p(next_ins) if al_equal(nth(2, ins), 0) else None) if (al_num_eq(op, 11) or al_num_eq(op, 12) or al_num_eq(op, 32) or al_num_eq(op, 33)) else None)
+
 # Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
 def xa_peep_next_real_ins(xs):
     if (xs is None):
@@ -3547,9 +3560,13 @@ def xa_peep_o2_emit_mov(prev, ins, acc, next_ins):
         return cons(ins, acc)
 
 # Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
+# EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
 def xa_peep_o2_emit(ins, acc, next_ins):
     if (acc is None):
-        return cons(ins, acc)
+        if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)):
+            return acc
+        else:
+            return cons(ins, acc)
     else:
         prev = head(acc)
         op1 = head(prev)
@@ -3612,7 +3629,7 @@ def xa_peep_o2_emit(ins, acc, next_ins):
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 11):
-            if (al_equal(nth(2, ins), 0) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+            if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)):
                 return acc
             elif (al_num_eq(op1, 11) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
                 sum_2 = (nth(2, prev) + nth(2, ins))
@@ -3625,7 +3642,7 @@ def xa_peep_o2_emit(ins, acc, next_ins):
             else:
                 return cons(ins, acc)
         elif al_equal(__xar_case_k, 12):
-            if (al_equal(nth(2, ins), 0) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
+            if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)):
                 return acc
             elif (al_num_eq(op1, 12) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
                 sum_2 = (nth(2, prev) + nth(2, ins))
@@ -3666,7 +3683,7 @@ def xa_peep_o2_emit(ins, acc, next_ins):
         elif al_equal(__xar_case_k, 34):
             if al_equal(nth(2, ins), 0):
                 return acc
-            elif (al_num_eq(op1, 34) and al_num_eq(nth(1, prev), nth(1, ins))):
+            elif (al_num_eq(op1, 34) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
                 k1 = nth(2, prev)
                 k2 = nth(2, ins)
                 sum_2 = (k1 + k2)
@@ -3679,7 +3696,7 @@ def xa_peep_o2_emit(ins, acc, next_ins):
         elif al_equal(__xar_case_k, 36):
             if al_equal(nth(2, ins), 0):
                 return acc
-            elif (al_num_eq(op1, 36) and al_num_eq(nth(1, prev), nth(1, ins))):
+            elif (al_num_eq(op1, 36) and al_num_eq(nth(1, prev), nth(1, ins)) and al_truthy(xa_peep_eflags_safe_next_p(next_ins))):
                 k1 = nth(2, prev)
                 k2 = nth(2, ins)
                 sum_2 = (k1 + k2)
@@ -3689,8 +3706,13 @@ def xa_peep_o2_emit(ins, acc, next_ins):
                     return cons(ins, acc)
             else:
                 return cons(ins, acc)
-        elif al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 35):
+        elif al_equal(__xar_case_k, 35):
             if al_equal(nth(2, ins), 0):
+                return acc
+            else:
+                return cons(ins, acc)
+        elif al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33):
+            if al_truthy(xa_peep_dead_zero_alu_p(ins, next_ins)):
                 return acc
             else:
                 return cons(ins, acc)

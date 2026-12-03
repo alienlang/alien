@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 802 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 803 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5180,16 +5180,31 @@ pub fn xa_cg_self_store_vlin(vmatch: Val, loc: Val, ctx: Val, mod_: Val) -> Val 
 }
 
 /// Emit one self-TCO parameter update, selecting cons FBIP, vector/map linear FBIP, or general expression evaluation.
+/// The written register leaves `:freeregs` (see `xa-self-claim-param-reg`) before any later update is generated.
 pub fn xa_cg_self_store_param(arg: Val, pname: Val, loc: Val, ctx: Val, mod_: Val) -> Val {
-    if al_truthy(xa_fbip_cons_cdr_match(arg, pname, loc, ctx, mod_)) {
-        xa_cg_self_store_fbip(nth(1, arg), loc, ctx, mod_)
+    xa_self_claim_param_reg(loc, (if al_truthy(xa_fbip_cons_cdr_match(arg, pname, loc, ctx, mod_)) { xa_cg_self_store_fbip(nth(1, arg), loc, ctx, mod_) } else { {
+    let vm = xa_o2_lin_match_any(arg, pname, loc, ctx, mod_);
+    if vm.is_none() {
+        xa_cg_self_store_expr(arg, loc, ctx, mod_)
     } else {
-        let vm = xa_o2_lin_match_any(arg, pname, loc, ctx, mod_);
-        if vm.is_none() {
-            xa_cg_self_store_expr(arg, loc, ctx, mod_)
+        xa_cg_self_store_vlin(vm, loc, ctx, mod_)
+    }
+} }))
+}
+
+/// A tail `let*` may hand a dead parameter's home register back to `:freeregs`; once a self-TCO update has written
+/// the new value there, drop and reserve it so an inlined callee or scratch binding in a later update cannot clobber it.
+pub fn xa_self_claim_param_reg(loc: Val, r: Val) -> Val {
+    if (head(loc) == 0) {
+        let reg = nth(1, loc);
+        let c = head(r);
+        if al_truthy(xa_int_in_list_p(reg, xa_fnctx_xfcfreeregs(c))) {
+            cons(xa_ctx_reserve_reg(xa_ctx_with_freeregs(c, xa_o2_unroll_drop_reg(xa_fnctx_xfcfreeregs(c), reg, None)), reg), tail(r))
         } else {
-            xa_cg_self_store_vlin(vm, loc, ctx, mod_)
+            r
         }
+    } else {
+        r
     }
 }
 
