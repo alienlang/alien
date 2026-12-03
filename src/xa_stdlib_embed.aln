@@ -152,7 +152,7 @@
       " `equal kind 2$\n                    `xa-std-parse-rparen rem stk kstk qstk$\n                    `if `equal kind 4$\n                      `xa-std-attach val stk kstk qstk rem$\n                      `if `equal kind 7$\n                        `xa-std-attach `sym val$ stk kstk qstk rem$\n                ")
     xa-join-rev))
 
-;; Encoded stdlib part 2 (canonical map-keys sort, 32-way pvec, JSON/bar escapers, and exact f64 parser fallback).
+;; Encoded stdlib part 2 (canonical map-keys sort, 32-way pvec, safe lookup/try-parse-lisp ops, JSON/bar escapers, and exact f64 parser fallback).
 (def xa-std-pvec-chunks ()
   (->> nil
     (cons
