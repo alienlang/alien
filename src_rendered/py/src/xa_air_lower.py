@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 438 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 455 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -439,6 +439,13 @@ def xa_air_l_emit1_attrs(pfx, ty, op, args, attrs, st):
     vr = xa_air_l_fresh_val_loop(pfx, xa_air_l_st_vid(st), xa_air_l_st_used(st))
     vn = head(vr)
     ins = xa_air_mk_inst([[vn, ty]], op, args, None, None, attrs)
+    return cons(vn, xa_air_l_st_set_vid_inst(st, tail(vr), ins))
+
+# Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind).
+def xa_air_l_emit1_facts(pfx, ty, op, args, facts, st):
+    vr = xa_air_l_fresh_val_loop(pfx, xa_air_l_st_vid(st), xa_air_l_st_used(st))
+    vn = head(vr)
+    ins = xa_air_mk_inst([[vn, ty]], op, args, facts, None, None)
     return cons(vn, xa_air_l_st_set_vid_inst(st, tail(vr), ins))
 
 # Convert SSA variable names into `(name "val")` instruction destination descriptors.
@@ -2266,7 +2273,7 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         elif (al_equal(rt_name, "rt_b_funcall") and pairp(vnames) and al_truthy(in_tail) and (rcnt < 0) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None) and (xa_air_l_st_retguards(st1) is None)):
             st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", xa_air_l_map_vars(vnames, None), None, ([["pure", True]] if (cap is None) else None)), st1)
             return xa_air_l_cont([sym("term")], kstk, st2)
-        elif (al_truthy(mv_rt_p) and al_truthy(in_tail) and (rcnt < 0) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None)):
+        elif (al_truthy(mv_rt_p) and al_truthy(in_tail) and (rcnt < 0) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None) and (xa_air_l_st_retguards(st1) is None)):
             st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.rt", call_args, None, attrs), st1)
             return xa_air_l_cont([sym("term")], kstk, st2)
         elif (al_truthy(mv_rt_p) and (eff_mv > 8)):
@@ -2335,7 +2342,7 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
             st1 = xa_air_l_emit_0("call", cons([sym("imm-sym"), fname], vargs), st0)
             return xa_air_l_return([sym("mv"), None], in_tail, want_mv, kstk, st1)
         elif al_num_eq(retcnt, 1):
-            r = xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0)
+            r = (xa_air_l_emit1_facts("r", "val", "call", cons([sym("imm-sym"), fname], vargs), ["fix"], st0) if (pairp(callee_rg) and al_equal(head(callee_rg), "fix")) else xa_air_l_emit1("r", "val", "call", cons([sym("imm-sym"), fname], vargs), st0))
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         else:
             r = xa_air_l_emit_mv("r", xa_air_l_retcnt_capacity(retcnt), "call", cons([sym("imm-sym"), fname], vargs), None, st0)
@@ -5408,14 +5415,15 @@ def xa_air_h2l_build_data_kinds(data, acc):
         d = head(data)
         return xa_air_h2l_build_data_kinds(tail(data), (xa_sb_put(nth(0, d), str(nth(1, d)), acc) if (pairp(d) and pairp(tail(d)) and stringp(nth(0, d))) else acc))
 
-# Extract the first recognized runtime kind name from an AIR fact list (`"pair"` or `("kind" "pair")`).
+# Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+# fixnum fact `"fix"`, which maps to kind "fix").
 def xa_air_h2l_extract_fact_kind(facts):
     if (facts is None):
         return None
     else:
         f = head(facts)
         if stringp(f):
-            if (not (xa_air_kind_info(f) is None)):
+            if (al_equal(f, "fix") or (not (xa_air_kind_info(f) is None))):
                 return f
             else:
                 return xa_air_h2l_extract_fact_kind(tail(facts))
@@ -5592,8 +5600,9 @@ def xa_air_h2l_prop_param_kinds(params, args, kind_map):
         return xa_air_h2l_prop_param_kinds(tail(params), tail(args), nkm)
 
 # Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
-# after parameter guards).
-def xa_air_h2l_prop_single_pred(blocks, b, nb, pcnts, pinfo, kind_map):
+# after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
+# have predecessors the terminator count misses and are skipped.
+def xa_air_h2l_prop_single_pred(blocks, b, nb, pcnts, pinfo, irefs, kind_map):
     if (b >= nb):
         return kind_map
     else:
@@ -5602,8 +5611,194 @@ def xa_air_h2l_prop_single_pred(blocks, b, nb, pcnts, pinfo, kind_map):
         ps = xa_air_blk_params(blk)
         ch = xa_sb_get_val(bname, pcnts)
         is_hnd = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
-        nkm = ((lambda ih: (lambda pred_b: (lambda eargs: (xa_air_h2l_prop_param_kinds(ps, eargs, kind_map) if ((pred_b < b) and al_num_eq(xa_list_len(ps), xa_list_len(eargs))) else kind_map))(tail(ih)))(head(ih)))(xa_sb_get_val(bname, pinfo)) if ((not al_truthy(is_hnd)) and pairp(ps) and (not (ch is None)) and al_num_eq(ch, 1)) else kind_map)
-        return xa_air_h2l_prop_single_pred(blocks, al_wrap((b + 1)), nb, pcnts, pinfo, nkm)
+        nkm = ((lambda ih: (lambda pred_b: (lambda eargs: (xa_air_h2l_prop_param_kinds(ps, eargs, kind_map) if ((pred_b < b) and al_num_eq(xa_list_len(ps), xa_list_len(eargs))) else kind_map))(tail(ih)))(head(ih)))(xa_sb_get_val(bname, pinfo)) if ((not al_truthy(is_hnd)) and pairp(ps) and (not (ch is None)) and al_num_eq(ch, 1) and (xa_sb_get_val(bname, irefs) is None)) else kind_map)
+        return xa_air_h2l_prop_single_pred(blocks, al_wrap((b + 1)), nb, pcnts, pinfo, irefs, nkm)
+
+# Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms).
+def xa_air_h2l_rec_edge_args(ops, emap):
+    if (ops is None):
+        return emap
+    else:
+        opnd = head(ops)
+        if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")):
+            tname = nth(1, opnd)
+            return xa_air_h2l_rec_edge_args(tail(ops), xa_sb_put(tname, cons(nth(2, opnd), xa_sb_get_val(tname, emap)), emap))
+        elif (pairp(opnd) and al_eq(head(opnd), sym("sw-arm"))):
+            return xa_air_h2l_rec_edge_args(cons(nth(2, opnd), tail(ops)), emap)
+        else:
+            return xa_air_h2l_rec_edge_args(tail(ops), emap)
+
+# Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+# handlers, h.case arms) to `acc`.
+def xa_air_h2l_mark_inst_blkrefs(ops, acc):
+    if (ops is None):
+        return acc
+    else:
+        o = head(ops)
+        if al_eq(xa_air_v_op_tag(o), sym("blk-ref")):
+            return xa_air_h2l_mark_inst_blkrefs(tail(ops), xa_sb_put(nth(1, o), True, acc))
+        elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
+            return xa_air_h2l_mark_inst_blkrefs(cons(nth(2, o), tail(ops)), acc)
+        else:
+            return xa_air_h2l_mark_inst_blkrefs(tail(ops), acc)
+
+# Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
+def xa_air_h2l_scan_inst_blkrefs(insts, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_air_h2l_scan_inst_blkrefs(insts, al_wrap((i + 1)), n, xa_air_h2l_mark_inst_blkrefs(xa_air_inst_args(al_vec_ref(insts, i)), acc))
+
+# One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
+def xa_air_h2l_scan_edges(blocks, b, nb, emap, irefs):
+    if (b >= nb):
+        return cons(emap, irefs)
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        insts = xa_air_blk_insts(blk)
+        nemap = (emap if (term is None) else xa_air_h2l_rec_edge_args(xa_air_term_args(term), emap))
+        nirefs = xa_air_h2l_scan_inst_blkrefs(insts, 0, al_len(insts), irefs)
+        return xa_air_h2l_scan_edges(blocks, al_wrap((b + 1)), nb, nemap, nirefs)
+
+# True iff every recorded edge passes exactly np arguments.
+def xa_air_h2l_mp_edges_arity_p(edges, np):
+    if (edges is None):
+        return True
+    elif al_num_eq(xa_list_len(head(edges)), np):
+        return xa_air_h2l_mp_edges_arity_p(tail(edges), np)
+    else:
+        return None
+
+# Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+# that no instruction operand names and whose recorded edges all pass one argument per param.
+def xa_air_h2l_mp_cands(blocks, b, nb, emap, irefs, acc):
+    if (b >= nb):
+        return acc
+    else:
+        blk = al_vec_ref(blocks, b)
+        bname = xa_air_blk_name(blk)
+        ps = xa_air_blk_params(blk)
+        edges = xa_sb_get_val(bname, emap)
+        ok = ((((xa_air_h2l_mp_edges_arity_p(edges, xa_list_len(ps)) if (xa_sb_get_val(bname, irefs) is None) else None) if (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) else None) if pairp(edges) else None) if pairp(ps) else None)
+        return xa_air_h2l_mp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, (cons([bname, ps, edges], acc) if al_truthy(ok) else acc))
+
+# Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+def xa_air_h2l_mp_cset_params(ps, kind_map, acc):
+    if (ps is None):
+        return acc
+    else:
+        pnm = nth(0, head(ps))
+        return xa_air_h2l_mp_cset_params(tail(ps), kind_map, (acc if (al_truthy(xa_sb_has_p(pnm, kind_map)) or (not al_equal(str(nth(1, head(ps))), "val"))) else xa_sb_put(pnm, True, acc)))
+
+# Set of all not-yet-kinded params of the candidate blocks.
+def xa_air_h2l_mp_cset(cands, kind_map, acc):
+    if (cands is None):
+        return acc
+    else:
+        return xa_air_h2l_mp_cset(tail(cands), kind_map, xa_air_h2l_mp_cset_params(nth(1, head(cands)), kind_map, acc))
+
+# Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
+# Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+def xa_air_h2l_mp_arg_kind(a, kind_map, cset, pk):
+    tg = xa_air_v_op_tag(a)
+    if al_eq(tg, sym("imm-i")):
+        if al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a))):
+            return "fix"
+        else:
+            return sym("none")
+    elif al_eq(tg, sym("var")):
+        vn = xa_air_v_op_arg1(a)
+        k = xa_sb_get_val(vn, kind_map)
+        if (not (k is None)):
+            if al_equal(k, "fix"):
+                return "fix"
+            else:
+                return sym("none")
+        elif al_truthy(xa_sb_has_p(vn, pk)):
+            return xa_sb_get_val(vn, pk)
+        elif al_truthy(xa_sb_has_p(vn, cset)):
+            return sym("top")
+        else:
+            return sym("none")
+    else:
+        return sym("none")
+
+# Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none.
+def xa_air_h2l_mp_meet(acc, k):
+    if al_eq(k, sym("top")):
+        return acc
+    elif al_eq(acc, sym("top")):
+        return k
+    elif (al_eq(acc, sym("none")) or al_eq(k, sym("none"))):
+        return sym("none")
+    elif al_equal(acc, k):
+        return acc
+    else:
+        return sym("none")
+
+# Meet of argument j over every edge.
+def xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, acc):
+    if ((edges is None) or al_eq(acc, sym("none"))):
+        return acc
+    else:
+        return xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(nth(j, head(edges)), kind_map, cset, pk)))
+
+# Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
+def xa_air_h2l_mp_update_params(ps, j, edges, kind_map, cset, pk, changed):
+    if (ps is None):
+        return cons(pk, changed)
+    else:
+        pnm = nth(0, head(ps))
+        if (not al_truthy(xa_sb_has_p(pnm, cset))):
+            return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
+        else:
+            cur = (xa_sb_get_val(pnm, pk) if al_truthy(xa_sb_has_p(pnm, pk)) else sym("top"))
+            nk = xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, sym("top"))
+            if (al_eq(nk, sym("top")) or al_equal(nk, cur)):
+                return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
+            else:
+                return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, xa_sb_put(pnm, nk, pk), True)
+
+# One pass over all candidate blocks; returns (pk . changed).
+def xa_air_h2l_mp_pass(cands, kind_map, cset, pk, changed):
+    if (cands is None):
+        return cons(pk, changed)
+    else:
+        c = head(cands)
+        r = xa_air_h2l_mp_update_params(nth(1, c), 0, nth(2, c), kind_map, cset, pk, changed)
+        return xa_air_h2l_mp_pass(tail(cands), kind_map, cset, head(r), tail(r))
+
+# Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+def xa_air_h2l_mp_fix(cands, kind_map, cset, pk, iters):
+    r = xa_air_h2l_mp_pass(cands, kind_map, cset, pk, None)
+    if (tail(r) is None):
+        return head(r)
+    elif (iters <= 0):
+        return {}
+    else:
+        return xa_air_h2l_mp_fix(cands, kind_map, cset, head(r), al_wrap((iters - 1)))
+
+# Copy the params that settled on a concrete kind into the kind map.
+def xa_air_h2l_mp_merge(ks, pk, kind_map):
+    if (ks is None):
+        return kind_map
+    else:
+        k = xa_sb_get_val(head(ks), pk)
+        return xa_air_h2l_mp_merge(tail(ks), pk, (xa_sb_put(head(ks), k, kind_map) if stringp(k) else kind_map))
+
+# Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
+# incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
+# some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
+# typed accumulators and counters.
+def xa_air_h2l_prop_multi_pred(blocks, nb, sc, kind_map):
+    cands = xa_air_h2l_mp_cands(blocks, 1, nb, head(sc), tail(sc), None)
+    cset = xa_air_h2l_mp_cset(cands, kind_map, {})
+    if al_num_eq(al_len(cset), 0):
+        return kind_map
+    else:
+        pk = xa_air_h2l_mp_fix(cands, kind_map, cset, {}, al_wrap((al_wrap((2 * al_len(cset))) + 2)))
+        return xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
 
 # Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
 def xa_air_h2l_resolve_var(vn, subst, steps):
@@ -7199,7 +7394,8 @@ def xa_air_h2l_fn_with_data(fn, data_map):
     u0r = xa_air_h2l_seed_params(fparams, {}, {})
     sr = xa_air_h2l_seed_blks(blocks, 0, nb, head(u0r), {}, {}, tail(u0r), data_map)
     preds = xa_air_h2l_scan_preds(blocks, 0, nb, {}, {})
-    kmap1 = xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), nth(3, sr))
+    escan = xa_air_h2l_scan_edges(blocks, 0, nb, {}, {})
+    kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), tail(escan), nth(3, sr)))
     valtbl = xa_air_fn_valtbl(fn)
     elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, nth(2, sr), kmap1)
     has_reg = xa_air_h2l_fn_has_region_p(blocks, 0, nb)

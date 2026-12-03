@@ -2089,11 +2089,9 @@
     (label "rt_f64p_int_add")
     (cmp-ri 10 18)
     (jcc "ge" "rt_f64p_int_ovf")
-    (mov-ri 2 10)
-    (imul-rr 8 2)
+    (imul-rri 8 8 10)
     (add-rr 8 0)
     (add-ri 10 1)
-    (xa-rt-f64p-cntflag "rt_f64p_int_cf")
     (jmp "rt_f64p_int_nxt")
     (label "rt_f64p_int_ovf")
     (add-ri 11 1)
@@ -2122,21 +2120,24 @@
     (label "rt_f64p_frac_add")
     (cmp-ri 10 18)
     (jcc "ge" "rt_f64p_frac_nxt")
-    (mov-ri 2 10)
-    (imul-rr 8 2)
+    (imul-rri 8 8 10)
     (add-rr 8 0)
     (add-ri 10 1)
-    (xa-rt-f64p-cntflag "rt_f64p_frac_cf")
     (sub-ri 11 1)
     (label "rt_f64p_frac_nxt")
     (add-ri 1 1)
     (jmp "rt_f64p_frac_loop")
     xa-rt-emit-f64-parse-exp-onto))
 
-;; Parse optional scientific-notation e/E[+-]digits exponent (clamped at 10000) and combine with r11.
+;; Record the significand width once, then parse the optional scientific-notation exponent into r11.
 (def xa-rt-emit-f64-parse-exp-onto (acc)
   (xa-asm acc
     (label "rt_f64p_chk_exp")
+    ;; After both digit loops r10 is monotonic and still holds the width. Exponent parsing reuses it.
+    (cmp-ri 10 16)
+    (jcc "l" "rt_f64p_width_done")
+    (or-ri 9 2)
+    (label "rt_f64p_width_done")
     (cmp-rr 1 6)
     (jcc "ge" "rt_f64p_build")
     (movzx-rx8 0 7 1)
@@ -2232,16 +2233,6 @@
     (movq-xr 0 0)
     (label "rt_f64p_box_ret")
     (jmp "rt_f64_box")))
-
-;; The fast path above is exact only for <= 15 significant digits and |decimal exponent| <= 22 (one rounding of an
-;; exact integer by an exact power of ten). Anything else is parsed by the correctly rounded stdlib parser.
-;; r9 bit 1 records "more than 15 significant digits were seen" (bit 0 is the sign).
-(def xa-rt-f64p-cntflag (lbl acc)
-  (->> acc
-    (xa-op2 "cmp-ri" 10 16)
-    (xa-op2 "jcc" "l" lbl)
-    (xa-op2 "or-ri" 9 2)
-    (xa-op1 "label" lbl)))
 
 ;; Branch to rt_f64p_slow whenever >15 significant digits or |exponent| > 22 exceeds single-rounding f64 fast-path exactness.
 (def xa-rt-f64p-slowchk (acc)

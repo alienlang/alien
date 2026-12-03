@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 438 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 455 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -487,6 +487,14 @@ pub fn xa_air_l_emit1_attrs(pfx: Val, ty: Val, op: Val, args: Val, attrs: Val, s
     let vr = xa_air_l_fresh_val_loop(pfx, xa_air_l_st_vid(st), xa_air_l_st_used(st));
     let vn = head(vr);
     let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, None, None, attrs);
+    cons(vn, xa_air_l_st_set_vid_inst(st, tail(vr), ins))
+}
+
+/// Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind).
+pub fn xa_air_l_emit1_facts(pfx: Val, ty: Val, op: Val, args: Val, facts: Val, st: Val) -> Val {
+    let vr = xa_air_l_fresh_val_loop(pfx, xa_air_l_st_vid(st), xa_air_l_st_used(st));
+    let vn = head(vr);
+    let ins = xa_air_mk_inst(vec![vec![vn, ty]], op, args, facts, None, None);
     cons(vn, xa_air_l_st_set_vid_inst(st, tail(vr), ins))
 }
 
@@ -2627,7 +2635,7 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
         } else if ((rt_name == "rt_b_funcall") && pairp(vnames) && al_truthy(in_tail) && (rcnt < 0) && (xa_air_l_st_adepth(st1) == 0) && xa_air_l_st_cstack(st1).is_none() && xa_air_l_st_retguards(st1).is_none()) {
             let st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", xa_air_l_map_vars(vnames, None), None, (if cap.is_none() { vec![vec!["pure", true]] } else { None })), st1);
             xa_air_l_cont(vec![sym("term")], kstk, st2)
-        } else if (al_truthy(mv_rt_p) && al_truthy(in_tail) && (rcnt < 0) && (xa_air_l_st_adepth(st1) == 0) && xa_air_l_st_cstack(st1).is_none()) {
+        } else if (al_truthy(mv_rt_p) && al_truthy(in_tail) && (rcnt < 0) && (xa_air_l_st_adepth(st1) == 0) && xa_air_l_st_cstack(st1).is_none() && xa_air_l_st_retguards(st1).is_none()) {
             let st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.rt", call_args, None, attrs), st1);
             xa_air_l_cont(vec![sym("term")], kstk, st2)
         } else if (al_truthy(mv_rt_p) && (eff_mv > 8)) {
@@ -2700,7 +2708,7 @@ pub fn xa_air_l_finish_args(tag: Val, data: Val, vnames: Val, env: Val, kstk: Va
             let st1 = xa_air_l_emit_0("call", cons(vec![sym("imm-sym"), fname], vargs), st0);
             xa_air_l_return(vec![sym("mv"), None], in_tail, want_mv, kstk, st1)
         } else if (retcnt == 1) {
-            let r = xa_air_l_emit1("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), st0);
+            let r = (if (pairp(callee_rg) && (head(callee_rg) == "fix")) { xa_air_l_emit1_facts("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), vec!["fix"], st0) } else { xa_air_l_emit1("r", "val", "call", cons(vec![sym("imm-sym"), fname], vargs), st0) });
             xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         } else {
             let r = xa_air_l_emit_mv("r", xa_air_l_retcnt_capacity(retcnt), "call", cons(vec![sym("imm-sym"), fname], vargs), None, st0);
@@ -6357,14 +6365,15 @@ pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
     }
 }
 
-/// Extract the first recognized runtime kind name from an AIR fact list (`"pair"` or `("kind" "pair")`).
+/// Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+/// fixnum fact `"fix"`, which maps to kind "fix").
 pub fn xa_air_h2l_extract_fact_kind(facts: Val) -> Val {
     if facts.is_none() {
         None
     } else {
         let f = head(facts);
         if stringp(f) {
-            if (!xa_air_kind_info(f).is_none()) {
+            if ((f == "fix") || (!xa_air_kind_info(f).is_none())) {
                 f
             } else {
                 xa_air_h2l_extract_fact_kind(tail(facts))
@@ -6569,8 +6578,9 @@ pub fn xa_air_h2l_prop_param_kinds(params: Val, args: Val, kind_map: Val) -> Val
 }
 
 /// Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
-/// after parameter guards).
-pub fn xa_air_h2l_prop_single_pred(blocks: Val, b: Val, nb: Val, pcnts: Val, pinfo: Val, kind_map: Val) -> Val {
+/// after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
+/// have predecessors the terminator count misses and are skipped.
+pub fn xa_air_h2l_prop_single_pred(blocks: Val, b: Val, nb: Val, pcnts: Val, pinfo: Val, irefs: Val, kind_map: Val) -> Val {
     if (b >= nb) {
         kind_map
     } else {
@@ -6579,7 +6589,7 @@ pub fn xa_air_h2l_prop_single_pred(blocks: Val, b: Val, nb: Val, pcnts: Val, pin
         let ps = xa_air_blk_params(blk);
         let ch = xa_sb_get_val(bname, pcnts);
         let is_hnd = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler");
-        let nkm = (if ((!al_truthy(is_hnd)) && pairp(ps) && (!ch.is_none()) && (ch == 1)) { {
+        let nkm = (if ((!al_truthy(is_hnd)) && pairp(ps) && (!ch.is_none()) && (ch == 1) && (xa_sb_get_val(bname, irefs)).is_none()) { {
     let ih = xa_sb_get_val(bname, pinfo);
     let pred_b = head(ih);
     let eargs = tail(ih);
@@ -6589,7 +6599,232 @@ pub fn xa_air_h2l_prop_single_pred(blocks: Val, b: Val, nb: Val, pcnts: Val, pin
         kind_map
     }
 } } else { kind_map });
-        xa_air_h2l_prop_single_pred(blocks, al_wrap((b + 1)), nb, pcnts, pinfo, nkm)
+        xa_air_h2l_prop_single_pred(blocks, al_wrap((b + 1)), nb, pcnts, pinfo, irefs, nkm)
+    }
+}
+
+/// Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms).
+pub fn xa_air_h2l_rec_edge_args(ops: Val, emap: Val) -> Val {
+    if ops.is_none() {
+        emap
+    } else {
+        let opnd = head(ops);
+        if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")) {
+            let tname = nth(1, opnd);
+            xa_air_h2l_rec_edge_args(tail(ops), xa_sb_put(tname, cons(nth(2, opnd), xa_sb_get_val(tname, emap)), emap))
+        } else if (pairp(opnd) && al_eq(head(opnd), sym("sw-arm"))) {
+            xa_air_h2l_rec_edge_args(cons(nth(2, opnd), tail(ops)), emap)
+        } else {
+            xa_air_h2l_rec_edge_args(tail(ops), emap)
+        }
+    }
+}
+
+/// Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+/// handlers, h.case arms) to `acc`.
+pub fn xa_air_h2l_mark_inst_blkrefs(ops: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        acc
+    } else {
+        let o = head(ops);
+        if al_eq(xa_air_v_op_tag(o), sym("blk-ref")) {
+            xa_air_h2l_mark_inst_blkrefs(tail(ops), xa_sb_put(nth(1, o), true, acc))
+        } else if (pairp(o) && al_eq(head(o), sym("sw-arm"))) {
+            xa_air_h2l_mark_inst_blkrefs(cons(nth(2, o), tail(ops)), acc)
+        } else {
+            xa_air_h2l_mark_inst_blkrefs(tail(ops), acc)
+        }
+    }
+}
+
+/// Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
+pub fn xa_air_h2l_scan_inst_blkrefs(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_air_h2l_scan_inst_blkrefs(insts, al_wrap((i + 1)), n, xa_air_h2l_mark_inst_blkrefs(xa_air_inst_args(al_vec_ref(insts, i)), acc))
+    }
+}
+
+/// One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
+pub fn xa_air_h2l_scan_edges(blocks: Val, b: Val, nb: Val, emap: Val, irefs: Val) -> Val {
+    if (b >= nb) {
+        cons(emap, irefs)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let insts = xa_air_blk_insts(blk);
+        let nemap = (if term.is_none() { emap } else { xa_air_h2l_rec_edge_args(xa_air_term_args(term), emap) });
+        let nirefs = xa_air_h2l_scan_inst_blkrefs(insts, 0, insts.len(), irefs);
+        xa_air_h2l_scan_edges(blocks, al_wrap((b + 1)), nb, nemap, nirefs)
+    }
+}
+
+/// True iff every recorded edge passes exactly np arguments.
+pub fn xa_air_h2l_mp_edges_arity_p(edges: Val, np: Val) -> Val {
+    if edges.is_none() {
+        true
+    } else if (xa_list_len(head(edges)) == np) {
+        xa_air_h2l_mp_edges_arity_p(tail(edges), np)
+    } else {
+        None
+    }
+}
+
+/// Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+/// that no instruction operand names and whose recorded edges all pass one argument per param.
+pub fn xa_air_h2l_mp_cands(blocks: Val, b: Val, nb: Val, emap: Val, irefs: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let bname = xa_air_blk_name(blk);
+        let ps = xa_air_blk_params(blk);
+        let edges = xa_sb_get_val(bname, emap);
+        let ok = (if pairp(ps) { (if pairp(edges) { (if (!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) { (if (xa_sb_get_val(bname, irefs)).is_none() { xa_air_h2l_mp_edges_arity_p(edges, xa_list_len(ps)) } else { None }) } else { None }) } else { None }) } else { None });
+        xa_air_h2l_mp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, (if al_truthy(ok) { cons(vec![bname, ps, edges], acc) } else { acc }))
+    }
+}
+
+/// Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+pub fn xa_air_h2l_mp_cset_params(ps: Val, kind_map: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let pnm = nth(0, head(ps));
+        xa_air_h2l_mp_cset_params(tail(ps), kind_map, (if (al_truthy(xa_sb_has_p(pnm, kind_map)) || (!((nth(1, head(ps))).to_string() == "val"))) { acc } else { xa_sb_put(pnm, true, acc) }))
+    }
+}
+
+/// Set of all not-yet-kinded params of the candidate blocks.
+pub fn xa_air_h2l_mp_cset(cands: Val, kind_map: Val, acc: Val) -> Val {
+    if cands.is_none() {
+        acc
+    } else {
+        xa_air_h2l_mp_cset(tail(cands), kind_map, xa_air_h2l_mp_cset_params(nth(1, head(cands)), kind_map, acc))
+    }
+}
+
+/// Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
+/// Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+pub fn xa_air_h2l_mp_arg_kind(a: Val, kind_map: Val, cset: Val, pk: Val) -> Val {
+    let tg = xa_air_v_op_tag(a);
+    if al_eq(tg, sym("imm-i")) {
+        if al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a))) {
+            "fix"
+        } else {
+            sym("none")
+        }
+    } else if al_eq(tg, sym("var")) {
+        let vn = xa_air_v_op_arg1(a);
+        let k = xa_sb_get_val(vn, kind_map);
+        if (!k.is_none()) {
+            if (k == "fix") {
+                "fix"
+            } else {
+                sym("none")
+            }
+        } else if al_truthy(xa_sb_has_p(vn, pk)) {
+            xa_sb_get_val(vn, pk)
+        } else if al_truthy(xa_sb_has_p(vn, cset)) {
+            sym("top")
+        } else {
+            sym("none")
+        }
+    } else {
+        sym("none")
+    }
+}
+
+/// Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none.
+pub fn xa_air_h2l_mp_meet(acc: Val, k: Val) -> Val {
+    if al_eq(k, sym("top")) {
+        acc
+    } else if al_eq(acc, sym("top")) {
+        k
+    } else if (al_eq(acc, sym("none")) || al_eq(k, sym("none"))) {
+        sym("none")
+    } else if (acc == k) {
+        acc
+    } else {
+        sym("none")
+    }
+}
+
+/// Meet of argument j over every edge.
+pub fn xa_air_h2l_mp_edges_meet(edges: Val, j: Val, kind_map: Val, cset: Val, pk: Val, acc: Val) -> Val {
+    if (edges.is_none() || al_eq(acc, sym("none"))) {
+        acc
+    } else {
+        xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(nth(j, head(edges)), kind_map, cset, pk)))
+    }
+}
+
+/// Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
+pub fn xa_air_h2l_mp_update_params(ps: Val, j: Val, edges: Val, kind_map: Val, cset: Val, pk: Val, changed: Val) -> Val {
+    if ps.is_none() {
+        cons(pk, changed)
+    } else {
+        let pnm = nth(0, head(ps));
+        if (!(al_truthy(xa_sb_has_p(pnm, cset)))) {
+            xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
+        } else {
+            let cur = (if al_truthy(xa_sb_has_p(pnm, pk)) { xa_sb_get_val(pnm, pk) } else { sym("top") });
+            let nk = xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, sym("top"));
+            if (al_eq(nk, sym("top")) || (nk == cur)) {
+                xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
+            } else {
+                xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, xa_sb_put(pnm, nk, pk), true)
+            }
+        }
+    }
+}
+
+/// One pass over all candidate blocks; returns (pk . changed).
+pub fn xa_air_h2l_mp_pass(cands: Val, kind_map: Val, cset: Val, pk: Val, changed: Val) -> Val {
+    if cands.is_none() {
+        cons(pk, changed)
+    } else {
+        let c = head(cands);
+        let r = xa_air_h2l_mp_update_params(nth(1, c), 0, nth(2, c), kind_map, cset, pk, changed);
+        xa_air_h2l_mp_pass(tail(cands), kind_map, cset, head(r), tail(r))
+    }
+}
+
+/// Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+pub fn xa_air_h2l_mp_fix(cands: Val, kind_map: Val, cset: Val, pk: Val, iters: Val) -> Val {
+    let r = xa_air_h2l_mp_pass(cands, kind_map, cset, pk, None);
+    if tail(r).is_none() {
+        head(r)
+    } else if (iters <= 0) {
+        HashMap::new()
+    } else {
+        xa_air_h2l_mp_fix(cands, kind_map, cset, head(r), al_wrap((iters - 1)))
+    }
+}
+
+/// Copy the params that settled on a concrete kind into the kind map.
+pub fn xa_air_h2l_mp_merge(ks: Val, pk: Val, kind_map: Val) -> Val {
+    if ks.is_none() {
+        kind_map
+    } else {
+        let k = xa_sb_get_val(head(ks), pk);
+        xa_air_h2l_mp_merge(tail(ks), pk, (if stringp(k) { xa_sb_put(head(ks), k, kind_map) } else { kind_map }))
+    }
+}
+
+/// Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
+/// incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
+/// some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
+/// typed accumulators and counters.
+pub fn xa_air_h2l_prop_multi_pred(blocks: Val, nb: Val, sc: Val, kind_map: Val) -> Val {
+    let cands = xa_air_h2l_mp_cands(blocks, 1, nb, head(sc), tail(sc), None);
+    let cset = xa_air_h2l_mp_cset(cands, kind_map, HashMap::new());
+    if (cset.len() == 0) {
+        kind_map
+    } else {
+        let pk = xa_air_h2l_mp_fix(cands, kind_map, cset, HashMap::new(), al_wrap((al_wrap((2 * cset.len())) + 2)));
+        xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
     }
 }
 
@@ -8544,7 +8779,8 @@ pub fn xa_air_h2l_fn_with_data(fn_: Val, data_map: Val) -> Val {
     let u0r = xa_air_h2l_seed_params(fparams, HashMap::new(), HashMap::new());
     let sr = xa_air_h2l_seed_blks(blocks, 0, nb, head(u0r), HashMap::new(), HashMap::new(), tail(u0r), data_map);
     let preds = xa_air_h2l_scan_preds(blocks, 0, nb, HashMap::new(), HashMap::new());
-    let kmap1 = xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), nth(3, sr));
+    let escan = xa_air_h2l_scan_edges(blocks, 0, nb, HashMap::new(), HashMap::new());
+    let kmap1 = xa_air_h2l_prop_multi_pred(blocks, nb, escan, xa_air_h2l_prop_single_pred(blocks, 1, nb, head(preds), tail(preds), tail(escan), nth(3, sr)));
     let valtbl = xa_air_fn_valtbl(fn_);
     let elide_m = xa_air_h2l_f64_elide_set(blocks, nb, valtbl, nth(2, sr), kmap1);
     let has_reg = xa_air_h2l_fn_has_region_p(blocks, 0, nb);

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 438 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 455 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -584,6 +584,14 @@ func xaAirLEmit1Attrs(pfx any, ty any, op any, args any, attrs any, st any) any 
 	vr := xaAirLFreshValLoop(pfx, xaAirLStVid(st), xaAirLStUsed(st))
 	vn := alHead(vr)
 	ins := xaAirMkInst([]any{[]any{vn, ty}}, op, args, nil, nil, attrs)
+	return alCons(vn, xaAirLStSetVidInst(st, alTail(vr), ins))
+}
+
+// Like xa-air-l-emit1, attaching `facts` to the single destination (e.g. a callee's enforced return kind).
+func xaAirLEmit1Facts(pfx any, ty any, op any, args any, facts any, st any) any {
+	vr := xaAirLFreshValLoop(pfx, xaAirLStVid(st), xaAirLStUsed(st))
+	vn := alHead(vr)
+	ins := xaAirMkInst([]any{[]any{vn, ty}}, op, args, facts, nil, nil)
 	return alCons(vn, xaAirLStSetVidInst(st, alTail(vr), ins))
 }
 
@@ -2762,7 +2770,7 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		} else if (alEqual(rtName, "rt_b_funcall") && pairp(vnames) && alTruthy(inTail) && (rcnt < 0) && (xaAirLStAdepth(st1) == 0) && (xaAirLStCstack(st1) == nil) && (xaAirLStRetguards(st1) == nil)) {
 			st2 := xaAirLCloseBlk(xaAirMkTerm("tailcall.clo", xaAirLMapVars(vnames, nil), nil, func() any { if (cap_2 == nil) { return []any{[]any{"pure", true}} }; return nil }()), st1)
 			return xaAirLCont([]any{alSym("term")}, kstk, st2)
-		} else if (alTruthy(mvRtP) && alTruthy(inTail) && (rcnt < 0) && (xaAirLStAdepth(st1) == 0) && (xaAirLStCstack(st1) == nil)) {
+		} else if (alTruthy(mvRtP) && alTruthy(inTail) && (rcnt < 0) && (xaAirLStAdepth(st1) == 0) && (xaAirLStCstack(st1) == nil) && (xaAirLStRetguards(st1) == nil)) {
 			st2 := xaAirLCloseBlk(xaAirMkTerm("tailcall.rt", callArgs, nil, attrs), st1)
 			return xaAirLCont([]any{alSym("term")}, kstk, st2)
 		} else if (alTruthy(mvRtP) && (effMv > 8)) {
@@ -2835,7 +2843,7 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 			st1 := xaAirLEmit0("call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
 			return xaAirLReturn([]any{alSym("mv"), nil}, inTail, wantMv, kstk, st1)
 		} else if (retcnt == 1) {
-			r := xaAirLEmit1("r", "val", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0)
+			r := func() any { if (pairp(calleeRg) && alEqual(alHead(calleeRg), "fix")) { return xaAirLEmit1Facts("r", "val", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), []any{"fix"}, st0) }; return xaAirLEmit1("r", "val", "call", alCons([]any{alSym("imm-sym"), fname}, vargs), st0) }()
 			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 		} else {
 			r := xaAirLEmitMv("r", xaAirLRetcntCapacity(retcnt), "call", alCons([]any{alSym("imm-sym"), fname}, vargs), nil, st0)
@@ -6564,14 +6572,15 @@ func xaAirH2lBuildDataKinds(data any, acc any) any {
 	}
 }
 
-// Extract the first recognized runtime kind name from an AIR fact list (`"pair"` or `("kind" "pair")`).
+// Extract the first recognized runtime kind name from an AIR fact list (`"pair"`, `("kind" "pair")`, or the
+// fixnum fact `"fix"`, which maps to kind "fix").
 func xaAirH2lExtractFactKind(facts any) any {
 	if (facts == nil) {
 		return nil
 	} else {
 		f := alHead(facts)
 		if stringp(f) {
-			if (!(xaAirKindInfo(f) == nil)) {
+			if (alEqual(f, "fix") || (!(xaAirKindInfo(f) == nil))) {
 				return f
 			} else {
 				return xaAirH2lExtractFactKind(alTail(facts))
@@ -6792,8 +6801,9 @@ func xaAirH2lPropParamKinds(params any, args any, kindMap any) any {
 }
 
 // Propagate value kinds across non-handler single-predecessor forward edges (such as `entry -> body_0`
-// after parameter guards).
-func xaAirH2lPropSinglePred(blocks any, b any, nb any, pcnts any, pinfo any, kindMap any) any {
+// after parameter guards); blocks also named by an instruction operand (`irefs`: h.case arms, catch handlers)
+// have predecessors the terminator count misses and are skipped.
+func xaAirH2lPropSinglePred(blocks any, b any, nb any, pcnts any, pinfo any, irefs any, kindMap any) any {
 	if (b >= nb) {
 		return kindMap
 	} else {
@@ -6803,7 +6813,7 @@ func xaAirH2lPropSinglePred(blocks any, b any, nb any, pcnts any, pinfo any, kin
 		ch := xaSbGetVal(bname, pcnts)
 		isHnd := xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")
 		nkm := func() any {
-	if ((!alTruthy(isHnd)) && pairp(ps) && (!(ch == nil)) && (ch == 1)) {
+	if ((!alTruthy(isHnd)) && pairp(ps) && (!(ch == nil)) && (ch == 1) && (xaSbGetVal(bname, irefs) == nil)) {
 		ih := xaSbGetVal(bname, pinfo)
 		predB := alHead(ih)
 		eargs := alTail(ih)
@@ -6816,7 +6826,232 @@ func xaAirH2lPropSinglePred(blocks any, b any, nb any, pcnts any, pinfo any, kin
 		return kindMap
 	}
 }()
-		return xaAirH2lPropSinglePred(blocks, alWrap((b + 1)), nb, pcnts, pinfo, nkm)
+		return xaAirH2lPropSinglePred(blocks, alWrap((b + 1)), nb, pcnts, pinfo, irefs, nkm)
+	}
+}
+
+// Record every terminator edge into each block: target name -> list of edge argument lists (jump/br/switch arms).
+func xaAirH2lRecEdgeArgs(ops any, emap any) any {
+	if (ops == nil) {
+		return emap
+	} else {
+		opnd := alHead(ops)
+		if alEq(xaAirVOpTag(opnd), alSym("blk-ref")) {
+			tname := nth(1, opnd)
+			return xaAirH2lRecEdgeArgs(alTail(ops), xaSbPut(tname, alCons(nth(2, opnd), xaSbGetVal(tname, emap)), emap))
+		} else if (pairp(opnd) && alEq(alHead(opnd), alSym("sw-arm"))) {
+			return xaAirH2lRecEdgeArgs(alCons(nth(2, opnd), alTail(ops)), emap)
+		} else {
+			return xaAirH2lRecEdgeArgs(alTail(ops), emap)
+		}
+	}
+}
+
+// Add the blocks named by blk-ref operands (bare or inside sw-arm groups) of one non-terminator instruction (catch
+// handlers, h.case arms) to `acc`.
+func xaAirH2lMarkInstBlkrefs(ops any, acc any) any {
+	if (ops == nil) {
+		return acc
+	} else {
+		o := alHead(ops)
+		if alEq(xaAirVOpTag(o), alSym("blk-ref")) {
+			return xaAirH2lMarkInstBlkrefs(alTail(ops), xaSbPut(nth(1, o), true, acc))
+		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm"))) {
+			return xaAirH2lMarkInstBlkrefs(alCons(nth(2, o), alTail(ops)), acc)
+		} else {
+			return xaAirH2lMarkInstBlkrefs(alTail(ops), acc)
+		}
+	}
+}
+
+// Fold xa-air-h2l-mark-inst-blkrefs over a block's instruction vector.
+func xaAirH2lScanInstBlkrefs(insts any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirH2lScanInstBlkrefs(insts, alWrap((i + 1)), n, xaAirH2lMarkInstBlkrefs(xaAirInstArgs(alVecRef(insts, i)), acc))
+	}
+}
+
+// One scan of all blocks: (terminator edge map . set of blocks referenced by instruction operands).
+func xaAirH2lScanEdges(blocks any, b any, nb any, emap any, irefs any) any {
+	if (b >= nb) {
+		return alCons(emap, irefs)
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		insts := xaAirBlkInsts(blk)
+		nemap := func() any { if (term == nil) { return emap }; return xaAirH2lRecEdgeArgs(xaAirTermArgs(term), emap) }()
+		nirefs := xaAirH2lScanInstBlkrefs(insts, 0, alLen(insts), irefs)
+		return xaAirH2lScanEdges(blocks, alWrap((b + 1)), nb, nemap, nirefs)
+	}
+}
+
+// True iff every recorded edge passes exactly np arguments.
+func xaAirH2lMpEdgesArityP(edges any, np any) any {
+	if (edges == nil) {
+		return true
+	} else if (xaListLen(alHead(edges)) == np) {
+		return xaAirH2lMpEdgesArityP(alTail(edges), np)
+	} else {
+		return nil
+	}
+}
+
+// Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
+// that no instruction operand names and whose recorded edges all pass one argument per param.
+func xaAirH2lMpCands(blocks any, b any, nb any, emap any, irefs any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		bname := xaAirBlkName(blk)
+		ps := xaAirBlkParams(blk)
+		edges := xaSbGetVal(bname, emap)
+		ok := alAnd(pairp(ps), func() any { return alAnd(pairp(edges), func() any { return alAnd((!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))), func() any { return alAnd((xaSbGetVal(bname, irefs) == nil), func() any { return xaAirH2lMpEdgesArityP(edges, xaListLen(ps)) }) }) }) })
+		return xaAirH2lMpCands(blocks, alWrap((b + 1)), nb, emap, irefs, func() any { if alTruthy(ok) { return alCons([]any{bname, ps, edges}, acc) }; return acc }())
+	}
+}
+
+// Add the val-typed params of one candidate block that have no kind yet to the candidate set.
+func xaAirH2lMpCsetParams(ps any, kindMap any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		pnm := nth(0, alHead(ps))
+		return xaAirH2lMpCsetParams(alTail(ps), kindMap, func() any { if (alTruthy(xaSbHasP(pnm, kindMap)) || (!(alEqual(alStr(nth(1, alHead(ps))), "val")))) { return acc }; return xaSbPut(pnm, true, acc) }())
+	}
+}
+
+// Set of all not-yet-kinded params of the candidate blocks.
+func xaAirH2lMpCset(cands any, kindMap any, acc any) any {
+	if (cands == nil) {
+		return acc
+	} else {
+		return xaAirH2lMpCset(alTail(cands), kindMap, xaAirH2lMpCsetParams(nth(1, alHead(cands)), kindMap, acc))
+	}
+}
+
+// Kind of one edge argument under the current assumption: "fix", 'top (undecided candidate param) or 'none.
+// Only the fixnum kind is propagated (fixnum literals count); every other kind is treated as unknown.
+func xaAirH2lMpArgKind(a any, kindMap any, cset any, pk any) any {
+	tg := xaAirVOpTag(a)
+	if alEq(tg, alSym("imm-i")) {
+		if alTruthy(xaAirLFixnumFits(xaAirVOpArg1(a))) {
+			return "fix"
+		} else {
+			return alSym("none")
+		}
+	} else if alEq(tg, alSym("var")) {
+		vn := xaAirVOpArg1(a)
+		k := xaSbGetVal(vn, kindMap)
+		if (!(k == nil)) {
+			if alEqual(k, "fix") {
+				return "fix"
+			} else {
+				return alSym("none")
+			}
+		} else if alTruthy(xaSbHasP(vn, pk)) {
+			return xaSbGetVal(vn, pk)
+		} else if alTruthy(xaSbHasP(vn, cset)) {
+			return alSym("top")
+		} else {
+			return alSym("none")
+		}
+	} else {
+		return alSym("none")
+	}
+}
+
+// Lattice meet: 'top is the identity, 'none absorbs, two different kinds meet to 'none.
+func xaAirH2lMpMeet(acc any, k any) any {
+	if alEq(k, alSym("top")) {
+		return acc
+	} else if alEq(acc, alSym("top")) {
+		return k
+	} else if (alEq(acc, alSym("none")) || alEq(k, alSym("none"))) {
+		return alSym("none")
+	} else if alEqual(acc, k) {
+		return acc
+	} else {
+		return alSym("none")
+	}
+}
+
+// Meet of argument j over every edge.
+func xaAirH2lMpEdgesMeet(edges any, j any, kindMap any, cset any, pk any, acc any) any {
+	if ((edges == nil) || alEq(acc, alSym("none"))) {
+		return acc
+	} else {
+		return xaAirH2lMpEdgesMeet(alTail(edges), j, kindMap, cset, pk, xaAirH2lMpMeet(acc, xaAirH2lMpArgKind(nth(j, alHead(edges)), kindMap, cset, pk)))
+	}
+}
+
+// Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> none).
+func xaAirH2lMpUpdateParams(ps any, j any, edges any, kindMap any, cset any, pk any, changed any) any {
+	if (ps == nil) {
+		return alCons(pk, changed)
+	} else {
+		pnm := nth(0, alHead(ps))
+		if (!(alTruthy(xaSbHasP(pnm, cset)))) {
+			return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
+		} else {
+			cur := func() any { if alTruthy(xaSbHasP(pnm, pk)) { return xaSbGetVal(pnm, pk) }; return alSym("top") }()
+			nk := xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, alSym("top"))
+			if (alEq(nk, alSym("top")) || alEqual(nk, cur)) {
+				return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, pk, changed)
+			} else {
+				return xaAirH2lMpUpdateParams(alTail(ps), alWrap((j + 1)), edges, kindMap, cset, xaSbPut(pnm, nk, pk), true)
+			}
+		}
+	}
+}
+
+// One pass over all candidate blocks; returns (pk . changed).
+func xaAirH2lMpPass(cands any, kindMap any, cset any, pk any, changed any) any {
+	if (cands == nil) {
+		return alCons(pk, changed)
+	} else {
+		c := alHead(cands)
+		r := xaAirH2lMpUpdateParams(nth(1, c), 0, nth(2, c), kindMap, cset, pk, changed)
+		return xaAirH2lMpPass(alTail(cands), kindMap, cset, alHead(r), alTail(r))
+	}
+}
+
+// Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing.
+func xaAirH2lMpFix(cands any, kindMap any, cset any, pk any, iters any) any {
+	r := xaAirH2lMpPass(cands, kindMap, cset, pk, nil)
+	if (alTail(r) == nil) {
+		return alHead(r)
+	} else if (iters <= 0) {
+		return map[any]any{}
+	} else {
+		return xaAirH2lMpFix(cands, kindMap, cset, alHead(r), alWrap((iters - 1)))
+	}
+}
+
+// Copy the params that settled on a concrete kind into the kind map.
+func xaAirH2lMpMerge(ks any, pk any, kindMap any) any {
+	if (ks == nil) {
+		return kindMap
+	} else {
+		k := xaSbGetVal(alHead(ks), pk)
+		return xaAirH2lMpMerge(alTail(ks), pk, func() any { if stringp(k) { return xaSbPut(alHead(ks), k, kindMap) }; return kindMap }())
+	}
+}
+
+// Edge-based fixnum kinds for params of multi-predecessor blocks (loop headers, joins): a param is fix iff every
+// incoming terminator edge passes a fix value, with params passed around a cycle optimistically assumed fix until
+// some edge disagrees (`sc` is the xa-air-h2l-scan-edges result). Lets h2l drop fixnum tag checks on loop-carried
+// typed accumulators and counters.
+func xaAirH2lPropMultiPred(blocks any, nb any, sc any, kindMap any) any {
+	cands := xaAirH2lMpCands(blocks, 1, nb, alHead(sc), alTail(sc), nil)
+	cset := xaAirH2lMpCset(cands, kindMap, map[any]any{})
+	if (alLen(cset) == 0) {
+		return kindMap
+	} else {
+		pk := xaAirH2lMpFix(cands, kindMap, cset, map[any]any{}, alWrap((alWrap((2 * alLen(cset))) + 2)))
+		return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap)
 	}
 }
 
@@ -8879,7 +9114,8 @@ func xaAirH2lFnWithData(fn any, dataMap any) any {
 	u0r := xaAirH2lSeedParams(fparams, map[any]any{}, map[any]any{})
 	sr := xaAirH2lSeedBlks(blocks, 0, nb, alHead(u0r), map[any]any{}, map[any]any{}, alTail(u0r), dataMap)
 	preds := xaAirH2lScanPreds(blocks, 0, nb, map[any]any{}, map[any]any{})
-	kmap1 := xaAirH2lPropSinglePred(blocks, 1, nb, alHead(preds), alTail(preds), nth(3, sr))
+	escan := xaAirH2lScanEdges(blocks, 0, nb, map[any]any{}, map[any]any{})
+	kmap1 := xaAirH2lPropMultiPred(blocks, nb, escan, xaAirH2lPropSinglePred(blocks, 1, nb, alHead(preds), alTail(preds), alTail(escan), nth(3, sr)))
 	valtbl := xaAirFnValtbl(fn)
 	elideM := xaAirH2lF64ElideSet(blocks, nb, valtbl, nth(2, sr), kmap1)
 	hasReg := xaAirH2lFnHasRegionP(blocks, 0, nb)
