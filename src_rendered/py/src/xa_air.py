@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 495 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 497 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -256,9 +256,15 @@ def xa_air_fn_blkidx(f):
 def xa_air_fn_attrs(f):
     return nth(10, f)
 
-# Block: (list 'air-blk id name params insts term attrs)
+# Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
 def xa_air_mk_blk(id, name, params, insts, term, attrs):
-    return [sym("air-blk"), id, name, params, insts, term, attrs]
+    return cons(
+        sym("air-blk"),
+        cons(
+            id,
+            cons(name, cons(params, cons(insts, cons(term, ([None] if (attrs is None) else [attrs])))))
+        )
+    )
 
 # Extracts the numeric block index from an air-blk record.
 def xa_air_blk_id(b):
@@ -284,9 +290,10 @@ def xa_air_blk_term(b):
 def xa_air_blk_attrs(b):
     return nth(6, b)
 
-# Inst: (list 'air-inst dsts op args facts src attrs)
+# Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
 def xa_air_mk_inst(dsts, op, args, facts, src, attrs):
-    return [sym("air-inst"), dsts, op, args, facts, src, attrs]
+    tail_2 = ([facts, src, attrs] if (not (attrs is None)) else (cons(facts, cons(src, [None])) if (not (src is None)) else (cons(facts, [None, None]) if (not (facts is None)) else [None, None, None])))
+    return cons(sym("air-inst"), cons(dsts, cons(op, cons(args, tail_2))))
 
 # Extracts the list of (name type) SSA destinations defined by an instruction.
 def xa_air_inst_dsts(ins):
@@ -312,9 +319,10 @@ def xa_air_inst_src(ins):
 def xa_air_inst_attrs(ins):
     return nth(6, ins)
 
-# Term: (list 'air-term op args src attrs)
+# Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
 def xa_air_mk_term(op, args, src, attrs):
-    return [sym("air-term"), op, args, src, attrs]
+    tail_2 = ([src, attrs] if (not (attrs is None)) else (cons(src, [None]) if (not (src is None)) else [None, None]))
+    return cons(sym("air-term"), cons(op, cons(args, tail_2)))
 
 # Extracts the terminator mnemonic string from an air-term record.
 def xa_air_term_op(tm):
@@ -3463,12 +3471,14 @@ def xa_air_v_nblks(blocks) -> int:
     else:
         return xa_list_len(blocks)
 
-# Indexes the i-th basic block from either a vector or a list representation.
+# Indexes the i-th basic block in the compiler's vector representation or in a list fixture.
 def xa_air_v_blk_at(blocks, i: int):
-    if vecp(blocks):
-        return al_vec_ref(blocks, i)
-    else:
+    if pairp(blocks):
         return nth(i, blocks)
+    elif (blocks is None):
+        return None
+    else:
+        return al_vec_ref(blocks, i)
 
 # Returns the instruction count of a block whether stored as a vector or a list.
 def xa_air_v_ninsts(insts) -> int:
@@ -3477,12 +3487,14 @@ def xa_air_v_ninsts(insts) -> int:
     else:
         return xa_list_len(insts)
 
-# Indexes the i-th instruction from either a vector or a list representation.
+# Indexes the i-th instruction in the compiler's vector representation or in a list fixture.
 def xa_air_v_inst_at(insts, i: int):
-    if vecp(insts):
-        return al_vec_ref(insts, i)
-    else:
+    if pairp(insts):
         return nth(i, insts)
+    elif (insts is None):
+        return None
+    else:
+        return al_vec_ref(insts, i)
 
 # Safely extracts the SSA name from a (name type [facts]) parameter entry.
 def xa_air_v_param_name(p):
@@ -3558,15 +3570,25 @@ def xa_air_v_dedup_ints_loop(xs: XaAirIntList, seen, acc: XaAirIntList) -> XaAir
 def xa_air_v_dedup_ints(xs: XaAirIntList) -> XaAirIntList:
     return xa_air_v_dedup_ints_loop(xs, None, None)
 
-# Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key.
+# Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
 def xa_air_v_has_tag_p(items: list[Any], key: str) -> bool:
     if (items is None):
         return None
     else:
         it = head(items)
-        if al_equal(str(it), key):
-            return True
-        elif (pairp(it) and al_equal(str(head(it)), key)):
+        if al_truthy((
+            (
+                True
+                if al_equal(str(head(it)), key)
+                else (
+                    al_equal(str(it), key)
+                    if al_truthy(al_or(string_eq_at(key, 0, "("), lambda: string_eq_at(key, 0, "'")))
+                    else None
+                )
+            )
+            if pairp(it)
+            else al_equal(str(it), key)
+        )):
             return True
         else:
             return xa_air_v_has_tag_p(tail(items), key)
@@ -3577,8 +3599,9 @@ def xa_air_v_get_tag_val(items: list[Any], key: str):
         return None
     else:
         it = head(items)
-        if (pairp(it) and al_equal(str(head(it)), key) and pairp(tail(it))):
-            return cons(True, nth(1, it))
+        tail_2 = (tail(it) if pairp(it) else None)
+        if (pairp(tail_2) and al_equal(str(head(it)), key)):
+            return cons(True, head(tail_2))
         else:
             return xa_air_v_get_tag_val(tail(items), key)
 
@@ -3797,21 +3820,13 @@ def xa_air_v_ordered_vars(fn):
 def xa_air_v_val_entry(vname, valtbl):
     return xa_sb_get_val(vname, valtbl)
 
-# Looks up an SSA variable's declared AIR type from valtbl.
+# Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 def xa_air_v_val_type(vname, valtbl):
-    e = xa_air_v_val_entry(vname, valtbl)
-    if (e is None):
-        return None
-    else:
-        return nth(1, e)
+    return nth(1, xa_air_v_val_entry(vname, valtbl))
 
 # Looks up an SSA variable's declared refinement facts from valtbl.
 def xa_air_v_val_facts(vname, valtbl):
-    e = xa_air_v_val_entry(vname, valtbl)
-    if (e is None):
-        return None
-    else:
-        return nth(2, e)
+    return nth(2, xa_air_v_val_entry(vname, valtbl))
 
 # Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 def xa_air_v_op_type(op, valtbl):
@@ -4101,57 +4116,48 @@ def xa_air_v_attr_eff_mask(attrs, acc, found_p):
         else:
             return xa_air_v_attr_eff_mask(tail(attrs), acc, found_p)
 
-# Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs.
-def xa_air_v_is_safepoint_p(inst, fn_map, priv_p):
-    op = xa_air_inst_op(inst)
-    opstr = str(op)
-    info = xa_air_op_info(op)
-    flags = xa_air_v_op_flags(info)
-    attrs = xa_air_inst_attrs(inst)
+# Shares the safepoint rules with callers that have already decoded the opcode flags.
+def xa_air_v_safepoint_op_p(inst, opstr, flags, fn_map, priv_p):
     if (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
         cname = xa_air_v_callee_name(xa_air_inst_args(inst))
-        if (cname is None):
+        callee = (None if (cname is None) else xa_sb_get_val(cname, fn_map))
+        if (callee is None):
             return True
         else:
-            callee = xa_sb_get_val(cname, fn_map)
-            if (callee is None):
-                return True
-            else:
-                ceff = xa_air_fn_effects(callee)
-                if (ceff is None):
-                    return None
-                else:
-                    return (True if (not al_num_eq((ceff & 28), 0)) else xa_air_v_has_attr_p(attrs, "safepoint"))
+            ceff = xa_air_fn_effects(callee)
+            return (
+                (
+                    True
+                    if (not al_num_eq((ceff & 28), 0))
+                    else xa_air_v_has_attr_p(xa_air_inst_attrs(inst), "safepoint")
+                )
+                if (not (ceff is None))
+                else None
+            )
     elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return True
     elif al_equal(opstr, "call.rt"):
-        ng = xa_air_v_get_attr(attrs, "nogc")
-        aeres = xa_air_v_attr_eff_mask(attrs, 0, None)
-        aeff = tail(aeres)
-        if (al_truthy(priv_p) and
-            (not (ng is None)) and
-            (not (tail(ng) is None)) and
-            al_num_eq((aeff & 28), 0) and
-            (xa_air_v_has_attr_p(attrs, "safepoint") is None)):
-            return None
-        else:
+        if (priv_p is None):
             return True
+        else:
+            attrs = xa_air_inst_attrs(inst)
+            ng = xa_air_v_get_attr(attrs, "nogc")
+            return al_bool((not ((not (ng is None)) and
+                (not (tail(ng) is None)) and
+                al_num_eq((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28), 0) and
+                (xa_air_v_has_attr_p(attrs, "safepoint") is None))))
     elif (al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")):
         return True
     else:
-        return (
-            al_bool((not al_num_eq((flags & 1), 0))) or
-            (al_bool((not al_num_eq((flags & 64), 0))) or al_equal(opstr, "h.arena.exit"))
-        )
+        return (al_bool((not al_num_eq((flags & 65), 0))) or al_equal(opstr, "h.arena.exit"))
 
-# Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
-def xa_air_v_is_consuming_p(inst):
+# Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs.
+def xa_air_v_is_safepoint_p(inst, fn_map, priv_p):
     op = xa_air_inst_op(inst)
-    opstr = str(op)
-    info = xa_air_op_info(op)
-    flags = xa_air_v_op_flags(info)
-    attrs = xa_air_inst_attrs(inst)
-    rattr = xa_air_v_get_attr(attrs, "reuse")
+    return xa_air_v_safepoint_op_p(inst, str(op), xa_air_v_op_flags(xa_air_op_info(op)), fn_map, priv_p)
+
+# Determines whether the opcode or its attributes consume a unique operand in place.
+def xa_air_v_consuming_op_p(opstr, flags, attrs):
     return (
         True
         if (not al_num_eq((flags & 2), 0))
@@ -4165,14 +4171,26 @@ def xa_air_v_is_consuming_p(inst):
                     True
                     if al_equal(opstr, "h.rev.reuse")
                     else (
-                        True
-                        if ((not (rattr is None)) and (not (tail(rattr) is None)))
-                        else al_or(xa_air_v_in_list_p("reuse", attrs), lambda: xa_air_v_in_list_p(sym("reuse"), attrs))
+                        (
+                            lambda rattr:
+                                (
+                                    True
+                                    if ((not (rattr is None)) and (not (tail(rattr) is None)))
+                                    else al_or(xa_air_v_in_list_p("reuse", attrs), lambda: xa_air_v_in_list_p(sym("reuse"), attrs))
+                                )
+                        )(xa_air_v_get_attr(attrs, "reuse"))
+                        if (not (attrs is None))
+                        else None
                     )
                 )
             )
         )
     )
+
+# Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
+def xa_air_v_is_consuming_p(inst):
+    op = xa_air_inst_op(inst)
+    return xa_air_v_consuming_op_p(str(op), xa_air_v_op_flags(xa_air_op_info(op)), xa_air_inst_attrs(inst))
 
 # For an SSA value defined by h.refine, returns (parent-var . refined-fact) for refinement-chain walks.
 def xa_air_v_refine_info(vname, valtbl, blocks):
@@ -6852,10 +6870,15 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
                 (al_equal(opstr, "h.refine") and al_truthy(xa_air_v_args_have_young_fact_p(args))))
             else 0
         )
-        b8 = (8 if al_truthy(xa_air_v_is_consuming_p(inst)) else 0)
-        b16 = (16 if al_truthy(xa_air_v_has_fact_p(facts, "unique")) else 0)
+        b8 = (8 if al_truthy(xa_air_v_consuming_op_p(opstr, flags, attrs)) else 0)
+        unique_fact_p = xa_air_v_has_fact_p(facts, "unique")
+        b16 = (16 if al_truthy(unique_fact_p) else 0)
         nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)))
-        e4a = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, ("inst " + opstr), e3)
+        e4a = (
+            e3
+            if (facts is None)
+            else xa_air_v_check_facts_list(facts, fn_name, blk_name, src, ("inst " + opstr), e3)
+        )
         e4 = (
             e4a
             if (xa_air_v_get_attr(attrs, "ret-guard") is None)
@@ -6867,7 +6890,7 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
             lambda ea:
                 (
                     xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on " + opstr))
-                    if al_truthy(xa_air_v_has_fact_p(facts, "unique"))
+                    if al_truthy(unique_fact_p)
                     else ea
                 )
         )(xa_air_v_check_unique_const_dsts(dsts, valtbl, fn_name, blk_name, src, e5)) if (al_equal(opstr, "h.const") or
@@ -6877,7 +6900,7 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
             lambda ea:
                 (
                     xa_air_v_push_err(ea, fn_name, blk_name, src, ("Illegal unique fact on non-allocating op " + opstr))
-                    if al_truthy(xa_air_v_has_fact_p(facts, "unique"))
+                    if al_truthy(unique_fact_p)
                     else ea
                 )
         )(xa_air_v_check_unique_nonalloc_dsts(dsts, opstr, valtbl, fn_name, blk_name, src, e5)) if (not al_truthy(xa_air_v_unique_alloc_inst_p(opstr, args, attrs))) else e5))
@@ -7246,10 +7269,19 @@ def xa_air_v_catch_edges_insts(insts, i, n, blkidx, acc, targets_m):
         else:
             return xa_air_v_catch_edges_insts(insts, al_wrap((i + 1)), n, blkidx, acc, targets_m)
 
-# Projects an edge list down to a deduplicated list of successor block IDs.
+# Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
 def xa_air_v_edges_to_succs(edges, acc):
     if (edges is None):
         return xa_air_v_dedup_ints(reverse(acc))
+    elif ((acc is None) and (tail(edges) is None)):
+        return [head(head(edges))]
+    elif ((acc is None) and (tail(tail(edges)) is None)):
+        first = head(head(edges))
+        second = head(head(tail(edges)))
+        if al_num_eq(first, second):
+            return [first]
+        else:
+            return [first, second]
     else:
         return xa_air_v_edges_to_succs(tail(edges), cons(head(head(edges)), acc))
 
@@ -8270,13 +8302,10 @@ def xa_air_v_step_young_insts(insts, i, n, yset, valtbl, hptrs, fn_map, priv_p, 
             else xa_air_v_check_wb_inst(inst, valtbl, hptrs, yset, emit_p, fn_name, blk_name, errs)
         )
         kills_y = al_or(
-            xa_air_v_is_safepoint_p(inst, fn_map, priv_p),
+            xa_air_v_safepoint_op_p(inst, opstr, flags, fn_map, priv_p),
             lambda: (
-                al_bool((not al_num_eq((flags & 32), 0))) or
-                (
-                    al_bool((not al_num_eq((flags & 64), 0))) or
-                    (al_equal(opstr, "h.arena.enter") or al_equal(opstr, "h.arena.exit"))
-                )
+                al_bool((not al_num_eq((flags & 96), 0))) or
+                (al_equal(opstr, "h.arena.enter") or al_equal(opstr, "h.arena.exit"))
             )
         )
         y1 = ({} if al_truthy(kills_y) else yset)

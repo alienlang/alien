@@ -167,7 +167,7 @@ xav_err(Msg) ->
 xav_rev_append(Rxs, Tail) ->
     case (Rxs =:= nil orelse Rxs =:= []) of
         true -> Tail;
-        false -> xav_rev_append(al_cdr(Rxs), [al_car(Rxs) | Tail])
+        false -> xav_rev_append(al_cdr(Rxs), al_cons(al_car(Rxs), Tail))
     end.
 
 %% Concatenate two lists in O(n) via tail-recursive reverse-append for large IR streams.
@@ -475,8 +475,8 @@ xav_mktemp_dir() ->
     Rc = al_nth(0, Ex),
     Td = xav_rstrip_nl(al_nth(1, Ex)),
     case ((Rc =:= 0) andalso (al_len(Td) > 0) andalso (al_at(Td, 0) =:= 47)) of
-        true -> [true | Td];
-        false -> [nil | "failed to create private temporary directory"]
+        true -> al_cons(true, Td);
+        false -> al_cons(nil, "failed to create private temporary directory")
     end.
 
 %% Recursively delete an absolute scratch directory after verification completes.
@@ -511,8 +511,8 @@ xav_split_lines_loop(S, I, N, Acc) ->
         false ->
             Nl = bytes_find_byte(S, I, 10),
             case (Nl < 0) of
-                true -> lists:reverse([al_sub(S, I, N) | Acc]);
-                false -> xav_split_lines_loop(S, al_wrap((Nl + 1)), N, [al_sub(S, I, Nl) | Acc])
+                true -> lists:reverse(al_cons(al_sub(S, I, N), Acc));
+                false -> xav_split_lines_loop(S, al_wrap((Nl + 1)), N, al_cons(al_sub(S, I, Nl), Acc))
             end
     end.
 
@@ -731,24 +731,24 @@ xav_unesc_char(Ncc, S, Idx1) ->
 % -spec xav_scan_str_esc(string(), integer(), integer(), integer(), xai_str_list()) -> any().
 xav_scan_str_esc(S, Idx, N, SegStart, Acc) ->
     case (Idx >= N) of
-        true -> [nil | "unterminated string literal"];
+        true -> al_cons(nil, "unterminated string literal");
         false ->
             Cc = al_at(S, Idx),
             case (Cc =:= 34) of
                 true -> Acc2 = case (Idx > SegStart) of
-                    true -> [al_sub(S, SegStart, Idx) | Acc];
+                    true -> al_cons(al_sub(S, SegStart, Idx), Acc);
                     false -> Acc
                 end,
-                [true | [al_wrap((Idx + 1)) | bytes_concat(lists:reverse(Acc2))]];
+                [true | al_cons(al_wrap((Idx + 1)), bytes_concat(lists:reverse(Acc2)))];
                 false -> case ((Cc =:= 92) andalso (al_wrap((Idx + 1)) < N)) of
                     true -> Acc2_1 = case (Idx > SegStart) of
-                        true -> [al_sub(S, SegStart, Idx) | Acc];
+                        true -> al_cons(al_sub(S, SegStart, Idx), Acc);
                         false -> Acc
                     end,
                     Idx1 = al_wrap((Idx + 1)),
                     Rep = xav_unesc_char(al_at(S, Idx1), S, Idx1),
                     Nxt = al_wrap((Idx + 2)),
-                    xav_scan_str_esc(S, Nxt, N, Nxt, [Rep | Acc2_1]);
+                    xav_scan_str_esc(S, Nxt, N, Nxt, al_cons(Rep, Acc2_1));
                     false -> xav_scan_str_esc(S, al_wrap((Idx + 1)), N, SegStart, Acc)
                 end
             end
@@ -770,11 +770,11 @@ xav_find_bs_before(S, Idx, End) ->
 xav_scan_str_fast(S, Start, N) ->
     Q = bytes_find_byte(S, Start, 34),
     case (Q < 0) of
-        true -> [nil | "unterminated string literal"];
+        true -> al_cons(nil, "unterminated string literal");
         false ->
             Bs = xav_find_bs_before(S, Start, Q),
             case (Bs < 0) of
-                true -> [true | [al_wrap((Q + 1)) | al_sub(S, Start, Q)]];
+                true -> [true | al_cons(al_wrap((Q + 1)), al_sub(S, Start, Q))];
                 false -> xav_scan_str_esc(S, Bs, N, Start, nil)
             end
     end.
@@ -873,8 +873,8 @@ xav_parse_loop(S, Idx, N, Stk, Qstk, Symtab) ->
     case (I >= N) of
         true ->
             case (al_pairp(al_cdr(Stk)) orelse (al_car(Qstk) > 0)) of
-                true -> [nil | "unclosed '(' or dangling quote"];
-                false -> [true | lists:reverse(al_car(Stk))]
+                true -> al_cons(nil, "unclosed '(' or dangling quote");
+                false -> al_cons(true, lists:reverse(al_car(Stk)))
             end;
         false ->
             Cc = al_at(S, I),
@@ -883,37 +883,45 @@ xav_parse_loop(S, Idx, N, Stk, Qstk, Symtab) ->
                 {values, Val, Symtab2} = xav_parse_atom_slice(S, I, End, Symtab),
                 Q = al_car(Qstk),
                 case (Q =:= 0) of
-                    true -> xav_parse_loop(S, End, N, [[Val | al_car(Stk)] | al_cdr(Stk)], Qstk, Symtab2);
+                    true -> xav_parse_loop(S, End, N, al_cons(al_cons(Val, al_car(Stk)), al_cdr(Stk)), Qstk, Symtab2);
                     false ->
                         xav_parse_loop(
                             S,
                             End,
                             N,
-                            [[xav_wrap_quotes(Val, Q) | al_car(Stk)] | al_cdr(Stk)],
-                            [0 | al_cdr(Qstk)],
+                            al_cons(al_cons(xav_wrap_quotes(Val, Q), al_car(Stk)), al_cdr(Stk)),
+                            al_cons(0, al_cdr(Qstk)),
                             Symtab2
                         )
                 end;
                 false -> case (Cc =:= 40) of
-                    true -> xav_parse_loop(S, al_wrap((I + 1)), N, [nil | Stk], [0 | Qstk], Symtab);
+                    true -> xav_parse_loop(S, al_wrap((I + 1)), N, al_cons(nil, Stk), al_cons(0, Qstk), Symtab);
                     false -> case (Cc =:= 41) of
                         true -> case al_null(al_cdr(Stk)) of
-                            true -> [nil | "unexpected ')'"];
+                            true -> al_cons(nil, "unexpected ')'");
                             false -> case (al_car(Qstk) > 0) of
-                                true -> [nil | "dangling quote before ')'"];
+                                true -> al_cons(nil, "dangling quote before ')'");
                                 false -> Closed = lists:reverse(al_car(Stk)),
                                 Pstk = al_cdr(Stk),
                                 Pqstk = al_cdr(Qstk),
                                 Pq = al_car(Pqstk),
                                 case (Pq =:= 0) of
-                                    true -> xav_parse_loop(S, al_wrap((I + 1)), N, [[Closed | al_car(Pstk)] | al_cdr(Pstk)], Pqstk, Symtab);
+                                    true ->
+                                        xav_parse_loop(
+                                            S,
+                                            al_wrap((I + 1)),
+                                            N,
+                                            al_cons(al_cons(Closed, al_car(Pstk)), al_cdr(Pstk)),
+                                            Pqstk,
+                                            Symtab
+                                        );
                                     false ->
                                         xav_parse_loop(
                                             S,
                                             al_wrap((I + 1)),
                                             N,
-                                            [[xav_wrap_quotes(Closed, Pq) | al_car(Pstk)] | al_cdr(Pstk)],
-                                            [0 | al_cdr(Pqstk)],
+                                            al_cons(al_cons(xav_wrap_quotes(Closed, Pq), al_car(Pstk)), al_cdr(Pstk)),
+                                            al_cons(0, al_cdr(Pqstk)),
                                             Symtab
                                         )
                                 end
@@ -929,32 +937,39 @@ xav_parse_loop(S, Idx, N, Stk, Qstk, Symtab) ->
                                     Sv = al_cdr(Pair),
                                     Q_1 = al_car(Qstk),
                                     case (Q_1 =:= 0) of
-                                        true -> xav_parse_loop(S, Nidx, N, [[Sv | al_car(Stk)] | al_cdr(Stk)], Qstk, Symtab);
+                                        true -> xav_parse_loop(S, Nidx, N, al_cons(al_cons(Sv, al_car(Stk)), al_cdr(Stk)), Qstk, Symtab);
                                         false ->
                                             xav_parse_loop(
                                                 S,
                                                 Nidx,
                                                 N,
-                                                [[xav_wrap_quotes(Sv, Q_1) | al_car(Stk)] | al_cdr(Stk)],
-                                                [0 | al_cdr(Qstk)],
+                                                al_cons(al_cons(xav_wrap_quotes(Sv, Q_1), al_car(Stk)), al_cdr(Stk)),
+                                                al_cons(0, al_cdr(Qstk)),
                                                 Symtab
                                             )
                                     end
                             end;
                             false -> case (Cc =:= 39) of
-                                true -> xav_parse_loop(S, al_wrap((I + 1)), N, Stk, [al_wrap((al_car(Qstk) + 1)) | al_cdr(Qstk)], Symtab);
+                                true -> xav_parse_loop(
+                                    S,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    Stk,
+                                    al_cons(al_wrap((al_car(Qstk) + 1)), al_cdr(Qstk)),
+                                    Symtab
+                                );
                                 false -> End_1 = bytes_scan_atom(S, al_wrap((I + 1))),
                                 {values, Val_1, Symtab2_1} = xav_parse_atom_slice(S, I, End_1, Symtab),
                                 Q_2 = al_car(Qstk),
                                 case (Q_2 =:= 0) of
-                                    true -> xav_parse_loop(S, End_1, N, [[Val_1 | al_car(Stk)] | al_cdr(Stk)], Qstk, Symtab2_1);
+                                    true -> xav_parse_loop(S, End_1, N, al_cons(al_cons(Val_1, al_car(Stk)), al_cdr(Stk)), Qstk, Symtab2_1);
                                     false ->
                                         xav_parse_loop(
                                             S,
                                             End_1,
                                             N,
-                                            [[xav_wrap_quotes(Val_1, Q_2) | al_car(Stk)] | al_cdr(Stk)],
-                                            [0 | al_cdr(Qstk)],
+                                            al_cons(al_cons(xav_wrap_quotes(Val_1, Q_2), al_car(Stk)), al_cdr(Stk)),
+                                            al_cons(0, al_cdr(Qstk)),
                                             Symtab2_1
                                         )
                                 end
@@ -1499,7 +1514,7 @@ xav_make_rt_tables() ->
 %% Convert a register index 0..15 into its single-bit 16-bit mask.
 % -spec xav_bit(integer()) -> integer().
 xav_bit(R) ->
-    al_wrap((1 bsl R)).
+    al_wrap((1 bsl (R band 63))).
 
 %% Normalize a callee label: strip "$u" suffix so xfn_12$u resolves to xfn_12
 xav_norm_callee_fn(Lbl) ->
@@ -1908,7 +1923,7 @@ xav_split_fns_loop(Insts, CurFn, CurAcc, Out) ->
         true ->
             Out2 = case (CurFn =:= nil orelse CurFn =:= []) of
                 true -> Out;
-                false -> [[CurFn | lists:reverse(CurAcc)] | Out]
+                false -> al_cons(al_cons(CurFn, lists:reverse(CurAcc)), Out)
             end,
             lists:reverse(Out2);
         false ->
@@ -1921,7 +1936,7 @@ xav_split_fns_loop(Insts, CurFn, CurAcc, Out) ->
                 true -> Lbl = al_nth(1, Ins),
                 Out2_1 = case (CurFn =:= nil orelse CurFn =:= []) of
                     true -> Out;
-                    false -> [[CurFn | lists:reverse(CurAcc)] | Out]
+                    false -> al_cons(al_cons(CurFn, lists:reverse(CurAcc)), Out)
                 end,
                 xav_split_fns_loop(al_cdr(Insts), Lbl, [Ins], Out2_1);
                 false -> case (CurFn =:= nil orelse CurFn =:= []) of
@@ -1931,7 +1946,7 @@ xav_split_fns_loop(Insts, CurFn, CurAcc, Out) ->
                         true -> xav_split_fns_loop(al_cdr(Insts), CurFn, CurAcc, Out);
                         false -> xav_split_fns_loop(al_cdr(Insts), "_anon", [Ins], Out)
                     end;
-                    false -> xav_split_fns_loop(al_cdr(Insts), CurFn, [Ins | CurAcc], Out)
+                    false -> xav_split_fns_loop(al_cdr(Insts), CurFn, al_cons(Ins, CurAcc), Out)
                 end
             end
     end.
@@ -1973,7 +1988,7 @@ xav_alias_target_loop(Insts, LocalLbls, FnEntries, SeenJmp) ->
 % -spec xav_scan_fn_mv_loop(list(), xai_str_set(), any(), any(), integer(), xai_str_list(), boolean()) -> {integer(), xai_str_list()}.
 xav_scan_fn_mv_loop(Insts, LocalLbls, Prev2, Prev1, MinRet, TailCals, Dead) ->
     case (Insts =:= nil orelse Insts =:= []) of
-        true -> [MinRet | TailCals];
+        true -> al_cons(MinRet, TailCals);
         false ->
             Ins = al_car(Insts),
             Op = case ((is_list(Ins) andalso Ins =/= []) andalso is_number(al_car(Ins))) of
@@ -2035,7 +2050,7 @@ xav_scan_fn_mv_loop(Insts, LocalLbls, Prev2, Prev1, MinRet, TailCals, Dead) ->
                                             nil,
                                             nil,
                                             MinRet,
-                                            [xav_norm_callee_fn(Tgt) | TailCals],
+                                            al_cons(xav_norm_callee_fn(Tgt), TailCals),
                                             true
                                         )
                                     end
@@ -2132,7 +2147,7 @@ xav_seed_mv_info_loop(Fns, Info, Cur, Names) ->
                 al_cdr(Fns),
                 al_put(Info, Fname, Res),
                 al_put(Cur, Fname, InitV),
-                [Fname | Names]
+                al_cons(Fname, Names)
             )
     end.
 
@@ -2237,7 +2252,7 @@ xav_index_fn_loop(Insts, Idx, L2i, Llist, Bstarts) ->
                 false -> L2i
             end,
             Llist2 = case al_truthy(IsLbl) of
-                true -> [al_nth(1, Ins) | Llist];
+                true -> al_cons(al_nth(1, Ins), Llist);
                 false -> Llist
             end,
             Bs2 = case al_truthy(IsLbl) of
@@ -2323,7 +2338,7 @@ xav_collect_jtbl_succs_loop(Llist, ArmPfx, DefLbl, L2b, Acc) ->
             case (is_list(Lbl) andalso (al_truthy(xav_str_starts_with_p(Lbl, ArmPfx)) orelse (Lbl =:= DefLbl))) of
                 true ->
                     B = maps:get(xav_lbl_key(Lbl), L2b, nil),
-                    xav_collect_jtbl_succs_loop(al_cdr(Llist), ArmPfx, DefLbl, L2b, [B | Acc]);
+                    xav_collect_jtbl_succs_loop(al_cdr(Llist), ArmPfx, DefLbl, L2b, al_cons(B, Acc));
                 false -> xav_collect_jtbl_succs_loop(al_cdr(Llist), ArmPfx, DefLbl, L2b, Acc)
             end
     end.
@@ -2365,7 +2380,7 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
                 false ->
                     K_1 = xav_lbl_key(al_nth(2, Ins)),
                     case maps:is_key(K_1, L2b) of
-                        true -> {values, [maps:get(K_1, L2b, nil) | Fall], nil, nil};
+                        true -> {values, al_cons(maps:get(K_1, L2b, nil), Fall), nil, nil};
                         false -> {values, Fall, nil, nil}
                     end
             end;
@@ -2422,14 +2437,14 @@ xav_flag_clr(Flags, Bit) ->
 %% Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
 % -spec xav_vk_get(integer(), integer()) -> integer().
 xav_vk_get(Vk, R) ->
-    ((Vk bsr al_wrap((R bsl 1))) band 3).
+    ((Vk bsr (al_wrap((R bsl 1)) band 63)) band 3).
 
 %% Update a single GPR's 2-bit value-kind tag inside the packed 32-bit value-kind word.
 % -spec xav_vk_set(integer(), integer(), integer()) -> integer().
 xav_vk_set(Vk, R, V) ->
     Sh = al_wrap((R bsl 1)),
-    Clr = ((al_wrap((3 bsl Sh)) bxor 4294967295) band 4294967295),
-    ((Vk band Clr) bor al_wrap(((V band 3) bsl Sh))).
+    Clr = ((al_wrap((3 bsl (Sh band 63))) bxor 4294967295) band 4294967295),
+    ((Vk band Clr) bor al_wrap(((V band 3) bsl (Sh band 63)))).
 
 %% Lattice total order: tagged(1) < any(3) < uninit(0) < raw(2)
 % -spec xav_vk_rank(integer()) -> integer().
@@ -2618,7 +2633,7 @@ xav_inst_rw_masks(Ins) ->
 xav_first_bit_loop(Mask, I) ->
     case (I >= 16) of
         true -> -1;
-        false -> case (not ((Mask band al_wrap((1 bsl I))) =:= 0)) of
+        false -> case (not ((Mask band al_wrap((1 bsl (I band 63)))) =:= 0)) of
             true -> I;
             false -> xav_first_bit_loop(Mask, al_wrap((I + 1)))
         end
@@ -3308,13 +3323,30 @@ xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots,
         Lo = (Disp band 7),
         Bk = xav_vk_get(Vk, Base),
         Bnfx = xav_nfx_p(Nfx, Base),
-        IsPtrTag = case ((Base =:= 12) andalso (not (Lo =:= 0))) of
+        IsStaticTag = case (not (PrevIns =:= nil orelse PrevIns =:= [])) of
+            true ->
+                case (al_car(PrevIns) =:= 15) of
+                    true ->
+                        case (al_nth(1, PrevIns) =:= Base) of
+                            true ->
+                                xav_static_data_tag_p(al_nth(2, PrevIns), Disp, CodeLbls);
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end,
+        IsPtrTag = case IsStaticTag of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->
-                case (Base =:= 10) of
-                    true ->
-                        case (not (Lo =:= 0)) of true -> R10Alloc; false -> nil end;
-                    false -> nil
+                case ((Base =:= 12) andalso (not (Lo =:= 0))) of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        case (Base =:= 10) of
+                            true ->
+                                case (not (Lo =:= 0)) of true -> R10Alloc; false -> nil end;
+                            false -> nil
+                        end
                 end
         end,
         K_3 = case al_truthy(IsPtrTag) of
@@ -3337,7 +3369,7 @@ xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots,
             end
         end,
         Dnfx = case IsPtrTag of
-            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
             _ ->
                 case al_truthy(Bnfx) of true -> ((Disp =:= 0) andalso (not (K_3 =:= 2))); false -> nil end
         end,
@@ -3479,7 +3511,7 @@ end, Nfx};
         Imm_3 = al_nth(2, Ins),
         Cur_1 = xav_vk_get(Vk, Dst_8),
         Dnfx_1 = xav_nfx_p(Nfx, Dst_8),
-        IsStaticTag = case (Op =:= 11) of
+        IsStaticTag_1 = case (Op =:= 11) of
             true ->
                 case (not (PrevIns =:= nil orelse PrevIns =:= [])) of
                     true ->
@@ -3505,7 +3537,7 @@ end, Nfx};
                 end;
             false -> nil
         end,
-        K_4 = case (al_truthy(IsStaticTag) orelse al_truthy(IsAllocTag)) of
+        K_4 = case (al_truthy(IsStaticTag_1) orelse al_truthy(IsAllocTag)) of
             true -> 1;
             false -> case (Cur_1 =:= 2) of
                 true -> 2;
@@ -3518,7 +3550,7 @@ end, Nfx};
                 end
             end
         end,
-        Nnfx_1 = case (al_truthy(IsStaticTag) orelse al_truthy(IsAllocTag)) of
+        Nnfx_1 = case (al_truthy(IsStaticTag_1) orelse al_truthy(IsAllocTag)) of
             true -> xav_nfx_set(Nfx, Dst_8);
             false -> case (al_truthy(Dnfx_1) andalso (Imm_3 =:= 0) andalso (not (K_4 =:= 2))) of
                 true -> Nfx;
@@ -3605,7 +3637,7 @@ end, Nfx};
                                         end;
                                     false -> nil
                                 end of
-                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                     _ ->
                                         case (al_nth(1, PrevIns) =:= S_3) of
                                             true ->
@@ -3674,7 +3706,7 @@ end, Nfx};
     Nfx,
     D_13,
     case xav_nfx_p(Nfx, D_13) of
-        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
         _ ->
             xav_nfx_p(Nfx, S_4)
     end
@@ -4244,7 +4276,7 @@ xav_exec_block_loop(Idx, End, Imap, St, FnName, IsJtbl, L2b, RtTbls, FnMvMin, Co
                                 65535,
                                 (al_nth(9, Nst) band 53256)
                             ),
-                            [[Hblk | Hst] | CatchEdges];
+                            al_cons(al_cons(Hblk, Hst), CatchEdges);
                         false -> CatchEdges
                     end,
                     xav_exec_block_loop(
@@ -4277,7 +4309,7 @@ xav_propagate_edges(Edges, InStates, Wl, FnName) ->
             Tgt = al_car(E),
             St = al_cdr(E),
             case (not maps:is_key(Tgt, InStates)) of
-                true -> xav_propagate_edges(al_cdr(Edges), al_put(InStates, Tgt, St), [Tgt | Wl], FnName);
+                true -> xav_propagate_edges(al_cdr(Edges), al_put(InStates, Tgt, St), al_cons(Tgt, Wl), FnName);
                 false ->
                     Prev = maps:get(Tgt, InStates, nil),
                     {values, Ok, Merged} = xav_state_merge(Prev, St, FnName, Tgt),
@@ -4285,7 +4317,7 @@ xav_propagate_edges(Edges, InStates, Wl, FnName) ->
                         true -> {values, nil, InStates, Wl, Merged};
                         false -> case al_truthy(xav_state_eq_p(Prev, Merged)) of
                             true -> xav_propagate_edges(al_cdr(Edges), InStates, Wl, FnName);
-                            false -> xav_propagate_edges(al_cdr(Edges), al_put(InStates, Tgt, Merged), [Tgt | Wl], FnName)
+                            false -> xav_propagate_edges(al_cdr(Edges), al_put(InStates, Tgt, Merged), al_cons(Tgt, Wl), FnName)
                         end
                     end
             end
@@ -4477,7 +4509,7 @@ xav_pair_succs_fx(Succs, St, FxBlk, FxClr, Acc) ->
                     );
                 false -> St
             end,
-            xav_pair_succs_fx(al_cdr(Succs), St, FxBlk, FxClr, [[Sb | Est] | Acc])
+            xav_pair_succs_fx(al_cdr(Succs), St, FxBlk, FxClr, al_cons(al_cons(Sb, Est), Acc))
     end.
 
 %% Worklist fixed-point loop over CFG blocks
@@ -4602,14 +4634,14 @@ xav_scan_fn_summary_loop(Idx, N, Imap, L2b, Bstarts, IsNoalloc, IsFramed, HasAll
                 end,
                 case al_truthy(xav_trap_label_p(Tgt)) of
                     true -> Callees;
-                    false -> [Tgt | Callees]
+                    false -> al_cons(Tgt, Callees)
                 end;
                 false -> case al_truthy(TgIndirectP) of
                     true -> Callees;
                     false -> case (not (TgDirectTgt =:= nil orelse TgDirectTgt =:= [])) of
                         true -> case (maps:is_key(xav_lbl_key(TgDirectTgt), L2b) orelse al_truthy(xav_trap_label_p(TgDirectTgt))) of
                             true -> Callees;
-                            false -> [TgDirectTgt | Callees]
+                            false -> al_cons(TgDirectTgt, Callees)
                         end;
                         false -> case ((Op =:= 7) orelse (Op =:= 8)) of
                             true -> Tgt0_1 = al_nth(1, Ins),
@@ -4619,7 +4651,7 @@ xav_scan_fn_summary_loop(Idx, N, Imap, L2b, Bstarts, IsNoalloc, IsFramed, HasAll
                             end,
                             case (maps:is_key(xav_lbl_key(Tgt_1), L2b) orelse al_truthy(xav_trap_label_p(Tgt_1))) of
                                 true -> Callees;
-                                false -> [Tgt_1 | Callees]
+                                false -> al_cons(Tgt_1, Callees)
                             end;
                             false -> Callees
                         end
@@ -4779,7 +4811,7 @@ xav_verify_fn_list_loop(Fns, FnEntries, RtTbls, FnMvMin, CodeLbls, Summaries, Fn
                         FnMvMin,
                         CodeLbls,
                         al_put(Summaries, Fname, Res),
-                        [Fname | FnNames],
+                        al_cons(Fname, FnNames),
                         al_wrap((TotInsts + Cnt))
                     )
             end
@@ -4881,16 +4913,16 @@ xav_verify_lisp_opt(Comp, LispPath, Td, Tag, O2P) ->
 % -spec xav_esc_str_loop(string(), integer(), integer(), xai_str_list()) -> string().
 xav_esc_str_loop(S, I, N, Acc) ->
     case (I >= N) of
-        true -> bytes_concat(["\"" | lists:reverse(["\"" | Acc])]);
+        true -> bytes_concat(al_cons("\"", lists:reverse(al_cons("\"", Acc))));
         false ->
             Cc = al_at(S, I),
             case (Cc =:= 34) of
-                true -> xav_esc_str_loop(S, al_wrap((I + 1)), N, ["\\\"" | Acc]);
+                true -> xav_esc_str_loop(S, al_wrap((I + 1)), N, al_cons("\\\"", Acc));
                 false -> case (Cc =:= 92) of
-                    true -> xav_esc_str_loop(S, al_wrap((I + 1)), N, ["\\\\" | Acc]);
+                    true -> xav_esc_str_loop(S, al_wrap((I + 1)), N, al_cons("\\\\", Acc));
                     false -> case (Cc =:= 10) of
-                        true -> xav_esc_str_loop(S, al_wrap((I + 1)), N, ["\\n" | Acc]);
-                        false -> xav_esc_str_loop(S, al_wrap((I + 1)), N, [bytes_byte(Cc) | Acc])
+                        true -> xav_esc_str_loop(S, al_wrap((I + 1)), N, al_cons("\\n", Acc));
+                        false -> xav_esc_str_loop(S, al_wrap((I + 1)), N, al_cons(bytes_byte(Cc), Acc))
                     end
                 end
             end
@@ -4917,13 +4949,13 @@ xav_fmt_atom(X) ->
 % -spec xav_fmt_inst_args(list(), xai_str_list()) -> string().
 xav_fmt_inst_args(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> bytes_concat(["(" | lists:reverse([")\n" | Acc])]);
+        true -> bytes_concat(al_cons("(", lists:reverse(al_cons(")\n", Acc))));
         false ->
             Acc1 = case (Acc =:= nil orelse Acc =:= []) of
                 true -> Acc;
-                false -> [" " | Acc]
+                false -> al_cons(" ", Acc)
             end,
-            xav_fmt_inst_args(al_cdr(Xs), [xav_fmt_atom(al_car(Xs)) | Acc1])
+            xav_fmt_inst_args(al_cdr(Xs), al_cons(xav_fmt_atom(al_car(Xs)), Acc1))
     end.
 
 %% Serialize a list of raw IR instructions into S-expression text for encoder testing.
@@ -4931,7 +4963,7 @@ xav_fmt_inst_args(Xs, Acc) ->
 xav_fmt_ir_loop(Insts, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
-        false -> xav_fmt_ir_loop(al_cdr(Insts), [xav_fmt_inst_args(al_car(Insts), nil) | Acc])
+        false -> xav_fmt_ir_loop(al_cdr(Insts), al_cons(xav_fmt_inst_args(al_car(Insts), nil), Acc))
     end.
 
 %% Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
@@ -4943,11 +4975,11 @@ xav_gen_mov_rm_mr_disps(Base, Disps, Acc) ->
         false ->
             D = al_car(Disps),
             _Th1 = Acc,
-            _Th2 = [[2, 0, Base, D] | _Th1],
-            _Th3 = [[2, 15, Base, D] | _Th2],
-            _Th4 = [[3, Base, D, 0] | _Th3],
-            _Th5 = [[3, Base, D, 15] | _Th4],
-            _Th6 = [[14, 8, Base, D] | _Th5],
+            _Th2 = al_cons([2, 0, Base, D], _Th1),
+            _Th3 = al_cons([2, 15, Base, D], _Th2),
+            _Th4 = al_cons([3, Base, D, 0], _Th3),
+            _Th5 = al_cons([3, Base, D, 15], _Th4),
+            _Th6 = al_cons([14, 8, Base, D], _Th5),
             xav_gen_mov_rm_mr_disps(Base, al_cdr(Disps), _Th6)
     end.
 
@@ -4972,7 +5004,7 @@ xav_gen_mov_ri_imms(Regs, Imms, Acc) ->
 xav_gen_mov_ri_for_reg(R, Imms, Acc) ->
     case (Imms =:= nil orelse Imms =:= []) of
         true -> Acc;
-        false -> xav_gen_mov_ri_for_reg(R, al_cdr(Imms), [[4, R, al_car(Imms)] | Acc])
+        false -> xav_gen_mov_ri_for_reg(R, al_cdr(Imms), al_cons([4, R, al_car(Imms)], Acc))
     end.
 
 %% Emit conditional jump instructions (short or near) across all 14 x86-64 condition codes.
@@ -4980,7 +5012,7 @@ xav_gen_mov_ri_for_reg(R, Imms, Acc) ->
 xav_gen_jcc_all(Op, Ccs, Lbl, Acc) ->
     case (Ccs =:= nil orelse Ccs =:= []) of
         true -> Acc;
-        false -> xav_gen_jcc_all(Op, al_cdr(Ccs), Lbl, [[Op, al_car(Ccs), Lbl] | Acc])
+        false -> xav_gen_jcc_all(Op, al_cdr(Ccs), Lbl, al_cons([Op, al_car(Ccs), Lbl], Acc))
     end.
 
 %% Emit low- and high-register cmovcc instructions across all 14 condition codes.
@@ -4991,8 +5023,8 @@ xav_gen_cmov_all(Ccs, Acc) ->
         false ->
             Cc = al_car(Ccs),
             _Th1 = Acc,
-            _Th2 = [[76, Cc, 0, 3] | _Th1],
-            _Th3 = [[76, Cc, 15, 8] | _Th2],
+            _Th2 = al_cons([76, Cc, 0, 3], _Th1),
+            _Th3 = al_cons([76, Cc, 15, 8], _Th2),
             xav_gen_cmov_all(al_cdr(Ccs), _Th3)
     end.
 
@@ -5004,18 +5036,18 @@ xav_gen_sib_for_base(Base, Idxs, Acc) ->
         false ->
             Idx = al_car(Idxs),
             _Th1 = Acc,
-            _Th2 = [[40, 0, Base, Idx] | _Th1],
-            _Th3 = [[40, 15, Base, Idx] | _Th2],
-            _Th4 = [[41, Base, Idx, 7] | _Th3],
-            _Th5 = [[41, Base, Idx, 15] | _Th4],
-            _Th6 = [[42, 0, Base, Idx] | _Th5],
-            _Th7 = [[42, 12, Base, Idx] | _Th6],
-            _Th8 = [[43, Base, Idx, 1] | _Th7],
-            _Th9 = [[43, Base, Idx, 14] | _Th8],
-            _Th10 = [[44, 0, Base, Idx] | _Th9],
-            _Th11 = [[44, 13, Base, Idx] | _Th10],
-            _Th12 = [[45, Base, Idx, 2] | _Th11],
-            _Th13 = [[45, Base, Idx, 15] | _Th12],
+            _Th2 = al_cons([40, 0, Base, Idx], _Th1),
+            _Th3 = al_cons([40, 15, Base, Idx], _Th2),
+            _Th4 = al_cons([41, Base, Idx, 7], _Th3),
+            _Th5 = al_cons([41, Base, Idx, 15], _Th4),
+            _Th6 = al_cons([42, 0, Base, Idx], _Th5),
+            _Th7 = al_cons([42, 12, Base, Idx], _Th6),
+            _Th8 = al_cons([43, Base, Idx, 1], _Th7),
+            _Th9 = al_cons([43, Base, Idx, 14], _Th8),
+            _Th10 = al_cons([44, 0, Base, Idx], _Th9),
+            _Th11 = al_cons([44, 13, Base, Idx], _Th10),
+            _Th12 = al_cons([45, Base, Idx, 2], _Th11),
+            _Th13 = al_cons([45, Base, Idx, 15], _Th12),
             xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th13)
     end.
 
@@ -5048,7 +5080,7 @@ xav_gen_aluri_regs(Op, Regs, Imms, Acc) ->
 xav_gen_aluri_imms(Op, R, Imms, Acc) ->
     case (Imms =:= nil orelse Imms =:= []) of
         true -> Acc;
-        false -> xav_gen_aluri_imms(Op, R, al_cdr(Imms), [[Op, R, al_car(Imms)] | Acc])
+        false -> xav_gen_aluri_imms(Op, R, al_cdr(Imms), al_cons([Op, R, al_car(Imms)], Acc))
     end.
 
 %% Generate register-register encoder tests across a list of opcodes and register pairs.
@@ -5066,7 +5098,7 @@ xav_gen_rr_pairs(Op, Pairs, Acc) ->
         true -> Acc;
         false ->
             P = al_car(Pairs),
-            xav_gen_rr_pairs(Op, al_cdr(Pairs), [[Op, al_car(P), al_cdr(P)] | Acc])
+            xav_gen_rr_pairs(Op, al_cdr(Pairs), al_cons([Op, al_car(P), al_cdr(P)], Acc))
     end.
 
 %% Generate SSE2/AVX2/32-bit memory-operand encoder tests across registers, bases, and displacements.
@@ -5117,7 +5149,7 @@ xav_gen_sse_mem_disps(Op, Xr, Base, Disps, Acc) ->
                 true -> [Op, Base, D, Xr];
                 false -> [Op, Xr, Base, D]
             end,
-            xav_gen_sse_mem_disps(Op, Xr, Base, al_cdr(Disps), [Ins | Acc])
+            xav_gen_sse_mem_disps(Op, Xr, Base, al_cdr(Disps), al_cons(Ins, Acc))
     end.
 
 %% Emit k 1-byte push-rax instructions to step alignment offset before testing align16 padding.
@@ -5125,7 +5157,7 @@ xav_gen_sse_mem_disps(Op, Xr, Base, Disps, Acc) ->
 xav_push_rax_n(K, Acc) ->
     case (K =< 0) of
         true -> Acc;
-        false -> xav_push_rax_n(al_wrap((K - 1)), [[18, 0] | Acc])
+        false -> xav_push_rax_n(al_wrap((K - 1)), al_cons([18, 0], Acc))
     end.
 
 %% Loop over alignment shifts 1..15 to cover every multi-byte NOP length emitted by align16.
@@ -5136,14 +5168,14 @@ xav_gen_align16_shifts_loop(K, Acc) ->
         false ->
             _Th1 = Acc,
             _Th2 = xav_push_rax_n(K, _Th1),
-            _Th3 = [[51] | _Th2],
+            _Th3 = al_cons([51], _Th2),
             xav_gen_align16_shifts_loop(al_wrap((K + 1)), _Th3)
     end.
 
 %% Exercise all 15 16-byte alignment residues (testing all 7 NOP lengths 1..7 in xa-push-nops-raw!)
 % -spec xav_gen_align16_shifts(list()) -> list().
 xav_gen_align16_shifts(Acc) ->
-    xav_gen_align16_shifts_loop(1, [[51] | Acc]).
+    xav_gen_align16_shifts_loop(1, al_cons([51], Acc)).
 
 %% Cross product helpers for the R5 opcodes 140..150 and indexed-with-displacement forms:
 %% (xav-gen-cross op (list vals1 vals2 ...) acc) conses (op v1 v2 ...) for every combination.
@@ -5160,7 +5192,7 @@ xav_cross_ext(Prefixes, Vals, Acc) ->
 xav_cross_ext_vals(P, Vals, Acc) ->
     case (Vals =:= nil orelse Vals =:= []) of
         true -> Acc;
-        false -> xav_cross_ext_vals(P, al_cdr(Vals), [[al_car(Vals) | P] | Acc])
+        false -> xav_cross_ext_vals(P, al_cdr(Vals), al_cons(al_cons(al_car(Vals), P), Acc))
     end.
 
 %% Build the full Cartesian product of operand value lists for exhaustive encoder matrix tests.
@@ -5176,7 +5208,7 @@ xav_cross_loop(Prefixes, Lists) ->
 xav_cross_emit(Op, Tuples, Acc) ->
     case (Tuples =:= nil orelse Tuples =:= []) of
         true -> Acc;
-        false -> xav_cross_emit(Op, al_cdr(Tuples), [[Op | lists:reverse(al_car(Tuples))] | Acc])
+        false -> xav_cross_emit(Op, al_cdr(Tuples), al_cons(al_cons(Op, lists:reverse(al_car(Tuples))), Acc))
     end.
 
 %% Emit instructions for the Cartesian product of operand lists under one opcode.
@@ -5216,7 +5248,7 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th17 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th16),
     _Th18 = xav_gen_rr_ops(
         [152, 153, 154, 156, 158, 159, 160],
-        [[0 | 1], [0 | 7], [7 | 8], [8 | 12], [12 | 15], [15 | 0]],
+        [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
         _Th17
     ),
     _Th19 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th18),
@@ -5226,7 +5258,7 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th23 = xav_gen_cross(163, [Regs16, Regs16], _Th22),
     _Th24 = xav_gen_rr_ops(
         [164, 165, 166, 167, 168, 169, 170, 173],
-        [[0 | 1], [0 | 7], [7 | 8], [8 | 12], [12 | 15], [15 | 0]],
+        [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
         _Th23
     ),
     _Th25 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th24),
@@ -5258,24 +5290,24 @@ xav_build_enc_code_ir() ->
         -1152921504606846976,
         -9223372036854775808
     ],
-    RrPairs = [[0 | 1], [3 | 4], [5 | 12], [8 | 13], [14 | 15], [15 | 0]],
-    XPairs = [[0 | 1], [0 | 7], [7 | 8], [8 | 12], [12 | 15], [15 | 0]],
+    RrPairs = [al_cons(0, 1), al_cons(3, 4), al_cons(5, 12), al_cons(8, 13), al_cons(14, 15), al_cons(15, 0)],
+    XPairs = [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
     Xregs = [0, 7, 8, 12, 15],
     MBases = [0, 4, 5, 12, 13],
     MDisps = [0, 16, -16, 256],
-    A = xav_push_insts(nil, (0)(".Lstart"), (0)("_start")),
+    A = xav_push_insts(nil, [(0)(".Lstart"), (0)("_start")]),
     A_1 = xav_gen_rr_pairs(1, RrPairs, A),
     A_2 = xav_gen_mov_mem_bases(TrickyBases, Disps, A_1),
     A_3 = xav_gen_mov_ri_imms([0, 3, 4, 5, 8, 12, 13, 15], MovriImms, A_2),
     A_4 = xav_gen_jcc_all(5, Ccs, ".Lfar", A_3),
-    A_5 = xav_push_insts(A_4, (7)(".Lfar")),
-    A_6 = xav_push_insts(A_5, (9)(".Lfar")),
-    A_7 = xav_push_insts(A_6, (0)(".Lsh_bwd")),
+    A_5 = xav_push_insts(A_4, [(7)(".Lfar")]),
+    A_6 = xav_push_insts(A_5, [(9)(".Lfar")]),
+    A_7 = xav_push_insts(A_6, [(0)(".Lsh_bwd")]),
     A_8 = xav_gen_jcc_all(6, Ccs, ".Lsh_fwd", A_7),
-    A_9 = xav_push_insts(A_8, (8)(".Lsh_fwd")),
-    A_10 = xav_push_insts(A_9, (6)("e", ".Lsh_bwd")),
-    A_11 = xav_push_insts(A_10, (8)(".Lsh_bwd")),
-    A_12 = xav_push_insts(A_11, (0)(".Lsh_fwd")),
+    A_9 = xav_push_insts(A_8, [(8)(".Lsh_fwd")]),
+    A_10 = xav_push_insts(A_9, [(6)("e", ".Lsh_bwd")]),
+    A_11 = xav_push_insts(A_10, [(8)(".Lsh_bwd")]),
+    A_12 = xav_push_insts(A_11, [(0)(".Lsh_fwd")]),
     A_13 = xav_gen_aluri_ops(
         [10, 11, 12, 31, 32, 33],
         [0, 4, 5, 8, 12, 15],
@@ -5283,85 +5315,47 @@ xav_build_enc_code_ir() ->
         A_12
     ),
     A_14 = xav_gen_aluri_regs(13, [0, 1, 3, 4, 5, 7, 8, 12, 15], [0, 7, 127, 128, 65535, -1], A_13),
-    A_15 = xav_push_insts(A_14, (15)(0, ".Lfar"), (15)(12, ".Lfar"), (15)(15, ".Lstart")),
-    A_16 = xav_push_insts(A_15, (16)(0, ".Lfar"), (16)(13, ".Lfar"), (16)(15, ".Lstart")),
-    A_17 = xav_push_insts(A_16, (17)(".Lfar", 0), (17)(".Lfar", 12), (17)(".Lstart", 15)),
-    A_18 = xav_push_insts(A_17, (18)(0), (18)(5), (18)(8), (18)(15)),
-    A_19 = xav_push_insts(A_18, (19)(15), (19)(8), (19)(5), (19)(0)),
+    A_15 = xav_push_insts(A_14, [(15)(0, ".Lfar"), (15)(12, ".Lfar"), (15)(15, ".Lstart")]),
+    A_16 = xav_push_insts(A_15, [(16)(0, ".Lfar"), (16)(13, ".Lfar"), (16)(15, ".Lstart")]),
+    A_17 = xav_push_insts(A_16, [(17)(".Lfar", 0), (17)(".Lfar", 12), (17)(".Lstart", 15)]),
+    A_18 = xav_push_insts(A_17, [(18)(0), (18)(5), (18)(8), (18)(15)]),
+    A_19 = xav_push_insts(A_18, [(19)(15), (19)(8), (19)(5), (19)(0)]),
     A_20 = xav_push_insts(
         A_19,
-        (20)(0),
-        (20)(7),
-        (20)(-128),
-        (20)(127),
-        (20)(128),
-        (20)(100000),
-        (20)(-100000)
+        [(20)(0), (20)(7), (20)(-128), (20)(127), (20)(128), (20)(100000), (20)(-100000)]
     ),
     A_21 = xav_gen_rr_ops([22, 23, 24, 25, 26, 27, 28, 29, 30, 37], RrPairs, A_20),
     A_22 = xav_gen_aluri_ops([34, 35, 36], [0, 1, 8, 12, 15], [1, 3, 7, 31, 63], A_21),
-    A_23 = xav_push_insts(A_22, (57)(0), (57)(12), (58)(1), (58)(15), (67)(8), (67)(13)),
+    A_23 = xav_push_insts(A_22, [(57)(0), (57)(12), (58)(1), (58)(15), (67)(8), (67)(13)]),
     A_24 = xav_push_insts(
         A_23,
-        (38)(0, 0, 0),
-        (38)(15, 4, 0),
-        (38)(8, 5, 0),
-        (38)(12, 12, 16),
-        (38)(13, 13, 128)
+        [(38)(0, 0, 0), (38)(15, 4, 0), (38)(8, 5, 0), (38)(12, 12, 16), (38)(13, 13, 128)]
     ),
     A_25 = xav_push_insts(
         A_24,
-        (39)(0, 0, 0),
-        (39)(4, 0, 4),
-        (39)(5, 0, 7),
-        (39)(12, 16, 12),
-        (39)(13, 128, 15)
+        [(39)(0, 0, 0), (39)(4, 0, 4), (39)(5, 0, 7), (39)(12, 16, 12), (39)(13, 128, 15)]
     ),
     A_26 = xav_gen_sib_all([0, 4, 5, 12, 13], TrickyIdxs, A_25),
     A_27 = xav_gen_align16_shifts(A_26),
-    A_28 = xav_push_insts(A_27, (52)(), (53)(), (54)(), (55)()),
+    A_28 = xav_push_insts(A_27, [(52)(), (53)(), (54)(), (55)()]),
     A_29 = xav_gen_rr_pairs(56, RrPairs, A_28),
-    A_30 = xav_push_insts(A_29, (59)(0), (59)(11), (59)(15), (60)(2), (60)(11), (60)(12)),
+    A_30 = xav_push_insts(A_29, [(59)(0), (59)(11), (59)(15), (60)(2), (60)(11), (60)(12)]),
     A_31 = xav_push_insts(
         A_30,
-        (61)(0),
-        (61)(12),
-        (62)(3),
-        (62)(15),
-        (63)(1),
-        (63)(13),
-        (64)(2),
-        (64)(14),
-        (65)(6),
-        (65)(11),
-        (66)(7),
-        (66)(15)
+        [(61)(0), (61)(12), (62)(3), (62)(15), (63)(1), (63)(13), (64)(2), (64)(14), (65)(6), (65)(11), (66)(7), (66)(15)]
     ),
-    A_32 = xav_push_insts(A_31, (68)(), (75)()),
+    A_32 = xav_push_insts(A_31, [(68)(), (75)()]),
     A_33 = xav_gen_rr_ops([69, 78, 139], RrPairs, A_32),
     A_34 = xav_push_insts(
         A_33,
-        (70)(0, 0),
-        (70)(9, 224),
-        (70)(15, 65496),
-        (71)(0, 0),
-        (71)(216, 9),
-        (71)(65496, 15)
+        [(70)(0, 0), (70)(9, 224), (70)(15, 65496), (71)(0, 0), (71)(216, 9), (71)(65496, 15)]
     ),
     A_35 = xav_push_insts(
         A_34,
-        (72)(3, 0, 0),
-        (72)(4, 8, 12),
-        (72)(13, 0, 15),
-        (73)(0, 0, 1),
-        (73)(12, 16, 14),
-        (73)(5, 0, 9),
-        (74)(3, 0, 2),
-        (74)(12, 128, 15),
-        (74)(13, 0, 8)
+        [(72)(3, 0, 0), (72)(4, 8, 12), (72)(13, 0, 15), (73)(0, 0, 1), (73)(12, 16, 14), (73)(5, 0, 9), (74)(3, 0, 2), (74)(12, 128, 15), (74)(13, 0, 8)]
     ),
     A_36 = xav_gen_cmov_all(Ccs, A_35),
-    A_37 = xav_push_insts(A_36, (77)(0, 3, 8), (77)(8, 15, -128), (77)(12, 13, 100000)),
+    A_37 = xav_push_insts(A_36, [(77)(0, 3, 8), (77)(8, 15, -128), (77)(12, 13, 100000)]),
     A_38 = xav_gen_rr_ops([79, 80, 84, 92, 93], XPairs, A_37),
     A_39 = xav_gen_sse_mem(81, Xregs, MBases, MDisps, A_38),
     A_40 = xav_gen_rr_ops([82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102], XPairs, A_39),
@@ -5369,45 +5363,41 @@ xav_build_enc_code_ir() ->
     A_42 = xav_gen_sse_mem(96, Xregs, MBases, MDisps, A_41),
     A_43 = xav_gen_sse_mem(97, Xregs, MBases, MDisps, A_42),
     A_44 = xav_gen_sse_mem(98, Xregs, MBases, MDisps, A_43),
-    A_45 = xav_push_insts(A_44, (103)(), (104)(), (105)()),
+    A_45 = xav_push_insts(A_44, [(103)(), (104)(), (105)()]),
     A_46 = xav_gen_sse_mem(106, Xregs, MBases, MDisps, A_45),
     A_47 = xav_gen_sse_mem(107, Xregs, MBases, MDisps, A_46),
-    A_48 = xav_push_insts(A_47, (108)(0, 7, 8), (108)(8, 12, 15), (108)(15, 0, 12)),
-    A_49 = xav_push_insts(A_48, (109)(0, 7, 8), (109)(12, 15, 0), (109)(8, 8, 15)),
-    A_50 = xav_push_insts(A_49, (110)(0, 7, 8), (110)(8, 12, 15), (110)(15, 8, 0)),
+    A_48 = xav_push_insts(A_47, [(108)(0, 7, 8), (108)(8, 12, 15), (108)(15, 0, 12)]),
+    A_49 = xav_push_insts(A_48, [(109)(0, 7, 8), (109)(12, 15, 0), (109)(8, 8, 15)]),
+    A_50 = xav_push_insts(A_49, [(110)(0, 7, 8), (110)(8, 12, 15), (110)(15, 8, 0)]),
     A_51 = xav_gen_sse_mem(111, Xregs, MBases, MDisps, A_50),
-    A_52 = xav_push_insts(A_51, (112)(0, 7, 0), (112)(0, 7, 1), (112)(8, 15, 0), (112)(15, 12, 1)),
-    A_53 = xav_push_insts(A_52, (113)(0, 0, 0), (113)(8, 12, 15), (113)(15, 15, 15)),
+    A_52 = xav_push_insts(A_51, [(112)(0, 7, 0), (112)(0, 7, 1), (112)(8, 15, 0), (112)(15, 12, 1)]),
+    A_53 = xav_push_insts(A_52, [(113)(0, 0, 0), (113)(8, 12, 15), (113)(15, 15, 15)]),
     A_54 = xav_gen_sse_mem(114, Xregs, MBases, MDisps, A_53),
     A_55 = xav_gen_sse_mem(115, Xregs, MBases, MDisps, A_54),
     A_56 = xav_gen_rr_ops([116, 117, 118, 119, 132, 133], XPairs, A_55),
-    A_57 = xav_push_insts(A_56, (132)(4, 0), (132)(5, 8), (132)(13, 15)),
+    A_57 = xav_push_insts(A_56, [(132)(4, 0), (132)(5, 8), (132)(13, 15)]),
     A_58 = xav_push_insts(
         A_57,
-        (120)(0, 0, 1),
-        (120)(15, 4, 5),
-        (120)(8, 5, 12),
-        (120)(12, 12, 13),
-        (120)(14, 13, 15)
+        [(120)(0, 0, 1), (120)(15, 4, 5), (120)(8, 5, 12), (120)(12, 12, 13), (120)(14, 13, 15)]
     ),
     A_59 = xav_gen_sse_mem(121, Xregs, MBases, MDisps, A_58),
     A_60 = xav_gen_sse_mem(134, Xregs, MBases, MDisps, A_59),
     A_61 = xav_gen_sse_mem(135, Xregs, MBases, MDisps, A_60),
     A_62 = xav_gen_sse_mem(136, Xregs, MBases, MDisps, A_61),
     A_63 = xav_gen_aluri_ops([137], [0, 1, 3, 8, 12, 15], [0, 1, 7, 13, 16, 31], A_62),
-    A_64 = xav_push_insts(A_63, (138)(0), (138)(1), (138)(3), (138)(7), (138)(8), (138)(12), (138)(15)),
+    A_64 = xav_push_insts(A_63, [(138)(0), (138)(1), (138)(3), (138)(7), (138)(8), (138)(12), (138)(15)]),
     A_65 = xav_gen_sse_mem(122, Xregs, MBases, MDisps, A_64),
-    A_66 = xav_push_insts(A_65, (123)(0, 7, 8), (123)(8, 12, 15), (123)(15, 0, 12)),
-    A_67 = xav_push_insts(A_66, (124)(0, 7, 8), (124)(12, 15, 0), (124)(8, 8, 15)),
-    A_68 = xav_push_insts(A_67, (125)(0, 7, 8), (125)(8, 12, 15), (125)(15, 8, 0)),
+    A_66 = xav_push_insts(A_65, [(123)(0, 7, 8), (123)(8, 12, 15), (123)(15, 0, 12)]),
+    A_67 = xav_push_insts(A_66, [(124)(0, 7, 8), (124)(12, 15, 0), (124)(8, 8, 15)]),
+    A_68 = xav_push_insts(A_67, [(125)(0, 7, 8), (125)(8, 12, 15), (125)(15, 8, 0)]),
     A_69 = xav_gen_sse_mem(126, Xregs, MBases, MDisps, A_68),
     A_70 = xav_gen_sse_mem(127, Xregs, MBases, MDisps, A_69),
     A_71 = xav_gen_sse_mem(128, Xregs, MBases, MDisps, A_70),
-    A_72 = xav_push_insts(A_71, (129)(0, 7, 8), (129)(8, 12, 15), (129)(15, 0, 12)),
-    A_73 = xav_push_insts(A_72, (130)(0, 7, 8), (130)(12, 15, 0), (130)(8, 8, 15)),
-    A_74 = xav_push_insts(A_73, (131)(0, 7, 8), (131)(8, 12, 15), (131)(15, 8, 0)),
+    A_72 = xav_push_insts(A_71, [(129)(0, 7, 8), (129)(8, 12, 15), (129)(15, 0, 12)]),
+    A_73 = xav_push_insts(A_72, [(130)(0, 7, 8), (130)(12, 15, 0), (130)(8, 8, 15)]),
+    A_74 = xav_push_insts(A_73, [(131)(0, 7, 8), (131)(8, 12, 15), (131)(15, 8, 0)]),
     A_75 = xav_gen_r5_ops(Ccs, A_74),
-    A_76 = xav_push_insts(A_75, (21)(), (0)(".Lfar")),
+    A_76 = xav_push_insts(A_75, [(21)(), (0)(".Lfar")]),
     lists:reverse(A_76).
 
 %% Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
@@ -5427,9 +5417,9 @@ xav_collapse_ws_loop(S, I, N, PrevSp, Acc) ->
                 true ->
                     case al_truthy(PrevSp) of
                         true -> xav_collapse_ws_loop(S, al_wrap((I + 1)), N, true, Acc);
-                        false -> xav_collapse_ws_loop(S, al_wrap((I + 1)), N, true, [" " | Acc])
+                        false -> xav_collapse_ws_loop(S, al_wrap((I + 1)), N, true, al_cons(" ", Acc))
                     end;
-                false -> xav_collapse_ws_loop(S, al_wrap((I + 1)), N, nil, [bytes_byte(Cc) | Acc])
+                false -> xav_collapse_ws_loop(S, al_wrap((I + 1)), N, nil, al_cons(bytes_byte(Cc), Acc))
             end
     end.
 
@@ -5743,7 +5733,14 @@ xav_parse_objdump_p1(Lines, CurIdx, BaseAddr, A2i, Acc) ->
                                     Clean = xav_pre_clean_disasm(Body),
                                     case al_truthy(xav_is_nop_line_p(Clean)) of
                                         true -> xav_parse_objdump_p1(al_cdr(Lines), CurIdx, Base2, A2i2, Acc);
-                                        false -> xav_parse_objdump_p1(al_cdr(Lines), al_wrap((CurIdx + 1)), Base2, A2i2, [[Addr | Body] | Acc])
+                                        false ->
+                                            xav_parse_objdump_p1(
+                                                al_cdr(Lines),
+                                                al_wrap((CurIdx + 1)),
+                                                Base2,
+                                                A2i2,
+                                                al_cons(al_cons(Addr, Body), Acc)
+                                            )
                                     end
                                 end
                             end
@@ -5761,7 +5758,7 @@ xav_parse_objdump_p2(RawList, A2i, BaseAddr, Acc) ->
             {values, Ok, Norm, Err} = xav_norm_disasm_insn(Body, A2i, BaseAddr),
             case (Ok =:= nil orelse Ok =:= []) of
                 true -> {values, nil, nil, Err};
-                false -> xav_parse_objdump_p2(al_cdr(RawList), A2i, BaseAddr, [Norm | Acc])
+                false -> xav_parse_objdump_p2(al_cdr(RawList), A2i, BaseAddr, al_cons(Norm, Acc))
             end
     end.
 
@@ -5802,7 +5799,7 @@ xav_disasm_elf(Objdump, ElfPath) ->
     xav_bind_ok(
         fun xav_fail3/1,
         ((ok1(out1))(xav_run_cmd([Objdump, "-d", "-M", "intel", "--no-show-raw-insn", ElfPath], "objdump ELF"), out1))((pok1(ins1, err1))(xav_parse_objdump(xav_split_lines(out1)))),
-        case (not (ins1 =:= nil orelse ins1 =:= [])) of
+        [case (not (ins1 =:= nil orelse ins1 =:= [])) of
             true -> {values, true, ins1, nil};
             false ->
                 Raw = read_file(ElfPath),
@@ -5833,11 +5830,11 @@ xav_disasm_elf(Objdump, ElfPath) ->
                                         ],
                                         "objdump binary ELF"
                                     ), out2))(),
-                                    xav_parse_objdump(xav_split_lines(out2))
+                                    [xav_parse_objdump(xav_split_lines(out2))]
                                 )
                         end
                 end
-        end
+        end]
     ).
 
 %% Full Part B encoder cross-checker
@@ -5966,983 +5963,424 @@ xav_negative_tests() ->
         xav_neg_case(
             "neg-stack-unbalanced",
             nil,
-            [0, "xfn_neg1"],
-            [10, 7, 0],
-            [5, "e", ".L1"],
-            [18, 0],
-            [0, ".L1"],
-            [21]
+            [[0, "xfn_neg1"], [10, 7, 0], [5, "e", ".L1"], [18, 0], [0, ".L1"], [21]]
         ),
-        xav_neg_case("neg-stack-ret-non0", nil, [0, "xfn_neg2"], [18, 0], [21]),
-        xav_neg_case("neg-leaf-clobber-rbx", nil, [0, "xfn_neg3"], [4, 3, 8], [21]),
+        xav_neg_case("neg-stack-ret-non0", nil, [[0, "xfn_neg2"], [18, 0], [21]]),
+        xav_neg_case("neg-leaf-clobber-rbx", nil, [[0, "xfn_neg3"], [4, 3, 8], [21]]),
         xav_neg_case(
             "neg-framed-missing-r14-restore",
             nil,
-            [0, "xfn_neg4"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 14, 16],
-            [2, 15, 5, -32],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_neg4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 14, 16], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
-        xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [20, 7], [92, 0, 7], [96, 5, -40, 0]),
+        xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [[20, 7], [92, 0, 7], [96, 5, -40, 0]]),
         xav_neg_framed(
             "neg-raw-gpr-in-gc-slot-at-call",
             nil,
             "xfn_neg6",
             4,
-            [20, 7],
-            [92, 0, 7],
-            [93, 0, 0],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [92, 0, 7], [93, 0, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-load32-raw-in-gc-slot-at-call",
             nil,
             "xfn_neg6b",
             4,
-            [20, 7],
-            [135, 0, 7, 0],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [135, 0, 7, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-ror32-raw-in-gc-slot-at-call",
             nil,
             "xfn_neg6c",
             4,
-            [20, 7],
-            [4, 0, 8],
-            [137, 0, 3],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 8], [137, 0, 3], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-bswap32-raw-in-gc-slot-at-call",
             nil,
             "xfn_neg6d",
             4,
-            [20, 7],
-            [4, 0, 8],
-            [138, 0],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 8], [138, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-store32-taints-gc-slot-at-call",
             nil,
             "xfn_neg6e",
             4,
-            [20, 7],
-            [4, 0, 8],
-            [3, 5, -40, 0],
-            [136, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 8], [3, 5, -40, 0], [136, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-noalloc-calls-alloc",
             true,
             "xfn_neg7",
             0,
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_case(
             "neg-caller-saved-r9-clobber",
             nil,
-            [0, "xfn_foo"],
-            [4, 0, 8],
-            [21],
-            [0, "xfn_neg8"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 9, 8],
-            [9, "xfn_foo"],
-            [23, 0, 9],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg8"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 8], [9, "xfn_foo"], [23, 0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-caller-saved-xmm12-clobber",
             nil,
-            [0, "xfn_foo"],
-            [4, 0, 8],
-            [21],
-            [0, "xfn_neg9"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [92, 12, 7],
-            [9, "xfn_foo"],
-            [92, 0, 0],
-            [86, 0, 12],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg9"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [92, 12, 7], [9, "xfn_foo"], [92, 0, 0], [86, 0, 12], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
-        xav_neg_case("neg-sib-idx-rsp", nil, [0, "xfn_neg10"], [44, 0, 3, 4], [21]),
-        xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [4, 0, 0], [3, 5, 8, 0]),
-        xav_neg_framed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, [9, "rt_sandbox_tick"], [4, 13, 0]),
-        xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [0, "xfn_neg13"], [4, 5, 8], [21]),
+        xav_neg_case("neg-sib-idx-rsp", nil, [[0, "xfn_neg10"], [44, 0, 3, 4], [21]]),
+        xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [[4, 0, 0], [3, 5, 8, 0]]),
+        xav_neg_framed(
+            "neg-c1-sandbox-tick-dead",
+            nil,
+            "xfn_neg12",
+            3,
+            [[9, "rt_sandbox_tick"], [4, 13, 0]]
+        ),
+        xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [[0, "xfn_neg13"], [4, 5, 8], [21]]),
         xav_neg_case(
             "neg-c2-unsaved-rbx-restore",
             nil,
-            [0, "xfn_neg14"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 0],
-            [18, 14],
-            [18, 15],
-            [4, 3, 16],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_neg14"], [18, 5], [1, 5, 4], [20, 3], [18, 0], [18, 14], [18, 15], [4, 3, 16], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-c2-push-before-rbp",
             nil,
-            [0, "xfn_neg15"],
-            [18, 0],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_neg15"], [18, 0], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-c3-pre-prodone-retaddr",
             nil,
-            [0, "xfn_neg16"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [4, 0, 0],
-            [3, 5, 8, 0],
-            [18, 15],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_neg16"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [4, 0, 0], [3, 5, 8, 0], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
-        xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [4, 1, 1], [4, 0, 0], [45, 5, 1, 0]),
-        xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [4, 0, 0], [3, 4, 40, 0]),
+        xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [[4, 1, 1], [4, 0, 0], [45, 5, 1, 0]]),
+        xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [[4, 0, 0], [3, 4, 40, 0]]),
         xav_neg_framed(
             "neg-c3-32b-overflow",
             nil,
             "xfn_neg19",
             3,
-            [12, 4, 8],
-            [113, 0, 0, 0],
-            [107, 5, -40, 0]
+            [[12, 4, 8], [113, 0, 0, 0], [107, 5, -40, 0]]
         ),
         xav_neg_framed(
             "neg-c4-nslots-too-big",
             nil,
             "xfn_neg20",
             100,
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-c4-push-raw-gc",
             nil,
             "xfn_neg21",
             4,
-            [92, 0, 7],
-            [93, 0, 0],
-            [18, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[92, 0, 7], [93, 0, 0], [18, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-c4-launder-raw-add",
             nil,
             "xfn_neg22",
             4,
-            [20, 7],
-            [92, 0, 7],
-            [93, 0, 0],
-            [11, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [92, 0, 7], [93, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_case(
             "neg-c5-noalloc-gap",
             true,
-            [0, "xfn_neg23"],
-            [18, 5],
-            [1, 5, 4],
-            [4, 0, 0],
-            [20, 0],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_neg23"], [18, 5], [1, 5, 4], [4, 0, 0], [20, 0], [18, 3], [18, 14], [18, 15], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-c6-fallthrough-eof",
             nil,
-            [0, "xfn_neg24"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 0, 8]
+            [[0, "xfn_neg24"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 0, 8]]
         ),
         xav_neg_case(
             "neg-c6-call-dead-label",
             nil,
-            [0, "xfn_victim"],
-            [4, 0, 8],
-            [21],
-            [0, ".Lsecret"],
-            [4, 13, 0],
-            [21],
-            [0, "xfn_neg25"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [9, ".Lsecret"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_victim"], [4, 0, 8], [21], [0, ".Lsecret"], [4, 13, 0], [21], [0, "xfn_neg25"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [9, ".Lsecret"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_framed(
             "neg-h1-axpy-xmm8",
             nil,
             "xfn_neg26",
             3,
-            [92, 8, 7],
-            [9, "rt_b_f64_vec_axpy"],
-            [92, 0, 0],
-            [86, 0, 8]
+            [[92, 8, 7], [9, "rt_b_f64_vec_axpy"], [92, 0, 0], [86, 0, 8]]
         ),
         xav_neg_case(
             "neg-h2-user-call-rdx",
             nil,
-            [0, "xfn_foo"],
-            [4, 0, 8],
-            [21],
-            [0, "xfn_neg27"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 2, 16],
-            [9, "xfn_foo"],
-            [23, 0, 2],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg27"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 2, 16], [9, "xfn_foo"], [23, 0, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
-        xav_neg_case("neg-h3-r12-rewind", nil, [0, "xfn_neg28"], [12, 12, 65536], [21]),
+        xav_neg_case("neg-h3-r12-rewind", nil, [[0, "xfn_neg28"], [12, 12, 65536], [21]]),
         xav_neg_framed(
             "neg-h3-r12-stale-gc",
             nil,
             "xfn_neg29",
             3,
-            [1, 3, 12],
-            [11, 3, 16],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [1, 12, 3]
+            [[1, 3, 12], [11, 3, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [1, 12, 3]]
         ),
         xav_neg_case(
             "neg-f1-unframed-gc-call",
             nil,
-            [0, "xfn_neg30"],
-            [12, 4, 8],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [11, 4, 8],
-            [21]
+            [[0, "xfn_neg30"], [12, 4, 8], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [11, 4, 8], [21]]
         ),
         xav_neg_case(
             "neg-f1-f64-at-call",
             true,
-            [0, "xfn_neg31$f64"],
-            [12, 4, 8],
-            [9, "rt_b_at"],
-            [11, 4, 8],
-            [21]
+            [[0, "xfn_neg31$f64"], [12, 4, 8], [9, "rt_b_at"], [11, 4, 8], [21]]
         ),
-        xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [92, 0, 7], [9, "rt_b_at"], [86, 0, 0]),
+        xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [[92, 0, 7], [9, "rt_b_at"], [86, 0, 0]]),
         xav_neg_framed(
             "neg-f3-raw-imm-gc-slot",
             nil,
             "xfn_neg33",
             4,
-            [20, 7],
-            [4, 0, 5],
-            [3, 5, -40, 0],
-            [9, "rt_gc"]
+            [[20, 7], [4, 0, 5], [3, 5, -40, 0], [9, "rt_gc"]]
         ),
         xav_neg_framed(
             "neg-f3-push-pop-raw-rbx",
             nil,
             "xfn_neg34",
             4,
-            [20, 7],
-            [36, 3, 1],
-            [18, 3],
-            [19, 3],
-            [9, "rt_gc"]
+            [[20, 7], [36, 3, 1], [18, 3], [19, 3], [9, "rt_gc"]]
         ),
         xav_neg_framed(
             "neg-f3-syscall-raw-gc",
             nil,
             "xfn_neg35",
             4,
-            [20, 7],
-            [4, 0, 24],
-            [53],
-            [3, 5, -40, 0],
-            [9, "rt_gc"]
+            [[20, 7], [4, 0, 24], [53], [3, 5, -40, 0], [9, "rt_gc"]]
         ),
         xav_neg_case(
             "neg-f4-rt-gadget-lbl",
             nil,
-            [0, "xfn_neg36"],
-            [4, 0, 8],
-            [21],
-            [0, "rt_evil"],
-            [4, 13, 0],
-            [21]
+            [[0, "xfn_neg36"], [4, 0, 8], [21], [0, "rt_evil"], [4, 13, 0], [21]]
         ),
         xav_neg_case(
             "neg-f4-empty-jtbl-spoof",
             nil,
-            [0, "xfn_neg37"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [15, 10, "xfn_other.Lctbl_0"],
-            [44, 0, 10, 1],
-            [60, 0]
+            [[0, "xfn_neg37"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 10, "xfn_other.Lctbl_0"], [44, 0, 10, 1], [60, 0]]
         ),
         xav_neg_framed(
             "neg-f3-lea-r10-raw",
             nil,
             "xfn_neg38",
             4,
-            [20, 7],
-            [36, 10, 3],
-            [14, 3, 10, 1],
-            [9, "rt_gc"]
+            [[20, 7], [36, 10, 3], [14, 3, 10, 1], [9, "rt_gc"]]
         ),
         xav_neg_framed(
             "neg-f3-imul-raw-imm",
             nil,
             "xfn_neg39",
             4,
-            [20, 7],
-            [4, 0, 13],
-            [4, 1, 5],
-            [36, 0, 3],
-            [37, 0, 1],
-            [3, 5, -40, 0],
-            [9, "rt_gc"]
+            [[20, 7], [4, 0, 13], [4, 1, 5], [36, 0, 3], [37, 0, 1], [3, 5, -40, 0], [9, "rt_gc"]]
         ),
         xav_neg_framed(
             "neg-map-keys-xmm-clobber",
             nil,
             "xfn_neg40",
             3,
-            [92, 0, 7],
-            [9, "rt_b_map_keys"],
-            [86, 0, 0]
+            [[92, 0, 7], [9, "rt_b_map_keys"], [86, 0, 0]]
         ),
         xav_neg_case(
             "neg-r5-8-push-r15",
             nil,
-            [0, "xfn_clobber_r15_via_push"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [11, 4, 8],
-            [4, 0, 7992],
-            [18, 0],
-            [4, 15, 0],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_clobber_r15_via_push"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [11, 4, 8], [4, 0, 7992], [18, 0], [4, 15, 0], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-r5-8-nslots-smash",
             nil,
-            [0, "xfn_smash_nslots"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 4],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [20, 7],
-            [11, 4, 40],
-            [20, 999999],
-            [12, 4, 24],
-            [20, 7],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_smash_nslots"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [11, 4, 40], [20, 999999], [12, 4, 24], [20, 7], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
-        xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [19, 0], [18, 0]),
+        xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [[19, 0], [18, 0]]),
         xav_neg_framed(
             "neg-r5-9-corrupt-gc-ptr",
             nil,
             "xfn_corrupt_gc_ptr",
             4,
-            [20, 7],
-            [4, 0, 0],
-            [11, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_case(
             "neg-r5-9-codeptr-gc",
             nil,
-            [0, "xfn_other"],
-            [4, 0, 0],
-            [21],
-            [0, "xfn_codeptr_gc"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 4],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [20, 7],
-            [15, 0, "xfn_other"],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_other"], [4, 0, 0], [21], [0, "xfn_codeptr_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-r5-9-codeptr-add4-gc",
             nil,
-            [0, "xfn_other2"],
-            [4, 0, 0],
-            [21],
-            [0, "xfn_codeptr_add4_gc"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 4],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [20, 7],
-            [15, 0, "xfn_other2"],
-            [11, 0, 4],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_other2"], [4, 0, 0], [21], [0, "xfn_codeptr_add4_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other2"], [11, 0, 4], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_framed(
             "neg-r5-9-lea-rm-forge-gc",
             nil,
             "xfn_lea_rm_forge",
             4,
-            [20, 7],
-            [4, 0, 0],
-            [14, 0, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 0], [14, 0, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_case(
             "neg-rev-h1-epilogue-add-rsp-rbp",
             nil,
-            [0, "xfn_rev_h1a"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [11, 4, 8],
-            [4, 0, 0],
-            [18, 0],
-            [19, 5],
-            [21]
+            [[0, "xfn_rev_h1a"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [4, 0, 0], [18, 0], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-rev-h1-preframe-pop-rbp",
             nil,
-            [0, "xfn_rev_h1b"],
-            [18, 5],
-            [19, 0],
-            [18, 0],
-            [19, 5],
-            [21]
+            [[0, "xfn_rev_h1b"], [18, 5], [19, 0], [18, 0], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-rev-h2-incomplete-pro-pushi",
             nil,
-            [0, "xfn_rev_h2a"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [20, 1],
-            [18, 14],
-            [18, 15],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_rev_h2a"], [18, 5], [1, 5, 4], [20, 3], [20, 1], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_case(
             "neg-rev-h2-incomplete-pro-raw-push",
             nil,
-            [0, "xfn_rev_h2b"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 0],
-            [18, 15],
-            [2, 15, 5, -32],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_rev_h2b"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 0], [18, 15], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_framed(
             "neg-rev-h3-and-ri-tag-forge",
             nil,
             "xfn_rev_h3a",
             4,
-            [20, 7],
-            [4, 0, 7],
-            [31, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 7], [31, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-rev-h3-not-r-tag-forge",
             nil,
             "xfn_rev_h3b",
             4,
-            [20, 7],
-            [4, 0, 8],
-            [62, 0],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 8], [62, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-rev-h3-neg-nil-tag-forge",
             nil,
             "xfn_rev_h3c",
             4,
-            [20, 7],
-            [4, 0, 7],
-            [61, 0],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 7], [61, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-rev-h3-sub-rr-nil-tag-forge",
             nil,
             "xfn_rev_h3d",
             4,
-            [20, 7],
-            [4, 0, 8],
-            [4, 1, 7],
-            [24, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 8], [4, 1, 7], [24, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_case(
             "neg-rev-m2-xstr-code-fn",
             nil,
-            [0, "xstr_fake_code"],
-            [4, 0, 0],
-            [21],
-            [0, "xfn_rev_m2a"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 4],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [20, 7],
-            [15, 0, "xstr_fake_code"],
-            [11, 0, 2],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xstr_fake_code"], [4, 0, 0], [21], [0, "xfn_rev_m2a"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xstr_fake_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_neg_framed(
             "neg-rev-m2-xstr-local-lbl",
             nil,
             "xfn_rev_m2b",
             4,
-            [20, 7],
-            [0, "xstr_local_code"],
-            [15, 0, "xstr_local_code"],
-            [11, 0, 2],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [0, "xstr_local_code"], [15, 0, "xstr_local_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-gcd-count-covers-uninit",
             nil,
             "xfn_neggcd1",
             3,
-            [12, 4, 16],
-            [142, 5, -8, 4],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-gcd-count-covers-stale",
             nil,
             "xfn_neggcd2",
             3,
-            [12, 4, 16],
-            [4, 0, 8],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [142, 5, -8, 4],
-            [9, "rt_b_cons"]
+            [[12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"]]
         ),
-        xav_neg_framed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, [12, 4, 16], [142, 5, -8, 2]),
-        xav_neg_framed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, [142, 5, -8, 4]),
+        xav_neg_framed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, [[12, 4, 16], [142, 5, -8, 2]]),
+        xav_neg_framed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, [[142, 5, -8, 4]]),
         xav_neg_framed(
             "neg-gcd-live-slot-uncounted",
             nil,
             "xfn_neggcd5",
             3,
-            [12, 4, 16],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 0, 5, -40]
+            [[12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40]]
         ),
-        xav_neg_framed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, [12, 4, 16], [2, 0, 5, -40]),
+        xav_neg_framed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, [[12, 4, 16], [2, 0, 5, -40]]),
         xav_neg_framed(
             "neg-gcd-merge-raw-in-scanned-slot",
             nil,
             "xfn_neggcd7",
             3,
-            [12, 4, 16],
-            [142, 5, -40, 7],
-            [10, 7, 0],
-            [5, "e", ".Lgcd7"],
-            [142, 5, -8, 4],
-            [0, ".Lgcd7"],
-            [4, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", ".Lgcd7"], [142, 5, -8, 4], [0, ".Lgcd7"], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-gcd-staged-outside-window",
             nil,
             "xfn_neggcd8",
             3,
-            [12, 4, 16],
-            [142, 5, -40, 7],
-            [142, 5, -48, 7],
-            [14, 6, 5, -48],
-            [4, 7, 2],
-            [9, "rt_b_list"]
+            [[12, 4, 16], [142, 5, -40, 7], [142, 5, -48, 7], [14, 6, 5, -48], [4, 7, 2], [9, "rt_b_list"]]
         ),
-        xav_neg_framed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, [12, 4, 512], [142, 5, -8, 55]),
+        xav_neg_framed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, [[12, 4, 512], [142, 5, -8, 55]]),
         xav_neg_framed(
             "neg-gcd-count-covers-raw-float",
             nil,
             "xfn_neggcd10",
             3,
-            [12, 4, 16],
-            [92, 0, 7],
-            [96, 4, 8, 0],
-            [142, 5, -8, 4],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[12, 4, 16], [92, 0, 7], [96, 4, 8, 0], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-gcd-movss-uninit-read",
             nil,
             "xfn_neggcd11",
             3,
-            [12, 4, 16],
-            [92, 0, 7],
-            [115, 4, 8, 0],
-            [2, 0, 5, -40]
+            [[12, 4, 16], [92, 0, 7], [115, 4, 8, 0], [2, 0, 5, -40]]
         ),
         xav_neg_framed(
             "neg-gcd-unaligned-movsd-uninit-read",
             nil,
             "xfn_neggcd12",
             3,
-            [12, 4, 16],
-            [92, 0, 7],
-            [96, 5, -44, 0],
-            [2, 0, 5, -48]
+            [[12, 4, 16], [92, 0, 7], [96, 5, -44, 0], [2, 0, 5, -48]]
         ),
         xav_neg_framed(
             "neg-gcd-stale-movss-launder",
             nil,
             "xfn_neggcd13",
             3,
-            [12, 4, 16],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [3, 5, -48, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [92, 0, 0],
-            [115, 5, -48, 0],
-            [2, 1, 5, -48]
+            [[12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -48, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [115, 5, -48, 0], [2, 1, 5, -48]]
         ),
         xav_neg_framed(
             "neg-gcd-partial-gpr-below-window",
             nil,
             "xfn_neggcd14",
             3,
-            [12, 4, 16],
-            [4, 0, 8],
-            [3, 5, -40, 0],
-            [4, 1, 12345],
-            [136, 5, -40, 1],
-            [142, 5, -8, 4],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 1, 12345], [136, 5, -40, 1], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-gcd-unaligned-gpr-below-window",
             nil,
             "xfn_neggcd15",
             3,
-            [12, 4, 16],
-            [4, 0, 8],
-            [3, 5, -40, 0],
-            [3, 5, -48, 0],
-            [4, 1, 12345],
-            [3, 5, -44, 1],
-            [142, 5, -8, 5],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [3, 5, -48, 0], [4, 1, 12345], [3, 5, -44, 1], [142, 5, -8, 5], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-n20-or-clobbered-alias",
             nil,
             "xfn_negn20a",
             4,
-            [20, 7],
-            [4, 0, 8],
-            [4, 6, 8],
-            [1, 7, 0],
-            [4, 7, 7],
-            [25, 0, 6],
-            [13, 0, 7],
-            [5, "ne", "rt_err_not_num"],
-            [1, 0, 7],
-            [23, 0, 6],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 8], [4, 6, 8], [1, 7, 0], [4, 7, 7], [25, 0, 6], [13, 0, 7], [5, "ne", "rt_err_not_num"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-n20-add-not-or-guard",
             nil,
             "xfn_negn20b",
             4,
-            [20, 7],
-            [4, 0, 7],
-            [4, 6, 8],
-            [1, 7, 0],
-            [23, 0, 6],
-            [13, 0, 7],
-            [5, "ne", "rt_err_not_num"],
-            [1, 0, 7],
-            [23, 0, 6],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 7], [4, 6, 8], [1, 7, 0], [23, 0, 6], [13, 0, 7], [5, "ne", "rt_err_not_num"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-n20-wrong-edge-je",
             nil,
             "xfn_negn20c",
             4,
-            [20, 7],
-            [4, 0, 7],
-            [4, 6, 8],
-            [1, 7, 0],
-            [25, 0, 6],
-            [13, 0, 7],
-            [5, "e", ".Ln20c_ok"],
-            [1, 0, 7],
-            [23, 0, 6],
-            [3, 5, -40, 0],
-            [0, ".Ln20c_ok"],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 7], [4, 6, 8], [1, 7, 0], [25, 0, 6], [13, 0, 7], [5, "e", ".Ln20c_ok"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [0, ".Ln20c_ok"], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         ),
         xav_neg_framed(
             "neg-n20-test-mask6-incomplete",
             nil,
             "xfn_negn20d",
             4,
-            [20, 7],
-            [4, 0, 7],
-            [4, 6, 8],
-            [1, 7, 0],
-            [25, 0, 6],
-            [13, 0, 6],
-            [5, "ne", "rt_err_not_num"],
-            [1, 0, 7],
-            [23, 0, 6],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"]
+            [[20, 7], [4, 0, 7], [4, 6, 8], [1, 7, 0], [25, 0, 6], [13, 0, 6], [5, "ne", "rt_err_not_num"], [1, 0, 7], [23, 0, 6], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]]
         )
     ].
 
@@ -6981,7 +6419,7 @@ xav_run_neg_tests_rt_loop(Tests, RtTbls, Cnt, Verbose, LogsRev) ->
                 true -> {values, nil, Cnt, lists:reverse(LogsRev), ("negative test FAILED to reject: " ++ Name)};
                 false ->
                     Nlogs = case al_truthy(Verbose) of
-                        true -> [("  [REJECT OK] " ++ Name ++ ": " ++ Msg) | LogsRev];
+                        true -> al_cons(("  [REJECT OK] " ++ Name ++ ": " ++ Msg), LogsRev);
                         false -> LogsRev
                     end,
                     xav_run_neg_tests_rt_loop(al_cdr(Tests), RtTbls, al_wrap((Cnt + 1)), Verbose, Nlogs)
@@ -7011,10 +6449,10 @@ xav_run_neg_tests_loop(Tests, Cnt, Verbose) ->
 % -spec xav_self_test_targets() -> xai_str_pair_list().
 xav_self_test_targets() ->
     [
-        ["verif_targets" | "bench/verify/verif_targets.aln"],
-        ["mini_alien" | "bench/mini_alien.aln"],
-        ["xa_fuzz" | "tools/xa_fuzz.aln"],
-        ["xa_stdlib" | "src/xa_stdlib.aln"]
+        al_cons("verif_targets", "bench/verify/verif_targets.aln"),
+        al_cons("mini_alien", "bench/mini_alien.aln"),
+        al_cons("xa_fuzz", "tools/xa_fuzz.aln"),
+        al_cons("xa_stdlib", "src/xa_stdlib.aln")
     ].
 
 %% Dump and verify -O1 and -O2 live IR for each positive self-test target program.
@@ -7179,13 +6617,13 @@ xav_air_split_clauses_loop(Xs, Args, Cls) ->
             case al_truthy(xav_air_tail_clause_p(X)) of
                 true -> case ((xav_list_len(X) < 1) orelse (not al_truthy(xav_air_clauses_proper_p(al_cdr(X))))) of
                     true -> {values, nil, nil, nil, "malformed AIR tail clause (dotted tail)"};
-                    false -> xav_air_split_clauses_loop(al_cdr(Xs), Args, [X | Cls])
+                    false -> xav_air_split_clauses_loop(al_cdr(Xs), Args, al_cons(X, Cls))
                 end;
                 false -> case ((is_list(X) andalso X =/= []) andalso
                     ((xav_air_id(al_car(X)) =:= "blk") orelse (xav_air_id(al_car(X)) =:= "default")) andalso
                     (xav_list_len(X) < 2)) of
                     true -> {values, nil, nil, nil, "malformed AIR block/default operand (dotted tail)"};
-                    false -> xav_air_split_clauses_loop(al_cdr(Xs), [X | Args], Cls)
+                    false -> xav_air_split_clauses_loop(al_cdr(Xs), al_cons(X, Args), Cls)
                 end
             end
         end
@@ -7284,12 +6722,12 @@ xav_air_parse_params_loop(Ps, Acc) ->
             true -> {values, nil, nil, "malformed AIR parameter list (dotted tail)"};
             false -> P = al_car(Ps),
             case (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (not (P =:= true))) of
-                true -> xav_air_parse_params_loop(al_cdr(Ps), [[al_str(P) | "val"] | Acc]);
+                true -> xav_air_parse_params_loop(al_cdr(Ps), al_cons(al_cons(al_str(P), "val"), Acc));
                 false -> case ((is_list(P) andalso P =/= []) andalso (xav_list_len(P) >= 2)) of
                     true -> Nm = xav_air_id(al_nth(0, P)),
                     case ((Nm =:= nil orelse Nm =:= []) orelse (Nm =:= "t")) of
                         true -> {values, nil, nil, "invalid AIR parameter name"};
-                        false -> xav_air_parse_params_loop(al_cdr(Ps), [[Nm | xav_air_type_str(al_nth(1, P))] | Acc])
+                        false -> xav_air_parse_params_loop(al_cdr(Ps), al_cons(al_cons(Nm, xav_air_type_str(al_nth(1, P))), Acc))
                     end;
                     false -> {values, nil, nil, "malformed AIR parameter"}
                 end
@@ -7309,7 +6747,7 @@ xav_air_parse_dsts(Dspec) ->
                     Nm = xav_air_id(al_nth(0, Dspec)),
                     case ((Nm =:= nil orelse Nm =:= []) orelse (Nm =:= "t")) of
                         true -> {values, nil, nil, "invalid '=' destination name"};
-                        false -> {values, true, [[Nm | xav_air_type_str(al_nth(1, Dspec))]], nil}
+                        false -> {values, true, [al_cons(Nm, xav_air_type_str(al_nth(1, Dspec)))], nil}
                     end
             end
         end
@@ -7367,7 +6805,7 @@ xav_air_parse_blk_ref(X) ->
         false -> case ((is_list(X) andalso X =/= []) andalso
             (xav_list_len(X) >= 1) andalso
             (not al_null(xav_air_id(al_car(X))))) of
-            true -> {values, true, [xav_air_id(al_car(X)) | al_cdr(X)], nil};
+            true -> {values, true, al_cons(xav_air_id(al_car(X)), al_cdr(X)), nil};
             false -> {values, nil, nil, "malformed block reference"}
         end
     end.
@@ -7378,7 +6816,7 @@ xav_air_opnd_vars(X, Acc) ->
     case ((X =:= nil orelse X =:= []) orelse (X =:= true) orelse is_number(X) orelse is_list(X)) of
         true -> Acc;
         false -> case is_atom(X) of
-            true -> [al_str(X) | Acc];
+            true -> al_cons(al_str(X), Acc);
             false -> case (is_list(X) andalso X =/= []) of
                 true -> H = xav_air_id(al_car(X)),
                 case ((H =:= "i") orelse
@@ -7441,7 +6879,7 @@ xav_air_collect_blk_opnds_loop(Args, Acc) ->
                         al_cdr(Args),
                         case (Bn =:= nil orelse Bn =:= []) of
                             true -> Acc;
-                            false -> [[Bn | al_cdr(al_cdr(X))] | Acc]
+                            false -> al_cons(al_cons(Bn, al_cdr(al_cdr(X))), Acc)
                         end
                     );
                 false -> xav_air_collect_blk_opnds_loop(al_cdr(Args), Acc)
@@ -7462,7 +6900,7 @@ xav_air_parse_sw_arms(Arms, Acc) ->
                     {values, OkR, Bref, ErrR} = xav_air_parse_blk_ref(al_nth(1, A)),
                     case (OkR =:= nil orelse OkR =:= []) of
                         true -> {values, nil, nil, ErrR};
-                        false -> xav_air_parse_sw_arms(al_cdr(Arms), [Bref | Acc])
+                        false -> xav_air_parse_sw_arms(al_cdr(Arms), al_cons(Bref, Acc))
                     end
             end
         end
@@ -7482,7 +6920,7 @@ xav_air_term_info(Term) ->
                 Bargs = al_cdr(Args),
                 case (Bn =:= nil orelse Bn =:= []) of
                     true -> {values, nil, nil, nil, "jump target must be block name"};
-                    false -> {values, true, [[Bn | Bargs]], xav_air_opnds_vars_loop(Bargs, nil), nil}
+                    false -> {values, true, [al_cons(Bn, Bargs)], xav_air_opnds_vars_loop(Bargs, nil), nil}
                 end
         end;
         false -> case (Op =:= "br") of
@@ -7527,7 +6965,7 @@ xav_air_term_info(Term) ->
                                         case (OkD =:= nil orelse OkD =:= []) of
                                             true -> {values, nil, nil, nil, ("switch default target: " ++ ErrD)};
                                             false ->
-                                                Tgts = [Dref | Arefs],
+                                                Tgts = al_cons(Dref, Arefs),
                                                 V0_1 = xav_air_opnd_vars(ValOp, nil),
                                                 Vs = xav_air_collect_tgts_vars(Tgts, V0_1),
                                                 {values, true, Tgts, Vs, nil}
@@ -7584,7 +7022,7 @@ xav_air_parse_blk_body(Forms, InstsAcc, FnName, Bname) ->
                             true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": malformed block body (dotted tail)")};
                             false -> case ((not al_truthy(HasDsts)) andalso al_truthy(xav_air_term_op_p(Op))) of
                                 true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": terminator '" ++ Op ++ "' in middle of block")};
-                                false -> xav_air_parse_blk_body(Rem, [Pi | InstsAcc], FnName, Bname)
+                                false -> xav_air_parse_blk_body(Rem, al_cons(Pi, InstsAcc), FnName, Bname)
                             end
                         end
                     end
@@ -7673,10 +7111,10 @@ xav_air_parse_blocks_loop(Forms, Bid, Blks, B2i, B2a, B2h, FnName) ->
                                                     xav_air_parse_blocks_loop(
                                                         al_cdr(Forms),
                                                         al_wrap((Bid + 1)),
-                                                        [[Bid, Bname, Bparams, Insts, Term] | Blks],
+                                                        al_cons([Bid, Bname, Bparams, Insts, Term], Blks),
                                                         al_put(B2i, Bname, Bid),
                                                         al_put(B2a, Bname, xav_list_len(Bparams)),
-                                                        al_put(B2h, Bname, [IsHnd | AllVal]),
+                                                        al_put(B2h, Bname, al_cons(IsHnd, AllVal)),
                                                         FnName
                                                     )
                                             end
@@ -7718,7 +7156,7 @@ xav_air_check_tgt_list(Tgts, B2i, B2a, B2h, FnName, Bname, AllowOmitP, SuccsAcc)
                                 FnName,
                                 Bname,
                                 AllowOmitP,
-                                [maps:get(Tn, B2i, nil) | SuccsAcc]
+                                al_cons(maps:get(Tn, B2i, nil), SuccsAcc)
                             )
                         end
                     end
@@ -7741,7 +7179,7 @@ xav_air_collect_inst_blk_refs(Insts, Acc) ->
 % -spec xav_air_partition_inst_blk_refs(list(), list({string(), list()}), list({string(), list()})) -> {list({string(), list()}), list({string(), list()})}.
 xav_air_partition_inst_blk_refs(Insts, Hacc, Oacc) ->
     case (Insts =:= nil orelse Insts =:= []) of
-        true -> [Hacc | Oacc];
+        true -> al_cons(Hacc, Oacc);
         false ->
             Ins = al_car(Insts),
             Op = al_nth(1, Ins),
@@ -7794,7 +7232,7 @@ xav_air_add_preds(Sids, FromB, PredsM) ->
         false ->
             Sb = al_car(Sids),
             Cur = al_map_get_or(PredsM, Sb, nil),
-            xav_air_add_preds(al_cdr(Sids), FromB, al_put(PredsM, Sb, [FromB | Cur]))
+            xav_air_add_preds(al_cdr(Sids), FromB, al_put(PredsM, Sb, al_cons(FromB, Cur)))
     end.
 
 %% Reachability BFS/DFS from entry block 0
@@ -7918,13 +7356,19 @@ xav_air_rpo_loop(Stk, SuccsM, Vis, Po) ->
             B = al_car(Top),
             Srem = al_cdr(Top),
             case (Srem =:= nil orelse Srem =:= []) of
-                true -> xav_air_rpo_loop(al_cdr(Stk), SuccsM, Vis, [B | Po]);
+                true -> xav_air_rpo_loop(al_cdr(Stk), SuccsM, Vis, al_cons(B, Po));
                 false ->
                     S = al_car(Srem),
-                    Stk1 = [[B | al_cdr(Srem)] | al_cdr(Stk)],
+                    Stk1 = al_cons(al_cons(B, al_cdr(Srem)), al_cdr(Stk)),
                     case maps:is_key(S, Vis) of
                         true -> xav_air_rpo_loop(Stk1, SuccsM, Vis, Po);
-                        false -> xav_air_rpo_loop([[S | al_map_get_or(SuccsM, S, nil)] | Stk1], SuccsM, al_put(Vis, S, true), Po)
+                        false ->
+                            xav_air_rpo_loop(
+                                al_cons(al_cons(S, al_map_get_or(SuccsM, S, nil)), Stk1),
+                                SuccsM,
+                                al_put(Vis, S, true),
+                                Po
+                            )
                     end
             end
     end.
@@ -8177,7 +7621,7 @@ xav_air_p1_check_call_args(Vars, Defd, Op, FnName, Bname) ->
 % -spec xav_air_p1_add_dsts(xai_str_pair_list(), string(), xai_str_set(), xai_str_set()) -> {xai_str_set(), xai_str_set()}.
 xav_air_p1_add_dsts(Dsts, Op, Defd, Untag) ->
     case (Dsts =:= nil orelse Dsts =:= []) of
-        true -> [Defd | Untag];
+        true -> al_cons(Defd, Untag);
         false ->
             D = al_car(Dsts),
             Nm = al_car(D),
@@ -8313,13 +7757,13 @@ xav_air_p1_prop_succs(Sids, OutSt, IsHandlerP, InM, Wl) ->
                 false -> OutSt
             end,
             case (not maps:is_key(Sb, InM)) of
-                true -> xav_air_p1_prop_succs(al_cdr(Sids), OutSt, IsHandlerP, al_put(InM, Sb, Est), [Sb | Wl]);
+                true -> xav_air_p1_prop_succs(al_cdr(Sids), OutSt, IsHandlerP, al_put(InM, Sb, Est), al_cons(Sb, Wl));
                 false ->
                     Old = maps:get(Sb, InM, nil),
                     Mrg = xav_air_p1_st_merge(Old, Est),
                     case al_truthy(xav_air_p1_st_eq_p(Old, Mrg)) of
                         true -> xav_air_p1_prop_succs(al_cdr(Sids), OutSt, IsHandlerP, InM, Wl);
-                        false -> xav_air_p1_prop_succs(al_cdr(Sids), OutSt, IsHandlerP, al_put(InM, Sb, Mrg), [Sb | Wl])
+                        false -> xav_air_p1_prop_succs(al_cdr(Sids), OutSt, IsHandlerP, al_put(InM, Sb, Mrg), al_cons(Sb, Wl))
                     end
             end
     end.
@@ -8413,7 +7857,7 @@ xav_air_p1_wl_loop(Wl, BlkM, B2i, FnEffMap, InM, FnName, Steps) ->
 xav_air_tgts_to_ids(Tgts, B2i, Acc) ->
     case (Tgts =:= nil orelse Tgts =:= []) of
         true -> lists:reverse(Acc);
-        false -> xav_air_tgts_to_ids(al_cdr(Tgts), B2i, [maps:get(al_car(al_car(Tgts)), B2i, nil) | Acc])
+        false -> xav_air_tgts_to_ids(al_cdr(Tgts), B2i, al_cons(maps:get(al_car(al_car(Tgts)), B2i, nil), Acc))
     end.
 
 %% Build a block-ID-to-block-record lookup map for O(1) block access during worklist verification.
@@ -8469,7 +7913,7 @@ xav_air_verify_fn_form(Fform, FnEffMap) ->
                                             case (OkD =:= nil orelse OkD =:= []) of
                                                 true -> {values, nil, ErrD};
                                                 false ->
-                                                    {values, Rpo, Reach} = xav_air_rpo_loop([[0 | al_map_get_or(SuccsM, 0, nil)]], SuccsM, al_put(#{}, 0, true), nil),
+                                                    {values, Rpo, Reach} = xav_air_rpo_loop([al_cons(0, al_map_get_or(SuccsM, 0, nil))], SuccsM, al_put(#{}, 0, true), nil),
                                                     Dom0 = xav_air_init_dom_loop(Rpo, Reach, #{}),
                                                     MaxIt = al_wrap((al_wrap((4 * xav_list_len(Rpo))) + 64)),
                                                     {values, OkDom, DomM, DomConvErr} = xav_air_dom_fixpt(Rpo, Reach, PredsM, Dom0, MaxIt, FnName),
@@ -8542,7 +7986,7 @@ xav_air_scan_mod_items(Items, Fns, FnEffMap) ->
                                     end,
                                     xav_air_scan_mod_items(
                                         al_cdr(Items),
-                                        [It | Fns],
+                                        al_cons(It, Fns),
                                         case (FnName =:= nil orelse FnName =:= []) of
                                             true -> FnEffMap;
                                             false -> al_put(FnEffMap, FnName, AllocP)
@@ -10584,7 +10028,7 @@ xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, L2b, RtTbls, Code
                                     xav_amir_pack_aux(0, ((al_nth(8, Nst_1) bsr 16) band 49160), 0),
                                     (al_nth(9, Nst_1) band 53256)
                                 ),
-                                [[Hblk | Hst] | CatchEdges];
+                                al_cons(al_cons(Hblk, Hst), CatchEdges);
                             false -> CatchEdges
                         end,
                         xav_amir_exec_blk(
@@ -10619,14 +10063,14 @@ xav_amir_prop_edges(Edges, InStates, Wl, FnName) ->
             Tgt = al_car(E),
             St = al_cdr(E),
             case (not maps:is_key(Tgt, InStates)) of
-                true -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, St), [Tgt | Wl], FnName);
+                true -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, St), al_cons(Tgt, Wl), FnName);
                 false ->
                     {values, Ok, Mrg} = xav_amir_st_merge(maps:get(Tgt, InStates, nil), St, FnName, Tgt),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> {values, nil, InStates, Wl, Mrg};
                         false -> case al_truthy(xav_amir_st_eq_p(maps:get(Tgt, InStates, nil), Mrg)) of
                             true -> xav_amir_prop_edges(al_cdr(Edges), InStates, Wl, FnName);
-                            false -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, Mrg), [Tgt | Wl], FnName)
+                            false -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, Mrg), al_cons(Tgt, Wl), FnName)
                         end
                     end
             end
@@ -10637,7 +10081,7 @@ xav_amir_prop_edges(Edges, InStates, Wl, FnName) ->
 xav_amir_make_edges(Succs, St, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
-        false -> xav_amir_make_edges(al_cdr(Succs), St, [[al_car(Succs) | St] | Acc])
+        false -> xav_amir_make_edges(al_cdr(Succs), St, al_cons(al_cons(al_car(Succs), St), Acc))
     end.
 
 %% Recognize AIR switch jump-table dispatch:
@@ -10681,7 +10125,7 @@ xav_amir_collect_xjta_loop(Llist, L2b, Acc) ->
             case (is_list(Lbl) andalso
                 (al_truthy(xav_str_starts_with_p(Lbl, "xjta_")) orelse
                     al_truthy(xav_str_starts_with_p(Lbl, "xjtd_")))) of
-                true -> xav_amir_collect_xjta_loop(al_cdr(Llist), L2b, [maps:get(xav_lbl_key(Lbl), L2b, nil) | Acc]);
+                true -> xav_amir_collect_xjta_loop(al_cdr(Llist), L2b, al_cons(maps:get(xav_lbl_key(Lbl), L2b, nil), Acc));
                 false -> xav_amir_collect_xjta_loop(al_cdr(Llist), L2b, Acc)
             end
     end.
@@ -10769,7 +10213,7 @@ xav_amir_make_edges_fx(Succs, St, FallBlk, FxBlk, FxMask, CatchFallP, MvFallP, A
                 FxMask,
                 CatchFallP,
                 MvFallP,
-                [[Sb | Est] | Acc]
+                al_cons(al_cons(Sb, Est), Acc)
             )
     end.
 
@@ -11069,12 +10513,12 @@ xav_amir_neg(Name, FnLbl, MetaNgc, Noguard, Insts) ->
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 xav_air_negative_tests() ->
     [
-        ["air-neg-missing-term" | [
+        al_cons("air-neg-missing-term", [
             'air-module',
             m,
             [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]]]]
-        ]],
-        ["air-neg-mid-block-term" | [
+        ]),
+        al_cons("air-neg-mid-block-term", [
             'air-module',
             m,
             [
@@ -11085,13 +10529,13 @@ xav_air_negative_tests() ->
                 [val],
                 [block, entry, [[x, val]], [ret, x], ['=', [v0, i64], ['l.val.bits', x]], [ret, x]]
             ]
-        ]],
-        ["air-neg-bad-jump-target" | [
+        ]),
+        al_cons("air-neg-bad-jump-target", [
             'air-module',
             m,
             [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, nonexistent_blk]]]
-        ]],
-        ["air-neg-bad-br-target" | [
+        ]),
+        al_cons("air-neg-bad-br-target", [
             'air-module',
             m,
             [
@@ -11103,8 +10547,8 @@ xav_air_negative_tests() ->
                 [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, ok_blk, missing_else]],
                 [block, ok_blk, nil, [ret, x]]
             ]
-        ]],
-        ["air-neg-bad-block-arity" | [
+        ]),
+        al_cons("air-neg-bad-block-arity", [
             'air-module',
             m,
             [
@@ -11116,8 +10560,8 @@ xav_air_negative_tests() ->
                 [block, entry, [[x, val]], [jump, join, x, x]],
                 [block, join, [[y, val]], [ret, y]]
             ]
-        ]],
-        ["air-neg-dup-ssa-def" | [
+        ]),
+        al_cons("air-neg-dup-ssa-def", [
             'air-module',
             m,
             [
@@ -11135,8 +10579,8 @@ xav_air_negative_tests() ->
                     [ret, x]
                 ]
             ]
-        ]],
-        ["air-neg-undef-ssa-use" | [
+        ]),
+        al_cons("air-neg-undef-ssa-use", [
             'air-module',
             m,
             [
@@ -11147,8 +10591,8 @@ xav_air_negative_tests() ->
                 [val],
                 [block, entry, [[x, val]], ['=', [v0, i64], ['l.add', ghost_var, [i, 1]]], [ret, x]]
             ]
-        ]],
-        ["air-neg-non-dom-use" | [
+        ]),
+        al_cons("air-neg-non-dom-use", [
             'air-module',
             m,
             [
@@ -11162,8 +10606,8 @@ xav_air_negative_tests() ->
                 [block, right, nil, [jump, merge]],
                 [block, merge, nil, ['=', [bad, i64], ['l.add', lv, [i, 1]]], [ret, x]]
             ]
-        ]],
-        ["air-neg-p1-ptr-across-safepoint" | [
+        ]),
+        al_cons("air-neg-p1-ptr-across-safepoint", [
             'air-module',
             m,
             [
@@ -11182,8 +10626,8 @@ xav_air_negative_tests() ->
                     [ret, r]
                 ]
             ]
-        ]],
-        ["air-neg-p1-untagged-alloc" | [
+        ]),
+        al_cons("air-neg-p1-untagged-alloc", [
             'air-module',
             m,
             [
@@ -11201,8 +10645,8 @@ xav_air_negative_tests() ->
                     [ret, r]
                 ]
             ]
-        ]],
-        ["air-neg-p1-ptr-passed-to-call" | [
+        ]),
+        al_cons("air-neg-p1-ptr-passed-to-call", [
             'air-module',
             m,
             [
@@ -11220,8 +10664,8 @@ xav_air_negative_tests() ->
                     [ret, r]
                 ]
             ]
-        ]],
-        ["air-neg-p1-ptr-tailcall" | [
+        ]),
+        al_cons("air-neg-p1-ptr-tailcall", [
             'air-module',
             m,
             [
@@ -11232,8 +10676,8 @@ xav_air_negative_tests() ->
                 [val],
                 [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['tailcall.rt', [sym, rt_b_print], p]]
             ]
-        ]],
-        ["air-neg-p1-lying-callee-attrs" | [
+        ]),
+        al_cons("air-neg-p1-lying-callee-attrs", [
             'air-module',
             m,
             [
@@ -11260,850 +10704,296 @@ xav_air_negative_tests() ->
                     [ret, r]
                 ]
             ]
-        ]],
-        xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [0, "xfn_aneg12"], [4, 0, 8]),
+        ]),
+        xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [[0, "xfn_aneg12"], [4, 0, 8]]),
         xav_amir_neg(
             "air-mir-neg-bad-jmp-target",
             "xfn_aneg13",
             0,
             true,
-            [0, "xfn_aneg13"],
-            [7, 9999],
-            [21]
+            [[0, "xfn_aneg13"], [7, 9999], [21]]
         ),
-        xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, [0, "xfn_aneg14"], [4, 0, 8], [21]),
+        xav_amir_neg(
+            "air-mir-neg-missing-guard",
+            "xfn_aneg14",
+            0,
+            nil,
+            [[0, "xfn_aneg14"], [4, 0, 8], [21]]
+        ),
         xav_amir_neg(
             "air-mir-neg-stack-merge",
             "xfn_aneg15",
             0,
             true,
-            [0, "xfn_aneg15"],
-            [10, 7, 0],
-            [5, "e", 1],
-            [18, 0],
-            [0, 1],
-            [21]
+            [[0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r1-raw-gc-slot",
             "xfn_aneg16",
             2,
             true,
-            [0, "xfn_aneg16"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [92, 0, 7],
-            [93, 0, 0],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r1-raw-root-reg",
             "xfn_aneg17",
             1,
             true,
-            [0, "xfn_aneg17"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 1],
-            [18, 3],
-            [12, 4, 64],
-            [140, "e", 3],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r2-float-in-gc",
             "xfn_aneg18",
             2,
             true,
-            [0, "xfn_aneg18"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [92, 0, 7],
-            [96, 5, -24, 0],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r3-dirty-rbx",
             "xfn_aneg19",
             1,
             true,
-            [0, "xfn_aneg19"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 1],
-            [18, 3],
-            [12, 4, 64],
-            [4, 3, 16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r3-write-retaddr",
             "xfn_aneg20",
             1,
             true,
-            [0, "xfn_aneg20"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 1],
-            [18, 3],
-            [12, 4, 64],
-            [4, 0, 0],
-            [3, 5, 8, 0],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r4-unframed-gc",
             "xfn_aneg21",
             0,
             true,
-            [0, "xfn_aneg21"],
-            [12, 4, 8],
-            [9, "rt_b_cons"],
-            [11, 4, 8],
-            [21]
+            [[0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r4-nslots-oob",
             "xfn_aneg22",
             40,
             true,
-            [0, "xfn_aneg22"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 40],
-            [18, 3],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-launder-shr8-sub8",
             "xfn_aneg23",
             2,
             true,
-            [0, "xfn_aneg23"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [2, 0, 7, 0],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-launder-nil-imul",
             "xfn_aneg24",
             2,
             true,
-            [0, "xfn_aneg24"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 7],
-            [4, 11, 2],
-            [37, 0, 11],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-jtbl-clobber-spoof",
             "xfn_aneg25",
             1,
             true,
-            [0, "xfn_aneg25"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 1],
-            [18, 3],
-            [12, 4, 64],
-            [15, 11, "xjtbl_0"],
-            [44, 11, 11, 0],
-            [4, 11, 12345],
-            [60, 11],
-            [0, "xjta_0"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-fx-guard-self-fallthrough",
             "xfn_aneg26",
             2,
             true,
-            [0, "xfn_aneg26"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 7],
-            [1, 11, 0],
-            [31, 11, 7],
-            [28, 11, 11],
-            [5, "ne", 1],
-            [0, 1],
-            [4, 11, 2],
-            [37, 0, 11],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r1-atomic-gc-slot",
             "xfn_aneg27",
             2,
             true,
-            [0, "xfn_aneg27"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 1],
-            [72, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-hdr-mask-rbp-launder",
             "xfn_aneg28",
             2,
             true,
-            [0, "xfn_aneg28"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [2, 0, 5, -1],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-nongc-call-clobbers-r12b",
             "xfn_aneg29",
             2,
             true,
-            [0, "xfn_aneg29"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [14, 10, 12, 16],
-            [9, "rt_b_equal"],
-            [1, 12, 10],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-nongc-call-clobbers-amask",
             "xfn_aneg30",
             2,
             true,
-            [0, "xfn_aneg30"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [1, 10, 12],
-            [9, "rt_b_equal"],
-            [11, 10, 1],
-            [3, 5, -24, 10],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-call-clobbered-rcx-gc-slot",
             "xfn_aneg31",
             2,
             true,
-            [0, "xfn_aneg31"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [9, "rt_b_cons"],
-            [3, 5, -24, 1],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-lea-neg-r12-rewind",
             "xfn_aneg32",
             2,
             true,
-            [0, "xfn_aneg32"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [14, 10, 12, -4096],
-            [14, 12, 10, 8],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r5-8-add-rsp-smash",
             "xfn_aneg33",
             2,
             true,
-            [0, "xfn_aneg33"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [11, 4, 88],
-            [20, 999999],
-            [12, 4, 80],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r5-9-corrupt-gc-ptr",
             "xfn_aneg34",
             2,
             true,
-            [0, "xfn_aneg34"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 0],
-            [11, 0, 1],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-r5-9-codeptr-gc",
             "xfn_aneg35",
             2,
             true,
-            [0, "xfn_aneg35"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [15, 0, "xfn_aneg35"],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-h1-epilogue-add-rsp-rbp",
             "xfn_aneg36",
             1,
             true,
-            [0, "xfn_aneg36"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 1],
-            [18, 3],
-            [12, 4, 64],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [11, 4, 8],
-            [18, 0],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-h1-preframe-pop-rbp",
             "xfn_aneg37",
             0,
             true,
-            [0, "xfn_aneg37"],
-            [18, 5],
-            [19, 0],
-            [18, 0],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-h3-and-ri-tag-forge",
             "xfn_aneg38",
             2,
             true,
-            [0, "xfn_aneg38"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 7],
-            [31, 0, 1],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-h3-not-r-tag-forge",
             "xfn_aneg39",
             2,
             true,
-            [0, "xfn_aneg39"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 8],
-            [62, 0],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-h3-neg-nil-tag-forge",
             "xfn_aneg40",
             2,
             true,
-            [0, "xfn_aneg40"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 7],
-            [61, 0],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-h3-lea-sib-nil-forge",
             "xfn_aneg41",
             2,
             true,
-            [0, "xfn_aneg41"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 0, 7],
-            [148, 0, 0, 0, 0, 0],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-rev-m2-xstr-code-lbl",
             "xfn_aneg42",
             2,
             true,
-            [0, "xfn_aneg42"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [0, "xstr_mir_code"],
-            [15, 0, "xstr_mir_code"],
-            [11, 0, 2],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-count-covers-uninit",
             "xfn_aneg43",
             4,
             true,
-            [0, "xfn_aneg43"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [142, 5, -8, 4],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg43"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-count-covers-stale",
             "xfn_aneg44",
             4,
             true,
-            [0, "xfn_aneg44"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [4, 0, 8],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [142, 5, -8, 4],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg44"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-count-below-roots",
             "xfn_aneg45",
             4,
             true,
-            [0, "xfn_aneg45"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [142, 5, -8, 2],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg45"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-live-slot-uncounted",
             "xfn_aneg46",
             4,
             true,
-            [0, "xfn_aneg46"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 0, 5, -40],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg46"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-read-never-written",
             "xfn_aneg47",
             4,
             true,
-            [0, "xfn_aneg47"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [2, 0, 5, -40],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg47"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-merge-raw-in-scanned-slot",
             "xfn_aneg48",
             4,
             true,
-            [0, "xfn_aneg48"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [142, 5, -40, 7],
-            [10, 7, 0],
-            [5, "e", 1],
-            [142, 5, -8, 4],
-            [0, 1],
-            [4, 0, 1],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg48"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", 1], [142, 5, -8, 4], [0, 1], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-staged-outside-window",
             "xfn_aneg49",
             4,
             true,
-            [0, "xfn_aneg49"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [142, 5, -40, 7],
-            [14, 6, 5, -40],
-            [4, 7, 1],
-            [9, "rt_b_list"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg49"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [14, 6, 5, -40], [4, 7, 1], [9, "rt_b_list"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-count-above-limit",
             "xfn_aneg50",
             60,
             true,
-            [0, "xfn_aneg50"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 512],
-            [142, 5, -8, 55],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg50"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 512], [142, 5, -8, 55], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-stale-movss-launder",
             "xfn_aneg51",
             4,
             true,
-            [0, "xfn_aneg51"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [3, 5, -40, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [92, 0, 0],
-            [115, 5, -40, 0],
-            [2, 0, 5, -40],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg51"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [115, 5, -40, 0], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-unaligned-movsd-stale",
             "xfn_aneg52",
             5,
             true,
-            [0, "xfn_aneg52"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [3, 5, -48, 0],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [92, 0, 0],
-            [96, 5, -44, 0],
-            [2, 0, 5, -48],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg52"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -48, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [92, 0, 0], [96, 5, -44, 0], [2, 0, 5, -48], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-gcd-partial-gpr-below-window",
             "xfn_aneg53",
             5,
             true,
-            [0, "xfn_aneg53"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [12, 4, 16],
-            [4, 0, 8],
-            [3, 5, -40, 0],
-            [3, 5, -48, 0],
-            [142, 5, -8, 4],
-            [4, 1, 12345],
-            [136, 5, -48, 1],
-            [142, 5, -8, 5],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [4, 0, 7],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg53"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [3, 5, -48, 0], [142, 5, -8, 4], [4, 1, 12345], [136, 5, -48, 1], [142, 5, -8, 5], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [4, 0, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
-        ["air-neg-catch-nonhandler" | [
+        al_cons("air-neg-catch-nonhandler", [
             'air-module',
             m,
             [
@@ -12115,8 +11005,8 @@ xav_air_negative_tests() ->
                 [block, entry, [[x, val]], ['h.catch.enter', [blk, hnd]], ['h.catch.exit'], [ret, x]],
                 [block, hnd, [[y, val]], [ret, y]]
             ]
-        ]],
-        ["air-neg-catch-ptr-param" | [
+        ]),
+        al_cons("air-neg-catch-ptr-param", [
             'air-module',
             m,
             [
@@ -12128,405 +11018,104 @@ xav_air_negative_tests() ->
                 [block, entry, [[x, val]], ['h.catch.enter', [blk, hnd]], ['h.catch.exit'], [ret, x]],
                 [block, hnd, [[p, ptr]], [attrs, handler], [ret, x]]
             ]
-        ]],
+        ]),
         xav_amir_neg(
             "air-mir-neg-untag-rbp-launder",
             "xfn_aneg55",
             2,
             true,
-            [0, "xfn_aneg55"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [14, 11, 5, -1],
-            [2, 0, 11, 0],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg55"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 11, 5, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-untag-raw-launder",
             "xfn_aneg56",
             2,
             true,
-            [0, "xfn_aneg56"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 11, 12345],
-            [11, 11, -5],
-            [2, 0, 11, 0],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg56"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 12345], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-untag-fx-launder",
             "xfn_aneg57",
             2,
             true,
-            [0, "xfn_aneg57"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [4, 11, 16],
-            [11, 11, -5],
-            [2, 0, 11, 0],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg57"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 11, 16], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-untag-rbp-copy",
             "xfn_aneg58",
             2,
             true,
-            [0, "xfn_aneg58"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [1, 11, 5],
-            [14, 11, 11, -1],
-            [2, 0, 11, 0],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg58"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 5], [14, 11, 11, -1], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-untag-r13-copy",
             "xfn_aneg59",
             2,
             true,
-            [0, "xfn_aneg59"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 2],
-            [18, 3],
-            [20, 7],
-            [12, 4, 64],
-            [1, 11, 13],
-            [11, 11, -5],
-            [2, 0, 11, 0],
-            [35, 0, 8],
-            [12, 0, 8],
-            [3, 5, -24, 0],
-            [9, "rt_b_cons"],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg59"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 11, 13], [11, 11, -5], [2, 0, 11, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-rbp-write-fallthrough",
             "xfn_aneg60",
             3,
             true,
-            [0, "xfn_aneg60"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [70, 9, 208],
-            [10, 9, 0],
-            [5, "e", "rt_unwind_return"],
-            [2, 5, 9, 8],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg60"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [2, 5, 9, 8], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-rbp-write-no-catch-prov",
             "xfn_aneg61",
             3,
             true,
-            [0, "xfn_aneg61"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 9, 0],
-            [4, 11, 2],
-            [71, 216, 11],
-            [2, 10, 9, 16],
-            [71, 224, 10],
-            [2, 10, 9, 0],
-            [71, 208, 10],
-            [2, 5, 9, 8],
-            [2, 4, 9, 16],
-            [2, 11, 9, 24],
-            [1, 0, 7],
-            [60, 11]
+            [[0, "xfn_aneg61"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 0], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [60, 11]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-rbp-write-r9-clobbered",
             "xfn_aneg62",
             3,
             true,
-            [0, "xfn_aneg62"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [70, 9, 208],
-            [10, 9, 0],
-            [5, "e", "rt_unwind_return"],
-            [4, 9, 123],
-            [4, 11, 2],
-            [71, 216, 11],
-            [2, 10, 9, 16],
-            [71, 224, 10],
-            [2, 10, 9, 0],
-            [71, 208, 10],
-            [2, 5, 9, 8],
-            [2, 4, 9, 16],
-            [2, 11, 9, 24],
-            [1, 0, 7],
-            [60, 11]
+            [[0, "xfn_aneg62"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [4, 9, 123], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [60, 11]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-rbp-write-bad-merge",
             "xfn_aneg63",
             3,
             true,
-            [0, "xfn_aneg63"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [10, 7, 0],
-            [5, "e", ".Ln22_bad"],
-            [70, 9, 208],
-            [10, 9, 0],
-            [5, "e", "rt_unwind_return"],
-            [7, ".Ln22_join"],
-            [0, ".Ln22_bad"],
-            [4, 9, 0],
-            [0, ".Ln22_join"],
-            [4, 11, 2],
-            [71, 216, 11],
-            [2, 10, 9, 16],
-            [71, 224, 10],
-            [2, 10, 9, 0],
-            [71, 208, 10],
-            [2, 5, 9, 8],
-            [2, 4, 9, 16],
-            [2, 11, 9, 24],
-            [1, 0, 7],
-            [60, 11]
+            [[0, "xfn_aneg63"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [10, 7, 0], [5, "e", ".Ln22_bad"], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [7, ".Ln22_join"], [0, ".Ln22_bad"], [4, 9, 0], [0, ".Ln22_join"], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [60, 11]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-tail-missing-jmp",
             "xfn_aneg64",
             3,
             true,
-            [0, "xfn_aneg64"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [70, 9, 208],
-            [10, 9, 0],
-            [5, "e", "rt_unwind_return"],
-            [4, 11, 2],
-            [71, 216, 11],
-            [2, 10, 9, 16],
-            [71, 224, 10],
-            [2, 10, 9, 0],
-            [71, 208, 10],
-            [2, 5, 9, 8],
-            [2, 4, 9, 16],
-            [2, 11, 9, 24],
-            [1, 0, 7],
-            [21]
+            [[0, "xfn_aneg64"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [4, 11, 2], [71, 216, 11], [2, 10, 9, 16], [71, 224, 10], [2, 10, 9, 0], [71, 208, 10], [2, 5, 9, 8], [2, 4, 9, 16], [2, 11, 9, 24], [1, 0, 7], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-arena-and-rsp-no-prov",
             "xfn_aneg65",
             3,
             true,
-            [0, "xfn_aneg65"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [4, 9, 0],
-            [18, 7],
-            [18, 2],
-            [18, 1],
-            [18, 8],
-            [18, 9],
-            [1, 10, 4],
-            [31, 4, -16],
-            [18, 10],
-            [12, 4, 8],
-            [2, 7, 9, 8],
-            [1, 6, 9],
-            [9, "rt_arena_unwind_to"],
-            [11, 4, 8],
-            [19, 10],
-            [1, 4, 10],
-            [19, 9],
-            [19, 8],
-            [19, 1],
-            [19, 2],
-            [19, 7],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg65"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 0], [18, 7], [18, 2], [18, 1], [18, 8], [18, 9], [1, 10, 4], [31, 4, -16], [18, 10], [12, 4, 8], [2, 7, 9, 8], [1, 6, 9], [9, "rt_arena_unwind_to"], [11, 4, 8], [19, 10], [1, 4, 10], [19, 9], [19, 8], [19, 1], [19, 2], [19, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-arena-wrong-callee",
             "xfn_aneg66",
             3,
             true,
-            [0, "xfn_aneg66"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [70, 9, 208],
-            [10, 9, 0],
-            [5, "e", "rt_unwind_return"],
-            [18, 7],
-            [18, 2],
-            [18, 1],
-            [18, 8],
-            [18, 9],
-            [1, 10, 4],
-            [31, 4, -16],
-            [18, 10],
-            [12, 4, 8],
-            [2, 7, 9, 8],
-            [1, 6, 9],
-            [9, "rt_b_cons"],
-            [11, 4, 8],
-            [19, 10],
-            [1, 4, 10],
-            [19, 9],
-            [19, 8],
-            [19, 1],
-            [19, 2],
-            [19, 7],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg66"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [70, 9, 208], [10, 9, 0], [5, "e", "rt_unwind_return"], [18, 7], [18, 2], [18, 1], [18, 8], [18, 9], [1, 10, 4], [31, 4, -16], [18, 10], [12, 4, 8], [2, 7, 9, 8], [1, 6, 9], [9, "rt_b_cons"], [11, 4, 8], [19, 10], [1, 4, 10], [19, 9], [19, 8], [19, 1], [19, 2], [19, 7], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-mv-recv-unguarded-rdx",
             "xfn_aneg67",
             3,
             true,
-            [0, "xfn_aneg67"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [15, 0, ".Lh58"],
-            [7, ".Lend58"],
-            [0, ".Lh58"],
-            [1, 3, 2],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [0, ".Lend58"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg67"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 0, ".Lh58"], [7, ".Lend58"], [0, ".Lh58"], [1, 3, 2], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [0, ".Lend58"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
             "air-mir-neg-n22-mv-cmov-raw-launder",
             "xfn_aneg68",
             3,
             true,
-            [0, "xfn_aneg68"],
-            [18, 5],
-            [1, 5, 4],
-            [20, 3],
-            [18, 3],
-            [18, 14],
-            [18, 15],
-            [15, 0, ".Lh59"],
-            [7, ".Lend59"],
-            [0, ".Lh59"],
-            [70, 11, 224],
-            [22, 11, 4],
-            [5, "ne", ".Lend59"],
-            [70, 11, 216],
-            [4, 2, 1],
-            [4, 0, 7],
-            [10, 11, 1],
-            [76, "le", 2, 0],
-            [1, 3, 2],
-            [4, 7, 8],
-            [4, 6, 7],
-            [9, "rt_b_cons"],
-            [0, ".Lend59"],
-            [2, 15, 5, -32],
-            [2, 14, 5, -24],
-            [2, 3, 5, -16],
-            [1, 4, 5],
-            [19, 5],
-            [21]
+            [[0, "xfn_aneg68"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 0, ".Lh59"], [7, ".Lend59"], [0, ".Lh59"], [70, 11, 224], [22, 11, 4], [5, "ne", ".Lend59"], [70, 11, 216], [4, 2, 1], [4, 0, 7], [10, 11, 1], [76, "le", 2, 0], [1, 3, 2], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [0, ".Lend59"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         )
     ].
 
@@ -12545,7 +11134,7 @@ xav_run_air_neg_rt_loop(Tests, RtTbls, Cnt, Verbose, LogsRev) ->
                 true -> {values, nil, Cnt, lists:reverse(LogsRev), ("AIR negative test FAILED to reject: " ++ Name)};
                 false ->
                     Nlogs = case al_truthy(Verbose) of
-                        true -> [("  [REJECT OK] " ++ Name ++ ": " ++ Msg) | LogsRev];
+                        true -> al_cons(("  [REJECT OK] " ++ Name ++ ": " ++ Msg), LogsRev);
                         false -> LogsRev
                     end,
                     xav_run_air_neg_rt_loop(al_cdr(Tests), RtTbls, al_wrap((Cnt + 1)), Verbose, Nlogs)
@@ -12569,11 +11158,11 @@ xav_air_funcall_mv_path() ->
 % -spec xav_air_self_test_targets() -> xai_str_pair_list().
 xav_air_self_test_targets() ->
     [
-        ["hello_pure" | "examples/hello_pure.aln"],
-        ["multicore_actors" | "examples/multicore_actors.aln"],
-        ["verif_targets" | "bench/verify/verif_targets.aln"],
-        ["mini_alien" | "bench/mini_alien.aln"],
-        ["funcall_mv" | xav_air_funcall_mv_path()]
+        al_cons("hello_pure", "examples/hello_pure.aln"),
+        al_cons("multicore_actors", "examples/multicore_actors.aln"),
+        al_cons("verif_targets", "bench/verify/verif_targets.aln"),
+        al_cons("mini_alien", "bench/mini_alien.aln"),
+        al_cons("funcall_mv", xav_air_funcall_mv_path())
     ].
 
 %% Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
@@ -12679,8 +11268,8 @@ xav_st_spawn_workers(Parent, Comp, Td, RtTbls, Verbose, N, Acc) ->
         true -> Acc;
         false ->
             Pid = spawn(fun() -> xav_st_worker(Parent, Comp, Td, RtTbls, Verbose) end),
-            monitor(Pid),
-            xav_st_spawn_workers(Parent, Comp, Td, RtTbls, Verbose, al_wrap((N - 1)), [Pid | Acc])
+            erlang:monitor(process, Pid),
+            xav_st_spawn_workers(Parent, Comp, Td, RtTbls, Verbose, al_wrap((N - 1)), al_cons(Pid, Acc))
     end.
 
 %% Build initial live-worker PID membership set for filtering monitor `down` notices.
@@ -12899,10 +11488,10 @@ end)};
 % -spec xav_air_o2_self_test_targets() -> xai_str_pair_list().
 xav_air_o2_self_test_targets() ->
     [
-        ["hello_pure" | "examples/hello_pure.aln"],
-        ["multicore_actors" | "examples/multicore_actors.aln"],
-        ["verif_targets" | "bench/verify/verif_targets.aln"],
-        ["funcall_mv" | xav_air_funcall_mv_path()]
+        al_cons("hello_pure", "examples/hello_pure.aln"),
+        al_cons("multicore_actors", "examples/multicore_actors.aln"),
+        al_cons("verif_targets", "bench/verify/verif_targets.aln"),
+        al_cons("funcall_mv", xav_air_funcall_mv_path())
     ].
 
 %% Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
@@ -13137,7 +11726,7 @@ xav_run_gcd_units_rt_loop(Cases, Comp, Cnt, Verbose, LogsRev) ->
                         al_wrap((Cnt + 1)),
                         Verbose,
                         case al_truthy(Verbose) of
-                            true -> [("  [OK] " ++ Name ++ " -> " ++ xav_trim(Out)) | LogsRev];
+                            true -> al_cons(("  [OK] " ++ Name ++ " -> " ++ xav_trim(Out)), LogsRev);
                             false -> LogsRev
                         end
                     )
@@ -13412,7 +12001,7 @@ xav_parse_pos_int_loop(S, I, N, Acc) ->
 % -spec xav_parse_args_loop(xai_str_list(), xai_cfg_map()) -> {boolean(), any()}.
 xav_parse_args_loop(Args, Cfg) ->
     case (Args =:= nil orelse Args =:= []) of
-        true -> [true | Cfg];
+        true -> al_cons(true, Cfg);
         false ->
             A = al_car(Args),
             Rem = al_cdr(Args),
@@ -13432,7 +12021,7 @@ xav_parse_args_loop(Args, Cfg) ->
                                         true -> xav_parse_args_loop(Rem, al_put(Cfg, "self-test", true));
                                         false -> case (A =:= "--jobs") of
                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                true -> [nil | "missing value for --jobs"];
+                                                true -> al_cons(nil, "missing value for --jobs");
                                                 false ->
                                                     Sv = al_car(Rem),
                                                     Jv = case (al_len(Sv) =:= 0) of
@@ -13440,31 +12029,31 @@ xav_parse_args_loop(Args, Cfg) ->
                                                         false -> xav_parse_pos_int_loop(Sv, 0, al_len(Sv), 0)
                                                     end,
                                                     case ((Jv =:= nil orelse Jv =:= []) orelse (Jv < 1) orelse (Jv > 16)) of
-                                                        true -> [nil | ("invalid --jobs value (expected 1..16): " ++ Sv)];
+                                                        true -> al_cons(nil, ("invalid --jobs value (expected 1..16): " ++ Sv));
                                                         false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "jobs", Jv))
                                                     end
                                             end;
                                             false -> case (A =:= "--file") of
                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                    true -> [nil | "missing value for --file"];
+                                                    true -> al_cons(nil, "missing value for --file");
                                                     false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "file", al_car(Rem)))
                                                 end;
                                                 false -> case (A =:= "--ir-file") of
                                                     true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                        true -> [nil | "missing value for --ir-file"];
+                                                        true -> al_cons(nil, "missing value for --ir-file");
                                                         false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "ir-file", al_car(Rem)))
                                                     end;
                                                     false -> case (A =:= "--air-file") of
                                                         true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                            true -> [nil | "missing value for --air-file"];
+                                                            true -> al_cons(nil, "missing value for --air-file");
                                                             false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "air-file", al_car(Rem)))
                                                         end;
                                                         false -> case (A =:= "--compiler") of
                                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                true -> [nil | "missing value for --compiler"];
+                                                                true -> al_cons(nil, "missing value for --compiler");
                                                                 false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
                                                             end;
-                                                            false -> [nil | ("unknown argument: " ++ A)]
+                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
                                                         end
                                                     end
                                                 end
@@ -13717,6 +12306,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

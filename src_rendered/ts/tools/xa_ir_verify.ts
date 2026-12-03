@@ -3962,10 +3962,23 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
       const lo = (disp & 7n);
       const bk = xavVkGet(vk, base);
       const bnfx = xavNfxP(nfx, base);
+      const isStaticTag = (
+        (!(prevIns === null))
+          ? (
+            (head(prevIns) === 15n)
+              ? ((nth(1n, prevIns) === base) ? xavStaticDataTagP(nth(2n, prevIns), disp, codeLbls) : null)
+              : null
+          )
+          : null
+      );
       const isPtrTag = (
-        ((base === 12n) && (!(lo === 0n)))
-          ? true
-          : ((base === 10n) ? ((!(lo === 0n)) ? r10Alloc : null) : null)
+        al_truthy(isStaticTag)
+          ? isStaticTag
+          : (
+            ((base === 12n) && (!(lo === 0n)))
+              ? true
+              : ((base === 10n) ? ((!(lo === 0n)) ? r10Alloc : null) : null)
+          )
       );
       const k = (al_truthy(isPtrTag) ? 1n : (((base === 12n) && (lo === 0n)) ? 2n : ((bk === 2n) ? 2n : ((!(lo === 0n)) ? 2n : ((al_truthy(bnfx) && (!(disp === 0n))) ? 2n : ((bk === 1n) ? 1n : 3n))))));
       const dnfx = (

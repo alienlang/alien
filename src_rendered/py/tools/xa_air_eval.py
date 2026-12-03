@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 400 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 402 fns, 0 structs | 23 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -161,13 +161,16 @@ def xaire_fx_wrap(n):
     else:
         return r
 
-# Wraps an arbitrary integer into signed 64-bit two's-complement range for AIR-L i64 ops.
+# Host fixnums fit in signed i64. Keep the original modulo path for boxed integers.
 def xaire_i64_wrap(n):
-    r = (n % xaire_u64_mod())
-    if (r >= xaire_i64_half()):
-        return (r - xaire_u64_mod())
+    if al_truthy(xaire_fixnum_p(n)):
+        return n
     else:
-        return r
+        r = (n % xaire_u64_mod())
+        if (r >= xaire_i64_half()):
+            return (r - xaire_u64_mod())
+        else:
+            return r
 
 # Tail-recursive accumulator for computing 2^k in chunked 16/4/1-bit steps.
 def xaire_pow2_loop(k, acc):
@@ -573,7 +576,7 @@ def xaire_f64_neg_zero() -> float:
 
 # Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0.
 def xaire_f64_nan() -> float:
-    return (f64(0) / f64(0))
+    return al_div(float(f64(0)), float(f64(0)))
 
 # Constructs IEEE-754 positive infinity (+inf).
 def xaire_f64_inf() -> float:
@@ -589,7 +592,7 @@ def xaire_f64_nan_p(x: float) -> bool:
 
 # Distinguishes -0.0 from +0.0 using the sign of 1.0 / x.
 def xaire_f64_neg_zero_p(x: float) -> bool:
-    return (al_bool(al_num_eq(x, f64(0))) and al_bool(((f64(1) / x) < f64(0))))
+    return (al_bool(al_num_eq(x, f64(0))) and al_bool((al_div(float(f64(1)), float(x)) < f64(0))))
 
 # Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm.
 def xaire_f64_ldexp(x: float, k: int) -> float:
@@ -600,9 +603,9 @@ def xaire_f64_ldexp(x: float, k: int) -> float:
     elif (k >= 1):
         return xaire_f64_ldexp((x * f64(2)), (k - 1))
     elif (k <= -64):
-        return xaire_f64_ldexp((x / xaire_f64_two64()), (k + 64))
+        return xaire_f64_ldexp(al_div(float(x), float(xaire_f64_two64())), (k + 64))
     else:
-        return xaire_f64_ldexp((x / f64(2)), (k + 1))
+        return xaire_f64_ldexp(al_div(float(x), float(f64(2))), (k + 1))
 
 # Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64.
 def xaire_bits_to_f64(u64: Any) -> float:
@@ -625,7 +628,7 @@ def xaire_f64_scale_step(ax: float, e: int, lo: float, hi: float) -> tuple[float
     if (ax < lo):
         return xaire_f64_scale_step((ax * f64(2)), (e - 1), lo, hi)
     elif (not (ax < hi)):
-        return xaire_f64_scale_step((ax / f64(2)), (e + 1), lo, hi)
+        return xaire_f64_scale_step(al_div(float(ax), float(f64(2))), (e + 1), lo, hi)
     else:
         return cons(ax, e)
 
@@ -2090,7 +2093,7 @@ def xaire_val_len(v: Any, dead_gens: XaaeGenSet):
     elif mapp(dv):
         return (True, al_len(dv))
     elif isinstance(dv, list):
-        return (True, f64_vec_len(dv))
+        return (True, al_len(dv))
     elif isinstance(dv, list):
         return (True, al_len(dv))
     elif isinstance(dv, list):
@@ -2259,6 +2262,15 @@ def xaire_word64_to_val(u64):
         return al_div(xaire_i64_wrap(u64), 8)
     else:
         return xaire_mk_href((u64 - tg), tg)
+
+# Decode as a signed word, then arithmetically shift past the three tag bits.
+# This also discards nonzero tag bits on inputs that were not already aligned.
+def xaire_fix_word_to_val(w):
+    n = xaire_i64_wrap(w)
+    if al_truthy(xaire_fixnum_p(n)):
+        return (n >> 3)
+    else:
+        return al_div(n, 8)
 
 # Extracts a 64-bit unsigned integer from a virtual-memory word cell (wraw, wval, or bare int).
 def xaire_word_as_u64(w):
@@ -4173,7 +4185,7 @@ def xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtyp
     else:
         return (None, [sym("trap"), "user", ("cannot evaluate operand " + format_sexp(op))])
 
-# Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap.
+# Collects long operand lists without growing the host stack, trapping at the first undefined operand.
 def xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList):
     if (ops is None):
         return (True, reverse(acc))
@@ -4183,6 +4195,29 @@ def xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap,
             return (None, v)
         else:
             return xaire_eval_ops_loop(tail(ops), env, mod_data, valtypes, cons(v, acc))
+
+# Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps.
+def xaire_eval_ops(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap):
+    if (ops is None):
+        return (True, None)
+    else:
+        ok, a = xaire_eval_op(head(ops), env, mod_data, valtypes)
+        if (ok is None):
+            return (None, a)
+        else:
+            rest = tail(ops)
+            if (rest is None):
+                return (True, [a])
+            else:
+                ok2, b = xaire_eval_op(head(rest), env, mod_data, valtypes)
+                if (ok2 is None):
+                    return (None, b)
+                else:
+                    tail_2 = tail(rest)
+                    if (tail_2 is None):
+                        return (True, [a, b])
+                    else:
+                        return xaire_eval_ops_loop(tail_2, env, mod_data, valtypes, [b, a])
 
 # Determines an operand's static AIR type from `valtypes` (or immediate tag) for width-sensitive ops like `l.sext`/`l.store`.
 def xaire_op_val_type(op: XaaeAnyList, valtypes: XaaeStrMap):
@@ -4266,7 +4301,7 @@ def xaire_jump_to_blk(st: XaaeState, fn: XaaeAnyList, bname: str, edge_arg_ops: 
         env = xaire_st_env(st)
         vt = nth(6, fn)
         mdata = xaire_st_data(st)
-        ok, eargs = xaire_eval_ops_loop(edge_arg_ops, env, mdata, vt, None)
+        ok, eargs = xaire_eval_ops(edge_arg_ops, env, mdata, vt)
         if (ok is None):
             return (None, eargs)
         else:
@@ -4305,7 +4340,7 @@ def xaire_str_hash56(s: str) -> int:
 
 # Share boxed f64 arithmetic between AIR-H instructions and AIR-L runtime fallbacks.
 def xaire_boxed_f64_binop(op: str, a: float, b: float, astk: XaaeArenaStack):
-    return xaire_wrap_arena(((a + b) if (al_equal(op, "h.add") or al_equal(op, "rt_add2") or al_equal(op, "rt_b_add")) else ((a - b) if (al_equal(op, "h.sub") or al_equal(op, "rt_sub2") or al_equal(op, "rt_b_sub")) else ((a * b) if (al_equal(op, "h.mul") or al_equal(op, "rt_mul2") or al_equal(op, "rt_b_mul")) else (a / b)))), astk)
+    return xaire_wrap_arena(((a + b) if (al_equal(op, "h.add") or al_equal(op, "rt_add2") or al_equal(op, "rt_b_add")) else ((a - b) if (al_equal(op, "h.sub") or al_equal(op, "rt_sub2") or al_equal(op, "rt_b_sub")) else ((a * b) if (al_equal(op, "h.mul") or al_equal(op, "rt_mul2") or al_equal(op, "rt_b_mul")) else al_div(float(a), float(b))))), astk)
 
 # Share the IEEE ordered comparisons admitted by the dynamic numeric operations.
 def xaire_boxed_f64_cmp(op: str, a: float, b: float) -> bool:
@@ -4889,7 +4924,7 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 if (ok2 is None):
                     return (None, fb)
                 else:
-                    r = ((fa + fb) if al_equal(rname, "rt_b_f64_add") else ((fa - fb) if al_equal(rname, "rt_b_f64_sub") else ((fa * fb) if al_equal(rname, "rt_b_f64_mul") else (fa / fb))))
+                    r = ((fa + fb) if al_equal(rname, "rt_b_f64_add") else ((fa - fb) if al_equal(rname, "rt_b_f64_sub") else ((fa * fb) if al_equal(rname, "rt_b_f64_mul") else al_div(float(fa), float(fb)))))
                     return (True, [xaire_wrap_arena(r, astk)])
         else:
             return (None, [sym("trap"), "arity", (rname + " expects 2 args")])
@@ -5975,7 +6010,7 @@ def xaire_eval_l_float(op: str, args: XaaeAnyList, d0ty: Any):
                 if (ok2 is None):
                     return (None, b)
                 else:
-                    r = (a / b)
+                    r = al_div(float(a), float(b))
                     return (True, xaire_mk_f64((xaire_round_f32(r) if al_truthy(is_f32) else r)))
     elif al_equal(op, "l.fsqrt"):
         if (xaire_list_len(args) < 1):
@@ -6326,7 +6361,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < need):
             return (None, [sym("trap"), "arity", (op + " missing args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6366,7 +6401,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.tag expects 2 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6387,7 +6422,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.addr expects 1 arg"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6413,7 +6448,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 2):
             return (None, [sym("trap"), "arity", (op + " expects base and off")])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6460,7 +6495,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 3):
             return (None, [sym("trap"), "arity", (op + " expects base, off, val")])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6494,7 +6529,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 2):
             return (None, [sym("trap"), "arity", "l.loadx expects base and idx"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6539,7 +6574,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 3):
             return (None, [sym("trap"), "arity", "l.storex expects base, idx, val"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6576,7 +6611,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 4):
             return (None, [sym("trap"), "arity", "l.cas expects base, off, old, new"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6617,7 +6652,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 3):
             return (None, [sym("trap"), "arity", (op + " expects base, off, val")])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6670,7 +6705,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.memcpy expects 3 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6696,7 +6731,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.memset expects 3 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6731,7 +6766,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         elif ((not al_num_eq(nrem, 1)) and (not al_num_eq(nrem, 2))):
             return (None, [sym("trap"), "arity", "l.tc.load expects slot [idx]"])
         else:
-            ok, ivals = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None)
+            ok, ivals = xaire_eval_ops(tail(rem), env, mdata, vt)
             if (ok is None):
                 return (None, ivals)
             else:
@@ -6758,7 +6793,7 @@ def xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState):
         if (sinfo is None):
             return (None, [sym("trap"), "user", ("unknown TC slot: " + sname)])
         else:
-            ok, vals = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(tail(rem), env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             elif ((xaire_list_len(vals) < 1) or (xaire_list_len(vals) > 2)):
@@ -6812,7 +6847,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
             ety = nth(1, vty)
             lanes = nth(2, vty)
             eb = xaire_type_bytes(ety)
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6842,7 +6877,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 3):
             return (None, [sym("trap"), "arity", "v.store expects base, off, vec"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             elif (not al_truthy(xaire_tag_head_p(nth(2, vals), sym("xaire-vec")))):
@@ -6875,7 +6910,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         else:
             ety = nth(1, vty)
             lanes = nth(2, vty)
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             elif (al_equal(ety, "f64") or al_equal(ety, "f32")):
@@ -6906,7 +6941,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 vectors")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6929,7 +6964,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "v.fma expects 3 vectors"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6957,7 +6992,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if (not al_num_eq(xaire_list_len(rem), 1)):
             return (None, [sym("trap"), "arity", "v.movemask expects exactly 1 vector"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -6983,7 +7018,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if (not al_num_eq(xaire_list_len(rem), 1)):
             return (None, [sym("trap"), "arity", "v.reduce expects exactly 1 vector"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -7011,7 +7046,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "v.or expects 2 vectors"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -7037,7 +7072,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
         if ((not (pairp(vty) and al_eq(head(vty), sym("vec")))) or (not al_num_eq(xaire_list_len(rem), 1))):
             return (None, [sym("trap"), "type", "v.widen invalid vector type or args"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -7988,7 +8023,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
             else:
-                ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+                ok, vals = xaire_eval_ops(args, env, mdata, vt)
                 if (ok is None):
                     return (None, vals)
                 else:
@@ -8001,7 +8036,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.null? expects 1 arg"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8019,7 +8054,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", "h.is expects kind and val"])
         else:
             kname = nth(1, nth(0, args))
-            ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8037,7 +8072,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", "h.check expects kind and val"])
         else:
             kname = nth(1, nth(0, args))
-            ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8082,7 +8117,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8116,7 +8151,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8149,7 +8184,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8170,7 +8205,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.f64.box expects 1 arg"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8188,7 +8223,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.f64.unbox expects 1 arg"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8209,7 +8244,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.cons expects 2 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8223,7 +8258,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", (op + " expects 1 arg")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8246,7 +8281,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
     elif al_equal(op, "h.vec.new"):
-        ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+        ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
             return (None, vals)
         else:
@@ -8260,7 +8295,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.vec.len expects 1 arg"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8297,7 +8332,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.vec.ref expects 2 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8362,7 +8397,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", (op + " expects 3 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8398,7 +8433,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.str.len expects 1 arg"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8417,7 +8452,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.str.byte expects 2 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8437,7 +8472,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
     elif al_equal(op, "h.str.cat"):
-        ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+        ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
             return (None, vals)
         else:
@@ -8457,7 +8492,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.map.get expects 2 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8484,7 +8519,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", (op + " expects 3 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8512,7 +8547,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8531,7 +8566,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         has_k = (pairp(args) and al_eq(head(nth(0, args)), sym("imm-kind")))
         kname = (nth(1, nth(0, args)) if al_truthy(has_k) else "vec")
         fargs = (tail(args) if al_truthy(has_k) else args)
-        ok, vals = xaire_eval_ops_loop(fargs, env, mdata, vt, None)
+        ok, vals = xaire_eval_ops(fargs, env, mdata, vt)
         if (ok is None):
             return (None, vals)
         else:
@@ -8548,7 +8583,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 2):
             return (None, [sym("trap"), "arity", "h.struct.get expects struct and index"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8588,7 +8623,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", "h.clo.new expects closure fn name"])
         else:
             cname = nth(1, nth(0, args))
-            ok, caps = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+            ok, caps = xaire_eval_ops(tail(args), env, mdata, vt)
             if (ok is None):
                 return (None, caps)
             else:
@@ -8610,7 +8645,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             bref = nth(0, args)
             hname = nth(1, bref)
             harg_ops = nth(2, bref)
-            ok, hargs = xaire_eval_ops_loop(harg_ops, env, mdata, vt, None)
+            ok, hargs = xaire_eval_ops(harg_ops, env, mdata, vt)
             if (ok is None):
                 return (None, hargs)
             else:
@@ -8646,7 +8681,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if ((kstk is None) or (not al_num_eq(nth(0, head(kstk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.catch.exit without active catch frame in current call"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8712,7 +8747,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if ((astk is None) or (not al_num_eq(tail(head(astk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.arena.exit without active arena in current frame"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8841,7 +8876,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             if (callee is None):
                 return (None, [sym("trap"), "user", ("unknown function: " + cname)])
             else:
-                ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+                ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
                 if (ok is None):
                     return (None, vals)
                 else:
@@ -8850,7 +8885,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "call.clo expects closure"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8861,7 +8896,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         else:
             rname = nth(1, nth(0, args))
             cfn = fmap.get(nth(1, nth(0, args)))
-            ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             elif (not (cfn is None)):
@@ -8905,13 +8940,13 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 if (callee is None):
                     return (None, [sym("trap"), "user", ("h.mv.call unknown fn: " + cname)])
                 else:
-                    ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+                    ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
                     if (ok is None):
                         return (None, vals)
                     else:
                         return xaire_exec_call(callee, vals, dsts, None, st)
             else:
-                ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+                ok, vals = xaire_eval_ops(args, env, mdata, vt)
                 if (ok is None):
                     return (None, vals)
                 else:
@@ -8936,7 +8971,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
             w = (xaire_type_bits(nth(1, head(dsts))) if pairp(dsts) else 64)
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8965,7 +9000,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -8996,7 +9031,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", (op + " expects 1 arg")])
         else:
             w = (xaire_type_bits(nth(1, head(dsts))) if pairp(dsts) else 64)
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9024,7 +9059,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9046,7 +9081,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.select expects 3 args"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9065,7 +9100,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", (op + " expects 1 operand")])
         else:
             sty = xaire_op_val_type(head(rem), vt)
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9091,7 +9126,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", "l.bitcast expects 1 operand"])
         else:
             sty = xaire_op_val_type(head(rem), vt)
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9142,7 +9177,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.val.bits expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9174,7 +9209,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.fix.word expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9182,8 +9217,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 if (oki is None):
                     return (None, w)
                 else:
-                    masked = xaire_u64_and(xaire_uwrap(w, 64), (18446744073709551616 - 8))
-                    ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_word64_to_val(masked)], env, facts, chkf, dgen, mem, nth(1, fn))
+                    ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_fix_word_to_val(w)], env, facts, chkf, dgen, mem, nth(1, fn))
                     if (ok2 is None):
                         return (None, nenv)
                     else:
@@ -9199,7 +9233,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         al_equal(op, "l.cvt.f32.f64") or
         al_equal(op, "l.cvt.f64.f32")):
         d0ty = (nth(1, head(dsts)) if pairp(dsts) else "f64")
-        ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+        ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
             return (None, vals)
         else:
@@ -9219,7 +9253,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(rem) < 2):
             return (None, [sym("trap"), "arity", "l.fcmp expects 2 float args"])
         else:
-            ok, vals = xaire_eval_ops_loop(rem, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(rem, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9267,7 +9301,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9284,7 +9318,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9301,7 +9335,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.ptr.add expects 2 operands"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9322,7 +9356,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.val.from.i64 expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9345,7 +9379,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.hp.set expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9367,7 +9401,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.hl.set expects 1 operand"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9427,7 +9461,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.icache.flush expects 2 operands"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9605,7 +9639,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
                     else:
                         return xaire_jump_to_blk(st, fn, nth(1, bref), nth(2, bref))
     elif al_equal(op, "ret"):
-        ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+        ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
             return (None, vals)
         else:
@@ -9682,7 +9716,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
             if (callee is None):
                 return (None, [sym("trap"), "user", ("tailcall unknown fn: " + cname)])
             else:
-                ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+                ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
                 if (ok is None):
                     return (None, vals)
                 else:
@@ -9692,7 +9726,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", "tailcall.clo expects closure"])
         else:
             rg = xaire_term_retguard(nth(3, term))
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9712,7 +9746,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
                 rname = nth(1, nth(0, args))
                 cfn = fmap.get(nth(1, nth(0, args)))
                 st1 = xaire_push_tail_rg(rg, st)
-                ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
+                ok, vals = xaire_eval_ops(tail(args), env, mdata, vt)
                 if (ok is None):
                     return (None, vals)
                 elif (not (cfn is None)):
@@ -9745,7 +9779,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
         if (xaire_st_kstk(st) is None):
             return (None, [sym("trap"), "user", "h.catch-ret with no active catch frame"])
         else:
-            ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
+            ok, vals = xaire_eval_ops(args, env, mdata, vt)
             if (ok is None):
                 return (None, vals)
             else:
@@ -9816,7 +9850,7 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
                             ])
     elif al_equal(op, "trap"):
         kind = (nth(1, nth(0, args)) if (pairp(args) and stringp(nth(1, nth(0, args)))) else "user")
-        ok, rvals = (xaire_eval_ops_loop(tail(args), env, mdata, vt, None) if pairp(args) else (True, None))
+        ok, rvals = (xaire_eval_ops(tail(args), env, mdata, vt) if pairp(args) else (True, None))
         if (ok is None):
             return (None, rvals)
         elif (rvals is None):
@@ -10142,8 +10176,8 @@ def xaire_run_all_self_tests() -> XaaeAnyList:
     acc_17 = xaire_st_check("16.airl_tag_folded_mem", m16, "xa_main", None, 1000, None, sym("done"), "(values 111 222 2056)", acc_16)
     m17 = "(air-module m17\n                 (func xa_main () -> (i64 b1 i64 b1 i64 b1)\n                   (block entry ()\n                     (= ((s1 i64) (ov1 b1)) (l.add.ovf (i 9223372036854775807) (i 1)))\n                     (= ((p1 i64) (ov2 b1)) (l.mul.ovf (i 4294967296) (i 4294967296)))\n                     (= ((d1 i64) (bw b1)) (l.sub.c (i 1) (i 2)))\n                     (ret s1 ov1 p1 ov2 d1 bw))))"
     acc_18 = xaire_st_check("17.airl_ovf_carry", m17, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 t 0 t -1 t)", acc_17)
-    m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (ret q r))))"
-    acc_19 = xaire_st_check("18.airl_sdiv_min_neg1", m18, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 0)", acc_18)
+    m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64 val val val val)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (= lo (l.fix.word q) (facts fix))\n                     (= hi (l.fix.word (i 9223372036854775807)) (facts fix))\n                     (= neg (l.fix.word (i -7)) (facts fix))\n                     (= small (l.fix.word (i 15)) (facts fix))\n                     (ret q r lo hi neg small))))"
+    acc_19 = xaire_st_check("18.airl_sdiv_min_neg1", m18, "xa_main", None, 1000, True, sym("done"), "(values -9223372036854775808 0 -1152921504606846976 1152921504606846975 -1 1)", acc_18)
     m18b = "(air-module m18b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (q i64) (l.sdiv (i 7) (i 0)))\n                      (ret q))))"
     acc_20 = xaire_st_check("19.airl_sdiv_div0", m18b, "xa_main", None, 1000, None, sym("trap"), "div0", acc_19)
     m20 = "(air-module m20\n                 (func xa_main () -> (i64 i64 i64 i64)\n                   (block entry ()\n                     (= (z1 i64) (l.clz (i 0)))\n                     (= (z2 i64) (l.ctz (i 0)))\n                     (= (rr i64) (l.rotr32 (i 1) (i 1)))\n                     (= (pc i64) (l.popcnt (i 255)))\n                     (ret z1 z2 rr pc))))"

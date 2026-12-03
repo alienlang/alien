@@ -2934,8 +2934,22 @@ func xaRtEmitPvecConvOnto(acc any) any {
 	return xaAsm(
 		acc,
 		xaRtEmitValToF32Onto,
-		xaRtEmitValToIntRangeOnto("rt_val_to_i32", "rt_v2i32_slow", "rt_v2i32_chk", -2147483648, 2147483647, "rt_msg_i32_rng"),
-		xaRtEmitValToIntRangeOnto("rt_val_to_u8", "rt_v2u8_slow", "rt_v2u8_chk", 0, 255, "rt_msg_u8_rng"),
+		xaRtEmitValToIntRangeOnto(
+			"rt_val_to_i32",
+			"rt_v2i32_slow",
+			"rt_v2i32_chk",
+			-2147483648,
+			2147483647,
+			"rt_msg_i32_rng",
+		),
+		xaRtEmitValToIntRangeOnto(
+			"rt_val_to_u8",
+			"rt_v2u8_slow",
+			"rt_v2u8_chk",
+			0,
+			255,
+			"rt_msg_u8_rng",
+		),
 	)
 }
 

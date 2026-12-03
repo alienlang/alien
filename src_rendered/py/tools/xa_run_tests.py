@@ -1,5 +1,6 @@
 # [Alien pure view (python) | 133 fns, 0 structs | 75 effectful]
 # effects: spawn=1
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 400 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 402 fns, 0 structs | 23 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -110,13 +110,17 @@ pub fn xaire_fx_wrap(n: Val) -> Val {
     }
 }
 
-/// Wraps an arbitrary integer into signed 64-bit two's-complement range for AIR-L i64 ops.
+/// Host fixnums fit in signed i64. Keep the original modulo path for boxed integers.
 pub fn xaire_i64_wrap(n: Val) -> Val {
-    let r = al_mod(n, xaire_u64_mod());
-    if (r >= xaire_i64_half()) {
-        (r - xaire_u64_mod())
+    if al_truthy(xaire_fixnum_p(n)) {
+        n
     } else {
-        r
+        let r = al_mod(n, xaire_u64_mod());
+        if (r >= xaire_i64_half()) {
+            (r - xaire_u64_mod())
+        } else {
+            r
+        }
     }
 }
 
@@ -2346,7 +2350,7 @@ pub fn xaire_val_len(v: Val, dead_gens: XaaeGenSet) -> Val {
     } else if mapp(dv) {
         (true, dv.len())
     } else if f64_vecp(dv) {
-        (true, f64_vec_len(dv))
+        (true, dv.len())
     } else if f32_vecp(dv) {
         (true, dv.len())
     } else if i64_vecp(dv) {
@@ -2544,6 +2548,17 @@ pub fn xaire_word64_to_val(u64: Val) -> Val {
         al_div(xaire_i64_wrap(u64), 8)
     } else {
         xaire_mk_href((u64 - tg), tg)
+    }
+}
+
+/// Decode as a signed word, then arithmetically shift past the three tag bits.
+/// This also discards nonzero tag bits on inputs that were not already aligned.
+pub fn xaire_fix_word_to_val(w: Val) -> Val {
+    let n = xaire_i64_wrap(w);
+    if al_truthy(xaire_fixnum_p(n)) {
+        (n >> 3)
+    } else {
+        al_div(n, 8)
     }
 }
 
@@ -4737,7 +4752,7 @@ pub fn xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, val
     }
 }
 
-/// Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap.
+/// Collects long operand lists without growing the host stack, trapping at the first undefined operand.
 pub fn xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList) -> Val {
     if ops.is_none() {
         (true, reverse(acc))
@@ -4747,6 +4762,35 @@ pub fn xaire_eval_ops_loop(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrM
             (None, v)
         } else {
             xaire_eval_ops_loop(tail(ops), env, mod_data, valtypes, cons(v, acc))
+        }
+    }
+}
+
+/// Build the common zero-, one- and two-operand lists directly, preserving left-to-right traps.
+pub fn xaire_eval_ops(ops: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
+    if ops.is_none() {
+        (true, None)
+    } else {
+        let (ok, a) = xaire_eval_op(head(ops), env, mod_data, valtypes);
+        if ok.is_none() {
+            (None, a)
+        } else {
+            let rest = tail(ops);
+            if rest.is_none() {
+                (true, vec![a])
+            } else {
+                let (ok2, b) = xaire_eval_op(head(rest), env, mod_data, valtypes);
+                if ok2.is_none() {
+                    (None, b)
+                } else {
+                    let tail_2 = tail(rest);
+                    if tail_2.is_none() {
+                        (true, vec![a, b])
+                    } else {
+                        xaire_eval_ops_loop(tail_2, env, mod_data, valtypes, vec![b, a])
+                    }
+                }
+            }
         }
     }
 }
@@ -4848,7 +4892,7 @@ pub fn xaire_jump_to_blk(st: XaaeState, fn_: XaaeAnyList, bname: String, edge_ar
         let env = xaire_st_env(st);
         let vt = nth(6, fn_);
         let mdata = xaire_st_data(st);
-        let (ok, eargs) = xaire_eval_ops_loop(edge_arg_ops, env, mdata, vt, None);
+        let (ok, eargs) = xaire_eval_ops(edge_arg_ops, env, mdata, vt);
         if ok.is_none() {
             (None, eargs)
         } else {
@@ -7321,7 +7365,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < need) {
             (None, vec![sym("trap"), "arity", concat(op, " missing args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7378,7 +7422,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "l.tag expects 2 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7404,7 +7448,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.addr expects 1 arg"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7437,7 +7481,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects base and off")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7489,7 +7533,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 3) {
             (None, vec![sym("trap"), "arity", concat(op, " expects base, off, val")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7529,7 +7573,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 2) {
             (None, vec![sym("trap"), "arity", "l.loadx expects base and idx"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7583,7 +7627,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 3) {
             (None, vec![sym("trap"), "arity", "l.storex expects base, idx, val"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7627,7 +7671,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 4) {
             (None, vec![sym("trap"), "arity", "l.cas expects base, off, old, new"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7675,7 +7719,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 3) {
             (None, vec![sym("trap"), "arity", concat(op, " expects base, off, val")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7738,7 +7782,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", "l.memcpy expects 3 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7769,7 +7813,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", "l.memset expects 3 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7809,7 +7853,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         } else if ((!(nrem == 1)) && (!(nrem == 2))) {
             (None, vec![sym("trap"), "arity", "l.tc.load expects slot [idx]"])
         } else {
-            let (ok, ivals) = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None);
+            let (ok, ivals) = xaire_eval_ops(tail(rem), env, mdata, vt);
             if ok.is_none() {
                 (None, ivals)
             } else {
@@ -7840,7 +7884,7 @@ pub fn xaire_eval_l_mem(inst: XaaeAnyList, st: XaaeState) -> Val {
         if sinfo.is_none() {
             (None, vec![sym("trap"), "user", concat("unknown TC slot: ", sname)])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(tail(rem), env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(tail(rem), env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else if ((xaire_list_len(vals) < 1) || (xaire_list_len(vals) > 2)) {
@@ -7901,7 +7945,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
             let ety = nth(1, vty);
             let lanes = nth(2, vty);
             let eb = xaire_type_bytes(ety);
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -7937,7 +7981,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 3) {
             (None, vec![sym("trap"), "arity", "v.store expects base, off, vec"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else if (!(al_truthy(xaire_tag_head_p(nth(2, vals), sym("xaire-vec"))))) {
@@ -7975,7 +8019,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         } else {
             let ety = nth(1, vty);
             let lanes = nth(2, vty);
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else if ((ety == "f64") || (ety == "f32")) {
@@ -8012,7 +8056,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 vectors")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -8039,7 +8083,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", "v.fma expects 3 vectors"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -8071,7 +8115,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (!(xaire_list_len(rem) == 1)) {
             (None, vec![sym("trap"), "arity", "v.movemask expects exactly 1 vector"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -8101,7 +8145,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (!(xaire_list_len(rem) == 1)) {
             (None, vec![sym("trap"), "arity", "v.reduce expects exactly 1 vector"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -8134,7 +8178,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "v.or expects 2 vectors"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -8164,7 +8208,7 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
         if ((!(pairp(vty) && al_eq(head(vty), sym("vec")))) || (!(xaire_list_len(rem) == 1))) {
             (None, vec![sym("trap"), "type", "v.widen invalid vector type or args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9218,7 +9262,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                     (true, xaire_st_with_pc(st, fn_, blk, al_wrap((pc + 1)), nenv))
                 }
             } else {
-                let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+                let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
                 if ok.is_none() {
                     (None, vals)
                 } else {
@@ -9235,7 +9279,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.null? expects 1 arg"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9257,7 +9301,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", "h.is expects kind and val"])
         } else {
             let kname = nth(1, nth(0, args));
-            let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9279,7 +9323,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", "h.check expects kind and val"])
         } else {
             let kname = nth(1, nth(0, args));
-            let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9328,7 +9372,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9368,7 +9412,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9406,7 +9450,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9432,7 +9476,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.f64.box expects 1 arg"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9454,7 +9498,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.f64.unbox expects 1 arg"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9480,7 +9524,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.cons expects 2 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9497,7 +9541,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 1 arg")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9525,7 +9569,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             }
         }
     } else if (op == "h.vec.new") {
-        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
         } else {
@@ -9541,7 +9585,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.vec.len expects 1 arg"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9585,7 +9629,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.vec.ref expects 2 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9666,7 +9710,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 3 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9709,7 +9753,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.str.len expects 1 arg"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9732,7 +9776,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.str.byte expects 2 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9757,7 +9801,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             }
         }
     } else if (op == "h.str.cat") {
-        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
         } else {
@@ -9780,7 +9824,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "h.map.get expects 2 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9813,7 +9857,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 3 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9847,7 +9891,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9870,7 +9914,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         let has_k = (pairp(args) && al_eq(head(nth(0, args)), sym("imm-kind")));
         let kname = (if al_truthy(has_k) { nth(1, nth(0, args)) } else { "vec" });
         let fargs = (if al_truthy(has_k) { tail(args) } else { args });
-        let (ok, vals) = xaire_eval_ops_loop(fargs, env, mdata, vt, None);
+        let (ok, vals) = xaire_eval_ops(fargs, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
         } else {
@@ -9889,7 +9933,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 2) {
             (None, vec![sym("trap"), "arity", "h.struct.get expects struct and index"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -9938,7 +9982,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", "h.clo.new expects closure fn name"])
         } else {
             let cname = nth(1, nth(0, args));
-            let (ok, caps) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            let (ok, caps) = xaire_eval_ops(tail(args), env, mdata, vt);
             if ok.is_none() {
                 (None, caps)
             } else {
@@ -9970,7 +10014,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             let bref = nth(0, args);
             let hname = nth(1, bref);
             let harg_ops = nth(2, bref);
-            let (ok, hargs) = xaire_eval_ops_loop(harg_ops, env, mdata, vt, None);
+            let (ok, hargs) = xaire_eval_ops(harg_ops, env, mdata, vt);
             if ok.is_none() {
                 (None, hargs)
             } else {
@@ -10008,7 +10052,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (kstk.is_none() || (!(nth(0, head(kstk)) == xaire_st_cfid(st)))) {
             (None, vec![sym("trap"), "user", "h.catch.exit without active catch frame in current call"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10077,7 +10121,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (astk.is_none() || (!(tail(head(astk)) == xaire_st_cfid(st)))) {
             (None, vec![sym("trap"), "user", "h.arena.exit without active arena in current frame"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10218,7 +10262,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             if callee.is_none() {
                 (None, vec![sym("trap"), "user", concat("unknown function: ", cname)])
             } else {
-                let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
                 if ok.is_none() {
                     (None, vals)
                 } else {
@@ -10230,7 +10274,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "call.clo expects closure"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10243,7 +10287,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         } else {
             let rname = nth(1, nth(0, args));
             let cfn = fmap.get(nth(1, nth(0, args)));
-            let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else if (!cfn.is_none()) {
@@ -10294,7 +10338,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 if callee.is_none() {
                     (None, vec![sym("trap"), "user", concat("h.mv.call unknown fn: ", cname)])
                 } else {
-                    let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                    let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
                     if ok.is_none() {
                         (None, vals)
                     } else {
@@ -10302,7 +10346,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                     }
                 }
             } else {
-                let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+                let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
                 if ok.is_none() {
                     (None, vals)
                 } else {
@@ -10330,7 +10374,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
             let w = (if pairp(dsts) { xaire_type_bits(nth(1, head(dsts))) } else { 64 });
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10365,7 +10409,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10402,7 +10446,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", concat(op, " expects 1 arg")])
         } else {
             let w = (if pairp(dsts) { xaire_type_bits(nth(1, head(dsts))) } else { 64 });
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10434,7 +10478,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", concat(op, " expects 2 args")])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10461,7 +10505,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 3) {
             (None, vec![sym("trap"), "arity", "l.select expects 3 args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10483,7 +10527,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", concat(op, " expects 1 operand")])
         } else {
             let sty = xaire_op_val_type(head(rem), vt);
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10513,7 +10557,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", "l.bitcast expects 1 operand"])
         } else {
             let sty = xaire_op_val_type(head(rem), vt);
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10594,7 +10638,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.val.bits expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10630,7 +10674,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.fix.word expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10638,8 +10682,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
                 if oki.is_none() {
                     (None, w)
                 } else {
-                    let masked = xaire_u64_and(xaire_uwrap(w, 64), (bigint("18446744073709551616") - 8));
-                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_word64_to_val(masked)], env, facts, chkf, dgen, mem, nth(1, fn_));
+                    let (ok2, nenv) = xaire_bind_dsts_loop(dsts, vec![xaire_fix_word_to_val(w)], env, facts, chkf, dgen, mem, nth(1, fn_));
                     if ok2.is_none() {
                         (None, nenv)
                     } else {
@@ -10659,7 +10702,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         (op == "l.cvt.f32.f64") ||
         (op == "l.cvt.f64.f32")) {
         let d0ty = (if pairp(dsts) { nth(1, head(dsts)) } else { "f64" });
-        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
         } else {
@@ -10682,7 +10725,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(rem) < 2) {
             (None, vec![sym("trap"), "arity", "l.fcmp expects 2 float args"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(rem, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(rem, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10740,7 +10783,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10761,7 +10804,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10782,7 +10825,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "l.ptr.add expects 2 operands"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10808,7 +10851,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.val.from.i64 expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10836,7 +10879,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.hp.set expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10873,7 +10916,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "l.hl.set expects 1 operand"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -10943,7 +10986,7 @@ pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeState) -> Val {
         if (xaire_list_len(args) < 2) {
             (None, vec![sym("trap"), "arity", "l.icache.flush expects 2 operands"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -11149,7 +11192,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
             }
         }
     } else if (op == "ret") {
-        let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+        let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
         if ok.is_none() {
             (None, vals)
         } else {
@@ -11235,7 +11278,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
             if callee.is_none() {
                 (None, vec![sym("trap"), "user", concat("tailcall unknown fn: ", cname)])
             } else {
-                let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
                 if ok.is_none() {
                     (None, vals)
                 } else {
@@ -11248,7 +11291,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
             (None, vec![sym("trap"), "arity", "tailcall.clo expects closure"])
         } else {
             let rg = xaire_term_retguard(nth(3, term));
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -11269,7 +11312,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
                 let rname = nth(1, nth(0, args));
                 let cfn = fmap.get(nth(1, nth(0, args)));
                 let st1 = xaire_push_tail_rg(rg, st);
-                let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
+                let (ok, vals) = xaire_eval_ops(tail(args), env, mdata, vt);
                 if ok.is_none() {
                     (None, vals)
                 } else if (!cfn.is_none()) {
@@ -11309,7 +11352,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
         if xaire_st_kstk(st).is_none() {
             (None, vec![sym("trap"), "user", "h.catch-ret with no active catch frame"])
         } else {
-            let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
+            let (ok, vals) = xaire_eval_ops(args, env, mdata, vt);
             if ok.is_none() {
                 (None, vals)
             } else {
@@ -11385,7 +11428,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
         }
     } else if (op == "trap") {
         let kind = (if (pairp(args) && stringp(nth(1, nth(0, args)))) { nth(1, nth(0, args)) } else { "user" });
-        let (ok, rvals) = (if pairp(args) { xaire_eval_ops_loop(tail(args), env, mdata, vt, None) } else { (true, None) });
+        let (ok, rvals) = (if pairp(args) { xaire_eval_ops(tail(args), env, mdata, vt) } else { (true, None) });
         if ok.is_none() {
             (None, rvals)
         } else if rvals.is_none() {
@@ -11758,8 +11801,8 @@ pub fn xaire_run_all_self_tests() -> XaaeAnyList {
     let acc_17 = xaire_st_check("16.airl_tag_folded_mem", m16, "xa_main", None, 1000, None, sym("done"), "(values 111 222 2056)", acc_16);
     let m17 = "(air-module m17\n                 (func xa_main () -> (i64 b1 i64 b1 i64 b1)\n                   (block entry ()\n                     (= ((s1 i64) (ov1 b1)) (l.add.ovf (i 9223372036854775807) (i 1)))\n                     (= ((p1 i64) (ov2 b1)) (l.mul.ovf (i 4294967296) (i 4294967296)))\n                     (= ((d1 i64) (bw b1)) (l.sub.c (i 1) (i 2)))\n                     (ret s1 ov1 p1 ov2 d1 bw))))";
     let acc_18 = xaire_st_check("17.airl_ovf_carry", m17, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 t 0 t -1 t)", acc_17);
-    let m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (ret q r))))";
-    let acc_19 = xaire_st_check("18.airl_sdiv_min_neg1", m18, "xa_main", None, 1000, None, sym("done"), "(values -9223372036854775808 0)", acc_18);
+    let m18 = "(air-module m18\n                 (func xa_main () -> (i64 i64 val val val val)\n                   (block entry ()\n                     (= (q i64) (l.sdiv (i -9223372036854775808) (i -1)))\n                     (= (r i64) (l.srem (i -9223372036854775808) (i -1)))\n                     (= lo (l.fix.word q) (facts fix))\n                     (= hi (l.fix.word (i 9223372036854775807)) (facts fix))\n                     (= neg (l.fix.word (i -7)) (facts fix))\n                     (= small (l.fix.word (i 15)) (facts fix))\n                     (ret q r lo hi neg small))))";
+    let acc_19 = xaire_st_check("18.airl_sdiv_min_neg1", m18, "xa_main", None, 1000, true, sym("done"), "(values -9223372036854775808 0 -1152921504606846976 1152921504606846975 -1 1)", acc_18);
     let m18b = "(air-module m18b\n                  (func xa_main () -> (i64)\n                    (block entry ()\n                      (= (q i64) (l.sdiv (i 7) (i 0)))\n                      (ret q))))";
     let acc_20 = xaire_st_check("19.airl_sdiv_div0", m18b, "xa_main", None, 1000, None, sym("trap"), "div0", acc_19);
     let m20 = "(air-module m20\n                 (func xa_main () -> (i64 i64 i64 i64)\n                   (block entry ()\n                     (= (z1 i64) (l.clz (i 0)))\n                     (= (z2 i64) (l.ctz (i 0)))\n                     (= (rr i64) (l.rotr32 (i 1) (i 1)))\n                     (= (pc i64) (l.popcnt (i 255)))\n                     (ret z1 z2 rr pc))))";

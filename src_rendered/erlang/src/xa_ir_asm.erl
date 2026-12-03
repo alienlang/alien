@@ -77,9 +77,9 @@ xa_join_pass(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null(al_cdr(Xs)) of
-            true -> lists:reverse([al_car(Xs) | Acc]);
+            true -> lists:reverse(al_cons(al_car(Xs), Acc));
             false -> Merged = (al_car(Xs) ++ al_nth(1, Xs)),
-            xa_join_pass(al_cdr(al_cdr(Xs)), [Merged | Acc])
+            xa_join_pass(al_cdr(al_cdr(Xs)), al_cons(Merged, Acc))
         end
     end.
 
@@ -106,10 +106,10 @@ xa_rev_prepend(Xs, Acc) ->
         true -> Acc;
         false ->
             Rest = al_cdr(Xs),
-            Out = [al_car(Xs) | Acc],
+            Out = al_cons(al_car(Xs), Acc),
             case (Rest =:= nil orelse Rest =:= []) of
                 true -> Out;
-                false -> xa_rev_prepend(al_cdr(Rest), [al_car(Rest) | Out])
+                false -> xa_rev_prepend(al_cdr(Rest), al_cons(al_car(Rest), Out))
             end
     end.
 
@@ -738,10 +738,10 @@ xa_norm_insts_loop(Xs, Acc) ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
             case is_number(Op) of
-                true -> xa_norm_insts_loop(al_cdr(Xs), [Ins | Acc]);
+                true -> xa_norm_insts_loop(al_cdr(Xs), al_cons(Ins, Acc));
                 false ->
-                    Nins = [xa_op_id(Op) | al_cdr(Ins)],
-                    xa_norm_insts_loop(al_cdr(Xs), [Nins | Acc])
+                    Nins = al_cons(xa_op_id(Op), al_cdr(Ins)),
+                    xa_norm_insts_loop(al_cdr(Xs), al_cons(Nins, Acc))
             end
     end.
 
@@ -764,19 +764,19 @@ xa_norm_insts(Xs) ->
 
 %% Prepend a zero-operand x86-64 IR instruction onto a reverse instruction accumulator.
 xa_op0(Op, Acc) ->
-    [[xa_op_id(Op)] | Acc].
+    al_cons([xa_op_id(Op)], Acc).
 
 %% Prepend a one-operand x86-64 IR instruction onto a reverse instruction accumulator.
 xa_op1(Op, X, Acc) ->
-    [[xa_op_id(Op), X] | Acc].
+    al_cons([xa_op_id(Op), X], Acc).
 
 %% Prepend a two-operand x86-64 IR instruction onto a reverse instruction accumulator.
 xa_op2(Op, X, Y, Acc) ->
-    [[xa_op_id(Op), X, Y] | Acc].
+    al_cons([xa_op_id(Op), X, Y], Acc).
 
 %% Prepend a three-operand x86-64 IR instruction onto a reverse instruction accumulator.
 xa_op3(Op, X, Y, Z, Acc) ->
-    [[xa_op_id(Op), X, Y, Z] | Acc].
+    al_cons([xa_op_id(Op), X, Y, Z], Acc).
 
 %% Detect symbols with the 'xa-' prefix so xa-asm/xa-emit pass helper calls through unchanged.
 xa_asm_is_xa_sym_p(S) ->
@@ -850,13 +850,13 @@ xa_asm_step(Op) ->
 xa_asm_steps_loop(Ops, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_asm_steps_loop(al_cdr(Ops), [xa_asm_step(al_car(Ops)) | Acc])
+        false -> xa_asm_steps_loop(al_cdr(Ops), al_cons(xa_asm_step(al_car(Ops)), Acc))
     end.
 
 %% Compile-time macro threading x86-64 IR instructions onto a reverse accumulator via ->>.
 % @macro
 xa_asm(Acc, Ops) ->
-    ['->>' | [Acc | xa_asm_steps_loop(Ops, nil)]].
+    ['->>' | al_cons(Acc, xa_asm_steps_loop(Ops, nil))].
 
 %% Lower one xa-emit step into an xa-cmod-emit call or pass through a valid xa-* module helper.
 xa_emit_step(Op) ->
@@ -879,7 +879,7 @@ xa_emit_step(Op) ->
                 N = xa_list_len(Args),
                 case (N > 4) of
                     true -> error(("xa-emit: invalid operand count for " ++ Mn));
-                    false -> ['xa-cmod-emit', [list | [Id | Args]]]
+                    false -> ['xa-cmod-emit', [list | al_cons(Id, Args)]]
                 end;
                 false -> error("xa-emit: invalid instruction form")
             end
@@ -890,13 +890,13 @@ xa_emit_step(Op) ->
 xa_emit_steps_loop(Ops, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_emit_steps_loop(al_cdr(Ops), [xa_emit_step(al_car(Ops)) | Acc])
+        false -> xa_emit_steps_loop(al_cdr(Ops), al_cons(xa_emit_step(al_car(Ops)), Acc))
     end.
 
 %% Compile-time macro threading x86-64 IR instructions directly onto a compiler module state via ->>.
 % @macro
 xa_emit(Mod, Ops) ->
-    ['->>' | [Mod | xa_emit_steps_loop(Ops, nil)]].
+    ['->>' | al_cons(Mod, xa_emit_steps_loop(Ops, nil))].
 
 %% (xa-sys-fn-onto NAME PARAMS BODY ACC) lowers a routine body (the registry-gated public entry point; the ungated
 %% emitter xa-sys-emit-routine is for the registry path and the frontend selftest only) to the SAME instruction list `xa-asm` builds (same
@@ -1141,7 +1141,7 @@ xa_sys_memq(X, Xs) ->
 xa_sys_revapp(Acc, Tail) ->
     case (Acc =:= nil orelse Acc =:= []) of
         true -> Tail;
-        false -> xa_sys_revapp(al_cdr(Acc), [al_car(Acc) | Tail])
+        false -> xa_sys_revapp(al_cdr(Acc), al_cons(al_car(Acc), Tail))
     end.
 
 %% compile state: (steps ctr err env written may-gc loops used defined pro prefix clobbers externs epilogue
@@ -1172,8 +1172,8 @@ xa_sys_state_size() ->
 %% Tail-recursively rebuild the Alien-S compile state list with one slot replaced.
 xa_sys_st_set_loop(Xs, I, V, K, Acc) ->
     case (K =:= I) of
-        true -> xa_sys_revapp(Acc, [V | al_cdr(Xs)]);
-        false -> xa_sys_st_set_loop(al_cdr(Xs), I, V, (K + 1), [al_car(Xs) | Acc])
+        true -> xa_sys_revapp(Acc, al_cons(V, al_cdr(Xs)));
+        false -> xa_sys_st_set_loop(al_cdr(Xs), I, V, (K + 1), al_cons(al_car(Xs), Acc))
     end.
 
 %% Functionally update a single numbered slot in the immutable Alien-S compile state.
@@ -1189,7 +1189,7 @@ xa_sys_err(St, Msg) ->
 
 %% Prepend one lowered IR step or frame marker onto the Alien-S state's step list.
 xa_sys_emit(St, Step) ->
-    xa_sys_st_set(St, 0, [Step | al_nth(0, St)]).
+    xa_sys_st_set(St, 0, al_cons(Step, al_nth(0, St))).
 
 %% Build a zero-operand numeric-opcode IR instruction list for Alien-S emission.
 xa_sys_op0(Mn) ->
@@ -1349,10 +1349,10 @@ xa_sys_target_st(X, St) ->
     case (not is_list(X)) of
         true -> xa_sys_err(St, "bad call/jump target");
         false -> case al_truthy(xa_sys_local_p(X, St)) of
-            true -> xa_sys_st_set(St, 7, [X | al_nth(7, St)]);
+            true -> xa_sys_st_set(St, 7, al_cons(X, al_nth(7, St)));
             false -> G = xa_sys_abi_of(X, St),
             case (G =:= nil orelse G =:= []) of
-                true -> xa_sys_st_set(St, 7, [X | al_nth(7, St)]);
+                true -> xa_sys_st_set(St, 7, al_cons(X, al_nth(7, St)));
                 false -> xa_sys_check_gc(St, G, X)
             end
         end
@@ -1692,7 +1692,7 @@ xa_sys_written(St, R) ->
         true -> xa_sys_err(St, "writes rbp inside a routine with a prologue (the frame pointer is fixed)");
         false -> case al_truthy(xa_sys_memq(R, al_nth(4, St))) of
             true -> St;
-            false -> xa_sys_st_set(St, 4, [R | al_nth(4, St)])
+            false -> xa_sys_st_set(St, 4, al_cons(R, al_nth(4, St)))
         end
     end.
 
@@ -1872,7 +1872,7 @@ xa_sys_emit_op(What, Mn, Args, St) ->
                     true -> xa_sys_err(St, xa_sys_copy_err(What, Mn, Args, St));
                     false -> xa_sys_emit(
                         xa_sys_depth_st(Mn, xa_sys_written_all(xa_sys_note_rbp(Mn, Args, St), xa_sys_writes(Mn, Args))),
-                        [xa_op_id(Mn) | Args]
+                        al_cons(xa_op_id(Mn), Args)
                     )
                 end
             end
@@ -2366,7 +2366,11 @@ xa_sys_jump_depth(St, O, What) ->
         end;
         false -> E = xa_sys_ld_find(al_nth(xa_sys_slot_ldepth(), St), O),
         case (E =:= nil orelse E =:= []) of
-            true -> xa_sys_st_set(St, xa_sys_slot_ldepth(), [[O, al_nth(15, St)] | al_nth(xa_sys_slot_ldepth(), St)]);
+            true -> xa_sys_st_set(
+                St,
+                xa_sys_slot_ldepth(),
+                al_cons([O, al_nth(15, St)], al_nth(xa_sys_slot_ldepth(), St))
+            );
             false -> case (al_nth(1, E) =:= al_nth(15, St)) of
                 true -> St;
                 false -> xa_sys_err(St, (What ++ ": push depth differs from another path into " ++ O))
@@ -2379,12 +2383,17 @@ xa_sys_label_depth(St, L) ->
     E = xa_sys_ld_find(al_nth(xa_sys_slot_ldepth(), St), L),
     case (E =:= nil orelse E =:= []) of
         true -> case al_truthy(al_nth(16, St)) of
-            true -> xa_sys_st_set(St, xa_sys_slot_ldepth(), [[L, al_nth(15, St)] | al_nth(xa_sys_slot_ldepth(), St)]);
+            true ->
+                xa_sys_st_set(
+                    St,
+                    xa_sys_slot_ldepth(),
+                    al_cons([L, al_nth(15, St)], al_nth(xa_sys_slot_ldepth(), St))
+                );
             false ->
                 xa_sys_st_set(
                     xa_sys_st_set(St, 15, 0),
                     xa_sys_slot_ldepth(),
-                    [[L, 0] | al_nth(xa_sys_slot_ldepth(), St)]
+                    al_cons([L, 0], al_nth(xa_sys_slot_ldepth(), St))
                 )
         end;
         false -> case (not al_truthy(al_nth(16, St))) of
@@ -2412,7 +2421,7 @@ xa_sys_h_label(F, St) ->
                     case al_null(al_nth(2, St2)) of
                         true ->
                             xa_sys_emit(
-                                xa_sys_st_set(xa_sys_st_set(St2, 8, [L | al_nth(8, St2)]), 16, true),
+                                xa_sys_st_set(xa_sys_st_set(St2, 8, al_cons(L, al_nth(8, St2))), 16, true),
                                 xa_sys_op1("label", L)
                             );
                         false -> St2
@@ -2440,7 +2449,10 @@ xa_sys_h_entry(F, St) ->
                         true -> xa_sys_err(St, ("entry: duplicate label " ++ L));
                         false -> case (al_truthy(al_nth(16, St)) andalso (not al_null(xa_sys_need_depth0(St, "entry")))) of
                             true -> xa_sys_need_depth0(St, "entry");
-                            false -> xa_sys_emit(xa_sys_label_live(xa_sys_st_set(St, 8, [L | al_nth(8, St)])), xa_sys_op1("label", L))
+                            false -> xa_sys_emit(
+                                xa_sys_label_live(xa_sys_st_set(St, 8, al_cons(L, al_nth(8, St)))),
+                                xa_sys_op1("label", L)
+                            )
                         end
                     end
                 end
@@ -2618,7 +2630,7 @@ xa_sys_h_reg(F, St) ->
         al_null(xa_sys_reg_num(Nm)) andalso
         (not (R =:= nil orelse R =:= [])) andalso
         al_null(xa_sys_env_find(al_nth(3, St), Nm))) of
-        true -> xa_sys_st_set(St, 3, [[Nm, R] | al_nth(3, St)]);
+        true -> xa_sys_st_set(St, 3, al_cons([Nm, R], al_nth(3, St)));
         false -> xa_sys_err(St, "reg: expected (reg <new-name> <register>)")
     end.
 
@@ -2640,7 +2652,7 @@ xa_sys_h_extern(F, St) ->
                         true -> xa_sys_err(St, ("extern: " ++ al_nth(1, F) ++ " is already declared"));
                         false -> case al_truthy(xa_sys_memq(al_nth(1, F), al_nth(7, St))) of
                             true -> xa_sys_err(St, ("extern: " ++ al_nth(1, F) ++ " must be declared before its first use"));
-                            false -> xa_sys_st_set(St, 12, [[al_nth(1, F), G] | al_nth(12, St)])
+                            false -> xa_sys_st_set(St, 12, al_cons([al_nth(1, F), G], al_nth(12, St)))
                         end
                     end
                 end
@@ -2688,7 +2700,7 @@ xa_sys_cond_ok_p(C) ->
 %% Lower a structured (cc A B) comparison condition into cmp-rr or cmp-ri.
 xa_sys_emit_cond(C, St) ->
     case al_truthy(xa_sys_cond_ok_p(C)) of
-        true -> xa_sys_h_arith("cmp-rr", "cmp-ri", nil, [cmp | al_cdr(C)], St);
+        true -> xa_sys_h_arith("cmp-rr", "cmp-ri", nil, al_cons(cmp, al_cdr(C)), St);
         false -> xa_sys_err(St, "bad condition: expected (eq|ne|ult|uge|ule|ugt|lt|ge|le|gt A B)")
     end.
 
@@ -2770,13 +2782,13 @@ xa_sys_h_if(F, St0) ->
 
 %% loop stack entry: (break-label continue-label entry-depth exit-depth broke)
 xa_sys_push_loop(St, Brk, Cont, Exit0) ->
-    xa_sys_st_set(St, 6, [[Brk, Cont, al_nth(15, St), Exit0, nil] | al_nth(6, St)]).
+    xa_sys_st_set(St, 6, al_cons([Brk, Cont, al_nth(15, St), Exit0, nil], al_nth(6, St))).
 
 %% Tail-recursively replace one field in the active loop descriptor tuple.
 xa_sys_loop_upd_loop(Xs, I, V, K, Acc) ->
     case (K =:= I) of
-        true -> xa_sys_revapp(Acc, [V | al_cdr(Xs)]);
-        false -> xa_sys_loop_upd_loop(al_cdr(Xs), I, V, (K + 1), [al_car(Xs) | Acc])
+        true -> xa_sys_revapp(Acc, al_cons(V, al_cdr(Xs)));
+        false -> xa_sys_loop_upd_loop(al_cdr(Xs), I, V, (K + 1), al_cons(al_car(Xs), Acc))
     end.
 
 %% Update one field of the innermost active loop descriptor on the Alien-S loop stack.
@@ -2784,7 +2796,7 @@ xa_sys_loop_upd(St, I, V) ->
     xa_sys_st_set(
         St,
         6,
-        [xa_sys_loop_upd_loop(al_car(al_nth(6, St)), I, V, 0, nil) | al_cdr(al_nth(6, St))]
+        al_cons(xa_sys_loop_upd_loop(al_car(al_nth(6, St)), I, V, 0, nil), al_cdr(al_nth(6, St)))
     ).
 
 %% leave a loop: the body end (if reachable) must be balanced; the state after the loop is its exit state
@@ -3156,7 +3168,7 @@ xa_sys_params(Ps, Env) ->
                         true -> ("params: duplicate local " ++ Nm);
                         false -> case al_truthy(xa_sys_params_reg_used(Env, R)) of
                             true -> ("params: two locals are bound to the same register (" ++ Nm ++ ")");
-                            false -> xa_sys_params(al_cdr(Ps), [[Nm, R] | Env])
+                            false -> xa_sys_params(al_cdr(Ps), al_cons([Nm, R], Env))
                         end
                     end
                 end
@@ -3170,7 +3182,7 @@ xa_sys_reg_list(Xs, Acc) ->
         true -> lists:reverse(Acc);
         false -> case al_null(xa_sys_reg_num(xa_sys_sym_name(al_car(Xs)))) of
             true -> nil;
-            false -> xa_sys_reg_list(al_cdr(Xs), [xa_sys_reg_num(xa_sys_sym_name(al_car(Xs))) | Acc])
+            false -> xa_sys_reg_list(al_cdr(Xs), al_cons(xa_sys_reg_num(xa_sys_sym_name(al_car(Xs))), Acc))
         end
     end.
 
@@ -3223,7 +3235,7 @@ xa_sys_attrs(Fs, St) ->
                                     true -> ["caller-frame: window must satisfy -1048576 <= lo <= hi <= -40"];
                                     false -> case (not al_null(al_nth(xa_sys_slot_cframe(), St))) of
                                         true -> ["caller-frame: duplicate declaration"];
-                                        false -> xa_sys_attrs(al_cdr(Fs), xa_sys_st_set(St, xa_sys_slot_cframe(), [Lo | Hi]))
+                                        false -> xa_sys_attrs(al_cdr(Fs), xa_sys_st_set(St, xa_sys_slot_cframe(), al_cons(Lo, Hi)))
                                     end
                                 end
                             end
@@ -3362,8 +3374,8 @@ xa_sys_apply_one(S, Acc) ->
             false -> case (al_car(S) =:= falls) of
                 true -> Acc;
                 false -> case (al_car(S) =:= epinr) of
-                    true -> xa_asm(Acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5));
-                    false -> [S | Acc]
+                    true -> xa_asm(Acc, [mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5)]);
+                    false -> al_cons(S, Acc)
                 end
             end
         end
@@ -3391,7 +3403,7 @@ xa_sys_step_labels(Steps, Acc) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> Acc;
         false -> case (al_car(al_car(Steps)) =:= 0) of
-            true -> xa_sys_step_labels(al_cdr(Steps), [al_nth(1, al_car(Steps)) | Acc]);
+            true -> xa_sys_step_labels(al_cdr(Steps), al_cons(al_nth(1, al_car(Steps)), Acc));
             false -> xa_sys_step_labels(al_cdr(Steps), Acc)
         end
     end.
@@ -3417,7 +3429,7 @@ xa_rt_pro_loop(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> Acc;
         false ->
-            Buf = xa_asm(Acc, push(0)),
+            Buf = xa_asm(Acc, [push(0)]),
             xa_rt_pro_loop((Cnt - 1), Buf)
     end.
 
@@ -3426,7 +3438,7 @@ xa_rt_pro_push7_loop(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> Acc;
         false ->
-            Buf = xa_asm(Acc, push_i(7)),
+            Buf = xa_asm(Acc, [push_i(7)]),
             xa_rt_pro_push7_loop((Cnt - 1), Buf)
     end.
 
@@ -3436,39 +3448,42 @@ xa_rt_pro_slots(Extra, Acc) ->
         true -> Acc;
         false -> case (Extra =< 4) of
             true -> xa_rt_pro_push7_loop(Extra, Acc);
-            false -> Buf = xa_asm(Acc, mov_ri(0, 7)),
+            false -> Buf = xa_asm(Acc, [mov_ri(0, 7)]),
             xa_rt_pro_loop(Extra, Buf)
         end
     end.
 
 %% Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
 xa_rt_pro_with(Nslots, Rawb, Acc) ->
-    Buf = xa_asm(Acc, push(5)),
-    Buf_1 = xa_asm(Buf, mov_rr(5, 4)),
-    Buf_2 = xa_asm(Buf_1, push_i(Nslots)),
-    Buf_3 = xa_asm(Buf_2, push(3)),
-    Buf_4 = xa_asm(Buf_3, push(14)),
-    Buf_5 = xa_asm(Buf_4, push(15)),
+    Buf = xa_asm(Acc, [push(5)]),
+    Buf_1 = xa_asm(Buf, [mov_rr(5, 4)]),
+    Buf_2 = xa_asm(Buf_1, [push_i(Nslots)]),
+    Buf_3 = xa_asm(Buf_2, [push(3)]),
+    Buf_4 = xa_asm(Buf_3, [push(14)]),
+    Buf_5 = xa_asm(Buf_4, [push(15)]),
     Extra = (Nslots - 3),
     Buf_6 = xa_rt_pro_slots(Extra, Buf_5),
     case (Rawb > 0) of
-        true -> xa_asm(Buf_6, sub_ri(4, Rawb));
+        true -> xa_asm(Buf_6, [sub_ri(4, Rawb)]);
         false -> Buf_6
     end.
 
 %% Emit the standard Alien runtime frame epilogue restoring r15/r14/rbx/rsp/rbp and returning.
 xa_rt_epi_onto(Acc) ->
-    xa_asm(Acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret()).
+    xa_asm(
+        Acc,
+        [mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret()]
+    ).
 
 %% Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
 %% portable-runtime, and AIR XAO data emitters).
 xa_rt_data_cstr(Lbl, Text, Acc) ->
-    xa_asm(Acc, label(Lbl), ascii(Text), zero_bytes(1), align8()).
+    xa_asm(Acc, [label(Lbl), ascii(Text), zero_bytes(1), align8()]).
 
 %% Emit a labeled 64-bit integer scalar word into .data.
 xa_rt_data_q(Lbl, Val, Acc) ->
-    Buf = xa_asm(Acc, label(Lbl)),
-    xa_asm(Buf, quad_data(Val)).
+    Buf = xa_asm(Acc, [label(Lbl)]),
+    xa_asm(Buf, [quad_data(Val)]).
 
 %% Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
 %% (shared by the legacy code generator and the buffer-based init/quote emitters).
@@ -3482,13 +3497,7 @@ xa_slot_off(Slot) ->
 xa_rt_data_bclo(Clbl, Flbl, Arity, Acc) ->
     xa_asm(
         Acc,
-        align8(),
-        label(Clbl),
-        quad_data(10272),
-        quad_label(Flbl),
-        quad_data(Arity),
-        quad_data(0),
-        quad_data(7)
+        [align8(), label(Clbl), quad_data(10272), quad_label(Flbl), quad_data(Arity), quad_data(0), quad_data(7)]
     ).
 
 %% Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
@@ -3499,7 +3508,7 @@ xa_rt_act_emit_u32s_onto(Xs, Acc) ->
             W0 = al_car(Xs),
             W1 = al_nth(1, Xs),
             Q = ((W1 * 4294967296) + W0),
-            xa_rt_act_emit_u32s_onto(al_cdr(al_cdr(Xs)), xa_asm(Acc, quad_data(Q)))
+            xa_rt_act_emit_u32s_onto(al_cdr(al_cdr(Xs)), xa_asm(Acc, [quad_data(Q)]))
     end.
 
 %% Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
@@ -3579,17 +3588,17 @@ xa_rt_act_emit_shani_group_onto(G, Acc) ->
     M3 = (3 + ((G + 3) band 3)),
     Koff = (G * 16),
     A1 = case (G < 4) of
-        true -> xa_asm(Acc, movdqu_xm(M0, 6, Koff), pshufb_xx(M0, 8));
+        true -> xa_asm(Acc, [movdqu_xm(M0, 6, Koff), pshufb_xx(M0, 8)]);
         false -> Acc
     end,
-    A2 = xa_asm(A1, movdqu_xm(0, 8, Koff), paddd_xx(0, M0), sha256rnds2_xx(2, 1)),
+    A2 = xa_asm(A1, [movdqu_xm(0, 8, Koff), paddd_xx(0, M0), sha256rnds2_xx(2, 1)]),
     A3 = case ((G >= 3) andalso (G =< 14)) of
-        true -> xa_asm(A2, movdqa_xx(7, M0), palignr_xxi(7, M3, 4), paddd_xx(M1, 7), sha256msg2_xx(M1, M0));
+        true -> xa_asm(A2, [movdqa_xx(7, M0), palignr_xxi(7, M3, 4), paddd_xx(M1, 7), sha256msg2_xx(M1, M0)]);
         false -> A2
     end,
-    A4 = xa_asm(A3, pshufd_xxi(0, 0, 14), sha256rnds2_xx(1, 2)),
+    A4 = xa_asm(A3, [pshufd_xxi(0, 0, 14), sha256rnds2_xx(1, 2)]),
     case ((G >= 1) andalso (G =< 12)) of
-        true -> xa_asm(A4, sha256msg1_xx(M3, M0));
+        true -> xa_asm(A4, [sha256msg1_xx(M3, M0)]);
         false -> A4
     end.
 
@@ -3603,7 +3612,7 @@ xa_rt_act_emit_shani_groups_loop(G, Acc) ->
 %% Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
 %% Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
 xa_rt_act_emit_shani_64rounds_onto(Acc) ->
-    _Th1 = xa_asm(Acc, movdqa_xx(9, 1), movdqa_xx(10, 2)),
+    _Th1 = xa_asm(Acc, [movdqa_xx(9, 1), movdqa_xx(10, 2)]),
     _Th2 = xa_rt_act_emit_shani_groups_loop(0, _Th1),
     _Th3 = xa_op2("paddd-xx", 1, 9, _Th2),
     xa_op2("paddd-xx", 2, 10, _Th3).
@@ -3668,7 +3677,7 @@ xa_avl_get(K, Tr) ->
                         true -> [true];
                         false -> nil
                     end;
-                false -> [true | V]
+                false -> al_cons(true, V)
             end
     end.
 
@@ -3684,7 +3693,7 @@ xa_sb_get(S, Sb) ->
                         true -> [true];
                         false -> nil
                     end;
-                false -> [true | V]
+                false -> al_cons(true, V)
             end
     end.
 
@@ -3722,7 +3731,7 @@ xa_lbl_get(Lbl, Ltbl) ->
                         true -> [true];
                         false -> nil
                     end;
-                false -> [true | V]
+                false -> al_cons(true, V)
             end
     end.
 
@@ -3927,8 +3936,8 @@ xa_hex_zeros_loop(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> xa_join_rev(Acc);
         false -> case (Cnt >= 8) of
-            true -> xa_hex_zeros_loop(al_wrap((Cnt - 8)), ["0000000000000000" | Acc]);
-            false -> xa_hex_zeros_loop(al_wrap((Cnt - 1)), ["00" | Acc])
+            true -> xa_hex_zeros_loop(al_wrap((Cnt - 8)), al_cons("0000000000000000", Acc));
+            false -> xa_hex_zeros_loop(al_wrap((Cnt - 1)), al_cons("00", Acc))
         end
     end.
 
@@ -3939,7 +3948,7 @@ xa_hex_str_loop(S, Idx, Lim, Acc) ->
         true -> xa_join_rev(Acc);
         false ->
             Cc = al_at(S, Idx),
-            xa_hex_str_loop(S, al_wrap((Idx + 1)), Lim, [xa_hex_byte(Cc) | Acc])
+            xa_hex_str_loop(S, al_wrap((Idx + 1)), Lim, al_cons(xa_hex_byte(Cc), Acc))
     end.
 
 %% Encode a raw byte string into lowercase hex for ELF hex output.
@@ -4003,14 +4012,14 @@ xa_push_u64_raw(N, Acc) ->
         true ->
             Lo = (N band 4294967295),
             Hi = (N bsr 32),
-            [xa_pk_u32(Hi) | [xa_pk_u32(Lo) | Acc]];
+            [xa_pk_u32(Hi) | al_cons(xa_pk_u32(Lo), Acc)];
         false ->
             Lo_1 = al_mod(N, 4294967296),
             Diff = (N - Lo_1),
             Q = al_div(Diff, 4294967296),
             Hi_1 = al_mod(Q, 4294967296),
-            A1 = [xa_pk_u32(Lo_1) | Acc],
-            [xa_pk_u32(Hi_1) | A1]
+            A1 = al_cons(xa_pk_u32(Lo_1), Acc),
+            al_cons(xa_pk_u32(Hi_1), A1)
     end.
 
 %% Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
@@ -4019,14 +4028,14 @@ xa_push_nops_raw(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> Acc;
         false -> case (Cnt >= 7) of
-            true -> xa_push_nops_raw(al_wrap((Cnt - 7)), [504403158273892111 | Acc]);
+            true -> xa_push_nops_raw(al_wrap((Cnt - 7)), al_cons(504403158273892111, Acc));
             false -> case Cnt of
-                6 -> [432345565370453862 | Acc];
-                5 -> [360287970194104079 | Acc];
-                4 -> [288230376155913999 | Acc];
-                3 -> [216172782113791759 | Acc];
-                2 -> [144115188075892880 | Acc];
-                _ -> [72057594037928080 | Acc]
+                6 -> al_cons(432345565370453862, Acc);
+                5 -> al_cons(360287970194104079, Acc);
+                4 -> al_cons(288230376155913999, Acc);
+                3 -> al_cons(216172782113791759, Acc);
+                2 -> al_cons(144115188075892880, Acc);
+                _ -> al_cons(72057594037928080, Acc)
             end
         end
     end.
@@ -4105,21 +4114,21 @@ xa_peep_emit(Ins, Acc) ->
             case Op2 of
                 AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 94 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 AlCase_2 when AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
-                _ -> [Ins | Acc]
+                _ -> al_cons(Ins, Acc)
             end;
         false ->
             Prev = al_car(Acc),
             Op1 = al_car(Prev),
             case Op2 of
                 0 -> case (((Op1 =:= 7) orelse (Op1 =:= 8)) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
-                    true -> [Ins | al_cdr(Acc)];
-                    false -> [Ins | Acc]
+                    true -> al_cons(Ins, al_cdr(Acc));
+                    false -> al_cons(Ins, Acc)
                 end;
                 1 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
                     true -> Acc;
@@ -4127,7 +4136,7 @@ xa_peep_emit(Ins, Acc) ->
                         true -> xa_peep_fold_movmov(Prev, Ins, Acc);
                         false -> case ((Op1 =:= 4) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
                             true -> xa_peep_emit(Ins, al_cdr(Acc));
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end
                     end
                 end;
@@ -4146,30 +4155,30 @@ xa_peep_emit(Ins, Acc) ->
                             true ->
                                 Fw = xa_peep_fwd_storeload2(Ins, Acc),
                                 case (Fw =:= nil orelse Fw =:= []) of
-                                    true -> [Ins | Acc];
+                                    true -> al_cons(Ins, Acc);
                                     false -> Fw
                                 end;
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end
                     end
                 end;
                 4 -> case (((Op1 =:= 4) orelse (Op1 =:= 1)) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
                     true -> xa_peep_emit(Ins, al_cdr(Acc));
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 AlCase_3 when AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 19 -> case (Op1 =:= 18) of
                     true -> xa_peep_fold_pp(al_nth(1, Prev), al_nth(1, Ins), al_cdr(Acc));
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 79 -> case ((Op1 =:= 79) andalso
                     (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
                     (al_nth(2, Prev) =:= al_nth(2, Ins))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 80 -> case (((Op1 =:= 79) andalso
                         (al_nth(1, Prev) =:= al_nth(2, Ins)) andalso
@@ -4178,7 +4187,7 @@ xa_peep_emit(Ins, Acc) ->
                         (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
                         (al_nth(2, Prev) =:= al_nth(2, Ins)))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 94 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
                     true -> Acc;
@@ -4186,10 +4195,10 @@ xa_peep_emit(Ins, Acc) ->
                         (((al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse
                             ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))))) of
                         true -> Acc;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end;
-                _ -> [Ins | Acc]
+                _ -> al_cons(Ins, Acc)
             end
     end.
 
@@ -4206,10 +4215,10 @@ xa_peep_fold_movmov(Prev, Ins, Acc) ->
                 true -> Acc;
                 false -> case (not (I2 =:= I1)) of
                     true -> xa_peep_emit(Ins, al_cdr(Acc));
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end
             end;
-            false -> [Ins | Acc]
+            false -> al_cons(Ins, Acc)
         end
     end.
 
@@ -4249,14 +4258,14 @@ xa_peep_loop(Xs, Acc) ->
                 AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 19; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 94 -> xa_peep_loop(R1, xa_peep_emit(I1, Acc));
                 AlCase_2 when AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36 -> case (al_nth(2, I1) =:= 0) of
                     true -> xa_peep_loop(R1, Acc);
-                    false -> xa_peep_loop(R1, [I1 | Acc])
+                    false -> xa_peep_loop(R1, al_cons(I1, Acc))
                 end;
                 AlCase_3 when AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 32; AlCase_3 =:= 33 -> case ((al_nth(2, I1) =:= 0) andalso al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(R1)))) of
                     true -> xa_peep_loop(R1, Acc);
-                    false -> xa_peep_loop(R1, [I1 | Acc])
+                    false -> xa_peep_loop(R1, al_cons(I1, Acc))
                 end;
                 _ -> case is_number(Op) of
-                    true -> xa_peep_loop(R1, [I1 | Acc]);
+                    true -> xa_peep_loop(R1, al_cons(I1, Acc));
                     false -> 'xa-need-norm'
                 end
             end
@@ -4320,7 +4329,7 @@ xa_o2_fwd_alist_to_map(Xs, M) ->
 %% Insert a label -> forward-target entry into the O2 jump-threading table (alist for <=8 entries, hash map above).
 xa_o2_fwd_put(Lbl, Val, Tbl, Cnt) ->
     case (Cnt < 8) of
-        true -> [[Lbl | Val] | Tbl];
+        true -> al_cons(al_cons(Lbl, Val), Tbl);
         false -> case (Cnt =:= 8) of
             true -> al_put(xa_o2_fwd_alist_to_map(lists:reverse(Tbl), #{}), Lbl, Val);
             false -> al_put(Tbl, Lbl, Val)
@@ -4348,11 +4357,11 @@ xa_o2_build_fwd_loop(Xs, Tbl, Cnt) ->
                             false -> case ((Nop =:= 7) orelse (Nop =:= 8)) of
                                 true -> Dst = al_nth(1, Ni),
                                 case (not (Lbl =:= Dst)) of
-                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_o2_fwd_put(Lbl, [1 | Dst], Tbl, Cnt), al_wrap((Cnt + 1)));
+                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_o2_fwd_put(Lbl, al_cons(1, Dst), Tbl, Cnt), al_wrap((Cnt + 1)));
                                     false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl, Cnt)
                                 end;
                                 false -> case (Nop =:= 21) of
-                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_o2_fwd_put(Lbl, [2 | true], Tbl, Cnt), al_wrap((Cnt + 1)));
+                                    true -> xa_o2_build_fwd_loop(al_cdr(Xs), xa_o2_fwd_put(Lbl, al_cons(2, true), Tbl, Cnt), al_wrap((Cnt + 1)));
                                     false -> xa_o2_build_fwd_loop(al_cdr(Xs), Tbl, Cnt)
                                 end
                             end
@@ -4368,19 +4377,19 @@ xa_o2_build_fwd_loop(Xs, Tbl, Cnt) ->
 %% Chase up to hops entries in the O2 jump-threading table, collapsing jump chains and jmp-to-ret.
 xa_o2_resolve_lbl(Lbl, Ftbl, Hops, Isjmp) ->
     case (Hops =< 0) of
-        true -> [1 | Lbl];
+        true -> al_cons(1, Lbl);
         false ->
             Ent = xa_lbl_get_val(Lbl, Ftbl),
             case (Ent =:= nil orelse Ent =:= []) of
-                true -> [1 | Lbl];
+                true -> al_cons(1, Lbl);
                 false -> case (al_car(Ent) =:= 2) of
                     true -> case al_truthy(Isjmp) of
-                        true -> [2 | true];
-                        false -> [1 | Lbl]
+                        true -> al_cons(2, true);
+                        false -> al_cons(1, Lbl)
                     end;
                     false -> Dst = al_cdr(Ent),
                     case (Dst =:= Lbl) of
-                        true -> [1 | Lbl];
+                        true -> al_cons(1, Lbl);
                         false -> xa_o2_resolve_lbl(Dst, Ftbl, al_wrap((Hops - 1)), Isjmp)
                     end
                 end
@@ -4439,7 +4448,7 @@ xa_peep_fwd_find(Xs, Off, K, Wmask) ->
                     true -> nil;
                     false -> case (al_nth(2, X) =:= Off) of
                         true -> Sr = al_nth(3, X),
-                        case ((Sr =:= 5) orelse (Sr =:= 4) orelse (not ((Wmask band al_wrap((1 bsl Sr))) =:= 0))) of
+                        case ((Sr =:= 5) orelse (Sr =:= 4) orelse (not ((Wmask band al_wrap((1 bsl (Sr band 63)))) =:= 0))) of
                             true -> nil;
                             false -> Sr
                         end;
@@ -4462,9 +4471,9 @@ xa_peep_fwd_find(Xs, Off, K, Wmask) ->
                             false -> case ((al_nth(2, X) =:= 5) andalso
                                 (al_nth(3, X) =:= Off) andalso
                                 (not (Xd =:= 4)) andalso
-                                ((Wmask band al_wrap((1 bsl Xd))) =:= 0)) of
+                                ((Wmask band al_wrap((1 bsl (Xd band 63)))) =:= 0)) of
                                 true -> Xd;
-                                false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl Xd))))
+                                false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl (Xd band 63)))))
                             end
                         end;
                         false -> case ((Op =:= 5) orelse (Op =:= 6)) of
@@ -4476,7 +4485,7 @@ xa_peep_fwd_find(Xs, Off, K, Wmask) ->
                                     true -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), Wmask);
                                     false -> case (Xd_1 =:= 5) of
                                         true -> nil;
-                                        false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl Xd_1))))
+                                        false -> xa_peep_fwd_find(al_cdr(Xs), Off, al_wrap((K - 1)), (Wmask bor al_wrap((1 bsl (Xd_1 band 63)))))
                                     end
                                 end
                             end
@@ -4498,7 +4507,7 @@ xa_peep_fwd_storeload2(Ins, Acc) ->
                 true -> nil;
                 false -> case (Sr =:= al_nth(1, Ins)) of
                     true -> Acc;
-                    false -> [[1, al_nth(1, Ins), Sr] | Acc]
+                    false -> al_cons([1, al_nth(1, Ins), Sr], Acc)
                 end
             end
     end.
@@ -4515,13 +4524,13 @@ xa_peep_o2_fold_lea(Prev, Ins, Op2, Acc, Rem) ->
                         true -> Sum = (al_nth(3, Prev) + al_nth(3, Ins)),
                         case al_truthy(xa_i32_fits(Sum)) of
                             true -> xa_peep_o2_emit([Op2, al_nth(1, Ins), al_nth(2, Prev), Sum], al_cdr(Acc), Rem);
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end
             end;
-        false -> [Ins | Acc]
+        false -> al_cons(Ins, Acc)
     end.
 
 %% Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
@@ -4612,7 +4621,7 @@ xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem) ->
                     case (al_truthy(xa_o2_overwrites_reg_p(Ins, Ra)) andalso
                         (not (al_nth(1, Prev) =:= Ra)) andalso
                         ((Op1 =:= 142) orelse (not (al_nth(3, Prev) =:= Ra)))) of
-                        true -> xa_peep_o2_emit(Ins, [Prev | al_cdr(al_cdr(Acc))], Rem);
+                        true -> xa_peep_o2_emit(Ins, al_cons(Prev, al_cdr(al_cdr(Acc))), Rem);
                         false -> nil
                     end;
                 false -> nil
@@ -4638,10 +4647,10 @@ xa_peep_o2_emit_mov(Prev, Ins, Acc, Rem) ->
                     false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
                         true -> Ds = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
                         case (Ds =:= nil orelse Ds =:= []) of
-                            true -> [Ins | Acc];
+                            true -> al_cons(Ins, Acc);
                             false -> Ds
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end
             end
@@ -4656,8 +4665,8 @@ xa_peep_o2_zero_ri(Ins, Acc, Rem) ->
             (al_truthy(xa_o2_overwrites_reg_p(al_car(Rem), al_nth(1, Ins))) orelse
                 ((al_car(al_car(Rem)) =:= 1) andalso (al_nth(2, al_car(Rem)) =:= al_nth(1, Ins)))))) andalso
         al_truthy(xa_peep_eflags_dead_p(Rem, 3))) of
-        true -> [[27, al_nth(1, Ins), al_nth(1, Ins)] | Acc];
-        false -> [Ins | Acc]
+        true -> al_cons([27, al_nth(1, Ins), al_nth(1, Ins)], Acc);
+        false -> al_cons(Ins, Acc)
     end.
 
 %% Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
@@ -4672,7 +4681,7 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                     (al_nth(2, Ins) =:= 0) andalso
                     al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end
             end;
         false ->
@@ -4724,10 +4733,10 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                                     false -> case (al_nth(2, Ins) =:= 5) of
                                         true -> Fw = xa_peep_fwd_storeload2(Ins, Acc),
                                         case (Fw =:= nil orelse Fw =:= []) of
-                                            true -> [Ins | Acc];
+                                            true -> al_cons(Ins, Acc);
                                             false -> Fw
                                         end;
-                                        false -> [Ins | Acc]
+                                        false -> al_cons(Ins, Acc)
                                     end
                                 end
                             end
@@ -4737,7 +4746,7 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                 3 -> case ((Op1 =:= 1) andalso
                     (al_nth(3, Ins) =:= al_nth(1, Prev)) andalso
                     (not (al_nth(1, Prev) =:= al_nth(2, Prev)))) of
-                    true -> [[3, al_nth(1, Ins), al_nth(2, Ins), al_nth(2, Prev)] | Acc];
+                    true -> al_cons([3, al_nth(1, Ins), al_nth(2, Ins), al_nth(2, Prev)], Acc);
                     false -> case ((Op1 =:= 2) andalso
                         (al_nth(2, Prev) =:= 5) andalso
                         (al_nth(1, Ins) =:= 5) andalso
@@ -4750,7 +4759,7 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                             (al_nth(1, Ins) =:= 5) andalso
                             (al_nth(2, Prev) =:= al_nth(2, Ins))) of
                             true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end
                     end
                 end;
@@ -4788,10 +4797,10 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                             true -> al_cdr(Acc);
                             false -> case al_truthy(xa_i32_fits(Sum)) of
                                 true -> xa_peep_o2_emit([11, al_nth(1, Ins), Sum], al_cdr(Acc), Rem);
-                                false -> [Ins | Acc]
+                                false -> al_cons(Ins, Acc)
                             end
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end;
                 12 -> case ((al_nth(2, Ins) =:= 0) andalso
@@ -4805,10 +4814,10 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                             true -> al_cdr(Acc);
                             false -> case al_truthy(xa_i32_fits(Sum_1)) of
                                 true -> xa_peep_o2_emit([12, al_nth(1, Ins), Sum_1], al_cdr(Acc), Rem);
-                                false -> [Ins | Acc]
+                                false -> al_cons(Ins, Acc)
                             end
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end;
                 14 -> case (Op1 =:= 1) of
@@ -4821,10 +4830,10 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                         false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
                             true -> Ds_2 = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
                             case (Ds_2 =:= nil orelse Ds_2 =:= []) of
-                                true -> [Ins | Acc];
+                                true -> al_cons(Ins, Acc);
                                 false -> Ds_2
                             end;
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end
                     end
                 end;
@@ -4833,21 +4842,21 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                     false -> case ((Op1 =:= 3) orelse (Op1 =:= 142)) of
                         true -> Ds_3 = xa_peep_o2_dead_before_store(Prev, Ins, Acc, Rem),
                         case (Ds_3 =:= nil orelse Ds_3 =:= []) of
-                            true -> [Ins | Acc];
+                            true -> al_cons(Ins, Acc);
                             false -> Ds_3
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end;
                 19 -> case (Op1 =:= 18) of
                     true -> xa_peep_o2_fold_pp(al_nth(1, Prev), al_nth(1, Ins), al_cdr(Acc), Rem);
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 31 -> case ((Op1 =:= 31) andalso (al_nth(1, Prev) =:= al_nth(1, Ins))) of
                     true ->
                         K = (al_nth(2, Prev) band al_nth(2, Ins)),
                         xa_peep_o2_emit([31, al_nth(1, Ins), K], al_cdr(Acc), Rem);
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 34 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
@@ -4859,9 +4868,9 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                         Sum_2 = (K1 + K2),
                         case ((K1 > 0) andalso (K1 < 64) andalso (K2 > 0) andalso (K2 < 64) andalso (Sum_2 < 64)) of
                             true -> xa_peep_o2_emit([34, al_nth(1, Ins), Sum_2], al_cdr(Acc), Rem);
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end;
                 36 -> case (al_nth(2, Ins) =:= 0) of
@@ -4874,25 +4883,25 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                         Sum_3 = (K1_1 + K2_1),
                         case ((K1_1 > 0) andalso (K1_1 < 64) andalso (K2_1 > 0) andalso (K2_1 < 64) andalso (Sum_3 < 64)) of
                             true -> xa_peep_o2_emit([36, al_nth(1, Ins), Sum_3], al_cdr(Acc), Rem);
-                            false -> [Ins | Acc]
+                            false -> al_cons(Ins, Acc)
                         end;
-                        false -> [Ins | Acc]
+                        false -> al_cons(Ins, Acc)
                     end
                 end;
                 35 -> case (al_nth(2, Ins) =:= 0) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 AlCase_1 when AlCase_1 =:= 32; AlCase_1 =:= 33 -> case ((al_nth(2, Ins) =:= 0) andalso
                     al_truthy(xa_peep_eflags_safe_next_p(xa_peep_next_real_ins(Rem)))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 79 -> case ((Op1 =:= 79) andalso
                     (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
                     (al_nth(2, Prev) =:= al_nth(2, Ins))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 80 -> case (((Op1 =:= 79) andalso
                         (al_nth(1, Prev) =:= al_nth(2, Ins)) andalso
@@ -4901,15 +4910,15 @@ xa_peep_o2_emit(Ins, Acc, Rem) ->
                         (al_nth(1, Prev) =:= al_nth(1, Ins)) andalso
                         (al_nth(2, Prev) =:= al_nth(2, Ins)))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
                 94 -> case ((Op1 =:= 94) andalso
                     (((al_nth(1, Prev) =:= al_nth(2, Ins)) andalso (al_nth(2, Prev) =:= al_nth(1, Ins))) orelse
                         ((al_nth(1, Prev) =:= al_nth(1, Ins)) andalso (al_nth(2, Prev) =:= al_nth(2, Ins))))) of
                     true -> Acc;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end;
-                _ -> [Ins | Acc]
+                _ -> al_cons(Ins, Acc)
             end
     end.
 
@@ -4922,8 +4931,8 @@ xa_peep_o2_emit_lbl(Ins, Acc, Rem) ->
         false -> case ((al_car(Prev) =:= 51) andalso
             (not al_null(al_cdr(Acc))) andalso
             al_truthy(xa_o2_branch_to_p(al_car(al_cdr(Acc)), Lbl))) of
-            true -> xa_peep_o2_emit(Ins, [Prev | al_cdr(al_cdr(Acc))], Rem);
-            false -> [Ins | Acc]
+            true -> xa_peep_o2_emit(Ins, al_cons(Prev, al_cdr(al_cdr(Acc))), Rem);
+            false -> al_cons(Ins, Acc)
         end
     end.
 
@@ -4964,7 +4973,7 @@ xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem) ->
                 true -> Rc = al_nth(1, Prev),
                 case ((Op2a =:= 1) andalso (Rc =:= al_nth(2, Prev2))) of
                     true -> xa_peep_o2_emit(Ins, al_cdr(al_cdr(Acc)), Rem);
-                    false -> xa_peep_o2_emit(Ins, [xa_peep_o2_copy3_rewrite(Prev2, Rc) | al_cdr(al_cdr(Acc))], Rem)
+                    false -> xa_peep_o2_emit(Ins, al_cons(xa_peep_o2_copy3_rewrite(Prev2, Rc), al_cdr(al_cdr(Acc))), Rem)
                 end;
                 false -> case (al_truthy(xa_peep_o2_alu_ri_p(Op2a)) andalso
                     (al_nth(2, Prev) =:= al_nth(1, Prev2)) andalso
@@ -4975,13 +4984,18 @@ xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem) ->
                     case ((al_car(Prev3) =:= 1) andalso
                         (al_nth(1, Prev3) =:= al_nth(1, Prev2)) andalso
                         (al_nth(2, Prev3) =:= al_nth(1, Prev))) of
-                        true -> xa_peep_o2_emit(Ins, [[Op2a, al_nth(1, Prev), al_nth(2, Prev2)] | al_cdr(al_cdr(al_cdr(Acc)))], Rem);
-                        false -> [Ins | Acc]
+                        true ->
+                            xa_peep_o2_emit(
+                                Ins,
+                                al_cons([Op2a, al_nth(1, Prev), al_nth(2, Prev2)], al_cdr(al_cdr(al_cdr(Acc)))),
+                                Rem
+                            );
+                        false -> al_cons(Ins, Acc)
                     end;
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end
             end;
-        false -> [Ins | Acc]
+        false -> al_cons(Ins, Acc)
     end.
 
 %% O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
@@ -4997,7 +5011,7 @@ xa_peep_o2_fold_movmov(Prev, Ins, Acc, Rem) ->
                 true -> Acc;
                 false -> case (not (I2 =:= I1)) of
                     true -> xa_peep_o2_emit(Ins, al_cdr(Acc), Rem);
-                    false -> [Ins | Acc]
+                    false -> al_cons(Ins, Acc)
                 end
             end;
             false -> xa_peep_o2_emit_copy3(Prev, Ins, Acc, Rem)
@@ -5028,7 +5042,7 @@ xa_peep_o2_norm_lea(Ins) ->
 %% Tail-recursively run one O2 pass combining dead-code elimination, jump threading, and peephole folding.
 xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [lists:reverse(Acc) | Chg];
+        true -> al_cons(lists:reverse(Acc), Chg);
         false ->
             Orig = al_car(Xs),
             R1 = al_cdr(Xs),
@@ -5049,7 +5063,7 @@ xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
                             end
                         );
                         false -> case ((Op0 >= 46) andalso (Op0 =< 51)) of
-                            true -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, true, Chg);
+                            true -> xa_peep_o2_loop(R1, al_cons(Orig, Acc), Ftbl, true, Chg);
                             false -> xa_peep_o2_loop(R1, Acc, Ftbl, true, true)
                         end
                     end;
@@ -5130,7 +5144,7 @@ xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
                         end;
                         35 -> case (al_nth(2, Orig) =:= 0) of
                             true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
-                            false -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, nil, Chg)
+                            false -> xa_peep_o2_loop(R1, al_cons(Orig, Acc), Ftbl, nil, Chg)
                         end;
                         94 -> case (al_nth(1, Orig) =:= al_nth(2, Orig)) of
                             true -> xa_peep_o2_loop(R1, Acc, Ftbl, nil, true);
@@ -5155,7 +5169,7 @@ xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
                             false -> xa_o2_thread_inst(Orig, Ftbl)
                         end,
                         Nchg = case Chg of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> (not (Ti =:= Orig)) end,
-                        xa_peep_o2_loop(R1, [Ti | Acc], Ftbl, true, Nchg);
+                        xa_peep_o2_loop(R1, al_cons(Ti, Acc), Ftbl, true, Nchg);
                         AlCase_4 when AlCase_4 =:= 5; AlCase_4 =:= 6 -> Ti_1 = case (Ftbl =:= nil orelse Ftbl =:= []) of
                             true -> Orig;
                             false -> xa_o2_thread_inst(Orig, Ftbl)
@@ -5165,9 +5179,9 @@ xa_peep_o2_loop(Xs, Acc, Ftbl, Dead, Chg) ->
                             _ ->
                                 (not (Ti_1 =:= Orig))
                         end,
-                        xa_peep_o2_loop(R1, [Ti_1 | Acc], Ftbl, nil, Nchg_1);
-                        AlCase_5 when AlCase_5 =:= 21; AlCase_5 =:= 60 -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, true, Chg);
-                        _ -> xa_peep_o2_loop(R1, [Orig | Acc], Ftbl, nil, Chg)
+                        xa_peep_o2_loop(R1, al_cons(Ti_1, Acc), Ftbl, nil, Nchg_1);
+                        AlCase_5 when AlCase_5 =:= 21; AlCase_5 =:= 60 -> xa_peep_o2_loop(R1, al_cons(Orig, Acc), Ftbl, true, Chg);
+                        _ -> xa_peep_o2_loop(R1, al_cons(Orig, Acc), Ftbl, nil, Chg)
                     end
             end
     end.
@@ -5199,7 +5213,7 @@ xa_peephole_o2(Insts) ->
 xa_gcd_lowmask(K) ->
     case (K =< 0) of
         true -> 0;
-        false -> al_wrap((al_wrap((1 bsl K)) - 1))
+        false -> al_wrap((al_wrap((1 bsl (K band 63))) - 1))
     end.
 
 %% Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
@@ -5346,10 +5360,10 @@ xa_gcd_jtables(Ds, Cur, Acc) ->
                 true -> xa_gcd_jtables(
                     al_cdr(Ds),
                     Cur,
-                    al_put(Acc, Cur, [al_nth(1, al_car(Ds)) | case maps:is_key(Cur, Acc) of
+                    al_put(Acc, Cur, al_cons(al_nth(1, al_car(Ds)), case maps:is_key(Cur, Acc) of
                         true -> maps:get(Cur, Acc, nil);
                         false -> nil
-                    end])
+                    end))
                 );
                 false -> xa_gcd_jtables(al_cdr(Ds), nil, Acc)
             end
@@ -5360,7 +5374,7 @@ xa_gcd_jtables(Ds, Cur, Acc) ->
 xa_gcd_new_data(Cur, Old, Acc) ->
     case ((Cur =:= nil orelse Cur =:= []) orelse (Cur =:= Old)) of
         true -> Acc;
-        false -> xa_gcd_new_data(al_cdr(Cur), Old, [al_car(Cur) | Acc])
+        false -> xa_gcd_new_data(al_cdr(Cur), Old, al_cons(al_car(Cur), Acc))
     end.
 
 %% Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
@@ -5382,7 +5396,7 @@ xa_gcd_label_ids(Xs, Chunks, K, Ids, Leas, Jr) ->
                 Jr
             );
             false -> case (al_car(al_car(Xs)) =:= 15) of
-                true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, [al_car(al_cdr(al_cdr(al_car(Xs)))) | Leas], Jr);
+                true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, al_cons(al_car(al_cdr(al_cdr(al_car(Xs)))), Leas), Jr);
                 false -> case (al_car(al_car(Xs)) =:= 60) of
                     true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, Leas, true);
                     false -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, Leas, Jr)
@@ -5397,7 +5411,7 @@ xa_gcd_local_ids(Ls, Ids, Acc) ->
         true -> Acc;
         false -> case (maps:is_key(al_car(Ls), Ids) andalso
             (not al_truthy(xa_sys_memq(maps:get(al_car(Ls), Ids, nil), Acc)))) of
-            true -> xa_gcd_local_ids(al_cdr(Ls), Ids, [maps:get(al_car(Ls), Ids, nil) | Acc]);
+            true -> xa_gcd_local_ids(al_cdr(Ls), Ids, al_cons(maps:get(al_car(Ls), Ids, nil), Acc));
             false -> xa_gcd_local_ids(al_cdr(Ls), Ids, Acc)
         end
     end.
@@ -5470,7 +5484,7 @@ xa_gcd_table_ids(Ls, Ids, Acc) ->
     case (Ls =:= nil orelse Ls =:= []) of
         true -> Acc;
         false -> case maps:is_key(al_car(Ls), Ids) of
-            true -> xa_gcd_table_ids(al_cdr(Ls), Ids, [maps:get(al_car(Ls), Ids, nil) | Acc]);
+            true -> xa_gcd_table_ids(al_cdr(Ls), Ids, al_cons(maps:get(al_car(Ls), Ids, nil), Acc));
             false -> all
         end
     end.
@@ -5483,7 +5497,7 @@ xa_gcd_st(St, K, V) ->
 xa_gcd_flush(Gen, Kill, Evs) ->
     case ((Gen =:= 0) andalso (Kill =:= 0)) of
         true -> Evs;
-        false -> [al_vec([0, Gen, Kill]) | Evs]
+        false -> al_cons(al_vec([0, Gen, Kill]), Evs)
     end.
 
 %% Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
@@ -5514,7 +5528,7 @@ xa_gcd_fwd_rbp(Ins, I, Mo, Gen, Kill, St) ->
                                         al_put(al_put(case (Pregs =:= nil orelse Pregs =:= []) of
                                             true -> al_put(St, 11, I);
                                             false -> St
-                                        end, 5, [al_nth(1, Ins) | Pregs]), 6, (al_at(St, 6) bor xa_gcd_lowmask(xa_gcd_hibit(M, 0))))
+                                        end, 5, al_cons(al_nth(1, Ins), Pregs)), 6, (al_at(St, 6) bor xa_gcd_lowmask(xa_gcd_hibit(M, 0))))
                                     ];
                                     false -> bail
                                 end
@@ -5586,7 +5600,7 @@ xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St) ->
                 al_wrap((I + 1)),
                 0,
                 0,
-                [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)],
+                al_cons(al_vec([4]), xa_gcd_flush(Gen, Kill, Evs)),
                 case al_truthy(al_at(St, 4)) of
                     true -> al_put(St, 4, nil);
                     false -> St
@@ -5605,7 +5619,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                 true -> xa_gcd_fwd(al_car(More), I, Gen, Kill, Evs, al_put(St, 9, al_cdr(More)));
                 false -> case ((not al_null(al_at(St, 5))) orelse al_truthy(al_at(St, 4))) of
                     true -> bail;
-                    false -> [xa_gcd_flush(Gen, Kill, Evs) | I]
+                    false -> al_cons(xa_gcd_flush(Gen, Kill, Evs), I)
                 end
             end;
         false ->
@@ -5672,7 +5686,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             al_wrap((I + 1)),
                             0,
                             0,
-                            [al_vec([1, maps:get(al_car(al_cdr(Ins)), al_at(St, 0), nil), I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            al_cons(al_vec([1, maps:get(al_car(al_cdr(Ins)), al_at(St, 0), nil), I]), xa_gcd_flush(Gen, Kill, Evs)),
                             St
                         )
                 end;
@@ -5685,7 +5699,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             al_wrap((I + 1)),
                             0,
                             0,
-                            [al_vec([2, Id, I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            al_cons(al_vec([2, Id, I]), xa_gcd_flush(Gen, Kill, Evs)),
                             St
                         );
                         false -> case al_truthy(al_at(St, 1)) of
@@ -5694,7 +5708,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                                 al_wrap((I + 1)),
                                 0,
                                 0,
-                                [al_vec([7, I, 0]) | xa_gcd_flush(Gen, Kill, Evs)],
+                                al_cons(al_vec([7, I, 0]), xa_gcd_flush(Gen, Kill, Evs)),
                                 St
                             );
                             false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
@@ -5713,7 +5727,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                                     al_wrap((I + 1)),
                                     0,
                                     0,
-                                    [al_vec([3, Id_1, I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                                    al_cons(al_vec([3, Id_1, I]), xa_gcd_flush(Gen, Kill, Evs)),
                                     St
                                 )
                         end;
@@ -5723,7 +5737,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                                 al_wrap((I + 1)),
                                 0,
                                 0,
-                                [al_vec([4]) | [al_vec([7, I, 1]) | xa_gcd_flush(Gen, Kill, Evs)]],
+                                [al_vec([4]) | al_cons(al_vec([7, I, 1]), xa_gcd_flush(Gen, Kill, Evs))],
                                 St
                             );
                             false -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St)
@@ -5748,7 +5762,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             al_wrap((I + 1)),
                             0,
                             0,
-                            [al_vec([5, Tids, I]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            al_cons(al_vec([5, Tids, I]), xa_gcd_flush(Gen, Kill, Evs)),
                             St
                         )
                     end
@@ -5766,7 +5780,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                             al_wrap((I + 1)),
                             0,
                             0,
-                            [al_vec([
+                            al_cons(al_vec([
                                 6,
                                 I,
                                 al_at(St, 6),
@@ -5775,7 +5789,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                                     true -> I;
                                     false -> al_at(St, 11)
                                 end
-                            ]) | xa_gcd_flush(Gen, Kill, Evs)],
+                            ]), xa_gcd_flush(Gen, Kill, Evs)),
                             case al_null(al_at(St, 5)) of
                                 true -> St;
                                 false -> al_put(al_put(St, 5, nil), 6, 0)
@@ -5800,7 +5814,7 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                                 al_wrap((I + 1)),
                                 0,
                                 0,
-                                [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)],
+                                al_cons(al_vec([4]), xa_gcd_flush(Gen, Kill, Evs)),
                                 al_put(St, 4, true)
                             )
                     end;
@@ -5835,7 +5849,7 @@ xa_gcd_lv(T1, K, Cur, Old) ->
 %% Union of the live-ins of a list of label ids as (mask . stale-p).
 xa_gcd_lv_union(Ts, K, Cur, Old, Acc, Stale) ->
     case (Ts =:= nil orelse Ts =:= []) of
-        true -> [Acc | Stale];
+        true -> al_cons(Acc, Stale);
         false ->
             V = xa_gcd_lv(al_car(Ts), K, Cur, Old),
             case (V < 0) of
@@ -5848,7 +5862,7 @@ xa_gcd_lv_union(Ts, K, Cur, Old, Acc, Stale) ->
 xa_gcd_iota(N, Acc) ->
     case (N =< 0) of
         true -> Acc;
-        false -> xa_gcd_iota(al_wrap((N - 1)), [al_wrap((N - 1)) | Acc])
+        false -> xa_gcd_iota(al_wrap((N - 1)), al_cons(al_wrap((N - 1)), Acc))
     end.
 
 %% Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
@@ -5868,7 +5882,7 @@ xa_gcd_bwd(Evs, Live, K, Cur, Recs, Bs) ->
                     al_cdr(Evs),
                     Live,
                     Id,
-                    [Live | Cur],
+                    al_cons(Live, Cur),
                     Recs,
                     case (al_truthy(al_at(Bs, 3)) orelse (Live =:= al_at(al_at(Bs, 0), Id))) of
                         true -> Bs;
@@ -5931,7 +5945,7 @@ xa_gcd_bwd(Evs, Live, K, Cur, Recs, Bs) ->
                     K,
                     Cur,
                     case (al_at(E, 3) =:= 1) of
-                        true -> [al_vec([al_at(E, 1), La, K, al_at(E, 4)]) | Recs];
+                        true -> al_cons(al_vec([al_at(E, 1), La, K, al_at(E, 4)]), Recs);
                         false -> Recs
                     end,
                     Bs1
@@ -5945,7 +5959,14 @@ end bor al_car(Hu_1)),
                     true -> al_put(Bs, 4, true);
                     false -> Bs
                 end,
-                xa_gcd_bwd(al_cdr(Evs), La_1, K, Cur, [al_vec([al_at(E, 1), La_1, K, al_at(E, 1)]) | Recs], Bs1_1);
+                xa_gcd_bwd(
+                    al_cdr(Evs),
+                    La_1,
+                    K,
+                    Cur,
+                    al_cons(al_vec([al_at(E, 1), La_1, K, al_at(E, 1)]), Recs),
+                    Bs1_1
+                );
                 _ -> xa_gcd_bwd(al_cdr(Evs), Live, K, Cur, Recs, Bs)
             end
     end.
@@ -5958,7 +5979,7 @@ xa_gcd_solve(Evs, Nl, Hids, Old, N) ->
             R = xa_gcd_bwd(Evs, 0, Nl, nil, nil, al_vec([Old, Hids, Nl, nil, nil])),
             case (al_truthy(al_at(R, 3)) andalso al_truthy(al_at(R, 4))) of
                 true -> xa_gcd_solve(Evs, Nl, Hids, al_apply(vec, al_at(R, 0)), al_wrap((N + 1)));
-                false -> [al_at(R, 1) | al_at(R, 2)]
+                false -> al_cons(al_at(R, 1), al_at(R, 2))
             end
     end.
 
@@ -5966,7 +5987,7 @@ xa_gcd_solve(Evs, Nl, Hids, Old, N) ->
 xa_gcd_zeros(K, Acc) ->
     case (K =< 0) of
         true -> Acc;
-        false -> xa_gcd_zeros(al_wrap((K - 1)), [0 | Acc])
+        false -> xa_gcd_zeros(al_wrap((K - 1)), al_cons(0, Acc))
     end.
 
 %% Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
@@ -5997,7 +6018,7 @@ xa_gcd_decide(Recs, L, Rg, Base, Acc) ->
                         Nd,
                         al_at(Rc, 2),
                         Base,
-                        [[al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(Base)) bxor -1)), Nd] | Acc]
+                        al_cons([al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(Base)) bxor -1)), Nd], Acc)
                     )
             end
     end.
@@ -6010,7 +6031,7 @@ xa_gcd_emit_fills(M, I, Acc) ->
             true -> xa_gcd_emit_fills(
                 (M bsr 1),
                 al_wrap((I + 1)),
-                [[142, 5, al_wrap((-16 - al_wrap((8 * I)))), 7] | Acc]
+                al_cons([142, 5, al_wrap((-16 - al_wrap((8 * I)))), 7], Acc)
             );
             false -> xa_gcd_emit_fills((M bsr 1), al_wrap((I + 1)), Acc)
         end
@@ -6021,7 +6042,7 @@ xa_gcd_label_pos(Evs, Acc) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> Acc;
         false -> case (al_at(al_car(Evs), 0) =:= 1) of
-            true -> xa_gcd_label_pos(al_cdr(Evs), [al_at(al_car(Evs), 2) | Acc]);
+            true -> xa_gcd_label_pos(al_cdr(Evs), al_cons(al_at(al_car(Evs), 2), Acc));
             false -> xa_gcd_label_pos(al_cdr(Evs), Acc)
         end
     end.
@@ -6079,10 +6100,10 @@ xa_gcd_back_edges(Evs, Pos, Hids, All, Acc) ->
                 case (B < 0) of
                     true -> Acc;
                     false ->
-                        [[B | case (Tag >= 6) of
+                        al_cons(al_cons(B, case (Tag >= 6) of
                     true -> al_at(E, 1);
                     false -> al_at(E, 2)
-                end] | Acc]
+                end), Acc)
                 end
             )
     end.
@@ -6151,9 +6172,9 @@ xa_gcd_rewrite(Xs, Chunks, I, Plan, Acc) ->
                     Chunks,
                     al_wrap((I + 1)),
                     al_cdr(Plan),
-                    [al_car(Xs) | [[142, 5, -8, al_nth(2, P)] | xa_gcd_emit_fills(al_nth(1, P), 0, Acc)]]
+                    [al_car(Xs) | al_cons([142, 5, -8, al_nth(2, P)], xa_gcd_emit_fills(al_nth(1, P), 0, Acc))]
                 );
-                false -> xa_gcd_rewrite(al_cdr(Xs), Chunks, al_wrap((I + 1)), Plan, [al_car(Xs) | Acc])
+                false -> xa_gcd_rewrite(al_cdr(Xs), Chunks, al_wrap((I + 1)), Plan, al_cons(al_car(Xs), Acc))
             end
         end
     end.
@@ -6283,7 +6304,7 @@ xa_gas_bytes_loop(S, Idx, Lim, Acc) ->
             Piece = al_str(Cc),
             case (Acc =:= nil orelse Acc =:= []) of
                 true -> xa_gas_bytes_loop(S, al_wrap((Idx + 1)), Lim, [Piece]);
-                false -> xa_gas_bytes_loop(S, al_wrap((Idx + 1)), Lim, [Piece | [", " | Acc]])
+                false -> xa_gas_bytes_loop(S, al_wrap((Idx + 1)), Lim, [Piece | al_cons(", ", Acc)])
             end
     end.
 
@@ -6557,7 +6578,12 @@ xa_gas_inst(Ins) ->
             "  lea ",
             xa_reg_name(al_nth(1, Ins)),
             ", ",
-            xa_gas_idxmem_disp(al_nth(2, Ins), al_nth(3, Ins), al_wrap((1 bsl al_nth(4, Ins))), al_nth(5, Ins)),
+            xa_gas_idxmem_disp(
+                al_nth(2, Ins),
+                al_nth(3, Ins),
+                al_wrap((1 bsl (al_nth(4, Ins) band 63))),
+                al_nth(5, Ins)
+            ),
             "\n"
         );
         150 -> xa_cat5("  mov qword ptr gs:[", al_str(al_nth(1, Ins)), "], ", al_str(al_nth(2, Ins)), "\n");
@@ -6701,7 +6727,7 @@ xa_gas_alu_line(Pfx, Lhs, Rhs) ->
 xa_emit_gas_loop(Insts, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> xa_join_rev(Acc);
-        false -> xa_emit_gas_loop(al_cdr(Insts), [xa_gas_inst(al_car(Insts)) | Acc])
+        false -> xa_emit_gas_loop(al_cdr(Insts), al_cons(xa_gas_inst(al_car(Insts)), Acc))
     end.
 
 %% Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
@@ -7048,14 +7074,14 @@ xa_lookup_label(Lbl, Tbl) ->
 xa_push_zeros_raw(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> Acc;
-        false -> [al_wrap((0 - Cnt)) | Acc]
+        false -> al_cons(al_wrap((0 - Cnt)), Acc)
     end.
 
 %% Push a non-empty raw byte string directly onto the packed machine-code chunk list.
 xa_push_ascii_raw(S, Acc) ->
     case (al_len(S) =:= 0) of
         true -> Acc;
-        false -> [S | Acc]
+        false -> al_cons(S, Acc)
     end.
 
 %% Pack a REX.W register-register encoding directly; its prefix and ModR/M fields already fit in one byte.
@@ -7067,7 +7093,7 @@ xa_enc_rr_word(Opc, Dst, Src) ->
 
 %% Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
 xa_enc_movrr_raw(Dst, Src, Acc) ->
-    [xa_enc_rr_word(137, Dst, Src) | Acc].
+    al_cons(xa_enc_rr_word(137, Dst, Src), Acc).
 
 %% Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks.
 xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
@@ -7096,7 +7122,7 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
         18 -> xa_enc_pushpop_raw(80, al_nth(1, Ins), Acc);
         19 -> xa_enc_pushpop_raw(88, al_nth(1, Ins), Acc);
         20 -> xa_enc_pushi_raw(al_nth(1, Ins), Acc);
-        21 -> [xa_pk1(195) | Acc];
+        21 -> al_cons(xa_pk1(195), Acc);
         AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30 -> xa_enc_alurr_raw(Ins, Op, Acc);
         AlCase_3 when AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36 -> xa_enc_shiftr_raw(Op, al_nth(1, Ins), al_nth(2, Ins), Acc);
         37 -> xa_enc_imulrr_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
@@ -7159,24 +7185,24 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
         49 -> xa_push_zeros_raw(al_nth(1, Ins), Acc);
         50 -> xa_push_zeros_raw(xa_align8_pad(Vaddr), Acc);
         51 -> xa_push_nops_raw(xa_align16_pad(Vaddr), Acc);
-        52 -> [xa_pk2(72, 153) | Acc];
-        53 -> [xa_pk2(15, 5) | Acc];
-        54 -> [xa_pk2(243, 164) | Acc];
-        55 -> [xa_pk3(243, 72, 165) | Acc];
+        52 -> al_cons(xa_pk2(72, 153), Acc);
+        53 -> al_cons(xa_pk2(15, 5), Acc);
+        54 -> al_cons(xa_pk2(243, 164), Acc);
+        55 -> al_cons(xa_pk3(243, 72, 165), Acc);
         56 -> xa_enc_movrr32_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
         57 -> xa_enc_shiftcl_raw(4, al_nth(1, Ins), Acc);
         58 -> xa_enc_shiftcl_raw(5, al_nth(1, Ins), Acc);
         59 -> xa_enc_regff_raw(2, al_nth(1, Ins), Acc);
         60 -> xa_enc_regff_raw(4, al_nth(1, Ins), Acc);
         67 -> xa_enc_shiftcl_raw(7, al_nth(1, Ins), Acc);
-        68 -> [xa_pk2(15, 49) | Acc];
+        68 -> al_cons(xa_pk2(15, 49), Acc);
         69 -> xa_enc_popcnt_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
         70 -> xa_enc_gsop_raw(139, al_nth(1, Ins), al_nth(2, Ins), Acc);
         71 -> xa_enc_gsop_raw(137, al_nth(2, Ins), al_nth(1, Ins), Acc);
         72 -> xa_enc_lock0f_raw(193, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         73 -> xa_enc_lockxchg_raw(al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         74 -> xa_enc_lock0f_raw(177, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
-        75 -> [xa_pk2(243, 144) | Acc];
+        75 -> al_cons(xa_pk2(243, 144), Acc);
         76 -> xa_enc_cmovcc_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         77 -> xa_enc_imulrri_raw(al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         78 -> xa_enc_bsf_raw(al_nth(1, Ins), al_nth(2, Ins), Acc);
@@ -7205,9 +7231,9 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
         100 -> xa_enc_xx_raw(102, 89, al_nth(1, Ins), al_nth(2, Ins), Acc);
         101 -> xa_enc_xx_raw(102, 20, al_nth(1, Ins), al_nth(2, Ins), Acc);
         102 -> xa_enc_xx_raw(102, 21, al_nth(1, Ins), al_nth(2, Ins), Acc);
-        103 -> [xa_pk2(15, 162) | Acc];
-        104 -> [xa_pk3(15, 1, 208) | Acc];
-        105 -> [xa_pk3(197, 248, 119) | Acc];
+        103 -> al_cons(xa_pk2(15, 162), Acc);
+        104 -> al_cons(xa_pk3(15, 1, 208), Acc);
+        105 -> al_cons(xa_pk3(197, 248, 119), Acc);
         106 -> xa_enc_vex_ymem_raw(1, 16, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
         107 -> xa_enc_vex_ymem_raw(1, 17, al_nth(3, Ins), al_nth(1, Ins), al_nth(2, Ins), Acc);
         108 -> xa_enc_vex_yyy_raw(1, 0, 88, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
@@ -7299,7 +7325,7 @@ xa_enc_jmps_raw_to(Lbl, Vaddr, Lbls, Acc) ->
     Rel = al_wrap((Dst - Nxt)),
     case al_null(xa_i8_fits(Rel)) of
         true -> error(("Short jmp out of range: " ++ xa_gas_lbl(Lbl)));
-        false -> [xa_pk2(235, Rel) | Acc]
+        false -> al_cons(xa_pk2(235, Rel), Acc)
     end.
 
 %% Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
@@ -7312,14 +7338,14 @@ xa_enc_jccs_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
         true -> error(("Short jcc out of range: " ++ xa_gas_lbl(Lbl)));
         false ->
             Opc = al_wrap((112 + Ccnum)),
-            [xa_pk2(Opc, Rel) | Acc]
+            al_cons(xa_pk2(Opc, Rel), Acc)
     end.
 
 %% Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
 xa_enc_rel5_dst(Opc, Lbl, Dst, Vaddr, Acc) ->
     Nxt = al_wrap((Vaddr + 5)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
-    [(360287970189639680 bor (Opc bor al_wrap(((Rel band 4294967295) bsl 8)))) | Acc].
+    al_cons((360287970189639680 bor (Opc bor al_wrap(((Rel band 4294967295) bsl 8)))), Acc).
 
 %% Encode a 5-byte rel32 direct jmp (0xE9) or call (0xE8) relative to the next instruction vaddr.
 xa_enc_rel5_raw(Opc, Lbl, Vaddr, Lbls, Acc) ->
@@ -7330,7 +7356,7 @@ xa_enc_jcc_dst(Cc, Lbl, Dst, Vaddr, Acc) ->
     Ccnum = xa_cc_code(Cc),
     Nxt = al_wrap((Vaddr + 6)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
-    [(432345564227567631 bor (al_wrap((al_wrap((128 + Ccnum)) bsl 8)) bor al_wrap(((Rel band 4294967295) bsl 16)))) | Acc].
+    al_cons((432345564227567631 bor (al_wrap((al_wrap((128 + Ccnum)) bsl 8)) bor al_wrap(((Rel band 4294967295) bsl 16)))), Acc).
 
 %% Encode a 6-byte near conditional jump (0x0F 0x80+cc rel32) relative to the next instruction vaddr.
 xa_enc_jcc_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
@@ -7340,7 +7366,7 @@ xa_enc_jcc_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
 xa_enc_movrr32_raw(Dst, Src, Acc) ->
     Rex = xa_rex(0, xa_reg_hi(Src), 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_reg_lo(Src), xa_reg_lo(Dst)),
-    [xa_pk3(Rex, 137, Mrm) | Acc].
+    al_cons(xa_pk3(Rex, 137, Mrm), Acc).
 
 %% Emit a 32-bit XOR with only the REX bits needed to address extended registers.
 xa_enc_xorrr32_raw(Dst, Src, Acc) ->
@@ -7348,8 +7374,8 @@ xa_enc_xorrr32_raw(Dst, Src, Acc) ->
     B = xa_reg_hi(Dst),
     Mrm = xa_modrm(3, xa_reg_lo(Src), xa_reg_lo(Dst)),
     case ((R bor B) =:= 0) of
-        true -> [xa_pk2(49, Mrm) | Acc];
-        false -> [xa_pk3(xa_rex(0, R, 0, B), 49, Mrm) | Acc]
+        true -> al_cons(xa_pk2(49, Mrm), Acc);
+        false -> al_cons(xa_pk3(xa_rex(0, R, 0, B), 49, Mrm), Acc)
     end.
 
 %% Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
@@ -7366,16 +7392,16 @@ xa_enc_ror32_raw(Dst, Cnt, Acc) ->
     Mrm = xa_modrm(3, 1, xa_reg_lo(D)),
     C = xa_chk_shift(Cnt),
     case (xa_reg_hi(D) =:= 1) of
-        true -> [xa_pk4(65, 193, Mrm, C) | Acc];
-        false -> [xa_pk3(193, Mrm, C) | Acc]
+        true -> al_cons(xa_pk4(65, 193, Mrm, C), Acc);
+        false -> al_cons(xa_pk3(193, Mrm, C), Acc)
     end.
 
 %% Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
 xa_enc_bswap32_raw(Dst, Acc) ->
     D = xa_chk_reg16(Dst, "bswap32"),
     case (xa_reg_hi(D) =:= 1) of
-        true -> [xa_pk3(65, 15, al_wrap((200 + xa_reg_lo(D)))) | Acc];
-        false -> [xa_pk2(15, al_wrap((200 + xa_reg_lo(D)))) | Acc]
+        true -> al_cons(xa_pk3(65, 15, al_wrap((200 + xa_reg_lo(D)))), Acc);
+        false -> al_cons(xa_pk2(15, al_wrap((200 + xa_reg_lo(D)))), Acc)
     end.
 
 %% mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
@@ -7394,18 +7420,18 @@ xa_enc_memop32_nr(Opc, R, Base, Disp, Acc) ->
     Hassib = (Bl =:= 4),
     case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
         true -> case al_truthy(Hassib) of
-            true -> [xa_pk3(Opc, xa_modrm(0, Rl, Bl), 36) | Acc];
-            false -> [xa_pk2(Opc, xa_modrm(0, Rl, Bl)) | Acc]
+            true -> al_cons(xa_pk3(Opc, xa_modrm(0, Rl, Bl), 36), Acc);
+            false -> al_cons(xa_pk2(Opc, xa_modrm(0, Rl, Bl)), Acc)
         end;
         false -> case al_truthy(xa_i8_fits(Disp)) of
             true -> case al_truthy(Hassib) of
-                true -> [xa_pk4(Opc, xa_modrm(1, Rl, Bl), 36, Disp) | Acc];
-                false -> [xa_pk3(Opc, xa_modrm(1, Rl, Bl), Disp) | Acc]
+                true -> al_cons(xa_pk4(Opc, xa_modrm(1, Rl, Bl), 36, Disp), Acc);
+                false -> al_cons(xa_pk3(Opc, xa_modrm(1, Rl, Bl), Disp), Acc)
             end;
             false -> D32 = xa_chk_i32(Disp, "mem32"),
             case al_truthy(Hassib) of
-                true -> [xa_pk1_u32(36, D32) | [xa_pk2(Opc, xa_modrm(2, Rl, Bl)) | Acc]];
-                false -> [xa_pk2_u32(Opc, xa_modrm(2, Rl, Bl), D32) | Acc]
+                true -> [xa_pk1_u32(36, D32) | al_cons(xa_pk2(Opc, xa_modrm(2, Rl, Bl)), Acc)];
+                false -> al_cons(xa_pk2_u32(Opc, xa_modrm(2, Rl, Bl), D32), Acc)
             end
         end
     end.
@@ -7421,29 +7447,29 @@ xa_chk_shift(N) ->
 xa_enc_shiftcl_raw(Ext, Dst, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, Ext, xa_reg_lo(Dst)),
-    [xa_pk3(Rex, 211, Mrm) | Acc].
+    al_cons(xa_pk3(Rex, 211, Mrm), Acc).
 
 %% Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
 xa_enc_pushpop_raw(Baseop, R, Acc) ->
     Opb = al_wrap((Baseop + xa_reg_lo(R))),
     case (xa_reg_hi(R) =:= 1) of
-        true -> [xa_pk2(65, Opb) | Acc];
-        false -> [xa_pk1(Opb) | Acc]
+        true -> al_cons(xa_pk2(65, Opb), Acc);
+        false -> al_cons(xa_pk1(Opb), Acc)
     end.
 
 %% Encode push immediate using 2-byte sign-extended 0x6A for i8 or 5-byte 0x68 for i32.
 xa_enc_pushi_raw(Imm, Acc) ->
     case al_truthy(xa_i8_fits(Imm)) of
-        true -> [xa_pk2(106, Imm) | Acc];
-        false -> [xa_pk1_u32(104, xa_chk_i32(Imm, "push-i")) | Acc]
+        true -> al_cons(xa_pk2(106, Imm), Acc);
+        false -> al_cons(xa_pk1_u32(104, xa_chk_i32(Imm, "push-i")), Acc)
     end.
 
 %% Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
 xa_enc_regff_raw(Ext, R, Acc) ->
     Mrm = xa_modrm(3, Ext, xa_reg_lo(R)),
     case (xa_reg_hi(R) =:= 1) of
-        true -> [xa_pk3(65, 255, Mrm) | Acc];
-        false -> [xa_pk2(255, Mrm) | Acc]
+        true -> al_cons(xa_pk3(65, 255, Mrm), Acc);
+        false -> al_cons(xa_pk2(255, Mrm), Acc)
     end.
 
 %% Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
@@ -7451,34 +7477,34 @@ xa_enc_cmovcc_raw(Cc, Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Opc2 = (64 + xa_cc_code(Cc)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
-    [xa_pk4(Rex, 15, Opc2, Mrm) | Acc].
+    al_cons(xa_pk4(Rex, 15, Opc2, Mrm), Acc).
 
 %% Encode 3-operand 64-bit imul r64, r64, imm using 0x6B (i8) or 0x69 (i32).
 xa_enc_imulrri_raw(Dst, Src, Imm, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
     case al_truthy(xa_i8_fits(Imm)) of
-        true -> [xa_pk4(Rex, 107, Mrm, Imm) | Acc];
-        false -> [xa_pk3_u32(Rex, 105, Mrm, xa_chk_i32(Imm, "imul-rri")) | Acc]
+        true -> al_cons(xa_pk4(Rex, 107, Mrm, Imm), Acc);
+        false -> al_cons(xa_pk3_u32(Rex, 105, Mrm, xa_chk_i32(Imm, "imul-rri")), Acc)
     end.
 
 %% Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
 xa_enc_bsf_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
-    [xa_pk4(Rex, 15, 188, Mrm) | Acc].
+    al_cons(xa_pk4(Rex, 15, 188, Mrm), Acc).
 
 %% Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
 xa_enc_bsr_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
-    [xa_pk4(Rex, 15, 189, Mrm) | Acc].
+    al_cons(xa_pk4(Rex, 15, 189, Mrm), Acc).
 
 %% Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
 xa_enc_pfx_rexw_xr_raw(Pfx, Opc2, Xmm, Gpr, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Xmm), 0, xa_reg_hi(Gpr)),
     Mrm = xa_modrm(3, xa_reg_lo(Xmm), xa_reg_lo(Gpr)),
-    [xa_pk5(Pfx, Rex, 15, Opc2, Mrm) | Acc].
+    al_cons(xa_pk5(Pfx, Rex, 15, Opc2, Mrm), Acc).
 
 %% Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
 xa_enc_pfx_xmem_raw(Pfx, Opc2, Xmm, Base, Disp, Acc) ->
@@ -7489,8 +7515,8 @@ xa_enc_pfx_xmem_raw(Pfx, Opc2, Xmm, Base, Disp, Acc) ->
     Xlo = xa_reg_lo(X),
     Blo = xa_reg_lo(B),
     A1 = case ((Xhi == 1) orelse (Bhi == 1)) of
-        true -> [xa_pk4(Pfx, xa_rex(0, Xhi, 0, Bhi), 15, Opc2) | Acc];
-        false -> [xa_pk3(Pfx, 15, Opc2) | Acc]
+        true -> al_cons(xa_pk4(Pfx, xa_rex(0, Xhi, 0, Bhi), 15, Opc2), Acc);
+        false -> al_cons(xa_pk3(Pfx, 15, Opc2), Acc)
     end,
     xa_enc_mem_tail_raw(Xlo, Blo, Disp, A1).
 
@@ -7506,8 +7532,8 @@ xa_enc_xx_raw(Pfx, Opc2, Xdst, Xsrc, Acc) ->
     Shi = xa_reg_hi(S),
     Mrm = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
     case ((Dhi == 1) orelse (Shi == 1)) of
-        true -> [xa_pk5(Pfx, xa_rex(0, Dhi, 0, Shi), 15, Opc2, Mrm) | Acc];
-        false -> [xa_pk4(Pfx, 15, Opc2, Mrm) | Acc]
+        true -> al_cons(xa_pk5(Pfx, xa_rex(0, Dhi, 0, Shi), 15, Opc2, Mrm), Acc);
+        false -> al_cons(xa_pk4(Pfx, 15, Opc2, Mrm), Acc)
     end.
 
 %% Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
@@ -7526,8 +7552,8 @@ xa_enc_xxi_raw(Pfx, Opc2, Xdst, Xsrc, Imm8, Acc) ->
     Shi = xa_reg_hi(S),
     Mrm = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
     case ((Dhi == 1) orelse (Shi == 1)) of
-        true -> [xa_pk6(Pfx, xa_rex(0, Dhi, 0, Shi), 15, Opc2, Mrm, Ib) | Acc];
-        false -> [xa_pk5(Pfx, 15, Opc2, Mrm, Ib) | Acc]
+        true -> al_cons(xa_pk6(Pfx, xa_rex(0, Dhi, 0, Shi), 15, Opc2, Mrm, Ib), Acc);
+        false -> al_cons(xa_pk5(Pfx, 15, Opc2, Mrm, Ib), Acc)
     end.
 
 %% Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
@@ -7538,8 +7564,8 @@ xa_enc_pfx_0f38_xx_raw(Pfx, Opc3, Xdst, Xsrc, Acc) ->
     Shi = xa_reg_hi(S),
     Mrm = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
     case ((Dhi == 1) orelse (Shi == 1)) of
-        true -> [xa_pk6(Pfx, xa_rex(0, Dhi, 0, Shi), 15, 56, Opc3, Mrm) | Acc];
-        false -> [xa_pk5(Pfx, 15, 56, Opc3, Mrm) | Acc]
+        true -> al_cons(xa_pk6(Pfx, xa_rex(0, Dhi, 0, Shi), 15, 56, Opc3, Mrm), Acc);
+        false -> al_cons(xa_pk5(Pfx, 15, 56, Opc3, Mrm), Acc)
     end.
 
 %% Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
@@ -7551,8 +7577,8 @@ xa_enc_pfx_0f3a_xxi_raw(Pfx, Opc3, Xdst, Xsrc, Imm8, Acc) ->
     Shi = xa_reg_hi(S),
     Mrm = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
     case ((Dhi == 1) orelse (Shi == 1)) of
-        true -> [xa_pk1(Ib) | [xa_pk6(Pfx, xa_rex(0, Dhi, 0, Shi), 15, 58, Opc3, Mrm) | Acc]];
-        false -> [xa_pk6(Pfx, 15, 58, Opc3, Mrm, Ib) | Acc]
+        true -> [xa_pk1(Ib) | al_cons(xa_pk6(Pfx, xa_rex(0, Dhi, 0, Shi), 15, 58, Opc3, Mrm), Acc)];
+        false -> al_cons(xa_pk6(Pfx, 15, 58, Opc3, Mrm, Ib), Acc)
     end.
 
 %% Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
@@ -7563,8 +7589,8 @@ xa_enc_0f38_xx_raw(Opc3, Xdst, Xsrc, Acc) ->
     Shi = xa_reg_hi(S),
     Mrm = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
     case ((Dhi == 1) orelse (Shi == 1)) of
-        true -> [xa_pk5(xa_rex(0, Dhi, 0, Shi), 15, 56, Opc3, Mrm) | Acc];
-        false -> [xa_pk4(15, 56, Opc3, Mrm) | Acc]
+        true -> al_cons(xa_pk5(xa_rex(0, Dhi, 0, Shi), 15, 56, Opc3, Mrm), Acc);
+        false -> al_cons(xa_pk4(15, 56, Opc3, Mrm), Acc)
     end.
 
 %% Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
@@ -7575,8 +7601,8 @@ xa_enc_0f_xx_raw(Opc2, Xdst, Xsrc, Acc) ->
     Shi = xa_reg_hi(S),
     Mrm = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
     case ((Dhi == 1) orelse (Shi == 1)) of
-        true -> [xa_pk4(xa_rex(0, Dhi, 0, Shi), 15, Opc2, Mrm) | Acc];
-        false -> [xa_pk3(15, Opc2, Mrm) | Acc]
+        true -> al_cons(xa_pk4(xa_rex(0, Dhi, 0, Shi), 15, Opc2, Mrm), Acc);
+        false -> al_cons(xa_pk3(15, Opc2, Mrm), Acc)
     end.
 
 %% Encode scalar f64 movsd memory load or store with 0xF2 prefix.
@@ -7589,15 +7615,15 @@ xa_enc_pmovmskb_raw(Gpr, Xsrc, Acc) ->
     Xhi = xa_reg_hi(Xsrc),
     Mrm = xa_modrm(3, xa_reg_lo(Gpr), xa_reg_lo(Xsrc)),
     case ((Ghi == 1) orelse (Xhi == 1)) of
-        true -> [xa_pk5(102, xa_rex(0, Ghi, 0, Xhi), 15, 215, Mrm) | Acc];
-        false -> [xa_pk4(102, 15, 215, Mrm) | Acc]
+        true -> al_cons(xa_pk5(102, xa_rex(0, Ghi, 0, Xhi), 15, 215, Mrm), Acc);
+        false -> al_cons(xa_pk4(102, 15, 215, Mrm), Acc)
     end.
 
 %% Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
 xa_enc_cvttsd2si_raw(Gpr, Xmm, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Gpr), 0, xa_reg_hi(Xmm)),
     Mrm = xa_modrm(3, xa_reg_lo(Gpr), xa_reg_lo(Xmm)),
-    [xa_pk5(242, Rex, 15, 44, Mrm) | Acc].
+    al_cons(xa_pk5(242, Rex, 15, 44, Mrm), Acc).
 
 %% Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
 xa_vex_b1(R, B, M5) ->
@@ -7616,7 +7642,7 @@ xa_enc_vex_rrr_pp_raw(M5, Pp, W, L, Opc, Dst, Src1, Src2, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Dst), xa_reg_hi(Src2), M5),
     B2 = xa_vex_b2_pp(W, Src1, L, Pp),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src2)),
-    [xa_pk5(196, B1, B2, Opc, Mrm) | Acc].
+    al_cons(xa_pk5(196, B1, B2, Opc, Mrm), Acc).
 
 %% Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
 xa_enc_vex_yyy_pp_raw(M5, Pp, W, Opc, Ydst, Ysrc1, Ysrc2, Acc) ->
@@ -7630,7 +7656,7 @@ xa_enc_vex_yyy_raw(M5, W, Opc, Ydst, Ysrc1, Ysrc2, Acc) ->
 xa_enc_vex_ymem_pp_raw(M5, Pp, Opc, Yreg, Base, Disp, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Yreg), xa_reg_hi(Base), M5),
     B2 = xa_vex_b2_pp(0, 0, 1, Pp),
-    A1 = [xa_pk4(196, B1, B2, Opc) | Acc],
+    A1 = al_cons(xa_pk4(196, B1, B2, Opc), Acc),
     xa_enc_mem_tail_raw(xa_reg_lo(Yreg), xa_reg_lo(Base), Disp, A1).
 
 %% Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
@@ -7642,19 +7668,19 @@ xa_enc_vex_yy_pp_raw(M5, Pp, Opc, Dst, Src, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Dst), xa_reg_hi(Src), M5),
     B2 = xa_vex_b2_pp(0, 0, 1, Pp),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
-    [xa_pk5(196, B1, B2, Opc, Mrm) | Acc].
+    al_cons(xa_pk5(196, B1, B2, Opc, Mrm), Acc).
 
 %% Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
 xa_enc_vextractf128_raw(Xdst, Ysrc, Imm8, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Ysrc), xa_reg_hi(Xdst), 3),
     B2 = xa_vex_b2(0, 0),
     Mrm = xa_modrm(3, xa_reg_lo(Ysrc), xa_reg_lo(Xdst)),
-    [xa_pk6(196, B1, B2, 25, Mrm, (Imm8 band 255)) | Acc].
+    al_cons(xa_pk6(196, B1, B2, 25, Mrm, (Imm8 band 255)), Acc).
 
 %% Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
 xa_enc_alurr_raw(Ins, Op, Acc) ->
     Operands = al_cdr(Ins),
-    [xa_enc_rr_word(xa_alu_rr_opcode(Op), al_car(Operands), al_car(al_cdr(Operands))) | Acc].
+    al_cons(xa_enc_rr_word(xa_alu_rr_opcode(Op), al_car(Operands), al_car(al_cdr(Operands))), Acc).
 
 %% Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
 xa_enc_ripop_dst(Opc, R, Lbl, Dst, Vaddr, Acc) ->
@@ -7662,7 +7688,7 @@ xa_enc_ripop_dst(Opc, R, Lbl, Dst, Vaddr, Acc) ->
     Mrm = xa_modrm(0, xa_reg_lo(R), 5),
     Nxt = al_wrap((Vaddr + 7)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
-    [(504403158265495552 bor (Rex bor (al_wrap((Opc bsl 8)) bor (al_wrap((Mrm bsl 16)) bor al_wrap(((Rel band 4294967295) bsl 24)))))) | Acc].
+    al_cons((504403158265495552 bor (Rex bor (al_wrap((Opc bsl 8)) bor (al_wrap((Mrm bsl 16)) bor al_wrap(((Rel band 4294967295) bsl 24)))))), Acc).
 
 %% Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32).
 xa_enc_ripop_raw(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
@@ -7677,10 +7703,10 @@ xa_enc_movri_raw(Dst, Imm, Acc) ->
         false ->
             Rex = xa_rex(1, 0, 0, Hi),
             case al_truthy(xa_i32_fits(Imm)) of
-                true -> [xa_pk3_u32(Rex, 199, xa_modrm(3, 0, Dlo), Imm) | Acc];
+                true -> al_cons(xa_pk3_u32(Rex, 199, xa_modrm(3, 0, Dlo), Imm), Acc);
                 false ->
                     Opb = (184 + Dlo),
-                    A1 = [xa_pk2(Rex, Opb) | Acc],
+                    A1 = al_cons(xa_pk2(Rex, Opb), Acc),
                     xa_push_u64_raw(Imm, A1)
             end
     end.
@@ -7689,16 +7715,16 @@ xa_enc_movri_raw(Dst, Imm, Acc) ->
 xa_enc_movri_zero(Hi, Dlo, Acc) ->
     Mrm = xa_modrm(3, Dlo, Dlo),
     case (Hi =:= 1) of
-        true -> [xa_pk3(69, 49, Mrm) | Acc];
-        false -> [xa_pk2(49, Mrm) | Acc]
+        true -> al_cons(xa_pk3(69, 49, Mrm), Acc);
+        false -> al_cons(xa_pk2(49, Mrm), Acc)
     end.
 
 %% Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
 xa_enc_movri_u32(Hi, Dlo, Imm, Acc) ->
     Opb = (184 + Dlo),
     case (Hi =:= 1) of
-        true -> [xa_pk2_u32(65, Opb, Imm) | Acc];
-        false -> [xa_pk1_u32(Opb, Imm) | Acc]
+        true -> al_cons(xa_pk2_u32(65, Opb, Imm), Acc);
+        false -> al_cons(xa_pk1_u32(Opb, Imm), Acc)
     end.
 
 %% Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
@@ -7718,52 +7744,52 @@ xa_enc_memop_raw(W, Opc, R, Base, Disp, Acc) ->
 %% Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
 xa_enc_mem0_raw(Rex, Opc, Mrm, Hassib, Acc) ->
     case al_truthy(Hassib) of
-        true -> [xa_pk4(Rex, Opc, Mrm, 36) | Acc];
-        false -> [xa_pk3(Rex, Opc, Mrm) | Acc]
+        true -> al_cons(xa_pk4(Rex, Opc, Mrm, 36), Acc);
+        false -> al_cons(xa_pk3(Rex, Opc, Mrm), Acc)
     end.
 
 %% Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
 xa_enc_mem8_raw(Rex, Opc, Mrm, Hassib, Disp, Acc) ->
     case al_truthy(Hassib) of
-        true -> [xa_pk5(Rex, Opc, Mrm, 36, Disp) | Acc];
-        false -> [xa_pk4(Rex, Opc, Mrm, Disp) | Acc]
+        true -> al_cons(xa_pk5(Rex, Opc, Mrm, 36, Disp), Acc);
+        false -> al_cons(xa_pk4(Rex, Opc, Mrm, Disp), Acc)
     end.
 
 %% Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
 xa_enc_mem32_raw(Rex, Opc, Mrm, Hassib, Disp, Acc) ->
     D32 = xa_chk_i32(Disp, "mem32"),
     case al_truthy(Hassib) of
-        true -> [xa_pk1_u32(36, D32) | [xa_pk3(Rex, Opc, Mrm) | Acc]];
-        false -> [xa_pk3_u32(Rex, Opc, Mrm, D32) | Acc]
+        true -> [xa_pk1_u32(36, D32) | al_cons(xa_pk3(Rex, Opc, Mrm), Acc)];
+        false -> al_cons(xa_pk3_u32(Rex, Opc, Mrm, D32), Acc)
     end.
 
 %% Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
 xa_enc_popcnt_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
-    [xa_pk5(243, Rex, 15, 184, Mrm) | Acc].
+    al_cons(xa_pk5(243, Rex, 15, 184, Mrm), Acc).
 
 %% Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
 xa_enc_gsop_raw(Opc, R, Off, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, 0),
     Mrm = xa_modrm(0, xa_reg_lo(R), 4),
-    A1 = [xa_pk5(101, Rex, Opc, Mrm, 37) | Acc],
-    [xa_pk_u32(xa_chk_i32(Off, "gs-offset")) | A1].
+    A1 = al_cons(xa_pk5(101, Rex, Opc, Mrm, 37), Acc),
+    al_cons(xa_pk_u32(xa_chk_i32(Off, "gs-offset")), A1).
 
 %% Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
 xa_enc_mem_tail0_raw(Rl, Bl, Hassib, Acc) ->
     Mrm = xa_modrm(0, Rl, Bl),
     case al_truthy(Hassib) of
-        true -> [xa_pk2(Mrm, 36) | Acc];
-        false -> [xa_pk1(Mrm) | Acc]
+        true -> al_cons(xa_pk2(Mrm, 36), Acc);
+        false -> al_cons(xa_pk1(Mrm), Acc)
     end.
 
 %% Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
 xa_enc_mem_tail8_raw(Rl, Bl, Hassib, Disp, Acc) ->
     Mrm = xa_modrm(1, Rl, Bl),
     case al_truthy(Hassib) of
-        true -> [xa_pk3(Mrm, 36, Disp) | Acc];
-        false -> [xa_pk2(Mrm, Disp) | Acc]
+        true -> al_cons(xa_pk3(Mrm, 36, Disp), Acc);
+        false -> al_cons(xa_pk2(Mrm, Disp), Acc)
     end.
 
 %% Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
@@ -7771,8 +7797,8 @@ xa_enc_mem_tail32_raw(Rl, Bl, Hassib, Disp, Acc) ->
     D32 = xa_chk_i32(Disp, "mem-tail32"),
     Mrm = xa_modrm(2, Rl, Bl),
     case al_truthy(Hassib) of
-        true -> [xa_pk2_u32(Mrm, 36, D32) | Acc];
-        false -> [xa_pk1_u32(Mrm, D32) | Acc]
+        true -> al_cons(xa_pk2_u32(Mrm, 36, D32), Acc);
+        false -> al_cons(xa_pk1_u32(Mrm, D32), Acc)
     end.
 
 %% Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
@@ -7791,7 +7817,7 @@ xa_enc_lock0f_raw(Opc2, R, Base, Disp, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, xa_reg_hi(Base)),
     Rl = xa_reg_lo(R),
     Bl = xa_reg_lo(Base),
-    A1 = [xa_pk4(240, Rex, 15, Opc2) | Acc],
+    A1 = al_cons(xa_pk4(240, Rex, 15, Opc2), Acc),
     xa_enc_mem_tail_raw(Rl, Bl, Disp, A1).
 
 %% Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
@@ -7799,7 +7825,7 @@ xa_enc_lockxchg_raw(R, Base, Disp, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, xa_reg_hi(Base)),
     Rl = xa_reg_lo(R),
     Bl = xa_reg_lo(Base),
-    A1 = [xa_pk3(240, Rex, 135) | Acc],
+    A1 = al_cons(xa_pk3(240, Rex, 135), Acc),
     xa_enc_mem_tail_raw(Rl, Bl, Disp, A1).
 
 %% Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]).
@@ -7819,24 +7845,24 @@ xa_enc_movzx_mem_raw(R, Base, Disp, Acc) ->
 %% Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB.
 xa_enc_mz0_raw(Rex, Mrm, Hassib, Acc) ->
     case al_truthy(Hassib) of
-        true -> [xa_pk5(Rex, 15, 182, Mrm, 36) | Acc];
-        false -> [xa_pk4(Rex, 15, 182, Mrm) | Acc]
+        true -> al_cons(xa_pk5(Rex, 15, 182, Mrm, 36), Acc);
+        false -> al_cons(xa_pk4(Rex, 15, 182, Mrm), Acc)
     end.
 
 %% Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB.
 xa_enc_mz8_raw(Rex, Mrm, Hassib, Disp, Acc) ->
     case al_truthy(Hassib) of
-        true -> [xa_pk3(Mrm, 36, Disp) | [xa_pk3(Rex, 15, 182) | Acc]];
-        false -> [xa_pk5(Rex, 15, 182, Mrm, Disp) | Acc]
+        true -> [xa_pk3(Mrm, 36, Disp) | al_cons(xa_pk3(Rex, 15, 182), Acc)];
+        false -> al_cons(xa_pk5(Rex, 15, 182, Mrm, Disp), Acc)
     end.
 
 %% Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB.
 xa_enc_mz32_raw(Rex, Mrm, Hassib, Disp, Acc) ->
     D32 = xa_chk_i32(Disp, "mz32"),
-    A1 = [xa_pk3(Rex, 15, 182) | Acc],
+    A1 = al_cons(xa_pk3(Rex, 15, 182), Acc),
     case al_truthy(Hassib) of
-        true -> [xa_pk2_u32(Mrm, 36, D32) | A1];
-        false -> [xa_pk1_u32(Mrm, D32) | A1]
+        true -> al_cons(xa_pk2_u32(Mrm, 36, D32), A1);
+        false -> al_cons(xa_pk1_u32(Mrm, D32), A1)
     end.
 
 %% Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
@@ -7850,11 +7876,11 @@ xa_enc_movzx_idx_disp_raw(R, Base, Idx, Disp, Acc) ->
             Il = xa_reg_lo(Idx),
             Sib = ((Il * 8) + Bl),
             case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
-                true -> [xa_pk5(Rex, 15, 182, xa_modrm(0, Rl, 4), Sib) | Acc];
+                true -> al_cons(xa_pk5(Rex, 15, 182, xa_modrm(0, Rl, 4), Sib), Acc);
                 false -> case al_truthy(xa_i8_fits(Disp)) of
-                    true -> [xa_pk3(xa_modrm(1, Rl, 4), Sib, Disp) | [xa_pk3(Rex, 15, 182) | Acc]];
+                    true -> [xa_pk3(xa_modrm(1, Rl, 4), Sib, Disp) | al_cons(xa_pk3(Rex, 15, 182), Acc)];
                     false -> D32 = xa_chk_i32(Disp, "mz-idx32"),
-                    [xa_pk_u32(D32) | [xa_pk5(Rex, 15, 182, xa_modrm(2, Rl, 4), Sib) | Acc]]
+                    [xa_pk_u32(D32) | al_cons(xa_pk5(Rex, 15, 182, xa_modrm(2, Rl, 4), Sib), Acc)]
                 end
             end
     end.
@@ -7878,11 +7904,11 @@ xa_enc_idxop_disp_raw(W, Opc, R, Base, Idx, Sc, Disp, Acc) ->
             Il = xa_reg_lo(Idx),
             Sib = (((_Sc * 64) + (Il * 8)) + Bl),
             case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
-                true -> [xa_pk4(Rex, Opc, xa_modrm(0, Rl, 4), Sib) | Acc];
+                true -> al_cons(xa_pk4(Rex, Opc, xa_modrm(0, Rl, 4), Sib), Acc);
                 false -> case al_truthy(xa_i8_fits(Disp)) of
-                    true -> [xa_pk5(Rex, Opc, xa_modrm(1, Rl, 4), Sib, Disp) | Acc];
+                    true -> al_cons(xa_pk5(Rex, Opc, xa_modrm(1, Rl, 4), Sib, Disp), Acc);
                     false -> D32 = xa_chk_i32(Disp, "idxop-disp32"),
-                    [xa_pk_u32(D32) | [xa_pk4(Rex, Opc, xa_modrm(2, Rl, 4), Sib) | Acc]]
+                    [xa_pk_u32(D32) | al_cons(xa_pk4(Rex, Opc, xa_modrm(2, Rl, 4), Sib), Acc)]
                 end
             end
     end.
@@ -7897,10 +7923,10 @@ xa_enc_setcc_raw(Cc, Dst, Acc) ->
     Opc2 = al_wrap((144 + xa_cc_code(Cc))),
     Mrm = xa_modrm(3, 0, xa_reg_lo(D)),
     case (D =< 3) of
-        true -> [xa_pk3(15, Opc2, Mrm) | Acc];
+        true -> al_cons(xa_pk3(15, Opc2, Mrm), Acc);
         false -> case (D =< 7) of
-            true -> [xa_pk4(64, 15, Opc2, Mrm) | Acc];
-            false -> [xa_pk4(65, 15, Opc2, Mrm) | Acc]
+            true -> al_cons(xa_pk4(64, 15, Opc2, Mrm), Acc);
+            false -> al_cons(xa_pk4(65, 15, Opc2, Mrm), Acc)
         end
     end.
 
@@ -7910,10 +7936,10 @@ xa_enc_movzx_rb_raw(Dst, Acc) ->
     Dl = xa_reg_lo(D),
     Mrm = xa_modrm(3, Dl, Dl),
     case (D =< 3) of
-        true -> [xa_pk3(15, 182, Mrm) | Acc];
+        true -> al_cons(xa_pk3(15, 182, Mrm), Acc);
         false -> case (D =< 7) of
-            true -> [xa_pk4(64, 15, 182, Mrm) | Acc];
-            false -> [xa_pk4(69, 15, 182, Mrm) | Acc]
+            true -> al_cons(xa_pk4(64, 15, 182, Mrm), Acc);
+            false -> al_cons(xa_pk4(69, 15, 182, Mrm), Acc)
         end
     end.
 
@@ -7923,16 +7949,16 @@ xa_enc_mov_mi64_raw(Base, Disp, Imm, Acc) ->
     I32 = xa_chk_i32(Imm, "mov-mi64"),
     Rex = xa_rex(1, 0, 0, xa_reg_hi(B)),
     _Th1 = Acc,
-    _Th2 = [xa_pk2(Rex, 199) | _Th1],
+    _Th2 = al_cons(xa_pk2(Rex, 199), _Th1),
     _Th3 = xa_enc_mem_tail_raw(0, xa_reg_lo(B), Disp, _Th2),
-    [xa_pk_u32(I32) | _Th3].
+    al_cons(xa_pk_u32(I32), _Th3).
 
 %% Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]).
 xa_enc_movsx_rm16_raw(Rd, Base, Disp, Acc) ->
     R = xa_chk_reg16(Rd, "movsx-rm16"),
     B = xa_chk_reg16(Base, "movsx-rm16"),
     Rex = xa_rex(1, xa_reg_hi(R), 0, xa_reg_hi(B)),
-    A1 = [xa_pk3(Rex, 15, 191) | Acc],
+    A1 = al_cons(xa_pk3(Rex, 15, 191), Acc),
     xa_enc_mem_tail_raw(xa_reg_lo(R), xa_reg_lo(B), Disp, A1).
 
 %% Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
@@ -7942,8 +7968,8 @@ xa_enc_mov_mr16_raw(Base, Disp, Rs, Acc) ->
     Rhi = xa_reg_hi(R),
     Bhi = xa_reg_hi(B),
     A1 = case ((Rhi =:= 1) orelse (Bhi =:= 1)) of
-        true -> [xa_pk3(102, xa_rex(0, Rhi, 0, Bhi), 137) | Acc];
-        false -> [xa_pk2(102, 137) | Acc]
+        true -> al_cons(xa_pk3(102, xa_rex(0, Rhi, 0, Bhi), 137), Acc);
+        false -> al_cons(xa_pk2(102, 137), Acc)
     end,
     xa_enc_mem_tail_raw(xa_reg_lo(R), xa_reg_lo(B), Disp, A1).
 
@@ -7954,9 +7980,9 @@ xa_enc_movsx_rr_raw(Wty, Rd, Rs, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, xa_reg_hi(S)),
     Mrm = xa_modrm(3, xa_reg_lo(R), xa_reg_lo(S)),
     case Wty of
-        32 -> [xa_pk3(Rex, 99, Mrm) | Acc];
-        16 -> [xa_pk4(Rex, 15, 191, Mrm) | Acc];
-        8 -> [xa_pk4(Rex, 15, 190, Mrm) | Acc];
+        32 -> al_cons(xa_pk3(Rex, 99, Mrm), Acc);
+        16 -> al_cons(xa_pk4(Rex, 15, 191, Mrm), Acc);
+        8 -> al_cons(xa_pk4(Rex, 15, 190, Mrm), Acc);
         _ -> error(("movsx-rr: invalid width: " ++ al_str(Wty)))
     end.
 
@@ -7965,27 +7991,27 @@ xa_enc_mov_gsi64_raw(Off, Imm, Acc) ->
     O32 = xa_chk_i32(Off, "mov-gsi64-off"),
     I32 = xa_chk_i32(Imm, "mov-gsi64-imm"),
     _Th1 = Acc,
-    _Th2 = [xa_pk5(101, 72, 199, 4, 37) | _Th1],
-    _Th3 = [xa_pk_u32(O32) | _Th2],
-    [xa_pk_u32(I32) | _Th3].
+    _Th2 = al_cons(xa_pk5(101, 72, 199, 4, 37), _Th1),
+    _Th3 = al_cons(xa_pk_u32(O32), _Th2),
+    al_cons(xa_pk_u32(I32), _Th3).
 
 %% Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
 xa_enc_imulrr_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
-    [xa_pk4(Rex, 15, 175, Mrm) | Acc].
+    al_cons(xa_pk4(Rex, 15, 175, Mrm), Acc).
 
 %% Encode 64-bit immediate shift (REX.W 0xC1 /ext imm8).
 xa_enc_shiftr_raw(Op, Dst, Cnt, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_shift_ext(Op), xa_reg_lo(Dst)),
-    [xa_pk4(Rex, 193, Mrm, Cnt) | Acc].
+    al_cons(xa_pk4(Rex, 193, Mrm, Cnt), Acc).
 
 %% Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
 xa_enc_unary_raw(Op, Dst, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_unary_ext(Op), xa_reg_lo(Dst)),
-    [xa_pk3(Rex, 247, Mrm) | Acc].
+    al_cons(xa_pk3(Rex, 247, Mrm), Acc).
 
 %% Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
 xa_enc_testri_raw(Dst, Imm, Acc) ->
@@ -7994,18 +8020,18 @@ xa_enc_testri_raw(Dst, Imm, Acc) ->
         false ->
             Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
             Mrm = xa_modrm(3, 0, xa_reg_lo(Dst)),
-            [xa_pk3_u32(Rex, 247, Mrm, xa_chk_i32(Imm, "test-ri")) | Acc]
+            al_cons(xa_pk3_u32(Rex, 247, Mrm, xa_chk_i32(Imm, "test-ri")), Acc)
     end.
 
 %% Encode compact 8-bit test r8, imm8 (0xA8 for al, 0xF6 /0 with REX for spl..r15b).
 xa_enc_testri8_raw(Dst, Imm, Acc) ->
     case (Dst =:= 0) of
-        true -> [xa_pk2(168, Imm) | Acc];
+        true -> al_cons(xa_pk2(168, Imm), Acc);
         false -> case (Dst =< 3) of
-            true -> [xa_pk3(246, xa_modrm(3, 0, Dst), Imm) | Acc];
+            true -> al_cons(xa_pk3(246, xa_modrm(3, 0, Dst), Imm), Acc);
             false -> case (Dst =< 7) of
-                true -> [xa_pk4(64, 246, xa_modrm(3, 0, Dst), Imm) | Acc];
-                false -> [xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(Dst)), Imm) | Acc]
+                true -> al_cons(xa_pk4(64, 246, xa_modrm(3, 0, Dst), Imm), Acc);
+                false -> al_cons(xa_pk4(65, 246, xa_modrm(3, 0, xa_reg_lo(Dst)), Imm), Acc)
             end
         end
     end.
@@ -8015,14 +8041,14 @@ xa_enc_aluri_raw(Op, Dst, Imm, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_alu_ri_ext(Op), xa_reg_lo(Dst)),
     case al_truthy(xa_i8_fits(Imm)) of
-        true -> [xa_pk4(Rex, 131, Mrm, Imm) | Acc];
-        false -> [xa_pk3_u32(Rex, 129, Mrm, xa_chk_i32(Imm, "alu-ri")) | Acc]
+        true -> al_cons(xa_pk4(Rex, 131, Mrm, Imm), Acc);
+        false -> al_cons(xa_pk3_u32(Rex, 129, Mrm, xa_chk_i32(Imm, "alu-ri")), Acc)
     end.
 
 %% Assembler pass 1: walk an IR stream computing exact section size and recording label virtual addresses.
 xa_pass1_loop(Insts, Pos, Vbase, Tbl) ->
     case (Insts =:= nil orelse Insts =:= []) of
-        true -> [Pos | Tbl];
+        true -> al_cons(Pos, Tbl);
         false ->
             Ins = al_car(Insts),
             Rest = al_cdr(Insts),
@@ -8040,9 +8066,9 @@ xa_pass1_loop(Insts, Pos, Vbase, Tbl) ->
 %% Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
 xa_push_data_u64_raw(N, Acc) ->
     case (N =:= 0) of
-        true -> [-8 | Acc];
+        true -> al_cons(-8, Acc);
         false -> case ((N >= -1152921504606846976) andalso (N =< 1152921504606846975)) of
-            true -> [bytes_u64(N) | Acc];
+            true -> al_cons(bytes_u64(N), Acc);
             false -> xa_push_u64_raw(N, Acc)
         end
     end.
@@ -8080,7 +8106,7 @@ xa_pass2_raw_loop(Insts, Pos, Vbase, Lbls, Acc) ->
                     Lbls,
                     case (N =:= 0) of
                         true -> Acc;
-                        false -> [S | Acc]
+                        false -> al_cons(S, Acc)
                     end
                 );
                 49 -> N_1 = al_car(al_cdr(Ins)),
@@ -8113,17 +8139,17 @@ xa_page_align(N) ->
 %% Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
 xa_push_elf_ehdr_phnum_raw(Entry, Phnum, Acc) ->
     _Th1 = Acc,
-    _Th2 = [xa_pk4(127, 69, 76, 70) | _Th1],
-    _Th3 = [xa_pk4(2, 1, 1, 0) | _Th2],
-    _Th4 = [-8 | _Th3],
-    _Th5 = [xa_pk4(2, 0, 62, 0) | _Th4],
-    _Th6 = [xa_pk4(1, 0, 0, 0) | _Th5],
+    _Th2 = al_cons(xa_pk4(127, 69, 76, 70), _Th1),
+    _Th3 = al_cons(xa_pk4(2, 1, 1, 0), _Th2),
+    _Th4 = al_cons(-8, _Th3),
+    _Th5 = al_cons(xa_pk4(2, 0, 62, 0), _Th4),
+    _Th6 = al_cons(xa_pk4(1, 0, 0, 0), _Th5),
     _Th7 = xa_push_u64_raw(Entry, _Th6),
     _Th8 = xa_push_u64_raw(64, _Th7),
-    _Th9 = [-12 | _Th8],
-    _Th10 = [xa_pk4(64, 0, 56, 0) | _Th9],
-    _Th11 = [xa_pk_u32(Phnum) | _Th10],
-    [-4 | _Th11].
+    _Th9 = al_cons(-12, _Th8),
+    _Th10 = al_cons(xa_pk4(64, 0, 56, 0), _Th9),
+    _Th11 = al_cons(xa_pk_u32(Phnum), _Th10),
+    al_cons(-4, _Th11).
 
 %% Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
 xa_push_elf_ehdr_raw(Entry, Acc) ->
@@ -8142,28 +8168,28 @@ xa_push_air_jit_note_raw(Vbase, Desc, Acc) ->
         false ->
             Nva = (Vbase + 232),
             _Th1 = Acc,
-            _Th2 = [xa_pk_u32(4) | _Th1],
-            _Th3 = [xa_pk_u32(4) | _Th2],
+            _Th2 = al_cons(xa_pk_u32(4), _Th1),
+            _Th3 = al_cons(xa_pk_u32(4), _Th2),
             _Th4 = xa_push_u64_raw(232, _Th3),
             _Th5 = xa_push_u64_raw(Nva, _Th4),
             _Th6 = xa_push_u64_raw(Nva, _Th5),
             _Th7 = xa_push_u64_raw(40, _Th6),
             _Th8 = xa_push_u64_raw(40, _Th7),
             _Th9 = xa_push_u64_raw(4, _Th8),
-            _Th10 = [xa_pk_u32(12) | _Th9],
-            _Th11 = [xa_pk_u32(16) | _Th10],
-            _Th12 = [xa_pk_u32(1095324161) | _Th11],
-            _Th13 = [("ALIEN_" ++ "AIR_1") | _Th12],
-            _Th14 = [-1 | _Th13],
-            _Th15 = [Desc | _Th14],
-            [-1 | _Th15]
+            _Th10 = al_cons(xa_pk_u32(12), _Th9),
+            _Th11 = al_cons(xa_pk_u32(16), _Th10),
+            _Th12 = al_cons(xa_pk_u32(1095324161), _Th11),
+            _Th13 = al_cons(("ALIEN_" ++ "AIR_1"), _Th12),
+            _Th14 = al_cons(-1, _Th13),
+            _Th15 = al_cons(Desc, _Th14),
+            al_cons(-1, _Th15)
     end.
 
 %% Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment.
 xa_push_elf_phdr_raw(Flags, Off, Vaddr, Filesz, Memsz, Acc) ->
     _Th1 = Acc,
-    _Th2 = [xa_pk_u32(1) | _Th1],
-    _Th3 = [xa_pk_u32(Flags) | _Th2],
+    _Th2 = al_cons(xa_pk_u32(1), _Th1),
+    _Th3 = al_cons(xa_pk_u32(Flags), _Th2),
     _Th4 = xa_push_u64_raw(Off, _Th3),
     _Th5 = xa_push_u64_raw(Vaddr, _Th4),
     _Th6 = xa_push_u64_raw(Vaddr, _Th5),
@@ -8181,7 +8207,7 @@ xa_abs_val(N) ->
 %% Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
 xa_pass1_align_loop(Insts, Pos, Vbase, Acnt, Tbl) ->
     case (Insts =:= nil orelse Insts =:= []) of
-        true -> [Pos | Tbl];
+        true -> al_cons(Pos, Tbl);
         false ->
             Ins = al_car(Insts),
             Op = al_car(Ins),
@@ -8192,7 +8218,7 @@ xa_pass1_align_loop(Insts, Pos, Vbase, Acnt, Tbl) ->
                         Pos,
                         Vbase,
                         Acnt,
-                        xa_lbl_put(al_nth(1, Ins), [al_wrap((Vbase + Pos)) | Acnt], Tbl)
+                        xa_lbl_put(al_nth(1, Ins), al_cons(al_wrap((Vbase + Pos)), Acnt), Tbl)
                     );
                 false ->
                     Sz = xa_inst_size(Ins, Pos),
@@ -8235,7 +8261,7 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
                     Acnt,
                     Tbla,
                     xa_lbl_put(al_nth(1, Ins), al_wrap((Vbase + Newp)), Tbl1),
-                    [Ins | Acc]
+                    al_cons(Ins, Acc)
                 );
                 false -> case (Op =:= 51) of
                     true -> xa_relax_p1_align16(Ins, al_cdr(Insts), Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc);
@@ -8251,7 +8277,7 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
                                 Acnt,
                                 Tbla,
                                 Tbl1,
-                                [[6, al_nth(1, Ins), al_nth(2, Ins)] | Acc]
+                                al_cons([6, al_nth(1, Ins), al_nth(2, Ins)], Acc)
                             );
                             false -> case ((Op =:= 7) andalso al_truthy(xa_can_short_br_p(al_nth(1, Ins), Va, Acnt, Tbla))) of
                                 true -> xa_relax_pass1_loop(
@@ -8262,7 +8288,7 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
                                     Acnt,
                                     Tbla,
                                     Tbl1,
-                                    [[8, al_nth(1, Ins)] | Acc]
+                                    al_cons([8, al_nth(1, Ins)], Acc)
                                 );
                                 false -> Sz = xa_inst_size(Ins, Oldp),
                                 xa_relax_pass1_loop(
@@ -8273,7 +8299,7 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
                                     Acnt,
                                     Tbla,
                                     Tbl1,
-                                    [Ins | Acc]
+                                    al_cons(Ins, Acc)
                                 )
                             end
                         end
@@ -8294,7 +8320,7 @@ xa_relax_p1_align16(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
         al_wrap((Acnt + 1)),
         Tbla,
         Tbl1,
-        [Ins | Acc]
+        al_cons(Ins, Acc)
     ).
 
 %% Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
@@ -8309,7 +8335,7 @@ xa_relax_p1_align8(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
         al_wrap((Acnt + 1)),
         Tbla,
         Tbl1,
-        [Ins | Acc]
+        al_cons(Ins, Acc)
     ).
 
 %% Normalize, pre-measure, and relax a code IR chunk into final size, label table, and shrunk IR.
@@ -8384,12 +8410,12 @@ xa_emit_elf_pfx(Pfx, Ucode, Udata, Bsssize) ->
     R5 = xa_pass2_raw_loop(Udata, Rtdsz, Datavaddr, Tbl3, R5a),
     Chunks = lists:reverse(R5),
     Totbytes = (Dataoff + Datasz),
-    [Totbytes | Chunks].
+    al_cons(Totbytes, Chunks).
 
 %% Assemble code/data/bss into (totbytes . packed-chunks) ready for direct binary ELF output.
 xa_emit_elf_packed(Codeinsts, Datainsts, Bsssize) ->
     Core = xa_emit_elf_core(Codeinsts, Datainsts, Bsssize),
-    [al_nth(1, Core) | al_car(Core)].
+    al_cons(al_nth(1, Core), al_car(Core)).
 
 %% Seed an assembler label map from an association list of host runtime symbol addresses for JIT linking.
 xa_build_sym_tbl_loop(Alist, Tbl) ->
@@ -8432,10 +8458,10 @@ xa_stream_new(Startpos, Seedtbl) ->
 %% Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
 xa_stream_push_rel5(Opc, Lbl, Vaddr, Acc) ->
     Pfx = xa_pk1(Opc),
-    A1 = [Pfx | Acc],
+    A1 = al_cons(Pfx, Acc),
     Nxt = al_wrap((Vaddr + 5)),
-    Ref = [Lbl | Nxt],
-    [Ref | A1].
+    Ref = al_cons(Lbl, Nxt),
+    al_cons(Ref, A1).
 
 %% Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
 xa_stream_enc_rel5(Opc, Lbl, Vaddr, Lbls, Acc) ->
@@ -8450,10 +8476,10 @@ xa_stream_push_jcc(Cc, Lbl, Vaddr, Acc) ->
     Ccnum = xa_cc_code(Cc),
     Opc2 = al_wrap((128 + Ccnum)),
     Pfx = xa_pk2(15, Opc2),
-    A1 = [Pfx | Acc],
+    A1 = al_cons(Pfx, Acc),
     Nxt = al_wrap((Vaddr + 6)),
-    Ref = [Lbl | Nxt],
-    [Ref | A1].
+    Ref = al_cons(Lbl, Nxt),
+    al_cons(Ref, A1).
 
 %% Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
 xa_stream_enc_jcc(Cc, Lbl, Vaddr, Lbls, Acc) ->
@@ -8468,10 +8494,10 @@ xa_stream_push_ripop(Opc, R, Lbl, Vaddr, Acc) ->
     Rex = xa_rex_w1(xa_reg_hi(R), 0),
     Mrm = xa_modrm(0, xa_reg_lo(R), 5),
     Pfx = (216172782113783808 bor (Rex bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm bsl 16))))),
-    A1 = [Pfx | Acc],
+    A1 = al_cons(Pfx, Acc),
     Nxt = al_wrap((Vaddr + 7)),
-    Ref = [Lbl | Nxt],
-    [Ref | A1].
+    Ref = al_cons(Lbl, Nxt),
+    al_cons(Ref, A1).
 
 %% Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
 xa_stream_enc_ripop(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
@@ -8511,7 +8537,7 @@ xa_stream_pass2_loop(Insts, Pos, Vbase, Lbls, Acc) ->
 xa_pack_pos_acnt(Pos, Acnt) ->
     case ((Pos >= 0) andalso (Pos < 1099511627776) andalso (Acnt >= 0) andalso (Acnt < 1048576)) of
         true -> (al_wrap((Pos bsl 20)) bor Acnt);
-        false -> [Pos | Acnt]
+        false -> al_cons(Pos, Acnt)
     end.
 
 %% Conservatively tests whether a branch can relax to a 2-byte `rel8` encoding, adding 15 bytes per
@@ -8560,7 +8586,7 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
                     Rest,
                     Pos,
                     0,
-                    [[al_wrap((Run bsl 6)) | [Pa | Lbl]] | Evts],
+                    al_cons([al_wrap((Run bsl 6)) | al_cons(Pa, Lbl)], Evts),
                     al_wrap((Meta + 2097152))
                 );
                 1 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 3)), al_wrap((Run + 3)), Evts, Meta);
@@ -8604,7 +8630,7 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
                     Rest,
                     al_wrap((Pos + 6)),
                     0,
-                    [[(al_wrap((Run bsl 6)) bor 5) | [Pa_1 | Lbl_1]] | Evts],
+                    al_cons([(al_wrap((Run bsl 6)) bor 5) | al_cons(Pa_1, Lbl_1)], Evts),
                     (Meta bor 1)
                 );
                 AlCase_3 when AlCase_3 =:= 6; AlCase_3 =:= 8; AlCase_3 =:= 52; AlCase_3 =:= 53; AlCase_3 =:= 54; AlCase_3 =:= 68; AlCase_3 =:= 75 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 2)), al_wrap((Run + 2)), Evts, Meta);
@@ -8614,7 +8640,7 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
                     Rest,
                     al_wrap((Pos + 5)),
                     0,
-                    [[(al_wrap((Run bsl 6)) bor 7) | [Pa_2 | Lbl_2]] | Evts],
+                    al_cons([(al_wrap((Run bsl 6)) bor 7) | al_cons(Pa_2, Lbl_2)], Evts),
                     (Meta bor 1)
                 );
                 AlCase_4 when AlCase_4 =:= 9; AlCase_4 =:= 69; AlCase_4 =:= 79; AlCase_4 =:= 80; AlCase_4 =:= 92; AlCase_4 =:= 93 -> xa_stream_pass1_align_fn(Rest, al_wrap((Pos + 5)), al_wrap((Run + 5)), Evts, Meta);
@@ -8640,14 +8666,14 @@ xa_stream_pass1_align_fn(Insts, Pos, Run, Evts, Meta) ->
                     Rest,
                     al_wrap((Pos + xa_align16_pad(Pos))),
                     0,
-                    [(al_wrap((Run bsl 6)) bor 51) | Evts],
+                    al_cons((al_wrap((Run bsl 6)) bor 51), Evts),
                     al_wrap((Meta + 2))
                 );
                 50 -> xa_stream_pass1_align_fn(
                     Rest,
                     al_wrap((Pos + xa_align8_pad(Pos))),
                     0,
-                    [(al_wrap((Run bsl 6)) bor 50) | Evts],
+                    al_cons((al_wrap((Run bsl 6)) bor 50), Evts),
                     al_wrap((Meta + 2))
                 );
                 _ -> case is_number(Op) of
@@ -8682,7 +8708,7 @@ xa_build_tbla_alist(Fevts, Tbl) ->
             case ((is_list(Ev) andalso Ev =/= []) andalso ((al_car(Ev) band 63) =:= 0)) of
                 true ->
                     Pl = al_cdr(Ev),
-                    xa_build_tbla_alist(al_cdr(Fevts), [[al_cdr(Pl) | al_car(Pl)] | Tbl]);
+                    xa_build_tbla_alist(al_cdr(Fevts), al_cons(al_cons(al_cdr(Pl), al_car(Pl)), Tbl));
                 false -> xa_build_tbla_alist(al_cdr(Fevts), Tbl)
             end
     end.
@@ -8690,7 +8716,7 @@ xa_build_tbla_alist(Fevts, Tbl) ->
 %% Commits final global and local label virtual addresses directly from compact pass-1 events when a function has no relaxable branches.
 xa_apply_evts_nobr(Fevts, Vbase, Usemap, Gtbl, Ltbl) ->
     case (Fevts =:= nil orelse Fevts =:= []) of
-        true -> [Gtbl | Ltbl];
+        true -> al_cons(Gtbl, Ltbl);
         false ->
             Ev = al_car(Fevts),
             case ((is_list(Ev) andalso Ev =/= []) andalso ((al_car(Ev) band 63) =:= 0)) of
@@ -8712,7 +8738,7 @@ xa_apply_evts_nobr(Fevts, Vbase, Usemap, Gtbl, Ltbl) ->
                                 Gtbl,
                                 case al_truthy(Usemap) of
                                     true -> al_put(Ltbl, Lbl, Addr);
-                                    false -> [[Lbl | Addr] | Ltbl]
+                                    false -> al_cons(al_cons(Lbl, Addr), Ltbl)
                                 end
                             );
                         false ->
@@ -8764,7 +8790,7 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
                                     Gtbl,
                                     case al_truthy(Usemap) of
                                         true -> al_put(Ltbl, Lbl, Addr);
-                                        false -> [[Lbl | Addr] | Ltbl]
+                                        false -> al_cons(al_cons(Lbl, Addr), Ltbl)
                                     end,
                                     Brflags
                                 );
@@ -8792,8 +8818,8 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
                             false -> (Pa band 1048575)
                         end,
                         case al_truthy(xa_can_short_br_pos_p(Lbl, Oldp, Acnt, Tbla)) of
-                            true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
-                            false -> xa_relax_fn_events(Rest, al_wrap((P0 + 6)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
+                            true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, al_cons(true, Brflags));
+                            false -> xa_relax_fn_events(Rest, al_wrap((P0 + 6)), Vbase, Tbla, Usemap, Gtbl, Ltbl, al_cons(nil, Brflags))
                         end;
                         _ -> Oldp_1 = case (is_list(Pa) andalso Pa =/= []) of
                             true -> al_car(Pa);
@@ -8804,8 +8830,8 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
                             false -> (Pa band 1048575)
                         end,
                         case al_truthy(xa_can_short_br_pos_p(Lbl, Oldp_1, Acnt_1, Tbla)) of
-                            true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [true | Brflags]);
-                            false -> xa_relax_fn_events(Rest, al_wrap((P0 + 5)), Vbase, Tbla, Usemap, Gtbl, Ltbl, [nil | Brflags])
+                            true -> xa_relax_fn_events(Rest, al_wrap((P0 + 2)), Vbase, Tbla, Usemap, Gtbl, Ltbl, al_cons(true, Brflags));
+                            false -> xa_relax_fn_events(Rest, al_wrap((P0 + 5)), Vbase, Tbla, Usemap, Gtbl, Ltbl, al_cons(nil, Brflags))
                         end
                     end;
                 false ->
@@ -8967,7 +8993,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    [(216172782113818880 bor (Rex bor al_wrap((Mrm bsl 16)))) | Acc]
+                    al_cons((216172782113818880 bor (Rex bor al_wrap((Mrm bsl 16)))), Acc)
                 );
                 AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14 -> T1_1 = al_cdr(Ins),
                 T2 = al_cdr(T1_1),
@@ -8992,7 +9018,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                 Gtbl,
                                 Ltbl,
                                 Brflags,
-                                [(288230376755691520 bor H3) | Acc]
+                                al_cons((288230376755691520 bor H3), Acc)
                             );
                         false ->
                             xa_stream_fn_pass2_loop(
@@ -9001,7 +9027,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                 Gtbl,
                                 Ltbl,
                                 Brflags,
-                                [(216172782113783808 bor H3) | Acc]
+                                al_cons((216172782113783808 bor H3), Acc)
                             )
                     end;
                     false -> case ((Disp >= -128) andalso (Disp =< 127)) of
@@ -9014,7 +9040,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(360287970793619456 bor (H3_1 bor al_wrap(((Disp band 255) bsl 32)))) | Acc]
+                                    al_cons((360287970793619456 bor (H3_1 bor al_wrap(((Disp band 255) bsl 32)))), Acc)
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -9023,7 +9049,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(288230376151711744 bor (H3_1 bor al_wrap(((Disp band 255) bsl 24)))) | Acc]
+                                    al_cons((288230376151711744 bor (H3_1 bor al_wrap(((Disp band 255) bsl 24)))), Acc)
                                 )
                         end;
                         false -> D32 = (xa_chk_i32(Disp, "mem32") band 4294967295),
@@ -9036,7 +9062,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(360287970189639716 bor al_wrap((D32 bsl 8))) | [(216172782113783808 bor H3_2) | Acc]]
+                                    [(360287970189639716 bor al_wrap((D32 bsl 8))) | al_cons((216172782113783808 bor H3_2), Acc)]
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -9045,7 +9071,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(504403158265495552 bor (H3_2 bor al_wrap((D32 bsl 24)))) | Acc]
+                                    al_cons((504403158265495552 bor (H3_2 bor al_wrap((D32 bsl 24)))), Acc)
                                 )
                         end
                     end
@@ -9081,7 +9107,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                 Gtbl,
                                 Ltbl,
                                 Brflags,
-                                [(288230376755691520 bor H3_3) | Acc]
+                                al_cons((288230376755691520 bor H3_3), Acc)
                             );
                         false ->
                             xa_stream_fn_pass2_loop(
@@ -9090,7 +9116,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                 Gtbl,
                                 Ltbl,
                                 Brflags,
-                                [(216172782113783808 bor H3_3) | Acc]
+                                al_cons((216172782113783808 bor H3_3), Acc)
                             )
                     end;
                     false -> case ((Disp_1 >= -128) andalso (Disp_1 =< 127)) of
@@ -9103,7 +9129,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(360287970793619456 bor (H3_4 bor al_wrap(((Disp_1 band 255) bsl 32)))) | Acc]
+                                    al_cons((360287970793619456 bor (H3_4 bor al_wrap(((Disp_1 band 255) bsl 32)))), Acc)
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -9112,7 +9138,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(288230376151711744 bor (H3_4 bor al_wrap(((Disp_1 band 255) bsl 24)))) | Acc]
+                                    al_cons((288230376151711744 bor (H3_4 bor al_wrap(((Disp_1 band 255) bsl 24)))), Acc)
                                 )
                         end;
                         false -> D32_1 = (xa_chk_i32(Disp_1, "mem32") band 4294967295),
@@ -9125,7 +9151,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(360287970189639716 bor al_wrap((D32_1 bsl 8))) | [(216172782113783808 bor H3_5) | Acc]]
+                                    [(360287970189639716 bor al_wrap((D32_1 bsl 8))) | al_cons((216172782113783808 bor H3_5), Acc)]
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -9134,7 +9160,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(504403158265495552 bor (H3_5 bor al_wrap((D32_1 bsl 24)))) | Acc]
+                                    al_cons((504403158265495552 bor (H3_5 bor al_wrap((D32_1 bsl 24)))), Acc)
                                 )
                         end
                     end
@@ -9155,7 +9181,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(432345564227567681 bor (al_wrap((Opb bsl 8)) bor al_wrap((Imm bsl 16)))) | Acc]
+                                    al_cons((432345564227567681 bor (al_wrap((Opb bsl 8)) bor al_wrap((Imm bsl 16)))), Acc)
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -9164,7 +9190,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(360287970189639680 bor (Opb bor al_wrap((Imm bsl 8)))) | Acc]
+                                    al_cons((360287970189639680 bor (Opb bor al_wrap((Imm bsl 8)))), Acc)
                                 )
                         end;
                     false ->
@@ -9177,7 +9203,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(504403158265546496 bor (Rex_1 bor (al_wrap((xa_modrm(3, 0, Dlo) bsl 16)) bor al_wrap(((Imm band 4294967295) bsl 24))))) | Acc]
+                                    al_cons((504403158265546496 bor (Rex_1 bor (al_wrap((xa_modrm(3, 0, Dlo) bsl 16)) bor al_wrap(((Imm band 4294967295) bsl 24))))), Acc)
                                 );
                             false ->
                                 xa_stream_fn_pass2_loop(
@@ -9186,7 +9212,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    xa_push_u64_raw(Imm, [xa_pk2(Rex_1, al_wrap((184 + Dlo))) | Acc])
+                                    xa_push_u64_raw(Imm, al_cons(xa_pk2(Rex_1, al_wrap((184 + Dlo))), Acc))
                                 )
                         end
                 end;
@@ -9347,7 +9373,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                             Gtbl,
                             Ltbl,
                             Brflags,
-                            [(288230376151745280 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((Imm_1 band 255) bsl 24))))) | Acc]
+                            al_cons((288230376151745280 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((Imm_1 band 255) bsl 24))))), Acc)
                         );
                     false ->
                         xa_stream_fn_pass2_loop(
@@ -9356,7 +9382,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                             Gtbl,
                             Ltbl,
                             Brflags,
-                            [(504403158265528576 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_1, "alu-ri") band 4294967295) bsl 24))))) | Acc]
+                            al_cons((504403158265528576 bor (Rex_2 bor (al_wrap((Mrm_1 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_1, "alu-ri") band 4294967295) bsl 24))))), Acc)
                         )
                 end;
                 13 -> T1_7 = al_cdr(Ins),
@@ -9365,7 +9391,14 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                 case ((Imm_2 >= 0) andalso (Imm_2 =< 127)) of
                     true ->
                         case (Dst_3 =:= 0) of
-                            true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, [xa_pk2(168, Imm_2) | Acc]);
+                            true -> xa_stream_fn_pass2_loop(
+                                Rest,
+                                al_wrap((Va + 2)),
+                                Gtbl,
+                                Ltbl,
+                                Brflags,
+                                al_cons(xa_pk2(168, Imm_2), Acc)
+                            );
                             false -> case (Dst_3 =< 3) of
                                 true -> xa_stream_fn_pass2_loop(
                                     Rest,
@@ -9373,7 +9406,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                     Gtbl,
                                     Ltbl,
                                     Brflags,
-                                    [(216172782113784054 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 8)) bor al_wrap((Imm_2 bsl 16)))) | Acc]
+                                    al_cons((216172782113784054 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 8)) bor al_wrap((Imm_2 bsl 16)))), Acc)
                                 );
                                 false -> case (Dst_3 =< 7) of
                                     true -> xa_stream_fn_pass2_loop(
@@ -9382,7 +9415,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                         Gtbl,
                                         Ltbl,
                                         Brflags,
-                                        [(288230376151774784 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 16)) bor al_wrap((Imm_2 bsl 24)))) | Acc]
+                                        al_cons((288230376151774784 bor (al_wrap((xa_modrm(3, 0, Dst_3) bsl 16)) bor al_wrap((Imm_2 bsl 24)))), Acc)
                                     );
                                     false -> xa_stream_fn_pass2_loop(
                                         Rest,
@@ -9390,7 +9423,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                                         Gtbl,
                                         Ltbl,
                                         Brflags,
-                                        [(288230376151774785 bor (al_wrap((xa_modrm(3, 0, xa_reg_lo(Dst_3)) bsl 16)) bor al_wrap((Imm_2 bsl 24)))) | Acc]
+                                        al_cons((288230376151774785 bor (al_wrap((xa_modrm(3, 0, xa_reg_lo(Dst_3)) bsl 16)) bor al_wrap((Imm_2 bsl 24)))), Acc)
                                     )
                                 end
                             end
@@ -9404,7 +9437,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                             Gtbl,
                             Ltbl,
                             Brflags,
-                            [(504403158265558784 bor (Rex_3 bor (al_wrap((Mrm_2 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_2, "test-ri") band 4294967295) bsl 24))))) | Acc]
+                            al_cons((504403158265558784 bor (Rex_3 bor (al_wrap((Mrm_2 bsl 16)) bor al_wrap(((xa_chk_i32(Imm_2, "test-ri") band 4294967295) bsl 24))))), Acc)
                         )
                 end;
                 15 -> T1_8 = al_cdr(Ins),
@@ -9474,17 +9507,33 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                 Hi_1 = xa_reg_hi(R_5),
                 Opb_1 = al_wrap((80 + xa_reg_lo(R_5))),
                 case (Hi_1 =:= 1) of
-                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, [xa_pk2(65, Opb_1) | Acc]);
-                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, [xa_pk1(Opb_1) | Acc])
+                    true ->
+                        xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Va + 2)),
+                            Gtbl,
+                            Ltbl,
+                            Brflags,
+                            al_cons(xa_pk2(65, Opb_1), Acc)
+                        );
+                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, al_cons(xa_pk1(Opb_1), Acc))
                 end;
                 19 -> R_6 = al_car(al_cdr(Ins)),
                 Hi_2 = xa_reg_hi(R_6),
                 Opb_2 = al_wrap((88 + xa_reg_lo(R_6))),
                 case (Hi_2 =:= 1) of
-                    true -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 2)), Gtbl, Ltbl, Brflags, [xa_pk2(65, Opb_2) | Acc]);
-                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, [xa_pk1(Opb_2) | Acc])
+                    true ->
+                        xa_stream_fn_pass2_loop(
+                            Rest,
+                            al_wrap((Va + 2)),
+                            Gtbl,
+                            Ltbl,
+                            Brflags,
+                            al_cons(xa_pk2(65, Opb_2), Acc)
+                        );
+                    false -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, al_cons(xa_pk1(Opb_2), Acc))
                 end;
-                21 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, [xa_pk1(195) | Acc]);
+                21 -> xa_stream_fn_pass2_loop(Rest, al_wrap((Va + 1)), Gtbl, Ltbl, Brflags, al_cons(xa_pk1(195), Acc));
                 AlCase_4 when AlCase_4 =:= 22; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 28; AlCase_4 =:= 29; AlCase_4 =:= 30 -> T1_11 = al_cdr(Ins),
                 Dst_4 = al_car(T1_11),
                 Src_1 = al_car(al_cdr(T1_11)),
@@ -9497,7 +9546,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    [(216172782113783808 bor (Rex_4 bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm_3 bsl 16))))) | Acc]
+                    al_cons((216172782113783808 bor (Rex_4 bor (al_wrap((Opc bsl 8)) bor al_wrap((Mrm_3 bsl 16))))), Acc)
                 );
                 AlCase_5 when AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36 -> T1_12 = al_cdr(Ins),
                 Dst_5 = al_car(T1_12),
@@ -9515,7 +9564,7 @@ xa_stream_fn_pass2_loop(Insts, Va, Gtbl, Ltbl, Brflags, Acc) ->
                     Gtbl,
                     Ltbl,
                     Brflags,
-                    [(288230376151761152 bor (Rex_5 bor (al_wrap((Mrm_4 bsl 16)) bor al_wrap(((Cnt band 255) bsl 24))))) | Acc]
+                    al_cons((288230376151761152 bor (Rex_5 bor (al_wrap((Mrm_4 bsl 16)) bor al_wrap(((Cnt band 255) bsl 24))))), Acc)
                 );
                 37 -> T1_13 = al_cdr(Ins),
                 xa_stream_fn_pass2_loop(
@@ -9731,7 +9780,7 @@ xa_stream_resolve_rels_rev(Rrels, Last, Cvbase, Tbl, Acc) ->
                     case ((Rel >= -2147483648) andalso (Rel =< 2147483647)) of
                         true ->
                             Pk = (288230376151711744 bor (Rel band 4294967295)),
-                            xa_stream_resolve_rels_rev(al_cdr(Rrels), Last, Cvbase, Tbl, [FwdIdx | [Pk | Acc]]);
+                            xa_stream_resolve_rels_rev(al_cdr(Rrels), Last, Cvbase, Tbl, [FwdIdx | al_cons(Pk, Acc)]);
                         false -> error(("32-bit immediate/disp/rel out of range: " ++ xa_gas_lbl(Lbl)))
                     end
             end
@@ -9763,7 +9812,7 @@ xa_stream_resolve_ref(El, Rem, Tbl, Out) ->
     Nxt = al_cdr(El),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
     Pk = xa_pk_u32(Rel),
-    xa_stream_resolve_loop(Rem, Tbl, [Pk | Out]).
+    xa_stream_resolve_loop(Rem, Tbl, al_cons(Pk, Out)).
 
 %% Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
 xa_stream_resolve_chunk_task(Task) ->
@@ -9772,11 +9821,11 @@ xa_stream_resolve_chunk_task(Task) ->
 %% Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
 xa_stream_collect_vec_tasks(Revacc, Tbl, Cnt, Acc) ->
     case (Revacc =:= nil orelse Revacc =:= []) of
-        true -> [Cnt | Acc];
+        true -> al_cons(Cnt, Acc);
         false ->
             El = al_car(Revacc),
             case (is_tuple(El) andalso element(1, El) =:= al_vec) of
-                true -> xa_stream_collect_vec_tasks(al_cdr(Revacc), Tbl, al_wrap((Cnt + 1)), [[El | Tbl] | Acc]);
+                true -> xa_stream_collect_vec_tasks(al_cdr(Revacc), Tbl, al_wrap((Cnt + 1)), al_cons(al_cons(El, Tbl), Acc));
                 false -> xa_stream_collect_vec_tasks(al_cdr(Revacc), Tbl, Cnt, Acc)
             end
     end.
@@ -9800,16 +9849,16 @@ xa_stream_resolve_par_loop(Revacc, Tbl, ResVec, Vidx, Out) ->
                 Nxt = al_cdr(El),
                 Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
                 Pk = xa_pk_u32(Rel),
-                xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, [Pk | Out]);
+                xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, al_cons(Pk, Out));
                 false -> case (is_tuple(El) andalso element(1, El) =:= al_vec) of
                     true -> xa_stream_resolve_par_loop(
                         al_cdr(Revacc),
                         Tbl,
                         ResVec,
                         al_wrap((Vidx + 1)),
-                        [al_at(ResVec, Vidx) | Out]
+                        al_cons(al_at(ResVec, Vidx), Out)
                     );
-                    false -> xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, [El | Out])
+                    false -> xa_stream_resolve_par_loop(al_cdr(Revacc), Tbl, ResVec, Vidx, al_cons(El, Out))
                 end
             end
     end.
@@ -9835,8 +9884,8 @@ xa_stream_resolve_loop(Revacc, Tbl, Out) ->
             case (is_list(El) andalso El =/= []) of
                 true -> xa_stream_resolve_ref(El, al_cdr(Revacc), Tbl, Out);
                 false -> case (is_tuple(El) andalso element(1, El) =:= al_vec) of
-                    true -> xa_stream_resolve_loop(al_cdr(Revacc), Tbl, [xa_stream_resolve_chunk(El, Tbl) | Out]);
-                    false -> xa_stream_resolve_loop(al_cdr(Revacc), Tbl, [El | Out])
+                    true -> xa_stream_resolve_loop(al_cdr(Revacc), Tbl, al_cons(xa_stream_resolve_chunk(El, Tbl), Out));
+                    false -> xa_stream_resolve_loop(al_cdr(Revacc), Tbl, al_cons(El, Out))
                 end
             end
     end.
@@ -9884,7 +9933,7 @@ xa_stream_finish_elf_opts(Sst, Rtdata, Udata, Bsssize, NoteDesc) ->
     end,
     Chunks = xa_rev_prepend(H3, Bodychunks),
     Totbytes = (Dataoff + Datasz),
-    [Totbytes | Chunks].
+    al_cons(Totbytes, Chunks).
 
 %% Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image.
 xa_stream_finish_elf(Sst, Rtdata, Udata, Bsssize) ->
@@ -9920,7 +9969,7 @@ xa_pk_hex_loop(Val, Cnt, Acc) ->
         false ->
             B = (Val band 255),
             Nxt = (Val bsr 8),
-            xa_pk_hex_loop(Nxt, al_wrap((Cnt - 1)), [xa_hex_byte(B) | Acc])
+            xa_pk_hex_loop(Nxt, al_wrap((Cnt - 1)), al_cons(xa_hex_byte(B), Acc))
     end.
 
 %% Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
@@ -9942,7 +9991,7 @@ xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, Pi, Ri, Acc) ->
                 true -> xa_hex_zeros_loop((0 - V), nil);
                 false -> xa_pk_hex_loop(V, (V bsr 56), nil)
             end,
-            xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, al_wrap((Pi + 1)), Nri, [H | Acc])
+            xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, al_wrap((Pi + 1)), Nri, al_cons(H, Acc))
     end.
 
 %% Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
@@ -9967,7 +10016,7 @@ xa_chunk_to_hex(Ch) ->
 xa_chunks_to_hex_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_join_rev(Acc);
-        false -> xa_chunks_to_hex_loop(al_cdr(Xs), [xa_chunk_to_hex(al_car(Xs)) | Acc])
+        false -> xa_chunks_to_hex_loop(al_cdr(Xs), al_cons(xa_chunk_to_hex(al_car(Xs)), Acc))
     end.
 
 %% Assemble code/data/bss into an xa-elfres record containing the full hex-encoded ELF64 image.
@@ -10035,6 +10084,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

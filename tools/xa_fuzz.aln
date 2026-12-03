@@ -226,23 +226,31 @@
 (def xaf-fx-bin-op ((idx i64)) -> str
   (xaf-nth-list-or (list "fx+" "fx-" "fx*") idx "fx+"))
 
-;; Generate an integer expression leaf, choosing an in-scope variable or a boundary constant.
+;; Map an index to a fixnum-specialized bitwise operator.
+(def xaf-fx-bit-op ((idx i64)) -> str
+  (xaf-nth-list-or (list "fxand" "fxor" "fxxor") idx "fxand"))
+
+;; Pool of valid shift counts within [0, 63] for fixnum left/right shift testing.
+(def xaf-shift-amt-pool () -> xafz-str-list
+  (list "0" "1" "2" "3" "5" "7" "13" "31" "59"))
+
+;; Generate an integer expression leaf, picking an in-scope variable 50% of the time or a boundary constant.
 (def xaf-gen-int-leaf ((seed i64) (vars xafz-var-list) (fix-only bool))
   (let ((pool (if fix-only (xaf-filter-fix-vars vars nil nil) vars)))
     (bind (s2 k) (xaf-rng-range seed 4)
-      (if (and (not (null pool)) (fx= k 0))
+      (if (and (not (null pool)) (fx< k 2))
         (bind (s3 ent) (xaf-rng-pick s2 pool)
           (values s3 (car ent)))
         (xaf-rng-pick s2 (xaf-int-boundary-pool))))))
 
 ;; Note: xa_lean.aln xal-fix61-expr-p accepts constants, fix-marked vars,
-;; fx+ / fx- / fx*, and (if ...) of fix61 exprs (never let/let* inside fx args).
-;; Recursively synthesize a random integer/fixnum S-expression with branches, let, and shadowing let*.
+;; fx* binary/unary ops, and (if ...) of fix61 exprs (never let/let*/cond/case inside fx args).
+;; Recursively synthesize a random integer/fixnum S-expression with arithmetic, div/mod, bitwise, shifts, unary -, cond, case, let, and shadowing let*.
 (def xaf-gen-int-expr ((seed i64) (depth i64) (vars xafz-var-list) (vid i64) (fix-only bool))
   (if (fx<= depth 0)
     (bind (s2 leaf) (xaf-gen-int-leaf seed vars fix-only)
       (values s2 vid leaf))
-    (bind (s2 mode) (xaf-rng-range seed (if fix-only 5 8))
+    (bind (s2 mode) (xaf-rng-range seed (if fix-only 9 13))
       (cond
         ((fx= mode 0)
          (bind (s3 leaf) (xaf-gen-int-leaf s2 vars fix-only)
@@ -262,58 +270,129 @@
                    (bind (s7 v5 t2) (xaf-gen-int-expr s6 (fx- depth 1) vars v4 fix-only)
                      (values s7 v5 (cat "(if (" cop " " c1 " " c2 ") " t1 " " t2 ")")))))))))
         ((fx= mode 4)
-         ;; Fix61 arithmetic / comparison subtree
+         ;; Fix61 arithmetic subtree
          (bind (s3 op-idx) (xaf-rng-range s2 3)
            (let ((op (xaf-fx-bin-op op-idx)))
              (bind (s4 v2 e1) (xaf-gen-int-expr s3 (fx- depth 1) vars vid t)
                (bind (s5 v3 e2) (xaf-gen-int-expr s4 (fx- depth 1) vars v2 t)
                  (values s5 v3 (cat "(" op " " e1 " " e2 ")")))))))
         ((fx= mode 5)
-         ;; Parallel let with fresh distinct names
-         (let ((n1 (cat "v" (str vid)))
-               (n2 (cat "v" (str (fx+ vid 1))))
-               (vid2 (fx+ vid 2)))
-           (bind (s3 f1r) (xaf-rng-range s2 2)
-             (bind (s4 f2r) (xaf-rng-range s3 2)
-               (let ((f1 (fx= f1r 0))
-                     (f2 (fx= f2r 0)))
-                 (bind (s5 v3 e1) (xaf-gen-int-expr s4 (fx- depth 1) vars vid2 f1)
-                   (bind (s6 v4 e2) (xaf-gen-int-expr s5 (fx- depth 1) vars v3 f2)
-                     (let ((vars2 (cons (cons n1 f1) (cons (cons n2 f2) vars))))
-                       (bind (s7 v5 bd) (xaf-gen-int-expr s6 (fx- depth 1) vars2 v4 nil)
-                         (values s7 v5 (cat "(let ((" n1 " " e1 ") (" n2 " " e2 ")) " bd ")")))))))))))
-        (t
-         ;; Sequential let* with optional outer-var shadowing
-         (let ((n1 (cat "v" (str vid)))
+         ;; Fix61 bitwise op (fxand, fxor, fxxor)
+         (bind (s3 op-idx) (xaf-rng-range s2 3)
+           (let ((op (xaf-fx-bit-op op-idx)))
+             (bind (s4 v2 e1) (xaf-gen-int-expr s3 (fx- depth 1) vars vid t)
+               (bind (s5 v3 e2) (xaf-gen-int-expr s4 (fx- depth 1) vars v2 t)
+                 (values s5 v3 (cat "(" op " " e1 " " e2 ")")))))))
+        ((fx= mode 6)
+         ;; Fix61 shift op (fxshl / fxshr) with literal or masked dynamic shift count in [0, 63]
+         (bind (s3 sh-dir) (xaf-rng-range s2 2)
+           (bind (s4 dyn-r) (xaf-rng-range s3 2)
+             (let ((op (if (fx= sh-dir 0) "fxshl" "fxshr")))
+               (bind (s5 v2 e1) (xaf-gen-int-expr s4 (fx- depth 1) vars vid t)
+                 (if (fx= dyn-r 0)
+                   (bind (s6 amt) (xaf-rng-pick s5 (xaf-shift-amt-pool))
+                     (values s6 v2 (cat "(" op " " e1 " " amt ")")))
+                   (bind (s6 leaf) (xaf-gen-int-leaf s5 vars t)
+                     (values s6 v2 (cat "(" op " " e1 " (fxand " leaf " 63))")))))))))
+        ((fx= mode 7)
+         ;; Safe fix61 division or modulo with zero-guarded divisor
+         (bind (s3 dm-r) (xaf-rng-range s2 2)
+           (let ((op (if (fx= dm-r 0) "fx/" "fxmod")))
+             (bind (s4 v2 e1) (xaf-gen-int-expr s3 (fx- depth 1) vars vid t)
+               (bind (s5 dleaf) (xaf-gen-int-leaf s4 vars t)
+                 (values s5 v2 (cat "(" op " " e1 " (if (fx= " dleaf " 0) 1 " dleaf "))")))))))
+        ((fx= mode 8)
+         ;; Unary negation (- or fx-)
+         (let ((op (if fix-only "fx-" "-")))
+           (bind (s3 v2 e1) (xaf-gen-int-expr s2 (fx- depth 1) vars vid fix-only)
+             (values s3 v2 (cat "(" op " " e1 ")")))))
+        ((fx= mode 9)
+         ;; Safe arbitrary-precision division or modulo with let-bound zero guard
+         (let ((dn (cat "v" (str vid)))
                (vid1 (fx+ vid 1)))
-           (bind (s3 sh-r) (xaf-rng-range s2 3)
-             (bind (s4 f1r) (xaf-rng-range s3 2)
-               (bind (s5 f2r) (xaf-rng-range s4 2)
-                 (let* ((f1 (fx= f1r 0))
-                        (f2 (fx= f2r 0))
-                        (shad (and (fx= sh-r 0) (not (null vars))))
-                        (n2 (if shad (car (car vars)) (cat "v" (str vid1))))
-                        (vid2 (if shad vid1 (fx+ vid1 1))))
-                   (bind (s6 v3 e1) (xaf-gen-int-expr s5 (fx- depth 1) vars vid2 f1)
-                     (let ((vars1 (cons (cons n1 f1) vars)))
-                       (bind (s7 v4 e2) (xaf-gen-int-expr s6 (fx- depth 1) vars1 v3 f2)
-                         (let ((vars2 (cons (cons n2 f2) vars1)))
+           (bind (s3 dm-r) (xaf-rng-range s2 2)
+             (let ((op (if (fx= dm-r 0) "/" "mod")))
+               (bind (s4 v2 e1) (xaf-gen-int-expr s3 (fx- depth 1) vars vid1 nil)
+                 (bind (s5 v3 d1) (xaf-gen-int-expr s4 (fx- depth 1) vars v2 nil)
+                   (values s5 v3 (cat "(let ((" dn " " d1 ")) (if (= " dn " 0) " e1 " (" op " " e1 " " dn ")))"))))))))
+        ((fx= mode 10)
+         ;; Multi-branch cond over integer comparisons
+         (let ((cd (if (fx> depth 1) (fx- depth 2) 0)))
+           (bind (s3 op1) (xaf-rng-range s2 5)
+             (bind (s4 op2) (xaf-rng-range s3 5)
+               (bind (s5 v2 c1) (xaf-gen-int-expr s4 cd vars vid nil)
+                 (bind (s6 v3 c2) (xaf-gen-int-expr s5 cd vars v2 nil)
+                   (bind (s7 v4 t1) (xaf-gen-int-expr s6 cd vars v3 nil)
+                     (bind (s8 v5 c3) (xaf-gen-int-expr s7 cd vars v4 nil)
+                       (bind (s9 v6 c4) (xaf-gen-int-expr s8 cd vars v5 nil)
+                         (bind (s10 v7 t2) (xaf-gen-int-expr s9 cd vars v6 nil)
+                           (bind (s11 v8 t3) (xaf-gen-int-expr s10 cd vars v7 nil)
+                             (values s11 v8
+                               (cat "(cond ((" (xaf-int-cmp-op op1) " " c1 " " c2 ") " t1 ") "
+                                    "((" (xaf-int-cmp-op op2) " " c3 " " c4 ") " t2 ") "
+                                    "(t " t3 "))")))))))))))))
+        ((fx= mode 11)
+         ;; Integer case dispatch over a fixnum-masked scrutinee in [0, 3]
+         (let ((cd (if (fx> depth 1) (fx- depth 2) 0)))
+           (bind (s3 v2 sc) (xaf-gen-int-expr s2 cd vars vid t)
+             (bind (s4 v3 b0) (xaf-gen-int-expr s3 cd vars v2 nil)
+               (bind (s5 v4 b1) (xaf-gen-int-expr s4 cd vars v3 nil)
+                 (bind (s6 v5 b2) (xaf-gen-int-expr s5 cd vars v4 nil)
+                   (bind (s7 v6 b3) (xaf-gen-int-expr s6 cd vars v5 nil)
+                     (values s7 v6
+                       (cat "(case (fxand " sc " 3) (0 " b0 ") (1 " b1 ") (2 " b2 ") (else " b3 "))")))))))))
+        (t
+         ;; Parallel let or sequential let* with optional outer-var shadowing
+         (bind (s3 kind) (xaf-rng-range s2 2)
+           (if (fx= kind 0)
+             (let ((n1 (cat "v" (str vid)))
+                   (n2 (cat "v" (str (fx+ vid 1))))
+                   (vid2 (fx+ vid 2)))
+               (bind (s4 f1r) (xaf-rng-range s3 2)
+                 (bind (s5 f2r) (xaf-rng-range s4 2)
+                   (let ((f1 (fx= f1r 0))
+                         (f2 (fx= f2r 0)))
+                     (bind (s6 v3 e1) (xaf-gen-int-expr s5 (fx- depth 1) vars vid2 f1)
+                       (bind (s7 v4 e2) (xaf-gen-int-expr s6 (fx- depth 1) vars v3 f2)
+                         (let ((vars2 (cons (cons n1 f1) (cons (cons n2 f2) vars))))
                            (bind (s8 v5 bd) (xaf-gen-int-expr s7 (fx- depth 1) vars2 v4 nil)
-                             (values s8 v5 (cat "(let* ((" n1 " " e1 ") (" n2 " " e2 ")) " bd ")")))))))))))))))))
+                             (values s8 v5 (cat "(let ((" n1 " " e1 ") (" n2 " " e2 ")) " bd ")"))))))))))
+             (let ((n1 (cat "v" (str vid)))
+                   (vid1 (fx+ vid 1)))
+               (bind (s4 sh-r) (xaf-rng-range s3 3)
+                 (bind (s5 f1r) (xaf-rng-range s4 2)
+                   (bind (s6 f2r) (xaf-rng-range s5 2)
+                     (let* ((f1 (fx= f1r 0))
+                            (f2 (fx= f2r 0))
+                            (shad (and (fx= sh-r 0) (not (null vars))))
+                            (n2 (if shad (car (car vars)) (cat "v" (str vid1))))
+                            (vid2 (if shad vid1 (fx+ vid1 1))))
+                       (bind (s7 v3 e1) (xaf-gen-int-expr s6 (fx- depth 1) vars vid2 f1)
+                         (let ((vars1 (cons (cons n1 f1) vars)))
+                           (bind (s8 v4 e2) (xaf-gen-int-expr s7 (fx- depth 1) vars1 v3 f2)
+                             (let ((vars2 (cons (cons n2 f2) vars1)))
+                               (bind (s9 v5 bd) (xaf-gen-int-expr s8 (fx- depth 1) vars2 v4 nil)
+                                 (values s9 v5 (cat "(let* ((" n1 " " e1 ") (" n2 " " e2 ")) " bd ")")))))))))))))))))))
 
-;; Synthesize a full typed integer/fixnum fuzz program (f-help + fuzz-main) compatible with the Lean 4 oracle.
+;; Synthesize a full typed integer/fixnum fuzz program (f-rec + f-help + fuzz-main) compatible with Lean 4 and AIR-eval oracles.
 (def xaf-gen-int-prog ((seed i64))
   (let ((hvars (list (cons "a" t) (cons "b" t))))
-    (bind (s2 v1 hbody) (xaf-gen-int-expr seed 2 hvars 0 nil)
-      (bind (s3 v2 arg1) (xaf-gen-int-expr s2 2 nil v1 t)
-        (bind (s4 v3 arg2) (xaf-gen-int-expr s3 2 nil v2 t)
-          (bind (s5 v4 mbody) (xaf-gen-int-expr s4 3 nil v3 nil)
-            (let ((src (string-join
-                         (list
-                           (cat "(def f-help ((a i64) (b i64)) " hbody ")")
-                           (cat "(def fuzz-main () (+ (f-help " arg1 " " arg2 ") " mbody "))"))
-                         "\n")))
-              (values s5 src))))))))
+    (bind (s1 rk) (xaf-rng-pick seed (list "1" "2" "3" "5" "7"))
+      (bind (s2 rn-raw) (xaf-rng-range s1 8)
+        (bind (s3 rinit-raw) (xaf-rng-range s2 11)
+          (bind (s4 v1 hbody) (xaf-gen-int-expr s3 2 hvars 0 nil)
+            (bind (s5 v2 arg1) (xaf-gen-int-expr s4 2 nil v1 t)
+              (bind (s6 v3 arg2) (xaf-gen-int-expr s5 2 nil v2 t)
+                (bind (s7 v4 mbody) (xaf-gen-int-expr s6 3 nil v3 nil)
+                  (let* ((rn (fx+ rn-raw 1))
+                         (src (string-join
+                                (list
+                                  "(def f-rec ((n i64) (acc i64)) -> i64"
+                                  (cat "  (if (fx<= n 0) acc (f-rec (fx- n 1) (fx+ acc (fx* n " rk ")))))")
+                                  (cat "(def f-help ((a i64) (b i64)) " hbody ")")
+                                  (cat "(def fuzz-main () (+ (f-help " arg1 " " arg2 ") (+ (f-rec " (str rn) " " (str rinit-raw) ") " mbody ")))"))
+                                "\n")))
+                    (values s7 src)))))))))))
 
 ;;; ============================================================================
 ;;; Section 4: Generator 2 -- ADT / Struct / Match Generator
@@ -383,7 +462,7 @@
 ;;; Section 5: Generator 3 -- -O2 Stress Generator (Shadow/Closure/FBIP/LICM)
 ;;; ============================================================================
 
-;; Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, and LICM.
+;; Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, real XMM/GPR LICM hoisting, and LICM hygiene bailout.
 ;; Avoids reserved __xa_licm_0 naming when generating programs destined for the JIT batch harness.
 (def xaf-gen-o2-stress-prog-ex ((seed i64) (for-jit bool))
   (bind (s2 n-raw) (xaf-rng-range seed 20)
@@ -395,9 +474,7 @@
               (let* ((vlen (fx+ 8 n-raw))
                      (iters (fx+ 12 it-raw))
                      (ln (fx+ 3 licm-n))
-                     (licm-bind (if for-jit
-                                  "    (let ((licm-tmp (f64 999))"
-                                  "    (let ((__xa_licm_0 (f64 999))"))
+                     (guard-var (if for-jit "licm-tmp" "__xa_licm_0"))
                      (src (string-join
                             (list
                               "(def- o2-let-shad ((x i64) (y i64) (z i64) g)"
@@ -421,11 +498,16 @@
                               "  (if (fx<= n 0) acc (o2-mk-f64-list (fx- n 1) (cons (f64 1) acc))))"
                               "(def- o2-vec-sum ((v vec) (i i64) (n i64) (acc i64)) -> i64"
                               "  (if (fx>= i n) acc (o2-vec-sum v (fx+ i 1) n (fx+ acc (vec-ref v i)))))"
-                              "(def- o2-licm-loop ((a f64) (b f64) (c f64) (n i64)) -> f64"
-                              "  (if (fx<= n 0) a"
-                              licm-bind
-                              "          (inv (f64+ (f64+ b b) (f64* c (f64 2)))))"
-                              "      (o2-licm-loop (f64+ a inv) b c (fx- n 1)))))"
+                              "(def- o2-licm-hoist ((a f64) (b f64) (c f64) (n i64)) -> i64"
+                              "  (if (fx<= n 0) (f64->int a)"
+                              "    (o2-licm-hoist (f64+ a (f64+ (f64+ b b) (f64* c (f64 2)))) b c (fx- n 1))))"
+                              "(def- o2-licm-gpr ((i i64) (n i64) (k i64) (v i64-vec) (acc i64)) -> i64"
+                              "  (if (fx>= i n) acc"
+                              "    (o2-licm-gpr (fx+ i 1) n k v (fx+ acc (fx+ (fx* k 7) (i64-vec-len v))))))"
+                              "(def- o2-licm-guard ((a f64) (b f64) (c f64) (n i64)) -> i64"
+                              "  (if (fx<= n 0) (f64->int a)"
+                              (cat "    (let ((" guard-var " (f64+ a (f64 1))))")
+                              (cat "      (o2-licm-guard (f64+ (f64- (f64+ " guard-var " " guard-var ") a) (f64+ (f64+ b b) (f64* c (f64 2)))) b c (fx- n 1)))))")
                               "(def fuzz-main ()"
                               (cat "  (let* ((sh (o2-let-shad " k1 " " k2 " " k3 " (lambda (u v) (+ u (* v 2)))))")
                               (cat "         (cl (o2-let-clo " k1 " " k2 "))")
@@ -437,9 +519,11 @@
                               (cat "         (vv1 (o2-vv-loop 0 " (str iters) " vv0 8))")
                               "         (al0 (i64-vec-make 4 7))"
                               "         (al1 (o2-iv-loop 0 4 al0 4))"
-                              (cat "         (lc (f64->int (o2-licm-loop (f64 0) (f64 " k1 ") (f64 " k2 ") " (str ln) "))))")
+                              (cat "         (lh (o2-licm-hoist (f64 0) (f64 " k1 ") (f64 " k2 ") " (str ln) "))")
+                              (cat "         (lg (o2-licm-gpr 0 " (str ln) " " k3 " iv1 0))")
+                              (cat "         (lgr (o2-licm-guard (f64 0) (f64 " k1 ") (f64 " k2 ") " (str ln) ")))")
                               "    (list sh cl (i64-vec-sum iv1) (f64->int (f64-vec-sum fv1))"
-                              "          (o2-vec-sum vv1 0 8 0) (i64-vec-ref al0 0) (i64-vec-ref al1 0) lc)))")
+                              "          (o2-vec-sum vv1 0 8 0) (i64-vec-ref al0 0) (i64-vec-ref al1 0) lh lg lgr)))")
                             "\n")))
                 (values s7 src)))))))))
 
@@ -625,13 +709,101 @@
                                     (values s16 src)))))))))))))))))))
 
 ;;; ============================================================================
+;;; Section 6c: Generator 6 -- Wave-2 Feature Generator
+;;; ============================================================================
+
+;; Synthesize a randomized Wave-2 fuzz program covering module/import, generic data/struct, !unique, contracts, match :when/or, defmacro, packed vectors, f64 NaN/Inf, catch-return, and !actors.
+(def xaf-gen-wave2-prog ((seed i64))
+  (bind (s1 k1-raw) (xaf-rng-range seed 25)
+    (bind (s2 k2-raw) (xaf-rng-range s1 20)
+      (bind (s3 bv-raw) (xaf-rng-range s2 30)
+        (bind (s4 th-raw) (xaf-rng-range s3 20)
+          (bind (s5 bkind) (xaf-rng-range s4 3)
+            (bind (s6 cr1-raw) (xaf-rng-range s5 12)
+              (bind (s7 cr2-raw) (xaf-rng-range s6 12)
+                (bind (s8 act-raw) (xaf-rng-range s7 50)
+                  (bind (s9 u8-raw) (xaf-rng-range s8 100)
+                    (bind (s10 i32-raw) (xaf-rng-range s9 25)
+                      (bind (s11 f32-raw) (xaf-rng-range s10 5)
+                        (let* ((k1 (fx+ k1-raw 1))
+                               (k2 (fx+ k2-raw 1))
+                               (bv (fx+ bv-raw 1))
+                               (th (fx+ th-raw 1))
+                               (box-expr (case bkind
+                                           (0 "(WEmpty)")
+                                           (1 (cat "(WFull " (str bv) ")"))
+                                           (else (cat "(WAlt " (str bv) ")"))))
+                               (act-v (fx+ act-raw 1))
+                               (i32-v (fx- i32-raw 10))
+                               (f32-v (fx+ f32-raw 1))
+                               (src (string-join
+                                      (list
+                                        "(module w2m"
+                                        "  (export add-k mk-pair)"
+                                        "  (def add-k ((x i64) (k i64)) -> i64"
+                                        "    (requires (>= k 0))"
+                                        "    (ensures (>= result x))"
+                                        "    (+ x k))"
+                                        "  (def mk-pair ((v i64)) -> (list i64)"
+                                        "    (list v (+ v 1))))"
+                                        "(import w2m :as wm)"
+                                        "(data (WBox a) (WEmpty) (WFull (v a)) (WAlt (v a)))"
+                                        "(struct (WPair a b) (fst a) (snd b))"
+                                        "(defmacro w2-twice (x)"
+                                        "  `(let ((g# ,x)) (+ g# g#)))"
+                                        "(def w2-uniq-sum ((v !i64-vec) (i i64) (n i64)) -> !i64-vec"
+                                        "  (if (fx>= i n) v"
+                                        "    (let (((v2 !i64-vec) (i64-vec-set v i (fx+ i 10))))"
+                                        "      (w2-uniq-sum v2 (fx+ i 1) n))))"
+                                        "(def w2-uniq-bump ((v (!vec i64)) (d i64)) -> (!vec i64)"
+                                        "  (vec-set v 0 (+ (vec-ref v 0) d)))"
+                                        "(def w2-match-guard ((b (WBox i64)) (k i64)) -> i64"
+                                        "  (match b"
+                                        "    ((WEmpty) -1)"
+                                        "    ((or (WFull x) (WAlt x)) :when (> x k) (+ x 100))"
+                                        "    ((or (WFull x) (WAlt x)) x)))"
+                                        "(def w2-catch ((n i64)) -> i64"
+                                        "  (catch-return"
+                                        "    (if (> n 5) (return-val (* n 3)) nil)"
+                                        "    (+ n 1)))"
+                                        "(def w2-act-worker ((parent pid) (x i64)) -> any !actors"
+                                        "  (send parent (+ x 100)))"
+                                        "(def fuzz-main () !actors"
+                                        (cat "  (let* ((m1 (wm/add-k " (str k1) " " (str k2) "))")
+                                        (cat "         (m2 (car (wm/mk-pair " (str k1) ")))")
+                                        (cat "         (p (make-wpair " (str k1) " " (str k2) "))")
+                                        (cat "         (mg1 (w2-match-guard " box-expr " " (str th) "))")
+                                        (cat "         (mg2 (w2-match-guard (WAlt " (str (fx+ th 5)) ") " (str th) "))")
+                                        (cat "         (mc (w2-twice " (str k2) "))")
+                                        "         ((uv0 !i64-vec) (i64-vec-make 4 0))"
+                                        "         ((uv !i64-vec) (w2-uniq-sum uv0 0 4))"
+                                        (cat "         ((pv0 (!vec i64)) (vec " (str k1) " " (str k2) "))")
+                                        (cat "         ((pv1 (!vec i64)) (w2-uniq-bump pv0 " (str k2) "))")
+                                        (cat "         (fv (f32-vec-set (f32-vec-make 3 (f64 1)) 1 (f64 " (str f32-v) ")))")
+                                        (cat "         (iv32 (i32-vec-set (i32-vec-make 3 2) 2 " (str i32-v) "))")
+                                        (cat "         (uv8 (u8-vec-set (u8-vec-make 3 10) 0 " (str u8-raw) "))")
+                                        "         (inf (f64/ (f64 1) (f64 0)))"
+                                        "         (ninf (f64/ (f64 -1) (f64 0)))"
+                                        "         (nan (f64/ (f64 0) (f64 0)))"
+                                        "         (fp-chk (list (f64> inf (f64 1000)) (f64< ninf (f64 -1000))"
+                                        "                       (not (f64= nan nan)) (str inf) (str ninf) (str nan)))"
+                                        (cat "         (cr (list (w2-catch " (str cr1-raw) ") (w2-catch " (str cr2-raw) ")))")
+                                        (cat "         (w (spawn w2-act-worker (list (self) " (str act-v) ")))")
+                                        "         (ar (recv)))"
+                                        "    (list m1 m2 (wpair-fst p) (wpair-snd p) mg1 mg2 mc"
+                                        "          (i64-vec-sum uv) (vec-ref pv1 0) (f64->int (f32-vec-dot fv fv))"
+                                        "          (i32-vec-dot iv32 iv32) (u8-vec-sum uv8) fp-chk cr ar)))")
+                                      "\n")))
+                          (values s11 src))))))))))))))
+
+;;; ============================================================================
 ;;; Section 7: Curated Regression Cases for --self-test
 ;;; ============================================================================
 
-;; Return the 5 deterministic curated regression programs run under --self-test across all generator families.
+;; Return the 6 deterministic curated regression programs run under --self-test across all generator families.
 (def xaf-curated-cases () -> xafz-job-list
   (list
-    ;; Curated 0: Boundary fixnum + BigInt arithmetic (with Lean 4 oracle)
+    ;; Curated 0: Boundary fixnum + BigInt arithmetic (with Lean 4 & AIR-eval oracles)
     (list 0 "curated-int-boundary"
       (string-join
         (list
@@ -643,7 +815,7 @@
           "         (z (fx+ x 1)))"
           "    (+ (+ x y) (+ z (f-help x 0)))))")
         "\n"))
-    ;; Curated 1: ADT + Struct + nested Match with wildcard (with Lean 4 oracle)
+    ;; Curated 1: ADT + Struct + nested Match with wildcard (with Lean 4 & AIR-eval oracles)
     (list 1 "curated-adt-struct"
       (string-join
         (list
@@ -662,7 +834,7 @@
           "      ((FNode (FLeaf a) (FNode (FLeaf b) _)) (+ (+ a b) (+ (fpair-a p) (fpair-b p))))"
           "      (t (eval-ft tr)))))")
         "\n"))
-    ;; Curated 2: -O2 shadowing + FBIP + LICM stress
+    ;; Curated 2: -O2 shadowing + FBIP + real XMM/GPR LICM hoisting + LICM hygiene bailout
     (list 2 "curated-o2-stress"
       (string-join
         (list
@@ -671,11 +843,22 @@
           "    (fx+ (fx+ x y) (fx+ (car a) z))))"
           "(def- o2-iv ((i i64) (n i64) (v i64-vec)) -> i64-vec"
           "  (if (fx>= i n) v (o2-iv (fx+ i 1) n (i64-vec-set v i (fx* i 2)))))"
-          "(def- o2-licm ((a f64) (b f64) (n i64)) -> f64"
-          "  (if (fx<= n 0) a (let ((__xa_licm_0 (f64 777))) (o2-licm (f64+ a (f64+ b b)) b (fx- n 1)))))"
+          "(def- o2-licm-hoist ((a f64) (b f64) (c f64) (n i64)) -> i64"
+          "  (if (fx<= n 0) (f64->int a)"
+          "    (o2-licm-hoist (f64+ a (f64+ (f64+ b b) (f64* c (f64 2)))) b c (fx- n 1))))"
+          "(def- o2-licm-gpr ((i i64) (n i64) (k i64) (v i64-vec) (acc i64)) -> i64"
+          "  (if (fx>= i n) acc"
+          "    (o2-licm-gpr (fx+ i 1) n k v (fx+ acc (fx+ (fx* k 7) (i64-vec-len v))))))"
+          "(def- o2-licm-guard ((a f64) (b f64) (c f64) (n i64)) -> i64"
+          "  (if (fx<= n 0) (f64->int a)"
+          "    (let ((__xa_licm_0 (f64+ a (f64 1))))"
+          "      (o2-licm-guard (f64+ (f64- (f64+ __xa_licm_0 __xa_licm_0) a) (f64+ (f64+ b b) (f64* c (f64 2)))) b c (fx- n 1)))))"
           "(def fuzz-main ()"
           "  (let ((v (o2-iv 0 10 (i64-vec-make 10 0))))"
-          "    (list (o2-shad 3 4 5 (lambda (u v) (+ u (* v 2)))) (i64-vec-sum v) (f64->int (o2-licm (f64 0) (f64 3) 4)))))")
+          "    (list (o2-shad 3 4 5 (lambda (u v) (+ u (* v 2)))) (i64-vec-sum v)"
+          "          (o2-licm-hoist (f64 0) (f64 3) (f64 5) 4)"
+          "          (o2-licm-gpr 0 6 3 v 0)"
+          "          (o2-licm-guard (f64 0) (f64 3) (f64 5) 4))))")
         "\n"))
     ;; Curated 3: Adversarial OOB, wrong-type, inline-guard & sandbox stack guard
     (list 3 "curated-adv-safety"
@@ -748,16 +931,77 @@
           "              (list mv-a mv-b mv-s mv-p mv-t)"
           "              (list fc1 fc2) m-res"
           "              (list fi-sm ii-sm) bi-res tco-res)))))")
+        "\n"))
+    ;; Curated 5: Wave-2 features (module/import, generic data/struct, !unique, contracts, match :when/or, defmacro, packed vecs, f64 NaN/Inf, catch-return, !actors)
+    (list 5 "curated-wave2"
+      (string-join
+        (list
+          "(module w2m"
+          "  (export add-k mk-pair)"
+          "  (def add-k ((x i64) (k i64)) -> i64"
+          "    (requires (>= k 0))"
+          "    (ensures (>= result x))"
+          "    (+ x k))"
+          "  (def mk-pair ((v i64)) -> (list i64)"
+          "    (list v (+ v 1))))"
+          "(import w2m :as wm)"
+          "(data (WBox a) (WEmpty) (WFull (v a)) (WAlt (v a)))"
+          "(struct (WPair a b) (fst a) (snd b))"
+          "(defmacro w2-twice (x)"
+          "  `(let ((g# ,x)) (+ g# g#)))"
+          "(def w2-uniq-sum ((v !i64-vec) (i i64) (n i64)) -> !i64-vec"
+          "  (if (fx>= i n) v"
+          "    (let (((v2 !i64-vec) (i64-vec-set v i (fx+ i 10))))"
+          "      (w2-uniq-sum v2 (fx+ i 1) n))))"
+          "(def w2-uniq-bump ((v (!vec i64)) (d i64)) -> (!vec i64)"
+          "  (vec-set v 0 (+ (vec-ref v 0) d)))"
+          "(def w2-match-guard ((b (WBox i64)) (k i64)) -> i64"
+          "  (match b"
+          "    ((WEmpty) -1)"
+          "    ((or (WFull x) (WAlt x)) :when (> x k) (+ x 100))"
+          "    ((or (WFull x) (WAlt x)) x)))"
+          "(def w2-catch ((n i64)) -> i64"
+          "  (catch-return"
+          "    (if (> n 5) (return-val (* n 3)) nil)"
+          "    (+ n 1)))"
+          "(def w2-act-worker ((parent pid) (x i64)) -> any !actors"
+          "  (send parent (+ x 100)))"
+          "(def fuzz-main () !actors"
+          "  (let* ((m1 (wm/add-k 10 5))"
+          "         (m2 (car (wm/mk-pair 7)))"
+          "         (p (make-wpair 3 4))"
+          "         (mg1 (w2-match-guard (WFull 20) 10))"
+          "         (mg2 (w2-match-guard (WAlt 5) 10))"
+          "         (mg3 (w2-match-guard (WEmpty) 10))"
+          "         (mc (w2-twice 6))"
+          "         ((uv0 !i64-vec) (i64-vec-make 4 0))"
+          "         ((uv !i64-vec) (w2-uniq-sum uv0 0 4))"
+          "         ((pv0 (!vec i64)) (vec 10 20))"
+          "         ((pv1 (!vec i64)) (w2-uniq-bump pv0 5))"
+          "         (fv (f32-vec-set (f32-vec-make 3 (f64 1)) 1 (f64 2)))"
+          "         (iv32 (i32-vec-set (i32-vec-make 3 2) 2 5))"
+          "         (uv8 (u8-vec-set (u8-vec-make 3 10) 0 25))"
+          "         (inf (f64/ (f64 1) (f64 0)))"
+          "         (ninf (f64/ (f64 -1) (f64 0)))"
+          "         (nan (f64/ (f64 0) (f64 0)))"
+          "         (fp-chk (list (f64> inf (f64 1000)) (f64< ninf (f64 -1000))"
+          "                       (not (f64= nan nan)) (str inf) (str ninf) (str nan)))"
+          "         (cr (list (w2-catch 10) (w2-catch 3)))"
+          "         (w (spawn w2-act-worker (list (self) 23)))"
+          "         (ar (recv)))"
+          "    (list m1 m2 (wpair-fst p) (wpair-snd p) mg1 mg2 mg3 mc"
+          "          (i64-vec-sum uv) (vec-ref pv1 0) (f64->int (f32-vec-dot fv fv))"
+          "          (i32-vec-dot iv32 iv32) (u8-vec-sum uv8) fp-chk cr ar)))")
         "\n"))))
 
 ;;; ============================================================================
 ;;; Section 8: Subprocess, Lean 4 Oracle & Differential Execution Engine
 ;;; ============================================================================
 
-;; Locate an executable Lean 4 binary from an explicit path, owner-verified ~/.local/~/.elan installs, or PATH.
+;; Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
 (def xaf-resolve-lean ((explicit any)) -> any (!fs-ro !exec)
-  (if (and (not (null explicit)) (xaf-executable-p explicit))
-    explicit
+  (if (not (null explicit))
+    (if (xaf-executable-p explicit) explicit nil)
     (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf '%s' \"$c\"; exit 0; fi; done ;; esac ;; esac; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) if [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s' \"$p\"; fi ;; esac")
            (ex (sys-exec (list "/bin/sh" "-c" sh-cmd) ""))
            (found (if (fx= (nth 0 ex) 0) (xaf-trim (nth 1 ex)) "")))
@@ -843,11 +1087,11 @@
             (t
              (xaf-verify-oracle-axioms-loop text nxt n found-ok))))))))
 
-;; Extract a fuzz case to Lean 4 via alien-lean, append an oracle_match decide theorem, and kernel-check it with zero sorry/warnings.
+;; Extract a fuzz case to Lean 4 via alien-lean, append an oracle_match proof, and kernel-check it with zero sorry/warnings.
 (def xaf-verify-lean-oracle ((cfg xafz-cfg) (td str) (case-id str) (lp str) (native-out str)) -> any (!fs !exec)
   (let ((lean-tool (get cfg "lean"))
         (lean-bin (get cfg "lean-bin")))
-    (if (or (null lean-bin) (not (xaf-file-exists-p lean-tool)))
+    (if (or (null lean-bin) (not (xaf-executable-p lean-tool)))
       (cat case-id " Lean oracle requested but lean tool/binary unavailable")
       (let ((lean-file (xaf-path-join td (cat case-id ".lean"))))
         (bind (ok-ex msg-ex)
@@ -858,13 +1102,36 @@
             (let* ((lsrc (read-file lean-file))
                    (lint (xaf-format-lean-int native-out))
                    (has-typed (xaf-contains lsrc "def fuzz_main_typed"))
-                   (thm (if has-typed
-                          (cat "\n-- Differential fuzz oracle\n"
-                               "theorem oracle_match : FuzzCheck.fuzz_main_typed = " lint " := by decide\n"
-                               "#print axioms oracle_match\n")
-                          (cat "\n-- Differential fuzz oracle (BigInt/AVal)\n"
-                               "theorem oracle_match : FuzzCheck.fuzz_main = .int " lint " := by decide\n"
-                               "#print axioms oracle_match\n")))
+                   (has-fuel (xaf-contains lsrc "def fuzz_main (fuel : Nat)"))
+                   (has-case (xaf-contains lsrc "aCaseHit"))
+                   (has-fhelp (xaf-contains lsrc "def f_help"))
+                   (case-lem
+                     (if has-case
+                       (cat "\nprivate theorem aCaseHit_int (sc : FuzzCheck.AVal) (y : Int) :\n"
+                            "    FuzzCheck.aCaseHit sc [FuzzCheck.AVal.int y] =\n"
+                            "      match sc with\n"
+                            "      | .int k => FuzzCheck.aBool (decide (k = y))\n"
+                            "      | _ => FuzzCheck.AVal.nil := by\n"
+                            "  cases sc <;> simp [FuzzCheck.aCaseHit, FuzzCheck.aValEq, FuzzCheck.aBool]\n")
+                       ""))
+                   (simp-args
+                     (if has-fhelp
+                       "FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int"
+                       "FuzzCheck.fuzz_main, aCaseHit_int"))
+                   (tactic
+                     (if has-case
+                       (cat "by\n  first\n  | decide\n  | (simp only [" simp-args "]; decide)")
+                       "by decide"))
+                   (lhs
+                     (cond
+                       (has-typed "FuzzCheck.fuzz_main_typed")
+                       (has-fuel "FuzzCheck.fuzz_main 100")
+                       (t "FuzzCheck.fuzz_main")))
+                   (rhs (if has-typed lint (cat ".int " lint)))
+                   (thm (cat case-lem
+                             "\n-- Differential fuzz oracle\n"
+                             "theorem oracle_match : " lhs " = " rhs " := " tactic "\n"
+                             "#print axioms oracle_match\n"))
                    (full-lean (cat lsrc thm)))
               (if (xaf-contains full-lean "sorry")
                 (cat case-id " generated Lean file contains sorry")
@@ -919,59 +1186,163 @@
               " err=" (xaf-trunc err 320)))
         (t nil)))))
 
-;; Compile and execute an adversarial !try case across -O1, -O2, and GC64K, ensuring all guards fire with parity and pass IR verification.
-(def xaf-verify-adv-case ((cfg xafz-cfg) (td str) (case-id str) (lp str)) -> any !exec
+;; Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
+(def xaf-verify-air-eval-case ((cfg xafz-cfg) (td str) (case-id str) (lp str) (expected str)) -> any (!fs !exec)
   (let ((comp (get cfg "compiler"))
-        (bp1 (xaf-path-join td (cat case-id "_o1")))
-        (bp2 (xaf-path-join td (cat case-id "_o2"))))
-    (bind (ok-c1 m-c1)
-      (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp1)
-                   (cat case-id " compile -O1"))
-      (if (null ok-c1)
-        m-c1
-        (bind (ok-c2 m-c2)
-          (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp2)
-                       (cat case-id " compile -O2"))
-          (if (null ok-c2)
-            m-c2
-            (bind (ok1 out1) (xaf-run-cmd (list bp1 "--call" "fuzz-main") (cat case-id " run -O1"))
-              (if (null ok1)
-                out1
-                (bind (ok2 out2) (xaf-run-cmd (list bp2 "--call" "fuzz-main") (cat case-id " run -O2"))
-                  (if (null ok2)
-                    out2
-                    (bind (okg outg) (xaf-run-cmd (list bp2 "--gc-size" "65536" "--call" "fuzz-main") (cat case-id " run GC64K"))
-                      (if (null okg)
-                        outg
-                        (let ((s1 (xaf-trim out1))
-                              (s2 (xaf-trim out2))
-                              (sg (xaf-trim outg)))
-                          (cond
-                            ((xaf-contains s1 "nil")
-                             (cat case-id " adv check returned nil in -O1: " s1))
-                            ((not (equal s1 s2))
-                             (cat case-id " adv -O1 vs -O2 mismatch: O1=" s1 " O2=" s2))
-                            ((not (equal s1 sg))
-                             (cat case-id " adv -O2 vs GC64K mismatch: O2=" s2 " GC=" sg))
-                            (t
-                             (xaf-verify-ir-case cfg case-id lp))))))))))))))))
+        (air-bin (get cfg "air-eval"))
+        (air-lp (xaf-path-join td (cat case-id ".air"))))
+    (if (not (xaf-executable-p air-bin))
+      (cat case-id " alien-air-eval binary not executable: " air-bin)
+      (bind (ok-em out-em)
+        (xaf-run-cmd (list comp "--call" "xa-emit-air-text" "--aln-file-arg" lp "--args" "(\"all\" nil nil)" "--raw")
+                     (cat case-id " emit-air"))
+        (if (null ok-em)
+          out-em
+          (progn
+            (write-file air-lp out-em)
+            (bind (ok-ev out-ev)
+              (xaf-run-cmd (list air-bin "--check-facts" "--file" air-lp "--call" "fuzz-main")
+                           (cat case-id " alien-air-eval"))
+              (cond
+                ((null ok-ev) out-ev)
+                ((equal (xaf-trim out-ev) expected) nil)
+                (t (cat case-id " air-eval mismatch: O1=" expected " AIR=" (xaf-trim out-ev)))))))))))
 
-;; Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, optional IR verify, and Lean 4 oracle.
+;; Tail-recursively build a list of k copies of "t" for exact adversarial expected-output construction.
+(def xaf-make-t-tokens ((k i64) (acc xafz-str-list)) -> xafz-str-list
+  (if (fx<= k 0)
+    acc
+    (xaf-make-t-tokens (fx- k 1) (cons "t" acc))))
+
+;; Construct the exact expected formatted output string "(t t ... t)" for n adversarial checks.
+(def xaf-make-t-list-str ((n i64)) -> str
+  (cat "(" (string-join (xaf-make-t-tokens n nil) " ") ")"))
+
+;; Return the last element of a non-empty list tail-recursively.
+(def xaf-last-elem ((xs list)) -> any
+  (if (null (cdr xs))
+    (car xs)
+    (xaf-last-elem (cdr xs))))
+
+;; Locate the top-level (def fuzz-main ...) form inside parsed Alien source forms.
+(def xaf-find-fuzz-main ((forms list)) -> any
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms))
+          (eq (car (car forms)) 'def)
+          (pairp (cdr (car forms)))
+          (eq (cadr (car forms)) 'fuzz-main))
+     (car forms))
+    (t (xaf-find-fuzz-main (cdr forms)))))
+
+;; Parse an adversarial case source to derive its exact expected "(t ... t)" output matching the fuzz-main check count.
+(def xaf-adv-expected-output ((src str)) -> xafz-ok-str
+  (let* ((forms (parse-lisp src))
+         (fdef (xaf-find-fuzz-main forms)))
+    (if (or (null fdef) (not (pairp (cdr fdef))))
+      (cons nil "adv case missing (def fuzz-main ...)")
+      (let ((body (xaf-last-elem fdef)))
+        (if (and (pairp body) (eq (car body) 'list))
+          (let ((n (xaf-list-len (cdr body))))
+            (if (fx> n 0)
+              (cons t (xaf-make-t-list-str n))
+              (cons nil "adv case fuzz-main check list is empty")))
+          (cons nil "adv case fuzz-main body is not a (list ...) of checks"))))))
+
+;; Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
+(def xaf-verify-adv-case ((cfg xafz-cfg) (td str) (case-id str) (lp str) (src str)) -> any (!fs !exec)
+  (let ((exp-res (xaf-adv-expected-output src)))
+    (if (null (car exp-res))
+      (cat case-id " " (cdr exp-res))
+      (let ((exp (cdr exp-res))
+            (comp (get cfg "compiler"))
+            (eval-bin (get cfg "eval"))
+            (opt-bin (get cfg "opt"))
+            (bp1 (xaf-path-join td (cat case-id "_o1")))
+            (bp2 (xaf-path-join td (cat case-id "_o2")))
+            (lp-opt (xaf-path-join td (cat case-id "_opt.aln")))
+            (bp-opt (xaf-path-join td (cat case-id "_opt_o2"))))
+        (bind (ok-c1 m-c1)
+          (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp1)
+                       (cat case-id " compile -O1"))
+          (if (null ok-c1)
+            m-c1
+            (bind (ok-c2 m-c2)
+              (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp2)
+                           (cat case-id " compile -O2"))
+              (if (null ok-c2)
+                m-c2
+                (bind (ok1 out1) (xaf-run-cmd (list bp1 "--call" "fuzz-main") (cat case-id " run -O1"))
+                  (if (null ok1)
+                    out1
+                    (bind (ok2 out2) (xaf-run-cmd (list bp2 "--call" "fuzz-main") (cat case-id " run -O2"))
+                      (if (null ok2)
+                        out2
+                        (bind (okg outg) (xaf-run-cmd (list bp2 "--gc-size" "65536" "--call" "fuzz-main") (cat case-id " run GC64K"))
+                          (if (null okg)
+                            outg
+                            (let ((s1 (xaf-trim out1))
+                                  (s2 (xaf-trim out2))
+                                  (sg (xaf-trim outg)))
+                              (cond
+                                ((not (equal s1 exp))
+                                 (cat case-id " adv -O1 oracle mismatch: expected=" exp " got=" s1))
+                                ((not (equal s2 exp))
+                                 (cat case-id " adv -O2 oracle mismatch: expected=" exp " got=" s2))
+                                ((not (equal sg exp))
+                                 (cat case-id " adv GC64K oracle mismatch: expected=" exp " got=" sg))
+                                (t
+                                 (let ((e-opt
+                                         (if (not (xaf-executable-p opt-bin))
+                                           (cat case-id " alien-opt binary not executable: " opt-bin)
+                                           (bind (oko mo)
+                                             (xaf-run-cmd (list opt-bin "--file" lp "--out" lp-opt) (cat case-id " alien-opt"))
+                                             (if (null oko)
+                                               mo
+                                               (bind (okco mco)
+                                                 (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp-opt "--out-elf" bp-opt)
+                                                              (cat case-id " compile opt-O2"))
+                                                 (if (null okco)
+                                                   mco
+                                                   (bind (okro outo)
+                                                     (xaf-run-cmd (list bp-opt "--call" "fuzz-main") (cat case-id " run opt-O2"))
+                                                     (cond
+                                                       ((null okro) outo)
+                                                       ((equal (xaf-trim outo) exp) nil)
+                                                       (t (cat case-id " adv OPT-O2 mismatch: expected=" exp " OPT=" (xaf-trim outo))))))))))))
+                                   (if (not (null e-opt))
+                                     e-opt
+                                     (let ((e-ev
+                                             (if (not (xaf-executable-p eval-bin))
+                                               (cat case-id " alien-eval binary not executable: " eval-bin)
+                                               (bind (okev outev)
+                                                 (xaf-run-cmd (list eval-bin "--eval-file" lp "--call" "fuzz-main") (cat case-id " alien-eval"))
+                                                 (cond
+                                                   ((null okev) outev)
+                                                   ((equal (xaf-trim outev) exp) nil)
+                                                   (t (cat case-id " adv eval mismatch: expected=" exp " EVAL=" (xaf-trim outev))))))))
+                                       (if (not (null e-ev))
+                                         e-ev
+                                         (xaf-verify-ir-case cfg case-id lp))))))))))))))))))))))
+
+;; Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, AIR-eval (modes 0/1), IR verify, and Lean 4 oracle.
 (def xaf-verify-pure-case ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (lp str)) -> any (!fs !exec)
   (let ((comp (get cfg "compiler"))
         (eval-bin (get cfg "eval"))
         (opt-bin (get cfg "opt"))
+        (c-o1 (if (fx= mode 5) "xa-compile-to-elf-contracts" "xa-compile-to-elf-packed"))
+        (c-o2 (if (fx= mode 5) "xa-compile-to-elf-contracts-o2" "xa-compile-to-elf-o2"))
         (bp1 (xaf-path-join td (cat case-id "_o1")))
         (bp2 (xaf-path-join td (cat case-id "_o2")))
         (lp-opt (xaf-path-join td (cat case-id "_opt.aln")))
         (bp-opt (xaf-path-join td (cat case-id "_opt_o2"))))
     (bind (ok-c1 m-c1)
-      (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" lp "--out-elf" bp1)
+      (xaf-run-cmd (list comp "--call" c-o1 "--aln-file-arg" lp "--out-elf" bp1)
                    (cat case-id " compile -O1"))
       (if (null ok-c1)
         m-c1
         (bind (ok-c2 m-c2)
-          (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp "--out-elf" bp2)
+          (xaf-run-cmd (list comp "--call" c-o2 "--aln-file-arg" lp "--out-elf" bp2)
                        (cat case-id " compile -O2"))
           (if (null ok-c2)
             m-c2
@@ -997,14 +1368,14 @@
                              (cat case-id " -O2 vs GC64K mismatch: O2=" s2 " GC=" sg))
                             (t
                              (let ((e-opt
-                                     (if (not (xaf-file-exists-p opt-bin))
-                                       (cat case-id " alien-opt binary not found: " opt-bin)
+                                     (if (not (xaf-executable-p opt-bin))
+                                       (cat case-id " alien-opt binary not executable: " opt-bin)
                                        (bind (oko mo)
                                          (xaf-run-cmd (list opt-bin "--file" lp "--out" lp-opt) (cat case-id " alien-opt"))
                                          (if (null oko)
                                            mo
                                            (bind (okco mco)
-                                             (xaf-run-cmd (list comp "--call" "xa-compile-to-elf-o2" "--aln-file-arg" lp-opt "--out-elf" bp-opt)
+                                             (xaf-run-cmd (list comp "--call" c-o2 "--aln-file-arg" lp-opt "--out-elf" bp-opt)
                                                           (cat case-id " compile opt-O2"))
                                              (if (null okco)
                                                mco
@@ -1019,8 +1390,8 @@
                                (if (not (null e-opt))
                                  e-opt
                                  (let ((e-ev
-                                         (if (not (xaf-file-exists-p eval-bin))
-                                           (cat case-id " alien-eval binary not found: " eval-bin)
+                                         (if (not (xaf-executable-p eval-bin))
+                                           (cat case-id " alien-eval binary not executable: " eval-bin)
                                            (bind (okev outev)
                                              (xaf-run-cmd (list eval-bin "--eval-file" lp "--call" "fuzz-main") (cat case-id " alien-eval"))
                                              (cond
@@ -1031,66 +1402,78 @@
                                                 (cat case-id " eval mismatch: O1=" s1 " EVAL=" (xaf-trim outev))))))))
                                    (if (not (null e-ev))
                                      e-ev
-                                     (let ((e-ir (xaf-verify-ir-case cfg case-id lp)))
-                                       (cond
-                                         ((not (null e-ir)) e-ir)
-                                         ((and (get cfg "lean-oracle") (or (fx= mode 0) (fx= mode 1)))
-                                          (xaf-verify-lean-oracle cfg td case-id lp s1))
-                                         (t nil))))))))))))))))))))))
+                                     (let ((e-air (if (or (fx= mode 0) (fx= mode 1))
+                                                    (xaf-verify-air-eval-case cfg td case-id lp s1)
+                                                    nil)))
+                                       (if (not (null e-air))
+                                         e-air
+                                         (let ((e-ir (xaf-verify-ir-case cfg case-id lp)))
+                                           (cond
+                                             ((not (null e-ir)) e-ir)
+                                             ((and (get cfg "lean-oracle") (or (fx= mode 0) (fx= mode 1)))
+                                              (xaf-verify-lean-oracle cfg td case-id lp s1))
+                                             (t nil))))))))))))))))))))))))
 
 ;; Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification.
 (def xaf-run-case ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (src str)) -> any (!fs !exec)
   (let ((lp (xaf-path-join td (cat case-id ".aln"))))
     (write-file lp src)
     (if (fx= mode 3)
-      (xaf-verify-adv-case cfg td case-id lp)
+      (xaf-verify-adv-case cfg td case-id lp src)
       (xaf-verify-pure-case cfg td case-id mode lp))))
 
-;; Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean and IR checks.
-(def xaf-run-curated-loop ((cfg xafz-cfg) (td str) (cases xafz-job-list) (lean-cnt i64) (ir-cnt i64)) (!fs !exec)
+;; Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, and AIR-eval checks.
+(def xaf-run-curated-loop ((cfg xafz-cfg) (td str) (cases xafz-job-list) (lean-cnt i64) (ir-cnt i64) (air-cnt i64)) (!fs !exec)
   (if (null cases)
-    (values nil lean-cnt ir-cnt)
+    (values nil lean-cnt ir-cnt air-cnt)
     (let* ((c (car cases))
            (mode (nth 0 c))
            (cname (nth 1 c))
            (src (nth 2 c))
            (err (xaf-run-case cfg td cname mode src)))
       (if (not (null err))
-        (values err lean-cnt ir-cnt)
+        (values err lean-cnt ir-cnt air-cnt)
         (let ((nlean (if (and (get-or cfg "lean-oracle" nil) (or (fx= mode 0) (fx= mode 1)))
                        (fx+ lean-cnt 1)
                        lean-cnt))
-              (nir (if (get-or cfg "ir-verify" nil) (fx+ ir-cnt 1) ir-cnt)))
-          (xaf-run-curated-loop cfg td (cdr cases) nlean nir))))))
+              (nir (if (get-or cfg "ir-verify" nil) (fx+ ir-cnt 1) ir-cnt))
+              (nair (if (or (fx= mode 0) (fx= mode 1)) (fx+ air-cnt 1) air-cnt)))
+          (xaf-run-curated-loop cfg td (cdr cases) nlean nir nair))))))
 
-;; Dispatch a PRNG seed and generator mode (0..4) to the corresponding fuzz program synthesizer.
+;; Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
 (def xaf-gen-by-mode ((seed i64) (mode i64))
   (case mode
     (0 (xaf-gen-int-prog seed))
     (1 (xaf-gen-adt-prog seed))
     (2 (xaf-gen-o2-stress-prog seed))
     (3 (xaf-gen-adv-prog seed))
-    (else (xaf-gen-jit-stress-prog seed))))
+    (4 (xaf-gen-jit-stress-prog seed))
+    (else (xaf-gen-wave2-prog seed))))
 
-;; Sequentially synthesize and differentially verify random fuzz cases cycling across all 5 generator modes.
-(def xaf-run-fuzz-loop ((cfg xafz-cfg) (td str) (i i64) (total i64) (seed i64) (lean-cnt i64) (ir-cnt i64)) (!fs !exec)
+;; Sequentially synthesize and differentially verify random fuzz cases cycling across all 6 generator modes.
+(def xaf-run-fuzz-loop ((cfg xafz-cfg) (td str) (i i64) (total i64) (seed i64) (lean-cnt i64) (ir-cnt i64) (air-cnt i64)) (!fs !exec)
   (if (fx>= i total)
-    (values nil lean-cnt ir-cnt seed)
-    (let ((mode (fxmod i 5))
+    (values nil lean-cnt ir-cnt air-cnt seed)
+    (let ((mode (fxmod i 6))
           (cid (cat "fuzz_" (str i))))
       (bind (s2 src) (xaf-gen-by-mode seed mode)
         (let ((err (xaf-run-case cfg td cid mode src)))
           (if (not (null err))
-            (values err lean-cnt ir-cnt s2)
+            (values err lean-cnt ir-cnt air-cnt s2)
             (let ((nlean (if (and (get-or cfg "lean-oracle" nil) (or (fx= mode 0) (fx= mode 1)))
                            (fx+ lean-cnt 1)
                            lean-cnt))
-                  (nir (if (get-or cfg "ir-verify" nil) (fx+ ir-cnt 1) ir-cnt)))
-              (xaf-run-fuzz-loop cfg td (fx+ i 1) total s2 nlean nir))))))))
+                  (nir (if (get-or cfg "ir-verify" nil) (fx+ ir-cnt 1) ir-cnt))
+                  (nair (if (or (fx= mode 0) (fx= mode 1)) (fx+ air-cnt 1) air-cnt)))
+              (xaf-run-fuzz-loop cfg td (fx+ i 1) total s2 nlean nir nair))))))))
 
 ;;; ============================================================================
-;;; Section 8b: Fast Batch JIT + GC64K + Tier-2 seccomp-bpf Differential Harness
+;;; Section 8b: Fast Batch JIT + GC64K (Tier-1 & Tier-2 seccomp-bpf) + Full Eval Oracle
 ;;; ============================================================================
+
+;; Deterministic sampling predicate selecting 25% of JIT-batch cases evenly across all 4 generator modes for Tier-2 seccomp-bpf.
+(def xaf-jit-t2-sample-p ((idx i64)) -> bool
+  (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4)))
 
 ;; Dispatch a JIT-batch generator mode (0,1,2,4) to a pure synthesizer safe for in-process JIT sandboxing.
 (def xaf-gen-jit-batch-by-mode ((seed i64) (mode i64))
@@ -1100,25 +1483,25 @@
     (2 (xaf-gen-o2-stress-prog-ex seed t))
     (else (xaf-gen-jit-stress-prog seed))))
 
-;; Synthesize a batch of JIT fuzz cases into one S-expression table while sampling up to 16 cases for alien-eval cross-checking.
-(def xaf-gen-jit-batch-loop ((i i64) (n i64) (seed i64) (acc-lines xafz-str-list) (eval-cases xafz-eval-case-list) (eval-cnt i64))
+;; Synthesize all JIT-batch cases into one S-expression table while retaining every case for batched alien-eval and sampled cases for GC64K Tier-2 seccomp-bpf.
+(def xaf-gen-jit-batch-loop ((i i64) (n i64) (seed i64) (acc-lines xafz-str-list) (eval-cases xafz-eval-case-list) (t2-cases xafz-eval-case-list))
   (if (fx>= i n)
-    (values seed (string-join (reverse acc-lines) "\n") (reverse eval-cases))
+    (values seed (string-join (reverse acc-lines) "\n") (reverse eval-cases) (reverse t2-cases))
     (let ((mode (xaf-nth-list-or (list 0 1 2 4) (fxmod i 4) 0)))
       (bind (s2 src) (xaf-gen-jit-batch-by-mode seed mode)
         (let* ((datum (cat "(" (str i) " " (format-sexp src) " (" src "))"))
-               (take-ev (and (fx= (fxmod i 5) 0) (fx< eval-cnt 16)))
-               (nevs (if take-ev (cons (cons i src) eval-cases) eval-cases))
-               (nevc (if take-ev (fx+ eval-cnt 1) eval-cnt)))
-          (xaf-gen-jit-batch-loop (fx+ i 1) n s2 (cons datum acc-lines) nevs nevc))))))
+               (ent (cons i src))
+               (nevs (cons ent eval-cases))
+               (nt2s (if (xaf-jit-t2-sample-p i) (cons ent t2-cases) t2-cases)))
+          (xaf-gen-jit-batch-loop (fx+ i 1) n s2 (cons datum acc-lines) nevs nt2s))))))
 
-;; Return the Alien driver source executed inside --jit-aln to run Tier-1 JIT and sampled Tier-2 seccomp-bpf parity checks.
+;; Return the Alien driver source executed inside --jit-aln for Tier-1 + Tier-2 normal runs and GC64K Tier-1 runs.
 (def xaf-jit-batch-driver-src () -> str
   (string-join
     (list
       "(def xaf-jb-ok-p (r)"
       "  (and (vecp r) (and (fx>= (len r) 2) (eq (at r 0) 'ok))))"
-      "(def xaf-jb-loop (cases idx total t2-cnt) (!io !jit)"
+      "(def xaf-jb-loop (cases idx total t2-cnt run-t2) (!io !jit)"
       "  (if (null cases)"
       "    (progn"
       "      (print (cat \"BATCH_OK \" (str total) \" \" (str t2-cnt)))"
@@ -1133,11 +1516,11 @@
       "          (print (cat \"BATCH_ERR jit_batch_\" (str cid) \" Tier1 JIT failed: \" (format-sexp r1)))"
       "          1)"
       "        (let ((s1 (format-sexp (at r1 1)))"
-      "              (do-t2 (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4))))"
+      "              (do-t2 (and run-t2 (fx= (fxmod idx 4) (fxmod (fxshr idx 2) 4)))))"
       "          (if (not do-t2)"
       "            (progn"
       "              (print (cat \"CASE \" (str cid) \" \" s1))"
-      "              (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) t2-cnt))"
+      "              (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) t2-cnt run-t2))"
       "            (let ((r2 (xa-jit-sandbox-isolated src-str \"fuzz-main\" nil \"none\" 16777216 500000 5000)))"
       "              (if (not (xaf-jb-ok-p r2))"
       "                (progn"
@@ -1150,13 +1533,15 @@
       "                      1)"
       "                    (progn"
       "                      (print (cat \"CASE \" (str cid) \" \" s1))"
-      "                      (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) (fx+ t2-cnt 1)))))))))))))"
+      "                      (xaf-jb-loop (cdr cases) (fx+ idx 1) (fx+ total 1) (fx+ t2-cnt 1) run-t2))))))))))))"
       "(def xaf-jit-batch-run (cases) (!io !jit)"
-      "  (xaf-jb-loop cases 0 0 0))")
+      "  (xaf-jb-loop cases 0 0 0 t))"
+      "(def xaf-jit-batch-run-t1 (cases) (!io !jit)"
+      "  (xaf-jb-loop cases 0 0 0 nil))")
     "\n"))
 
 ;; Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts.
-(def xaf-parse-batch-out-loop ((text str) (i i64) (n i64) (exp-n i64) (res-map xafz-str-map) (ok-p bool) (t2-cnt i64))
+(def xaf-parse-batch-out-loop ((text str) (i i64) (n i64) (exp-n i64) (exp-t2 i64) (res-map xafz-str-map) (ok-p bool) (t2-cnt i64))
   (if (fx>= i n)
     (if (and ok-p (fx= (len res-map) exp-n))
       (values t res-map t2-cnt nil)
@@ -1176,7 +1561,7 @@
              (values nil res-map t2-cnt (cat "malformed CASE line: " (xaf-trunc line 160)))
              (let ((cid-s (sub line 5 sp))
                    (val-s (xaf-trim (sub line (fx+ sp 1) ln))))
-               (xaf-parse-batch-out-loop text nxt n exp-n (put res-map cid-s val-s) ok-p t2-cnt)))))
+               (xaf-parse-batch-out-loop text nxt n exp-n exp-t2 (put res-map cid-s val-s) ok-p t2-cnt)))))
         ((and (fx>= ln 9) (equal (sub line 0 9) "BATCH_OK "))
          (let ((sp (string-find line " " 9)))
            (if (fx<= sp 9)
@@ -1184,52 +1569,223 @@
              (let ((cnt-n (xaf-parse-uint (sub line 9 sp)))
                    (t2-n (xaf-parse-uint (xaf-trim (sub line (fx+ sp 1) ln)))))
                (if (or (null cnt-n) (null t2-n)
-                       (not (and (fx= cnt-n exp-n)
-                                 (or (fx<= exp-n 0) (fx> t2-n 0)))))
+                       (not (and (fx= cnt-n exp-n) (fx= t2-n exp-t2))))
                  (values nil res-map t2-cnt (cat "unexpected BATCH_OK counts: " (xaf-trunc line 160)))
-                 (xaf-parse-batch-out-loop text nxt n exp-n res-map t t2-n))))))
+                 (xaf-parse-batch-out-loop text nxt n exp-n exp-t2 res-map t t2-n))))))
         (t
-         (xaf-parse-batch-out-loop text nxt n exp-n res-map ok-p t2-cnt))))))
+         (xaf-parse-batch-out-loop text nxt n exp-n exp-t2 res-map ok-p t2-cnt))))))
 
-;; Locate the first differing line between normal and GC64K JIT batch transcripts for failure diagnostics.
-(def xaf-first-line-diff ((s1 str) (s2 str) (i1 i64) (i2 i64) (n1 i64) (n2 i64) (lno i64)) -> str
-  (if (and (fx>= i1 n1) (fx>= i2 n2))
-    "outputs differed only in trailing whitespace"
-    (let* ((nl1 (xaf-find-nl s1 i1 n1))
-           (nl2 (xaf-find-nl s2 i2 n2))
-           (l1 (if (fx>= i1 n1) "<EOF>" (sub s1 i1 nl1)))
-           (l2 (if (fx>= i2 n2) "<EOF>" (sub s2 i2 nl2)))
-           (nx1 (if (fx< nl1 n1) (fx+ nl1 1) n1))
-           (nx2 (if (fx< nl2 n2) (fx+ nl2 1) n2)))
-      (if (not (equal l1 l2))
-        (cat "line " (str lno) " NORM=" (xaf-trunc l1 120) " GC64K=" (xaf-trunc l2 120))
-        (xaf-first-line-diff s1 s2 nx1 nx2 n1 n2 (fx+ lno 1))))))
+;; Compare two JIT result maps for every case index 0..n-1, returning nil on exact parity or the first mismatch diagnostic.
+(def xaf-diff-res-maps ((m1 xafz-str-map) (m2 xafz-str-map) (i i64) (n i64) (label str)) -> any
+  (if (fx>= i n)
+    nil
+    (let* ((k (str i))
+           (v1 (get-or m1 k ""))
+           (v2 (get-or m2 k "")))
+      (cond
+        ((not (has m1 k)) (cat "jit_batch_" k " missing from Run 1 map"))
+        ((not (has m2 k)) (cat "jit_batch_" k " missing from " label " map"))
+        ((not (equal v1 v2)) (cat "jit_batch_" k " Run 1 vs " label " mismatch: NORM=" v1 " " label "=" v2))
+        (t (xaf-diff-res-maps m1 m2 (fx+ i 1) n label))))))
 
-;; Cross-check sampled JIT batch outputs against the standalone alien-eval interpreter.
-(def xaf-verify-jit-eval-loop ((eval-bin str) (td str) (eval-cases xafz-eval-case-list) (res-map xafz-str-map) (checked i64)) (!fs !exec)
+;; Encode a 32-bit unsigned little-endian integer into 4 wire bytes for --sandbox-worker IPC.
+(def xaf-wire-u32 ((n i64)) -> str
+  (bytes-concat
+    (list
+      (bytes-byte (fxand n 255))
+      (bytes-byte (fxand (fxshr n 8) 255))
+      (bytes-byte (fxand (fxshr n 16) 255))
+      (bytes-byte (fxand (fxshr n 24) 255)))))
+
+;; Encode a signed 64-bit little-endian fixnum value into 8 wire bytes for --sandbox-worker IPC.
+(def xaf-wire-i64 ((n i64)) -> str
+  (bytes-concat
+    (list
+      (bytes-byte (fxand n 255))
+      (bytes-byte (fxand (fxshr n 8) 255))
+      (bytes-byte (fxand (fxshr n 16) 255))
+      (bytes-byte (fxand (fxshr n 24) 255))
+      (bytes-byte (fxand (fxshr n 32) 255))
+      (bytes-byte (fxand (fxshr n 40) 255))
+      (bytes-byte (fxand (fxshr n 48) 255))
+      (bytes-byte (fxand (fxshr n 56) 255)))))
+
+;; Encode a string in rt_msg_encode wire format (tag 3 + u32 length + raw bytes).
+(def xaf-wire-str ((s str)) -> str
+  (bytes-concat (list (bytes-byte 3) (xaf-wire-u32 (len s)) s)))
+
+;; Encode a fixnum in rt_msg_encode wire format (tag 1 + i64 LE).
+(def xaf-wire-fix ((n i64)) -> str
+  (bytes-concat (list (bytes-byte 1) (xaf-wire-i64 n))))
+
+;; Decode a 32-bit unsigned little-endian integer from raw wire bytes at off.
+(def xaf-wire-dec-u32 ((s str) (off i64)) -> i64
+  (fxor (at s off)
+    (fxor (fxshl (at s (fx+ off 1)) 8)
+      (fxor (fxshl (at s (fx+ off 2)) 16)
+            (fxshl (at s (fx+ off 3)) 24)))))
+
+;; Build a length-prefixed --sandbox-worker request frame running (format-sexp (fuzz-main)) under seccomp-bpf.
+(def xaf-wire-sbw-req ((src str)) -> str
+  (let* ((src2 (cat src "\n(def __xaf-t2-str () (format-sexp (fuzz-main)))"))
+         (payload (bytes-concat
+                    (list
+                      (bytes-byte 6) (xaf-wire-u32 5)
+                      (xaf-wire-str src2)
+                      (xaf-wire-str "__xaf-t2-str")
+                      (bytes-byte 0)
+                      (xaf-wire-fix 16777216)
+                      (xaf-wire-fix 500000)))))
+    (bytes-concat (list (xaf-wire-u32 (len payload)) payload))))
+
+;; Strictly decode a length-prefixed --sandbox-worker #(sym str) reply frame into (t . (sym-str . val-str)) or (nil . err).
+(def xaf-wire-dec-sbw-reply ((raw str)) -> xafz-ok-any
+  (let ((rlen (len raw)))
+    (if (fx< rlen 15)
+      (cons nil (cat "truncated sandbox-worker reply bytes=" (str rlen)))
+      (let ((plen (xaf-wire-dec-u32 raw 0)))
+        (cond
+          ((not (fx= rlen (fx+ 4 plen)))
+           (cons nil (cat "sandbox-worker reply length mismatch header=" (str plen) " actual=" (str (fx- rlen 4)))))
+          ((not (fx= (at raw 4) 6))
+           (cons nil (cat "sandbox-worker reply expected vec tag 6, got " (str (at raw 4)))))
+          ((not (fx= (xaf-wire-dec-u32 raw 5) 2))
+           (cons nil (cat "sandbox-worker reply expected vec len 2, got " (str (xaf-wire-dec-u32 raw 5)))))
+          ((not (fx= (at raw 9) 4))
+           (cons nil (cat "sandbox-worker reply expected sym tag 4, got " (str (at raw 9)))))
+          (t
+           (let* ((s0len (xaf-wire-dec-u32 raw 10))
+                  (p1 (fx+ 14 s0len)))
+             (if (or (fx< s0len 0) (fx> (fx+ p1 5) rlen))
+               (cons nil "sandbox-worker reply symbol length out of bounds")
+               (let ((sym-s (sub raw 14 p1)))
+                 (if (not (fx= (at raw p1) 3))
+                   (cons nil (cat "sandbox-worker reply expected str tag 3, got " (str (at raw p1))))
+                   (let* ((s1len (xaf-wire-dec-u32 raw (fx+ p1 1)))
+                          (p2 (fx+ p1 5)))
+                     (if (or (fx< s1len 0) (not (fx= (fx+ p2 s1len) rlen)))
+                       (cons nil "sandbox-worker reply string length mismatch")
+                       (cons t (cons sym-s (sub raw p2 rlen)))))))))))))))
+
+;; Run every sampled Tier-2 case directly under comp --sandbox-worker --gc-size 65536 and assert exact parity with Run 1.
+(def xaf-verify-jit-t2-gc64k-loop ((comp str) (t2-cases xafz-eval-case-list) (res-map xafz-str-map) (checked i64)) !exec
+  (if (null t2-cases)
+    (values nil checked)
+    (let* ((ent (car t2-cases))
+           (cid-s (str (car ent)))
+           (src (cdr ent))
+           (frame (xaf-wire-sbw-req src))
+           (res (sys-exec (list comp "--sandbox-worker" "--gc-size" "65536") frame))
+           (rc (nth 0 res))
+           (out (nth 1 res))
+           (err (nth 2 res)))
+      (cond
+        ((or (fx< rc 0) (fx>= rc 128))
+         (values (cat "jit_batch_" cid-s " Tier2 GC64K seccomp SIGNAL CRASH rc=" (str rc)
+                      " err=" (xaf-trunc err 160))
+                 checked))
+        ((not (fx= rc 0))
+         (values (cat "jit_batch_" cid-s " Tier2 GC64K seccomp failed rc=" (str rc)
+                      " err=" (xaf-trunc err 160))
+                 checked))
+        (t
+         (let ((dec (xaf-wire-dec-sbw-reply out)))
+           (if (null (car dec))
+             (values (cat "jit_batch_" cid-s " Tier2 GC64K seccomp bad reply: " (cdr dec)) checked)
+             (let ((sym-s (car (cdr dec)))
+                   (val-s (cdr (cdr dec)))
+                   (exp (get-or res-map cid-s "")))
+               (cond
+                 ((equal sym-s "err")
+                  (values (cat "jit_batch_" cid-s " Tier2 GC64K seccomp error: " val-s) checked))
+                 ((not (equal sym-s "ok"))
+                  (values (cat "jit_batch_" cid-s " Tier2 GC64K seccomp unexpected tag: " sym-s) checked))
+                 ((not (equal val-s exp))
+                  (values (cat "jit_batch_" cid-s " Tier1 vs Tier2 GC64K seccomp mismatch: T1=" exp " T2_GC64K=" val-s)
+                          checked))
+                 (t
+                  (xaf-verify-jit-t2-gc64k-loop comp (cdr t2-cases) res-map (fx+ checked 1))))))))))))
+
+;; Split up to k elements off the front of a JIT-batch case list for chunked alien-eval verification.
+(def xaf-take-chunk ((xs xafz-eval-case-list) (k i64) (acc xafz-eval-case-list))
+  (if (or (null xs) (fx<= k 0))
+    (values (reverse acc) xs)
+    (xaf-take-chunk (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Build one module-isolated Alien source file evaluating a chunk of JIT-batch cases inside alien-eval without name/builtin collisions.
+(def xaf-build-eval-chunk-src ((chunk xafz-eval-case-list) (mod-lines xafz-str-list) (call-lines xafz-str-list) (cnt i64)) -> str
+  (if (null chunk)
+    (string-join
+      (list
+        (string-join (reverse mod-lines) "\n")
+        "(def xaf-ev-batch-run () !io"
+        "  (progn"
+        (string-join (reverse call-lines) "\n")
+        (cat "    (print \"EVAL_OK " (str cnt) "\")")
+        "    0))")
+      "\n")
+    (let* ((ent (car chunk))
+           (cid-s (str (car ent)))
+           (src (cdr ent))
+           (mname (cat "c" cid-s))
+           (mdef (cat "(module " mname " (export fuzz-main)\n" src "\n)\n(import " mname " :as " mname ")"))
+           (cline (cat "    (print (cat \"CASE " cid-s " \" (format-sexp (" mname "/fuzz-main))))")))
+      (xaf-build-eval-chunk-src (cdr chunk) (cons mdef mod-lines) (cons cline call-lines) (fx+ cnt 1)))))
+
+;; Parse batched alien-eval CASE/EVAL_OK lines, asserting every case in the chunk is unique across chunks and matches JIT Tier-1 exactly.
+(def xaf-parse-eval-chunk-out ((text str) (i i64) (n i64) (exp-n i64) (res-map xafz-str-map) (seen xafz-str-map) (got-n i64) (ok-p bool))
+  (if (fx>= i n)
+    (if (and ok-p (fx= got-n exp-n))
+      (values nil seen)
+      (values (cat "jit-batch alien-eval incomplete output: parsed=" (str got-n) " expected=" (str exp-n)) seen))
+    (let* ((nl (xaf-find-nl text i n))
+           (line (xaf-trim (sub text i nl)))
+           (ln (len line))
+           (nxt (if (fx< nl n) (fx+ nl 1) n)))
+      (cond
+        ((and (fx>= ln 5) (equal (sub line 0 5) "CASE "))
+         (let ((sp (string-find line " " 5)))
+           (if (fx<= sp 5)
+             (values (cat "jit-batch alien-eval malformed CASE line: " (xaf-trunc line 160)) seen)
+             (let ((cid-s (sub line 5 sp))
+                   (ev-s (xaf-trim (sub line (fx+ sp 1) ln))))
+               (cond
+                 ((not (has res-map cid-s))
+                  (values (cat "jit_batch_" cid-s " missing JIT result for eval cross-check") seen))
+                 ((has seen cid-s)
+                  (values (cat "jit_batch_" cid-s " duplicate eval output") seen))
+                 ((not (equal ev-s (get-or res-map cid-s "")))
+                  (values (cat "jit_batch_" cid-s " JIT vs alien-eval mismatch: JIT=" (get-or res-map cid-s "") " EVAL=" ev-s) seen))
+                 (t
+                  (xaf-parse-eval-chunk-out text nxt n exp-n res-map (put seen cid-s "1") (fx+ got-n 1) ok-p)))))))
+        ((and (fx>= ln 8) (equal (sub line 0 8) "EVAL_OK "))
+         (let ((cnt-n (xaf-parse-uint (xaf-trim (sub line 8 ln)))))
+           (if (or (null cnt-n) (not (fx= cnt-n exp-n)))
+             (values (cat "jit-batch alien-eval unexpected EVAL_OK count: " (xaf-trunc line 160)) seen)
+             (xaf-parse-eval-chunk-out text nxt n exp-n res-map seen got-n t))))
+        (t
+         (xaf-parse-eval-chunk-out text nxt n exp-n res-map seen got-n ok-p))))))
+
+;; Cross-check 100% of JIT-batch cases against standalone alien-eval in module-isolated chunks of 50, tracking seen IDs across all chunks.
+(def xaf-verify-jit-eval-batched ((eval-bin str) (td str) (eval-cases xafz-eval-case-list) (res-map xafz-str-map) (seen xafz-str-map) (chunk-idx i64) (checked i64)) (!fs !exec)
   (if (null eval-cases)
     (values nil checked)
-    (let* ((ent (car eval-cases))
-           (cid (car ent))
-           (src (cdr ent))
-           (cid-s (str cid))
-           (lp (xaf-path-join td (cat "jit_ev_" cid-s ".aln"))))
-      (if (not (has res-map cid-s))
-        (values (cat "jit_batch_" cid-s " missing JIT result for eval cross-check") checked)
-        (let ((jval (get-or res-map cid-s "")))
-          (write-file lp src)
-          (bind (okev outev)
-            (xaf-run-cmd (list eval-bin "--eval-file" lp "--call" "fuzz-main")
-                         (cat "jit_batch_" cid-s " alien-eval"))
-            (if (null okev)
-              (values outev checked)
-              (let ((ev-s (xaf-trim outev)))
-                (if (not (equal ev-s jval))
-                  (values (cat "jit_batch_" cid-s " JIT vs alien-eval mismatch: JIT=" jval " EVAL=" ev-s)
-                          checked)
-                  (xaf-verify-jit-eval-loop eval-bin td (cdr eval-cases) res-map (fx+ checked 1)))))))))))
+    (bind (chunk rem) (xaf-take-chunk eval-cases 50 nil)
+      (let* ((cn (xaf-list-len chunk))
+             (lp (xaf-path-join td (cat "jit_ev_chunk_" (str chunk-idx) ".aln")))
+             (csrc (xaf-build-eval-chunk-src chunk nil nil 0)))
+        (write-file lp csrc)
+        (bind (okev outev)
+          (xaf-run-cmd (list eval-bin "--eval-file" lp "--call" "xaf-ev-batch-run")
+                       (cat "jit-batch alien-eval chunk " (str chunk-idx)))
+          (if (null okev)
+            (values outev checked)
+            (bind (perr seen2) (xaf-parse-eval-chunk-out outev 0 (len outev) cn res-map seen 0 nil)
+              (if (not (null perr))
+                (values perr checked)
+                (xaf-verify-jit-eval-batched eval-bin td rem res-map seen2 (fx+ chunk-idx 1) (fx+ checked cn))))))))))
 
-;; Execute the fast JIT batch harness under normal and GC64K heaps (Tier-1 + Tier-2 seccomp-bpf) and cross-check sampled cases with alien-eval.
+;; Execute the fast JIT batch harness across normal Tier-1/Tier-2, GC64K Tier-1, real GC64K Tier-2 seccomp-bpf, and 100% batched alien-eval oracle.
 (def xaf-run-jit-batch ((cfg xafz-cfg) (td str) (jit-n i64) (seed i64)) (!fs !exec)
   (if (fx<= jit-n 0)
     (values nil 0 0)
@@ -1237,35 +1793,44 @@
           (eval-bin (get cfg "eval"))
           (data-lp (xaf-path-join td "jit_batch.aln"))
           (drv-lp (xaf-path-join td "jit_batch_drv.aln")))
-      (bind (_s2 data-src eval-cases)
-        (xaf-gen-jit-batch-loop 0 jit-n (fxxor seed 1659781337) nil nil 0)
-        (write-file data-lp data-src)
-        (write-file drv-lp (xaf-jit-batch-driver-src))
-        (bind (ok1 out1)
-          (xaf-run-cmd (list comp "--jit-aln" drv-lp "--call" "xaf-jit-batch-run" "--aln-file-arg" data-lp)
-                       "jit-batch Run 1 (Tier1 + Tier2 seccomp)")
-          (if (null ok1)
-            (values out1 0 0)
-            (bind (pok1 res-map t2-cnt perr1)
-              (xaf-parse-batch-out-loop out1 0 (len out1) jit-n (map) nil 0)
-              (if (null pok1)
-                (values (cat "jit-batch Run 1 failed: " perr1) 0 0)
-                (bind (ok2 out2)
-                  (xaf-run-cmd (list comp "--gc-size" "65536" "--jit-aln" drv-lp "--call" "xaf-jit-batch-run" "--aln-file-arg" data-lp)
-                               "jit-batch Run 2 (GC64K Tier1 + Tier2 seccomp)")
-                  (if (null ok2)
-                    (values out2 0 0)
-                    (let ((t1 (xaf-trim out1))
-                          (t2 (xaf-trim out2)))
-                      (if (not (equal t1 t2))
-                        (values (cat "jit-batch normal vs GC64K mismatch: "
-                                     (xaf-first-line-diff t1 t2 0 0 (len t1) (len t2) 1))
-                                0 0)
-                        (bind (eev je-cnt)
-                          (xaf-verify-jit-eval-loop eval-bin td eval-cases res-map 0)
-                          (if (not (null eev))
-                            (values eev 0 0)
-                            (values nil t2-cnt je-cnt)))))))))))))))
+      (bind (_s2 data-src eval-cases t2-cases)
+        (xaf-gen-jit-batch-loop 0 jit-n (fxxor seed 1659781337) nil nil nil)
+        (let ((exp-t2 (xaf-list-len t2-cases)))
+          (write-file data-lp data-src)
+          (write-file drv-lp (xaf-jit-batch-driver-src))
+          (bind (ok1 out1)
+            (xaf-run-cmd (list comp "--jit-aln" drv-lp "--call" "xaf-jit-batch-run" "--aln-file-arg" data-lp)
+                         "jit-batch Run 1 (Tier1 + Tier2 seccomp)")
+            (if (null ok1)
+              (values out1 0 0)
+              (bind (pok1 res-map t2-cnt perr1)
+                (xaf-parse-batch-out-loop out1 0 (len out1) jit-n exp-t2 (map) nil 0)
+                (if (null pok1)
+                  (values (cat "jit-batch Run 1 failed: " perr1) 0 0)
+                  (bind (ok2 out2)
+                    (xaf-run-cmd (list comp "--gc-size" "65536" "--jit-aln" drv-lp "--call" "xaf-jit-batch-run-t1" "--aln-file-arg" data-lp)
+                                 "jit-batch Run 2 (GC64K Tier1)")
+                    (if (null ok2)
+                      (values out2 0 0)
+                      (bind (pok2 res-map2 _t2-2 perr2)
+                        (xaf-parse-batch-out-loop out2 0 (len out2) jit-n 0 (map) nil 0)
+                        (if (null pok2)
+                          (values (cat "jit-batch Run 2 failed: " perr2) 0 0)
+                          (let ((derr (xaf-diff-res-maps res-map res-map2 0 jit-n "GC64K_T1")))
+                            (if (not (null derr))
+                              (values derr 0 0)
+                              (bind (et2 t2-gc-cnt)
+                                (xaf-verify-jit-t2-gc64k-loop comp t2-cases res-map 0)
+                                (cond
+                                  ((not (null et2)) (values et2 0 0))
+                                  ((not (fx= t2-gc-cnt t2-cnt))
+                                   (values (cat "jit-batch Tier2 GC64K count mismatch: expected=" (str t2-cnt) " got=" (str t2-gc-cnt)) 0 0))
+                                  (t
+                                   (bind (eev je-cnt)
+                                     (xaf-verify-jit-eval-batched eval-bin td eval-cases res-map (map) 0 0)
+                                     (if (not (null eev))
+                                       (values eev 0 0)
+                                       (values nil t2-cnt je-cnt)))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 8c: Bounded Pure !actors Parallel Pool
@@ -1276,11 +1841,12 @@
   (if (fx< a b) a b))
 
 ;; Pack the read-only worker tool paths and flags into a map for actor pool workers.
-(def xaf-worker-cfg ((comp str) (opt-bin str) (eval-bin str) (ir-ver str) (ir-verify bool) (lean-tool str) (lean-bin any) (lean-oracle bool)) -> xafz-cfg
+(def xaf-worker-cfg ((comp str) (opt-bin str) (eval-bin str) (air-eval-bin str) (ir-ver str) (ir-verify bool) (lean-tool str) (lean-bin any) (lean-oracle bool)) -> xafz-cfg
   (let* ((m (map))
          (m (put m "compiler" comp))
          (m (put m "opt" opt-bin))
          (m (put m "eval" eval-bin))
+         (m (put m "air-eval" air-eval-bin))
          (m (put m "ir-verifier" ir-ver))
          (m (put m "ir-verify" ir-verify))
          (m (put m "lean" lean-tool))
@@ -1325,8 +1891,8 @@
     (if cont (xaf-pool-worker-loop parent cfg td) nil)))
 
 ;; Actor entrypoint that reconstructs worker config from spawn arguments and enters the job loop.
-(def xaf-pool-worker ((parent pid) (td str) (comp str) (opt-bin str) (eval-bin str) (ir-ver str) (ir-verify bool) (lean-tool str) (lean-bin any) (lean-oracle bool)) -> any (!actors !fs !exec !try)
-  (let ((cfg (xaf-worker-cfg comp opt-bin eval-bin ir-ver ir-verify lean-tool lean-bin lean-oracle)))
+(def xaf-pool-worker ((parent pid) (td str) (comp str) (opt-bin str) (eval-bin str) (air-eval-bin str) (ir-ver str) (ir-verify bool) (lean-tool str) (lean-bin any) (lean-oracle bool)) -> any (!actors !fs !exec !try)
+  (let ((cfg (xaf-worker-cfg comp opt-bin eval-bin air-eval-bin ir-ver ir-verify lean-tool lean-bin lean-oracle)))
     (xaf-pool-worker-loop parent cfg td)))
 
 ;; Spawn and monitor n worker actors for bounded parallel fuzz execution.
@@ -1339,6 +1905,7 @@
                             (get cfg "compiler")
                             (get cfg "opt")
                             (get cfg "eval")
+                            (get cfg "air-eval")
                             (get cfg "ir-verifier")
                             (get cfg "ir-verify")
                             (get cfg "lean")
@@ -1408,10 +1975,10 @@
               (xaf-pool-loop (cdr rem-jobs) pending nrm
                 (put nactive wpid (xaf-job-meta njob))))))))))
 
-;; Wrap curated --self-test cases into indexed actor pool jobs and pre-count expected Lean/IR checks.
-(def xaf-build-curated-jobs ((cases xafz-job-list) (idx i64) (want-lean bool) (want-ir bool) (lean-cnt i64) (ir-cnt i64) (acc xafz-job-list))
+;; Wrap curated --self-test cases into indexed actor pool jobs and pre-count expected Lean, IR, and AIR-eval checks.
+(def xaf-build-curated-jobs ((cases xafz-job-list) (idx i64) (want-lean bool) (want-ir bool) (lean-cnt i64) (ir-cnt i64) (air-cnt i64) (acc xafz-job-list))
   (if (null cases)
-    (values (reverse acc) idx lean-cnt ir-cnt)
+    (values (reverse acc) idx lean-cnt ir-cnt air-cnt)
     (let* ((c (car cases))
            (mode (nth 0 c))
            (cname (nth 1 c))
@@ -1420,22 +1987,24 @@
            (nlean (if (and want-lean (or (fx= mode 0) (fx= mode 1)))
                     (fx+ lean-cnt 1)
                     lean-cnt))
-           (nir (if want-ir (fx+ ir-cnt 1) ir-cnt)))
-      (xaf-build-curated-jobs (cdr cases) (fx+ idx 1) want-lean want-ir nlean nir (cons job acc)))))
+           (nir (if want-ir (fx+ ir-cnt 1) ir-cnt))
+           (nair (if (or (fx= mode 0) (fx= mode 1)) (fx+ air-cnt 1) air-cnt)))
+      (xaf-build-curated-jobs (cdr cases) (fx+ idx 1) want-lean want-ir nlean nir nair (cons job acc)))))
 
-;; Pre-generate deterministic random fuzz programs into indexed actor pool jobs so parallelism preserves seed order.
-(def xaf-build-fuzz-jobs ((i i64) (total i64) (idx i64) (seed i64) (want-lean bool) (want-ir bool) (lean-cnt i64) (ir-cnt i64) (acc xafz-job-list))
+;; Pre-generate deterministic random fuzz programs (6 modes) into indexed actor pool jobs so parallelism preserves seed order.
+(def xaf-build-fuzz-jobs ((i i64) (total i64) (idx i64) (seed i64) (want-lean bool) (want-ir bool) (lean-cnt i64) (ir-cnt i64) (air-cnt i64) (acc xafz-job-list))
   (if (fx>= i total)
-    (values (reverse acc) idx seed lean-cnt ir-cnt)
-    (let ((mode (fxmod i 5))
+    (values (reverse acc) idx seed lean-cnt ir-cnt air-cnt)
+    (let ((mode (fxmod i 6))
           (cid (cat "fuzz_" (str i))))
       (bind (s2 src) (xaf-gen-by-mode seed mode)
         (let* ((job (list 'case idx cid mode src))
                (nlean (if (and want-lean (or (fx= mode 0) (fx= mode 1)))
                         (fx+ lean-cnt 1)
                         lean-cnt))
-               (nir (if want-ir (fx+ ir-cnt 1) ir-cnt)))
-          (xaf-build-fuzz-jobs (fx+ i 1) total (fx+ idx 1) s2 want-lean want-ir nlean nir (cons job acc)))))))
+               (nir (if want-ir (fx+ ir-cnt 1) ir-cnt))
+               (nair (if (or (fx= mode 0) (fx= mode 1)) (fx+ air-cnt 1) air-cnt)))
+          (xaf-build-fuzz-jobs (fx+ i 1) total (fx+ idx 1) s2 want-lean want-ir nlean nir nair (cons job acc)))))))
 
 ;; Scan settled pool results in deterministic index order and return the first missing or failing case error.
 (def xaf-check-pool-cases ((res-map xafz-pool-res-map) (i i64) (total i64)) -> any
@@ -1449,40 +2018,40 @@
 
 ;; Run curated, random, and JIT-batch fuzz suites sequentially (--jobs 1).
 (def xaf-run-serial ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64)) (!fs !exec)
-  (bind (e-cur lean-c0 ir-c0)
+  (bind (e-cur lean-c0 ir-c0 air-c0)
     (if self-test
-      (xaf-run-curated-loop cfg td (xaf-curated-cases) 0 0)
-      (values nil 0 0))
+      (xaf-run-curated-loop cfg td (xaf-curated-cases) 0 0 0)
+      (values nil 0 0 0))
     (if (not (null e-cur))
-      (values e-cur lean-c0 ir-c0 0 0)
-      (bind (e-rnd lean-c1 ir-c1 seed-after)
-        (xaf-run-fuzz-loop cfg td 0 count (get-or cfg "seed" 1337) lean-c0 ir-c0)
+      (values e-cur lean-c0 ir-c0 air-c0 0 0)
+      (bind (e-rnd lean-c1 ir-c1 air-c1 seed-after)
+        (xaf-run-fuzz-loop cfg td 0 count (get-or cfg "seed" 1337) lean-c0 ir-c0 air-c0)
         (if (not (null e-rnd))
-          (values e-rnd lean-c1 ir-c1 0 0)
+          (values e-rnd lean-c1 ir-c1 air-c1 0 0)
           (bind (e-jb t2-n je-n)
             (xaf-run-jit-batch cfg td jit-n seed-after)
             (if (not (null e-jb))
-              (values e-jb lean-c1 ir-c1 0 0)
-              (values nil lean-c1 ir-c1 t2-n je-n))))))))
+              (values e-jb lean-c1 ir-c1 air-c1 0 0)
+              (values nil lean-c1 ir-c1 air-c1 t2-n je-n))))))))
 
 ;; Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 (def xaf-run-parallel ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64) (jobs i64)) (!actors !fs !exec !try)
   (let ((want-lean (get-or cfg "lean-oracle" nil))
         (want-ir (get-or cfg "ir-verify" nil))
         (seed0 (get-or cfg "seed" 1337)))
-    (bind (cur-jobs idx1 lean-c0 ir-c0)
+    (bind (cur-jobs idx1 lean-c0 ir-c0 air-c0)
       (if self-test
-        (xaf-build-curated-jobs (xaf-curated-cases) 0 want-lean want-ir 0 0 nil)
-        (values nil 0 0 0))
-      (bind (rnd-jobs idx2 seed-after lean-c1 ir-c1)
-        (xaf-build-fuzz-jobs 0 count idx1 seed0 want-lean want-ir lean-c0 ir-c0 nil)
+        (xaf-build-curated-jobs (xaf-curated-cases) 0 want-lean want-ir 0 0 0 nil)
+        (values nil 0 0 0 0))
+      (bind (rnd-jobs idx2 seed-after lean-c1 ir-c1 air-c1)
+        (xaf-build-fuzz-jobs 0 count idx1 seed0 want-lean want-ir lean-c0 ir-c0 air-c0 nil)
         (let* ((case-jobs (append cur-jobs rnd-jobs))
                (all-jobs (if (fx> jit-n 0)
                            (cons (list 'jit idx2 jit-n seed-after) case-jobs)
                            case-jobs))
                (tot-jobs (xaf-list-len all-jobs)))
           (if (fx<= tot-jobs 0)
-            (values nil lean-c1 ir-c1 0 0)
+            (values nil lean-c1 ir-c1 air-c1 0 0)
             (let* ((nw (xaf-min2 jobs tot-jobs))
                    (pids (xaf-spawn-pool-workers (self) nw td cfg nil)))
               (bind (rem pend active) (xaf-dispatch-init pids all-jobs 0 (map))
@@ -1490,17 +2059,17 @@
                        (case-err (xaf-check-pool-cases res-map 0 idx2)))
                   (cond
                     ((not (null case-err))
-                     (values case-err lean-c1 ir-c1 0 0))
-                    ((fx<= jit-n 0) (values nil lean-c1 ir-c1 0 0))
+                     (values case-err lean-c1 ir-c1 air-c1 0 0))
+                    ((fx<= jit-n 0) (values nil lean-c1 ir-c1 air-c1 0 0))
                     (t
                      (let ((jres (get-or res-map idx2 nil)))
                        (cond
                          ((null jres)
-                          (values "missing pool result for jit-batch" lean-c1 ir-c1 0 0))
+                          (values "missing pool result for jit-batch" lean-c1 ir-c1 air-c1 0 0))
                          ((not (null (nth 1 jres)))
-                          (values (nth 1 jres) lean-c1 ir-c1 0 0))
+                          (values (nth 1 jres) lean-c1 ir-c1 air-c1 0 0))
                          (t
-                          (values nil lean-c1 ir-c1 (nth 2 jres) (nth 3 jres))))))))))))))))
+                          (values nil lean-c1 ir-c1 air-c1 (nth 2 jres) (nth 3 jres))))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 9: CLI Parser & Exported Standalone Entrypoint (xa-cli-main)
@@ -1509,22 +2078,23 @@
 ;; Print CLI usage, flags, and default sibling-binary paths for alien-fuzz.
 (def xaf-print-help () -> i64 !io
   (progn
-    (print "Alien Pure Differential Fuzzer + IR Verifier + Batch JIT + Lean 4 Oracle")
+    (print "Alien Pure Differential Fuzzer + IR Verifier + AIR-Eval + Batch JIT + Lean 4 Oracle")
     (print "")
     (print "Usage: alien-fuzz [options]")
     (print "  --seed <N>            PRNG seed (default: 1337)")
-    (print "  --count <K>           Full ELF/opt/eval/IR fuzz count (default: 15 self-test, 25 default)")
+    (print "  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)")
     (print "  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)")
     (print "  --jobs <N>            Parallel worker actors 1..16 (default: 6)")
     (print "  --compiler <path>     Compiler binary (default: next to this executable: alien-compiler)")
     (print "  --eval <path>         Evaluator binary (default: next to this executable: alien-eval)")
+    (print "  --air-eval <path>     AIR evaluator binary (default: next to this executable: alien-air-eval)")
     (print "  --opt <path>          Optimizer binary (default: next to this executable: alien-opt)")
     (print "  --ir-verifier <path>  Live IR CFG verifier binary (default: next to this executable: alien-ir-verify)")
     (print "  --ir-verify           Require live IR CFG verification on every full fuzz case")
     (print "  --no-ir-verify        Disable live IR CFG verification")
     (print "  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)")
-    (print "  --lean-bin <path>     Lean 4 binary (auto-detects PATH or ~/.local/lean4/bin/lean)")
-    (print "  --lean-oracle         Enable Lean 4 differential oracle")
+    (print "  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)")
+    (print "  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)")
     (print "  --self-test           Run deterministic curated + random + batch JIT fuzz suite")
     (print "  --help, -h            Show this help message")
     0))
@@ -1562,14 +2132,15 @@
 (def xaf-fill-default ((cfg xafz-cfg) (key str) (name str) (dir any)) -> xafz-cfg
   (if (null (get-or cfg key nil)) (put cfg key (xaf-default-path dir name)) cfg))
 
-;; Resolve sibling default paths for compiler, eval, opt, ir-verifier, and lean helper binaries.
+;; Resolve sibling default paths for compiler, eval, air-eval, opt, ir-verifier, and lean helper binaries.
 (def xaf-fill-defaults ((cfg xafz-cfg)) -> xafz-cfg !exec
   (let* ((dir (xaf-self-dir))
          (c1 (xaf-fill-default cfg "compiler" "alien-compiler" dir))
          (c2 (xaf-fill-default c1 "eval" "alien-eval" dir))
-         (c3 (xaf-fill-default c2 "opt" "alien-opt" dir))
-         (c4 (xaf-fill-default c3 "ir-verifier" "alien-ir-verify" dir)))
-    (xaf-fill-default c4 "lean" "alien-lean" dir)))
+         (c3 (xaf-fill-default c2 "air-eval" "alien-air-eval" dir))
+         (c4 (xaf-fill-default c3 "opt" "alien-opt" dir))
+         (c5 (xaf-fill-default c4 "ir-verifier" "alien-ir-verify" dir)))
+    (xaf-fill-default c5 "lean" "alien-lean" dir)))
 
 ;; Build the initial configuration map with default seed, concurrency, and unset tool overrides.
 (def xaf-default-cfg () -> xafz-cfg
@@ -1580,6 +2151,7 @@
          (m (put m "jobs" 6))
          (m (put m "compiler" nil))
          (m (put m "eval" nil))
+         (m (put m "air-eval" nil))
          (m (put m "opt" nil))
          (m (put m "ir-verifier" nil))
          (m (put m "ir-verify-mode" 'auto))
@@ -1634,6 +2206,9 @@
         ((equal a "--eval")
          (if (null rem) (cons nil "missing value for --eval")
            (xaf-parse-args-loop (cdr rem) (put cfg "eval" (car rem)))))
+        ((equal a "--air-eval")
+         (if (null rem) (cons nil "missing value for --air-eval")
+           (xaf-parse-args-loop (cdr rem) (put cfg "air-eval" (car rem)))))
         ((equal a "--opt")
          (if (null rem) (cons nil "missing value for --opt")
            (xaf-parse-args-loop (cdr rem) (put cfg "opt" (car rem)))))
@@ -1686,21 +2261,24 @@
         (ms (xaf-ms-since t0)))
     (if ok-p
       (progn
-        (if (equal ok-p "skip")
-          (print (cat "FUZZ PASSED WITH SKIPPED CHECKS (lean not found; Lean oracle NOT verified) (" (str ms) " ms): " msg))
+        (if (stringp ok-p)
+          (print (cat "FUZZ PASSED WITH SKIPPED CHECKS (" ok-p ") (" (str ms) " ms): " msg))
           (print (cat "FUZZ PASS (" (str ms) " ms): " msg)))
         0)
       (progn
         (print (cat "FUZZ FAIL (" (str ms) " ms): " msg))
         1))))
 
-;; Standalone alien-fuzz entrypoint: parse flags, preflight tools, run serial/parallel fuzz suites, and report results.
+;; Standalone alien-fuzz entrypoint: parse flags, preflight tools (failing closed on explicit --lean-bin/--lean/--lean-oracle), run serial/parallel suites, and report results.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let ((t0 (sys-time-ns))
         (pres (xaf-parse-args-loop (cdr (sys-argv)) (xaf-default-cfg))))
     (if (null (car pres))
       (progn (print (cat "alien-fuzz: error: " (cdr pres))) 2)
-      (let ((cfg0 (xaf-fill-defaults (cdr pres))))
+      (let* ((raw-cfg (cdr pres))
+             (exp-lean-tool (get raw-cfg "lean"))
+             (exp-ir-ver (get raw-cfg "ir-verifier"))
+             (cfg0 (xaf-fill-defaults raw-cfg)))
         (if (get cfg0 "help")
           (xaf-print-help)
           (let* ((self-test (get cfg0 "self-test"))
@@ -1708,14 +2286,14 @@
                  (count (if (null raw-cnt) (if self-test 15 25) raw-cnt))
                  (raw-jb (get cfg0 "jit-batch"))
                  (jit-n (if (null raw-jb) (if self-test 40 60) raw-jb))
-                 (lean-bin (xaf-resolve-lean (get cfg0 "lean-bin")))
-                 (lean-skip (and (null lean-bin)
-                                 (or (get cfg0 "lean-oracle") self-test)))
-                 (_lsk (if lean-skip
-                         (print "[SKIP] Lean 4 differential oracle: lean not found")
-                         nil))
-                 (want-lean (and (not (null lean-bin))
-                                 (or (get cfg0 "lean-oracle") self-test)))
+                 (exp-lean-bin (get cfg0 "lean-bin"))
+                 (exp-lean-oracle (get cfg0 "lean-oracle"))
+                 (lean-tool (get cfg0 "lean"))
+                 (lean-tool-ok (xaf-executable-p lean-tool))
+                 (exp-lean-bin-bad (and (not (null exp-lean-bin)) (not (xaf-executable-p exp-lean-bin))))
+                 (exp-lean-tool-bad (and (not (null exp-lean-tool)) (not (xaf-executable-p exp-lean-tool))))
+                 (exp-ir-ver-bad (and (not (null exp-ir-ver)) (not (xaf-executable-p exp-ir-ver))))
+                 (lean-bin (if exp-lean-bin-bad nil (xaf-resolve-lean exp-lean-bin)))
                  (ir-ver (get cfg0 "ir-verifier"))
                  (ir-mode0 (get cfg0 "ir-verify-mode"))
                  (ir-mode (if (and self-test (eq ir-mode0 'auto)) 'on ir-mode0))
@@ -1724,28 +2302,63 @@
                             ((eq ir-mode 'on) t)
                             ((eq ir-mode 'off) nil)
                             (t ir-avail)))
-                 (cfg1 (put cfg0 "lean-bin" lean-bin))
-                 (cfg2 (put cfg1 "lean-oracle" want-lean))
-                 (cfg (put cfg2 "ir-verify" want-ir))
-                 (comp (get cfg "compiler"))
-                 (opt-bin (get cfg "opt"))
-                 (eval-bin (get cfg "eval"))
-                 (jobs (get cfg "jobs")))
+                 (comp (get cfg0 "compiler"))
+                 (opt-bin (get cfg0 "opt"))
+                 (eval-bin (get cfg0 "eval"))
+                 (air-eval-bin (get cfg0 "air-eval"))
+                 (jobs (get cfg0 "jobs")))
             (cond
-              ((not (xaf-file-exists-p comp))
-               (progn (print (cat "alien-fuzz: compiler not found: " comp)) 1))
-              ((not (xaf-file-exists-p opt-bin))
-               (progn (print (cat "alien-fuzz: optimizer not found: " opt-bin)) 1))
-              ((not (xaf-file-exists-p eval-bin))
-               (progn (print (cat "alien-fuzz: evaluator not found: " eval-bin)) 1))
+              (exp-lean-bin-bad
+               (progn (print (cat "alien-fuzz: --lean-bin not executable: " exp-lean-bin)) 1))
+              (exp-lean-tool-bad
+               (progn (print (cat "alien-fuzz: --lean not executable: " exp-lean-tool)) 1))
+              (exp-ir-ver-bad
+               (progn (print (cat "alien-fuzz: --ir-verifier not executable: " exp-ir-ver)) 1))
+              ((and exp-lean-oracle (null lean-bin))
+               (progn (print "alien-fuzz: --lean-oracle requested but lean binary not found") 1))
+              ((and exp-lean-oracle (not lean-tool-ok))
+               (progn (print (cat "alien-fuzz: --lean-oracle requested but alien-lean not executable: " lean-tool)) 1))
+              ((not (xaf-executable-p comp))
+               (progn (print (cat "alien-fuzz: compiler not executable: " comp)) 1))
+              ((not (xaf-executable-p opt-bin))
+               (progn (print (cat "alien-fuzz: optimizer not executable: " opt-bin)) 1))
+              ((not (xaf-executable-p eval-bin))
+               (progn (print (cat "alien-fuzz: evaluator not executable: " eval-bin)) 1))
+              ((not (xaf-executable-p air-eval-bin))
+               (progn (print (cat "alien-fuzz: AIR evaluator not executable: " air-eval-bin)) 1))
               ((and (eq ir-mode 'on) (not ir-avail))
                (progn (print (cat "alien-fuzz: --ir-verify enabled but verifier not executable: " ir-ver)) 1))
               (t
-               (let ((td-res (xaf-mktemp-dir)))
+               (let* ((lean-skip (and self-test (not exp-lean-oracle)
+                                      (or (null lean-bin) (not lean-tool-ok))))
+                      (lean-skip-why (if (null lean-bin) "lean not found" "alien-lean not found"))
+                      (ir-skip (and (eq ir-mode 'auto) (not ir-avail)))
+                      (_lsk (if lean-skip
+                              (print (cat "[SKIP] Lean 4 differential oracle: " lean-skip-why))
+                              nil))
+                      (_isk (if ir-skip
+                              (print "[SKIP] Live IR CFG verifier: alien-ir-verify not found")
+                              nil))
+                      (skip-banner
+                        (cond
+                          ((and lean-skip ir-skip)
+                           (cat lean-skip-why "; alien-ir-verify not found"))
+                          (lean-skip
+                           (cat lean-skip-why "; Lean oracle NOT verified"))
+                          (ir-skip
+                           "alien-ir-verify not found; IR verification NOT run")
+                          (t t)))
+                      (want-lean (and (not (null lean-bin))
+                                      lean-tool-ok
+                                      (or exp-lean-oracle self-test)))
+                      (cfg1 (put cfg0 "lean-bin" lean-bin))
+                      (cfg2 (put cfg1 "lean-oracle" want-lean))
+                      (cfg (put cfg2 "ir-verify" want-ir))
+                      (td-res (xaf-mktemp-dir)))
                  (if (null (car td-res))
                    (progn (print (cat "alien-fuzz: " (cdr td-res))) 1)
                    (let ((td (cdr td-res)))
-                     (bind (run-err lean-c1 ir-c1 t2-n je-n)
+                     (bind (run-err lean-c1 ir-c1 air-c1 t2-n je-n)
                        (if (fx<= jobs 1)
                          (xaf-run-serial cfg td self-test count jit-n)
                          (xaf-run-parallel cfg td self-test count jit-n jobs))
@@ -1753,14 +2366,16 @@
                          (xaf-cleanup-and-exit td t0 nil run-err)
                          (let* ((cur-n (if self-test (xaf-list-len (xaf-curated-cases)) 0))
                                 (tot (fx+ (fx+ cur-n count) jit-n)))
-                           (xaf-cleanup-and-exit td t0 (if lean-skip "skip" t)
+                           (xaf-cleanup-and-exit td t0 skip-banner
                              (cat "cases=" (str tot)
                                   " curated=" (str cur-n)
                                   " random=" (str count)
                                   " seed=" (str (get cfg "seed"))
                                   " lean_oracles=" (str lean-c1)
-                                  (if lean-skip "(SKIPPED: lean not found)" "")
+                                  (if lean-skip (cat "(SKIPPED: " lean-skip-why ")") "")
+                                  " air_eval=" (str air-c1)
                                   " ir_verified=" (str ir-c1)
+                                  (if ir-skip "(SKIPPED: alien-ir-verify not found)" "")
                                   " jit_batch=" (str jit-n)
                                   " tier2_seccomp=" (str t2-n)
                                   " jit_eval=" (str je-n)

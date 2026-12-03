@@ -18,8 +18,102 @@ func alAt(v any, i int64) any {
 	case []any:
 		if i < 0 { i += int64(len(x)) }
 		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
 	default:
 		return nil
+	}
+}
+func alVecFromList(xs any) []any {
+	if s, ok := xs.([]any); ok {
+		out := make([]any, len(s))
+		copy(out, s)
+		return out
+	}
+	var out []any
+	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
+		out = append(out, p.Head)
+		xs = p.Tail
+	}
+	return out
+}
+func alVecSum(v any) any {
+	switch xs := v.(type) {
+	case []float64:
+		var s float64
+		for _, x := range xs {
+			s += x
+		}
+		return s
+	case []float32:
+		var s float64
+		for _, x := range xs {
+			s += float64(x)
+		}
+		return s
+	case []int64:
+		var s int64
+		for _, x := range xs {
+			s += x
+		}
+		return s
+	case []int32:
+		var s int64
+		for _, x := range xs {
+			s += int64(x)
+		}
+		return s
+	case []uint8:
+		var s int64
+		for _, x := range xs {
+			s += int64(x)
+		}
+		return s
+	case []any:
+		var sf float64
+		var si int64
+		isF := false
+		for _, e := range xs {
+			switch n := e.(type) {
+			case float64:
+				if !isF {
+					sf = float64(si)
+					isF = true
+				}
+				sf += n
+			case int64:
+				if isF {
+					sf += float64(n)
+				} else {
+					si += n
+				}
+			case int:
+				if isF {
+					sf += float64(n)
+				} else {
+					si += int64(n)
+				}
+			}
+		}
+		if isF {
+			return sf
+		}
+		return si
+	default:
+		return int64(0)
 	}
 }
 func alVecGetOr(v any, i any, d any) any {
@@ -49,6 +143,16 @@ func alLen(v any) int64 {
 	case string:
 		return int64(len(x))
 	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
@@ -147,19 +251,20 @@ func adt_core__unwrapOr(opt AdtCore__Option[int64], fallback int64) int64 {
 	alAssert((fallback >= 0), "requires")
 	result := func() int64 {
 		__xar_m := opt
-		if _, ok := __xar_m.(AdtCore__None); ok {
+		if _, ok := __xar_m.(AdtCore__None[int64]); ok {
 			return fallback
 		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+		if __xar_v, ok := __xar_m.(AdtCore__Some[int64]); ok {
 			v := __xar_v.Val
+			_ = v
 			if (v > 0) {
 				return v
 			}
 		}
-		if _, ok := __xar_m.(AdtCore__Some); ok {
+		if _, ok := __xar_m.(AdtCore__Some[int64]); ok {
 			return fallback
 		}
-		return nil
+		panic("non-exhaustive")
 	}()
 	alAssert((result >= 0), "ensures")
 	return result
@@ -169,37 +274,40 @@ func adt_core__unwrapOr(opt AdtCore__Option[int64], fallback int64) int64 {
 func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) int64 {
 	result := func() int64 {
 		__xar_m := opt
-		if _, ok := __xar_m.(AdtCore__None); ok {
+		if _, ok := __xar_m.(AdtCore__None[AdtCore__Result[int64, string]]); ok {
 			return 0
 		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
 			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
 				n := __xar_v.Val.(AdtCore__Ok).Val
+				_ = n
 				if (n > 10) {
 					return (n * 2)
 				}
 			}
 		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
 			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
 				n := __xar_v.Val.(AdtCore__Ok).Val
+				_ = n
 				if (n > 0) {
 					return n
 				}
 			}
 		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
 			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
 				return 0
 			}
 		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some); ok {
+		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
 			if func() bool { _, ok := __xar_v.Val.(AdtCore__Err); return ok }() {
 				_msg := __xar_v.Val.(AdtCore__Err).Msg
+				_ = _msg
 				return 0
 			}
 		}
-		return nil
+		panic("non-exhaustive")
 	}()
 	alAssert((result >= 0), "ensures")
 	return result
@@ -268,15 +376,15 @@ func bumpI32(iv []int32, i int64, n int64) []int32 {
 // Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
 // local
 func simdSummary() []int64 {
-	fv := f32VecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
+	fv := alVecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
 	fv2 := f32VecScale(fv, f64(2))
 	fdot := f64ToInt(f32VecDot(fv, fv2))
 	var iv0 []int32 = i32VecMake(4, 10) // !unique
 	var iv1 []int32 = bumpI32(iv0, 0, 4) // !unique
-	isum := i32VecSum(iv1)
-	uv := u8VecFromList([]any{65, 76, 73, 69, 78})
+	isum := alVecSum(iv1)
+	uv := alVecFromList([]any{65, 76, 73, 69, 78})
 	uidx := u8VecFind(uv, 73, 0)
-	usum := u8VecSum(uv)
+	usum := alVecSum(uv)
 	return []any{fdot, isum, uidx, usum}
 }
 
@@ -297,9 +405,12 @@ func defaultScore(m ScoreMap, key string) int64 {
 // checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
 func demo() any {
 	seedPair := swap(alCons(0, 19))
-	seedVal := applyTwice(func(n any) any {
-		return (n + 1)
-	}, alHead(seedPair))
+	seedVal := applyTwice(
+		func(n any) any {
+			return (n + 1)
+		},
+		alHead(seedPair),
+	)
 	boxed := adt_core__makeBox(clampPos(seedVal))
 	optHit := AdtCore__Some{Val: AdtCore__Ok{Val: adt_core__boxVal(boxed)}}
 	optMiss := AdtCore__None{}

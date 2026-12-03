@@ -58,7 +58,7 @@ adt_core__score_result(Opt) ->
 %% Generic polymorphic pair swap demonstrating explicit function-level type parameters.
 % -spec swap({A, B}) -> {B, A}.
 swap(P) ->
-    [al_cdr(P) | al_car(P)].
+    al_cons(al_cdr(P), al_car(P)).
 
 %% Applies a statically checked unary endomorphism twice to a polymorphic value.
 % -spec apply_twice(fun((A) -> A), A) -> A.
@@ -133,7 +133,7 @@ default_score(M, Key) ->
 %% End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
 %% checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
 demo() ->
-    SeedPair = swap([0 | 19]),
+    SeedPair = swap(al_cons(0, 19)),
     SeedVal = apply_twice(fun(N) -> (N + 1) end, al_car(SeedPair)),
     Boxed = adt_core__make_box(clamp_pos(SeedVal)),
     OptHit = {some, {ok, adt_core__box_val(Boxed)}},
@@ -250,6 +250,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

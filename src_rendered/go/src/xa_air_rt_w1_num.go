@@ -158,7 +158,13 @@ func xaAirRtW1nRyuHot(q any, p any, e any, inv any, acc any) any {
 		u := alBigInt("18446744073709551616")
 		next := (p * 5)
 		e4 := (e * 4)
-		return xaAirRtW1nRyuHot((q + 1), next, func() any { if (next >= (e4 * 2)) { return (e4 * 2) }; return e4 }(), inv, alCons(alDiv(v, u), alCons(alMod(v, u), acc)))
+		return xaAirRtW1nRyuHot(
+			(q + 1),
+			next,
+			func() any { if (next >= (e4 * 2)) { return (e4 * 2) }; return e4 }(),
+			inv,
+			alCons(alDiv(v, u), alCons(alMod(v, u), acc)),
+		)
 	}
 }
 

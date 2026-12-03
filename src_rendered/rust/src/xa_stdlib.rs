@@ -1595,8 +1595,8 @@ pub fn xa_std_fv_loop(r: Val, a: Val, b: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         0
     } else {
-        let va = (if (r == 11) { f64_vec_ref(a, i) } else { al_at(a, i) });
-        let vb = (if (r == 11) { f64_vec_ref(b, i) } else { al_at(b, i) });
+        let va = (if (r == 11) { al_vec_ref(a, i) } else { al_at(a, i) });
+        let vb = (if (r == 11) { al_vec_ref(b, i) } else { al_at(b, i) });
         let c = xa_std_cmp_f64(va, vb);
         if (c == 0) {
             xa_std_fv_loop(r, a, b, al_wrap((i + 1)), n)
@@ -1608,8 +1608,8 @@ pub fn xa_std_fv_loop(r: Val, a: Val, b: Val, i: Val, n: Val) -> Val {
 
 /// Compares packed float vectors by length first, then element-wise via xa-std-cmp-f64.
 pub fn xa_std_fv_cmp(r: Val, a: Val, b: Val) -> Val {
-    let la = (if (r == 11) { f64_vec_len(a) } else { a.len() });
-    let lb = (if (r == 11) { f64_vec_len(b) } else { b.len() });
+    let la = (if (r == 11) { a.len() } else { a.len() });
+    let lb = (if (r == 11) { b.len() } else { b.len() });
     if (la < lb) {
         -1
     } else if (la > lb) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 495 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 497 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -258,9 +258,18 @@ pub fn xa_air_fn_attrs(f: Val) -> Val {
     nth(10, f)
 }
 
-/// Block: (list 'air-blk id name params insts term attrs)
+/// Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
 pub fn xa_air_mk_blk(id: Val, name: Val, params: Val, insts: Val, term: Val, attrs: Val) -> Val {
-    vec![sym("air-blk"), id, name, params, insts, term, attrs]
+    cons(
+        sym("air-blk"),
+        cons(
+            id,
+            cons(
+                name,
+                cons(params, cons(insts, cons(term, (if attrs.is_none() { vec![None] } else { vec![attrs] }))))
+            )
+        )
+    )
 }
 
 /// Extracts the numeric block index from an air-blk record.
@@ -293,9 +302,10 @@ pub fn xa_air_blk_attrs(b: Val) -> Val {
     nth(6, b)
 }
 
-/// Inst: (list 'air-inst dsts op args facts src attrs)
+/// Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
 pub fn xa_air_mk_inst(dsts: Val, op: Val, args: Val, facts: Val, src: Val, attrs: Val) -> Val {
-    vec![sym("air-inst"), dsts, op, args, facts, src, attrs]
+    let tail_2 = (if (!attrs.is_none()) { vec![facts, src, attrs] } else { (if (!src.is_none()) { cons(facts, cons(src, vec![None])) } else { (if (!facts.is_none()) { cons(facts, vec![None, None]) } else { vec![None, None, None] }) }) });
+    cons(sym("air-inst"), cons(dsts, cons(op, cons(args, tail_2))))
 }
 
 /// Extracts the list of (name type) SSA destinations defined by an instruction.
@@ -328,9 +338,10 @@ pub fn xa_air_inst_attrs(ins: Val) -> Val {
     nth(6, ins)
 }
 
-/// Term: (list 'air-term op args src attrs)
+/// Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
 pub fn xa_air_mk_term(op: Val, args: Val, src: Val, attrs: Val) -> Val {
-    vec![sym("air-term"), op, args, src, attrs]
+    let tail_2 = (if (!attrs.is_none()) { vec![src, attrs] } else { (if (!src.is_none()) { cons(src, vec![None]) } else { vec![None, None] }) });
+    cons(sym("air-term"), cons(op, cons(args, tail_2)))
 }
 
 /// Extracts the terminator mnemonic string from an air-term record.
@@ -3886,12 +3897,14 @@ pub fn xa_air_v_nblks(blocks: Val) -> i64 {
     }
 }
 
-/// Indexes the i-th basic block from either a vector or a list representation.
+/// Indexes the i-th basic block in the compiler's vector representation or in a list fixture.
 pub fn xa_air_v_blk_at(blocks: Val, i: i64) -> Val {
-    if vecp(blocks) {
-        al_vec_ref(blocks, i)
-    } else {
+    if pairp(blocks) {
         nth(i, blocks)
+    } else if blocks.is_none() {
+        None
+    } else {
+        al_vec_ref(blocks, i)
     }
 }
 
@@ -3904,12 +3917,14 @@ pub fn xa_air_v_ninsts(insts: Val) -> i64 {
     }
 }
 
-/// Indexes the i-th instruction from either a vector or a list representation.
+/// Indexes the i-th instruction in the compiler's vector representation or in a list fixture.
 pub fn xa_air_v_inst_at(insts: Val, i: i64) -> Val {
-    if vecp(insts) {
-        al_vec_ref(insts, i)
-    } else {
+    if pairp(insts) {
         nth(i, insts)
+    } else if insts.is_none() {
+        None
+    } else {
+        al_vec_ref(insts, i)
     }
 }
 
@@ -4007,15 +4022,25 @@ pub fn xa_air_v_dedup_ints(xs: XaAirIntList) -> XaAirIntList {
     xa_air_v_dedup_ints_loop(xs, None, None)
 }
 
-/// Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key.
+/// Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
 pub fn xa_air_v_has_tag_p(items: Vec<Val>, key: String) -> bool {
     if items.is_none() {
         None
     } else {
         let it = head(items);
-        if (it.to_string() == key) {
-            true
-        } else if (pairp(it) && (head(it).to_string() == key)) {
+        if al_truthy(if pairp(it) {
+            if (head(it).to_string() == key) {
+                true
+            } else {
+                if al_truthy(al_or(string_eq_at(key, 0, "("), || string_eq_at(key, 0, "'"))) {
+                    (it.to_string() == key)
+                } else {
+                    None
+                }
+            }
+        } else {
+            (it.to_string() == key)
+        }) {
             true
         } else {
             xa_air_v_has_tag_p(tail(items), key)
@@ -4029,8 +4054,9 @@ pub fn xa_air_v_get_tag_val(items: Vec<Val>, key: String) -> Val {
         None
     } else {
         let it = head(items);
-        if (pairp(it) && (head(it).to_string() == key) && pairp(tail(it))) {
-            cons(true, nth(1, it))
+        let tail_2 = (if pairp(it) { tail(it) } else { None });
+        if (pairp(tail_2) && (head(it).to_string() == key)) {
+            cons(true, head(tail_2))
         } else {
             xa_air_v_get_tag_val(tail(items), key)
         }
@@ -4305,24 +4331,14 @@ pub fn xa_air_v_val_entry(vname: Val, valtbl: Val) -> Val {
     xa_sb_get_val(vname, valtbl)
 }
 
-/// Looks up an SSA variable's declared AIR type from valtbl.
+/// Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 pub fn xa_air_v_val_type(vname: Val, valtbl: Val) -> Val {
-    let e = xa_air_v_val_entry(vname, valtbl);
-    if e.is_none() {
-        None
-    } else {
-        nth(1, e)
-    }
+    nth(1, xa_air_v_val_entry(vname, valtbl))
 }
 
 /// Looks up an SSA variable's declared refinement facts from valtbl.
 pub fn xa_air_v_val_facts(vname: Val, valtbl: Val) -> Val {
-    let e = xa_air_v_val_entry(vname, valtbl);
-    if e.is_none() {
-        None
-    } else {
-        nth(2, e)
-    }
+    nth(2, xa_air_v_val_entry(vname, valtbl))
 }
 
 /// Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
@@ -4662,60 +4678,53 @@ pub fn xa_air_v_attr_eff_mask(attrs: Val, acc: Val, found_p: Val) -> Val {
     }
 }
 
-/// Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs.
-pub fn xa_air_v_is_safepoint_p(inst: Val, fn_map: Val, priv_p: Val) -> Val {
-    let op = xa_air_inst_op(inst);
-    let opstr = op.to_string();
-    let info = xa_air_op_info(op);
-    let flags = xa_air_v_op_flags(info);
-    let attrs = xa_air_inst_attrs(inst);
+/// Shares the safepoint rules with callers that have already decoded the opcode flags.
+pub fn xa_air_v_safepoint_op_p(inst: Val, opstr: Val, flags: Val, fn_map: Val, priv_p: Val) -> Val {
     if ((opstr == "call") || (opstr == "call.u")) {
         let cname = xa_air_v_callee_name(xa_air_inst_args(inst));
-        if cname.is_none() {
+        let callee = (if cname.is_none() { None } else { xa_sb_get_val(cname, fn_map) });
+        if callee.is_none() {
             true
         } else {
-            let callee = xa_sb_get_val(cname, fn_map);
-            if callee.is_none() {
-                true
-            } else {
-                let ceff = xa_air_fn_effects(callee);
-                if ceff.is_none() {
-                    None
+            let ceff = xa_air_fn_effects(callee);
+            if (!ceff.is_none()) {
+                if (!((ceff & 28) == 0)) {
+                    true
                 } else {
-                    (if (!((ceff & 28) == 0)) { true } else { xa_air_v_has_attr_p(attrs, "safepoint") })
+                    xa_air_v_has_attr_p(xa_air_inst_attrs(inst), "safepoint")
                 }
+            } else {
+                None
             }
         }
     } else if ((opstr == "call.clo") || (opstr == "h.mv.call")) {
         true
     } else if (opstr == "call.rt") {
-        let ng = xa_air_v_get_attr(attrs, "nogc");
-        let aeres = xa_air_v_attr_eff_mask(attrs, 0, None);
-        let aeff = tail(aeres);
-        if (al_truthy(priv_p) &&
-            (!ng.is_none()) &&
-            (!tail(ng).is_none()) &&
-            ((aeff & 28) == 0) &&
-            (xa_air_v_has_attr_p(attrs, "safepoint")).is_none()) {
-            None
-        } else {
+        if priv_p.is_none() {
             true
+        } else {
+            let attrs = xa_air_inst_attrs(inst);
+            let ng = xa_air_v_get_attr(attrs, "nogc");
+            (!((!ng.is_none()) &&
+                (!tail(ng).is_none()) &&
+                ((tail(xa_air_v_attr_eff_mask(attrs, 0, None)) & 28) == 0) &&
+                (xa_air_v_has_attr_p(attrs, "safepoint")).is_none()))
         }
     } else if ((opstr == "l.alloc") || (opstr == "l.alloc.fill")) {
         true
     } else {
-        ((!((flags & 1) == 0)) || ((!((flags & 64) == 0)) || (opstr == "h.arena.exit")))
+        ((!((flags & 65) == 0)) || (opstr == "h.arena.exit"))
     }
 }
 
-/// Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
-pub fn xa_air_v_is_consuming_p(inst: Val) -> Val {
+/// Determines whether an instruction can trigger GC, honoring callee effects and privileged nogc attrs.
+pub fn xa_air_v_is_safepoint_p(inst: Val, fn_map: Val, priv_p: Val) -> Val {
     let op = xa_air_inst_op(inst);
-    let opstr = op.to_string();
-    let info = xa_air_op_info(op);
-    let flags = xa_air_v_op_flags(info);
-    let attrs = xa_air_inst_attrs(inst);
-    let rattr = xa_air_v_get_attr(attrs, "reuse");
+    xa_air_v_safepoint_op_p(inst, op.to_string(), xa_air_v_op_flags(xa_air_op_info(op)), fn_map, priv_p)
+}
+
+/// Determines whether the opcode or its attributes consume a unique operand in place.
+pub fn xa_air_v_consuming_op_p(opstr: Val, flags: Val, attrs: Val) -> Val {
     if (!((flags & 2) == 0)) {
         true
     } else {
@@ -4728,15 +4737,28 @@ pub fn xa_air_v_is_consuming_p(inst: Val) -> Val {
                 if (opstr == "h.rev.reuse") {
                     true
                 } else {
-                    if ((!rattr.is_none()) && (!tail(rattr).is_none())) {
-                        true
+                    if (!attrs.is_none()) {
+                        {
+                            let rattr = xa_air_v_get_attr(attrs, "reuse");
+                            if ((!rattr.is_none()) && (!tail(rattr).is_none())) {
+                                true
+                            } else {
+                                al_or(xa_air_v_in_list_p("reuse", attrs), || xa_air_v_in_list_p(sym("reuse"), attrs))
+                            }
+                        }
                     } else {
-                        al_or(xa_air_v_in_list_p("reuse", attrs), || xa_air_v_in_list_p(sym("reuse"), attrs))
+                        None
                     }
                 }
             }
         }
     }
+}
+
+/// Determines whether an instruction consumes a unique operand in place (reuse flag, op, or attr).
+pub fn xa_air_v_is_consuming_p(inst: Val) -> Val {
+    let op = xa_air_inst_op(inst);
+    xa_air_v_consuming_op_p(op.to_string(), xa_air_v_op_flags(xa_air_op_info(op)), xa_air_inst_attrs(inst))
 }
 
 /// For an SSA value defined by h.refine, returns (parent-var . refined-fact) for refinement-chain walks.
@@ -7656,10 +7678,15 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
         } else {
             0
         };
-        let b8 = (if al_truthy(xa_air_v_is_consuming_p(inst)) { 8 } else { 0 });
-        let b16 = (if al_truthy(xa_air_v_has_fact_p(facts, "unique")) { 16 } else { 0 });
+        let b8 = (if al_truthy(xa_air_v_consuming_op_p(opstr, flags, attrs)) { 8 } else { 0 });
+        let unique_fact_p = xa_air_v_has_fact_p(facts, "unique");
+        let b16 = (if al_truthy(unique_fact_p) { 16 } else { 0 });
         let nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
-        let e4a = xa_air_v_check_facts_list(facts, fn_name, blk_name, src, concat("inst ", opstr), e3);
+        let e4a = if facts.is_none() {
+            e3
+        } else {
+            xa_air_v_check_facts_list(facts, fn_name, blk_name, src, concat("inst ", opstr), e3)
+        };
         let e4 = if (xa_air_v_get_attr(attrs, "ret-guard")).is_none() {
             e4a
         } else {
@@ -7672,14 +7699,14 @@ pub fn xa_air_v_check_insts_struct(insts: Val, i: Val, n: Val, b: Val, seen_non_
             (al_truthy(xa_air_v_has_imm_data_arg_p(args)) &&
                 ((opstr == "l.addr") || (opstr == "l.tag") || (opstr == "l.copy")))) { {
             let ea = xa_air_v_check_unique_const_dsts(dsts, valtbl, fn_name, blk_name, src, e5);
-            if al_truthy(xa_air_v_has_fact_p(facts, "unique")) {
+            if al_truthy(unique_fact_p) {
                 xa_air_v_push_err(ea, fn_name, blk_name, src, concat("Illegal unique fact on ", opstr))
             } else {
                 ea
             }
         } } else { (if (!(al_truthy(xa_air_v_unique_alloc_inst_p(opstr, args, attrs)))) { {
             let ea = xa_air_v_check_unique_nonalloc_dsts(dsts, opstr, valtbl, fn_name, blk_name, src, e5);
-            if al_truthy(xa_air_v_has_fact_p(facts, "unique")) {
+            if al_truthy(unique_fact_p) {
                 xa_air_v_push_err(ea, fn_name, blk_name, src, concat("Illegal unique fact on non-allocating op ", opstr))
             } else {
                 ea
@@ -8052,10 +8079,20 @@ pub fn xa_air_v_catch_edges_insts(insts: Val, i: Val, n: Val, blkidx: Val, acc: 
     }
 }
 
-/// Projects an edge list down to a deduplicated list of successor block IDs.
+/// Projects an edge list to unique successors in first-seen order, without a map for ordinary branches.
 pub fn xa_air_v_edges_to_succs(edges: Val, acc: Val) -> Val {
     if edges.is_none() {
         xa_air_v_dedup_ints(reverse(acc))
+    } else if (acc.is_none() && tail(edges).is_none()) {
+        vec![head(head(edges))]
+    } else if (acc.is_none() && tail(tail(edges)).is_none()) {
+        let first = head(head(edges));
+        let second = head(head(tail(edges)));
+        if (first == second) {
+            vec![first]
+        } else {
+            vec![first, second]
+        }
     } else {
         xa_air_v_edges_to_succs(tail(edges), cons(head(head(edges)), acc))
     }
@@ -9291,11 +9328,8 @@ pub fn xa_air_v_step_young_insts(insts: Val, i: Val, n: Val, yset: Val, valtbl: 
             xa_air_v_check_wb_inst(inst, valtbl, hptrs, yset, emit_p, fn_name, blk_name, errs)
         };
         let kills_y = al_or(
-            xa_air_v_is_safepoint_p(inst, fn_map, priv_p),
-            || (
-                (!((flags & 32) == 0)) ||
-                ((!((flags & 64) == 0)) || ((opstr == "h.arena.enter") || (opstr == "h.arena.exit")))
-            )
+            xa_air_v_safepoint_op_p(inst, opstr, flags, fn_map, priv_p),
+            || ((!((flags & 96) == 0)) || ((opstr == "h.arena.enter") || (opstr == "h.arena.exit")))
         );
         let y1 = (if al_truthy(kills_y) { HashMap::new() } else { yset });
         let y2 = (if ((opstr == "l.alloc") || (opstr == "l.alloc.fill")) { if (pairp(dsts) && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) {

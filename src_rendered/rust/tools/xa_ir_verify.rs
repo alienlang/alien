@@ -3453,10 +3453,27 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             let lo = (disp & 7);
             let bk = xav_vk_get(vk, base);
             let bnfx = xav_nfx_p(nfx, base);
-            let is_ptr_tag = if ((base == 12) && (!(lo == 0))) {
-                true
+            let is_static_tag = if (!prev_ins.is_none()) {
+                if (head(prev_ins) == 15) {
+                    if (nth(1, prev_ins) == base) {
+                        xav_static_data_tag_p(nth(2, prev_ins), disp, code_lbls)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
-                (if (base == 10) { (if (!(lo == 0)) { r10_alloc } else { None }) } else { None })
+                None
+            };
+            let is_ptr_tag = if al_truthy(is_static_tag) {
+                is_static_tag
+            } else {
+                if ((base == 12) && (!(lo == 0))) {
+                    true
+                } else {
+                    (if (base == 10) { (if (!(lo == 0)) { r10_alloc } else { None }) } else { None })
+                }
             };
             let k = (if al_truthy(is_ptr_tag) { 1 } else { (if ((base == 12) && (lo == 0)) { 2 } else { (if (bk == 2) { 2 } else { (if (!(lo == 0)) { 2 } else { (if (al_truthy(bnfx) && (!(disp == 0))) { 2 } else { (if (bk == 1) { 1 } else { 3 }) }) }) }) }) });
             let dnfx = if al_truthy(is_ptr_tag) {

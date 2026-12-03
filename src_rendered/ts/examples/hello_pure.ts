@@ -109,7 +109,7 @@ export namespace adt.core {
 
 }
 
-import adt = adt.core;
+// local namespace alias adt -> adt.core
 
 /** Fixed-element integer vector representing one agent's `(index, index^2)` entry. */
 export type EntryVec = readonly bigint[];
@@ -204,9 +204,9 @@ export function demo(): unknown {
   const seedVal = applyTwice(((n) => {
     return (n + 1n);
   }), head(seedPair));
-  const boxed = adt.makeBox(clampPos(seedVal));
-  const optHit = adt.Some(adt.Ok(adt.boxVal(boxed)));
-  const optMiss = adt.None();
+  const boxed = adt.core.makeBox(clampPos(seedVal));
+  const optHit = adt.core.Some(adt.core.Ok(adt.core.boxVal(boxed)));
+  const optMiss = adt.core.None();
   const defaults: ScoreMap = new Map([["fallback", 7n]]);
   const fallback = defaultScore(defaults, "fallback");
   const arenaRes = (() => {
@@ -214,8 +214,8 @@ export function demo(): unknown {
     const m1: ReadonlyMap<string, EntryVec> = buildUniqueIndex(0n, 100n, m0); // !unique
     const origCnt = al_len(m1);
     const m2: ReadonlyMap<string, EntryVec> = mapDel(m1, "agent-0"); // !unique
-    const sScore = adt.scoreResult(optHit);
-    const sNone = adt.unwrapOr(optMiss, fallback);
+    const sScore = adt.core.scoreResult(optHit);
+    const sNone = adt.core.unwrapOr(optMiss, fallback);
     const [cnt, id, sq] = stats(m2, "agent-42");
     return [origCnt, cnt, id, sq, sScore, sNone];
   })();

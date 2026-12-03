@@ -54,7 +54,7 @@ xa_air_rt_parse_ty(X) ->
 xa_air_rt_rev_map_vars(Vnames, Acc) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rt_rev_map_vars(al_cdr(Vnames), [[var, al_car(Vnames)] | Acc])
+        false -> xa_air_rt_rev_map_vars(al_cdr(Vnames), al_cons([var, al_car(Vnames)], Acc))
     end.
 
 %% Tail-recursive equality membership check for small Stage-0 slot-ID and symbol lists.
@@ -73,7 +73,7 @@ xa_air_rt_del_sym_loop(Xs, Nm, Acc) ->
         true -> lists:reverse(Acc);
         false -> case (al_car(Xs) =:= Nm) of
             true -> xa_air_rt_del_sym_loop(al_cdr(Xs), Nm, Acc);
-            false -> xa_air_rt_del_sym_loop(al_cdr(Xs), Nm, [al_car(Xs) | Acc])
+            false -> xa_air_rt_del_sym_loop(al_cdr(Xs), Nm, al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -243,12 +243,12 @@ xa_air_rt_fresh_name_loop(Pfx, Id, Used) ->
 %% Allocates a collision-free SSA value name with the given prefix and advances the value counter.
 xa_air_rt_fresh_val(Pfx, St) ->
     R = xa_air_rt_fresh_name_loop(Pfx, xa_air_rt_st_vid(St), xa_air_rt_st_used(St)),
-    [al_nth(0, R) | xa_air_rt_st_set_ids(St, al_nth(1, R), xa_air_rt_st_bid(St), al_nth(2, R))].
+    al_cons(al_nth(0, R), xa_air_rt_st_set_ids(St, al_nth(1, R), xa_air_rt_st_bid(St), al_nth(2, R))).
 
 %% Allocates a collision-free basic block label with the given prefix and advances the block counter.
 xa_air_rt_fresh_blk(Pfx, St) ->
     R = xa_air_rt_fresh_name_loop(Pfx, xa_air_rt_st_bid(St), xa_air_rt_st_used(St)),
-    [al_nth(0, R) | xa_air_rt_st_set_ids(St, xa_air_rt_st_vid(St), al_nth(1, R), al_nth(2, R))].
+    al_cons(al_nth(0, R), xa_air_rt_st_set_ids(St, xa_air_rt_st_vid(St), al_nth(1, R), al_nth(2, R))).
 
 %% Opens a new basic block with empty instruction list, ready to receive lowered AIR instructions.
 xa_air_rt_open_blk(Bname, Bparams, Battrs, St) ->
@@ -261,7 +261,7 @@ xa_air_rt_push_inst(Ins, St) ->
         false ->
             al_vec([
                 al_at(St, 0),
-                [Ins | al_at(St, 1)],
+                al_cons(Ins, al_at(St, 1)),
                 al_at(St, 2),
                 al_at(St, 3),
                 al_at(St, 4),
@@ -282,7 +282,7 @@ xa_air_rt_close_blk(Term, St) ->
                 Term,
                 xa_air_rt_st_battrs(St)
             ],
-            xa_air_rt_st_set_blk(St, nil, nil, nil, nil, nil, [Fb | xa_air_rt_st_fblks(St)])
+            xa_air_rt_st_set_blk(St, nil, nil, nil, nil, nil, al_cons(Fb, xa_air_rt_st_fblks(St)))
     end.
 
 %% Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
@@ -293,9 +293,9 @@ xa_air_rt_emit1_attrs(Pfx, Ty, Op, Args, Attrs, St) ->
     Ins = xa_air_mk_inst([[Vn, Ty]], Op, Args, nil, nil, Attrs),
     Insts = case al_null(al_at(St, 6)) of
         true -> al_at(St, 1);
-        false -> [Ins | al_at(St, 1)]
+        false -> al_cons(Ins, al_at(St, 1))
     end,
-    [[[var, Vn] | Ty] | al_vec([al_nth(1, R), Insts, al_at(St, 2), al_at(St, 3), al_at(St, 4), al_nth(2, R), al_at(St, 6)])].
+    al_cons(al_cons([var, Vn], Ty), al_vec([al_nth(1, R), Insts, al_at(St, 2), al_at(St, 3), al_at(St, 4), al_nth(2, R), al_at(St, 6)])).
 
 %% Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
 xa_air_rt_emit1(Pfx, Ty, Op, Args, St) ->
@@ -315,7 +315,7 @@ xa_air_rt_bind_slot(Nm, Ty, Op, St) ->
     Env = xa_sb_put(Nm, Sid, xa_air_rt_st_env(St)),
     Stys = xa_sb_put(Sid, Ty, xa_air_rt_st_stys(St)),
     Svals = xa_sb_put(Sid, Op, xa_air_rt_st_svals(St)),
-    Asids = [Sid | xa_air_rt_st_asids(St)],
+    Asids = al_cons(Sid, xa_air_rt_st_asids(St)),
     xa_air_rt_st_set_vars(St, al_wrap((Sid + 1)), Env, Stys, Svals, Asids).
 
 %% Collects identifier names introduced by a let/let*/let-mv binding list for shadowing analysis.
@@ -330,7 +330,7 @@ xa_air_rt_extract_bindings_names(Bs, Acc) ->
                     xa_air_rt_extract_bindings_names(
                         al_cdr(Bs),
                         case is_list(Nm) of
-                            true -> [Nm | Acc];
+                            true -> al_cons(Nm, Acc);
                             false -> Acc
                         end
                     );
@@ -369,7 +369,7 @@ xa_air_rt_scan_mut_loop(Wl, SidsRev, Seen) ->
                             false -> al_cdr(H)
                         end,
                         case ((not (Sid =:= nil orelse Sid =:= [])) andalso al_null(xa_air_rt_in_list_p(Sid, Seen))) of
-                            true -> xa_air_rt_scan_mut_loop(Rem, [Sid | SidsRev], [Sid | Seen]);
+                            true -> xa_air_rt_scan_mut_loop(Rem, al_cons(Sid, SidsRev), al_cons(Sid, Seen));
                             false -> xa_air_rt_scan_mut_loop(Rem, SidsRev, Seen)
                         end;
                         false -> case ((Hd =:= "let") orelse (Hd =:= "let*")) of
@@ -386,11 +386,11 @@ xa_air_rt_scan_mut_loop(Wl, SidsRev, Seen) ->
                                 xa_air_rt_scan_mut_loop(Wl1_1, SidsRev, Seen);
                                 false -> case (Hd =:= "if") of
                                     true -> W0 = case (xa_list_len(Form) >= 4) of
-                                        true -> [[al_nth(3, Form) | Env] | Rem];
+                                        true -> al_cons(al_cons(al_nth(3, Form), Env), Rem);
                                         false -> Rem
                                     end,
                                     W1 = case (xa_list_len(Form) >= 3) of
-                                        true -> [[al_nth(2, Form) | Env] | W0];
+                                        true -> al_cons(al_cons(al_nth(2, Form), Env), W0);
                                         false -> W0
                                     end,
                                     xa_air_rt_scan_mut_loop(W1, SidsRev, Seen);
@@ -417,7 +417,7 @@ xa_air_rt_scan_mut_loop(Wl, SidsRev, Seen) ->
 xa_air_rt_push_forms_acc(Xs, Env, Acc, Wl) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_rev_prepend(Acc, Wl);
-        false -> xa_air_rt_push_forms_acc(al_cdr(Xs), Env, [[al_car(Xs) | Env] | Acc], Wl)
+        false -> xa_air_rt_push_forms_acc(al_cdr(Xs), Env, al_cons(al_cons(al_car(Xs), Env), Acc), Wl)
     end.
 
 %% Enqueues a sequence of AST forms under one scan environment onto the mutation-scan worklist.
@@ -451,7 +451,7 @@ xa_air_rt_parse_param_list(Pforms, Acc) ->
                 false ->
                     Nm = xa_air_ident_str(al_nth(0, P)),
                     Ty = xa_air_rt_parse_ty(al_nth(1, P)),
-                    xa_air_rt_parse_param_list(al_cdr(Pforms), [[Nm, Ty, nil] | Acc])
+                    xa_air_rt_parse_param_list(al_cdr(Pforms), al_cons([Nm, Ty, nil], Acc))
             end
     end.
 
@@ -459,7 +459,7 @@ xa_air_rt_parse_param_list(Pforms, Acc) ->
 xa_air_rt_parse_ret_list(Rforms, Acc) ->
     case (Rforms =:= nil orelse Rforms =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rt_parse_ret_list(al_cdr(Rforms), [xa_air_rt_parse_ty(al_car(Rforms)) | Acc])
+        false -> xa_air_rt_parse_ret_list(al_cdr(Rforms), al_cons(xa_air_rt_parse_ty(al_car(Rforms)), Acc))
     end.
 
 %% Extracts string label aliases from an (entry ...) routine attribute.
@@ -469,7 +469,7 @@ xa_air_rt_parse_entry_names(Xs, Acc) ->
         false ->
             S = xa_air_rt_lbl_str(al_car(Xs)),
             case is_list(S) of
-                true -> xa_air_rt_parse_entry_names(al_cdr(Xs), [S | Acc]);
+                true -> xa_air_rt_parse_entry_names(al_cdr(Xs), al_cons(S, Acc));
                 false -> error("xa-air-rt: invalid entry alias name")
             end
     end.
@@ -481,12 +481,16 @@ xa_air_rt_parse_attrs(Xs, Acc) ->
         false ->
             A = al_car(Xs),
             case (is_atom(A) orelse is_list(A)) of
-                true -> xa_air_rt_parse_attrs(al_cdr(Xs), [xa_air_rt_kw_str(A) | Acc]);
+                true -> xa_air_rt_parse_attrs(al_cdr(Xs), al_cons(xa_air_rt_kw_str(A), Acc));
                 false -> case ((is_list(A) andalso A =/= []) andalso al_truthy(xa_air_proper_list_p(A))) of
                     true -> Hd = xa_air_rt_kw_str(al_car(A)),
                     case (Hd =:= "entry") of
-                        true -> xa_air_rt_parse_attrs(al_cdr(Xs), [["entry" | xa_air_rt_parse_entry_names(al_cdr(A), nil)] | Acc]);
-                        false -> xa_air_rt_parse_attrs(al_cdr(Xs), [[Hd | al_cdr(A)] | Acc])
+                        true ->
+                            xa_air_rt_parse_attrs(
+                                al_cdr(Xs),
+                                al_cons(al_cons("entry", xa_air_rt_parse_entry_names(al_cdr(A), nil)), Acc)
+                            );
+                        false -> xa_air_rt_parse_attrs(al_cdr(Xs), al_cons(al_cons(Hd, al_cdr(A)), Acc))
                     end;
                     false -> error("xa-air-rt: invalid routine attr")
                 end
@@ -632,7 +636,7 @@ xa_air_rt_s_params(Ps, Env, AbiRev, PtrRev) ->
             case (not al_null(xa_sb_get(Nm, Env))) of
                 true -> error(("Alien-S: duplicate parameter " ++ Nm));
                 false -> case (Ty =:= i64) of
-                    true -> xa_air_rt_s_params(al_cdr(Ps), xa_sb_put(Nm, i64, Env), [P | AbiRev], PtrRev);
+                    true -> xa_air_rt_s_params(al_cdr(Ps), xa_sb_put(Nm, i64, Env), al_cons(P, AbiRev), PtrRev);
                     false -> case ((Ty =:= [slice, u8]) orelse (Ty =:= [slice, u8, mut])) of
                         true -> Base = al_sym(("xa-s-base-" ++ Nm)),
                         Len = al_sym(("xa-s-len-" ++ Nm)),
@@ -641,8 +645,8 @@ xa_air_rt_s_params(Ps, Env, AbiRev, PtrRev) ->
                         xa_air_rt_s_params(
                             al_cdr(Ps),
                             xa_sb_put(Nm, [Ptr, Len, Mut], Env),
-                            [[Len, i64] | [[Base, i64] | AbiRev]],
-                            [[Ptr, ptr, ['i64->ptr', Base]] | PtrRev]
+                            [[Len, i64] | al_cons([Base, i64], AbiRev)],
+                            al_cons([Ptr, ptr, ['i64->ptr', Base]], PtrRev)
                         );
                         false -> error("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter")
                     end
@@ -671,13 +675,13 @@ xa_air_rt_s_fact_add(Fs, A, B, C) ->
 %% Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
 xa_air_rt_s_fact_add_loop(Fs, Xs, A, B, C, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [[A, B, C] | Fs];
+        true -> al_cons([A, B, C], Fs);
         false -> case ((al_nth(0, al_car(Xs)) =:= A) andalso (al_nth(1, al_car(Xs)) =:= B)) of
             true -> case (al_nth(2, al_car(Xs)) =< C) of
                 true -> Fs;
-                false -> xa_rev_prepend(Acc, [[A, B, C] | al_cdr(Xs)])
+                false -> xa_rev_prepend(Acc, al_cons([A, B, C], al_cdr(Xs)))
             end;
-            false -> xa_air_rt_s_fact_add_loop(Fs, al_cdr(Xs), A, B, C, [al_car(Xs) | Acc])
+            false -> xa_air_rt_s_fact_add_loop(Fs, al_cdr(Xs), A, B, C, al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -695,7 +699,7 @@ xa_air_rt_s_fact_add_all(Fs, Xs) ->
 %% One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
 xa_air_rt_s_relax(Cs, Dist, Changed) ->
     case (Cs =:= nil orelse Cs =:= []) of
-        true -> [Changed | Dist];
+        true -> al_cons(Changed, Dist);
         false ->
             C = al_car(Cs),
             Db = xa_sb_get_val(al_nth(1, C), Dist),
@@ -766,7 +770,7 @@ xa_air_rt_s_rev(Fs, Acc) ->
         false ->
             xa_air_rt_s_rev(
                 al_cdr(Fs),
-                [[al_nth(1, al_car(Fs)), al_nth(0, al_car(Fs)), al_nth(2, al_car(Fs))] | Acc]
+                al_cons([al_nth(1, al_car(Fs)), al_nth(0, al_car(Fs)), al_nth(2, al_car(Fs))], Acc)
             )
     end.
 
@@ -779,13 +783,13 @@ xa_air_rt_s_atoms(Fs, Acc) ->
             B = al_nth(1, al_car(Fs)),
             Acc1 = case al_truthy(xa_air_rt_in_list_p(A, Acc)) of
                 true -> Acc;
-                false -> [A | Acc]
+                false -> al_cons(A, Acc)
             end,
             xa_air_rt_s_atoms(
                 al_cdr(Fs),
                 case al_truthy(xa_air_rt_in_list_p(B, Acc1)) of
                     true -> Acc1;
-                    false -> [B | Acc1]
+                    false -> al_cons(B, Acc1)
                 end
             )
     end.
@@ -794,7 +798,7 @@ xa_air_rt_s_atoms(Fs, Acc) ->
 xa_air_rt_s_src_edges(Atoms, Src, Acc) ->
     case (Atoms =:= nil orelse Atoms =:= []) of
         true -> Acc;
-        false -> xa_air_rt_s_src_edges(al_cdr(Atoms), Src, [[al_car(Atoms), Src, 0] | Acc])
+        false -> xa_air_rt_s_src_edges(al_cdr(Atoms), Src, al_cons([al_car(Atoms), Src, 0], Acc))
     end.
 
 %% Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
@@ -813,13 +817,13 @@ xa_air_rt_s_split(Fs, X, Ins, Outs, Rest) ->
                 X,
                 Ins,
                 Outs,
-                [[xa_air_rt_s_zero(), xa_air_rt_s_zero(), al_nth(2, al_car(Fs))] | Rest]
+                al_cons([xa_air_rt_s_zero(), xa_air_rt_s_zero(), al_nth(2, al_car(Fs))], Rest)
             );
             false -> case (al_nth(1, al_car(Fs)) =:= X) of
-                true -> xa_air_rt_s_split(al_cdr(Fs), X, [al_car(Fs) | Ins], Outs, Rest);
+                true -> xa_air_rt_s_split(al_cdr(Fs), X, al_cons(al_car(Fs), Ins), Outs, Rest);
                 false -> case (al_nth(0, al_car(Fs)) =:= X) of
-                    true -> xa_air_rt_s_split(al_cdr(Fs), X, Ins, [al_car(Fs) | Outs], Rest);
-                    false -> xa_air_rt_s_split(al_cdr(Fs), X, Ins, Outs, [al_car(Fs) | Rest])
+                    true -> xa_air_rt_s_split(al_cdr(Fs), X, Ins, al_cons(al_car(Fs), Outs), Rest);
+                    false -> xa_air_rt_s_split(al_cdr(Fs), X, Ins, Outs, al_cons(al_car(Fs), Rest))
                 end
             end
         end
@@ -941,7 +945,7 @@ xa_air_rt_s_common(Xs, Ys, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
         false -> case al_truthy(xa_air_rt_in_list_p(al_car(Xs), Ys)) of
-            true -> xa_air_rt_s_common(al_cdr(Xs), Ys, [al_car(Xs) | Acc]);
+            true -> xa_air_rt_s_common(al_cdr(Xs), Ys, al_cons(al_car(Xs), Acc));
             false -> xa_air_rt_s_common(al_cdr(Xs), Ys, Acc)
         end
     end.
@@ -978,7 +982,7 @@ xa_air_rt_s_mentions_p(Stk, Names) ->
                 false -> xa_air_rt_s_mentions_p(al_cdr(Stk), Names)
             end;
             false -> case al_pairp(al_car(Stk)) of
-                true -> xa_air_rt_s_mentions_p([al_car(al_car(Stk)) | [al_cdr(al_car(Stk)) | al_cdr(Stk)]], Names);
+                true -> xa_air_rt_s_mentions_p([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Names);
                 false -> xa_air_rt_s_mentions_p(al_cdr(Stk), Names)
             end
         end
@@ -998,10 +1002,10 @@ xa_air_rt_s_assigned(Stk, Acc) ->
                     al_cdr(Stk),
                     case al_truthy(xa_air_rt_in_list_p(Nm, Acc)) of
                         true -> Acc;
-                        false -> [Nm | Acc]
+                        false -> al_cons(Nm, Acc)
                     end
                 );
-                false -> xa_air_rt_s_assigned([al_car(al_car(Stk)) | [al_cdr(al_car(Stk)) | al_cdr(Stk)]], Acc)
+                false -> xa_air_rt_s_assigned([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Acc)
             end
         end
     end.
@@ -1063,11 +1067,11 @@ xa_air_rt_s_syms(Stk, Acc) ->
                 al_cdr(Stk),
                 case (al_null(al_car(Stk)) orelse al_truthy(xa_air_rt_in_list_p(al_car(Stk), Acc))) of
                     true -> Acc;
-                    false -> [al_car(Stk) | Acc]
+                    false -> al_cons(al_car(Stk), Acc)
                 end
             );
             false -> case al_pairp(al_car(Stk)) of
-                true -> xa_air_rt_s_syms([al_car(al_car(Stk)) | [al_cdr(al_car(Stk)) | al_cdr(Stk)]], Acc);
+                true -> xa_air_rt_s_syms([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Acc);
                 false -> xa_air_rt_s_syms(al_cdr(Stk), Acc)
             end
         end
@@ -1083,14 +1087,14 @@ xa_air_rt_s_flow_syms(Stk, Acc) ->
                 al_cdr(Stk),
                 case (al_null(al_car(Stk)) orelse al_truthy(xa_air_rt_in_list_p(al_car(Stk), Acc))) of
                     true -> Acc;
-                    false -> [al_car(Stk) | Acc]
+                    false -> al_cons(al_car(Stk), Acc)
                 end
             );
             false -> case (al_pairp(al_car(Stk)) andalso
                 al_truthy(xa_air_rt_in_list_p(al_car(al_car(Stk)), [at, 'at-unchecked', 'load-u64']))) of
                 true -> xa_air_rt_s_flow_syms(al_cdr(Stk), Acc);
                 false -> case al_pairp(al_car(Stk)) of
-                    true -> xa_air_rt_s_flow_syms([al_car(al_car(Stk)) | [al_cdr(al_car(Stk)) | al_cdr(Stk)]], Acc);
+                    true -> xa_air_rt_s_flow_syms([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Acc);
                     false -> xa_air_rt_s_flow_syms(al_cdr(Stk), Acc)
                 end
             end
@@ -1109,15 +1113,15 @@ xa_air_rt_s_value_syms(Stk, Acc) ->
                     al_cdr(Stk),
                     case ((X =:= nil orelse X =:= []) orelse al_truthy(xa_air_rt_in_list_p(X, Acc))) of
                         true -> Acc;
-                        false -> [X | Acc]
+                        false -> al_cons(X, Acc)
                     end
                 );
                 false -> case (al_truthy(xa_air_rt_s_form_p(X, 2)) andalso (al_car(X) =:= len)) of
-                    true -> xa_air_rt_s_value_syms([al_nth(1, X) | al_cdr(Stk)], Acc);
+                    true -> xa_air_rt_s_value_syms(al_cons(al_nth(1, X), al_cdr(Stk)), Acc);
                     false -> case (al_truthy(xa_air_rt_s_form_p(X, 3)) andalso ((al_car(X) =:= '+') orelse (al_car(X) =:= '-'))) of
-                        true -> xa_air_rt_s_value_syms([al_nth(1, X) | [al_nth(2, X) | al_cdr(Stk)]], Acc);
+                        true -> xa_air_rt_s_value_syms([al_nth(1, X) | al_cons(al_nth(2, X), al_cdr(Stk))], Acc);
                         false -> case (al_truthy(xa_air_rt_s_form_p(X, 4)) andalso (al_car(X) =:= 'if')) of
-                            true -> xa_air_rt_s_value_syms([al_nth(2, X) | [al_nth(3, X) | al_cdr(Stk)]], Acc);
+                            true -> xa_air_rt_s_value_syms([al_nth(2, X) | al_cons(al_nth(3, X), al_cdr(Stk))], Acc);
                             false -> xa_air_rt_s_value_syms(al_cdr(Stk), Acc)
                         end
                     end
@@ -1128,10 +1132,10 @@ xa_air_rt_s_value_syms(Stk, Acc) ->
 %% Adds the symbols of xs missing from rel; returns (changed . rel).
 xa_air_rt_s_rel_add(Xs, Rel, Changed) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [Changed | Rel];
+        true -> al_cons(Changed, Rel);
         false -> case al_truthy(xa_air_rt_in_list_p(al_car(Xs), Rel)) of
             true -> xa_air_rt_s_rel_add(al_cdr(Xs), Rel, Changed);
-            false -> xa_air_rt_s_rel_add(al_cdr(Xs), [al_car(Xs) | Rel], true)
+            false -> xa_air_rt_s_rel_add(al_cdr(Xs), al_cons(al_car(Xs), Rel), true)
         end
     end.
 
@@ -1153,14 +1157,14 @@ xa_air_rt_s_rel_flow(X, E, Rel, Changed) ->
         true -> xa_air_rt_s_rel_add(Xs, Rel, Changed);
         false -> case al_truthy(xa_air_rt_s_rel_any_p(Xs, Rel)) of
             true -> xa_air_rt_s_rel_add([X], Rel, Changed);
-            false -> [Changed | Rel]
+            false -> al_cons(Changed, Rel)
         end
     end.
 
 %% Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
 xa_air_rt_s_rel_binds(Bs, Rel, Changed) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
-        true -> [Changed | Rel];
+        true -> al_cons(Changed, Rel);
         false -> case (al_truthy(xa_air_rt_s_form_p(al_car(Bs), 3)) andalso is_atom(al_car(al_car(Bs)))) of
             true -> R = xa_air_rt_s_rel_flow(al_car(al_car(Bs)), al_nth(2, al_car(Bs)), Rel, Changed),
             xa_air_rt_s_rel_binds(al_cdr(Bs), al_cdr(R), al_car(R));
@@ -1173,7 +1177,7 @@ xa_air_rt_s_rel_binds(Bs, Rel, Changed) ->
 %% one. Returns (changed . rel).
 xa_air_rt_s_rel_pass(Stk, Rel, Changed) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> [Changed | Rel];
+        true -> al_cons(Changed, Rel);
         false ->
             F = al_car(Stk),
             case (not ((is_list(F) andalso F =/= []) andalso al_truthy(xa_air_proper_list_p(F)))) of
@@ -1192,9 +1196,9 @@ xa_air_rt_s_rel_pass(Stk, Rel, Changed) ->
                                     true -> Xs = xa_air_rt_s_flow_syms(al_cdr(F), nil),
                                     case al_truthy(xa_air_rt_s_rel_any_p(Xs, Rel)) of
                                         true -> xa_air_rt_s_rel_add(Xs, Rel, Changed);
-                                        false -> [Changed | Rel]
+                                        false -> al_cons(Changed, Rel)
                                     end;
-                                    false -> [Changed | Rel]
+                                    false -> al_cons(Changed, Rel)
                                 end
                             end
                         end
@@ -1234,7 +1238,7 @@ xa_air_rt_s_slice_syms(Ps, Acc) ->
         false -> case (al_truthy(xa_air_rt_s_form_p(al_car(Ps), 2)) andalso
             al_pairp(al_nth(1, al_car(Ps))) andalso
             is_atom(al_car(al_car(Ps)))) of
-            true -> xa_air_rt_s_slice_syms(al_cdr(Ps), [al_car(al_car(Ps)) | Acc]);
+            true -> xa_air_rt_s_slice_syms(al_cdr(Ps), al_cons(al_car(al_car(Ps)), Acc));
             false -> xa_air_rt_s_slice_syms(al_cdr(Ps), Acc)
         end
     end.
@@ -1273,14 +1277,14 @@ xa_air_rt_s_small_lit(X) ->
 %% Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal.
 xa_air_rt_s_lin_atom(X, Env) ->
     case (not al_null(xa_air_rt_s_small_lit(X))) of
-        true -> [xa_air_rt_s_zero() | X];
+        true -> al_cons(xa_air_rt_s_zero(), X);
         false -> case is_atom(X) of
             true -> E = case (X =:= nil orelse X =:= []) of
                 true -> nil;
                 false -> xa_sb_get(symbol_to_string(X), Env)
             end,
             case ((not (E =:= nil orelse E =:= [])) andalso (al_cdr(E) =:= i64)) of
-                true -> [symbol_to_string(X) | 0];
+                true -> al_cons(symbol_to_string(X), 0);
                 false -> nil
             end;
             false -> case (al_truthy(xa_air_rt_s_form_p(X, 2)) andalso (al_car(X) =:= len) andalso is_atom(al_nth(1, X))) of
@@ -1289,7 +1293,7 @@ xa_air_rt_s_lin_atom(X, Env) ->
                     false -> xa_sb_get(symbol_to_string(al_nth(1, X)), Env)
                 end,
                 case ((not (E_1 =:= nil orelse E_1 =:= [])) andalso al_pairp(al_cdr(E_1))) of
-                    true -> [symbol_to_string(al_nth(1, al_cdr(E_1))) | 0];
+                    true -> al_cons(symbol_to_string(al_nth(1, al_cdr(E_1))), 0);
                     false -> nil
                 end;
                 false -> nil
@@ -1310,23 +1314,23 @@ xa_air_rt_s_lin_peel(X, Ks) ->
             case (not (Kr =:= nil orelse Kr =:= [])) of
                 true -> xa_air_rt_s_lin_peel(
                     al_nth(1, X),
-                    [case (al_car(X) =:= '+') of
+                    al_cons(case (al_car(X) =:= '+') of
                         true -> Kr;
                         false -> (0 - Kr)
-                    end | Ks]
+                    end, Ks)
                 );
                 false -> case (not (Kl =:= nil orelse Kl =:= [])) of
-                    true -> xa_air_rt_s_lin_peel(al_nth(2, X), [Kl | Ks]);
-                    false -> [X | Ks]
+                    true -> xa_air_rt_s_lin_peel(al_nth(2, X), al_cons(Kl, Ks));
+                    false -> al_cons(X, Ks)
                 end
             end;
-        false -> [X | Ks]
+        false -> al_cons(X, Ks)
     end.
 
 %% Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
 xa_air_rt_s_lin_sum(Fs, P, K, Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
-        true -> [P | K];
+        true -> al_cons(P, K);
         false -> K1 = (K + al_car(Ks)),
         case (al_truthy(xa_air_rt_s_small_p(K1)) andalso al_truthy(xa_air_rt_s_room_p(Fs, P, K1))) of
             true -> xa_air_rt_s_lin_sum(Fs, P, K1, al_cdr(Ks));
@@ -1386,7 +1390,7 @@ xa_air_rt_s_cmp_facts(Op, A, B, Pol, Env, Fs) ->
 xa_air_rt_s_cmp_facts_lin(Op, A, B, Pol, Env, Fs) ->
     La = xa_air_rt_s_rel_lin(A, Env, Fs),
     Lb = xa_air_rt_s_rel_lin(B, Env, Fs),
-    Z = [xa_air_rt_s_zero() | 0],
+    Z = al_cons(xa_air_rt_s_zero(), 0),
     case (Op =:= '<') of
         true -> case al_truthy(Pol) of
             true -> xa_air_rt_s_fact_lin(Fs, La, Lb, -1);
@@ -1519,7 +1523,7 @@ xa_air_rt_s_provable(Fs, Cands, Acc) ->
                 Fs,
                 al_cdr(Cands),
                 case al_truthy(xa_air_rt_s_prove(Fs, al_nth(0, C), al_nth(1, C), al_nth(2, C))) of
-                    true -> [C | Acc];
+                    true -> al_cons(C, Acc);
                     false -> Acc
                 end
             )
@@ -1581,7 +1585,13 @@ xa_air_rt_s_loop_cands(Xs, Fs, Assigned, Acc) ->
 xa_air_rt_s_brk_elim(Brk, Old, Names, Acc) ->
     case ((Brk =:= Old) orelse (not (is_list(Brk) andalso Brk =/= []))) of
         true -> xa_rev_prepend(Acc, Brk);
-        false -> xa_air_rt_s_brk_elim(al_cdr(Brk), Old, Names, [xa_air_rt_s_elim_all(al_car(Brk), Names) | Acc])
+        false ->
+            xa_air_rt_s_brk_elim(
+                al_cdr(Brk),
+                Old,
+                Names,
+                al_cons(xa_air_rt_s_elim_all(al_car(Brk), Names), Acc)
+            )
     end.
 
 %% Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
@@ -1604,7 +1614,7 @@ xa_air_rt_s_bool_args(Xs, Pol, Env, Fs, Acc) ->
                 Pol,
                 Env,
                 xa_air_rt_s_cond_facts(al_car(Xs), Pol, Env, Fs),
-                [E | Acc]
+                al_cons(E, Acc)
             )
     end.
 
@@ -1613,25 +1623,25 @@ xa_air_rt_s_expr_type(X, Env, Fs) ->
     case (is_number(X) andalso (not is_float(X))) of
         true -> case ((X < -9223372036854775808) orelse (X > 9223372036854775807)) of
             true -> error("Alien-S: i64 literal out of range");
-            false -> [i64 | X]
+            false -> al_cons(i64, X)
         end;
         false -> case is_atom(X) of
             true -> case (xa_air_rt_s_binding(X, Env) =:= i64) of
-                true -> [i64 | X];
+                true -> al_cons(i64, X);
                 false -> error("Alien-S: a slice isn't a scalar; use len or at")
             end;
             false -> case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
                 true -> Op = al_car(X),
                 case ((Op =:= len) andalso al_truthy(xa_air_rt_s_form_p(X, 2))) of
-                    true -> [i64 | al_nth(1, xa_air_rt_s_slice(al_nth(1, X), Env))];
+                    true -> al_cons(i64, al_nth(1, xa_air_rt_s_slice(al_nth(1, X), Env)));
                     false -> case ((Op =:= at) andalso al_truthy(xa_air_rt_s_form_p(X, 3))) of
                         true -> Sl = xa_air_rt_s_slice(al_nth(1, X), Env),
                         Idx = xa_air_rt_s_expr(al_nth(2, X), i64, Env, Fs),
                         Mode = xa_air_rt_s_check_mode(al_nth(2, X), Sl, 1, Env, Fs),
-                        [i64 | case (Mode =:= none) of
+                        al_cons(i64, case (Mode =:= none) of
     true -> [zext, i64, [load, i8, al_car(Sl), Idx]];
     false -> ['xa-s-byte-at', Mode, al_car(Sl), al_nth(1, Sl), Idx]
-end];
+end);
                         false -> case ((Op =:= 'at-unchecked') andalso al_truthy(xa_air_rt_s_form_p(X, 3))) of
                             true -> Sl_1 = xa_air_rt_s_slice(al_nth(1, X), Env),
                             Idx_1 = xa_air_rt_s_expr(al_nth(2, X), i64, Env, Fs),
@@ -1640,10 +1650,10 @@ end];
                                 true -> Sl_2 = xa_air_rt_s_slice(al_nth(1, X), Env),
                                 Idx_2 = xa_air_rt_s_expr(al_nth(2, X), i64, Env, Fs),
                                 Mode_1 = xa_air_rt_s_check_mode(al_nth(2, X), Sl_2, 8, Env, Fs),
-                                [i64 | case (Mode_1 =:= none) of
+                                al_cons(i64, case (Mode_1 =:= none) of
     true -> [load, i64, al_car(Sl_2), Idx_2];
     false -> ['xa-s-load-u64', Mode_1, al_car(Sl_2), al_nth(1, Sl_2), Idx_2]
-end];
+end);
                                 false -> case ((Op =:= ctz) andalso al_truthy(xa_air_rt_s_form_p(X, 2))) of
                                     true -> [i64 | [ctz, xa_air_rt_s_expr(al_nth(1, X), i64, Env, Fs)]];
                                     false -> case ((Op =:= 'if') andalso al_truthy(xa_air_rt_s_form_p(X, 4))) of
@@ -1652,7 +1662,7 @@ end];
                                         B = xa_air_rt_s_expr(al_nth(3, X), i64, Env, xa_air_rt_s_cond_facts(al_nth(1, X), nil, Env, Fs)),
                                         [i64 | ['if', C, A, B]];
                                         false -> case (((Op =:= 'and') orelse (Op =:= 'or')) andalso (xa_list_len(X) >= 2)) of
-                                            true -> [bool | [Op | xa_air_rt_s_bool_args(al_cdr(X), (Op =:= 'and'), Env, Fs, nil)]];
+                                            true -> [bool | al_cons(Op, xa_air_rt_s_bool_args(al_cdr(X), (Op =:= 'and'), Env, Fs, nil))];
                                             false -> case ((Op =:= 'not') andalso al_truthy(xa_air_rt_s_form_p(X, 2))) of
                                                 true -> [bool | ['not', xa_air_rt_s_expr(al_nth(1, X), bool, Env, Fs)]];
                                                 false -> case (al_truthy(xa_air_rt_s_form_p(X, 3)) andalso al_truthy(xa_air_rt_s_binop_p(Op))) of
@@ -1750,8 +1760,8 @@ xa_air_rt_s_bindings(Bs, Env, Fs, Acc, Names) ->
                 al_cdr(Bs),
                 xa_sb_put(Nm, i64, Env),
                 xa_air_rt_s_assign(Fs, Nm, al_nth(2, B), Env),
-                [[al_car(B), i64, Init] | Acc],
-                [Nm | Names]
+                al_cons([al_car(B), i64, Init], Acc),
+                al_cons(Nm, Names)
             )
     end.
 
@@ -1784,8 +1794,8 @@ xa_air_rt_s_let_bindings(Bs, OuterEnv, BodyEnv, Fs0, Fs, Seen, Acc, Syms) ->
                 Fs0,
                 Fs1,
                 xa_sb_put(Nm, true, Seen),
-                [[al_car(B), i64, Init] | Acc],
-                [al_car(B) | Syms]
+                al_cons([al_car(B), i64, Init], Acc),
+                al_cons(al_car(B), Syms)
             )
     end.
 
@@ -1793,7 +1803,7 @@ xa_air_rt_s_let_bindings(Bs, OuterEnv, BodyEnv, Fs0, Fs, Seen, Acc, Syms) ->
 xa_air_rt_s_sym_names(Syms, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
-        false -> xa_air_rt_s_sym_names(al_cdr(Syms), [symbol_to_string(al_car(Syms)) | Acc])
+        false -> xa_air_rt_s_sym_names(al_cdr(Syms), al_cons(symbol_to_string(al_car(Syms)), Acc))
     end.
 
 %% Expands statements in order, threading facts; returns (stmts facts exits brk).
@@ -1811,7 +1821,7 @@ xa_air_rt_s_stmts(Xs, Env, Fs, Brk, Acc, Exits) ->
                     false -> al_nth(1, R)
                 end,
                 al_nth(3, R),
-                [al_nth(0, R) | Acc],
+                al_cons(al_nth(0, R), Acc),
                 case Exits of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(2, R) end
             )
     end.
@@ -1821,7 +1831,7 @@ xa_air_rt_s_scope(Head, B, Body, Brk) ->
     R = xa_air_rt_s_stmts(Body, al_nth(1, B), al_nth(2, B), Brk, nil, nil),
     Names = al_nth(3, B),
     [
-        [Head | [al_nth(0, B) | al_nth(0, R)]],
+        [Head | al_cons(al_nth(0, B), al_nth(0, R))],
         xa_air_rt_s_elim_all(al_nth(1, R), Names),
         al_nth(2, R),
         xa_air_rt_s_brk_elim(al_nth(3, R), Brk, Names, nil)
@@ -1852,7 +1862,7 @@ xa_air_rt_s_while_fix(X, Env, Base, Cands, Brk) ->
         true -> xa_air_rt_s_while_fix(X, Env, Base, Kept, Brk);
         false ->
             [
-                [while | [C | al_nth(0, R)]],
+                [while | al_cons(C, al_nth(0, R))],
                 xa_air_rt_s_join_all(al_nth(3, R), xa_air_rt_s_cond_facts(al_nth(1, X), nil, Env, Head)),
                 nil,
                 Brk
@@ -1890,7 +1900,7 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                         false -> case ((Op =:= break) andalso (N =:= 1)) of
                             true -> case (Brk =:= none) of
                                 true -> error("Alien-S: break outside while");
-                                false -> [[break], Fs, true, [Fs | Brk]]
+                                false -> [[break], Fs, true, al_cons(Fs, Brk)]
                             end;
                             false -> case ((Op =:= 'let') andalso (N >= 3) andalso al_truthy(xa_air_proper_list_p(al_nth(1, X)))) of
                                 true -> xa_air_rt_s_scope(
@@ -1945,7 +1955,7 @@ xa_air_rt_s_stmt(X, Env, Fs, Brk) ->
                                             );
                                             false -> case (Op =:= progn) of
                                                 true -> R = xa_air_rt_s_stmts(al_cdr(X), Env, Fs, Brk, nil, nil),
-                                                [[progn | al_nth(0, R)], al_nth(1, R), al_nth(2, R), al_nth(3, R)];
+                                                [al_cons(progn, al_nth(0, R)), al_nth(1, R), al_nth(2, R), al_nth(3, R)];
                                                 false -> error("Alien-S: unsupported statement or wrong operand count")
                                             end
                                         end
@@ -1981,7 +1991,7 @@ xa_air_rt_s_expand(Form) ->
             Ptrs = al_nth(2, P),
             Stmts = case (Ptrs =:= nil orelse Ptrs =:= []) of
                 true -> Body;
-                false -> [['let' | [Ptrs | Body]]]
+                false -> [['let' | al_cons(Ptrs, Body)]]
             end,
             ([routine, Name, al_nth(1, P), '->', [i64], [attrs, noguard]] ++ Stmts)
     end.
@@ -2149,10 +2159,10 @@ xa_air_rt_sids_ops(Sids, Svals, Acc) ->
             xa_air_rt_sids_ops(
                 al_cdr(Sids),
                 Svals,
-                [case (H =:= nil orelse H =:= []) of
+                al_cons(case (H =:= nil orelse H =:= []) of
                     true -> ['imm-i', 0];
                     false -> al_cdr(H)
-                end | Acc]
+                end, Acc)
             )
     end.
 
@@ -2178,7 +2188,7 @@ xa_air_rt_diff_sids_loop(Sids, V1, V2, Acc) ->
                 V2,
                 case (O1 =:= O2) of
                     true -> Acc;
-                    false -> [Sid | Acc]
+                    false -> al_cons(Sid, Acc)
                 end
             )
     end.
@@ -2198,7 +2208,7 @@ xa_air_rt_mk_blk_params(Sids, Pfx, Stys, St, ParamsAcc, ValsMap) ->
                 Pfx,
                 Stys,
                 St1,
-                [[Vn, Ty, nil] | ParamsAcc],
+                al_cons([Vn, Ty, nil], ParamsAcc),
                 xa_sb_put(Sid, [var, Vn], ValsMap)
             )
     end.
@@ -2222,8 +2232,8 @@ xa_air_rt_patch_fblks_loop(Fblks, TargetBname, JblkName, Args, Acc) ->
                         xa_air_mk_term("jump", [['blk-ref', JblkName, Args]], nil, nil),
                         al_nth(4, Fb)
                     ],
-                    xa_rev_prepend(Acc, [Nfb | al_cdr(Fblks)]);
-                false -> xa_air_rt_patch_fblks_loop(al_cdr(Fblks), TargetBname, JblkName, Args, [Fb | Acc])
+                    xa_rev_prepend(Acc, al_cons(Nfb, al_cdr(Fblks)));
+                false -> xa_air_rt_patch_fblks_loop(al_cdr(Fblks), TargetBname, JblkName, Args, al_cons(Fb, Acc))
             end
     end.
 
@@ -2297,10 +2307,10 @@ xa_air_rt_scan_break_loop(Wl, Target) ->
                                         true -> xa_air_rt_scan_break_loop(xa_append_fast(al_cdr(al_cdr(al_cdr(F))), Rest), Target);
                                         false -> case (Hd =:= "if") of
                                             true -> Wl1 = case (xa_list_len(F) >= 4) of
-                                                true -> [al_nth(3, F) | Rest];
+                                                true -> al_cons(al_nth(3, F), Rest);
                                                 false -> Rest
                                             end,
-                                            xa_air_rt_scan_break_loop([al_nth(2, F) | Wl1], Target);
+                                            xa_air_rt_scan_break_loop(al_cons(al_nth(2, F), Wl1), Target);
                                             false -> case ((Hd =:= "when") orelse (Hd =:= "unless")) of
                                                 true -> xa_air_rt_scan_break_loop(xa_append_fast(al_cdr(al_cdr(F)), Rest), Target);
                                                 false -> case (Hd =:= "impl") of
@@ -2347,11 +2357,11 @@ xa_air_rt_peel_i64_const(Expr, Acc) ->
                         al_truthy(xa_air_rt_int_lit_p(B)) andalso
                         al_truthy(xa_air_rt_disp_ok_p((Acc - B)))) of
                         true -> xa_air_rt_peel_i64_const(A, (Acc - B));
-                        false -> [Expr | Acc]
+                        false -> al_cons(Expr, Acc)
                     end
                 end
             end;
-        false -> [Expr | Acc]
+        false -> al_cons(Expr, Acc)
     end.
 
 %% Extracts a constant byte displacement from `i64->ptr` (canceling `val->i64` round-trips) or constant `ptr+`
@@ -2369,21 +2379,21 @@ xa_air_rt_peel_base(BaseForm) ->
                     al_truthy(xa_air_proper_list_p(E0)) andalso
                     (xa_list_len(E0) =:= 2) andalso
                     (xa_air_rt_kw_str(al_car(E0)) =:= "val->i64")) of
-                    true -> [al_nth(1, E0) | K0];
+                    true -> al_cons(al_nth(1, E0), K0);
                     false -> case (K0 == 0) of
-                        true -> [BaseForm | 0];
-                        false -> [['i64->ptr', E0] | K0]
+                        true -> al_cons(BaseForm, 0);
+                        false -> al_cons(['i64->ptr', E0], K0)
                     end
                 end;
                 false -> case ((Hd =:= "ptr+") andalso
                     (N =:= 3) andalso
                     al_truthy(xa_air_rt_int_lit_p(al_nth(2, BaseForm))) andalso
                     al_truthy(xa_air_rt_disp_ok_p(al_nth(2, BaseForm)))) of
-                    true -> [al_nth(1, BaseForm) | al_nth(2, BaseForm)];
-                    false -> [BaseForm | 0]
+                    true -> al_cons(al_nth(1, BaseForm), al_nth(2, BaseForm));
+                    false -> al_cons(BaseForm, 0)
                 end
             end;
-        false -> [BaseForm | 0]
+        false -> al_cons(BaseForm, 0)
     end.
 
 %% Matches scaled-index expressions (`*` by scale, or `shl` by 2/3 for scale 4/8) and returns the unscaled
@@ -2515,7 +2525,7 @@ xa_air_rt_step_cond(CondE, Tb, Targs, Fb, Fargs, Kstk, St) ->
                             Mid = al_car(Brm),
                             RestE = case (N =:= 3) of
                                 true -> al_nth(2, CondE);
-                                false -> ['and' | al_cdr(al_cdr(CondE))]
+                                false -> al_cons('and', al_cdr(al_cdr(CondE)))
                             end,
                             xa_air_rt_step_cond(
                                 al_nth(1, CondE),
@@ -2523,7 +2533,7 @@ xa_air_rt_step_cond(CondE, Tb, Targs, Fb, Fargs, Kstk, St) ->
                                 nil,
                                 Fb,
                                 Fargs,
-                                [['k-cond-next', Mid, RestE, Tb, Targs, Fb, Fargs] | Kstk],
+                                al_cons(['k-cond-next', Mid, RestE, Tb, Targs, Fb, Fargs], Kstk),
                                 al_cdr(Brm)
                             );
                             false -> case ((Hd =:= "or") andalso (N =:= 1)) of
@@ -2535,7 +2545,7 @@ xa_air_rt_step_cond(CondE, Tb, Targs, Fb, Fargs, Kstk, St) ->
                                         Mid_1 = al_car(Brm_1),
                                         RestE_1 = case (N =:= 3) of
                                             true -> al_nth(2, CondE);
-                                            false -> ['or' | al_cdr(al_cdr(CondE))]
+                                            false -> al_cons('or', al_cdr(al_cdr(CondE)))
                                         end,
                                         xa_air_rt_step_cond(
                                             al_nth(1, CondE),
@@ -2543,10 +2553,10 @@ xa_air_rt_step_cond(CondE, Tb, Targs, Fb, Fargs, Kstk, St) ->
                                             Targs,
                                             Mid_1,
                                             nil,
-                                            [['k-cond-next', Mid_1, RestE_1, Tb, Targs, Fb, Fargs] | Kstk],
+                                            al_cons(['k-cond-next', Mid_1, RestE_1, Tb, Targs, Fb, Fargs], Kstk),
                                             al_cdr(Brm_1)
                                         );
-                                        false -> xa_air_rt_step([expr, CondE], [['k-br-cond', Tb, Targs, Fb, Fargs] | Kstk], St)
+                                        false -> xa_air_rt_step([expr, CondE], al_cons(['k-br-cond', Tb, Targs, Fb, Fargs], Kstk), St)
                                     end
                                 end
                             end
@@ -2554,7 +2564,7 @@ xa_air_rt_step_cond(CondE, Tb, Targs, Fb, Fargs, Kstk, St) ->
                     end
                 end
             end;
-            false -> xa_air_rt_step([expr, CondE], [['k-br-cond', Tb, Targs, Fb, Fargs] | Kstk], St)
+            false -> xa_air_rt_step([expr, CondE], al_cons(['k-br-cond', Tb, Targs, Fb, Fargs], Kstk), St)
         end
     end.
 
@@ -2585,7 +2595,7 @@ xa_air_rt_eval_var(Nm, St) ->
         false ->
             Vop = al_cdr(xa_sb_get(Sid, xa_air_rt_st_svals(St))),
             Ty = al_cdr(xa_sb_get(Sid, xa_air_rt_st_stys(St))),
-            [Vop | Ty]
+            al_cons(Vop, Ty)
     end.
 
 %% Parses (let-mv ((name ty) ...) ...) multi-value result bindings into (name . ty) pairs.
@@ -2601,7 +2611,7 @@ xa_air_rt_parse_mv_bindings(Bs, Acc) ->
                     Ty = xa_air_rt_parse_ty(al_nth(1, B)),
                     case (not is_list(Nm)) of
                         true -> error("xa-air-rt: let-mv binding name must be identifier");
-                        false -> xa_air_rt_parse_mv_bindings(al_cdr(Bs), [[Nm | Ty] | Acc])
+                        false -> xa_air_rt_parse_mv_bindings(al_cdr(Bs), al_cons(al_cons(Nm, Ty), Acc))
                     end
             end
     end.
@@ -2620,8 +2630,8 @@ xa_air_rt_fresh_mv_dsts(Bs, Pfx, St, DstsRev, VarsRev) ->
                 al_cdr(Bs),
                 Pfx,
                 al_cdr(Vr),
-                [[Vn, Ty] | DstsRev],
-                [[Nm, Ty, [var, Vn]] | VarsRev]
+                al_cons([Vn, Ty], DstsRev),
+                al_cons([Nm, Ty, [var, Vn]], VarsRev)
             )
     end.
 
@@ -2688,13 +2698,13 @@ xa_air_rt_s_guard(Opc, A, B, ErrRef, St) ->
     C = xa_air_rt_emit1("ck_", "b1", Opc, [A, B], St),
     Nx = xa_air_rt_fresh_blk("sck_", al_cdr(C)),
     Br = xa_air_mk_term("br", [al_car(al_car(C)), ErrRef, ['blk-ref', al_car(Nx), nil]], nil, nil),
-    [al_car(Nx) | xa_air_rt_close_blk(Br, al_cdr(Nx))].
+    al_cons(al_car(Nx), xa_air_rt_close_blk(Br, al_cdr(Nx))).
 
 %% Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
 %% Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
 xa_air_rt_s_guards_loop(Specs, Tmp, ErrRef, Nxt, St) ->
     case (Specs =:= nil orelse Specs =:= []) of
-        true -> [Nxt | St];
+        true -> al_cons(Nxt, St);
         false ->
             St1 = case (Nxt =:= nil orelse Nxt =:= []) of
                 true -> St;
@@ -2915,7 +2925,7 @@ xa_air_rt_finish_expr_call(Kind, Extra, Vals, St) ->
                                                                                 false -> error(("xa-air-rt: void/unknown call in expr: " ++ Fnm))
                                                                             end,
                                                                             Ops = xa_air_rt_collect_ops(Vals, nil),
-                                                                            xa_air_rt_emit1("cr_", Rty_1, "call", [['imm-sym', Fnm] | Ops], St);
+                                                                            xa_air_rt_emit1("cr_", Rty_1, "call", al_cons(['imm-sym', Fnm], Ops), St);
                                                                             false -> case (Kind =:= 'call-clo-expr') of
                                                                                 true -> Ops_1 = xa_air_rt_collect_ops(Vals, nil),
                                                                                 xa_air_rt_emit1("cc_", "val", "call.clo", Ops_1, St);
@@ -2931,10 +2941,10 @@ xa_air_rt_finish_expr_call(Kind, Extra, Vals, St) ->
                                                                                         false -> "val"
                                                                                     end,
                                                                                     Ops_2 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                    xa_air_rt_emit1("rt_", Rty_2, "call.rt", [['imm-sym', Fnm_1] | Ops_2], St);
+                                                                                    xa_air_rt_emit1("rt_", Rty_2, "call.rt", al_cons(['imm-sym', Fnm_1], Ops_2), St);
                                                                                     false -> case (Kind =:= 'sys-expr') of
                                                                                         true -> Ops_3 = xa_air_rt_collect_ops(Vals, nil),
-                                                                                        xa_air_rt_emit1("sy_", "i64", "l.sys", [['imm-sym', Extra] | Ops_3], St);
+                                                                                        xa_air_rt_emit1("sy_", "i64", "l.sys", al_cons(['imm-sym', Extra], Ops_3), St);
                                                                                         false -> case (Kind =:= vload) of
                                                                                             true -> xa_air_rt_emit1(
                                                                                                 "vl_",
@@ -3030,7 +3040,7 @@ xa_air_rt_finish_expr_call(Kind, Extra, Vals, St) ->
 xa_air_rt_collect_ops(Vals, Acc) ->
     case (Vals =:= nil orelse Vals =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rt_collect_ops(al_cdr(Vals), [al_car(al_car(Vals)) | Acc])
+        false -> xa_air_rt_collect_ops(al_cdr(Vals), al_cons(al_car(al_car(Vals)), Acc))
     end.
 
 %% Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
@@ -3095,7 +3105,7 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                 true -> Sname = Extra,
                                 Sty = xa_air_rt_tc_slot_ty(Sname),
                                 Ops = xa_air_rt_collect_ops(Vals, nil),
-                                xa_air_rt_emit0("l.tc.store", [['imm-type', Sty] | [['imm-sym', Sname] | Ops]], St);
+                                xa_air_rt_emit0("l.tc.store", [['imm-type', Sty] | al_cons(['imm-sym', Sname], Ops)], St);
                                 false -> case (Kind =:= 'hp-set') of
                                     true -> xa_air_rt_emit0("l.hp.set", [al_car(al_nth(0, Vals))], St);
                                     false -> case (Kind =:= 'hl-set') of
@@ -3114,7 +3124,7 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                                         Ops0 = xa_air_rt_collect_ops(Vals, nil),
                                                         Ops_1 = case (Mty_1 =:= nil orelse Mty_1 =:= []) of
                                                             true -> Ops0;
-                                                            false -> [['imm-type', Mty_1] | Ops0]
+                                                            false -> al_cons(['imm-type', Mty_1], Ops0)
                                                         end,
                                                         Mr = xa_air_rt_fresh_mv_dsts(Bs, "mv_", St, nil, nil),
                                                         Dsts = al_nth(0, Mr),
@@ -3124,7 +3134,7 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                                         false -> case (Kind =:= 'let-mv-call') of
                                                             true -> Bs_1 = al_nth(0, Extra),
                                                             Fnm = al_nth(1, Extra),
-                                                            Ops_2 = [['imm-sym', Fnm] | xa_air_rt_collect_ops(Vals, nil)],
+                                                            Ops_2 = al_cons(['imm-sym', Fnm], xa_air_rt_collect_ops(Vals, nil)),
                                                             Mr_1 = xa_air_rt_fresh_mv_dsts(Bs_1, "mv_", St, nil, nil),
                                                             Dsts_1 = al_nth(0, Mr_1),
                                                             Vars_1 = al_nth(1, Mr_1),
@@ -3140,7 +3150,7 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                                                 xa_air_rt_bind_list_slots(Vars_2, St1_2);
                                                                 false -> case (Kind =:= 'sys-void') of
                                                                     true -> Ops_4 = xa_air_rt_collect_ops(Vals, nil),
-                                                                    al_cdr(xa_air_rt_emit1("sv_", "i64", "l.sys", [['imm-sym', Extra] | Ops_4], St));
+                                                                    al_cdr(xa_air_rt_emit1("sv_", "i64", "l.sys", al_cons(['imm-sym', Extra], Ops_4), St));
                                                                     false -> case (Kind =:= 'call-void') of
                                                                         true -> Fnm_1 = Extra,
                                                                         H = xa_sb_get(Fnm_1, xa_air_rt_st_sigs(St)),
@@ -3150,10 +3160,15 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                                                         end,
                                                                         Ops_5 = xa_air_rt_collect_ops(Vals, nil),
                                                                         case al_truthy(xa_air_rt_nogc_ext_p(Fnm_1)) of
-                                                                            true -> xa_air_rt_emit0_attrs("call.rt", [['imm-sym', Fnm_1] | Ops_5], [["nogc", true], ["eff", 3]], St);
+                                                                            true -> xa_air_rt_emit0_attrs(
+                                                                                "call.rt",
+                                                                                al_cons(['imm-sym', Fnm_1], Ops_5),
+                                                                                [["nogc", true], ["eff", 3]],
+                                                                                St
+                                                                            );
                                                                             false -> case (is_list(Rets) andalso Rets =/= []) of
-                                                                                true -> al_cdr(xa_air_rt_emit1("cv_", al_car(Rets), "call", [['imm-sym', Fnm_1] | Ops_5], St));
-                                                                                false -> xa_air_rt_emit0("call", [['imm-sym', Fnm_1] | Ops_5], St)
+                                                                                true -> al_cdr(xa_air_rt_emit1("cv_", al_car(Rets), "call", al_cons(['imm-sym', Fnm_1], Ops_5), St));
+                                                                                false -> xa_air_rt_emit0("call", al_cons(['imm-sym', Fnm_1], Ops_5), St)
                                                                             end
                                                                         end;
                                                                         false -> case (Kind =:= 'call-clo-void') of
@@ -3166,10 +3181,10 @@ xa_air_rt_finish_stmt_call(Kind, Extra, Vals, St) ->
                                                                                     case al_truthy(xa_air_rt_nogc_ext_p(Extra)) of
                                                                                         true ->
                                                                                             xa_air_rt_close_blk(
-                                                                                                xa_air_mk_term("tailcall.rt", [['imm-sym', Extra] | Ops_7], nil, [["nogc", true], ["eff", 3]]),
+                                                                                                xa_air_mk_term("tailcall.rt", al_cons(['imm-sym', Extra], Ops_7), nil, [["nogc", true], ["eff", 3]]),
                                                                                                 St
                                                                                             );
-                                                                                        false -> xa_air_rt_close_blk(xa_air_mk_term("tailcall", [['imm-sym', Extra] | Ops_7], nil, nil), St)
+                                                                                        false -> xa_air_rt_close_blk(xa_air_mk_term("tailcall", al_cons(['imm-sym', Extra], Ops_7), nil, nil), St)
                                                                                     end;
                                                                                     false -> case (Kind =:= 'tailcall-clo') of
                                                                                         true -> xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(Vals, nil), nil, nil), St);
@@ -3235,7 +3250,7 @@ xa_air_rt_apply_k_unit(Kstk, St) ->
                 true -> Stmts = al_nth(1, K),
                 case ((Stmts =:= nil orelse Stmts =:= []) orelse (not al_truthy(xa_air_rt_st_open_p(St)))) of
                     true -> xa_air_rt_apply_k_unit(Krem, St);
-                    false -> xa_air_rt_step([stmt, al_car(Stmts)], [['k-seq', al_cdr(Stmts)] | Krem], St)
+                    false -> xa_air_rt_step([stmt, al_car(Stmts)], al_cons(['k-seq', al_cdr(Stmts)], Krem), St)
                 end;
                 false -> case (Kt =:= 'k-let-end') of
                     true -> SavedEnv = al_nth(1, K),
@@ -3295,7 +3310,7 @@ xa_air_rt_apply_k_unit(Kstk, St) ->
                                 St1_2 = xa_air_rt_open_blk(ElseB, nil, nil, xa_air_rt_st_set_svals(St0, PreVals)),
                                 xa_air_rt_step(
                                     [stmt, ElseS],
-                                    [['k-if-else', PreSids, PreVals, ThenOpen, ThenEndB, ThenEndVals] | Krem],
+                                    al_cons(['k-if-else', PreSids, PreVals, ThenOpen, ThenEndB, ThenEndVals], Krem),
                                     St1_2
                                 )
                         end;
@@ -3365,7 +3380,7 @@ xa_air_rt_apply_k_unit(Kstk, St) ->
                                     ElseB_1 = al_nth(7, K),
                                     xa_air_rt_step(
                                         [stmt, ThenS],
-                                        [['k-if-then', ElseS_1, HasElse_1, PreSids_2, PreVals_2, ThenB, ElseB_1] | Krem],
+                                        al_cons(['k-if-then', ElseS_1, HasElse_1, PreSids_2, PreVals_2, ThenB, ElseB_1], Krem),
                                         xa_air_rt_open_blk(ThenB, nil, nil, St)
                                     );
                                     false -> case (Kt =:= 'k-if-expr-enter') of
@@ -3377,7 +3392,7 @@ xa_air_rt_apply_k_unit(Kstk, St) ->
                                         ElseB_2 = al_nth(6, K),
                                         xa_air_rt_step(
                                             [expr, ThenE],
-                                            [['k-if-expr-then', ElseE, ElseB_2, PreSids_3, PreVals_3] | Krem],
+                                            al_cons(['k-if-expr-then', ElseE, ElseB_2, PreSids_3, PreVals_3], Krem),
                                             xa_air_rt_open_blk(ThenB_1, nil, nil, St)
                                         );
                                         false -> case (Kt =:= 'k-while-enter') of
@@ -3391,10 +3406,10 @@ xa_air_rt_apply_k_unit(Kstk, St) ->
                                             Body = al_nth(8, K),
                                             HasBrk = al_nth(9, K),
                                             LoopRec = [HdrB, AfterB, MutSids],
-                                            St2_4 = xa_air_rt_open_blk(BodyB, nil, nil, xa_air_rt_st_set_loops(St, [LoopRec | SavedLoops])),
+                                            St2_4 = xa_air_rt_open_blk(BodyB, nil, nil, xa_air_rt_st_set_loops(St, al_cons(LoopRec, SavedLoops))),
                                             xa_air_rt_step(
-                                                [stmt, [progn | Body]],
-                                                [['k-while-body-end', HdrB, AfterB, MutSids, AfterParams, AfterSvals, SavedLoops, HasBrk] | Krem],
+                                                [stmt, al_cons(progn, Body)],
+                                                al_cons(['k-while-body-end', HdrB, AfterB, MutSids, AfterParams, AfterSvals, SavedLoops, HasBrk], Krem),
                                                 St2_4
                                             );
                                             false -> case (Kt =:= 'k-while-body-end') of
@@ -3446,13 +3461,13 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
         true -> FnKind = al_nth(1, K),
         Extra = al_nth(2, K),
         RemExprs = al_nth(3, K),
-        AccPairs = [ValPair | al_nth(4, K)],
+        AccPairs = al_cons(ValPair, al_nth(4, K)),
         IsStmt = al_nth(5, K),
         case (is_list(RemExprs) andalso RemExprs =/= []) of
             true ->
                 xa_air_rt_step(
                     [expr, al_car(RemExprs)],
-                    [['k-args', FnKind, Extra, al_cdr(RemExprs), AccPairs, IsStmt] | Krem],
+                    al_cons(['k-args', FnKind, Extra, al_cdr(RemExprs), AccPairs, IsStmt], Krem),
                     St
                 );
             false ->
@@ -3470,14 +3485,14 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
             RemExprs_1 = al_nth(3, K),
             PrevPair = al_nth(4, K),
             Res_1 = case (PrevPair =:= nil orelse PrevPair =:= []) of
-                true -> [ValPair | St];
+                true -> al_cons(ValPair, St);
                 false -> xa_air_rt_emit1("fl_", OutTy, AirOp, [al_car(PrevPair), Op], St)
             end,
             case (is_list(RemExprs_1) andalso RemExprs_1 =/= []) of
                 true ->
                     xa_air_rt_step(
                         [expr, al_car(RemExprs_1)],
-                        [['k-fold', AirOp, OutTy, al_cdr(RemExprs_1), al_car(Res_1)] | Krem],
+                        al_cons(['k-fold', AirOp, OutTy, al_cdr(RemExprs_1), al_car(Res_1)], Krem),
                         al_cdr(Res_1)
                     );
                 false -> xa_air_rt_apply_k_val(al_car(Res_1), Krem, al_cdr(Res_1))
@@ -3500,12 +3515,12 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                         _Th4 = xa_air_rt_open_blk(Tb, nil, nil, _Th3),
                         xa_air_rt_step(
                             [expr, al_car(RemExprs_2)],
-                            [['k-logic-rest', 'and', al_cdr(RemExprs_2), Jb] | Krem],
+                            al_cons(['k-logic-rest', 'and', al_cdr(RemExprs_2), Jb], Krem),
                             _Th4
                         );
                         false -> xa_air_rt_step(
                             [expr, al_car(RemExprs_2)],
-                            [['k-fold', "l.and", Ty, al_cdr(RemExprs_2), ValPair] | Krem],
+                            al_cons(['k-fold', "l.and", Ty, al_cdr(RemExprs_2), ValPair], Krem),
                             St
                         )
                     end
@@ -3528,12 +3543,12 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                             _Th4_1 = xa_air_rt_open_blk(Fb, nil, nil, _Th3_1),
                             xa_air_rt_step(
                                 [expr, al_car(RemExprs_3)],
-                                [['k-logic-rest', 'or', al_cdr(RemExprs_3), Jb_1] | Krem],
+                                al_cons(['k-logic-rest', 'or', al_cdr(RemExprs_3), Jb_1], Krem),
                                 _Th4_1
                             );
                             false -> xa_air_rt_step(
                                 [expr, al_car(RemExprs_3)],
-                                [['k-fold', "l.or", Ty, al_cdr(RemExprs_3), ValPair] | Krem],
+                                al_cons(['k-fold', "l.or", Ty, al_cdr(RemExprs_3), ValPair], Krem),
                                 St
                             )
                         end
@@ -3548,7 +3563,7 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                 Vn = al_car(Vr),
                                 _Th1_2 = xa_air_rt_close_with_jump(Jb_2, [Op], al_cdr(Vr)),
                                 _Th2_2 = xa_air_rt_open_blk(Jb_2, [[Vn, "b1", nil]], nil, _Th1_2),
-                                xa_air_rt_apply_k_val([[var, Vn] | "b1"], Krem, _Th2_2);
+                                xa_air_rt_apply_k_val(al_cons([var, Vn], "b1"), Krem, _Th2_2);
                             false ->
                                 Brn = xa_air_rt_fresh_blk("lgn_", St),
                                 Nb = al_car(Brn),
@@ -3566,7 +3581,7 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                 _Th3_2 = xa_air_rt_open_blk(Nb, nil, nil, _Th2_3),
                                 xa_air_rt_step(
                                     [expr, al_car(RemExprs_4)],
-                                    [['k-logic-rest', Lkind, al_cdr(RemExprs_4), Jb_2] | Krem],
+                                    al_cons(['k-logic-rest', Lkind, al_cdr(RemExprs_4), Jb_2], Krem),
                                     _Th3_2
                                 )
                         end;
@@ -3582,7 +3597,7 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                             false -> case (Kt =:= 'k-let-step') of
                                 true -> IsSeq = al_nth(1, K),
                                 RemBs = al_nth(2, K),
-                                DoneBs = [[al_nth(7, K), al_nth(8, K), Op] | al_nth(3, K)],
+                                DoneBs = al_cons([al_nth(7, K), al_nth(8, K), Op], al_nth(3, K)),
                                 Body = al_nth(4, K),
                                 SavedEnv = al_nth(5, K),
                                 SavedAsids = al_nth(6, K),
@@ -3597,7 +3612,7 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                         Nty = xa_air_rt_parse_ty(al_nth(1, Nb_1)),
                                         xa_air_rt_step(
                                             [expr, al_nth(2, Nb_1)],
-                                            [['k-let-step', IsSeq, al_cdr(RemBs), DoneBs, Body, SavedEnv, SavedAsids, Nnm, Nty] | Krem],
+                                            al_cons(['k-let-step', IsSeq, al_cdr(RemBs), DoneBs, Body, SavedEnv, SavedAsids, Nnm, Nty], Krem),
                                             St1_2
                                         );
                                     false ->
@@ -3605,7 +3620,11 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                             true -> St1_2;
                                             false -> xa_air_rt_bind_list_slots(lists:reverse(DoneBs), St1_2)
                                         end,
-                                        xa_air_rt_step([stmt, [progn | Body]], [['k-let-end', SavedEnv, SavedAsids] | Krem], St2)
+                                        xa_air_rt_step(
+                                            [stmt, al_cons(progn, Body)],
+                                            al_cons(['k-let-end', SavedEnv, SavedAsids], Krem),
+                                            St2
+                                        )
                                 end;
                                 false -> case (Kt =:= 'k-br-cond') of
                                     true -> Tb_1 = al_nth(1, K),
@@ -3630,7 +3649,7 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                         St1_3 = xa_air_rt_open_blk(ElseB, nil, nil, xa_air_rt_st_set_svals(St0, PreVals)),
                                         xa_air_rt_step(
                                             [expr, ElseE],
-                                            [['k-if-expr-else', PreSids, PreVals, ThenEndB, ThenEndVals, ValPair] | Krem],
+                                            al_cons(['k-if-expr-else', PreSids, PreVals, ThenEndB, ThenEndVals, ValPair], Krem),
                                             St1_3
                                         );
                                         false -> case (Kt =:= 'k-if-expr-else') of
@@ -3645,8 +3664,8 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                             JoinB = al_car(Jr),
                                             St1_4 = al_cdr(Jr),
                                             DiffSids = xa_air_rt_diff_sids_loop(PreSids_1, ThenEndVals_1, xa_air_rt_st_svals(St1_4), nil),
-                                            ThenArgs = [ThenOp | xa_air_rt_sids_ops(DiffSids, ThenEndVals_1, nil)],
-                                            ElseArgs = [Op | xa_air_rt_sids_ops(DiffSids, xa_air_rt_st_svals(St1_4), nil)],
+                                            ThenArgs = al_cons(ThenOp, xa_air_rt_sids_ops(DiffSids, ThenEndVals_1, nil)),
+                                            ElseArgs = al_cons(Op, xa_air_rt_sids_ops(DiffSids, xa_air_rt_st_svals(St1_4), nil)),
                                             St2_1 = xa_air_rt_close_with_jump(JoinB, ElseArgs, St1_4),
                                             Nfblks = xa_air_rt_patch_last_jump(xa_air_rt_st_fblks(St2_1), ThenEndB_1, JoinB, ThenArgs),
                                             St3 = xa_air_rt_st_set_blk(St2_1, nil, nil, nil, nil, nil, Nfblks),
@@ -3660,9 +3679,9 @@ xa_air_rt_apply_k_val(ValPair, Kstk, St) ->
                                                 nil,
                                                 ThenEndVals_1
                                             ),
-                                            Jparams = [[Rvn, Rty, nil] | al_nth(0, Jpr)],
+                                            Jparams = al_cons([Rvn, Rty, nil], al_nth(0, Jpr)),
                                             St4 = xa_air_rt_open_blk(JoinB, Jparams, nil, xa_air_rt_st_set_svals(al_nth(2, Jpr), al_nth(1, Jpr))),
-                                            xa_air_rt_apply_k_val([[var, Rvn] | Rty], Krem, St4);
+                                            xa_air_rt_apply_k_val(al_cons([var, Rvn], Rty), Krem, St4);
                                             false -> error("xa-air-rt: unexpected val kont")
                                         end
                                     end
@@ -3700,7 +3719,7 @@ xa_air_rt_eval_args(Kind, Extra, Exprs, IsStmt, Kstk, St) ->
         false ->
             xa_air_rt_step(
                 [expr, al_car(Exprs)],
-                [['k-args', Kind, Extra, al_cdr(Exprs), nil, IsStmt] | Kstk],
+                al_cons(['k-args', Kind, Extra, al_cdr(Exprs), nil, IsStmt], Kstk),
                 St
             )
     end.
@@ -3708,9 +3727,9 @@ xa_air_rt_eval_args(Kind, Extra, Exprs, IsStmt, Kstk, St) ->
 %% Lowers one value-producing Alien-S v2 expression (literals, vars, TC/heap regs, ALU, loads, calls, if-expr) via CPS.
 xa_air_rt_step_expr(Form, Kstk, St) ->
     case is_float(Form) of
-        true -> xa_air_rt_apply_k_val([['imm-f', f64_to_str(Form)] | "f64"], Kstk, St);
+        true -> xa_air_rt_apply_k_val(al_cons(['imm-f', al_str(Form)], "f64"), Kstk, St);
         false -> case is_number(Form) of
-            true -> xa_air_rt_apply_k_val([['imm-i', Form] | "i64"], Kstk, St);
+            true -> xa_air_rt_apply_k_val(al_cons(['imm-i', Form], "i64"), Kstk, St);
             false -> case is_atom(Form) of
                 true -> Nm = symbol_to_string(Form),
                 Res = xa_air_rt_eval_var(Nm, St),
@@ -3731,14 +3750,14 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                     true -> Fr = xa_air_parse_operand_f(al_nth(1, Form)),
                                     case al_truthy(xa_air_err_p(Fr)) of
                                         true -> error(al_cdr(Fr));
-                                        false -> xa_air_rt_apply_k_val([al_cdr(Fr) | "f64"], Kstk, St)
+                                        false -> xa_air_rt_apply_k_val(al_cons(al_cdr(Fr), "f64"), Kstk, St)
                                     end;
                                     false -> case (Hd =:= "arch-id") of
                                         true -> Aid = case (xa_air_rt_st_target(St) =:= "aarch64") of
                                             true -> 1;
                                             false -> 0
                                         end,
-                                        xa_air_rt_apply_k_val([['imm-i', Aid] | "i64"], Kstk, St);
+                                        xa_air_rt_apply_k_val(al_cons(['imm-i', Aid], "i64"), Kstk, St);
                                         false -> case (Hd =:= "alloca") of
                                             true -> Sz = al_nth(1, Form),
                                             case (is_number(Sz) andalso (not is_float(Sz))) of
@@ -3796,17 +3815,17 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                     (Hd =:= "bswap64")) of
                                                                                     true -> xa_air_rt_eval_args(unop, Hd, [al_nth(1, Form)], nil, Kstk, St);
                                                                                     false -> case (Hd =:= "f64->bits") of
-                                                                                        true -> xa_air_rt_eval_args('ty-unop', ["l.bitcast" | "i64"], [al_nth(1, Form)], nil, Kstk, St);
+                                                                                        true -> xa_air_rt_eval_args('ty-unop', al_cons("l.bitcast", "i64"), [al_nth(1, Form)], nil, Kstk, St);
                                                                                         false -> case (Hd =:= "bits->f64") of
-                                                                                            true -> xa_air_rt_eval_args('ty-unop', ["l.bitcast" | "f64"], [al_nth(1, Form)], nil, Kstk, St);
+                                                                                            true -> xa_air_rt_eval_args('ty-unop', al_cons("l.bitcast", "f64"), [al_nth(1, Form)], nil, Kstk, St);
                                                                                             false -> case (Hd =:= "f32->bits") of
-                                                                                                true -> xa_air_rt_eval_args('ty-unop', ["l.bitcast" | "i32"], [al_nth(1, Form)], nil, Kstk, St);
+                                                                                                true -> xa_air_rt_eval_args('ty-unop', al_cons("l.bitcast", "i32"), [al_nth(1, Form)], nil, Kstk, St);
                                                                                                 false -> case (Hd =:= "bits->f32") of
-                                                                                                    true -> xa_air_rt_eval_args('ty-unop', ["l.bitcast" | "f32"], [al_nth(1, Form)], nil, Kstk, St);
+                                                                                                    true -> xa_air_rt_eval_args('ty-unop', al_cons("l.bitcast", "f32"), [al_nth(1, Form)], nil, Kstk, St);
                                                                                                     false -> case ((Hd =:= "zext") orelse (Hd =:= "sext") orelse (Hd =:= "trunc")) of
                                                                                                         true -> Mty = xa_air_rt_parse_ty(al_nth(1, Form)),
                                                                                                         Aop = ("l." ++ Hd),
-                                                                                                        xa_air_rt_eval_args('ty-unop', [Aop | Mty], [al_nth(2, Form)], nil, Kstk, St);
+                                                                                                        xa_air_rt_eval_args('ty-unop', al_cons(Aop, Mty), [al_nth(2, Form)], nil, Kstk, St);
                                                                                                         false -> case ((Hd =:= "-") andalso (xa_list_len(Form) =:= 2)) of
                                                                                                             true -> xa_air_rt_eval_args(unop, "neg", [al_nth(1, Form)], nil, Kstk, St);
                                                                                                             false -> case (Hd =:= "and") of
@@ -3814,14 +3833,14 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                     true ->
                                                                                                                         Res_13 = xa_air_rt_emit1("tr_", "b1", "l.eq", [['imm-i', 0], ['imm-i', 0]], St),
                                                                                                                         xa_air_rt_apply_k_val(al_car(Res_13), Kstk, al_cdr(Res_13));
-                                                                                                                    false -> xa_air_rt_step([expr, al_nth(1, Form)], [['k-and-first', al_cdr(al_cdr(Form))] | Kstk], St)
+                                                                                                                    false -> xa_air_rt_step([expr, al_nth(1, Form)], al_cons(['k-and-first', al_cdr(al_cdr(Form))], Kstk), St)
                                                                                                                 end;
                                                                                                                 false -> case (Hd =:= "or") of
                                                                                                                     true -> case al_null(al_cdr(Form)) of
                                                                                                                         true ->
                                                                                                                             Res_14 = xa_air_rt_emit1("fl_", "b1", "l.eq", [['imm-i', 0], ['imm-i', 1]], St),
                                                                                                                             xa_air_rt_apply_k_val(al_car(Res_14), Kstk, al_cdr(Res_14));
-                                                                                                                        false -> xa_air_rt_step([expr, al_nth(1, Form)], [['k-or-first', al_cdr(al_cdr(Form))] | Kstk], St)
+                                                                                                                        false -> xa_air_rt_step([expr, al_nth(1, Form)], al_cons(['k-or-first', al_cdr(al_cdr(Form))], Kstk), St)
                                                                                                                     end;
                                                                                                                     false -> case (not al_null(xa_air_rt_bin_alu_op(Hd))) of
                                                                                                                         true -> Aop_1 = xa_air_rt_bin_alu_op(Hd),
@@ -3829,7 +3848,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                             true ->
                                                                                                                                 xa_air_rt_step(
                                                                                                                                     [expr, al_nth(1, Form)],
-                                                                                                                                    [['k-fold', Aop_1, "i64", al_cdr(al_cdr(Form)), nil] | Kstk],
+                                                                                                                                    al_cons(['k-fold', Aop_1, "i64", al_cdr(al_cdr(Form)), nil], Kstk),
                                                                                                                                     St
                                                                                                                                 );
                                                                                                                             false -> xa_air_rt_eval_args(binop, [Aop_1, "i64"], [al_nth(1, Form), al_nth(2, Form)], nil, Kstk, St)
@@ -3840,7 +3859,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                                 true ->
                                                                                                                                     xa_air_rt_step(
                                                                                                                                         [expr, al_nth(1, Form)],
-                                                                                                                                        [['k-fold', al_nth(0, Fpair), al_nth(1, Fpair), al_cdr(al_cdr(Form)), nil] | Kstk],
+                                                                                                                                        al_cons(['k-fold', al_nth(0, Fpair), al_nth(1, Fpair), al_cdr(al_cdr(Form)), nil], Kstk),
                                                                                                                                         St
                                                                                                                                     );
                                                                                                                                 false -> xa_air_rt_eval_args(binop, Fpair, [al_nth(1, Form), al_nth(2, Form)], nil, Kstk, St)
@@ -3871,7 +3890,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                                                             al_truthy(xa_air_rt_int_lit_p(al_nth(3, Form))) andalso
                                                                                                                                                             (al_nth(2, Form) == 1) andalso
                                                                                                                                                             (al_nth(3, Form) == 0)) of
-                                                                                                                                                            true -> xa_air_rt_eval_args('ty-unop', ["l.zext" | "i64"], [al_nth(1, Form)], nil, Kstk, St);
+                                                                                                                                                            true -> xa_air_rt_eval_args('ty-unop', al_cons("l.zext", "i64"), [al_nth(1, Form)], nil, Kstk, St);
                                                                                                                                                             false -> xa_air_rt_eval_args(select, nil, [al_nth(1, Form), al_nth(2, Form), al_nth(3, Form)], nil, Kstk, St)
                                                                                                                                                         end;
                                                                                                                                                         false -> case (Hd =:= "fma") of
@@ -3890,7 +3909,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                                                                         al_truthy(xa_air_proper_list_p(Ce)) andalso
                                                                                                                                                                         ((not al_null(xa_air_rt_cmp_op(xa_air_rt_kw_str(al_car(Ce))))) orelse
                                                                                                                                                                             (not al_null(xa_air_rt_fcmp_op(xa_air_rt_kw_str(al_car(Ce))))))) of
-                                                                                                                                                                        true -> xa_air_rt_eval_args('ty-unop', ["l.zext" | "i64"], [Ce], nil, Kstk, St);
+                                                                                                                                                                        true -> xa_air_rt_eval_args('ty-unop', al_cons("l.zext", "i64"), [Ce], nil, Kstk, St);
                                                                                                                                                                         false ->
                                                                                                                                                                             PreSids = xa_air_rt_st_asids(St),
                                                                                                                                                                             PreVals = xa_air_rt_st_svals(St),
@@ -3904,7 +3923,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                                                                                 nil,
                                                                                                                                                                                 ElseB,
                                                                                                                                                                                 nil,
-                                                                                                                                                                                [['k-if-expr-enter', Te, Ee, PreSids, PreVals, ThenB, ElseB] | Kstk],
+                                                                                                                                                                                al_cons(['k-if-expr-enter', Te, Ee, PreSids, PreVals, ThenB, ElseB], Kstk),
                                                                                                                                                                                 al_cdr(Bre)
                                                                                                                                                                             )
                                                                                                                                                                     end;
@@ -4059,7 +4078,7 @@ xa_air_rt_step_expr(Form, Kstk, St) ->
                                                                                                                                                                                                                                                             false ->
                                                                                                                                                                                                                                                                 xa_air_rt_eval_args(
                                                                                                                                                                                                                                                                     vget,
-                                                                                                                                                                                                                                                                    [xa_air_rt_parse_ty(al_nth(1, Form)) | K],
+                                                                                                                                                                                                                                                                    al_cons(xa_air_rt_parse_ty(al_nth(1, Form)), K),
                                                                                                                                                                                                                                                                     [al_nth(2, Form)],
                                                                                                                                                                                                                                                                     nil,
                                                                                                                                                                                                                                                                     Kstk,
@@ -4139,7 +4158,7 @@ xa_air_rt_step_stmt(Form, Kstk, St) ->
         false ->
             Hd = xa_air_rt_kw_str(al_car(Form)),
             case (Hd =:= "progn") of
-                true -> xa_air_rt_apply_k_unit([['k-seq', al_cdr(Form)] | Kstk], St);
+                true -> xa_air_rt_apply_k_unit(al_cons(['k-seq', al_cdr(Form)], Kstk), St);
                 false -> case ((Hd =:= "let") orelse (Hd =:= "let*")) of
                     true -> IsSeq = (Hd =:= "let*"),
                     Bs = al_nth(1, Form),
@@ -4147,14 +4166,14 @@ xa_air_rt_step_stmt(Form, Kstk, St) ->
                     SavedEnv = xa_air_rt_st_env(St),
                     SavedAsids = xa_air_rt_st_asids(St),
                     case (Bs =:= nil orelse Bs =:= []) of
-                        true -> xa_air_rt_step([stmt, [progn | Body]], Kstk, St);
+                        true -> xa_air_rt_step([stmt, al_cons(progn, Body)], Kstk, St);
                         false ->
                             B0 = al_car(Bs),
                             Nm0 = xa_air_ident_str(al_nth(0, B0)),
                             Ty0 = xa_air_rt_parse_ty(al_nth(1, B0)),
                             xa_air_rt_step(
                                 [expr, al_nth(2, B0)],
-                                [['k-let-step', IsSeq, al_cdr(Bs), nil, Body, SavedEnv, SavedAsids, Nm0, Ty0] | Kstk],
+                                al_cons(['k-let-step', IsSeq, al_cdr(Bs), nil, Body, SavedEnv, SavedAsids, Nm0, Ty0], Kstk),
                                 St
                             )
                     end;
@@ -4164,7 +4183,7 @@ xa_air_rt_step_stmt(Form, Kstk, St) ->
                         Body_1 = al_cdr(al_cdr(al_cdr(Form))),
                         SavedEnv_1 = xa_air_rt_st_env(St),
                         SavedAsids_1 = xa_air_rt_st_asids(St),
-                        Kstk1 = [['k-seq', Body_1] | [['k-let-end', SavedEnv_1, SavedAsids_1] | Kstk]],
+                        Kstk1 = [['k-seq', Body_1] | al_cons(['k-let-end', SavedEnv_1, SavedAsids_1], Kstk)],
                         Ehd = case ((is_list(Expr) andalso Expr =/= []) andalso al_truthy(xa_air_proper_list_p(Expr))) of
                             true -> xa_air_rt_kw_str(al_car(Expr));
                             false -> error("xa-air-rt: let-mv expr must be a form")
@@ -4229,7 +4248,7 @@ end))
                         end;
                         false -> case (Hd =:= "set!") of
                             true -> Nm = xa_air_ident_str(al_nth(1, Form)),
-                            xa_air_rt_step([expr, al_nth(2, Form)], [['k-set', Nm] | Kstk], St);
+                            xa_air_rt_step([expr, al_nth(2, Form)], al_cons(['k-set', Nm], Kstk), St);
                             false -> case (Hd =:= "if") of
                                 true -> N = xa_list_len(Form),
                                 CondE = al_nth(1, Form),
@@ -4251,13 +4270,17 @@ end))
                                     nil,
                                     ElseB,
                                     nil,
-                                    [['k-if-enter', ThenS, ElseS, HasElse, PreSids, PreVals, ThenB, ElseB] | Kstk],
+                                    al_cons(['k-if-enter', ThenS, ElseS, HasElse, PreSids, PreVals, ThenB, ElseB], Kstk),
                                     al_cdr(Bre)
                                 );
                                 false -> case (Hd =:= "when") of
-                                    true -> xa_air_rt_step_stmt(['if', al_nth(1, Form), [progn | al_cdr(al_cdr(Form))]], Kstk, St);
+                                    true -> xa_air_rt_step_stmt(['if', al_nth(1, Form), al_cons(progn, al_cdr(al_cdr(Form)))], Kstk, St);
                                     false -> case (Hd =:= "unless") of
-                                        true -> xa_air_rt_step_stmt(['if', ['not', al_nth(1, Form)], [progn | al_cdr(al_cdr(Form))]], Kstk, St);
+                                        true -> xa_air_rt_step_stmt(
+                                            ['if', ['not', al_nth(1, Form)], al_cons(progn, al_cdr(al_cdr(Form)))],
+                                            Kstk,
+                                            St
+                                        );
                                         false -> case (Hd =:= "while") of
                                             true -> CondE_1 = al_nth(1, Form),
                                             Body_2 = al_cdr(al_cdr(Form)),
@@ -4274,7 +4297,7 @@ end))
                                             Brh = xa_air_rt_fresh_blk("wh_", St),
                                             HdrB = al_car(Brh),
                                             Brb = case al_truthy(IsInf) of
-                                                true -> [HdrB | al_cdr(Brh)];
+                                                true -> al_cons(HdrB, al_cdr(Brh));
                                                 false -> xa_air_rt_fresh_blk("wb_", al_cdr(Brh))
                                             end,
                                             BodyB = al_car(Brb),
@@ -4298,10 +4321,10 @@ end))
                                             case al_truthy(IsInf) of
                                                 true ->
                                                     LoopRec = [HdrB, AfterB, MutSids],
-                                                    St3 = xa_air_rt_st_set_loops(St2, [LoopRec | SavedLoops]),
+                                                    St3 = xa_air_rt_st_set_loops(St2, al_cons(LoopRec, SavedLoops)),
                                                     xa_air_rt_step(
-                                                        [stmt, [progn | Body_2]],
-                                                        [['k-while-body-end', HdrB, AfterB, MutSids, AfterParams, AfterSvals, SavedLoops, HasBrk] | Kstk],
+                                                        [stmt, al_cons(progn, Body_2)],
+                                                        al_cons(['k-while-body-end', HdrB, AfterB, MutSids, AfterParams, AfterSvals, SavedLoops, HasBrk], Kstk),
                                                         St3
                                                     );
                                                 false ->
@@ -4311,7 +4334,7 @@ end))
                                                         nil,
                                                         AfterB,
                                                         HdrOps,
-                                                        [['k-while-enter', HdrB, BodyB, AfterB, MutSids, AfterParams, AfterSvals, SavedLoops, Body_2, true] | Kstk],
+                                                        al_cons(['k-while-enter', HdrB, BodyB, AfterB, MutSids, AfterParams, AfterSvals, SavedLoops, Body_2, true], Kstk),
                                                         St2
                                                     )
                                             end;
@@ -4487,7 +4510,7 @@ end))
                                                                                                                                             true -> Branch = xa_air_rt_pick_impl(al_cdr(Form), xa_air_rt_st_target(St)),
                                                                                                                                             case (Branch =:= nil orelse Branch =:= []) of
                                                                                                                                                 true -> xa_air_rt_apply_k_unit(Kstk, St);
-                                                                                                                                                false -> xa_air_rt_step([stmt, [progn | Branch]], Kstk, St)
+                                                                                                                                                false -> xa_air_rt_step([stmt, al_cons(progn, Branch)], Kstk, St)
                                                                                                                                             end;
                                                                                                                                             false -> case (Hd =:= "vstore") of
                                                                                                                                                 true -> xa_air_rt_eval_args(
@@ -4563,7 +4586,7 @@ xa_air_rt_lower_routine_sigs(Form, Target, SigMap) ->
     Body = al_nth(4, Hdr),
     St0 = xa_air_rt_seed_params(Params, xa_air_rt_mk_st(Target, SigMap, Rets)),
     St1 = xa_air_rt_open_blk("entry", Params, nil, St0),
-    St2 = xa_air_rt_step([stmt, [progn | Body]], nil, St1),
+    St2 = xa_air_rt_step([stmt, al_cons(progn, Body)], nil, St1),
     St3 = case al_truthy(xa_air_rt_st_open_p(St2)) of
         true ->
             case (Rets =:= nil orelse Rets =:= []) of
@@ -4596,17 +4619,17 @@ xa_air_rt_lower_routine(Form, Target) ->
 %% Partitions module forms into parsed static (data ...) records and raw (routine ...) forms.
 xa_air_rt_split_mod_items(Forms, DataRev, RformsRev) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true -> [lists:reverse(DataRev) | lists:reverse(RformsRev)];
+        true -> al_cons(lists:reverse(DataRev), lists:reverse(RformsRev));
         false ->
             F = al_car(Forms),
             case ((is_list(F) andalso F =/= []) andalso (xa_air_rt_kw_str(al_car(F)) =:= "data")) of
                 true -> Dr = xa_air_parse_data(F),
                 case al_truthy(xa_air_err_p(Dr)) of
                     true -> error(al_cdr(Dr));
-                    false -> xa_air_rt_split_mod_items(al_cdr(Forms), [al_cdr(Dr) | DataRev], RformsRev)
+                    false -> xa_air_rt_split_mod_items(al_cdr(Forms), al_cons(al_cdr(Dr), DataRev), RformsRev)
                 end;
                 false -> case ((is_list(F) andalso F =/= []) andalso (xa_air_rt_kw_str(al_car(F)) =:= "routine")) of
-                    true -> xa_air_rt_split_mod_items(al_cdr(Forms), DataRev, [F | RformsRev]);
+                    true -> xa_air_rt_split_mod_items(al_cdr(Forms), DataRev, al_cons(F, RformsRev));
                     false -> error("xa-air-rt: unknown module form")
                 end
             end
@@ -4618,7 +4641,7 @@ xa_air_rt_lower_routines_seq(Rforms, Target, Sigs, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Fn = xa_air_rt_lower_routine_sigs(al_car(Rforms), Target, Sigs),
-            xa_air_rt_lower_routines_seq(al_cdr(Rforms), Target, Sigs, [Fn | Acc])
+            xa_air_rt_lower_routines_seq(al_cdr(Rforms), Target, Sigs, al_cons(Fn, Acc))
     end.
 
 %% Lowers a list of Alien-S v2 routines under shared module signatures.
@@ -4630,10 +4653,10 @@ xa_air_rt_lower_mod_items(Forms, Target, Sigs, DataRev, FnsRev) ->
     Dr = xa_air_rt_split_mod_items(Forms, DataRev, nil),
     Data = al_car(Dr),
     Fns = xa_air_rt_lower_routines(al_cdr(Dr), Target, Sigs),
-    [Data | case (FnsRev =:= nil orelse FnsRev =:= []) of
+    al_cons(Data, case (FnsRev =:= nil orelse FnsRev =:= []) of
     true -> Fns;
     false -> xa_append_fast(lists:reverse(FnsRev), Fns)
-end].
+end).
 
 %% Lowers an Alien-S v2 module into a privileged AIR-L module, optionally running fixed-point effect inference.
 xa_air_rt_lower_mod_opts(Name, Forms, Target, FixEffP) ->
@@ -4675,7 +4698,7 @@ xa_air_rt_build_ov_map(Xs, M) ->
 %% Replaces matching base routines with their override definitions while preserving base declaration order.
 xa_air_rt_merge_base_loop(Base, OvMap, Seen, Acc) ->
     case (Base =:= nil orelse Base =:= []) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false ->
             F = al_car(Base),
             Nm = xa_air_rt_routine_name(F),
@@ -4684,8 +4707,8 @@ xa_air_rt_merge_base_loop(Base, OvMap, Seen, Acc) ->
                 false -> nil
             end,
             case (not (H =:= nil orelse H =:= [])) of
-                true -> xa_air_rt_merge_base_loop(al_cdr(Base), OvMap, xa_sb_put(Nm, true, Seen), [al_cdr(H) | Acc]);
-                false -> xa_air_rt_merge_base_loop(al_cdr(Base), OvMap, Seen, [F | Acc])
+                true -> xa_air_rt_merge_base_loop(al_cdr(Base), OvMap, xa_sb_put(Nm, true, Seen), al_cons(al_cdr(H), Acc));
+                false -> xa_air_rt_merge_base_loop(al_cdr(Base), OvMap, Seen, al_cons(F, Acc))
             end
     end.
 
@@ -4697,7 +4720,7 @@ xa_air_rt_merge_ov_loop(Ovs, OvMap, Seen, Acc) ->
             F = al_car(Ovs),
             Nm = xa_air_rt_routine_name(F),
             case (not is_list(Nm)) of
-                true -> xa_air_rt_merge_ov_loop(al_cdr(Ovs), OvMap, Seen, [F | Acc]);
+                true -> xa_air_rt_merge_ov_loop(al_cdr(Ovs), OvMap, Seen, al_cons(F, Acc));
                 false -> case (not al_null(xa_sb_get(Nm, Seen))) of
                     true -> xa_air_rt_merge_ov_loop(al_cdr(Ovs), OvMap, Seen, Acc);
                     false -> H = xa_sb_get(Nm, OvMap),
@@ -4705,10 +4728,10 @@ xa_air_rt_merge_ov_loop(Ovs, OvMap, Seen, Acc) ->
                         al_cdr(Ovs),
                         OvMap,
                         xa_sb_put(Nm, true, Seen),
-                        [case (H =:= nil orelse H =:= []) of
+                        al_cons(case (H =:= nil orelse H =:= []) of
                             true -> F;
                             false -> al_cdr(H)
-                        end | Acc]
+                        end, Acc)
                     )
                 end
             end
@@ -4744,7 +4767,7 @@ xa_air_rt_flatten_data(Xs, Acc) ->
             case (X =:= nil orelse X =:= []) of
                 true -> xa_air_rt_flatten_data(al_cdr(Xs), Acc);
                 false -> case ((is_list(X) andalso X =/= []) andalso (xa_air_rt_kw_str(al_car(X)) =:= "data")) of
-                    true -> xa_air_rt_flatten_data(al_cdr(Xs), [X | Acc]);
+                    true -> xa_air_rt_flatten_data(al_cdr(Xs), al_cons(X, Acc));
                     false -> case (is_list(X) andalso X =/= []) of
                         true -> xa_air_rt_flatten_data(al_cdr(Xs), xa_rev_prepend(X, Acc));
                         false -> error("xa-air-rt: invalid data-list item")
@@ -6807,25 +6830,15 @@ xa_air_rt_core_list_routines() ->
                         ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, ['fix-word', ['-', [shr, hdr, 8], 8]]]]
                     ]
                 ],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_length_slow", v]],
                 [
                     'let',
                     [[cur, i64, w], [cnt, i64, 0]],
                     [
-                        'if',
-                        ['==', ['tc-load', sandbox], 2],
-                        [
-                            while,
-                            ['==', ['and', cur, 7], 1],
-                            ['set!', cnt, ['+', cnt, 1]],
-                            ['if', ['==', ['and', cnt, 63], 0], ['call-void', "rt_sb_charge", 1]],
-                            ['set!', cur, ['val->i64', [load, val, ['i64->ptr', ['-', cur, 1]], 16]]]
-                        ],
-                        [
-                            while,
-                            ['==', ['and', cur, 7], 1],
-                            ['set!', cnt, ['+', cnt, 1]],
-                            ['set!', cur, ['val->i64', [load, val, ['i64->ptr', ['-', cur, 1]], 16]]]
-                        ]
+                        while,
+                        ['==', ['and', cur, 7], 1],
+                        ['set!', cnt, ['+', cnt, 1]],
+                        ['set!', cur, ['val->i64', [load, val, ['i64->ptr', ['-', cur, 1]], 16]]]
                     ],
                     [ret, ['fix-word', [shl, cnt, 3]]]
                 ]
@@ -6833,7 +6846,58 @@ xa_air_rt_core_list_routines() ->
         ],
         [
             routine,
+            "rt_length_slow",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, ['val->i64', v]], [cnt, i64, 0]],
+                [
+                    while,
+                    ['==', ['and', cur, 7], 1],
+                    ['set!', cnt, ['+', cnt, 1]],
+                    ['if', ['==', ['and', cnt, 63], 0], ['call-void', "rt_sb_charge", 1]],
+                    ['set!', cur, ['val->i64', [load, val, ['i64->ptr', ['-', cur, 1]], 16]]]
+                ],
+                [ret, ['fix-word', [shl, cnt, 3]]]
+            ]
+        ],
+        [
+            routine,
             "rt_b_nth",
+            [[idx, val], [lst, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wi, i64, ['val->i64', idx]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wi, 7], 0], ['==', ['tc-load', sandbox], 2]],
+                    [tailcall, "rt_nth_slow", idx, lst]
+                ],
+                [
+                    'let',
+                    [[i, i64, [sar, wi, 3]], [cur, i64, ['val->i64', lst]]],
+                    ['if', ['<', i, 0], [ret, [nil]]],
+                    [
+                        while,
+                        ['>', i, 0],
+                        ['if', ['!=', ['and', cur, 7], 1], [ret, [nil]]],
+                        ['set!', cur, ['val->i64', [load, val, ['i64->ptr', ['-', cur, 1]], 16]]],
+                        ['set!', i, ['-', i, 1]]
+                    ],
+                    ['if', ['==', ['and', cur, 7], 1], [ret, [load, val, ['i64->ptr', ['-', cur, 1]], 8]]],
+                    [ret, [nil]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_nth_slow",
             [[idx, val], [lst, val]],
             '->',
             [val],
@@ -6900,9 +6964,18 @@ xa_air_rt_core_list_routines() ->
             [[lst, val]],
             '->',
             [val],
+            [attrs, noguard],
+            [tailcall, "rt_reverse_onto", lst, [nil]]
+        ],
+        [
+            routine,
+            "rt_reverse_onto",
+            [[lst, val], [acc, val]],
+            '->',
+            [val],
             [
                 'let',
-                [[cur, val, lst], [acc, val, [nil]]],
+                [[cur, val, lst], [out, val, acc]],
                 [
                     while,
                     ['==', ['and', ['val->i64', cur], 7], 1],
@@ -6912,11 +6985,11 @@ xa_air_rt_core_list_routines() ->
                             [hd, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]],
                             [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
                         ],
-                        ['set!', acc, [call, "rt_b_cons", hd, acc]],
+                        ['set!', out, [call, "rt_b_cons", hd, out]],
                         ['set!', cur, tl]
                     ]
                 ],
-                [ret, acc]
+                [ret, out]
             ]
         ],
         [
@@ -6926,63 +6999,40 @@ xa_air_rt_core_list_routines() ->
             '->',
             [val],
             [attrs, noguard],
-            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_reverse_slow", lst]],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_reverse_onto", lst, [nil]]],
             [
                 'let',
-                [[c1, i64, ['val->i64', lst]], [n, i64, 0]],
+                [[c, i64, ['val->i64', lst]]],
+                ['if', ['!=', ['and', ['-', c, 1], 7], 0], [ret, [nil]]],
+                [
+                    'let*',
+                    [[cur0, i64, ['hp-get']], [nxt0, i64, ['+', cur0, 24]]],
+                    ['if', ['u>', nxt0, ['hl-get']], [tailcall, "rt_reverse_onto", lst, [nil]]],
+                    ['hp-set', nxt0],
+                    [store, i64, ['i64->ptr', cur0], 0, 6152],
+                    [store, val, ['i64->ptr', cur0], 8, [load, val, ['i64->ptr', c], 7]],
+                    [store, i64, ['i64->ptr', cur0], 16, 7]
+                ],
+                ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]],
                 [
                     while,
-                    ['and', ['==', ['and', c1, 7], 1], ['<=', n, 33554432]],
-                    ['set!', n, ['+', n, 1]],
-                    ['set!', c1, ['val->i64', [load, val, ['i64->ptr', ['-', c1, 1]], 16]]]
-                ],
-                ['if', ['==', n, 0], [ret, [nil]]],
-                [
-                    'if',
-                    ['<=', n, 33554432],
+                    ['==', ['and', ['-', c, 1], 7], 0],
                     [
                         'let*',
-                        [
-                            [totb, i64, ['*', n, 24]],
-                            [hp0, i64, ['hp-get']],
-                            [lim, i64, ['hl-get']],
-                            [nxt, i64, ['+', hp0, totb]]
-                        ],
+                        [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, 24]]],
                         [
                             'if',
-                            ['and', ['u>=', nxt, hp0], ['u<=', nxt, lim]],
-                            [
-                                progn,
-                                ['hp-set', nxt],
-                                [
-                                    'let',
-                                    [[c2, i64, ['val->i64', lst]], [acc, val, [nil]], [wp, i64, hp0]],
-                                    [
-                                        while,
-                                        ['u<', wp, nxt],
-                                        [
-                                            'let*',
-                                            [
-                                                [cp, ptr, ['i64->ptr', ['-', c2, 1]]],
-                                                [hd, val, [load, val, cp, 8]],
-                                                [tl, i64, ['val->i64', [load, val, cp, 16]]],
-                                                [wpp, ptr, ['i64->ptr', wp]]
-                                            ],
-                                            [store, i64, wpp, 0, 6152],
-                                            [store, val, wpp, 8, hd],
-                                            [store, val, wpp, 16, acc],
-                                            ['set!', acc, ['i64->val', ['or', wp, 1]]],
-                                            ['set!', wp, ['+', wp, 24]],
-                                            ['set!', c2, tl]
-                                        ]
-                                    ],
-                                    [ret, acc]
-                                ]
-                            ]
-                        ]
+                            ['u>', nxt, ['hl-get']],
+                            [tailcall, "rt_reverse_onto", ['i64->val', c], ['i64->val', ['-', cur, 23]]]
+                        ],
+                        ['hp-set', nxt],
+                        [store, i64, ['i64->ptr', cur], 0, 6152],
+                        [store, val, ['i64->ptr', cur], 8, [load, val, ['i64->ptr', c], 7]],
+                        [store, i64, ['i64->ptr', cur], 16, ['-', cur, 23]],
+                        ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]]
                     ]
                 ],
-                [tailcall, "rt_reverse_slow", lst]
+                [ret, ['i64->val', ['-', ['hp-get'], 23]]]
             ]
         ],
         [
@@ -7861,7 +7911,7 @@ xa_air_rt_core_str_routines() ->
                 [[p, i64, [call, "rt_alloc", totb]], [pp, ptr, ['i64->ptr', p]]],
                 [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
                 [store, i64, pp, 8, nbytes],
-                [store, i8, pp, ['+', 16, nbytes], [trunc, i8, 0]],
+                [store, i64, pp, ['-', totb, 8], 0],
                 [ret, ['i64->val', ['or', p, 2]]]
             ]
         ],
@@ -7879,28 +7929,16 @@ xa_air_rt_core_str_routines() ->
             ],
             [
                 'let*',
+                [[totb, i64, ['and', ['+', nbytes, 24], -8]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, totb]]],
+                ['if', ['u>', nxt, ['hl-get']], [tailcall, "rt_str_alloc_slow", nbytes, totb]],
+                ['hp-set', nxt],
                 [
-                    [totb, i64, ['and', ['+', nbytes, 24], -8]],
-                    [cur, i64, ['hp-get']],
-                    [lim, i64, ['hl-get']],
-                    [nxt, i64, ['+', cur, totb]]
-                ],
-                [
-                    'if',
-                    ['and', ['u>=', nxt, cur], ['u<=', nxt, lim]],
-                    [
-                        progn,
-                        ['hp-set', nxt],
-                        [
-                            'let',
-                            [[pp, ptr, ['i64->ptr', cur]]],
-                            [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
-                            [store, i64, pp, 8, nbytes],
-                            [store, i8, pp, ['+', 16, nbytes], [trunc, i8, 0]],
-                            [ret, ['i64->val', ['or', cur, 2]]]
-                        ]
-                    ],
-                    [tailcall, "rt_str_alloc_slow", nbytes, totb]
+                    'let',
+                    [[pp, ptr, ['i64->ptr', cur]]],
+                    [store, i64, pp, 0, ['or', [shl, totb, 8], 16]],
+                    [store, i64, pp, 8, nbytes],
+                    [store, i64, ['i64->ptr', nxt], -8, 0],
+                    [ret, ['i64->val', ['or', cur, 2]]]
                 ]
             ]
         ],
@@ -7946,6 +7984,239 @@ xa_air_rt_core_str_routines() ->
         [
             routine,
             "rt_str_append2",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'or',
+                    ['!=', ['and', ['or', ['xor', ['val->i64', a], 2], ['xor', ['val->i64', b], 2]], 7], 0],
+                    ['==', ['tc-load', sandbox], 2]
+                ],
+                [tailcall, "rt_str_append2_slow", a, b]
+            ],
+            [
+                'let',
+                [
+                    [la, i64, [load, i64, ['i64->ptr', ['val->i64', a]], 6]],
+                    [lb, i64, [load, i64, ['i64->ptr', ['val->i64', b]], 6]]
+                ],
+                ['if', ['==', la, 0], [ret, b]],
+                ['if', ['==', lb, 0], [ret, a]],
+                [
+                    'let*',
+                    [[n, i64, ['+', la, lb]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, ['and', ['+', n, 24], -8]]]],
+                    [
+                        'if',
+                        ['or', ['u>', n, 67108864], ['u>', nxt, ['hl-get']]],
+                        [tailcall, "rt_str_append2_slow", a, b]
+                    ],
+                    ['hp-set', nxt],
+                    [store, i64, ['i64->ptr', nxt], -8, 0],
+                    [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
+                    [store, i64, ['i64->ptr', cur], 8, n],
+                    [
+                        'if',
+                        ['u<=', la, 16],
+                        [
+                            progn,
+                            [
+                                'if',
+                                ['u<', la, 8],
+                                [
+                                    'if',
+                                    ['u<', la, 4],
+                                    [
+                                        'if',
+                                        ['u<', la, 2],
+                                        [store, i8, ['i64->ptr', cur], 16, [load, i8, ['i64->ptr', ['val->i64', a]], 14]],
+                                        [
+                                            progn,
+                                            [store, i16, ['i64->ptr', cur], 16, [load, i16, ['i64->ptr', ['val->i64', a]], 14]],
+                                            [
+                                                store,
+                                                i16,
+                                                ['i64->ptr', ['+', cur, la]],
+                                                14,
+                                                [load, i16, ['i64->ptr', ['+', ['val->i64', a], la]], 12]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i32, ['i64->ptr', cur], 16, [load, i32, ['i64->ptr', ['val->i64', a]], 14]],
+                                        [
+                                            store,
+                                            i32,
+                                            ['i64->ptr', ['+', cur, la]],
+                                            12,
+                                            [load, i32, ['i64->ptr', ['+', ['val->i64', a], la]], 10]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', cur], 16, [load, i64, ['i64->ptr', ['val->i64', a]], 14]],
+                                    [
+                                        store,
+                                        i64,
+                                        ['i64->ptr', ['+', cur, la]],
+                                        8,
+                                        [load, i64, ['i64->ptr', ['+', ['val->i64', a], la]], 6]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[db, i64, ['+', cur, la]]],
+                                [
+                                    'if',
+                                    ['u<=', lb, 16],
+                                    [
+                                        progn,
+                                        [
+                                            'if',
+                                            ['u<', lb, 8],
+                                            [
+                                                'if',
+                                                ['u<', lb, 4],
+                                                [
+                                                    'if',
+                                                    ['u<', lb, 2],
+                                                    [store, i8, ['i64->ptr', db], 16, [load, i8, ['i64->ptr', ['val->i64', b]], 14]],
+                                                    [
+                                                        progn,
+                                                        [store, i16, ['i64->ptr', db], 16, [load, i16, ['i64->ptr', ['val->i64', b]], 14]],
+                                                        [
+                                                            store,
+                                                            i16,
+                                                            ['i64->ptr', ['+', db, lb]],
+                                                            14,
+                                                            [load, i16, ['i64->ptr', ['+', ['val->i64', b], lb]], 12]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    progn,
+                                                    [store, i32, ['i64->ptr', db], 16, [load, i32, ['i64->ptr', ['val->i64', b]], 14]],
+                                                    [
+                                                        store,
+                                                        i32,
+                                                        ['i64->ptr', ['+', db, lb]],
+                                                        12,
+                                                        [load, i32, ['i64->ptr', ['+', ['val->i64', b], lb]], 10]
+                                                    ]
+                                                ]
+                                            ],
+                                            [
+                                                progn,
+                                                [store, i64, ['i64->ptr', db], 16, [load, i64, ['i64->ptr', ['val->i64', b]], 14]],
+                                                [
+                                                    store,
+                                                    i64,
+                                                    ['i64->ptr', ['+', db, lb]],
+                                                    8,
+                                                    [load, i64, ['i64->ptr', ['+', ['val->i64', b], lb]], 6]
+                                                ]
+                                            ]
+                                        ],
+                                        [ret, ['i64->val', ['or', cur, 2]]]
+                                    ]
+                                ],
+                                [tailcall, "rt_str_fill_at", cur, db, ['val->i64', b], lb]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['u<=', lb, 16],
+                        [
+                            'let',
+                            [[db, i64, ['+', cur, la]]],
+                            [
+                                'if',
+                                ['u<', lb, 8],
+                                [
+                                    'if',
+                                    ['u<', lb, 4],
+                                    [
+                                        'if',
+                                        ['u<', lb, 2],
+                                        [store, i8, ['i64->ptr', db], 16, [load, i8, ['i64->ptr', ['val->i64', b]], 14]],
+                                        [
+                                            progn,
+                                            [store, i16, ['i64->ptr', db], 16, [load, i16, ['i64->ptr', ['val->i64', b]], 14]],
+                                            [
+                                                store,
+                                                i16,
+                                                ['i64->ptr', ['+', db, lb]],
+                                                14,
+                                                [load, i16, ['i64->ptr', ['+', ['val->i64', b], lb]], 12]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i32, ['i64->ptr', db], 16, [load, i32, ['i64->ptr', ['val->i64', b]], 14]],
+                                        [
+                                            store,
+                                            i32,
+                                            ['i64->ptr', ['+', db, lb]],
+                                            12,
+                                            [load, i32, ['i64->ptr', ['+', ['val->i64', b], lb]], 10]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', db], 16, [load, i64, ['i64->ptr', ['val->i64', b]], 14]],
+                                    [
+                                        store,
+                                        i64,
+                                        ['i64->ptr', ['+', db, lb]],
+                                        8,
+                                        [load, i64, ['i64->ptr', ['+', ['val->i64', b], lb]], 6]
+                                    ]
+                                ]
+                            ],
+                            [tailcall, "rt_str_fill_at", cur, cur, ['val->i64', a], la]
+                        ]
+                    ],
+                    [tailcall, "rt_str_fill2", cur, ['val->i64', a], la, ['val->i64', b], lb]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_str_fill2",
+            [[dst, i64], [wa, i64], [la, i64], [wb, i64], [lb, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['u>=', la, 64],
+                [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', ['+', wa, 14]], la],
+                [
+                    'let',
+                    [[off, i64, 8], [lim, i64, ['-', la, 8]]],
+                    [store, i64, ['i64->ptr', dst], 16, [load, i64, ['i64->ptr', wa], 14]],
+                    [store, i64, ['i64->ptr', ['+', dst, la]], 8, [load, i64, ['i64->ptr', ['+', wa, la]], 6]],
+                    [
+                        while,
+                        ['u<', off, lim],
+                        [store, i64, ['i64->ptr', ['+', dst, off]], 16, [load, i64, ['i64->ptr', ['+', wa, off]], 14]],
+                        ['set!', off, ['+', off, 8]]
+                    ]
+                ]
+            ],
+            [tailcall, "rt_str_fill_at", dst, ['+', dst, la], wb, lb]
+        ],
+        [
+            routine,
+            "rt_str_append2_slow",
             [[a, val], [b, val]],
             '->',
             [val],
@@ -8011,7 +8282,124 @@ xa_air_rt_core_str_routines() ->
             [[argc, i64], [argv, ptr]],
             '->',
             [val],
-            [tailcall, "rt_variadic_string_append", [nil], argc, ['ptr->i64', argv]]
+            [attrs, noguard],
+            [
+                'if',
+                ['==', ['tc-load', sandbox], 2],
+                [tailcall, "rt_variadic_string_append", [nil], argc, ['ptr->i64', argv]]
+            ],
+            [
+                'let',
+                [[tot, i64, 0], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, argc],
+                    [
+                        'let',
+                        [[ws, i64, ['val->i64', [loadx, val, argv, i, 8, 0]]]],
+                        [
+                            'if',
+                            ['!=', ['and', ws, 7], 2],
+                            [tailcall, "rt_variadic_string_append", [nil], argc, ['ptr->i64', argv]]
+                        ],
+                        ['set!', tot, ['+', tot, [load, i64, ['i64->ptr', ws], 6]]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                ['if', ['==', tot, 0], [ret, [data, "rt_d_empty"]]],
+                [
+                    'let*',
+                    [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, ['and', ['+', tot, 24], -8]]]],
+                    [
+                        'if',
+                        ['or', ['u>', tot, 67108864], ['u>', nxt, ['hl-get']]],
+                        [tailcall, "rt_variadic_string_append", [nil], argc, ['ptr->i64', argv]]
+                    ],
+                    ['hp-set', nxt],
+                    [store, i64, ['i64->ptr', nxt], -8, 0],
+                    [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
+                    [store, i64, ['i64->ptr', cur], 8, tot],
+                    [tailcall, "rt_str_append_fill", cur, argc, ['ptr->i64', argv]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_str_append_fill",
+            [[dst, i64], [argc, i64], [argv, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[dw, i64, dst], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, argc],
+                    [
+                        'let*',
+                        [
+                            [ws, i64, ['val->i64', [loadx, val, ['i64->ptr', argv], i, 8, 0]]],
+                            [n, i64, [load, i64, ['i64->ptr', ws], 6]]
+                        ],
+                        [
+                            'if',
+                            ['!=', n, 0],
+                            [
+                                'if',
+                                ['u<=', n, 16],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['u<', n, 8],
+                                        [
+                                            'if',
+                                            ['u<', n, 4],
+                                            [
+                                                'if',
+                                                ['u<', n, 2],
+                                                [store, i8, ['i64->ptr', dw], 16, [load, i8, ['i64->ptr', ws], 14]],
+                                                [
+                                                    progn,
+                                                    [store, i16, ['i64->ptr', dw], 16, [load, i16, ['i64->ptr', ws], 14]],
+                                                    [store, i16, ['i64->ptr', ['+', dw, n]], 14, [load, i16, ['i64->ptr', ['+', ws, n]], 12]]
+                                                ]
+                                            ],
+                                            [
+                                                progn,
+                                                [store, i32, ['i64->ptr', dw], 16, [load, i32, ['i64->ptr', ws], 14]],
+                                                [store, i32, ['i64->ptr', ['+', dw, n]], 12, [load, i32, ['i64->ptr', ['+', ws, n]], 10]]
+                                            ]
+                                        ],
+                                        [
+                                            progn,
+                                            [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', ws], 14]],
+                                            [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', ws, n]], 6]]
+                                        ]
+                                    ],
+                                    ['set!', dw, ['+', dw, n]]
+                                ],
+                                [
+                                    'let',
+                                    [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                                    [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', ws], 14]],
+                                    [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', ws, n]], 6]],
+                                    [
+                                        while,
+                                        ['u<', off, lim],
+                                        [store, i64, ['i64->ptr', ['+', dw, off]], 16, [load, i64, ['i64->ptr', ['+', ws, off]], 14]],
+                                        ['set!', off, ['+', off, 8]]
+                                    ],
+                                    ['set!', dw, ['+', dw, ['+', lim, 8]]]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [ret, ['i64->val', ['or', dst, 2]]]
+            ]
         ],
         [
             routine,
@@ -8098,6 +8486,273 @@ xa_air_rt_core_str_routines() ->
         [
             routine,
             "rt_b_string_join",
+            [[lst, val], [sep, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['or', ['!=', ['and', ['val->i64', sep], 7], 2], ['==', ['tc-load', sandbox], 2]],
+                [tailcall, "rt_string_join_slow", lst, sep]
+            ],
+            [
+                'let',
+                [[c, i64, ['val->i64', lst]], [cnt, i64, 0], [sum, i64, 0]],
+                [
+                    while,
+                    ['==', ['and', c, 7], 1],
+                    [
+                        'let',
+                        [[we, i64, ['val->i64', [load, val, ['i64->ptr', c], 7]]]],
+                        ['if', ['!=', ['and', we, 7], 2], [tailcall, "rt_string_join_slow", lst, sep]],
+                        ['set!', sum, ['+', sum, [load, i64, ['i64->ptr', we], 6]]],
+                        ['set!', cnt, ['+', cnt, 1]],
+                        ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]]
+                    ]
+                ],
+                ['if', ['!=', c, 7], [tailcall, "rt_string_join_slow", lst, sep]],
+                ['if', ['==', cnt, 0], [ret, [data, "rt_d_empty"]]],
+                ['if', ['==', cnt, 1], [ret, [load, val, ['i64->ptr', ['val->i64', lst]], 7]]],
+                [
+                    'let',
+                    [[tot, i64, ['+', sum, ['*', ['-', cnt, 1], [load, i64, ['i64->ptr', ['val->i64', sep]], 6]]]]],
+                    ['if', ['==', tot, 0], [ret, [data, "rt_d_empty"]]],
+                    [
+                        'let*',
+                        [[cur, i64, ['hp-get']], [nxt, i64, ['+', cur, ['and', ['+', tot, 24], -8]]]],
+                        [
+                            'if',
+                            ['or', ['u>', tot, 67108864], ['u>', nxt, ['hl-get']]],
+                            [tailcall, "rt_string_join_slow", lst, sep]
+                        ],
+                        ['hp-set', nxt],
+                        [store, i64, ['i64->ptr', nxt], -8, 0],
+                        [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
+                        [store, i64, ['i64->ptr', cur], 8, tot],
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['val->i64', sep]], 6], 0],
+                            [tailcall, "rt_str_join_fill0", cur, ['val->i64', lst]]
+                        ],
+                        [tailcall, "rt_str_join_fill", cur, ['val->i64', lst], ['val->i64', sep]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_str_join_fill0",
+            [[dst, i64], [c, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[dp, ptr, ['i64->ptr', dst]], [cv, val, ['i64->val', c]]],
+                [
+                    while,
+                    ['!=', ['val->i64', cv], 7],
+                    [
+                        'let',
+                        [[wv, val, [load, val, cv, 7]]],
+                        [
+                            'if',
+                            ['u<=', [load, i64, wv, 6], 16],
+                            [
+                                'let',
+                                [[n, i64, [load, i64, wv, 6]]],
+                                [
+                                    'if',
+                                    ['!=', n, 0],
+                                    [
+                                        progn,
+                                        [
+                                            'if',
+                                            ['u<', n, 8],
+                                            [
+                                                'if',
+                                                ['u<', n, 4],
+                                                [
+                                                    'if',
+                                                    ['u<', n, 2],
+                                                    [store, i8, dp, 16, [load, i8, wv, 14]],
+                                                    [
+                                                        progn,
+                                                        [store, i16, dp, 16, [load, i16, wv, 14]],
+                                                        [store, i16, ['ptr+', dp, n], 14, [load, i16, ['i64->ptr', ['+', ['val->i64', wv], n]], 12]]
+                                                    ]
+                                                ],
+                                                [
+                                                    progn,
+                                                    [store, i32, dp, 16, [load, i32, wv, 14]],
+                                                    [store, i32, ['ptr+', dp, n], 12, [load, i32, ['i64->ptr', ['+', ['val->i64', wv], n]], 10]]
+                                                ]
+                                            ],
+                                            [
+                                                progn,
+                                                [store, i64, dp, 16, [load, i64, wv, 14]],
+                                                [store, i64, ['ptr+', dp, n], 8, [load, i64, ['i64->ptr', ['+', ['val->i64', wv], n]], 6]]
+                                            ]
+                                        ],
+                                        ['set!', dp, ['ptr+', dp, n]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let*',
+                                [[n, i64, [load, i64, wv, 6]], [off, i64, 8], [lim, i64, ['-', n, 8]]],
+                                [store, i64, dp, 16, [load, i64, wv, 14]],
+                                [store, i64, ['ptr+', dp, n], 8, [load, i64, ['i64->ptr', ['+', ['val->i64', wv], n]], 6]],
+                                [
+                                    while,
+                                    ['u<', off, lim],
+                                    [store, i64, ['ptr+', dp, off], 16, [load, i64, ['i64->ptr', ['+', ['val->i64', wv], off]], 14]],
+                                    ['set!', off, ['+', off, 8]]
+                                ],
+                                ['set!', dp, ['ptr+', dp, ['+', lim, 8]]]
+                            ]
+                        ]
+                    ],
+                    ['set!', cv, [load, val, cv, 15]]
+                ],
+                [ret, ['i64->val', ['or', dst, 2]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_str_join_fill",
+            [[dst, i64], [c, i64], [wsep, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[dw, i64, dst]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let*',
+                        [
+                            [we, i64, ['val->i64', [load, val, ['i64->ptr', c], 7]]],
+                            [n, i64, [load, i64, ['i64->ptr', we], 6]]
+                        ],
+                        [
+                            'if',
+                            ['!=', n, 0],
+                            [
+                                'if',
+                                ['u<=', n, 16],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['u<', n, 8],
+                                        [
+                                            'if',
+                                            ['u<', n, 4],
+                                            [
+                                                'if',
+                                                ['u<', n, 2],
+                                                [store, i8, ['i64->ptr', dw], 16, [load, i8, ['i64->ptr', we], 14]],
+                                                [
+                                                    progn,
+                                                    [store, i16, ['i64->ptr', dw], 16, [load, i16, ['i64->ptr', we], 14]],
+                                                    [store, i16, ['i64->ptr', ['+', dw, n]], 14, [load, i16, ['i64->ptr', ['+', we, n]], 12]]
+                                                ]
+                                            ],
+                                            [
+                                                progn,
+                                                [store, i32, ['i64->ptr', dw], 16, [load, i32, ['i64->ptr', we], 14]],
+                                                [store, i32, ['i64->ptr', ['+', dw, n]], 12, [load, i32, ['i64->ptr', ['+', we, n]], 10]]
+                                            ]
+                                        ],
+                                        [
+                                            progn,
+                                            [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', we], 14]],
+                                            [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', we, n]], 6]]
+                                        ]
+                                    ],
+                                    ['set!', dw, ['+', dw, n]]
+                                ],
+                                [
+                                    'let',
+                                    [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                                    [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', we], 14]],
+                                    [store, i64, ['i64->ptr', ['+', dw, n]], 8, [load, i64, ['i64->ptr', ['+', we, n]], 6]],
+                                    [
+                                        while,
+                                        ['u<', off, lim],
+                                        [store, i64, ['i64->ptr', ['+', dw, off]], 16, [load, i64, ['i64->ptr', ['+', we, off]], 14]],
+                                        ['set!', off, ['+', off, 8]]
+                                    ],
+                                    ['set!', dw, ['+', dw, ['+', lim, 8]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['set!', c, ['val->i64', [load, val, ['i64->ptr', c], 15]]],
+                    ['if', ['==', c, 7], [break]],
+                    [
+                        'let',
+                        [[sl, i64, [load, i64, ['i64->ptr', wsep], 6]]],
+                        [
+                            'if',
+                            ['u<=', sl, 16],
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['u<', sl, 8],
+                                    [
+                                        'if',
+                                        ['u<', sl, 4],
+                                        [
+                                            'if',
+                                            ['u<', sl, 2],
+                                            [store, i8, ['i64->ptr', dw], 16, [load, i8, ['i64->ptr', wsep], 14]],
+                                            [
+                                                progn,
+                                                [store, i16, ['i64->ptr', dw], 16, [load, i16, ['i64->ptr', wsep], 14]],
+                                                [store, i16, ['i64->ptr', ['+', dw, sl]], 14, [load, i16, ['i64->ptr', ['+', wsep, sl]], 12]]
+                                            ]
+                                        ],
+                                        [
+                                            progn,
+                                            [store, i32, ['i64->ptr', dw], 16, [load, i32, ['i64->ptr', wsep], 14]],
+                                            [store, i32, ['i64->ptr', ['+', dw, sl]], 12, [load, i32, ['i64->ptr', ['+', wsep, sl]], 10]]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', wsep], 14]],
+                                        [store, i64, ['i64->ptr', ['+', dw, sl]], 8, [load, i64, ['i64->ptr', ['+', wsep, sl]], 6]]
+                                    ]
+                                ],
+                                ['set!', dw, ['+', dw, sl]]
+                            ],
+                            [
+                                'let',
+                                [[off, i64, 8], [lim, i64, ['-', sl, 8]]],
+                                [store, i64, ['i64->ptr', dw], 16, [load, i64, ['i64->ptr', wsep], 14]],
+                                [store, i64, ['i64->ptr', ['+', dw, sl]], 8, [load, i64, ['i64->ptr', ['+', wsep, sl]], 6]],
+                                [
+                                    while,
+                                    ['u<', off, lim],
+                                    [store, i64, ['i64->ptr', ['+', dw, off]], 16, [load, i64, ['i64->ptr', ['+', wsep, off]], 14]],
+                                    ['set!', off, ['+', off, 8]]
+                                ],
+                                ['set!', dw, ['+', dw, ['+', lim, 8]]]
+                            ]
+                        ]
+                    ]
+                ],
+                [ret, ['i64->val', ['or', dst, 2]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_string_join_slow",
             [[lst, val], [sep, val]],
             '->',
             [val],
@@ -8201,6 +8856,202 @@ xa_air_rt_core_str_routines() ->
             [[s, val], [start, val], ['end', val]],
             '->',
             [val],
+            [attrs, noguard],
+            [
+                'if',
+                [
+                    'or',
+                    [
+                        '!=',
+                        ['and', ['or', ['xor', ['val->i64', s], 2], ['or', ['val->i64', start], ['val->i64', 'end']]], 7],
+                        0
+                    ],
+                    ['==', ['tc-load', sandbox], 2]
+                ],
+                [tailcall, "rt_substring_slow", s, start, 'end']
+            ],
+            [
+                'let*',
+                [
+                    [slen, i64, [load, i64, ['i64->ptr', ['val->i64', s]], 6]],
+                    [si, i64, [sar, ['val->i64', start], 3]],
+                    [ei, i64, [sar, ['val->i64', 'end'], 3]]
+                ],
+                [
+                    'if',
+                    ['u>', si, slen],
+                    [
+                        'if',
+                        ['<', si, 0],
+                        [progn, ['set!', si, ['+', si, slen]], ['if', ['<', si, 0], ['set!', si, 0]]],
+                        ['set!', si, slen]
+                    ]
+                ],
+                [
+                    'if',
+                    ['u>', ei, slen],
+                    [
+                        'if',
+                        ['<', ei, 0],
+                        [progn, ['set!', ei, ['+', ei, slen]], ['if', ['<', ei, 0], ['set!', ei, 0]]],
+                        ['set!', ei, slen]
+                    ]
+                ],
+                [
+                    'let',
+                    [[n, i64, ['-', ei, si]]],
+                    ['if', ['<=', n, 0], [ret, [data, "rt_d_empty"]]],
+                    ['if', ['==', n, slen], [ret, s]],
+                    [
+                        'let*',
+                        [
+                            [cur, i64, ['hp-get']],
+                            [nxt, i64, ['+', cur, ['and', ['+', n, 24], -8]]],
+                            [w, i64, ['+', ['val->i64', s], si]]
+                        ],
+                        [
+                            'if',
+                            ['or', ['u>', n, 67108864], ['u>', nxt, ['hl-get']]],
+                            [tailcall, "rt_substring_slow", s, start, 'end']
+                        ],
+                        ['hp-set', nxt],
+                        [store, i64, ['i64->ptr', nxt], -8, 0],
+                        [store, i64, ['i64->ptr', cur], 0, ['or', [shl, ['-', nxt, cur], 8], 16]],
+                        [store, i64, ['i64->ptr', cur], 8, n],
+                        [
+                            'if',
+                            ['u<=', n, 16],
+                            [
+                                'if',
+                                ['u<', n, 8],
+                                [
+                                    'if',
+                                    ['u<', n, 4],
+                                    [
+                                        'if',
+                                        ['u<', n, 2],
+                                        [
+                                            progn,
+                                            [store, i8, ['i64->ptr', cur], 16, [load, i8, ['i64->ptr', w], 14]],
+                                            [ret, ['i64->val', ['or', cur, 2]]]
+                                        ],
+                                        [
+                                            progn,
+                                            [store, i16, ['i64->ptr', cur], 16, [load, i16, ['i64->ptr', w], 14]],
+                                            [store, i16, ['i64->ptr', ['+', cur, n]], 14, [load, i16, ['i64->ptr', ['+', w, n]], 12]],
+                                            [ret, ['i64->val', ['or', cur, 2]]]
+                                        ]
+                                    ],
+                                    [
+                                        progn,
+                                        [store, i32, ['i64->ptr', cur], 16, [load, i32, ['i64->ptr', w], 14]],
+                                        [store, i32, ['i64->ptr', ['+', cur, n]], 12, [load, i32, ['i64->ptr', ['+', w, n]], 10]],
+                                        [ret, ['i64->val', ['or', cur, 2]]]
+                                    ]
+                                ],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', cur], 16, [load, i64, ['i64->ptr', w], 14]],
+                                    [store, i64, ['i64->ptr', ['+', cur, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]],
+                                    [ret, ['i64->val', ['or', cur, 2]]]
+                                ]
+                            ]
+                        ],
+                        [tailcall, "rt_str_fill_long", cur, w, n]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_str_fill_long",
+            [[dst, i64], [w, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['u>=', n, 64],
+                [memcpy, ['i64->ptr', ['+', dst, 16]], ['i64->ptr', ['+', w, 14]], n],
+                [
+                    'let',
+                    [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                    [store, i64, ['i64->ptr', dst], 16, [load, i64, ['i64->ptr', w], 14]],
+                    [store, i64, ['i64->ptr', ['+', dst, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]],
+                    [
+                        while,
+                        ['u<', off, lim],
+                        [store, i64, ['i64->ptr', ['+', dst, off]], 16, [load, i64, ['i64->ptr', ['+', w, off]], 14]],
+                        ['set!', off, ['+', off, 8]]
+                    ]
+                ]
+            ],
+            [ret, ['i64->val', ['or', dst, 2]]]
+        ],
+        [
+            routine,
+            "rt_str_fill_at",
+            [[dst, i64], [d, i64], [w, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['u<=', n, 16],
+                [
+                    'if',
+                    ['u<', n, 8],
+                    [
+                        'if',
+                        ['u<', n, 4],
+                        [
+                            'if',
+                            ['u<', n, 2],
+                            [store, i8, ['i64->ptr', d], 16, [load, i8, ['i64->ptr', w], 14]],
+                            [
+                                progn,
+                                [store, i16, ['i64->ptr', d], 16, [load, i16, ['i64->ptr', w], 14]],
+                                [store, i16, ['i64->ptr', ['+', d, n]], 14, [load, i16, ['i64->ptr', ['+', w, n]], 12]]
+                            ]
+                        ],
+                        [
+                            progn,
+                            [store, i32, ['i64->ptr', d], 16, [load, i32, ['i64->ptr', w], 14]],
+                            [store, i32, ['i64->ptr', ['+', d, n]], 12, [load, i32, ['i64->ptr', ['+', w, n]], 10]]
+                        ]
+                    ],
+                    [
+                        progn,
+                        [store, i64, ['i64->ptr', d], 16, [load, i64, ['i64->ptr', w], 14]],
+                        [store, i64, ['i64->ptr', ['+', d, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]]
+                    ]
+                ],
+                [
+                    'if',
+                    ['u>=', n, 64],
+                    [memcpy, ['i64->ptr', ['+', d, 16]], ['i64->ptr', ['+', w, 14]], n],
+                    [
+                        'let',
+                        [[off, i64, 8], [lim, i64, ['-', n, 8]]],
+                        [store, i64, ['i64->ptr', d], 16, [load, i64, ['i64->ptr', w], 14]],
+                        [store, i64, ['i64->ptr', ['+', d, n]], 8, [load, i64, ['i64->ptr', ['+', w, n]], 6]],
+                        [
+                            while,
+                            ['u<', off, lim],
+                            [store, i64, ['i64->ptr', ['+', d, off]], 16, [load, i64, ['i64->ptr', ['+', w, off]], 14]],
+                            ['set!', off, ['+', off, 8]]
+                        ]
+                    ]
+                ]
+            ],
+            [ret, ['i64->val', ['or', dst, 2]]]
+        ],
+        [
+            routine,
+            "rt_substring_slow",
+            [[s, val], [start, val], ['end', val]],
+            '->',
+            [val],
             [
                 'let',
                 [[ws, i64, ['val->i64', s]], [w1, i64, ['val->i64', start]], [w2, i64, ['val->i64', 'end']]],
@@ -8228,6 +9079,7 @@ xa_air_rt_core_str_routines() ->
                         [[sub_len, i64, ['-', ei, si]]],
                         ['if', ['<=', sub_len, 0], [progn, ['call-void', "rt_sb_charge", 1], [ret, [data, "rt_d_empty"]]]],
                         ['call-void', "rt_sb_charge", ['+', 1, [shr, sub_len, 6]]],
+                        ['if', ['==', sub_len, slen], [ret, s]],
                         [
                             'let*',
                             [
@@ -9891,7 +10743,7 @@ xa_air_rt_full_mod(Target) ->
 xa_air_rt_full_mod_and_lbl_map(Target) ->
     RtMod = xa_air_rt_lower_mod_opts("xa_rt_full", xa_air_rt_full_merged_forms(), Target, nil),
     LblMap = xa_air_rt_add_tramp_lbls(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(RtMod), #{})),
-    [RtMod | LblMap].
+    al_cons(RtMod, LblMap).
 
 %% Builds the function-label map directly from raw routine headers without paying full lowering cost.
 xa_air_rt_hdr_lbl_loop(Forms, Acc) ->
@@ -10185,8 +11037,8 @@ xa_air_rt_add_bclo(Lbl, Tbl, Seen, Acc) ->
         al_truthy(string_eq_at(Lbl, 0, "rt_clo_")) andalso
         al_truthy(xa_sb_has_p(Lbl, Tbl)) andalso
         (not al_truthy(xa_sb_has_p(Lbl, Seen)))) of
-        true -> [xa_sb_put(Lbl, true, Seen) | [Lbl | Acc]];
-        false -> [Seen | Acc]
+        true -> [xa_sb_put(Lbl, true, Seen) | al_cons(Lbl, Acc)];
+        false -> al_cons(Seen, Acc)
     end.
 
 %% Resolves a __xa_b_* or builtin name from h.clo.new to its canonical rt_clo_* label.
@@ -10205,13 +11057,13 @@ xa_air_rt_resolve_clo_lbl(Cname) ->
 xa_air_rt_push_vec_elems(V, I, N, Stk) ->
     case (I >= N) of
         true -> Stk;
-        false -> xa_air_rt_push_vec_elems(V, al_wrap((I + 1)), N, [al_at(V, I) | Stk])
+        false -> xa_air_rt_push_vec_elems(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Stk))
     end.
 
 %% Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels.
 xa_air_rt_scan_sexp_bclos(Stk, Tbl, Seen, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false ->
             X = al_car(Stk),
             Rest = al_cdr(Stk),
@@ -10222,7 +11074,7 @@ xa_air_rt_scan_sexp_bclos(Stk, Tbl, Seen, Acc) ->
                     true -> Res_1 = xa_air_rt_add_bclo(al_str(X), Tbl, Seen, Acc),
                     xa_air_rt_scan_sexp_bclos(Rest, Tbl, al_car(Res_1), al_cdr(Res_1));
                     false -> case (is_list(X) andalso X =/= []) of
-                        true -> xa_air_rt_scan_sexp_bclos([al_car(X) | [al_cdr(X) | Rest]], Tbl, Seen, Acc);
+                        true -> xa_air_rt_scan_sexp_bclos([al_car(X) | al_cons(al_cdr(X), Rest)], Tbl, Seen, Acc);
                         false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
                             true -> xa_air_rt_scan_sexp_bclos(xa_air_rt_push_vec_elems(X, 0, al_len(X), Rest), Tbl, Seen, Acc);
                             false -> xa_air_rt_scan_sexp_bclos(Rest, Tbl, Seen, Acc)
@@ -10235,14 +11087,14 @@ xa_air_rt_scan_sexp_bclos(Stk, Tbl, Seen, Acc) ->
 %% Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels.
 xa_air_rt_collect_insts_bclos(Insts, I, N, Tbl, Seen, Acc) ->
     case (I >= N) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
             Args = xa_air_inst_args(Ins),
             Res0 = case (Op =:= "h.clo.new") of
                 true -> xa_air_rt_add_bclo(xa_air_rt_resolve_clo_lbl(xa_air_v_callee_name(Args)), Tbl, Seen, Acc);
-                false -> [Seen | Acc]
+                false -> al_cons(Seen, Acc)
             end,
             Res1 = xa_air_rt_scan_sexp_bclos(Args, Tbl, al_car(Res0), al_cdr(Res0)),
             xa_air_rt_collect_insts_bclos(Insts, al_wrap((I + 1)), N, Tbl, al_car(Res1), al_cdr(Res1))
@@ -10251,7 +11103,7 @@ xa_air_rt_collect_insts_bclos(Insts, I, N, Tbl, Seen, Acc) ->
 %% Scans all basic blocks and terminators of a function for referenced builtin closure labels.
 xa_air_rt_collect_blks_bclos(Blks, B, Nb, Tbl, Seen, Acc) ->
     case (B >= Nb) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false ->
             Blk = xa_air_v_blk_at(Blks, B),
             Insts = xa_air_blk_insts(Blk),
@@ -10267,7 +11119,7 @@ xa_air_rt_collect_blks_bclos(Blks, B, Nb, Tbl, Seen, Acc) ->
 %% Scans all functions in a lowered module for referenced builtin closure labels.
 xa_air_rt_collect_fns_bclos(Fns, Tbl, Seen, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false ->
             Blks = xa_air_fn_blocks(al_car(Fns)),
             R = xa_air_rt_collect_blks_bclos(Blks, 0, xa_air_v_nblks(Blks), Tbl, Seen, Acc),
@@ -10343,8 +11195,8 @@ xa_air_rt_shake_add_clo_ref(Cname, Acc) ->
     end,
     Bi = xa_builtin_info(Subnm),
     case (Bi =:= nil orelse Bi =:= []) of
-        true -> [Cname | Acc];
-        false -> [al_nth(1, Bi) | [al_nth(2, Bi) | Acc]]
+        true -> al_cons(Cname, Acc);
+        false -> [al_nth(1, Bi) | al_cons(al_nth(2, Bi), Acc)]
     end.
 
 %% Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
@@ -10352,34 +11204,34 @@ xa_air_rt_shake_fn_refs_inst(Ins, Acc) ->
     Op = al_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
     case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
-        true -> [xa_air_v_callee_name(Args) | Acc];
+        true -> al_cons(xa_air_v_callee_name(Args), Acc);
         false -> case (Op =:= "l.sym.addr") of
-            true -> [al_str(xa_air_v_op_arg1(al_nth(0, Args))) | Acc];
+            true -> al_cons(al_str(xa_air_v_op_arg1(al_nth(0, Args))), Acc);
             false -> case (Op =:= "h.clo.new") of
                 true -> Acc1 = case (xa_list_len(Args) > 1) of
-                    true -> ["rt_alloc_clo" | Acc];
+                    true -> al_cons("rt_alloc_clo", Acc);
                     false -> Acc
                 end,
                 xa_air_rt_shake_add_clo_ref(xa_air_v_callee_name(Args), Acc1);
                 false -> case (Op =:= "h.const") of
                     true -> case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                        true -> [al_str(xa_air_v_op_arg1(al_car(Args))) | Acc];
+                        true -> al_cons(al_str(xa_air_v_op_arg1(al_car(Args))), Acc);
                         false -> Acc
                     end;
                     false -> case (Op =:= "h.arena.enter") of
-                        true -> ["rt_arena_enter" | Acc];
+                        true -> al_cons("rt_arena_enter", Acc);
                         false -> case (Op =:= "h.arena.exit") of
-                            true -> ["rt_arena_exit" | ["rt_arena_exit_mv" | Acc]];
+                            true -> ["rt_arena_exit" | al_cons("rt_arena_exit_mv", Acc)];
                             false -> case (Op =:= "h.catch.enter") of
-                                true -> ["rt_err_catch_depth" | Acc];
+                                true -> al_cons("rt_err_catch_depth", Acc);
                                 false -> case ((Op =:= "call.clo") orelse (Op =:= "h.mv.call")) of
-                                    true -> ["rt_call_clo" | Acc];
+                                    true -> al_cons("rt_call_clo", Acc);
                                     false -> case ((Op =:= "l.alloc") orelse (Op =:= "l.alloc.fill")) of
-                                        true -> ["rt_alloc" | ["rt_alloc_slow" | ["rt_rem_slot" | Acc]]];
+                                        true -> ["rt_alloc" | ["rt_alloc_slow" | al_cons("rt_rem_slot", Acc)]];
                                         false -> case (Op =:= "l.store.wb") of
-                                            true -> ["rt_rem_slot" | Acc];
+                                            true -> al_cons("rt_rem_slot", Acc);
                                             false -> case ((Op =:= "l.sdiv") orelse (Op =:= "l.udiv") orelse (Op =:= "l.srem") orelse (Op =:= "l.urem")) of
-                                                true -> ["rt_div_zero" | Acc];
+                                                true -> al_cons("rt_div_zero", Acc);
                                                 false -> Acc
                                             end
                                         end
@@ -10401,23 +11253,23 @@ xa_air_rt_shake_fn_refs_term(Tm, Acc) ->
             Op = al_str(xa_air_term_op(Tm)),
             Args = xa_air_term_args(Tm),
             case ((Op =:= "tailcall") orelse (Op =:= "tailcall.u") orelse (Op =:= "tailcall.rt")) of
-                true -> [xa_air_v_callee_name(Args) | Acc];
+                true -> al_cons(xa_air_v_callee_name(Args), Acc);
                 false -> case (Op =:= "tailcall.clo") of
-                    true -> ["rt_call_clo" | Acc];
+                    true -> al_cons("rt_call_clo", Acc);
                     false -> case (Op =:= "h.catch-ret") of
-                        true -> ["rt_arena_unwind_to" | ["rt_unwind_return" | Acc]];
+                        true -> ["rt_arena_unwind_to" | al_cons("rt_unwind_return", Acc)];
                         false -> case (Op =:= "trap") of
                             true -> case (is_list(Args) andalso Args =/= []) of
                                 true ->
                                     Kind = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                    [case (Kind =:= "user") of
+                                    al_cons(case (Kind =:= "user") of
     true -> "rt_b_error";
     false -> xa_air_rt_trap_label(Kind)
-end | Acc];
+end, Acc);
                                 false -> Acc
                             end;
                             false -> case (Op =:= "unreachable") of
-                                true -> ["rt_err_type" | Acc];
+                                true -> al_cons("rt_err_type", Acc);
                                 false -> Acc
                             end
                         end
@@ -10503,7 +11355,7 @@ xa_air_rt_shake_build_rt_maps(Fns, FnM, AliasM, AlwaysAcc) ->
             FnM1 = xa_sb_put(Nm, Fn, FnM),
             AliasM1 = xa_air_rt_shake_reg_attr_aliases(xa_air_fn_attrs(Fn), Nm, xa_sb_put(Nm, Nm, AliasM)),
             Alw1 = case ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "rt_err_")) of
-                true -> [Nm | AlwaysAcc];
+                true -> al_cons(Nm, AlwaysAcc);
                 false -> AlwaysAcc
             end,
             xa_air_rt_shake_build_rt_maps(al_cdr(Fns), FnM1, AliasM1, Alw1)
@@ -10553,7 +11405,7 @@ xa_air_rt_shake_filter_fns(Fns, Visited, Acc) ->
                 Visited,
                 case al_null(xa_sb_get(xa_air_fn_name(Fn), Visited)) of
                     true -> Acc;
-                    false -> [Fn | Acc]
+                    false -> al_cons(Fn, Acc)
                 end
             )
     end.
@@ -10608,7 +11460,7 @@ xa_air_rt_shake_mod(UserMod, RtMod, ExtraRoots) ->
 xa_air_rt_raw_push_list(Xs, Stk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Stk;
-        false -> xa_air_rt_raw_push_list(al_cdr(Xs), [al_car(Xs) | Stk])
+        false -> xa_air_rt_raw_push_list(al_cdr(Xs), al_cons(al_car(Xs), Stk))
     end.
 
 %% Enqueues only initializer expressions from let/let* bindings during raw AST dependency scanning.
@@ -10618,7 +11470,7 @@ xa_air_rt_raw_push_let_inits(Bs, Stk) ->
         false ->
             B = al_car(Bs),
             case ((is_list(B) andalso B =/= []) andalso (xa_list_len(B) >= 3)) of
-                true -> xa_air_rt_raw_push_let_inits(al_cdr(Bs), [al_nth(2, B) | Stk]);
+                true -> xa_air_rt_raw_push_let_inits(al_cdr(Bs), al_cons(al_nth(2, B), Stk));
                 false -> xa_air_rt_raw_push_let_inits(al_cdr(Bs), Stk)
             end
     end.
@@ -10639,8 +11491,8 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                             Target,
                             BcloTbl,
                             case (H =:= nil orelse H =:= []) of
-                                true -> [Form | Acc];
-                                false -> [al_car(al_cdr(H)) | [Form | Acc]]
+                                true -> al_cons(Form, Acc);
+                                false -> [al_car(al_cdr(H)) | al_cons(Form, Acc)]
                             end
                         );
                     false -> xa_air_rt_raw_scan_body(Rem, Target, BcloTbl, Acc)
@@ -10648,7 +11500,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                 false -> case (not (is_list(Form) andalso Form =/= [])) of
                     true -> xa_air_rt_raw_scan_body(Rem, Target, BcloTbl, Acc);
                     false -> case (not al_truthy(xa_air_proper_list_p(Form))) of
-                        true -> xa_air_rt_raw_scan_body([al_car(Form) | [al_cdr(Form) | Rem]], Target, BcloTbl, Acc);
+                        true -> xa_air_rt_raw_scan_body([al_car(Form) | al_cons(al_cdr(Form), Rem)], Target, BcloTbl, Acc);
                         false -> Hd = xa_air_rt_kw_str(al_car(Form)),
                         case (Hd =:= "impl") of
                             true -> Branch = xa_air_rt_pick_impl(al_cdr(Form), Target),
@@ -10667,7 +11519,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                 xa_air_rt_raw_scan_body(Stk2, Target, BcloTbl, Acc);
                                 false -> case (Hd =:= "let-mv") of
                                     true -> Stk1_1 = xa_air_rt_raw_push_list(al_cdr(al_cdr(al_cdr(Form))), Rem),
-                                    Stk2_1 = [al_nth(2, Form) | Stk1_1],
+                                    Stk2_1 = al_cons(al_nth(2, Form), Stk1_1),
                                     xa_air_rt_raw_scan_body(Stk2_1, Target, BcloTbl, Acc);
                                     false -> case ((Hd =:= "call") orelse
                                         (Hd =:= "call-void") orelse
@@ -10680,7 +11532,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                             Target,
                                             BcloTbl,
                                             case is_list(Nm) of
-                                                true -> [Nm | Acc];
+                                                true -> al_cons(Nm, Acc);
                                                 false -> Acc
                                             end
                                         );
@@ -10691,7 +11543,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                 Target,
                                                 BcloTbl,
                                                 case is_list(Nm_1) of
-                                                    true -> [Nm_1 | Acc];
+                                                    true -> al_cons(Nm_1, Acc);
                                                     false -> Acc
                                                 end
                                             );
@@ -10700,21 +11552,21 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                     xa_air_rt_raw_push_list(al_cdr(Form), Rem),
                                                     Target,
                                                     BcloTbl,
-                                                    ["rt_call_clo" | Acc]
+                                                    al_cons("rt_call_clo", Acc)
                                                 );
                                                 false -> case ((Hd =:= "sdiv") orelse (Hd =:= "udiv") orelse (Hd =:= "srem") orelse (Hd =:= "urem")) of
                                                     true -> xa_air_rt_raw_scan_body(
                                                         xa_air_rt_raw_push_list(al_cdr(Form), Rem),
                                                         Target,
                                                         BcloTbl,
-                                                        ["rt_div_zero" | Acc]
+                                                        al_cons("rt_div_zero", Acc)
                                                     );
                                                     false -> case ((Hd =:= "xa-s-byte-at") orelse (Hd =:= "xa-s-load-u64") orelse (Hd =:= "xa-s-byte-put")) of
                                                         true -> xa_air_rt_raw_scan_body(
                                                             xa_air_rt_raw_push_list(al_cdr(al_cdr(Form)), Rem),
                                                             Target,
                                                             BcloTbl,
-                                                            ["rt_prim_oob" | Acc]
+                                                            al_cons("rt_prim_oob", Acc)
                                                         );
                                                         false -> case (Hd =:= "trap") of
                                                             true -> Kind = xa_air_rt_kw_str(al_nth(1, Form)),
@@ -10722,10 +11574,10 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                 Rem,
                                                                 Target,
                                                                 BcloTbl,
-                                                                [case (Kind =:= "user") of
+                                                                al_cons(case (Kind =:= "user") of
                                                                     true -> "rt_b_error";
                                                                     false -> xa_air_rt_trap_label(Kind)
-                                                                end | Acc]
+                                                                end, Acc)
                                                             );
                                                             false -> xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(al_cdr(Form), Rem), Target, BcloTbl, Acc)
                                                         end
@@ -10764,7 +11616,7 @@ xa_air_rt_raw_build_maps_and_lbls(Forms, BodyM, AliasM, Sigs, ErrAcc, LblM) ->
                     AliasM1 = xa_air_rt_shake_reg_attr_aliases(Attrs, Nm, xa_sb_put(Nm, Nm, AliasM)),
                     Sigs1 = xa_sb_put(Nm, Rets, Sigs),
                     Err1 = case ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "rt_err_")) of
-                        true -> [Nm | ErrAcc];
+                        true -> al_cons(Nm, ErrAcc);
                         false -> ErrAcc
                     end,
                     LblM1 = xa_air_rt_reg_entry_aliases(Attrs, Arity, xa_sb_put(Nm, [Nm, nil, Arity], LblM)),
@@ -10821,10 +11673,10 @@ xa_air_rt_raw_filter_forms(Forms, Visited, Acc) ->
                         Visited,
                         case al_null(xa_sb_get(Nm, Visited)) of
                             true -> Acc;
-                            false -> [F | Acc]
+                            false -> al_cons(F, Acc)
                         end
                     );
-                false -> xa_air_rt_raw_filter_forms(al_cdr(Forms), Visited, [F | Acc])
+                false -> xa_air_rt_raw_filter_forms(al_cdr(Forms), Visited, al_cons(F, Acc))
             end
     end.
 
@@ -10883,7 +11735,7 @@ xa_air_rt_shaken_mod_from_refs_opts(Target, URefs, ExtraRoots, FixEffP) ->
         true -> xa_air_l_fix_effects_opts(Fns0, true);
         false -> Fns0
     end,
-    [xa_air_mk_mod("xa_rt_full", al_nth(0, Raw), Fns, ["privileged"]) | al_nth(3, Raw)].
+    al_cons(xa_air_mk_mod("xa_rt_full", al_nth(0, Raw), Fns, ["privileged"]), al_nth(3, Raw)).
 
 %% Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
 %% lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
@@ -10918,16 +11770,16 @@ xa_air_rt_fn_bclo_list(Fn, Tbl) ->
 xa_air_rt_fns_bclo_lists(Fns, Tbl, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
-        false -> xa_air_rt_fns_bclo_lists(al_cdr(Fns), Tbl, [xa_air_rt_fn_bclo_list(al_car(Fns), Tbl) | Acc])
+        false -> xa_air_rt_fns_bclo_lists(al_cdr(Fns), Tbl, al_cons(xa_air_rt_fn_bclo_list(al_car(Fns), Tbl), Acc))
     end.
 
 %% Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
 xa_air_rt_merge_bclo_list(Xs, Seen, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false -> case al_truthy(xa_sb_has_p(al_car(Xs), Seen)) of
             true -> xa_air_rt_merge_bclo_list(al_cdr(Xs), Seen, Acc);
-            false -> xa_air_rt_merge_bclo_list(al_cdr(Xs), xa_sb_put(al_car(Xs), true, Seen), [al_car(Xs) | Acc])
+            false -> xa_air_rt_merge_bclo_list(al_cdr(Xs), xa_sb_put(al_car(Xs), true, Seen), al_cons(al_car(Xs), Acc))
         end
     end.
 
@@ -10935,7 +11787,7 @@ xa_air_rt_merge_bclo_list(Xs, Seen, Acc) ->
 %% matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
 xa_air_rt_merge_fn_bclo_lists(Lists, Seen, Acc) ->
     case (Lists =:= nil orelse Lists =:= []) of
-        true -> [Seen | Acc];
+        true -> al_cons(Seen, Acc);
         false ->
             M = xa_air_rt_merge_bclo_list(al_car(Lists), Seen, Acc),
             xa_air_rt_merge_fn_bclo_lists(al_cdr(Lists), al_car(M), al_cdr(M))
@@ -10979,7 +11831,7 @@ xa_air_rt_jit_syms_dedup(Xs, Seen, Acc) ->
         false ->
             S = al_car(Xs),
             case (is_list(S) andalso al_null(xa_sb_get(S, Seen))) of
-                true -> xa_air_rt_jit_syms_dedup(al_cdr(Xs), xa_sb_put(S, true, Seen), [S | Acc]);
+                true -> xa_air_rt_jit_syms_dedup(al_cdr(Xs), xa_sb_put(S, true, Seen), al_cons(S, Acc));
                 false -> xa_air_rt_jit_syms_dedup(al_cdr(Xs), Seen, Acc)
             end
     end.
@@ -11436,7 +12288,7 @@ xa_air_rt_filter_defined_syms(Syms, DefMap, Acc) ->
                 DefMap,
                 case al_null(xa_sb_get(S, DefMap)) of
                     true -> Acc;
-                    false -> [S | Acc]
+                    false -> al_cons(S, Acc)
                 end
             )
     end.
@@ -11470,7 +12322,7 @@ xa_air_rt_m4b_selftest() ->
     end,
     E1 = case al_truthy(al_car(Va64)) of
         true -> E0;
-        false -> [("a64 full verify failed: " ++ al_str(al_nth(1, Va64))) | E0]
+        false -> al_cons(("a64 full verify failed: " ++ al_str(al_nth(1, Va64))), E0)
     end,
     Lmap = xa_air_rt_full_fn_lbl_map(),
     LoweredLmap = begin
@@ -11495,7 +12347,7 @@ xa_air_rt_m4b_selftest() ->
         (al_cdr(xa_sb_get("rt_jit_invoke_tramp", Lmap)) =:= ["rt_jit_invoke_tramp", nil, 7]) andalso
         (al_cdr(xa_sb_get("rt_call_clo_vec", Lmap)) =:= ["rt_call_clo_vec", nil, 2])) of
         true -> E1;
-        false -> ["full fn-lbl-map check failed" | E1]
+        false -> al_cons("full fn-lbl-map check failed", E1)
     end,
     ShkX64 = xa_air_rt_shake_mod(nil, MX64, nil),
     ShkPrX64 = xa_air_rt_shaken_mod_and_lbl_map_opts("x86-64", nil, nil, true),
@@ -11516,7 +12368,7 @@ xa_air_rt_m4b_selftest() ->
             xa_air_rt_fn_names_map(xa_air_mod_funcs(ShknA64), #{})
         ))) of
         true -> E2;
-        false -> ["shaken-mod parity/verify failed" | E2]
+        false -> al_cons("shaken-mod parity/verify failed", E2)
     end,
     case (E3 =:= nil orelse E3 =:= []) of
         true -> [true, "xa-air-rt-m4b-selftest", xa_list_len(xa_air_mod_funcs(MX64))];
@@ -11531,17 +12383,17 @@ xa_air_rt_check_gc_nogc_slots(Fns, Names, Errs) ->
             Nm = al_car(Names),
             Fn = xa_air_rt_find_fn(Fns, Nm),
             case (Fn =:= nil orelse Fn =:= []) of
-                true -> xa_air_rt_check_gc_nogc_slots(Fns, al_cdr(Names), [("missing GC fn: " ++ Nm) | Errs]);
+                true -> xa_air_rt_check_gc_nogc_slots(Fns, al_cdr(Names), al_cons(("missing GC fn: " ++ Nm), Errs));
                 false ->
                     HasVal = xa_air_rt_valtbl_has_val_p(xa_air_fn_valord(Fn), xa_air_fn_valtbl(Fn)),
                     HasNg = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"),
                     E1 = case al_truthy(HasVal) of
-                        true -> [("GC fn uses val type (N>0): " ++ Nm) | Errs];
+                        true -> al_cons(("GC fn uses val type (N>0): " ++ Nm), Errs);
                         false -> Errs
                     end,
                     E2 = case al_truthy(HasNg) of
                         true -> E1;
-                        false -> [("GC fn missing noguard: " ++ Nm) | E1]
+                        false -> al_cons(("GC fn missing noguard: " ++ Nm), E1)
                     end,
                     xa_air_rt_check_gc_nogc_slots(Fns, al_cdr(Names), E2)
             end
@@ -11652,12 +12504,12 @@ xa_air_rt_selftest() ->
     end,
     E1 = case al_truthy(al_car(Va64)) of
         true -> E0;
-        false -> [("a64 verify failed: " ++ al_str(al_nth(1, Va64))) | E0]
+        false -> al_cons(("a64 verify failed: " ++ al_str(al_nth(1, Va64))), E0)
     end,
     Px64 = xa_air_parse_str(xa_air_print_mod(MX64)),
     E2 = case al_truthy(al_car(Px64)) of
         true -> E1;
-        false -> [("x64 print/parse failed: " ++ al_str(al_cdr(Px64))) | E1]
+        false -> al_cons(("x64 print/parse failed: " ++ al_str(al_cdr(Px64))), E1)
     end,
     E3 = xa_air_rt_check_gc_nogc_slots(
         xa_air_mod_funcs(MX64),
@@ -11680,7 +12532,7 @@ xa_air_rt_selftest() ->
         (al_cdr(xa_sb_get("rt_intern_buf", Lmap)) =:= ["rt_intern_buf", nil, 2]) andalso
         (al_cdr(xa_sb_get("rt_err_type", Lmap)) =:= ["rt_err_type", nil, 0])) of
         true -> E3;
-        false -> ["fn-lbl-map check failed" | E3]
+        false -> al_cons("fn-lbl-map check failed", E3)
     end,
     Tmod = xa_air_rt_lower_mod(
         "t_impl",
@@ -11718,7 +12570,7 @@ xa_air_rt_selftest() ->
     Vt = xa_air_verify_mod_opts(Tmod, true),
     E5 = case al_truthy(al_car(Vt)) of
         true -> E4;
-        false -> [("t_impl verify failed: " ++ al_str(al_nth(1, Vt))) | E4]
+        false -> al_cons(("t_impl verify failed: " ++ al_str(al_nth(1, Vt))), E4)
     end,
     GrowX64 = xa_air_rt_find_fn(xa_air_mod_funcs(MX64), "rt_gc_grow_for"),
     GrowA64 = xa_air_rt_find_fn(xa_air_mod_funcs(MA64), "rt_gc_grow_for"),
@@ -11729,7 +12581,7 @@ xa_air_rt_selftest() ->
         al_truthy(xa_air_rt_fn_calls_p(GrowA64, "rt_gc_entry")) andalso
         (not al_truthy(xa_air_rt_fn_calls_p(GrowA64, "rt_gc_run")))) of
         true -> E5;
-        false -> ["rt_gc_grow_for gc_entry check failed" | E5]
+        false -> al_cons("rt_gc_grow_for gc_entry check failed", E5)
     end,
     EqsetMod = xa_air_rt_lower_mod(
         "t_eq_set",
@@ -11751,7 +12603,7 @@ xa_air_rt_selftest() ->
         (not (EqsetFn =:= nil orelse EqsetFn =:= [])) andalso
         (xa_air_rt_fn_ret_op(EqsetFn) =:= [var, "y"])) of
         true -> E6;
-        false -> ["t_eq_set check failed" | E6]
+        false -> al_cons("t_eq_set check failed", E6)
     end,
     M4bFormsA = [
         [data, "d_m4b", "string", "m4b"],
@@ -11902,11 +12754,11 @@ xa_air_rt_selftest() ->
     Vm4bA64 = xa_air_verify_mod_opts(M4bA64, true),
     E8 = case al_truthy(al_car(Vm4bX64)) of
         true -> E7;
-        false -> [("m4b x64 verify failed: " ++ al_str(al_nth(1, Vm4bX64))) | E7]
+        false -> al_cons(("m4b x64 verify failed: " ++ al_str(al_nth(1, Vm4bX64))), E7)
     end,
     E9 = case al_truthy(al_car(Vm4bA64)) of
         true -> E8;
-        false -> [("m4b a64 verify failed: " ++ al_str(al_nth(1, Vm4bA64))) | E8]
+        false -> al_cons(("m4b a64 verify failed: " ++ al_str(al_nth(1, Vm4bA64))), E8)
     end,
     ArchX64 = xa_air_rt_find_fn(xa_air_mod_funcs(M4bX64), "f_arch"),
     ArchA64 = xa_air_rt_find_fn(xa_air_mod_funcs(M4bA64), "f_arch"),
@@ -11919,7 +12771,7 @@ xa_air_rt_selftest() ->
         (xa_air_rt_fn_ret_op(ArchA64) =:= ['imm-i', 1]) andalso
         (xa_air_rt_fn_ret_op(NewX64) =:= ['imm-i', 77])) of
         true -> E9;
-        false -> ["m4b merge/arch-id check failed" | E9]
+        false -> al_cons("m4b merge/arch-id check failed", E9)
     end,
     BadSelMod = xa_air_rt_lower_mod(
         "t_bad_sel",
@@ -11929,7 +12781,7 @@ xa_air_rt_selftest() ->
     VbadSel = xa_air_verify_mod_opts(BadSelMod, true),
     E11 = case al_null(al_car(VbadSel)) of
         true -> E10;
-        false -> ["non-b1 (select x 1 0) unexpectedly passed verification" | E10]
+        false -> al_cons("non-b1 (select x 1 0) unexpectedly passed verification", E10)
     end,
     case (E11 =:= nil orelse E11 =:= []) of
         true -> [true, "xa-air-rt-selftest", xa_list_len(xa_air_mod_funcs(MX64))];
@@ -11979,6 +12831,9 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.
